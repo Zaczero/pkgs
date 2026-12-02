@@ -2,7 +2,7 @@
 //! and exact spherical area. Decoded once from a [`CellId`], all `Copy` —
 //! no heap, no wrapper types.
 
-use crate::geographic::lonlat::EARTH_AUTHALIC_RADIUS_M;
+use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{CoordSeq, Point, Polygon, Ring, Shape};
 use crate::grid::s2::cellid::{CellId, Face};
 use crate::grid::s2::projection::{
@@ -189,27 +189,23 @@ impl Cell {
         })
     }
 
-    /// The cell outline as a closed lon/lat `Polygon` shape, tagged by the
-    /// caller (the four-corner proxy the coverer classifies, and the public
-    /// ``boundary``).
+    /// The cell outline with its selected left interior; the caller attaches
+    /// the grid's complete Space.
     ///
-    /// Emitted edges are **planar chord proxies** for the true spherical
-    /// cell boundary (great-circle edges on the sphere). Use cell-algebra
-    /// methods (`contains`, `parent`, set ops) for exact hierarchical work;
-    /// do not treat this polygon as a geodesic densification of the cell.
+    /// Stored corners are connected as the cell's spherical great-circle arcs
+    /// when the caller attaches the Spherical cell Space.
     pub(crate) fn boundary_shape(self) -> crate::error::Result<Shape> {
         let vertices = self.vertices_lonlat();
         let mut shell = vertices.to_vec();
         shell.push(vertices[0]);
-        let shape = Shape::Polygon(Polygon::new(
-            Ring::try_from_closed(CoordSeq::try_from_points(&shell)?)?,
+        let shape = Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(
+                Ring::try_from_closed(CoordSeq::try_from_points(&shell)?)?,
+                SurfaceSide::Left,
+            ),
             Vec::new(),
         ));
-        crate::geometry::publish_stored_computed_shape(
-            &shape,
-            crate::geographic::GeographicFrame::crs84(),
-            "S2 cell boundary",
-        )
+        Ok(shape)
     }
 
     /// The cell's exact latitude/longitude bound (canonical S2
@@ -277,6 +273,7 @@ impl Cell {
 }
 
 /// Exact spherical area in steradians (two spherical triangles).
+#[cfg(test)]
 pub(crate) fn area_steradians(id: CellId) -> f64 {
     let (u_lo, u_hi, v_lo, v_hi, u_span, v_span) = id.bound_uv_with_spans();
     let face = id.face();
@@ -290,15 +287,11 @@ pub(crate) fn area_steradians(id: CellId) -> f64 {
     triangle_area_raw(a, b, c, determinant) + triangle_area_raw(a, c, d, determinant)
 }
 
-/// Area in square meters on the authalic sphere shared with H3.
-pub(crate) fn area_m2(id: CellId) -> f64 {
-    area_steradians(id) * EARTH_AUTHALIC_RADIUS_M * EARTH_AUTHALIC_RADIUS_M
-}
-
 /// Spherical triangle area from unnormalized face vectors. Normalization
 /// factors stay in the positive denominator; the UV-span determinant is
 /// supplied factored so leaf-cell differences never subtract rounded O(1)
 /// products.
+#[cfg(test)]
 fn triangle_area_raw(a: Point3, b: Point3, c: Point3, determinant: f64) -> f64 {
     let norm = |point: Point3| point.dot(point).sqrt();
     let (na, nb, nc) = (norm(a), norm(b), norm(c));
@@ -458,7 +451,22 @@ mod tests {
         let Ok(Shape::Polygon(polygon)) = cell.boundary_shape() else {
             panic!("expected a polygon");
         };
-        assert_eq!(polygon.shell.len(), 5);
-        assert_eq!(polygon.shell.point_at(0), polygon.shell.point_at(4));
+        assert_eq!(
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .len(),
+            5
+        );
+        assert_eq!(
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .point_at(0),
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .point_at(4)
+        );
     }
 }

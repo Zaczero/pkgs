@@ -1,24 +1,39 @@
+//! Boundary-row publication preserves geographic receipts and final stored literals.
+
 use pyo3::prelude::*;
 
 use super::*;
-use crate::crs::frame::crs_arc_static;
+use crate::crs::frame::{Frame, crs_arc_static};
 use crate::dispatch::{Lane, MetricResolver, MetricRowContext, MetricScratch, kernels};
 use crate::error::ErrorKind;
+use crate::geometry::space::{DirectedRegionAdmission, GeometryModel};
 use crate::geometry::{MOrdinate, PreparedPlan, ZOrdinate};
 
 const SEAM: &str = "POLYGON M ((170 10 10,190 50 110,190 55 210,170 15 310,170 10 10))";
 const ORDINARY: &str = "POLYGON M ((0 0 401,3 0 402,3 2 403,0 2 404,0 0 401))";
+const LINE: &str = "LINESTRING M (0 0 401,3 0 402,3 2 403)";
 
-fn frame() -> Frame {
-    Frame::new(Some(crs_arc_static("OGC:CRS84")), Some(2020.0)).unwrap()
+fn frame() -> Space {
+    Space::new(
+        Frame::new(Some(crs_arc_static("OGC:CRS84")), Some(2020.0)).unwrap(),
+        GeometryModel::Chart,
+    )
+    .unwrap()
 }
 
-fn pending(wkt: &str, logical: usize, frame: &Frame) -> PendingPublicationRow {
+fn source_shape(wkt: &str) -> Shape {
+    let shape = crate::io::parse_wkt(wkt).unwrap();
+    DirectedRegionAdmission::default()
+        .admit(&shape)
+        .unwrap_or(shape)
+}
+
+fn pending(wkt: &str, logical: usize, frame: &Space) -> PendingPublicationRow {
     let mut scratch = MetricScratch::default();
     let (domain, metric) = MetricResolver::GeographicCarry
         .resolve_topology_ctx(frame, &mut scratch)
         .unwrap();
-    let data = PreparedPlan::new(crate::io::parse_wkt(wkt).unwrap());
+    let data = PreparedPlan::new(source_shape(wkt));
     let context = MetricRowContext {
         frame,
         domain,
@@ -33,11 +48,13 @@ fn pending(wkt: &str, logical: usize, frame: &Frame) -> PendingPublicationRow {
     pending
 }
 
-fn mixed_rows() -> (PublicationRows, Vec<Option<Shape>>, Frame) {
+fn mixed_rows() -> (PublicationRows, Vec<Option<Shape>>, Space) {
     let frame = frame();
     let mut rows = PublicationRows::with_capacity(4);
     let mut expected = Vec::new();
-    for (logical, source) in [Some(SEAM), None, Some(ORDINARY), Some(SEAM)]
+    // Surface selection requires Q even for an ordinary polygon. An open line's
+    // endpoint boundary exercises the literal-drawing producer independently.
+    for (logical, source) in [Some(SEAM), None, Some(LINE), Some(SEAM)]
         .into_iter()
         .enumerate()
     {
@@ -76,7 +93,7 @@ fn assert_invalid(result: Result<crate::PyGeometryArray>) {
     ));
 }
 
-fn unique_checked_index(records: &[CheckedPublicationLiteral], logical: usize) -> usize {
+fn unique_checked_index(records: &[ProducerLiteral], logical: usize) -> usize {
     records
         .iter()
         .position(|literal| {
@@ -135,13 +152,13 @@ fn drawing_groups_reject_authentic_q_rows_with_group_addresses() {
     let frame = frame();
     let mut pending = pending(SEAM, 0, &frame);
     let PendingAdmission::Checked {
-        layout, records, ..
+        address, records, ..
     } = &mut pending.admission
     else {
         panic!("a seam boundary retains authentic Q admission");
     };
-    layout.group_row = Some(0);
-    layout.value_row = Some(0);
+    address.group_row = Some(0);
+    address.value_row = Some(0);
     for literal in records {
         literal.address.group_row = Some(0);
         literal.address.value_row = Some(0);
@@ -270,8 +287,8 @@ fn public_boundary_dispatch_preserves_nullable_mixed_rows_and_epoch() {
     crate::test_support::initialize_python();
     Python::attach(|py| {
         let frame = frame();
-        let first = crate::io::parse_wkt(SEAM).unwrap();
-        let ordinary = crate::io::parse_wkt(ORDINARY).unwrap();
+        let first = source_shape(SEAM);
+        let ordinary = source_shape(ORDINARY);
         let present = crate::PyGeometryArray::from_shapes(
             vec![first.clone(), ordinary, first],
             frame.clone(),

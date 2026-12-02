@@ -1,52 +1,22 @@
+//! Chart-edge length, original-source arclength fractions and station inversion.
+//!
+//! Fractions cancel metric and angular scales when their rounding would lose
+//! source intervals. Physical distance and station results retain metre units.
+
 use geographiclib_rs::Geodesic;
 
+use super::super::path_integral::RELATIVE_LENGTH_ERROR;
+#[cfg(test)]
+use super::super::path_integral::update_test_progress;
 use super::{ChartEdge, GeometryErrorKind, Result};
 use crate::work::{Unmetered, Work};
 
-const GL4_NODES: [f64; 4] = [
-    0.069_431_844_202_973_71,
-    0.330_009_478_207_571_87,
-    0.669_990_521_792_428_1,
-    0.930_568_155_797_026_2,
-];
-const GL4_WEIGHTS: [f64; 4] = [
-    0.173_927_422_568_726_93,
-    0.326_072_577_431_273_07,
-    0.326_072_577_431_273_07,
-    0.173_927_422_568_726_93,
-];
-
-const GK15_CENTER_KRONROD_WEIGHT: f64 = 0.209_482_141_084_727_82;
-const G7_CENTER_WEIGHT: f64 = 0.417_959_183_673_469_4;
-const GK15_NONCENTRAL_RULE: [(f64, f64, Option<f64>); 7] = [
-    (0.991_455_371_120_812_6, 0.022_935_322_010_529_224, None),
-    (
-        0.949_107_912_342_758_5,
-        0.063_092_092_629_978_55,
-        Some(0.129_484_966_168_869_7),
-    ),
-    (0.864_864_423_359_769_1, 0.104_790_010_322_250_18, None),
-    (
-        0.741_531_185_599_394_5,
-        0.140_653_259_715_525_92,
-        Some(0.279_705_391_489_276_67),
-    ),
-    (0.586_087_235_467_691_1, 0.169_004_726_639_267_9, None),
-    (
-        0.405_845_151_377_397_2,
-        0.190_350_578_064_785_42,
-        Some(0.381_830_050_505_118_9),
-    ),
-    (0.207_784_955_007_898_48, 0.204_432_940_075_298_89, None),
-];
-
-const MAX_GK15_EVALUATIONS: usize = 5_000;
-const RELATIVE_LENGTH_ERROR: f64 = 4.0 * f64::EPSILON;
-pub(super) const ONE_DEGREE: f64 = std::f64::consts::PI / 180.0;
-
+/// An original chart parameter paired with its measured distance from the start.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ChartStation {
+    /// Affine source-coordinate fraction in `[0, 1]`.
     parameter: f64,
+    /// Metres from the original start on the selected measuring surface.
     arclength: f64,
 }
 
@@ -61,67 +31,159 @@ impl ChartStation {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct QuadratureTestProgress {
-    pub(crate) seeds: u32,
-    pub(crate) scans: u32,
-    pub(crate) removals: u32,
-    pub(crate) child_pairs: u32,
-    pub(crate) growth_requests: u32,
-    pub(crate) growths: u32,
-    pub(crate) refinements: u32,
-    pub(crate) current_refinements: u32,
-    pub(crate) max_refinements: u32,
-    pub(crate) station_measurements: u32,
-    pub(crate) fraction_measurements: u32,
-}
+/// Measure an admitted affine geographic path with the radius factored out.
+///
+/// Both angular rates and the edge-local velocity scale stay wide; the shared
+/// quadrature sees only dimensionless normalized velocity components.
+pub(in crate::crs::geodesic) fn wide_unit_arclength(
+    latitude: super::super::affine_latitude::AffineLatitude,
+    rates: [crate::geometry::ExactDyadic; 2],
+    longitude_hint: f64,
+    axis_ratio: f64,
+) -> Result<crate::geometry::ExactDyadic> {
+    use std::cell::RefCell;
 
-#[cfg(test)]
-std::thread_local! {
-    static QUADRATURE_TEST_PROGRESS: std::cell::Cell<QuadratureTestProgress> =
-        const { std::cell::Cell::new(QuadratureTestProgress {
-            seeds: 0,
-            scans: 0,
-            removals: 0,
-            child_pairs: 0,
-            growth_requests: 0,
-            growths: 0,
-            refinements: 0,
-            current_refinements: 0,
-            max_refinements: 0,
-            station_measurements: 0,
-            fraction_measurements: 0,
-        }) };
-}
+    use crate::geometry::ExactDyadic;
 
-#[cfg(test)]
-fn update_test_progress(update: impl FnOnce(&mut QuadratureTestProgress)) {
-    QUADRATURE_TEST_PROGRESS.with(|progress| {
-        let mut current = progress.get();
-        update(&mut current);
-        progress.set(current);
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn reset_quadrature_test_progress() {
-    QUADRATURE_TEST_PROGRESS.set(QuadratureTestProgress::default());
-}
-
-#[cfg(test)]
-pub(crate) fn quadrature_test_progress() -> QuadratureTestProgress {
-    QUADRATURE_TEST_PROGRESS.get()
-}
-
-struct Interval {
-    start: f64,
-    end: f64,
-    value: f64,
-    error: f64,
+    let [longitude_rate, latitude_rate] = rates.map(ExactDyadic::abs);
+    if longitude_rate.is_zero() && latitude_rate.is_zero() {
+        return Ok(ExactDyadic::zero());
+    }
+    let axis_squared =
+        ExactDyadic::from_f64(axis_ratio).try_product(&ExactDyadic::from_f64(axis_ratio))?;
+    let denominator = |parameter| {
+        let (sin_latitude, cos_latitude) = latitude.sincos::<false>(parameter);
+        cos_latitude.hypot(axis_ratio * sin_latitude)
+    };
+    let minimum = if axis_ratio > 1.0
+        && latitude.start().min(latitude.end()) <= 0.0
+        && latitude.start().max(latitude.end()) >= 0.0
+    {
+        1.0
+    } else {
+        denominator(0.0).min(denominator(1.0))
+    };
+    let inverse_bound = ExactDyadic::from_f64(
+        minimum
+            .next_down()
+            .max(axis_ratio.min(1.0))
+            .recip()
+            .next_up(),
+    );
+    let east_bound = longitude_rate.try_product(&inverse_bound)?;
+    let north_bound = latitude_rate
+        .try_product(&axis_squared)?
+        .try_product(&inverse_bound)?
+        .try_product(&inverse_bound)?
+        .try_product(&inverse_bound)?;
+    let scale = if east_bound.cmp_magnitude(&north_bound).is_ge() {
+        east_bound
+    } else {
+        north_bound
+    };
+    let failure = RefCell::new(None);
+    let speed = |parameter| {
+        let (sin_latitude, cos_latitude) = latitude.sincos::<false>(parameter);
+        let inverse = ExactDyadic::from_f64(
+            cos_latitude
+                .hypot(axis_ratio * sin_latitude)
+                .max(axis_ratio.min(1.0))
+                .recip(),
+        );
+        let value = (|| -> Result<f64> {
+            let east = longitude_rate
+                .try_product(&ExactDyadic::from_f64(cos_latitude.abs()))?
+                .try_product(&inverse)?;
+            let north = latitude_rate
+                .try_product(&axis_squared)?
+                .try_product(&inverse)?
+                .try_product(&inverse)?
+                .try_product(&inverse)?;
+            Ok(crate::geometry::round_ratio(&east, &scale)?
+                .hypot(crate::geometry::round_ratio(&north, &scale)?))
+        })();
+        match value {
+            Ok(value) => value,
+            Err(error) => {
+                *failure.borrow_mut() = Some(error);
+                0.0
+            },
+        }
+    };
+    let mut work = Unmetered;
+    let integral = if latitude.admits_gl4(longitude_hint, latitude.radians_rate(), axis_ratio) {
+        super::super::path_integral::gauss4::<true>(0.0, 1.0, speed, &mut work)
+    } else {
+        super::super::path_integral::integrate(0.0, 1.0, speed, &mut work)
+    };
+    if let Some(error) = failure.into_inner() {
+        return Err(error);
+    }
+    scale.try_product(&ExactDyadic::from_f64(integral?))
 }
 
 impl ChartEdge {
+    /// Length on a unit-radius ellipsoid, retaining angular scale in a wide
+    /// carrier for comparison before any physical radius is applied.
+    pub(crate) fn unit_length_wide(
+        &self,
+        geodesic: &Geodesic,
+    ) -> Result<crate::geometry::ExactDyadic> {
+        let mut work = Unmetered;
+        wide_unit_arclength(
+            self.latitude,
+            self.exact_angular_rates(&mut work)?,
+            self.longitude_delta,
+            1.0 - geodesic.f,
+        )
+    }
+
+    /// Invert an arclength fraction without requiring a representable length.
+    #[expect(
+        clippy::float_cmp,
+        reason = "the original endpoint parameters must remain exact"
+    )]
+    pub(crate) fn parameter_at_fraction(&self, fraction: f64, geodesic: &Geodesic) -> Result<f64> {
+        if fraction == 0.0 || fraction == 1.0 || self.has_constant_speed(geodesic) {
+            return Ok(fraction);
+        }
+        super::super::bisect_arclength_fraction(fraction, |middle| {
+            self.arclength_fraction(middle, None, geodesic)
+        })
+    }
+
+    fn normalized_angular_rates(
+        &self,
+        work: &mut impl Work,
+    ) -> Result<Option<(crate::geometry::ExactDyadic, [f64; 2])>> {
+        let [longitude, latitude] = self.exact_angular_rates(work)?;
+        super::derivatives::normalize_angular_rates(longitude, latitude, work)
+    }
+
+    pub(super) fn exact_angular_rates(
+        &self,
+        work: &mut impl Work,
+    ) -> Result<[crate::geometry::ExactDyadic; 2]> {
+        use crate::geometry::ExactDyadic;
+
+        let [start, end] = *self.longitude.endpoints();
+        let axis = self.frame.longitude();
+        let longitude_rate = ExactDyadic::from_f64(end.get())
+            .try_subtract_with_work(ExactDyadic::from_f64(start.get()), work)?
+            .try_add_with_work(
+                ExactDyadic::from_f64(axis.period()).try_product_with_work(
+                    &ExactDyadic::from_i64(self.longitude.periods()),
+                    work,
+                )?,
+                work,
+            )?
+            .try_product_with_work(&ExactDyadic::from_f64(axis.radians_per_unit()), work)?;
+        let latitude_rate = ExactDyadic::from_f64(self.latitude.end())
+            .try_subtract_with_work(ExactDyadic::from_f64(self.latitude.start()), work)?
+            .try_product_with_work(&ExactDyadic::from_f64(self.latitude.signed_unit()), work)?;
+        Ok([longitude_rate, latitude_rate])
+    }
+
     pub(crate) fn length(&self, geodesic: &Geodesic) -> Result<f64> {
         self.length_with_work(geodesic, &mut Unmetered)
     }
@@ -131,7 +193,7 @@ impl ChartEdge {
         geodesic: &Geodesic,
         work: &mut impl Work,
     ) -> Result<f64> {
-        if self.latitude_delta == 0.0 {
+        if self.latitude.delta() == 0.0 {
             work.charge_into_error(1)?;
             return self.finite_length(self.parallel_length(geodesic));
         }
@@ -157,10 +219,18 @@ impl ChartEdge {
         total_length: Option<f64>,
         geodesic: &Geodesic,
     ) -> Result<f64> {
-        self.arclength_fraction_with_work(parameter, total_length, geodesic, &mut Unmetered)
+        self.arclength_fraction_with_work::<false>(
+            parameter,
+            total_length,
+            geodesic,
+            &mut Unmetered,
+        )
     }
 
-    pub(crate) fn arclength_fraction_with_work(
+    /// Normalized length from the chosen original endpoint. An end-relative
+    /// request evaluates the latitude profile from that end, without rounding
+    /// `1 - parameter` or constructing a reversed geographic edge.
+    pub(crate) fn arclength_fraction_with_work<const FROM_END: bool>(
         &self,
         parameter: f64,
         total_length: Option<f64>,
@@ -173,37 +243,179 @@ impl ChartEdge {
         if parameter >= 1.0 {
             return Ok(1.0);
         }
+        if self.has_constant_speed(geodesic) {
+            return Ok(parameter);
+        }
         #[cfg(test)]
         update_test_progress(|progress| {
             progress.fraction_measurements = progress.fraction_measurements.wrapping_add(1);
         });
-        let total = total_length.map_or_else(|| self.length_with_work(geodesic, work), Ok)?;
-        if total == 0.0 {
-            if self.is_degenerate() {
-                return Ok(0.0);
+        if !self.is_meridian()
+            && self
+                .longitude_delta
+                .abs()
+                .max(self.latitude.radians_rate().abs())
+                >= f64::MIN_POSITIVE
+        {
+            let total = total_length.map_or_else(|| self.length_with_work(geodesic, work), Ok)?;
+            if total >= f64::MIN_POSITIVE {
+                let partial =
+                    self.integrate_interval::<false, FROM_END>(0.0, parameter, geodesic, work)?;
+                if partial >= f64::MIN_POSITIVE {
+                    return Ok((partial / total).clamp(0.0, 1.0));
+                }
             }
-            return Err(GeometryErrorKind::message(
-                "nonzero chart-edge length underflowed to zero metres",
-            ));
         }
+        // Normalize before source-angle or metre underflow can erase the
+        // interval. Meridians also use the original latitude profile rather
+        // than inherit inverse-distance rounding at their endpoints.
         Ok(
-            (self.arclength_with_work(parameter, Some(total), geodesic, work)? / total)
+            (parameter * self.arclength_ratio::<FROM_END>(parameter, geodesic, work)?)
                 .clamp(0.0, 1.0),
         )
     }
 
+    /// Mean section speed divided by the whole edge's mean speed.
+    ///
+    /// The caller has established a nonconstant path. Surface radius and
+    /// angular-rate magnitude cancel before numerical integration, so the ratio
+    /// remains available when physical lengths underflow. `parameter` is in
+    /// `[0, 1]`; zero evaluates the limiting speed at the chosen endpoint.
+    pub(crate) fn arclength_ratio<const FROM_END: bool>(
+        &self,
+        parameter: f64,
+        geodesic: &Geodesic,
+        work: &mut impl Work,
+    ) -> Result<f64> {
+        Ok(self
+            .arclength_ratio_impl::<FROM_END>(parameter, geodesic, false, work)?
+            .value)
+    }
+
+    /// Evaluate the same ratio with an adaptive quadrature discrepancy.
+    pub(crate) fn arclength_ratio_estimate<const FROM_END: bool>(
+        &self,
+        parameter: f64,
+        geodesic: &Geodesic,
+        work: &mut impl Work,
+    ) -> Result<crate::geometry::MetricEstimate> {
+        self.arclength_ratio_impl::<FROM_END>(parameter, geodesic, true, work)
+    }
+
+    fn arclength_ratio_impl<const FROM_END: bool>(
+        &self,
+        parameter: f64,
+        geodesic: &Geodesic,
+        estimate: bool,
+        work: &mut impl Work,
+    ) -> Result<crate::geometry::MetricEstimate> {
+        use super::derivatives::chart_velocity;
+
+        debug_assert!(!self.is_degenerate());
+        debug_assert!((0.0..=1.0).contains(&parameter));
+        if self.has_constant_speed(geodesic) {
+            return Ok(crate::geometry::MetricEstimate {
+                value: 1.0,
+                absolute_error: 0.0,
+            });
+        }
+        let (_, [longitude_rate, latitude_rate]) = self
+            .normalized_angular_rates(work)?
+            .expect("an admitted nonconstant source retains an angular rate");
+        let speed = |parameter, from_end| {
+            let (sin_latitude, cos_latitude) = if from_end {
+                self.latitude.sincos::<true>(parameter)
+            } else {
+                self.latitude.sincos::<false>(parameter)
+            };
+            let (east, north) = chart_velocity(
+                1.0,
+                1.0 - geodesic.f,
+                sin_latitude,
+                cos_latitude,
+                longitude_rate,
+                latitude_rate,
+            );
+            east.hypot(north)
+        };
+        let short = self.latitude.admits_gl4(
+            self.longitude_delta,
+            self.latitude.radians_rate(),
+            1.0 - geodesic.f,
+        );
+        if estimate {
+            let mean = super::super::path_integral::integrate_with_estimate(
+                0.0,
+                1.0,
+                |unit| speed(unit, false),
+                work,
+            )?;
+            let section = super::super::path_integral::integrate_with_estimate(
+                0.0,
+                1.0,
+                |unit| speed(unit * parameter, FROM_END),
+                work,
+            )?;
+            return Ok(super::super::path_integral::ratio_estimate(section, mean));
+        }
+        let mean = if short {
+            super::super::path_integral::gauss4::<true>(0.0, 1.0, |unit| speed(unit, false), work)?
+        } else {
+            super::super::path_integral::integrate(0.0, 1.0, |unit| speed(unit, false), work)?
+        };
+        let section = if parameter <= 0.0 {
+            speed(0.0, FROM_END)
+        } else if short {
+            super::super::path_integral::gauss4::<true>(
+                0.0,
+                1.0,
+                |unit| speed(unit * parameter, FROM_END),
+                work,
+            )?
+        } else {
+            super::super::path_integral::integrate(
+                0.0,
+                1.0,
+                |unit| speed(unit * parameter, FROM_END),
+                work,
+            )?
+        };
+        Ok(crate::geometry::MetricEstimate {
+            value: section / mean,
+            absolute_error: 0.0,
+        })
+    }
+
     pub(crate) fn is_parallel(&self) -> bool {
-        self.latitude_delta == 0.0
+        self.latitude.delta() == 0.0
+    }
+
+    /// Whether this nonconstant curve follows one physical meridian.
+    pub(crate) const fn is_meridian(&self) -> bool {
+        self.meridian.is_some()
+    }
+
+    // A sphere has constant meridian speed; parallels have constant speed on every spheroid.
+    fn has_constant_speed(&self, geodesic: &Geodesic) -> bool {
+        self.is_parallel() || (self.is_meridian() && geodesic.f == 0.0)
     }
 
     fn parallel_length(&self, geodesic: &Geodesic) -> f64 {
-        let colatitude = self.chart_pole - self.start_latitude.abs();
-        let theta = colatitude * self.latitude_unit.abs();
+        let colatitude = self.latitude.pole() - self.latitude.start().abs();
+        let theta = colatitude * self.latitude.signed_unit().abs();
         let cos_latitude = theta.sin();
-        let physical_latitude = self.start_latitude * self.frame.latitude_orientation_sign();
+        let physical_latitude = self.latitude.start() * self.frame.latitude_orientation_sign();
         let sin_latitude = theta.cos().copysign(physical_latitude);
-        let w = (1.0 - geodesic.f * (2.0 - geodesic.f) * sin_latitude * sin_latitude).sqrt();
-        geodesic.a / w * cos_latitude * self.longitude_delta.abs()
+        super::derivatives::chart_velocity(
+            geodesic.a,
+            1.0 - geodesic.f,
+            sin_latitude,
+            cos_latitude,
+            self.longitude_delta,
+            0.0,
+        )
+        .0
+        .abs()
     }
 
     /// Ellipsoidal arclength from the stored start to parameter `t`.
@@ -225,7 +437,7 @@ impl ChartEdge {
         if t >= 1.0 {
             return total_length.map_or_else(|| self.length_with_work(geodesic, work), Ok);
         }
-        if self.latitude_delta == 0.0 {
+        if self.latitude.delta() == 0.0 {
             let total = total_length.map_or_else(|| self.length_with_work(geodesic, work), Ok)?;
             return self.finite_length(total * t);
         }
@@ -262,7 +474,7 @@ impl ChartEdge {
                 arclength: length,
             });
         }
-        if self.latitude_delta == 0.0 {
+        if self.latitude.delta() == 0.0 {
             let parameter = distance / length;
             return Ok(ChartStation {
                 parameter,
@@ -270,8 +482,8 @@ impl ChartEdge {
             });
         }
 
-        let dphi = self.latitude_rate();
-        let e2 = geodesic.f * (2.0 - geodesic.f);
+        let dphi = self.latitude.radians_rate();
+        let axis_ratio = 1.0 - geodesic.f;
         let mut lower = 0.0;
         let mut upper = 1.0;
         let mut parameter = distance / length;
@@ -302,10 +514,10 @@ impl ChartEdge {
                 lower = parameter;
             }
 
-            let speed = if self.latitude_delta.is_finite() {
-                self.speed::<false>(parameter, geodesic.a, e2, dphi)
+            let speed = if self.latitude.delta().is_finite() {
+                self.speed::<false, false>(parameter, geodesic.a, axis_ratio, dphi)
             } else {
-                self.speed::<true>(parameter, geodesic.a, e2, dphi)
+                self.speed::<true, false>(parameter, geodesic.a, axis_ratio, dphi)
             };
             let newton = parameter - residual / speed;
             let midpoint = f64::midpoint(lower, upper);
@@ -344,24 +556,24 @@ impl ChartEdge {
         geodesic: &Geodesic,
         work: &mut impl Work,
     ) -> Result<f64> {
-        self.integrate_interval::<false>(start, end, geodesic, work)
+        self.integrate_interval::<false, false>(start, end, geodesic, work)
     }
 
     fn integrate_full_with_work(&self, geodesic: &Geodesic, work: &mut impl Work) -> Result<f64> {
-        self.integrate_interval::<true>(0.0, 1.0, geodesic, work)
+        self.integrate_interval::<true, false>(0.0, 1.0, geodesic, work)
     }
 
-    fn integrate_interval<const FULL: bool>(
+    fn integrate_interval<const FULL: bool, const FROM_END: bool>(
         &self,
         start: f64,
         end: f64,
         geodesic: &Geodesic,
         work: &mut impl Work,
     ) -> Result<f64> {
-        if self.latitude_delta.is_finite() {
-            self.integrate_interval_range::<FULL, false>(start, end, geodesic, work)
+        if self.latitude.delta().is_finite() {
+            self.integrate_interval_range::<FULL, false, FROM_END>(start, end, geodesic, work)
         } else {
-            self.integrate_interval_range::<FULL, true>(start, end, geodesic, work)
+            self.integrate_interval_range::<FULL, true, FROM_END>(start, end, geodesic, work)
         }
     }
 
@@ -369,7 +581,7 @@ impl ChartEdge {
         clippy::float_cmp,
         reason = "only an exactly zero-width partial interval has zero arclength"
     )]
-    fn integrate_interval_range<const FULL: bool, const WIDE: bool>(
+    fn integrate_interval_range<const FULL: bool, const WIDE: bool, const FROM_END: bool>(
         &self,
         start: f64,
         end: f64,
@@ -379,132 +591,28 @@ impl ChartEdge {
         if !FULL && start == end {
             return Ok(0.0);
         }
-        let e2 = geodesic.f * (2.0 - geodesic.f);
-        let dphi = self.latitude_rate();
-        if self.admits_gl4(dphi) {
-            work.charge_into_error(GL4_NODES.len() as u64)?;
-            let width = if FULL { 1.0 } else { end - start };
-            let value = std::iter::zip(GL4_NODES, GL4_WEIGHTS)
-                .map(|(node, weight)| {
-                    let parameter = if FULL { node } else { start + width * node };
-                    weight * self.speed::<WIDE>(parameter, geodesic.a, e2, dphi)
-                })
-                .sum::<f64>()
-                * width;
+        let axis_ratio = 1.0 - geodesic.f;
+        let dphi = self.latitude.radians_rate();
+        if self
+            .latitude
+            .admits_gl4(self.longitude_delta, dphi, axis_ratio)
+        {
+            let value = super::super::path_integral::gauss4::<FULL>(
+                start,
+                end,
+                |parameter| self.speed::<WIDE, FROM_END>(parameter, geodesic.a, axis_ratio, dphi),
+                work,
+            )?;
             return self.finite_length(value);
         }
 
-        let mut evaluations = 15_usize;
-        work.charge_into_error(15)?;
-        let (initial, initial_error) = self.gk15::<WIDE>(start, end, geodesic.a, e2, dphi);
-        let tolerance = RELATIVE_LENGTH_ERROR * initial.abs();
-        if initial_error <= tolerance {
-            return self.finite_length(initial);
-        }
-
-        let mut total = initial;
-        let mut total_error = initial_error;
-        work.charge_into_error(2)?;
-        let mut intervals = vec![Interval {
+        let value = super::super::path_integral::integrate(
             start,
             end,
-            value: initial,
-            error: initial_error,
-        }];
-        #[cfg(test)]
-        update_test_progress(|progress| {
-            progress.seeds = progress.seeds.wrapping_add(1);
-            progress.current_refinements = 0;
-        });
-        #[expect(
-            clippy::while_float,
-            reason = "adaptive quadrature refines until its computed error meets the numerical tolerance"
-        )]
-        while total_error > tolerance {
-            work.charge_into_error(intervals.len() as u64)?;
-            let largest = intervals
-                .iter()
-                .enumerate()
-                .max_by(|(_, left), (_, right)| left.error.total_cmp(&right.error))
-                .map(|(index, _)| index)
-                .expect("an unconverged quadrature has an interval");
-            #[cfg(test)]
-            update_test_progress(|progress| {
-                progress.scans = progress.scans.wrapping_add(1);
-            });
-            let removal_work = if largest < intervals.len().saturating_sub(1) {
-                2
-            } else {
-                1
-            };
-            work.charge_into_error(removal_work)?;
-            let parent = intervals.swap_remove(largest);
-            #[cfg(test)]
-            update_test_progress(|progress| {
-                progress.removals = progress.removals.wrapping_add(1);
-            });
-            if evaluations.wrapping_add(30) > MAX_GK15_EVALUATIONS {
-                return Err(GeometryErrorKind::message(
-                    "chart-edge length quadrature did not converge within 5,000 evaluations",
-                ));
-            }
-            work.charge_into_error(30)?;
-            let middle = f64::midpoint(parent.start, parent.end);
-            let (left, left_error) = self.gk15::<WIDE>(parent.start, middle, geodesic.a, e2, dphi);
-            let (right, right_error) = self.gk15::<WIDE>(middle, parent.end, geodesic.a, e2, dphi);
-            #[cfg(test)]
-            update_test_progress(|progress| {
-                progress.child_pairs = progress.child_pairs.wrapping_add(1);
-            });
-
-            let needs_growth = intervals.capacity().saturating_sub(intervals.len()) < 2;
-            #[cfg(test)]
-            if needs_growth {
-                update_test_progress(|progress| {
-                    progress.growth_requests = progress.growth_requests.wrapping_add(1);
-                });
-            }
-            // Three scalar updates, two interval writes, and—when reserve
-            // relocates storage—two requested slots plus every live record.
-            // The 5,000-sample cap keeps this billing sum below 174.
-            let refinement_work = if needs_growth {
-                5_u64.wrapping_add(2).wrapping_add(intervals.len() as u64)
-            } else {
-                5
-            };
-            work.charge_into_error(refinement_work)?;
-            if needs_growth {
-                intervals.reserve(2);
-                #[cfg(test)]
-                update_test_progress(|progress| {
-                    progress.growths = progress.growths.wrapping_add(1);
-                });
-            }
-
-            evaluations = evaluations.wrapping_add(30);
-            total += (left + right) - parent.value;
-            total_error = (total_error - parent.error).max(0.0) + left_error + right_error;
-            intervals.push(Interval {
-                start: parent.start,
-                end: middle,
-                value: left,
-                error: left_error,
-            });
-            intervals.push(Interval {
-                start: middle,
-                end: parent.end,
-                value: right,
-                error: right_error,
-            });
-            #[cfg(test)]
-            update_test_progress(|progress| {
-                progress.refinements = progress.refinements.wrapping_add(1);
-                progress.current_refinements = progress.current_refinements.wrapping_add(1);
-                progress.max_refinements =
-                    progress.max_refinements.max(progress.current_refinements);
-            });
-        }
-        self.finite_length(total)
+            |parameter| self.speed::<WIDE, FROM_END>(parameter, geodesic.a, axis_ratio, dphi),
+            work,
+        )?;
+        self.finite_length(value)
     }
 
     fn finite_length(&self, length: f64) -> Result<f64> {
@@ -517,114 +625,23 @@ impl ChartEdge {
         }
     }
 
-    pub(super) fn admits_gl4(&self, dphi: f64) -> bool {
-        let latitude0 = self.start_latitude;
-        let latitude1 = self.end_latitude;
-        let colatitude0 = (self.chart_pole - latitude0.abs()) * self.latitude_unit.abs();
-        let colatitude1 = (self.chart_pole - latitude1.abs()) * self.latitude_unit.abs();
-        let crosses_equator =
-            (latitude0 <= 0.0 && latitude1 >= 0.0) || (latitude1 <= 0.0 && latitude0 >= 0.0);
-        let max_cos_latitude = if crosses_equator {
-            1.0
-        } else {
-            colatitude0.max(colatitude1).sin()
-        };
-        let extent = dphi
-            .abs()
-            .max(self.longitude_delta.abs() * max_cos_latitude);
-        let colatitude = colatitude0.min(colatitude1);
-        extent <= ONE_DEGREE && extent / colatitude <= 0.1
-    }
-
-    fn speed<const WIDE: bool>(&self, t: f64, semi_major: f64, e2: f64, dphi: f64) -> f64 {
-        let (sin_latitude, cos_latitude) = self.latitude_sincos_range::<WIDE>(t);
-        let w2 = 1.0 - e2 * sin_latitude * sin_latitude;
-        let w = w2.sqrt();
-        let prime_vertical = semi_major / w;
-        let meridian = semi_major * (1.0 - e2) / (w2 * w);
-        (meridian * dphi).hypot(prime_vertical * cos_latitude * self.longitude_delta)
-    }
-
-    pub(super) fn latitude_sincos(&self, t: f64) -> (f64, f64) {
-        if self.latitude_delta.is_finite() {
-            self.latitude_sincos_range::<false>(t)
-        } else {
-            self.latitude_sincos_range::<true>(t)
-        }
-    }
-
-    fn latitude_sincos_range<const WIDE: bool>(&self, t: f64) -> (f64, f64) {
-        if WIDE {
-            return self.latitude_sincos_wide(t);
-        }
-        let orientation = self.frame.latitude_orientation_sign();
-        let latitude0 = self.start_latitude * orientation;
-        let latitude1 = self.end_latitude * orientation;
-        let latitude_delta = self.latitude_delta * orientation;
-        let pole = self.chart_pole;
-        let latitude_unit = self.latitude_unit * orientation;
-        // At the equator, use the direction of travel to select the pole.
-        let anchor_latitude = if latitude0 == 0.0 {
-            latitude1
-        } else {
-            latitude0
-        };
-        let sign0 = 1.0_f64.copysign(anchor_latitude);
-        let sign1 = 1.0_f64.copysign(latitude1);
-        let crosses_equator =
-            (latitude0 < 0.0 && latitude1 > 0.0) || (latitude1 < 0.0 && latitude0 > 0.0);
-        let (anchor, parameter, sign) = if crosses_equator {
-            let crossing = -latitude0 / latitude_delta;
-            if t <= crossing {
-                (latitude0, t, sign0)
-            } else {
-                (latitude1, t - 1.0, sign1)
-            }
-        } else {
-            (latitude0, t, sign0)
-        };
-        let anchor_colatitude = pole - sign * anchor;
-        let colatitude = (anchor_colatitude - sign * parameter * latitude_delta) * latitude_unit;
-        let (sin_colatitude, cos_colatitude) = colatitude.sin_cos();
-        (sign * cos_colatitude, sin_colatitude)
-    }
-
-    fn latitude_sincos_wide(&self, t: f64) -> (f64, f64) {
-        let latitude = crate::geometry::interpolate_subdivision_ordinate(
-            self.start_latitude,
-            self.end_latitude,
-            t,
-        ) * self.frame.latitude_orientation_sign();
-        let sign = 1.0_f64.copysign(latitude);
-        let colatitude = (self.chart_pole - latitude.abs()) * self.latitude_unit.abs();
-        let (sin, cos) = colatitude.sin_cos();
-        (sign * cos, sin)
-    }
-
-    fn gk15<const WIDE: bool>(
+    fn speed<const WIDE: bool, const FROM_END: bool>(
         &self,
-        start: f64,
-        end: f64,
+        t: f64,
         semi_major: f64,
-        e2: f64,
+        axis_ratio: f64,
         dphi: f64,
-    ) -> (f64, f64) {
-        let center = f64::midpoint(start, end);
-        let half = (end - start) / 2.0;
-        let center_value = self.speed::<WIDE>(center, semi_major, e2, dphi);
-        let mut kronrod = center_value * GK15_CENTER_KRONROD_WEIGHT;
-        let mut gauss = center_value * G7_CENTER_WEIGHT;
-        for &(node, kronrod_weight, gauss_weight) in &GK15_NONCENTRAL_RULE {
-            let offset = half * node;
-            let pair = self.speed::<WIDE>(center - offset, semi_major, e2, dphi)
-                + self.speed::<WIDE>(center + offset, semi_major, e2, dphi);
-            kronrod += kronrod_weight * pair;
-            if let Some(gauss_weight) = gauss_weight {
-                gauss += gauss_weight * pair;
-            }
-        }
-        let value = kronrod * half;
-        (value, ((kronrod - gauss) * half).abs())
+    ) -> f64 {
+        let (sin_latitude, cos_latitude) = self.latitude.sincos_range::<WIDE, FROM_END>(t);
+        let (east, north) = super::derivatives::chart_velocity(
+            semi_major,
+            axis_ratio,
+            sin_latitude,
+            cos_latitude,
+            self.longitude_delta,
+            dphi,
+        );
+        east.hypot(north)
     }
 }
 

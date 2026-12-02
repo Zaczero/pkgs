@@ -346,6 +346,108 @@ fn chart_locate_ordinals_preserve_zero_edges_and_shared_multipart_occurrences() 
     assert!((station - 166_979.236_189_910_36).abs() < 4e-9);
     assert!((index.locate_chart_point(probe, true, &metric).unwrap() - 0.375).abs() < 2e-15);
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn spherical_locate_uses_normal_arc_and_source_measure() {
+    use crate::geographic::GeographicFrame;
+    use crate::geometry::SphericalSegmentMetric;
+
+    let frame = GeographicFrame::crs84();
+    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
+    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let shape = crate::io::parse_wkt("LINESTRING M (-45 30 0, 45 30 100)").unwrap();
+    let index = LineIndex::build_retained(&shape, &SphericalSegmentMetric {
+        metric: &metric,
+        frame,
+    })
+    .unwrap();
+    let curve = crate::crs::NormalDistanceCurve::new(frame, [
+        Point::new_raw_xy(-45.0, 30.0),
+        Point::new_raw_xy(45.0, 30.0),
+    ])
+    .unwrap()
+    .unwrap();
+    let probe = curve.point_at_parameter(0.25).unwrap();
+    let expected = 0.25
+        * metric
+            .normal_arc_arclength_ratio(curve.arc(), 0.25, false)
+            .unwrap();
+    let located = index
+        .locate_spherical_point(probe, true, frame, &metric)
+        .unwrap();
+    let measure = index
+        .locate_spherical_measure(probe, frame, &metric, &metric)
+        .unwrap();
+    let chart = ChartLineIndex::build_chart(&shape, &metric).unwrap();
+    let chart_located = chart.locate_chart_point(probe, true, &metric).unwrap();
+    assert!((located - expected).abs() < 1e-7);
+    assert!((measure - 100.0 * expected).abs() < 1e-5);
+    assert!((chart_located - located).abs() > 1e-3);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn spherical_measure_locate_includes_zero_length_components() {
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
+    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let shape =
+        crate::io::parse_wkt("MULTILINESTRING M ((0 0 0, 1 0 10), (50 0 20, 50 0 30))").unwrap();
+    let index = LineIndex::build_retained(&shape, &crate::geometry::SphericalSegmentMetric {
+        metric: &metric,
+        frame,
+    })
+    .unwrap();
+    let measure = index
+        .locate_spherical_measure(Point::new_raw_xy(50.0, 0.0), frame, &metric, &metric)
+        .unwrap();
+    assert_eq!(measure, 20.0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn spherical_measure_locate_retains_single_unqualified_signed_zero() {
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
+    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let points = [
+        Point::new_raw_axes(
+            -45.0,
+            30.0,
+            crate::geometry::ZOrdinate(None),
+            crate::geometry::MOrdinate(Some(-0.0)),
+        ),
+        Point::new_raw_axes(
+            45.0,
+            30.0,
+            crate::geometry::ZOrdinate(None),
+            crate::geometry::MOrdinate(Some(-0.0)),
+        ),
+    ];
+    let shape =
+        Shape::LineString(LineSeq::try_new(CoordSeq::try_from_points(&points).unwrap()).unwrap());
+    let index = LineIndex::build_retained(&shape, &crate::geometry::SphericalSegmentMetric {
+        metric: &metric,
+        frame,
+    })
+    .unwrap();
+    let probe = Point::new_raw_xy(0.0, 90.0);
+    let witness =
+        crate::geometry::point_normal_route_witness(probe, [points], frame, &metric, true)
+            .unwrap()
+            .unwrap();
+    assert!(matches!(
+        witness.position,
+        crate::geometry::NormalRoutePosition::Arc { parameter, .. }
+            if parameter > 0.0 && parameter < 1.0
+    ));
+    let measure = index
+        .locate_spherical_measure(probe, frame, &metric, &metric)
+        .unwrap();
+    assert_eq!(measure.to_bits(), (-0.0_f64).to_bits());
+}
+
 #[test]
 fn chart_bvh_locate_keeps_earliest_ordinal_when_a_later_leaf_is_visited_first() {
     use geographiclib_rs::Geodesic;
@@ -369,7 +471,7 @@ fn chart_bvh_locate_keeps_earliest_ordinal_when_a_later_leaf_is_visited_first() 
         .bvh()
         .unwrap()
         .visit_point_candidates(
-            &index.parts().edges,
+            |ordinal| index.parts().edges[ordinal].bounds,
             probe,
             &metric,
             &mut best,
@@ -414,10 +516,18 @@ fn cached_chart_locate_preserves_source_then_query_domain_error_precedence() {
     .unwrap_err()
     .to_string();
     assert_eq!(
-        prepare_line_locate(&metric, &invalid, &cache, invalid_probe, false, false,)
-            .map(|(_, located)| located)
-            .unwrap_err()
-            .to_string(),
+        prepare_line_locate(
+            &metric,
+            crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
+            &invalid,
+            &cache,
+            invalid_probe,
+            false,
+            false,
+        )
+        .map(|(_, located)| located)
+        .unwrap_err()
+        .to_string(),
         source_error,
     );
     let valid = crate::geometry::PreparedPlan::new(
@@ -432,10 +542,18 @@ fn cached_chart_locate_preserves_source_then_query_domain_error_precedence() {
     .to_string();
     for _ in 0..2 {
         assert_eq!(
-            prepare_line_locate(&metric, &valid, &cache, invalid_probe, false, false,)
-                .map(|(_, located)| located)
-                .unwrap_err()
-                .to_string(),
+            prepare_line_locate(
+                &metric,
+                crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
+                &valid,
+                &cache,
+                invalid_probe,
+                false,
+                false,
+            )
+            .map(|(_, located)| located)
+            .unwrap_err()
+            .to_string(),
             query_error,
         );
     }

@@ -63,8 +63,22 @@ struct FixtureProblem {
     global_visits: Option<AssignmentVisitLog>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct FixtureOutput(Assignment);
+/// Accepted variable values, independent of the search's class traversal order.
+fn assignment_pairs(assignment: &SearchAssignment<usize, u8>) -> Assignment {
+    let mut pairs = assignment
+        .classes
+        .iter()
+        .flat_map(|class| {
+            class
+                .variables
+                .iter()
+                .copied()
+                .zip(class.values.iter().copied())
+        })
+        .collect::<Vec<_>>();
+    pairs.sort_unstable_by_key(|&(node, _)| node);
+    pairs
+}
 
 impl FixtureProblem {
     fn new(classes: Vec<Vec<usize>>, candidates: Vec<Vec<u8>>) -> Self {
@@ -100,7 +114,6 @@ impl Problem for FixtureProblem {
     type Candidate = u8;
     type Key = u8;
     type ClassState = ();
-    type Output = FixtureOutput;
 
     fn classes(&self) -> &[Vec<Self::Node>] {
         &self.classes
@@ -203,7 +216,7 @@ impl Problem for FixtureProblem {
         &mut self,
         assignments: &[ClassAssignment<'_, Self::Node, Self::Candidate>],
         account: &mut A,
-    ) -> Result<GlobalCheck<Self::Output>> {
+    ) -> Result<GlobalCheck> {
         debug_assert!(assignments.iter().all(|assignment| {
             self.classes.iter().any(|variables| {
                 variables.len() == assignment.variables.len()
@@ -278,13 +291,13 @@ impl Problem for FixtureProblem {
                 }
                 return match outcome {
                     SearchOutcome::Pass(assignment) => {
-                        if assignment.output.0 != [(0, 7)] {
+                        if assignment_pairs(&assignment) != [(0, 7)] {
                             return Err(GeometryErrorKind::Invalid(
                                 "nested completion returned a different output".into(),
                             )
                             .into());
                         }
-                        Ok(GlobalCheck::Pass(FixtureOutput(actual)))
+                        Ok(GlobalCheck::Pass)
                     },
                     SearchOutcome::Exhausted => Ok(GlobalCheck::Reject(vec![0])),
                 };
@@ -316,7 +329,7 @@ impl Problem for FixtureProblem {
             }
         }
         let Some(requirements) = &self.global_requirements else {
-            return Ok(GlobalCheck::Pass(FixtureOutput(actual)));
+            return Ok(GlobalCheck::Pass);
         };
         Ok(
             if requirements.iter().any(|required| {
@@ -324,7 +337,7 @@ impl Problem for FixtureProblem {
                     .iter()
                     .all(|assignment| actual.contains(assignment))
             }) {
-                GlobalCheck::Pass(FixtureOutput(actual))
+                GlobalCheck::Pass
             } else {
                 let blamed = self
                     .blame_by_assignment
@@ -393,7 +406,7 @@ impl SearchAccount for ComparisonWorkProbe {
 fn search_fixture(
     problem: FixtureProblem,
     constructed: usize,
-) -> Result<SearchAssignment<usize, u8, FixtureOutput>> {
+) -> Result<SearchAssignment<usize, u8>> {
     Search::new(problem, "search_test", constructed)?.run()
 }
 

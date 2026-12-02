@@ -54,6 +54,19 @@ pub trait IntoPyArray: Sized {
     ) -> PyResult<Bound<'py, PyArray<Self::Item, Self::Dim>>> {
         Ok(self.into_pyarray(py))
     }
+
+    /// Consumes `self` and moves its data into a read-only NumPy array, returning construction errors.
+    ///
+    /// Constructs the array without `NPY_ARRAY_WRITEABLE` from the start, avoiding
+    /// a post-construction dynamic borrow-table round-trip.
+    fn try_into_pyarray_readonly<'py>(
+        self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray<Self::Item, Self::Dim>>> {
+        let array = self.try_into_pyarray(py)?;
+        array.try_readwrite()?.make_nonwriteable();
+        Ok(array)
+    }
 }
 
 impl<T: Element> IntoPyArray for Box<[T]> {
@@ -77,6 +90,19 @@ impl<T: Element> IntoPyArray for Box<[T]> {
         // c.f. https://github.com/rust-lang/unsafe-code-guidelines/issues/326
         let data_ptr = container.ptr as *mut T;
         unsafe { PyArray::try_from_raw_parts(py, dims, strides.as_ptr(), data_ptr, container) }
+    }
+
+    fn try_into_pyarray_readonly<'py>(
+        self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray<Self::Item, Self::Dim>>> {
+        let container = PySliceContainer::from(self);
+        let dims = Dim([container.len]);
+        let strides = [mem::size_of::<T>() as npy_intp];
+        let data_ptr = container.ptr as *mut T;
+        unsafe {
+            PyArray::try_from_raw_parts_readonly(py, dims, strides.as_ptr(), data_ptr, container)
+        }
     }
 }
 
@@ -106,6 +132,24 @@ impl<T: Element> IntoPyArray for Vec<T> {
             )
         }
     }
+
+    fn try_into_pyarray_readonly<'py>(
+        mut self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray<Self::Item, Self::Dim>>> {
+        let dims = Dim([self.len()]);
+        let strides = [mem::size_of::<T>() as npy_intp];
+        let data_ptr = self.as_mut_ptr();
+        unsafe {
+            PyArray::try_from_raw_parts_readonly(
+                py,
+                dims,
+                strides.as_ptr(),
+                data_ptr,
+                PySliceContainer::from(self),
+            )
+        }
+    }
 }
 
 impl<A, D> IntoPyArray for ArrayBase<OwnedRepr<A>, D>
@@ -125,6 +169,13 @@ where
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyArray<Self::Item, Self::Dim>>> {
         PyArray::try_from_owned_array(py, self)
+    }
+
+    fn try_into_pyarray_readonly<'py>(
+        self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray<Self::Item, Self::Dim>>> {
+        PyArray::try_from_owned_array_readonly(py, self)
     }
 }
 

@@ -9,6 +9,7 @@ use super::{
     selected_cell_label, split_boundary_face, try_sort_by, validate_assembled_exact_cycles,
     validate_owner_cycle_facts, voronoi_error, walk_label,
 };
+use crate::collections::directed_components::DirectedComponents;
 use crate::geometry::graph::{RayAxis, RayPoints as _, shoot_left};
 
 pub(in crate::geometry::tessellation::voronoi_dcel) struct OwnerLocalFaces {
@@ -226,7 +227,8 @@ impl OwnerLocalFaces {
         }
 
         let infinity = face_count;
-        let mut parents: Vec<_> = (0..=face_count).collect();
+        // The number of stored face walks leaves room for the exterior sentinel.
+        let mut components = DirectedComponents::new(face_count.wrapping_add(1));
         #[cfg(test)]
         let mut host_unions = 0_usize;
         for (component, hit) in hits.iter().copied().enumerate() {
@@ -258,15 +260,12 @@ impl OwnerLocalFaces {
                 exterior[component].expect("owner-local exterior walks were checked");
             #[cfg(test)]
             {
-                host_unions = host_unions.wrapping_add(usize::from(super::uf_union(
-                    &mut parents,
-                    component_exterior,
-                    host,
-                )));
+                host_unions = host_unions
+                    .wrapping_add(usize::from(components.join_into(component_exterior, host)));
             }
             #[cfg(not(test))]
             {
-                let _ = super::uf_union(&mut parents, component_exterior, host);
+                components.join_into(component_exterior, host);
             }
         }
         #[cfg(test)]
@@ -281,10 +280,10 @@ impl OwnerLocalFaces {
 
         let mut face_roots = Vec::with_capacity(face_count);
         for face in 0..face_count {
-            face_roots.push(super::subdivision::uf_root(&mut parents, face));
+            face_roots.push(components.representative(face));
         }
-        let infinity = super::subdivision::uf_root(&mut parents, infinity);
-        drop(parents);
+        let infinity = components.representative(infinity);
+        drop(components);
 
         Ok(Self {
             slots,

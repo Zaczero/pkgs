@@ -1,7 +1,7 @@
 use super::{
-    Borrow, Dimension, ExactPartitionBudget, Frame, GeographicFrame, GeographicInputs,
+    Borrow, Dimension, ExactPartitionBudget, GeographicFrame, GeographicInputs,
     GeographicTopologyRoute, GeometryErrorKind, OverlayOp, Result, Shape, SourceArcContext,
-    SourceArcMetricAccess, Strictness, TopologyDomain, empty_nary_overlay_shape,
+    SourceArcMetricAccess, Space, Strictness, TopologyDomain, empty_nary_overlay_shape,
     exact_partition_overlay_with_bounds_certificates, exact_puntal_nary_overlay,
     geographic_rectangle_operation_result, intersection_bounds_empty,
     overlay_bounds_facts_geographic, overlay_declared_axes, overlay_view_error,
@@ -10,6 +10,7 @@ use crate::geometry::publication::GeometryOutput;
 use crate::geometry::topology::overlay::{
     exact_geographic_overlay, exact_geographic_overlay_pending_row,
 };
+use crate::geometry::topology::spherical_overlay;
 use crate::geometry::{
     ChartMetric, ExactGeographicTopology, compare_shapes, geographic_topology_route,
 };
@@ -38,7 +39,7 @@ pub(in crate::geometry) fn overlay_all_geographic_from_with_output_frame<M: Char
     strictness: Strictness,
     bounds_certificates: bool,
     context: &SourceArcContext<'_, '_, M>,
-    output_frame: &Frame,
+    output_frame: &Space,
 ) -> Result<Shape> {
     scalar_shape(overlay_all_geographic_output(
         originals,
@@ -57,7 +58,7 @@ pub(crate) fn overlay_all_geographic_output_with_metric_and_frame<
 >(
     geometries: &[S],
     frame: GeographicFrame,
-    output_frame: &Frame,
+    output_frame: &Space,
     op: OverlayOp,
     strictness: Strictness,
     metric_access: &SourceArcMetricAccess<'_, '_, M>,
@@ -71,7 +72,7 @@ pub(crate) fn overlay_all_geographic_output_with_metric_and_frame<
     }
     let originals = GeographicInputs::try_from_shapes(frame, geometries.iter().map(Borrow::borrow))
         .map_err(|error| overlay_view_error(&error))?;
-    let context = SourceArcContext::new(TopologyDomain::Geographic(frame), Some(metric_access));
+    let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(metric_access));
     overlay_all_geographic_output(
         &originals,
         op,
@@ -99,11 +100,11 @@ fn overlay_all_geographic_output<M: ChartMetric>(
     strictness: Strictness,
     bounds_certificates: bool,
     context: &SourceArcContext<'_, '_, M>,
-    output_frame: Option<&Frame>,
+    output_frame: Option<&Space>,
     logical_row: Option<usize>,
 ) -> Result<GeometryOutput> {
     let frame = match context.domain() {
-        TopologyDomain::Geographic(frame) => frame,
+        TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => frame,
         TopologyDomain::Cartesian => {
             return Err(GeometryErrorKind::Invalid(
                 "geographic overlay received a Cartesian source context".into(),
@@ -119,6 +120,14 @@ fn overlay_all_geographic_output<M: ChartMetric>(
     }
     let mut original_refs = Vec::with_capacity(originals.views().len());
     original_refs.extend(originals.views().iter().map(|view| view.shape()));
+    if matches!(context.domain(), TopologyDomain::Spherical(_)) {
+        return Ok(GeometryOutput::Shape(spherical_overlay(
+            &original_refs,
+            op,
+            strictness.is_strict(),
+            context,
+        )?));
+    }
     if let Some(shape) = geographic_rectangle_operation_result(originals, &original_refs, op) {
         return Ok(GeometryOutput::Shape(shape));
     }
@@ -137,6 +146,7 @@ fn overlay_all_geographic_output<M: ChartMetric>(
         ));
     }
     exact_geographic_q_overlay(
+        frame,
         originals,
         &original_refs,
         op,
@@ -158,36 +168,29 @@ pub(super) fn exact_geographic_q_from(
     let mut original_refs = Vec::with_capacity(originals.views().len());
     original_refs.extend(originals.views().iter().map(|view| view.shape()));
     scalar_shape(exact_geographic_q_overlay::<crate::crs::GeodesicMetric>(
+        originals.frame(),
         originals,
         &original_refs,
         op,
         strictness,
         bounds_certificates,
-        &SourceArcContext::new(TopologyDomain::Geographic(originals.frame()), None),
+        &SourceArcContext::new(TopologyDomain::Chart(originals.frame()), None),
         None,
         None,
     )?)
 }
 
 fn exact_geographic_q_overlay<M: crate::geometry::ChartMetric>(
+    frame: GeographicFrame,
     originals: &GeographicInputs<'_>,
     original_refs: &[&Shape],
     op: OverlayOp,
     strictness: Strictness,
     bounds_certificates: bool,
     context: &SourceArcContext<'_, '_, M>,
-    output_frame: Option<&Frame>,
+    output_frame: Option<&Space>,
     logical_row: Option<usize>,
 ) -> Result<GeometryOutput> {
-    let frame = match context.domain() {
-        TopologyDomain::Geographic(frame) => frame,
-        TopologyDomain::Cartesian => {
-            return Err(GeometryErrorKind::Invalid(
-                "geographic Q overlay received a Cartesian source context".into(),
-            )
-            .into());
-        },
-    };
     let declared_axes = overlay_declared_axes(original_refs, op);
     if matches!(op, OverlayOp::Union | OverlayOp::SymmetricDifference)
         && original_refs

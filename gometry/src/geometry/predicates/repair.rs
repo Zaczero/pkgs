@@ -32,6 +32,12 @@ pub(crate) fn multiline_repair(lines: &MultiLineString) -> Result<Shape> {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..) => unreachable!("line repair only returns points or lines"),
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         }
     }
 
@@ -85,7 +91,14 @@ pub(crate) fn polygonal_repair(
         .fold(crate::geometry::CoordinateAxes::XY, |axes, polygon| {
             axes.union(polygon.axes())
         });
-    let parts = inventory.repair_polygons(&partition, method, declared_axes, strict, context)?;
+    let parts = inventory.repair_polygons(
+        &partition,
+        method,
+        declared_axes,
+        strict,
+        context,
+        &mut budget,
+    )?;
     let mut polygons = Vec::with_capacity(parts.len());
     for part in parts {
         let Shape::Polygon(polygon) = part else {
@@ -94,55 +107,4 @@ pub(crate) fn polygonal_repair(
         polygons.push(polygon);
     }
     Ok(polygon_parts_to_shape(polygons))
-}
-
-pub(in crate::geometry) fn remove_antenna_vertices<T: Copy>(
-    mut points: Vec<T>,
-    equal: impl Fn(T, T) -> bool,
-) -> Option<Vec<T>> {
-    loop {
-        if points.len() < 3 {
-            return None;
-        }
-        let mut removed = false;
-        let mut index = 0;
-        while index < points.len() {
-            let len = points.len();
-            if len < 3 {
-                return None;
-            }
-            let previous_index = if index == 0 {
-                len.wrapping_sub(1)
-            } else {
-                index.wrapping_sub(1)
-            };
-            let next_index = if index.wrapping_add(1) == len {
-                0
-            } else {
-                index.wrapping_add(1)
-            };
-            let previous = *points
-                .get(previous_index)
-                .expect("ring vertex ordinal is within the open ring");
-            let next = *points
-                .get(next_index)
-                .expect("ring vertex ordinal is within the open ring");
-            if equal(previous, next) {
-                let duplicate = next_index;
-                if duplicate > index {
-                    points.remove(duplicate);
-                    points.remove(index);
-                } else {
-                    points.remove(index);
-                    points.remove(duplicate);
-                }
-                removed = true;
-            } else {
-                index = index.wrapping_add(1);
-            }
-        }
-        if !removed {
-            return Some(points);
-        }
-    }
 }

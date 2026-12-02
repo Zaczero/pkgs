@@ -36,7 +36,7 @@ impl ExactSourceInventory {
             &edges,
             &global,
             &winding_rings,
-            self.ring_count,
+            self.ring_count(),
             &mut occupancy,
             |winding, ring, direction, occupancy| {
                 occupancy.cross(winding, ring, direction);
@@ -55,8 +55,7 @@ impl ExactSourceInventory {
             let range = start as usize..end as usize;
             for &slot in &topology.face_slots[range] {
                 let slot = slot as usize;
-                let twin_face =
-                    global.walk_faces[topology.face_of[topology.twins[slot] as usize] as usize];
+                let twin_face = global.walk_faces[topology.opposite_face(slot) as usize];
                 if selected[twin_face as usize] {
                     continue;
                 }
@@ -76,9 +75,14 @@ impl ExactSourceInventory {
     pub(in crate::geometry) fn occupied_cartesian_support(
         &self,
         partition: &ExactPartition<'_>,
+        budget: &mut ExpansionBudget,
     ) -> Result<Shape> {
-        let (points, lines, polygons) =
-            self.overlay_parts_with_fill(partition, crate::geometry::OverlayOp::Union, "area")?;
+        let (points, lines, polygons) = self.overlay_parts_with_fill(
+            partition,
+            crate::geometry::OverlayOp::Union,
+            "area",
+            budget,
+        )?;
         build_certified_shape(points, lines, polygons)
     }
 }
@@ -97,15 +101,15 @@ pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Resul
 }
 
 pub(crate) fn occupied_cartesian_support(shape: &Shape) -> Result<Shape> {
-    let inventory = ExactSourceInventory::from_shapes(&[shape])?;
+    let inventory = ExactSourceInventory::from_shapes_xy(&[shape])?;
     let mut budget = ExpansionBudget::new("area", "exact partition");
     let partition = inventory.partition(&mut budget)?;
-    inventory.occupied_cartesian_support(&partition)
+    inventory.occupied_cartesian_support(&partition, &mut budget)
 }
 
 #[cfg(test)]
 pub(crate) fn cartesian_support_nonempty(shape: &Shape) -> Result<bool> {
-    let inventory = ExactSourceInventory::from_shapes(&[shape])?;
+    let inventory = ExactSourceInventory::from_shapes_xy(&[shape])?;
     let mut budget = ExpansionBudget::new("support", "exact partition");
     let partition = inventory.partition(&mut budget)?;
     let (topology, edges) = partition.local_topology()?;

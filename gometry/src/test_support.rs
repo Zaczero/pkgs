@@ -1,3 +1,8 @@
+//! Shared native test fixtures and scoped, current-thread diagnostic counters.
+//!
+//! Allocation observations use the test System allocator, not the ordinary
+//! mimalloc extension; import counters cover only their marked transfer owners.
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
@@ -7,7 +12,34 @@ use pyo3::prelude::*;
 use pyo3::sync::MutexExt as _;
 
 pub(crate) use crate::geometry::RecordingWork;
+use crate::geometry::space::Space;
 use crate::geometry::storage::ValidityMask;
+use crate::geometry::storage::areal::PolygonRegions;
+
+/// Locate test data in the invoking checkout. Cargo and nextest start tests in
+/// the package directory; direct invocation from the workspace root also works.
+pub(crate) fn package_root() -> std::path::PathBuf {
+    let cwd = std::env::current_dir().expect("test working directory");
+    for candidate in [cwd.clone(), cwd.join("gometry")] {
+        if candidate.join("Cargo.toml").is_file() && candidate.join("src/test_support.rs").is_file()
+        {
+            return candidate;
+        }
+    }
+    panic!(
+        "run gometry tests from its package or workspace directory: {}",
+        cwd.display()
+    );
+}
+
+/// Absolute UTF-8 path to a file or directory in the invoking test package.
+pub(crate) fn package_path(path: &str) -> String {
+    package_root()
+        .join(path)
+        .into_os_string()
+        .into_string()
+        .expect("gometry test path is UTF-8")
+}
 
 pub(crate) fn nullable_polygon_typed_empty_fixture() -> crate::array::PyGeometryArray {
     let present = crate::array::PyGeometryArray::packed_polygons(
@@ -25,7 +57,8 @@ pub(crate) fn nullable_polygon_typed_empty_fixture() -> crate::array::PyGeometry
             1,
         )
         .expect("typed-empty fixture polygon offsets"),
-        crate::Frame::None,
+        PolygonRegions::Planar,
+        Space::default(),
     )
     .expect("typed-empty fixture packs");
     crate::array::PyGeometryArray::scatter_present_rows(
@@ -38,18 +71,57 @@ pub(crate) fn nullable_polygon_typed_empty_fixture() -> crate::array::PyGeometry
 
 pub(crate) struct CountingAllocator;
 
+/// Current-thread System allocator requests in one diagnostic window.
+///
+/// Byte totals are requested sizes, not live, copied or resident bytes. Realloc
+/// reports old and new requested sizes separately. Counters saturate at usize::MAX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AllocationStats {
+    pub(crate) alloc_requests: usize,
+    pub(crate) alloc_bytes: usize,
+    pub(crate) zeroed_requests: usize,
+    pub(crate) zeroed_bytes: usize,
+    pub(crate) realloc_requests: usize,
+    pub(crate) realloc_old_bytes: usize,
+    pub(crate) realloc_new_bytes: usize,
+    pub(crate) successful: usize,
+    pub(crate) failed: usize,
+}
+
+impl AllocationStats {
+    fn requests(self) -> usize {
+        self.alloc_requests
+            .saturating_add(self.zeroed_requests)
+            .saturating_add(self.realloc_requests)
+    }
+
+    fn include(&mut self, other: Self) {
+        self.alloc_requests = self.alloc_requests.saturating_add(other.alloc_requests);
+        self.alloc_bytes = self.alloc_bytes.saturating_add(other.alloc_bytes);
+        self.zeroed_requests = self.zeroed_requests.saturating_add(other.zeroed_requests);
+        self.zeroed_bytes = self.zeroed_bytes.saturating_add(other.zeroed_bytes);
+        self.realloc_requests = self.realloc_requests.saturating_add(other.realloc_requests);
+        self.realloc_old_bytes = self
+            .realloc_old_bytes
+            .saturating_add(other.realloc_old_bytes);
+        self.realloc_new_bytes = self
+            .realloc_new_bytes
+            .saturating_add(other.realloc_new_bytes);
+        self.successful = self.successful.saturating_add(other.successful);
+        self.failed = self.failed.saturating_add(other.failed);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AllocationPhase {
     Admission,
     SourceStaging,
     CandidatePairs,
     OverlapContacts,
-    TopologyFaces,
-    Publication,
 }
 
 impl AllocationPhase {
-    const COUNT: usize = 6;
+    const COUNT: usize = 4;
 
     const fn index(self) -> usize {
         match self {
@@ -57,24 +129,56 @@ impl AllocationPhase {
             Self::SourceStaging => 1,
             Self::CandidatePairs => 2,
             Self::OverlapContacts => 3,
-            Self::TopologyFaces => 4,
-            Self::Publication => 5,
         }
     }
 }
 
 thread_local! {
     static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static ALLOCATIONS: Cell<AllocationStats> = const { Cell::new(AllocationStats {
+        alloc_requests: 0, alloc_bytes: 0, zeroed_requests: 0, zeroed_bytes: 0,
+        realloc_requests: 0, realloc_old_bytes: 0, realloc_new_bytes: 0,
+        successful: 0, failed: 0,
+    }) };
     static ALLOCATION_PHASE: Cell<Option<AllocationPhase>> = const { Cell::new(None) };
     static PHASE_ALLOCATIONS: Cell<[usize; AllocationPhase::COUNT]> =
         const { Cell::new([0; AllocationPhase::COUNT]) };
 }
 
-fn count_allocation() {
+#[derive(Clone, Copy)]
+enum AllocationRequest {
+    Alloc,
+    Zeroed,
+    Realloc,
+}
+
+fn count_allocation(kind: AllocationRequest, old: usize, new: usize, success: bool) {
     COUNT_ALLOCATIONS.with(|enabled| {
         if enabled.get() {
-            ALLOCATIONS.with(|allocations| allocations.set(allocations.get().saturating_add(1)));
+            ALLOCATIONS.with(|allocations| {
+                let mut stats = allocations.get();
+                match kind {
+                    AllocationRequest::Alloc => {
+                        stats.alloc_requests = stats.alloc_requests.saturating_add(1);
+                        stats.alloc_bytes = stats.alloc_bytes.saturating_add(new);
+                    },
+                    AllocationRequest::Zeroed => {
+                        stats.zeroed_requests = stats.zeroed_requests.saturating_add(1);
+                        stats.zeroed_bytes = stats.zeroed_bytes.saturating_add(new);
+                    },
+                    AllocationRequest::Realloc => {
+                        stats.realloc_requests = stats.realloc_requests.saturating_add(1);
+                        stats.realloc_old_bytes = stats.realloc_old_bytes.saturating_add(old);
+                        stats.realloc_new_bytes = stats.realloc_new_bytes.saturating_add(new);
+                    },
+                }
+                if success {
+                    stats.successful = stats.successful.saturating_add(1);
+                } else {
+                    stats.failed = stats.failed.saturating_add(1);
+                }
+                allocations.set(stats);
+            });
             ALLOCATION_PHASE.with(|phase| {
                 if let Some(phase) = phase.get() {
                     PHASE_ALLOCATIONS.with(|allocations| {
@@ -92,15 +196,17 @@ fn count_allocation() {
 // SAFETY: every request delegates to System with unchanged allocation arguments.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_allocation();
         // SAFETY: `layout` is supplied by the `GlobalAlloc` caller unchanged.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        count_allocation(AllocationRequest::Alloc, 0, layout.size(), !ptr.is_null());
+        ptr
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count_allocation();
         // SAFETY: `layout` is supplied by the `GlobalAlloc` caller unchanged.
-        unsafe { System.alloc_zeroed(layout) }
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        count_allocation(AllocationRequest::Zeroed, 0, layout.size(), !ptr.is_null());
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -109,30 +215,73 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count_allocation();
         // SAFETY: `GlobalAlloc` supplies the original allocation arguments.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let result = unsafe { System.realloc(ptr, layout, new_size) };
+        count_allocation(
+            AllocationRequest::Realloc,
+            layout.size(),
+            new_size,
+            !result.is_null(),
+        );
+        result
     }
 }
 
-struct AllocationCountGuard;
+struct AllocationCountGuard {
+    enabled: bool,
+    stats: AllocationStats,
+    phase: Option<AllocationPhase>,
+    phases: [usize; AllocationPhase::COUNT],
+}
 
 impl Drop for AllocationCountGuard {
     fn drop(&mut self) {
         COUNT_ALLOCATIONS.with(|enabled| enabled.set(false));
+        if self.enabled {
+            ALLOCATIONS.with(|stats| {
+                let mut outer = self.stats;
+                outer.include(stats.get());
+                stats.set(outer);
+            });
+            ALLOCATION_PHASE.with(|phase| phase.set(self.phase));
+            PHASE_ALLOCATIONS.with(|phases| {
+                let mut outer = self.phases;
+                for (total, inner) in outer.iter_mut().zip(phases.get()) {
+                    *total = total.saturating_add(inner);
+                }
+                phases.set(outer);
+            });
+        }
+        COUNT_ALLOCATIONS.with(|enabled| enabled.set(self.enabled));
     }
 }
 
 /// Count allocation requests from one test operation on the current thread.
 pub(crate) fn allocation_count<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-    ALLOCATIONS.with(|allocations| allocations.set(0));
-    PHASE_ALLOCATIONS.with(|allocations| allocations.set([0; AllocationPhase::COUNT]));
-    ALLOCATION_PHASE.with(|phase| phase.set(None));
+    let (result, stats) = allocation_stats(operation);
+    (result, stats.requests())
+}
+
+/// Count successful and failed System requests and requested sizes on this
+/// thread during `operation`, including nested windows. The active phase is
+/// inherited and may be overridden inside a nested window. Does not track
+/// frees, live bytes or other heaps.
+pub(crate) fn allocation_stats<T>(operation: impl FnOnce() -> T) -> (T, AllocationStats) {
+    let guard = AllocationCountGuard {
+        enabled: COUNT_ALLOCATIONS.with(|enabled| enabled.replace(false)),
+        stats: ALLOCATIONS.with(|allocations| allocations.replace(AllocationStats::default())),
+        phase: ALLOCATION_PHASE.with(Cell::get),
+        phases: PHASE_ALLOCATIONS.with(|phases| phases.replace([0; AllocationPhase::COUNT])),
+    };
+    if !guard.enabled {
+        ALLOCATION_PHASE.with(|phase| phase.set(None));
+    }
     COUNT_ALLOCATIONS.with(|enabled| enabled.set(true));
-    let guard = AllocationCountGuard;
     let result = operation();
+    COUNT_ALLOCATIONS.with(|enabled| enabled.set(false));
+    let stats = ALLOCATIONS.with(Cell::get);
     drop(guard);
-    (result, ALLOCATIONS.with(Cell::get))
+    (result, stats)
 }
 
 pub(crate) fn assert_no_allocations<T>(operation: impl FnOnce() -> T) -> T {
@@ -154,9 +303,150 @@ impl Drop for AllocationPhaseGuard {
     }
 }
 
-/// Return allocation requests attributed to the six coverage lifecycle phases.
+/// Return allocation requests attributed to the four instrumented phases.
 pub(crate) fn allocation_phase_counts() -> [usize; AllocationPhase::COUNT] {
     PHASE_ALLOCATIONS.with(Cell::get)
+}
+
+/// Successful logical bytes written at the marked native import owners only.
+/// Coordinate columns count marked typed-buffer destinations, not every Python
+/// coordinate input. These are neither allocator sizes nor third-party copies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImportTransferStats {
+    pub(crate) coordinate_columns: usize,
+    pub(crate) coordinate_staging: usize,
+    pub(crate) arrow_snapshot: usize,
+    pub(crate) arrow_f64_decode: usize,
+}
+
+thread_local! {
+    static IMPORT_TRANSFERS: Cell<Option<ImportTransferStats>> = const { Cell::new(None) };
+}
+
+/// Owners increment only after a successful transfer; totals saturate.
+pub(crate) fn import_transfer(update: impl FnOnce(&mut ImportTransferStats)) {
+    IMPORT_TRANSFERS.with(|cell| {
+        if let Some(mut counts) = cell.get() {
+            update(&mut counts);
+            cell.set(Some(counts));
+        }
+    });
+}
+
+/// Count this thread's marked import transfers, restoring any outer window.
+pub(crate) fn import_transfer_stats<T>(operation: impl FnOnce() -> T) -> (T, ImportTransferStats) {
+    struct Guard(Option<ImportTransferStats>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IMPORT_TRANSFERS.with(|cell| cell.set(self.0));
+        }
+    }
+    let guard =
+        Guard(IMPORT_TRANSFERS.with(|cell| cell.replace(Some(ImportTransferStats::default()))));
+    let result = operation();
+    let counts = IMPORT_TRANSFERS.with(|cell| cell.get().expect("import counting is active"));
+    drop(guard);
+    (result, counts)
+}
+
+#[test]
+fn allocation_statistics_distinguish_requests_and_sizes() {
+    let allocator = CountingAllocator;
+    let layout = Layout::from_size_align(16, 8).unwrap();
+    let ((), stats) = allocation_stats(|| {
+        // SAFETY: each allocation is used with its matching layout and freed once.
+        unsafe {
+            let first = allocator.alloc(layout);
+            assert!(!first.is_null());
+            let resized = allocator.realloc(first, layout, 32);
+            assert!(!resized.is_null());
+            allocator.dealloc(resized, Layout::from_size_align(32, 8).unwrap());
+            let zeroed = allocator.alloc_zeroed(layout);
+            assert!(!zeroed.is_null());
+            allocator.dealloc(zeroed, layout);
+        }
+    });
+    assert_eq!(stats.alloc_requests, 1);
+    assert_eq!(stats.alloc_bytes, 16);
+    assert_eq!(stats.zeroed_requests, 1);
+    assert_eq!(stats.zeroed_bytes, 16);
+    assert_eq!(stats.realloc_requests, 1);
+    assert_eq!((stats.realloc_old_bytes, stats.realloc_new_bytes), (16, 32));
+    assert_eq!((stats.successful, stats.failed), (3, 0));
+}
+
+#[test]
+fn nested_allocation_windows_include_inner_work_and_restore_phase() {
+    let ((), outer) = allocation_stats(|| {
+        let _phase = allocation_phase(AllocationPhase::Admission);
+        allocate_test_block(8);
+        let ((), inner) = allocation_stats(|| {
+            let _phase = allocation_phase(AllocationPhase::SourceStaging);
+            allocate_test_block(16);
+        });
+        assert_eq!(inner.alloc_requests, 1);
+        assert_eq!(inner.alloc_bytes, 16);
+        allocate_test_block(24);
+    });
+    assert_eq!(outer.alloc_requests, 3);
+    assert_eq!(outer.alloc_bytes, 48);
+    let phases = allocation_phase_counts();
+    assert_eq!(phases[AllocationPhase::Admission.index()], 2);
+    assert_eq!(phases[AllocationPhase::SourceStaging.index()], 1);
+    allocation_stats(|| {
+        let _phase = allocation_phase(AllocationPhase::CandidatePairs);
+        allocation_stats(|| allocate_test_block(8));
+    });
+    assert_eq!(
+        allocation_phase_counts()[AllocationPhase::CandidatePairs.index()],
+        1
+    );
+}
+
+#[test]
+fn nested_allocation_unwind_preserves_outer_work_and_phase() {
+    let ((), stats) = allocation_stats(|| {
+        let _phase = allocation_phase(AllocationPhase::Admission);
+        allocate_test_block(8);
+        let interrupted = std::panic::catch_unwind(|| {
+            allocation_stats(|| {
+                let _phase = allocation_phase(AllocationPhase::SourceStaging);
+                allocate_test_block(16);
+                // Resume an explicit payload so the panic hook cannot add
+                // unrelated formatting work to the observed outer phase.
+                std::panic::resume_unwind(Box::new(42_u8));
+            });
+        });
+        let payload = interrupted.expect_err("the inner operation unwinds");
+        assert_eq!(payload.downcast_ref::<u8>(), Some(&42));
+        let before = allocation_phase_counts();
+        assert_eq!(before[AllocationPhase::Admission.index()], 1);
+        assert!(before[AllocationPhase::SourceStaging.index()] > 0);
+        allocate_test_block(24);
+        let after = allocation_phase_counts();
+        assert_eq!(after[AllocationPhase::Admission.index()], 2);
+        assert_eq!(
+            after[AllocationPhase::SourceStaging.index()],
+            before[AllocationPhase::SourceStaging.index()]
+        );
+    });
+    assert!(stats.alloc_requests >= 3);
+    assert!(stats.alloc_bytes >= 48);
+    let ((), next) = allocation_stats(|| allocate_test_block(32));
+    assert_eq!(next.alloc_requests, 1);
+    assert_eq!(next.alloc_bytes, 32);
+}
+
+/// Issue and immediately free a System-backed diagnostic allocation.
+fn allocate_test_block(bytes: usize) {
+    let allocator = CountingAllocator;
+    let layout = Layout::from_size_align(bytes, 8).unwrap();
+    // SAFETY: the successful allocation is freed with its original layout.
+    unsafe {
+        let pointer = allocator.alloc(layout);
+        assert!(!pointer.is_null());
+        allocator.dealloc(pointer, layout);
+    }
 }
 
 #[cfg(debug_assertions)]

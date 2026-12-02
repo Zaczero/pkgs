@@ -9,6 +9,9 @@ use pyo3::types::{PyBytes, PyTuple};
 
 use crate::boundary::input::resolve_sample_seed;
 use crate::geometry::publication::{PublicationRows, publish_split_parts_array};
+use crate::geometry::space::{
+    ModelConstraint, SpaceUse, WireConvention, prepare_admitted_wire_shape,
+};
 use crate::geometry::storage::replacement::{CoordinateReplacement, replace_shape_coordinates};
 use crate::py::classes::geometry_methods::{
     Bound, InvalidGeometryError, Py, PyAny, PyAnyMethods as _, PyGeometry, PyResult, Python, Typed,
@@ -17,35 +20,18 @@ use crate::py::errors::note_scalar_geometry_type_got;
 use crate::py::support;
 use crate::py::support::VoronoiOutput;
 use crate::{
-    Frame, PyGeometryArray, PyValidationReport, RepairMethod, Shape, VoronoiClipInput, geometry,
-    io, parse_cdt_refinement, parse_precision, parse_sample_count, parse_sample_seed,
-    require_geojson_crs, validate_subdivide_max_vertices, voronoi_edge_lines_flatten,
-    voronoi_flatten,
+    PyGeometryArray, PyValidationReport, RepairMethod, Shape, Space, geometry, io,
+    parse_cdt_refinement, parse_sample_count, parse_sample_seed, require_geojson_crs,
+    validate_subdivide_max_vertices,
 };
 
-fn publish_earcut_publication_for_domain(
-    publication: geometry::PreparedMeshPublication,
-    domain: geometry::TopologyDomain,
-    metric: crate::dispatch::MetricCtx<'_>,
-    budget: &mut geometry::ExpansionBudget,
-) -> crate::error::Result<geometry::PublishedTriangleVertices> {
-    let metric_access = || {
-        metric.geographic_chart_metric()?.ok_or_else(|| {
-            crate::crs::CrsError::invalid(
-                "geographic triangulation requires the operation's CRS metric",
-            )
-        })
-    };
-    let source_context = geometry::SourceArcContext::new(domain, Some(&metric_access));
-    geometry::publish_earcut_mesh_publication_for_domain(
-        publication,
-        domain,
-        &source_context,
-        budget,
-    )
-}
-
 impl PyGeometry {
+    /// Reject a curve or surface before an operation defined only on simple features. The
+    /// error names `operation` and `linearize()` as the remedy.
+    pub(crate) fn reject_curves(&self, operation: &str) -> crate::error::Result<()> {
+        crate::geometry::GeometryErrorKind::reject_curves(self.shape.extended_kind(), operation)
+    }
+
     pub(crate) fn replace_coordinates_impl(
         &self,
         py: Python<'_>,
@@ -70,20 +56,22 @@ impl PyGeometry {
     pub(crate) fn to_wkt_impl(
         &self,
         py: Python<'_>,
-        include_srid: bool,
-        precision: Option<&Bound<'_, PyAny>>,
+        srid: io::SridSelection,
+        namespace: Option<io::DestinationCrs>,
+        convention: Option<WireConvention>,
     ) -> PyResult<String> {
-        let precision = precision.map(parse_precision).transpose()?;
         let shape = Arc::clone(&self.shape);
         let crs = self.crs_ref().cloned();
+        let space = self.frame.clone();
         py.detach(move || {
-            let quantized = precision
-                .map(|precision| shape.quantize(precision))
+            let serialized = convention
+                .map(|convention| prepare_admitted_wire_shape(shape.shape(), &space, convention))
                 .transpose()?;
-            Ok(io::to_wkt_with_srid(
-                quantized.as_ref().unwrap_or(&shape),
+            Ok(io::to_wkt_with_srid_selection(
+                serialized.as_ref().unwrap_or_else(|| shape.shape()),
                 crs.as_deref(),
-                include_srid,
+                srid,
+                namespace.as_ref(),
             )?)
         })
     }
@@ -91,18 +79,23 @@ impl PyGeometry {
     pub(crate) fn to_wkb_impl<'py>(
         &self,
         py: Python<'py>,
-        include_srid: bool,
-        precision: Option<&Bound<'py, PyAny>>,
+        srid: io::SridSelection,
+        namespace: Option<io::DestinationCrs>,
+        convention: Option<WireConvention>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let precision = precision.map(parse_precision).transpose()?;
         let shape = Arc::clone(&self.shape);
         let crs = self.crs_str().map(str::to_owned);
+        let space = self.frame.clone();
         let bytes = py.detach(move || {
-            let quantized = precision
-                .map(|precision| shape.quantize(precision))
+            let serialized = convention
+                .map(|convention| prepare_admitted_wire_shape(shape.shape(), &space, convention))
                 .transpose()?;
-            let shape = quantized.as_ref().unwrap_or_else(|| shape.shape());
-            io::to_wkb(shape, crs.as_deref(), include_srid)
+            io::to_wkb_with_srid_selection(
+                serialized.as_ref().unwrap_or_else(|| shape.shape()),
+                crs.as_deref(),
+                srid,
+                namespace.as_ref(),
+            )
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -112,27 +105,9 @@ impl PyGeometry {
         if self.shape.has_m() {
             return Err(InvalidGeometryError::new_err(crate::io::GEOJSON_M_ERROR));
         }
-        // GeoJSON treats CRS-free coordinates as WGS84 lon/lat too, so the
-        // public writer always selects the RFC 7946 geographic rules.
         let shape = Arc::clone(&self.shape);
         let frame = self.frame.clone();
-        let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) =
-            support::geojson_domain_metric(frame.crs_str(), &mut metric_scratch)?;
-        let metric_access = move || {
-            metric.geographic_chart_metric()?.ok_or_else(|| {
-                crate::crs::CrsError::invalid(
-                    "geographic GeoJSON source ordinates require the geometry CRS metric",
-                )
-            })
-        };
-        py.detach(move || {
-            Ok(io::to_geojson_string_with_metric(
-                &shape,
-                domain,
-                &metric_access,
-            )?)
-        })
+        py.detach(move || Ok(io::to_geojson_string_for_space(shape.shape(), &frame)?))
     }
 
     pub(crate) fn validate_impl(&self, py: Python<'_>) -> PyResult<PyValidationReport> {
@@ -177,22 +152,31 @@ impl PyGeometry {
         })?)
     }
 
-    pub(crate) fn delaunay_triangles_impl(&self, py: Python<'_>) -> PyResult<PyGeometryArray> {
+    pub(crate) fn delaunay_triangles_impl(
+        &self,
+        py: Python<'_>,
+        selection: crate::crs::MetricSelection,
+    ) -> PyResult<PyGeometryArray> {
         let shape = Arc::clone(&self.shape);
         let frame = self.frame.clone();
+        let source_crs = self.frame.crs_str().map(str::to_owned);
         let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
+        let (domain, metric) = crate::dispatch::MetricOp::Triangulate
+            .resolver()
+            .with_metric(selection)
             .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
         Ok(py.detach(move || {
             let mut budget = crate::geometry::ExpansionBudget::new("triangulate", "method");
             let publication =
                 shape.delaunay_mesh_publication_in_domain_budgeted(domain, &mut budget)?;
             let metric_access = || {
-                metric.geographic_chart_metric()?.ok_or_else(|| {
-                    crate::crs::CrsError::invalid(
-                        "geographic triangulation requires the operation's CRS metric",
-                    )
-                })
+                metric
+                    .source_chart_metric(source_crs.as_deref())?
+                    .ok_or_else(|| {
+                        crate::crs::CrsError::invalid(
+                            "geographic triangulation requires the operation's CRS metric",
+                        )
+                    })
             };
             let source_context = geometry::SourceArcContext::new(domain, Some(&metric_access));
             let published = geometry::publish_mesh_publication_for_domain(
@@ -208,6 +192,7 @@ impl PyGeometry {
                 PyGeometryArray::packed_triangles_with_ring_ends(
                     &published.points,
                     &published.ring_ends,
+                    Vec::new(),
                     frame,
                 )
             }
@@ -219,24 +204,39 @@ impl PyGeometry {
         py: Python<'_>,
         min_angle: Option<&Bound<'_, PyAny>>,
         max_area: Option<&Bound<'_, PyAny>>,
+        selection: crate::crs::MetricSelection,
     ) -> PyResult<PyGeometryArray> {
         let refinement = parse_cdt_refinement(min_angle, max_area)?;
         let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
+        let (domain, metric) = crate::dispatch::MetricOp::Triangulate
+            .resolver()
+            .with_metric(selection)
             .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
-        if matches!(domain, geometry::TopologyDomain::Geographic(_)) {
+        if let Some(selected) = metric.geographic_chart_metric()? {
             let shape = Arc::clone(&self.shape);
+            let source_crs = self.frame.crs_str().map(str::to_owned);
+            let frame = self.frame.clone();
             return Ok(py.detach(move || {
                 let mut budget =
                     geometry::ExpansionBudget::new("triangulate", "min_angle/max_area");
-                let drawing = geometry::prepare_geographic_cdt_drawing(
+                let source_metric = || {
+                    metric
+                        .source_chart_metric(source_crs.as_deref())?
+                        .ok_or_else(|| {
+                            crate::crs::CrsError::invalid(
+                                "triangulation source ordinates require their CRS metric",
+                            )
+                        })
+                };
+                let context = geometry::SourceArcContext::new(domain, Some(&source_metric));
+                let drawing = geometry::prepare_physical_cdt_drawing(
                     &shape,
                     refinement,
-                    domain,
-                    metric,
+                    selected,
+                    &context,
                     &mut budget,
                 )?;
-                geometry::publish_cdt_array(drawing, self.frame.clone())
+                geometry::publish_cdt_array(drawing, frame)
             })?);
         }
         // Refinement inserts Steiner vertices, so output is XY-only. The
@@ -245,7 +245,7 @@ impl PyGeometry {
         Ok(py.detach(|| {
             if refinement.active() || (!self.shape.has_z() && !self.shape.has_m()) {
                 let shape = Arc::clone(&self.shape);
-                let vertices = shape.constrained_delaunay_vertices_in_domain(refinement, domain)?;
+                let vertices = shape.constrained_delaunay_vertices(refinement)?;
                 return if vertices.is_empty() {
                     Ok(PyGeometryArray::from_shapes(
                         Vec::new(),
@@ -256,54 +256,56 @@ impl PyGeometry {
                 };
             }
             let shape = Arc::clone(&self.shape);
-            let triangles = shape.constrained_delaunay_triangles_in_domain(refinement, domain)?;
+            let triangles = shape.constrained_delaunay_triangles(refinement)?;
             self.parts_to_array(triangles)
         })?)
     }
 
-    pub(crate) fn polygon_triangles_impl(&self, py: Python<'_>) -> PyResult<PyGeometryArray> {
+    pub(crate) fn polygon_triangles_impl(
+        &self,
+        py: Python<'_>,
+        selection: crate::crs::MetricSelection,
+    ) -> PyResult<PyGeometryArray> {
         let shape = Arc::clone(&self.shape);
+        shape.polygonal().ok_or_else(|| {
+            crate::error::Error::from(geometry::GeometryErrorKind::PolygonRequired)
+        })?;
         let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let topology = crate::dispatch::MetricResolver::GeographicCarry
-            .resolve_topology_ctx(&self.frame, &mut metric_scratch);
-        let (domain, metric) = match topology {
-            Ok(topology) => topology,
-            Err(error) => {
-                py.detach(move || {
-                    if shape.earcut_packed_axes().is_some() {
-                        shape.polygon_triangle_vertices().map(|_| ())
-                    } else {
-                        shape.polygon_triangles().map(|_| ())
-                    }
-                })?;
-                return Err(error.into());
-            },
-        };
-        Ok(py.detach(move || match domain {
-            geometry::TopologyDomain::Cartesian => {
-                if shape.earcut_packed_axes().is_some() {
-                    let vertices = shape.polygon_triangle_vertices()?;
-                    PyGeometryArray::packed_triangles(&vertices, self.frame.clone())
-                } else {
-                    let triangles = shape.polygon_triangles()?;
-                    self.parts_to_array(triangles)
-                }
-            },
-            geometry::TopologyDomain::Geographic(_) => {
-                let frame = self.frame.clone();
-                {
-                    let mut budget = crate::geometry::ExpansionBudget::new("triangulate", "method");
-                    let publication = shape.earcut_mesh_publication_budgeted(&mut budget)?;
-                    let published = publish_earcut_publication_for_domain(
-                        publication,
-                        domain,
-                        metric,
-                        &mut budget,
-                    )?;
-                    let finished = geometry::finish_mesh_publication_array(published, frame)?;
-                    PyGeometryArray::from_finished(finished)
-                }
-            },
+        let (domain, metric) = crate::dispatch::MetricOp::Triangulate
+            .resolver()
+            .with_metric(selection)
+            .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
+        if domain.is_geographic() {
+            let frame = self.frame.clone();
+            let source_crs = self.frame.crs_str().map(str::to_owned);
+            return Ok(py.detach(move || {
+                let mut budget = geometry::ExpansionBudget::new("triangulate", "method");
+                let source_metric = || {
+                    metric
+                        .source_chart_metric(source_crs.as_deref())?
+                        .ok_or_else(|| {
+                            crate::crs::CrsError::invalid(
+                                "triangulation source ordinates require their CRS metric",
+                            )
+                        })
+                };
+                let context = geometry::SourceArcContext::new(domain, Some(&source_metric));
+                let drawing = geometry::prepare_geographic_subdivision_drawing(
+                    &shape,
+                    &context,
+                    &mut budget,
+                )?;
+                geometry::publish_cdt_array(drawing, frame)
+            })?);
+        }
+        Ok(py.detach(move || {
+            if shape.earcut_packed_axes().is_some() {
+                let vertices = shape.polygon_triangle_vertices()?;
+                PyGeometryArray::packed_triangles(&vertices, self.frame.clone())
+            } else {
+                let triangles = shape.polygon_triangles()?;
+                self.parts_to_array(triangles)
+            }
         })?)
     }
 
@@ -312,21 +314,18 @@ impl PyGeometry {
         py: Python<'_>,
         count: &Bound<'_, PyAny>,
         seed: Option<&Bound<'_, PyAny>>,
-        unit: Option<crate::DistanceUnit>,
+        selection: crate::crs::MetricSelection,
     ) -> PyResult<PyGeometryArray> {
         let count = parse_sample_count(count)?;
         let seed = resolve_sample_seed(py, seed)?;
         let seed = parse_sample_seed(&seed)?;
-        let model = crate::broadcast::resolve_metric(
-            self.frame.crs_str(),
-            unit,
+        let model = crate::broadcast::resolve_selected_metric_at(
+            &self.frame,
+            selection,
+            None,
             crate::dispatch::MetricOp::SamplePoints,
+            None,
         )?;
-        let metric = crate::crs::ResolvedMetric::from_model(&model)?;
-        let metric = match &metric {
-            crate::crs::ResolvedMetric::Geodesic(metric) => Some(metric),
-            crate::crs::ResolvedMetric::Planar { .. } => None,
-        };
         let domain = if count == 0 {
             crate::geometry::TopologyDomain::Cartesian
         } else {
@@ -338,12 +337,13 @@ impl PyGeometry {
         // the two spellings of one operation disagree for the same input.
         let shape = Arc::clone(&self.shape);
         Ok(py.detach(move || {
-            let prepared = shape.sample_point_receipts_in_metric(
+            let mut metric = crate::geometry::SamplingMetric::new(&model);
+            let prepared = shape.sample_point_receipts_in_model(
                 count,
                 crate::geometry::row_sample_seed(seed, 0),
                 0,
                 domain,
-                metric,
+                &mut metric,
             )?;
             if domain.is_geographic() {
                 geometry::publish_sampling_array(prepared, self.frame.clone())
@@ -354,85 +354,50 @@ impl PyGeometry {
         })?)
     }
 
-    pub(crate) fn voronoi_cells_impl(
-        &self,
-        py: Python<'_>,
-        tolerance: f64,
-        clip: &VoronoiClipInput,
-    ) -> PyResult<PyGeometryArray> {
-        voronoi_flatten(
-            py,
-            std::iter::once(Arc::clone(&self.shape)),
-            self.frame.clone(),
-            tolerance,
-            clip,
-            "voronoi_cells",
-            Shape::voronoi_polygon_outputs_in_frame_budgeted,
-        )
-    }
-
-    pub(crate) fn voronoi_edge_lines_impl(
-        &self,
-        py: Python<'_>,
-        tolerance: f64,
-        clip: &VoronoiClipInput,
-    ) -> PyResult<PyGeometryArray> {
-        voronoi_edge_lines_flatten(
-            py,
-            std::iter::once(Arc::clone(&self.shape)),
-            self.frame.clone(),
-            tolerance,
-            clip,
-        )
-    }
-
     pub(crate) fn voronoi_impl(
         &self,
         py: Python<'_>,
         output: VoronoiOutput,
-        tolerance: f64,
-        clip: &VoronoiClipInput,
+        tolerance: Option<crate::NonNegative>,
+        selection: crate::crs::MetricSelection,
+        clip: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyGeometryArray> {
-        match output {
-            VoronoiOutput::Polygons => self.voronoi_cells_impl(py, tolerance, clip),
-            VoronoiOutput::Edges => self.voronoi_edge_lines_impl(py, tolerance, clip),
-        }
+        let mut scratch = crate::dispatch::MetricScratch::default();
+        let plan =
+            support::VoronoiPlan::new(&self.frame, selection, tolerance, clip, &mut scratch)?;
+        let shape = Arc::clone(&self.shape);
+        let shapes = py.detach(move || {
+            let mut budget = geometry::ExpansionBudget::new("voronoi", "sites/clip topology");
+            plan.outputs(&shape, output, &mut budget)
+        })?;
+        Ok(PyGeometryArray::from_shapes(shapes, self.frame.clone())?)
     }
 
     pub(crate) fn split_shape_detached(
         py: Python<'_>,
         shape: Arc<crate::geometry::ShapeData>,
         splitters: Vec<crate::geometry::Point>,
-        frame: Frame,
+        frame: Space,
         tolerance: f64,
+        selection: crate::crs::MetricSelection,
+        unit: Option<crate::DistanceUnit>,
     ) -> PyResult<PyGeometryArray> {
-        let axes = shape.axes();
-        let mut metric_scratch = None;
-        let source_context = if axes.has_z() || axes.has_m() {
-            let scratch =
-                metric_scratch.get_or_insert_with(crate::dispatch::MetricScratch::default);
-            let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-                .resolve_topology_ctx(&frame, scratch)?;
-            crate::geometry::source_arc_ordinates_eligible(axes, domain).then_some((domain, metric))
-        } else {
-            None
-        };
+        let mut metric_scratch = crate::dispatch::MetricScratch::default();
+        let op = crate::dispatch::MetricOp::Split;
+        let (domain, metric) = op
+            .resolver()
+            .with_unit(unit)
+            .with_metric(selection)
+            .resolve_topology_ctx(&frame, &mut metric_scratch)?;
+        let selected = metric.require_resolved(op)?;
         Ok(py.detach(move || {
-            let shapes = match source_context {
-                Some((domain, metric)) => {
-                    let metric_access = || {
-                        metric.geographic_chart_metric()?.ok_or_else(|| {
-                        crate::crs::CrsError::invalid(
-                            "geographic split source ordinates require the operation's CRS metric",
-                        )
-                    })
-                    };
-                    let context =
-                        crate::geometry::SourceArcContext::new(domain, Some(&metric_access));
-                    shape.split_at_points_with_source_arcs(&splitters, tolerance, &context)
-                }?,
-                None => shape.split_at_points(&splitters, tolerance)?,
+            let metric_access = || {
+                metric.source_chart_metric(frame.crs_str())?.ok_or_else(|| {
+                    crate::crs::CrsError::invalid("geographic split requires its source CRS metric")
+                })
             };
+            let context = crate::geometry::SourceArcContext::new(domain, Some(&metric_access));
+            let shapes = shape.split_proximity(&splitters, tolerance, selected, &context)?;
             publish_split_parts_array(shapes, frame)
         })?)
     }
@@ -507,12 +472,14 @@ impl PyGeometry {
         py: Python<'_>,
         splitter: &Self,
         tolerance: f64,
+        selection: crate::crs::MetricSelection,
+        unit: Option<crate::DistanceUnit>,
     ) -> PyResult<PyGeometryArray> {
-        Frame::compatible_parts(
-            self.crs_ref(),
-            self.epoch(),
-            splitter.crs_ref(),
-            splitter.epoch(),
+        self.frame.resolve_pair(
+            ModelConstraint::Declared,
+            &splitter.frame,
+            ModelConstraint::of(splitter.shape.shape()),
+            SpaceUse::Construction,
             "split",
         )?;
         let splitter_points = splitter
@@ -526,6 +493,8 @@ impl PyGeometry {
             splitter_points,
             self.frame.clone(),
             tolerance,
+            selection,
+            unit,
         )
         .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
@@ -611,7 +580,7 @@ mod coordinate_replacement_tests {
                 ),
             ] {
                 let geometry =
-                    PyGeometry::with_frame(crate::io::parse_wkt(wkt).unwrap(), Frame::None);
+                    PyGeometry::with_frame(crate::io::parse_wkt(wkt).unwrap(), Space::default());
                 let kwargs = PyDict::new(py);
                 kwargs.set_item("x", xs).unwrap();
                 let (result, events) = boundary_probe::capture(|| {
@@ -638,7 +607,7 @@ mod coordinate_replacement_tests {
                 py,
                 PyGeometry::with_frame(
                     crate::io::parse_wkt("LINESTRING (0 0, 1 1)").unwrap(),
-                    Frame::None,
+                    Space::default(),
                 ),
             )
             .unwrap()

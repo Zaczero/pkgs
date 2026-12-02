@@ -12,7 +12,7 @@ use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 pub(super) fn incidence_issues(
     topology: &ExactGeographicTopology,
     rules: &[RingRules],
-    best: &mut Option<Candidate>,
+    best: &mut super::RowIssues,
 ) -> Result<()> {
     let period = ExactRational::from_f64(topology.sources.frame.longitude().period());
     let mut ends: BTreeMap<(QNodeId, SourceRingId), Vec<ExactRational>> = BTreeMap::new();
@@ -27,6 +27,16 @@ pub(super) fn incidence_issues(
             let SourceEdgeKind::Ring { ring, .. } = edge.kind else {
                 continue;
             };
+            if topology
+                .sources
+                .rings
+                .get(ring.0 as usize)
+                .expect("source edge rings belong to the inventory")
+                .interior
+                .is_some()
+            {
+                continue;
+            }
             let shift = ExactRational::from_dyadic(ExactDyadic::from_i64(owner.lift))
                 .try_product(&period)?;
             for (node, port_id) in span.nodes.into_iter().zip(span.ports) {

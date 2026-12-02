@@ -1,11 +1,10 @@
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
-use super::{
-    CLEARANCE_BVH_FACETS, CLEARANCE_BVH_NODES, CLEARANCE_BVH_SEGMENTS,
-    CLEARANCE_STRIP_BUILD_VERTICES, CLEARANCE_STRIP_TESTS, NEAREST_WORK,
+use super::{CLEARANCE_BVH_NODES, CLEARANCE_BVH_SEGMENTS, NEAREST_WORK};
+use crate::geometry::distance::{
+    CLEARANCE_INDEX_EXACT, CLEARANCE_INDEX_ITEMS, CLEARANCE_INDEX_NODES, CLEARANCE_INDEX_SUPPORTS,
 };
-use crate::geometry::CLEARANCE_STRIP_SUPPORT_FALLBACKS;
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
@@ -14,33 +13,59 @@ fn public_clearance_bounds_radial_candidate_work() {
     Python::attach(|py| {
         let module = PyModule::new(py, "gometry._lib").unwrap();
         crate::lib(&module).unwrap();
-        let mut previous = None;
-        let mut previous_count = None;
+        let mut measurements = Vec::new();
         for count in [128_usize, 512, 1024, 4096] {
-            let coords = PyList::empty(py);
-            for index in 0..count {
-                let radius = 0.5 + (index.wrapping_mul(17) % 31) as f64 / 31.0;
-                let angle = std::f64::consts::TAU * index as f64 / count as f64;
-                coords
-                    .append((radius * angle.cos(), radius * angle.sin()))
-                    .unwrap();
+            let points: Vec<_> = (0..count)
+                .map(|index| {
+                    let radius = 0.5 + (index.wrapping_mul(17) % 31) as f64 / 31.0;
+                    let angle = std::f64::consts::TAU * index as f64 / count as f64;
+                    (radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            // Independent exhaustive original-vertex/edge oracle, including
+            // vertex pairs and excluding each edge's incident endpoints.
+            let mut expected = f64::INFINITY;
+            if count <= 512 {
+                for (i, &(x, y)) in points.iter().enumerate() {
+                    for (j, &(ax, ay)) in points.iter().enumerate() {
+                        if i != j {
+                            expected = expected.min((x - ax).hypot(y - ay));
+                        }
+                        let next = (j + 1) % count;
+                        if i == j || i == next {
+                            continue;
+                        }
+                        let (bx, by) = points[next];
+                        let (dx, dy) = (bx - ax, by - ay);
+                        let t =
+                            (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                        expected = expected.min((x - (ax + t * dx)).hypot(y - (ay + t * dy)));
+                    }
+                }
             }
+            let coords = PyList::new(py, &points).unwrap();
             let polygon = module
                 .getattr("Polygon")
                 .unwrap()
                 .call1((&coords,))
                 .unwrap();
-            for operation in ["minimum_clearance", "minimum_clearance_line"] {
-                NEAREST_WORK.with(|work| work.set(0));
-                CLEARANCE_BVH_NODES.with(|work| work.set(0));
-                CLEARANCE_BVH_SEGMENTS.with(|work| work.set(0));
-                CLEARANCE_BVH_FACETS.with(|work| work.set(0));
-                CLEARANCE_STRIP_TESTS.with(|work| work.set(0));
-                CLEARANCE_STRIP_BUILD_VERTICES.with(|work| work.set(0));
-                CLEARANCE_STRIP_SUPPORT_FALLBACKS.with(|work| work.set(0));
+            let mut distances = [0.0; 2];
+            let mut work = [0; 2];
+            for (operation_index, operation) in ["minimum_clearance", "minimum_clearance_line"]
+                .into_iter()
+                .enumerate()
+            {
+                CLEARANCE_INDEX_NODES.with(|work| work.set(0));
+                CLEARANCE_INDEX_ITEMS.with(|work| work.set(0));
+                CLEARANCE_INDEX_EXACT.with(|work| work.set(0));
+                CLEARANCE_INDEX_SUPPORTS.with(|work| work.set(0));
                 let result = polygon.call_method0(operation).unwrap();
-                if operation == "minimum_clearance" {
-                    assert!(result.extract::<f64>().unwrap() > 0.0);
+                let nodes = CLEARANCE_INDEX_NODES.with(std::cell::Cell::get);
+                let items = CLEARANCE_INDEX_ITEMS.with(std::cell::Cell::get);
+                let exact = CLEARANCE_INDEX_EXACT.with(std::cell::Cell::get);
+                let supports = CLEARANCE_INDEX_SUPPORTS.with(std::cell::Cell::get);
+                let actual = if operation_index == 0 {
+                    result.extract::<f64>().unwrap()
                 } else {
                     assert!(
                         !result
@@ -49,39 +74,41 @@ fn public_clearance_bounds_radial_candidate_work() {
                             .extract::<bool>()
                             .unwrap()
                     );
-                }
-                let work = NEAREST_WORK.with(std::cell::Cell::get);
-                let nodes = CLEARANCE_BVH_NODES.with(std::cell::Cell::get);
-                let segments = CLEARANCE_BVH_SEGMENTS.with(std::cell::Cell::get);
-                let facets = CLEARANCE_BVH_FACETS.with(std::cell::Cell::get);
-                let strips = CLEARANCE_STRIP_TESTS.with(std::cell::Cell::get);
-                let build_vertices = CLEARANCE_STRIP_BUILD_VERTICES.with(std::cell::Cell::get);
-                let support_fallbacks =
-                    CLEARANCE_STRIP_SUPPORT_FALLBACKS.with(std::cell::Cell::get);
-                assert_eq!(work, nodes.saturating_add(segments));
-                assert!(facets > 0, "clearance BVH did not reach a facet");
-                assert!(strips > 0, "clearance BVH did not test a source strip");
-                assert!(build_vertices > 0);
+                    result.getattr("length").unwrap().extract::<f64>().unwrap()
+                };
                 eprintln!(
-                    "{operation}: {count} vertices, {nodes} BVH nodes, {facets} facets, {segments} segments, {strips} strip tests, {build_vertices} support-vertex visits, {support_fallbacks} support exact fallbacks",
+                    "{operation}: {count} vertices, {nodes} index nodes, {items} candidate items, {exact} exact evaluations, {supports} strip support projections"
                 );
+                assert!(nodes > 0 && items > 0 && exact > 0 && supports > 0);
+                distances[operation_index] = actual;
+                work[operation_index] = nodes + items;
+            }
+            measurements.push((count, expected, distances, work));
+        }
+        for &(count, expected, [distance, connector], _) in &measurements {
+            assert!(distance.is_finite() && distance > 0.0);
+            assert!(
+                (distance - connector).abs() <= distance * 1e-9,
+                "connector at {count}: {connector} vs {distance}"
+            );
+            if expected.is_finite() {
                 assert!(
-                    work > count,
-                    "the public call did not reach nearest queries"
+                    (distance - expected).abs() <= expected * 1e-9,
+                    "clearance at {count}: {distance} vs {expected}"
                 );
-                if let Some(previous) = previous
-                    && ((previous_count == Some(128) && count == 512)
-                        || (previous_count == Some(1024) && count == 4096))
-                {
-                    assert!(
-                        work < previous * 6,
-                        "{count} radial vertices took {work} visits versus {previous} at the previous fourfold checkpoint",
-                    );
-                }
-                if operation == "minimum_clearance_line" {
-                    previous = Some(work);
-                    previous_count = Some(count);
-                }
+            }
+        }
+        let (pairs, remainder) = measurements.as_chunks::<2>();
+        assert!(remainder.is_empty(), "the fixtures must provide both sizes");
+        for [(small, _, _, small_work), (large, _, _, large_work)] in pairs {
+            for (operation, (before, after)) in ["minimum_clearance", "minimum_clearance_line"]
+                .into_iter()
+                .zip(small_work.iter().zip(large_work))
+            {
+                assert!(
+                    *after < before * 6,
+                    "{operation}: {large} vertices took {after} visits versus {before} at {small}"
+                );
             }
         }
     });

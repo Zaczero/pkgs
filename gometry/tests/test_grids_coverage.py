@@ -46,7 +46,7 @@ def test_scalar_empty_errors_and_array_empty_is_a_group(cover, depth, label) -> 
         match=f'{label} coverage requires a non-empty geometry',
     ):
         cover(empty, **depth)
-    groups = cover(gm.GeometryArray([empty], crs=4326), **depth)
+    groups = cover(gm.GeometryArray([empty], space=gm.Space(crs=4326)), **depth)
     assert len(groups) == 1
     assert len(groups[0]) == 0
 
@@ -57,10 +57,14 @@ def test_scalar_empty_errors_and_array_empty_is_a_group(cover, depth, label) -> 
     ids=['h3', 's2-fixed', 's2-adaptive', 'geohash', 'tile'],
 )
 def test_array_first_row_budget_beats_later_invalid_latitude(cover, depth) -> None:
-    first = gm.box(-2, -2, 2, 2, crs=4326)
-    later = gm.Point(0, 95, crs=4326)
+    first = gm.box(-2, -2, 2, 2, space=gm.Space(crs=4326))
+    later = gm.Point(0, 95, space=gm.Space(crs=4326))
     with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
-        cover(gm.GeometryArray([first, later], crs=4326), max_cells=1, **depth)
+        cover(
+            gm.GeometryArray([first, later], space=gm.Space(crs=4326)),
+            max_cells=1,
+            **depth,
+        )
     assert excinfo.value.code == 'output_limit'
     assert excinfo.value.parameter == 'max_cells'
     assert excinfo.value.limit == 1
@@ -72,22 +76,29 @@ def test_array_first_row_budget_beats_later_invalid_latitude(cover, depth) -> No
     ids=['h3', 's2-fixed', 's2-adaptive', 'geohash', 'tile'],
 )
 def test_array_later_row_invalid_latitude_after_successful_row(cover, depth) -> None:
-    first = gm.box(-1, -1, 1, 1, crs=4326)
-    later = gm.Point(0, 95, crs=4326)
+    first = gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326))
+    later = gm.Point(0, 95, space=gm.Space(crs=4326))
     with pytest.raises(
         gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 95\)'
     ):
-        cover(gm.GeometryArray([first, later], crs=4326), max_cells=None, **depth)
+        cover(
+            gm.GeometryArray([first, later], space=gm.Space(crs=4326)),
+            max_cells=None,
+            **depth,
+        )
 
 
-def test_tile_cover_rejects_latitude_outside_square_web_mercator_grid() -> None:
-    point = gm.Point(0, 86, crs=4326)
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_tile_cover_rejects_latitude_outside_square_web_mercator_grid(
+    model: str,
+) -> None:
+    point = gm.Point(0, 86, space=gm.Space(crs=4326, model=model))
     with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator tile grid'):
         gm.tile_cover(point, zoom=3)
 
 
 def test_scalar_covers_return_cell_arrays() -> None:
-    polygon = gm.box(-122.5, 37.7, -122.3, 37.85, crs=4326)
+    polygon = gm.box(-122.5, 37.7, -122.3, 37.85, space=gm.Space(crs=4326))
     cases = [
         (gm.h3_cover(polygon, resolution=7), gm.H3Cell),
         (gm.s2_cover(polygon, level=10), gm.S2Cell),
@@ -105,11 +116,11 @@ def test_scalar_covers_return_cell_arrays() -> None:
 
 
 def test_s2_cover_combines_fixed_and_adaptive_refinement() -> None:
-    area = gm.box(-122.5, 37.7, -122.3, 37.85, crs=4326)
+    area = gm.box(-122.5, 37.7, -122.3, 37.85, space=gm.Space(crs=4326))
     fixed = gm.s2_cover(area, level=10)
     adaptive = gm.s2_cover(area)
     one_level = gm.s2_cover(
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         target_cells=1,
         min_level=10,
         max_level=10,
@@ -135,11 +146,8 @@ def test_s2_cover_combines_fixed_and_adaptive_refinement() -> None:
 
 def test_array_covers_return_groups() -> None:
     polygons = gm.GeometryArray(
-        [
-            gm.box(-122.5, 37.7, -122.3, 37.85, crs=4326),
-            None,
-        ],
-        crs=4326,
+        [gm.box(-122.5, 37.7, -122.3, 37.85, space=gm.Space(crs=4326)), None],
+        space=gm.Space(crs=4326),
     )
     cases = [
         gm.h3_cover(polygons, resolution=7),
@@ -173,8 +181,8 @@ def test_array_covers_return_groups() -> None:
 def test_cover_accepts_geometry_iterables_and_keeps_missing_groups(
     cover, options
 ) -> None:
-    first = gm.box(-122.5, 37.7, -122.3, 37.85, crs=4326)
-    second = gm.box(-73.99, 40.72, -73.97, 40.74, crs=4326)
+    first = gm.box(-122.5, 37.7, -122.3, 37.85, space=gm.Space(crs=4326))
+    second = gm.box(-73.99, 40.72, -73.97, 40.74, space=gm.Space(crs=4326))
     empty = gm.from_wkt('POLYGON EMPTY', crs=4326)
     values = (geometry for geometry in (first, None, empty, second))
     groups = cover(values, **options)
@@ -187,8 +195,8 @@ def test_cover_accepts_geometry_iterables_and_keeps_missing_groups(
 
 
 def test_interleaved_missing_cover_rows_keep_logical_alignment() -> None:
-    first = gm.box(-3, -3, -2, -2, crs=4326)
-    second = gm.box(2, 2, 3, 3, crs=4326)
+    first = gm.box(-3, -3, -2, -2, space=gm.Space(crs=4326))
+    second = gm.box(2, 2, 3, 3, space=gm.Space(crs=4326))
     cases = [
         (gm.h3_cover, {'resolution': 2}),
         (gm.s2_cover, {'level': 3}),
@@ -199,7 +207,7 @@ def test_interleaved_missing_cover_rows_keep_logical_alignment() -> None:
         (gm.geohash_cover, {'precision': 3}),
         (gm.tile_cover, {'zoom': 3}),
     ]
-    values = gm.GeometryArray([first, None, second, None], crs=4326)
+    values = gm.GeometryArray([first, None, second, None], space=gm.Space(crs=4326))
     for cover, depth in cases:
         groups = cover(values, max_cells=None, **depth)
         assert len(groups) == 4
@@ -220,7 +228,7 @@ def test_interleaved_missing_cover_rows_keep_logical_alignment() -> None:
     ids=['h3', 'geohash', 'tile', 's2'],
 )
 def test_public_grid_order_budget_and_array_parity(cover, depth, bounds) -> None:
-    polygon = gm.box(*bounds, crs=4326)
+    polygon = gm.box(*bounds, space=gm.Space(crs=4326))
     for rule in ('overlap', 'bbox', 'center', 'within'):
         cells = cover(polygon, cell_rule=rule, max_cells=None, **depth)
         keys = [cell.token if hasattr(cell, 'token') else cell.id for cell in cells]
@@ -234,7 +242,7 @@ def test_public_grid_order_budget_and_array_parity(cover, depth, bounds) -> None
             cover(polygon, cell_rule=rule, max_cells=len(keys) - 1, **depth)
 
         groups = cover(
-            gm.GeometryArray([polygon, None], crs=4326),
+            gm.GeometryArray([polygon, None], space=gm.Space(crs=4326)),
             cell_rule=rule,
             max_cells=None,
             **depth,
@@ -270,9 +278,9 @@ def test_public_grid_order_budget_and_array_parity(cover, depth, bounds) -> None
 def test_rectangular_covers_use_xy_membership_for_mixed_ordinate_sources(
     cover, depth, cell_rule
 ) -> None:
-    xyz = gm.box(-80, -60, 80, 60, crs=4326).with_coordinates(z=1.0)
-    xy = gm.box(-40, -30, 60, 50, crs=4326)
-    source = gm.GeometryCollection([xyz, xy], crs=4326)
+    xyz = gm.box(-80, -60, 80, 60, space=gm.Space(crs=4326)).with_coordinates(z=1.0)
+    xy = gm.box(-40, -30, 60, 50, space=gm.Space(crs=4326))
+    source = gm.GeometryCollection([xyz, xy], space=gm.Space(crs=4326))
     original_wkb = source.to_wkb()
     original_axes = source.coordinate_axes
     xy_reference = source.force_2d()
@@ -286,6 +294,53 @@ def test_rectangular_covers_use_xy_membership_for_mixed_ordinate_sources(
     assert source.to_wkb() == original_wkb
 
 
+def test_rectangular_covers_preserve_planar_and_spherical_source_models() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    chart = gm.Space(crs=4326, model='chart')
+    literal = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], space=planar)
+    seam = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], space=chart)
+    planar_point = gm.Point(0.0, 0.0, space=planar)
+    chart_point = gm.Point(0.0, 0.0, space=chart)
+
+    geohash_owner = gm.GeohashCell(0.0, 0.0, precision=4)
+    assert gm.covers(literal, planar_point)
+    assert not gm.covers(seam, chart_point)
+    assert geohash_owner in gm.geohash_cover(literal, 4, cell_rule='overlap')
+    assert geohash_owner not in gm.geohash_cover(seam, 4, cell_rule='overlap')
+    assert geohash_owner in gm.geohash_cover(literal, 4, cell_rule='bbox')
+    assert geohash_owner not in gm.geohash_cover(seam, 4, cell_rule='bbox')
+
+    tile_owner = gm.Tile(lon=0.0, lat=0.0, zoom=5)
+    assert tile_owner in gm.tile_cover(literal, 5, cell_rule='overlap')
+    assert tile_owner not in gm.tile_cover(seam, 5, cell_rule='overlap')
+    assert tile_owner in gm.tile_cover(literal, 5, cell_rule='bbox')
+    assert tile_owner not in gm.tile_cover(seam, 5, cell_rule='bbox')
+
+    spherical = gm.Space(crs=4326, model='spherical')
+    arc = gm.LineString([(-45.0, 60.0), (45.0, 60.0)], space=spherical)
+    chart_arc = gm.LineString([(-45.0, 60.0), (45.0, 60.0)], space=chart)
+    arc_geohash = gm.GeohashCell(0.0, 67.7, precision=4)
+    arc_tile = gm.Tile(lon=0.0, lat=67.7, zoom=4)
+    assert arc_geohash in gm.geohash_cover(arc, 4, cell_rule='overlap')
+    assert arc_geohash not in gm.geohash_cover(chart_arc, 4, cell_rule='overlap')
+    assert arc_tile in gm.tile_cover(arc, 4, cell_rule='overlap')
+    assert arc_tile not in gm.tile_cover(chart_arc, 4, cell_rule='overlap')
+    assert arc_geohash in gm.geohash_cover(arc, 4, cell_rule='bbox')
+    assert arc_geohash not in gm.geohash_cover(chart_arc, 4, cell_rule='bbox')
+    assert arc_tile in gm.tile_cover(arc, 4, cell_rule='bbox')
+    assert arc_tile not in gm.tile_cover(chart_arc, 4, cell_rule='bbox')
+
+    distant_alias = gm.Point(720.0, 0.0, space=planar)
+    assert geohash_owner in gm.geohash_cover(distant_alias, 4, cell_rule='overlap')
+    assert tile_owner in gm.tile_cover(distant_alias, 5, cell_rule='overlap')
+
+    chart_full = gm.Polygon.full(space=chart)
+    assert len(gm.geohash_cover(chart_full, 1, cell_rule='within')) == 32
+    assert len(gm.tile_cover(chart_full, 1, cell_rule='within')) == 4
+    assert len(gm.geohash_cover(chart_full, 1, cell_rule='bbox')) == 32
+    assert len(gm.tile_cover(chart_full, 1, cell_rule='bbox')) == 4
+
+
 @pytest.mark.parametrize(
     'cover, depth',
     [
@@ -297,9 +352,9 @@ def test_rectangular_covers_use_xy_membership_for_mixed_ordinate_sources(
 def test_h3_and_tile_covers_use_xy_membership_for_mixed_ordinate_sources(
     cover, depth
 ) -> None:
-    xyz = gm.box(0, 0, 2, 2, crs=4326).with_coordinates(z=1.0)
-    xy = gm.box(1, 1, 3, 3, crs=4326)
-    source = gm.GeometryCollection([xyz, xy], crs=4326)
+    xyz = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326)).with_coordinates(z=1.0)
+    xy = gm.box(1, 1, 3, 3, space=gm.Space(crs=4326))
+    source = gm.GeometryCollection([xyz, xy], space=gm.Space(crs=4326))
     original_wkb = source.to_wkb()
     original_axes = source.coordinate_axes
     xy_reference = source.force_2d()
@@ -315,12 +370,12 @@ def test_h3_and_tile_covers_use_xy_membership_for_mixed_ordinate_sources(
 
 @pytest.mark.parametrize('crs', [None, 4326], ids=['crs-free', 'epsg4326'])
 def test_rectangular_within_retains_closed_source_edges(crs: int | None) -> None:
-    kwargs = {} if crs is None else {'crs': crs}
+    space = gm.Space(crs=crs)
     source = gm.Polygon(
         [(-50, 0), (50, 0), (50, 50), (0, 60), (-50, 50), (-50, 0)],
-        **kwargs,
+        space=space,
     )
-    cell = gm.Polygon([(-45, 0), (0, 0), (0, 45), (-45, 45), (-45, 0)], **kwargs)
+    cell = gm.Polygon([(-45, 0), (0, 0), (0, 45), (-45, 45), (-45, 0)], space=space)
 
     assert gm.within(cell, source)
     assert gm.covers(source, cell)
@@ -342,11 +397,11 @@ def test_rectangular_within_retains_closed_source_edges(crs: int | None) -> None
 
 @pytest.mark.parametrize('crs', [None, 4326], ids=['crs-free', 'epsg4326'])
 def test_rectangular_within_excludes_an_exact_hole_cell(crs: int | None) -> None:
-    kwargs = {} if crs is None else {'crs': crs}
+    space = gm.Space(crs=crs)
     shell = [(-45, -45), (45, -45), (45, 45), (-45, 45), (-45, -45)]
     hole = [(-45, -45), (0, -45), (0, 0), (-45, 0), (-45, -45)]
-    source = gm.Polygon(shell, holes=[hole], **kwargs)
-    hole_cell = gm.Polygon(hole, **kwargs)
+    source = gm.Polygon(shell, holes=[hole], space=space)
+    hole_cell = gm.Polygon(hole, space=space)
 
     assert not gm.within(hole_cell, source)
     assert not gm.covers(source, hole_cell)
@@ -364,13 +419,13 @@ def test_rectangular_within_excludes_an_exact_hole_cell(crs: int | None) -> None
 def test_bounding_cells_prove_the_full_region_not_only_vertices(name) -> None:
     first = (-4.0263, 11.4529)
     second = (-13.6235, 6.2313)
-    points = gm.MultiPoint([first, second], crs=4326)
+    points = gm.MultiPoint([first, second], space=gm.Space(crs=4326))
     bounds = gm.box(
         min(first[0], second[0]),
         min(first[1], second[1]),
         max(first[0], second[0]),
         max(first[1], second[1]),
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     factory = getattr(gm, f'{name}_bounding_cell')
     try:
@@ -384,20 +439,23 @@ def test_bounding_cells_prove_the_full_region_not_only_vertices(name) -> None:
 
 def test_bounding_array_projected_and_late_invalid() -> None:
     match = r'invalid longitude/latitude \(0, 95\)'
-    good = gm.Point(13.4, 52.5, crs=4326)
-    bad = gm.Point(0.0, 95.0, crs=4326)
+    good = gm.Point(13.4, 52.5, space=gm.Space(crs=4326))
+    bad = gm.Point(0.0, 95.0, space=gm.Space(crs=4326))
     late = gm.GeometryArray([good, bad])
     with pytest.raises(gm.InvalidGeometryError, match=match):
         gm.h3_bounding_cell(late)
     with pytest.raises(gm.InvalidGeometryError, match=match):
         gm.s2_bounding_cell(late)
-    projected = gm.GeometryArray([good.to_crs(3857)])
+    projected = gm.GeometryArray([good.to_space(gm.Space(crs=3857, model='planar'))])
     assert gm.h3_bounding_cell(projected) == gm.h3_bounding_cell(good)
     assert gm.s2_bounding_cell(projected) == gm.s2_bounding_cell(good)
 
 
 def test_bounding_cells_use_family_seam_contracts() -> None:
-    line = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], crs=4326)
+    line = gm.LineString(
+        [(179.9, 0.0), (-179.9, 0.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     assert gm.h3_bounding_cell(line) is not None
     assert gm.s2_bounding_cell(line) is not None
     assert gm.tile_bounding_cell(line).zoom == 0
@@ -426,20 +484,18 @@ def _tile_tokens(cells) -> set[str]:
     return {cell.token for cell in cells}
 
 
-def _tile_rectangle(tile: gm.Tile, *, crs: int | None) -> gm.Polygon:
+def _tile_rectangle(tile: gm.Tile, *, space: gm.Space) -> gm.Polygon:
     polygon = tile.polygon
-    if crs == 4326:
-        return polygon
-
     _, miny, _, maxy = polygon.bounds
     cells = 2**tile.zoom
     minx = tile.x / cells * 360.0 - 180.0
     maxx = (tile.x + 1) / cells * 360.0 - 180.0
-    return gm.box(minx, miny, maxx, maxy)
+    return gm.box(minx, miny, maxx, maxy, space=space)
 
 
 def _tile_rectangles(tiles, *, crs: int | None):
-    return [_tile_rectangle(tile, crs=crs) for tile in tiles]
+    space = gm.Space(crs=crs)
+    return [_tile_rectangle(tile, space=space) for tile in tiles]
 
 
 @pytest.mark.parametrize('crs', [None, 4326], ids=['crs-free', 'epsg4326'])
@@ -448,7 +504,7 @@ def test_tile_cover_polar_cap_matches_exact_rectangular_relations(
     crs: int | None, south: bool
 ) -> None:
     min_lat, max_lat = (-90, -80) if south else (80, 90)
-    source = gm.box(-60, min_lat, 60, max_lat, **({} if crs is None else {'crs': crs}))
+    source = gm.box(-60, min_lat, 60, max_lat, space=gm.Space(crs=crs))
     expected_bounds = (
         (-60.0, -90.0, 60.0, -80.0) if south else (-60.0, 80.0, 60.0, 90.0)
     )
@@ -508,32 +564,31 @@ def test_tile_cover_polar_cap_matches_exact_rectangular_relations(
 @pytest.mark.parametrize('crs', [None, 4326], ids=['crs-free', 'epsg4326'])
 @pytest.mark.parametrize('south', [False, True], ids=['north', 'south'])
 def test_tile_cover_pole_point_is_empty(crs: int | None, south: bool) -> None:
-    kwargs = {} if crs is None else {'crs': crs}
-    point = gm.Point(0, -90 if south else 90, **kwargs)
+    point = gm.Point(0, -90 if south else 90, space=gm.Space(crs=crs))
     assert len(gm.tile_cover(point, zoom=4, max_cells=None)) == 0
 
 
 @pytest.mark.parametrize('crs', [None, 4326], ids=['crs-free', 'epsg4326'])
 def test_tile_cover_pole_line_reaches_top_row(crs: int | None) -> None:
-    kwargs = {} if crs is None else {'crs': crs}
-    source = gm.LineString([(-60, 80), (0, 90)], **kwargs)
+    source = gm.LineString([(-60, 80), (0, 90)], space=gm.Space(crs=crs))
     overlap = gm.tile_cover(source, zoom=4, cell_rule='overlap', max_cells=None)
     within = gm.tile_cover(source, zoom=4, cell_rule='within', max_cells=None)
     assert _tile_tokens(overlap) == {'0103', '0110', '0112'}
     assert not within
     assert all(
-        gm.intersects(source, _tile_rectangle(tile, crs=crs)) for tile in overlap
+        gm.intersects(source, _tile_rectangle(tile, space=source.space))
+        for tile in overlap
     )
 
 
-@pytest.mark.parametrize('crs', [None, 4326], ids=['crs-free', 'epsg4326'])
+@pytest.mark.parametrize('crs', ['OGC:CRS84', 4326], ids=['crs84', 'epsg4326'])
 def test_tile_cover_seam_polar_cap_keeps_both_antimeridian_sides(
-    crs: int | None,
+    crs: str | int,
 ) -> None:
-    kwargs = {} if crs is None else {'crs': crs}
+    space = gm.Space(crs=crs, model='chart')
     source = gm.Polygon(
         [(170, 80), (-170, 80), (-170, 90), (170, 90)],
-        **kwargs,
+        space=space,
     )
     overlap = gm.tile_cover(source, zoom=4, cell_rule='overlap', max_cells=None)
     bbox = gm.tile_cover(source, zoom=4, cell_rule='bbox', max_cells=None)
@@ -542,7 +597,7 @@ def test_tile_cover_seam_polar_cap_keeps_both_antimeridian_sides(
     assert _tile_tokens(bbox) == _tile_tokens(overlap)
     assert not within
     assert all(
-        gm.intersects(source, _tile_rectangle(tile, crs=crs)) for tile in overlap
+        gm.intersects(source, _tile_rectangle(tile, space=space)) for tile in overlap
     )
 
 
@@ -550,15 +605,16 @@ def test_tile_cover_seam_polar_cap_keeps_both_antimeridian_sides(
 def test_tile_cover_pole_touching_hole_removes_middle_within_tiles(
     crs: int | None,
 ) -> None:
-    kwargs = {} if crs is None else {'crs': crs}
     source = gm.Polygon(
         [(-60, 80), (60, 80), (60, 90), (-60, 90), (-60, 80)],
         holes=[[(-10, 80), (10, 80), (10, 90), (-10, 90), (-10, 80)]],
-        **kwargs,
+        space=gm.Space(crs=crs),
     )
     within = gm.tile_cover(source, zoom=4, cell_rule='within', max_cells=None)
     assert _tile_tokens(within) == {'0110', '1001'}
-    assert all(gm.covers(source, _tile_rectangle(tile, crs=crs)) for tile in within)
+    assert all(
+        gm.covers(source, _tile_rectangle(tile, space=source.space)) for tile in within
+    )
 
 
 @pytest.mark.parametrize(
@@ -575,8 +631,7 @@ def test_tile_cover_pole_touching_hole_removes_middle_within_tiles(
 def test_tile_cover_still_rejects_nonpolar_mercator_overflow(
     bounds: tuple[int, int | float, int, int | float], crs: int | None
 ) -> None:
-    kwargs = {} if crs is None else {'crs': crs}
-    source = gm.box(*bounds, **kwargs)
+    source = gm.box(*bounds, space=gm.Space(crs=crs))
     with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator tile grid'):
         gm.tile_cover(source, zoom=4)
 
@@ -593,8 +648,14 @@ _COVERS = {
 @pytest.mark.parametrize(
     'source',
     [
-        gm.Polygon([(0, -2), (4, 2), (2, 4), (-2, 0), (0, -2)], crs=4326),
-        gm.Polygon([(179, -5), (-179, -5), (-179, 5), (179, 5), (179, -5)], crs=4326),
+        gm.Polygon(
+            [(0, -2), (4, 2), (2, 4), (-2, 0), (0, -2)],
+            space=gm.Space(crs=4326, model='chart'),
+        ),
+        gm.Polygon(
+            [(179, -5), (-179, -5), (-179, 5), (179, 5), (179, -5)],
+            space=gm.Space(crs=4326, model='chart'),
+        ),
     ],
     ids=['rotated', 'seam'],
 )
@@ -602,9 +663,8 @@ def test_bbox_rule_covers_the_envelope_windows_on_every_grid(
     grid: str, source: gm.Geometry
 ) -> None:
     cover = _COVERS[grid]
-    windows = gm.GeometryCollection([
-        part.envelope() for part in source.split_antimeridian().parts
-    ])
+    planar = source.to_space(gm.Space(crs=4326, model='planar'))
+    windows = gm.GeometryCollection([part.envelope() for part in planar.parts])
     bbox = set(cover(source, 'bbox').to_numpy().tolist())
     assert bbox == set(cover(windows, 'overlap').to_numpy().tolist())
     assert set(cover(source, 'overlap').to_numpy().tolist()) <= bbox
@@ -621,12 +681,12 @@ def test_bbox_rule_covers_the_envelope_windows_on_every_grid(
     ids=['h3', 's2', 'geohash', 'tile'],
 )
 def test_bounding_cell_skips_missing_rows(factory) -> None:
-    arr = gm.GeometryArray([gm.Point(13.4, 52.5, crs=4326), None])
+    arr = gm.GeometryArray([gm.Point(13.4, 52.5, space=gm.Space(crs=4326)), None])
     cell = factory(arr)
     assert cell is not None
     # Present nonempty row folds; all-missing still errors.
     with pytest.raises(gm.InvalidGeometryError, match='non-empty'):
-        factory(gm.GeometryArray([None, None], crs=4326))
+        factory(gm.GeometryArray([None, None], space=gm.Space(crs=4326)))
 
 
 def _assert_not_panic(exc: BaseException) -> None:
@@ -637,7 +697,7 @@ def test_default_max_cells_names_knob_on_runaway():
     """Default 1_000_000 still rejects a runaway and names max_cells."""
     # Full-longitude world band (not a |Δlon|>180 seam edge — those normalize
     # to a narrow strip and no longer runaway under geographic covering).
-    src = gm.box(-180.0, -85.0, 180.0, 85.0, crs=4326)
+    src = gm.box(-180.0, -85.0, 180.0, 85.0, space=gm.Space(crs=4326))
     with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.tile_cover(src, zoom=12, cell_rule='bbox')
     _assert_not_panic(excinfo.value)
@@ -648,13 +708,87 @@ def test_max_cells_none_allows_past_old_wall():
     """max_cells=None (or a large value) succeeds where the hard wall used to fire."""
     # A covering that sits just above 1M cells with a tight budget must fail,
     # then succeed with None / a raised budget.
-    src = gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326)
+    src = gm.box(-10.0, -10.0, 10.0, 10.0, space=gm.Space(crs=4326))
     with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.tile_cover(src, zoom=10, cell_rule='bbox', max_cells=100)
     cov = gm.tile_cover(src, zoom=10, cell_rule='bbox', max_cells=None)
     assert len(cov) > 100
     cov2 = gm.tile_cover(src, zoom=10, cell_rule='bbox', max_cells=1_000_000)
     assert len(cov2) == len(cov)
+
+
+@pytest.mark.parametrize(
+    'cover, depth, label',
+    COVER_CASES,
+    ids=['h3', 's2-fixed', 's2-adaptive', 'geohash', 'tile'],
+)
+def test_max_cells_large_upper_bounds_keep_scalar_and_selected_groups(
+    cover, depth, label
+) -> None:
+    space = gm.Space(crs=4326)
+    first = gm.Point(1.25, 2.25, space=space)
+    second = gm.Point(-1.25, -2.25, space=space)
+    empty = gm.from_wkt('POINT EMPTY', space=space)
+    selected = gm.GeometryArray([first, None, second, empty], space=space)[
+        [2, 0, 2, 1, 3]
+    ]
+    scalar = cover(first, max_cells=None, **depth)
+    groups = cover(selected, max_cells=None, **depth)
+    assert len(scalar) > 0
+    assert len(groups) == 5
+    assert groups[3] is None
+    assert len(groups[4]) == 0
+
+    for limit in (1 << 63, 1 << 100):
+        assert list(cover(first, max_cells=limit, **depth)) == list(scalar), label
+        actual = cover(selected, max_cells=limit, **depth)
+        assert len(actual) == len(groups)
+        for row, expected in enumerate(groups):
+            if expected is None:
+                assert actual[row] is None
+            else:
+                assert list(actual[row]) == list(expected), (label, row, limit)
+
+
+@pytest.mark.parametrize(
+    'cover, depth, label',
+    COVER_CASES,
+    ids=['h3', 's2-fixed', 's2-adaptive', 'geohash', 'tile'],
+)
+def test_max_cells_integer_protocol_and_value_errors(cover, depth, label) -> None:
+    class IndexLimit:
+        def __init__(self, value: int) -> None:
+            self.value = value
+            self.calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return self.value
+
+    point = gm.Point(1.25, 2.25, space=gm.Space(crs=4326))
+    limit = IndexLimit(1 << 100)
+    expected = cover(point, max_cells=None, **depth)
+    assert list(cover(point, max_cells=limit, **depth)) == list(expected), label
+    assert limit.calls == 1
+
+    for invalid in (0, -1, -(1 << 100)):
+        with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+            cover(point, max_cells=IndexLimit(invalid), **depth)
+        assert excinfo.value.param == 'max_cells'
+        assert excinfo.value.value == invalid
+    for invalid in (True, 1.5):
+        with pytest.raises(TypeError, match='max_cells'):
+            cover(point, max_cells=invalid, **depth)
+
+    failure = RuntimeError('limit provider failed')
+
+    class RaisingLimit:
+        def __index__(self) -> int:
+            raise failure
+
+    with pytest.raises(RuntimeError, match='limit provider failed') as excinfo:
+        cover(point, max_cells=RaisingLimit(), **depth)
+    assert excinfo.value is failure
 
 
 @pytest.mark.parametrize(
@@ -668,7 +802,7 @@ def test_max_cells_none_allows_past_old_wall():
     ids=['h3', 's2', 'geohash', 'tile'],
 )
 def test_max_cells_nonpositive_typed_error(factory):
-    src = gm.box(0, 0, 1, 1, crs=4326)
+    src = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     for bad in (0, -1):
         with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
             factory(src, max_cells=bad)
@@ -677,7 +811,7 @@ def test_max_cells_nonpositive_typed_error(factory):
 
 def test_s2_fixed_level_max_cells_is_a_hard_cap_like_other_grids():
     """Every fixed-level coverer raises when its hard cap is too small."""
-    area = gm.box(0, 0, 2, 2, crs=4326)
+    area = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326))
     factories = (
         lambda: gm.h3_cover(area, resolution=6, max_cells=1),
         lambda: gm.s2_cover(area, level=10, max_cells=1),
@@ -700,7 +834,7 @@ def test_s2_fixed_level_max_cells_is_a_hard_cap_like_other_grids():
     ids=['geohash', 'tile', 's2'],
 )
 def test_within_budget_charges_only_visible_cells(factory):
-    source = gm.box(-20, -20, 20, 20, crs=4326)
+    source = gm.box(-20, -20, 20, 20, space=gm.Space(crs=4326))
     visible = factory(source, cell_rule='within', max_cells=None)
     overlap = factory(source, cell_rule='overlap', max_cells=None)
     assert 0 < len(visible) < len(overlap)
@@ -714,7 +848,7 @@ def test_within_budget_charges_only_visible_cells(factory):
 
 @pytest.mark.parametrize('rule', ['within', 'center'])
 def test_s2_filtered_rules_budget_visible_emissions_only(rule):
-    source = gm.box(0, 0, 2, 2, crs=4326)
+    source = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326))
     overlap = gm.s2_cover(source, level=8, cell_rule='overlap', max_cells=None)
     visible = gm.s2_cover(source, level=8, cell_rule=rule, max_cells=None)
     assert 0 < len(visible) < len(overlap)
@@ -727,7 +861,7 @@ def test_s2_filtered_rules_budget_visible_emissions_only(rule):
 
 @pytest.mark.parametrize('rule', ['within', 'center'])
 def test_s2_adaptive_filtered_rules_coarsen_against_visible_cap(rule):
-    source = gm.box(-20, -20, 20, 20, crs=4326)
+    source = gm.box(-20, -20, 20, 20, space=gm.Space(crs=4326))
     unlimited = gm.s2_cover(
         source,
         cell_rule=rule,
@@ -751,7 +885,7 @@ def test_s2_adaptive_filtered_rules_coarsen_against_visible_cap(rule):
 
 @pytest.mark.parametrize('rule', ['within', 'center'])
 def test_s2_min_level_rejects_unavoidable_visible_overflow(rule):
-    source = gm.box(0, 0, 2, 2, crs=4326)
+    source = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326))
     floor = gm.s2_cover(source, level=8, cell_rule=rule, max_cells=None)
     with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(
@@ -775,9 +909,9 @@ def test_s2_min_level_rejects_unavoidable_visible_overflow(rule):
     ids=['geohash', 'tile', 'h3', 's2'],
 )
 def test_grouped_cover_budget_is_cumulative(factory):
-    source = gm.box(-5, -5, 5, 5, crs=4326)
+    source = gm.box(-5, -5, 5, 5, space=gm.Space(crs=4326))
     one = factory(source, max_cells=None)
-    grouped = gm.GeometryArray([source, source], crs=4326)
+    grouped = gm.GeometryArray([source, source], space=gm.Space(crs=4326))
     total = 2 * len(one)
 
     result = factory(grouped, max_cells=total)
@@ -788,9 +922,9 @@ def test_grouped_cover_budget_is_cumulative(factory):
 
 def test_s2_adaptive_array_cap_is_cumulative_for_point_rows() -> None:
     points = gm.GeometryArray([
-        gm.Point(0.25, 0.25, crs=4326),
-        gm.Point(120.25, 0.25, crs=4326),
-        gm.Point(-120.25, -0.25, crs=4326),
+        gm.Point(0.25, 0.25, space=gm.Space(crs=4326)),
+        gm.Point(120.25, 0.25, space=gm.Space(crs=4326)),
+        gm.Point(-120.25, -0.25, space=gm.Space(crs=4326)),
     ])
     options = {
         'min_level': 0,
@@ -806,7 +940,7 @@ def test_s2_adaptive_array_cap_is_cumulative_for_point_rows() -> None:
 
 def test_s2_target_cells_quality_target_and_max_cells_ceiling():
     """target_cells seeks quality; max_cells is the output ceiling."""
-    area = gm.box(0, 0, 2, 2, crs=4326)
+    area = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326))
     adaptive = gm.s2_cover(area, min_level=4, max_level=8, target_cells=64)
     assert 0 < len(adaptive) <= 64
     fixed = gm.s2_cover(area, level=6, max_cells=10_000)
@@ -817,7 +951,9 @@ def test_s2_target_cells_quality_target_and_max_cells_ceiling():
 
 def test_s2_adaptive_max_cells_caps_output():
     """Adaptive max_cells coarsens a detailed cover to the requested ceiling."""
-    line = gm.LineString([(-75.0, 40.0), (-74.0, 40.5), (-73.0, 41.2)], crs=4326)
+    line = gm.LineString(
+        [(-75.0, 40.0), (-74.0, 40.5), (-73.0, 41.2)], space=gm.Space(crs=4326)
+    )
     unlimited = gm.s2_cover(
         line, min_level=1, max_level=14, target_cells=1_000_000, max_cells=None
     )
@@ -830,7 +966,7 @@ def test_s2_adaptive_max_cells_caps_output():
 
 def test_s2_adaptive_high_min_level_max_cells_rejects_typed():
     """A high-min-level interior subtree rejects rather than reserving huge space."""
-    source = gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326)
+    source = gm.box(-10.0, -10.0, 10.0, 10.0, space=gm.Space(crs=4326))
     with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(
             source,
@@ -849,7 +985,7 @@ def test_s2_cover_budget_equals_unlimited_fit_threshold():
     succeed with the same tokens (previously 1..4 false-rejected because the
     transient fail-open frontier was charged against max_cells).
     """
-    line = gm.LineString([(-75.0, 40.0), (-74.99, 40.01)], crs=4326)
+    line = gm.LineString([(-75.0, 40.0), (-74.99, 40.01)], space=gm.Space(crs=4326))
     unlimited = gm.s2_cover(line, level=10, max_cells=None)
     tokens = [c.token for c in unlimited]
     k = len(tokens)
@@ -860,10 +996,10 @@ def test_s2_cover_budget_equals_unlimited_fit_threshold():
         assert [c.token for c in got] == tokens, m
     # Matrix: for several short geoms, M>=K succeeds equal; M<K raises.
     samples = [
-        gm.Point(-75.0, 40.0, crs=4326),
-        gm.LineString([(-75.0, 40.0), (-74.99, 40.01)], crs=4326),
-        gm.LineString([(-75.0, 40.0), (-74.5, 40.2)], crs=4326),
-        gm.box(-75.0, 40.0, -74.9, 40.1, crs=4326),
+        gm.Point(-75.0, 40.0, space=gm.Space(crs=4326)),
+        gm.LineString([(-75.0, 40.0), (-74.99, 40.01)], space=gm.Space(crs=4326)),
+        gm.LineString([(-75.0, 40.0), (-74.5, 40.2)], space=gm.Space(crs=4326)),
+        gm.box(-75.0, 40.0, -74.9, 40.1, space=gm.Space(crs=4326)),
     ]
     for geom in samples:
         unlim = gm.s2_cover(geom, level=10, max_cells=None)
@@ -890,9 +1026,13 @@ def test_h3_within_budget_counts_only_emitted_cells():
     their MultiPolygon exercise the single and aggregate owners that used to
     reject at outline counts 14/15 despite emitting 3/6/9 cells.
     """
-    first = gm.box(10.0, 40.0, 20.0, 50.0, crs=4326)
-    second = gm.box(-80.0, -40.0, -70.0, -30.0, crs=4326)
-    for source in (first, second, gm.MultiPolygon([first, second], crs=4326)):
+    first = gm.box(10.0, 40.0, 20.0, 50.0, space=gm.Space(crs=4326))
+    second = gm.box(-80.0, -40.0, -70.0, -30.0, space=gm.Space(crs=4326))
+    for source in (
+        first,
+        second,
+        gm.MultiPolygon([first, second], space=gm.Space(crs=4326)),
+    ):
         unlimited = gm.h3_cover(source, 2, cell_rule='within', max_cells=None)
         expected = {cell.token for cell in unlimited}
         assert expected
@@ -924,7 +1064,7 @@ def test_h3_polygon_budget_stops_in_the_streamed_outline_owner(cell_rule: str) -
     exercised, not the line helper; there is no timing assertion.
     """
     source = gm.Polygon(
-        [(-90.0, 0.0), (90.0, 0.0), (90.0, 1.0), (-90.0, 1.0)], crs=4326
+        [(-90.0, 0.0), (90.0, 0.0), (90.0, 1.0), (-90.0, 1.0)], space=gm.Space(crs=4326)
     )
     with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.h3_cover(source, 15, cell_rule=cell_rule, max_cells=1)
@@ -938,7 +1078,7 @@ def test_s2_adaptive_target_cells_matches_requested_detail():
     small targets false-rejected because fail-open Boundary queue
     entries were charged before deeper pruning to Outside.
     """
-    area = gm.box(-75.0, 40.0, -74.9, 40.1, crs=4326)
+    area = gm.box(-75.0, 40.0, -74.9, 40.1, space=gm.Space(crs=4326))
     detailed = gm.s2_cover(area, min_level=1, max_level=10, target_cells=4)
     tokens = [c.token for c in detailed]
     k = len(tokens)
@@ -967,7 +1107,7 @@ def test_s2_fixed_level_soft_budget_never_emits_below_min_level():
     fits in 256. Fixed-level purity requires every cell at exactly L when
     the level-L cover fits.
     """
-    src = gm.box(0, 0, 1, 1, crs=4326)
+    src = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     # Repro: level-10 unlimited is 225 cells — must match max_cells=256.
     unlimited = gm.s2_cover(src, level=10, max_cells=None)
     capped = gm.s2_cover(src, level=10, max_cells=256)
@@ -985,7 +1125,7 @@ def test_s2_fixed_level_soft_budget_never_emits_below_min_level():
 @pytest.mark.parametrize('cell_rule', ['overlap', 'within', 'center', 'bbox'])
 def test_s2_fixed_level_matrix_only_emits_level_l(level, cell_rule):
     """F7 matrix: when the level-L cover fits in M, every cell is level L."""
-    src = gm.box(0, 0, 1, 1, crs=4326)
+    src = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     unlimited = gm.s2_cover(src, level=level, cell_rule=cell_rule, max_cells=None)
     # max_cells budgets the exact coverer before cell_rule filtering, so size
     # M from the underlying overlap cover (within/center are subsets).
@@ -1011,7 +1151,7 @@ def test_s2_fixed_level_matrix_only_emits_level_l(level, cell_rule):
 
 def test_s2_target_cells_respects_min_level_and_max_cells_stays_hard():
     """Adaptive targeting stays in range; max_cells remains a ceiling."""
-    src = gm.box(0, 0, 1, 1, crs=4326)
+    src = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     tight = gm.s2_cover(src, min_level=0, max_level=12, target_cells=1)
     assert len(tight) <= 1
     # Adaptive with min_level floor: every emitted cell is >= min_level.
@@ -1034,9 +1174,9 @@ def test_s2_level30_tiny_budget_rejects_without_frontier_flood():
     This Python test keeps the public semantic regression: the request must
     reject with a typed max_cells error rather than building a result.
     """
-    line = gm.LineString([(0.0, 0.0), (0.1, 0.0)], crs=4326)
+    line = gm.LineString([(0.0, 0.0), (0.1, 0.0)], space=gm.Space(crs=4326))
     # Warm classifier / PROJ paths so the measured call is cover work.
-    gm.s2_cover(gm.Point(0.0, 0.0, crs=4326), level=4, max_cells=8)
+    gm.s2_cover(gm.Point(0.0, 0.0, space=gm.Space(crs=4326)), level=4, max_cells=8)
 
     with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(line, level=30, max_cells=1)
@@ -1046,7 +1186,7 @@ def test_s2_level30_tiny_budget_rejects_without_frontier_flood():
 
 def test_s2_world_line_l20_tiny_budget_rejects():
     """World-spanning line at L20 + tiny budget raises max_cells (no flood)."""
-    line = gm.LineString([(-179.0, 0.0), (179.0, 0.0)], crs=4326)
+    line = gm.LineString([(-179.0, 0.0), (179.0, 0.0)], space=gm.Space(crs=4326))
     with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(line, level=20, max_cells=1)
     _assert_not_panic(excinfo.value)
@@ -1054,7 +1194,7 @@ def test_s2_world_line_l20_tiny_budget_rejects():
 
 def test_s2_point_level30_max_cells_one_succeeds():
     """Ordinary point at level=30 with max_cells=1 is a single cell."""
-    pt = gm.Point(13.4, 52.5, crs=4326)
+    pt = gm.Point(13.4, 52.5, space=gm.Space(crs=4326))
     cov = gm.s2_cover(pt, level=30, max_cells=1)
     assert len(cov) == 1
     assert cov[0].level == 30
@@ -1062,14 +1202,14 @@ def test_s2_point_level30_max_cells_one_succeeds():
 
 def test_s2_adaptive_max_level30_target_one_returns_coarse():
     """Adaptive min=0/max=30/target_cells=1 returns one coarse cell."""
-    area = gm.box(0, 0, 1, 1, crs=4326)
+    area = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     cov = gm.s2_cover(area, min_level=0, max_level=30, target_cells=1)
     assert len(cov) <= 1
 
 
 def test_s2_fixed_level_threshold_n_identical_n_minus_one_raises():
     """F7 threshold: budget=N matches unlimited; budget=N-1 raises."""
-    src = gm.box(0, 0, 1, 1, crs=4326)
+    src = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     unlimited = gm.s2_cover(src, level=10, max_cells=None)
     n = len(unlimited)
     assert n > 1
@@ -1085,7 +1225,7 @@ def test_s2_fixed_level_threshold_n_identical_n_minus_one_raises():
 @pytest.mark.parametrize('level_mod', [1, 2, 3])
 def test_s2_level_mod_target_cells_conforming_and_bounded(level_mod):
     """level_mod fanout uses actual K; outputs stay conforming and ≤ target."""
-    src = gm.box(0, 0, 2, 2, crs=4326)
+    src = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326))
     target = 32
     cov = gm.s2_cover(
         src,
@@ -1104,7 +1244,7 @@ def test_s2_level_mod_target_cells_conforming_and_bounded(level_mod):
 def test_s2_interior_subtree_rejects_before_enumeration():
     """Interior 4^Δ preflight rejects a huge fixed-level areal cover early."""
     # Large box + fine min_level: interior faces expand to 4^Δ terminals.
-    src = gm.box(-60.0, -40.0, 60.0, 40.0, crs=4326)
+    src = gm.box(-60.0, -40.0, 60.0, 40.0, space=gm.Space(crs=4326))
     with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(src, level=16, max_cells=100)
     _assert_not_panic(excinfo.value)

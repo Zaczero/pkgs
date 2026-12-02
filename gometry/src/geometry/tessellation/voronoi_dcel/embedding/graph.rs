@@ -4,8 +4,8 @@ use super::super::clip::SegmentIntersectionExt as _;
 use super::super::{
     Bounds, BoxIndex, CertifiedPrimalEdge, ClipHostFailure, ClipRingParity, ClipTrace, ControlFlow,
     EdgeId, EmbeddedVertices, EvaluationBudget, ExactCellPart, ExactSign, ExactSubdivision,
-    LiveEdgeIncidence, NodeId, NormalizedClip, Ordering, OwnerTransition, PointKey,
-    PolygonPointIndex, ProximityChord, Result, SearchAccount, Segment, Site, SiteAdjacency, SiteId,
+    LiveEdgeIncidence, NodeId, NormalizedClip, Ordering, OwnerTransition, PointBatchTester,
+    PointKey, ProximityChord, Result, SearchAccount, Segment, Site, SiteAdjacency, SiteId,
     VertexId, VoronoiEmbedding, VoronoiFan, VoronoiHostGraph, VoronoiOwnerPoints, VoronoiPoints,
     VoronoiRing, XY, YStabbingIndex, clip_certificate_data, clip_source_trace_error,
     emitted_pair_preserves_incidence, exact, exact_cycle_error, for_each_candidate_pair,
@@ -27,22 +27,32 @@ impl SiteAdjacency {
     }
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "CertifiedPrimalEdge endpoints are site ordinals from the already-admitted mesh; degrees/cursors/neighbors share that domain, and cumulative u32 offsets are checked before publication"
-)]
 pub(in crate::geometry::tessellation::voronoi_dcel) fn certified_site_adjacency(
     edges: &[CertifiedPrimalEdge],
     site_count: usize,
 ) -> Result<SiteAdjacency> {
-    let mut degrees = vec![0_usize; site_count];
-    for edge in edges {
-        let sites = match *edge {
+    site_adjacency(
+        edges.iter().map(|edge| match *edge {
             CertifiedPrimalEdge::Interior { sites, .. }
             | CertifiedPrimalEdge::Hull { sites, .. } => sites,
-        };
-        let [left, right] = sites;
+        }),
+        site_count,
+    )
+}
+
+/// Build the common neighbor index from pairs in the admitted site domain.
+/// The pair stream comes from the certified mesh or consecutive collinear sites.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "pair endpoints belong to the admitted site domain; cumulative u32 offsets are checked before publication"
+)]
+pub(in crate::geometry::tessellation::voronoi_dcel) fn site_adjacency(
+    pairs: impl Iterator<Item = [usize; 2]> + Clone,
+    site_count: usize,
+) -> Result<SiteAdjacency> {
+    let mut degrees = vec![0_usize; site_count];
+    for [left, right] in pairs.clone() {
         degrees[left] += 1;
         degrees[right] += 1;
     }
@@ -64,12 +74,7 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn certified_site_adjacency(
             .take(site_count)
             .map(|offset| *offset as usize),
     );
-    for edge in edges {
-        let sites = match *edge {
-            CertifiedPrimalEdge::Interior { sites, .. }
-            | CertifiedPrimalEdge::Hull { sites, .. } => sites,
-        };
-        let [left, right] = sites;
+    for [left, right] in pairs {
         neighbors[cursors[left]] = SiteId(right as u32);
         cursors[left] += 1;
         neighbors[cursors[right]] = SiteId(left as u32);
@@ -187,7 +192,7 @@ impl<'a> VoronoiEmbedding<'a> {
 
     pub(super) fn new(
         subdivision: &'a ExactSubdivision,
-        clip: &'a NormalizedClip<'a>,
+        clip: &'a NormalizedClip,
         clip_trace: &'a ClipTrace,
         parts: &'a [ExactCellPart],
         includes_polygons: bool,
@@ -615,9 +620,9 @@ impl<'a> VoronoiEmbedding<'a> {
             u64::try_from(self.clip_trace.atom_count.div_ceil(16))
                 .map_err(|_| crate::error::ResourceError::SizeOverflow)?,
         )?;
-        let point_index = PolygonPointIndex::build(&certificate.polygon)?;
+        let point_index = PointBatchTester::new(&certificate.region)?;
         let mut events = Vec::new();
-        let mut parity = ClipRingParity::new(self.clip_trace.rings.len());
+        let mut parity = ClipRingParity::new(&self.clip.component_ends);
         let mut failures = Vec::new();
         for (segment_index, (&chord, &[start, end])) in self
             .separator_chords

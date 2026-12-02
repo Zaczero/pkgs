@@ -4,16 +4,14 @@ use ahash::HashSetExt as _;
 
 use crate::error::Result;
 use crate::geometry::predicates::{
-    LineworkChains, MinimumClearanceWitness, collect_duplicate_points, collect_offending_pair,
-    line_is_ccw, line_is_closed, line_is_closed_in_domain, line_is_simple, line_repair,
-    minimum_clearance_witness, minimum_clearance_witness_with_support, multi_polygon_members_issue,
-    multiline_is_simple, multiline_repair, polygonal_repair, shell_is_convex, validate_line,
-    validate_point, validate_points,
+    LineworkChains, collect_duplicate_points, collect_offending_pair, line_is_ccw, line_is_closed,
+    line_is_closed_in_domain, line_is_simple, line_repair, minimum_clearance_witness,
+    multi_polygon_members_issue, multiline_is_simple, multiline_repair, polygonal_repair,
+    shell_is_convex, validate_line, validate_point, validate_points,
 };
 use crate::geometry::{
-    CoordinateAxes, Coordinates as _, GeometryErrorKind, GeometryKind, HashSet, LineSeq, Point,
-    PointKey, RefinedChainProvenance, RepairMethod, Shape, SharedShapeOwners, ValidationIssue,
-    emit_from_original, unique_xy_points,
+    Coordinates as _, GeometryErrorKind, GeometryKind, HashSet, Point, PointKey, RepairMethod,
+    Shape, SharedShapeOwners, ValidationIssue, circular_arc, unique_xy_points,
 };
 
 impl Shape {
@@ -35,6 +33,10 @@ impl Shape {
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => Ok(false),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "is_ring",
+                extended.kind(),
+            )),
         }
     }
 
@@ -55,6 +57,10 @@ impl Shape {
             Self::LineString(points) => line_is_simple(points),
             Self::MultiLineString(lines) => multiline_is_simple(lines),
             Self::Polygon(_) | Self::MultiPolygon(_) => Ok(self.validate()?.is_none()),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "is_simple",
+                extended.kind(),
+            )),
         }
     }
 
@@ -122,19 +128,25 @@ pub(crate) fn shape_is_closed_in_domain(
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => false,
+        Shape::Extended(extended) => extended.is_closed(),
     }
 }
 
 fn shape_has_any_point(shape: &Shape, owners: &mut SharedShapeOwners) -> bool {
     match shape {
-        Shape::Point(_) => true,
+        // Full is a nonempty polygon even without coordinates; typed empties
+        // are represented by the Empty variant.
+        Shape::Point(_) | Shape::Polygon(_) => true,
+        Shape::Extended(extended) => match extended.parts() {
+            crate::geometry::ExtendedParts::Coords(_) => true,
+            crate::geometry::ExtendedParts::Members(members) => members
+                .iter()
+                .any(|member| shape_has_any_point(member, owners)),
+        },
         Shape::MultiPoint(points) => !points.is_empty(),
         Shape::LineString(points) => !points.is_empty(),
         Shape::MultiLineString(lines) => lines.iter().any(|line| !line.is_empty()),
-        Shape::Polygon(polygon) => polygon.rings().any(|ring| !ring.is_empty()),
-        Shape::MultiPolygon(polygons) => polygons
-            .iter()
-            .any(|polygon| polygon.rings().any(|ring| !ring.is_empty())),
+        Shape::MultiPolygon(polygons) => !polygons.is_empty(),
         Shape::GeometryCollection(parts) => {
             owners.first_collection(parts.as_slice(), parts.members_are_shared())
                 && parts.iter().any(|part| shape_has_any_point(part, owners))
@@ -149,43 +161,23 @@ impl Shape {
     }
 
     pub(crate) fn minimum_clearance_scaled(&self, scale: f64) -> Result<f64> {
+        if self.has_area_parts() {
+            return Ok(
+                crate::geometry::cartesian_feature_clearance::<false>(self, scale)?.distance,
+            );
+        }
         Ok(match minimum_clearance_witness(self)? {
             None => f64::INFINITY,
             Some(witness) => witness.planar_distance_scaled(scale)?,
         })
     }
 
-    pub(crate) fn minimum_clearance_plan_with_support(
-        &self,
-        support: &Self,
-        refined_chains: &[RefinedChainProvenance],
-        resolve_source_ordinates: bool,
-    ) -> Result<Option<MinimumClearanceWitness>> {
-        minimum_clearance_witness_with_support(
-            self,
-            support,
-            refined_chains,
-            resolve_source_ordinates,
-        )
-    }
-
     /// The two-point `LineString` realizing `minimum_clearance` —
-    /// `LINESTRING EMPTY` when the clearance
-    /// is infinite (fewer than two distinct vertices).
+    /// `LINESTRING EMPTY` when there is no eligible pair. A zero-distance
+    /// contact is a nonempty zero-length line.
     pub fn minimum_clearance_line(&self) -> Result<Self> {
-        match minimum_clearance_witness(self)? {
-            None => Ok(Self::typed_empty(
-                GeometryKind::LineString,
-                CoordinateAxes::XY,
-            )),
-            Some(witness) => {
-                let emitted = emit_from_original(&witness.points, &witness.plan)?;
-                let [a, b] = emitted.as_slice() else {
-                    unreachable!("minimum_clearance witness plan has two vertices");
-                };
-                Ok(Self::LineString(LineSeq::segment(*a, *b)?))
-            },
-        }
+        let result = crate::geometry::cartesian_feature_clearance::<true>(self, 1.0)?;
+        crate::geometry::nearest_line(result.pair.as_ref(), self.axes())
     }
 
     /// Return the first planar OGC validity issue for this coordinate-space shape.
@@ -230,6 +222,10 @@ impl Shape {
                 Ok(None)
             },
             Self::Empty(..) => Ok(None),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "validate",
+                extended.kind(),
+            )),
         }
     }
 
@@ -239,10 +235,10 @@ impl Shape {
     pub fn is_convex(&self) -> Result<bool> {
         match self {
             Self::Polygon(polygon) => {
-                if !polygon.holes.is_empty() {
+                if polygon.holes().next().is_some() {
                     return Ok(false);
                 }
-                Ok(shell_is_convex(&polygon.shell))
+                Ok(polygon.is_full() || polygon.shell().is_some_and(shell_is_convex))
             },
             Self::Empty(GeometryKind::Polygon, _) => Ok(true),
             Self::Point(_)
@@ -252,6 +248,10 @@ impl Shape {
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => Err(GeometryErrorKind::SinglePolygonRequired.into()),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "is_convex",
+                extended.kind(),
+            )),
         }
     }
 
@@ -329,11 +329,15 @@ impl Shape {
                     }
                 })?,
             )),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "repair",
+                extended.kind(),
+            )),
         }
     }
 
-    /// Whether a closed linestring winds counter-clockwise
-    /// (`false` for open lines and non-lineal geometry).
+    /// Whether a closed linestring, circular string or compound curve winds
+    /// counter-clockwise (`false` for open curves and every other kind).
     pub fn is_ccw(&self) -> bool {
         match self {
             Self::LineString(points) => line_is_ccw(points),
@@ -344,6 +348,7 @@ impl Shape {
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => false,
+            Self::Extended(_) => circular_arc::closed_curve_is_ccw(self),
         }
     }
 }

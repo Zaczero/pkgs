@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from benchroom.sampling import SamplingPolicy, assess_ratios
@@ -24,6 +25,7 @@ import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
 import summarize_bench  # ruff: ignore[module-import-not-at-top-of-file]
 from _bench_registry import (  # ruff: ignore[module-import-not-at-top-of-file]
     ALL_PUBLIC_OPERATIONS,
+    RESOURCE_MODES,
     scaling_record,
 )
 from benchmark_observation import (  # ruff: ignore[module-import-not-at-top-of-file]
@@ -249,6 +251,7 @@ def _build_result(tmp_path: Path) -> dict[str, object]:
                 'gometry',
                 'numpy',
                 'shapely',
+                'spherely',
                 'pyproj',
                 'h3',
                 'geopandas',
@@ -380,7 +383,7 @@ def _adaptive_result(
 
     resource_plans = []
     resources = []
-    for mode in ('bearing', 'features', 'intersects', 'mixed'):
+    for mode in RESOURCE_MODES:
         source = tmp_path / f'resource-{mode}.json'
         source.write_text(
             json.dumps({'artifact_type': 'gometry-resource-probe', 'mode': mode}),
@@ -1416,6 +1419,56 @@ def test_publication_retains_portable_evidence_and_reuses_its_summary(
     portable_run = tmp_path / 'portable-run'
     shutil.copytree(run_manifest.parent, portable_run)
     assert _publish(portable_run / 'run.json', tmp_path).read_bytes() == first
+
+
+def test_published_wheel_provenance_can_be_loaded_without_producer_checkout(
+    tmp_path: Path,
+) -> None:
+    producer_dir = tmp_path / 'producer'
+    producer_dir.mkdir()
+    wheel = producer_dir / 'gometry-1.0.0-cp314-cp314-linux_x86_64.whl'
+    with ZipFile(wheel, 'w') as archive:
+        archive.writestr('gometry/_lib.cpython-314-x86_64-linux-gnu.so', b'native')
+    manifest = producer_dir / bench_driver.source_artifact.SOURCE_MANIFEST_NAME
+    manifest.write_text(
+        json.dumps({
+            'commit': _CURRENT_COMMIT,
+            'sdist': {
+                'filename': 'gometry-1.0.0.tar.gz',
+                'sha256': HASH,
+                'version': '1.0.0',
+            },
+            'source_inputs_format': 'sha256-path-nul-content-nul-v1',
+            'source_inputs_sha256': HASH,
+            'native_source_inputs_format': 'sha256-path-nul-content-nul-v1',
+            'native_source_inputs_sha256': HASH,
+            'python_members': {},
+            'prepared_inputs': {'files': {}},
+            'cargo': {},
+            'toolchain': {'rustc': 'host: x86_64-unknown-linux-gnu'},
+        }),
+        encoding='utf-8',
+    )
+    subject = benchmark_runtime.load_subject(wheel)
+    stage = tmp_path / 'bundle'
+    stage.mkdir()
+    bench_driver._retain_producer_receipts(
+        stage,
+        {(str(wheel), subject['receipt_sha256']): subject},
+    )
+    shutil.rmtree(producer_dir)
+
+    index = json.loads((stage / 'receipts/index.json').read_text(encoding='utf-8'))
+    (record,) = index['receipts']
+    bundled_wheel = stage / record['bundle_path']
+    assert bundled_wheel.name == wheel.name
+    assert stage / record['source_manifest'] == bundled_wheel.with_name(manifest.name)
+    bundled = benchmark_runtime.load_subject(
+        bundled_wheel,
+        expected_receipt_sha256=record['sha256'],
+    )
+    assert bundled['source'] == subject['source']
+    assert bundled['wheels'] == subject['wheels']
 
 
 @pytest.mark.parametrize('damage', ['missing', 'mutated'])

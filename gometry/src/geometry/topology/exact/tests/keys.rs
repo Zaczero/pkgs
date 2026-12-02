@@ -166,7 +166,7 @@ fn stored_vertex_identity_matches_exact_geographic_quotient(
         .map(|point| {
             crate::geometry::VertexKey::new(
                 Point::new_raw_xy(point.x, point.y),
-                crate::geometry::TopologyDomain::Geographic(frame),
+                crate::geometry::TopologyDomain::Chart(frame),
             )
         })
         .collect::<Vec<_>>();
@@ -206,8 +206,8 @@ fn distinct_chart_ports_at_a_pole_share_one_quotient_node() {
     )
     .unwrap();
     assert_ne!(first_port, second_port);
-    assert_eq!(chart.ports[first_port.0 as usize].node, north_pole.id);
-    assert_eq!(chart.ports[second_port.0 as usize].node, north_pole.id);
+    assert_eq!(chart.port(first_port).node, north_pole.id);
+    assert_eq!(chart.port(second_port).node, north_pole.id);
     let incident_sources = chart
         .atoms
         .iter()

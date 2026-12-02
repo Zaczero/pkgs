@@ -1,3 +1,4 @@
+use crate::geometry::OffsetMode;
 use crate::py::arrow::ArrowEncoding;
 use crate::py::cells::CellRule;
 use crate::py::support::{
@@ -11,6 +12,7 @@ crate::tokens::token_from_pyobject!(
     BufferCapStyle,
     BufferJoinStyle,
     BufferSide,
+    OffsetMode,
     RepairMethod,
     SimplifyMethod,
     SmoothMethod,
@@ -72,7 +74,7 @@ crate::tokens::token_from_pyobject!(
 /// Machine-readable token vocabularies for the stub-parity gate: every
 /// [`token_enum!`](crate::tokens::token_enum) surface as `(enum_name, public_alias,
 /// canonical_tokens)`, where the alias is the private `_types` `Literal` name
-/// (`None` for surfaces typed as plain `str`). Read straight from the
+/// (`None` where no named public alias exists). Read straight from the
 /// generated `TOKENS` tables so the stub `Literal`s cannot drift from the
 /// runtime parsers; the `pyo3stubs token-vocabulary` gate cross-checks this
 /// against `gometry._types` and the `token_enum!` declarations in the tree.
@@ -114,6 +116,7 @@ pub(crate) fn _token_vocabulary() -> Vec<(&'static str, Option<&'static str>, Ve
             Some("BufferSide"),
             BufferSide::TOKENS.to_vec(),
         ),
+        ("OffsetMode", None, OffsetMode::TOKENS.to_vec()),
         (
             "RepairMethod",
             Some("RepairMethod"),

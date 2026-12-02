@@ -6,12 +6,13 @@ use crate::geometry::publication::{
     geographic_line_pending_row,
 };
 use crate::geometry::storage::validity::union_many;
+use crate::py::metric::parse_metric;
 use crate::{
     Bound, DistanceUnit, GeometryInput, IntoPyObject as _, NavigationPath, Py, PyErr, PyGeometry,
-    PyResult, Python, classify_required, crs, exact_geometry_array,
-    fixed_geometry_array_nearest_points_admitted, fixed_geometry_array_shortest_line_geodesic,
-    metric_nearest_points_resolved, metric_shortest_line_resolved, nearest_point_columns_masked,
-    pyfunction, resolve_metric, validate_dwithin_distance, validate_dwithin_distance_arg,
+    PyResult, Python, classify_required, exact_geometry_array,
+    fixed_geometry_array_nearest_points_admitted, metric_nearest_points_resolved,
+    metric_shortest_line_resolved, nearest_point_columns_masked, pyfunction,
+    validate_dwithin_distance, validate_dwithin_distance_arg,
 };
 
 fn shortest_line_array_output(
@@ -31,10 +32,110 @@ fn shortest_line_array_output(
     )?;
     match ctx.domain {
         crate::geometry::TopologyDomain::Cartesian => Ok(GeometryOutput::Shape(output)),
-        crate::geometry::TopologyDomain::Geographic(_) => Ok(GeometryOutput::Pending(
+        crate::geometry::TopologyDomain::Chart(_)
+        | crate::geometry::TopologyDomain::Spherical(_) => Ok(GeometryOutput::Pending(
             geographic_line_pending_row(output, ctx.lane.row(), "shortest_line")?,
         )),
     }
+}
+
+/// Resolve one output Space for the present pairs of a geometry-valued result.
+fn shortest_line_admission<'a>(
+    admission: &crate::dispatch::RelationshipAdmission<'a>,
+) -> crate::error::Result<crate::dispatch::BinaryAdmission<'a>> {
+    use crate::array::ArrayRow;
+    use crate::geometry::space::ModelConstraint;
+    use crate::geometry::storage::ShapeRow;
+
+    let operation = crate::dispatch::MetricOp::ShortestLine.name();
+    if admission.uniform_domain().is_some() {
+        let (frame, domain) = admission.absent_interpretation(operation)?;
+        return Ok(crate::dispatch::BinaryAdmission {
+            left: admission.left,
+            right: admission.right,
+            frame: frame.clone(),
+            domain,
+        });
+    }
+    let mut selected: Option<(&crate::Space, crate::geometry::TopologyDomain)> = None;
+    let mut saw_neutral_pair = false;
+    let mut record = |left: ShapeRow<'_>, right: ShapeRow<'_>| -> crate::error::Result<()> {
+        if matches!(left.model_constraint(), ModelConstraint::Points)
+            && matches!(right.model_constraint(), ModelConstraint::Points)
+        {
+            saw_neutral_pair = true;
+            return Ok(());
+        }
+        let (space, domain) = admission.interpretation(left, right, operation)?;
+        if let Some((previous, _)) = selected {
+            if previous.model() != space.model() {
+                return Err(crate::geometry::GeometryErrorKind::Invalid(
+                    "shortest_line array rows require one output Space".into(),
+                )
+                .into());
+            }
+        } else {
+            selected = Some((space, domain));
+        }
+        Ok(())
+    };
+    match (admission.left, admission.right) {
+        (GeometryInput::One(left), GeometryInput::One(right)) => {
+            record(
+                ShapeRow::from(left.shape.shape()),
+                ShapeRow::from(right.shape.shape()),
+            )?;
+        },
+        (GeometryInput::One(fixed), GeometryInput::Many(array)) => {
+            let rows = array.row_operation();
+            for row in rows.rows_with_missing(|| ()) {
+                if let ArrayRow::Present(row) = row {
+                    record(ShapeRow::from(fixed.shape.shape()), row.row())?;
+                }
+            }
+        },
+        (GeometryInput::Many(array), GeometryInput::One(fixed)) => {
+            let rows = array.row_operation();
+            for row in rows.rows_with_missing(|| ()) {
+                if let ArrayRow::Present(row) = row {
+                    record(row.row(), ShapeRow::from(fixed.shape.shape()))?;
+                }
+            }
+        },
+        (GeometryInput::Many(left), GeometryInput::Many(right)) => {
+            let left_rows = left.row_operation();
+            let right_rows = right.row_operation();
+            for (left, right) in left_rows
+                .rows_with_missing(|| ())
+                .zip(right_rows.rows_with_missing(|| ()))
+            {
+                if let (ArrayRow::Present(left), ArrayRow::Present(right)) = (left, right) {
+                    record(left.row(), right.row())?;
+                }
+            }
+        },
+    }
+    let (frame, domain) = if let Some(selected) = selected {
+        selected
+    } else {
+        if saw_neutral_pair
+            || (matches!(admission.left.model_constraint(), ModelConstraint::Points)
+                && matches!(admission.right.model_constraint(), ModelConstraint::Points))
+        {
+            return Err(crate::geometry::GeometryErrorKind::Invalid(
+                "shortest_line point-only inputs require one output Space; align their Spaces first"
+                    .into(),
+            )
+            .into());
+        }
+        admission.absent_interpretation(operation)?
+    };
+    Ok(crate::dispatch::BinaryAdmission {
+        left: admission.left,
+        right: admission.right,
+        frame: frame.clone(),
+        domain,
+    })
 }
 
 /// Return the shortest connecting line between two geometries (CRS-aware).
@@ -44,21 +145,10 @@ fn shortest_line_array_output(
 /// only points, and the witness is the closest approach, so an endpoint may
 /// land on an edge interior rather than a vertex.
 ///
-/// On a geographic CRS,
-/// point-to-point separation uses ellipsoidal geodesics. Shape edges are
-/// straight in the CRS-native periodic longitude/latitude chart: admitted
-/// ordinary edges use their shortest periodic step, while an explicitly stored
-/// full-period circle edge retains its full turn. See the [geographic
-/// topology guide's polar-ring and full-turn-edge rules](../guide/geographic.md#polar-rings-and-full-turn-edges).
-/// Filled polygon interiors participate.
-///
-/// The returned line follows the chart-edge model. With the CRS-aware
-/// geographic metric, its ellipsoidal length is no shorter than the witness
-/// separation in exact geometry, subject to binary64 rounding. If
-/// ``unit='planar'`` overrides the metric, measure the line with the same
-/// ``unit`` when comparing lengths. Publication may add vertices to preserve
-/// the computed chart edge; do not assume the line always stores exactly two
-/// coordinates.
+/// The input Space defines source curves and the selected metric measures them.
+/// Geographic results approximate the shortest physical connector in that
+/// Space's curve model; refinement can add intermediate vertices. A planar
+/// geographic connector must fit the inputs' retained longitude branch.
 ///
 /// An empty operand yields
 /// ``LINESTRING EMPTY`` (the output-type sentinel, like
@@ -72,6 +162,9 @@ fn shortest_line_array_output(
 ///     Scalar and sequence operands broadcast pairwise; sequences must have
 ///     equal length and compatible CRS/epoch frames.
 #[doc = unit_parameter_doc!()]
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface. Cartesian requires Planar Space; Sphere requires a
+///     geographic CRS. The default follows the CRS.
 ///
 /// Returns
 /// -------
@@ -103,32 +196,34 @@ fn shortest_line_array_output(
 /// >>> gm.shortest_line(a, b).to_wkt()
 /// 'LINESTRING (2 1, 4 1)'
 #[pyfunction]
-#[pyo3(signature = (left, right, *, unit = None))]
+#[pyo3(signature = (left, right, *, unit = None, metric = None))]
 pub(crate) fn shortest_line(
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     Python::attach(|py| {
         let operation = crate::dispatch::MetricOp::ShortestLine;
         let left = crate::normalize_geometry_batch(py, left)?;
         let right = crate::normalize_geometry_batch(py, right)?;
-        let admission = crate::dispatch::admit_binary(&left, &right, operation.name())?;
-        let model = resolve_metric(admission.frame.crs_str(), unit, operation)?;
+        let relationship = crate::dispatch::admit_relationship(&left, &right, operation.name())?;
+        let admission = shortest_line_admission(&relationship)?;
+        let model = crate::broadcast::resolve_selected_metric_at(
+            &admission.frame,
+            parse_metric(metric)?,
+            unit,
+            operation,
+            None,
+        )?;
         match (admission.left, admission.right) {
-            (GeometryInput::One(geometry), GeometryInput::Many(array)) => {
-                if let crs::MetricModel::Geodesic { crs, state, .. } = &model {
-                    let result = fixed_geometry_array_shortest_line_geodesic(
-                        py, geometry, array, true, crs, state,
-                    )?;
-                    return Ok(result.into_pyobject(py)?.unbind().into());
-                }
+            (GeometryInput::One(_), GeometryInput::Many(_)) => {
                 let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
                 crate::dispatch::dispatch_binary_geometry_admitted_with_resolver(
                     py,
                     &admission,
                     crate::dispatch::MetricResolver::GeographicCarry,
-                    true,
+                    false,
                     false,
                     move |left, right, ctx| {
                         ctx.with_source_arc_context(|source_context| {
@@ -137,19 +232,13 @@ pub(crate) fn shortest_line(
                     },
                 )
             },
-            (GeometryInput::Many(array), GeometryInput::One(geometry)) => {
-                if let crs::MetricModel::Geodesic { crs, state, .. } = &model {
-                    let result = fixed_geometry_array_shortest_line_geodesic(
-                        py, geometry, array, false, crs, state,
-                    )?;
-                    return Ok(result.into_pyobject(py)?.unbind().into());
-                }
+            (GeometryInput::Many(_), GeometryInput::One(_)) => {
                 let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
                 crate::dispatch::dispatch_binary_geometry_admitted_with_resolver(
                     py,
                     &admission,
                     crate::dispatch::MetricResolver::GeographicCarry,
-                    true,
+                    false,
                     false,
                     move |left, right, ctx| {
                         ctx.with_source_arc_context(|source_context| {
@@ -202,7 +291,7 @@ pub(crate) fn shortest_line(
                     py,
                     &admission,
                     crate::dispatch::MetricResolver::GeographicCarry,
-                    true,
+                    false,
                     matches!(&resolved, crate::crs::ResolvedMetric::Geodesic(_)),
                     move |left, right, ctx| {
                         ctx.with_source_arc_context(|source_context| {
@@ -217,13 +306,10 @@ pub(crate) fn shortest_line(
 
 /// Compute the minimum distance between ``left`` and ``right``.
 ///
-/// CRS-aware: geodesic meters on a geographic CRS, native linear units on a
-/// projected CRS, raw coordinate units when CRS-free. On a geographic CRS,
-/// point-to-point distances use ellipsoidal geodesics, and shape edges are
-/// straight in the CRS's longitude/latitude chart with short-way longitude
-/// across the antimeridian. Filled polygon interiors participate. For two
-/// points, ``path='rhumb'`` measures the constant-bearing route in meters on a
-/// geographic CRS.
+/// The input Space defines shape edges, and the selected metric measures them.
+/// Geographic point-to-point distances use geodesics on the selected surface;
+/// filled polygon interiors participate. For two points, ``path='rhumb'``
+/// measures the constant-bearing route in meters on a geographic surface.
 ///
 /// Parameters
 /// ----------
@@ -234,6 +320,9 @@ pub(crate) fn shortest_line(
 ///     Route for point operands. Omit for geodesic distance; rhumb distance
 ///     requires ``path='rhumb'`` and a geographic CRS and uses meters.
 #[doc = unit_parameter_doc!()]
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface. Cartesian requires a Planar Space; Sphere requires
+///     a geographic CRS. Rhumb distance requires a geographic surface.
 ///
 /// Returns
 /// -------
@@ -243,15 +332,15 @@ pub(crate) fn shortest_line(
 /// Raises
 /// ------
 /// CRSError
-///     If the CRS lacks linear axis units for a metric result, or if
-///     ``path='rhumb'`` is used without a geographic CRS.
+///     If the CRS lacks linear axis units for a metric result, or ``path='rhumb'``
+///     is used without a geographic CRS.
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// GeometryTypeError
 ///     If ``path='rhumb'`` is used with non-point operands.
 /// GeometryError
-///     If ``unit='meters'`` is requested for a CRS-free geometry or a unit
-///     override is supplied with ``path='rhumb'``.
+///     If ``unit='meters'`` is requested for a CRS-free geometry, or the
+///     selected metric is incompatible with the input Space or path.
 ///
 /// See Also
 /// --------
@@ -266,13 +355,13 @@ pub(crate) fn shortest_line(
 /// >>> import gometry as gm
 /// >>> gm.distance(gm.Point(0, 0), gm.Point(3, 4))
 /// 5.0
-/// >>> a, b = gm.Point(13.0, 52.0, crs=4326), gm.Point(13.1, 52.0, crs=4326)
+/// >>> a, b = gm.Point(13.0, 52.0, space=gm.Space(crs=4326)), gm.Point(13.1, 52.0, space=gm.Space(crs=4326))
 /// >>> round(gm.distance(a, b))  # meters
 /// 6868
 #[pyfunction]
 #[pyo3(
-    signature = (left, right, *, path = NavigationPath::Geodesic, unit = None),
-    text_signature = "(left, right, *, path='geodesic', unit=None)"
+    signature = (left, right, *, path = NavigationPath::Geodesic, unit = None, metric = None),
+    text_signature = "(left, right, *, path='geodesic', unit=None, metric=None)"
 )]
 pub(crate) fn distance(
     py: Python<'_>,
@@ -280,10 +369,14 @@ pub(crate) fn distance(
     right: &Bound<'_, PyAny>,
     path: NavigationPath,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let selection = parse_metric(metric)?;
     match path {
-        NavigationPath::Geodesic => crate::dispatch::dispatch_distance(py, left, right, unit),
-        NavigationPath::Rhumb => crate::measures::distance_rhumb(py, left, right, unit),
+        NavigationPath::Geodesic => {
+            crate::dispatch::dispatch_distance(py, left, right, unit, selection)
+        },
+        NavigationPath::Rhumb => crate::measures::distance_rhumb(py, left, right, unit, selection),
     }
 }
 
@@ -347,12 +440,10 @@ pub(crate) fn distance_3d(
 /// Compute the continuous Hausdorff (set-to-set) distance between ``left``
 /// and ``right``.
 ///
-/// CRS-aware: geodesic meters on a geographic CRS, native linear units on a
-/// projected CRS, raw coordinate units when CRS-free. Geographic Hausdorff
-/// ranges continuously over straight chart edges and supports point and
-/// linework operands only; filled polygon interiors require ``unit='planar'``
-/// or a projected CRS. Planar results use a certified relative bound by
-/// default or a caller-supplied absolute bound.
+/// Compare complete selected support, including point, curve, filled-area,
+/// collection and nonempty Full support. The source Space retains its literal
+/// Planar paths, Chart branches or minor spherical arcs; the measuring surface
+/// supplies distances without replacing those curves.
 ///
 /// Planar polygons are filled sets, including their interiors. For example,
 /// a square ``[-2, 2] by [-2, 2]`` and the same square with a diamond hole at
@@ -366,11 +457,16 @@ pub(crate) fn distance_3d(
 ///     Scalar and sequence operands broadcast pairwise; sequences must have
 ///     equal length and compatible CRS/epoch frames.
 /// max_error : float, optional
-///     Positive finite scalar absolute error bound in final result units.
-///     Planar results default to a certified relative error of at most
-///     ``1e-9``. Omit it for geographic Hausdorff, which uses a fixed
-///     radius-scaled algorithmic gap rather than a caller-requested bound.
+///     Nonnegative finite scalar absolute accuracy target in final result units.
+///     Physical measurements use a separation-aware automatic target when
+///     omitted. Zero requests the highest useful accuracy at the numerical and
+///     work limits; an unmet physical target alone does not invalidate a useful
+///     estimate. Cartesian results default to a certified relative error of at
+///     most ``1e-9``; zero requests binary64 relative resolution.
 #[doc = unit_parameter_doc!()]
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface. Cartesian requires Planar Space; Sphere requires a
+///     geographic CRS. The default follows the CRS.
 ///
 /// Returns
 /// -------
@@ -378,21 +474,20 @@ pub(crate) fn distance_3d(
 ///     One result per input pair. A planar result is zero exactly when the
 ///     operands have equal closed support; unequal positive distances remain
 ///     positive even when smaller than the effective error bound. An empty
-///     operand yields ``inf``, as in ``distance``.
+///     operand yields ``inf``, including two empty operands. Missing array rows
+///     yield ``nan``. Full is nonempty and participates in physical measurements.
 ///
 /// Raises
 /// ------
 /// CRSError
-///     If the CRS lacks linear axis units for a metric result, or a geographic
-///     operand includes a filled polygon interior, or the geographic source
-///     frontier cannot close its numerical gap before binary64 parameter
-///     refinement stops.
+///     If the CRS or selected measuring surface is outside its supported
+///     physical numerical domain.
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// GeometryError
-///     If ``max_error`` is not a positive finite scalar or is supplied for a
-///     geodesic result; if ``unit='meters'`` is requested for a CRS-free
-///     geometry; or if a finite planar result cannot be certified within
+///     If ``max_error`` is not a nonnegative finite scalar; if physical units
+///     are requested without a compatible CRS; or if a finite Cartesian result
+///     cannot be certified within
 ///     representable output and the available generated-work or memory
 ///     resources.
 ///
@@ -412,32 +507,47 @@ pub(crate) fn distance_3d(
 /// >>> abs(gm.hausdorff_distance(a, b, max_error=1e-12) - 3.0) <= 1e-12
 /// True
 #[pyfunction]
-#[pyo3(signature = (left, right, *, max_error = None, unit = None))]
+#[pyo3(signature = (left, right, *, max_error = None, unit = None, metric = None))]
 pub(crate) fn hausdorff_distance(
     py: Python<'_>,
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
     max_error: Option<&Bound<'_, PyAny>>,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    crate::dispatch::dispatch_hausdorff_distance(py, left, right, max_error, unit)
+    crate::dispatch::dispatch_hausdorff_distance(
+        py,
+        left,
+        right,
+        max_error,
+        unit,
+        parse_metric(metric)?,
+    )
 }
 
 /// Discrete Fréchet distance between two linestrings.
 ///
-/// Measured for the CRS like ``distance``: geodesic meters on a geographic
-/// CRS, native linear units on a projected CRS, raw coordinate units when CRS-free.
+/// Measures XY vertex pairs on the selected surface. ``densify`` subdivides
+/// source curves defined by the input ``Space`` before those distances are
+/// evaluated. Geographic source stationing uses the original CRS ellipsoid;
+/// a selected Sphere changes only the distances between sampled XY vertices.
+/// Empty line operands give infinity, and missing array pairs give NaN.
 ///
 /// Parameters
 /// ----------
 /// left, right : Geometry, GeometryArray, or iterable of Geometry or None
 ///     The line operands; scalar and sequence inputs broadcast pairwise.
-/// densify : float, optional
-///     Subdivide every segment into pieces no longer than this
-///     fraction of its length (in ``(0, 1]``) before measuring,
-///     tightening the discrete vertex metric toward the continuous
-///     one. Omitted measures vertices only.
+/// densify : float or array_like, optional
+///     Subdivide source segments by this fraction (in ``(0, 1]``) before
+///     measuring. Arrays may provide one fraction per pair. The source
+///     parameterization comes from the input ``Space``; the selected metric
+///     measures the resulting XY vertex pairs. Omitted measures input
+///     vertices only.
 #[doc = unit_parameter_doc!()]
+/// metric : None, "cartesian", or Sphere, optional
+///     Surface for XY vertex-pair distances. Cartesian requires Planar Space;
+///     Sphere requires a geographic CRS. The default follows the CRS.
 ///
 /// Returns
 /// -------
@@ -450,10 +560,15 @@ pub(crate) fn hausdorff_distance(
 ///     If ``densify`` is outside ``(0, 1]``.
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
-/// InvalidGeometryError
-///     If the linework is empty.
+/// CRSError
+///     If the selected physical surface is unsupported by the CRS.
+/// ResourceLimitError
+///     If densification exceeds the generated pairwise-work budget.
 /// GeometryTypeError
 ///     If either geometry is not a single line.
+/// InvalidGeometryError
+///     If geographic measurement encounters a latitude outside the source CRS's
+///     pole limits.
 ///
 /// See Also
 /// --------
@@ -471,35 +586,36 @@ pub(crate) fn hausdorff_distance(
 /// >>> gm.frechet_distance(a, b)
 /// 1.0
 #[pyfunction]
-#[pyo3(signature = (left, right, *, densify = None, unit = None))]
+#[pyo3(signature = (left, right, *, densify = None, unit = None, metric = None))]
 pub(crate) fn frechet_distance(
     py: Python<'_>,
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
     densify: Option<&Bound<'_, PyAny>>,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    crate::dispatch::dispatch_frechet_distance(py, left, right, densify, unit)
+    crate::dispatch::dispatch_frechet_distance(
+        py,
+        left,
+        right,
+        densify,
+        unit,
+        parse_metric(metric)?,
+    )
 }
 
 /// Return the closest pair of points between two geometries.
 ///
-/// Realizes the same minimizer as ``distance``: point-to-point distance is
-/// geodesic on a geographic CRS, planar on a projected one, and in coordinate
-/// space when CRS-free. Geographic shape edges are straight in the CRS's
-/// longitude/latitude chart, using short-way longitude across the antimeridian;
-/// filled polygon interiors participate. Planar and projected metrics accept
-/// any geometry pair, not only points (the witness on a polygon/line may be an
-/// edge-interior point). The connecting line is ``shortest_line``.
+/// The input Space defines source curves, and the selected metric measures
+/// them. Filled polygon interiors participate. A witness can lie inside an
+/// edge; the connecting line is ``shortest_line``.
 ///
 /// An empty operand yields
 /// ``(POINT EMPTY, POINT EMPTY)``, and the pair is dropped to the operands'
 /// common axes so it matches ``shortest_line``'s endpoints exactly.
 ///
-/// Equal-distance witnesses prefer an interior projection over a point or
-/// endpoint, then source order. Geographic metrics apply this order only to
-/// equal evaluated backend distances; analytic branches retain their available
-/// candidate. This does not assert an exact geodesic minimum.
+/// Witness coordinates are numerical approximations to points on the inputs.
 ///
 /// Parameters
 /// ----------
@@ -508,6 +624,9 @@ pub(crate) fn frechet_distance(
 ///     equal length and compatible CRS/epoch frames. Unpack order is point on
 ///     ``left``, then on ``right``.
 #[doc = unit_parameter_doc!()]
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface. Cartesian requires Planar Space; Sphere requires a
+///     geographic CRS. The default follows the CRS.
 ///
 /// Returns
 /// -------
@@ -537,27 +656,42 @@ pub(crate) fn frechet_distance(
 /// >>> (a.to_wkt(), b.to_wkt())
 /// ('POINT (1 0.5)', 'POINT (3 0.5)')
 #[pyfunction]
-#[pyo3(signature = (left, right, *, unit = None))]
+#[pyo3(signature = (left, right, *, unit = None, metric = None))]
 pub(crate) fn nearest_points(
     py: Python<'_>,
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let left = crate::normalize_geometry_batch(py, left)?;
     let right = crate::normalize_geometry_batch(py, right)?;
-    let admission = crate::dispatch::admit_binary(
+    let admission = crate::dispatch::admit_relationship(
         &left,
         &right,
         crate::dispatch::MetricOp::NearestPoints.name(),
     )?;
-    let model = resolve_metric(
-        admission.frame.crs_str(),
+    let model_frame = if admission.left.space().crs_ref().is_some() {
+        admission.left.space()
+    } else {
+        admission.right.space()
+    };
+    let model = crate::broadcast::resolve_selected_metric_at(
+        model_frame,
+        parse_metric(metric)?,
         unit,
         crate::dispatch::MetricOp::NearestPoints,
+        admission.state.as_deref(),
     )?;
     match (admission.left, admission.right) {
         (GeometryInput::One(left), GeometryInput::One(right)) => {
+            let (source_frame, domain) = admission
+                .interpretation(
+                    crate::geometry::storage::ShapeRow::from(left.shape.shape()),
+                    crate::geometry::storage::ShapeRow::from(right.shape.shape()),
+                    crate::dispatch::MetricOp::NearestPoints.name(),
+                )
+                .map_err(PyErr::from)?;
             let common = crate::geometry::common_axes(left.shape.shape(), right.shape.shape());
             let left_plan = left.prepared_plan();
             let right_plan = right.prepared_plan();
@@ -565,8 +699,7 @@ pub(crate) fn nearest_points(
             let right_cache = right.frame_cache();
             let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
             let pair = if common.has_z() || common.has_m() {
-                let source_frame = admission.frame.clone();
-                let domain = admission.domain;
+                let source_frame = source_frame.clone();
                 py.detach(move || {
                     crate::broadcast::with_source_arc_context(
                         &resolved,
@@ -579,6 +712,7 @@ pub(crate) fn nearest_points(
                                 &left_cache,
                                 &right_plan,
                                 &right_cache,
+                                domain,
                                 Some(source_context),
                             )
                         },
@@ -592,13 +726,14 @@ pub(crate) fn nearest_points(
                         &left_cache,
                         &right_plan,
                         &right_cache,
+                        domain,
                         None,
                     )
                 })?
             };
             let (left_shape, right_shape) =
                 crate::geometry::nearest_point_pair(pair.as_ref(), common);
-            let (left_shape, right_shape) = if admission.domain.is_geographic() {
+            let (left_shape, right_shape) = if domain.is_geographic() {
                 (
                     finish_geographic_nearest_point(left_shape, left.frame.clone())
                         .map_err(PyErr::from)?,
@@ -620,101 +755,104 @@ pub(crate) fn nearest_points(
         },
         (GeometryInput::One(fixed), GeometryInput::Many(array)) => {
             fixed_geometry_array_nearest_points_admitted(
-                py,
-                fixed,
-                array,
-                true,
-                model,
-                admission.domain,
+                py, fixed, array, true, &model, &admission,
             )?
             .into_py_any(py)
         },
         (GeometryInput::Many(array), GeometryInput::One(fixed)) => {
             fixed_geometry_array_nearest_points_admitted(
-                py,
-                fixed,
-                array,
-                false,
-                model,
-                admission.domain,
+                py, fixed, array, false, &model, &admission,
             )?
             .into_py_any(py)
         },
         (GeometryInput::Many(left), GeometryInput::Many(right)) => {
             let missing = union_many([left.missing(), right.missing()]);
+            let left_space = left.frame.clone();
+            let right_space = right.frame.clone();
             let left = left.clone();
             let right = right.clone();
             let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
-            let source_frame = admission.frame.clone();
-            let domain = admission.domain;
+            let publication_domain =
+                crate::geometry::topology_domain_at(model_frame, admission.state.as_deref())?;
             let pairs = py
                 .detach(move || {
-                    crate::broadcast::with_source_arc_context(
-                        &resolved,
-                        &source_frame,
-                        domain,
-                        |source_context| {
-                            let mut left_rows = left.row_operation();
-                            let mut right_rows = right.row_operation();
-                            let pairs = left_rows
-                                .rows_with_missing(|| {
-                                    (
-                                        None::<(crate::geometry::Point, crate::geometry::Point)>,
-                                        crate::geometry::CoordinateAxes::XY,
-                                    )
-                                })
-                                .zip(right_rows.rows_with_missing(|| {
-                                    (
-                                        None::<(crate::geometry::Point, crate::geometry::Point)>,
-                                        crate::geometry::CoordinateAxes::XY,
-                                    )
-                                }))
-                                .map(|(left, right)| {
-                                    let (
-                                        crate::array::ArrayRow::Present(left),
-                                        crate::array::ArrayRow::Present(right),
-                                    ) = (left, right)
-                                    else {
-                                        return Ok((None, crate::geometry::CoordinateAxes::XY));
-                                    };
-                                    let row = left.logical();
-                                    let left = left_rows.prepared(left)?;
-                                    let right = right_rows.prepared(right)?;
-                                    let left_cache = left_rows.frame_cache(row);
-                                    let right_cache = right_rows.frame_cache(row);
-                                    let common =
-                                        crate::geometry::common_axes(left.shape(), right.shape());
-                                    metric_nearest_points_resolved(
-                                        &resolved,
-                                        &left,
-                                        &left_cache,
-                                        &right,
-                                        &right_cache,
-                                        (common.has_z() || common.has_m())
-                                            .then_some(source_context),
-                                    )
-                                    .map(|pair| (pair, common))
-                                });
-                            nearest_point_columns_masked(pairs, missing.as_ref(), domain)
-                        },
-                    )
+                    let mut left_rows = left.row_operation();
+                    let mut right_rows = right.row_operation();
+                    let pairs = left_rows
+                        .rows_with_missing(|| {
+                            (
+                                None::<(crate::geometry::Point, crate::geometry::Point)>,
+                                crate::geometry::CoordinateAxes::XY,
+                            )
+                        })
+                        .zip(right_rows.rows_with_missing(|| {
+                            (
+                                None::<(crate::geometry::Point, crate::geometry::Point)>,
+                                crate::geometry::CoordinateAxes::XY,
+                            )
+                        }))
+                        .map(|(left, right)| {
+                            let (
+                                crate::array::ArrayRow::Present(left),
+                                crate::array::ArrayRow::Present(right),
+                            ) = (left, right)
+                            else {
+                                return Ok((None, crate::geometry::CoordinateAxes::XY));
+                            };
+                            let row = left.logical();
+                            let (source_frame, domain) = admission.interpretation(
+                                left.row(),
+                                right.row(),
+                                crate::dispatch::MetricOp::NearestPoints.name(),
+                            )?;
+                            let left = left_rows.prepared(left)?;
+                            let right = right_rows.prepared(right)?;
+                            let left_cache = left_rows.frame_cache(row);
+                            let right_cache = right_rows.frame_cache(row);
+                            let common = crate::geometry::common_axes(left.shape(), right.shape());
+                            if common.has_z() || common.has_m() {
+                                crate::broadcast::with_source_arc_context(
+                                    &resolved,
+                                    source_frame,
+                                    domain,
+                                    |context| {
+                                        metric_nearest_points_resolved(
+                                            &resolved,
+                                            &left,
+                                            &left_cache,
+                                            &right,
+                                            &right_cache,
+                                            domain,
+                                            Some(context),
+                                        )
+                                    },
+                                )
+                            } else {
+                                metric_nearest_points_resolved(
+                                    &resolved,
+                                    &left,
+                                    &left_cache,
+                                    &right,
+                                    &right_cache,
+                                    domain,
+                                    None,
+                                )
+                            }
+                            .map(|pair| (pair, common))
+                        });
+                    nearest_point_columns_masked(pairs, missing.as_ref(), publication_domain)
                 })
                 .map_err(crate::broadcast::rows_err)?;
-            (
-                pairs.0.finish(admission.frame.clone())?,
-                pairs.1.finish(admission.frame)?,
-            )
-                .into_py_any(py)
+            (pairs.0.finish(left_space)?, pairs.1.finish(right_space)?).into_py_any(py)
         },
     }
 }
 
 /// Test whether ``left`` and ``right`` are within ``distance`` of each other.
 ///
-/// On a geographic CRS, point-to-point distances use ellipsoidal geodesics, and
-/// shape edges are straight in the CRS's longitude/latitude chart with
-/// short-way longitude across the antimeridian. Filled polygon interiors
-/// participate.
+/// The input Space defines shape edges, and the selected metric measures them.
+/// Geographic point distances use geodesics on the selected surface; filled
+/// polygon interiors participate.
 ///
 /// Parameters
 /// ----------
@@ -728,6 +866,9 @@ pub(crate) fn nearest_points(
 ///     applies to every pair; with an array operand, an iterable supplies one
 ///     threshold per result row. Positive infinity is accepted.
 #[doc = unit_parameter_doc!()]
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface. Cartesian requires a Planar Space; Sphere requires
+///     a geographic CRS. The default follows the CRS.
 ///
 /// Returns
 /// -------
@@ -763,18 +904,20 @@ pub(crate) fn nearest_points(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> a, b = gm.Point(13.0, 52.0, crs=4326), gm.Point(13.1, 52.0, crs=4326)
+/// >>> a, b = gm.Point(13.0, 52.0, space=gm.Space(crs=4326)), gm.Point(13.1, 52.0, space=gm.Space(crs=4326))
 /// >>> gm.dwithin(a, b, 7000)
 /// True
 #[pyfunction]
-#[pyo3(signature = (left, right, distance, *, unit = None))]
+#[pyo3(signature = (left, right, distance, *, unit = None, metric = None))]
 pub(crate) fn dwithin(
     py: Python<'_>,
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
     distance: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let selection = parse_metric(metric)?;
     let left = crate::normalize_geometry_batch(py, left)?;
     let right = crate::normalize_geometry_batch(py, right)?;
     let left_array = exact_geometry_array(&left);
@@ -789,38 +932,33 @@ pub(crate) fn dwithin(
         let distance = validate_dwithin_distance_arg(distance)?;
         let left_input = classify_required(&left)?;
         let right_input = classify_required(&right)?;
-        let admission = crate::dispatch::admit_binary_inputs(left_input, right_input, "dwithin")?;
-        return crate::dispatch::dispatch_dwithin_admitted(py, &admission, distance, unit);
+        let admission =
+            crate::dispatch::RelationshipAdmission::new(left_input, right_input, "dwithin")?;
+        return crate::dispatch::dispatch_dwithin_admitted(
+            py, &admission, distance, unit, selection,
+        );
     };
     let distance = crate::F64Param::parse_raw(distance, "distance", len)?;
     distance.try_validate(|value| validate_dwithin_distance(value).map(|_| ()))?;
     let left_input = classify_required(&left)?;
     let right_input = classify_required(&right)?;
-    let admission = crate::dispatch::admit_binary_inputs(left_input, right_input, "dwithin")?;
+    let admission =
+        crate::dispatch::RelationshipAdmission::new(left_input, right_input, "dwithin")?;
     let Some(scalar) = distance.as_scalar() else {
-        // `dwithin` is symmetric, so route the ARRAY operand as the primary and
-        // the other operand (scalar or array) as the broadcast partner.
-        return match (admission.left, admission.right) {
-            (GeometryInput::Many(array), other) | (other, GeometryInput::Many(array)) => {
-                crate::broadcast::array_crs_dwithin_per_element(
-                    py,
-                    array,
-                    other,
-                    &admission.frame,
-                    &distance,
-                    crate::dispatch::MetricOp::Dwithin,
-                    unit,
-                )
-            },
-            (GeometryInput::One(_), GeometryInput::One(_)) => {
-                unreachable!("the length came from an array operand")
-            },
-        };
+        return crate::broadcast::array_crs_dwithin_per_element(
+            py,
+            &admission,
+            &distance,
+            crate::dispatch::MetricOp::Dwithin,
+            unit,
+            selection,
+        );
     };
     crate::dispatch::dispatch_dwithin_admitted(
         py,
         &admission,
         validate_dwithin_distance(scalar)?,
         unit,
+        selection,
     )
 }

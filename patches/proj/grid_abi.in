@@ -1,0 +1,292 @@
+// One declaration source for private executor-view data and scalar-wrapper IDs.
+grid_abi! {
+    scalar_wrapper_kinds {
+        UNPROVIDED = 0,
+        IDENTITY = 1,
+        FORWARD_GUARD = 2,
+        INVERSE_GUARD = 3,
+        FINALIZE_PROJECTED = 4,
+        FINALIZE_CLASSIC = 5,
+        PREPARE_PROJECTED = 6,
+        PREPARE_CLASSIC = 7,
+    }
+    GometryProjDispatcherFallback {
+        kind: c_int,
+        candidate: c_int,
+    }
+    GometryProjInvocationContext {
+        coordinate_epoch: f64,
+        has_coordinate_epoch: c_int,
+        requires_input_time: c_int,
+    }
+    GometryProjSurfaceKernel {
+        kind: c_int,
+    }
+    GometryProjStageFrame {
+        semi_major: f64,
+        inverse_semi_major: f64,
+        eccentricity_squared: f64,
+        flattening: f64,
+        central_meridian: f64,
+        latitude_origin: f64,
+        prime_meridian: f64,
+        false_x: f64,
+        false_y: f64,
+        false_z: f64,
+        scale: f64,
+        to_metre: f64,
+        from_metre: f64,
+        vertical_to_metre: f64,
+        vertical_from_metre: f64,
+        identity_phase: [f64; 2],
+        has_identity_phase: c_int,
+        scalar_auxiliaries_complete: c_int,
+        // X/Y rule kinds for forward prepare/finalize, inverse prepare/finalize.
+        scalar_wrapper_kinds: [c_int; 8],
+    }
+    GometryProjStage {
+        stage: *const PJ,
+        method: *const c_char,
+        candidate: c_int,
+        depth: c_int,
+        event: c_int,
+        direction: c_int,
+        input_units: c_int,
+        output_units: c_int,
+        family: c_int,
+        // Actual requested-direction numerical callbacks, not dispatcher success.
+        has_directional_kernel: c_int,
+        frame: GometryProjStageFrame,
+        candidate_bounds: [f64; 8],
+        candidate_flags: c_int,
+        flags: c_int,
+    }
+    GometryProjStageSite {
+        stage: *const PJ,
+        method: *const c_char,
+        coordinate: PJ_COORD,
+        direction: c_int,
+        event: c_int,
+        error: c_int,
+        candidate: c_int,
+        phase: c_int,
+        iteration: c_int,
+        lanes: c_int,
+    }
+    GometryProjGridNode {
+        name: *const c_char,
+        type_: *const c_char,
+        depth: c_int,
+        ordinal: c_int,
+        parent: c_int,
+        width: c_int,
+        height: c_int,
+        geographic: c_int,
+        null_grid: c_int,
+        extent: [f64; 6],
+        longitude_period: f64,
+    }
+    GometryProjGridPhase {
+        activation: c_int,
+        lookup_frame: c_int,
+        offset: [f64; 2],
+        reference_input: c_int,
+        time_model: c_int,
+        time_parameters: [f64; 2],
+        time_known: c_int,
+    }
+    GometryProjAffine {
+        forward: [f64; 16],
+        reverse: [f64; 16],
+        offset: [f64; 4],
+    }
+    GometryProjAxis {
+        order: [u32; 4],
+        sign: [c_int; 4],
+    }
+    GometryProjUnits {
+        factor: [f64; 3],
+        quantum_in: [f64; 2],
+        quantum_out: [f64; 2],
+        mode: [c_int; 2],
+        time_in: *const c_char,
+        time_out: *const c_char,
+    }
+    GometryProjCoordinateSet {
+        active: [c_int; 4],
+        values: [f64; 4],
+    }
+    GometryProjHelmert {
+        translation: [f64; 3],
+        base_translation: [f64; 3],
+        translation_rate: [f64; 3],
+        rotation: [f64; 3],
+        base_rotation: [f64; 3],
+        rotation_rate: [f64; 3],
+        reference: [f64; 3],
+        matrix: [f64; 9],
+        scale: [f64; 3],
+        theta: [f64; 3],
+        epoch: f64,
+        observation_epoch: f64,
+        flags: c_int,
+    }
+    GometryProjMollweide {
+        coefficients: [f64; 3],
+        iterations: c_int,
+        tolerance: f64,
+    }
+    GometryProjLatitude {
+        kind: c_int,
+        scale: f64,
+        forward: [f64; 6],
+        inverse: [f64; 6],
+        eccentricity_squared: f64,
+        qp: f64,
+    }
+    GometryProjSterea {
+        gauss: [f64; 3],
+        center: [f64; 2],
+        radius: f64,
+    }
+    GometryProjMercator {
+        eccentricity: f64,
+        scale: f64,
+        semi_major: f64,
+        inverse_semi_major: f64,
+        false_y: f64,
+        to_metre: f64,
+        from_metre: f64,
+        skip_forward_finalize: c_int,
+        skip_inverse_prepare: c_int,
+        ellipsoidal: c_int,
+    }
+    GometryProjScalarUnit {
+        factor: f64,
+        quantum_in: f64,
+        quantum_out: f64,
+        mode: c_int,
+    }
+    GometryProjScalarWrapper {
+        kind: c_int,
+        first_scale: f64,
+        offset: f64,
+        last_scale: f64,
+    }
+    GometryProjAzimuthal {
+        latitude: GometryProjLatitude,
+        mode: c_int,
+        sin_center: f64,
+        cos_center: f64,
+        scale: [f64; 2],
+        threshold: f64,
+        polar_latitude: f64,
+        snap: f64,
+        radial_floor: f64,
+    }
+    GometryProjCylindrical {
+        latitude: GometryProjLatitude,
+        longitude_scale: f64,
+        latitude_origin: f64,
+        latitude_multiplier: f64,
+        latitude_divisor: f64,
+        latitude_mode: c_int,
+        inverse_tolerance: f64,
+        inverse_latitude_multiplier: f64,
+        inverse_longitude_multiplier: f64,
+    }
+    GometryProjEqualAreaCone {
+        latitude: GometryProjLatitude,
+        parameters: [f64; 4],
+        sine_multiplier: f64,
+        inverse_tolerance: f64,
+    }
+    GometryProjMeridionalCone {
+        latitude: GometryProjLatitude,
+        parameters: [f64; 3],
+        radius_parameters: [f64; 3],
+        radius_mode: c_int,
+    }
+    GometryProjPseudocylindrical {
+        scale: [f64; 2],
+        parameters: [f64; 3],
+        profile: c_int,
+    }
+    GometryProjOrthographic {
+        center: [f64; 2],
+        rotation: [f64; 2],
+        ellipse: [f64; 3],
+        eccentricity_squared: f64,
+        one_minus_eccentricity_squared: f64,
+        axis_ratio: f64,
+        scale: f64,
+        origin_latitude: f64,
+        tolerance: f64,
+        inverse_rounding: f64,
+        inverse_domain_tolerance: f64,
+        mode: c_int,
+        ellipsoidal: c_int,
+    }
+    GometryProjTrigPseudocylindrical {
+        scale: [f64; 2],
+        latitude_multiplier: f64,
+        inverse_limit: f64,
+        tangent: c_int,
+    }
+    GometryProjSinusoidal {
+        latitude: GometryProjLatitude,
+        parameters: [f64; 2],
+        scale: [f64; 2],
+        eccentricity_squared: f64,
+        loop_tolerance: f64,
+        pole_tolerance: f64,
+        asin_limit: f64,
+        latitude_frequency: f64,
+        iterations: c_int,
+        mode: c_int,
+    }
+    GometryProjKernel {
+        kind: c_int,
+        affine: GometryProjAffine,
+        axis: GometryProjAxis,
+        units: GometryProjUnits,
+        helmert: GometryProjHelmert,
+        radial: [f64; 3],
+        mollweide: GometryProjMollweide,
+        azimuthal: GometryProjAzimuthal,
+        cylindrical: GometryProjCylindrical,
+        equal_area_cone: GometryProjEqualAreaCone,
+        meridional_cone: GometryProjMeridionalCone,
+        pseudocylindrical: GometryProjPseudocylindrical,
+        orthographic: GometryProjOrthographic,
+        sterea: GometryProjSterea,
+        trig_pseudocylindrical: GometryProjTrigPseudocylindrical,
+        sinusoidal: GometryProjSinusoidal,
+        coordinate_set: GometryProjCoordinateSet,
+        mercator: GometryProjMercator,
+    }
+    GometryProjGridCell {
+        name: *const c_char,
+        type_: *const c_char,
+        reader: c_int,
+        extent: [f64; 6],
+        raster_size: [c_int; 2],
+        region: [f64; 4],
+        open_axes: c_int,
+        family: c_int,
+        interpolation: c_int,
+        geographic: c_int,
+        indices: [c_int; 4],
+        node_indices: [c_int; 18],
+        bands: [c_int; 3],
+        scale: [f64; 3],
+        offset: [f64; 3],
+        values: [f32; 27],
+        valid: u32,
+        status: c_int,
+        inverse_mode: c_int,
+        inverse_iterations: c_int,
+        inverse_tolerance: f64,
+        longitude_period: f64,
+    }
+}

@@ -8,6 +8,8 @@ use crate::broadcast::{
 use crate::crs::MetricModel;
 use crate::dispatch::kernels;
 use crate::dispatch::operation::{MetricOp, Operation};
+use crate::geometry::constructive::PlanarGrid;
+use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::{
     GeometryArrayStorage, PackedStorage, RowSelection, RowSelectionRef,
 };
@@ -67,11 +69,7 @@ pub(crate) enum PackedUnary {
     RemoveRepeatedPoints {
         tolerance: F64Param,
     },
-    SnapToGrid {
-        size: (f64, f64),
-        origin: (f64, f64),
-        repair: bool,
-    },
+    SnapToGrid(PlanarGrid),
     Force3d {
         z_fill: f64,
     },
@@ -186,12 +184,14 @@ pub(crate) fn try_unary_packed_bool(
     )
 }
 
-/// The packed boolean kernels, with the missing-row sentinel applied.
+/// Model-qualified packed boolean kernels, with the missing-row sentinel applied.
+///
+/// Declines when coordinate-plane topology cannot answer for the selected model.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "only packed boolean predicates are handled here; other operations continue to later dispatch"
 )]
-fn packed_bool_values(
+pub(crate) fn packed_bool_values(
     array: &PyGeometryArray,
     op: Operation,
 ) -> Option<crate::error::Result<Vec<bool>>> {
@@ -207,27 +207,42 @@ fn packed_bool_values(
     if matches!(
         op,
         Operation::IsRing | Operation::IsSimple | Operation::IsValid
-    ) && let TopologyDomain::Geographic(frame) = domain
-    {
-        let columns = array.packed_columns()?;
-        if !columns.faithful_geographic_predicates(frame) {
-            for row in array.row_operation().present_rows() {
-                let route = match row.row().with_shape(|shape| {
-                    crate::geographic::ScalarGeographicView::try_new(frame, shape)
-                        .ok()
-                        .map(crate::geometry::classify_geographic_validity_chart)
-                }) {
-                    Ok(Some(route)) => route,
-                    Ok(None) => return None,
-                    Err(error) => return Some(Err(error)),
-                };
-                if route == crate::geometry::GeographicTopologyRoute::Quotient {
-                    // Packed validity/simplicity kernels intentionally know nothing
-                    // about frames. Inputs that need the quotient chart take the
-                    // shared per-row lane; exact-partition charts stay packed.
+    ) {
+        match domain {
+            TopologyDomain::Cartesian => {},
+            TopologyDomain::Spherical(frame) => {
+                // Points have no curve model, but still require coordinate admission.
+                // A local chart certificate cannot qualify great-circle topology.
+                if !matches!(
+                    array.storage(),
+                    GeometryArrayStorage::Packed(PackedStorage::Points { .. })
+                ) || !array
+                    .packed_columns()?
+                    .faithful_geographic_predicates(frame)
+                {
                     return None;
                 }
-            }
+            },
+            TopologyDomain::Chart(frame) => {
+                let columns = array.packed_columns()?;
+                if !columns.faithful_geographic_predicates(frame) {
+                    for row in array.row_operation().present_rows() {
+                        let route = match row.row().with_shape(|shape| {
+                            crate::geographic::ScalarGeographicView::try_new(frame, shape)
+                                .ok()
+                                .map(crate::geometry::classify_geographic_validity_chart)
+                        }) {
+                            Ok(Some(route)) => route,
+                            Ok(None) => return None,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        if route == crate::geometry::GeographicTopologyRoute::Quotient {
+                            // Quotient topology needs the frame-aware row lane.
+                            return None;
+                        }
+                    }
+                }
+            },
         }
     }
     match op {
@@ -239,16 +254,8 @@ fn packed_bool_values(
         // false for missing); skip the second mask pass in packed_bool_lane.
         Operation::IsSimple => array.is_simple_unary_packed(),
         Operation::IsValid => array.is_valid_unary_packed(),
+        Operation::IsConvex if !matches!(domain, TopologyDomain::Cartesian) => None,
         Operation::IsConvex => packed_bool_lane(array, Some(array.is_convex_unary_packed())),
-        Operation::CrossesAntimeridian => {
-            match crate::geometry::antimeridian_frame(&array.frame, domain, "crosses_antimeridian")
-            {
-                Ok(frame) => {
-                    packed_bool_lane(array, array.crosses_antimeridian_unary_packed(frame))
-                },
-                Err(error) => Some(Err(error)),
-            }
-        },
         _ => None,
     }
 }
@@ -280,6 +287,15 @@ pub(crate) fn try_unary_packed_array(
     resolver: super::MetricResolver,
     packed: Option<&PackedUnary>,
 ) -> Option<PyResult<PyGeometryArray>> {
+    if matches!(op, Operation::Metric(MetricOp::Segmentize))
+        && matches!(
+            resolver,
+            super::MetricResolver::Metric { selection, .. }
+                if selection != crate::crs::MetricSelection::Default
+        )
+    {
+        return None;
+    }
     // Missing rows carry coordinate placeholders, so kernels that inspect
     // packed storage directly stay on the present-row/scatter lane. `Boundary`
     // preserves packed structure without inspecting missing coordinates;
@@ -294,6 +310,16 @@ pub(crate) fn try_unary_packed_array(
         )
     {
         return None;
+    }
+    if matches!(
+        op,
+        Operation::PointOnSurface | Operation::Metric(MetricOp::Centroid) | Operation::Envelope
+    ) {
+        match crate::geometry::topology_domain(&array.frame) {
+            Ok(TopologyDomain::Spherical(_) | TopologyDomain::Chart(_)) => return None,
+            Ok(TopologyDomain::Cartesian) => {},
+            Err(error) => return Some(Err(PyErr::from(error))),
+        }
     }
     if matches!(
         op,
@@ -334,11 +360,12 @@ pub(crate) fn try_unary_packed_array(
         _ => {},
     }
     match (op, packed?) {
-        (Operation::Centroid, PackedUnary::Synthesized) => Some(array.centroid_unary_packed(py)),
-        (Operation::Envelope, PackedUnary::Synthesized) => Some(
-            py.detach(|| array.envelope_unary_packed())
-                .map_err(PyErr::from),
-        ),
+        (Operation::Metric(MetricOp::Centroid), PackedUnary::Synthesized) => {
+            Some(array.centroid_unary_packed(py, resolver))
+        },
+        (Operation::Envelope, PackedUnary::Synthesized) => py
+            .detach(|| array.try_envelope_unary_packed())
+            .map(|result| result.map_err(PyErr::from)),
         (Operation::PointOnSurface, PackedUnary::Synthesized) => {
             Some(array.point_on_surface_unary_packed(py))
         },
@@ -381,7 +408,19 @@ pub(crate) fn try_unary_packed_array(
                 Err(error) => return Some(Err(error.into())),
             };
             let converted = tolerance.as_scalar().map(|value| {
-                crate::F64Param::Scalar(super::kernels::simplify_chart_tolerance(metric, value))
+                crate::F64Param::Scalar(
+                    if matches!(
+                        (metric, method),
+                        (
+                            crate::crs::ResolvedMetric::Geodesic(_),
+                            crate::geometry::SimplifyMethod::Vw
+                        )
+                    ) {
+                        value
+                    } else {
+                        super::kernels::simplify_chart_tolerance(metric, value)
+                    },
+                )
             });
             if let (Some(value), crate::crs::ResolvedMetric::Planar { to_metre }) =
                 (tolerance.as_scalar(), metric)
@@ -396,10 +435,7 @@ pub(crate) fn try_unary_packed_array(
                 converted.as_ref().unwrap_or(tolerance),
                 *method,
                 *preserve_topology,
-                match metric {
-                    crate::crs::ResolvedMetric::Geodesic(metric) => Some(metric.frame),
-                    crate::crs::ResolvedMetric::Planar { .. } => None,
-                },
+                metric,
             )
         },
         (Operation::AffineTransform | Operation::Translate, PackedUnary::Affine { matrix }) => {
@@ -431,17 +467,27 @@ pub(crate) fn try_unary_packed_array(
         (Operation::OrientPolygons, PackedUnary::OrientPolygons { ccw }) => {
             Some(array.orient_polygons_unary_packed(py, *ccw))
         },
-        (Operation::RemoveRepeatedPoints, PackedUnary::RemoveRepeatedPoints { tolerance }) => {
-            Some(array.remove_repeated_points_unary_packed(py, tolerance))
-        },
         (
-            Operation::SnapToGrid,
-            PackedUnary::SnapToGrid {
-                size,
-                origin,
-                repair,
-            },
-        ) => array.snap_to_grid_unary_packed(py, *size, *origin, *repair),
+            Operation::Metric(MetricOp::RemoveRepeatedPoints),
+            PackedUnary::RemoveRepeatedPoints { tolerance },
+        ) => {
+            let mut scratch = super::MetricScratch::default();
+            let resolved = resolver.resolve_topology_ctx(&array.frame, &mut scratch);
+            Some(match resolved {
+                Ok((domain, context)) => {
+                    match context.require_resolved(MetricOp::RemoveRepeatedPoints) {
+                        Ok(metric) => {
+                            array.remove_repeated_points_unary_packed(py, tolerance, metric, domain)
+                        },
+                        Err(error) => Err(error.into()),
+                    }
+                },
+                Err(error) => Err(error.into()),
+            })
+        },
+        (Operation::SnapToGrid, PackedUnary::SnapToGrid(grid)) => {
+            array.snap_to_grid_unary_packed(py, *grid)
+        },
         (Operation::Force3d, PackedUnary::Force3d { z_fill }) => {
             Some(array.force_3d_unary_packed(py, *z_fill))
         },
@@ -458,6 +504,39 @@ pub(crate) fn try_packed_linear_reference(
     packed: &PackedLinearReference,
 ) -> Option<PyResult<PyGeometryArray>> {
     if array.has_missing() {
+        return None;
+    }
+    if matches!(
+        packed,
+        PackedLinearReference::InterpolatePoint {
+            metric: MetricModel::Geodesic {
+                sphere: Some(_),
+                ..
+            },
+            ..
+        } | PackedLinearReference::Substring {
+            metric: MetricModel::Geodesic {
+                sphere: Some(_),
+                ..
+            },
+            ..
+        }
+    ) {
+        // This packed reducer reopens the CRS ellipsoid. Selected spheres
+        // use the shared row path, which retains the measuring metric.
+        return None;
+    }
+    if matches!(
+        packed,
+        PackedLinearReference::InterpolatePoint {
+            metric: MetricModel::Geodesic { .. },
+            ..
+        } | PackedLinearReference::Substring {
+            metric: MetricModel::Geodesic { .. },
+            ..
+        }
+    ) && array.frame.model() != GeometryModel::Chart
+    {
         return None;
     }
     let GeometryArrayStorage::Packed(PackedStorage::Lines {
@@ -551,7 +630,10 @@ fn linref_point_between_packed_inner(
     // Parameter errors raise on BOTH surfaces: the coordseq row loop below
     // clamps out-of-range stationing by design, so a non-finite distance
     // must be rejected here (the scalar path's kernel owns its own check).
-    if let MetricModel::Geodesic { crs, frame, state } = model {
+    if let MetricModel::Geodesic {
+        crs, frame, state, ..
+    } = model
+    {
         if len != 0 {
             let first_line = GeometryArrayStorage::line_view(coords, offsets, row_map, 0);
             crate::crs::ensure_geographic_coordseq_in_frame(*frame, &first_line)
@@ -625,7 +707,10 @@ fn linref_substring_packed_inner(
     end_distance: &F64Param,
     normalized: bool,
 ) -> Result<Vec<Shape>, (usize, crate::error::Error)> {
-    if let MetricModel::Geodesic { crs, frame, state } = model {
+    if let MetricModel::Geodesic {
+        crs, frame, state, ..
+    } = model
+    {
         if len != 0 {
             let first_line = GeometryArrayStorage::line_view(coords, offsets, row_map, 0);
             crate::crs::ensure_geographic_coordseq_in_frame(*frame, &first_line)
@@ -675,18 +760,26 @@ fn segmentize_metric(
     resolver: super::MetricResolver,
     path: Option<NavigationPath>,
 ) -> PyResult<(crate::geometry::SegmentPlacementOwned, f64)> {
-    let super::MetricResolver::Metric { op, unit } = resolver else {
-        return kernels::segmentize_placement(None, path).map_err(Into::into);
+    let domain = crate::geometry::topology_domain(&array.frame).map_err(PyErr::from)?;
+    let super::MetricResolver::Metric {
+        op,
+        unit,
+        selection,
+    } = resolver
+    else {
+        return kernels::segmentize_placement(None, domain, path).map_err(Into::into);
     };
-    let model = crate::broadcast::resolve_metric(array.crs_str(), unit, op)?;
+    let model =
+        crate::broadcast::resolve_selected_metric_at(&array.frame, selection, unit, op, None)?;
     let metric = crate::crs::ResolvedMetric::from_model(&model)?;
-    kernels::segmentize_placement(Some(&metric), path).map_err(Into::into)
+    kernels::segmentize_placement(Some(&metric), domain, path).map_err(Into::into)
 }
 
 #[cfg(test)]
 mod geographic_mixed_storage_tests {
     use super::*;
     use crate::crs::frame::{Frame, crs_arc_static};
+    use crate::geometry::space::Space;
     use crate::geometry::storage::ValidityMask;
     use crate::geometry::{CoordinateAxes, MultiMember, MultiPolygon, Point, Polygon, Ring};
     use crate::predicates::unary::{is_ring_array, is_simple_array, is_valid_array};
@@ -748,8 +841,11 @@ mod geographic_mixed_storage_tests {
     }
 
     fn array_from_shapes(shapes: Vec<Shape>) -> PyGeometryArray {
-        let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
-            .expect("EPSG:4326 is a valid geographic frame");
+        let frame = Space::new(
+            Frame::Crs(crs_arc_static("EPSG:4326")),
+            GeometryModel::Chart,
+        )
+        .expect("EPSG:4326 is a valid geographic frame");
         PyGeometryArray::from_shapes(shapes, frame).unwrap()
     }
 
@@ -763,12 +859,17 @@ mod geographic_mixed_storage_tests {
         ]))
     }
 
-    fn ambiguous_polygon() -> Shape {
+    fn ambiguous_pole_spanning_polygon() -> Shape {
+        // Two nonconstant longitude laps straddle the equator, so neither
+        // pole is selected by the coordinate-only ring.
         Shape::Polygon(polygon(&[
-            (0.0, -10.0),
-            (360.0, -10.0),
-            (300.0, 10.0),
-            (0.0, -10.0),
+            (0.0, 20.0),
+            (120.0, -20.0),
+            (240.0, 20.0),
+            (360.0, -20.0),
+            (480.0, 20.0),
+            (600.0, -20.0),
+            (0.0, 20.0),
         ]))
     }
 
@@ -784,8 +885,8 @@ mod geographic_mixed_storage_tests {
         let argument = Bound::new(py, array.clone())
             .expect("mixed array binds for the public require boundary")
             .into_any();
-        let error =
-            require(py, &argument, None, None).expect_err("require returns the first invalid row");
+        let error = require(py, &argument, None, None, None, None, None)
+            .expect_err("require returns the first invalid row");
         let value = error.value(py);
         assert_eq!(
             value
@@ -896,21 +997,32 @@ mod geographic_mixed_storage_tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-    fn packed_ambiguous_ring_declines_the_column_and_reaches_row_validity() {
+    fn packed_ambiguous_pole_spanning_ring_reaches_row_validity() {
         crate::test_support::initialize_python();
         Python::attach(|py| {
             let array = packed_array(vec![
                 valid_polygon(0.0, 31.0),
-                ambiguous_polygon(),
+                ambiguous_pole_spanning_polygon(),
                 valid_polygon(4.0, 31.0),
             ]);
             assert!(
                 packed_bool_values(&array, Operation::IsValid).is_none(),
-                "the explicit-period row declines the ordinary column certificate",
+                "the pole-spanning winding declines the geographic column certificate",
             );
             assert_eq!(bool_values(py, is_valid_array(py, &array)), [
                 true, false, true
             ],);
+            let reports = array
+                .validate_impl(py)
+                .expect("validation reports all rows");
+            assert_eq!(
+                reports
+                    .get(1)
+                    .and_then(Option::as_ref)
+                    .and_then(|report| report.issue.as_ref())
+                    .map(|issue| issue.code),
+                Some("ambiguous_full_turn_ring"),
+            );
         });
     }
 
@@ -923,7 +1035,7 @@ mod geographic_mixed_storage_tests {
                 valid_polygon(0.0, 31.0),
                 valid_polygon(2.0, 91.0),
                 valid_polygon(4.0, 31.0),
-                ambiguous_polygon(),
+                ambiguous_pole_spanning_polygon(),
             ]);
             let gathered = source
                 .gather_logical_rows(&[2, 0, 2])
@@ -975,8 +1087,8 @@ mod geographic_mixed_storage_tests {
             let argument = Bound::new(py, reordered)
                 .expect("gathered packed array binds")
                 .into_any();
-            let error =
-                require(py, &argument, None, None).expect_err("require returns first error");
+            let error = require(py, &argument, None, None, None, None, None)
+                .expect_err("require returns first error");
             assert_eq!(
                 error
                     .value(py)
@@ -986,6 +1098,15 @@ mod geographic_mixed_storage_tests {
                     .expect("row is integer"),
                 0,
             );
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("code")
+                    .expect("validation error includes issue code")
+                    .extract::<String>()
+                    .expect("issue code is text"),
+                "ambiguous_full_turn_ring",
+            );
 
             let latitude_first = source
                 .gather_logical_rows(&[1, 3, 0])
@@ -993,7 +1114,7 @@ mod geographic_mixed_storage_tests {
             let argument = Bound::new(py, latitude_first)
                 .expect("latitude-first array binds")
                 .into_any();
-            let error = require(py, &argument, None, None)
+            let error = require(py, &argument, None, None, None, None, None)
                 .expect_err("the earliest latitude error wins over a later ambiguous ring");
             assert_eq!(
                 error

@@ -199,7 +199,7 @@ fn packed_point_batches_reuse_membership_without_generic_gates_or_source_scans()
             .into_iter()
             .map(|(x, y)| Shape::Point(Point::new_raw_xy(x, y)))
             .collect(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     assert!(matches!(array.storage(), GeometryArrayStorage::Packed(_)));
@@ -237,7 +237,7 @@ fn packed_point_batches_reuse_membership_without_generic_gates_or_source_scans()
                     }),
                 scalar_is_left,
                 Some(&array),
-                TopologyDomain::Cartesian,
+                |_| Ok(TopologyDomain::Cartesian),
                 &crate::geometry::FrameDependentCaches::default(),
             )
             .unwrap();
@@ -381,7 +381,8 @@ fn shared_collection_point_batches_do_not_require_expanded_coordinate_counts() {
     let shared = shared_collection(line, 64);
     let point = Point::new_raw_xy(1.0, 0.0);
     assert!(crate::geometry::cartesian_point_covers(&shared, point));
-    let array = PyGeometryArray::from_shapes(vec![Shape::Point(point); 8], Frame::None).unwrap();
+    let array =
+        PyGeometryArray::from_shapes(vec![Shape::Point(point); 8], Space::default()).unwrap();
     let scalar = PreparedPlan::transient(&shared);
     let actual = scalar_vs_shapes(
         &Predicate::Intersects.spec(),
@@ -389,7 +390,7 @@ fn shared_collection_point_batches_do_not_require_expanded_coordinate_counts() {
         (0..8).map(|index| (index, Some(ShapeRow::Point(point)))),
         true,
         Some(&array),
-        TopologyDomain::Cartesian,
+        |_| Ok(TopologyDomain::Cartesian),
         &crate::geometry::FrameDependentCaches::default(),
     )
     .unwrap();

@@ -14,6 +14,9 @@ pub(crate) fn frechet_distance_line_columns(
     if left_xs.is_empty() || right_xs.is_empty() {
         return f64::INFINITY;
     }
+    if same_xy_columns(left_xs, left_ys, right_xs, right_ys) {
+        return 0.0;
+    }
     let distance = if left_xs.len() <= right_xs.len() {
         frechet_dp_columns(left_xs, left_ys, right_xs, right_ys)
     } else {
@@ -51,6 +54,8 @@ pub(crate) fn frechet_distance_line_columns_batch(
             value
         } else if left_xs.is_empty() || right_xs.is_empty() {
             f64::INFINITY
+        } else if same_xy_columns(left_xs, left_ys, right_xs, right_ys) {
+            0.0
         } else if left_xs.len() <= right_xs.len() {
             let width = left_xs.len();
             scratch.ensure_capacity(width);
@@ -111,12 +116,34 @@ pub(crate) fn discrete_frechet_distance_with_scratch(
 ) -> f64 {
     let (left_xs, left_ys) = left.xy_columns().expect("Fréchet operands carry columns");
     let (right_xs, right_ys) = right.xy_columns().expect("Fréchet operands carry columns");
+    if left_xs.is_empty() || right_xs.is_empty() {
+        return f64::INFINITY;
+    }
+    if same_xy_columns(left_xs, left_ys, right_xs, right_ys) {
+        return 0.0;
+    }
     let distance = if left_xs.len() <= right_xs.len() {
         frechet_dp_columns_with_dp_scratch(left_xs, left_ys, right_xs, right_ys, scratch)
     } else {
         frechet_dp_columns_with_dp_scratch(right_xs, right_ys, left_xs, left_ys, scratch)
     };
     scale_frechet_distance(distance, left_xs, left_ys, right_xs, right_ys, output_scale)
+}
+
+/// Compare the ordered XY columns used by discrete Fréchet.
+///
+/// Callers admit linework first; Z and M ordinates do not participate.
+pub(crate) fn same_xy_coordinates(
+    left: &(impl crate::geometry::Coordinates + ?Sized),
+    right: &(impl crate::geometry::Coordinates + ?Sized),
+) -> bool {
+    let (left_xs, left_ys) = left.xy_columns().expect("Fréchet operands carry columns");
+    let (right_xs, right_ys) = right.xy_columns().expect("Fréchet operands carry columns");
+    same_xy_columns(left_xs, left_ys, right_xs, right_ys)
+}
+
+fn same_xy_columns(left_xs: &[f64], left_ys: &[f64], right_xs: &[f64], right_ys: &[f64]) -> bool {
+    left_xs == right_xs && left_ys == right_ys
 }
 
 fn scale_requires_replay(distance: f64, scale: f64) -> bool {

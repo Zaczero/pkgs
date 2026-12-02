@@ -6,20 +6,37 @@
 use pyo3::types::{PyBytes, PyTuple};
 
 use crate::array::{
-    Arc, ArrayRow, Bound, CollectRows as _, DefaultedF64Input, Error, F64Param, Frame,
+    Arc, ArrayRow, Bound, CollectRows as _, DefaultedF64Input, Error, F64Param,
     InvalidGeometryError, Py, PyAny, PyAnyMethods as _, PyErr, PyGeometryArray, PyResult,
-    PyValidationReport, Python, RepairMethod, Result, Shape, VoronoiClipInput, VoronoiOutput,
-    bool_array, cdt_refinement_values, exact_geometry, exact_geometry_array,
-    expected_geometry_or_array, geometry, io, owned_voronoi_boundary, pair_packed_equals_exact,
-    parse_precision, require_geojson_crs, rows_err, validate_equals_exact_tolerance,
-    validate_subdivide_max_vertices,
+    PyValidationReport, Python, RepairMethod, Result, Shape, Space, VoronoiOutput, bool_array,
+    cdt_refinement_values, exact_geometry, exact_geometry_array, expected_geometry_or_array,
+    geometry, io, pair_packed_equals_exact, require_geojson_crs, rows_err,
+    validate_equals_exact_tolerance, validate_subdivide_max_vertices,
 };
 use crate::geometry::publication::{PublicationRows, publish_split_groups};
+use crate::geometry::space::{WireConvention, prepare_admitted_wire_shape};
 use crate::geometry::storage;
-use crate::geometry::storage::builder::concat_packed_line_columns;
-use crate::geometry::storage::{GeometryArrayStorage, PackedStorage, ValidityMask};
+use crate::geometry::storage::areal::PolygonRegionRow;
+use crate::geometry::storage::{GeometryArrayStorage, PackedStorage, ShapeRow, ValidityMask};
+use crate::py::arrow_c::values::OwnedArrowArray;
 use crate::py::support;
 use crate::py::vectors::Groups;
+
+/// Apply the destination convention before appending bytes for one present logical row.
+fn write_wire_row(
+    buffer: &mut Vec<u8>,
+    row: ShapeRow<'_>,
+    space: &Space,
+    convention: Option<WireConvention>,
+    srid: Option<u32>,
+) -> Result<()> {
+    row.try_with_shape(|shape| {
+        let serialized = convention
+            .map(|c| prepare_admitted_wire_shape(shape, space, c))
+            .transpose()?;
+        io::write_wkb_to_srid(buffer, serialized.as_ref().unwrap_or(shape), srid)
+    })
+}
 
 fn split_paired_rows(
     lines: &PyGeometryArray,
@@ -58,7 +75,7 @@ fn split_paired_rows(
 
 fn publish_split_group_builder(
     builder: crate::CsrBuilder<Shape>,
-    frame: Frame,
+    frame: Space,
     missing: Option<ValidityMask>,
 ) -> PyResult<Groups> {
     let (shapes, offsets) = builder.finish();
@@ -68,7 +85,7 @@ fn publish_split_group_builder(
 fn split_array_groups(
     py: Python<'_>,
     lines: &PyGeometryArray,
-    frame: Frame,
+    frame: Space,
     missing: Option<ValidityMask>,
     mut split: impl FnMut(&Shape) -> Result<Vec<Shape>> + Send + pyo3::marker::Ungil,
 ) -> PyResult<Groups> {
@@ -96,70 +113,15 @@ fn split_array_groups(
     publish_split_group_builder(builder, frame, missing)
 }
 
-fn publish_triangle_shapes_for_domain(
-    shapes: Vec<Shape>,
-    domain: crate::geometry::TopologyDomain,
-    metric: crate::dispatch::MetricCtx<'_>,
-    budget: &mut crate::geometry::ExpansionBudget,
-) -> Result<Vec<Shape>> {
-    match domain {
-        crate::geometry::TopologyDomain::Cartesian => Ok(shapes),
-        crate::geometry::TopologyDomain::Geographic(frame) => {
-            let metric_access = || {
-                metric.geographic_chart_metric()?.ok_or_else(|| {
-                    crate::crs::CrsError::invalid(
-                        "geographic triangulation requires the operation's CRS metric",
-                    )
-                })
-            };
-            let source_context = geometry::SourceArcContext::new(domain, Some(&metric_access));
-            geometry::publish_raw_computed_shapes_with_budget_and_context(
-                &shapes,
-                frame,
-                &source_context,
-                budget,
-            )
-        },
-    }
-}
-
-fn publish_triangle_vertices_for_domain(
-    vertices: Vec<crate::geometry::Point>,
-    domain: crate::geometry::TopologyDomain,
-    metric: crate::dispatch::MetricCtx<'_>,
-    budget: &mut crate::geometry::ExpansionBudget,
-) -> Result<crate::geometry::PublishedTriangleVertices> {
-    match domain {
-        crate::geometry::TopologyDomain::Cartesian => {
-            crate::geometry::PublishedTriangleVertices::uniform(vertices)
-        },
-        crate::geometry::TopologyDomain::Geographic(frame) => {
-            let metric_access = || {
-                metric.geographic_chart_metric()?.ok_or_else(|| {
-                    crate::crs::CrsError::invalid(
-                        "geographic triangulation requires the operation's CRS metric",
-                    )
-                })
-            };
-            let source_context = geometry::SourceArcContext::new(domain, Some(&metric_access));
-            geometry::publish_triangle_vertex_stream_budgeted(
-                &vertices,
-                frame,
-                &source_context,
-                budget,
-            )
-        },
-    }
-}
-
 fn publish_mesh_publication_for_domain(
     publication: crate::geometry::PreparedMeshPublication,
     domain: crate::geometry::TopologyDomain,
     metric: crate::dispatch::MetricCtx<'_>,
+    source_crs: Option<&str>,
     budget: &mut crate::geometry::ExpansionBudget,
 ) -> Result<crate::geometry::PublishedTriangleVertices> {
     let metric_access = || {
-        metric.geographic_chart_metric()?.ok_or_else(|| {
+        metric.source_chart_metric(source_crs)?.ok_or_else(|| {
             crate::crs::CrsError::invalid(
                 "geographic triangulation requires the operation's CRS metric",
             )
@@ -169,26 +131,49 @@ fn publish_mesh_publication_for_domain(
     geometry::publish_mesh_publication_for_domain(publication, domain, &source_context, budget)
 }
 
-fn publish_earcut_publication_for_domain(
-    publication: crate::geometry::PreparedMeshPublication,
-    domain: crate::geometry::TopologyDomain,
-    metric: crate::dispatch::MetricCtx<'_>,
-    budget: &mut crate::geometry::ExpansionBudget,
-) -> Result<crate::geometry::PublishedTriangleVertices> {
-    let metric_access = || {
-        metric.geographic_chart_metric()?.ok_or_else(|| {
-            crate::crs::CrsError::invalid(
-                "geographic triangulation requires the operation's CRS metric",
-            )
+fn region_mesh_groups_budgeted(
+    array: &PyGeometryArray,
+    py: Python<'_>,
+    parameter: &'static str,
+    mut transform: impl FnMut(
+        usize,
+        &Shape,
+        &mut geometry::ExpansionBudget,
+    ) -> Result<geometry::PreparedCdtDrawing>
+    + Send
+    + pyo3::marker::Ungil,
+) -> PyResult<Groups> {
+    let source = array.clone();
+    let frame = array.frame.clone();
+    let mut writer = geometry::CdtGroupsDrawingWriter::new(array.len(), array.missing().cloned())?;
+    let drawing = py
+        .detach(move || {
+            for row in source.row_operation().rows_with_missing(|| ()) {
+                match row {
+                    ArrayRow::Missing { logical, .. } => {
+                        writer
+                            .append_row(logical, None)
+                            .map_err(|error| (logical, error))?;
+                    },
+                    ArrayRow::Present(row) => {
+                        let logical = row.logical();
+                        let mut budget = geometry::ExpansionBudget::new("triangulate", parameter);
+                        let drawing = row
+                            .row()
+                            .try_with_shape(|shape| transform(logical, shape, &mut budget))
+                            .map_err(|error| (logical, error))?;
+                        writer
+                            .append_row(logical, Some(drawing))
+                            .map_err(|error| (logical, error))?;
+                    },
+                }
+            }
+            writer
+                .finish(frame)
+                .map_err(|error| (source.len().saturating_sub(1), error))
         })
-    };
-    let source_context = geometry::SourceArcContext::new(domain, Some(&metric_access));
-    geometry::publish_earcut_mesh_publication_for_domain(
-        publication,
-        domain,
-        &source_context,
-        budget,
-    )
+        .map_err(rows_err)?;
+    Ok(Groups::from_finished(drawing)?)
 }
 
 fn geographic_mesh_groups_budgeted(
@@ -234,27 +219,50 @@ fn geographic_mesh_groups_budgeted(
 }
 
 impl PyGeometryArray {
+    /// Reject an array holding a curve or surface before an operation defined only on simple
+    /// features. The error names `operation` and `linearize()` as the remedy.
+    pub(crate) fn reject_curves(&self, operation: &str) -> crate::error::Result<()> {
+        crate::geometry::GeometryErrorKind::reject_curves(self.extended_kind(), operation)
+    }
+
     pub(crate) fn to_wkt_impl(
         &self,
         py: Python<'_>,
-        include_srid: bool,
-        precision: Option<&Bound<'_, PyAny>>,
+        srid_selection: io::SridSelection,
+        namespace: Option<io::DestinationCrs>,
+        convention: Option<WireConvention>,
     ) -> PyResult<Vec<String>> {
-        let precision = precision.map(parse_precision).transpose()?;
         let array = self.clone();
         let crs = self.crs_ref().cloned();
+        let space = self.frame.clone();
         py.detach(move || {
+            let mut srid = None;
+            let mut srid_resolved = false;
             array
                 .row_operation()
                 .rows_with_missing(String::new)
                 .map(|row| match row {
                     ArrayRow::Missing { value, .. } => Ok(value),
                     ArrayRow::Present(row) => row.row().try_with_shape(|shape| {
-                        let shape = match precision {
-                            Some(precision) => std::borrow::Cow::Owned(shape.quantize(precision)?),
-                            None => std::borrow::Cow::Borrowed(shape),
-                        };
-                        io::to_wkt_with_srid(&shape, crs.as_deref(), include_srid)
+                        let serialized = convention
+                            .map(|convention| {
+                                prepare_admitted_wire_shape(shape, &space, convention)
+                            })
+                            .transpose()?;
+                        let output_shape = serialized.as_ref().unwrap_or(shape);
+                        if srid_resolved {
+                            io::to_wkt_with_srid_code(output_shape, srid)
+                        } else {
+                            let (text, resolved) = io::to_wkt_with_srid_selection_and_code(
+                                output_shape,
+                                crs.as_deref(),
+                                srid_selection,
+                                namespace.as_ref(),
+                            )?;
+                            srid = resolved;
+                            srid_resolved = true;
+                            Ok(text)
+                        }
                     }),
                 })
                 .collect_rows()
@@ -262,28 +270,15 @@ impl PyGeometryArray {
         .map_err(rows_err)
     }
 
-    pub(crate) fn to_wkb_impl(
+    fn writer_srid(
         &self,
-        py: Python<'_>,
-        include_srid: bool,
-        precision: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Vec<Py<PyBytes>>> {
-        // Peak-bounded WITHOUT row staging: each detached block encodes
-        // borrowed row views straight into one chunk buffer (no per-row owned
-        // `Shape` materialization — that staging measured 17-25% slower), and
-        // the block's `PyBytes` materialize between detaches so the Rust
-        // buffer never holds more than ~one flush of payload. Small exports
-        // take exactly one block, i.e. the classic single-buffer fast path.
-        const FLUSH_BYTES: usize = 32 << 20;
-        let precision = precision.map(parse_precision).transpose()?;
-        let len = self.len();
-        // An array CRS is uniform across present rows. Resolve it once, but
-        // retain the old all-missing behavior by skipping validation when no
-        // row can emit a payload. Attach the same first-present row note as
-        // the row loop when resolution itself fails.
-        let has_present = len != 0 && self.missing().is_none_or(|mask| mask.present_count() != 0);
-        let srid = if include_srid && has_present {
-            match crate::io::extended_srid_code(self.crs_str(), true, "EWKB") {
+        srid_selection: io::SridSelection,
+        namespace: Option<&io::DestinationCrs>,
+    ) -> PyResult<Option<u32>> {
+        let has_present =
+            self.len() != 0 && self.missing().is_none_or(|mask| mask.present_count() != 0);
+        Ok(if has_present {
+            match io::resolve_output_srid(self.crs_str(), srid_selection, namespace, "EWKB") {
                 Ok(srid) => srid,
                 Err(error) => {
                     let row = self.missing().map_or(0, |mask| {
@@ -294,7 +289,66 @@ impl PyGeometryArray {
             }
         } else {
             None
-        };
+        })
+    }
+
+    /// Encode one homogeneous column directly to Arrow's owned buffers, preserving SQL NULL.
+    pub(crate) fn wkb_column(
+        &self,
+        py: Python<'_>,
+        selection: io::SridSelection,
+        namespace: Option<&io::DestinationCrs>,
+        convention: Option<WireConvention>,
+    ) -> PyResult<OwnedArrowArray> {
+        use arrow_array::LargeBinaryArray;
+        use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer};
+        let srid = self.writer_srid(selection, namespace)?;
+        let (offsets, data) = py.detach(|| -> PyResult<_> {
+            let mut data = Vec::new();
+            let mut offsets = Vec::with_capacity(self.len().saturating_add(1));
+            offsets.push(0_i64);
+            for row in self.row_operation().rows_with_missing(|| ()) {
+                if let ArrayRow::Present(view) = row {
+                    write_wire_row(&mut data, view.row(), &self.frame, convention, srid)
+                        .map_err(|error| rows_err((view.logical(), error)))?;
+                }
+                // Vec byte offsets fit isize and therefore i64 on supported targets.
+                offsets.push(data.len() as i64);
+            }
+            Ok((offsets, data))
+        })?;
+        let nulls = self
+            .missing()
+            .map(|mask| mask.iter().map(|missing| !missing).collect::<NullBuffer>());
+        Ok(OwnedArrowArray::large_binary(LargeBinaryArray::new(
+            OffsetBuffer::new(offsets.into()),
+            Buffer::from_vec(data),
+            nulls,
+        )))
+    }
+
+    pub(crate) fn to_wkb_impl(
+        &self,
+        py: Python<'_>,
+        srid_selection: io::SridSelection,
+        namespace: Option<io::DestinationCrs>,
+        convention: Option<WireConvention>,
+    ) -> PyResult<Vec<Py<PyBytes>>> {
+        // Peak-bounded WITHOUT row staging: each detached block encodes
+        // borrowed row views straight into one chunk buffer (no per-row owned
+        // `Shape` materialization — that staging measured 17-25% slower), and
+        // the block's `PyBytes` materialize between detaches so the Rust
+        // buffer never holds more than ~one flush of payload. Small exports
+        // take exactly one block, i.e. the classic single-buffer fast path.
+        const FLUSH_BYTES: usize = 32 << 20;
+        let len = self.len();
+        let space = self.frame.clone();
+        // An array CRS is uniform across present rows. Resolve it once, but
+        // retain the old all-missing behavior by skipping validation when no
+        // row can emit a payload. Attach the same first-present row note as
+        // the row loop when resolution itself fails.
+        let srid = self.writer_srid(srid_selection, namespace.as_ref())?;
+        drop(namespace);
         let mut output = Vec::with_capacity(len);
         let mut rows = self.row_operation().rows_with_missing(|| ()).enumerate();
         while rows.len() != 0 {
@@ -305,17 +359,8 @@ impl PyGeometryArray {
                         let mut ends: Vec<usize> = Vec::new();
                         for (row, logical_row) in rows.by_ref() {
                             if let ArrayRow::Present(view) = logical_row {
-                                let view = view.row();
-                                view.try_with_shape(|shape| {
-                                    let shape = match precision {
-                                        Some(precision) => {
-                                            std::borrow::Cow::Owned(shape.quantize(precision)?)
-                                        },
-                                        None => std::borrow::Cow::Borrowed(shape),
-                                    };
-                                    io::write_wkb_to_srid(&mut buffer, &shape, srid)
-                                })
-                                .map_err(|error| (row, error))?;
+                                write_wire_row(&mut buffer, view.row(), &space, convention, srid)
+                                    .map_err(|error| (row, error))?;
                             }
                             ends.push(buffer.len());
                             if buffer.len() >= FLUSH_BYTES {
@@ -342,6 +387,29 @@ impl PyGeometryArray {
         Ok(output)
     }
 
+    /// Admit the array's GeoJSON model after identifying unencodable Full rows.
+    pub(crate) fn geojson_output_domain(&self) -> crate::error::Result<geometry::TopologyDomain> {
+        if self.frame.model() != geometry::space::GeometryModel::Planar {
+            for row in self.row_operation().present_rows() {
+                let has_full = match row.row() {
+                    ShapeRow::Handle(plan) => plan.shape().has_full_polygon(),
+                    ShapeRow::Shape(shape) => shape.has_full_polygon(),
+                    ShapeRow::Point(_) => false,
+                    ShapeRow::Packed(packed) => {
+                        matches!(packed.polygon_region(), Some(PolygonRegionRow::Full))
+                    },
+                };
+                if has_full {
+                    return Err(geometry::GeometryErrorKind::UnsupportedFullEncoding {
+                        format: "GeoJSON",
+                    }
+                    .into());
+                }
+            }
+        }
+        io::geojson_domain_for_space(&self.frame)
+    }
+
     pub(crate) fn to_geojson_impl(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         require_geojson_crs(self.crs_str())?;
         // O(1) axis probe off the packed columns instead of materializing every
@@ -350,27 +418,15 @@ impl PyGeometryArray {
         if self.has_m() {
             return Err(InvalidGeometryError::new_err(crate::io::GEOJSON_M_ERROR));
         }
-        let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = support::geojson_domain_metric(self.crs_str(), &mut metric_scratch)?;
-        let metric_access = move || {
-            metric.geographic_chart_metric()?.ok_or_else(|| {
-                crate::crs::CrsError::invalid(
-                    "geographic GeoJSON source ordinates require the array CRS metric",
-                )
-            })
-        };
+        let domain = self.geojson_output_domain()?;
         let array = self.clone();
-        // GeoJSON treats CRS-free coordinates as WGS84 lon/lat too. A
-        // domain-invalid row is a spec violation, not a degradable data
-        // condition, so it fails the batch (like the M-ordinate refusal above).
-        py.detach(move || array.geojson_rows(domain, &metric_access))
+        py.detach(move || array.geojson_rows(domain))
             .map_err(rows_err)
     }
 
     fn geojson_rows(
         &self,
         domain: geometry::TopologyDomain,
-        metric_access: &crate::geometry::SourceArcMetricAccess<'_, '_>,
     ) -> std::result::Result<Vec<String>, (usize, crate::error::Error)> {
         let mut output = Vec::with_capacity(self.len());
         for row in self.row_operation().rows_with_missing(String::new) {
@@ -379,9 +435,7 @@ impl PyGeometryArray {
                 ArrayRow::Present(row) => {
                     let logical = row.logical();
                     row.row()
-                        .try_with_shape(|shape| {
-                            io::to_geojson_string_with_metric(shape, domain, metric_access)
-                        })
+                        .try_with_shape(|shape| io::to_geojson_string(shape, domain))
                         .map_err(|error| (logical, error))?
                 },
             };
@@ -495,21 +549,9 @@ impl PyGeometryArray {
         // the shorter operand.
         if let Some(other_array) = exact_geometry_array(other) {
             crate::broadcast::ensure_same_len(self.len(), other_array.len())?;
-            Frame::compatible_parts(
-                self.crs_ref(),
-                self.epoch(),
-                other_array.crs_ref(),
-                other_array.epoch(),
-                "equals_exact",
-            )?;
+            self.frame.compatible(&other_array.frame, "equals_exact")?;
         } else if let Some(geometry) = exact_geometry(other) {
-            Frame::compatible_parts(
-                self.crs_ref(),
-                self.epoch(),
-                geometry.crs_ref(),
-                geometry.epoch(),
-                "equals_exact",
-            )?;
+            self.frame.compatible(&geometry.frame, "equals_exact")?;
         }
         if let Some(scalar_tol) = tolerance.as_scalar() {
             if let Some(other_array) = exact_geometry_array(other)
@@ -551,11 +593,18 @@ impl PyGeometryArray {
         bool_array(py, results)
     }
 
-    pub(crate) fn delaunay_triangles_impl(&self, py: Python<'_>) -> PyResult<Groups> {
+    pub(crate) fn delaunay_triangles_impl(
+        &self,
+        py: Python<'_>,
+        selection: crate::crs::MetricSelection,
+    ) -> PyResult<Groups> {
         let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
+        let (domain, metric) = crate::dispatch::MetricOp::Triangulate
+            .resolver()
+            .with_metric(selection)
             .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
-        if matches!(domain, crate::geometry::TopologyDomain::Geographic(_)) {
+        let source_crs = self.frame.crs_str().map(str::to_owned);
+        if domain.is_geographic() {
             return geographic_mesh_groups_budgeted(
                 self,
                 py,
@@ -564,7 +613,13 @@ impl PyGeometryArray {
                 move |_, shape, budget| {
                     let publication =
                         shape.delaunay_mesh_publication_in_domain_budgeted(domain, budget)?;
-                    publish_mesh_publication_for_domain(publication, domain, metric, budget)
+                    publish_mesh_publication_for_domain(
+                        publication,
+                        domain,
+                        metric,
+                        source_crs.as_deref(),
+                        budget,
+                    )
                 },
             );
         }
@@ -588,7 +643,13 @@ impl PyGeometryArray {
             move |_, shape, budget| {
                 let publication =
                     shape.delaunay_mesh_publication_in_domain_budgeted(domain, budget)?;
-                publish_mesh_publication_for_domain(publication, domain, metric, budget)
+                publish_mesh_publication_for_domain(
+                    publication,
+                    domain,
+                    metric,
+                    source_crs.as_deref(),
+                    budget,
+                )
             },
         )
     }
@@ -598,6 +659,7 @@ impl PyGeometryArray {
         py: Python<'_>,
         min_angle: Option<&Bound<'_, PyAny>>,
         max_area: Option<&Bound<'_, PyAny>>,
+        selection: crate::crs::MetricSelection,
     ) -> PyResult<Groups> {
         let len = self.len();
         let min_angle = min_angle
@@ -615,53 +677,38 @@ impl PyGeometryArray {
             })
             .collect::<PyResult<Vec<_>>>()?;
         let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
+        let (domain, metric) = crate::dispatch::MetricOp::Triangulate
+            .resolver()
+            .with_metric(selection)
             .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
-        if matches!(domain, crate::geometry::TopologyDomain::Geographic(_)) {
-            let array = self.clone();
-            let mut writer =
-                geometry::CdtGroupsDrawingWriter::new(self.len(), self.missing().cloned())?;
-            let frame = self.frame.clone();
-            let receipt = py
-                .detach(move || {
-                    for row in array.row_operation().rows_with_missing(Vec::<Shape>::new) {
-                        match row {
-                            ArrayRow::Missing { logical, .. } => {
-                                writer
-                                    .append_row(logical, None)
-                                    .map_err(|error| (logical, error))?;
-                            },
-                            ArrayRow::Present(row) => {
-                                let logical = row.logical();
-                                let mut budget = crate::geometry::ExpansionBudget::new(
-                                    "triangulate",
-                                    "min_angle/max_area",
-                                );
-                                let drawing = row
-                                    .row()
-                                    .try_with_shape(|shape| {
-                                        geometry::prepare_geographic_cdt_drawing(
-                                            shape,
-                                            *refinements
-                                                .get(logical)
-                                                .expect("CDT refinement values match input rows"),
-                                            domain,
-                                            metric,
-                                            &mut budget,
-                                        )
-                                    })
-                                    .map_err(|error| (logical, error))?;
-                                writer
-                                    .append_row(logical, Some(drawing))
-                                    .map_err(|error| (logical, error))?;
-                            },
-                        }
-                    }
-                    let final_row = array.len().saturating_sub(1);
-                    writer.finish(frame).map_err(|error| (final_row, error))
-                })
-                .map_err(rows_err)?;
-            return Ok(Groups::from_finished(receipt)?);
+        if let Some(selected) = metric.geographic_chart_metric()? {
+            let source_crs = self.frame.crs_str().map(str::to_owned);
+            return region_mesh_groups_budgeted(
+                self,
+                py,
+                "min_angle/max_area",
+                move |logical, shape, budget| {
+                    let source_metric = || {
+                        metric
+                            .source_chart_metric(source_crs.as_deref())?
+                            .ok_or_else(|| {
+                                crate::crs::CrsError::invalid(
+                                    "triangulation source ordinates require their CRS metric",
+                                )
+                            })
+                    };
+                    let context = geometry::SourceArcContext::new(domain, Some(&source_metric));
+                    geometry::prepare_physical_cdt_drawing(
+                        shape,
+                        *refinements
+                            .get(logical)
+                            .expect("refinement values match admitted rows"),
+                        selected,
+                        &context,
+                        budget,
+                    )
+                },
+            );
         }
         // Unrefined rows preserve the selected source-site axes while refined
         // rows are XY, so a batch carrying Z/M uses the shape collector.
@@ -673,14 +720,12 @@ impl PyGeometryArray {
                 "triangulate",
                 "min_angle/max_area",
                 move |row, shape, budget| {
-                    let triangles = shape.constrained_delaunay_triangles_in_domain_budgeted(
+                    shape.constrained_delaunay_triangles_budgeted(
                         *refinements
                             .get(row)
                             .expect("refinement values match the admitted array rows"),
-                        domain,
                         budget,
-                    )?;
-                    publish_triangle_shapes_for_domain(triangles, domain, metric, budget)
+                    )
                 },
             );
         }
@@ -689,33 +734,42 @@ impl PyGeometryArray {
             "triangulate",
             "min_angle/max_area",
             move |row, shape, budget| {
-                let vertices = shape.constrained_delaunay_vertices_in_domain_budgeted(
+                let vertices = shape.constrained_delaunay_vertices_budgeted(
                     *refinements
                         .get(row)
                         .expect("refinement values match the admitted array rows"),
-                    domain,
                     budget,
                 )?;
-                publish_triangle_vertices_for_domain(vertices, domain, metric, budget)
+                geometry::PublishedTriangleVertices::uniform(vertices)
             },
         )
     }
 
-    pub(crate) fn polygon_triangles_impl(&self, py: Python<'_>) -> PyResult<Groups> {
+    pub(crate) fn polygon_triangles_impl(
+        &self,
+        py: Python<'_>,
+        selection: crate::crs::MetricSelection,
+    ) -> PyResult<Groups> {
         let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
+        let (domain, metric) = crate::dispatch::MetricOp::Triangulate
+            .resolver()
+            .with_metric(selection)
             .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
-        if matches!(domain, crate::geometry::TopologyDomain::Geographic(_)) {
-            return geographic_mesh_groups_budgeted(
-                self,
-                py,
-                "triangulate",
-                "method",
-                move |_, shape, budget| {
-                    let publication = shape.earcut_mesh_publication_budgeted(budget)?;
-                    publish_earcut_publication_for_domain(publication, domain, metric, budget)
-                },
-            );
+        if domain.is_geographic() {
+            let source_crs = self.frame.crs_str().map(str::to_owned);
+            return region_mesh_groups_budgeted(self, py, "method", move |_, shape, budget| {
+                let source_metric = || {
+                    metric
+                        .source_chart_metric(source_crs.as_deref())?
+                        .ok_or_else(|| {
+                            crate::crs::CrsError::invalid(
+                                "triangulation source ordinates require their CRS metric",
+                            )
+                        })
+                };
+                let context = geometry::SourceArcContext::new(domain, Some(&source_metric));
+                geometry::prepare_geographic_subdivision_drawing(shape, &context, budget)
+            });
         }
         if self.earcut_rows_pack()? {
             return self.flat_map_packed_triangles_groups_budgeted(
@@ -757,251 +811,23 @@ impl PyGeometryArray {
         })
     }
 
-    pub(crate) fn voronoi_cells_impl(
-        &self,
-        py: Python<'_>,
-        tolerance: f64,
-        clip: &VoronoiClipInput,
-    ) -> PyResult<Groups> {
-        let boundary = owned_voronoi_boundary(py, clip, &self.frame, "voronoi_cells")?;
-        let geographic_frame = match crate::geometry::topology_domain(&self.frame)? {
-            crate::geometry::TopologyDomain::Geographic(frame) => Some(frame),
-            crate::geometry::TopologyDomain::Cartesian => None,
-        };
-        if let Some(geographic_frame) = geographic_frame {
-            let array = self.clone();
-            let frame = self.frame.clone();
-            let missing = self.missing().cloned();
-            let row_count = array.len();
-            let finished = py
-                .detach(move || {
-                    let mut writer =
-                        geometry::publication::PublicationRows::with_groups_capacity(row_count);
-                    for row in array.row_operation().rows_with_missing(|| ()) {
-                        let logical = match row {
-                            ArrayRow::Missing { logical, .. } => logical,
-                            ArrayRow::Present(row) => {
-                                let logical = row.logical();
-                                let mut budget = crate::geometry::ExpansionBudget::new(
-                                    "voronoi_cells",
-                                    "sites/clip topology",
-                                );
-                                row.row()
-                                    .try_with_shape(|shape| {
-                                        let outputs = shape
-                                            .voronoi_polygon_outputs_in_frame_budgeted(
-                                                tolerance,
-                                                boundary.as_borrowed(),
-                                                Some(geographic_frame),
-                                                &mut budget,
-                                            )?;
-                                        writer.push_voronoi_polygon_outputs(
-                                            outputs,
-                                            geographic_frame,
-                                            &mut budget,
-                                        )
-                                    })
-                                    .map_err(|error| (logical, error))?;
-                                logical
-                            },
-                        };
-                        writer
-                            .end_group(
-                                missing
-                                    .as_ref()
-                                    .is_some_and(|mask| mask.is_missing(logical)),
-                            )
-                            .map_err(|error| (logical, error))?;
-                    }
-                    writer
-                        .finish_groups_geometry(frame, missing)
-                        .map_err(|error| (row_count.saturating_sub(1), error))
-                })
-                .map_err(rows_err)?;
-            return Ok(Groups::from_finished(finished)?);
-        }
-        self.flat_map_shapes_groups_budgeted(
-            py,
-            "voronoi_cells",
-            "sites/clip topology",
-            move |_, shape, budget| {
-                let outputs = shape.voronoi_polygon_outputs_in_frame_budgeted(
-                    tolerance,
-                    boundary.as_borrowed(),
-                    geographic_frame,
-                    budget,
-                )?;
-                let published: geometry::PublishedVoronoiPolygonOutputs =
-                    crate::geometry::publish_voronoi_polygon_outputs(
-                        outputs,
-                        geographic_frame,
-                        budget,
-                    )?;
-                let (shapes, _receipt): (_, geometry::VoronoiReceiptHold) = published.into_parts();
-                Ok(shapes)
-            },
-        )
-    }
-
-    pub(crate) fn voronoi_edge_lines_impl(
-        &self,
-        py: Python<'_>,
-        tolerance: f64,
-        clip: &VoronoiClipInput,
-    ) -> PyResult<Groups> {
-        let boundary = owned_voronoi_boundary(py, clip, &self.frame, "voronoi_edge_lines")?;
-        let geographic_frame = match geometry::topology_domain(&self.frame)? {
-            geometry::TopologyDomain::Geographic(frame) => Some(frame),
-            geometry::TopologyDomain::Cartesian => None,
-        };
-        if let Some(geographic_frame) = geographic_frame {
-            let array = self.clone();
-            let frame = self.frame.clone();
-            let missing = self.missing().cloned();
-            let row_count = array.len();
-            let finished = py
-                .detach(move || {
-                    let mut writer =
-                        geometry::publication::PublicationRows::with_groups_capacity(row_count);
-                    for row in array.row_operation().rows_with_missing(|| ()) {
-                        let logical = match row {
-                            ArrayRow::Missing { logical, .. } => logical,
-                            ArrayRow::Present(row) => {
-                                let logical = row.logical();
-                                let mut budget = geometry::ExpansionBudget::new(
-                                    "voronoi_edge_lines",
-                                    "sites/clip topology",
-                                );
-                                row.row()
-                                    .try_with_shape(|shape| {
-                                        let output = shape.voronoi_edge_column_in_frame_budgeted(
-                                            tolerance,
-                                            boundary.as_borrowed(),
-                                            Some(geographic_frame),
-                                            &mut budget,
-                                        )?;
-                                        writer.push_voronoi_edge_column(
-                                            output,
-                                            geographic_frame,
-                                            &mut budget,
-                                        )
-                                    })
-                                    .map_err(|error| (logical, error))?;
-                                logical
-                            },
-                        };
-                        writer
-                            .end_group(
-                                missing
-                                    .as_ref()
-                                    .is_some_and(|mask| mask.is_missing(logical)),
-                            )
-                            .map_err(|error| (logical, error))?;
-                    }
-                    writer
-                        .finish_groups_geometry(frame, missing)
-                        .map_err(|error| (row_count.saturating_sub(1), error))
-                })
-                .map_err(rows_err)?;
-            return Ok(Groups::from_finished(finished)?);
-        }
-        let array = self.clone();
-        let frame = self.frame.clone();
-        let packed = py
-            .detach(move || {
-                let mut columns = Vec::new();
-                let mut receipts = Vec::new();
-                let mut group_offsets = Vec::with_capacity(array.len().wrapping_add(1));
-                group_offsets.push(0_i64);
-                for logical_row in array.row_operation().rows_with_missing(|| ()) {
-                    let (row, n_lines) = match logical_row {
-                        ArrayRow::Missing { logical, .. } => (logical, 0_usize),
-                        ArrayRow::Present(row) => {
-                            let logical = row.logical();
-                            let (coords, offsets) = row
-                                .row()
-                                .try_with_shape(|shape| {
-                                    let mut budget = crate::geometry::ExpansionBudget::new(
-                                        "voronoi_edge_lines",
-                                        "sites/clip topology",
-                                    );
-                                    let output = shape.voronoi_edge_column_in_frame_budgeted(
-                                        tolerance,
-                                        boundary.as_borrowed(),
-                                        geographic_frame,
-                                        &mut budget,
-                                    )?;
-                                    let published: geometry::PublishedVoronoiEdgeColumn =
-                                        geometry::publish_voronoi_edge_column_with_budget(
-                                            output,
-                                            geographic_frame,
-                                            &mut budget,
-                                        )?;
-                                    let (coords, offsets, receipt): (
-                                        _,
-                                        _,
-                                        geometry::VoronoiReceiptHold,
-                                    ) = published.into_parts();
-                                    receipts.push(receipt);
-                                    Ok((coords, offsets))
-                                })
-                                .map_err(|error| (logical, error))?;
-                            let n_lines = offsets.len().saturating_sub(1);
-                            if n_lines > 0 {
-                                columns.push((coords, offsets));
-                            }
-                            (logical, n_lines)
-                        },
-                    };
-                    let next = group_offsets
-                        .last()
-                        .copied()
-                        .unwrap_or(0)
-                        .checked_add(i64::try_from(n_lines).map_err(|_| {
-                            (
-                                row,
-                                crate::geometry::GeometryErrorKind::message(
-                                    "Voronoi edge group overflow",
-                                ),
-                            )
-                        })?)
-                        .ok_or_else(|| {
-                            (
-                                row,
-                                crate::geometry::GeometryErrorKind::message(
-                                    "Voronoi edge group overflow",
-                                ),
-                            )
-                        })?;
-                    group_offsets.push(next);
-                }
-                Ok((columns, group_offsets, receipts))
-            })
-            .map_err(rows_err)?;
-        let (columns, group_offsets, receipts) = packed;
-        let (coords, line_offsets) = py.detach(move || concat_packed_line_columns(columns))?;
-        let output = Groups::from_packed_line_groups(
-            frame,
-            coords,
-            line_offsets,
-            group_offsets,
-            self.missing().cloned(),
-        )?;
-        drop(receipts);
-        Ok(output)
-    }
-
     pub(crate) fn voronoi_impl(
         &self,
         py: Python<'_>,
         output: VoronoiOutput,
-        tolerance: f64,
-        clip: &VoronoiClipInput,
+        tolerance: Option<crate::NonNegative>,
+        selection: crate::crs::MetricSelection,
+        clip: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Groups> {
-        match output {
-            VoronoiOutput::Polygons => self.voronoi_cells_impl(py, tolerance, clip),
-            VoronoiOutput::Edges => self.voronoi_edge_lines_impl(py, tolerance, clip),
-        }
+        let mut scratch = crate::dispatch::MetricScratch::default();
+        let plan =
+            support::VoronoiPlan::new(&self.frame, selection, tolerance, clip, &mut scratch)?;
+        self.flat_map_shapes_groups_budgeted(
+            py,
+            "voronoi",
+            "sites/clip topology",
+            move |_, shape, budget| plan.outputs(shape, output, budget),
+        )
     }
 
     /// Per-row polygonize: each input geometry's own linework → its polygons,
@@ -1111,55 +937,53 @@ impl PyGeometryArray {
         py: Python<'_>,
         splitter: &Bound<'_, PyAny>,
         tolerance: f64,
+        selection: crate::crs::MetricSelection,
+        unit: Option<crate::DistanceUnit>,
     ) -> PyResult<Groups> {
+        let mut metric_scratch = crate::dispatch::MetricScratch::default();
+        let op = crate::dispatch::MetricOp::Split;
+        let (domain, metric) = op
+            .resolver()
+            .with_unit(unit)
+            .with_metric(selection)
+            .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
+        let selected = metric.require_resolved(op)?;
+        let source_crs = self.frame.crs_str();
+        let split = move |line: &Shape, cutter: &Shape| {
+            let metric_access = || {
+                metric.source_chart_metric(source_crs)?.ok_or_else(|| {
+                    crate::crs::CrsError::invalid("geographic split requires its source CRS metric")
+                })
+            };
+            let context = geometry::SourceArcContext::new(domain, Some(&metric_access));
+            line.split_proximity(&cutter.splitter_points()?, tolerance, selected, &context)
+        };
         if let Some(splitter) = exact_geometry(splitter) {
-            Frame::compatible_parts(
-                self.crs_ref(),
-                self.epoch(),
-                splitter.crs_ref(),
-                splitter.epoch(),
+            self.frame.resolve_pair(
+                geometry::space::ModelConstraint::Declared,
+                &splitter.frame,
+                geometry::space::ModelConstraint::of(splitter.shape.shape()),
+                geometry::space::SpaceUse::Construction,
                 "split",
             )?;
             let splitter_shape = Arc::clone(&splitter.shape);
-            if self.has_z() || self.has_m() {
-                let mut metric_scratch = crate::dispatch::MetricScratch::default();
-                let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-                    .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
-                if domain.is_geographic() {
-                    return split_array_groups(
-                        py,
-                        self,
-                        self.frame.clone(),
-                        self.missing().cloned(),
-                        move |line| {
-                            let metric_access = || {
-                                metric.geographic_chart_metric()?.ok_or_else(|| {
-                                crate::crs::CrsError::invalid(
-                                    "geographic split source ordinates require the operation's CRS metric",
-                                )
-                            })
-                            };
-                            let context =
-                                geometry::SourceArcContext::new(domain, Some(&metric_access));
-                            if geometry::source_arc_ordinates_eligible(line.axes(), domain) {
-                                line.split_with_source_arcs(&splitter_shape, tolerance, &context)
-                            } else {
-                                line.split(&splitter_shape, tolerance)
-                            }
-                        },
-                    );
-                }
-            }
             return split_array_groups(
                 py,
                 self,
                 self.frame.clone(),
                 self.missing().cloned(),
-                move |line| line.split(&splitter_shape, tolerance),
+                move |line| split(line, &splitter_shape),
             );
         }
         if let Some(splitters) = exact_geometry_array(splitter) {
-            crate::broadcast::validate_paired_arrays(self, splitters, "split")?;
+            crate::ensure_same_len(self.len(), splitters.len())?;
+            self.frame.resolve_pair(
+                geometry::space::ModelConstraint::Declared,
+                &splitters.frame,
+                geometry::space::ModelConstraint::Points,
+                geometry::space::SpaceUse::Construction,
+                "split",
+            )?;
             let missing = ValidityMask::from_missing_iter(
                 self.len(),
                 (0..self.len())
@@ -1167,46 +991,9 @@ impl PyGeometryArray {
             );
             let lines = self.clone();
             let cutters = splitters.clone();
-            let builder = if self.has_z() || self.has_m() {
-                let mut metric_scratch = crate::dispatch::MetricScratch::default();
-                let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-                    .resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
-                if domain.is_geographic() {
-                    py.detach(move || {
-                        let metric_access = || {
-                            metric.geographic_chart_metric()?.ok_or_else(|| {
-                                crate::crs::CrsError::invalid(
-                                    "geographic split source ordinates require the operation's CRS metric",
-                                )
-                            })
-                        };
-                        let context =
-                            geometry::SourceArcContext::new(domain, Some(&metric_access));
-                        split_paired_rows(&lines, &cutters, |line, cutter| {
-                            if geometry::source_arc_ordinates_eligible(line.axes(), domain) {
-                                line.split_with_source_arcs(cutter, tolerance, &context)
-                            } else {
-                                line.split(cutter, tolerance)
-                            }
-                        })
-                    })
-                    .map_err(rows_err)?
-                } else {
-                    py.detach(move || {
-                        split_paired_rows(&lines, &cutters, |line, cutter| {
-                            line.split(cutter, tolerance)
-                        })
-                    })
-                    .map_err(rows_err)?
-                }
-            } else {
-                py.detach(move || {
-                    split_paired_rows(&lines, &cutters, |line, cutter| {
-                        line.split(cutter, tolerance)
-                    })
-                })
-                .map_err(rows_err)?
-            };
+            let builder = py
+                .detach(move || split_paired_rows(&lines, &cutters, split))
+                .map_err(rows_err)?;
             return publish_split_group_builder(builder, self.frame.clone(), missing);
         }
         Err(expected_geometry_or_array())
@@ -1316,7 +1103,7 @@ mod generation_budget_tests {
                 Shape::Point(Point::new_raw_xy(0.0, 0.0)),
                 Shape::Point(Point::new_raw_xy(1.0, 0.0)),
             ],
-            Frame::new(None, None).unwrap(),
+            Space::new_planar(None, None).unwrap(),
         )
         .unwrap();
         let charge = |amount: usize| {

@@ -5,7 +5,6 @@
 //! the parent `crs` module, reached via `use super::*`; re-exported at `crs`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use smol_str::SmolStr;
 
@@ -62,10 +61,12 @@ const unsafe extern "C" fn bare_resource(
     name
 }
 
+/// Normalize single EPSG codes and CRS84 shorthand; PROJ owns compound expressions.
 pub(crate) fn normalize(value: &str) -> Result<std::borrow::Cow<'_, str>> {
     let trimmed = value.trim();
     if let Some((authority, digits)) = trimmed.split_once(':')
         && authority.eq_ignore_ascii_case("EPSG")
+        && !digits.contains('+')
     {
         let code = digits.parse::<u32>().map_err(|_| {
             CrsError::invalid(
@@ -177,7 +178,6 @@ pub(crate) fn configure_runtime(
         config: Arc::new(config),
     });
     *state = Arc::clone(&updated);
-    RUNTIME_GENERATION.store(updated.generation, Ordering::Release);
     drop(state);
     finish_runtime_update(&updated);
     Ok((*updated.config).clone())
@@ -214,8 +214,6 @@ pub(crate) fn clear_cache() {
             config: Arc::clone(&state.config),
         });
         *state = Arc::clone(&updated);
-        drop(state);
-        RUNTIME_GENERATION.store(updated.generation, Ordering::Release);
         updated
     };
     finish_runtime_update(&updated);
@@ -230,7 +228,6 @@ pub(crate) fn reset_runtime_config() -> Result<RuntimeConfig> {
         config: Arc::new(RuntimeConfig::default()),
     });
     *state = Arc::clone(&updated);
-    RUNTIME_GENERATION.store(updated.generation, Ordering::Release);
     drop(state);
     finish_runtime_update(&updated);
     Ok((*updated.config).clone())
@@ -244,14 +241,6 @@ fn finish_runtime_update(state: &RuntimeState) {
 }
 
 pub(crate) static PROJ_STATE: OnceLock<RwLock<Arc<RuntimeState>>> = OnceLock::new();
-static RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-/// Lock-free read of the current CRS runtime generation for thread-local cache
-/// validation. Incremented under `PROJ_STATE`'s write lock on every runtime
-/// reconfiguration or cache clear.
-pub(crate) fn runtime_generation() -> u64 {
-    RUNTIME_GENERATION.load(Ordering::Acquire)
-}
 
 pub(crate) fn runtime_state_lock() -> &'static RwLock<Arc<RuntimeState>> {
     PROJ_STATE.get_or_init(|| {

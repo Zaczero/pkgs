@@ -151,20 +151,22 @@ fn chart_point_sample_matches_backend_terminal_gradient(
 }
 
 #[test]
-fn chart_lrs_index_rejects_half_period_edges() {
+fn chart_lrs_index_retains_the_admitted_half_period_edge() {
     let geodesic = Geodesic::new(6_378_137.0, 0.0);
     let metric = EllipsoidMetric::for_crs84_geometry_test(&geodesic);
     let shape = PreparedPlan::new(line(&[p(0.0, 10.0), p(180.0, -10.0)]));
     let cache = FrameDependentCaches::default();
     let admission =
         crate::geometry::GeographicPrepared::try_new(&shape, &cache, metric.chart_frame()).unwrap();
-    assert!(
-        shape
-            .chart_line_index(
-                &cache, "TEST", geodesic.a, geodesic.f, 0, &metric, admission,
-            )
-            .is_err()
-    );
+    let index = shape
+        .chart_line_index(
+            &cache, "TEST", geodesic.a, geodesic.f, 0, &metric, admission,
+        )
+        .unwrap();
+    let station = index
+        .locate_chart_point(p(90.0, 0.0), true, &metric)
+        .unwrap();
+    assert!((station - 0.5).abs() < 1e-9);
 }
 
 #[test]
@@ -270,7 +272,7 @@ fn prolate_lower_bound_is_zero_and_cached_chart_paths_match_edge_queries() -> Re
     for probe in left_points {
         for [start, end] in right_points.array_windows::<2>() {
             let edge = metric.chart_edge(*start, *end)?;
-            let bounds = edge.bounds();
+            let bounds = edge.geodesic_bounds();
             let result = metric.point_edge_query(
                 probe,
                 &edge,
@@ -338,6 +340,7 @@ fn prolate_lower_bound_is_zero_and_cached_chart_paths_match_edge_queries() -> Re
             semi_major,
             flattening,
             &metric,
+            None,
         )?
         .expect("non-empty shapes");
     assert_eq!(actual_nearest.0, expected_nearest.0);

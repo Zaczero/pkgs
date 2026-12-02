@@ -239,12 +239,39 @@ pub(super) fn directed_candidate(
     ) else {
         return Ok(None);
     };
+    let output_tolerance = match &context.output_tolerance {
+        super::DirectedTolerance::Absolute(value) => value.clone(),
+        super::DirectedTolerance::Relative(fraction) => {
+            let scaled = witness_squared.try_product(&context.output_scale.try_square()?)?;
+            let radius = downward_sqrt(&scaled)?;
+            if !radius.is_finite() {
+                return Ok(None);
+            }
+            let mut tolerance = Rational::from_f64((radius * *fraction).max(f64::from_bits(1)));
+            let xy = witness.rounded_xy()?;
+            let spacing = |value: f64| {
+                let up = value.next_up();
+                let down = value.next_down();
+                let above = if up.is_finite() { up - value } else { 0.0 };
+                let below = if down.is_finite() { value - down } else { 0.0 };
+                above.max(below)
+            };
+            let resolution = Rational::from_f64(spacing(xy.x))
+                .try_add(&Rational::from_f64(spacing(xy.y)))?
+                .try_product(&context.output_scale)?
+                .try_product(&Rational::from_f64(2.0))?;
+            if resolution.try_cmp(&tolerance)?.is_gt() {
+                tolerance = resolution;
+            }
+            tolerance
+        },
+    };
     let witness_interval = SqrtInterval::from_squared_with_error(witness_squared, None)?;
     if let Some(witness_upper) = witness_interval.upper_rational() {
         let gap = upper
             .try_subtract(&witness_upper)?
             .try_product(&context.output_scale)?;
-        if gap.try_cmp(&context.output_tolerance)? == Ordering::Greater {
+        if gap.try_cmp(&output_tolerance)? == Ordering::Greater {
             return Ok(None);
         }
     }
@@ -294,7 +321,7 @@ pub(super) fn directed_candidate(
         ));
     }
     let gap = upper_scaled.try_subtract(&certified_radius)?;
-    if gap.try_cmp(&context.output_tolerance)? == Ordering::Greater {
+    if gap.try_cmp(&output_tolerance)? == Ordering::Greater {
         return Ok(None);
     }
 
@@ -308,6 +335,7 @@ pub(super) fn directed_candidate(
     Ok(Some(DirectedCandidate {
         center,
         center_squared,
+        upper: upper.clone(),
         #[cfg(test)]
         proof,
     }))
@@ -330,15 +358,7 @@ pub(super) fn directed_seed_candidate(
     }) else {
         return Ok(None);
     };
-    let width = Rational::from_f64(bounds.max_x).try_subtract(&Rational::from_f64(bounds.min_x))?;
-    let height =
-        Rational::from_f64(bounds.max_y).try_subtract(&Rational::from_f64(bounds.min_y))?;
-    let shortest = if width.try_cmp(&height)? == Ordering::Less {
-        width
-    } else {
-        height
-    };
-    let upper = shortest.try_product(&Rational::from_f64(0.5))?;
+    let upper = rectangle_inradius_upper(bounds)?;
     {
         let radius = nonnegative_bounds(&upper)?.0;
         let x = f64::midpoint(bounds.min_x, bounds.max_x);
@@ -387,14 +407,28 @@ pub(super) fn directed_seed_candidate(
     Ok(None)
 }
 
+/// Every clearance disk is contained in the source's enclosing rectangle.
+fn rectangle_inradius_upper(bounds: super::FloatBox) -> Result<Rational> {
+    let width = Rational::from_f64(bounds.max_x).try_subtract(&Rational::from_f64(bounds.min_x))?;
+    let height =
+        Rational::from_f64(bounds.max_y).try_subtract(&Rational::from_f64(bounds.min_y))?;
+    let shortest = if width.try_cmp(&height)? == Ordering::Less {
+        width
+    } else {
+        height
+    };
+    shortest.try_product(&Rational::from_f64(0.5))
+}
+
 pub(super) fn run_directed(
     source: &PreparedSupport,
     target: &PreparedSupport,
     context: &mut SearchContext<'_>,
-) -> Result<DirectedCandidate> {
+    stop_above_squared: Option<&Rational>,
+) -> Result<Option<DirectedCandidate>> {
     context.require_positive_witness = source.has_positive_area();
     if let Some(candidate) = directed_seed_candidate(source, target, context)? {
-        return Ok(candidate);
+        return Ok(Some(candidate));
     }
     let mut queue = PatchQueue::new(context.exact_upper);
     for patch in source.inradius_initial_patches()? {
@@ -404,11 +438,16 @@ pub(super) fn run_directed(
     }
 
     loop {
+        if let (Some(limit), Some(lower)) = (stop_above_squared, &context.lower_squared)
+            && lower.try_cmp(limit)? == Ordering::Greater
+        {
+            return Ok(None);
+        }
         let upper = queue_upper(&queue, context)?;
         if let Some(upper) = upper.as_ref()
             && let Some(result) = directed_candidate(source, target, upper, context)?
         {
-            return Ok(result);
+            return Ok(Some(result));
         }
         if queue.is_empty() {
             return Err(crate::geometry::GeometryErrorKind::unrepresentable_output(
@@ -444,12 +483,12 @@ pub(super) fn run_directed(
 /// compares it with the radius at the one rounded witness center.
 pub(crate) fn directed_inradius_scaled(
     shape: &Shape,
-    tolerance: f64,
+    tolerance: Option<f64>,
     output_scale: f64,
 ) -> Result<Option<DirectedOptimizationResult>> {
-    if !(tolerance.is_finite() && tolerance > 0.0) {
+    if tolerance.is_some_and(|value| !value.is_finite() || value < 0.0) {
         return Err(crate::geometry::GeometryErrorKind::message(
-            "maximum inscribed circle tolerance must be positive and finite",
+            "maximum inscribed circle tolerance must be finite and non-negative",
         ));
     }
     if !(output_scale.is_finite() && output_scale > 0.0) {
@@ -459,23 +498,88 @@ pub(crate) fn directed_inradius_scaled(
     }
     let accuracy = Accuracy::new(Some(1.0), 1.0)?;
     let output_scale = Rational::from_f64(output_scale);
-    let output_tolerance = Rational::from_f64(tolerance);
-    let mut context = SearchContext::new_directed(&accuracy, output_scale, output_tolerance);
+    let mut context = match tolerance {
+        Some(value) if value > 0.0 => {
+            SearchContext::new_directed(&accuracy, output_scale, Rational::from_f64(value))
+        },
+        Some(_) => {
+            SearchContext::new_directed_relative(&accuracy, output_scale, 64.0 * f64::EPSILON)
+        },
+        None => SearchContext::new_directed_relative(&accuracy, output_scale, 0.002),
+    };
     let Some(mut source) = PreparedSupport::from_shape_with_boundary(shape, &mut context.budget)?
     else {
         return Ok(None);
     };
     if !source.has_positive_area() {
-        return Ok(None);
+        let center = source
+            .selected_point()?
+            .expect("nonempty selected support has a point or span");
+        return Ok(Some(DirectedOptimizationResult {
+            center,
+            center_squared: Rational::zero(),
+        }));
+    }
+    if let Some(bounds) = source.area_bounds
+        && (bounds.min_x.next_up() >= bounds.max_x || bounds.min_y.next_up() >= bounds.max_y)
+    {
+        // Every positive disk needs a center strictly inside the enclosing
+        // rectangle. Adjacent binary64 sides leave no such published center;
+        // do not confuse this proof with a failed numerical search.
+        for x in [bounds.min_x, bounds.max_x] {
+            for y in [bounds.min_y, bounds.max_y] {
+                let xy = XY::new(x, y);
+                if source.covers_support(&ExactPoint::from_xy(xy))? {
+                    return Ok(Some(DirectedOptimizationResult {
+                        center: Point::new_raw_xy(x, y),
+                        center_squared: Rational::zero(),
+                    }));
+                }
+            }
+        }
     }
     let target = source.boundary_clone()?;
     // Boundary incidence is only needed while constructing the independent
     // boundary view, not during the directed search.
     source.boundary_spans = None;
     source.boundary_points = None;
-    let candidate = run_directed(&source, &target, &mut context)?;
+    let candidate = run_directed(&source, &target, &mut context, None)?
+        .expect("an unconstrained directed search returns a candidate");
     Ok(Some(DirectedOptimizationResult {
         center: candidate.center,
         center_squared: candidate.center_squared,
     }))
+}
+
+/// Classify the complete selected planar gap against its own retained boundary.
+///
+/// The incidence owner supplies cycles, so this performs no new arrangement
+/// construction or Shape replay. A positive witness can reject the threshold
+/// early. The retained complete-source upper enclosure, rather than a rounded
+/// center or an overlapping comparison interval, admits a gap.
+pub(in crate::geometry) fn selected_gap_is_small(
+    cycles: Vec<Vec<XY>>,
+    width: f64,
+    scale: f64,
+) -> Result<bool> {
+    let source = PreparedSupport::from_selected_cycles(cycles)?;
+    let limit = Rational::from_f64(width)
+        .try_quotient(&Rational::from_f64(scale))?
+        .try_product(&Rational::from_f64(0.5))?;
+    let Some(bounds) = source.area_bounds else {
+        return Ok(false);
+    };
+    if rectangle_inradius_upper(bounds)?.try_cmp(&limit)? != Ordering::Greater {
+        return Ok(true);
+    }
+    let target = source.boundary_clone()?;
+    let tolerance = limit.try_product(&Rational::from_f64(f64::EPSILON.sqrt()))?;
+    let accuracy = Accuracy::new(Some(0.0), 1.0)?;
+    let mut context = SearchContext::new_directed(&accuracy, Rational::one(), tolerance);
+    let limit_squared = limit.try_square()?;
+    let Some(candidate) = run_directed(&source, &target, &mut context, Some(&limit_squared))?
+    else {
+        return Ok(false);
+    };
+    Ok(candidate.upper.try_cmp(&limit)? != Ordering::Greater)
 }

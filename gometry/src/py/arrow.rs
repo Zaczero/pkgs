@@ -10,17 +10,90 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyModule, PyTuple};
 
-use crate::crs::frame::{Frame, epochs_equal};
+use crate::crs::frame::epochs_equal;
+use crate::geometry::space::{GeometryModel, Space, WireConvention};
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage};
 use crate::geometry::{CoordSeqBuilder, CoordinateAxes, CsrOffsetBuilder, storage};
 use crate::py::arrow_c::{
     NativeArrowBatch, NativeArrowClassification, NativeArrowImportError, NativeDecodedBatch,
     NativeDecodedStorage,
 };
+use crate::py::functions::{apply_wire_convention_to_array, import_context};
 use crate::py::geoarrow::GeometryEncoding;
-use crate::py::wire_crs::SridFrameAdmission;
+use crate::py::space::PySpace;
+use crate::py::wire_crs::{InputNamespace, SridFrameAdmission};
 use crate::py::{arrow_c, errors, wire_crs};
-use crate::{PyGeometryArray, crs_arc, parse_crs};
+use crate::{PyGeometryArray, crs_arc};
+
+#[derive(Clone)]
+pub(crate) enum ArrowSourceContext {
+    Hints {
+        crs: Option<crate::Crs>,
+        epoch: Option<f64>,
+        model: Option<GeometryModel>,
+        interior: Option<WireConvention>,
+    },
+    Complete {
+        space: Space,
+        interior: Option<WireConvention>,
+    },
+}
+
+impl ArrowSourceContext {
+    pub(crate) fn from_python(
+        crs: Option<&Bound<'_, PyAny>>,
+        epoch: Option<&Bound<'_, PyAny>>,
+        model: Option<&str>,
+        space: Option<&PySpace>,
+        interior: Option<&str>,
+    ) -> PyResult<Self> {
+        let explicit_model = model.is_some();
+        let context = import_context(crs, epoch, model, space, None)?;
+        let interior = match interior {
+            None => None,
+            Some("left") => Some(WireConvention::Left),
+            Some("smaller") => Some(WireConvention::Smaller),
+            Some(_) => {
+                return Err(errors::GeometryError::new_err(
+                    "interior must be 'left' or 'smaller'",
+                ));
+            },
+        };
+        Ok(space.map_or_else(
+            || Self::Hints {
+                crs: context.crs,
+                epoch: context.epoch,
+                model: explicit_model.then_some(context.model),
+                interior,
+            },
+            |space| Self::Complete {
+                space: space.value.clone(),
+                interior,
+            },
+        ))
+    }
+
+    fn crs(&self) -> Option<crate::Crs> {
+        match self {
+            Self::Hints { crs, .. } => crs.clone(),
+            Self::Complete { space, .. } => space.frame().crs_owned(),
+        }
+    }
+
+    const fn epoch(&self) -> Option<f64> {
+        match self {
+            Self::Hints { epoch, .. } => *epoch,
+            Self::Complete { space, .. } => space.epoch(),
+        }
+    }
+
+    const fn model(&self) -> Option<GeometryModel> {
+        match self {
+            Self::Hints { model, .. } => *model,
+            Self::Complete { space, .. } => Some(space.model()),
+        }
+    }
+}
 
 crate::tokens::token_enum! {
     /// Arrow export encoding.
@@ -131,9 +204,8 @@ pub(crate) fn reject_requested_schema(
 
 pub(crate) fn reconcile_arrow_epoch(
     embedded: Option<f64>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    explicit: Option<f64>,
 ) -> PyResult<Option<f64>> {
-    let explicit = crate::coordinate_epoch_option("epoch", epoch)?;
     match (embedded, explicit) {
         (Some(embedded), Some(explicit)) if !epochs_equal(embedded, explicit) => {
             Err(errors::epoch_mismatch_error(
@@ -154,33 +226,26 @@ pub(crate) fn reconcile_arrow_epoch(
 /// remain packed until the final canonical array is published; unsupported or
 /// structurally non-packable batches use the explicit mixed lane.
 pub(crate) struct NativeArrowAccumulator {
-    encoding: GeometryEncoding,
-    #[expect(
-        clippy::rc_buffer,
-        reason = "the sharing handle must remain Arc<String> so capacity stays part of heap accounting"
-    )]
-    crs: Option<Arc<String>>,
-    epoch: Option<f64>,
+    classification: NativeArrowClassification,
+    namespace: Option<InputNamespace>,
     storage: Vec<NativeDecodedStorage>,
     srids: Vec<Option<NonZeroU32>>,
+    namespace_srids: Vec<Option<crate::io::WkbNamespaceSrids>>,
     missing: Vec<usize>,
     length: usize,
 }
 
 impl NativeArrowAccumulator {
-    pub(crate) fn new(classification: NativeArrowClassification) -> Self {
-        let NativeArrowClassification {
-            encoding,
-            crs,
-            epoch,
-            ..
-        } = classification;
+    pub(crate) const fn new(
+        classification: NativeArrowClassification,
+        namespace: Option<InputNamespace>,
+    ) -> Self {
         Self {
-            encoding,
-            crs,
-            epoch,
+            classification,
+            namespace,
             storage: Vec::new(),
             srids: Vec::new(),
+            namespace_srids: Vec::new(),
             missing: Vec::new(),
             length: 0,
         }
@@ -192,6 +257,7 @@ impl NativeArrowAccumulator {
     ) -> Result<(), NativeArrowImportError> {
         let payload_len = decoded.storage.len();
         if (!decoded.srids.is_empty() && payload_len != decoded.srids.len())
+            || (!decoded.namespace_srids.is_empty() && payload_len != decoded.namespace_srids.len())
             || payload_len.checked_add(decoded.missing.len()) != Some(decoded.length)
         {
             return Err(NativeArrowImportError::geoarrow(
@@ -213,6 +279,7 @@ impl NativeArrowAccumulator {
         let NativeDecodedBatch {
             storage,
             mut srids,
+            mut namespace_srids,
             missing,
             length: decoded_length,
         } = decoded;
@@ -225,6 +292,7 @@ impl NativeArrowAccumulator {
         }
         self.storage.reserve(1);
         self.srids.reserve(srids.len());
+        self.namespace_srids.reserve(namespace_srids.len());
         self.missing.reserve(missing.len());
         // `new_length` checked the row-base addition, and every local row was
         // checked above, so wrapping addition here is exact.
@@ -233,6 +301,7 @@ impl NativeArrowAccumulator {
         }
         self.storage.push(storage);
         self.srids.append(&mut srids);
+        self.namespace_srids.append(&mut namespace_srids);
         self.length = new_length;
         Ok(())
     }
@@ -240,66 +309,119 @@ impl NativeArrowAccumulator {
     pub(crate) fn finish(
         self,
         py: Python<'_>,
-        crs: Option<&Bound<'_, PyAny>>,
-        epoch: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
+        context: ArrowSourceContext,
+    ) -> PyResult<PyGeometryArray> {
         let Self {
-            encoding,
-            crs: metadata_crs,
-            epoch: metadata_epoch,
+            classification:
+                NativeArrowClassification {
+                    encoding,
+                    crs: metadata_crs,
+                    epoch: metadata_epoch,
+                    model,
+                    model_declared,
+                    ..
+                },
+            namespace,
             storage,
             srids,
+            namespace_srids,
             missing: missing_rows,
             length,
             ..
         } = self;
-        let explicit = parse_crs(crs)?;
-        let crs = py
-            .detach(|| -> Result<_, NativeArrowImportError> {
-                // Check metadata compatibility before row-level EWKB SRIDs.
-                wire_crs::guard_embedded_crs_conflict(
-                    metadata_crs.as_deref().map(String::as_str),
-                    explicit.as_ref().map(crate::Crs::as_str),
-                    "GeoArrow CRS",
+        let (explicit_crs, explicit_epoch, explicit_model, complete_space, interior) = match context
+        {
+            ArrowSourceContext::Hints {
+                crs,
+                epoch,
+                model,
+                interior,
+            } => (crs, epoch, model, None, interior),
+            ArrowSourceContext::Complete { space, interior } => (
+                space.frame().crs_owned(),
+                space.epoch(),
+                Some(space.model()),
+                Some(space),
+                interior,
+            ),
+        };
+        let crs = py.detach(|| -> PyResult<_> {
+            // Check metadata compatibility before row-level EWKB SRIDs.
+            wire_crs::guard_embedded_crs_conflict(
+                metadata_crs.as_deref(),
+                explicit_crs.as_ref().map(crate::Crs::as_str),
+                "GeoArrow CRS",
+            )?;
+            let mut frame = SridFrameAdmission::new(
+                explicit_crs,
+                metadata_crs.as_deref().map(crs_arc),
+                namespace,
+            );
+            let has_srids = encoding == GeometryEncoding::Wkb;
+            let mut missing = missing_rows.iter().copied().peekable();
+            let mut srids = srids.into_iter();
+            let collect_namespace_srids = !namespace_srids.is_empty();
+            let mut namespace_srids = namespace_srids.into_iter();
+            for row in 0..length {
+                if missing.peek() == Some(&row) {
+                    missing.next();
+                    continue;
+                }
+                let srid = if has_srids {
+                    srids.next().ok_or_else(|| {
+                        errors::ParseError::new_err(
+                            "native Arrow decoder returned inconsistent row counts",
+                        )
+                    })?
+                } else {
+                    None
+                };
+                let namespace_ids = if collect_namespace_srids {
+                    Some(namespace_srids.next().ok_or_else(|| {
+                        errors::ParseError::new_err(
+                            "native Arrow decoder returned inconsistent row counts",
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                frame.admit_parsed_srids(
+                    srid,
+                    namespace_ids.as_ref().and_then(Option::as_deref),
+                    row,
+                    "Arrow import",
+                    "EWKB SRID",
                 )?;
-                let mut frame = SridFrameAdmission::new(
-                    explicit,
-                    metadata_crs.as_deref().map(String::as_str).map(crs_arc),
-                );
-                let has_srids = encoding == GeometryEncoding::Wkb;
-                let mut missing = missing_rows.iter().copied().peekable();
-                let mut srids = srids.into_iter();
-                for row in 0..length {
-                    if missing.peek() == Some(&row) {
-                        missing.next();
-                        continue;
-                    }
-                    let srid = if has_srids {
-                        srids.next().ok_or_else(|| {
-                            NativeArrowImportError::geoarrow(
-                                "native Arrow decoder returned inconsistent row counts",
-                            )
-                        })?
-                    } else {
-                        None
-                    };
-                    frame.admit_srid(srid, row, "Arrow import", "EWKB SRID")?;
-                    if let Some(storage_crs) = metadata_crs.as_deref().map(String::as_str) {
-                        frame.guard_storage_srid(srid, Some(storage_crs), row)?;
-                    }
-                }
-                if missing.peek().is_some() || (has_srids && srids.next().is_some()) {
-                    return Err(NativeArrowImportError::geoarrow(
-                        "native Arrow decoder returned inconsistent row counts",
-                    ));
-                }
-                Ok(frame.finish()?)
-            })
-            .map_err(arrow_import_error)?;
-        let epoch = reconcile_arrow_epoch(metadata_epoch, epoch)?;
+            }
+            if missing.peek().is_some()
+                || (has_srids && srids.next().is_some())
+                || (collect_namespace_srids && namespace_srids.next().is_some())
+            {
+                return Err(errors::ParseError::new_err(
+                    "native Arrow decoder returned inconsistent row counts",
+                ));
+            }
+            frame.finish()
+        })?;
+        let epoch = reconcile_arrow_epoch(metadata_epoch, explicit_epoch)?;
         let output = py.detach(|| -> crate::error::Result<_> {
-            let frame = Frame::new(crs, epoch)?;
-            let storage = interchange::admit_storage(combine_native_storage(storage)?, &frame)?;
+            if model_declared && explicit_model.is_some_and(|explicit| explicit != model) {
+                let explicit =
+                    explicit_model.expect("model declaration conflict requires a model hint");
+                return Err(crate::geometry::GeometryErrorKind::ModelMismatch {
+                    operation: "Arrow import".into(),
+                    left: explicit.name(),
+                    right: model.name(),
+                }
+                .into());
+            }
+            let source_frame = crate::Frame::new(crs, epoch)?;
+            let frame = match complete_space.as_ref() {
+                Some(space) => Space::for_import(source_frame, Some(space), "Arrow import")?,
+                None => Space::new(source_frame, explicit_model.unwrap_or(model))?,
+            };
+            let storage =
+                interchange::admit_storage(combine_native_storage(storage)?, &frame, interior)?;
             let missing = storage::ValidityMask::from_sparse(length, &missing_rows);
             PyGeometryArray::from_result_storage(
                 Arc::new(storage),
@@ -309,7 +431,17 @@ impl NativeArrowAccumulator {
                 crate::array::ComputedCaches::fresh(),
             )
         })?;
-        Ok(output.into_pyobject(py)?.into_any().unbind())
+        if let Some(interior) = interior {
+            let model = output.frame.model();
+            if model == GeometryModel::Planar {
+                return Err(errors::GeometryError::new_err(
+                    "interior='left' and 'smaller' require Chart or Spherical Space",
+                ));
+            }
+            apply_wire_convention_to_array(py, output, model, Some(interior))
+        } else {
+            Ok(output)
+        }
     }
 }
 
@@ -490,6 +622,7 @@ fn combine_packed_parts(
             let mut builder = CoordSeqBuilder::with_capacity(axes, total_vertices);
             let mut ring_offsets = CsrOffsetBuilder::with_capacity(total_rings);
             let mut polygon_offsets = CsrOffsetBuilder::with_capacity(total_rows);
+            let mut regions = storage::areal::PolygonRegionsBuilder::new(total_rows, total_rings);
             let mut rings = 0_usize;
             for part in parts {
                 let NativeDecodedStorage::Packed(GeometryArrayStorage::Packed(
@@ -497,12 +630,19 @@ fn combine_packed_parts(
                         coords: source,
                         ring_offsets: source_ring_offsets,
                         polygon_offsets: source_polygon_offsets,
+                        regions: source_regions,
                         ..
                     },
                 )) = part
                 else {
                     unreachable!("packed parts have one polygon family")
                 };
+                let source_window = source_polygon_offsets
+                    .window(0..source_polygon_offsets.len().saturating_sub(1))?;
+                if !regions.accepts_window(source_regions, source_window) {
+                    return Ok(None);
+                }
+                regions.extend_window(source_regions, source_window, polygon_offsets.row_count());
                 let mut source_rings = source_ring_offsets.as_slice().array_windows::<2>();
                 for &[ring_start, ring_end] in
                     source_polygon_offsets.as_slice().array_windows::<2>()
@@ -522,11 +662,15 @@ fn combine_packed_parts(
             }
             let coords = builder.finish()?;
             let coord_len = coords.len();
+            let ring_offsets = ring_offsets.finish(coord_len)?.cast_level();
+            let polygon_offsets = polygon_offsets.finish(rings)?.cast_level();
+            let regions = regions.finish(coords.axes(), &ring_offsets, &polygon_offsets)?;
             Ok(Some(GeometryArrayStorage::Packed(
                 PackedStorage::Polygons {
                     coords: Arc::new(coords),
-                    ring_offsets: ring_offsets.finish(coord_len)?.cast_level(),
-                    polygon_offsets: polygon_offsets.finish(rings)?.cast_level(),
+                    ring_offsets,
+                    polygon_offsets,
+                    regions,
                     row_map: storage::RowSelection::Identity,
                 },
             )))
@@ -645,7 +789,7 @@ fn arrow_probe_type<T>(result: PyResult<T>, py: Python<'_>) -> PyResult<bool> {
 fn pyarrow_batch(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
-    classification: NativeArrowClassification,
+    classification: &NativeArrowClassification,
 ) -> PyResult<NativeArrowBatch> {
     let capsules = value.call_method1(pyo3::intern!(py, "__arrow_c_array__"), (py.None(),))?;
     let tuple = capsules.cast::<PyTuple>()?;
@@ -669,43 +813,34 @@ fn decode_pyarrow_selected(
     py: Python<'_>,
     selected: &Bound<'_, PyAny>,
     classification: NativeArrowClassification,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Py<PyAny>> {
-    let mut accumulator = NativeArrowAccumulator::new(classification.clone());
+    context: ArrowSourceContext,
+    namespace: Option<InputNamespace>,
+) -> PyResult<PyGeometryArray> {
+    let collect_namespace_srids = namespace.is_some();
+    let mut accumulator = NativeArrowAccumulator::new(classification, namespace);
 
     if let Some(chunks) = selected.getattr_opt(pyo3::intern!(py, "chunks"))? {
         for (index, chunk) in chunks.try_iter()?.enumerate() {
             let chunk = chunk?;
             crate::check_python_signals(py, index)?;
-            let batch = pyarrow_batch(py, &chunk, classification.clone())?;
-            py.detach(|| accumulator.push_decoded(batch.decode()?))
+            let batch = pyarrow_batch(py, &chunk, &accumulator.classification)?;
+            py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
                 .map_err(arrow_import_error)?;
         }
     } else {
-        let batch = pyarrow_batch(py, selected, classification)?;
-        py.detach(|| accumulator.push_decoded(batch.decode()?))
+        let batch = pyarrow_batch(py, selected, &accumulator.classification)?;
+        py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
             .map_err(arrow_import_error)?;
     }
-    accumulator.finish(py, crs, epoch)
-}
-
-pub(crate) fn geometries_from_pyarrow_with_classification(
-    py: Python<'_>,
-    value: &Bound<'_, PyAny>,
-    classification: NativeArrowClassification,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Py<PyAny>> {
-    decode_pyarrow_selected(py, value, classification, crs, epoch)
+    accumulator.finish(py, context)
 }
 
 pub(crate) fn geometries_from_pyarrow(
     py: Python<'_>,
     pa: &Bound<'_, PyModule>,
     value: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    context: ArrowSourceContext,
+    namespace: Option<InputNamespace>,
 ) -> PyResult<Py<PyAny>> {
     let input = arrow_geometry_input(pa, value)?;
     let selected = input.value.bind(py);
@@ -713,13 +848,18 @@ pub(crate) fn geometries_from_pyarrow(
     // Resolve both ExtensionType and field metadata before consuming any
     // selected value's Arrow-C export.
     let classification = metadata::arrow_classification_for_value(selected, field)?;
-    decode_pyarrow_selected(py, selected, classification, crs, epoch)
+    Ok(
+        decode_pyarrow_selected(py, selected, classification, context, namespace)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+    )
 }
 
 #[pyfunction]
 #[pyo3(
     name = "_from_geoparquet_arrow",
-    signature = (data, layout, *, crs = None, epoch = None)
+    signature = (data, layout, *, crs = None, epoch = None, model = "planar")
 )]
 fn py_from_geoparquet_arrow(
     py: Python<'_>,
@@ -727,12 +867,24 @@ fn py_from_geoparquet_arrow(
     layout: &Bound<'_, PyAny>,
     crs: Option<&Bound<'_, PyAny>>,
     epoch: Option<&Bound<'_, PyAny>>,
+    model: &str,
 ) -> PyResult<Py<PyAny>> {
     let layout = layout.cast::<metadata::GeoParquetPhysicalLayout>()?.get();
-    let embedded_crs = crate::parse_crs(crs)?.map(|value| value.as_str().to_owned());
-    let embedded_epoch = crate::coordinate_epoch_option("epoch", epoch)?;
-    let classification = layout.classification(embedded_crs, embedded_epoch);
-    geometries_from_pyarrow_with_classification(py, data, classification, crs, epoch)
+    let context = ArrowSourceContext::from_python(crs, epoch, Some(model), None, None)?;
+    let embedded_crs = context.crs().map(|value| value.as_str().to_owned());
+    let embedded_epoch = context.epoch();
+    let model = context.model().expect("GeoParquet supplies a model");
+    if model == GeometryModel::Chart {
+        return Err(PyTypeError::new_err(
+            "GeoParquet model must be 'planar' or 'spherical'",
+        ));
+    }
+    let classification = layout.classification(embedded_crs, embedded_epoch, model);
+    let array = decode_pyarrow_selected(py, data, classification, context, None)?;
+    // GeoParquet restricts the geometry kinds even when metadata leaves the
+    // type inventory unknown. That restriction does not apply to ordinary Arrow WKB.
+    py.detach(|| array.reject_curves("GeoParquet"))?;
+    Ok(array.into_pyobject(py)?.into_any().unbind())
 }
 
 /// Publish one typed geometry column and retain its rows for file metadata.
@@ -751,7 +903,8 @@ fn py_geoparquet_publication(
 }
 
 pub(crate) use metadata::{
-    decode_extension_name, geoarrow_parse_error, parse_geoarrow_extension_metadata_for,
+    decode_extension_name, geoarrow_parse_error, parse_geoarrow_extension_metadata,
+    parse_geoarrow_extension_metadata_with_model_declaration,
 };
 
 mod axes;
@@ -787,10 +940,26 @@ pub(crate) use export::{array_to_arrow, shapes_to_arrow, shapes_to_wkb_arrow};
 ///     explicit value is retained as the result's CRS. Passing ``None`` does
 ///     not strip compatible embedded metadata.
 ///
+/// srids : mapping[int, CRS-like], optional
+///     Resolve nonzero SRIDs in GeoArrow WKB storage through this source-local
+///     namespace. Supplying it disables EPSG fallback; missing identifiers fail.
+///
 /// epoch : numeric scalar or 0-D numeric array, optional
 ///     Coordinate epoch (decimal year) to attach as frame metadata. A supplied
 ///     epoch must be finite and have a compatible embedded or explicit CRS; an
 ///     embedded epoch is preserved when this argument is omitted.
+///
+/// model : {"planar", "chart", "spherical"}, optional
+///     Edge model for plain WKB storage without GeoArrow edge metadata.
+///     GeoArrow extensions declare Planar edges when ``edges`` is omitted.
+///
+/// space : Space, optional
+///     Complete interpretation to assert or apply. Cannot be combined with
+///     non-None ``crs``, ``epoch``, or ``model`` values.
+///
+/// interior : {"left", "smaller"}, optional
+///     Select the directed left-side or smaller region for geographic rings.
+///     Omission uses directed left-side admission.
 ///
 /// Returns
 /// -------
@@ -803,14 +972,19 @@ pub(crate) use export::{array_to_arrow, shapes_to_arrow, shapes_to_wkb_arrow};
 /// Raises
 /// ------
 /// CRSError
-///     If ``crs`` or an embedded EWKB SRID cannot be resolved, or ``epoch`` is
-///     supplied without a CRS or with a static CRS.
+///     If ``crs`` or an embedded EWKB SRID cannot be resolved, an SRID is
+///     missing from ``srids``, or ``epoch`` is supplied without a CRS or with a
+///     static CRS.
 /// CRSMismatchError
 ///     If explicit CRS or epoch metadata conflicts with embedded metadata, or
 ///     EWKB row SRIDs disagree.
 /// GeometryError
-///     If ``epoch`` is not finite or admitted geometry data violates a geometry
-///     invariant.
+///     If ``epoch`` is not finite, an explicit model conflicts with declared
+///     Arrow edge metadata, or admitted geometry data violates a geometry
+///     invariant, or the complete ``space`` conflicts with source frame or
+///     model metadata. Zero is not a valid ``srids`` key; an ``interior``
+///     selection must be ``"left"`` or ``"smaller"`` and requires Chart or
+///     Spherical geometry.
 /// ParseError
 ///     If GeoArrow metadata, offsets, validity buffers, coordinate buffers, or
 ///     WKB data are malformed, or a selected table geometry child is absent
@@ -820,7 +994,8 @@ pub(crate) use export::{array_to_arrow, shapes_to_arrow, shapes_to_wkb_arrow};
 ///     encoding cannot be classified, it has no geometry column, a C array
 ///     length or offset is negative, its ``null_count`` is below -1 (``-1``
 ///     means unknown) or a known count exceeds the logical length, or its
-///     format-specific buffer/child layout conflicts with the schema.
+///     format-specific buffer/child layout conflicts with the schema, or
+///     ``srids`` is not a mapping from integer identifiers to CRS values.
 /// OSError
 ///     If an Arrow C stream schema or batch callback returns a nonzero status
 ///     other than ``ENOMEM``; the callback status is exposed as ``errno``.
@@ -841,34 +1016,40 @@ pub(crate) use export::{array_to_arrow, shapes_to_arrow, shapes_to_wkb_arrow};
 /// >>> restored = gm.from_arrow(source.to_arrow())
 /// >>> restored.to_wkt()
 /// ['POINT (1 2)']
-#[pyfunction]
-#[pyo3(signature = (data, *, crs = None, epoch = None))]
-fn from_arrow(
+#[pyfunction(name = "_geometry_from_arrow")]
+#[pyo3(signature = (data, *, crs = None, srids = None, epoch = None, model = None, space = None, interior = None))]
+fn geometry_from_arrow(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     crs: Option<&Bound<'_, PyAny>>,
+    srids: Option<&Bound<'_, PyAny>>,
     epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    space: Option<&PySpace>,
+    interior: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     if crate::exact_geometry(data).is_some() || crate::exact_geometry_array(data).is_some() {
         return Err(PyTypeError::new_err(
             "from_arrow expects foreign Arrow data; a Geometry or GeometryArray is already decoded",
         ));
     }
+    let namespace = wire_crs::parse_srid_namespace(srids)?;
+    let context = ArrowSourceContext::from_python(crs, epoch, model, space, interior)?;
     if let Some(pa) = loaded_pyarrow_module(py)? {
         match pyarrow_input_kind(&pa, data)? {
             Some(PyArrowInputKind::Container) => {
-                return geometries_from_pyarrow(py, &pa, data, crs, epoch);
+                return geometries_from_pyarrow(py, &pa, data, context, namespace);
             },
             Some(PyArrowInputKind::Reader) => {
                 // Reader consumption and table construction are attached; the
                 // selected table column still enters the same C-export decoder.
                 let table = data.call_method0("read_all")?;
-                return geometries_from_pyarrow(py, &pa, &table, crs, epoch);
+                return geometries_from_pyarrow(py, &pa, &table, context, namespace);
             },
             None => {},
         }
     }
-    if let Some(output) = arrow_c::geometries_from_arrow_c(py, data, crs, epoch)? {
+    if let Some(output) = arrow_c::geometries_from_arrow_c(py, data, context, namespace)? {
         return Ok(output);
     }
     Err(PyTypeError::new_err(
@@ -876,11 +1057,77 @@ fn from_arrow(
     ))
 }
 
+/// Decode owned Arrow chunks under one schema classification and one source
+/// admission, so row metadata such as EWKB SRIDs resolves across the complete
+/// eager column.
+#[pyfunction(name = "_from_arrow_chunks")]
+#[pyo3(signature = (chunks, *, crs = None, srids = None, epoch = None, model = None, space = None, interior = None))]
+fn from_arrow_chunks(
+    py: Python<'_>,
+    chunks: &Bound<'_, PyTuple>,
+    crs: Option<&Bound<'_, PyAny>>,
+    srids: Option<&Bound<'_, PyAny>>,
+    epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    space: Option<&PySpace>,
+    interior: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    if chunks.is_empty() {
+        return Err(PyTypeError::new_err("Arrow geometry column has no chunks"));
+    }
+    let first_chunk = chunks.get_item(0)?;
+    let first_capsules = first_chunk.call_method1("__arrow_c_array__", (py.None(),))?;
+    let first_capsules = first_capsules.cast::<PyTuple>()?;
+    if first_capsules.len() != 2 {
+        return Err(PyTypeError::new_err(
+            "__arrow_c_array__ must return (schema_capsule, array_capsule)",
+        ));
+    }
+    let (first_batch, classification) = arrow_c::native_arrow_batch_from_capsules(
+        &first_capsules.get_item(0)?,
+        &first_capsules.get_item(1)?,
+    )?;
+    let namespace = wire_crs::parse_srid_namespace(srids)?;
+    let context = ArrowSourceContext::from_python(crs, epoch, model, space, interior)?;
+    let collect_namespace_srids = namespace.is_some();
+    let mut accumulator = NativeArrowAccumulator::new(classification, namespace);
+    py.detach(|| accumulator.push_decoded(first_batch.decode(collect_namespace_srids)?))
+        .map_err(arrow_import_error)?;
+    for index in 1..chunks.len() {
+        crate::check_python_signals(py, index)?;
+        let chunk = chunks.get_item(index)?;
+        let capsules = chunk.call_method1("__arrow_c_array__", (py.None(),))?;
+        let capsules = capsules.cast::<PyTuple>()?;
+        if capsules.len() != 2 {
+            return Err(PyTypeError::new_err(
+                "__arrow_c_array__ must return (schema_capsule, array_capsule)",
+            ));
+        }
+        let (batch, classification) = arrow_c::native_arrow_batch_from_capsules(
+            &capsules.get_item(0)?,
+            &capsules.get_item(1)?,
+        )?;
+        if classification != accumulator.classification {
+            return Err(PyTypeError::new_err(
+                "Arrow geometry chunks have conflicting schemas or metadata",
+            ));
+        }
+        py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
+            .map_err(arrow_import_error)?;
+    }
+    Ok(accumulator
+        .finish(py, context)?
+        .into_pyobject(py)?
+        .into_any()
+        .unbind())
+}
+
 /// Register the Arrow interchange free functions on the module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::add_functions!(
         m;
-        from_arrow,
+        geometry_from_arrow,
+        from_arrow_chunks,
         is_arrow_geometry,
         py_from_geoparquet_arrow,
         py_geoparquet_publication,
@@ -904,6 +1151,7 @@ mod tests {
         NativeArrowAccumulator, NativeDecodedBatch, NativeDecodedStorage, WkbOffsetWidth,
         pyarrow_module,
     };
+    use crate::geometry::space::GeometryModel;
     use crate::py::arrow_c::NativeArrowClassification;
     use crate::py::geoarrow::GeometryEncoding;
 
@@ -913,14 +1161,20 @@ mod tests {
             length: 0,
             storage: NativeDecodedStorage::Mixed(Vec::new()),
             srids: Vec::new(),
+            namespace_srids: Vec::new(),
             missing: Vec::new(),
         };
-        let mut accumulator = NativeArrowAccumulator::new(NativeArrowClassification {
-            encoding: GeometryEncoding::Point,
-            wkb_offset_width: WkbOffsetWidth::Int32,
-            crs: None,
-            epoch: None,
-        });
+        let mut accumulator = NativeArrowAccumulator::new(
+            NativeArrowClassification {
+                encoding: GeometryEncoding::Point,
+                wkb_offset_width: WkbOffsetWidth::Int32,
+                crs: None,
+                epoch: None,
+                model: GeometryModel::Planar,
+                model_declared: false,
+            },
+            None,
+        );
         let ((), allocations) = crate::test_support::allocation_count(|| {
             accumulator
                 .push_decoded(decoded)

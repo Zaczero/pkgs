@@ -1,21 +1,286 @@
+//! WKT and WKB import with shared scalar and bulk frame admission.
+//!
+//! Wire SRIDs establish CRS metadata before publication; explicit `Space` or
+//! model inputs reinterpret coordinates through the same admission path for
+//! scalar values and nullable arrays.
+
+use arrow_array::{BinaryArray, BinaryViewArray, FixedSizeBinaryArray, LargeBinaryArray};
+use arrow_data::ArrayData;
+use arrow_schema::DataType;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 
-use crate::py::functions::bulk_rows::{StreamedSridRow, batch_bulk_srid, stream_bulk_srid};
-use crate::py::support;
-use crate::py::wire_crs::{rebase_ewkt_parse_error, resolve_wire_crs, split_ewkt_srid};
-use crate::{
-    OwnedBytes, PyGeometry, Typed, coordinate_epoch_option, copy_wkb_payload, exact_backed_bytes,
-    guard_epoch_frame, io, parse_crs, parse_wkb_geometry,
+use crate::geometry::space::{
+    GeometryModel, SmallerRegionAdmission, WireConvention, admit_postgis_geography_shape,
 };
+use crate::geometry::{GeometryKind, Shape};
+use crate::py::arrow_c::values::snapshot_arrow_array;
+use crate::py::functions::bulk_rows::{
+    SridBulkImport, StreamedSridRow, batch_bulk_srid, stream_bulk_srid,
+};
+use crate::py::space::{PySpace, parse_model};
+use crate::py::support;
+use crate::py::wire_crs::{
+    InputNamespace, SridFrameAdmission, parse_srid_namespace, parse_wire_convention,
+    rebase_ewkt_parse_error, resolve_wire_crs, resolve_wire_srid_with_convention, split_ewkt_srid,
+};
+use crate::{
+    GeometryError, OwnedBytes, PyGeometry, PyGeometryArray, Space, Typed, coordinate_epoch_option,
+    copy_wkb_payload, exact_backed_bytes, guard_epoch_frame, io, parse_crs,
+};
+
+/// Validated framing hints from the Python import boundary, before per-row SRIDs.
+pub(crate) struct WireImportContext {
+    /// Explicit or convention-qualified fallback CRS when a row has no override.
+    pub(crate) crs: Option<crate::Crs>,
+    /// Coordinate epoch supplied by the caller or its complete Space.
+    pub(crate) epoch: Option<f64>,
+    /// Model interpreting the decoded coordinates and selected region sides.
+    pub(crate) model: GeometryModel,
+    /// Extra meaning supplied by the wire convention, independent of metadata.
+    pub(crate) convention: Option<WireConvention>,
+}
+
+pub(crate) fn import_context(
+    crs: Option<&Bound<'_, PyAny>>,
+    epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    space: Option<&PySpace>,
+    convention: Option<&str>,
+) -> PyResult<WireImportContext> {
+    let convention = parse_wire_convention(convention)?;
+    if let Some(space) = space {
+        if crs.is_some() || epoch.is_some() || model.is_some() {
+            return Err(PyTypeError::new_err(
+                "space cannot be combined with non-None crs, epoch, or model arguments",
+            ));
+        }
+        match convention {
+            Some(WireConvention::Left | WireConvention::Smaller)
+                if space.value.model() == GeometryModel::Planar =>
+            {
+                return Err(GeometryError::new_err(
+                    "convention='left' and 'smaller' require Chart or Spherical Space",
+                ));
+            },
+            Some(WireConvention::PostgisGeography)
+                if space.value.model() != GeometryModel::Spherical =>
+            {
+                return Err(GeometryError::new_err(
+                    "convention='postgis_geography' requires Spherical Space",
+                ));
+            },
+            _ => {},
+        }
+        if convention == Some(WireConvention::PostgisGeography)
+            && !crate::crs::is_degree_geography_payload_crs(
+                space.value.crs_str().expect("Spherical Space has a CRS"),
+            )?
+        {
+            return Err(GeometryError::new_err(
+                "convention='postgis_geography' requires an effective degree-based payload CRS",
+            ));
+        }
+        return Ok(WireImportContext {
+            crs: space.value.frame().crs_owned(),
+            epoch: space.value.frame().epoch(),
+            model: space.value.model(),
+            convention,
+        });
+    }
+    let crs = parse_crs(crs)?;
+    let epoch = coordinate_epoch_option("epoch", epoch)?;
+    let model = match convention {
+        Some(WireConvention::PostgisGeography) => {
+            if model.is_some_and(|model| model != "spherical") {
+                return Err(GeometryError::new_err(
+                    "convention='postgis_geography' conflicts with a non-Spherical model",
+                ));
+            }
+            GeometryModel::Spherical
+        },
+        Some(WireConvention::Left | WireConvention::Smaller) => {
+            let Some(model) = model else {
+                return Err(PyTypeError::new_err(
+                    "convention='left' and 'smaller' require model= or a complete geographic space",
+                ));
+            };
+            let model = parse_model(model)?;
+            if model == GeometryModel::Planar {
+                return Err(GeometryError::new_err(
+                    "convention='left' and 'smaller' require Chart or Spherical Space",
+                ));
+            }
+            model
+        },
+        None => parse_model(model.unwrap_or("planar"))?,
+    };
+    let crs = if convention == Some(WireConvention::PostgisGeography) {
+        crs.as_deref()
+            .map(crate::crs::postgis_geography_payload_crs)
+            .transpose()?
+    } else {
+        crs
+    };
+    if model != GeometryModel::Planar
+        && let Some(crs) = &crs
+    {
+        Space::new(crate::Frame::new(Some(crs.clone()), epoch)?, model)?;
+    }
+    Ok(WireImportContext {
+        crs,
+        epoch,
+        model,
+        convention,
+    })
+}
+
+fn apply_model_to_array(array: PyGeometryArray, model: GeometryModel) -> PyResult<PyGeometryArray> {
+    if array.frame.model() == model {
+        return Ok(array);
+    }
+    let target = Space::new(array.frame.frame().clone(), model)?;
+    Ok(array.retag_frame(target))
+}
+
+fn select_smaller_shape(shape: &Shape, target: &Space) -> crate::error::Result<Shape> {
+    let mut scratch = crate::dispatch::MetricScratch::default();
+    let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
+        .resolve_topology_ctx(target, &mut scratch)?;
+    let frame = match domain {
+        crate::geometry::TopologyDomain::Chart(frame)
+        | crate::geometry::TopologyDomain::Spherical(frame) => frame,
+        crate::geometry::TopologyDomain::Cartesian => {
+            return Err(crate::geometry::GeometryErrorKind::message(
+                "the smaller ring convention requires a geographic model",
+            ));
+        },
+    };
+    let metric = metric.geographic_chart_metric()?.ok_or_else(|| {
+        crate::geometry::GeometryErrorKind::message(
+            "the smaller ring convention requires a geographic CRS metric",
+        )
+    })?;
+    SmallerRegionAdmission::new(target.model(), frame, metric).admit(shape)
+}
+
+fn postgis_geography_frame(
+    target: &Space,
+) -> crate::error::Result<crate::geographic::GeographicFrame> {
+    let crs = target
+        .crs_str()
+        .expect("PostGIS geography Space has an effective CRS");
+    Ok(crate::crs::info(crs)?
+        .geographic_frame()
+        .expect("PostGIS geography import was admitted with a geographic CRS"))
+}
+
+/// Assign coordinate-source interpretation without admitting computational use.
+///
+/// Directed input can retain inspectable invalid coordinates, as raw constructors
+/// do. Explicit smaller/PostGIS conventions establish their own region semantics.
+fn apply_wire_convention_to_scalar(
+    geometry: PyGeometry,
+    model: GeometryModel,
+    convention: Option<WireConvention>,
+) -> PyResult<PyGeometry> {
+    if model == GeometryModel::Planar {
+        return Ok(geometry);
+    }
+    if let Some(kind) = geometry.shape.extended_kind() {
+        return Err(crate::geometry::GeometryErrorKind::planar_only(kind).into());
+    }
+    let target = Space::new(geometry.frame.frame().clone(), model)?;
+    match convention {
+        Some(WireConvention::Smaller) => {
+            let shape = select_smaller_shape(geometry.shape.shape(), &target)?;
+            Ok(PyGeometry::with_frame(shape, target))
+        },
+        Some(WireConvention::PostgisGeography) => {
+            let shape = admit_postgis_geography_shape(
+                geometry.shape.shape(),
+                postgis_geography_frame(&target)?,
+            )?;
+            Ok(PyGeometry::with_frame(shape, target))
+        },
+        Some(WireConvention::Left) | None => Ok(geometry.retag_frame(target)),
+    }
+}
+
+pub(crate) fn apply_wire_convention_to_array(
+    py: Python<'_>,
+    array: PyGeometryArray,
+    model: GeometryModel,
+    convention: Option<WireConvention>,
+) -> PyResult<PyGeometryArray> {
+    if model != GeometryModel::Planar
+        && let Some(kind) = array.extended_kind()
+    {
+        return Err(crate::geometry::GeometryErrorKind::planar_only(kind).into());
+    }
+    if !matches!(
+        convention,
+        Some(WireConvention::Smaller | WireConvention::PostgisGeography)
+    ) {
+        return apply_model_to_array(array, model);
+    }
+    let target = Space::new(array.frame.frame().clone(), model)?;
+    // PostGIS selects the side of polygon rings. Packed point and line columns have
+    // no such rings: retain their coordinates and null mask under the admitted Space.
+    if convention == Some(WireConvention::PostgisGeography)
+        && matches!(
+            array.storage().uniform_kind(),
+            Some(GeometryKind::Point | GeometryKind::LineString)
+        )
+    {
+        return Ok(array.retag_frame(target));
+    }
+    let source = array;
+    let target_for_mapping = target.clone();
+    let mapped =
+        py.detach(
+            move || match convention.expect("the non-left convention was admitted above") {
+                WireConvention::Smaller => {
+                    let mut scratch = crate::dispatch::MetricScratch::default();
+                    let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
+                        .resolve_topology_ctx(&target_for_mapping, &mut scratch)?;
+                    let frame = match domain {
+                        crate::geometry::TopologyDomain::Chart(frame)
+                        | crate::geometry::TopologyDomain::Spherical(frame) => frame,
+                        crate::geometry::TopologyDomain::Cartesian => {
+                            return Err(crate::geometry::GeometryErrorKind::message(
+                                "the smaller ring convention requires a geographic model",
+                            )
+                            .into());
+                        },
+                    };
+                    let metric = metric.geographic_chart_metric()?.ok_or_else(|| {
+                        crate::geometry::GeometryErrorKind::message(
+                            "the smaller ring convention requires a geographic CRS metric",
+                        )
+                    })?;
+                    let mut admission = SmallerRegionAdmission::new(model, frame, metric);
+                    source.map_shapes_native_indexed(|shape, _| admission.admit(shape))
+                },
+                WireConvention::PostgisGeography => {
+                    let frame = postgis_geography_frame(&target_for_mapping)?;
+                    source.map_shapes_native_indexed(|shape, _| {
+                        admit_postgis_geography_shape(shape, frame)
+                    })
+                },
+                WireConvention::Left => unreachable!("left uses coordinate-source admission above"),
+            },
+        )?;
+    Ok(mapped.retag_frame(target))
+}
 
 /// Parse a geometry (or array) from Well-Known Text.
 ///
 /// Also accepts EWKT; an embedded ``SRID=...;`` prefix becomes the
 /// geometry's CRS. ``SRID=0`` is PostGIS unknown/unspecified and yields a
-/// CRS-free geometry; nonzero codes resolve through the canonical PROJ CRS
-/// parser (invalid codes raise ``CRSError``).
+/// CRS-free geometry. Nonzero codes resolve through the canonical EPSG
+/// namespace unless ``srids`` supplies a source-local mapping.
 ///
 /// Parameters
 /// ----------
@@ -28,8 +293,31 @@ use crate::{
 ///     CRS for SRID-less input. An embedded SRID that *contradicts* an
 ///     explicit ``crs`` raises rather than silently winning.
 ///
+/// srids : mapping[int, CRS-like], optional
+///     Resolve embedded nonzero SRIDs in a source-local namespace instead of
+///     the default EPSG namespace. Missing identifiers fail rather than
+///     falling back to EPSG. Under ``postgis_geography``, values describe the
+///     catalog CRS whose effective payload axes are derived as degrees.
+///
 /// epoch : numeric scalar or 0-D numeric array, optional
 ///     Coordinate epoch (decimal year) to attach as frame metadata.
+///
+/// model : {"planar", "chart", "spherical"}, optional
+///     Curve model for the imported coordinates. Omission uses Planar unless
+///     ``convention="postgis_geography"`` selects Spherical.
+///     Explicit Chart or Spherical interpretation without a source convention
+///     assigns directed-left polygon interiors.
+///
+/// space : Space, optional
+///     Complete interpretation for the imported coordinates. It cannot be
+///     combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+///
+/// convention : {"left", "smaller", "postgis_geography"}, optional
+///     Interpret coordinate-only polygon rings using directed-left selection,
+///     the smaller valid region, or PostGIS geography's polygon-owned exterior
+///     reference. ``left`` and ``smaller`` require an explicit geographic
+///     ``model`` or ``space``. PostGIS geography supplies Spherical Space and
+///     degree-based payload axes; it does not transform coordinate values.
 ///
 /// Returns
 /// -------
@@ -43,10 +331,17 @@ use crate::{
 /// CRSMismatchError
 ///     If an embedded SRID conflicts with ``crs``.
 /// CRSError
-///     If ``crs`` or an embedded nonzero SRID is not recognized, or
-///     ``epoch`` is set without ``crs``.
+///     If a nonzero SRID is unresolved, ``epoch`` is set without ``crs``, or
+///     PostGIS geography cannot derive an effective payload CRS.
+/// TypeError
+///     If ``srids`` is not a mapping from integer identifiers to CRS values, or
+///     ``left``/``smaller`` is requested without ``model`` or complete ``space``.
 /// GeometryError
-///     If ``epoch`` is not a finite decimal year.
+///     If ``epoch`` is not a finite decimal year,
+///     ``model`` or ``convention`` is unsupported, the convention conflicts
+///     with the selected Space, or it cannot establish a representable region.
+/// InvalidGeometryError
+///     If ``convention="smaller"`` requires scoring an invalid ring region.
 ///
 /// See Also
 /// --------
@@ -60,27 +355,37 @@ use crate::{
 /// >>> gm.from_wkt('SRID=4326;POINT (1 2)').crs
 /// CRS("EPSG:4326")
 #[pyfunction]
-#[pyo3(signature = (data, *, crs = None, epoch = None))]
+#[pyo3(signature = (data, *, crs = None, srids = None, epoch = None, model = None, space = None, convention = None))]
 pub(crate) fn from_wkt(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     crs: Option<&Bound<'_, PyAny>>,
+    srids: Option<&Bound<'_, PyAny>>,
     epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    space: Option<&PySpace>,
+    convention: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    let fallback = parse_crs(crs)?;
-    let parsed_epoch = coordinate_epoch_option("epoch", epoch)?;
+    let WireImportContext {
+        crs: fallback,
+        epoch: parsed_epoch,
+        model,
+        convention,
+    } = import_context(crs, epoch, model, space, convention)?;
+    let namespace = parse_srid_namespace(srids)?;
     let column = support::normalize_format_column(data)?;
     let data = column.as_ref().map_or(data, |column| column.as_any());
     let parse = |text: &str| -> PyResult<PyGeometry> {
         let (body, srid) = split_ewkt_srid(text)?;
-        let embedded = io::crs_from_optional_srid(srid)?;
+        let embedded = resolve_wire_srid_with_convention(srid, namespace.as_ref(), convention)?;
         let crs = resolve_wire_crs(embedded, fallback.as_ref(), "EWKT SRID")?;
         guard_epoch_frame(parsed_epoch, crs.as_ref())?;
-        Ok(PyGeometry::new_with_crs_epoch(
+        let geometry = PyGeometry::new_with_crs_epoch(
             io::parse_wkt(body).map_err(|error| rebase_ewkt_parse_error(error, text, body))?,
             crs,
             parsed_epoch,
-        )?)
+        )?;
+        apply_wire_convention_to_scalar(geometry, model, convention)
     };
     if let Ok(text) = data.cast::<pyo3::types::PyString>() {
         let text: PyBackedStr = text.extract()?;
@@ -89,6 +394,14 @@ pub(crate) fn from_wkt(
     }
     let error = || PyTypeError::new_err("expected WKT string or iterable of WKT strings");
     let iter = crate::py_iter_or_error(data, error)?;
+    let import = SridBulkImport {
+        fallback,
+        namespace,
+        convention,
+        epoch: parsed_epoch,
+        context: "WKT import",
+        source: "EWKT SRID",
+    };
     if crate::is_concrete_batch(data)? {
         let array = batch_bulk_srid(
             py,
@@ -103,37 +416,34 @@ pub(crate) fn from_wkt(
                     .extract::<PyBackedStr>()
                     .map(Some)
             },
-            fallback.clone(),
-            parsed_epoch,
-            "WKT import",
-            "EWKT SRID",
-            |text| text.as_ref().map(parse_wkt_stream_row).transpose(),
+            import,
+            |text| text.map(|text| parse_wkt_stream_row(&text)).transpose(),
         )?;
+        let array = apply_wire_convention_to_array(py, array, model, convention)?;
         return Ok(array.into_pyobject(py)?.unbind().into());
     }
     let array = stream_bulk_srid(
         py,
         data,
         iter,
-        fallback,
-        parsed_epoch,
-        "WKT import",
-        "EWKT SRID",
+        import,
         move |item, _row| {
             item.cast::<pyo3::types::PyString>()
                 .map_err(|_| error())?
                 .extract::<PyBackedStr>()
         },
-        parse_wkt_stream_row,
+        |text| parse_wkt_stream_row(&text),
     )?;
+    let array = apply_wire_convention_to_array(py, array, model, convention)?;
     Ok(array.into_pyobject(py)?.unbind().into())
 }
 
 /// Parse a geometry (or array) from Well-Known Binary.
 ///
 /// Also accepts EWKB; an embedded SRID becomes the geometry's CRS.
-/// ``SRID=0`` / EWKB SRID 0 is PostGIS unknown → CRS-free; nonzero codes
-/// resolve through the canonical PROJ CRS parser (invalid codes raise).
+/// ``SRID=0`` / EWKB SRID 0 is PostGIS unknown → CRS-free. Nonzero codes
+/// resolve through the canonical EPSG namespace unless ``srids`` supplies a
+/// source-local mapping.
 ///
 /// Parameters
 /// ----------
@@ -147,8 +457,31 @@ pub(crate) fn from_wkt(
 ///     CRS for SRID-less input. An embedded SRID that *contradicts* an
 ///     explicit ``crs`` raises rather than silently winning.
 ///
+/// srids : mapping[int, CRS-like], optional
+///     Resolve embedded nonzero SRIDs in a source-local namespace instead of
+///     the default EPSG namespace. Missing identifiers fail rather than
+///     falling back to EPSG. Under ``postgis_geography``, values describe the
+///     catalog CRS whose effective payload axes are derived as degrees.
+///
 /// epoch : numeric scalar or 0-D numeric array, optional
 ///     Coordinate epoch (decimal year) to attach as frame metadata.
+///
+/// model : {"planar", "chart", "spherical"}, optional
+///     Curve model for the imported coordinates. Omission uses Planar unless
+///     ``convention="postgis_geography"`` selects Spherical.
+///     Explicit Chart or Spherical interpretation without a source convention
+///     assigns directed-left polygon interiors.
+///
+/// space : Space, optional
+///     Complete interpretation for the imported coordinates. It cannot be
+///     combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+///
+/// convention : {"left", "smaller", "postgis_geography"}, optional
+///     Interpret coordinate-only polygon rings using directed-left selection,
+///     the smaller valid region, or PostGIS geography's polygon-owned exterior
+///     reference. ``left`` and ``smaller`` require an explicit geographic
+///     ``model`` or ``space``. PostGIS geography supplies Spherical Space and
+///     degree-based payload axes; it does not transform coordinate values.
 ///
 /// Returns
 /// -------
@@ -162,10 +495,17 @@ pub(crate) fn from_wkt(
 /// CRSMismatchError
 ///     If an embedded SRID conflicts with ``crs``.
 /// CRSError
-///     If ``crs`` or an embedded nonzero SRID is not recognized, or
-///     ``epoch`` is set without ``crs``.
+///     If a nonzero SRID is unresolved, ``epoch`` is set without ``crs``, or
+///     PostGIS geography cannot derive an effective payload CRS.
+/// TypeError
+///     If ``srids`` is not a mapping from integer identifiers to CRS values, or
+///     ``left``/``smaller`` is requested without ``model`` or complete ``space``.
 /// GeometryError
-///     If ``epoch`` is not a finite decimal year.
+///     If ``epoch`` is not a finite decimal year,
+///     ``model`` or ``convention`` is unsupported, the convention conflicts
+///     with the selected Space, or it cannot establish a representable region.
+/// InvalidGeometryError
+///     If ``convention="smaller"`` requires scoring an invalid ring region.
 ///
 /// Notes
 /// -----
@@ -184,24 +524,53 @@ pub(crate) fn from_wkt(
 /// >>> gm.from_wkb(bytes.fromhex(hex)).to_wkt()
 /// 'POINT (1 2)'
 #[pyfunction]
-#[pyo3(signature = (data, *, crs = None, epoch = None))]
+#[pyo3(signature = (data, *, crs = None, srids = None, epoch = None, model = None, space = None, convention = None))]
 pub(crate) fn from_wkb(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     crs: Option<&Bound<'_, PyAny>>,
+    srids: Option<&Bound<'_, PyAny>>,
     epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    space: Option<&PySpace>,
+    convention: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    let fallback = parse_crs(crs)?;
-    let parsed_epoch = coordinate_epoch_option("epoch", epoch)?;
+    let context = import_context(crs, epoch, model, space, convention)?;
+    let namespace = parse_srid_namespace(srids)?;
+    let collect_namespace_srids = namespace.is_some();
+    if data.hasattr(pyo3::intern!(py, "__arrow_c_array__"))? && !crate::is_one_byte_buffer(data)? {
+        let column = snapshot_arrow_array(py, data)?;
+        let array = py
+            .detach(|| decode_binary_wkb(column.get().plain_wkb_storage()?, &context, namespace))?;
+        let array = apply_wire_convention_to_array(py, array, context.model, context.convention)?;
+        return Ok(array.into_pyobject(py)?.unbind().into());
+    }
+    let WireImportContext {
+        crs: fallback,
+        epoch: parsed_epoch,
+        model,
+        convention,
+    } = context;
     let column = support::normalize_format_column(data)?;
     let data = column.as_ref().map_or(data, |column| column.as_any());
-    let attach = |mut geometry: PyGeometry| -> PyResult<PyGeometry> {
-        let resolved =
-            resolve_wire_crs(geometry.crs_ref().cloned(), fallback.as_ref(), "EWKB SRID")?;
-        geometry.set_crs_keep_epoch(resolved)?;
-        guard_epoch_frame(parsed_epoch, geometry.crs_ref())?;
-        geometry.set_epoch_keep_crs(parsed_epoch)?;
-        Ok(geometry)
+    let attach = |parsed: io::WkbGeometry| -> PyResult<PyGeometry> {
+        let mut admission = SridFrameAdmission::with_convention(
+            fallback.clone(),
+            None,
+            namespace.clone(),
+            convention,
+        );
+        admission.admit_parsed_srids(
+            parsed.srid,
+            parsed.namespace_srids.as_deref(),
+            0,
+            "WKB import",
+            "EWKB SRID",
+        )?;
+        let resolved = admission.finish()?;
+        guard_epoch_frame(parsed_epoch, resolved.as_ref())?;
+        let geometry = PyGeometry::new_with_crs_epoch(parsed.shape, resolved, parsed_epoch)?;
+        apply_wire_convention_to_scalar(geometry, model, convention)
     };
     if crate::is_one_byte_buffer(data)? {
         let bytes = if let Some(bytes) = exact_backed_bytes(data) {
@@ -209,13 +578,28 @@ pub(crate) fn from_wkb(
         } else {
             OwnedBytes::Copied(copy_wkb_payload(data)?)
         };
-        let geometry = py.detach(move || attach(parse_wkb_geometry(bytes.as_slice())?))?;
+        let geometry = py.detach(move || {
+            let parsed = if collect_namespace_srids {
+                io::parse_wkb_with_namespace(bytes.as_slice())?
+            } else {
+                io::parse_wkb(bytes.as_slice())?
+            };
+            attach(parsed)
+        })?;
         return Ok(Typed(geometry).into_pyobject(py)?.unbind());
     }
     let values = crate::py_iter_or_error(data, || {
         PyTypeError::new_err("expected WKB bytes or iterable of WKB bytes")
     })?;
     let iter = values.clone();
+    let import = SridBulkImport {
+        fallback,
+        namespace,
+        convention,
+        epoch: parsed_epoch,
+        context: "WKB import",
+        source: "EWKB SRID",
+    };
     if crate::is_concrete_batch(data)? {
         let array = batch_bulk_srid(
             py,
@@ -230,31 +614,31 @@ pub(crate) fn from_wkb(
                     |bytes| Ok(Some(OwnedBytes::Backed(bytes))),
                 )
             },
-            fallback.clone(),
-            parsed_epoch,
-            "WKB import",
-            "EWKB SRID",
+            import,
             |data| {
-                data.as_ref()
-                    .map(|data| {
-                        io::parse_wkb(data.as_slice()).map(|parsed| StreamedSridRow {
-                            shape: parsed.shape,
-                            srid: parsed.srid,
-                        })
+                data.map(|data| {
+                    (if collect_namespace_srids {
+                        io::parse_wkb_with_namespace(data.as_slice())
+                    } else {
+                        io::parse_wkb(data.as_slice())
                     })
-                    .transpose()
+                    .map(|parsed| StreamedSridRow {
+                        shape: parsed.shape,
+                        srid: parsed.srid,
+                        namespace_srids: parsed.namespace_srids,
+                    })
+                })
+                .transpose()
             },
         )?;
+        let array = apply_wire_convention_to_array(py, array, model, convention)?;
         return Ok(array.into_pyobject(py)?.unbind().into());
     }
     let array = stream_bulk_srid(
         py,
         data,
         values,
-        fallback,
-        parsed_epoch,
-        "WKB import",
-        "EWKB SRID",
+        import,
         move |data, _row| {
             exact_backed_bytes(data).map_or_else(
                 || copy_wkb_payload(data).map(OwnedBytes::Copied),
@@ -262,14 +646,94 @@ pub(crate) fn from_wkb(
             )
         },
         move |data| {
-            let parsed = io::parse_wkb(data.as_slice())?;
+            let parsed = if collect_namespace_srids {
+                io::parse_wkb_with_namespace(data.as_slice())?
+            } else {
+                io::parse_wkb(data.as_slice())?
+            };
             Ok(StreamedSridRow {
                 shape: parsed.shape,
                 srid: parsed.srid,
+                namespace_srids: parsed.namespace_srids,
             })
         },
     )?;
+    let array = apply_wire_convention_to_array(py, array, model, convention)?;
     Ok(array.into_pyobject(py)?.unbind().into())
+}
+
+/// Consume owned binary buffers on the detached path; attach only for a newly used local SRID.
+/// Decode a plain Arrow binary column of WKB values, in any of Arrow's four binary layouts.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every other Arrow type is equally not a WKB column"
+)]
+fn decode_binary_wkb(
+    native: &ArrayData,
+    context: &WireImportContext,
+    namespace: Option<InputNamespace>,
+) -> PyResult<PyGeometryArray> {
+    match native.data_type() {
+        DataType::Binary => {
+            decode_wkb_column(BinaryArray::from(native.clone()).iter(), context, namespace)
+        },
+        DataType::BinaryView => decode_wkb_column(
+            BinaryViewArray::from(native.clone()).iter(),
+            context,
+            namespace,
+        ),
+        DataType::LargeBinary => decode_wkb_column(
+            LargeBinaryArray::from(native.clone()).iter(),
+            context,
+            namespace,
+        ),
+        DataType::FixedSizeBinary(_) => decode_wkb_column(
+            FixedSizeBinaryArray::from(native.clone()).iter(),
+            context,
+            namespace,
+        ),
+        _ => Err(PyTypeError::new_err("expected a binary WKB column")),
+    }
+}
+
+fn decode_wkb_column<'a>(
+    rows: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
+    context: &WireImportContext,
+    namespace: Option<InputNamespace>,
+) -> PyResult<PyGeometryArray> {
+    let local = namespace.is_some();
+    let mut frame = SridFrameAdmission::with_convention(
+        context.crs.clone(),
+        None,
+        namespace,
+        context.convention,
+    );
+    let mut storage = crate::array::StreamingShapes::with_capacity(0, rows.len());
+    for (index, data) in rows.enumerate() {
+        let Some(bytes) = data else {
+            storage.try_push_missing()?;
+            continue;
+        };
+        let mut admit = || -> PyResult<()> {
+            let parsed = if local {
+                io::parse_wkb_with_namespace(bytes)?
+            } else {
+                io::parse_wkb(bytes)?
+            };
+            frame.admit_parsed_srids(
+                parsed.srid,
+                parsed.namespace_srids.as_deref(),
+                index,
+                "WKB import",
+                "EWKB SRID",
+            )?;
+            Ok(storage.try_push(parsed.shape)?)
+        };
+        admit().map_err(|err| crate::note_array_row(err, index))?;
+    }
+    let crs = frame.finish()?;
+    guard_epoch_frame(context.epoch, crs.as_ref())?;
+    Ok(storage.finish(Space::new_planar(crs, context.epoch)?)?)
 }
 
 fn parse_wkt_stream_row(text: &PyBackedStr) -> crate::error::Result<StreamedSridRow> {
@@ -278,5 +742,6 @@ fn parse_wkt_stream_row(text: &PyBackedStr) -> crate::error::Result<StreamedSrid
     Ok(StreamedSridRow {
         shape: io::parse_wkt(body).map_err(|error| rebase_ewkt_parse_error(error, source, body))?,
         srid,
+        namespace_srids: None,
     })
 }

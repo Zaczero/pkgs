@@ -16,69 +16,14 @@ use crate::crs::{
     is_wgs84_lonlat, normalize, operation_info_with_state, parse_epsg, preserve_resource_error,
     to_projjson_with_options_at, transform_at, utm_crs,
 };
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::geographic::retained_exact::sites::compare_three_f64_products;
 use crate::geographic::{AngularFactor, GeodeticPole};
 use crate::geometry::ShapeCountQuery;
 
 /// Maximum admitted meridional or parallel scale error (0.1%).
-pub(super) const LOCAL_SCALE_ERROR_LIMIT: f64 = 0.001;
-pub(super) const LOCAL_CRS_DISPLAY_NAME: &str = "Local conformal CRS";
-
-#[derive(Clone, Debug)]
-pub(crate) struct LocalCrsDefinition {
-    pub(super) definition: String,
-    pub(super) display_name: Option<&'static str>,
-    pub(super) projected_pole: Option<(f64, f64)>,
-}
-
-impl LocalCrsDefinition {
-    const fn authority(definition: String) -> Self {
-        Self {
-            definition,
-            display_name: None,
-            projected_pole: None,
-        }
-    }
-
-    const fn custom(definition: String) -> Self {
-        Self {
-            definition,
-            display_name: Some(LOCAL_CRS_DISPLAY_NAME),
-            projected_pole: None,
-        }
-    }
-
-    pub(crate) fn annotate_error(&self, mut error: Error) -> Error {
-        error.annotate_crs_display(&self.definition, self.display_name);
-        error
-    }
-
-    pub(super) const fn projected_pole(&self) -> Option<(f64, f64)> {
-        self.projected_pole
-    }
-
-    fn with_projected_pole_at(
-        mut self,
-        source: &str,
-        pole: GeodeticPole,
-        state: &RuntimeState,
-    ) -> Result<Self> {
-        let frame = info_with_state(source, state)?
-            .geographic_frame()
-            .ok_or_else(|| {
-                CrsError::invalid("polar local frame requires geographic source coordinates")
-            })?;
-        let pole = crate::geometry::Point::new_raw_xy(0.0, frame.native_latitude_pole(pole));
-        let Shape::Point(pole) =
-            transform_at(&Shape::Point(pole), source, &self.definition, state)?
-        else {
-            unreachable!("a projected pole remains a point")
-        };
-        self.projected_pole = Some((pole.x, pole.y));
-        Ok(self)
-    }
-}
+const LOCAL_SCALE_ERROR_LIMIT: f64 = 0.001;
+const LOCAL_CRS_DISPLAY_NAME: &str = "Local conformal CRS";
 
 /// Estimate one conformal metric CRS for all coordinates in `shape`.
 ///
@@ -86,15 +31,15 @@ impl LocalCrsDefinition {
 /// longitude/latitude would turn a convenience method into a relabeling trap.
 pub(crate) fn estimate_local_crs(shape: &Shape, source_crs: &str) -> Result<String> {
     let state = crate::crs::runtime_state_snapshot()?;
-    Ok(estimate_local_crs_at(&[shape], source_crs, &state)?.definition)
+    estimate_local_crs_at(&[shape], source_crs, &state)
 }
 
 /// One conformal metric CRS for all coordinates of `shapes` together.
-pub(super) fn estimate_local_crs_at(
+fn estimate_local_crs_at(
     shapes: &[&Shape],
     source_crs: &str,
     state: &RuntimeState,
-) -> Result<LocalCrsDefinition> {
+) -> Result<String> {
     let extent =
         LocalExtent::from_shapes(shapes, source_crs, state)?.ok_or(CrsError::EmptyGeometry)?;
 
@@ -110,20 +55,11 @@ pub(super) fn estimate_local_crs_at(
                 GeodeticPole::South => "EPSG:5042",
             };
             if candidate_fits(ups, &extent.samples, state)? {
-                return validated_local_crs(
-                    LocalCrsDefinition::authority(ups.to_owned()),
-                    source_crs,
-                    state,
-                )?
-                .with_projected_pole_at(source_crs, geodetic_pole, state);
+                return validated_local_crs(ups.to_owned(), source_crs, state);
             }
         }
         let local = best_custom_candidate(source_crs, &extent, state)?;
-        return validated_local_crs(local, source_crs, state)?.with_projected_pole_at(
-            source_crs,
-            geodetic_pole,
-            state,
-        );
+        return validated_local_crs(local, source_crs, state);
     }
 
     let utm = best_utm_from_anchor(
@@ -137,7 +73,7 @@ pub(super) fn estimate_local_crs_at(
     if let Some(utm) = utm
         && candidate_fits(&utm, &extent.samples, state)?
     {
-        return validated_local_crs(LocalCrsDefinition::authority(utm), source_crs, state);
+        return validated_local_crs(utm, source_crs, state);
     }
 
     let local =
@@ -154,19 +90,7 @@ fn best_custom_candidate_error(error: crate::error::Error) -> crate::error::Erro
     })
 }
 
-pub(super) fn local_crs_fits_at(
-    shape: &Shape,
-    source_crs: &str,
-    candidate: &str,
-    state: &RuntimeState,
-) -> Result<bool> {
-    let Some(extent) = LocalExtent::from_shapes(&[shape], source_crs, state)? else {
-        return Ok(true);
-    };
-    candidate_fits(candidate, &extent.samples, state)
-}
-
-/// Check the resolved operation that a local-frame certificate will cover.
+/// Check that an explicit local CRS preserves the source's datum.
 ///
 /// Projection curvature does not bound a datum transformation. Local frames
 /// must retain the source ellipsoid and prime meridian, and the selected
@@ -192,9 +116,8 @@ fn ensure_datum_preserving_local_operation(
         return Err(fail());
     }
 
-    // Projected inputs already carry a projection in their source operation.
-    // The local constructive path does not use these frames; their base datum
-    // and the destination ellipsoid are still checked above.
+    // Projected inputs already carry a projection in their source operation;
+    // their base datum and the destination ellipsoid are checked above.
     if !source_crs_info.is_geographic() {
         return Ok(());
     }
@@ -216,12 +139,8 @@ fn ensure_datum_preserving_local_operation(
     Ok(())
 }
 
-fn validated_local_crs(
-    local: LocalCrsDefinition,
-    source_crs: &str,
-    state: &RuntimeState,
-) -> Result<LocalCrsDefinition> {
-    ensure_datum_preserving_local_operation(source_crs, &local.definition, state)?;
+fn validated_local_crs(local: String, source_crs: &str, state: &RuntimeState) -> Result<String> {
+    ensure_datum_preserving_local_operation(source_crs, &local, state)?;
     Ok(local)
 }
 
@@ -543,7 +462,7 @@ fn best_custom_candidate(
     source_crs: &str,
     extent: &LocalExtent,
     state: &RuntimeState,
-) -> Result<LocalCrsDefinition> {
+) -> Result<String> {
     let info = info_with_state(source_crs, state)?;
     let base = if info.kind.starts_with("geographic") {
         source_crs
@@ -598,9 +517,7 @@ fn best_custom_candidate(
     let candidates = [candidate];
     for candidate in candidates {
         if candidate_fits(&candidate, &extent.samples, state)? {
-            return Ok(LocalCrsDefinition::custom(
-                normalize(&candidate)?.into_owned(),
-            ));
+            return Ok(normalize(&candidate)?.into_owned());
         }
     }
     Err(CrsError::invalid(
@@ -722,7 +639,7 @@ fn utm_survivor_rank(crs: &str) -> (u32, &str) {
     clippy::float_cmp,
     reason = "metre axes are the conversion-factor identity 1, not an approximate linear unit"
 )]
-pub(super) fn is_east_north_metre_axes(info: &CrsInfo) -> bool {
+fn is_east_north_metre_axes(info: &CrsInfo) -> bool {
     let [east, north] = info.axes.as_slice() else {
         return false;
     };
@@ -730,20 +647,6 @@ pub(super) fn is_east_north_metre_axes(info: &CrsInfo) -> bool {
         && north.direction.as_deref() == Some("north")
         && east.unit_conversion_factor == 1.0
         && north.unit_conversion_factor == 1.0
-}
-
-#[expect(
-    clippy::float_cmp,
-    reason = "projected metre axes require the exact unit-conversion identity 1"
-)]
-pub(super) fn is_projected_metre_cartesian_axes(info: &CrsInfo) -> bool {
-    if !info.is_projected() || info.coordinate_system != Some("cartesian") {
-        return false;
-    }
-    let [first, second] = info.axes.as_slice() else {
-        return false;
-    };
-    first.unit_conversion_factor == 1.0 && second.unit_conversion_factor == 1.0
 }
 
 fn is_utm_operation(info: &CrsInfo, zone: UtmZone, pole: GeodeticPole) -> bool {
@@ -818,14 +721,6 @@ fn unique_epsg_param<'a>(
     found
 }
 
-pub(super) fn local_projection_parameter(
-    operation: &CrsCoordinateOperationInfo,
-    code: &str,
-    unit: ParamUnit,
-) -> Option<f64> {
-    parse_param_value(unique_epsg_param(operation, code)?, unit)
-}
-
 fn wgs84_utm_crs(zone: UtmZone, pole: GeodeticPole) -> String {
     let base: u32 = match pole {
         GeodeticPole::North => 32600,
@@ -884,7 +779,7 @@ fn utm_zone(lon: f64, lat: f64) -> UtmZone {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
-    use crate::error::{ErrorKind, ResourceError};
+    use crate::error::{Error, ErrorKind, ResourceError};
 
     fn epsg_param(code: &str, value: f64, factor: f64) -> OperationParameterInfo {
         OperationParameterInfo {
@@ -1105,12 +1000,8 @@ mod metadata_tests {
 
 #[cfg(test)]
 mod datum_preserving_tests {
-    use super::super::certificate::LocalProjectionCertificate;
-    use super::{
-        LocalCrsDefinition, ensure_datum_preserving_local_operation, estimate_local_crs_at,
-    };
+    use super::{ensure_datum_preserving_local_operation, estimate_local_crs_at};
     use crate::crs::runtime_state_snapshot;
-    use crate::geographic::GeographicFrame;
     use crate::geometry::{CoordSeq, LineSeq, Point, Shape, XY};
 
     struct Case {
@@ -1182,12 +1073,15 @@ mod datum_preserving_tests {
         let shape = Shape::Point(Point::new_raw_xy(case.point.0, case.point.1));
         let local = estimate_local_crs_at(&[&shape], case.crs, &state)
             .unwrap_or_else(|error| panic!("{}: {error}", case.name));
-        ensure_datum_preserving_local_operation(case.crs, &local.definition, &state)
-            .unwrap_or_else(|error| panic!("{} selected {}: {error}", case.name, local.definition));
+        ensure_datum_preserving_local_operation(case.crs, &local, &state)
+            .unwrap_or_else(|error| panic!("{} selected {local}: {error}", case.name));
         match case.expected_authority {
-            Some(expected) => assert_eq!(local.definition, expected, "{}", case.name),
+            Some(expected) => assert_eq!(local, expected, "{}", case.name),
             None => assert_eq!(
-                local.display_name,
+                crate::crs::info_with_state(&local, &state)
+                    .unwrap()
+                    .name
+                    .as_deref(),
                 Some(super::LOCAL_CRS_DISPLAY_NAME),
                 "{}",
                 case.name,
@@ -1213,7 +1107,7 @@ mod datum_preserving_tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn analytic_piece_counts_bound_the_600_km_parallel_at_both_budgets() {
+    fn regional_parallel_selects_an_extent_fitted_utm() {
         let west = -0.463_147_336_714_631_5;
         let east = 6.463_147_336_714_631_5;
         let points = CoordSeq::try_from_xy(&[
@@ -1227,118 +1121,6 @@ mod datum_preserving_tests {
         let shape = Shape::LineString(LineSeq::try_new(points).unwrap());
         let state = runtime_state_snapshot().unwrap();
         let local = estimate_local_crs_at(&[&shape], "EPSG:4326", &state).unwrap();
-        assert_eq!(local.definition, "EPSG:32631");
-        let geodesic = geographiclib_rs::Geodesic::new(6_378_137.0, 1.0 / 298.257_223_563);
-        let certificate = LocalProjectionCertificate::from_selected_frame(
-            &local,
-            &geodesic,
-            GeographicFrame::crs84(),
-            &state,
-        )
-        .unwrap();
-
-        assert_eq!(
-            certificate
-                .piece_count(
-                    Point::new_raw_xy(west, 39.0),
-                    Point::new_raw_xy(east, 39.0),
-                    0.1,
-                )
-                .unwrap()
-                .get(),
-            253
-        );
-        assert_eq!(
-            certificate
-                .piece_count(
-                    Point::new_raw_xy(west, 39.0),
-                    Point::new_raw_xy(east, 39.0),
-                    1.0,
-                )
-                .unwrap()
-                .get(),
-            80
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn arithmetic_screen_scans_straight_edges_without_allocating() {
-        let points =
-            CoordSeq::try_from_xy(&[XY::new(0.0, 0.0), XY::new(0.1, 0.0), XY::new(0.2, 0.0)])
-                .unwrap();
-        let shape = Shape::LineString(LineSeq::try_new(points.clone()).unwrap());
-        let state = runtime_state_snapshot().unwrap();
-        let local = estimate_local_crs_at(&[&shape], "EPSG:4326", &state).unwrap();
-        let geodesic = geographiclib_rs::Geodesic::new(6_378_137.0, 1.0 / 298.257_223_563);
-        let certificate = LocalProjectionCertificate::from_selected_frame(
-            &local,
-            &geodesic,
-            GeographicFrame::crs84(),
-            &state,
-        )
-        .unwrap();
-
-        let (needs_refinement, allocations) = crate::test_support::allocation_count(|| {
-            certificate.has_edges_to_refine(&points, 0.1).unwrap()
-        });
-        assert!(!needs_refinement);
-        assert_eq!(allocations, 0);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn spherical_transverse_mercator_has_finite_analytic_piece_counts() {
-        let points = CoordSeq::try_from_xy(&[XY::new(-0.2, -0.1), XY::new(0.2, 0.2)]).unwrap();
-        let shape = Shape::LineString(LineSeq::try_new(points).unwrap());
-        let state = runtime_state_snapshot().unwrap();
-        let local = estimate_local_crs_at(&[&shape], "EPSG:4047", &state).unwrap();
-        let geodesic = geographiclib_rs::Geodesic::new(6_371_007.0, 0.0);
-        let certificate = LocalProjectionCertificate::from_selected_frame(
-            &local,
-            &geodesic,
-            GeographicFrame::crs84(),
-            &state,
-        )
-        .unwrap();
-
-        assert!(
-            certificate
-                .piece_count(
-                    Point::new_raw_xy(-0.2, -0.1),
-                    Point::new_raw_xy(0.2, 0.2),
-                    0.1,
-                )
-                .unwrap()
-                .get()
-                > 1
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn ups_pole_parallel_is_recognized_in_native_latitude_units() {
-        let state = runtime_state_snapshot().unwrap();
-        let local = LocalCrsDefinition::authority("EPSG:5042".to_owned());
-        let geodesic = geographiclib_rs::Geodesic::new(6_378_137.0, 1.0 / 298.257_223_563);
-        let certificate = LocalProjectionCertificate::from_selected_frame(
-            &local,
-            &geodesic,
-            GeographicFrame::crs84(),
-            &state,
-        )
-        .unwrap();
-
-        assert_eq!(
-            certificate
-                .piece_count(
-                    Point::new_raw_xy(0.0, -90.0),
-                    Point::new_raw_xy(10.0, -90.0),
-                    0.1,
-                )
-                .unwrap()
-                .get(),
-            1
-        );
+        assert_eq!(local, "EPSG:32631");
     }
 }

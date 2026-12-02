@@ -1,10 +1,10 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use crate::Frame;
-use crate::crs::frame::crs_arc_static;
+use crate::crs::frame::{Frame, crs_arc_static};
 use crate::dispatch::MetricResolver;
 use crate::dispatch::kernels::binary_overlay;
+use crate::geometry::space::{GeometryModel, Space};
 use crate::geometry::storage::ValidityMask;
 use crate::geometry::{
     CoordinateAxes, Coordinates as _, GeographicTopologyRoute, GeometryKind, OverlayOp, Point,
@@ -15,7 +15,7 @@ use crate::geometry::{
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn geographic_nearest_point_columns_preserve_all_broadcasts_missing_empty_m_and_epoch() {
     crate::test_support::initialize_python();
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), Some(2021.25)).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), Some(2021.25)).unwrap();
     let point = |x, y, m| {
         Shape::Point(Point::new_raw_axes(
             x,
@@ -67,7 +67,7 @@ fn geographic_nearest_point_columns_preserve_all_broadcasts_missing_empty_m_and_
             ]),
             (&left, &fixed_object, [first, fixed.clone()], [last, fixed]),
         ] {
-            let output = crate::predicates::nearest_points(py, a, b, None).unwrap();
+            let output = crate::predicates::nearest_points(py, a, b, None, None).unwrap();
             let columns = output.bind(py).cast::<PyTuple>().unwrap();
             for (column, (first, last)) in expected_first.into_iter().zip(expected_last).enumerate()
             {
@@ -94,7 +94,7 @@ fn geographic_nearest_point_columns_preserve_all_broadcasts_missing_empty_m_and_
 fn geographic_polygonize_public_destinations_preserve_group_domains_m_and_epoch() {
     use crate::py::functions::polygonize_all;
     crate::test_support::initialize_python();
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), Some(2022.5)).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), Some(2022.5)).unwrap();
     let source = crate::io::parse_wkt("LINESTRING M (0 0 11,3 0 22,3 2 33,0 2 44,0 0 11)").unwrap();
     let expected = source.points_vec().unwrap();
     let empty = Shape::Empty(GeometryKind::LineString, CoordinateAxes::XYM);
@@ -115,8 +115,13 @@ fn geographic_polygonize_public_destinations_preserve_group_domains_m_and_epoch(
                 let Shape::Polygon(polygon) = plan.shape() else {
                     panic!("one closed source line publishes one polygon per output row");
                 };
-                assert!(polygon.holes.is_empty());
-                let actual = polygon.shell.coords().iter_coords().collect::<Vec<_>>();
+                assert!(polygon.holes().next().is_none());
+                let actual = polygon
+                    .shell()
+                    .expect("fixture polygon has a stored shell")
+                    .coords()
+                    .iter_coords()
+                    .collect::<Vec<_>>();
                 assert_eq!(actual.len(), 5);
                 assert!(expected.iter().all(|point| actual.contains(point)));
                 assert!(actual.iter().all(|point| expected.contains(point)));
@@ -172,7 +177,11 @@ fn geographic_polygonize_public_destinations_preserve_group_domains_m_and_epoch(
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn geographic_dissolve_publishes_q_rows_through_final_array_storage() {
     crate::test_support::initialize_python();
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new(
+        Frame::Crs(crs_arc_static("OGC:CRS84")),
+        GeometryModel::Chart,
+    )
+    .unwrap();
     let polygon = |points: &[(f64, f64)]| {
         Shape::Polygon(Polygon::new(
             Ring::closed(
@@ -228,7 +237,8 @@ fn geographic_dissolve_publishes_q_rows_through_final_array_storage() {
         let wkt = wkts.first().expect("one dissolved geometry");
         assert_eq!(keys.extract::<Vec<i64>>().unwrap(), [0]);
         assert!(
-            wkt.starts_with("POLYGON") || wkt.starts_with("MULTIPOLYGON"),
+            (wkt.starts_with("POLYGON") || wkt.starts_with("MULTIPOLYGON"))
+                && !wkt.contains("EMPTY"),
             "dissolve should publish one nonempty areal row: {wkt}"
         );
     });
@@ -238,7 +248,11 @@ fn geographic_dissolve_publishes_q_rows_through_final_array_storage() {
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn binary_geographic_array_overlay_binds_after_final_array_admission() {
     crate::test_support::initialize_python();
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new(
+        Frame::Crs(crs_arc_static("OGC:CRS84")),
+        GeometryModel::Chart,
+    )
+    .unwrap();
     let polygon = |points: &[(f64, f64)]| {
         Shape::Polygon(Polygon::new(
             Ring::closed(

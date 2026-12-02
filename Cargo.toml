@@ -11,6 +11,7 @@ members = [
   "lrucache-rs",
   "native/cmake-flags",
   "native/libtiff-sys",
+  "native/spherical-sys",
   "osm-shortlink",
   "polyline-rs",
   "pyo3-extra",

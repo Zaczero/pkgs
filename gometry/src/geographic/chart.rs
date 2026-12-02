@@ -1,15 +1,12 @@
 use std::cmp::Ordering;
 
 use super::{
-    CanonicalLongitude, CircularInterval, ComputedEdgeIntent, ComputedVertexIntent,
-    GeographicFrame, GeographicSupportProducts, RetainedChartDisplacement, RetainedLongitudeSite,
+    CanonicalLongitude, CircularInterval, GeographicFrame, GeographicSupportProducts,
+    RetainedChartDisplacement, RetainedLongitudeSite,
 };
 use crate::error::Result;
 use crate::geographic::retained_exact::sites as retained_sites;
-use crate::geometry::{
-    Bounds, CoordSeq, ExpansionBudget, LineSeq, Point, PointKey, PointSetCenter, Polygon, Ring,
-    Shape,
-};
+use crate::geometry::{Bounds, Point, PointKey, PointSetCenter, Shape};
 
 /// A point-site identity retained separately from its rounded working X.
 #[derive(Clone, Copy, Debug)]
@@ -20,34 +17,6 @@ pub(crate) struct ChartPointSite {
 }
 
 impl ChartPointSite {
-    pub(crate) fn from_lifted_source(
-        frame: GeographicFrame,
-        source: Point,
-        source_ordinal: usize,
-        periods: i64,
-    ) -> crate::error::Result<Self> {
-        let native = frame.longitude().canonicalize(source.x).map_err(|error| {
-            crate::geometry::GeometryErrorKind::Invalid(error.to_string().into())
-        })?;
-        Ok(Self {
-            longitude: RetainedLongitudeSite::new(native, periods),
-            source_y: source.y,
-            source_ordinal,
-        })
-    }
-
-    pub(crate) fn shifted(self, periods: i64) -> crate::error::Result<Self> {
-        let periods = self
-            .longitude
-            .periods()
-            .checked_add(periods)
-            .ok_or(crate::error::ResourceError::SizeOverflow)?;
-        Ok(Self {
-            longitude: RetainedLongitudeSite::new(*self.longitude.native(), periods),
-            ..self
-        })
-    }
-
     pub(crate) const fn longitude(self) -> RetainedLongitudeSite {
         self.longitude
     }
@@ -98,24 +67,6 @@ enum SelectionCut {
 pub(crate) struct PointSelectionChart {
     frame: GeographicFrame,
     cut: SelectionCut,
-}
-
-/// Selected source chain before 303 canonical writing.
-///
-/// The edge inventory deliberately retains authentic endpoints and integral
-/// lifts; it is not a parallel publisher or a cache.
-enum ChartedPointChain {
-    SourcePoint(Point),
-    Chain {
-        coordinates: CoordSeq,
-        edges: Vec<RetainedChartDisplacement>,
-        closed_ring: bool,
-    },
-}
-
-enum ChartedPointRectangle {
-    Source(ChartedPointChain),
-    ComputedRing { coordinates: CoordSeq },
 }
 
 impl PointSelectionChart {
@@ -197,36 +148,6 @@ impl PointSelectionChart {
     }
 }
 
-pub(crate) fn point_set_centroid(shape: &Shape, frame: GeographicFrame) -> Result<Option<Shape>> {
-    if matches!(shape, Shape::Point(_) | Shape::Empty(..))
-        || !PointSelectionChart::accepts_point_set(shape)
-    {
-        return Ok(None);
-    }
-    let Some(center) = crate::geometry::point_set_center_summary(shape, frame) else {
-        return Ok(None);
-    };
-    let raw_extrema = match center {
-        PointSetCenter::Ordinary(source_mean) => {
-            let point = frame
-                .canonical_computed_point(Point::new_raw_xy(source_mean.0, source_mean.1))
-                .map_err(|error| crate::crs::CrsError::invalid(error.to_string()))?;
-            return Ok(Some(Shape::Point(point)));
-        },
-        PointSetCenter::Chart(raw_extrema) => raw_extrema,
-    };
-    let Some(chart) = PointSelectionChart::try_from_shape(frame, shape, raw_extrema)? else {
-        return Ok(None);
-    };
-    let Some((x, y)) = crate::geometry::exact_point_chart_centroid(shape, &chart)? else {
-        return Ok(None);
-    };
-    let point = frame
-        .canonical_computed_point(Point::new_raw_xy(x, y))
-        .map_err(|error| crate::crs::CrsError::invalid(error.to_string()))?;
-    Ok(Some(Shape::Point(point)))
-}
-
 pub(crate) fn point_set_surface(shape: &Shape, frame: GeographicFrame) -> Result<Option<Shape>> {
     if matches!(shape, Shape::Point(_) | Shape::Empty(..))
         || !PointSelectionChart::accepts_point_set(shape)
@@ -284,244 +205,12 @@ pub(crate) fn point_set_surface(shape: &Shape, frame: GeographicFrame) -> Result
     Ok(Some(Shape::Point(Point::new_raw_xy(source.x, source.y))))
 }
 
-fn point_set_convex_hull(
-    shape: &Shape,
-    frame: GeographicFrame,
-    raw_extrema: Option<Bounds>,
-) -> Result<Option<ChartedPointChain>> {
-    if matches!(shape, Shape::Point(_) | Shape::Empty(..))
-        || !PointSelectionChart::accepts_point_set(shape)
-    {
-        return Ok(None);
-    }
-    if raw_extrema.is_some_and(|bounds| frame.bounds_certify_ordinary_support(bounds)) {
-        return Ok(None);
-    }
-    let points = shape.first_seen_xy_vertices()?;
-    if points.is_empty() {
-        return Ok(None);
-    }
-    let Some(chart) = PointSelectionChart::try_from_points(frame, &points)? else {
-        return Ok(None);
-    };
-    let sites = chart.sites_from_points(&points)?;
-    let hull = crate::geometry::monotone_chain_chart_hull(&sites, frame)?;
-    charted_point_chain(&points, &sites, &hull).map(Some)
-}
-
-fn point_set_minimum_rotated_rectangle(
-    shape: &Shape,
-    frame: GeographicFrame,
-    raw_extrema: Option<Bounds>,
-) -> Result<Option<ChartedPointRectangle>> {
-    if matches!(shape, Shape::Point(_) | Shape::Empty(..))
-        || !PointSelectionChart::accepts_point_set(shape)
-    {
-        return Ok(None);
-    }
-    if raw_extrema.is_some_and(|bounds| frame.bounds_certify_ordinary_support(bounds)) {
-        return Ok(None);
-    }
-    let points = shape.first_seen_xy_vertices()?;
-    if points.is_empty() {
-        return Ok(None);
-    }
-    let Some(chart) = PointSelectionChart::try_from_points(frame, &points)? else {
-        return Ok(None);
-    };
-    let sites = chart.sites_from_points(&points)?;
-    let hull = crate::geometry::monotone_chain_chart_hull(&sites, frame)?;
-    if hull.len() < 3 {
-        return Ok(Some(ChartedPointRectangle::Source(charted_point_chain(
-            &points, &sites, &hull,
-        )?)));
-    }
-    let hull_sites = hull
-        .iter()
-        .map(|&index| {
-            *sites
-                .get(index)
-                .expect("hull ordinal belongs to chart sites")
-        })
-        .collect::<Vec<_>>();
-    drop((points, sites, hull));
-    let coordinates = crate::geometry::minimum_area_rectangle_chart(&hull_sites, frame)?;
-    Ok(Some(ChartedPointRectangle::ComputedRing { coordinates }))
-}
-
-pub(crate) fn point_set_convex_hull_shape(
-    shape: &Shape,
-    frame: GeographicFrame,
-    raw_extrema: Option<Bounds>,
-    source_capture: &crate::geometry::SourceArcCapture<'_, '_, crate::crs::GeodesicMetric>,
-) -> Result<Option<Shape>> {
-    let Some(chain) = point_set_convex_hull(shape, frame, raw_extrema)? else {
-        return Ok(None);
-    };
-    Ok(Some(publish_charted_point_chain(
-        chain,
-        frame,
-        "convex_hull",
-        source_capture,
-    )?))
-}
-
-pub(crate) fn point_set_minimum_rotated_rectangle_shape(
-    shape: &Shape,
-    frame: GeographicFrame,
-    raw_extrema: Option<Bounds>,
-    source_capture: &crate::geometry::SourceArcCapture<'_, '_, crate::crs::GeodesicMetric>,
-) -> Result<Option<Shape>> {
-    let Some(rectangle) = point_set_minimum_rotated_rectangle(shape, frame, raw_extrema)? else {
-        return Ok(None);
-    };
-    let shape = match rectangle {
-        ChartedPointRectangle::Source(chain) => {
-            publish_charted_point_chain(chain, frame, "minimum_rotated_rectangle", source_capture)?
-        },
-        // `minimum_area_rectangle_chart` has already used the shared publisher
-        // and certified its actual emitted boundary.
-        ChartedPointRectangle::ComputedRing { coordinates } => Shape::Polygon(Polygon::new(
-            Ring::try_from_closed(coordinates)?,
-            Vec::new(),
-        )),
-    };
-    Ok(Some(shape))
-}
-
-fn publish_charted_point_chain(
-    chain: ChartedPointChain,
-    frame: GeographicFrame,
-    operation: &'static str,
-    source_capture: &crate::geometry::SourceArcCapture<'_, '_, crate::crs::GeodesicMetric>,
-) -> Result<Shape> {
-    match chain {
-        ChartedPointChain::SourcePoint(point) => Ok(Shape::Point(point)),
-        ChartedPointChain::Chain {
-            coordinates,
-            edges,
-            closed_ring,
-        } => {
-            debug_assert_eq!(edges.len(), coordinates.len().saturating_sub(1));
-            let mut budget = ExpansionBudget::new(operation, "computed edges");
-            let intent = |index, _, _| {
-                Ok(ComputedEdgeIntent::retained_native(
-                    *edges
-                        .get(index)
-                        .expect("each selected source edge has one retained relation"),
-                ))
-            };
-            let published = match source_capture.context() {
-                Some(source_context) => crate::geometry::publish_native_computed_chain(
-                    frame,
-                    &coordinates,
-                    closed_ring,
-                    &mut budget,
-                    source_context,
-                    intent,
-                    |_, _| ComputedVertexIntent::Canonical,
-                )?,
-                None => crate::geographic::publish_computed_chain(
-                    frame,
-                    &coordinates,
-                    closed_ring,
-                    &mut budget,
-                    intent,
-                )?,
-            };
-            let coordinates = match published {
-                Some(points) => CoordSeq::try_from_points(&points)?,
-                None => coordinates,
-            };
-            if closed_ring {
-                Ok(Shape::Polygon(Polygon::new(
-                    Ring::try_from_closed(coordinates)?,
-                    Vec::new(),
-                )))
-            } else {
-                Ok(Shape::LineString(LineSeq::from_proven(coordinates)))
-            }
-        },
-    }
-}
-
-fn charted_point_chain(
-    source_points: &[Point],
-    sites: &[ChartPointSite],
-    indices: &[usize],
-) -> Result<ChartedPointChain> {
-    match indices {
-        [] => Ok(ChartedPointChain::Chain {
-            coordinates: CoordSeq::try_from_points(&[])?,
-            edges: Vec::new(),
-            closed_ring: false,
-        }),
-        [index] => {
-            let site = sites
-                .get(*index)
-                .expect("point hull ordinal belongs to sites");
-            Ok(ChartedPointChain::SourcePoint(
-                *source_points
-                    .get(site.source_ordinal())
-                    .expect("site ordinal belongs to source points"),
-            ))
-        },
-        _ => {
-            let closed_ring = indices.len() >= 3;
-            let mut source_chain =
-                Vec::with_capacity(indices.len().saturating_add(usize::from(closed_ring)));
-            for &index in indices {
-                let site = sites
-                    .get(index)
-                    .expect("hull ordinal belongs to chart sites");
-                source_chain.push(
-                    *source_points
-                        .get(site.source_ordinal())
-                        .expect("site ordinal belongs to source points"),
-                );
-            }
-            if closed_ring {
-                source_chain.push(*source_chain.first().expect("closed hull has a first site"));
-            }
-            let coordinates = CoordSeq::try_from_points(&source_chain)?;
-            let mut edges = Vec::with_capacity(source_chain.len().saturating_sub(1));
-            for [start, end] in indices.array_windows::<2>() {
-                let start = *sites
-                    .get(*start)
-                    .expect("hull start belongs to chart sites");
-                let end = *sites.get(*end).expect("hull end belongs to chart sites");
-                edges.push(start.displacement_to(end));
-            }
-            if closed_ring {
-                let start = *sites
-                    .get(*indices.last().expect("closed hull has a last site"))
-                    .expect("hull closure start belongs to chart sites");
-                let end = *sites
-                    .get(*indices.first().expect("closed hull has a first site"))
-                    .expect("hull closure end belongs to chart sites");
-                edges.push(start.displacement_to(end));
-            }
-            Ok(ChartedPointChain::Chain {
-                coordinates,
-                edges,
-                closed_ring,
-            })
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        ChartedPointChain, ChartedPointRectangle, PointSelectionChart, point_set_centroid,
-        point_set_convex_hull, point_set_convex_hull_shape, point_set_minimum_rotated_rectangle,
-        point_set_surface,
-    };
+    use super::{PointSelectionChart, point_set_surface};
     use crate::geographic::{AngularFactor, ChartPole, GeographicFrame};
     use crate::geometry::{
-        Bounds, ChartMetric as _, CoordSeq, CoordinateAxes, Coordinates as _, MOrdinate, Point,
-        PointSetCenter, Polygon, Ring, Shape, SourceArcCapture, SourceArcContext, TopologyDomain,
-        ZOrdinate,
+        Bounds, CoordSeq, CoordinateAxes, Point, PointSetCenter, Polygon, Ring, Shape,
     };
 
     fn point(x: f64, y: f64) -> Point {
@@ -552,22 +241,17 @@ mod tests {
                 .expect("center summary"),
             PointSetCenter::Chart(None)
         ));
-        let Err(centroid_error) = point_set_centroid(shape, GeographicFrame::crs84()) else {
-            panic!("centroid must reject the non-finite source coordinate");
-        };
         let Err(surface_error) = point_set_surface(shape, GeographicFrame::crs84()) else {
             panic!("surface point must reject the non-finite source coordinate");
         };
-        let centroid_message = centroid_error.to_string();
         let surface_message = surface_error.to_string();
-        assert_eq!(centroid_message, surface_message);
         assert!(
-            centroid_message.contains(expected_location),
-            "{centroid_message}"
+            surface_message.contains(expected_location),
+            "{surface_message}"
         );
         assert!(
-            centroid_message.contains(expected_coordinate),
-            "{centroid_message}"
+            surface_message.contains(expected_coordinate),
+            "{surface_message}"
         );
     }
 
@@ -587,16 +271,9 @@ mod tests {
     }
 
     #[test]
-    fn longitude_aliases_share_one_centroid_and_first_source_representative() {
+    fn longitude_aliases_share_first_source_representative() {
         let shape = multipoint(&[point(10.0, 0.0), point(370.0, 0.0)], CoordinateAxes::XY);
         let frame = GeographicFrame::crs84();
-
-        let Some(Shape::Point(centroid)) =
-            point_set_centroid(&shape, frame).expect("point-set centroid")
-        else {
-            panic!("aggregate point centroid is a point");
-        };
-        assert_eq!((centroid.x, centroid.y), (10.0, 0.0));
 
         let Some(Shape::Point(representative)) =
             point_set_surface(&shape, frame).expect("point-set representative")
@@ -625,14 +302,6 @@ mod tests {
         };
         assert_eq!(x.to_bits(), expected.to_bits());
         assert_eq!(y.to_bits(), 0.0_f64.to_bits());
-
-        let Some(Shape::Point(centroid)) =
-            point_set_centroid(&shape, frame).expect("point-set centroid")
-        else {
-            panic!("ordinary point-set centroid is a point");
-        };
-        assert_eq!(centroid.x.to_bits(), expected.to_bits());
-        assert_eq!(centroid.y.to_bits(), 0.0_f64.to_bits());
     }
 
     #[test]
@@ -648,14 +317,6 @@ mod tests {
         };
         approx::assert_abs_diff_eq!(x, 105.0, epsilon = 16.0 * f64::EPSILON * 110.0);
         approx::assert_abs_diff_eq!(y, 5.0, epsilon = 16.0 * f64::EPSILON * 10.0);
-
-        let Some(Shape::Point(centroid)) =
-            point_set_centroid(&shape, frame).expect("point-set centroid")
-        else {
-            panic!("ordinary point-set centroid is a point");
-        };
-        approx::assert_abs_diff_eq!(centroid.x, 105.0, epsilon = 16.0 * f64::EPSILON * 110.0);
-        approx::assert_abs_diff_eq!(centroid.y, 5.0, epsilon = 16.0 * f64::EPSILON * 10.0);
 
         let Some(Shape::Point(representative)) =
             point_set_surface(&shape, frame).expect("point-set representative")
@@ -681,14 +342,6 @@ mod tests {
         };
         approx::assert_abs_diff_eq!(x, 2.0, epsilon = 16.0 * f64::EPSILON * 3.0);
         approx::assert_abs_diff_eq!(y, 3.0, epsilon = 16.0 * f64::EPSILON * 4.0);
-
-        let Some(Shape::Point(centroid)) =
-            point_set_centroid(&shape, frame).expect("point-set centroid")
-        else {
-            panic!("ordinary proof publishes a centroid");
-        };
-        approx::assert_abs_diff_eq!(centroid.x, 2.0, epsilon = 16.0 * f64::EPSILON * 3.0);
-        approx::assert_abs_diff_eq!(centroid.y, 3.0, epsilon = 16.0 * f64::EPSILON * 4.0);
     }
 
     #[test]
@@ -816,7 +469,7 @@ mod tests {
                 .expect("summary needs only point presence"),
             PointSetCenter::Chart(None)
         ));
-        let error = point_set_centroid(&shape, GeographicFrame::crs84())
+        let error = point_set_surface(&shape, GeographicFrame::crs84())
             .expect_err("the chart owner rejects the nonfinite point")
             .to_string();
         assert!(error.contains("longitude"), "{error}");
@@ -840,144 +493,26 @@ mod tests {
     }
 
     #[test]
-    fn alias_collapsed_hull_keeps_the_first_source_record() {
-        let first = Point::new_axes(10.0, 0.0, ZOrdinate(Some(7.0)), MOrdinate(None))
-            .expect("first XYZ point");
-        let alias = Point::new_axes(370.0, 0.0, ZOrdinate(Some(11.0)), MOrdinate(None))
-            .expect("aliased XYZ point");
-        let shape = multipoint(&[first, alias], CoordinateAxes::XYZ);
-        let result = point_set_convex_hull(&shape, GeographicFrame::crs84(), shape.bounds())
-            .expect("point-set hull")
-            .expect("exceptional point chart");
-
-        let ChartedPointChain::SourcePoint(point) = result else {
-            panic!("quotient-identical sites reduce to their first source point");
-        };
-        assert_eq!((point.x, point.y), (10.0, 0.0));
-        assert_eq!(point.z(), Some(7.0));
-    }
-
-    #[test]
-    fn alias_collapsed_rectangle_keeps_the_first_source_record() {
-        let first = Point::new_axes(10.0, 0.0, ZOrdinate(Some(7.0)), MOrdinate(None))
-            .expect("first XYZ point");
-        let alias = Point::new_axes(370.0, 0.0, ZOrdinate(Some(11.0)), MOrdinate(None))
-            .expect("aliased XYZ point");
-        let shape = multipoint(&[first, alias], CoordinateAxes::XYZ);
-        let result =
-            point_set_minimum_rotated_rectangle(&shape, GeographicFrame::crs84(), shape.bounds())
-                .expect("point-set rectangle")
-                .expect("exceptional point chart");
-
-        let ChartedPointRectangle::Source(ChartedPointChain::SourcePoint(point)) = result else {
-            panic!("quotient-identical sites reduce to their first source point");
-        };
-        assert_eq!((point.x, point.y), (10.0, 0.0));
-        assert_eq!(point.z(), Some(7.0));
-    }
-
-    #[test]
-    fn crossing_hull_retains_the_directed_source_site_displacement() {
+    fn crossing_point_set_retains_representative() {
         let shape = multipoint(
             &[point(170.0, 0.0), point(-170.0, 10.0)],
             CoordinateAxes::XY,
         );
         let frame = GeographicFrame::crs84();
-        let Some(Shape::Point(centroid)) =
-            point_set_centroid(&shape, frame).expect("point-set centroid")
-        else {
-            panic!("aggregate point centroid is a point");
-        };
-        assert_eq!((centroid.x, centroid.y), (-180.0, 5.0));
-
+        let chart = PointSelectionChart::try_from_shape(frame, &shape, shape.bounds())
+            .unwrap()
+            .unwrap();
+        let (x, y) = crate::geometry::exact_point_chart_centroid(&shape, &chart)
+            .unwrap()
+            .unwrap();
+        let center = frame.canonical_computed_point(point(x, y)).unwrap();
+        assert_eq!((center.x, center.y), (-180.0, 5.0));
         let Some(Shape::Point(representative)) =
             point_set_surface(&shape, frame).expect("point-set representative")
         else {
             panic!("point-set representative is a point");
         };
         assert_eq!((representative.x, representative.y), (170.0, 0.0));
-
-        let result = point_set_convex_hull(&shape, frame, shape.bounds())
-            .expect("point-set hull")
-            .expect("chart");
-        let ChartedPointChain::Chain {
-            coordinates,
-            edges,
-            closed_ring,
-        } = result
-        else {
-            panic!("two distinct source sites form a line");
-        };
-        assert_eq!(coordinates.iter_coords().collect::<Vec<_>>(), [
-            point(170.0, 0.0),
-            point(-170.0, 10.0)
-        ]);
-        assert!(!closed_ring);
-        assert_eq!(edges.len(), 1);
-        let [start, end] = *edges[0].endpoints();
-        assert_eq!((start.get(), end.get()), (170.0, -170.0));
-        assert_eq!(edges[0].periods(), 1);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn point_chart_hull_closing_chord_resolves_ordinates_on_its_retained_root() {
-        const CRS: &str = "OGC:CRS84";
-        let state = crate::crs::runtime_state_snapshot().unwrap();
-        let model = crate::crs::metric_model_at(Some(CRS), &state).unwrap();
-        let crate::crs::ResolvedMetric::Geodesic(metric) =
-            crate::crs::ResolvedMetric::from_model(&model).unwrap()
-        else {
-            panic!("CRS84 has a geodesic metric");
-        };
-        let frame = metric.frame;
-        let shape = multipoint(
-            &[
-                Point::new_axes(0.0, 0.0, ZOrdinate(Some(10.0)), MOrdinate(Some(100.0))).unwrap(),
-                Point::new_axes(120.0, 60.0, ZOrdinate(Some(210.0)), MOrdinate(Some(500.0)))
-                    .unwrap(),
-                Point::new_axes(-120.0, 10.0, ZOrdinate(Some(40.0)), MOrdinate(Some(160.0)))
-                    .unwrap(),
-            ],
-            CoordinateAxes::XYZM,
-        );
-        let metric_access = || Ok(&metric);
-        let source_context =
-            SourceArcContext::new(TopologyDomain::Geographic(frame), Some(&metric_access));
-        let source_capture = SourceArcCapture::with_context(&source_context);
-        let output = point_set_convex_hull_shape(&shape, frame, shape.bounds(), &source_capture)
-            .unwrap()
-            .unwrap();
-        let Shape::Polygon(polygon) = output else {
-            panic!("three non-collinear sites have an areal hull");
-        };
-        let midpoint = polygon
-            .shell
-            .coords()
-            .iter()
-            .find(|point| {
-                point.x.to_bits() == 0.0_f64.to_bits() && point.y.to_bits() == 35.0_f64.to_bits()
-            })
-            .expect("the retained -240-degree closing chord has a midpoint");
-
-        let chord = |parameter: usize| {
-            let fraction = parameter as f64 / 8.0;
-            Point::new_raw_xy(120.0 - 240.0 * fraction, 60.0 - 50.0 * fraction)
-        };
-        let length = |range: std::ops::Range<usize>| {
-            range
-                .map(|index| {
-                    let edge = metric.chart_edge(chord(index), chord(index + 1)).unwrap();
-                    metric.chart_edge_length(&edge).unwrap()
-                })
-                .sum::<f64>()
-        };
-        let fraction = length(0..4) / length(0..8);
-        let expected_z = 210.0 + (40.0 - 210.0) * fraction;
-        let expected_m = 500.0 + (160.0 - 500.0) * fraction;
-
-        assert!((midpoint.z().unwrap() - expected_z).abs() < 1.0e-10);
-        assert!((midpoint.m().unwrap() - expected_m).abs() < 1.0e-10);
     }
 
     #[test]
@@ -1006,18 +541,6 @@ mod tests {
         );
         assert_eq!(sites[2].source_ordinal(), 2);
         assert_eq!(sites[3].source_ordinal(), 3);
-
-        let result = point_set_convex_hull(&shape, frame, shape.bounds())
-            .expect("point-set hull")
-            .expect("chart");
-        let ChartedPointChain::Chain { coordinates, .. } = result else {
-            panic!("distinct collinear extremes form a line");
-        };
-        let selected = coordinates.iter_coords().collect::<Vec<_>>();
-        assert_eq!(selected, [
-            point(170.0, 1.0),
-            point(0.200_000_000_000_000_04, 1.0),
-        ]);
     }
 
     #[test]
@@ -1048,39 +571,9 @@ mod tests {
     }
 
     #[test]
-    fn chart_rectangle_publishes_canonical_coordinates_with_its_seam_lift() {
-        let shape = multipoint(
-            &[point(170.0, 0.0), point(-170.0, 0.0), point(180.0, 10.0)],
-            CoordinateAxes::XY,
-        );
-        let result =
-            point_set_minimum_rotated_rectangle(&shape, GeographicFrame::crs84(), shape.bounds())
-                .expect("point-set rectangle")
-                .expect("exceptional point chart");
-        let ChartedPointRectangle::ComputedRing { coordinates } = result else {
-            panic!("three noncollinear chart sites produce a rectangle ring");
-        };
-        let corners = coordinates.iter_coords().collect::<Vec<_>>();
-        assert_eq!(corners.len(), 5);
-        assert_eq!(corners, [
-            point(170.0, 0.0),
-            point(-170.0, 0.0),
-            point(-170.0, 10.0),
-            point(170.0, 10.0),
-            point(170.0, 0.0),
-        ]);
-        let axis = GeographicFrame::crs84().longitude();
-        assert_eq!(
-            axis.chart_step(corners[0].x, corners[1].x)
-                .unwrap()
-                .delta(axis),
-            20.0
-        );
-    }
-
-    #[test]
-    fn shared_point_collection_occurrences_change_mass_not_site_selection() {
+    fn shared_point_collection_occurrences_preserve_representative() {
         use crate::geometry::numerics::product::exact_power_of_two;
+
         let repeated_point = Shape::Point(point(170.0, 0.0));
         let mut repeated = repeated_point;
         for _ in 0..127 {
@@ -1089,31 +582,21 @@ mod tests {
         }
         let shape = Shape::geometry_collection(vec![repeated, Shape::Point(point(-170.0, 10.0))])
             .expect("point-only collection");
-        let Some(Shape::Point(centroid)) =
-            point_set_centroid(&shape, GeographicFrame::crs84()).expect("point-set centroid")
+        let chart =
+            PointSelectionChart::try_from_shape(GeographicFrame::crs84(), &shape, shape.bounds())
+                .unwrap()
+                .unwrap();
+        let (x, y) = crate::geometry::exact_point_chart_centroid(&shape, &chart)
+            .unwrap()
+            .unwrap();
+        assert_eq!(x, 170.0);
+        assert_eq!(y.to_bits(), (10.0 / exact_power_of_two(127)).to_bits());
+        let Some(Shape::Point(representative)) =
+            point_set_surface(&shape, GeographicFrame::crs84()).expect("point-set representative")
         else {
-            panic!("shared point collection centroid is a point");
+            panic!("shared point collection representative is a point");
         };
-        assert_eq!(centroid.x, 170.0);
-        assert_eq!(
-            centroid.y.to_bits(),
-            (10.0 / exact_power_of_two(127)).to_bits()
-        );
-
-        let result = point_set_convex_hull(&shape, GeographicFrame::crs84(), shape.bounds())
-            .expect("point-set hull")
-            .expect("exceptional point chart");
-        let ChartedPointChain::Chain {
-            coordinates,
-            edges,
-            closed_ring,
-        } = result
-        else {
-            panic!("the distinct support sites form a line");
-        };
-        assert_eq!(coordinates.len(), 2);
-        assert_eq!(edges.len(), 1);
-        assert!(!closed_ring);
+        assert_eq!((representative.x, representative.y), (170.0, 0.0));
     }
 
     #[test]
@@ -1127,14 +610,13 @@ mod tests {
             &point_with_empty_area
         ));
 
-        let Some(Shape::Point(centroid)) =
-            point_set_centroid(&point_with_empty_area, GeographicFrame::crs84())
-                .expect("point-set centroid")
+        let Some(Shape::Point(representative)) =
+            point_set_surface(&point_with_empty_area, GeographicFrame::crs84())
+                .expect("point-set representative")
         else {
-            panic!("the nonempty point member supplies the centroid");
+            panic!("the nonempty point member supplies the representative");
         };
-        approx::assert_relative_eq!(centroid.x, 10.0, max_relative = 8.0 * f64::EPSILON);
-        assert_eq!(centroid.y, 0.0);
+        assert_eq!((representative.x, representative.y), (10.0, 0.0));
 
         let degenerate_area = Shape::Polygon(Polygon::new(
             Ring::try_from_closed(

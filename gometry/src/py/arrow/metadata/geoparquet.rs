@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::space::Space;
 use crate::py::geoarrow;
 
 /// One native admission result for a GeoParquet geometry column.
@@ -19,18 +20,27 @@ pub(crate) struct GeoParquetPhysicalLayout {
     has_extension: bool,
     embedded_crs: Option<String>,
     embedded_epoch: Option<f64>,
+    embedded_model: GeometryModel,
     list_depth: Option<u8>,
     has_z: bool,
     has_m: bool,
 }
 
 impl GeoParquetPhysicalLayout {
-    pub(crate) fn classification(
+    pub(crate) const fn classification(
         &self,
         crs: Option<String>,
         epoch: Option<f64>,
+        model: GeometryModel,
     ) -> NativeArrowClassification {
-        NativeArrowClassification::new(self.encoding, self.wkb_offset_width, crs, epoch)
+        NativeArrowClassification::new_with_model_declaration(
+            self.encoding,
+            self.wkb_offset_width,
+            crs,
+            epoch,
+            model,
+            true,
+        )
     }
 
     const fn native(
@@ -38,6 +48,7 @@ impl GeoParquetPhysicalLayout {
         has_extension: bool,
         embedded_crs: Option<String>,
         embedded_epoch: Option<f64>,
+        embedded_model: GeometryModel,
         list_depth: u8,
         has_z: bool,
         has_m: bool,
@@ -48,6 +59,7 @@ impl GeoParquetPhysicalLayout {
             has_extension,
             embedded_crs,
             embedded_epoch,
+            embedded_model,
             list_depth: Some(list_depth),
             has_z,
             has_m,
@@ -58,6 +70,7 @@ impl GeoParquetPhysicalLayout {
         has_extension: bool,
         embedded_crs: Option<String>,
         embedded_epoch: Option<f64>,
+        embedded_model: GeometryModel,
         wkb_offset_width: WkbOffsetWidth,
     ) -> Self {
         Self {
@@ -66,6 +79,7 @@ impl GeoParquetPhysicalLayout {
             has_extension,
             embedded_crs,
             embedded_epoch,
+            embedded_model,
             list_depth: None,
             has_z: false,
             has_m: false,
@@ -132,6 +146,17 @@ impl GeoParquetPhysicalLayout {
     #[getter]
     const fn embedded_epoch(&self) -> Option<f64> {
         self.embedded_epoch
+    }
+
+    /// Curve model from the field's own GeoArrow extension metadata.
+    ///
+    /// Returns
+    /// -------
+    /// str
+    ///     ``"planar"`` or ``"spherical"``.
+    #[getter]
+    const fn embedded_model(&self) -> &'static str {
+        self.embedded_model.name()
     }
 
     /// Native GeoArrow list levels above coordinate storage.
@@ -352,7 +377,7 @@ fn admit_geoparquet_geometry_storage(
     // reader (Python previously used `_metadata_error` / format=geoparquet).
     let as_geoparquet = GeoParquetAdmissionError::from;
 
-    // Frame sources before any physical peel (see module comment above).
+    // Space sources before any physical peel (see module comment above).
     let column_type_source = type_extension_source(arrow_type).map_err(as_geoparquet)?;
     let (field_type_source, field_meta_source) = match field {
         Some(field) => {
@@ -369,8 +394,16 @@ fn admit_geoparquet_geometry_storage(
     // Reconcile name+frame across all sources; any disagreement is an error.
     let reconciled = reconcile_extension_sources(column_type_source, field_type_source)
         .map_err(as_geoparquet)?;
-    let reconciled =
-        reconcile_extension_sources(reconciled, field_meta_source).map_err(as_geoparquet)?;
+    let reconciled = match reconciled {
+        Some((name, metadata, model_declared)) => {
+            reconcile_extension_sources(Some((name, metadata)), field_meta_source)
+                .map_err(as_geoparquet)?
+                .map(|(name, metadata, next_model_declared)| {
+                    (name, metadata, model_declared || next_model_declared)
+                })
+        },
+        None => reconcile_extension_sources(None, field_meta_source).map_err(as_geoparquet)?,
+    };
 
     // Physical storage: extension wrapper first, then dictionary encoding.
     let storage_type = unwrap_extension_then_dictionary(pa, arrow_type)
@@ -384,7 +417,7 @@ fn admit_geoparquet_geometry_storage(
                 .map_err(GeoParquetAdmissionError::layout_from_py)?;
             let is_binary_view = arrow_type_is_binary_view(pa, &storage_type)
                 .map_err(GeoParquetAdmissionError::layout_from_py)?;
-            if let Some((extension_name, metadata)) = reconciled {
+            if let Some((extension_name, metadata, _)) = reconciled {
                 if !is_binary {
                     return Err(GeoParquetAdmissionError::Layout(format!(
                         "column '{column_name}' encoding 'WKB' requires Binary, \
@@ -398,13 +431,14 @@ fn admit_geoparquet_geometry_storage(
                          embedded Arrow extension '{extension_name}'"
                     )));
                 }
-                // Frame parse failures stay on the GeoParquet boundary class.
-                let (crs, epoch) =
+                // Space parse failures stay on the GeoParquet boundary class.
+                let (crs, epoch, model) =
                     parse_geoarrow_extension_metadata(&metadata).map_err(as_geoparquet)?;
                 return Ok(GeoParquetPhysicalLayout::wkb(
                     true,
                     crs,
                     epoch,
+                    model,
                     wkb_offset_width(is_large_binary, is_binary_view),
                 ));
             }
@@ -419,6 +453,7 @@ fn admit_geoparquet_geometry_storage(
                 false,
                 None,
                 None,
+                GeometryModel::Planar,
                 wkb_offset_width(is_large_binary, is_binary_view),
             ))
         },
@@ -431,7 +466,7 @@ fn admit_geoparquet_geometry_storage(
             let expected_name = native.extension_name();
             let physical = geoarrow_native_layout(pa, &storage_type)
                 .map_err(GeoParquetAdmissionError::layout_from_py)?;
-            if let Some((extension_name, metadata)) = reconciled {
+            if let Some((extension_name, metadata, _)) = reconciled {
                 if extension_name != expected_name {
                     // Match Python !r quoting so pinned tests keep working.
                     return Err(GeoParquetAdmissionError::Metadata(format!(
@@ -439,8 +474,8 @@ fn admit_geoparquet_geometry_storage(
                          embedded Arrow extension '{extension_name}'"
                     )));
                 }
-                // Frame parse failures stay on the GeoParquet boundary class.
-                let (crs, epoch) =
+                // Space parse failures stay on the GeoParquet boundary class.
+                let (crs, epoch, model) =
                     parse_geoarrow_extension_metadata(&metadata).map_err(as_geoparquet)?;
                 let Some(physical) = physical else {
                     return Err(GeoParquetAdmissionError::Layout(format!(
@@ -448,7 +483,7 @@ fn admit_geoparquet_geometry_storage(
                     )));
                 };
                 return Ok(GeoParquetPhysicalLayout::native(
-                    native, true, crs, epoch, physical.0, physical.1, physical.2,
+                    native, true, crs, epoch, model, physical.0, physical.1, physical.2,
                 ));
             }
             // No extension: declared encoding + exact list depth + xy struct.
@@ -468,7 +503,14 @@ fn admit_geoparquet_geometry_storage(
                 )));
             }
             Ok(GeoParquetPhysicalLayout::native(
-                native, false, None, None, physical.0, physical.1, physical.2,
+                native,
+                false,
+                None,
+                None,
+                GeometryModel::Planar,
+                physical.0,
+                physical.1,
+                physical.2,
             ))
         },
     }
@@ -486,6 +528,7 @@ fn admit_geoparquet_geometry_storage(
 pub(crate) struct GeoParquetColumnFrame {
     pub(crate) crs: Option<String>,
     pub(crate) epoch: Option<f64>,
+    pub(crate) model: GeometryModel,
     /// Retain key presence independently from its decoded value.  In
     /// particular, an omitted epoch and an explicit JSON null are not the same
     /// declaration even though both decode to `None`.
@@ -521,6 +564,18 @@ impl GeoParquetColumnFrame {
         self.epoch
     }
 
+    /// Curve model declared by GeoParquet edge metadata.
+    ///
+    /// Returns
+    /// -------
+    /// str
+    ///     ``"planar"`` when edges are omitted or planar, or ``"spherical"``
+    ///     for great-circle edges.
+    #[getter]
+    const fn model(&self) -> &'static str {
+        self.model.name()
+    }
+
     /// Whether GeoParquet column metadata contained a ``crs`` key.
     ///
     /// Returns
@@ -544,22 +599,6 @@ impl GeoParquetColumnFrame {
     const fn epoch_present(&self) -> bool {
         self.epoch_present
     }
-
-    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let values = (self.crs.clone(), self.epoch).into_pyobject(py)?;
-        values.call_method0("__iter__").map(Bound::unbind)
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let Ok(other) = other.cast::<PyTuple>() else {
-            return Ok(false);
-        };
-        if other.len() != 2 {
-            return Ok(false);
-        }
-        Ok(other.get_item(0)?.extract::<Option<String>>()? == self.crs
-            && other.get_item(1)?.extract::<Option<f64>>()? == self.epoch)
-    }
 }
 
 fn parse_geoparquet_column_frame_value_typed(
@@ -575,19 +614,15 @@ fn parse_geoparquet_column_frame_value_typed(
         return Err(column_error("metadata must be a JSON object".to_owned()));
     };
 
-    // Geographic source-chart edges are not sphere/ellipsoid geodesics.
-    match object.get("edges") {
-        None => {},
-        Some(Value::String(value)) if value == "planar" => {},
+    let model = match object.get("edges") {
+        None => GeometryModel::Planar,
+        Some(Value::String(value)) if value == "planar" => GeometryModel::Planar,
+        Some(Value::String(value)) if value == "spherical" => GeometryModel::Spherical,
         Some(Value::String(value))
-            if matches!(
-                value.as_str(),
-                "spherical" | "vincenty" | "thomas" | "andoyer" | "karney"
-            ) =>
+            if matches!(value.as_str(), "vincenty" | "thomas" | "andoyer" | "karney") =>
         {
             return Err(column_error(format!(
-                "edges '{value}' are unsupported: gometry uses straight source-chart edges; \
-                 explicitly convert the curves to linear edges before reading"
+                "edges '{value}' describe ellipsoidal geodesics, which are not a supported Space model"
             )));
         },
         Some(Value::String(value)) => {
@@ -598,7 +633,7 @@ fn parse_geoparquet_column_frame_value_typed(
         Some(value) => {
             return Err(column_error(format!("edges has an unknown value {value}")));
         },
-    }
+    };
 
     // CRS: absent → OGC:CRS84; present null → CRS-free; present object → PROJJSON;
     // present string is rejected (GeoParquet 1.x requires PROJJSON or null).
@@ -644,6 +679,9 @@ fn parse_geoparquet_column_frame_value_typed(
         },
     };
     let crs = crs_definition.or(standard_crs);
+    if model == GeometryModel::Spherical && crs.is_none() {
+        return Err(column_error("spherical edges require a CRS".to_owned()));
+    }
 
     let epoch_present = object.contains_key("epoch");
     let epoch = match object.get("epoch") {
@@ -667,9 +705,15 @@ fn parse_geoparquet_column_frame_value_typed(
     if epoch.is_some() && crs.is_none() {
         return Err(column_error("epoch requires crs".to_owned()));
     }
+    if model == GeometryModel::Spherical {
+        let frame = crate::Frame::new(crs.clone().map(Into::into), epoch)
+            .map_err(|error| column_error(error.to_string()))?;
+        Space::new(frame, model).map_err(|error| column_error(error.to_string()))?;
+    }
     Ok(GeoParquetColumnFrame {
         crs,
         epoch,
+        model,
         crs_present,
         epoch_present,
     })

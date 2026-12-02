@@ -256,8 +256,8 @@ mod linref_result_tests {
 mod multipart_storage_tests {
     use pyo3::prelude::*;
 
-    use super::super::{Frame, PyGeometryArray};
-    use crate::geometry::storage::{GeometryArrayStorage, ValidityMask};
+    use super::super::{PyGeometryArray, Space};
+    use crate::geometry::storage::{GeometryArrayStorage, LogicalRow, ValidityMask};
     use crate::io::{parse_wkt, to_wkt};
 
     #[test]
@@ -269,7 +269,7 @@ mod multipart_storage_tests {
              (1 1 3 4, 2 1 3 4, 2 2 3 4, 1 1 3 4))",
         )
         .unwrap();
-        let array = PyGeometryArray::from_shapes(vec![polygon; 2], Frame::None).unwrap();
+        let array = PyGeometryArray::from_shapes(vec![polygon; 2], Space::default()).unwrap();
         let gathered = array.gather_logical_rows(&[1, 0, 1]).unwrap();
         let masked = gathered
             .clone()
@@ -308,7 +308,7 @@ mod multipart_storage_tests {
     #[test]
     fn selected_polygon_bounds_do_not_require_shape_allocation() {
         let shape = parse_wkt("POLYGON ((0 0, 4 0, 4 4, 0 0))").unwrap();
-        let source = PyGeometryArray::from_shapes(vec![shape], Frame::None).unwrap();
+        let source = PyGeometryArray::from_shapes(vec![shape], Space::default()).unwrap();
         let selected = source.gather_logical_rows(&[0, 0]).unwrap();
         let bounds =
             crate::test_support::assert_no_allocations(|| selected.storage().raw_total_bounds());
@@ -320,7 +320,8 @@ mod multipart_storage_tests {
         let multi =
             parse_wkt("MULTILINESTRING Z (EMPTY, (0 0 1, 1 1 2))").expect("multipart WKT parses");
         let other = parse_wkt("POINT (5 5)").expect("point WKT parses");
-        let array = PyGeometryArray::from_shapes(vec![multi.clone(), other], Frame::None).unwrap();
+        let array =
+            PyGeometryArray::from_shapes(vec![multi.clone(), other], Space::default()).unwrap();
         assert!(matches!(array.storage(), GeometryArrayStorage::Mixed(_)));
 
         let sliced = array.gather_logical_row_range(0..1);
@@ -340,5 +341,45 @@ mod multipart_storage_tests {
         let selected_shape = selected.storage().iter_shapes().next().unwrap().unwrap();
         assert_eq!(selected_shape.part_count(), 1);
         assert_eq!(to_wkt(selected_shape.as_ref()).unwrap(), "POINT (5 5)");
+    }
+
+    #[test]
+    fn public_materialize_detaches_parent_validity_windows() {
+        for wkt in [
+            "POINT(3 4)",
+            "LINESTRING(3 4,5 6)",
+            "POLYGON((0 0,2 0,2 2,0 0))",
+        ] {
+            let shape = parse_wkt(wkt).unwrap();
+            let source = PyGeometryArray::from_shapes(vec![shape.clone(); 4097], Space::default())
+                .unwrap()
+                .with_missing_mask(ValidityMask::from_sparse(4097, &[2048]))
+                .unwrap();
+            let selected = source.gather_logical_row_range(2047..2050).unwrap();
+            let source_mask = selected.missing().unwrap();
+            let (source_bytes, source_offset) = source_mask.arrow_bitmap();
+            assert_ne!(
+                source_offset, 0,
+                "the selected bitmap starts inside its parent"
+            );
+            let detached = selected.materialize().unwrap();
+            let detached_mask = detached.missing().unwrap();
+            let (detached_bytes, detached_offset) = detached_mask.arrow_bitmap();
+            assert_ne!(source_bytes.as_ptr(), detached_bytes.as_ptr());
+            assert_eq!(detached_offset, 0);
+            assert_eq!(detached_bytes.len(), detached.len().div_ceil(8));
+            assert!(detached_mask.retained_bytes() < source_mask.retained_bytes());
+            assert_eq!(detached.len(), 3);
+            for row in 0..3 {
+                assert_eq!(detached.is_row_missing(row), row == 1);
+            }
+            drop((source_bytes, selected, source));
+            for logical in [0, 2] {
+                let Some(LogicalRow::Present { row, .. }) = detached.logical_row(logical) else {
+                    panic!("materialization preserves present rows");
+                };
+                assert!(row.with_shape(|actual| *actual == shape).unwrap());
+            }
+        }
     }
 }

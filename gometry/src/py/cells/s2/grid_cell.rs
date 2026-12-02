@@ -1,6 +1,7 @@
+use crate::geometry::space::GeometryModel;
 use crate::geometry::{Point, Shape};
 use crate::grid::cell::{CellPickleArg, GridCell};
-use crate::grid::s2::cell::{Cell as S2GeomCell, area_m2 as s2_area_m2};
+use crate::grid::s2::cell::Cell as S2GeomCell;
 use crate::grid::s2::cellid::CellId;
 use crate::grid::s2::projection::MAX_LEVEL as S2_MAX_LEVEL;
 
@@ -8,6 +9,7 @@ impl GridCell for CellId {
     const MIN_DEPTH: u8 = 0;
     const MAX_DEPTH: u8 = S2_MAX_LEVEL;
     const DEPTH_NAME: &'static str = "level";
+    const MODEL: GeometryModel = GeometryModel::Spherical;
     fn hash_key(self) -> u64 {
         self.raw()
     }
@@ -22,10 +24,6 @@ impl GridCell for CellId {
 
     fn boundary_shape(self) -> crate::error::Result<Shape> {
         S2GeomCell::from_id(self).boundary_shape()
-    }
-
-    fn area_m2(self) -> f64 {
-        s2_area_m2(self)
     }
 
     fn neighbors(self) -> Vec<Self> {

@@ -1,6 +1,8 @@
+//! Spatial candidates read spans and point memberships from one admitted Chart.
+
 use super::{
-    ChartSpan, ExactChartPoint, GeometryErrorKind, GlobalNodeRowSupport, HeapSize, QNode, QPort,
-    QPortId, ResourceError, Result, Segment, SegmentIndex,
+    ExactChartPoint, GeometryErrorKind, GlobalNodeRowSupport, HeapSize, QPortId, QuotientFaces,
+    ResourceError, Result, Segment, SegmentIndex,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -20,20 +22,25 @@ pub(in crate::geometry::topology::q) struct QSpatialIndex {
 }
 
 impl QSpatialIndex {
+    /// Index spans and each admitted point's coordinate spellings before exact refinement.
     pub(in crate::geometry::topology::q) fn build(
-        ports: &[QPort],
-        nodes: &[QNode],
-        spans: &[ChartSpan],
+        topology: &QuotientFaces,
         node_point_rows: &GlobalNodeRowSupport,
     ) -> Result<Self> {
+        let ports = &topology.ports;
+        let spans = &topology.spans;
+        let nodes = &topology.nodes;
         let mut point_port_count = 0_usize;
         for (node_index, node) in nodes.iter().enumerate() {
             let point_rows = node_point_rows.row(node_index).ok_or_else(|| {
                 GeometryErrorKind::Invalid("Q node point rows are incomplete".into())
             })?;
             if !point_rows.is_empty() {
+                let ports = topology.node_port_ids(node.id).ok_or_else(|| {
+                    GeometryErrorKind::Invalid("Q point support has an invalid port range".into())
+                })?;
                 point_port_count = point_port_count
-                    .checked_add(node.ports.len())
+                    .checked_add(ports.len())
                     .ok_or(ResourceError::SizeOverflow)?;
             }
         }
@@ -66,10 +73,13 @@ impl QSpatialIndex {
             if rows.is_empty() {
                 continue;
             }
-            let node_ports = ports.get(node.ports.clone()).ok_or_else(|| {
+            let node_ports = topology.node_port_ids(node.id).ok_or_else(|| {
                 GeometryErrorKind::Invalid("Q point support has an invalid port range".into())
             })?;
-            for port in node_ports {
+            for &port in node_ports {
+                let port = ports.get(port.0 as usize).ok_or_else(|| {
+                    GeometryErrorKind::Invalid("Q point support has an unknown port".into())
+                })?;
                 let item = QSpatialItem::Point(port.id);
                 if let Some(proxy) = outward_segment_proxy(&port.point, &port.point)? {
                     proxies.push(proxy);

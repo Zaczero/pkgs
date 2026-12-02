@@ -139,7 +139,7 @@ fn public_dwithin_keeps_an_off_grid_interior_chart_witness() -> Result<()> {
             let rounding = 32.0 * (scale.next_up() - scale);
             let limit = (attained + 4.0e-11 * 6_378_137.0 + rounding).next_up();
             let edge = metric.chart_edge(start, end)?;
-            let envelope_lower = metric.point_envelope_bound(query)(edge.bounds());
+            let envelope_lower = metric.point_envelope_bound(query)(edge.geodesic_bounds());
             let internal = metric.point_edge_query(
                 query,
                 &edge,
@@ -148,12 +148,17 @@ fn public_dwithin_keeps_an_off_grid_interior_chart_witness() -> Result<()> {
                 &mut PointEdgeScratch::default(),
             )?;
             let classification = match internal {
-                crate::geometry::PointEdgeQueryResult::Within { .. } => "within",
+                crate::geometry::PointEdgeQueryResult::Within { .. }
+                | crate::geometry::PointEdgeQueryResult::Contact => "within",
                 crate::geometry::PointEdgeQueryResult::Outside { lower_bound, .. } => {
                     assert!(
                         lower_bound > limit,
                         "{name}: outside requires lower {lower_bound} > limit {limit}"
                     );
+                    "outside"
+                },
+                crate::geometry::PointEdgeQueryResult::OutsideZero { .. } => {
+                    assert_eq!(limit, 0.0);
                     "outside"
                 },
                 crate::geometry::PointEdgeQueryResult::Unresolved { .. } => "unresolved",
@@ -168,7 +173,7 @@ fn public_dwithin_keeps_an_off_grid_interior_chart_witness() -> Result<()> {
 
     for (name, start, end, query, limit, attained, classification) in observations {
         Python::attach(|py| {
-            let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
+            let frame = Space::new_planar(Some(crs_arc_static("EPSG:4326")), None)
                 .expect("WGS 84 is a valid geographic frame");
             let point = crate::Typed(crate::PyGeometry::with_frame(
                 Shape::Point(query),
@@ -182,7 +187,14 @@ fn public_dwithin_keeps_an_off_grid_interior_chart_witness() -> Result<()> {
             let distance = limit
                 .into_pyobject(py)
                 .expect("threshold binds as a Python float");
-            let result = crate::dwithin(py, point.as_any(), line.as_any(), distance.as_any(), None);
+            let result = crate::dwithin(
+                py,
+                point.as_any(),
+                line.as_any(),
+                distance.as_any(),
+                None,
+                None,
+            );
             match classification {
                 "within" => assert!(
                     result

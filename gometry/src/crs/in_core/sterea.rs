@@ -29,6 +29,19 @@ pub(in crate::crs) struct Setup {
     k0: f64,
     a: f64,
 }
+
+impl Setup {
+    /// Retain the exact constructor coefficients beside its fixed execution.
+    pub(in crate::crs) fn domain_profile(&self) -> super::bounds::sterea::Sterea {
+        super::bounds::sterea::Sterea {
+            c: self.c,
+            k: self.k,
+            e: self.e,
+            center: [self.sin_chi0, self.cos_chi0],
+            radius: self.a * self.k0 * self.r2,
+        }
+    }
+}
 fn set_lat_0(p: &mut StereaParams, v: f64) -> bool {
     if v.is_finite() && v.abs() < 90.0 {
         p.lat_0 = v;
@@ -47,6 +60,7 @@ fn srat(v: f64, r: f64) -> f64 {
     ((1.0 - v) / (1.0 + v)).powf(r)
 }
 impl ProjectionKernel for Sterea {
+    const PERIODIC_LONGITUDE: bool = true;
     type Setup = Setup;
     type MethodParams = StereaParams;
     const SPECS: &'static [OperationSpec<StereaParams>] = &[OperationSpec {

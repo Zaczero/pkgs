@@ -102,12 +102,13 @@ impl Accuracy {
 
     pub(super) fn new(max_error: Option<f64>, scale: f64) -> Result<Self> {
         let error = match max_error {
+            Some(0.0) => ErrorBound::Relative(Rational::from_f64(f64::EPSILON)),
             Some(value) if value.is_finite() && value > 0.0 => {
                 ErrorBound::Absolute(Rational::from_f64(value))
             },
             Some(_) => {
                 return Err(crate::geometry::GeometryErrorKind::message(
-                    "max_error must be positive and finite",
+                    "max_error must be nonnegative and finite",
                 ));
             },
             None => ErrorBound::Relative(Rational::from_f64(Self::DEFAULT_RELATIVE_ERROR)),

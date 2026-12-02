@@ -643,12 +643,12 @@ fn warm_scalar_membership_promotes_to_reused_slabs() {
 #[test]
 #[cfg(debug_assertions)]
 fn packed_comb_batches_use_logarithmic_slab_queries() {
-    use crate::crs::frame::Frame;
+    use crate::geometry::space::Space;
     use crate::geometry::storage::ShapeRow;
     use crate::predicates::engine::{Predicate, scalar_vs_shapes};
     let points = crate::PyGeometryArray::from_shapes(
         vec![Shape::Point(Point::new_raw_xy(0.0, 0.0)); 8],
-        Frame::default(),
+        Space::default(),
     )
     .unwrap();
     let mut work = Vec::new();
@@ -667,7 +667,7 @@ fn packed_comb_batches_use_logarithmic_slab_queries() {
             (0..8).map(|index| (index, Some(ShapeRow::Point(Point::new_raw_xy(0.0, 0.0))))),
             true,
             Some(&points),
-            crate::geometry::TopologyDomain::Cartesian,
+            |_| Ok(crate::geometry::TopologyDomain::Cartesian),
             &crate::geometry::FrameDependentCaches::default(),
         )
         .unwrap();

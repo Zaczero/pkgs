@@ -29,13 +29,14 @@ pub(crate) use self::polygon::{
 use self::shoelace::{
     SHOELACE_SIMD_MIN, open_cycle_sum, shoelace_shifted_with_roundoff, unsigned_area,
 };
+pub(in crate::geometry) use self::sign::CycleSignFilter;
+use self::sign::EPSILON;
 #[cfg(test)]
 pub(crate) use self::sign::open_xy_cycle_sign;
 pub(crate) use self::sign::{
     AreaSign, RingWinding, closed_columns_winding, exact_ring_area_sign_columns,
     open_point_cycle_winding, open_xy_cycle_winding, ring_winding,
 };
-use self::sign::{CycleSignFilter, EPSILON};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(transparent)]

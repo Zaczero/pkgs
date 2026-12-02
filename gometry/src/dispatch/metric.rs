@@ -2,9 +2,10 @@ use std::sync::OnceLock;
 
 use super::operation::MetricOp;
 use crate::DistanceUnit;
-use crate::broadcast::{resolve_metric, resolve_metric_at};
-use crate::crs::frame::{Crs, Frame};
+use crate::broadcast::resolve_selected_metric_at;
+use crate::crs::frame::Crs;
 use crate::crs::{self, MetricModel, ResolvedMetric};
+use crate::geometry::space::Space;
 use crate::geometry::{FrameDependentCachePair, TopologyDomain};
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters::metric_context_acquisition;
@@ -22,6 +23,7 @@ pub(crate) enum MetricResolver {
     Metric {
         op: MetricOp,
         unit: Option<DistanceUnit>,
+        selection: crs::MetricSelection,
     },
     /// 3D Euclidean measures (`distance_3d`/`length_3d`). Same unit policy as
     /// [`Self::Metric`], but a geographic CRS is rejected rather than measured
@@ -40,7 +42,11 @@ impl MetricResolver {
     /// [`crate::dispatch::Operation::resolver`].
     pub(crate) const fn with_unit(self, unit: Option<DistanceUnit>) -> Self {
         match self {
-            Self::Metric { op, .. } => Self::Metric { op, unit },
+            Self::Metric { op, selection, .. } => Self::Metric {
+                op,
+                unit,
+                selection,
+            },
             Self::Metric3d { op, .. } => Self::Metric3d { op, unit },
             Self::Antimeridian => Self::Antimeridian,
             Self::GeographicCarry => Self::GeographicCarry,
@@ -48,11 +54,28 @@ impl MetricResolver {
         }
     }
 
-    /// Resolve the whole metric context in one pass, so kernels cannot see an
-    /// impossible model/metric pairing.
+    /// Attach the explicit measuring-surface choice to a metric operation.
+    pub(crate) const fn with_metric(self, selection: crs::MetricSelection) -> Self {
+        match self {
+            Self::Metric { op, unit, .. } => Self::Metric {
+                op,
+                unit,
+                selection,
+            },
+            other @ (Self::None
+            | Self::Antimeridian
+            | Self::Metric3d { .. }
+            | Self::GeographicCarry) => other,
+        }
+    }
+
+    /// Resolve the metric model and retain its operation-local context.
+    ///
+    /// The physical metric is acquired lazily after a consumer admits the
+    /// source rows that require it, and is shared by subsequent consumers.
     pub(crate) fn resolve_ctx<'a>(
         self,
-        frame: &Frame,
+        frame: &Space,
         scratch: &'a mut MetricScratch,
     ) -> crate::error::Result<MetricCtx<'a>> {
         if matches!(self, Self::GeographicCarry) {
@@ -64,9 +87,30 @@ impl MetricResolver {
         self.resolve_ctx_in_scratch(frame, scratch, None)
     }
 
+    /// Retain a paired operation's metric model under the provider snapshot
+    /// used for coordinate agreement and per-operand topology products.
+    pub(crate) fn resolve_ctx_at<'a>(
+        self,
+        frame: &Space,
+        scratch: &'a mut MetricScratch,
+        state: Option<&std::sync::Arc<crs::RuntimeState>>,
+    ) -> crate::error::Result<MetricCtx<'a>> {
+        scratch.clear();
+        if matches!(self, Self::GeographicCarry) {
+            let domain = crate::geometry::topology_domain_at(frame, state.map(AsRef::as_ref))?;
+            if !domain.is_geographic() {
+                return Ok(MetricCtx::None);
+            }
+            scratch.crs = frame.crs_owned();
+            scratch.state = state.cloned();
+            return Ok(MetricCtx::GeographicCarry { scratch });
+        }
+        self.resolve_ctx_in_scratch(frame, scratch, state.map(AsRef::as_ref))
+    }
+
     fn resolve_ctx_in_scratch<'a>(
         self,
-        frame: &Frame,
+        frame: &Space,
         scratch: &'a mut MetricScratch,
         state: Option<&crs::RuntimeState>,
     ) -> crate::error::Result<MetricCtx<'a>> {
@@ -75,40 +119,44 @@ impl MetricResolver {
             Self::Antimeridian => {
                 #[cfg(test)]
                 metric_context_acquisition();
-                crs::metric_model(frame.crs_str())?;
+                if let Some(state) = state {
+                    crs::metric_model_at(frame.crs_str(), state)?;
+                } else {
+                    crs::metric_model(frame.crs_str())?;
+                }
                 return Ok(MetricCtx::Antimeridian);
             },
             Self::GeographicCarry => {
                 let (_, metric) = self.resolve_topology_ctx(frame, scratch)?;
                 return Ok(metric);
             },
-            Self::Metric { op, unit } => match state {
-                Some(state) => resolve_metric_at(frame.crs_str(), unit, op, state)?,
-                None => resolve_metric(frame.crs_str(), unit, op)?,
-            },
+            Self::Metric {
+                op,
+                unit,
+                selection,
+            } => resolve_selected_metric_at(frame, selection, unit, op, state)?,
             Self::Metric3d { op, unit } => {
-                crate::broadcast::resolve_metric_3d(frame.crs_str(), unit, op)?
+                crate::broadcast::resolve_metric_3d(frame.crs_str(), unit, op, state)?
             },
         };
-        let metric = match crs::ResolvedMetric::from_model(&model) {
-            Ok(metric) => metric,
-            Err(error) => {
-                drop(model);
-                return Err(error);
-            },
-        };
+        if matches!(&model, MetricModel::Geodesic {
+            sphere: Some(_),
+            ..
+        }) {
+            let source_state = match &model {
+                MetricModel::Geodesic { state, .. } => std::sync::Arc::clone(state),
+                MetricModel::Planar { .. } => unreachable!("a sphere has a geographic model"),
+            };
+            scratch.state = Some(source_state);
+            scratch.source_metric = Some(OnceLock::new());
+        }
         let model = scratch.model.get_or_init(|| model);
-        let metric = scratch.metric.get_or_init(|| metric);
-        Ok(MetricCtx::Metric {
-            model,
-            metric,
-            scratch,
-        })
+        Ok(MetricCtx::Metric { model, scratch })
     }
 
     pub(crate) fn resolve_topology_ctx<'a>(
         self,
-        frame: &Frame,
+        frame: &Space,
         scratch: &'a mut MetricScratch,
     ) -> crate::error::Result<(TopologyDomain, MetricCtx<'a>)> {
         if matches!(self, Self::GeographicCarry) {
@@ -126,34 +174,18 @@ impl MetricResolver {
             scratch.state = Some(state);
             return Ok((domain, MetricCtx::GeographicCarry { scratch }));
         }
-        if self.carries_native_source_samples() {
+        if matches!(self, Self::None) {
             scratch.clear();
-            // Domain admission and a later source-chart lookup share this snapshot.
-            let state = frame
-                .crs_str()
-                .map(|_| crs::runtime_state_snapshot())
-                .transpose()?;
-            let domain = crate::geometry::topology_domain_at(frame, state.as_deref())?;
-            if matches!(self, Self::Metric {
-                unit: Some(DistanceUnit::Planar),
-                ..
-            }) && domain.is_geographic()
-            {
-                scratch.state.clone_from(&state);
-                scratch.source_metric = Some(OnceLock::new());
-            }
-            let metric = self.resolve_ctx_in_scratch(frame, scratch, state.as_deref())?;
-            return Ok((domain, metric));
+            return Ok((crate::geometry::topology_domain(frame)?, MetricCtx::None));
         }
-        let domain = crate::geometry::topology_domain(frame)?;
-        Ok((domain, self.resolve_ctx(frame, scratch)?))
-    }
-
-    const fn carries_native_source_samples(self) -> bool {
-        matches!(self, Self::Metric {
-            op: MetricOp::ConcaveHull | MetricOp::OffsetCurve,
-            ..
-        })
+        scratch.clear();
+        let state = frame
+            .crs_str()
+            .map(|_| crs::runtime_state_snapshot())
+            .transpose()?;
+        let domain = crate::geometry::topology_domain_at(frame, state.as_deref())?;
+        let metric = self.resolve_ctx_in_scratch(frame, scratch, state.as_deref())?;
+        Ok((domain, metric))
     }
 }
 
@@ -161,6 +193,8 @@ impl MetricResolver {
 pub(crate) struct MetricScratch {
     model: OnceLock<MetricModel>,
     metric: OnceLock<ResolvedMetric>,
+    /// Derived scale-normalized metric shared by rows in this operation.
+    unit_metric: OnceLock<crate::crs::GeodesicMetric>,
     crs: Option<Crs>,
     state: Option<std::sync::Arc<crate::crs::RuntimeState>>,
     source_metric: Option<OnceLock<crate::crs::GeodesicMetric>>,
@@ -169,6 +203,7 @@ pub(crate) struct MetricScratch {
 impl MetricScratch {
     fn clear(&mut self) {
         self.metric.take();
+        self.unit_metric.take();
         self.model.take();
         self.crs = None;
         self.state = None;
@@ -220,12 +255,25 @@ pub(crate) enum MetricCtx<'a> {
     },
     Metric {
         model: &'a MetricModel,
-        metric: &'a ResolvedMetric,
         scratch: &'a MetricScratch,
     },
 }
 
 impl<'a> MetricCtx<'a> {
+    /// Operation snapshot retained during source topology admission.
+    pub(crate) fn runtime_state(self) -> Option<&'a crs::RuntimeState> {
+        match self {
+            Self::Metric {
+                model: MetricModel::Geodesic { state, .. },
+                ..
+            } => Some(state),
+            Self::Metric { scratch, .. } | Self::GeographicCarry { scratch } => {
+                scratch.state.as_deref()
+            },
+            Self::None | Self::Antimeridian => None,
+        }
+    }
+
     /// The metric model a metric-resolved kernel is entitled to — the ONE
     /// spelling of the "registry said this op resolves a metric" invariant
     /// (14 kernels used to hand-roll this match with per-op error strings).
@@ -244,8 +292,9 @@ impl<'a> MetricCtx<'a> {
     /// measure-kernel sibling of [`Self::require_model`].
     pub(crate) fn require_resolved(self, op: MetricOp) -> crate::error::Result<&'a ResolvedMetric> {
         match self {
-            Self::Metric { metric, .. } => Ok(metric),
-            Self::GeographicCarry { scratch } => scratch.resolved_metric(),
+            Self::Metric { scratch, .. } | Self::GeographicCarry { scratch } => {
+                scratch.resolved_metric()
+            },
             Self::None | Self::Antimeridian => Err(crate::crs::CrsError::invalid(format!(
                 "internal dispatch error: {} missing metric context",
                 op.name()
@@ -257,8 +306,9 @@ impl<'a> MetricCtx<'a> {
         self,
     ) -> crate::error::Result<Option<&'a crate::crs::GeodesicMetric>> {
         let resolved = match self {
-            Self::Metric { metric, .. } => metric,
-            Self::GeographicCarry { scratch } => scratch.resolved_metric()?,
+            Self::Metric { scratch, .. } | Self::GeographicCarry { scratch } => {
+                scratch.resolved_metric()?
+            },
             Self::None | Self::Antimeridian => return Ok(None),
         };
         Ok(match resolved {
@@ -267,29 +317,38 @@ impl<'a> MetricCtx<'a> {
         })
     }
 
-    /// Resolve the source-chart ellipsoid only for an admitted planar Native
-    /// producer; geodesic operations reuse their already-resolved metric.
+    /// Borrow the semi-major-normalized selected surface for scale-safe kernels.
+    ///
+    /// The operation scratch constructs it once, so packed/gathered row kernels
+    /// reuse the same derived metric rather than rebuilding a geodesic per row.
+    pub(crate) fn unit_geographic_chart_metric(
+        self,
+    ) -> crate::error::Result<Option<&'a crate::crs::GeodesicMetric>> {
+        let scratch = match self {
+            Self::Metric { scratch, .. } | Self::GeographicCarry { scratch } => scratch,
+            Self::None | Self::Antimeridian => return Ok(None),
+        };
+        match scratch.resolved_metric()? {
+            ResolvedMetric::Geodesic(metric) => Ok(Some(
+                scratch.unit_metric.get_or_init(|| metric.unit_surface()),
+            )),
+            ResolvedMetric::Planar { .. } => Ok(None),
+        }
+    }
+
+    /// Resolve the source CRS ellipsoid independently of a metric override.
     pub(crate) fn source_chart_metric(
         self,
         source_crs: Option<&str>,
     ) -> crate::error::Result<Option<&'a crate::crs::GeodesicMetric>> {
         match self {
-            Self::Metric {
-                metric: ResolvedMetric::Geodesic(metric),
-                ..
-            } => Ok(Some(metric)),
-            Self::Metric {
-                metric: ResolvedMetric::Planar { .. },
-                scratch,
-                ..
-            } => {
-                let Some(source_crs) = source_crs else {
-                    return Ok(None);
-                };
-                if scratch.source_metric.is_none() {
-                    return Ok(None);
-                }
-                scratch.source_chart_metric(source_crs).map(Some)
+            Self::Metric { scratch, .. } => match scratch.resolved_metric()? {
+                ResolvedMetric::Geodesic(metric) if metric.sphere.is_some() => {
+                    let source_crs = source_crs.expect("a spherical metric has a geographic CRS");
+                    scratch.source_chart_metric(source_crs).map(Some)
+                },
+                ResolvedMetric::Geodesic(metric) => Ok(Some(metric)),
+                ResolvedMetric::Planar { .. } => Ok(None),
             },
             Self::GeographicCarry { .. } => self.geographic_chart_metric(),
             Self::None | Self::Antimeridian => Ok(None),
@@ -323,7 +382,7 @@ pub(crate) type UnaryMeasureKernel =
 
 /// Per-row metric and dispatch state.
 pub(crate) struct MetricRowContext<'a> {
-    pub frame: &'a Frame,
+    pub frame: &'a Space,
     pub domain: TopologyDomain,
     pub metric: MetricCtx<'a>,
     pub lane: Lane,
@@ -377,65 +436,93 @@ impl MetricRowContext<'_> {
 
 pub(crate) struct LinearReferenceRow<'a> {
     pub lane: Lane,
+    /// Model and frame interpreting the source line's retained edges.
+    pub domain: TopologyDomain,
     pub metric: &'a ResolvedMetric,
     pub cache: &'a crate::geometry::FrameDependentCaches,
 }
 
+/// Search a retained fixed target for distance or a threshold witness in the same units.
+pub(crate) type SelectedSupportSearch<'a> = dyn Fn(
+        crate::geometry::Point,
+        Option<f64>,
+    ) -> crate::error::Result<(Option<f64>, crate::geometry::DwithinOutcome)>
+    + 'a;
+
 pub(crate) struct GeodesicBinaryRow<'a> {
     pub metric: &'a crate::crs::GeodesicMetric,
+    pub domain: TopologyDomain,
     pub left_cache: &'a crate::geometry::FrameDependentCaches,
     pub right_cache: &'a crate::geometry::FrameDependentCaches,
+    /// Operation-local selected support for a fixed geographic target.
+    pub selected_search: Option<&'a SelectedSupportSearch<'a>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{MetricCtx, MetricResolver, MetricScratch};
-    use crate::DistanceUnit;
     use crate::crs::frame::Frame;
     use crate::crs::{MetricModel, ResolvedMetric};
     use crate::dispatch::MetricOp;
     use crate::geometry::TopologyDomain;
+    use crate::geometry::space::{GeometryModel, Space};
     use crate::test_support::binary_dispatch_counters;
 
     const NON_WGS84_CRS: &str = "+proj=longlat +a=7000000 +rf=150 +type=crs";
 
-    fn test_frame(crs: Option<&str>) -> Frame {
-        crs.map_or(Frame::None, |crs| Frame::Crs(crs.into()))
+    fn test_frame(crs: Option<&str>) -> Space {
+        crs.map_or_else(Space::default, |crs| Space::planar(Frame::Crs(crs.into())))
+    }
+
+    fn chart_frame(crs: &str) -> Space {
+        Space::restored(Frame::Crs(crs.into()), GeometryModel::Chart)
     }
 
     fn planar_offset_resolver() -> MetricResolver {
         MetricResolver::Metric {
             op: MetricOp::OffsetCurve,
-            unit: Some(DistanceUnit::Planar),
+            unit: None,
+            selection: crate::crs::MetricSelection::Cartesian,
         }
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn planar_geographic_source_metric_is_lazy_and_uses_admission_snapshot() {
+    fn spherical_measurement_lazily_resolves_source_ellipsoid_at_admission_snapshot() {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         binary_dispatch_counters::reset();
-        let frame = test_frame(Some(NON_WGS84_CRS));
+        let frame = chart_frame(NON_WGS84_CRS);
         let mut scratch = MetricScratch::default();
-        let (domain, metric) = planar_offset_resolver()
-            .resolve_topology_ctx(&frame, &mut scratch)
-            .unwrap();
+        let (domain, metric) = MetricResolver::Metric {
+            op: MetricOp::OffsetCurve,
+            unit: None,
+            selection: crate::crs::MetricSelection::Sphere(Some(
+                crate::crs::SphereRadius::new(1_000_000.0).unwrap(),
+            )),
+        }
+        .resolve_topology_ctx(&frame, &mut scratch)
+        .unwrap();
         let MetricCtx::Metric {
             scratch: context_scratch,
             ..
         } = metric
         else {
-            panic!("planar offset receives its admitted metric context");
+            panic!("spherical measurement receives its admitted metric context");
         };
 
-        assert!(matches!(domain, TopologyDomain::Geographic(_)));
+        assert!(matches!(domain, TopologyDomain::Chart(_)));
         assert!(matches!(
             metric.require_model(MetricOp::OffsetCurve).unwrap(),
-            MetricModel::Planar { to_metre } if to_metre.get().to_bits() == 1.0_f64.to_bits()
+            MetricModel::Geodesic {
+                sphere: Some(_),
+                ..
+            }
         ));
+        assert!(context_scratch.metric.get().is_none());
         assert!(matches!(
             metric.require_resolved(MetricOp::OffsetCurve).unwrap(),
-            ResolvedMetric::Planar { to_metre } if to_metre.get().to_bits() == 1.0_f64.to_bits()
+            ResolvedMetric::Geodesic(metric)
+                if metric.geodesic.a.to_bits() == 1_000_000.0_f64.to_bits()
         ));
         assert!(
             context_scratch
@@ -462,11 +549,15 @@ mod tests {
         assert_eq!(source_metric.state.generation, generation);
         assert!(matches!(
             metric.require_model(MetricOp::OffsetCurve).unwrap(),
-            MetricModel::Planar { to_metre } if to_metre.get().to_bits() == 1.0_f64.to_bits()
+            MetricModel::Geodesic {
+                sphere: Some(_),
+                ..
+            }
         ));
         assert!(matches!(
             metric.require_resolved(MetricOp::OffsetCurve).unwrap(),
-            ResolvedMetric::Planar { to_metre } if to_metre.get().to_bits() == 1.0_f64.to_bits()
+            ResolvedMetric::Geodesic(metric)
+                if metric.geodesic.a.to_bits() == 1_000_000.0_f64.to_bits()
         ));
         assert_eq!(
             binary_dispatch_counters::snapshot().runtime_state_snapshots,
@@ -479,11 +570,12 @@ mod tests {
     fn geodesic_operation_reuses_its_resolved_metric_for_source_carry() {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         binary_dispatch_counters::reset();
-        let frame = test_frame(Some(NON_WGS84_CRS));
+        let frame = chart_frame(NON_WGS84_CRS);
         let mut scratch = MetricScratch::default();
         let (domain, metric) = MetricResolver::Metric {
             op: MetricOp::OffsetCurve,
             unit: None,
+            selection: crate::crs::MetricSelection::Default,
         }
         .resolve_topology_ctx(&frame, &mut scratch)
         .unwrap();
@@ -495,7 +587,7 @@ mod tests {
             panic!("geographic offset receives its resolved metric context");
         };
 
-        assert!(matches!(domain, TopologyDomain::Geographic(_)));
+        assert!(matches!(domain, TopologyDomain::Chart(_)));
         let ResolvedMetric::Geodesic(operation_metric) =
             metric.require_resolved(MetricOp::OffsetCurve).unwrap()
         else {
@@ -586,7 +678,7 @@ mod tests {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
 
         binary_dispatch_counters::reset();
-        let frame = test_frame(Some(code));
+        let frame = chart_frame(code);
         let mut scratch = MetricScratch::default();
         let (domain, metric) = MetricResolver::GeographicCarry
             .resolve_topology_ctx(&frame, &mut scratch)
@@ -598,7 +690,7 @@ mod tests {
             panic!("WGS84 carry retains its operation scratch");
         };
 
-        assert!(matches!(domain, TopologyDomain::Geographic(_)), "{code}");
+        assert!(matches!(domain, TopologyDomain::Chart(_)), "{code}");
         assert!(context_scratch.state.is_some(), "{code}");
         assert!(context_scratch.model.get().is_none(), "{code}");
         assert!(context_scratch.metric.get().is_none(), "{code}");

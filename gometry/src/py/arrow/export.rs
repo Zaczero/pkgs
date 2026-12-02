@@ -1,6 +1,7 @@
 use pyo3::prelude::{Py, PyAny, PyResult, Python};
 
 use crate::PyGeometryArray;
+use crate::geometry::space::Space;
 use crate::py::arrow::ArrowEncoding;
 use crate::py::arrow_c;
 use crate::py::arrow_c::PreparedArrowExportPlan;
@@ -33,6 +34,7 @@ pub(crate) fn geoparquet_publication(
     encoding: ArrowEncoding,
 ) -> PyResult<(Py<PyAny>, PyGeometryArray)> {
     let array = array.clone();
+    array.reject_curves("GeoParquet")?;
     let (plan, published) = py
         .detach(move || {
             let publication = super::interchange::InterchangeArray::prepare(&array)?;
@@ -47,14 +49,12 @@ pub(crate) fn geoparquet_publication(
 pub(crate) fn shapes_to_arrow(
     py: Python<'_>,
     shapes: &[crate::geometry::Shape],
-    crs: Option<&str>,
-    epoch: Option<f64>,
+    space: Space,
 ) -> PyResult<Py<PyAny>> {
     let shapes = shapes.to_owned();
-    let crs = crs.map(str::to_owned);
     let plan = py
         .detach(move || {
-            let plan = arrow_c::plan_shapes(&shapes, crs.as_deref(), epoch)?;
+            let plan = arrow_c::plan_shapes(&shapes, space)?;
             arrow_c::prepare_export_plan(plan)
         })
         .map_err(|error| error.into_py_err(py))?;
@@ -64,14 +64,12 @@ pub(crate) fn shapes_to_arrow(
 pub(crate) fn shapes_to_wkb_arrow(
     py: Python<'_>,
     shapes: &[crate::geometry::Shape],
-    crs: Option<&str>,
-    epoch: Option<f64>,
+    space: Space,
 ) -> PyResult<Py<PyAny>> {
     let shapes = shapes.to_owned();
-    let crs = crs.map(str::to_owned);
     let plan = py
         .detach(move || {
-            let plan = arrow_c::plan_wkb_shapes(&shapes, crs.as_deref(), epoch)?;
+            let plan = arrow_c::plan_wkb_shapes(&shapes, space)?;
             arrow_c::prepare_export_plan(plan)
         })
         .map_err(|error| error.into_py_err(py))?;

@@ -1,30 +1,29 @@
 """gometry: fast, numpy-native geospatial geometry for Python.
 
 A vectorized geometry library backed by a Rust core. Geometries are immutable
-and CRS-aware, and operations broadcast element-wise over arrays without
-per-element Python overhead. Geographic shape area and length follow straight
-longitude/latitude edges on the CRS ellipsoid; point-to-point distances use
-ellipsoidal geodesics. Projected measures use native linear units by default,
-and ``unit='meters'`` forces SI when you need it.
+and carry a complete ``Space``: CRS, optional coordinate epoch, and a planar,
+chart, or spherical curve model. Measurement metrics are independent of that
+curve model. Operations broadcast element-wise over arrays without per-element
+Python overhead.
 
 The top-level namespace holds geometry classes (``Point``, ``Polygon``,
 ``box``, ...), binary predicates and overlays (``gm.intersects``, ``gm.union``,
 ...), ``gm.distance(a, b)``, and measure overrides (``gm.area`` / ``gm.length``,
 with optional ``unit=``). Facts are properties, and unary operations live on
 ``Geometry`` and ``GeometryArray`` (``geom.area``, ``geom.buffer``,
-``geom.to_crs``, ...). Specialized families use searchable prefixes: ``crs_*``
-for coordinate reference systems; ``h3_*``, ``s2_*``, ``geohash_*``, and
-``tile_*`` for grids (returning ``CellArray`` / ``ListArray``); and
-``pluscode_*`` / ``osm_shortlink_*`` for point codes.
+``geom.with_space``, ``geom.to_space``, ...). Specialized families use searchable
+prefixes: ``crs_*`` for coordinate reference systems; ``h3_*``, ``s2_*``,
+``geohash_*``, and ``tile_*`` for grids (returning ``CellArray`` /
+``ListArray``); and ``pluscode_*`` / ``osm_shortlink_*`` for point codes.
 
 Examples
 --------
 >>> import gometry as gm
->>> stop = gm.Point(2.3479, 48.8589, crs=4326)
->>> gm.intersects(gm.box(2.34, 48.85, 2.36, 48.87, crs=4326), stop)
+>>> stop = gm.Point(2.3479, 48.8589, space=gm.Space(crs=4326))
+>>> gm.intersects(gm.box(2.34, 48.85, 2.36, 48.87, space=gm.Space(crs=4326)), stop)
 True
->>> round(stop.buffer(500).area)  # ellipsoidal square meters
-780942
+>>> round(stop.buffer(500).area, -4)  # ellipsoidal square meters, to the nearest 10,000
+780000.0
 """
 
 from __future__ import annotations
@@ -43,14 +42,18 @@ from gometry._geopandas import from_geopandas, to_geopandas
 from gometry._geoparquet import from_geoparquet
 from gometry._lib import (
     CRS,
+    TIN,
     AccuracyWarning,
     ArrowValue,
     CellArray,
     Circle,
     CircleArray,
+    CircularString,
+    CompoundCurve,
     Coordinates,
     CRSError,
     CRSMismatchError,
+    CurvePolygon,
     GeohashCell,
     Geometry,
     GeometryArray,
@@ -69,15 +72,19 @@ from gometry._lib import (
     MultiLineString,
     MultiPoint,
     MultiPolygon,
+    MultiSurface,
     ParseError,
     Point,
     Polygon,
     RepresentabilityError,
     ResourceLimitError,
     S2Cell,
+    Space,
     SpatialIndex,
+    Sphere,
     Tile,
     TransformError,
+    Triangle,
     ValidationReport,
     area,
     bearing,
@@ -174,6 +181,8 @@ from gometry._lib import (
     tile_bounding_cell,
     tile_cells,
     tile_cover,
+    MultiCurve,
+    PolyhedralSurface,
     touches,
     union,
     union_all,
@@ -225,6 +234,10 @@ _NATIVE_SEQUENCE_TYPES = (
     MultiLineString,
     MultiPolygon,
     GeometryCollection,
+    MultiCurve,
+    MultiSurface,
+    PolyhedralSurface,
+    TIN,
     CellArray,
     CircleArray,
     ListArray,
@@ -254,7 +267,10 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'CellArray',
     'Circle',
     'CircleArray',
+    'CircularString',
+    'CompoundCurve',
     'Coordinates',
+    'CurvePolygon',
     'Extremes',
     'Feature',
     'Features',
@@ -275,9 +291,11 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'ListArray',
     'MVTLayer',
     'MVTSource',
+    'MultiCurve',
     'MultiLineString',
     'MultiPoint',
     'MultiPolygon',
+    'MultiSurface',
     'ParseError',
     'Point',
     'Polygon',
@@ -285,10 +303,14 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'RepresentabilityError',
     'ResourceLimitError',
     'S2Cell',
+    'Space',
     'SpatialIndex',
+    'Sphere',
+    'TIN',
     'Tile',
     'TileBounds',
     'TransformError',
+    'Triangle',
     'ValidationReport',
     'area',
     'bearing',
@@ -396,6 +418,7 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'tile_bounding_cell',
     'tile_cells',
     'tile_cover',
+    'PolyhedralSurface',
     'to_geopandas',
     'to_mvt',
     'touches',

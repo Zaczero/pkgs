@@ -1,42 +1,5 @@
-use crate::geometry::types::{CoordSeq, Ring, SharedSlice};
+use crate::geometry::types::CoordSeq;
 use crate::geometry::{FacetBvh, PointSetIndex, PreparedLinework, xy_bounds_columns};
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Polygon {
-    pub shell: Ring,
-    pub(crate) holes: SharedSlice<Ring>,
-}
-
-impl AsRef<Self> for Polygon {
-    fn as_ref(&self) -> &Self {
-        self
-    }
-}
-
-impl crate::HeapSize for Polygon {
-    fn heap_bytes(&self) -> usize {
-        self.heap_bytes_saturating()
-    }
-}
-
-impl Polygon {
-    pub(crate) fn heap_bytes_saturating(&self) -> usize {
-        self.shell.coords().heap_bytes_saturating().saturating_add(
-            self.holes
-                .heap_bytes_with(|ring| ring.coords().heap_bytes_saturating()),
-        )
-    }
-
-    pub(crate) fn logical_heap_bytes_saturating(&self) -> usize {
-        self.shell
-            .coords()
-            .logical_heap_bytes_saturating()
-            .saturating_add(
-                self.holes
-                    .heap_bytes_with(|ring| ring.coords().logical_heap_bytes_saturating()),
-            )
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
@@ -240,6 +203,27 @@ impl Bounds {
         self.maxy
     }
 
+    /// Both literal axes have the same lower and upper coordinate.
+    pub(crate) const fn is_singleton(self) -> bool {
+        let [x, y] = self.collapsed_axes();
+        x && y
+    }
+
+    /// At least one literal axis has identical bounds. This does not admit
+    /// reversed longitude limits or otherwise validate the rectangle.
+    pub(crate) const fn has_collapsed_axis(self) -> bool {
+        let [x, y] = self.collapsed_axes();
+        x || y
+    }
+
+    #[expect(
+        clippy::float_cmp,
+        reason = "a literal singleton agrees at both bounds exactly, including signed zeros but excluding NaN"
+    )]
+    const fn collapsed_axes(self) -> [bool; 2] {
+        [self.minx == self.maxx, self.miny == self.maxy]
+    }
+
     pub const fn include_xy(&mut self, point: XY) {
         self.minx = self.minx().min(point.x);
         self.miny = self.miny().min(point.y);
@@ -333,7 +317,7 @@ pub(crate) struct DistanceParts {
     pub(crate) point_index: std::sync::OnceLock<Option<PointSetIndex>>,
 }
 
-/// Frame and runtime identity shared by chart-part and line-index products.
+/// Space and runtime identity shared by chart-part and line-index products.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::geometry) struct GeographicMetricKey {
     crs: Box<str>,
@@ -378,7 +362,18 @@ crate::heapless!(Point, Bounds, XY, Segment);
 
 #[cfg(test)]
 mod tests {
-    use super::CoordinateAxes;
+    use super::{Bounds, CoordinateAxes};
+
+    #[test]
+    fn literal_bound_collapse_is_not_approximate_or_periodic() {
+        let point = Bounds::new_raw(-0.0, 2.0, 0.0, 2.0);
+        assert!(point.is_singleton());
+        let line = Bounds::new_raw(1.0, 2.0, 1.0_f64.next_up(), 2.0);
+        assert!(!line.is_singleton());
+        assert!(line.has_collapsed_axis());
+        assert!(!Bounds::new_raw(180.0, -1.0, -180.0, 1.0).has_collapsed_axis());
+        assert!(!Bounds::new_raw(f64::NAN, -1.0, f64::NAN, 1.0).has_collapsed_axis());
+    }
 
     #[test]
     #[should_panic(expected = "coordinate byte width exceeds usize")]

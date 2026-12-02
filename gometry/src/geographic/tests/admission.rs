@@ -121,16 +121,13 @@ fn admitted_walk_keeps_nested_empty_order_wrap_and_ulp() {
 }
 #[test]
 fn nested_invalid_coordinate_reports_longitude_before_latitude() {
-    use crate::geometry::{CoordinateAxes, MultiMember, MultiPolygon, Polygon, Shape, SharedSlice};
+    use crate::geometry::{CoordinateAxes, MultiMember, MultiPolygon, Polygon, Shape};
 
     let shell = ring(vec![0.0, 2.0, 2.0, 0.0, 0.0], vec![0.0, 0.0, 2.0, 2.0, 0.0]);
     let bad_hole = ring(vec![0.5, 1.5, f64::NAN, 0.5, 0.5], vec![
         0.5, 0.5, 91.0, 1.5, 0.5,
     ]);
-    let polygon = Polygon {
-        shell,
-        holes: SharedSlice::from_vec(vec![bad_hole]),
-    };
+    let polygon = Polygon::new(shell, vec![bad_hole]);
     let multipart = MultiPolygon::try_new(CoordinateAxes::XY, vec![
         MultiMember::Empty,
         MultiMember::Value(polygon),
@@ -168,6 +165,20 @@ fn domain_admission_reports_first_native_xy() {
     );
     assert!(!message.contains("(10, 91)"), "{message}");
 }
+#[test]
+fn geodetic_pole_identity_does_not_snap_neighbors() {
+    use crate::geographic::lonlat::normalized_geographic_pole;
+    assert_eq!(GeodeticPole::at_degrees(90.0), Some(GeodeticPole::North));
+    assert_eq!(GeodeticPole::at_degrees(-90.0), Some(GeodeticPole::South));
+    let north = 90.0_f64;
+    assert_eq!(GeodeticPole::at_degrees(north.next_down()), None);
+    assert_eq!(GeodeticPole::at_degrees(north.next_up()), None);
+    assert_eq!(
+        normalized_geographic_pole(north.next_up()),
+        Some(GeodeticPole::North)
+    );
+}
+
 #[test]
 fn latitude_admission_is_exact_at_poles_for_all_unit_scales() {
     assert_bits(Latitude::try_new(degrees(), -0.0).unwrap().get(), 0.0);

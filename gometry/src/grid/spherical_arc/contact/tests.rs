@@ -1,5 +1,3 @@
-use h3o::Resolution;
-
 use super::super::h3_boundary::h3_ordered_arcs;
 use super::super::{AffineEndpointIdentity, AxisLatitude, AxisMeridian};
 use super::*;
@@ -17,6 +15,31 @@ fn transverse_affine_edge_is_open_and_exterior_edge_is_none() {
 
     assert_eq!(classify_arc_contact(&transverse, &arc), ArcContact::Open);
     assert_eq!(classify_arc_contact(&exterior, &arc), ArcContact::None);
+}
+
+#[test]
+fn transverse_roots_near_either_overlap_end_are_resolved() {
+    let arc = OrderedMinorArc::from_test_points([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    for (start_lon, start_lat, end_lon, end_lat) in [
+        (10.0, -1.0, 80.0, 19.0),
+        (10.0, -19.0, 80.0, 1.0),
+        (40.0, -1.0, 40.0, 19.0),
+        (40.0, -19.0, 40.0, 1.0),
+    ] {
+        let source = test_affine_source_arc(start_lon, start_lat, end_lon, end_lat).unwrap();
+        assert_eq!(
+            classify_arc_contact(&source, &arc),
+            ArcContact::Open,
+            "equator crossing from ({start_lon}, {start_lat}) to ({end_lon}, {end_lat})"
+        );
+    }
+}
+
+#[test]
+fn a_constant_nonzero_plane_value_needs_no_strict_derivative_sign() {
+    let arc = OrderedMinorArc::from_test_points([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let source = test_affine_source_arc(10.0, 10.0, 80.0, 10.0).unwrap();
+    assert_eq!(classify_arc_contact(&source, &arc), ArcContact::None);
 }
 
 #[test]
@@ -39,25 +62,40 @@ fn arc_contact_searches_the_source_piece_own_periodic_sheet() {
 
 #[test]
 fn source_endpoint_carrier_certifies_the_seam_contact_exclusion() {
-    use crate::geometry::{CoordSeq, LineSeq, Point, Shape};
-    use crate::grid::affine_source::{GeographicCoverageSource, SphericalGridTarget};
+    use crate::geographic::GeographicFrame;
+    use crate::geometry::{CoordSeq, LineSeq, NativeChartSource, Point, Shape};
+    use crate::grid::h3_coverer::native_chart_curve_arc;
 
-    let source = GeographicCoverageSource::new(
-        &Shape::LineString(
-            LineSeq::try_new(
-                CoordSeq::try_from_points(&[
-                    Point::new(170.0, -10.0).unwrap(),
-                    Point::new(-170.0, 10.0).unwrap(),
-                ])
-                .unwrap(),
-            )
-            .expect("line coordinate sequence must contain at least two vertices"),
-        ),
-        SphericalGridTarget::H3(Resolution::Seven),
-    )
-    .unwrap();
+    let shape = Shape::LineString(
+        LineSeq::try_new(
+            CoordSeq::try_from_points(&[
+                Point::new(170.0, -10.0).unwrap(),
+                Point::new(-170.0, 10.0).unwrap(),
+            ])
+            .unwrap(),
+        )
+        .expect("line coordinate sequence must contain at least two vertices"),
+    );
+    let source = NativeChartSource::build(&shape, GeographicFrame::crs84()).unwrap();
+    let query = source.query().unwrap();
+    let source_arcs = query
+        .curves()
+        .iter()
+        .map(|curve| native_chart_curve_arc(curve).unwrap().0)
+        .collect::<Vec<_>>();
+    let seam_identity = AffineEndpointIdentity {
+        longitude: Some(AxisMeridian::Antimeridian),
+        latitude: Some(AxisLatitude::Equator),
+    };
+    let source_arc = source_arcs
+        .iter()
+        .copied()
+        .find(|source_arc| {
+            source_arc.endpoint_identity_at(Bound::exact(source_arc.domain.hi).unwrap())
+                == Some(seam_identity)
+        })
+        .expect("the live Chart query retains its exact seam endpoint");
     let cell = h3o::CellIndex::try_from(0x0877_EB57_26FF_FFFF_u64).unwrap();
-    let source_arc = source.authority_pieces().unwrap().next().unwrap().arc();
     let endpoint = Bound::exact(source_arc.domain.hi).unwrap();
     assert_eq!(
         source_arc.endpoint_identity_at(endpoint),

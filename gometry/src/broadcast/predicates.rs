@@ -13,10 +13,11 @@ use crate::broadcast::{
     coordinate_sequence_len_hint, expected_geometry_or_array_for, mask_missing, py_bool,
     scalar_vs_shapes,
 };
-use crate::crs::frame::Frame;
 use crate::error::Result;
 use crate::geometry::source_support::PointMembership;
-use crate::geometry::storage::{PackedStorage, ValidityMask, validity as missing};
+#[cfg(test)]
+use crate::geometry::space::GeometryModel;
+use crate::geometry::storage::{PackedStorage, ShapeRow, ValidityMask, validity as missing};
 use crate::geometry::{PointSet, PreparedPlan, TopologyDomain, storage};
 use crate::predicates::engine;
 use crate::predicates::engine::{
@@ -37,19 +38,21 @@ pub(crate) fn bool_array_mask_missing(
 /// One fixed `scalar` operand against every element of `array`.
 ///
 /// `scalar_is_left` names the operand order (`scalar OP element` vs
-/// `element OP scalar`). Frame compatibility is checked once at the array
-/// level; evaluation runs with the GIL released.
+/// `element OP scalar`). Coordinate agreement is admitted once; mixed
+/// geographic models are resolved before each row's kind gates.
 pub(crate) fn predicate_scalar_vs_array(
     py: Python<'_>,
     spec: &PredicateSpec,
     scalar: &PyGeometry,
     array: &PyGeometryArray,
     scalar_is_left: bool,
-    _frame: &Frame,
-    domain: TopologyDomain,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
+    operation: &str,
 ) -> PyResult<Py<PyAny>> {
     let spec = *spec;
-    if let Some(kind) = array.storage().uniform_kind() {
+    if admission.uniform_domain().is_some()
+        && let Some(kind) = array.storage().uniform_kind()
+    {
         let scalar_kind = crate::geometry::GeometryKind::of(scalar.shape.shape());
         let (left, right) = if scalar_is_left {
             (scalar_kind, kind)
@@ -62,7 +65,7 @@ pub(crate) fn predicate_scalar_vs_array(
     }
     let missing = array.missing().cloned();
     let plan = scalar.prepared_plan();
-    let scalar_cache = domain.is_geographic().then(|| scalar.frame_cache());
+    let scalar_cache = admission.is_geographic().then(|| scalar.frame_cache());
     let array = array.clone();
     bool_array_mask_missing(
         py,
@@ -81,7 +84,17 @@ pub(crate) fn predicate_scalar_vs_array(
                     }),
                 scalar_is_left,
                 Some(&array),
-                domain,
+                |row| {
+                    let fixed = ShapeRow::from(plan.shape());
+                    let pair = if scalar_is_left {
+                        (fixed, row)
+                    } else {
+                        (row, fixed)
+                    };
+                    admission
+                        .interpretation(pair.0, pair.1, operation)
+                        .map(|(_, domain)| domain)
+                },
                 scalar_cache,
             )
         })
@@ -96,15 +109,16 @@ pub(crate) fn predicate_pairwise_arrays(
     spec: &PredicateSpec,
     left: &PyGeometryArray,
     right: &PyGeometryArray,
-    _frame: &Frame,
-    domain: TopologyDomain,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
+    operation: &str,
     missing: Option<&ValidityMask>,
 ) -> PyResult<Py<PyAny>> {
     let spec = *spec;
-    if let Some((left_kind, right_kind)) = left
-        .storage()
-        .uniform_kind()
-        .zip(right.storage().uniform_kind())
+    if admission.uniform_domain().is_some()
+        && let Some((left_kind, right_kind)) = left
+            .storage()
+            .uniform_kind()
+            .zip(right.storage().uniform_kind())
         && let Some(verdict) = spec.predicate.kind_gate(left_kind, right_kind)
     {
         return bool_array_mask_missing(py, vec![verdict; left.len()], missing);
@@ -136,78 +150,83 @@ pub(crate) fn predicate_pairwise_arrays(
                         .collect_rows()
                 };
             }
-            match domain {
-                TopologyDomain::Cartesian => {
-                    pairs!(index, left, right, {
-                        let left_gate = GateOperand::cartesian(
-                            left,
-                            left_bounds
-                                .as_ref()
-                                .and_then(|bounds| bounds.get(index).copied().flatten()),
-                        );
-                        let right_gate = GateOperand::cartesian(
+            if admission.is_geographic() {
+                pairs!(index, left, right, {
+                    let (_, domain) = admission.interpretation(left, right, operation)?;
+                    if let Some(verdict) = spec.predicate.kind_gate(left.kind(), right.kind()) {
+                        return Ok(verdict);
+                    }
+                    let left = left_rows.prepared_at(index, left)?;
+                    let right = right_rows.prepared_at(index, right)?;
+                    let left_cache = left_rows.frame_cache(index);
+                    let right_cache = right_rows.frame_cache(index);
+                    topology_scalar_pair(
+                        &spec,
+                        &PreparedTopologyPair::try_for_domain(
+                            &left,
+                            &left_cache,
+                            &right,
+                            &right_cache,
+                            domain,
+                        )?,
+                    )
+                })
+            } else {
+                pairs!(index, left, right, {
+                    let left_gate = GateOperand::cartesian(
+                        left,
+                        left_bounds
+                            .as_ref()
+                            .and_then(|bounds| bounds.get(index).copied().flatten()),
+                    );
+                    let right_gate = GateOperand::cartesian(
+                        right,
+                        right_bounds
+                            .as_ref()
+                            .and_then(|bounds| bounds.get(index).copied().flatten()),
+                    );
+                    if let Some(verdict) = spec.pre_topology(&left_gate, &right_gate) {
+                        return Ok(verdict);
+                    }
+                    if matches!(spec.predicate, Predicate::Intersects | Predicate::Disjoint) {
+                        if let Some(verdict) = engine::row_point_intersection(&spec, left, right)? {
+                            return Ok(verdict);
+                        }
+                        // Packed rows in a one-shot pairwise array predicate avoid
+                        // unpacking `Shape::Polygon` and persisting `PreparedPlan`
+                        // slots; `predicate_rows` evaluates directly on packed columns.
+                        if matches!(left, ShapeRow::Packed(_))
+                            || matches!(right, ShapeRow::Packed(_))
+                        {
+                            return crate::geometry::predicate_rows_with_bounds(
+                                left,
+                                left_gate.bounds(),
+                                right,
+                                right_gate.bounds(),
+                                spec.predicate,
+                            );
+                        }
+                        let left =
+                            left_rows.prepared_at_with_bounds(index, left, left_gate.bounds())?;
+                        let right = right_rows.prepared_at_with_bounds(
+                            index,
                             right,
-                            right_bounds
-                                .as_ref()
-                                .and_then(|bounds| bounds.get(index).copied().flatten()),
-                        );
-                        if let Some(verdict) = spec.pre_topology(&left_gate, &right_gate) {
-                            return Ok(verdict);
-                        }
-                        if matches!(spec.predicate, Predicate::Intersects | Predicate::Disjoint)
-                            && let Some(verdict) =
-                                engine::row_point_intersection(&spec, left, right)?
-                        {
-                            return Ok(verdict);
-                        }
-                        crate::geometry::predicate_rows(left, right, spec.predicate)
-                    })
-                },
-                TopologyDomain::Geographic(frame) => {
-                    pairs!(index, left, right, {
-                        if let Some(verdict) = spec.predicate.kind_gate(left.kind(), right.kind()) {
-                            return Ok(verdict);
-                        }
-                        let left_cached = left_bounds
-                            .as_ref()
-                            .and_then(|bounds| bounds.get(index).copied().flatten());
-                        let right_cached = right_bounds
-                            .as_ref()
-                            .and_then(|bounds| bounds.get(index).copied().flatten());
-                        if let Some(lb) = left_cached.or_else(|| left.quick_bounds())
-                            && let Some(rb) = right_cached.or_else(|| right.quick_bounds())
-                            && frame.bounds_certify_ordinary_support(lb)
-                            && frame.bounds_certify_ordinary_support(rb)
-                        {
-                            let left_gate = GateOperand::cartesian(left, Some(lb));
-                            let right_gate = GateOperand::cartesian(right, Some(rb));
-                            if let Some(verdict) = spec.pre_topology(&left_gate, &right_gate) {
-                                return Ok(verdict);
-                            }
-                            if matches!(spec.predicate, Predicate::Intersects | Predicate::Disjoint)
-                                && let Some(verdict) =
-                                    engine::row_point_intersection(&spec, left, right)?
-                            {
-                                return Ok(verdict);
-                            }
-                            return crate::geometry::predicate_rows(left, right, spec.predicate);
-                        }
-                        let left = left_rows.prepared_at(index, left)?;
-                        let right = right_rows.prepared_at(index, right)?;
-                        let left_cache = left_rows.frame_cache(index);
-                        let right_cache = right_rows.frame_cache(index);
-                        topology_scalar_pair(
+                            right_gate.bounds(),
+                        )?;
+                        engine::topology_pair_after_gates(
                             &spec,
-                            &PreparedTopologyPair::try_geographic(
-                                &left,
-                                &left_cache,
-                                &right,
-                                &right_cache,
-                                frame,
-                            )?,
+                            &PreparedTopologyPair::cartesian(&left, &right),
                         )
-                    })
-                },
+                    } else {
+                        crate::geometry::predicate_rows_with_bounds(
+                            left,
+                            left_gate.bounds(),
+                            right,
+                            right_gate.bounds(),
+                            spec.predicate,
+                        )
+                    }
+                })
             }
         })
         .map_err(super::rows_err)?,
@@ -283,8 +302,8 @@ fn topology_scalar_array<R, F>(
     scalar: &PyGeometry,
     array: &PyGeometryArray,
     scalar_is_left: bool,
-    frame: &Frame,
-    domain: TopologyDomain,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
+    operation: &str,
     evaluate: F,
 ) -> PyResult<Py<PyAny>>
 where
@@ -293,7 +312,7 @@ where
 {
     let output_missing = array.missing().cloned();
     let scalar_plan = scalar.prepared_plan();
-    let scalar_cache = domain.is_geographic().then(|| scalar.frame_cache());
+    let scalar_cache = admission.is_geographic().then(|| scalar.frame_cache());
     let array = array.clone();
     let values = py
         .detach(move || {
@@ -310,7 +329,20 @@ where
                     };
                     let row = present.logical();
                     let shape = present.row();
+                    let scalar_row = ShapeRow::from(scalar_plan.shape());
+                    let (_, domain) = if scalar_is_left {
+                        admission.interpretation(scalar_row, shape, operation)?
+                    } else {
+                        admission.interpretation(shape, scalar_row, operation)?
+                    };
                     let element_plan = rows.prepared_at(row, shape)?;
+                    if !domain.is_geographic() {
+                        return evaluate(if scalar_is_left {
+                            PreparedTopologyPair::cartesian(&scalar_plan, &element_plan)
+                        } else {
+                            PreparedTopologyPair::cartesian(&element_plan, &scalar_plan)
+                        });
+                    }
                     let element_cache = rows.frame_cache(row);
                     let operands = if scalar_is_left {
                         PreparedTopologyPair::try_for_domain(
@@ -334,15 +366,15 @@ where
                 .collect_rows()
         })
         .map_err(super::rows_err)?;
-    R::bulk_into_py_masked(values, py, frame, output_missing.as_ref())
+    R::bulk_into_py_masked(values, py, admission.left.space(), output_missing.as_ref())
 }
 
 fn topology_array_pair<R, F>(
     py: Python<'_>,
     left: &PyGeometryArray,
     right: &PyGeometryArray,
-    frame: &Frame,
-    domain: TopologyDomain,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
+    operation: &str,
     evaluate: F,
 ) -> PyResult<Py<PyAny>>
 where
@@ -369,8 +401,13 @@ where
                     let right_index = right.logical();
                     let left_shape = left.row();
                     let right_shape = right.row();
+                    let (_, domain) =
+                        admission.interpretation(left_shape, right_shape, operation)?;
                     let left_plan = left_rows.prepared_at(left_index, left_shape)?;
                     let right_plan = right_rows.prepared_at(right_index, right_shape)?;
+                    if !domain.is_geographic() {
+                        return evaluate(PreparedTopologyPair::cartesian(&left_plan, &right_plan));
+                    }
                     let left_cache = left_rows.frame_cache(left_index);
                     let right_cache = right_rows.frame_cache(right_index);
                     evaluate(PreparedTopologyPair::try_for_domain(
@@ -384,7 +421,7 @@ where
                 .collect_rows()
         })
         .map_err(super::rows_err)?;
-    R::bulk_into_py_masked(values, py, frame, output_missing.as_ref())
+    R::bulk_into_py_masked(values, py, admission.left.space(), output_missing.as_ref())
 }
 
 fn topology_broadcast<R, F>(
@@ -400,37 +437,46 @@ where
 {
     let left = crate::normalize_geometry_batch(py, left)?;
     let right = crate::normalize_geometry_batch(py, right)?;
-    let admission = crate::dispatch::admit_binary(&left, &right, operation)?;
+    let admission = crate::dispatch::admit_relationship(&left, &right, operation)?;
     let left = admission.left;
     let right = admission.right;
-    let frame = admission.frame;
-    let domain = admission.domain;
     match (left, right) {
         (GeometryInput::One(left), GeometryInput::One(right)) => {
+            let (frame, domain) = admission.interpretation(
+                ShapeRow::from(left.shape.shape()),
+                ShapeRow::from(right.shape.shape()),
+                operation,
+            )?;
             let left_plan = left.prepared_plan();
             let right_plan = right.prepared_plan();
-            let left_cache = left.frame_cache();
-            let right_cache = right.frame_cache();
-            let value = py.detach(move || {
-                PreparedTopologyPair::try_for_domain(
-                    &left_plan,
-                    &left_cache,
-                    &right_plan,
-                    &right_cache,
-                    domain,
-                )
-                .and_then(evaluate)
-            })?;
-            R::into_py(value, py, &frame)
+            let value = if domain.is_geographic() {
+                let left_cache = left.frame_cache();
+                let right_cache = right.frame_cache();
+                py.detach(move || {
+                    PreparedTopologyPair::try_for_domain(
+                        &left_plan,
+                        &left_cache,
+                        &right_plan,
+                        &right_cache,
+                        domain,
+                    )
+                    .and_then(evaluate)
+                })
+            } else {
+                py.detach(move || {
+                    evaluate(PreparedTopologyPair::cartesian(&left_plan, &right_plan))
+                })
+            }?;
+            R::into_py(value, py, frame)
         },
         (GeometryInput::One(left), GeometryInput::Many(right)) => {
-            topology_scalar_array(py, left, right, true, &frame, domain, evaluate)
+            topology_scalar_array(py, left, right, true, &admission, operation, evaluate)
         },
         (GeometryInput::Many(left), GeometryInput::One(right)) => {
-            topology_scalar_array(py, right, left, false, &frame, domain, evaluate)
+            topology_scalar_array(py, right, left, false, &admission, operation, evaluate)
         },
         (GeometryInput::Many(left), GeometryInput::Many(right)) => {
-            topology_array_pair(py, left, right, &frame, domain, evaluate)
+            topology_array_pair(py, left, right, &admission, operation, evaluate)
         },
     }
 }
@@ -607,8 +653,23 @@ fn xy_array_values(
             })
             .collect_rows();
     }
-    let TopologyDomain::Geographic(frame) = domain else {
-        unreachable!("Cartesian coordinate queries return before geographic preparation")
+    if let TopologyDomain::Spherical(frame) = domain {
+        return x
+            .into_iter()
+            .zip(y)
+            .map(|(x, y)| {
+                let shape = Shape::Point(Point::new(x, y)?);
+                let point = PreparedPlan::transient(&shape);
+                topology_scalar_pair(&spec, &PreparedTopologyPair::Spherical {
+                    left: original,
+                    right: &point,
+                    frame,
+                })
+            })
+            .collect_rows();
+    }
+    let TopologyDomain::Chart(frame) = domain else {
+        unreachable!("Cartesian and Spherical coordinate queries return before Chart preparation")
     };
     let original_cache =
         original_cache.expect("geographic coordinate queries have a source frame cache");
@@ -678,7 +739,7 @@ pub(crate) fn xy_predicate_values(
         })?;
         return Ok(py_bool(py, value));
     }
-    let original_cache = domain.is_geographic().then(|| geometry.frame_cache());
+    let original_cache = matches!(domain, TopologyDomain::Chart(_)).then(|| geometry.frame_cache());
     let result = py
         .detach(move || xy_array_values(x, y, &original, original_cache.as_deref(), spec, domain))
         .map_err(super::rows_err)?;
@@ -692,6 +753,7 @@ mod geographic_tests {
 
     use super::*;
     use crate::crs::frame::crs_arc_static;
+    use crate::geometry::space::Space;
     use crate::geometry::{CoordSeq, Polygon, Ring};
 
     #[test]
@@ -712,7 +774,7 @@ mod geographic_tests {
             .unwrap(),
             Vec::new(),
         ));
-        let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
+        let frame = Space::new_planar(Some(crs_arc_static("EPSG:4326")), None)
             .expect("EPSG:4326 is a valid geographic frame");
         let geometry = PyGeometry::with_frame(shape, frame);
 
@@ -770,8 +832,11 @@ mod geographic_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn geographic_xy_batch_reports_fixed_source_before_query_coordinates() {
-        let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
-            .expect("EPSG:4326 is a valid geographic frame");
+        let frame = Space::new(
+            crate::Frame::Crs(crs_arc_static("EPSG:4326")),
+            GeometryModel::Chart,
+        )
+        .expect("EPSG:4326 is a valid geographic frame");
         let geometry = PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(0.0, 91.0)), frame);
         let original = geometry.prepared_plan();
         let original_cache = geometry.frame_cache();
@@ -796,6 +861,8 @@ mod geographic_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn geographic_xy_batch_uses_inclusive_set_and_strict_occurrence_membership() {
+        use crate::geometry::space::DirectedRegionAdmission;
+
         let shape = Shape::Polygon(Polygon::new(
             Ring::from_closed(
                 CoordSeq::try_from_points(&[
@@ -810,8 +877,14 @@ mod geographic_tests {
             .unwrap(),
             Vec::new(),
         ));
-        let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
-            .expect("EPSG:4326 is a valid geographic frame");
+        let shape = DirectedRegionAdmission::default()
+            .admit(&shape)
+            .expect("chart polygon has directed sides");
+        let frame = Space::new(
+            crate::Frame::Crs(crs_arc_static("EPSG:4326")),
+            GeometryModel::Chart,
+        )
+        .expect("EPSG:4326 is a valid geographic frame");
         let geometry = PyGeometry::with_frame(shape, frame);
         let original = geometry.prepared_plan();
         let original_cache = geometry.frame_cache();
@@ -843,8 +916,11 @@ mod geographic_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn geographic_xy_batch_keeps_invalid_query_logical_row() {
-        let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
-            .expect("EPSG:4326 is a valid geographic frame");
+        let frame = Space::new(
+            crate::Frame::Crs(crs_arc_static("EPSG:4326")),
+            GeometryModel::Chart,
+        )
+        .expect("EPSG:4326 is a valid geographic frame");
         let geometry = PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(0.0, 0.0)), frame);
         let original = geometry.prepared_plan();
         let original_cache = geometry.frame_cache();

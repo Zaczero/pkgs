@@ -69,7 +69,7 @@ def test_geoparquet_round_trip_preserves_native_geographic_coordinates(
     parquet_path: str,
 ) -> None:
     """GeoParquet frame metadata must not reinterpret angular ordinates."""
-    source = gm.points([coordinates[0]], [coordinates[1]], crs=crs)
+    source = gm.points([coordinates[0]], [coordinates[1]], space=gm.Space(crs=crs))
     source.to_geoparquet(parquet_path, encoding=encoding)
     restored = _read_geometry(parquet_path)
 
@@ -81,8 +81,8 @@ def test_geoparquet_round_trip_preserves_native_geographic_coordinates(
 def test_geoparquet_binary_streams_are_caller_owned() -> None:
     pa = pytest.importorskip('pyarrow')
     source = gm.GeometryArray([
-        gm.Point(1, 2, crs=4326),
-        gm.LineString([(2, 3), (4, 5)], crs=4326),
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
+        gm.LineString([(2, 3), (4, 5)], space=gm.Space(crs=4326)),
     ])
 
     stream = io.BytesIO()
@@ -114,7 +114,9 @@ def test_geoparquet_error_releases_its_file_with_traceback_retained(
 ) -> None:
     import psutil
 
-    gm.GeometryArray([gm.Point(3, 7, crs=4326)]).to_geoparquet(parquet_path)
+    gm.GeometryArray([gm.Point(3, 7, space=gm.Space(crs=4326))]).to_geoparquet(
+        parquet_path
+    )
     with pytest.raises(gm.ParseError) as failure:
         gm.from_geoparquet(parquet_path, geometry='absent')
 
@@ -126,19 +128,24 @@ def test_geoparquet_error_releases_its_file_with_traceback_retained(
 @pytest.mark.parametrize(
     ('geometries', 'label'),
     [
-        (gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 2)], crs=4326), 'points_4326'),
+        (
+            gm.points([0, 1], [0, 2], space=gm.Space(crs=4326)),
+            'points_4326',
+        ),
         (gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)]), 'points_crs_free'),
         (
             gm.GeometryArray([
-                gm.LineString([(0, 0), (1, 1)], crs=4326),
-                gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)], crs=4326),
+                gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
+                gm.Polygon(
+                    [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)], space=gm.Space(crs=4326)
+                ),
             ]),
             'mixed_lines_polygons',
         ),
         (
             gm.GeometryArray([
-                gm.Point(0, 0, z=1, crs=4326),
-                gm.LineString([(0, 0), (1, 1)], z=[1, 2], crs=4326),
+                gm.Point(0, 0, z=1, space=gm.Space(crs=4326)),
+                gm.LineString([(0, 0), (1, 1)], z=[1, 2], space=gm.Space(crs=4326)),
             ]),
             'z_geometries',
         ),
@@ -194,7 +201,7 @@ def test_local_overwrite_preserves_symlink_and_permissions(tmp_path) -> None:
 def test_native_geoparquet_compatible_versions(parquet_path: str, version: str) -> None:
     import pyarrow.parquet as pq
 
-    gm.GeometryArray([gm.Point(1, 2, m=3, crs=4326)]).to_geoparquet(
+    gm.GeometryArray([gm.Point(1, 2, m=3, space=gm.Space(crs=4326))]).to_geoparquet(
         parquet_path, encoding='geometry'
     )
     table = pq.read_table(parquet_path)
@@ -228,7 +235,7 @@ def test_native_zero_crs_requires_an_explicit_unknown_declaration() -> None:
 
 
 def test_scalar_geometry_writes_single_row(parquet_path: str) -> None:
-    point = gm.Point(2, 3, crs=4326)
+    point = gm.Point(2, 3, space=gm.Space(crs=4326))
     gm.GeometryArray([point]).to_geoparquet(parquet_path)
     restored = _read_geometry(parquet_path)
     assert len(restored) == 1
@@ -251,10 +258,10 @@ def test_scalar_geometry_writes_single_row(parquet_path: str) -> None:
 def test_geoparquet_nullable_packed_roundtrip_preserves_frame_and_rows(
     encoding: str, rows: list[object], parquet_path: str
 ) -> None:
-    values = gm.GeometryArray(rows, crs=4326).with_epoch(2020.0)
+    values = gm.GeometryArray(rows).with_space(gm.Space(crs=4326, epoch=2020.0))
     values.to_geoparquet(parquet_path, encoding=encoding)
     restored = _read_geometry(parquet_path)
-    assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+    assert restored.to_wkt() == values.to_wkt()
     assert restored.is_missing.tolist() == [False, True, False]
     assert restored.crs.same_as(values.crs, mode='exact')
     assert restored.epoch == values.epoch
@@ -262,9 +269,9 @@ def test_geoparquet_nullable_packed_roundtrip_preserves_frame_and_rows(
 
 def test_geoparquet_readable_by_geopandas(parquet_path: str) -> None:
     geometries = gm.GeometryArray([
-        gm.Point(1, 2, crs=4326),
-        gm.LineString([(0, 0), (1, 1)], crs=4326),
-        gm.box(0, 0, 1, 1, crs=4326),
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
+        gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)),
     ])
     geometries.to_geoparquet(parquet_path)
     gdf = gpd.read_parquet(parquet_path)
@@ -306,7 +313,11 @@ def test_from_geoparquet_preserves_attribute_columns(parquet_path: str) -> None:
 def test_to_geoparquet_array_crs_attaches_metadata(parquet_path: str) -> None:
     """GeometryArray CRS is written into geo metadata (no separate crs= kwarg)."""
     geometries = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)])
-    geometries.with_crs(4326).to_geoparquet(parquet_path)
+    geometries.with_space(
+        geometries.space.__replace__(
+            crs=4326,
+        )
+    ).to_geoparquet(parquet_path)
     restored = _read_geometry(parquet_path)
     assert restored.crs.to_epsg() == 4326
     assert canon(restored) == ['POINT (0 0)', 'POINT (1 1)']
@@ -324,8 +335,10 @@ def test_geoparquet_mixed_xy_xyz_bbox_keeps_xy_extent(parquet_path: str) -> None
 
 def test_geoparquet_geometry_types_labels(parquet_path: str) -> None:
     geometries = gm.GeometryArray([
-        gm.Point(0, 0, z=1, crs=4326),
-        gm.GeometryCollection([gm.Point(1, 1, crs=4326)], crs=4326),
+        gm.Point(0, 0, z=1, space=gm.Space(crs=4326)),
+        gm.GeometryCollection(
+            [gm.Point(1, 1, space=gm.Space(crs=4326))], space=gm.Space(crs=4326)
+        ),
     ])
     geometries.to_geoparquet(parquet_path)
     import pyarrow.parquet as pq
@@ -373,7 +386,7 @@ def test_geoparquet_geometry_types_helper_accepts_more_than_sixteen_labels() -> 
 
 
 def test_geoparquet_writer_rejects_m_ordinates(parquet_path: str) -> None:
-    values = gm.GeometryArray([gm.Point(0, 0, m=2, crs=4326)])
+    values = gm.GeometryArray([gm.Point(0, 0, m=2, space=gm.Space(crs=4326))])
     with pytest.raises(gm.GeometryError, match='does not support M ordinates'):
         values.to_geoparquet(parquet_path)
 
@@ -382,7 +395,7 @@ def test_geoparquet_writer_rejects_m_ordinates(parquet_path: str) -> None:
 def test_geoparquet_writer_rejects_structural_m_without_present_rows(
     parquet_path: str, encoding: str
 ) -> None:
-    source = gm.GeometryArray([gm.Point(0, 0, m=2, crs=4326), None])
+    source = gm.GeometryArray([gm.Point(0, 0, m=2, space=gm.Space(crs=4326)), None])
     for values in (source[[1]], source[[]]):
         assert values.common_coordinate_axes == 'XYM'
         assert not values.has_m.any()
@@ -391,7 +404,7 @@ def test_geoparquet_writer_rejects_structural_m_without_present_rows(
 
 
 def test_geoparquet_epoch_roundtrip(parquet_path: str) -> None:
-    geometries = gm.GeometryArray([gm.Point(0, 0, crs=4326)], crs=4326, epoch=2020.5)
+    geometries = gm.points([0], [0], space=gm.Space(crs=4326, epoch=2020.5))
     geometries.to_geoparquet(parquet_path)
     restored = _read_geometry(parquet_path)
     assert restored.epoch == 2020.5
@@ -426,7 +439,9 @@ def test_from_geoparquet_rejects_native_geoarrow_geometrycollection_encoding(
 
 def test_from_geoparquet_wkb_geometrycollection_roundtrips(parquet_path: str) -> None:
     geometries = gm.GeometryArray([
-        gm.GeometryCollection([gm.Point(1, 2, crs=4326)], crs=4326)
+        gm.GeometryCollection(
+            [gm.Point(1, 2, space=gm.Space(crs=4326))], space=gm.Space(crs=4326)
+        )
     ])
     geometries.to_geoparquet(parquet_path)
     restored = _read_geometry(parquet_path)
@@ -437,7 +452,7 @@ def test_from_geoparquet_geoarrow_crs_mismatch_raises(parquet_path: str) -> None
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    arr = gm.GeometryArray([gm.Point(0, 0, crs=3857)])
+    arr = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=3857))])
     table = pa.table({'geometry': arr.to_arrow()})
     geo_metadata = {
         'version': '1.1.0',
@@ -610,7 +625,7 @@ def test_geoparquet_selected_geometry_preserves_all_declared_columns(
 
 
 def test_geoparquet_native_point_roundtrip(parquet_path: str) -> None:
-    values = gm.points([1.0, 3.0], [2.0, 4.0], crs=4326)
+    values = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326))
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     restored = _read_geometry(parquet_path)
     assert canon(restored) == ['POINT (1 2)', 'POINT (3 4)']
@@ -748,11 +763,15 @@ def test_geoparquet_matching_field_extension_multipoint_decodes(
 @pytest.mark.parametrize(
     'values',
     [
-        gm.GeometryArray([gm.LineString([(0, 0), (1, 1)], crs=4326)]),
-        gm.GeometryArray([gm.box(0, 0, 1, 1, crs=4326)]),
-        gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)], crs=4326)]),
-        gm.GeometryArray([gm.MultiLineString([[(0, 0), (1, 1)]], crs=4326)]),
-        gm.GeometryArray([gm.MultiPolygon([gm.box(0, 0, 1, 1)], crs=4326)]),
+        gm.GeometryArray([gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))]),
+        gm.GeometryArray([gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))]),
+        gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326))]),
+        gm.GeometryArray([
+            gm.MultiLineString([[(0, 0), (1, 1)]], space=gm.Space(crs=4326))
+        ]),
+        gm.GeometryArray([
+            gm.MultiPolygon([gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))])
+        ]),
     ],
 )
 def test_geoparquet_native_separated_layouts_roundtrip(
@@ -766,7 +785,7 @@ def test_geoparquet_native_separated_layouts_roundtrip(
 def test_geoparquet_feature_table_roundtrip(parquet_path: str) -> None:
     import pyarrow as pa
 
-    values = gm.points([1.0, 3.0], [2.0, 4.0], crs=4326)
+    values = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326))
     attributes = pa.table({'id': [10, 20], 'name': ['a', 'b']})
     values.to_geoparquet(parquet_path, attributes=attributes)
     restored = gm.from_geoparquet(parquet_path)
@@ -776,7 +795,7 @@ def test_geoparquet_feature_table_roundtrip(parquet_path: str) -> None:
 
 
 def test_geoparquet_filters_geometry_and_attributes_together(parquet_path: str) -> None:
-    values = gm.points([1.0, 3.0, 5.0], [2.0, 4.0, 6.0], crs=4326)
+    values = gm.points([1.0, 3.0, 5.0], [2.0, 4.0, 6.0], space=gm.Space(crs=4326))
     values.to_geoparquet(
         parquet_path,
         attributes={'id': [1, 2, 3], 'name': ['a', 'b', 'c']},
@@ -790,7 +809,7 @@ def test_geoparquet_filters_geometry_and_attributes_together(parquet_path: str) 
 def test_geoparquet_row_group_and_filesystem_read(parquet_path: str) -> None:
     from pyarrow import fs
 
-    values = gm.points([1.0, 3.0], [2.0, 4.0], crs=4326)
+    values = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326))
     values.to_geoparquet(
         parquet_path,
         attributes={'id': [1, 2]},
@@ -891,7 +910,7 @@ def test_geoparquet_rejects_invalid_epoch(parquet_path: str, epoch: object) -> N
         gm.from_geoparquet(parquet_path)
 
 
-def test_geoparquet_rejects_spherical_edges(parquet_path: str) -> None:
+def test_geoparquet_preserves_spherical_edges(parquet_path: str) -> None:
     _write_geo_table(
         parquet_path,
         {
@@ -900,8 +919,7 @@ def test_geoparquet_rejects_spherical_edges(parquet_path: str) -> None:
             'edges': 'spherical',
         },
     )
-    with pytest.raises(gm.GeometryError, match=r"edges 'spherical'.*unsupported"):
-        gm.from_geoparquet(parquet_path)
+    assert gm.from_geoparquet(parquet_path).geometries.space.model == 'spherical'
 
 
 def test_geoparquet_rejects_string_crs(parquet_path: str) -> None:
@@ -1021,7 +1039,7 @@ def test_wkb_physical_binary_still_decodes() -> None:
 
 def test_wkb_public_roundtrip_still_works(parquet_path: str) -> None:
     """Positive: public WKB GeoParquet write+read still works."""
-    values = gm.points([1.0, 3.0], [2.0, 4.0], crs=4326)
+    values = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326))
     values.to_geoparquet(parquet_path, encoding='wkb')
     restored = _read_geometry(parquet_path)
     _assert_roundtrip(values, restored)
@@ -1039,7 +1057,7 @@ def test_dictionary_encoded_wkb_geoparquet_accepted(parquet_path: str) -> None:
     import pyarrow.parquet as pq
     from gometry._geoparquet import _decode_geometry_column
 
-    values = gm.points([1.0, 3.0, 1.0], [2.0, 4.0, 2.0], crs=4326)
+    values = gm.points([1.0, 3.0, 1.0], [2.0, 4.0, 2.0], space=gm.Space(crs=4326))
     values.to_geoparquet(parquet_path, encoding='wkb')
     table = pq.read_table(parquet_path)
     geom = table.column('geometry')
@@ -1223,7 +1241,7 @@ else:
             else result.crs.definition if result.crs is not None else None
         ),
         "epoch": result.epoch,
-        "wkt": result.to_wkt(drop_epoch=True),
+        "wkt": result.to_wkt(),
     }}, sort_keys=True))
 """
     completed = subprocess.run(
@@ -1393,7 +1411,7 @@ def test_native_geoarrow_extension_without_frame_opinion_accepts_declared() -> N
     ):
         field = pa.field('geometry', storage.type, metadata=meta)
         labeled = _native_geoarrow_column(
-            pa, chunked, 'point', 'EPSG:3857', None, field=field
+            pa, chunked, 'point', 'EPSG:3857', None, 'planar', field=field
         )
         restored = gm.from_arrow(labeled)
         assert restored.crs.to_epsg() == 3857
@@ -1414,7 +1432,9 @@ def test_multipoint_cannot_be_relabeled_as_linestring() -> None:
         match=r"encoding 'linestring' conflicts with embedded Arrow extension "
         r"'geoarrow\.multipoint'",
     ):
-        _native_geoarrow_column(pa, pa.chunked_array([mp]), 'linestring', None, None)
+        _native_geoarrow_column(
+            pa, pa.chunked_array([mp]), 'linestring', None, None, 'planar'
+        )
 
 
 def test_polygon_multilinestring_relabel_rejected() -> None:
@@ -1429,7 +1449,7 @@ def test_polygon_multilinestring_relabel_rejected() -> None:
         r"'geoarrow\.polygon'",
     ):
         _native_geoarrow_column(
-            pa, pa.chunked_array([poly]), 'multilinestring', None, None
+            pa, pa.chunked_array([poly]), 'multilinestring', None, None, 'planar'
         )
 
     mls = gm.GeometryArray([gm.MultiLineString([[(0, 0), (1, 1), (2, 0)]])]).to_arrow()
@@ -1438,7 +1458,9 @@ def test_polygon_multilinestring_relabel_rejected() -> None:
         match=r"encoding 'polygon' conflicts with embedded Arrow extension "
         r"'geoarrow\.multilinestring'",
     ):
-        _native_geoarrow_column(pa, pa.chunked_array([mls]), 'polygon', None, None)
+        _native_geoarrow_column(
+            pa, pa.chunked_array([mls]), 'polygon', None, None, 'planar'
+        )
 
 
 def test_matching_native_extension_still_decodes() -> None:
@@ -1448,7 +1470,7 @@ def test_matching_native_extension_still_decodes() -> None:
 
     mp = gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)])]).to_arrow()
     labeled = _native_geoarrow_column(
-        pa, pa.chunked_array([mp]), 'multipoint', None, None
+        pa, pa.chunked_array([mp]), 'multipoint', None, None, 'planar'
     )
     assert gm.from_arrow(labeled).to_wkt() == ['MULTIPOINT ((0 0), (1 1))']
 
@@ -1456,14 +1478,14 @@ def test_matching_native_extension_still_decodes() -> None:
 def test_native_public_roundtrip_preserves_kinds(parquet_path: str) -> None:
     """Positive: public native GeoParquet preserves MultiPoint / LineString kinds."""
     values = gm.GeometryArray([
-        gm.MultiPoint([(0, 0), (1, 1)], crs=4326),
+        gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
     ])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     restored = _read_geometry(parquet_path)
     _assert_roundtrip(values, restored)
     assert restored.geometry_type[0] == 'MultiPoint'
 
-    line = gm.GeometryArray([gm.LineString([(0, 0), (1, 1)], crs=4326)])
+    line = gm.GeometryArray([gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))])
     line.to_geoparquet(parquet_path, encoding='geoarrow')
     restored_line = _read_geometry(parquet_path)
     _assert_roundtrip(line, restored_line)
@@ -1512,7 +1534,9 @@ def test_public_path_rejects_multipoint_relabeled_as_linestring(
     parquet_path: str,
 ) -> None:
     """Public native write+forge: MultiPoint must not become LineString."""
-    values = gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)], crs=4326)])
+    values = gm.GeometryArray([
+        gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326))
+    ])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     _forge_geo_column_metadata(
         parquet_path, encoding='linestring', geometry_types=['LineString']
@@ -1527,7 +1551,7 @@ def test_public_path_rejects_polygon_relabeled_as_multilinestring(
     parquet_path: str,
 ) -> None:
     """Public native write+forge: Polygon must not become MultiLineString."""
-    values = gm.GeometryArray([gm.box(0, 0, 1, 1, crs=4326)])
+    values = gm.GeometryArray([gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     _forge_geo_column_metadata(
         parquet_path,
@@ -1544,7 +1568,9 @@ def test_plain_storage_rejects_encoding_geometry_types_mismatch(
     parquet_path: str,
 ) -> None:
     """Plain parquet storage (no extension): encoding must agree with geometry_types."""
-    values = gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)], crs=4326)])
+    values = gm.GeometryArray([
+        gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326))
+    ])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     _forge_geo_column_metadata(
         parquet_path,
@@ -1563,7 +1589,9 @@ def test_plain_storage_rejects_wrong_depth_encoding(
     parquet_path: str,
 ) -> None:
     """Plain storage without extension: depth-incompatible encoding is rejected."""
-    values = gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)], crs=4326)])
+    values = gm.GeometryArray([
+        gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326))
+    ])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     _forge_geo_column_metadata(
         parquet_path,
@@ -1584,7 +1612,9 @@ def test_plain_storage_declared_encoding_resolves_depth(
     as LineString — GeoParquet 1.1 encoding is authoritative. D10 still rejects
     when an *embedded* extension disagrees (see sister tests).
     """
-    values = gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)], crs=4326)])
+    values = gm.GeometryArray([
+        gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326))
+    ])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     _forge_geo_column_metadata(
         parquet_path,
@@ -1600,7 +1630,7 @@ def test_plain_storage_polygon_as_multilinestring_via_encoding(
     parquet_path: str,
 ) -> None:
     """Same-depth polygon storage + multilinestring encoding follows the declaration."""
-    values = gm.GeometryArray([gm.box(0, 0, 1, 1, crs=4326)])
+    values = gm.GeometryArray([gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     _forge_geo_column_metadata(
         parquet_path,
@@ -1616,7 +1646,9 @@ def test_depth_ambiguous_plain_storage_with_matching_encoding(
     parquet_path: str,
 ) -> None:
     """Bare multipoint storage + matching multipoint encoding is legal (R09)."""
-    values = gm.GeometryArray([gm.MultiPoint([(0, 0), (1, 1)], crs=4326)])
+    values = gm.GeometryArray([
+        gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326))
+    ])
     values.to_geoparquet(parquet_path, encoding='geoarrow')
     _forge_geo_column_metadata(
         parquet_path,
@@ -1721,7 +1753,7 @@ def test_public_roundtrip_preserves_attributes(parquet_path: str) -> None:
     """Positive: attributes survive public write+read for WKB and native."""
     import pyarrow as pa
 
-    values = gm.points([1.0, 3.0], [2.0, 4.0], crs=4326)
+    values = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326))
     attributes = pa.table({'id': [10, 20], 'name': ['a', 'b']})
     values.to_geoparquet(parquet_path, attributes=attributes, encoding='wkb')
     restored = gm.from_geoparquet(parquet_path)
@@ -1753,7 +1785,7 @@ def test_geoparquet_sized_array_like_attributes_preserve_native_types(
     import pandas as pd
     import pyarrow as pa
 
-    values = gm.points([1.0, 3.0], [2.0, 4.0], crs=4326)
+    values = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326))
 
     # numpy datetime64[D] → Arrow date32 (native conversion, not list of dates).
     when = np.array(['2020-01-01', '2020-01-02'], dtype='datetime64[D]')
@@ -1790,7 +1822,7 @@ def test_geoparquet_unsized_attribute_generator_length_mismatch_rejects(
     """Unsized iterators stay bounded (row_count+1) and still reject wrong length."""
     import itertools
 
-    values = gm.points([1.0], [2.0], crs=4326)
+    values = gm.points([1.0], [2.0], space=gm.Space(crs=4326))
     with pytest.raises(gm.GeometryError, match='does not match geometry length'):
         values.to_geoparquet(
             parquet_path,
@@ -1909,7 +1941,7 @@ def test_geoparquet_z_geometries_decode_and_roundtrip(parquet_path: str) -> None
     )
     assert out.to_wkt() == ['POINT Z (1 2 3)']
 
-    values = gm.GeometryArray([gm.Point(1, 2, z=3, crs=4326)])
+    values = gm.GeometryArray([gm.Point(1, 2, z=3, space=gm.Space(crs=4326))])
     values.to_geoparquet(parquet_path, encoding='wkb')
     restored = _read_geometry(parquet_path)
     _assert_roundtrip(values, restored)
@@ -2116,7 +2148,7 @@ def test_valid_bbox_4_and_6_accepted() -> None:
     """Positive: ordered 4- and 6-element finite bboxes pass metadata validation."""
     from gometry._geoparquet import _validate_column_metadata
 
-    meta4, encoding4, _, _ = _validate_column_metadata(
+    meta4, encoding4, _, _, _ = _validate_column_metadata(
         {
             'columns': {
                 'geometry': {
@@ -2131,7 +2163,7 @@ def test_valid_bbox_4_and_6_accepted() -> None:
     assert encoding4 == 'WKB'
     assert meta4['bbox'] == [0, 1, 10, 4]
 
-    meta6, encoding6, _, _ = _validate_column_metadata(
+    meta6, encoding6, _, _, _ = _validate_column_metadata(
         {
             'columns': {
                 'geometry': {
@@ -2156,7 +2188,7 @@ def test_bbox_z_and_x_ordering_rejected() -> None:
     from gometry._geoparquet import _validate_column_metadata
 
     # Geographic default (absent CRS → CRS84): antimeridian wrap accepted.
-    meta, _, crs, _ = _validate_column_metadata(
+    meta, _, crs, _, _ = _validate_column_metadata(
         {
             'columns': {
                 'geometry': {
@@ -2413,7 +2445,7 @@ def test_generator_columns_and_row_groups_public_path(
     """Public from_geoparquet honors generator columns and row_groups."""
     import pyarrow as pa
 
-    values = gm.points([1.0, 3.0, 5.0], [2.0, 4.0, 6.0], crs=4326)
+    values = gm.points([1.0, 3.0, 5.0], [2.0, 4.0, 6.0], space=gm.Space(crs=4326))
     attributes = pa.table({
         'id': [10, 20, 30],
         'name': ['a', 'b', 'c'],
@@ -2445,10 +2477,10 @@ def test_geoparquet_wkb_and_native_roundtrips_preserve_metadata(
     import pyarrow as pa
 
     values = gm.GeometryArray([
-        gm.Point(1.0, 2.0, crs=4326),
-        gm.Point(3.0, 4.0, crs=4326),
+        gm.Point(1.0, 2.0, space=gm.Space(crs=4326)),
+        gm.Point(3.0, 4.0, space=gm.Space(crs=4326)),
     ])
-    values = values.with_epoch(2020.5)
+    values = values.with_space(values.space.__replace__(epoch=2020.5))
     attributes = pa.table({'id': [1, 2], 'label': ['x', 'y']})
 
     for encoding in ('wkb', 'geoarrow'):
@@ -2472,9 +2504,9 @@ def test_from_geoparquet_iterable_columns_and_row_groups(parquet_path: str) -> N
     import pyarrow as pa
 
     values = gm.GeometryArray([
-        gm.Point(1.0, 2.0, crs=4326),
-        gm.Point(3.0, 4.0, crs=4326),
-        gm.Point(5.0, 6.0, crs=4326),
+        gm.Point(1.0, 2.0, space=gm.Space(crs=4326)),
+        gm.Point(3.0, 4.0, space=gm.Space(crs=4326)),
+        gm.Point(5.0, 6.0, space=gm.Space(crs=4326)),
     ])
     attributes = pa.table({'id': [10, 20, 30]})
     values.to_geoparquet(
@@ -2637,7 +2669,7 @@ def test_admit_preserves_raw_field_extension_frame() -> None:
     # Rewrap with matching geoparquet frame succeeds; mismatched raises.
     chunked = pa.chunked_array([storage])
     labeled = _native_geoarrow_column(
-        pa, chunked, 'point', 'EPSG:4326', None, field=field
+        pa, chunked, 'point', 'EPSG:4326', None, 'planar', field=field
     )
     restored = gm.from_arrow(labeled)
     assert restored.crs.to_epsg() == 4326
@@ -2646,24 +2678,39 @@ def test_admit_preserves_raw_field_extension_frame() -> None:
     with pytest.raises(
         gm.GeometryError, match='conflicts with Arrow extension metadata'
     ):
-        _native_geoarrow_column(pa, chunked, 'point', 'EPSG:3857', None, field=field)
+        _native_geoarrow_column(
+            pa, chunked, 'point', 'EPSG:3857', None, 'planar', field=field
+        )
 
 
 def test_parse_geoparquet_column_frame_mapping_contract() -> None:
     """Column-frame accepts a decoded mapping (no JSON dump round trip)."""
     from gometry._lib import _parse_geoparquet_column_frame
 
-    # Absent CRS → CRS84; explicit null → CRS-free.
-    assert _parse_geoparquet_column_frame({}, 'geometry') == ('OGC:CRS84', None)
-    assert _parse_geoparquet_column_frame({'crs': None}, 'geometry') == (None, None)
+    # Absent CRS → CRS84; explicit null → CRS-free. Presence flags preserve
+    # the distinction without tuple-style compatibility behavior.
+    default = _parse_geoparquet_column_frame({}, 'geometry')
+    assert default.crs == 'OGC:CRS84'
+    assert default.epoch is None
+    assert default.model == 'planar'
+    assert not default.crs_present
+    assert not default.epoch_present
+    unknown = _parse_geoparquet_column_frame({'crs': None}, 'geometry')
+    assert unknown.crs is None
+    assert unknown.epoch is None
+    assert unknown.model == 'planar'
+    assert unknown.crs_present
+    assert not unknown.epoch_present
 
     # Finite epoch + -0 normalization; non-boolean numeric.
-    crs, epoch = _parse_geoparquet_column_frame(
+    frame = _parse_geoparquet_column_frame(
         {'crs': gm.CRS(4326).to_projjson(as_dict=True), 'epoch': -0.0}, 'geometry'
     )
-    assert json.loads(crs) == gm.CRS(4326).to_projjson(as_dict=True)
-    assert epoch == 0.0
-    assert str(epoch) == '0.0'  # not -0.0
+    assert json.loads(frame.crs) == gm.CRS(4326).to_projjson(as_dict=True)
+    assert frame.epoch == 0.0
+    assert frame.model == 'planar'
+    assert str(frame.epoch) == '0.0'  # not -0.0
+    assert frame.crs_present and frame.epoch_present
 
     with pytest.raises(gm.ParseError, match='epoch must be finite'):
         _parse_geoparquet_column_frame({'epoch': float('nan')}, 'geometry')
@@ -2672,16 +2719,14 @@ def test_parse_geoparquet_column_frame_mapping_contract() -> None:
     with pytest.raises(gm.ParseError, match='epoch requires crs'):
         _parse_geoparquet_column_frame({'crs': None, 'epoch': 2020.0}, 'geometry')
 
-    # PROJJSON-only identity; planar edges ok; spherical rejected with pinned text.
-    crs, _ = _parse_geoparquet_column_frame(
+    # GeoParquet edge metadata retains the supported curve model.
+    planar_edges = _parse_geoparquet_column_frame(
         {'crs': gm.CRS(4326).to_projjson(as_dict=True), 'edges': 'planar'}, 'geometry'
     )
-    assert json.loads(crs) == gm.CRS(4326).to_projjson(as_dict=True)
-    with pytest.raises(
-        gm.ParseError,
-        match=r"edges 'spherical' are unsupported.*straight source-chart edges",
-    ):
-        _parse_geoparquet_column_frame({'edges': 'spherical'}, 'geometry')
+    assert json.loads(planar_edges.crs) == gm.CRS(4326).to_projjson(as_dict=True)
+    assert planar_edges.model == 'planar'
+    spherical_edges = _parse_geoparquet_column_frame({'edges': 'spherical'}, 'geometry')
+    assert spherical_edges.model == 'spherical'
 
 
 def test_geoparquet_invalid_field_extension_metadata_is_geoparquet_format() -> None:

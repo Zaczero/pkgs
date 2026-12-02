@@ -109,3 +109,27 @@ def test_exact_cocircular_square_uses_the_lexicographic_lift(method: str) -> Non
     assert [edge for edge, count in edge_counts.items() if count == 2] == [
         ((0.0, 1.0), (1.0, 0.0))
     ]
+
+
+@pytest.mark.parametrize('model', ['planar', 'spherical'])
+def test_constrained_mesh_uses_selected_metric_for_local_diagonal(model: str) -> None:
+    a, b, c, d = (0, 50), (40, 50), (40, 70), (4, 74)
+    if model == 'planar':
+        space = gm.Space()
+        metric = 'cartesian'
+        expected = {frozenset((a, b, d)), frozenset((b, c, d))}
+    else:
+        space = gm.Space(crs=4326, model='spherical')
+        metric = gm.Sphere(radius=1_000_000)
+        expected = {frozenset((a, b, c)), frozenset((a, c, d))}
+
+    source = gm.Polygon([a, b, c, d], space=space)
+    triangles = source.triangulate(method='constrained', metric=metric)
+
+    assert triangles.space == space
+    assert len(triangles) == 2
+    assert {
+        frozenset((x, y) for x, y, *_ in triangle.exterior.coords[:3])
+        for triangle in triangles
+    } == expected
+    assert gm.equals(gm.union(triangles[0], triangles[1]), source)

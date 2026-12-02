@@ -33,12 +33,12 @@ fn ordinary_five_site_diagram_is_owned_and_admitted() {
         .map(|(id, (x, y))| Site::raw(id, Point::new_raw_xy(x, y), id))
         .collect();
     let mut budget = ExpansionBudget::new("test", "Voronoi topology");
-    let diagram = build(
+    let diagram = build_planar_region_product(
         &sites,
-        VoronoiBoundary::Padded,
+        None,
         &mut budget,
-        true,
         &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Both,
     )
     .unwrap();
     assert_eq!(diagram.polygons.len(), sites.len());
@@ -61,12 +61,12 @@ fn cosine_circle_fails_open_to_generic_coverage() {
         .map(|(id, point)| Site::raw(id, point, id))
         .collect();
     let mut budget = ExpansionBudget::new("test", "cosine circle");
-    let diagram = build(
+    let diagram = build_planar_region_product(
         &sites,
-        VoronoiBoundary::Envelope,
+        None,
         &mut budget,
-        true,
         &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Both,
     )
     .unwrap();
     assert_eq!(diagram.polygons.len(), sites.len());
@@ -89,7 +89,18 @@ fn assert_directed_partition(cells: &[Shape], bounds: [f64; 4]) {
         let Shape::Polygon(polygon) = cell else {
             panic!("Voronoi cells are polygons");
         };
-        for (start, end) in polygon.shell.iter().zip(polygon.shell.iter().skip(1)) {
+        for (start, end) in polygon
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .iter()
+            .zip(
+                polygon
+                    .shell()
+                    .expect("fixture polygon has a stored shell")
+                    .iter()
+                    .skip(1),
+            )
+        {
             let edge = [start.xy(), end.xy()];
             let keys = edge.map(PointKey::new);
             let key = if keys[0] <= keys[1] {
@@ -193,7 +204,7 @@ fn extreme_cluster_is_a_valid_binary64_partition() {
             .into(),
     );
     let cells = source
-        .voronoi_cells(0.0, VoronoiBoundary::Padded)
+        .planar_voronoi_cells(None, &mut ExpansionBudget::new("voronoi", "test output"))
         .expect("extreme cluster should be a valid partition");
     assert_eq!(cells.len(), points.len());
     assert!(cells.iter().all(|cell| {
@@ -207,17 +218,24 @@ fn extreme_cluster_is_a_valid_binary64_partition() {
             .into_iter()
             .map(|(x, y)| Point::new_raw_xy(x, y))
             .collect(),
-        0.0,
     )
     .unwrap();
-    for (site, cell) in canonical.iter().zip(&cells) {
+    for site in &canonical {
+        let cell = &cells[site.source_ordinal];
         let Shape::Polygon(polygon) = cell else {
             unreachable!("Voronoi cells are polygons");
         };
         let rounded_ring: Vec<_> = polygon
-            .shell
+            .shell()
+            .expect("fixture polygon has a stored shell")
             .iter()
-            .take(polygon.shell.len() - 1)
+            .take(
+                polygon
+                    .shell()
+                    .expect("fixture polygon has a stored shell")
+                    .len()
+                    - 1,
+            )
             .map(|point| exact::ExactPoint::from_xy(point.xy()))
             .collect();
         assert_ne!(
@@ -254,13 +272,6 @@ fn extreme_cluster_is_a_valid_binary64_partition() {
 #[test]
 fn separated_repair_classes_defer_spanning_ring_orientation_to_global_check() {
     let sites = sites_xy(&[(0.0, -1.0), (0.0, 0.1), (0.0, 1.0), (100.0, 0.0)]);
-    let source = Shape::MultiPoint(
-        sites
-            .iter()
-            .map(|site| site.point)
-            .collect::<Vec<_>>()
-            .into(),
-    );
     let clip_polygon = Polygon::new(
         closed_ring(&[
             (-1.0, -2.0),
@@ -281,9 +292,17 @@ fn separated_repair_classes_defer_spanning_ring_orientation_to_global_check() {
     assert!(polygon_is_valid(&clip_polygon).unwrap());
 
     let mut budget = ExpansionBudget::new("voronoi_edge_lines", "cross-class ring regression");
-    let (coordinates, offsets) = source
-        .voronoi_edge_column_budgeted(0.0, VoronoiBoundary::Polygon(&clip_polygon), &mut budget)
-        .expect("edge embedding should defer the spanning ring to the global certificate");
+    let (coordinates, offsets) = build_planar_region_product(
+        &sites,
+        Some(std::slice::from_ref(&clip_polygon)),
+        &mut budget,
+        &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Edges,
+    )
+    .expect("edge embedding should defer the spanning ring to the global certificate")
+    .into_edges()
+    .into_line_column()
+    .unwrap();
     assert_eq!(offsets.as_slice(), [0, 2, 4]);
     assert_eq!(coordinates.len(), 4);
 
@@ -377,13 +396,21 @@ fn thin_hole_clip_cells_cover_the_assigned_noded_boundary() {
 
     let mut edge_budget =
         ExpansionBudget::new("voronoi_edge_lines", "thin-hole embedding regression");
-    let (coordinates, offsets) = source
-        .voronoi_edge_column_budgeted(0.0, VoronoiBoundary::Polygon(&clip), &mut edge_budget)
-        .unwrap();
+    let (coordinates, offsets) = build_planar_region_product(
+        &sites,
+        Some(std::slice::from_ref(&clip)),
+        &mut edge_budget,
+        &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Edges,
+    )
+    .unwrap()
+    .into_edges()
+    .into_line_column()
+    .unwrap();
     let mut polygon_budget =
         ExpansionBudget::new("voronoi_cells", "thin-hole embedding regression");
     let cells = source
-        .voronoi_cells_budgeted(0.0, VoronoiBoundary::Polygon(&clip), &mut polygon_budget)
+        .planar_voronoi_cells(Some(&Shape::Polygon(clip.clone())), &mut polygon_budget)
         .unwrap();
     assert!(offsets.as_slice().len() > 1);
     assert_eq!(
@@ -403,6 +430,10 @@ fn thin_hole_clip_cells_cover_the_assigned_noded_boundary() {
             "the edge chain has no zero-length segment"
         );
     }
+    assert!(
+        cells[3].is_empty(),
+        "the far site does not own any clip area"
+    );
     let assigned_clip = assigned_clip_from_cells(&sites, &clip, &cells);
     assert!(polygon_is_valid(&assigned_clip).unwrap());
     assert_cells_cover_clip(&cells, &assigned_clip);
@@ -440,7 +471,7 @@ fn five_site_binary64_reproduction_is_valid_for_polygons_and_edges() {
     );
 
     let cells = source
-        .voronoi_cells(0.0, VoronoiBoundary::Padded)
+        .planar_voronoi_cells(None, &mut ExpansionBudget::new("voronoi", "test output"))
         .expect("adjacent-float search should repair the public reproduction");
     assert_eq!(cells.len(), sites.len());
     assert!(
@@ -461,9 +492,17 @@ fn five_site_binary64_reproduction_is_valid_for_polygons_and_edges() {
     }
 
     let mut budget = ExpansionBudget::new("voronoi_edge_lines", "five-site reproduction");
-    let (coordinates, offsets) = source
-        .voronoi_edge_column_budgeted(0.0, VoronoiBoundary::Padded, &mut budget)
-        .expect("the edge product should certify the same binary64 embedding");
+    let (coordinates, offsets) = build_planar_region_product(
+        &sites,
+        None,
+        &mut budget,
+        &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Edges,
+    )
+    .expect("the edge product should certify the same binary64 embedding")
+    .into_edges()
+    .into_line_column()
+    .unwrap();
     assert_eq!(
         offsets.as_slice().last().copied().map(|end| end as usize),
         Some(coordinates.len())
@@ -497,9 +536,17 @@ fn near_tangent_separator_uses_the_assigned_clip_boundary() {
     );
 
     let mut edge_budget = ExpansionBudget::new("voronoi_edge_lines", "near-tangent assigned clip");
-    let (edge_coordinates, offsets) = source
-        .voronoi_edge_column_budgeted(0.0, VoronoiBoundary::Polygon(&clip), &mut edge_budget)
-        .expect("the edge separator lies in the assigned noded clip");
+    let (edge_coordinates, offsets) = build_planar_region_product(
+        &sites,
+        Some(std::slice::from_ref(&clip)),
+        &mut edge_budget,
+        &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Edges,
+    )
+    .expect("the edge separator lies in the assigned noded clip")
+    .into_edges()
+    .into_line_column()
+    .unwrap();
     assert_eq!(offsets.as_slice(), [0, 2, 4]);
     let edge_points: Vec<_> = (0..edge_coordinates.len())
         .map(|index| edge_coordinates.point_at(index).xy())
@@ -516,23 +563,20 @@ fn near_tangent_separator_uses_the_assigned_clip_boundary() {
 
     let mut polygon_budget = ExpansionBudget::new("voronoi_cells", "near-tangent assigned clip");
     let cells = source
-        .voronoi_cells_budgeted(0.0, VoronoiBoundary::Polygon(&clip), &mut polygon_budget)
+        .planar_voronoi_cells(Some(&Shape::Polygon(clip.clone())), &mut polygon_budget)
         .expect("the same selected embedding produces valid polygon cells");
     assert_eq!(cells.len(), 3);
-    assert!(
-        cells.iter().all(
-            |cell| matches!(cell, Shape::Polygon(polygon) if polygon_is_valid(polygon).unwrap())
-        )
-    );
+    // The hole cuts the first site's half-plane into a main component and
+    // a narrow component. The third site's bisector with the first lies
+    // below the entire clip, so its row is a typed empty.
+    assert!(matches!(&cells[0], Shape::MultiPolygon(parts) if parts.len() == 2));
+    assert!(matches!(&cells[1], Shape::Polygon(_)) && !cells[1].is_empty());
+    assert_eq!(cells[2].geometry_type(), "Polygon");
+    assert!(cells[2].is_empty());
     let mut polygon_points = Vec::new();
     for cell in &cells {
-        let Shape::Polygon(polygon) = cell else {
-            panic!("Voronoi polygon output contains only polygons");
-        };
-        polygon_points.extend(polygon.shell.iter().map(|point| point.xy()));
-        for hole in polygon.holes.iter() {
-            polygon_points.extend(hole.iter().map(|point| point.xy()));
-        }
+        assert_eq!(cell.validate().unwrap(), None);
+        cell.for_each_point(|point| polygon_points.push(point.xy()));
     }
     assert!(
         edge_points
@@ -582,7 +626,7 @@ fn rounded_ring_orientation_mutant_is_rejected_by_the_embedding_certificate() {
         rings: Vec::new(),
         fixed: Vec::new(),
         chart_fixed: Vec::new(),
-        source: None,
+        component_ends: Vec::new(),
         geometry: None,
         polygon_baseline: None,
         contacts: Vec::new(),

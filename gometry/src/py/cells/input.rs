@@ -2,7 +2,6 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
 use crate::boundary::metadata;
-use crate::crs::frame::FrameAdoption;
 use crate::geometry::Shape;
 use crate::geometry::storage::ValidityMask;
 use crate::{PyGeometryArray, finite_coordinate_required};
@@ -94,8 +93,7 @@ fn geometry_array_from_items(
         geometries.push(geometry.clone());
     }
 
-    let frame =
-        metadata::resolve_geometry_frames(&mut geometries, FrameAdoption::default(), context)?;
+    let frame = metadata::common_frame(&geometries, context)?;
     let present = PyGeometryArray::from_shapes(
         geometries
             .iter()

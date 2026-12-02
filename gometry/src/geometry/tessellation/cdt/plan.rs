@@ -1,88 +1,29 @@
 //! Source interval storage and checked constrained-mesh publication.
 
-use std::cmp::Ordering;
-
-use super::super::exact_delaunay::{EMPTY, FaceSide, HalfedgeId, MeshCoordinates as _};
-use super::refinement::triangle_min_angle_degrees;
+use super::super::exact_delaunay::{EMPTY, FaceId, FaceSide, HalfedgeId, MeshCoordinates as _};
 #[cfg(test)]
 use super::update_work;
 use super::{
-    CdtCoordinates, CdtFaceUse, CdtQuery, CdtSideBoundaryUse, CdtSideUse, CdtSourceUse,
-    CertifiedBoundarySplit, ConstrainedMesh, ConstrainedMeshPlan, ConstraintPiece,
-    ConstraintPieces, NodeProvenance, PieceCursor, PieceNode, RefinementConstruction,
-    RestrictionConstraint, RestrictionPiece, SourceConstraint, SourcePiece, SourceRingStart,
+    CdtCoordinates, CdtFaceUse, CdtQuery, CdtSideUse, CertifiedBoundarySplit, ConstrainedMesh,
+    ConstrainedMeshPlan, ConstraintCoverage, ConstraintPiece, ConstraintPieces, NodeProvenance,
+    PieceCursor, PieceNode, RefinementConstruction, SourceConstraint, SourcePiece, SourceRingStart,
     next_triangle_side, ordered, source_ring_owner,
 };
 use crate::collections::HashSet;
 use crate::error::{ErrorKind, Result};
-use crate::geographic::ChartPointSite;
 use crate::geometry::numerics::product::ExactSign;
-use crate::geometry::publication::{
-    ChartRestriction, DirectedChartRestrictionUse, SyntheticChartVertex,
-};
 #[cfg(test)]
 use crate::geometry::segments::ordering::try_sort_by;
 use crate::geometry::tessellation::exact;
 use crate::geometry::{GeometryErrorKind, Point, XY};
 
 impl ConstrainedMeshPlan {
-    pub(crate) fn site_chart_location(&self, site: usize) -> Option<ChartPointSite> {
-        self.coordinates.retained_site_location(site)
-    }
-
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the parent-owned final writer resolves source-occurrence coordinates for boundary output"
-        )
-    )]
-    pub(crate) fn source_chart_location(&self, occurrence: usize) -> Option<ChartPointSite> {
-        self.coordinates.retained_source_location(occurrence)
-    }
-
-    pub(crate) fn chart_proposal(&self, site: usize) -> XY {
-        self.coordinates.site_xy(site)
-    }
-
     pub(in crate::geometry::tessellation::delaunay) fn triangle_orientation(
         &self,
         sites: [usize; 3],
     ) -> Result<ExactSign> {
         self.coordinates
             .orient(sites.map(|site| self.coordinates.site_query(site)))
-    }
-
-    pub(in crate::geometry::tessellation::delaunay) fn validate_refined_triangle(
-        &self,
-        sites: [usize; 3],
-        refinement: super::CdtRefinement,
-    ) -> Result<()> {
-        let super::CdtRefinement::On {
-            min_angle,
-            max_area,
-        } = refinement
-        else {
-            return Ok(());
-        };
-        let [a, b, c] = self.coordinates.metric_frame(sites)?;
-        if let Some(limit) = min_angle
-            && triangle_min_angle_degrees(a, b, c) + 1.0e-9 < limit.get()
-        {
-            return Err(GeometryErrorKind::triangulation(format!(
-                "constrained refinement did not satisfy min_angle={} degrees",
-                limit.get()
-            )));
-        }
-        if let Some(limit) = max_area
-            && self.coordinates.triangle_exceeds_area(sites, limit.get())?
-        {
-            return Err(GeometryErrorKind::triangulation(format!(
-                "constrained refinement did not satisfy max_area={}",
-                limit.get()
-            )));
-        }
-        Ok(())
     }
 
     /// Consume the retained source certificate immediately before publication.
@@ -104,28 +45,13 @@ impl ConstrainedMeshPlan {
         for (site, provenance) in self.provenance.iter().enumerate() {
             match provenance {
                 NodeProvenance::SourceSite | NodeProvenance::InteriorRefinement { .. } => {},
-                NodeProvenance::ChartRestrictionSite => {
-                    if self.coordinates.retained_site_location(site).is_some()
-                        || !self.restrictions.iter().any(|restriction| {
-                            restriction.start_site == site || restriction.end_site == site
-                        })
-                    {
-                        return Err(GeometryErrorKind::triangulation(
-                            "synthetic restriction site has no matching source-less chart use",
-                        ));
-                    }
-                },
                 NodeProvenance::ConstraintSplit { certificate } => {
                     let Some(certificate) = self.split_certificates.get(*certificate) else {
                         return Err(GeometryErrorKind::triangulation(
                             "constrained mesh certificate has a missing split proof",
                         ));
                     };
-                    let constraint_count = self
-                        .source_constraints
-                        .len()
-                        .checked_add(self.restrictions.len())
-                        .ok_or(crate::error::ResourceError::SizeOverflow)?;
+                    let constraint_count = self.source_constraints.len();
                     if certificate.constraint >= constraint_count
                         || certificate.parameter.try_cmp(&zero)? != std::cmp::Ordering::Greater
                         || certificate.parameter.try_cmp(&one)? != std::cmp::Ordering::Less
@@ -164,7 +90,9 @@ impl ConstrainedMeshPlan {
                     ));
                 }
                 let valid_construction = match construction {
-                    RefinementConstruction::Circumcenter => true,
+                    RefinementConstruction::Circumcenter
+                    | RefinementConstruction::Centroid
+                    | RefinementConstruction::MetricCircumcenter => true,
                     RefinementConstruction::EdgeMidpoint(edge)
                     | RefinementConstruction::LongestEdgeMidpoint(edge) => {
                         let [edge_start, edge_end] = edge;
@@ -222,42 +150,6 @@ impl ConstrainedMeshPlan {
                 ));
             }
         }
-        for (id, restriction) in self.restrictions.iter().enumerate() {
-            let valid_role = match restriction.use_.restriction {
-                ChartRestriction::CutChord => matches!(
-                    (restriction.use_.start, restriction.use_.end),
-                    (
-                        SyntheticChartVertex::Cut {
-                            side: start_side, ..
-                        },
-                        SyntheticChartVertex::Cut {
-                            side: end_side, ..
-                        }
-                    ) if start_side == end_side
-                ),
-                ChartRestriction::PolarCap { pole } => matches!(
-                    (restriction.use_.start, restriction.use_.end),
-                    (
-                        SyntheticChartVertex::Pole {
-                            pole: start_pole, ..
-                        },
-                        SyntheticChartVertex::Pole {
-                            pole: end_pole, ..
-                        }
-                    ) if start_pole == pole && end_pole == pole
-                ),
-            };
-            if restriction.id != id
-                || restriction.start_site == restriction.end_site
-                || self.vertices.get(restriction.start_site).is_none()
-                || self.vertices.get(restriction.end_site).is_none()
-                || !valid_role
-            {
-                return Err(GeometryErrorKind::triangulation(
-                    "constrained mesh certificate has an invalid chart restriction",
-                ));
-            }
-        }
         let mut source_id = 0;
         let mut cursor = exact::ExactRational::zero();
         for piece in &self.constraint_pieces {
@@ -307,76 +199,7 @@ impl ConstrainedMeshPlan {
                 "constrained mesh certificate does not cover all sources",
             ));
         }
-        let mut remaining_restrictions = self.restriction_pieces.as_slice();
-        for restriction in &self.restrictions {
-            let count = remaining_restrictions
-                .iter()
-                .take_while(|piece| piece.restriction == restriction.id)
-                .count();
-            let (pieces, rest) = remaining_restrictions.split_at(count);
-            remaining_restrictions = rest;
-            if pieces.is_empty() {
-                return Err(GeometryErrorKind::triangulation(
-                    "chart restriction has no retained directed pieces",
-                ));
-            }
-            let mut cursor = exact::ExactRational::zero();
-            let mut previous_vertex = restriction.use_.start;
-            for piece in pieces {
-                if self.vertices.get(piece.start_site).is_none()
-                    || self.vertices.get(piece.end_site).is_none()
-                    || piece.start_site == piece.end_site
-                    || piece.start.try_cmp(&cursor)? != std::cmp::Ordering::Equal
-                    || piece.start.try_cmp(&piece.end)? != std::cmp::Ordering::Less
-                    || piece.use_.restriction != restriction.use_.restriction
-                    || piece.use_.start != previous_vertex
-                {
-                    return Err(GeometryErrorKind::triangulation(
-                        "constrained mesh certificate has a broken directed restriction chain",
-                    ));
-                }
-                let valid_role = match piece.use_.restriction {
-                    ChartRestriction::CutChord => matches!(
-                        (piece.use_.start, piece.use_.end),
-                        (
-                            SyntheticChartVertex::Cut { side: start, .. },
-                            SyntheticChartVertex::Cut { side: end, .. }
-                        ) if start == end
-                    ),
-                    ChartRestriction::PolarCap { pole } => matches!(
-                        (piece.use_.start, piece.use_.end),
-                        (
-                            SyntheticChartVertex::Pole { pole: start, .. },
-                            SyntheticChartVertex::Pole { pole: end, .. }
-                        ) if start == pole && end == pole
-                    ),
-                };
-                if !valid_role {
-                    return Err(GeometryErrorKind::triangulation(
-                        "restriction piece has incompatible synthetic endpoint roles",
-                    ));
-                }
-                cursor = piece.end.clone();
-                previous_vertex = piece.use_.end;
-            }
-            if cursor.try_cmp(&one)? != std::cmp::Ordering::Equal
-                || previous_vertex != restriction.use_.end
-            {
-                return Err(GeometryErrorKind::triangulation(
-                    "constrained mesh certificate does not cover a chart restriction",
-                ));
-            }
-        }
-        if !remaining_restrictions.is_empty() {
-            return Err(GeometryErrorKind::triangulation(
-                "constrained mesh certificate contains an unknown chart restriction",
-            ));
-        }
-        let mut constrained_piece_use_count =
-            crate::collections::try_hash_map_with_capacity(self.constraint_pieces.len())?;
-        let mut source_use_count = vec![0_usize; self.source_uses.len()];
-        let mut restriction_piece_use_count =
-            crate::collections::try_hash_map_with_capacity(self.restriction_pieces.len())?;
+        let mut constrained_piece_use_count = vec![0_usize; self.constraint_pieces.len()];
         for (sites, uses) in self.faces.iter().zip(&self.face_uses) {
             if uses.sides.len() != 3 {
                 return Err(GeometryErrorKind::triangulation(
@@ -421,124 +244,29 @@ impl ConstrainedMeshPlan {
                         "selected constrained side has an invalid live-use receipt",
                     ));
                 }
-                match &side.boundary {
-                    Some(CdtSideBoundaryUse::Source(source_use_index)) => {
-                        let Some(source_use) = self.source_uses.get(*source_use_index) else {
-                            return Err(GeometryErrorKind::triangulation(
-                                "constrained side references an absent source-use record",
-                            ));
-                        };
-                        let Some(source) = self.source_constraints.get(source_use.source) else {
-                            return Err(GeometryErrorKind::triangulation(
-                                "constrained side references an absent source root",
-                            ));
-                        };
-                        if source_ring_owner(source.id, &self.source_rings)
-                            != Some(source_use.owner)
-                        {
-                            return Err(GeometryErrorKind::triangulation(
-                                "constrained side has a mismatched polygon-ring owner",
-                            ));
-                        }
-                        let matched_piece =
-                            self.constraint_pieces
-                                .iter()
-                                .enumerate()
-                                .find(|(_, piece)| {
-                                    piece.source == source_use.source
-                                        && ordered(piece.start_site, piece.end_site)
-                                            == ordered(side.start_site, side.end_site)
-                                });
-                        let Some((piece_index, piece)) = matched_piece else {
-                            return Err(GeometryErrorKind::triangulation(
-                                "constrained side has no matching directed source interval",
-                            ));
-                        };
-                        let (expected_start, expected_end) = if source_use.forward {
-                            (&piece.lo, &piece.hi)
-                        } else {
-                            (&piece.hi, &piece.lo)
-                        };
-                        if source_use.forward
-                            != ((piece.start_site, piece.end_site)
-                                == (side.start_site, side.end_site))
-                            || source_use.start.try_cmp(expected_start)? != Ordering::Equal
-                            || source_use.end.try_cmp(expected_end)? != Ordering::Equal
-                        {
-                            return Err(GeometryErrorKind::triangulation(
-                                "constrained side has a reversed or crosswired source interval",
-                            ));
-                        }
-                        let count = constrained_piece_use_count
-                            .entry(piece_index)
-                            .or_insert(0_usize);
-                        *count = count
-                            .checked_add(1)
-                            .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                        let count =
-                            source_use_count.get_mut(*source_use_index).ok_or_else(|| {
-                                GeometryErrorKind::triangulation(
-                                    "source-use index is outside its prepared table",
-                                )
-                            })?;
-                        *count = count
-                            .checked_add(1)
-                            .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                    },
-                    Some(CdtSideBoundaryUse::Restriction(piece_index)) => {
-                        let Some(piece) = self.restriction_pieces.get(*piece_index) else {
-                            return Err(GeometryErrorKind::triangulation(
-                                "constrained side references an absent chart-restriction piece",
-                            ));
-                        };
-                        let Some(restriction) = self.restrictions.get(piece.restriction) else {
-                            return Err(GeometryErrorKind::triangulation(
-                                "chart-restriction piece references an absent root",
-                            ));
-                        };
-                        if piece.owner != restriction.owner
-                            || ordered(piece.start_site, piece.end_site)
-                                != ordered(side.start_site, side.end_site)
-                            || piece.use_.restriction != restriction.use_.restriction
-                        {
-                            return Err(GeometryErrorKind::triangulation(
-                                "constrained side has a crosswired chart-restriction use",
-                            ));
-                        }
-                        let count = restriction_piece_use_count
-                            .entry(*piece_index)
-                            .or_insert(0_usize);
-                        *count = count
-                            .checked_add(1)
-                            .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                    },
-                    None => {},
+                if let Some(piece_index) = side.boundary {
+                    let Some(piece) = self.constraint_pieces.get(piece_index) else {
+                        return Err(GeometryErrorKind::triangulation(
+                            "constrained side references an absent source piece",
+                        ));
+                    };
+                    if ordered(piece.start_site, piece.end_site)
+                        != ordered(side.start_site, side.end_site)
+                    {
+                        return Err(GeometryErrorKind::triangulation(
+                            "constrained side has a crosswired source interval",
+                        ));
+                    }
+                    let count = constrained_piece_use_count
+                        .get_mut(piece_index)
+                        .expect("source-piece counts share the admitted piece table");
+                    *count = count.wrapping_add(1);
                 }
             }
         }
-        if constrained_piece_use_count.len() != self.constraint_pieces.len()
-            || constrained_piece_use_count
-                .values()
-                .any(|&count| count != 1)
-        {
+        if constrained_piece_use_count.contains(&0) {
             return Err(GeometryErrorKind::triangulation(
-                "source constraint piece does not have exactly one selected face use",
-            ));
-        }
-        if source_use_count.len() != self.constraint_pieces.len()
-            || source_use_count.iter().any(|&count| count != 1)
-        {
-            return Err(GeometryErrorKind::triangulation(
-                "source-use record does not have exactly one selected face use",
-            ));
-        }
-        if restriction_piece_use_count.len() != self.restriction_pieces.len()
-            || restriction_piece_use_count
-                .values()
-                .any(|&count| count != 1)
-        {
-            return Err(GeometryErrorKind::triangulation(
-                "chart restriction piece does not have exactly one selected face use",
+                "source constraint piece has no selected face use",
             ));
         }
         let live_edge_count = self
@@ -553,6 +281,17 @@ impl ConstrainedMeshPlan {
         let mut selected_uses = crate::collections::try_hash_map_with_capacity(side_capacity)?;
         for (face_index, uses) in self.face_uses.iter().enumerate() {
             for (side_index, side) in uses.sides.iter().enumerate() {
+                if let Some(piece) = side.boundary {
+                    let expected = match self.constraint_coverage {
+                        ConstraintCoverage::Embedded if side.twin_selected => 2,
+                        ConstraintCoverage::RegionBoundary | ConstraintCoverage::Embedded => 1,
+                    };
+                    if constrained_piece_use_count.get(piece) != Some(&expected) {
+                        return Err(GeometryErrorKind::triangulation(
+                            "source constraint piece has inconsistent selected face uses",
+                        ));
+                    }
+                }
                 if side.halfedge >= live_edge_count
                     || selected_uses
                         .insert(side.halfedge, (face_index, side_index))
@@ -564,6 +303,7 @@ impl ConstrainedMeshPlan {
                 }
             }
         }
+        drop(constrained_piece_use_count);
         for uses in &self.face_uses {
             for side in &uses.sides {
                 let expected_twin_selected = side
@@ -588,6 +328,7 @@ impl ConstrainedMeshPlan {
                                 && other.start_site == side.end_site
                                 && other.end_site == side.start_site
                                 && other.twin_selected
+                                && other.boundary == side.boundary
                         });
                     if !reciprocal {
                         return Err(GeometryErrorKind::triangulation(
@@ -682,14 +423,9 @@ impl ConstraintPieces {
     pub(super) fn take_ordered(
         &mut self,
         sources: &[SourceConstraint],
-        restrictions: &[RestrictionConstraint],
-        source_rings: &[SourceRingStart],
+        source_rings: Option<&[SourceRingStart]>,
         coordinates: &CdtCoordinates,
     ) -> Result<Vec<ConstraintPiece>> {
-        let root_count = sources
-            .len()
-            .checked_add(restrictions.len())
-            .ok_or(crate::error::ResourceError::SizeOverflow)?;
         #[cfg(test)]
         let expected = {
             let mut pieces: Vec<_> = self.values().cloned().collect();
@@ -697,7 +433,7 @@ impl ConstraintPieces {
             pieces
         };
         let mut pieces = Vec::with_capacity(self.edges.len());
-        for constraint in 0..root_count {
+        for constraint in 0..sources.len() {
             let mut at = Some(constraint);
             while let Some(index) = at {
                 let node = self
@@ -705,14 +441,6 @@ impl ConstraintPieces {
                     .get_mut(index)
                     .expect("constraint successors name admitted piece slots");
                 let Some(piece) = node.piece.take() else {
-                    if constraint >= sources.len() {
-                        let restriction = constraint
-                            .checked_sub(sources.len())
-                            .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                        return Err(GeometryErrorKind::triangulation(format!(
-                            "chart restriction {restriction} has no emitted boundary chain"
-                        )));
-                    }
                     let missing = sources.get(constraint).expect("source IDs are ordered");
                     let mut overlap = None;
                     for other in sources {
@@ -724,11 +452,17 @@ impl ConstraintPieces {
                         }
                     }
                     if let Some(overlap) = overlap {
-                        let left = source_ring_owner(missing.id, source_rings)
-                            .expect("a source constraint belongs to a source ring");
-                        let right = source_ring_owner(overlap.id, source_rings)
-                            .expect("an overlapping source constraint belongs to a source ring");
-                        return Err(super::super::overlapping_rings_error(left, right));
+                        if let Some(source_rings) = source_rings {
+                            let left = source_ring_owner(missing.id, source_rings)
+                                .expect("a source constraint belongs to a source ring");
+                            let right = source_ring_owner(overlap.id, source_rings).expect(
+                                "an overlapping source constraint belongs to a source ring",
+                            );
+                            return Err(super::super::overlapping_rings_error(left, right));
+                        }
+                        return Err(GeometryErrorKind::triangulation(
+                            "known constraints overlap before mesh recovery",
+                        ));
                     }
                     return Err(GeometryErrorKind::triangulation(format!(
                         "source constraint {constraint} has no emitted boundary chain"
@@ -800,52 +534,6 @@ pub(super) fn split_half_ulp_bounds(point: XY) -> Result<[exact::ExactDyadic; 2]
     Ok([split_half_ulp(point.x)?, split_half_ulp(point.y)?])
 }
 
-fn restriction_use_for_piece(
-    restriction: &RestrictionConstraint,
-    start_site: usize,
-    end_site: usize,
-    coordinates: &CdtCoordinates,
-) -> Result<DirectedChartRestrictionUse> {
-    let synthetic_vertex = |site| -> Result<SyntheticChartVertex> {
-        if site == restriction.start_site {
-            return Ok(restriction.use_.start);
-        }
-        if site == restriction.end_site {
-            return Ok(restriction.use_.end);
-        }
-        Ok(match restriction.use_.restriction {
-            ChartRestriction::CutChord => {
-                let side = match (restriction.use_.start, restriction.use_.end) {
-                    (
-                        SyntheticChartVertex::Cut { side: start, .. },
-                        SyntheticChartVertex::Cut { side: end, .. },
-                    ) if start == end => start,
-                    _ => {
-                        return Err(GeometryErrorKind::triangulation(
-                            "cut restriction has incompatible endpoint aliases",
-                        ));
-                    },
-                };
-                SyntheticChartVertex::Cut {
-                    node: u32::try_from(site)
-                        .map_err(|_| crate::error::ResourceError::SizeOverflow)?,
-                    side,
-                }
-            },
-            ChartRestriction::PolarCap { pole } => SyntheticChartVertex::Pole {
-                node: u32::try_from(site).map_err(|_| crate::error::ResourceError::SizeOverflow)?,
-                pole,
-                native_longitude_bits: coordinates.site_xy(site).x.to_bits(),
-            },
-        })
-    };
-    Ok(DirectedChartRestrictionUse {
-        restriction: restriction.use_.restriction,
-        start: synthetic_vertex(start_site)?,
-        end: synthetic_vertex(end_site)?,
-    })
-}
-
 pub(super) fn split_deviation_within(
     coordinates: &CdtCoordinates,
     start: CdtQuery,
@@ -909,11 +597,7 @@ fn validate_piece_endpoint(
                 ));
             }
         },
-        Some(
-            NodeProvenance::SourceSite
-            | NodeProvenance::ChartRestrictionSite
-            | NodeProvenance::InteriorRefinement { .. },
-        ) => {
+        Some(NodeProvenance::SourceSite | NodeProvenance::InteriorRefinement { .. }) => {
             let start = coordinates.site_query(start_site);
             let end = coordinates.site_query(end_site);
             if coordinates.orient([start, end, point])? != ExactSign::Zero {
@@ -990,15 +674,9 @@ impl ConstrainedMesh {
         &self,
         constraint: usize,
     ) -> Result<(usize, usize)> {
-        let source_count = self.source_constraints.len();
-        if let Some(source) = self.source_constraints.get(constraint) {
-            return Ok((source.start_site, source.end_site));
-        }
-        self.restrictions
-            .get(constraint.checked_sub(source_count).ok_or_else(|| {
-                GeometryErrorKind::triangulation("constraint ID is outside its root table")
-            })?)
-            .map(|restriction| (restriction.start_site, restriction.end_site))
+        self.source_constraints
+            .get(constraint)
+            .map(|source| (source.start_site, source.end_site))
             .ok_or_else(|| {
                 GeometryErrorKind::triangulation("constraint ID is outside its root table")
             })
@@ -1028,11 +706,7 @@ impl ConstrainedMesh {
         let one = exact::ExactRational::one();
         let constrained = self.constrained_pairs()?;
         let mut remaining = pieces;
-        let root_count = self
-            .source_constraints
-            .len()
-            .checked_add(self.restrictions.len())
-            .ok_or(crate::error::ResourceError::SizeOverflow)?;
+        let root_count = self.source_constraints.len();
         for constraint in 0..root_count {
             let count = remaining
                 .iter()
@@ -1047,16 +721,8 @@ impl ConstrainedMesh {
             let (pieces, rest) = remaining.split_at(count);
             remaining = rest;
             if pieces.is_empty() {
-                let label = if constraint < self.source_constraints.len() {
-                    format!("source constraint {constraint}")
-                } else {
-                    let restriction = constraint
-                        .checked_sub(self.source_constraints.len())
-                        .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                    format!("chart restriction {restriction}")
-                };
                 return Err(GeometryErrorKind::triangulation(format!(
-                    "{label} has no ordered boundary pieces"
+                    "source constraint {constraint} has no ordered boundary pieces"
                 )));
             }
             let (root_start, root_end) = self.constraint_sites(constraint)?;
@@ -1123,23 +789,58 @@ impl ConstrainedMesh {
     }
 
     pub(in crate::geometry::tessellation::delaunay) fn finish_plan(
+        self,
+        points: Vec<Point>,
+        force_xy: bool,
+    ) -> Result<ConstrainedMeshPlan> {
+        let inside = self.inside_faces();
+        self.finish_selected_plan(
+            points,
+            force_xy,
+            |face| inside.get(face.index()).copied().unwrap_or(false),
+            ConstraintCoverage::RegionBoundary,
+        )
+    }
+
+    /// Finish a mesh recovered from known open constraints, retaining every
+    /// live triangle. The source owner supplies face labels separately.
+    pub(in crate::geometry::tessellation::delaunay) fn finish_known_plan(
+        self,
+        points: Vec<Point>,
+        force_xy: bool,
+    ) -> Result<ConstrainedMeshPlan> {
+        self.finish_selected_plan(points, force_xy, |_| true, ConstraintCoverage::Embedded)
+    }
+
+    fn finish_selected_plan(
         mut self,
         points: Vec<Point>,
-        refinement: super::CdtRefinement,
         force_xy: bool,
+        in_region: impl Fn(FaceId) -> bool,
+        constraint_coverage: ConstraintCoverage,
     ) -> Result<ConstrainedMeshPlan> {
         let constraint_pieces = self.constraint_pieces.take_ordered(
             &self.source_constraints,
-            &self.restrictions,
-            &self.source_rings,
+            self.source_rings.as_deref(),
             &self.coordinates,
         )?;
         self.validate_constraint_chains(&points, &constraint_pieces)?;
-        let inside = self.inside_faces();
+        let constraint_pieces = constraint_pieces
+            .into_iter()
+            .map(|piece| SourcePiece {
+                source: piece.constraint,
+                start_site: piece.start_site,
+                end_site: piece.end_site,
+                lo: piece.lo,
+                hi: piece.hi,
+            })
+            .collect::<Vec<_>>();
         let face_slot_count = self.mesh.triangle_count();
         let mut selected = Vec::with_capacity(self.mesh.triangle_count());
-        for (face, &kept) in self.mesh.face_ids().zip(&inside) {
-            if kept && self.mesh.alive(face) {
+        // Output triangles and their twin-side certificates use the same selection.
+        let includes = |face| self.mesh.alive(face) && in_region(face);
+        for face in self.mesh.face_ids() {
+            if includes(face) {
                 selected.push((face, self.mesh.triangle(face)));
             }
         }
@@ -1149,9 +850,6 @@ impl ConstrainedMesh {
         );
         let mut faces = Vec::with_capacity(canonical.len());
         let mut face_uses = Vec::with_capacity(canonical.len());
-        let mut source_pieces = Vec::with_capacity(self.source_constraints.len());
-        let mut source_uses = Vec::with_capacity(self.source_constraints.len());
-        let mut restriction_pieces = Vec::with_capacity(self.restrictions.len());
         let mut piece_by_edge =
             crate::collections::try_hash_map_with_capacity(constraint_pieces.len())?;
         for (piece_index, piece) in constraint_pieces.iter().enumerate() {
@@ -1163,45 +861,7 @@ impl ConstrainedMesh {
                     "two constraint roots claim one mesh edge",
                 ));
             }
-            if piece.constraint < self.source_constraints.len() {
-                source_pieces.push(SourcePiece {
-                    source: piece.constraint,
-                    start_site: piece.start_site,
-                    end_site: piece.end_site,
-                    lo: piece.lo.clone(),
-                    hi: piece.hi.clone(),
-                });
-            } else {
-                let restriction_id = piece
-                    .constraint
-                    .checked_sub(self.source_constraints.len())
-                    .ok_or_else(|| {
-                        GeometryErrorKind::triangulation(
-                            "constraint piece has an invalid restriction root",
-                        )
-                    })?;
-                let restriction = self.restrictions.get(restriction_id).ok_or_else(|| {
-                    GeometryErrorKind::triangulation(
-                        "constraint piece references a missing chart restriction",
-                    )
-                })?;
-                restriction_pieces.push(RestrictionPiece {
-                    restriction: restriction_id,
-                    owner: restriction.owner,
-                    start_site: piece.start_site,
-                    end_site: piece.end_site,
-                    start: piece.lo.clone(),
-                    end: piece.hi.clone(),
-                    use_: restriction_use_for_piece(
-                        restriction,
-                        piece.start_site,
-                        piece.end_site,
-                        &self.coordinates,
-                    )?,
-                });
-            }
         }
-        let source_piece_count = source_pieces.len();
         for canonical_face in canonical {
             let (live_face, selected_sites) =
                 *selected.get(canonical_face.selected_face).ok_or_else(|| {
@@ -1249,59 +909,14 @@ impl ConstrainedMesh {
                 }
                 let twin_index = self.mesh.twin(halfedge);
                 let twin = (twin_index != EMPTY).then(|| HalfedgeId::from_index(twin_index));
-                let twin_selected = twin.is_some_and(|twin| {
-                    self.mesh.alive(twin.face())
-                        && inside.get(twin.face().index()).copied().unwrap_or(false)
-                });
+                let twin_selected = twin.is_some_and(|twin| includes(twin.face()));
                 let constrained = self.is_constrained(halfedge);
                 let constraint_piece_index =
                     piece_by_edge.get(&ordered(start_site, end_site)).copied();
-                let boundary = if let Some(piece_index) = constraint_piece_index {
-                    let piece = constraint_pieces.get(piece_index).ok_or_else(|| {
-                        GeometryErrorKind::triangulation(
-                            "live constrained side references a missing root piece",
-                        )
-                    })?;
-                    if piece.constraint < self.source_constraints.len() {
-                        let source = piece.constraint;
-                        let forward = (piece.start_site, piece.end_site) == (start_site, end_site);
-                        let owner =
-                            source_ring_owner(source, &self.source_rings).ok_or_else(|| {
-                                GeometryErrorKind::triangulation(
-                                    "source piece has no polygon-ring owner",
-                                )
-                            })?;
-                        let (start, end) = if forward {
-                            (piece.lo.clone(), piece.hi.clone())
-                        } else {
-                            (piece.hi.clone(), piece.lo.clone())
-                        };
-                        let source_use_index = source_uses.len();
-                        source_uses.push(CdtSourceUse {
-                            source,
-                            owner,
-                            start,
-                            end,
-                            forward,
-                        });
-                        Some(CdtSideBoundaryUse::Source(source_use_index))
-                    } else {
-                        let restriction_piece = piece_index
-                            .checked_sub(source_piece_count)
-                            .filter(|&index| index < restriction_pieces.len())
-                            .ok_or_else(|| {
-                                GeometryErrorKind::triangulation(
-                                    "restricted side has no prepared directed use",
-                                )
-                            })?;
-                        Some(CdtSideBoundaryUse::Restriction(restriction_piece))
-                    }
-                } else {
-                    None
-                };
+                let boundary = constraint_piece_index;
                 if constrained != boundary.is_some() {
                     return Err(GeometryErrorKind::triangulation(
-                        "live constrained side has no matching source or chart-restriction use",
+                        "live constrained side has no matching source piece",
                     ));
                 }
                 sides.push(CdtSideUse {
@@ -1325,17 +940,13 @@ impl ConstrainedMesh {
             vertices: points,
             faces,
             face_uses,
+            constraint_coverage,
             coordinates: self.coordinates,
             face_slot_count,
             provenance: self.provenance,
             source_constraints: self.source_constraints,
-            source_uses,
-            restrictions: self.restrictions,
-            source_rings: self.source_rings,
-            constraint_pieces: source_pieces,
-            restriction_pieces,
+            constraint_pieces,
             split_certificates: self.split_certificates,
-            refinement,
             force_xy,
         })
     }

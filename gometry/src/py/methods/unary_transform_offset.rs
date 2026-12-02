@@ -1,31 +1,59 @@
 use crate::dispatch::{MetricOp, kernels};
-use crate::geometry::DEFAULT_MITER_LIMIT;
+use crate::py::errors;
 use crate::py::errors::{
     GeometryError, note_array_geometry_type_got, note_scalar_geometry_type_got,
 };
 use crate::py::list_array::ListArray;
 use crate::py::methods::unary_transform_methods::{
-    Bound, BufferCapStyle, BufferJoinStyle, BufferSide, DefaultedF64Input, DefaultedI64Input,
-    DistanceUnit, F64Param, GridOrigin, NavigationPath, PyAny, PyGeometry, PyGeometryArray,
-    PyResult, Python, QUADRANT_SEGMENTS_DEFAULT_I64, SimplifyMethod, SmoothMethod, parse_grid_size,
-    pymethods, validate_buffer_miter_limit, validate_densify_fraction, validate_max_segment_length,
-    validate_quadrant_segments, validate_smooth_iterations,
+    Bound, BufferCapStyle, BufferJoinStyle, BufferSide, DefaultedF64Input, DistanceUnit, F64Param,
+    GridOrigin, NavigationPath, PyAny, PyGeometry, PyGeometryArray, PyResult, Python,
+    SimplifyMethod, SmoothMethod, parse_snap_grid, pymethods, validate_buffer_miter_limit,
+    validate_densify_fraction, validate_max_segment_length,
 };
+use crate::geometry::{DEFAULT_MITER_LIMIT, OffsetMode};
+use crate::py::metric::parse_metric;
 
-fn validate_segmentize_units(
-    fraction: bool,
-    path: Option<NavigationPath>,
-    unit: Option<DistanceUnit>,
-) -> PyResult<()> {
-    if path.is_some() && unit.is_some() {
-        return Err(GeometryError::new_err(
-            "segmentize does not accept unit when path is set; route distances are meters",
+fn parse_constructive_tolerance(
+    value: Option<&Bound<'_, PyAny>>,
+    operation: &'static str,
+) -> PyResult<Option<f64>> {
+    let tolerance = if let Some(value) = value {
+        Some(crate::f64_scalar_named("tolerance", value)?.ok_or_else(|| {
+            errors::parameter_error(
+                format!("{operation} tolerance must be a scalar"),
+                "tolerance",
+            )
+        })?)
+    } else {
+        None
+    };
+    if let Some(value) = tolerance
+        && (!value.is_finite() || value < 0.0)
+    {
+        return Err(errors::float_parameter_error(
+            format!("{operation} tolerance must be finite and non-negative"),
+            "tolerance",
+            value,
         ));
     }
+    Ok(tolerance)
+}
+
+fn validate_segmentize_options(
+    fraction: bool,
+    path: Option<NavigationPath>,
+    selection: crate::crs::MetricSelection,
+    unit: Option<DistanceUnit>,
+) -> PyResult<()> {
     if fraction && unit.is_some() {
         return Err(GeometryError::new_err(
             "segmentize fraction= subdivides by a share of each segment and has no unit; \
              pass max_length= to use unit=",
+        ));
+    }
+    if path.is_some() && selection == crate::crs::MetricSelection::Cartesian {
+        return Err(GeometryError::new_err(
+            "explicit routes require a physical metric",
         ));
     }
     Ok(())
@@ -35,8 +63,8 @@ fn validate_segmentize_units(
 impl PyGeometry {
     #[doc = doc_buffer!(scalar)]
     #[pyo3(
-        signature = (distance, *, cap_style = BufferCapStyle::Round, join_style = BufferJoinStyle::Round, quadrant_segments = QUADRANT_SEGMENTS_DEFAULT_I64, miter_limit = DEFAULT_MITER_LIMIT, side = BufferSide::Both, unit = None),
-        text_signature = "($self, distance, *, cap_style='round', join_style='round', quadrant_segments=8, miter_limit=5.0, side='both', unit=None)"
+        signature = (distance, *, cap_style = BufferCapStyle::Round, join_style = BufferJoinStyle::Round, tolerance = None, miter_limit = DEFAULT_MITER_LIMIT, side = BufferSide::Both, metric = None, unit = None),
+        text_signature = "($self, distance, *, cap_style='round', join_style='round', tolerance=None, miter_limit=5.0, side='both', metric=None, unit=None)"
     )]
     pub fn buffer(
         &self,
@@ -44,22 +72,22 @@ impl PyGeometry {
         distance: &Bound<'_, PyAny>,
         cap_style: BufferCapStyle,
         join_style: BufferJoinStyle,
-        #[pyo3(from_py_with = crate::strict_i64)] quadrant_segments: i64,
+        tolerance: Option<&Bound<'_, PyAny>>,
         miter_limit: f64,
         side: BufferSide,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<crate::Typed> {
         let distance = F64Param::parse_raw(distance, "distance", unary_len!(scalar))?;
         distance.ensure_finite("distance")?;
-        let quadrant_segments = validate_quadrant_segments(quadrant_segments)?;
+        let tolerance = parse_constructive_tolerance(tolerance, "buffer")?;
         let miter_limit = validate_buffer_miter_limit(miter_limit)?;
-        unary_spine_shapes!(
-            scalar,
+        crate::dispatch::unary_scalar_shape_with_metric(
             py,
             self,
             crate::dispatch::Operation::Metric(MetricOp::Buffer),
             unit,
-            default,
+            parse_metric(metric)?,
             move |data, ctx| {
                 kernels::unary_buffer(
                     data,
@@ -67,58 +95,60 @@ impl PyGeometry {
                     &distance,
                     cap_style,
                     join_style,
-                    quadrant_segments,
+                    tolerance,
                     miter_limit,
                     side,
                 )
-            }
+            },
         )
         .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 
     #[doc = doc_offset_curve!(scalar)]
     #[pyo3(
-        signature = (distance, *, join_style = BufferJoinStyle::Round, quadrant_segments = QUADRANT_SEGMENTS_DEFAULT_I64, miter_limit = DEFAULT_MITER_LIMIT, unit = None),
-        text_signature = "($self, distance, *, join_style='round', quadrant_segments=8, miter_limit=5.0, unit=None)"
+        signature = (distance, *, join_style = BufferJoinStyle::Round, tolerance = None, miter_limit = DEFAULT_MITER_LIMIT, mode = OffsetMode::Clean, metric = None, unit = None),
+        text_signature = "($self, distance, *, join_style='round', tolerance=None, miter_limit=5.0, mode='clean', metric=None, unit=None)"
     )]
     pub fn offset_curve(
         &self,
         py: Python<'_>,
         distance: &Bound<'_, PyAny>,
         join_style: BufferJoinStyle,
-        #[pyo3(from_py_with = crate::strict_i64)] quadrant_segments: i64,
+        tolerance: Option<&Bound<'_, PyAny>>,
         miter_limit: f64,
+        mode: OffsetMode,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<crate::Typed> {
         let distance = F64Param::parse_raw(distance, "distance", unary_len!(scalar))?;
         distance.ensure_finite("distance")?;
-        let quadrant_segments = validate_quadrant_segments(quadrant_segments)?;
+        let tolerance = parse_constructive_tolerance(tolerance, "offset_curve")?;
         let miter_limit = validate_buffer_miter_limit(miter_limit)?;
-        unary_spine_shapes!(
-            scalar,
+        crate::dispatch::unary_scalar_shape_with_metric(
             py,
             self,
             crate::dispatch::Operation::Metric(MetricOp::OffsetCurve),
             unit,
-            default,
+            parse_metric(metric)?,
             move |data, ctx| {
                 kernels::unary_offset_curve(
                     data,
                     ctx,
                     &distance,
                     join_style,
-                    quadrant_segments,
+                    tolerance,
                     miter_limit,
+                    mode,
                 )
-            }
+            },
         )
         .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 
     #[doc = doc_simplify!(scalar)]
     #[pyo3(
-        signature = (tolerance, *, method = SimplifyMethod::Vw, preserve_topology = true, unit = None),
-        text_signature = "($self, tolerance, *, method='vw', preserve_topology=True, unit=None)"
+        signature = (tolerance, *, method = SimplifyMethod::Vw, preserve_topology = true, metric = None, unit = None),
+        text_signature = "($self, tolerance, *, method='vw', preserve_topology=True, metric=None, unit=None)"
     )]
     pub fn simplify(
         &self,
@@ -126,42 +156,36 @@ impl PyGeometry {
         tolerance: &Bound<'_, PyAny>,
         method: SimplifyMethod,
         preserve_topology: bool,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<crate::DistanceUnit>,
     ) -> PyResult<crate::Typed> {
         let tolerance = F64Param::parse_raw(tolerance, "tolerance", unary_len!(scalar))?;
         tolerance.require_non_negative("tolerance")?;
-        unary_spine_shapes!(
-            scalar,
+        crate::dispatch::unary_scalar_shape_with_metric(
             py,
             self,
             crate::dispatch::Operation::Metric(MetricOp::Simplify),
             unit,
-            default,
+            parse_metric(metric)?,
             move |data, ctx| {
                 kernels::unary_simplify(data, ctx, &tolerance, method, preserve_topology)
-            }
+            },
         )
     }
 
     #[doc = doc_smooth!(scalar)]
     #[pyo3(
-        signature = (*, iterations = DefaultedI64Input::Default(2), method = SmoothMethod::Chaikin, keep_endpoints = true),
-        text_signature = "($self, *, iterations=2, method='chaikin', keep_endpoints=True)"
+        signature = (*, tolerance = None, method = SmoothMethod::Chaikin, keep_endpoints = true),
+        text_signature = "($self, *, tolerance=None, method='chaikin', keep_endpoints=True)"
     )]
     pub fn smooth(
         &self,
         py: Python<'_>,
-        iterations: DefaultedI64Input,
+        tolerance: Option<&Bound<'_, PyAny>>,
         method: SmoothMethod,
         keep_endpoints: bool,
     ) -> PyResult<crate::Typed> {
-        if method == SmoothMethod::CatmullRom && !keep_endpoints {
-            return Err(crate::GeometryError::new_err(
-                "keep_endpoints=False is invalid with method='catmull_rom': Catmull-Rom always interpolates its endpoints",
-            ));
-        }
-        let iterations = iterations.resolve(py, "iterations", unary_len!(scalar))?;
-        iterations.try_validate(|value| validate_smooth_iterations(value).map(|_| ()))?;
+        let tolerance = parse_constructive_tolerance(tolerance, "smooth")?;
         unary_spine_shapes!(
             scalar,
             py,
@@ -170,7 +194,7 @@ impl PyGeometry {
             None,
             default,
             move |data, ctx| {
-                kernels::unary_smooth(data, ctx, &iterations, method, keep_endpoints)
+                kernels::unary_smooth(data, ctx, tolerance, method, keep_endpoints)
             }
         )
     }
@@ -187,45 +211,45 @@ impl PyGeometry {
         origin: GridOrigin,
         repair: bool,
     ) -> PyResult<crate::Typed> {
-        let grid_size = parse_grid_size(grid_size)?;
-        let origin = origin.as_pair();
+        let grid = parse_snap_grid(grid_size, origin)?;
         let op = if repair {
             crate::dispatch::Operation::Repair
         } else {
             crate::dispatch::Operation::SnapToGrid
         };
         unary_spine_shapes!(scalar, py, self, op, None, default, move |data, ctx| {
-            kernels::unary_snap_to_grid(data, ctx, grid_size, origin, repair)
+            kernels::unary_snap_to_grid(data, ctx, grid, repair)
         })
     }
 
     #[doc = doc_remove_repeated_points!(scalar)]
     #[pyo3(
-        signature = (*, tolerance = DefaultedF64Input::Default(0.0)),
-        text_signature = "($self, *, tolerance=0.0)"
+        signature = (*, tolerance = DefaultedF64Input::Default(0.0), metric = None, unit = None),
+        text_signature = "($self, *, tolerance=0.0, metric=None, unit=None)"
     )]
     pub fn remove_repeated_points(
         &self,
         py: Python<'_>,
         tolerance: DefaultedF64Input,
+        metric: Option<&Bound<'_, PyAny>>,
+        unit: Option<DistanceUnit>,
     ) -> PyResult<crate::Typed> {
         let tolerance = tolerance.resolve_raw(py, "tolerance", unary_len!(scalar))?;
         tolerance.require_non_negative("tolerance")?;
-        unary_spine_shapes!(
-            scalar,
+        crate::dispatch::unary_scalar_shape_with_metric(
             py,
             self,
-            crate::dispatch::Operation::RemoveRepeatedPoints,
-            None,
-            default,
-            move |data, ctx| { kernels::unary_remove_repeated_points(data, ctx, &tolerance) }
+            crate::dispatch::Operation::Metric(MetricOp::RemoveRepeatedPoints),
+            unit,
+            parse_metric(metric)?,
+            move |data, ctx| kernels::unary_remove_repeated_points(data, ctx, &tolerance),
         )
     }
 
     #[doc = doc_segmentize!(scalar)]
     #[pyo3(
-        signature = (max_length = None, /, *, fraction = None, path = None, unit = None),
-        text_signature = "($self, max_length=None, /, *, fraction=None, path=None, unit=None)"
+        signature = (max_length = None, /, *, fraction = None, path = None, metric = None, unit = None),
+        text_signature = "($self, max_length=None, /, *, fraction=None, path=None, metric=None, unit=None)"
     )]
     pub fn segmentize(
         &self,
@@ -233,34 +257,34 @@ impl PyGeometry {
         max_length: Option<&Bound<'_, PyAny>>,
         fraction: Option<&Bound<'_, PyAny>>,
         path: Option<NavigationPath>,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<crate::Typed> {
-        validate_segmentize_units(fraction.is_some(), path, unit)?;
+        let selection = parse_metric(metric)?;
+        validate_segmentize_options(fraction.is_some(), path, selection, unit)?;
         match (max_length, fraction) {
             (Some(max_length), None) => {
                 let max_length = F64Param::parse(max_length, "max_length", unary_len!(scalar))?;
                 max_length.try_validate(|value| validate_max_segment_length(value).map(|_| ()))?;
-                unary_spine_shapes!(
-                    scalar,
+                crate::dispatch::unary_scalar_shape_with_metric(
                     py,
                     self,
                     crate::dispatch::Operation::Metric(MetricOp::Segmentize),
                     unit,
-                    default,
-                    move |data, ctx| { kernels::unary_segmentize(data, ctx, &max_length, path) }
+                    selection,
+                    move |data, ctx| kernels::unary_segmentize(data, ctx, &max_length, path),
                 )
             },
             (None, Some(fraction)) => {
                 let fraction = F64Param::parse_raw(fraction, "fraction", unary_len!(scalar))?;
                 fraction.try_validate(|value| validate_densify_fraction(value).map(|_| ()))?;
-                unary_spine_shapes!(
-                    scalar,
+                crate::dispatch::unary_scalar_shape_with_metric(
                     py,
                     self,
                     crate::dispatch::Operation::Metric(MetricOp::Segmentize),
                     None,
-                    default,
-                    move |data, ctx| { kernels::unary_densify(data, ctx, &fraction, path) }
+                    selection,
+                    move |data, ctx| kernels::unary_densify(data, ctx, &fraction, path),
                 )
             },
             _ => Err(GeometryError::new_err(
@@ -276,6 +300,7 @@ impl PyGeometry {
         py: Python<'_>,
         #[pyo3(from_py_with = crate::strict_i64)] max_vertices: i64,
     ) -> PyResult<PyGeometryArray> {
+        self.reject_curves("subdivide")?;
         self.subdivide_parts(py, max_vertices)
     }
 }
@@ -284,8 +309,8 @@ impl PyGeometry {
 impl PyGeometryArray {
     #[doc = doc_buffer!(array)]
     #[pyo3(
-        signature = (distance, *, cap_style = BufferCapStyle::Round, join_style = BufferJoinStyle::Round, quadrant_segments = QUADRANT_SEGMENTS_DEFAULT_I64, miter_limit = DEFAULT_MITER_LIMIT, side = BufferSide::Both, unit = None),
-        text_signature = "($self, distance, *, cap_style='round', join_style='round', quadrant_segments=8, miter_limit=5.0, side='both', unit=None)"
+        signature = (distance, *, cap_style = BufferCapStyle::Round, join_style = BufferJoinStyle::Round, tolerance = None, miter_limit = DEFAULT_MITER_LIMIT, side = BufferSide::Both, metric = None, unit = None),
+        text_signature = "($self, distance, *, cap_style='round', join_style='round', tolerance=None, miter_limit=5.0, side='both', metric=None, unit=None)"
     )]
     pub fn buffer(
         &self,
@@ -293,17 +318,19 @@ impl PyGeometryArray {
         distance: &Bound<'_, PyAny>,
         cap_style: BufferCapStyle,
         join_style: BufferJoinStyle,
-        #[pyo3(from_py_with = crate::strict_i64)] quadrant_segments: i64,
+        tolerance: Option<&Bound<'_, PyAny>>,
         miter_limit: f64,
         side: BufferSide,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Self> {
         let distance = F64Param::parse_raw(distance, "distance", unary_len!(array, self))?;
         distance.ensure_finite("distance")?;
-        let quadrant_segments = validate_quadrant_segments(quadrant_segments)?;
+        let tolerance = parse_constructive_tolerance(tolerance, "buffer")?;
+        let selection = parse_metric(metric)?;
         let miter_limit = validate_buffer_miter_limit(miter_limit)?;
         if let Some(result) = self
-            .buffer_points_unary_packed(py, &distance, quadrant_segments, side, unit)
+            .buffer_points_unary_packed(py, &distance, tolerance, side, selection, unit)
             .map_err(|err| note_array_geometry_type_got(err, self))?
         {
             return Ok(result);
@@ -313,7 +340,8 @@ impl PyGeometryArray {
             self,
             crate::dispatch::Operation::Metric(MetricOp::Buffer),
             unit,
-            "quadrant_segments",
+            selection,
+            "tolerance",
             move |data, ctx, budget| {
                 kernels::unary_buffer_budgeted(
                     data,
@@ -321,7 +349,7 @@ impl PyGeometryArray {
                     &distance,
                     cap_style,
                     join_style,
-                    quadrant_segments,
+                    tolerance,
                     miter_limit,
                     side,
                     budget,
@@ -333,36 +361,40 @@ impl PyGeometryArray {
 
     #[doc = doc_offset_curve!(array)]
     #[pyo3(
-        signature = (distance, *, join_style = BufferJoinStyle::Round, quadrant_segments = QUADRANT_SEGMENTS_DEFAULT_I64, miter_limit = DEFAULT_MITER_LIMIT, unit = None),
-        text_signature = "($self, distance, *, join_style='round', quadrant_segments=8, miter_limit=5.0, unit=None)"
+        signature = (distance, *, join_style = BufferJoinStyle::Round, tolerance = None, miter_limit = DEFAULT_MITER_LIMIT, mode = OffsetMode::Clean, metric = None, unit = None),
+        text_signature = "($self, distance, *, join_style='round', tolerance=None, miter_limit=5.0, mode='clean', metric=None, unit=None)"
     )]
     pub fn offset_curve(
         &self,
         py: Python<'_>,
         distance: &Bound<'_, PyAny>,
         join_style: BufferJoinStyle,
-        #[pyo3(from_py_with = crate::strict_i64)] quadrant_segments: i64,
+        tolerance: Option<&Bound<'_, PyAny>>,
         miter_limit: f64,
+        mode: OffsetMode,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Self> {
         let distance = F64Param::parse_raw(distance, "distance", unary_len!(array, self))?;
         distance.ensure_finite("distance")?;
-        let quadrant_segments = validate_quadrant_segments(quadrant_segments)?;
+        let tolerance = parse_constructive_tolerance(tolerance, "offset_curve")?;
         let miter_limit = validate_buffer_miter_limit(miter_limit)?;
         crate::dispatch::unary_array_shapes_budgeted(
             py,
             self,
             crate::dispatch::Operation::Metric(MetricOp::OffsetCurve),
             unit,
-            "quadrant_segments",
+            parse_metric(metric)?,
+            "tolerance",
             move |data, ctx, budget| {
                 kernels::unary_offset_curve_budgeted(
                     data,
                     ctx,
                     &distance,
                     join_style,
-                    quadrant_segments,
+                    tolerance,
                     miter_limit,
+                    mode,
                     budget,
                 )
             },
@@ -372,8 +404,8 @@ impl PyGeometryArray {
 
     #[doc = doc_simplify!(array)]
     #[pyo3(
-        signature = (tolerance, *, method = SimplifyMethod::Vw, preserve_topology = true, unit = None),
-        text_signature = "($self, tolerance, *, method='vw', preserve_topology=True, unit=None)"
+        signature = (tolerance, *, method = SimplifyMethod::Vw, preserve_topology = true, metric = None, unit = None),
+        text_signature = "($self, tolerance, *, method='vw', preserve_topology=True, metric=None, unit=None)"
     )]
     pub fn simplify(
         &self,
@@ -381,61 +413,50 @@ impl PyGeometryArray {
         tolerance: &Bound<'_, PyAny>,
         method: SimplifyMethod,
         preserve_topology: bool,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<crate::DistanceUnit>,
     ) -> PyResult<Self> {
         let tolerance = F64Param::parse_raw(tolerance, "tolerance", unary_len!(array, self))?;
         tolerance.require_non_negative("tolerance")?;
-        unary_spine_shapes_extras!(
-            array,
+        crate::dispatch::unary_array_shapes_with_metric(
             py,
             self,
             crate::dispatch::Operation::Metric(MetricOp::Simplify),
             unit,
-            crate::dispatch::PackedUnary::Simplify {
+            parse_metric(metric)?,
+            Some(&crate::dispatch::PackedUnary::Simplify {
                 tolerance: tolerance.clone(),
                 method,
                 preserve_topology,
-            },
+            }),
             move |data, ctx| {
                 kernels::unary_simplify(data, ctx, &tolerance, method, preserve_topology)
-            }
+            },
         )
     }
 
     #[doc = doc_smooth!(array)]
     #[pyo3(
-        signature = (*, iterations = DefaultedI64Input::Default(2), method = SmoothMethod::Chaikin, keep_endpoints = true),
-        text_signature = "($self, *, iterations=2, method='chaikin', keep_endpoints=True)"
+        signature = (*, tolerance = None, method = SmoothMethod::Chaikin, keep_endpoints = true),
+        text_signature = "($self, *, tolerance=None, method='chaikin', keep_endpoints=True)"
     )]
     pub fn smooth(
         &self,
         py: Python<'_>,
-        iterations: DefaultedI64Input,
+        tolerance: Option<&Bound<'_, PyAny>>,
         method: SmoothMethod,
         keep_endpoints: bool,
     ) -> PyResult<Self> {
-        if method == SmoothMethod::CatmullRom && !keep_endpoints {
-            return Err(crate::GeometryError::new_err(
-                "keep_endpoints=False is invalid with method='catmull_rom': Catmull-Rom always interpolates its endpoints",
-            ));
-        }
-        let iterations = iterations.resolve(py, "iterations", unary_len!(array, self))?;
-        iterations.try_validate(|value| validate_smooth_iterations(value).map(|_| ()))?;
+        let tolerance = parse_constructive_tolerance(tolerance, "smooth")?;
         crate::dispatch::unary_array_shapes_budgeted(
             py,
             self,
             crate::dispatch::Operation::Smooth,
             None,
-            "iterations",
+            crate::crs::MetricSelection::Default,
+            "tolerance",
             move |data, ctx, budget| {
-                kernels::unary_smooth_budgeted(
-                    data,
-                    ctx,
-                    &iterations,
-                    method,
-                    keep_endpoints,
-                    budget,
-                )
+                kernels::unary_smooth_budgeted(data, ctx, tolerance, method, keep_endpoints, budget)
             },
         )
     }
@@ -452,8 +473,7 @@ impl PyGeometryArray {
         origin: GridOrigin,
         repair: bool,
     ) -> PyResult<Self> {
-        let grid_size = parse_grid_size(grid_size)?;
-        let origin = origin.as_pair();
+        let grid = parse_snap_grid(grid_size, origin)?;
         let op = if repair {
             crate::dispatch::Operation::Repair
         } else {
@@ -465,44 +485,42 @@ impl PyGeometryArray {
             self,
             op,
             None,
-            crate::dispatch::PackedUnary::SnapToGrid {
-                size: grid_size,
-                origin,
-                repair,
-            },
-            move |data, ctx| { kernels::unary_snap_to_grid(data, ctx, grid_size, origin, repair) }
+            crate::dispatch::PackedUnary::SnapToGrid(grid),
+            move |data, ctx| { kernels::unary_snap_to_grid(data, ctx, grid, repair) }
         )
     }
 
     #[doc = doc_remove_repeated_points!(array)]
     #[pyo3(
-        signature = (*, tolerance = DefaultedF64Input::Default(0.0)),
-        text_signature = "($self, *, tolerance=0.0)"
+        signature = (*, tolerance = DefaultedF64Input::Default(0.0), metric = None, unit = None),
+        text_signature = "($self, *, tolerance=0.0, metric=None, unit=None)"
     )]
     pub fn remove_repeated_points(
         &self,
         py: Python<'_>,
         tolerance: DefaultedF64Input,
+        metric: Option<&Bound<'_, PyAny>>,
+        unit: Option<DistanceUnit>,
     ) -> PyResult<Self> {
         let tolerance = tolerance.resolve_raw(py, "tolerance", unary_len!(array, self))?;
         tolerance.require_non_negative("tolerance")?;
-        unary_spine_shapes_extras!(
-            array,
+        crate::dispatch::unary_array_shapes_with_metric(
             py,
             self,
-            crate::dispatch::Operation::RemoveRepeatedPoints,
-            None,
-            crate::dispatch::PackedUnary::RemoveRepeatedPoints {
+            crate::dispatch::Operation::Metric(MetricOp::RemoveRepeatedPoints),
+            unit,
+            parse_metric(metric)?,
+            Some(&crate::dispatch::PackedUnary::RemoveRepeatedPoints {
                 tolerance: tolerance.clone(),
-            },
-            move |data, ctx| { kernels::unary_remove_repeated_points(data, ctx, &tolerance) }
+            }),
+            move |data, ctx| kernels::unary_remove_repeated_points(data, ctx, &tolerance),
         )
     }
 
     #[doc = doc_segmentize!(array)]
     #[pyo3(
-        signature = (max_length = None, /, *, fraction = None, path = None, unit = None),
-        text_signature = "($self, max_length=None, /, *, fraction=None, path=None, unit=None)"
+        signature = (max_length = None, /, *, fraction = None, path = None, metric = None, unit = None),
+        text_signature = "($self, max_length=None, /, *, fraction=None, path=None, metric=None, unit=None)"
     )]
     pub fn segmentize(
         &self,
@@ -510,41 +528,43 @@ impl PyGeometryArray {
         max_length: Option<&Bound<'_, PyAny>>,
         fraction: Option<&Bound<'_, PyAny>>,
         path: Option<NavigationPath>,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Self> {
-        validate_segmentize_units(fraction.is_some(), path, unit)?;
+        let selection = parse_metric(metric)?;
+        validate_segmentize_options(fraction.is_some(), path, selection, unit)?;
         match (max_length, fraction) {
             (Some(max_length), None) => {
                 let max_length =
                     F64Param::parse(max_length, "max_length", unary_len!(array, self))?;
                 max_length.try_validate(|value| validate_max_segment_length(value).map(|_| ()))?;
-                unary_spine_shapes_extras!(
-                    array,
+                crate::dispatch::unary_array_shapes_with_metric(
                     py,
                     self,
                     crate::dispatch::Operation::Metric(MetricOp::Segmentize),
                     unit,
-                    crate::dispatch::PackedUnary::Segmentize {
+                    selection,
+                    Some(&crate::dispatch::PackedUnary::Segmentize {
                         max_segment_length: max_length.clone(),
                         path,
-                    },
-                    move |data, ctx| kernels::unary_segmentize(data, ctx, &max_length, path)
+                    }),
+                    move |data, ctx| kernels::unary_segmentize(data, ctx, &max_length, path),
                 )
             },
             (None, Some(fraction)) => {
                 let fraction = F64Param::parse_raw(fraction, "fraction", unary_len!(array, self))?;
                 fraction.try_validate(|value| validate_densify_fraction(value).map(|_| ()))?;
-                unary_spine_shapes_extras!(
-                    array,
+                crate::dispatch::unary_array_shapes_with_metric(
                     py,
                     self,
                     crate::dispatch::Operation::Metric(MetricOp::Segmentize),
                     None,
-                    crate::dispatch::PackedUnary::Densify {
+                    selection,
+                    Some(&crate::dispatch::PackedUnary::Densify {
                         fraction: fraction.clone(),
                         path,
-                    },
-                    move |data, ctx| kernels::unary_densify(data, ctx, &fraction, path)
+                    }),
+                    move |data, ctx| kernels::unary_densify(data, ctx, &fraction, path),
                 )
             },
             _ => Err(GeometryError::new_err(
@@ -560,6 +580,7 @@ impl PyGeometryArray {
         py: Python<'_>,
         #[pyo3(from_py_with = crate::strict_i64)] max_vertices: i64,
     ) -> PyResult<ListArray> {
+        self.reject_curves("subdivide")?;
         self.subdivide_rows(py, max_vertices)
     }
 }

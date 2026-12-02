@@ -9,12 +9,13 @@
 use thiserror::Error;
 
 use crate::geographic::lonlat as geographic;
+use crate::geometry::Shape;
 
 /// Default cell-output budget for covering factories when `max_cells` is
 /// omitted. Secure-by-default against runaway coverings of untrusted boxes;
 /// callers pass a larger value or `max_cells=None` (unlimited) for deliberate
 /// large work. H3 traversal methods use the same default and escape hatch.
-pub(crate) const GRID_MAX_CELLS: i64 = 1_000_000;
+pub(crate) const GRID_MAX_CELLS: usize = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error(
@@ -53,14 +54,14 @@ pub(crate) const fn ensure_cover_budget(
     }
 }
 
-pub(crate) mod affine_source;
 pub(crate) mod cell;
 pub(crate) mod cell_set;
 pub(crate) mod coverer;
 pub(crate) mod geohash;
+pub(crate) mod h3_boundary;
 pub(crate) mod h3_coverer;
 pub(crate) mod s2;
-pub(in crate::grid) mod spatial_index;
+pub(crate) mod source_query;
 pub(crate) mod spherical_arc;
 pub(crate) mod tile;
 
@@ -85,6 +86,14 @@ pub(crate) fn canonical_lonlat(lon: f64, lat: f64) -> (f64, f64) {
         lon = -180.0;
     }
     (lon, lat)
+}
+
+/// Normalize the accepted latitude sliver for grid-topology consumers.
+///
+/// Longitude spellings remain untouched so Planar sources retain their literal
+/// sheets until a point or cell owner requires a physical representative.
+pub(crate) fn normalize_grid_source(shape: &Shape) -> Shape {
+    geographic::normalize_accepted_geographic_latitudes(shape)
 }
 
 /// One-step toroidal wrap of `value` into `0..cells` for grid neighbour math.

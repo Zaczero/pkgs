@@ -24,38 +24,59 @@ fn sliced_list_snapshot_rebases_offsets_and_projects_child() {
         parent_buffers.as_ptr(),
         child_ptrs.as_mut_ptr(),
     );
-    with_stack_layout(&mut parent, ArrowFormat::List, 1, |layout| {
-        let slots = snapshot_native_buffers(layout).unwrap();
-        let OwnedBuffer::Bytes(bitmap) = slots.get(0).unwrap() else {
-            panic!("expected copied validity byte");
-        };
-        assert_eq!(bitmap.as_slice(), &validity[1..2]);
-        let OwnedBuffer::Bytes(local_offsets) = slots.get(1).unwrap() else {
-            panic!("expected copied list offsets");
-        };
-        assert_eq!(local_offsets.len(), 2 * std::mem::size_of::<i32>());
-        let (offsets, remainder) = local_offsets.as_slice().as_chunks::<4>();
-        assert!(remainder.is_empty());
-        assert_eq!(
-            offsets
-                .iter()
-                .map(|bytes| i32::from_le_bytes(*bytes))
-                .collect::<Vec<_>>(),
-            vec![0, 6]
-        );
-        assert_eq!(layout.child_window, Some((10, 6)));
+    let ((), transfers) = crate::test_support::import_transfer_stats(|| {
+        with_stack_layout(&mut parent, ArrowFormat::List, 1, |layout| {
+            let slots = snapshot_native_buffers(layout).unwrap();
+            let OwnedBuffer::Bytes(bitmap) = slots.get(0).unwrap() else {
+                panic!("expected copied validity byte");
+            };
+            assert_eq!(bitmap.as_slice(), &validity[1..2]);
+            let OwnedBuffer::Bytes(local_offsets) = slots.get(1).unwrap() else {
+                panic!("expected copied list offsets");
+            };
+            assert_eq!(local_offsets.len(), 2 * std::mem::size_of::<i32>());
+            let (offsets, remainder) = local_offsets.as_slice().as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert_eq!(
+                offsets
+                    .iter()
+                    .map(|bytes| i32::from_le_bytes(*bytes))
+                    .collect::<Vec<_>>(),
+                vec![0, 6]
+            );
+            assert_eq!(layout.child_window, Some((10, 6)));
 
-        let child_ptr = unsafe { layout.child_ptr(0).unwrap() };
-        let mut child_layout = unsafe {
-            CaptureLayout::struct_child(layout.shell, child_ptr, ArrowFormat::Float64, 10, 6, 0)
-        }
-        .unwrap();
-        let child_slots = snapshot_native_buffers(&mut child_layout).unwrap();
-        let OwnedBuffer::F64(child_values) = child_slots.get(1).unwrap() else {
-            panic!("expected owned f64 child window");
-        };
-        assert_eq!(child_values.as_slice(), &values[10..16]);
+            let child_ptr = unsafe { layout.child_ptr(0).unwrap() };
+            let mut child_layout = unsafe {
+                CaptureLayout::struct_child(layout.shell, child_ptr, ArrowFormat::Float64, 10, 6, 0)
+            }
+            .unwrap();
+            let child_slots = snapshot_native_buffers(&mut child_layout).unwrap();
+            let OwnedBuffer::F64(child_values) = child_slots.get(1).unwrap() else {
+                panic!("expected owned f64 child window");
+            };
+            assert_eq!(child_values.as_slice(), &values[10..16]);
+        });
     });
+    assert_eq!(transfers.arrow_snapshot, 1 + 2 * 4 + 6 * 8);
+    assert_eq!(transfers.arrow_f64_decode, 6 * 8);
+}
+
+#[test]
+fn empty_float_snapshot_has_no_foreign_transfer() {
+    let buffers: [*const c_void; 2] = [ptr::null(), ptr::null()];
+    let mut array = stack_array(0, 0, 0, 2, 0, buffers.as_ptr(), ptr::null_mut());
+    let ((), transfers) = crate::test_support::import_transfer_stats(|| {
+        with_stack_layout(&mut array, ArrowFormat::Float64, 0, |layout| {
+            let slots = snapshot_native_buffers(layout).unwrap();
+            let OwnedBuffer::F64(values) = slots.get(1).unwrap() else {
+                panic!("float snapshot stays typed");
+            };
+            assert!(values.is_empty());
+        });
+    });
+    assert_eq!(transfers.arrow_snapshot, 0);
+    assert_eq!(transfers.arrow_f64_decode, 0);
 }
 
 #[test]

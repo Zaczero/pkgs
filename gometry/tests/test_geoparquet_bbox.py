@@ -158,11 +158,15 @@ def test_geographic_bbox_keeps_seam_and_pole_aliases(
     tmp_path: Path, encoding: str
 ) -> None:
     path = tmp_path / 'geographic.parquet'
-    gm.GeometryArray([
-        gm.LineString([(179, 10), (-179, 10)], crs=4326),
-        gm.Point(360, 90, crs=4326),
-        gm.Point(-20, -40, crs=4326),
-    ]).to_geoparquet(
+    space = gm.Space(crs=4326, model='spherical')
+    gm.GeometryArray(
+        [
+            gm.LineString([(179, 10), (-179, 10)], space=space),
+            gm.Point(360, 90, space=space),
+            gm.Point(-20, -40, space=space),
+        ],
+        space=space,
+    ).to_geoparquet(
         path, encoding=encoding, row_group_size=1, attributes={'id': [59, 61, 67]}
     )
     seam = gm.from_geoparquet(path, bbox=(179.5, 9, 180, 11))
@@ -170,9 +174,68 @@ def test_geographic_bbox_keeps_seam_and_pole_aliases(
     assert list(seam.column('id')) == [59]
     pole = gm.from_geoparquet(path, bbox=(-80, 89, -70, 90))
     assert len(pole) == 1
-    assert gm.intersects(pole.geometries, gm.Point(0, 90, crs=4326)).tolist() == [True]
-    assert pole.geometries.crs == gm.CRS(4326)
+    assert gm.intersects(pole.geometries, gm.Point(0, 90, space=space)).tolist() == [
+        True
+    ]
+    assert pole.geometries.space == space
     assert list(pole.column('id')) == [61]
+
+
+@pytest.mark.parametrize('encoding', ['wkb', 'geoarrow'])
+def test_spherical_covering_does_not_prune_great_circle_latitude_extrema(
+    tmp_path: Path, encoding: str
+) -> None:
+    path = tmp_path / 'spherical-arc-covering.parquet'
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.GeometryArray(
+        [gm.LineString([(-45, 45), (45, 45)], space=space)], space=space
+    )
+    source.to_geoparquet(
+        path, encoding=encoding, row_group_size=1, attributes={'id': [71]}
+    )
+
+    table = pq.read_table(path)
+    metadata = json.loads(table.schema.metadata[b'geo'])['columns']['geometry']
+    assert metadata['edges'] == 'spherical'
+    expected = math.degrees(math.atan(math.sqrt(2)))
+    covering, field = metadata['covering']['bbox']['ymax']
+    row_north = table[covering].combine_chunks().field(field)[0].as_py()
+    for north in (metadata['bbox'][3], row_north):
+        assert north >= math.nextafter(expected, -math.inf)
+        assert north == pytest.approx(expected, abs=1e-10, rel=0)
+
+    # The query meets the arc's interior, not its two stored endpoints.
+    features = gm.from_geoparquet(path, bbox=(-1, 54, 1, 55))
+    assert features.geometries.space == space
+    assert features.geometries.to_wkt() == [
+        'LINESTRING (-45 45, 45 45)',
+    ]
+    assert list(features.column('id')) == [71]
+
+
+def test_empty_geometry_type_inventory_does_not_authorize_covering_pruning(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / 'unknown-spherical-types.parquet'
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.GeometryArray(
+        [gm.LineString([(-45, 60), (45, 60)], space=space)], space=space
+    )
+    source.to_geoparquet(
+        path, encoding='wkb', row_group_size=1, attributes={'id': [73]}
+    )
+
+    table = pq.read_table(path)
+    metadata = json.loads(table.schema.metadata[b'geo'])
+    metadata['columns']['geometry']['geometry_types'] = []
+    schema_metadata = dict(table.schema.metadata or {})
+    schema_metadata[b'geo'] = json.dumps(metadata).encode()
+    table = table.replace_schema_metadata(schema_metadata)
+    pq.write_table(table, path)
+
+    features = gm.from_geoparquet(path, bbox=(-1, 67, 1, 68))
+    assert features.geometries.to_wkt() == ['LINESTRING (-45 60, 45 60)']
+    assert list(features.column('id')) == [73]
 
 
 @pytest.mark.parametrize('encoding', ['wkb', 'geometry'])
@@ -187,15 +250,16 @@ def test_bbox_keeps_admitted_exterior_pole_neighbors(
     tmp_path: Path, encoding: str, latitude: float, bbox: tuple[float, ...]
 ) -> None:
     path = tmp_path / 'pole-neighbor.parquet'
-    source = gm.GeometryArray([gm.Point(73, latitude, crs=4326)])
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.GeometryArray([gm.Point(73, latitude, space=space)], space=space)
     source.to_geoparquet(path, encoding=encoding, attributes={'id': [101]})
     features = gm.from_geoparquet(path, bbox=bbox)
     restored = features.geometries
     assert len(restored) == 1
     assert gm.intersects(
-        restored, gm.Point(0, math.copysign(90, latitude), crs=4326)
+        restored, gm.Point(0, math.copysign(90, latitude), space=space)
     ).tolist() == [True]
-    assert restored.crs == source.crs
+    assert restored.space == source.space
     assert list(features.column('id')) == [101]
 
 
@@ -204,20 +268,39 @@ def test_bbox_retains_geographic_polar_faces_beyond_vertex_latitudes(
     tmp_path: Path, encoding: str
 ) -> None:
     path = tmp_path / 'polar-face.parquet'
+    space = gm.Space(crs=4326, model='spherical')
     cap = gm.Polygon(
         [(-180, 80), (-90, 80), (0, 80), (90, 80), (180, 80), (-180, 80)],
-        crs=4326,
+        space=space,
     )
-    gm.GeometryArray([cap]).to_geoparquet(
+    gm.GeometryArray([cap], space=space).to_geoparquet(
         path, encoding=encoding, attributes={'id': [97]}
     )
     features = gm.from_geoparquet(path, bbox=(10, 85, 20, 89))
     restored = features.geometries
     assert len(restored) == 1
-    assert gm.intersects(restored, gm.Point(15, 87, crs=4326)).tolist() == [True]
-    assert gm.intersects(restored, gm.Point(15, 0, crs=4326)).tolist() == [False]
-    assert restored.crs == cap.crs
+    assert gm.intersects(restored, gm.Point(15, 87, space=space)).tolist() == [True]
+    assert gm.intersects(restored, gm.Point(15, 0, space=space)).tolist() == [False]
+    assert restored.space == space
     assert list(features.column('id')) == [97]
+
+
+@pytest.mark.parametrize('encoding', ['wkb', 'geometry'])
+def test_spherical_vertex_statistics_do_not_prune_arc_latitude_extrema(
+    tmp_path: Path, encoding: str
+) -> None:
+    path = tmp_path / 'spherical-arc-statistics.parquet'
+    space = gm.Space(crs=4326, model='spherical')
+    arc = gm.LineString([(-45, 30), (45, 30)], space=space)
+    gm.GeometryArray([arc]).to_geoparquet(
+        path, encoding=encoding, row_group_size=1, attributes={'id': [109]}
+    )
+
+    features = gm.from_geoparquet(path, bbox=(-1, 38, 1, 40))
+
+    assert len(features) == 1
+    assert features.geometries.space == space
+    assert list(features.column('id')) == [109]
 
 
 @pytest.mark.parametrize('encoding', ['wkb', 'geometry'])
@@ -225,7 +308,8 @@ def test_wrapped_bbox_uses_automatic_geographic_box_split(
     tmp_path: Path, encoding: str
 ) -> None:
     path = tmp_path / 'wrapped.parquet'
-    gm.points([179.75, -179.75, 0.0], [10.0, 10.0, 10.0], crs=4326).to_geoparquet(
+    space = gm.Space(crs=4326, model='spherical')
+    gm.points([179.75, -179.75, 0.0], [10.0, 10.0, 10.0], space=space).to_geoparquet(
         path,
         encoding=encoding,
         row_group_size=1,

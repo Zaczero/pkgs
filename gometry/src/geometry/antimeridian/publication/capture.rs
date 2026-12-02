@@ -2,7 +2,9 @@ use super::super::lineage::{EventId, LineageCatalog, MemberId, ShapeLineage};
 use super::drawing::SplitDrawing;
 use crate::error::Result;
 use crate::geographic::GeographicFrame;
-use crate::geometry::ordinates::{RootId, RootRange};
+use crate::geometry::ordinates::{RootCatalog, RootId, RootRange};
+use crate::geometry::sources::SourceCatalog;
+use crate::geometry::storage::ShapeRow;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::{GeometryErrorKind, Point, Shape};
 use crate::work::Unmetered;
@@ -12,14 +14,22 @@ pub(in crate::geometry::antimeridian) struct SplitCapture {
 }
 
 impl SplitCapture {
-    pub(in crate::geometry::antimeridian) fn enabled(frame: GeographicFrame) -> Self {
-        Self {
-            lineage: LineageCatalog::new(frame),
-        }
+    /// Bind capture to its admitted source before assigning any lineage roots.
+    pub(in crate::geometry::antimeridian) fn enabled(
+        view: crate::geographic::ScalarGeographicView<'_>,
+    ) -> Result<Self> {
+        let sources = SourceCatalog::collect(
+            crate::geometry::TopologyDomain::Chart(view.frame()),
+            std::iter::once(ShapeRow::Shape(view.shape())),
+            view.shape().axes(),
+        )?;
+        Ok(Self {
+            lineage: LineageCatalog::with_sources(view.frame(), sources),
+        })
     }
 
     pub(in crate::geometry::antimeridian) fn mark_identity(&mut self) {
-        self.lineage = LineageCatalog::new(self.lineage.frame());
+        self.lineage.reset_graph();
     }
 
     pub(in crate::geometry::antimeridian) fn next_member(&mut self) -> Result<MemberId> {
@@ -37,7 +47,31 @@ impl SplitCapture {
             .chart_connection(points[0].x, points[1].x)
             .map_err(|error| GeometryErrorKind::antimeridian_split_failed(error.to_string()))?
             .retained();
-        self.lineage.edge_root(member, points, longitude)
+        let source_edge = self.lineage.next_source_edge()?;
+        let original = RootCatalog::source_root(
+            self.lineage.sources(),
+            RootId::from_index(
+                u32::try_from(source_edge).expect("captured source edge fits its root ID"),
+            ),
+        )
+        .expect("captured source edge belongs to the SourceCatalog");
+        let crate::geometry::ordinates::RootSourceData::ChartEdge {
+            points: original, ..
+        } = original
+        else {
+            unreachable!("antimeridian source paths use chart edges")
+        };
+        debug_assert!(
+            points
+                .iter()
+                .zip(original)
+                .all(
+                    |(captured, source)| captured.x.to_bits() == source.x.to_bits()
+                        && captured.y.to_bits() == source.y.to_bits()
+                ),
+            "lineage root order matches original SourceCatalog edge order"
+        );
+        self.lineage.edge_root(member, source_edge, longitude)
     }
 
     pub(in crate::geometry::antimeridian) fn identity_lineage(

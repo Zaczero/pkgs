@@ -10,9 +10,9 @@ mod geojson;
 mod pickle;
 
 pub(crate) use feature::{_to_feature, _to_feature_collection};
-pub(crate) use from::{from_wkb, from_wkt};
+pub(crate) use from::{apply_wire_convention_to_array, from_wkb, from_wkt, import_context};
 pub(crate) use geojson::from_geojson;
 pub(crate) use pickle::{
-    _unpickle_geometry_array_v1, _unpickle_geometry_v1, _unpickle_packed_array_v1, reduce_geometry,
+    _unpickle_geometry_array_v2, _unpickle_geometry_v2, _unpickle_packed_array_v2, reduce_geometry,
     reduce_geometry_array, unpickle_coordinates_v1,
 };

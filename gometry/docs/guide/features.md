@@ -11,7 +11,7 @@ It keeps those values aligned as you select and transform rows.
 import gometry as gm
 
 places = gm.Features(
-    gm.points([1, 2, 3], [4, 5, 6], crs=4326),
+    gm.points([1, 2, 3], [4, 5, 6], space=gm.Space(crs=4326)),
     properties=[
         {"name": "A", "rank": 2},
         {"name": "B", "rank": 1},
@@ -40,10 +40,10 @@ feature snapshot:
 import gometry as gm
 
 places = gm.Features(
-    gm.points([1, 2, 3], [4, 5, 6], crs=4326),
+    gm.points([1, 2, 3], [4, 5, 6], space=gm.Space(crs=4326)),
     properties=[{"name": "A"}, {"name": "B"}, {"name": "C"}],
 )
-area = gm.box(0, 0, 2, 5, crs=4326)
+area = gm.box(0, 0, 2, 5, space=gm.Space(crs=4326))
 nearby = places[gm.intersects(places.geometries, area)]
 print(list(nearby.column("name")))
 ```

@@ -2,14 +2,15 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::boundary::FloatInput;
+use crate::crs::frame::Frame;
 use crate::geometry::storage::ValidityBuilder;
 use crate::geometry::{MOrdinate, Point, Shape, ZOrdinate};
 use crate::py::errors;
 use crate::py::errors::GeometryError;
 use crate::py::numpy::reject_masked_array;
 use crate::py::support::{
-    Bound, Frame, GeoJsonDecodeContext, GeometryInput, InvalidGeometryError, Py, PyAny,
-    PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, Python, Value,
+    Bound, GeoJsonDecodeContext, GeometryInput, InvalidGeometryError, Py, PyAny, PyAnyMethods as _,
+    PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, Python, Space, Value,
     classify_input, coerce_geometry, exact_geometry, float_values_at_most, float_values_exact,
     is_mapping_like, is_py_bytes_or_bytearray, note_array_row, parse_geojson_geometry_value,
 };
@@ -121,22 +122,18 @@ pub(crate) fn normalize_geometry_batch<'py>(
     }
 
     let first = rows.iter().flatten().next();
-    let frame = first.map_or(Frame::None, |geometry| geometry.frame.clone());
+    let frame = first.map_or_else(Space::default, |geometry| geometry.frame.clone());
     if let Some(first) = first {
         for (logical_row, geometry) in rows
             .iter()
             .enumerate()
             .filter_map(|(row, value)| value.as_ref().map(|geometry| (row, geometry)))
         {
-            Frame::compatible_parts(
-                first.crs_ref(),
-                first.epoch(),
-                geometry.crs_ref(),
-                geometry.epoch(),
-                "GeometryArray",
-            )
-            .map_err(PyErr::from)
-            .map_err(|error| note_array_row(error, logical_row))?;
+            first
+                .frame
+                .compatible(&geometry.frame, "GeometryArray")
+                .map_err(PyErr::from)
+                .map_err(|error| note_array_row(error, logical_row))?;
         }
     }
 
@@ -205,13 +202,17 @@ pub(crate) fn own_geometry_item(
 pub(crate) fn parse_owned_geometry_item(
     item: &OwnedGeometryItem,
     policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
+    selected: Option<&Space>,
 ) -> crate::error::Result<PyGeometry> {
     match item {
         OwnedGeometryItem::Native(geometry) => Ok(geometry.clone()),
         OwnedGeometryItem::Wkb(bytes) => {
             let parsed = crate::io::parse_wkb(bytes.as_slice())?;
             let crs = crate::io::crs_from_optional_srid(parsed.srid)?.map(crate::crs_arc);
-            Ok(PyGeometry::with_frame(parsed.shape, Frame::new(crs, None)?))
+            Ok(PyGeometry::with_frame(
+                parsed.shape,
+                Space::for_import(Frame::new(crs, None)?, selected, "geometry import")?,
+            ))
         },
         OwnedGeometryItem::GeoJson(value) => {
             let Some((shape, frame)) = crate::coerce_geojson_geometry_value(
@@ -225,7 +226,8 @@ pub(crate) fn parse_owned_geometry_item(
                     "Feature has null geometry (an unlocated feature); use from_geojson to retain its properties and ID",
                 ));
             };
-            Ok(PyGeometry::with_frame(shape, frame))
+            let space = Space::for_import(frame.frame().clone(), selected, "geometry import")?;
+            Ok(PyGeometry::with_frame(shape, space))
         },
     }
 }
@@ -253,7 +255,7 @@ fn coerce_geometry_iter<'py>(
                 });
             },
         };
-        let parsed = py.detach(|| parse_owned_geometry_item(&owned, policy));
+        let parsed = py.detach( || parse_owned_geometry_item(&owned, policy, None));
         drop(owned);
         let geometry = match parsed {
             Ok(geometry) => geometry,
@@ -274,6 +276,7 @@ pub(crate) fn coerce_present_geometry_items<'a, 'py>(
     items: impl Iterator<Item = &'a Bound<'py, PyAny>> + Clone,
     note_rows: bool,
     policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
+    selected: Option<&Space>,
 ) -> PyResult<Vec<PyGeometry>>
 where
     'py: 'a,
@@ -300,7 +303,8 @@ where
     let parsed = py.detach(|| {
         let mut output = Vec::with_capacity(owned.len());
         for (row, item) in owned.iter().enumerate() {
-            let geometry = parse_owned_geometry_item(item, policy).map_err(|error| (row, error))?;
+            let geometry =
+                parse_owned_geometry_item(item, policy, selected).map_err(|error| (row, error))?;
             output.push(geometry);
         }
         Ok::<_, (usize, crate::error::Error)>(output)

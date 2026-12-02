@@ -37,7 +37,7 @@ InvalidGeometryError
     If a geographic coordinate read by boundary is outside its CRS domain.
 ResourceLimitError
     If exact work exceeds the generated-item or embedding-search budget.
-RepresentabilityError
+OverflowError
     If emitted cells cannot preserve the exact topology in binary64.
 
 ";
@@ -62,7 +62,7 @@ InvalidGeometryError
     If a geographic coordinate read by boundary is outside its CRS domain.
 ResourceLimitError
     If exact work exceeds the generated-item or embedding-search budget.
-RepresentabilityError
+OverflowError
     If emitted cells cannot preserve the exact topology in binary64.
 
 ";
@@ -115,9 +115,26 @@ Examples
 
 method_doc! {
     doc_centroid;
-    body: r"Area/length-weighted center of the geometry. Geographic (lon/lat) input
-crossing the antimeridian is auto-split-normalized; no manual
-``split_antimeridian`` is required. The computed center is an XY point.";
+    body: r"Center of mass on the selected measuring surface. Geographic input uses
+the CRS ellipsoid by default; ``metric=Sphere()`` selects a sphere, with an
+optional radius in metres. Regions contribute area, curves contribute length,
+and points contribute equal mass; only the highest-dimensional mass contributes.
+The result is projected radially onto that surface and returned as an XY point in
+the source Space. Z and M do not contribute to mass. Empty input returns
+``POINT EMPTY``; a nonempty input with no net direction returns ``POINT (0 0)``.
+``metric='cartesian'`` selects coordinate-plane measurement and requires a
+Planar Space. Geographic input crossing the antimeridian is handled in its
+declared Space.
+
+Parameters
+----------
+metric : {'cartesian'} or Sphere, optional
+    ``None`` uses the CRS metric; ``'cartesian'`` requires Planar Space.
+    ``Sphere()`` or ``Sphere(radius)`` selects a sphere for a geographic CRS.
+    ``Sphere()`` uses the CRS authalic radius; an explicit positive finite
+    radius is in metres. The selection changes measurement, not the source
+    Space.
+";
     scalar: r"
 
 Returns
@@ -131,7 +148,8 @@ Point
 Returns
 -------
 GeometryArray[Point]
-    One centroid per row (area/length-weighted; may lie outside).
+    One centroid per row; missing rows remain missing. Empty geometries produce
+    ``POINT EMPTY``.
 
 ";
     tail: r"See Also
@@ -141,8 +159,11 @@ polylabel : Pole of inaccessibility (best label anchor).
 
 Raises
 ------
+CRSError
+    If the selected metric is incompatible with the source CRS.
 InvalidGeometryError
-    If a finite centroid cannot be computed.
+    If geographic measurement encounters a latitude outside the source CRS's
+    pole limits.
 
 Examples
 --------
@@ -153,71 +174,91 @@ Examples
 
 method_doc! {
     doc_concave_hull;
-    pre: r"Compute the concave hull of the geometry. CRS-aware via local projection
-(approximate) and does not auto-split antimeridian-crossing geographic input;
-call ``split_antimeridian`` first. Uses gometry's chi-shape kernel: Delaunay
-boundary triangles are peeled from longest edge to shortest. The geometric XY
-hull is independent of input point order. Hull vertices are copies of input
-vertices, so X/Y/Z/M ordinates are preserved exactly. When several input vertices
-share an XY position, the first in storage order is the survivor.
+    pre: r"Return one source-conforming concave hull of the complete represented
+geometry, including retained linework and selected filled regions. Planar and
+Spherical Spaces are supported; Chart Space must be converted with ``to_space``.
+The selected metric scores complete retained edges without changing their source
+model. Original source locations supply scores and ordinates; scaffold-only
+corners are never treated as input sites. Z and M come from retained source
+correspondences; an ordinate axis is omitted when any published boundary site
+lacks it.
 
 Parameters
 ----------";
-    scalar: (r"
+    scalar: (r#"
 concavity : float, default 2.0
-    Sets the peel distance guard: a candidate triangle's opposite vertex must
-    lie within ``edge_length / concavity`` of its boundary edge. ``0`` disables
-    this guard. Must be finite and non-negative. Higher values typically keep
-    more area, but the greedy peel does not guarantee area monotonicity as
-    ``concavity`` increases.
+    Controls the distance guards on a candidate boundary edge of length ``L``.
+    For positive values, a source location must be no farther than
+    ``L / concavity`` from the complete edge and strictly closer than that
+    limit to at least one endpoint. ``0`` disables both ratio guards. Must be
+    finite and non-negative. The greedy result is not monotone in this value.
 length_threshold : float, default 0.0
-    Boundary edges at or below this length are kept; must be finite and
-    non-negative. For fixed input and
-    ``concavity``, a larger threshold always gives a hull that contains the
-    smaller-threshold hull, so area never decreases. Interpreted for the CRS
-    (see ``unit``). On a geographic CRS the threshold is evaluated in a local
-    projection, while the output vertices are emitted from the original input
-    coordinates.
-", r"
+    Keep candidate edges at or below this selected-metric length. Must be finite
+    and non-negative, in the selected metric's units. For fixed input and
+    ``concavity``, increasing the threshold cannot shrink the published hull.
+    Planar geographic edges retain their literal source paths; Spherical edges
+    retain their spherical paths.
+metric : {"cartesian"} or Sphere or None, default None
+    Select Cartesian measurement for Planar Space or a spherical measuring
+    surface for geographic Space. Omission uses the CRS-based default.
+unit : {"meters"} or None, default None
+    Interpret ``length_threshold`` in meters. Without this option, Planar
+    measurements use the metric's native linear or coordinate units; geographic
+    physical measurements are in meters.
+allow_holes : bool, default False
+    By default the hull has one connected complement component: bounded planar
+    gaps and all but the selected spherical exterior are filled. ``True``
+    permits holes but does not require them.
+"#, r"
 
 Returns
 -------
 Point, LineString, or Polygon
-    The concave hull; degenerate inputs reduce dimension.
+    One hull enclosing the complete source support. Empty inputs return an empty
+    Polygon; lower-dimensional support may return a Point or LineString.
 
 ");
-    array: (r"
+    array: (r#"
 concavity : float or sequence of float, default 2.0
-    Sets the peel distance guard: a candidate triangle's opposite vertex must
-    lie within ``edge_length / concavity`` of its boundary edge. ``0`` disables
-    this guard. Higher values typically keep more area, but the greedy peel
-    does not guarantee area monotonicity as ``concavity`` increases — a scalar
-    applies to every geometry, or pass one value per geometry. Each value must
-    be finite and non-negative.
+    Controls the distance guards on candidate boundary edges. For positive
+    values, a source location must be no farther than ``L / concavity`` from
+    the complete edge of length ``L`` and strictly closer than that limit to at
+    least one endpoint. ``0`` disables both guards. A scalar applies to every
+    geometry, or pass one value per row. Values must be finite and non-negative.
 length_threshold : float or sequence of float, default 0.0
-    Boundary edges at or below this length are kept; each value must be finite
-    and non-negative. For fixed input and
-    ``concavity``, a larger threshold always gives a hull that contains the
-    smaller-threshold hull, so area never decreases. Interpreted for the CRS
-    (see ``unit``). On a geographic CRS the threshold is evaluated in a local
-    projection, while the output vertices are emitted from the original input
-    coordinates — a scalar applies to every geometry, or pass one value per
-    geometry.
-", r"
+    Keep edges at or below this selected-metric length. A scalar applies to
+    every row, or pass one value per geometry. Values must be finite and
+    non-negative, in the selected metric's units. For fixed input and concavity,
+    a larger threshold cannot shrink the published hull.
+metric : {"cartesian"} or Sphere or None, default None
+    Select Cartesian measurement for Planar Space or a spherical measuring
+    surface for geographic Space. Omission uses the CRS-based default.
+unit : {"meters"} or None, default None
+    Interpret length thresholds in meters. Without this option, Planar
+    measurements use the metric's native linear or coordinate units; geographic
+    physical measurements use meters.
+allow_holes : bool, default False
+    Whether the hull may retain holes. ``True`` permits but does not require
+    them; the scalar choice applies to every present row.
+"#, r"
 
 Returns
 -------
 GeometryArray
-    One concave hull per row; degenerate inputs reduce dimension.
+    One hull per row, retaining missing rows. Each nonempty result encloses the
+    complete source support and is a Point, LineString, or Polygon.
 
 ");
-    post: unit_parameter_doc!();
+    post: "";
     tail: r"
 Raises
 ------
 GeometryError
-    If parameters are non-finite or negative, or selected hull vertices have different
-    coordinate axis layouts.
+    If a parameter is non-finite or negative, Chart Space is used, or the
+    source-conforming hull cannot be represented as one connected Polygon.
+CRSError
+    If the CRS cannot provide the selected metric or a physical geographic
+    coordinate is outside its longitude/latitude domain.
 
 See Also
 --------
@@ -228,15 +269,15 @@ Examples
 >>> import gometry as gm
 >>> mp = gm.MultiPoint([(0, 0), (2, 0), (2, 2), (0, 2), (1, 0.2)])
 >>> hull = mp.concave_hull(concavity=1.0)
->>> (hull.geometry_type, round(hull.area, 2))
-('Polygon', 3.0)";
+>>> hull.geometry_type
+'Polygon'";
 }
 
 method_doc! {
     doc_convex_hull;
-    body: r"Compute the convex hull of the geometry. Operates in planar lon/lat space and does NOT
-auto-split antimeridian-crossing geographic input; call
-``split_antimeridian`` first. Source vertices retained by the hull keep their
+    body: r"Compute the convex hull of the geometry in a Planar or Spherical Space.
+Convert geographic input to a Planar Space with ``to_space`` when a cut chart is
+needed. Source vertices retained by the hull keep their
 ordinates. Geographic hull construction can add chart-support vertices on
 producer root edges; see the geometry guide's ``Z/M under operations`` section
 for how their ordinates are carried. When several input vertices share an XY
@@ -276,13 +317,29 @@ Examples
 
 method_doc! {
     doc_envelope;
-    body: r"Axis-aligned bounding-box polygon of the geometry, returned in XY.";
+    body: r"Return an XY enclosure in the input's complete Space. Planar and Chart
+values keep their coordinate-aligned envelope. Spherical values use selected
+support bounds and conservatively approximated spherical rectangle edges, so
+curved source arcs and selected poles remain enclosed. Latitude-degenerate
+point sets retain every source point on their parallel. Empty input returns a
+typed empty Polygon; nonempty degenerate bounds keep their Point or LineString
+dimension; Full remains Full.
+
+Parameters
+----------
+tolerance : float or sequence of float, optional
+    Non-negative positional accuracy target. A scalar applies to every row.
+    Omission selects a scale-aware target for Spherical approximation; exact
+    Planar and Chart envelopes need no refinement.
+unit : {'meters'} or None, default None
+    Unit for the Spherical approximation tolerance. The output always preserves
+    the input's Space and epoch.";
     scalar: r"
 
 Returns
 -------
-Point, LineString, or Polygon
-    The axis-aligned bounding shape (degenerate inputs reduce dimension).
+Point, LineString, Polygon, or MultiPolygon
+    The XY envelope, retaining the input's Space and its degenerate dimension.
 
 ";
     array: r"
@@ -290,14 +347,16 @@ Point, LineString, or Polygon
 Returns
 -------
 GeometryArray
-    One envelope per row.
+    One XY envelope per row; missing rows remain missing.
 
 ";
     tail: r"
 Raises
 ------
 InvalidGeometryError
-    If coordinates are non-finite.
+    If coordinates are non-finite or outside the spherical coordinate domain.
+ResourceLimitError
+    If spherical boundary refinement exceeds its per-row generated-output budget.
 
 Examples
 --------
@@ -389,26 +448,18 @@ Examples
 
 method_doc! {
     doc_maximum_inscribed_circle;
-    pre: r"Solve the largest circle inscribed in a polygonal geometry.
-The returned Circle retains its center and radius independently of polygon
-resolution. Read ``circle.center`` and ``circle.radius`` directly, or call
-``circle.to_polygon(quadrant_segments=16)`` for a contained polygonal realization.
-
-Planar/projected input certifies the global inradius gap against ``tolerance``;
-the radius is the downward-rounded clearance at the retained representable center.
-Geographic metric input solves in one retained local projection: the guarantee
-applies there, rather than to the ellipsoid or restored source-coordinate polygon.
-The center is returned in the source CRS and retains the source coordinate epoch.
-
-Empty input has an empty center and NaN radius. A nonempty polygon with no
-filled interior has its stored-bounds midpoint and radius zero.
+    pre: r"Solve an inscribed circle of a polygonal geometry.
+The selected metric measures boundary clearance within the filled source
+support, including holes. The result retains the complete source Space.
+Empty support has an empty center and NaN radius. Full geographic support
+has an infinite radius and a deterministic center.
 
 Parameters
 ----------";
     scalar: (r"
 tolerance : float, optional
-    Positive absolute bound on the planar global-inradius gap, in the selected
-    units. Omitted selects a scale-aware tolerance from the working geometry.
+    Nonnegative finite absolute optimization target in the selected units.
+    Zero requests the highest useful fidelity; None selects a scale-aware target.
 ", r"
 
 Returns
@@ -418,9 +469,9 @@ Circle
 
 ");
     array: (r"
-tolerance : float or sequence of float, optional
-    Positive absolute bound on the planar global-inradius gap, either shared
-    or one value per row. Omitted selects a scale-aware tolerance per row.
+tolerance : float, optional
+    Nonnegative finite absolute optimization target shared by all rows.
+    Zero requests the highest useful fidelity; None resolves per row.
 ", r"
 
 Returns
@@ -430,7 +481,12 @@ CircleArray
     Missing rows remain missing; empty and missing radii are NaN.
 
 ");
-    post: unit_parameter_doc!();
+    post: concat!(r#"
+metric : {"cartesian"} or Sphere, optional
+    ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+    ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+    coordinates. The optional radius is in metres.
+"#, unit_parameter_doc!());
     tail: r"
 Raises
 ------
@@ -439,11 +495,7 @@ GeometryTypeError
 InvalidGeometryError
     If invalid polygonal topology prevents the circle calculation.
 GeometryError
-    If tolerance is not positive and finite, or meters are requested without a CRS.
-RepresentabilityError
-    If the requested inradius accuracy has no representable center/radius result.
-CRSError
-    If a geographic working frame cannot be prepared.
+    If tolerance is not finite and nonnegative or the metric is not admitted.
 
 See Also
 --------
@@ -456,42 +508,26 @@ Examples
 >>> circle = gm.box(0, 0, 2, 2).maximum_inscribed_circle()
 >>> (circle.center.to_wkt(), circle.radius)
 ('POINT (1 1)', 1.0)
->>> circle.to_polygon().geometry_type
+>>> circle.to_geometry().geometry_type
 'Polygon'";
 }
 
 method_doc! {
     doc_minimum_bounding_circle;
-    body: concat!(r"Solve the smallest circle enclosing the geometry.
-Read ``circle.center`` and ``circle.radius`` without constructing a polygon.
-``circle.to_polygon(quadrant_segments=16)`` creates a circumscribed polygon
-whose edges enclose the exact working-frame disk; a zero-radius disk yields
-a Point and empty input yields POLYGON EMPTY.
-
-For planar/projected input, the exact support disk is retained. Its center and
-radius are rounded independently for numerical access; projected unit conversion
-is applied before rounding. The polygon is certified against the exact disk,
-not a reconstruction from those rounded values.
-
-Geographic point sets with two distinct sites retain the midpoint of a shortest
-ellipsoidal geodesic and half its inverse distance; a single site has radius zero.
-This numerical solution remains available across global extents. Its polygon
-uses the geographic Point.buffer local-projection approximation and may raise
-CRSError when that realization exceeds the projection's accuracy domain.
-
-Other geographic input uses one retained local-projection disk, an approximation
-rather than an ellipsoidal optimum. Source-chart edges may be refined before
-the projected support calculation.
-
-Geographic radii are in meters; centers and
-polygons are in the source CRS.
-The center retains the source coordinate epoch. A zero-radius center selected
-from an input site preserves the first source point's ordinates and spelling;
-computed centers and positive-radius polygon realizations are XY.
+    body: concat!(r#"Solve a circle enclosing the complete represented geometry.
+The selected metric measures distances to source points, curves and filled
+regions. The retained center and realization preserve the complete source
+Space. Empty support has an empty center and NaN radius.
 
 Parameters
 ----------
-", unit_parameter_doc!());
+tolerance : float, optional
+    Nonnegative finite absolute optimization target in the selected units,
+    shared by all rows. Zero requests the highest useful fidelity.
+metric : {"cartesian"} or Sphere, optional
+    ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+    ``Sphere()`` or ``Sphere(radius)`` selects a geographic measuring sphere.
+"#, unit_parameter_doc!());
     scalar: r"
 
 Returns
@@ -513,12 +549,8 @@ CircleArray
 Raises
 ------
 GeometryError
-    If meters are requested without a CRS.
-CRSError
-    If a geographic local-projection solution cannot fit its accuracy domain.
-    One-/two-point ellipsoidal solutions do not require a local frame.
-RepresentabilityError
-    If input coordinates cannot support a finite-coordinate circle calculation.
+    If the tolerance or measuring surface is invalid, or the physical disk
+    cannot be represented on a Planar geographic source branch.
 
 Examples
 --------
@@ -530,20 +562,21 @@ Examples
 
 method_doc! {
     doc_minimum_width;
-    body: concat!(r"Width of the narrowest parallel strip enclosing the geometry.
+    body: r"Width of the narrowest parallel strip enclosing the geometry.
 Uses the complete convex hull, including all disconnected components. Holes
 do not reduce the width. This is distinct from minimum clearance and from
 the shorter side of the minimum-area rotated rectangle. A point or collinear
 support has width zero; empty input has width NaN.
 
-Planar/projected input selects antipodal hull supports using exact squared-width
-comparisons and rounds the final measurement after unit conversion. Geographic
-metric input uses the prepared geometry in one local projection, an approximation
-on the ellipsoid. Source-chart edge refinement precedes the hull calculation.
+Requires a planar Space and measures XY in its coordinate plane.
 
 Parameters
 ----------
-", unit_parameter_doc!());
+metric : {'cartesian'} or None, default None
+    Use ``'cartesian'`` explicitly when the planar Space has a geographic CRS.
+unit : {'meters'} or None, default None
+    ``None`` returns native coordinate units. ``'meters'`` requires compatible
+    linear axes in the CRS.";
     scalar: r"
 
 Returns
@@ -564,10 +597,11 @@ numpy.ndarray of float
 Raises
 ------
 GeometryError
-    If meters are requested without a CRS.
+    If the Space is not planar, the measurement metric is not Cartesian,
+    or metres are requested without a compatible CRS.
 CRSError
-    If a geographic working frame cannot fit its accuracy domain.
-RepresentabilityError
+    If CRS resolution fails.
+OverflowError
     If non-finite coordinates prevent the support calculation.
 
 Examples
@@ -579,17 +613,25 @@ Examples
 
 method_doc! {
     doc_minimum_clearance;
-    body: concat!(r"Smallest distance by which a vertex could move to invalidate the geometry.
-On a geographic CRS, the witness is selected in the geometry's best local
-projection and then measured geodesically in source coordinates; this is a
-local-projection approximation, not an exact ellipsoidal clearance search.
-Original vertices remain clearance sites. Refined chart-edge samples improve
-boundary support without becoming new sites; an on-edge witness is interpolated
-on its original source segment.
-Projected CRS and CRS-free geometries measure in the active planar units.
+    body: concat!(r"Minimum separation of original logical vertex sites and nonincident retained edges.
+Original sites belong to the input's closed support, including its interior.
+Duplicate model positions and an original edge's endpoint sites are excluded.
+A vertex touching an edge interior has zero clearance. Refinement introduces
+no sites. This feature separation is not a universal safe-edit radius.
+
+The selected metric measures the input Space's original curves. Geographic
+physical distances default to metres on the CRS ellipsoid. Cartesian projected
+distances use native linear units; CRS-free distances use raw units. Explicit
+Cartesian measurement of geographic Planar input uses native angular units.
+No eligible pair gives infinity, including Empty, a bare Point, a duplicate-only
+MultiPoint and boundary-free Full. One surviving original site can still pair
+with nonincident retained edges whose endpoints are constructed.
 
 Parameters
 ----------
+metric : None, ``cartesian``, or Sphere, optional
+    Measuring metric, independent of the input Space. Cartesian requires a
+    planar Space; Sphere requires a geographic CRS. Omitted follows the CRS.
 ", unit_parameter_doc!());
     scalar: r"
 
@@ -604,7 +646,7 @@ float
 Returns
 -------
 numpy.ndarray
-    One clearance distance per row.
+    One clearance distance per row; missing rows give NaN.
 
 ";
     tail: r"Examples
@@ -616,25 +658,33 @@ numpy.ndarray
 
 method_doc! {
     doc_minimum_clearance_line;
-    body: concat!(r"Two-point line realizing `minimum_clearance`. The metric matches
-minimum_clearance: on a geographic CRS, the witness is selected in the
-geometry's best local projection and returned in source coordinates, so it is a
-local-projection approximation rather than an exact ellipsoidal clearance
-search. Original vertices remain clearance sites; inserted chart-edge support
-samples do not become new sites, and an on-edge witness is interpolated on the
-original source segment.
-``LINESTRING EMPTY`` when the clearance is infinite (fewer than two distinct
-vertices).
+    body: concat!(r"Shortest connector realizing original-feature ``minimum_clearance``.
+The metric measures the input Space's original curves; refinement creates no
+new clearance sites. The connector uses the same representation, admission and
+refinement as ``shortest_line`` and preserves the input Space. A physical
+connector may contain more than two coordinates when the model's edges differ
+from the metric geodesic.
+
+No eligible pair gives an empty LineString; actual zero separation gives a
+nonempty zero-length line. Missing rows remain missing. Endpoint fields use
+the original source resolver. Chart and Spherical field stationing uses the
+original CRS ellipsoid independently of the selected measuring surface.
+
+A physical connector with a genuine planar longitude-branch, wrapping or pole
+conflict raises GeometryError and requires explicit geographic conversion.
+Numerical ``minimum_clearance`` remains available in that case.
 
 Parameters
 ----------
+metric : None, ``cartesian``, or Sphere, optional
+    Measuring metric; omitted follows the CRS. Cartesian requires planar input.
 ", unit_parameter_doc!());
     scalar: r"
 
 Returns
 -------
 LineString
-    The two-point line realizing the minimum clearance.
+    The realizing connector, preserving the input Space and eligible fields.
 
 ";
     array: r"
@@ -715,10 +765,6 @@ GeometryArray
     tail: r"
 Raises
 ------
-RepresentabilityError
-    If no adjacent binary64 assignment preserves the exact noded linework.
-ResourceLimitError
-    If the bounded embedding search is exhausted.
 InvalidGeometryError
     If noding fails on the input linework.
 
@@ -733,13 +779,15 @@ Examples
 
 method_doc! {
     doc_point_on_surface;
-    body: r"Representative point guaranteed to lie on the geometry. Geographic (lon/lat)
-input crossing the antimeridian is auto-split-normalized; no manual
-``split_antimeridian`` is required. The point lies inside or on the geometry,
-unlike centroid. Polygonal scanline candidates are checked after rounding; an
-uncovered candidate falls back to a source boundary point. The representative
-is computed in XY and does not imply a source Z/M. On planar polygonal input,
-the first polygon component wins when representative chords have equal width.
+    body: r"Representative point guaranteed to lie on the geometry. Geographic input
+crossing the antimeridian is interpreted in its declared Space. The point lies inside or on the geometry,
+unlike centroid. Planar and Chart polygonal scanline candidates are checked
+after rounding, with a source boundary point used when no candidate is covered.
+Spherical Space uses spherical geometry rather than treating longitude and
+latitude as planar coordinates. The representative is computed in XY and does
+not imply source Z/M. On planar polygonal input, the first polygon component
+wins when representative chords have equal width. A GeometryCollection uses
+its highest-dimensional nonempty support.
 
 See Also
 --------
@@ -796,7 +844,7 @@ GeometryArray
 
 Returns
 -------
-ListArray of GeometryArray
+Groups of GeometryArray
     One ragged group of polygons per input geometry, in input order; missing
     rows yield ``None`` groups and present empty rows yield empty groups. Each
     input's OWN linework is polygonized independently (row ``i`` is
@@ -811,10 +859,6 @@ polygonize_all : Pool linework across all supplied geometries.
 
 Raises
 ------
-RepresentabilityError
-    If no adjacent binary64 assignment preserves the exact polygonized output.
-ResourceLimitError
-    If the bounded embedding search is exhausted.
 InvalidGeometryError
     If polygons cannot be assembled from the linework.
 
@@ -829,21 +873,15 @@ Examples
 
 method_doc! {
     doc_polylabel;
-pre: r"Pole of inaccessibility: an approximate most-distant interior point
-for label placement. Uses a floating-point cell search with ``tolerance`` as
-its absolute stopping target. For a certified planar global-inradius gap,
-use ``maximum_inscribed_circle(...).center`` instead.
-Geographic line and ring boundaries may be refined in the local projection
-before the search; ``tolerance`` controls the search, not the separate
-input-refinement budget.
-For a nonempty polygon with no filled interior, returns the midpoint of its
-stored bounds with radius zero, including when its rings cancel the entire
-support.
+pre: r"Return an approximate most-distant point in a polygon for label placement.
+The selected metric measures distance to the boundary of the filled support,
+including holes. Geographic inputs retain their Space and use their source
+curves rather than a local projected optimum.
 Empty geometries return ``POINT EMPTY``.
 
 See Also
 --------
-maximum_inscribed_circle : Certified circle solution with direct center access.
+maximum_inscribed_circle : Retained inscribed circle with direct center access.
 centroid : Area/length-weighted center (may fall outside).
 point_on_surface : A representative point guaranteed on the geometry.
 
@@ -851,9 +889,10 @@ Parameters
 ----------";
     scalar: (r"
 tolerance : float, optional
-    Positive absolute stopping target for the approximate label search,
-    interpreted for the CRS (see ``unit``).
-    Omitted selects a scale-aware tolerance from the geometry's extent.
+    Nonnegative finite absolute stopping target for the approximate label search,
+    interpreted for the CRS (see ``unit``). Zero requests the highest useful
+    fidelity.
+    Omitted selects a scale-aware tolerance for the geometry.
 ", r"
 
 Returns
@@ -864,9 +903,9 @@ Point
 ");
     array: (r"
 tolerance : float or sequence of float, optional
-    Positive absolute stopping target for the approximate label search,
+    Nonnegative finite absolute stopping target for the approximate label search,
     interpreted for the CRS (see ``unit``) — a scalar applies to every geometry, or pass
-    one value per geometry.
+    one value per geometry. Zero requests the highest useful fidelity.
     Omitted selects a scale-aware tolerance independently for each geometry.
 ", r"
 
@@ -876,12 +915,17 @@ GeometryArray[Point]
     One point per row.
 
 ");
-    post: unit_parameter_doc!();
+    post: concat!(r#"
+metric : {"cartesian"} or Sphere, optional
+    ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+    ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+    coordinates. The optional radius is in metres.
+"#, unit_parameter_doc!());
     tail: r"
 Raises
 ------
 GeometryError
-    If an explicit ``tolerance`` is not positive and finite.
+    If an explicit ``tolerance`` is not nonnegative and finite.
 InvalidGeometryError
     If the pole of inaccessibility cannot be computed.
 
@@ -894,17 +938,18 @@ Examples
 
 macro_rules! doc_sample_points {
     (scalar) => {
-        concat!(doc_sample_points!(@pre), r"
+        concat!(doc_sample_points!(@pre), r#"
 count : int
     Number of points to draw (``>= 0``).
 seed : int, numpy.random.Generator, or None, default None
     An integer reproduces the sample stream. A Generator advances once to
     seed the native stream. ``None`` uses fresh entropy.
-unit : {'meters', 'planar'} or None, default None
-    ``None`` samples physical ellipsoid area or length on geographic input,
-    and coordinate area or length otherwise. ``'planar'`` samples the native
-    chart instead. ``'meters'`` requires a CRS and uses its metric measure.
-", r"
+metric : {"cartesian"} or Sphere, optional
+    ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+    ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+    coordinates. ``Sphere()`` uses the CRS authalic radius; an explicit
+    positive finite radius is in metres.
+"#, r"
 
 Returns
 -------
@@ -914,7 +959,7 @@ GeometryArray
 ", doc_sample_points!(@tail))
     };
     (array) => {
-        concat!(doc_sample_points!(@pre), r"
+        concat!(doc_sample_points!(@pre), r#"
 count : int or iterable of int
     Number of points to draw per row (``>= 0``). A scalar broadcasts;
     otherwise pass one count per row.
@@ -922,15 +967,16 @@ seed : int, iterable of int, numpy.random.Generator, or None, default None
     Seed for the deterministic sample stream. A scalar derives a distinct
     stream for every row; otherwise pass one explicit seed per row. A Generator
     advances once per call. ``None`` uses fresh entropy.
-unit : {'meters', 'planar'} or None, default None
-    ``None`` uses ellipsoidal area/length on geographic input and coordinate
-    measures otherwise. ``'planar'`` uses chart measures. ``'meters'`` requires
-    a CRS.
-", r"
+metric : {"cartesian"} or Sphere, optional
+    ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+    ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+    coordinates. ``Sphere()`` uses the CRS authalic radius; an explicit
+    positive finite radius is in metres.
+"#, r"
 
 Returns
 -------
-ListArray
+Groups
     One ``GeometryArray`` of ``count`` sampled points per row.
 
 ", doc_sample_points!(@tail))
@@ -940,30 +986,32 @@ ListArray
 dimension: area weighted for areal input, length
 weighted for lineal input, and equal weight across point atoms.
 
-Geographic
-lines follow each retained longitude branch, while geographic areas are split
-into seam- and pole-aware chart parts before sampling. Geographic defaults are
-uniform in ellipsoid surface area and arclength on the straight source-chart
-edges, not in a local projection or along geodesic replacement edges.
+Physical sampling is uniform in surface area or along the retained curve's
+physical arclength. Planar keeps literal coordinate-plane paths and longitude
+sheets, Chart keeps its lifted coordinate paths, and Spherical keeps its
+great-circle arcs. Geographic coordinates default to the CRS ellipsoid.
 
-``unit='planar'`` instead uses native chart measure; for example, a
-degree-based 170° to -170° line follows its retained +20° path, contributing
-20° rather than the raw 340° chord. Seam-crossing polygons use their seam-split
-chart area, not the complementary raw-coordinate span.
+An explicit ``metric`` selects another measurement surface without changing
+the source Space or its stored paths.
+Sampling has no ``unit`` option: it has no distance-valued output or threshold,
+so a constant unit rescaling cancels from its weights.
+
+``metric='cartesian'`` requires Planar Space and uses literal coordinate-plane
+measure. For example, a horizontal Planar line from 170° to -170° contributes
+340 coordinate units, not the 20° seam crossing of a Chart line.
 
 Each logical
 member contributes separately, so overlapping members retain their sampling
 multiplicity. A zero-area polygon falls back to its linework, and zero-length
 linework falls back to vertices, like centroid.
 
-An integer ``seed`` reproduces
-the same points for the same input and measure. Array rows draw distinct streams derived
-from ``seed`` and the row index, and a scalar geometry is row 0 — so
-``arr.sample_points(n, seed=s)[0]`` and
-``arr[0].sample_points(n, seed=s)`` agree.
+An integer ``seed`` reproduces the same points for the same input and measure.
+A broadcast seed derives distinct streams by logical row index; row zero agrees
+with a scalar call. An explicit seed for a row uses the scalar stream for that
+seed.
 
 An empty geometry has nothing to sample and yields no points. Results retain
-the input CRS and coordinate epoch. Sampled points are new XY locations, so
+the input Space. Sampled points are new XY locations, so
 they have no source Z/M.
 
 Parameters
@@ -1011,7 +1059,7 @@ GeometryArray
 
 Returns
 -------
-ListArray
+Groups
     One ``GeometryArray`` of distinct self-intersection points per
     element; missing rows yield ``None`` groups.
 
@@ -1022,63 +1070,6 @@ ListArray
 >>> cross = gm.from_wkt('LINESTRING (0 0, 1 1, 1 0, 0 1)')
 >>> cross.self_intersections().to_wkt()
 ['POINT (0.5 0.5)']";
-}
-
-method_doc! {
-    doc_split_antimeridian;
-    body: r"Split at the antimeridian. CRS-free input is treated as CRS84; a tagged
-geographic CRS supplies its own longitude frame and ellipsoid. Parts that cross
-come back as multiple parts
-whose edges follow the seam — each side keeping its own seam sign — so the
-result remains a coordinate-planar longitude/latitude chart for topology.
-
-Inserted seam vertices keep the affine chart crossing in X/Y; eligible Z/M
-follow ellipsoidal arclength along the retained source edge. An authored
-full-period edge is retained with quarter witnesses before its longitudes are
-canonicalized. The two seam aliases and a displacement of multiple periods do
-not imply a full-period edge.
-
-When a seam split needs polar closure, it follows
-the ring's enclosed pole; a pole-free band does not acquire a polar cap.
-
-Geometries that do not cross are returned unchanged. A split
-``LineString`` becomes a ``MultiLineString`` and a split ``Polygon`` a
-``MultiPolygon``, like ``make_valid``. On a geographic CRS, the split subdivides
-existing chart edges, so ellipsoidal area and perimeter are conserved to
-rounding.";
-    scalar: r"
-
-Returns
--------
-Geometry
-    The seam-split geometry.
-
-";
-    array: r"
-
-Returns
--------
-GeometryArray
-    One seam-split geometry per row.
-
-";
-    tail: r"
-Raises
-------
-CRSError
-    If the CRS is projected (CRS-free lon/lat and geographic CRS are
-    accepted), or a coordinate is outside the longitude/latitude domain.
-InvalidGeometryError
-    If stitching fails, or pole closure would have to invent Z/M
-    ordinates.
-
-Examples
---------
->>> import gometry as gm
->>> line = gm.LineString([(170, 0), (-170, 0)], crs=4326)
->>> split = line.split_antimeridian()
->>> (split.geometry_type, len(split.parts))
-('MultiLineString', 2)";
 }
 
 method_doc! {
@@ -1112,7 +1103,7 @@ GeometryArray
 A heterogeneous result follows ordinary ``GeometryCollection`` semantics:
 ``is_simple`` is false by convention and structural equality remains type-sensitive.
 Mixed-axis and collection exports use WKB for Arrow interchange; see
-[Arrow & storage](../ecosystem/arrow.md).
+[Arrow & storage](../../ecosystem/arrow.md).
 
 See Also
 --------
@@ -1128,17 +1119,17 @@ Examples
 
 method_doc! {
     doc_voronoi;
-    body: r"Construct a Voronoi diagram from the geometry's vertices. Geographic
-sites and a supplied clip polygon use a CRS-native chart for seam crossings;
-publication retains chart cuts and polar-cap edge roles without a preliminary
-``split_antimeridian``. The construction is planar in longitude/latitude
-coordinates, not a geodesic or spherical Voronoi diagram.
+    body: r"Construct a Voronoi diagram from the geometry's vertices.
 
-Collinear vertices
-divide the clip region into strips at their
-perpendicular bisectors, and a lone vertex owns the whole clip polygon; the
-padded and envelope frames of a lone vertex, or the envelope of a horizontal
-or vertical row, bound no cells.
+Planar sites use Cartesian distance in their coordinate plane, including when
+they have a geographic CRS. Spherical sites use great-circle distance over the
+whole surface. Chart sites require conversion to a Planar or Spherical Space.
+Outputs retain the sites' complete Space.
+
+Distinct sites retain first-occurrence order. A clipped cell with no area
+remains a typed empty cell in that position. One spherical site owns Full or
+the supplied clip. Shared cell boundaries are published once and reused by
+both adjacent cells.
 
 Parameters
 ----------
@@ -1146,39 +1137,46 @@ output : {'polygons', 'edges'}
     Return clipped Voronoi cells or the internal Voronoi edges. The polygon
     form omits ``output``; edge output requires ``output='edges'`` and excludes
     the clip polygon's exterior boundary.
-tolerance : float, default 0.0
-    Finite non-negative coordinate-space tolerance: native angular units for
-    geographic CRSs, native linear units for projected CRSs, and raw coordinate
-    units when CRS-free.
-clip : {'padded', 'envelope'} or Polygon, default 'padded'
-    How to bound the unbounded outer cells: a padded box, the input
-    envelope, or a `Polygon` to clip the diagram to.
-    Diagram vertices are synthesized and returned in XY. Rounded clip
-    incidences need not lie on the source polygon under overlay membership.";
+tolerance : float or None, optional
+    Finite nonnegative publication target in metres for Spherical sites.
+    None selects the automatic target of 0.1 metres; zero requests the highest
+    useful accuracy. The target guides refinement, not site snapping or
+    merging, and is not a guaranteed error bound. Planar diagrams already use
+    their fixed construction precision and do not require refinement.
+metric : {'cartesian'} or Sphere, optional
+    ``None`` selects the model-defined distance. ``'cartesian'`` requires
+    Planar Space; a Sphere requires Spherical Space. The sphere radius affects
+    metre-valued accuracy, not the ideal diagram.
+clip : Polygon or MultiPolygon, optional
+    Restrict the diagram to this region in the same complete Space.
+    ``None`` selects the padded coordinate domain for Planar sites or the
+    complete surface for Spherical sites. A clip can disconnect or remove a
+    cell; its vertices do not become sites or source-field contributors.";
     scalar: r"
 
 Returns
 -------
-GeometryArray[Polygon] or GeometryArray[LineString]
+GeometryArray[Polygon | MultiPolygon] or GeometryArray[LineString]
     The selected output for the scalar geometry's vertices.
 ";
     array: r"
 
 Returns
 -------
-ListArray[GeometryArray[Polygon]] or ListArray[GeometryArray[LineString]]
+Groups[GeometryArray[Polygon | MultiPolygon]] or Groups[GeometryArray[LineString]]
     One ragged group of the selected output per input geometry, in input order.
 ";
     tail: r"
 Raises
 ------
-RepresentabilityError
-    If the output cannot be represented in binary64. ``operation`` is
-    ``'voronoi_cells'`` for polygon output and ``'voronoi_edge_lines'`` for edges.
+OverflowError
+    If the output cannot be represented in binary64.
 ResourceLimitError
     If generated output or the embedding search exceeds its budget.
 InvalidGeometryError
-    If the clip polygon is invalid or exact Voronoi construction fails.
+    If the clip or constructed diagram cannot be admitted for publication.
+GeometryError
+    If the input is in Chart Space or the selected metric does not match the model.
 
 Examples
 --------
@@ -1192,12 +1190,11 @@ Examples
 
 macro_rules! doc_geographic_triangulation {
     () => {
-        r"Geographic Delaunay and constrained triangulation use a CRS-native chart
-for seam-crossing input without a preliminary split. Delaunay triangulates point
-sites in that coordinate chart; it is not a spherical mesh. Constrained
-triangulation preserves polygon boundaries and the pole selected by a polar
-cap. Earcut follows polygon XY rings; call ``split_antimeridian`` first when a
-geographic polygon crosses the seam or encloses a pole.
+        r"Point-site Delaunay uses the Planar coordinate plane or Spherical
+great-circle model; Chart point sites must be converted to Planar or Spherical
+Space. Region Earcut and constrained triangulation retain the source Space and
+edge model. Selecting a Sphere for a geographic region does not reinterpret its
+source edges or source ordinates.
 
 "
     };
@@ -1210,7 +1207,7 @@ macro_rules! doc_triangulate {
 
 ",
             doc_geographic_triangulation!(),
-            r"Parameters
+            r#"Parameters
 ----------
 method : {'earcut', 'delaunay', 'constrained'}
     Required algorithm choice: ``earcut`` triangulates polygon interiors,
@@ -1218,15 +1215,30 @@ method : {'earcut', 'delaunay', 'constrained'}
     polygon boundaries. Delaunay methods resolve exact cocircular ties with
     a canonical rule keyed by lexicographic XY coordinates, independent of
     insertion order.
+metric : {"cartesian"} or Sphere, optional
+    For point-site Delaunay, ``None`` follows the Space model: Planar uses
+    Cartesian and Spherical uses great-circle distance; Chart point sites are
+    unsupported. For region operations, ``None`` uses the CRS-native metric
+    while retaining the source model, including geographic-CRS Planar regions.
+    ``"cartesian"`` requires Planar Space. ``Sphere()`` or ``Sphere(radius)``
+    requires a geographic CRS and selects spherical physical measurements
+    without changing source edges or ordinates; point-site Delaunay also
+    requires Spherical Space. The default radius is authalic; an explicit radius
+    is in metres. Delaunay adjacency is radius-independent.
+tolerance : float, optional
+    Nonnegative point-site accuracy target, in coordinate units for Planar
+    Space or metres for Spherical Space. Valid with ``method='delaunay'``.
+    Direct site triangles retain their original corners and use the source
+    predicates' full numerical precision for every target. Zero requests the
+    highest useful accuracy; a target never permits site snapping.
 min_angle : float, optional
-    Minimum triangle angle in degrees; positive finite values up to 30 are
-    valid with ``method='constrained'``.
+    Minimum triangle angle in degrees, finite from 0 through 180. Zero disables
+    the angle target. Valid with ``method='constrained'``.
 
 max_area : float, optional
-    Positive finite maximum triangle area in coordinate space. Geographic
-    CRSs use squared native angular units, projected CRSs use squared native
-    linear units, and CRS-free inputs use squared raw coordinate units. Valid
-    with ``method='constrained'``.
+    Positive finite maximum area in the selected metric. Cartesian uses squared
+    coordinate units; physical geographic metrics use square metres. Valid with
+    ``method='constrained'``.
 
     Setting either option enables
     refinement;
@@ -1234,15 +1246,10 @@ max_area : float, optional
     occurrence and triangle corners preserve the selected source ordinates.
     Refinement inserts Steiner vertices and therefore returns uniform XY.
 
-    Refinement processes the worst triangle first: angle violations by
-    circumradius-to-shortest-edge ratio, then by area when ``max_area`` is
-    also set; triangles meeting the angle target follow in descending area.
-    Equal priorities use sorted numeric XY corners. Refinement is independent
-    of insertion order and input ring rotation or reversal.
-
-    Each boundary Steiner vertex is the nearest binary64 coordinate pair to
-    its exact position on the source edge, so the triangles cover the source
-    polygon up to that rounding.
+    Area refinement makes progress independently of an unattainable angle
+    target. Targets are best effort: constrained boundaries and a complete
+    valid mesh remain mandatory. Boundary samples follow the retained source
+    curves, with shared edges using the same samples.
 
 Returns
 -------
@@ -1254,8 +1261,10 @@ Raises
 ------
 GeometryError
     If a quality constraint is invalid or method-specific options are used
-    with the wrong algorithm.
-RepresentabilityError
+    with the wrong algorithm, or the selected construction cannot be produced.
+CRSError
+    If the Space model and selected construction metric are incompatible.
+OverflowError
     If a boundary Steiner point cannot be represented at float resolution;
     ``operation`` is ``'triangulate'``.
 ResourceLimitError
@@ -1269,7 +1278,7 @@ Examples
 >>> sites = gm.MultiPoint([(0, 0), (2, 0), (1, 2), (1, 0.5)])
 >>> tris = sites.triangulate(method='delaunay')
 >>> (len(tris), tris.geometry_type[0])
-(3, 'Polygon')"
+(3, 'Polygon')"#
         )
     };
     (array) => {
@@ -1278,42 +1287,52 @@ Examples
 
 ",
             doc_geographic_triangulation!(),
-            r"Parameters
+            r#"Parameters
 ----------
 method : {'earcut', 'delaunay', 'constrained'}
     Required triangulation algorithm. Delaunay methods resolve exact
     cocircular ties with a canonical rule keyed by lexicographic XY
     coordinates, independent of insertion order.
+metric : {"cartesian"} or Sphere, optional
+    One selection applies to every row. For point-site Delaunay, ``None``
+    follows the Space model: Planar uses Cartesian and Spherical uses
+    great-circle distance; Chart point sites are unsupported. For region
+    operations, ``None`` uses the CRS-native metric while retaining the source
+    model, including geographic-CRS Planar regions. ``"cartesian"`` requires
+    Planar Space. ``Sphere()`` or ``Sphere(radius)`` requires a geographic CRS
+    and selects spherical physical measurements without changing source edges
+    or ordinates; point-site Delaunay also requires Spherical Space. The default
+    radius is authalic; an explicit radius is in metres. Delaunay adjacency is
+    radius-independent.
+tolerance : float, optional
+    One nonnegative point-site accuracy target for every row, in coordinate
+    units for Planar Space or metres for Spherical Space. Valid with
+    ``method='delaunay'``. Original corners and the source predicates' full
+    numerical precision are retained for every target. Zero requests the
+    highest useful accuracy; distinct sites are never snapped.
 min_angle : float or sequence of float, optional
-    Minimum triangle angle in degrees; each value must be positive, finite,
-    and at most 30. Valid only with ``method='constrained'``.
+    Minimum triangle angle in degrees; each value must be finite and in
+    ``[0, 180]``. Zero disables the angle target. Valid only with
+    ``method='constrained'``.
 
 max_area : float or sequence of float, optional
-    Maximum triangle area in coordinate space; each value must be positive
-    and finite. Geographic CRSs use squared native angular units, projected
-    CRSs use squared native linear units, and CRS-free inputs use squared raw
-    coordinate units. Valid only with ``method='constrained'``.
+    Maximum area in the selected metric; each value must be positive and finite.
+    Cartesian uses squared coordinate units; physical geographic metrics use
+    square metres. Valid only with ``method='constrained'``.
 
     Setting
     either option enables refinement;
     inserted Steiner vertices return uniform XY.
 
-    Scalar and array rows use
-    quality-first refinement: angle violations by circumradius-to-shortest-edge
-    ratio, then area when both options are set; triangles meeting the angle
-    target follow in descending area. Equal priorities use sorted numeric XY
-    corners. Refinement is independent of insertion order and input ring
-    rotation or reversal. Scalar and array rows use
-    the same first-occurrence source-site and ordinate policy.
-
-    Each boundary
-    Steiner vertex is the nearest binary64 coordinate pair to its exact
-    position on the source edge, so the triangles cover the source polygon
-    up to that rounding.
+    Each row makes area progress independently of an unattainable angle
+    target, retaining a complete valid mesh and its constrained boundaries.
+    Targets are best effort. Boundary samples follow retained source curves;
+    shared edges use the same samples. Scalar and array rows use the same
+    first-occurrence source-site and ordinate policy.
 
 Returns
 -------
-ListArray of GeometryArray[Polygon]
+Groups of GeometryArray[Polygon]
     One ragged triangle group per input geometry. Delaunay methods return
     counter-clockwise triangles starting at their smallest XY corner,
     sorted by corner coordinates within each group.
@@ -1323,7 +1342,9 @@ Raises
 GeometryError
     If a quality constraint is invalid or method-specific options are used
     with the wrong algorithm.
-RepresentabilityError
+CRSError
+    If a row's Space model and selected construction metric are incompatible.
+OverflowError
     If a boundary Steiner point cannot be represented at float resolution;
     ``operation`` is ``'triangulate'``.
 ResourceLimitError
@@ -1336,7 +1357,7 @@ Examples
 >>> import gometry as gm
 >>> groups = gm.GeometryArray([gm.box(0, 0, 2, 2)]).triangulate(method='earcut')
 >>> groups[0].to_wkt()
-['POLYGON ((0 2, 0 0, 2 0, 0 2))', 'POLYGON ((2 2, 0 2, 2 0, 2 2))']"
+['POLYGON ((0 2, 0 0, 2 0, 0 2))', 'POLYGON ((2 2, 0 2, 2 0, 2 2))']"#
         )
     };
 }

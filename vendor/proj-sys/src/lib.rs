@@ -36,6 +36,11 @@ extern crate libsqlite3_sys;
 #[cfg(bundled_build)]
 extern crate link_cplusplus;
 
+#[cfg(bundled_build)]
+mod grid;
+#[cfg(bundled_build)]
+pub use grid::*;
+
 #[cfg(all(not(feature = "nobuild"), feature = "buildtime_bindgen"))]
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
@@ -71,6 +76,24 @@ unsafe extern "C" {
     pub fn gometry_proj_context_enable_default_angular_units(
         context: *mut PJ_CONTEXT,
     ) -> std::ffi::c_int;
+    /// Open native grid headers on this context without executing coordinates.
+    ///
+    /// Returns 1 for readable grid metadata, 0 for absent/invalid grid headers,
+    /// and -1 for a native exception or invalid argument. Ordinary results
+    /// preserve the context's previous error; -1 sets its native error.
+    /// Generic GeoTIFF and the native legacy horizontal/vertical grid formats
+    /// use their existing readers. This does not qualify a coordinate, channel
+    /// interpretation, raster sample or dependent model resource.
+    ///
+    /// # Safety
+    ///
+    /// `context` is live on its creating thread, and `name` is a live
+    /// NUL-terminated filename for this synchronous call. No pointer or reader
+    /// ownership escapes the call.
+    pub fn gometry_proj_grid_is_readable(
+        context: *mut PJ_CONTEXT,
+        name: *const std::ffi::c_char,
+    ) -> std::ffi::c_int;
     /// Bind the original endpoint prime-meridian phase to a normalized no-op PJ.
     ///
     /// # Safety
@@ -83,6 +106,36 @@ unsafe extern "C" {
         source_crs: *const PJ,
         target_crs: *const PJ,
     );
+    /// Check whether the last executed candidate performs the requested motion.
+    ///
+    /// Returns zero if no candidate was executed, its typed operation graph
+    /// lacks a complete matching epoch transition, or inspection fails.
+    /// A nonzero `inverse` checks the operation in reverse execution order;
+    /// the epochs always follow the requested execution direction.
+    ///
+    /// # Safety
+    ///
+    /// `operation` is a live PROJ pipeline used only on its context's creating
+    /// thread. Its last execution has completed before this synchronous read.
+    pub fn gometry_proj_selected_point_motion(
+        operation: *const PJ,
+        source_epoch: f64,
+        target_epoch: f64,
+        inverse: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    /// Read the same epoch-transition predicate on one actual candidate root.
+    /// This does not select, execute, discover resources or mutate native caches.
+    ///
+    /// # Safety
+    ///
+    /// `operation` must be live on its context's creating thread for this
+    /// synchronous read, with no concurrent execution or destruction.
+    pub fn gometry_proj_operation_point_motion(
+        operation: *const PJ,
+        source_epoch: f64,
+        target_epoch: f64,
+        inverse: std::ffi::c_int,
+    ) -> std::ffi::c_int;
 }
 
 /// Resolve a conventional angular period for Rust admission and bundled PROJ.

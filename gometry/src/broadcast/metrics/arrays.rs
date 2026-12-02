@@ -4,18 +4,19 @@ use std::simd::cmp::{SimdPartialEq as _, SimdPartialOrd as _};
 use pyo3::types::PyAny;
 
 use crate::array::{ArrayRow, ArrayRowOperation};
-use crate::broadcast::bool_array_mask_missing;
 use crate::broadcast::metrics::{
-    Arc, Bounds, CollectRows as _, DistanceUnit, F64Param, Frame, GeometryInput, Point, Py,
-    PyGeometry, PyGeometryArray, PyResult, Python, Shape, SimilarityOp, bool_array, crs,
+    Arc, Bounds, CollectRows as _, DistanceUnit, F64Param, GeometryInput, Point, Py, PyGeometry,
+    PyGeometryArray, PyResult, Python, Shape, SimilarityOp, Space, bool_array, crs,
     ensure_geodesic_shape, float64_array, geodesic_point_columns_dwithin_shape_values,
     geodesic_point_columns_to_shape_values, mask_missing, pair_distance_geodesic,
     pair_distance_planar, pair_dwithin_geodesic, pair_dwithin_planar, point_distance,
     resolve_metric, rows_err,
 };
-use crate::dispatch::MetricOp;
+use crate::broadcast::{bool_array_mask_missing, resolve_metric_at};
+use crate::dispatch::{MetricOp, kernels};
 use crate::error::BatchError;
 use crate::geometry::packed_line_metrics::scale_metric_values;
+use crate::geometry::space::{GeometryModel, ReinterpretationAdmission};
 use crate::geometry::storage::{ValidityMask, validity as missing};
 use crate::geometry::{
     PreparedPlan, ReduceSimd, pair_map4_guarded_f64, pair_select_mask, points_dwithin, storage,
@@ -36,14 +37,21 @@ pub(crate) fn array_crs_metric_float(
     py: Python<'_>,
     array: &PyGeometryArray,
     other: GeometryInput<'_>,
-    _frame: &Frame,
+    frame: &Space,
     operation: SimilarityOp,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
+    let domain = crate::geometry::topology_domain(frame)?;
     match other {
         GeometryInput::One(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation.metric_op())?;
-            operation.validate_model(&model)?;
+            let model = crate::broadcast::resolve_selected_metric_at(
+                frame,
+                selection,
+                unit,
+                operation.metric_op(),
+                None,
+            )?;
             let left = array.clone();
             let right = Arc::clone(&right.shape);
             float64_array(
@@ -58,6 +66,7 @@ pub(crate) fn array_crs_metric_float(
                                 let logical = row.logical();
                                 operation.eval_rows_at(
                                     &model,
+                                    domain,
                                     row.row(),
                                     right.shape().into(),
                                     logical,
@@ -73,16 +82,25 @@ pub(crate) fn array_crs_metric_float(
         GeometryInput::Many(right) => {
             let lefts = Arc::clone(array.storage_arc());
             let rights = Arc::clone(right.storage_arc());
-            let model = resolve_metric(array.crs_str(), unit, operation.metric_op())?;
-            operation.validate_model(&model)?;
+            let model = crate::broadcast::resolve_selected_metric_at(
+                frame,
+                selection,
+                unit,
+                operation.metric_op(),
+                None,
+            )?;
             let missing = missing::union_many([array.missing(), right.missing()]);
-            if Arc::ptr_eq(&lefts, &rights)
+            if !array.is_compact_nullable()
+                && !right.is_compact_nullable()
+                && Arc::ptr_eq(&lefts, &rights)
                 && let Some(values) =
-                    operation.try_same_storage_identity(&model, &lefts, missing.as_ref())?
+                    operation.try_same_storage_identity(&model, domain, &lefts, missing.as_ref())?
             {
                 return float64_array_mask_missing(py, values, missing.as_ref());
             }
             if let crs::MetricModel::Planar { to_metre } = &model
+                && !array.is_compact_nullable()
+                && !right.is_compact_nullable()
                 && operation.is_undensified()
                 && let (Some(left_lines), Some(right_lines)) =
                     (lefts.line_rows(), rights.line_rows())
@@ -149,6 +167,7 @@ pub(crate) fn array_crs_metric_float(
                                 let logical = left.logical();
                                 operation.eval_rows_at(
                                     &model,
+                                    domain,
                                     left.row(),
                                     right.row(),
                                     logical,
@@ -301,16 +320,40 @@ pub(crate) fn array_crs_distances<'a>(
     py: Python<'_>,
     array: &'a PyGeometryArray,
     other: GeometryInput<'a>,
-    _frame: &Frame,
+    admission: &crate::dispatch::RelationshipAdmission<'a>,
     operation: MetricOp,
     unit: Option<DistanceUnit>,
 ) -> PyResult<Py<PyAny>> {
     // Operand classification and structural checks (length, frame) come
     // BEFORE metric-model resolution, so an invalid pairing reports as such
     // even when the array's CRS cannot back a metric.
+    let model = admission.state.as_deref().map_or_else(
+        || resolve_metric(array.crs_str(), unit, operation),
+        |state| resolve_metric_at(array.crs_str(), unit, operation, state),
+    )?;
+    let point_pairs = array.storage().point_rows().is_some()
+        && match other {
+            GeometryInput::One(geometry) => matches!(geometry.shape.shape(), Shape::Point(_)),
+            GeometryInput::Many(right) => right.storage().point_rows().is_some(),
+        };
+    if matches!(&model, crs::MetricModel::Geodesic { .. })
+        && matches!(array.frame.model(), GeometryModel::Planar)
+        && !point_pairs
+    {
+        return crate::dispatch::dispatch_typed_metric_binary(
+            py,
+            admission,
+            operation,
+            crate::dispatch::Operation::Metric(operation).resolver_with_unit(unit),
+            true,
+            || f64::INFINITY,
+            None,
+            crate::broadcast::pair_distance_planar,
+            kernels::binary_distance,
+        );
+    }
     match other {
         GeometryInput::One(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation)?;
             // Planar scalar-vs-array: build the fixed operand's distance parts ONCE
             // and reuse them across every element (a large fixed geometry otherwise
             // rebuilds its vertex/segment sets per pair).
@@ -393,8 +436,12 @@ pub(crate) fn array_crs_distances<'a>(
             // Geodesic scalar-fixed packed points: the geodesic cache resolves
             // ONCE and raw columns stream through the same point kernel (the
             // per-row lane re-resolves the CRS cache for every pair).
-            if let (crs::MetricModel::Geodesic { crs, state, frame }, Shape::Point(target)) =
-                (&model, right.shape.shape())
+            if let (
+                crs::MetricModel::Geodesic {
+                    crs, state, frame, ..
+                },
+                Shape::Point(target),
+            ) = (&model, right.shape.shape())
                 && !array.has_missing()
                 && let Some(values) = array.reduce_packed_points_detached(py, {
                     let crs = Arc::clone(crs);
@@ -411,7 +458,9 @@ pub(crate) fn array_crs_distances<'a>(
             }
             // Geodesic point-array -> fixed complex shape: one prepared
             // geodesic BVH over the fixed operand, one stack for all probes.
-            if let crs::MetricModel::Geodesic { crs, state, frame } = &model
+            if let crs::MetricModel::Geodesic {
+                crs, state, frame, ..
+            } = &model
                 && !array.has_missing()
                 && let Some(values) = array.reduce_packed_points_detached(py, {
                     let crs = Arc::clone(crs);
@@ -484,13 +533,46 @@ pub(crate) fn array_crs_distances<'a>(
             unreachable!("metric model is Planar or Geodesic")
         },
         GeometryInput::Many(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation)?;
+            if array.len() == 0 {
+                return float64_array(py, Vec::new());
+            }
+            let first = if let crs::MetricModel::Geodesic { frame, .. } = &model {
+                let Some(first) = admit_first_geodesic_pair(
+                    array,
+                    GeometryInput::Many(right),
+                    admission,
+                    operation,
+                    *frame,
+                )
+                .map_err(rows_err)?
+                else {
+                    return float64_array(
+                        py,
+                        (0..array.len())
+                            .map(|row| {
+                                if array.is_row_missing(row) || right.is_row_missing(row) {
+                                    f64::NAN
+                                } else {
+                                    f64::INFINITY
+                                }
+                            })
+                            .collect(),
+                    );
+                };
+                Some(first)
+            } else {
+                None
+            };
             // Planar packed × packed: pure column zip — one guarded-sqrt distance
             // per pair (`hypot` is a libm call at every x86-64 level), no
             // per-pair `Shape` wrapping, and the GIL is released.
             // Resolve the geodesic ellipsoid ONCE for the whole array pair (the
             // per-pair kernel re-resolved the CRS for every row).
-            let resolved = crs::ResolvedMetric::from_model(&model)?;
+            let resolved =
+                crs::ResolvedMetric::from_model(&model).map_err(|error| match first {
+                    Some(row) => rows_err((row, error)),
+                    None => error.into(),
+                })?;
             match &resolved {
                 crs::ResolvedMetric::Planar { to_metre } => {
                     let packed_planar = Some(move |a: Point, b: Point| {
@@ -669,19 +751,66 @@ pub(crate) fn array_crs_dwithin<'a>(
     py: Python<'_>,
     array: &'a PyGeometryArray,
     other: GeometryInput<'a>,
-    _frame: &Frame,
+    admission: &crate::dispatch::RelationshipAdmission<'a>,
     distance: f64,
     operation: MetricOp,
     unit: Option<DistanceUnit>,
 ) -> PyResult<Py<PyAny>> {
+    let model = admission.state.as_deref().map_or_else(
+        || resolve_metric(array.crs_str(), unit, operation),
+        |state| resolve_metric_at(array.crs_str(), unit, operation, state),
+    )?;
+    let point_pairs = array.storage().point_rows().is_some()
+        && match other {
+            GeometryInput::One(geometry) => matches!(geometry.shape.shape(), Shape::Point(_)),
+            GeometryInput::Many(right) => right.storage().point_rows().is_some(),
+        };
+    if matches!(&model, crs::MetricModel::Geodesic { .. })
+        && matches!(array.frame.model(), GeometryModel::Planar)
+        && !point_pairs
+    {
+        return crate::dispatch::dispatch_typed_metric_binary(
+            py,
+            admission,
+            operation,
+            crate::dispatch::Operation::Metric(operation).resolver_with_unit(unit),
+            distance.is_finite(),
+            || false,
+            distance.is_infinite().then_some::<fn() -> bool>(|| true),
+            move |scale, left, right| {
+                crate::broadcast::pair_dwithin_planar(scale, left, right, distance)
+            },
+            move |left, right, context| kernels::binary_dwithin(left, right, context, distance),
+        );
+    }
     match other {
-        GeometryInput::One(right) => {
-            array_crs_dwithin_scalar(py, array, right, distance, operation, unit)
-        },
+        GeometryInput::One(right) => array_crs_dwithin_scalar(py, array, right, distance, model),
         GeometryInput::Many(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation)?;
+            if array.len() == 0 {
+                return bool_array(py, Vec::new());
+            }
+            let first = if let crs::MetricModel::Geodesic { frame, .. } = &model {
+                let Some(first) = admit_first_geodesic_pair(
+                    array,
+                    GeometryInput::Many(right),
+                    admission,
+                    operation,
+                    *frame,
+                )
+                .map_err(rows_err)?
+                else {
+                    return bool_array(py, vec![false; array.len()]);
+                };
+                Some(first)
+            } else {
+                None
+            };
             // Resolve the geodesic ellipsoid ONCE for the whole array pair.
-            let resolved = crs::ResolvedMetric::from_model(&model)?;
+            let resolved =
+                crs::ResolvedMetric::from_model(&model).map_err(|error| match first {
+                    Some(row) => rows_err((row, error)),
+                    None => error.into(),
+                })?;
             match &resolved {
                 crs::ResolvedMetric::Planar { to_metre } => {
                     let limit = distance / to_metre.get();
@@ -862,6 +991,57 @@ fn ensure_geodesic_array_rows(
     Ok(())
 }
 
+/// Admit the first participating pair before resolving its measuring ellipsoid.
+fn admit_first_geodesic_pair(
+    array: &PyGeometryArray,
+    other: GeometryInput<'_>,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
+    operation: MetricOp,
+    frame: crate::geographic::GeographicFrame,
+) -> crate::error::Result<Option<usize>, (usize, crate::error::Error)> {
+    use crate::geometry::storage::{LogicalRow, ShapeRow};
+
+    for logical in 0..array.len() {
+        let array_row = match array
+            .logical_row(logical)
+            .expect("logical row belongs to the admitted array")
+        {
+            LogicalRow::Present { row, .. } => row,
+            LogicalRow::Missing { .. } => continue,
+        };
+        let other_row = match other {
+            GeometryInput::One(geometry) => ShapeRow::Shape(geometry.shape.shape()),
+            GeometryInput::Many(other) => match other
+                .logical_row(logical)
+                .expect("admitted array operands have equal logical lengths")
+            {
+                LogicalRow::Present { row, .. } => row,
+                LogicalRow::Missing { .. } => continue,
+            },
+        };
+        let (left, right) = match admission.left {
+            GeometryInput::Many(_) => (array_row, other_row),
+            GeometryInput::One(_) => (other_row, array_row),
+        };
+        let (_, domain) = admission
+            .interpretation(left, right, operation.name())
+            .map_err(|error| (logical, error))?;
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        if let crate::geometry::TopologyDomain::Spherical(frame) = domain {
+            let source = ReinterpretationAdmission::Spherical(frame);
+            source.row(left).map_err(|error| (logical, error))?;
+            source.row(right).map_err(|error| (logical, error))?;
+        } else {
+            crs::ensure_geographic_row_in_frame(frame, left).map_err(|error| (logical, error))?;
+            crs::ensure_geographic_row_in_frame(frame, right).map_err(|error| (logical, error))?;
+        }
+        return Ok(Some(logical));
+    }
+    Ok(None)
+}
+
 fn try_collect_dwithin_rows(
     row_count: usize,
     values: impl IntoIterator<Item = crate::error::Result<bool>>,
@@ -880,28 +1060,77 @@ fn try_collect_dwithin_rows(
 /// dispatch's scalar-operand / array-operand split.
 pub(crate) fn array_crs_dwithin_per_element(
     py: Python<'_>,
-    array: &PyGeometryArray,
-    other: GeometryInput<'_>,
-    _frame: &Frame,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
     distance: &F64Param,
     operation: MetricOp,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
-    let values = array_crs_dwithin_per_element_values(array, other, distance, operation, unit)?;
+    let (array, other) = match (admission.left, admission.right) {
+        (GeometryInput::Many(array), other) | (other, GeometryInput::Many(array)) => (array, other),
+        (GeometryInput::One(_), GeometryInput::One(_)) => {
+            unreachable!("per-element distance thresholds require an array operand")
+        },
+    };
+    let values = array_crs_dwithin_per_element_values(
+        array, other, admission, distance, operation, unit, selection,
+    )?;
     bool_array(py, values)
 }
 
 fn array_crs_dwithin_per_element_values(
     array: &PyGeometryArray,
     other: GeometryInput<'_>,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
     distance: &F64Param,
     operation: MetricOp,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Vec<bool>> {
+    let model = crate::broadcast::resolve_selected_metric_at(
+        &array.frame,
+        selection,
+        unit,
+        operation,
+        admission.state.as_deref(),
+    )?;
+    if array.len() == 0 {
+        return Ok(Vec::new());
+    }
+    if matches!(other, GeometryInput::One(right) if right.shape.shape().is_empty()) {
+        return Ok(vec![false; array.len()]);
+    }
+    if (0..array.len()).all(|row| {
+        array.is_row_missing(row)
+            || matches!(other, GeometryInput::Many(right) if right.is_row_missing(row))
+    }) {
+        return Ok(vec![false; array.len()]);
+    }
+    let first = if let crs::MetricModel::Geodesic { frame, .. } = &model {
+        let Some(first) = admit_first_geodesic_pair(array, other, admission, operation, *frame)
+            .map_err(rows_err)?
+        else {
+            return Ok(vec![false; array.len()]);
+        };
+        Some(first)
+    } else {
+        None
+    };
+    let resolved = crs::ResolvedMetric::from_model(&model).map_err(|error| match first {
+        Some(row) => rows_err((row, error)),
+        None => error.into(),
+    })?;
+    let admit_pair = |array_row, other_row| {
+        let (left, right) = match admission.left {
+            GeometryInput::Many(_) => (array_row, other_row),
+            GeometryInput::One(_) => (other_row, array_row),
+        };
+        admission
+            .interpretation(left, right, operation.name())
+            .map(|(_, domain)| domain)
+    };
     match other {
         GeometryInput::One(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation)?;
-            let resolved = crs::ResolvedMetric::from_model(&model)?;
             let right_plan = right.prepared_plan();
             if let crs::ResolvedMetric::Geodesic(metric) = &resolved {
                 ensure_geodesic_array_rows(array, metric.frame)?;
@@ -922,6 +1151,7 @@ fn array_crs_dwithin_per_element_values(
                             };
                             let row = left.logical();
                             let left = left.row();
+                            admit_pair(left, fixed)?;
                             let bounds = left_bounds
                                 .as_ref()
                                 .and_then(|bounds| bounds.get(row).copied().flatten())
@@ -947,6 +1177,87 @@ fn array_crs_dwithin_per_element_values(
                 crs::ResolvedMetric::Geodesic(metric) => {
                     let right_cache = right.frame_cache();
                     let mut rows = array.row_operation();
+                    let frame = match (
+                        admission.uniform_domain(),
+                        right_plan.shape(),
+                        array.storage().point_rows(),
+                    ) {
+                        (
+                            Some(crate::geometry::TopologyDomain::Spherical(frame)),
+                            Shape::Polygon(_) | Shape::MultiPolygon(_),
+                            Some(_),
+                        ) if !right_plan.shape().is_empty() => Some(frame),
+                        _ => None,
+                    };
+                    let first = frame.and_then(|_| {
+                        rows.rows_with_missing(|| ()).find_map(|row| match row {
+                            ArrayRow::Present(row)
+                                if !row.row().is_empty()
+                                    && distance.get(row.logical()).is_finite() =>
+                            {
+                                Some(row.logical())
+                            },
+                            ArrayRow::Present(_) | ArrayRow::Missing { .. } => None,
+                        })
+                    });
+                    let complex = match (frame, first) {
+                        (Some(frame), Some(row)) => Some(
+                            crate::geometry::SelectedSphericalComplex::build(
+                                right_plan.shape(),
+                                frame,
+                            )
+                            .map_err(|error| rows_err((row, error)))?,
+                        ),
+                        _ => None,
+                    };
+                    let mut selected_search = complex
+                        .as_ref()
+                        .map(|complex| {
+                            crate::geometry::SelectedNormalSearch::new(
+                                complex.support_view(),
+                                metric,
+                            )
+                            .map_err(|error| {
+                                rows_err((
+                                    first.expect("a selected complex has a present row"),
+                                    error,
+                                ))
+                            })
+                        })
+                        .transpose()?;
+                    let literal_first = if matches!(
+                        admission.uniform_domain(),
+                        Some(crate::geometry::TopologyDomain::Cartesian)
+                    ) && array.storage().point_rows().is_some()
+                        && !matches!(right_plan.shape(), Shape::Point(_))
+                        && !right_plan.shape().is_empty()
+                    {
+                        rows.rows_with_missing(|| ()).find_map(|row| match row {
+                            ArrayRow::Present(row)
+                                if !row.row().is_empty()
+                                    && distance.get(row.logical()).is_finite() =>
+                            {
+                                Some(row.logical())
+                            },
+                            ArrayRow::Present(_) | ArrayRow::Missing { .. } => None,
+                        })
+                    } else {
+                        None
+                    };
+                    let mut literal_search = if let Some(row) = literal_first {
+                        metric
+                            .ensure_measuring_surface()
+                            .map_err(|error| rows_err((row, error)))?;
+                        Some(
+                            crate::geometry::LiteralPointSearch::<false>::new(
+                                right_plan.shape(),
+                                metric,
+                            )
+                            .map_err(|error| rows_err((row, error)))?,
+                        )
+                    } else {
+                        None
+                    };
                     try_collect_dwithin_rows(
                         array.len(),
                         rows.rows_with_missing(|| false).map(|left| {
@@ -954,14 +1265,37 @@ fn array_crs_dwithin_per_element_values(
                                 return Ok(false);
                             };
                             let row = left.logical();
+                            let domain = admit_pair(left.row(), right_plan.shape().into())?;
                             let left = rows.prepared(left)?;
+                            if let (Some(search), Shape::Point(point)) =
+                                (&mut selected_search, left.shape())
+                                && !left.shape().is_empty()
+                            {
+                                metric.ensure_measuring_surface()?;
+                                let limit = distance.get(row);
+                                return match search.search(*point, Some(limit))?.1 {
+                                    crate::geometry::DwithinOutcome::Within => Ok(true),
+                                    crate::geometry::DwithinOutcome::Outside => Ok(false),
+                                    crate::geometry::DwithinOutcome::Unresolved => {
+                                        Err(crate::geometry::GeometryErrorKind::message(
+                                            "dwithin could not resolve the selected spherical boundary distance",
+                                        ))
+                                    },
+                                };
+                            }
+                            if let (Some(search), Shape::Point(point)) =
+                                (&mut literal_search, left.shape())
+                            {
+                                return search.search(*point, Some(distance.get(row)))?.1.into_bool();
+                            }
                             let left_cache = rows.frame_cache(row);
-                            pair_dwithin_geodesic(
+                            crate::broadcast::pair_dwithin_geodesic_in_domain(
                                 metric,
                                 &left,
                                 &left_cache,
                                 &right_plan,
                                 &right_cache,
+                                domain,
                                 distance.get(row),
                             )
                         }),
@@ -972,8 +1306,6 @@ fn array_crs_dwithin_per_element_values(
             Ok(results)
         },
         GeometryInput::Many(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation)?;
-            let resolved = crs::ResolvedMetric::from_model(&model)?;
             let results: Vec<bool> = match &resolved {
                 crs::ResolvedMetric::Planar { to_metre } => {
                     let left_bounds = array.existing_element_bounds();
@@ -995,6 +1327,7 @@ fn array_crs_dwithin_per_element_values(
                                 let row = left.logical();
                                 let left = left.row();
                                 let right_row = right_row.row();
+                                admit_pair(left, right_row)?;
                                 let a_bounds = left_bounds
                                     .as_ref()
                                     .and_then(|bounds| bounds.get(row).copied().flatten())
@@ -1043,16 +1376,18 @@ fn array_crs_dwithin_per_element_values(
                                 let row = left.logical();
                                 let left = left.row();
                                 let right_row = right_row.row();
+                                let domain = admit_pair(left, right_row)?;
                                 let left = left_rows.prepared_at(row, left)?;
                                 let right_data = right_rows.prepared_at(row, right_row)?;
                                 let left_cache = left_rows.frame_cache(row);
                                 let right_cache = right_rows.frame_cache(row);
-                                pair_dwithin_geodesic(
+                                crate::broadcast::pair_dwithin_geodesic_in_domain(
                                     metric,
                                     &left,
                                     &left_cache,
                                     &right_data,
                                     &right_cache,
+                                    domain,
                                     distance.get(row),
                                 )
                             }),
@@ -1068,15 +1403,13 @@ fn array_crs_dwithin_per_element_values(
 /// `array_crs_dwithin` against one fixed scalar operand: the frame is checked
 /// once at the array level, the fixed operand's distance parts and geo tree
 /// are built once, and the planar path runs with the GIL released.
-pub(crate) fn array_crs_dwithin_scalar(
+fn array_crs_dwithin_scalar(
     py: Python<'_>,
     array: &PyGeometryArray,
     other: &PyGeometry,
     distance: f64,
-    operation: MetricOp,
-    unit: Option<DistanceUnit>,
+    model: crs::MetricModel,
 ) -> PyResult<Py<PyAny>> {
-    let model = resolve_metric(array.crs_str(), unit, operation)?;
     // The physical storage uses a finite NaN placeholder for missing rows.
     // Once a mask exists, enter the row lane before any packed reduction,
     // point materialization, bounds read, or kernel call; masking the result
@@ -1224,7 +1557,9 @@ pub(crate) fn array_crs_dwithin_scalar(
                 missing.as_ref(),
             )
         },
-        crs::MetricModel::Geodesic { crs, state, frame } => {
+        crs::MetricModel::Geodesic {
+            crs, state, frame, ..
+        } => {
             // Packed point rows use the same threshold owner as scalar
             // geodesic point/line queries.
             if !array.has_missing()

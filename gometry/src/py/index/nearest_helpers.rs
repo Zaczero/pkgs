@@ -148,35 +148,33 @@ pub(crate) fn csr_rows<'a>(
 
 /// Compact `ids[row_start..]` in place to the entries `keep` accepts —
 /// the per-row exact-refine pass of the CSR builders.
+#[inline]
 pub(crate) fn retain_row(
     ids: &mut Vec<usize>,
     row_start: usize,
     mut keep: impl FnMut(usize) -> crate::error::BatchResult<bool>,
 ) -> crate::error::BatchResult<()> {
     debug_assert!(row_start <= ids.len());
-    let failed = std::cell::Cell::new(false);
-    let mut failure = None;
-    let mut removed = ids.extract_if(row_start.., |idx| {
-        if failed.get() {
-            return false;
+    let len = ids.len();
+    let mut write = row_start;
+    for read in row_start..len {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "read and write stay strictly bounded by row_start..len"
+        )]
+        let idx = ids[read];
+        if keep(idx)? {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "write <= read < len by construction"
+            )]
+            {
+                ids[write] = idx;
+            }
+            write = write.wrapping_add(1);
         }
-        match keep(*idx) {
-            Ok(keep) => !keep,
-            Err(error) => {
-                failed.set(true);
-                failure = Some(error);
-                // This is temporary candidate storage and the caller discards
-                // it on error. Removing this row makes extract_if stop before
-                // evaluating any later candidate.
-                true
-            },
-        }
-    });
-    while !failed.get() && removed.next().is_some() {}
-    drop(removed);
-    if let Some(error) = failure {
-        return Err(error);
     }
+    ids.truncate(write);
     Ok(())
 }
 

@@ -52,8 +52,8 @@ use crate::geometry::{
 #[case::hole_boundary_touch(
     "hole boundary touch",
     Shape::Polygon(Polygon::new(
-        polygon(&[(0.0, 0.0), (6.0, 0.0), (6.0, 6.0), (0.0, 6.0), (0.0, 0.0)]).shell,
-        vec![polygon(&[(2.0, 2.0), (4.0, 2.0), (4.0, 4.0), (2.0, 4.0), (2.0, 2.0)]).shell],
+        polygon(&[(0.0, 0.0), (6.0, 0.0), (6.0, 6.0), (0.0, 6.0), (0.0, 0.0)]).shell().unwrap().clone(),
+        vec![polygon(&[(2.0, 2.0), (4.0, 2.0), (4.0, 4.0), (2.0, 4.0), (2.0, 2.0)]).shell().unwrap().clone()],
     )),
     square(2.0, 2.0, 3.0, 3.0)
 )]
@@ -89,8 +89,14 @@ fn areal_intersection_preserves_region_and_isolated_point() {
 
 #[test]
 fn collapsed_shell_does_not_emit_an_areal_hole_as_linework() {
-    let shell = polygon(&[(0.0, 0.0), (4.0, 0.0), (2.0, 0.0), (0.0, 0.0)]).shell;
-    let hole = polygon(&[(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0), (1.0, 1.0)]).shell;
+    let shell = polygon(&[(0.0, 0.0), (4.0, 0.0), (2.0, 0.0), (0.0, 0.0)])
+        .shell()
+        .unwrap()
+        .clone();
+    let hole = polygon(&[(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0), (1.0, 1.0)])
+        .shell()
+        .unwrap()
+        .clone();
     let source = Shape::Polygon(Polygon::new(shell, vec![hole]));
     let enclosing = square(-1.0, -1.0, 5.0, 5.0);
     let expected = line(&[(0.0, 0.0), (4.0, 0.0)]);
@@ -199,7 +205,7 @@ fn pinched_overlays_resolve_to_simple_rings() {
     )
     .unwrap();
     assert_eq!(union.len(), 2, "{union:?}");
-    assert!(union.iter().all(|part| part.holes.is_empty()));
+    assert!(union.iter().all(|part| part.holes().next().is_none()));
 
     let xor = binary_areal_overlay(
         std::slice::from_ref(&lower),
@@ -370,7 +376,9 @@ fn polygon_line_intersection_boundary_and_hole_cases() {
             (0.0, 10.0),
             (0.0, 0.0),
         ])
-        .shell,
+        .shell()
+        .unwrap()
+        .clone(),
         vec![
             Ring::from_closed(
                 CoordSeq::try_from_points(&[

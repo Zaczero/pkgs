@@ -1,4 +1,4 @@
-//! Cartesian and retained-chart support advancement.
+//! Cartesian support advancement for minimum-area rectangles.
 
 use super::score::candidate_area_order;
 use super::{

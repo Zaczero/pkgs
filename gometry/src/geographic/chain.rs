@@ -43,15 +43,21 @@ impl<'a> ChartSpanGuard<'a> {
         let Some(turns) = &self.turns else {
             return false;
         };
-        let source_turns = turns
-            .get(end)
-            .expect("span end belongs to its turn prefix")
-            .checked_sub(
-                *turns
-                    .get(start)
-                    .expect("span start belongs to its turn prefix"),
-            )
-            .expect("an admitted source span's turn count fits i64");
+        let source_turns = if start <= end {
+            turns
+                .get(end)
+                .expect("span end")
+                .checked_sub(*turns.get(start).expect("span start"))
+        } else {
+            // A closed ring's last coordinate aliases its first; retain the
+            // source traversal through that closure rather than reversing it.
+            turns
+                .last()
+                .expect("a wrapped ring has a closing turn")
+                .checked_sub(*turns.get(start).expect("span start"))
+                .and_then(|suffix| suffix.checked_add(*turns.get(end).expect("span end")))
+        }
+        .expect("an admitted source span's turn count fits i64");
         let chord_turns = self
             .axis
             .chart_transit(from, to)
@@ -82,5 +88,22 @@ mod tests {
         let xs = [170.0, -170.0, 170.0];
         let guard = ChartSpanGuard::new(&xs, axis);
         assert!(!guard.rejects_span(0, 2));
+    }
+
+    #[test]
+    fn wrapped_ring_windows_keep_their_directed_seam_transits() {
+        let axis = GeographicFrame::crs84().longitude();
+        // Across the closure the −15° and +20° steps cancel their seam
+        // transits; the literal replacement advances by +5° on the same bank.
+        let short = [170.0, -170.0, -160.0, -175.0, 170.0];
+        assert!(!ChartSpanGuard::new(&short, axis).rejects_span(3, 1));
+
+        // The same cyclic window can also need a seam-spanning chord, which
+        // this guard declines even when its directed step matches the chain.
+        let seam = [170.0, -170.0, -160.0, 160.0, 170.0];
+        assert!(ChartSpanGuard::new(&seam, axis).rejects_span(3, 1));
+
+        let winding = [-180.0, -60.0, 60.0, -180.0];
+        assert!(ChartSpanGuard::new(&winding, axis).rejects_span(2, 1));
     }
 }

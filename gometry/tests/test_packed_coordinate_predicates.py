@@ -9,7 +9,7 @@ from tests._support import bools, polygon_storage_twins
 
 def test_packed_polygons_point_predicate_matches_mixed_storage() -> None:
     packed, mixed = polygon_storage_twins()
-    point = gm.Point(0.5, 0.5, crs=3857)
+    point = gm.Point(0.5, 0.5, space=gm.Space(crs=3857))
     assert bools(gm.within(point, packed)) == bools(gm.within(point, mixed))
     assert bools(gm.covers(point, packed)) == bools(gm.covers(point, mixed))
     assert bools(gm.intersects(point, packed)) == bools(gm.intersects(point, mixed))
@@ -32,7 +32,7 @@ def test_packed_polygons_coordinate_predicates_match_mixed_storage() -> None:
 
 def test_point_vs_packed_polygon_array_batch() -> None:
     packed, mixed = polygon_storage_twins()
-    points = gm.points([0.5, 1.5], [0.5, 1.5], crs=3857)
+    points = gm.points([0.5, 1.5], [0.5, 1.5], space=gm.Space(crs=3857))
     assert bools(gm.within(points, packed)) == bools(gm.within(points, mixed))
     assert bools(gm.intersects(points, packed)) == bools(gm.intersects(points, mixed))
     assert bools(gm.contains(packed, points)) == bools(gm.contains(mixed, points))

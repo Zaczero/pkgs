@@ -74,7 +74,8 @@ pub(in crate::crs) struct OperationSpec<P: Copy + 'static> {
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::crs) struct ProjectionFrame {
-    pub lon_0_rad: f64,
+    /// Configured geographic origin, retained without a radians round trip.
+    pub lon_0_deg: f64,
     pub x_0: f64,
     pub y_0: f64,
     pub axis_scale: AxisScale,
@@ -82,11 +83,48 @@ pub(in crate::crs) struct ProjectionFrame {
 
 impl ProjectionFrame {
     pub(super) const ZERO: Self = Self {
-        lon_0_rad: 0.0,
+        lon_0_deg: 0.0,
         x_0: 0.0,
         y_0: 0.0,
         axis_scale: AxisScale::IDENTITY,
     };
+
+    /// Subtract degree coordinates before converting their difference to radians.
+    ///
+    /// Periodic kernels first use the shared angular alias reduction. Literal
+    /// kernels retain the supplied travel, including multiple full turns.
+    /// This retains small offsets and exact half-turns around a nonzero origin.
+    /// Opposing extreme finite degrees can overflow their difference even though
+    /// the corresponding radian difference is finite.
+    pub(super) fn relative_longitude_radians(&self, longitude: f64, periodic: bool) -> f64 {
+        if periodic {
+            let axis = crate::geographic::GeographicFrame::crs84().longitude();
+            return axis
+                .shortest_alias_step(self.lon_0_deg, longitude)
+                .expect("framed projection inputs and origin are finite")
+                .delta(axis)
+                * DEG_TO_RAD;
+        }
+        let degrees = longitude - self.lon_0_deg;
+        if degrees.is_finite() {
+            degrees * DEG_TO_RAD
+        } else {
+            longitude * DEG_TO_RAD - self.lon_0_deg * DEG_TO_RAD
+        }
+    }
+
+    /// Periodic origin phase for geographic inverse output.
+    ///
+    /// Reducing before conversion also prevents a huge configured origin from
+    /// erasing the inverse kernel's small relative longitude. Signed half-turns
+    /// keep the existing positive/negative seam representative.
+    pub(super) fn longitude_origin_radians(&self) -> f64 {
+        let axis = crate::geographic::GeographicFrame::crs84().longitude();
+        axis.shortest_alias_step(0.0, self.lon_0_deg)
+            .expect("an admitted projection origin is finite")
+            .delta(axis)
+            * DEG_TO_RAD
+    }
 }
 
 pub(super) const fn apply_false_origin(value: f64, false_origin: f64) -> f64 {
@@ -129,7 +167,9 @@ impl<K: ProjectionKernel> Projected<K> {
 
     pub(super) fn forward_xy(&self, lon_deg: f64, lat_deg: f64) -> Result<(f64, f64)> {
         super::validate_geographic_coordinate(lon_deg, lat_deg)?;
-        let lam_rel = lon_deg * DEG_TO_RAD - self.frame.lon_0_rad;
+        let lam_rel = self
+            .frame
+            .relative_longitude_radians(lon_deg, K::PERIODIC_LONGITUDE);
         let (x, y) = K::forward_unframed(&self.setup, lam_rel, lat_deg * DEG_TO_RAD)?;
         Ok((
             apply_false_origin(x, self.frame.x_0) * self.frame.axis_scale.inverse(),
@@ -143,7 +183,7 @@ impl<K: ProjectionKernel> Projected<K> {
             self.frame.axis_scale.unframe(x, self.frame.x_0),
             self.frame.axis_scale.unframe(y, self.frame.y_0),
         )?;
-        let lon_deg = adjlon(self.frame.lon_0_rad + lam_rel) * RAD_TO_DEG;
+        let lon_deg = adjlon(self.frame.longitude_origin_radians() + lam_rel) * RAD_TO_DEG;
         let lat_deg = lat_rad * RAD_TO_DEG;
         Ok((lon_deg, lat_deg))
     }
@@ -265,7 +305,7 @@ fn admit_projection_spec<K: ProjectionKernel>(
         .find(|(c, _)| *c == spec.frame.y_0.code)
         .map(|(_, v)| *v);
 
-    frame.lon_0_rad = frame_lon? * DEG_TO_RAD;
+    frame.lon_0_deg = frame_lon?;
     frame.x_0 = frame_x?;
     frame.y_0 = frame_y?;
 
@@ -335,6 +375,13 @@ pub(in crate::crs) fn parse_param_value(
         return None;
     }
     let value = match unit {
+        ParamUnit::Degrees
+            if param.unit_conversion_factor.to_bits() == DEGREE_TO_RADIAN.to_bits() =>
+        {
+            // Already-degree parameters retain their configured center instead
+            // of acquiring a radians round-trip error before kernel admission.
+            param.value
+        },
         ParamUnit::Degrees => param.value * param.unit_conversion_factor / DEGREE_TO_RADIAN,
         ParamUnit::Metre | ParamUnit::Unity => param.value * param.unit_conversion_factor,
     };
@@ -352,6 +399,7 @@ mod tests {
     struct IdentityKernel;
 
     impl ProjectionKernel for IdentityKernel {
+        const PERIODIC_LONGITUDE: bool = false;
         type Setup = ();
         type MethodParams = ();
 
@@ -445,6 +493,51 @@ mod tests {
         let (x, y) = projected.forward_xy(-0.0, -0.0).unwrap();
         assert_eq!(x.to_bits(), (-0.0_f64).to_bits());
         assert_eq!(y.to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn framed_longitude_keeps_an_exact_half_turn_and_extreme_finite_range() {
+        let mut projected = Projected::<IdentityKernel> {
+            frame: ProjectionFrame {
+                lon_0_deg: 10.0,
+                ..ProjectionFrame::ZERO
+            },
+            setup: (),
+        };
+        assert_eq!(
+            projected.forward_xy(-170.0, 0.0).unwrap().0,
+            -std::f64::consts::PI,
+        );
+        projected.frame.lon_0_deg = -f64::MAX;
+        assert!(projected.forward_xy(f64::MAX, 0.0).unwrap().0.is_finite());
+    }
+
+    #[test]
+    fn degree_parameters_keep_their_declared_projection_centers() {
+        for value in [10.0, 52.0, 89.999_999_999, -0.0] {
+            let parameter = degree("EPSG", "8801", value);
+            assert_eq!(
+                parse_param_value(&parameter, ParamUnit::Degrees)
+                    .unwrap()
+                    .to_bits(),
+                value.to_bits(),
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_frame_keeps_relative_longitude_at_a_huge_periodic_origin() {
+        let projected = Projected::<IdentityKernel> {
+            frame: ProjectionFrame {
+                lon_0_deg: 1.0e308,
+                ..ProjectionFrame::ZERO
+            },
+            setup: (),
+        };
+        // The native degree remainder is296: adding20 degrees gives316=-44.
+        let (longitude, latitude) = projected.inverse_xy(20.0_f64.to_radians(), 0.0).unwrap();
+        assert!((longitude + 44.0).abs() < 1.0e-12);
+        assert_eq!(latitude, 0.0);
     }
 
     #[test]

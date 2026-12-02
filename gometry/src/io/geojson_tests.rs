@@ -1,11 +1,12 @@
 //! RFC 7946 conformance tests for the GeoJSON writer/reader.
-//! RFC 7946 conformance: right-hand ring winding on output, the WGS84
-//! lon/lat domain on read and write, and antimeridian cutting on output.
+//! RFC 7946 conformance: right-hand ring winding on output, WGS84 coordinate
+//! bounds on read and write, and explicit admission of the Planar edge model.
 
 use serde_json::{Value, json};
 
 use super::to_geojson_string_with_limit;
 use crate::error::{ErrorKind, ResourceError};
+use crate::geometry::space::{GeometryModel, Space};
 use crate::io::*;
 use crate::test_support::allocation_count;
 
@@ -51,6 +52,70 @@ fn mixed_ring_axes_polygon() -> Polygon {
     )
 }
 
+#[test]
+fn coordinate_free_full_is_not_an_empty_geojson_polygon() {
+    let full = Shape::Polygon(Polygon::full());
+    let error = to_geojson_string_with_limit(
+        &full,
+        crate::geometry::TopologyDomain::Cartesian,
+        usize::MAX,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Geometry(GeometryErrorKind::UnsupportedFullEncoding { format: "GeoJSON" })
+    ));
+    let empty = Shape::typed_empty(GeometryKind::Polygon, CoordinateAxes::XY);
+    let encoded = to_geojson_string_with_limit(
+        &empty,
+        crate::geometry::TopologyDomain::Cartesian,
+        usize::MAX,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded).unwrap(),
+        json!({
+            "type": "Polygon", "coordinates": [],
+        })
+    );
+}
+
+#[test]
+fn geojson_coordinate_rows_follow_retained_side_and_keep_z_records() {
+    use crate::geometry::types::{SurfaceRing, SurfaceSide};
+    let shell = Ring::closed(vec![
+        Point::new_raw_axes(
+            0.0,
+            0.0,
+            crate::geometry::ZOrdinate(Some(3.0)),
+            crate::geometry::MOrdinate(None),
+        ),
+        Point::new_raw_axes(
+            2.0,
+            0.0,
+            crate::geometry::ZOrdinate(Some(7.0)),
+            crate::geometry::MOrdinate(None),
+        ),
+        Point::new_raw_axes(
+            0.0,
+            2.0,
+            crate::geometry::ZOrdinate(Some(13.0)),
+            crate::geometry::MOrdinate(None),
+        ),
+    ])
+    .unwrap();
+    let polygon = Polygon::surface(SurfaceRing::new(shell, SurfaceSide::Right), Vec::new());
+    let mut encoded = String::new();
+    super::write_geojson_polygon(&mut encoded, &polygon).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded).unwrap(),
+        json!([[[0.0, 0.0, 3.0], [0.0, 2.0, 13.0], [2.0, 0.0, 7.0], [
+            0.0, 0.0, 3.0
+        ]],])
+    );
+    assert_eq!(polygon.ring_interior(0), Some(SurfaceSide::Right));
+}
+
 fn assert_mixed_ring_axes_error(shape: &Shape) {
     let error = to_geojson_string(shape, crate::geometry::TopologyDomain::Cartesian)
         .expect_err("mixed polygon ring axes must be rejected by the writer");
@@ -62,7 +127,10 @@ fn assert_mixed_ring_axes_error(shape: &Shape) {
 
 #[test]
 fn checked_writer_runs_when_geojson_upper_bound_exceeds_fitting_lower_bound() {
-    let shape = Shape::Point(Point::new_raw_xy(f64::MAX, 0.0));
+    let shape = Shape::Point(Point::new_raw_xy(
+        123.123_456_789_012_34,
+        45.123_456_789_012_34,
+    ));
     let limit = 50;
     let summary = geojson_text_summary(&shape);
     assert!(matches!(
@@ -185,7 +253,10 @@ fn checked_geojson_writer_runs_when_upper_bound_exceeds_fitting_lower_bound() {
             .expect("base writer emits a Point")
     );
 
-    let shape = Shape::Point(Point::new_raw_xy(f64::MAX, 0.0));
+    let shape = Shape::Point(Point::new_raw_xy(
+        123.123_456_789_012_34,
+        45.123_456_789_012_34,
+    ));
     let limit = 50;
     let summary = geojson_text_summary(&shape);
     assert!(matches!(
@@ -216,15 +287,6 @@ fn line(coords: &[(f64, f64)]) -> Shape {
             .unwrap(),
         )
         .expect("test line has two vertices"),
-    )
-}
-
-fn geographic_domain() -> crate::geometry::TopologyDomain {
-    crate::geometry::TopologyDomain::Geographic(
-        crate::crs::info("EPSG:4326")
-            .unwrap()
-            .geographic_frame()
-            .unwrap(),
     )
 }
 
@@ -294,8 +356,7 @@ fn holes_serialize_clockwise() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn geographic_geojson_orientation_keeps_full_records_and_closure() {
+fn planar_geojson_orientation_keeps_full_records_and_closure() {
     let xyz_ring = |coordinates: &[(f64, f64, f64)]| {
         Ring::closed(
             coordinates
@@ -346,7 +407,7 @@ fn geographic_geojson_orientation_keeps_full_records_and_closure() {
         ])],
     ));
 
-    let text = super::to_geojson_string(&source, geographic_domain())
+    let text = super::to_geojson_string(&source, crate::geometry::TopologyDomain::Cartesian)
         .expect("oriented polygon serializes");
     assert!(text.contains("-0.0"));
     let reparsed = parse_geojson(&serde_json::from_str::<Value>(&text).unwrap())
@@ -449,17 +510,18 @@ fn writer_preserves_uniform_xyz_and_mixed_collection_axes() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn write_rejects_out_of_domain_geographic_positions() {
-    // Latitude beyond ±90 and longitude beyond ±180 fail on a geographic
-    // domain. The low-level serializer still accepts an explicitly selected
-    // Cartesian domain for internal parity fixtures; public CRS-free writers
-    // select the geographic domain instead.
-    to_geojson_string(&Shape::Point(point(0.0, 91.0)), geographic_domain()).unwrap_err();
-    to_geojson_string(&Shape::Point(point(181.0, 0.0)), geographic_domain()).unwrap_err();
+    // RFC 7946 coordinates are range-checked even though the serialized edge
+    // model is Planar.
     to_geojson_string(
         &Shape::Point(point(0.0, 91.0)),
         crate::geometry::TopologyDomain::Cartesian,
     )
-    .unwrap();
+    .unwrap_err();
+    to_geojson_string(
+        &Shape::Point(point(181.0, 0.0)),
+        crate::geometry::TopologyDomain::Cartesian,
+    )
+    .unwrap_err();
 }
 
 #[test]
@@ -570,26 +632,29 @@ fn read_rejects_out_of_domain_positions() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn geographic_line_is_cut_at_the_antimeridian_and_round_trips() {
+fn planar_geojson_keeps_crossing_coordinates_and_chart_export_rejects() {
     let crossing = line(&[(170.0, 0.0), (-170.0, 0.0)]);
-    let cut = written(&crossing, geographic_domain());
-    assert_eq!(
-        cut["type"], "MultiLineString",
-        "an antimeridian-crossing line cuts into a MultiLineString (RFC 7946 §3.1.9)"
+    let output = written(&crossing, crate::geometry::TopologyDomain::Cartesian);
+    assert_eq!(output["type"], "LineString");
+    assert_eq!(output["coordinates"], json!([[170.0, 0.0], [-170.0, 0.0]]));
+
+    let chart = Space::new(
+        crate::Frame::Crs(crate::Crs::from("EPSG:4326")),
+        GeometryModel::Chart,
+    )
+    .unwrap();
+    assert!(
+        crate::io::geojson_domain_for_space(&chart)
+            .unwrap_err()
+            .to_string()
+            .contains("compatible geometry models")
     );
-    // Re-serializing the already-cut geometry is a no-op: the parsed values
-    // match (writer-parity is value-based, not string-based).
-    let reparsed = parse_geojson(&cut).expect("cut output reads back");
-    assert!(matches!(reparsed, Shape::MultiLineString(_)));
-    let again = written(&reparsed, geographic_domain());
-    assert_eq!(cut, again);
 }
 
 #[test]
 fn explicit_cartesian_line_is_never_cut() {
-    // An explicitly selected Cartesian domain stays one line. Public
-    // CRS-free writers select the geographic domain instead.
+    // GeoJSON carries coordinate-linear edges; it never reinterprets or cuts
+    // the stored Planar path.
     let out = written(
         &line(&[(170.0, 0.0), (-170.0, 0.0)]),
         crate::geometry::TopologyDomain::Cartesian,

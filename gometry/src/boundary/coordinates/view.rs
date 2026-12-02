@@ -138,6 +138,7 @@ impl CoordinateView {
                     ring_offsets,
                     polygon_offsets,
                     row_map,
+                    ..
                 }) => {
                     let map = row_map.as_deref();
                     let ring_offsets = ring_offsets.as_slice();
@@ -177,7 +178,8 @@ impl CoordinateView {
                     | Shape::MultiLineString(_)
                     | Shape::Polygon(_)
                     | Shape::MultiPolygon(_)
-                    | Shape::GeometryCollection(_) => 0,
+                    | Shape::GeometryCollection(_)
+                    | crate::geometry::Shape::Extended(_) => 0,
                 },
                 CoordinateOwner::Array(rows) => match rows.storage() {
                     GeometryArrayStorage::Mixed(shapes) => shapes.len(),
@@ -251,6 +253,10 @@ impl CoordinateView {
                 | Shape::MultiPolygon(_)
                 | Shape::GeometryCollection(_)
                 | Shape::Empty(..) => None,
+                crate::geometry::Shape::Extended(extended) => match extended.parts() {
+                    crate::geometry::ExtendedParts::Coords(coords) => Some(coords),
+                    crate::geometry::ExtendedParts::Members(_) => None,
+                },
             },
             // A packed point array's coordinates are exactly its shared column,
             // so `.x`/`.y` can borrow it directly (zero-copy on the Rust side).
@@ -580,7 +586,8 @@ impl CoordinateView {
                 | Shape::Polygon(_)
                 | Shape::MultiPolygon(_)
                 | Shape::GeometryCollection(_)
-                | Shape::Empty(..) => None,
+                | Shape::Empty(..)
+                | crate::geometry::Shape::Extended(_) => None,
             },
             CoordinateOwner::Array(rows) if rows.missing().is_none() => match rows.storage() {
                 GeometryArrayStorage::Packed(PackedStorage::Points { coords, row_map }) => {
@@ -612,6 +619,7 @@ impl CoordinateView {
                     ring_offsets,
                     polygon_offsets,
                     row_map,
+                    ..
                 }) => {
                     let map = row_map.as_deref();
                     match map {

@@ -3,6 +3,7 @@ use std::borrow::Borrow;
 use crate::error::Result;
 use crate::geometry::overlay::ExactSourceInventory;
 use crate::geometry::publication::PublicationRows;
+use crate::geometry::space::Space;
 use crate::geometry::topology::overlay::{
     QProducer, exact_geographic_linework_drawing_from_shapes, exact_geographic_linework_from_shapes,
 };
@@ -29,6 +30,9 @@ fn polygonal_parts(shape: Shape) -> crate::error::Result<Vec<Shape>> {
             "Q linework polygon producer emitted a non-polygonal shape".into(),
         )
         .into()),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }
 
@@ -41,7 +45,7 @@ impl Shape {
         &self,
         strict: bool,
         context: &SourceArcContext<'_, '_>,
-        publication_frame: crate::Frame,
+        publication_frame: Space,
     ) -> Result<Vec<Self>> {
         Self::polygonize_all_with_publication_frame(&[self], strict, context, publication_frame)
     }
@@ -65,15 +69,24 @@ impl Shape {
         strict: bool,
         context: &SourceArcContext<'_, '_>,
     ) -> Result<Vec<Self>> {
-        Self::polygonize_all_with_publication_frame(shapes, strict, context, crate::Frame::None)
+        Self::polygonize_all_with_publication_frame(shapes, strict, context, Space::default())
     }
 
     pub(crate) fn polygonize_all_with_publication_frame<S: Borrow<Self>>(
         shapes: &[S],
         strict: bool,
         context: &SourceArcContext<'_, '_>,
-        publication_frame: crate::Frame,
+        publication_frame: Space,
     ) -> Result<Vec<Self>> {
+        if matches!(
+            context.domain(),
+            crate::geometry::TopologyDomain::Spherical(_)
+        ) {
+            return Ok(
+                crate::geometry::spherical_polygonize(shapes, false, false, None, context)?
+                    .polygons,
+            );
+        }
         if context.domain().is_geographic() {
             let selected = exact_geographic_linework_from_shapes(
                 shapes,
@@ -98,6 +111,7 @@ impl Shape {
             declared_axes,
             strict,
             context,
+            &mut budget,
         )
     }
 
@@ -105,11 +119,23 @@ impl Shape {
         shapes: &[impl Borrow<Self>],
         strict: bool,
         context: &SourceArcContext<'_, '_, M>,
-        publication_frame: &crate::Frame,
+        publication_frame: &Space,
         logical_row: Option<usize>,
         output: &mut PublicationRows,
     ) -> Result<()> {
-        let crate::geometry::TopologyDomain::Geographic(_) = context.domain() else {
+        if matches!(
+            context.domain(),
+            crate::geometry::TopologyDomain::Spherical(_)
+        ) {
+            for polygon in
+                crate::geometry::spherical_polygonize(shapes, false, false, None, context)?.polygons
+            {
+                let logical = logical_row.unwrap_or_else(|| output.next_value_row());
+                output.try_push_drawing(polygon, logical, "polygonize")?;
+            }
+            return Ok(());
+        }
+        let crate::geometry::TopologyDomain::Chart(_) = context.domain() else {
             return Err(GeometryErrorKind::Invalid(
                 "producer-drawn polygon rows require a geographic source context".into(),
             )
@@ -144,6 +170,10 @@ impl Shape {
                 "polygon publication produced a non-polygonal shape".into(),
             )
             .into()),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            )),
         }
     }
 
@@ -168,15 +198,23 @@ impl Shape {
         strict: bool,
         context: &SourceArcContext<'_, '_>,
     ) -> Result<Vec<Self>> {
-        Self::build_area_all_with_publication_frame(shapes, strict, context, crate::Frame::None)
+        Self::build_area_all_with_publication_frame(shapes, strict, context, Space::default())
     }
 
     pub(crate) fn build_area_all_with_publication_frame(
         shapes: &[&Self],
         strict: bool,
         context: &SourceArcContext<'_, '_>,
-        publication_frame: crate::Frame,
+        publication_frame: Space,
     ) -> Result<Vec<Self>> {
+        if matches!(
+            context.domain(),
+            crate::geometry::TopologyDomain::Spherical(_)
+        ) {
+            return Ok(
+                crate::geometry::spherical_polygonize(shapes, true, false, None, context)?.polygons,
+            );
+        }
         if context.domain().is_geographic() {
             let selected = exact_geographic_linework_from_shapes(
                 shapes,
@@ -201,6 +239,7 @@ impl Shape {
             declared_axes,
             strict,
             context,
+            &mut budget,
         )
     }
 
@@ -219,6 +258,19 @@ impl Shape {
         strict: bool,
         context: &SourceArcContext<'_, '_>,
     ) -> Result<Self> {
+        if matches!(
+            context.domain(),
+            crate::geometry::TopologyDomain::Spherical(_)
+        ) {
+            let polygons =
+                crate::geometry::spherical_polygonize(&[self], true, false, None, context)?
+                    .polygons;
+            return match polygons.as_slice() {
+                [] => Ok(Self::empty_polygon()),
+                [polygon] => Ok(polygon.clone()),
+                _ => Self::geometry_collection(polygons),
+            };
+        }
         if context.domain().is_geographic() {
             return exact_geographic_linework_from_shapes(
                 &[self],
@@ -226,7 +278,7 @@ impl Shape {
                 false,
                 strict,
                 context,
-                crate::Frame::None,
+                Space::default(),
             );
         }
         let polygons: Vec<Polygon> = Self::build_area_all_with_context(&[self], strict, context)?
@@ -266,6 +318,12 @@ impl Shape {
         strict: bool,
         context: &SourceArcContext<'_, '_>,
     ) -> Result<PolygonizeFull> {
+        if matches!(
+            context.domain(),
+            crate::geometry::TopologyDomain::Spherical(_)
+        ) {
+            return crate::geometry::spherical_polygonize(shapes, false, false, None, context);
+        }
         let declared_axes = shapes.iter().fold(CoordinateAxes::XY, |axes, shape| {
             axes.union(Borrow::<Self>::borrow(shape).axes())
         });
@@ -276,6 +334,13 @@ impl Shape {
         let inventory = ExactSourceInventory::from_shapes_with_occurrences(shapes)?;
         let mut budget = ExpansionBudget::new("polygonize_full", "exact partition");
         let mut partition = inventory.partition(&mut budget)?;
-        inventory.polygonize_full(&mut partition, declared_axes, &row_axes, strict, context)
+        inventory.polygonize_full(
+            &mut partition,
+            declared_axes,
+            &row_axes,
+            strict,
+            context,
+            &mut budget,
+        )
     }
 }

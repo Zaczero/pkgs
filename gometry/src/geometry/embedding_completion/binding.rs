@@ -1,10 +1,7 @@
-use super::literals::{
-    FlatLiteralLayout, FlatRowBinding, FlatRowLayout, LiteralAddress, LiteralRowAddress,
-    validate_shape_layout, visit_shape_literals,
-};
+use super::literals::{FlatLiteralLayout, FlatRowBinding, FlatRowLayout, LiteralAddress};
 use super::storage::{
-    CheckedLiteralRecord, FinalGroupRows, FrozenLiteralBuffers, FrozenStorage, LiteralCheck,
-    LiteralReceiver, SealedOutput,
+    FinalGroupRows, FrozenLiteralBuffers, FrozenStorage, LiteralCheck, LiteralReceiver,
+    SealedOutput,
 };
 use super::{ResourceError, Result, Work};
 use crate::geometry::storage::{ArrayRows, LogicalRow, ShapeRow, ValidityMask};
@@ -111,46 +108,16 @@ fn validate_group_literal_map(
     Ok(())
 }
 
-pub(in crate::geometry) fn bind_literals<I, R, W>(
-    buffers: FrozenLiteralBuffers<I>,
-    receiver: &mut R,
-    work: &mut W,
-) -> Result<LiteralCheck<I>>
-where
-    I: Copy + Eq + Ord,
-    R: LiteralReceiver<I>,
-    W: Work,
-{
-    bind_literals_with_record_policy(buffers, receiver, work, true)
-}
-
-pub(in crate::geometry) fn bind_final_literals<I, R, W>(
-    buffers: FrozenLiteralBuffers<I>,
-    receiver: &mut R,
-    work: &mut W,
-) -> Result<LiteralCheck<I>>
-where
-    I: Copy + Eq + Ord,
-    R: LiteralReceiver<I>,
-    W: Work,
-{
-    bind_literals_with_record_policy(buffers, receiver, work, false)
-}
-
 struct LiteralBinder<'a, I, R> {
     receiver: &'a mut R,
-    retain_checked: bool,
     rejected: Vec<I>,
-    checked: Vec<CheckedLiteralRecord<I>>,
 }
 
 impl<'a, I: Copy + Ord, R: LiteralReceiver<I>> LiteralBinder<'a, I, R> {
-    const fn new(receiver: &'a mut R, retain_checked: bool) -> Self {
+    const fn new(receiver: &'a mut R) -> Self {
         Self {
             receiver,
-            retain_checked,
             rejected: Vec::new(),
-            checked: Vec::new(),
         }
     }
 
@@ -175,19 +142,12 @@ impl<'a, I: Copy + Ord, R: LiteralReceiver<I>> LiteralBinder<'a, I, R> {
             self.rejected.push(image);
             return Ok(());
         }
-        if self.retain_checked {
-            self.checked.push(CheckedLiteralRecord {
-                address,
-                image,
-                record,
-            });
-        }
         Ok(())
     }
 
-    fn finish(mut self) -> std::result::Result<Vec<CheckedLiteralRecord<I>>, Vec<I>> {
+    fn finish(mut self) -> std::result::Result<(), Vec<I>> {
         if self.rejected.is_empty() {
-            Ok(self.checked)
+            Ok(())
         } else {
             self.rejected.sort_unstable();
             self.rejected.dedup();
@@ -217,7 +177,7 @@ where
         )
         .into());
     }
-    let mut binder = LiteralBinder::new(receiver, false);
+    let mut binder = LiteralBinder::new(receiver);
     visit_array_literals(
         rows,
         layout,
@@ -230,27 +190,22 @@ where
     Ok(binder.finish().err().unwrap_or_default())
 }
 
-fn bind_literals_with_record_policy<I, R, W>(
+pub(in crate::geometry) fn bind_final_literals<I, R, W>(
     buffers: FrozenLiteralBuffers<I>,
     receiver: &mut R,
     work: &mut W,
-    retain_checked: bool,
 ) -> Result<LiteralCheck<I>>
 where
     I: Copy + Eq + Ord,
     R: LiteralReceiver<I>,
     W: Work,
 {
-    let mut binder = LiteralBinder::new(receiver, retain_checked);
+    let mut binder = LiteralBinder::new(receiver);
     let mut check =
         |address, image, record, expected_axes, stored_axes, work: &mut W| -> Result<()> {
             binder.point(address, image, record, expected_axes, stored_axes, work)
         };
     match &buffers.storage {
-        FrozenStorage::Scalar { shape, layout } => {
-            validate_shape_layout(layout, work)?;
-            visit_shape_literals(shape, layout, LiteralRowAddress::scalar(), work, &mut check)?;
-        },
         FrozenStorage::FlatScalar { shape, layout } => {
             let [Some(FlatRowBinding::Checked(index))] = layout.rows.as_slice() else {
                 return Err(GeometryErrorKind::Invalid(
@@ -296,7 +251,7 @@ where
         },
     }
     Ok(match binder.finish() {
-        Ok(checked) => LiteralCheck::Pass(SealedOutput { buffers, checked }),
+        Ok(()) => LiteralCheck::Pass(SealedOutput { buffers }),
         Err(rejected) => LiteralCheck::Reject(rejected),
     })
 }

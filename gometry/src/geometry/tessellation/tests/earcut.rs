@@ -109,6 +109,14 @@ fn earcut_donut_bridge_keeps_source_ordinates() {
             xyz(1.0, 1.0, 5.0),
         ]],
     ));
+    let vertex_key = |point: Point| {
+        (
+            point.x.to_bits(),
+            point.y.to_bits(),
+            point.z().map(f64::to_bits),
+            point.m().map(f64::to_bits),
+        )
+    };
     let mut keys = std::collections::HashSet::new();
     if let Shape::Polygon(polygon) = &source {
         for ring in polygon.rings() {
@@ -336,7 +344,10 @@ fn triangle_corners(triangle: &Shape) -> Option<[Point; 3]> {
     let Shape::Polygon(polygon) = triangle else {
         return None;
     };
-    let shell = polygon.shell.coords();
+    let shell = polygon
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .coords();
     (shell.coord_count() >= 3).then(|| [shell.nth_coord(0), shell.nth_coord(1), shell.nth_coord(2)])
 }
 
@@ -345,8 +356,13 @@ fn triangle_shape(corners: &[Point; 3]) -> Shape {
 }
 
 fn polygon_vertices(polygon: &Polygon) -> Vec<Point> {
-    let mut vertices = open_ring(polygon.shell.coords());
-    for hole in polygon.holes.iter() {
+    let mut vertices = open_ring(
+        polygon
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords(),
+    );
+    for hole in polygon.holes() {
         vertices.extend(open_ring(hole.coords()));
     }
     vertices
@@ -354,15 +370,19 @@ fn polygon_vertices(polygon: &Polygon) -> Vec<Point> {
 
 fn polygon_holes(polygon: &Polygon) -> Vec<Vec<Point>> {
     polygon
-        .holes
-        .iter()
+        .holes()
         .map(|hole| hole.coords().iter_coords().collect())
         .collect()
 }
 
 fn polygon_area_for_oracle(polygon: &Polygon) -> f64 {
-    let shell = open_ring(polygon.shell.coords());
-    let holes = polygon.holes.iter().map(|hole| open_ring(hole.coords()));
+    let shell = open_ring(
+        polygon
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords(),
+    );
+    let holes = polygon.holes().map(|hole| open_ring(hole.coords()));
     let hole_area = holes
         .map(|hole| open_point_cycle_magnitude(&hole).get())
         .sum::<f64>();
@@ -702,7 +722,13 @@ fn earcut_holed_polygon_carries_z_by_vertex_identity() {
         let Shape::Polygon(polygon) = triangle else {
             panic!("expected triangle polygon");
         };
-        for point in polygon.shell.coords().iter_coords().take(3) {
+        for point in polygon
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords()
+            .iter_coords()
+            .take(3)
+        {
             assert_eq!(point.z(), Some(point.x + point.y));
         }
     }
@@ -1107,7 +1133,7 @@ fn earcut_grid_holes_preserve_euler_triangle_count(#[case] hole_count: usize) {
     let poly = square_shell_with_grid_holes(hole_count);
     let expected_count = polygon_vertices(&poly)
         .len()
-        .wrapping_add(poly.holes.len().wrapping_mul(2))
+        .wrapping_add(poly.holes().len().wrapping_mul(2))
         .wrapping_sub(2);
     let source = Shape::Polygon(poly);
     let triangles = source

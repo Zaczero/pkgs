@@ -183,7 +183,7 @@ def test_sequence_mapping_preserves_callback_exception_and_adds_row_note() -> No
 def test_all_missing_sequence_mapping_retains_declared_schema_without_callback() -> (
     None
 ):
-    source = gm.GeometryArray([gm.Point(1, 2, m=3, crs=4326), None])[1:]
+    source = gm.GeometryArray([gm.Point(1, 2, m=3, space=gm.Space(crs=4326)), None])[1:]
 
     def fail(_coords: np.ndarray) -> np.ndarray:
         pytest.fail('missing rows must not invoke the callback')

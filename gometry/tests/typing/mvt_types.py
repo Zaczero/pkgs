@@ -15,12 +15,32 @@ def local_results(payload: bytes) -> None:
         gm.from_mvt(payload, layer='roads', tile=tile),
         gm.Features[gm.Geometry, str | bool | int | float | None, int],
     )
+    target = gm.Space(crs=4326, model='spherical')
+    assert_type(
+        gm.from_mvt(
+            payload,
+            layer='roads',
+            tile=tile,
+            target_space=target,
+            tolerance=1,
+            unit='meters',
+        ),
+        gm.Features[gm.Geometry, str | bool | int | float | None, int],
+    )
+    assert_type(
+        gm.from_mvt(payload, layer='roads').to_features(tile=tile, target_space=target),
+        gm.Features[gm.Geometry, str | bool | int | float | None, int],
+    )
+    assert_type(gm.from_mvt(payload, target_space=None), dict[str, gm.MVTLayer])
 
 
 def prepared_source(features: gm.Features) -> None:
     source = gm.MVTSource(features, extent=4096, tolerance=0)
     tile = gm.Tile(x=0, y=0, zoom=0)
-    frame = gm.TileBounds((0, 0, 1, 1), crs=None)
+    frame = gm.TileBounds((0, 0, 1, 1))
+    assert_type(frame.space, gm.Space)
+    custom = gm.MVTSource(features, target_space=frame.space)
+    assert_type(gm.mvt_prepare(custom, frame=frame), gm.MVTLayer)
     assert_type(gm.mvt_prepare(source, tile=tile), gm.MVTLayer)
     assert_type(gm.mvt_prepare(features, frame=frame, method='dp'), gm.MVTLayer)
     assert_type(gm.to_mvt(source, layer='places', tile=tile), bytes)

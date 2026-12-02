@@ -29,12 +29,14 @@
 - **One package for a specialist stack** — self-contained wheels for geometry,
   CRS transforms, [H3](https://h3geo.org/)/[S2](https://s2geometry.io/),
   geohash/tile keys, and spatial indexing — no system libraries to install
-- **The CRS decides the measure** — ellipsoidal chart-edge measures and
-  point-to-point geodesics on a geographic CRS, native linear units on a
-  projected one, raw coordinate units without one. See the
+- **Curves and measures stay distinct** — measure the paths retained by the
+  geometry's Space. Geographic CRSs default to their ellipsoid; projected CRSs
+  use native linear units, and unreferenced values use raw coordinate units.
+  Selecting a measurement metric does not change the curve. See the
   [CRS, units & measurement guide](https://gometry.monicz.dev/guide/crs/)
 - **Vectorized in Rust** — predicates, overlays, buffering, geodesics, and
-  coverage run as batched kernels over packed buffers and return
+  coverage run over packed buffers. Geometry-valued operations return a
+  `GeometryArray`; dense measurements and predicates return
   [NumPy](https://numpy.org/) arrays. The same names work on a `Geometry` or on
   a Rust-owned `GeometryArray`
 - **Exchange data** — [GeoArrow](https://geoarrow.org/)
@@ -66,18 +68,22 @@ notebook maps.
 
 ## gometry in action
 
-One `area` call, two answers: the geometry carries `crs=4326`, so it measures
-ellipsoidal **square meters** along its straight chart edges, and
-`unit='planar'` drops to raw coordinate units.
+The same coordinate rectangle has two area measures: Chart Space measures its
+straight edges on the CRS ellipsoid in **square meters**, while Planar Space
+with `metric='cartesian'` measures its coordinate-plane area in degree².
 
 ```python
 import gometry as gm
 
-city = gm.box(2.0, 48.0, 3.0, 49.0, crs=4326)
-station = gm.Point(2.35, 48.85, crs=4326)
+chart = gm.Space(crs=4326, model='chart')
+city = gm.box(2.0, 48.0, 3.0, 49.0, space=chart)
+station = gm.Point(2.35, 48.85, space=chart)
+planar_city = gm.box(
+    2.0, 48.0, 3.0, 49.0, space=gm.Space(crs=4326, model='planar')
+)
 contains_station = gm.contains(city, station)
 area_km2 = f'{city.area / 1_000_000.0:.1f} km²'
-planar_area = f'{gm.area(city, unit="planar"):.4f} degree²'
+planar_area = f'{gm.area(planar_city, metric="cartesian"):.4f} degree²'
 print(contains_station)  # True
 print(area_km2)  # 8217.7 km²
 print(planar_area)  # 1.0000 degree²
@@ -87,8 +93,8 @@ Arrays return NumPy ndarrays instead of Python-object lists:
 
 ```python
 import gometry as gm
-area = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-points = gm.points([21.0, 30.0], [52.0, 52.0], crs=4326)
+area = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326))
+points = gm.points([21.0, 30.0], [52.0, 52.0], space=gm.Space(crs=4326))
 mask = gm.contains(area, points)
 print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 ```
@@ -114,8 +120,8 @@ These are candidate queries, before exact predicate refinement.
 | Instead of | use |
 |---|---|
 | [Shapely](https://shapely.readthedocs.io/) geometry, predicates, overlays, constructive ops | `gm.Point/box/...`, `gm.contains(a, b)`, `geom.buffer(...)` |
-| [pyproj](https://pyproj4.github.io/pyproj/) transforms and CRS introspection | `geom.to_crs(...)`, `gm.CRS(...)`, `gm.crs_*` |
-| [GeographicLib](https://geographiclib.sourceforge.io/) / [haversine](https://github.com/mapado/haversine) geodesy | CRS-aware ellipsoidal chart-edge `area`/`length`, geodesic point-to-point `distance`, `gm.bearing(..., path='rhumb')` / `point.destination(..., path='rhumb')` |
+| [pyproj](https://pyproj4.github.io/pyproj/) transforms and CRS introspection | `geom.to_space(...)`, `gm.CRS(...)`, `gm.crs_*` |
+| [GeographicLib](https://geographiclib.sourceforge.io/) / [haversine](https://github.com/mapado/haversine) geodesy | CRS-aware `area`/`length` along retained curves, geodesic point-to-point `distance`, `gm.bearing(..., path='rhumb')` / `point.destination(..., path='rhumb')` |
 | [h3-py](https://uber.github.io/h3-py/), [s2sphere](https://s2sphere.readthedocs.io/) | `gm.h3_cover(geom, ...)`, fixed `gm.s2_cover(geom, level=...)` or adaptive `gm.s2_cover(geom, target_cells=...)`, typed cell arrays |
 | [pygeohash](https://github.com/wdm0006/pygeohash), [Mercantile](https://mercantile.readthedocs.io/) | `gm.geohash_cover(geom, ...)` / `gm.tile_cover(geom, ...)` |
 | [rtree](https://rtree.readthedocs.io/) | `gm.SpatialIndex(values)` with exact-predicate refinement |
@@ -127,8 +133,9 @@ mappings.
 ## Is gometry right for you?
 
 Use gometry for geometry computation; keep your dataframe or database for
-storage and queries. A `GeometryArray` shares one CRS. S2 provides cells and
-covers, not spherical boolean operations.
+storage and queries. A `GeometryArray` shares one complete Space: CRS, epoch,
+and curve model. Choose `model="spherical"` for predicates and boolean
+operations on great-circle geometry.
 
 ## Support
 

@@ -1,78 +1,164 @@
 ---
-description: Validate and repair geometries in gometry, enforce CRS and axis contracts, and clean repeated vertices or coordinate precision.
+description: Validate and repair gometry geometries, enforce CRS and axes contracts, and remove repeated points or excess coordinate precision.
 ---
 
 # Validation & repair
 
-## Structural vs. topological validity
+Real-world geometry includes self-intersections, disconnected interiors,
+non-finite coordinates, missing CRS metadata, and excess coordinate precision.
 
-Constructors and parsers ([`from_wkt`][gometry.from_wkt],
-[`from_wkb`][gometry.from_wkb], [`from_geojson`][gometry.from_geojson]) reject
-**structurally** malformed input eagerly (non-finite coordinates, rings with
-fewer than three distinct corners) with
-[`InvalidGeometryError`][gometry.InvalidGeometryError], but do **not** run full
-OGC topological validity. A self-crossing "bowtie" polygon therefore constructs
-as an invalid geometry that you inspect with [`validate()`][gometry.Geometry.validate]
-and repair with [`make_valid()`][gometry.Geometry.make_valid].
+## Construction validates structure, not topology
 
-Redundant consecutive vertices (when a line still has ≥2 distinct XY positions
-or a ring ≥3) and clockwise shells remain valid. A nonempty line whose vertices
-all share one XY position is invalid (`line_collapsed`); `make_valid()` converts
-it to a `Point`.
+Constructors reject *structurally* malformed input immediately. Non-finite
+coordinates and rings with too few vertices have no valid interpretation and
+raise [`InvalidGeometryError`][gometry.InvalidGeometryError]:
 
-## Validating geometries
+```python exec="on" source="block" result="text"
+import gometry as gm
 
-[`geom.is_valid`][gometry.Geometry.is_valid] returns a `bool` (or `bool_` array
-on [`GeometryArray`][gometry.GeometryArray]).
-[`geom.validate()`][gometry.Geometry.validate] returns a truthy/falsy
-[`ValidationReport`][gometry.ValidationReport] without raising, exposing
-`.is_valid`, `.code`, `.reason`, `.detail`, `.location` (`(x, y)` witness), and
-`.path` (e.g. `'$.shell'`), all `None` when valid.
+for ring in ([(0, 0), (1, 0)], [(0, 0), (1, 0), (float("nan"), 1)]):
+    try:
+        gm.Polygon(ring)
+    except gm.InvalidGeometryError as e:
+        print("rejected:", e)
 
-Geographic validity uses the CRS-native periodic longitude and pole frame:
-antimeridian chart cuts with interiors on opposite sides are valid, same-side
-overlaps are invalid, out-of-range latitudes report `latitude_out_of_range`, and
-equator-straddling full-turn rings report `ambiguous_full_turn_ring`. For
-geographic topology issues, `.location` selects a canonical coordinate of the
-contact point or overlap deterministically by minimum latitude then longitude.
-[`is_simple`][gometry.Geometry.is_simple], [`is_ring`][gometry.Geometry.is_ring],
-[`self_intersections`][gometry.Geometry.self_intersections], and
-[`require`][gometry.require] share the same frame.
+```
+
+What constructors do **not** do is enforce [OGC](https://www.ogc.org/standard/sfa/) *topological* validity. A ring
+that closes cleanly but self-intersects — a "bowtie" — is a well-formed
+*structure* with an ill-formed *shape*, so it is accepted as an **invalid
+geometry** rather than rejected:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
 bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
-report = bowtie.validate()
-print("bowtie:", report.is_valid, report.code, report.location, report.path)
+print("built:", bowtie.geometry_type, "| valid:", bowtie.validate().valid)
 
-bad_lat = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], crs=4326)
-lat_report = bad_lat.validate()
-print("bad lat:", lat_report.code, lat_report.location)
 ```
 
-## Repairing with `make_valid`
+Constructors and parsers can admit structurally valid but topologically invalid
+geometry. Foreign data can arrive through [`gm.from_wkt`][gometry.from_wkt],
+[`gm.from_wkb`][gometry.from_wkb], or [`gm.from_geojson`][gometry.from_geojson].
+Either way, you **detect** invalidity with
+[`validate()`][gometry.Geometry.validate] and **fix** it with [`repair()`][gometry.Geometry.make_valid].
 
-[`make_valid(method=...)`][gometry.Geometry.make_valid] returns a valid geometry
-(reusing already-valid input as-is, preserving Z/M, and raising
-`InvalidGeometryError` if out-of-domain coordinates cannot be reconstructed):
+Cosmetic noise that does *not* change the shape is, by contrast, **valid**: a
+repeated consecutive vertex does not itself invalidate a line with at least two
+distinct XY positions or a ring with at least three; a clockwise shell is also
+valid because ring orientation does not affect validity. A nonempty line whose
+coordinates all share one XY position is invalid;
+[`repair()`][gometry.Geometry.make_valid] converts it to a Point.
+[`remove_repeated_points`][gometry.Geometry.remove_repeated_points] and
+[`orient_polygons`][gometry.Geometry.orient_polygons] can canonicalize valid
+redundancy when required.
+
+## Diagnosing: `is_valid` and `validate`
+
+The [`Geometry.is_valid`][gometry.Geometry.is_valid] property returns a plain
+`bool`; vectorized code uses the [`GeometryArray.is_valid`][gometry.GeometryArray.is_valid] mask.
+`validate` returns a
+[`ValidationReport`][gometry.ValidationReport] without raising. The report
+supports branching on validity, logging diagnostics, and repairing only bad records
+([`GeometryArray.validate()`][gometry.GeometryArray.validate] yields one report per element).
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
+
+try:
+    gm.require(bowtie)
+except gm.InvalidGeometryError as e:
+    print("invalid:", e)
+
+report = (gm.box(0, 0, 1, 1)).validate()
+print("valid box →", report.valid)
+
+```
+
+The returned `ValidationReport` exposes [`.valid`][gometry.ValidationReport.valid],
+[`.reason`][gometry.ValidationReport.reason] (a human-readable message that names the actual fault — e.g. a
+self-intersection in the exterior ring), [`.location`][gometry.ValidationReport.location] (the `(x, y)` coordinate of
+the first problem), [`.path`][gometry.ValidationReport.path] (a structural path to it, e.g. `'$.shell'`),
+and the stable [`.code`][gometry.ValidationReport.code] and human-readable
+[`.detail`][gometry.ValidationReport.detail] fields. For
+an OGC-valid geometry `.reason`, `.location`, `.path`, `.code`, and `.detail`
+are all `None`; they carry detail when topology validation finds a problem.
+
+Chart validity recognizes longitude aliases, the antimeridian, and poles,
+including pole-enclosing shells and holes. Shared seam edges with polygon
+interiors on opposite sides are chart cuts; overlapping interiors on the same
+side remain invalid. Spherical validity follows great-circle support and has no
+longitude seam. Planar validity uses literal coordinates, even with a geographic
+CRS.
+
+Chart and Spherical validity also check the geographic coordinate domain:
+an out-of-range latitude reports `latitude_out_of_range`. `is_valid` returns
+`False` without raising, and `GeometryArray.is_valid` writes `False` for the
+affected row. `validate` reports the issue without raising. Selected polygon
+interiors do not depend on choosing a pole from the latitude range. Planar
+validity treats the same coordinates literally.
+
+Physical operations on geographic coordinates still raise
+`InvalidGeometryError` for unsupported coordinates. `repair` raises the same
+exception when it cannot reconstruct an out-of-domain coordinate.
+
+For quotient-topology issues, the witness is a canonical coordinate of the
+issue's contact set, chosen deterministically by minimum latitude then longitude.
+
+The same coordinates in Planar Space, without a CRS or with a geographic CRS,
+remain literal planar coordinates. A Chart Space supplies the CRS-native
+periodic longitude seam and pole identity; Spherical Space identifies physical
+poles without a longitude seam.
+
+`is_valid`, [`is_simple`][gometry.Geometry.is_simple], [`is_ring`][gometry.Geometry.is_ring], `validate`, [`require`][gometry.require], and
+[`self_intersections`][gometry.Geometry.self_intersections] all use the same
+geographic frame. `repair` validates the quotient result before returning it,
+and [`snap_to_grid(..., repair=True)`][gometry.Geometry.snap_to_grid] checks
+each snapped result in that same frame.
+
+The latitude domain issue retains its source ring path and coordinate witness:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+polygon = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], space=gm.Space(crs=4326))
+report = polygon.validate()
+print(report.code, report.path, report.location)
+print("valid:", polygon.is_valid)
+
+```
+
+!!! note "Validation reports and boundary errors"
+    `validate()` returns a report without raising. `require()` raises the
+    matching domain exception when its validity, CRS, or axes contract fails.
+    `is_simple` and `is_ring` answer narrower topological questions; neither is
+    a general structural check or a replacement for polygon validity.
+
+## Fixing: `repair`
+
+When repair succeeds, it returns a valid geometry; it can refuse input it
+cannot reconstruct. It offers two strategies via `method`:
 
 | `method` | Strategy |
-| --- | --- |
-| `'linework'` (default) | Re-nodes boundary linework and rebuilds with even-odd parity (doubly-covered overlaps cancel) |
-| `'structure'` | Rebuilds valid polygonal areas by unioning enclosed regions |
+|----------|----------|
+| `'linework'` (default) | re-node the boundary **linework** and reassemble — boundary-faithful |
+| `'structure'` | rebuild valid polygonal **areas** from the input — area-faithful |
+
+The bowtie repairs into a valid geometry:
 
 ```python exec="on" source="block" result="text" interactive="off"
 import gometry as gm
 
-overlap = gm.from_wkt(
-    "MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((2 2, 6 2, 6 6, 2 6, 2 2)))"
-)
-print("linework area:", overlap.make_valid().area)
-print("structure area:", overlap.make_valid(method="structure").area)
+bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
 
-collapsed = gm.from_wkt("LINESTRING (2 3, 2 3)")
-print("collapsed line →", collapsed.make_valid().to_wkt())
+fixed = bowtie.make_valid()
+print(fixed.geometry_type, "valid:", fixed.validate().valid)
+
+fixed_struct = bowtie.make_valid(method="structure")
+print(fixed_struct.geometry_type, "valid:", fixed_struct.validate().valid)
+
 ```
 
 ```python exec="on" html="true"
@@ -80,71 +166,230 @@ from _figures import before_after, with_vertices
 import gometry as gm
 
 bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
-print(before_after(
-    with_vertices(bowtie), with_vertices(bowtie.make_valid()),
-    before_caption="invalid bowtie", after_caption="repaired pieces",
-    before_alt="The bowtie polygon self-intersects at the center.",
-    after_alt="make_valid splits the self-crossing bowtie into valid polygonal pieces.",
-))
+print(before_after(with_vertices(bowtie), with_vertices(bowtie.make_valid()),
+                   before_caption="invalid parcel", after_caption="repaired parcel pieces",
+                   before_alt="The parcel boundary crosses itself at the center, making the bowtie polygon invalid.",
+                   after_alt="Repair splits the self-crossing bowtie into valid polygonal pieces."))
+
 ```
 
-On valid geographic seam crossings, `make_valid` checks validity first and keeps
-original coordinates intact; invalid crossings are repaired from the seam-split
-topology.
+The two strategies genuinely differ once regions overlap: `linework` folds
+by even-odd parity (a doubly-covered overlap cancels), `structure` unions the
+enclosed areas:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+overlap = gm.from_wkt(
+    "MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((2 2, 6 2, 6 6, 2 6, 2 2)))"
+)
+print("linework:", overlap.make_valid().area)
+print("structure:", overlap.make_valid(method="structure").area)
+
+```
+
+A collapsed line repairs to its first coordinate as a Point. Collapsed
+MultiLineString members become Point or MultiPoint values; surviving linework
+is retained alongside them in a GeometryCollection:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+collapsed = gm.from_wkt("LINESTRING (2 3, 2 3)")
+print(collapsed.is_valid, collapsed.validate().code, collapsed.make_valid().to_wkt())
+
+mixed = gm.from_wkt("MULTILINESTRING ((0 0, 0 0), (1 1, 2 2))")
+print(mixed.make_valid().to_wkt())
+
+```
+
+Already-valid input is returned as-is after the validation check on every surface:
+`geom.make_valid()` and `array.make_valid()` reuse valid rows. Z/M ordinates are carried
+through the rebuild.
+
+For a Chart periodic-seam crossing, the validity check runs before any
+rebuild. A valid input therefore keeps its original coordinates exactly; an
+invalid crossing is repaired from the seam-split topology. The same
+rule powers `snap_to_grid(..., repair=True)`.
+
+`repair` can split, merge, or drop parts to reach validity. Choose the method
+whose boundary or area interpretation matches your data.
 
 ## Enforcing contracts at the boundary
 
-[`gm.require(obj, *, crs=None, axes=None)`][gometry.require] validates OGC
-topology plus optional frame and dimension contracts in one call without moving
-coordinates. When `crs=` is supplied, it stamps CRS-free input, relabels
-operationally equivalent spellings (such as `OGC:CRS84` → `EPSG:4326`), and
-raises [`CRSMismatchError`][gometry.CRSMismatchError] on genuine frame conflicts
-(or [`ParseError`][gometry.ParseError] for conflicting legacy GeoJSON CRS).
-Invalid geometry or mismatched `axes=` raises `InvalidGeometryError`.
+Beyond OGC validity, a boundary can require a CRS, valid topology, or a
+particular dimensionality.
+`gm.require` is the single boundary API: it accepts an
+existing geometry or an external geometry-like object, returns the geometry
+with its coordinate values unchanged on success, and raises the matching
+specific exception otherwise.
+
+With `crs=`, it stamps CRS-free coordinates,
+relabels an operationally equivalent existing CRS to the requested spelling,
+and rejects a conflicting frame with [`CRSMismatchError`][gometry.CRSMismatchError].
+When `crs` is omitted or `None`, an existing CRS is preserved. Coordinate
+epochs are preserved and revalidated against the resulting CRS.
+
+The `crs=` parameter uses the `CrsInput` contract documented by
+[`CRS`][gometry.CRS]. Accepted forms include an EPSG integer, an authority,
+WKT, or PROJ string, an `(authority, code)` pair, a PROJJSON or CF mapping,
+and an object exposing `to_wkt()`, such as `gometry.CRS` or `pyproj.CRS`.
+Conflicting legacy CRS metadata in GeoJSON raises [`ParseError`][gometry.ParseError];
+native geometries and EWKT/EWKB embedded SRIDs raise
+[`CRSMismatchError`][gometry.CRSMismatchError].
+
+`InvalidGeometryError` remains the exception for invalid geometry or mismatched
+axes.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-area = gm.require("POLYGON ((2 48, 3 48, 3 49, 2 49, 2 48))", crs=4326, axes="XY")
-print("validated:", area.crs, area.coordinate_axes, "area km²:", round(area.area / 1e6, 1))
+def ellipsoidal_area_km2(poly):
+    poly = gm.require(poly, crs=4326)
+    return poly.area / 1e6
+
+ok = gm.box(2, 48, 3, 49, space=gm.Space(crs=4326, model='chart'))
+print(f"{ellipsoidal_area_km2(ok):.1f} km²")
+
+try:
+    ellipsoidal_area_km2(gm.box(2, 48, 3, 49))
+except gm.CRSMismatchError as e:
+    print("rejected:", e)
+
 ```
 
-## Coordinate cleanup
-
-Choose the cleaner that matches what you need to change:
-
-| Goal | Operation | Validity guarantee |
-| --- | --- | --- |
-| Round coordinates to `precision` decimal places (ties-to-even; negative rounds to tens/hundreds) | [`quantize(precision)`][gometry.Geometry.quantize] | Does **not** repair; can introduce invalidity on tight shapes |
-| Snap coordinates to a fixed lattice (`grid_size`, `origin`) | [`snap_to_grid(grid_size)`][gometry.Geometry.snap_to_grid] | Collapsed parts become empty; output may be non-simple |
-| Snap to a fixed lattice and guarantee validity | `snap_to_grid(grid_size, repair=True)` | Valid fixpoint (snap → repair → re-snap); geometry kind may change |
-| Drop consecutive duplicate (or within-`tolerance`) vertices | [`remove_repeated_points(tolerance=0.0)`][gometry.Geometry.remove_repeated_points] | Preserves kind |
-| Reduce vertex count while preserving shape | [`simplify(tolerance)`][gometry.Geometry.simplify] | `preserve_topology=True` default (see [Constructive](constructive.md#simplify-and-offset)) |
-| Extract distinct vertices | [`unique_points()`][gometry.Geometry.unique_points] | Returns `MultiPoint` (or `GeometryCollection` when axes differ) |
-| Canonicalize vertex order and RFC 7946 ring winding | [`normalize()`][gometry.Geometry.normalize] / [`orient_polygons()`][gometry.Geometry.orient_polygons] | Preserves validity |
+The optional `crs=` and `axes=` keywords add frame and storage contracts to
+that same validation call:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-noisy = gm.LineString([(0, 0), (0, 0), (1.11119, 2.22229), (3.33339, 4.44449)])
-print("cleaned:", noisy.remove_repeated_points().quantize(2).to_wkt())
+raw = "POLYGON ((2 48, 3 48, 3 49, 2 49, 2 48))"
+area = gm.require(raw, crs=4326, axes="XY")
+print("meets contract:", area.crs == gm.CRS(4326), area.coordinate_axes)
+
 ```
 
-### Ingest pipeline pattern
+Use `axes='xy'` when your storage accepts only 2D geometry.
+
+## Cleaning: `quantize` and `remove_repeated_points`
+
+Floating-point coordinates can carry more digits than the data requires, affecting
+snapping and overlay results. Two targeted cleaners handle common coordinate noise
+without a full repair.
+
+[`geom.quantize(precision)`][gometry.Geometry.quantize] rounds every coordinate to `precision` decimal
+places. It gives coordinates from different sources a common precision for
+overlay, equality, deduplication, and interchange.
+Negative precision rounds to tens (`-1`), hundreds (`-2`), and larger decimal
+steps. All present X/Y/Z/M ordinates use ties-to-even rounding, as with Python's
+`round`; tiny coordinates can use more than 15 decimal places. WKT and WKB
+Use `geom.quantize(precision)` before serialization when rounded coordinates are
+required, for example `geom.quantize(3).to_wkb()`. WKB and WKT writers preserve
+the coordinates they receive.
+
+```python exec="on" source="block" result="text" interactive="off"
+import gometry as gm
+noisy = gm.LineString([(1.11119, 2.22229), (3.33339, 4.44449)])
+print((noisy.quantize(2)).to_wkt())
+
+```
+
+```python exec="on" html="true"
+from _figures import before_after, with_vertices
+import gometry as gm
+noisy = gm.LineString([(0, 0), (1.111, 2.222), (3.333, 4.444)])
+cleaned = (noisy.remove_repeated_points()).quantize(2)
+print(before_after(
+    with_vertices(noisy), with_vertices(cleaned),
+    before_caption="survey track coordinates", after_caption="coordinates rounded to 2 decimals",
+    before_alt="The CRS-free survey track contains vertices with three decimal places.",
+    after_alt="Quantization moves each track vertex to two-decimal coordinates without removing vertices.",
+))
+
+```
+
+[`remove_repeated_points`][gometry.Geometry.remove_repeated_points] compares each
+candidate with the last retained vertex, then checks the complete original span
+against the proposed shortcut. A positive tolerance can thin oversampled tracks
+while retaining spans that fail the shortcut check. Geographic CRSs use physical
+meters, including Planar values; `metric='cartesian'` selects coordinate-plane proximity on Planar
+values. Zero uses model-position identity. Longitude laps, half-turn provenance
+and necessary pole-departure records survive, and retained vertices keep their
+source Z/M.
+
+```python exec="on" source="block" result="text" interactive="off"
+import gometry as gm
+dup = gm.LineString([(0, 0), (0, 0), (1, 1), (1, 1), (2, 2)])
+print(dup.remove_repeated_points().to_wkt())
+
+```
+
+```python exec="on" html="true"
+from _figures import before_after, with_vertices
+import gometry as gm
+
+dup = gm.LineString([(0, 0), (0, 0), (1, 1), (1, 1), (2, 2)])
+cleaned = dup.remove_repeated_points()
+print(before_after(with_vertices(dup), with_vertices(cleaned),
+                   before_caption="track with repeated vertices", after_caption="consecutive repeats removed",
+                   before_alt="The five-coordinate track repeats its first and middle positions consecutively.",
+                   after_alt="Removing consecutive repeats leaves the same line path represented by three distinct vertices."))
+
+```
+
+The related tools [`snap`][gometry.snap] and [`normalize`][gometry.Geometry.normalize] handle the other common sources of
+geometric noise (near-misses that should coincide, and non-canonical vertex
+order / ring orientation).
+
+!!! tip "Precision workflow before overlay"
+    Overlay operations are sensitive to near-coincident vertices. An explicit
+    `quantize` / `snap_to_grid` pass can help sources align — but it can also
+    *create* invalidity on tight geometries (see [choosing](index.md)). Prefer
+    a precision workflow followed by `validate` / `repair` rather than
+    treating quantize as a universal sliver cure — see
+    [constructive operations](constructive.md#dissolving-many-geometries-union_all).
+
+## A typical ingest pipeline
+
+An ingest pipeline can combine a dimension contract, validity checking, and
+repair:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-def ingest(payload: str) -> gm.Geometry:
-    geom = gm.from_wkt(payload, crs=4326).remove_repeated_points()
+def ingest(payload):
+    try:
+        geom = gm.from_wkt(payload, crs=4326)
+    except gm.ParseError:
+        raise
+    geom = geom.remove_repeated_points()
     if not geom.is_valid:
         geom = geom.make_valid()
     return gm.require(geom, crs=4326, axes="XY")
 
-out = ingest("POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))")
-print(out.geometry_type, "| valid:", out.is_valid)
+result = ingest("POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))")
+print(result.geometry_type, "valid:", result.validate().valid)
+
 ```
 
-For untrusted payloads and resource limits, see
-[Security & untrusted input](../about/security.md). For antimeridian crossing
-rules, see [Geographic topology & antimeridian](geographic.md#crossing-the-antimeridian).
+Parse failures ([`ParseError`][gometry.ParseError]) stay separate from geometric invalidity
+(`InvalidGeometryError` / repair). The detect → repair → assert flow keeps invalid
+geometry from ever reaching your [predicates](predicates.md),
+[overlays](constructive.md), or [measurements](crs.md), where it would otherwise
+produce unexpected answers. See [Security](../about/security.md) for parsing
+and resource limits.
+
+Crossing a Chart longitude seam (±180° for EPSG:4326) does not itself make
+geometry invalid. gometry's Chart topology operations handle the crossing;
+see [Working across the antimeridian](crs.md#across-the-antimeridian) for when
+to convert to a Planar Space when a coordinate-plane representation is needed.
+
+## See also
+
+- [Predicates](predicates.md) — robust boundary semantics on validated input.
+- [Geometry](geometry.md) — the Z/M ordinate model and storage contracts.
+- [CRS, units & measurement](crs.md#across-the-antimeridian) — reprojection and the antimeridian.
+- [Security](../about/security.md) — untrusted formats and resource limits.
+- [API: Geometry.validate][gometry.Geometry.validate] ·
+  [Geometry.make_valid][gometry.Geometry.make_valid] · [require][gometry.require]

@@ -5,11 +5,11 @@ use std::sync::Arc;
 use pyo3::marker::Ungil;
 use pyo3::prelude::{PyErr, PyResult, Python};
 
-use crate::array::{ComputedCaches, Frame, PyGeometryArray, StorageLayout};
+use crate::array::{ComputedCaches, PyGeometryArray, Space, StorageLayout};
 use crate::error::{BatchError, BatchResult};
 use crate::geometry::storage::packed_columns::{
     PackedColumnOutput, PackedColumns, PointColumns, assemble_packed_output, map_selected_points,
-    map_selected_to_crs, replace_packed_columns_dispatch,
+    replace_packed_columns_dispatch,
 };
 use crate::geometry::storage::replacement::CoordinateReplacement;
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage};
@@ -18,7 +18,7 @@ impl PyGeometryArray {
     fn assemble_packed_result(
         &self,
         output: PackedColumnOutput,
-        output_frame: Frame,
+        output_frame: Space,
     ) -> crate::error::Result<Self> {
         let layout = match (&output, self.storage()) {
             (
@@ -54,7 +54,7 @@ impl PyGeometryArray {
     pub(crate) fn map_packed_columns_detached(
         &self,
         py: Python<'_>,
-        output_frame: Frame,
+        output_frame: Space,
         kernel: impl for<'a> FnOnce(PackedColumns<'a>) -> BatchResult<PackedColumnOutput> + Ungil,
     ) -> PyResult<Option<Self>> {
         self.reduce_packed_columns_detached(py, move |columns| {
@@ -69,7 +69,7 @@ impl PyGeometryArray {
     pub(crate) fn try_map_packed_columns_detached(
         &self,
         py: Python<'_>,
-        output_frame: Frame,
+        output_frame: Space,
         kernel: impl for<'a> FnOnce(PackedColumns<'a>) -> BatchResult<Option<PackedColumnOutput>>
         + Ungil,
     ) -> PyResult<Option<Self>> {
@@ -86,23 +86,17 @@ impl PyGeometryArray {
     pub(crate) fn map_packed_points_detached(
         &self,
         py: Python<'_>,
-        output_frame: Frame,
+        output_frame: Space,
         output_axes: crate::geometry::CoordinateAxes,
         map: impl Fn(crate::geometry::Point) -> crate::error::Result<crate::geometry::Point> + Ungil,
     ) -> PyResult<Option<Self>> {
+        if let Some(PackedColumns::Polygons(polygons)) = self.rows.packed_columns()
+            && !polygons.supports_output_axes(output_axes)
+        {
+            return Ok(None);
+        }
         self.map_packed_columns_detached(py, output_frame, move |columns| {
             map_selected_points(columns, output_axes, map)
-        })
-    }
-
-    pub(crate) fn map_packed_to_crs_detached(
-        &self,
-        py: Python<'_>,
-        output_frame: Frame,
-        transformer: crate::crs::TransformPlan,
-    ) -> PyResult<Option<Self>> {
-        self.map_packed_columns_detached(py, output_frame, move |columns| {
-            map_selected_to_crs(columns, &transformer)
         })
     }
 
@@ -113,6 +107,11 @@ impl PyGeometryArray {
         let Some(columns) = self.rows.packed_columns() else {
             return Ok(None);
         };
+        if let PackedColumns::Polygons(polygons) = columns
+            && !polygons.supports_output_axes(replacement.output_axes(polygons.coords().axes()))
+        {
+            return Ok(None);
+        }
         let mut replacement_index = 0;
         let output = replace_packed_columns_dispatch(columns, replacement, &mut replacement_index)?;
         if replacement_index != replacement.len {
@@ -234,11 +233,13 @@ impl PyGeometryArray {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => Some(Self::packed_polygons_mapped(
                 coords.swap_xy(),
                 ring_offsets.clone(),
                 polygon_offsets.clone(),
+                regions.clone(),
                 self.frame.clone(),
                 row_map.clone(),
             )?),

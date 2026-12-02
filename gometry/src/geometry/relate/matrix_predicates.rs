@@ -70,6 +70,24 @@ impl Dim4 {
             Dimension::Surface => Self::Surface,
         }
     }
+
+    const fn dimension(self) -> Option<Dimension> {
+        match self {
+            Self::Empty => None,
+            Self::Point => Some(Dimension::Point),
+            Self::Curve => Some(Dimension::Curve),
+            Self::Surface => Some(Dimension::Surface),
+        }
+    }
+}
+
+/// Highest occupied dimension of the left operand, including its boundary.
+pub(super) fn left_support_dimension(matrix: De9im) -> Option<Dimension> {
+    [Cell::Ii, Cell::Ib, Cell::Ie, Cell::Bi, Cell::Bb, Cell::Be]
+        .into_iter()
+        .map(|cell| Dim4::from_entry(*matrix_cell(&matrix.0, cell)))
+        .fold(Dim4::Empty, Ord::max)
+        .dimension()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -211,6 +211,7 @@ def emit(
     warmup_iterations: int = 0,
     calibration_iterations: int = 0,
     calibration_strategy: str = 'fixed-repetitions',
+    case_process: dict[str, Any] | None = None,
 ) -> None:
     if not _MEASUREMENT_AUTHORIZED:
         raise SystemExit(
@@ -218,6 +219,8 @@ def emit(
         )
     if _IDENTITY is None:
         raise AssertionError('focused case has no measured-process identity')
+    if case_process is not None and not _MEASUREMENT_FINISHED:
+        raise AssertionError('case process was not closed before validation')
     observation = make_observation(
         metric=metric,
         raw_values=raw_values,
@@ -230,5 +233,7 @@ def emit(
     )
     observation['producer_identity'] = _IDENTITY
     validate_observation(observation)
-    observation['case_process'] = finish_measurement()
+    observation['case_process'] = (
+        finish_measurement() if case_process is None else case_process
+    )
     print(json.dumps(result_evidence({'observation': observation}), sort_keys=True))

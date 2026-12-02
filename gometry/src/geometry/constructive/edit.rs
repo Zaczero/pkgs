@@ -1,9 +1,6 @@
-use crate::NonNegative;
 use crate::collections::FastHashMap;
 use crate::geometry::constructive::{
-    Result, SegmentPlacement, normalized_line, quantize_column, remove_repeated_line_points,
-    remove_repeated_points, remove_repeated_ring_points, segmentize_points_budgeted,
-    snap_column_simd, split,
+    Result, SegmentPlacement, normalized_line, quantize_column, segmentize_points_budgeted, split,
 };
 use crate::geometry::numerics::product::{
     DekkerParts, binary_zero, checked_normal_sum, floor_binary_exponent, normal_or_zero,
@@ -11,11 +8,10 @@ use crate::geometry::numerics::product::{
 };
 use crate::geometry::numerics::product_sum::ExactSum;
 use crate::geometry::{
-    CoordSeq, CoordinateAxes, ExpansionBudget, GeometryErrorKind, GeometryKind, HasM, HasZ,
-    LineSeq, MOrdinate, MultiPoint, MultiPolygon, OrdinateAxis, Point, Polygon, ReduceSimd, Shape,
-    ShapeOwnerKey, ZOrdinate, axis_pow2_scale, column_all_finite, compare_point_slices,
-    compare_points, compare_polygons, compare_shapes, same_topological_coordinate,
-    set_point_ordinate, simd_xy_map_f64, simd_xy_map_one_f64,
+    CoordSeq, CoordinateAxes, ExpansionBudget, GeometryErrorKind, HasM, HasZ, LineSeq, MOrdinate,
+    OrdinateAxis, Point, Polygon, ReduceSimd, Shape, ShapeOwnerKey, ZOrdinate, axis_pow2_scale,
+    column_all_finite, compare_point_slices, compare_points, compare_polygons, compare_shapes,
+    same_topological_coordinate, set_point_ordinate, simd_xy_map_f64, simd_xy_map_one_f64,
 };
 
 /// A parsed `origin` argument for the ergonomic affine helpers: parsed

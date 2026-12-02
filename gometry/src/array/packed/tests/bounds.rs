@@ -17,7 +17,7 @@ mod element_bounds_cache_tests {
             )
             .unwrap(),
             CsrOffsetColumn::try_new(vec![0, 2, 4], 4).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -26,7 +26,7 @@ mod element_bounds_cache_tests {
         PyGeometryArray::packed_lines(
             CoordSeq::try_from_vecs(vec![0.0, 1.0], vec![0.0, 0.0], None, None).unwrap(),
             CsrOffsetColumn::try_new(vec![0, 2], 2).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -38,7 +38,7 @@ mod element_bounds_cache_tests {
                 Shape::Point(Point::new_raw_xy(0.0, 0.0)),
                 Shape::empty_polygon(),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let (bounds, allocations) = allocation_count(|| array.element_bounds());

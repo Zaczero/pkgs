@@ -1,20 +1,56 @@
-//! CRS and prepared-geometry methods on `PyGeometry`.
+//! Interpretation changes and coordinate-reference operations on scalar values.
 
 use pyo3::types::PyDict;
 
-use crate::crs::frame::FrameEdit;
+use crate::geometry::SpaceShapeTransform;
+use crate::geometry::space::GeometryModel;
 use crate::py::classes::geometry_methods::{
-    Bound, CRSError, PyAny, PyErr, PyGeometry, PyResult, Python, Typed, pymethods,
+    Bound, CRSError, PyAny, PyGeometry, PyResult, Python, Typed, pymethods,
 };
 use crate::py::crs::drain_accuracy_warning;
-use crate::py::replace::{ReplacePresence, reject_unknown_kwargs, replace_crs, replace_epoch};
-use crate::{
-    GeometryTransformFrame, PyCrs, TransformOptionArgs, coordinate_epoch_option, crs, crs_arc,
-    parse_crs,
-};
+use crate::py::replace::{reject_unknown_kwargs, replace_space};
+use crate::py::space::PySpace;
+use crate::{PyCrs, TransformOptionArgs, crs, crs_arc};
+
+pub(crate) fn parse_shape_transform_controls(
+    tolerance: Option<&Bound<'_, PyAny>>,
+    unit: Option<&str>,
+) -> PyResult<(Option<f64>, bool)> {
+    let tolerance = tolerance
+        .map(|value| crate::finite_f64_required("tolerance", value))
+        .transpose()?;
+    if let Some(tolerance) = tolerance {
+        crate::NonNegative::try_new("tolerance", tolerance)?;
+    }
+    let meters = match unit {
+        None => false,
+        Some("meters") => true,
+        Some(_) => {
+            return Err(crate::GeometryError::new_err(
+                "unit must be 'meters' or None",
+            ));
+        },
+    };
+    Ok((tolerance, meters))
+}
 
 #[pymethods]
 impl PyGeometry {
+    /// Return an independently owned copy of this geometry.
+    ///
+    /// The copy preserves its geometry kind, coordinates, axes, complete Space,
+    /// and selected polygon interior. It does not repair or normalize the
+    /// geometry, and it does not retain prepared products owned by this value.
+    ///
+    /// Returns
+    /// -------
+    /// Geometry
+    ///     A copy with coordinate storage independent of the source.
+    pub fn materialize(&self) -> PyResult<Typed> {
+        let shape = self.shape.shape().map_points(&Ok)?;
+        Ok(Typed(Self::with_frame(shape, self.frame.clone())))
+    }
+
     /// Estimate a conformal metric CRS for this geometry.
     ///
     /// Every local frame retains the source geodetic datum. A datum-matched
@@ -36,9 +72,10 @@ impl PyGeometry {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> gm.Point(-122.4, 37.8, crs=4326).estimate_local_crs()
+    /// >>> gm.Point(-122.4, 37.8, space=gm.Space(crs=4326)).estimate_local_crs()
     /// CRS("EPSG:32610")
     pub fn estimate_local_crs(&self, py: Python<'_>) -> PyResult<PyCrs> {
+        self.reject_curves("estimate_local_crs")?;
         let source = self.crs_str().ok_or_else(|| {
             CRSError::new_err("estimate_local_crs requires a CRS-tagged geometry")
         })?;
@@ -47,155 +84,83 @@ impl PyGeometry {
         })?)))
     }
 
-    /// Attach or relabel the CRS *without* moving coordinates.
-    /// Declares what the coordinates already mean; to actually reproject them
-    /// use `to_crs`. Attaching to a CRS-free geometry, clearing with
-    /// ``None``, and identical re-tags are free; replacing one declared CRS
-    /// with a *different* one requires ``overwrite=True`` (it is almost always
-    /// a reprojection mistake).
+    /// Reinterpret stored coordinates in one complete Space.
+    ///
+    /// Coordinates, axes and geometry kind are preserved. The new model changes
+    /// their geometric meaning; this does not promise whole-geometry validity.
+    /// Interpretation-dependent computational products are acquired afresh.
+    /// Planar polygon rings first entering a geographic model select their left
+    /// side. Existing geographic polygons retain their selected sides when
+    /// switching between Chart and Spherical edges. A Planar target drops
+    /// selected-side metadata only when each shell and hole selects its bounded
+    /// planar region; clockwise shells selecting their right side remain bounded.
     ///
     /// Parameters
     /// ----------
-    /// crs : CRS-like
-    ///     Target CRS-like input, or ``None`` to clear.
+    /// space : Space
+    ///     Complete target interpretation, including CRS, model and epoch.
     ///
     /// overwrite : bool, default False
-    ///     Allow replacing an existing, different CRS label.
+    ///     Allow replacing a present, different CRS or epoch. Attaching, clearing
+    ///     and restating metadata, or changing only the model, need no flag.
     ///
     /// Returns
     /// -------
     /// Geometry
-    ///     A copy carrying the new CRS label.
+    ///     A value in the requested Space, sharing its immutable coordinates.
     ///
     /// Raises
     /// ------
     /// CRSError
-    ///     If ``crs`` is not a recognized CRS, or it would silently replace a
-    ///     different declared CRS without ``overwrite``.
+    ///     If a present CRS or epoch would change without ``overwrite=True``.
+    /// GeometryError
+    ///     If coordinates are outside the target geographic domain or a newly
+    ///     spherical edge has antipodal endpoints without a waypoint, or Full
+    ///     or a selected ring support cannot be represented by a bounded Planar
+    ///     shell or hole.
     ///
     /// See Also
     /// --------
-    /// to_crs : Reproject coordinates to another CRS.
+    /// to_space_vertices : Transform stored vertices.
     ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> gm.Point(1, 2).with_crs(4326).crs
+    /// >>> gm.Point(1, 2).with_space(gm.Space(crs=4326)).crs
     /// CRS("EPSG:4326")
-    #[pyo3(signature = (crs, *, overwrite = false))]
-    pub fn with_crs(&self, crs: &Bound<'_, PyAny>, overwrite: bool) -> PyResult<Typed> {
-        let frame = FrameEdit::SetCrs {
-            crs: parse_crs(Some(crs))?,
-            overwrite,
+    #[pyo3(signature = (space, *, overwrite = false))]
+    pub fn with_space(&self, space: &PySpace, overwrite: bool) -> PyResult<Typed> {
+        self.frame
+            .frame()
+            .check_retag(space.value.frame(), overwrite)?;
+        if self.frame == space.value {
+            return Ok(Typed(self.clone()));
         }
-        .apply(&self.frame)?;
-        Ok(Typed(self.retag_frame(frame)))
+        Ok(Typed(self.retag_admitted_space(space.value.clone())?))
     }
 
-    /// Declare (or clear) the coordinate epoch without moving coordinates.
-    /// The epoch is the decimal year the coordinate set was observed
-    /// (e.g. ``2020.0``). It supplies metadata to operations that use
-    /// coordinate epochs; the CRS frame must admit an epoch.
-    /// ``with_epoch(None)`` clears it. Changing a present epoch to a different
-    /// value requires ``overwrite=True`` (the silent-frame-change guard, like
-    /// ``with_crs``).
+    /// Transform the complete represented geometry into a target Space.
+    ///
+    /// Curves are refined when the target cannot represent their coordinate
+    /// image directly. Polygon shell and hole ownership and selected interiors
+    /// are carried through the transformation. Geometry kind may change when
+    /// the image splits or collapses; a GeometryCollection retains its member
+    /// structure.
     ///
     /// Parameters
     /// ----------
-    /// epoch : numeric scalar, 0-D numeric array, or None
-    ///     Decimal year, or ``None`` to clear.
-    ///
-    /// overwrite : bool, default False
-    ///     Allow replacing an existing, different epoch.
-    ///
-    /// Returns
-    /// -------
-    /// Geometry
-    ///     A copy carrying the new epoch (same coordinates and CRS).
-    ///
-    /// Raises
-    /// ------
-    /// CRSError
-    ///     If the CRS frame cannot carry an epoch or a present epoch would
-    ///     change without ``overwrite=True``.
-    /// GeometryError
-    ///     If ``epoch`` is not a finite decimal year.
-    ///
-    /// Examples
-    /// --------
-    /// >>> import gometry as gm
-    /// >>> gm.Point(-122.4, 37.8, crs=4326).with_epoch(2020.0).epoch
-    /// 2020.0
-    #[pyo3(signature = (epoch, *, overwrite = false))]
-    pub fn with_epoch(&self, epoch: Option<&Bound<'_, PyAny>>, overwrite: bool) -> PyResult<Typed> {
-        let epoch = coordinate_epoch_option("epoch", epoch)?;
-        let frame = FrameEdit::SetEpoch { epoch, overwrite }.apply(&self.frame)?;
-        Ok(Typed(self.retag_frame(frame)))
-    }
-
-    /// Return a copy with the given CRS/epoch metadata replaced.
-    ///
-    /// Supports ``copy.replace`` on Python 3.13+; omitted keyword arguments
-    /// keep the current value. ``crs=None`` / ``epoch=None`` clear metadata.
-    ///
-    /// Parameters
-    /// ----------
-    /// crs : CRS-like or None, optional
-    ///     Replace or clear the CRS label.
-    ///
-    /// epoch : numeric scalar, 0-D numeric array, or None, optional
-    ///     Replace or clear the coordinate epoch.
-    ///
-    /// Returns
-    /// -------
-    /// Geometry
-    #[pyo3(signature = (*, **kwargs), text_signature = "($self, /, *, crs=..., epoch=...)")]
-    pub fn __replace__(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Typed> {
-        reject_unknown_kwargs(kwargs, &["crs", "epoch"], "Geometry.__replace__")?;
-        let mut frame = self.frame.clone();
-        if let ReplacePresence::Set(crs) = replace_crs(kwargs, "crs")? {
-            frame = FrameEdit::SetCrs {
-                crs,
-                overwrite: true,
-            }
-            .apply(&frame)
-            .map_err(PyErr::from)?;
-        }
-        if let ReplacePresence::Set(epoch) = replace_epoch(kwargs, "epoch")? {
-            frame = FrameEdit::SetEpoch {
-                epoch,
-                overwrite: true,
-            }
-            .apply(&frame)
-            .map_err(PyErr::from)?;
-        }
-        Ok(Typed(self.retag_frame(frame)))
-    }
-
-    /// Reproject coordinates to a target CRS.
-    /// The source coordinate epoch is this geometry's own ``epoch`` metadata;
-    /// assign it with ``with_epoch`` when the coordinate operation needs one.
-    /// ``epoch`` here labels the *output* coordinate epoch.
-    ///
-    /// Parameters
-    /// ----------
-    /// crs : CRS-like
-    ///     Target CRS-like input.
+    /// space : Space
+    ///     Complete target interpretation, including CRS, model and epoch.
     ///
     /// area_of_interest : sequence of float, optional
-    ///     Bounding ``(west, south, east, north)`` to pick the best transform.
-    ///
-    /// epoch : numeric scalar or 0-D numeric array, optional
-    ///     Output coordinate epoch (decimal year) to tag on the result. Omitted
-    ///     keeps the source epoch when the CRS is unchanged or the target admits
-    ///     geometry epochs; otherwise the output has no epoch.
+    ///     Bounding ``(west, south, east, north)`` used to select a coordinate
+    ///     operation.
     ///
     /// authority : str, optional
-    ///     Restrict candidate coordinate operations to this authority
-    ///     (e.g. ``'EPSG'``).
+    ///     Restrict candidate coordinate operations to this authority.
     ///
     /// accuracy : float, optional
-    ///     Maximum acceptable operation accuracy, in meters.
+    ///     Maximum acceptable coordinate-operation accuracy, in meters.
     ///
     /// allow_ballpark : bool, optional
     ///     Allow low-accuracy ballpark operations when no precise one exists.
@@ -203,58 +168,65 @@ impl PyGeometry {
     /// only_best : bool, optional
     ///     Use only the single best operation; no fallback.
     ///
-    /// force_over : bool, optional
-    ///     Keep coordinates on the source side of the antimeridian instead of
-    ///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+    /// force_over : bool, default False
+    ///     Preserve coordinates on the source side of the antimeridian instead
+    ///     of wrapping them into ``[-180, 180]``.
+    ///
+    /// tolerance : float, optional
+    ///     Nonnegative target-space error target for representing transformed
+    ///     curves. Omission selects the operation's default target.
+    ///
+    /// unit : {"meters"} or None, default None
+    ///     Interpret ``tolerance`` in meters. Without this option, the target
+    ///     CRS's natural distance units apply.
     ///
     /// Returns
     /// -------
     /// Geometry
-    ///     The geometry reprojected to ``crs`` (same geometry type).
+    ///     The transformed geometry in the requested Space. Its kind may change.
     ///
     /// Raises
     /// ------
     /// CRSError
-    ///     If a CRS is invalid or the source is missing.
+    ///     If a nonempty geometry requires transformation but exactly one
+    ///     endpoint lacks CRS metadata, or ``unit='meters'`` requires a target
+    ///     CRS with a known length unit.
     /// TransformError
-    ///     If no transform exists between the frames or it fails to apply.
+    ///     If no coordinate operation exists or it fails, or the represented
+    ///     path cannot be transformed continuously.
     /// GeometryError
-    ///     If ``epoch`` is not a finite decimal year.
-    ///
-    /// See Also
-    /// --------
-    /// with_crs : Declare/relabel the CRS *without* moving coordinates.
-    ///
-    /// Examples
-    /// --------
-    /// >>> import gometry as gm
-    /// >>> round(gm.Point(1, 2, crs=4326).to_crs(3857).x, 2)
-    /// 111319.49
+    ///     If a transformed path or selected region cannot be represented in the
+    ///     target model, ``tolerance`` is negative or nonfinite, or ``unit``
+    ///     is unsupported.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 exposes independent to_space keywords; the binding gathers them into transform controls"
+    )]
     #[pyo3(signature = (
-        crs,
+        space,
         *,
         area_of_interest = None,
-        epoch = None,
         authority = None,
         accuracy = None,
         allow_ballpark = None,
         only_best = None,
-        force_over = false
+        force_over = false,
+        tolerance = None,
+        unit = None
     ))]
-    pub fn to_crs(
+    pub fn to_space(
         &self,
         py: Python<'_>,
-        crs: &Bound<'_, PyAny>,
+        space: &PySpace,
         area_of_interest: Option<&Bound<'_, PyAny>>,
-        epoch: Option<&Bound<'_, PyAny>>,
         authority: Option<String>,
         accuracy: Option<&Bound<'_, PyAny>>,
         allow_ballpark: Option<bool>,
         only_best: Option<bool>,
         force_over: bool,
+        tolerance: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
     ) -> PyResult<Typed> {
-        let target =
-            parse_crs(Some(crs))?.ok_or_else(|| CRSError::new_err("target CRS is required"))?;
         let options = TransformOptionArgs {
             area_of_interest,
             source_epoch: None,
@@ -266,21 +238,156 @@ impl PyGeometry {
             force_over,
         }
         .parse()?;
-        let frame = GeometryTransformFrame::new(
-            &self.frame,
-            target,
-            coordinate_epoch_option("epoch", epoch)?,
-            options,
-        )?;
-        let transformer = crs::TransformPlan::from_geometry_frame(frame)?;
-        let output = transformer.output_frame().clone();
-        if transformer.is_identity() {
-            py.detach(|| transformer.admit_identity_shape(self.shape.shape()))?;
-            return Ok(Typed(self.retag_frame(output)));
+        let (tolerance, meters) = parse_shape_transform_controls(tolerance, unit)?;
+        let target = space.value.clone();
+        if self.shape.shape().is_empty() {
+            // No vertices need transformation, but an empty curve still requires a planar frame.
+            if target.model() != GeometryModel::Planar {
+                self.reject_curves("to_space")?;
+            }
+            if meters && target.crs_str().is_none() {
+                return Err(crate::CRSError::new_err(
+                    "unit='meters' requires a target CRS with a known length unit",
+                ));
+            }
+            return Ok(Typed(Self::with_frame(self.shape.shape().clone(), target)));
         }
-        let shape =
-            py.detach(|| transformer.transform_shape_with_computed_edges(self.shape.shape()))?;
-        drain_accuracy_warning(py, &transformer.execution())?;
-        Ok(Typed(Self::with_frame(shape, output)))
+        // A curve can never be transformed, so report that before any CRS admission error.
+        self.reject_curves("to_space")?;
+        let transform = SpaceShapeTransform::new(&self.frame, target, options, tolerance, meters)?;
+        let target = transform.target().clone();
+        let execution = transform.execution();
+        let shape = py.detach(|| transform.transform(self.shape.shape()))?;
+        if let Some(execution) = &execution {
+            drain_accuracy_warning(py, execution)?;
+        }
+        Ok(Typed(Self::with_frame(shape, target)))
+    }
+
+    /// Transform stored vertices into a complete target Space.
+    ///
+    /// Geometry kind and component layout are retained. Intervening curves are
+    /// reconnected between transformed vertices without approximation, so this
+    /// method does not claim shape preservation. Target-model admission still
+    /// checks geographic coordinates, spherical edges and selected polygon
+    /// regions.
+    ///
+    /// Z follows the coordinate operation's computed output and remains an
+    /// ordinate when the target CRS is 2D. A 2D source CRS cannot feed a
+    /// geocentric target from a carried Z alone; the source Space must declare
+    /// a physical 3D CRS and the geometry must contain Z. Geocentric source Z
+    /// participates in transformed X/Y; a geocentric source without Z cannot
+    /// supply a 2D target.
+    ///
+    /// Parameters
+    /// ----------
+    /// space : Space
+    ///     Complete target interpretation, including CRS, model and epoch.
+    ///
+    /// area_of_interest : sequence of float, optional
+    ///     Bounding ``(west, south, east, north)`` used to select a coordinate
+    ///     operation.
+    ///
+    /// authority : str, optional
+    ///     Restrict candidate coordinate operations to this authority.
+    ///
+    /// accuracy : float, optional
+    ///     Maximum acceptable coordinate-operation accuracy, in meters.
+    ///
+    /// allow_ballpark : bool, optional
+    ///     Allow low-accuracy ballpark operations when no precise one exists.
+    ///
+    /// only_best : bool, optional
+    ///     Use only the single best operation; no fallback.
+    ///
+    /// force_over : bool, default False
+    ///     Preserve coordinates on the source side of the antimeridian instead
+    ///     of wrapping them into ``[-180, 180]``.
+    ///
+    /// Returns
+    /// -------
+    /// Geometry
+    ///     The transformed vertices in the requested Space.
+    ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     If exactly one endpoint lacks CRS metadata.
+    /// TransformError
+    ///     If no coordinate operation exists or it fails to apply.
+    /// GeometryError
+    ///     If transformed coordinates or selected regions are inadmissible in
+    ///     the target model.
+    #[pyo3(signature = (
+        space,
+        *,
+        area_of_interest = None,
+        authority = None,
+        accuracy = None,
+        allow_ballpark = None,
+        only_best = None,
+        force_over = false
+    ))]
+    pub fn to_space_vertices(
+        &self,
+        py: Python<'_>,
+        space: &PySpace,
+        area_of_interest: Option<&Bound<'_, PyAny>>,
+        authority: Option<String>,
+        accuracy: Option<&Bound<'_, PyAny>>,
+        allow_ballpark: Option<bool>,
+        only_best: Option<bool>,
+        force_over: bool,
+    ) -> PyResult<Typed> {
+        self.reject_curves("to_space_vertices")?;
+        let options = TransformOptionArgs {
+            area_of_interest,
+            source_epoch: None,
+            target_epoch: None,
+            authority,
+            accuracy,
+            allow_ballpark,
+            only_best,
+            force_over,
+        }
+        .parse()?;
+        if self.shape.shape().is_empty() {
+            return Ok(Typed(Self::with_frame(
+                self.shape.shape().clone(),
+                space.value.clone(),
+            )));
+        }
+        let transform =
+            crs::SpaceCoordinateTransform::new(&self.frame, space.value.clone(), options)?;
+        let target = transform.target().clone();
+        let execution = transform.execution();
+        let shape = py.detach(move || transform.transform_vertices(self.shape.shape()))?;
+        if let Some(execution) = &execution {
+            drain_accuracy_warning(py, execution)?;
+        }
+        Ok(Typed(Self::with_frame(shape, target)))
+    }
+
+    /// Return a copy with the complete Space replaced.
+    ///
+    /// Supports ``copy.replace`` on Python 3.13+; omitted keyword arguments
+    /// keep the current value. Coordinates are not transformed.
+    ///
+    /// Parameters
+    /// ----------
+    /// space : Space, optional
+    ///     Complete replacement interpretation.
+    ///
+    /// Returns
+    /// -------
+    /// Geometry
+    #[pyo3(signature = (*, **kwargs), text_signature = "($self, /, *, space=...)")]
+    pub fn __replace__(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Typed> {
+        reject_unknown_kwargs(kwargs, &["space"], "Geometry.__replace__")?;
+        let frame = replace_space(kwargs, &self.frame)?;
+        if self.frame == frame {
+            return Ok(Typed(self.clone()));
+        }
+        Ok(Typed(self.retag_admitted_space(frame)?))
     }
 }

@@ -19,10 +19,12 @@ fn prepared_geographic_point_membership_reuses_seam_topology() {
             .unwrap()
     );
     assert_eq!(plan.geographic_exact_topology_builds(), 0);
-    let queries = prepared.prepare_point_covers(7).unwrap();
+    let queries = prepared
+        .prepare_point_membership(7, PointMembership::BoundaryInclusive)
+        .unwrap();
     for longitude in [180.0, -180.0, 540.0] {
-        assert!(queries.covers(Point::new_raw_xy(longitude, 61.0)).unwrap());
-        assert!(!queries.covers(Point::new_raw_xy(longitude, 61.25)).unwrap());
+        assert!(queries.query(Point::new_raw_xy(longitude, 61.0)).unwrap());
+        assert!(!queries.query(Point::new_raw_xy(longitude, 61.25)).unwrap());
         assert!(
             prepared
                 .point_covers(Point::new_raw_xy(longitude, 61.0))
@@ -41,7 +43,9 @@ fn prepared_geographic_point_membership_uses_the_open_chart() {
     let plan = PreparedPlan::new(Shape::Polygon(donut()));
     let cache = crate::geometry::FrameDependentCaches::default();
     let prepared = GeographicPrepared::try_new(&plan, &cache, GeographicFrame::crs84()).unwrap();
-    let queries = prepared.prepare_point_covers(7).unwrap();
+    let queries = prepared
+        .prepare_point_membership(7, PointMembership::BoundaryInclusive)
+        .unwrap();
     for (point, covered) in [
         (Point::new_raw_xy(1.0, 1.0), true),
         (Point::new_raw_xy(361.0, 1.0), true),
@@ -50,20 +54,35 @@ fn prepared_geographic_point_membership_uses_the_open_chart() {
         (Point::new_raw_xy(20.0, 20.0), false),
     ] {
         assert_eq!(prepared.point_covers(point).unwrap(), covered);
-        assert_eq!(queries.covers(point).unwrap(), covered);
+        assert_eq!(queries.query(point).unwrap(), covered);
     }
     assert_eq!(plan.geographic_exact_topology_builds(), 0);
 }
 
 #[rstest::rstest]
 #[case::spur("POLYGON ((0 0,4 0,4 4,2 4,2 7,2 4,0 4,0 0))", "LINESTRING (1 6,3 6)")]
-#[case::erased("POLYGON ((0 0,4 0,4 4,0 4,0 0),(0 0,4 0,4 4,0 4,0 0))", "POLYGON ((-1 -1,5 -1,5 5,-1 5,-1 -1))")]
-#[case::external_hole("POLYGON ((0 0,4 0,4 4,0 4,0 0),(8 8,9 8,9 9,8 9,8 8))", "POLYGON ((7 7,10 7,10 10,7 10,7 7))")]
+#[case::erased(
+    "POLYGON ((0 0,4 0,4 4,0 4,0 0),(0 0,4 0,4 4,0 4,0 0))",
+    "POLYGON ((-1 -1,5 -1,5 5,-1 5,-1 -1))"
+)]
+#[case::external_hole(
+    "POLYGON ((0 0,4 0,4 4,0 4,0 0),(8 8,9 8,9 9,8 9,8 8))",
+    "POLYGON ((7 7,10 7,10 10,7 10,7 7))"
+)]
 #[case::bow_tie("POLYGON ((0 0,4 4,0 4,4 0,0 0))", "POLYGON ((1 1,3 1,3 3,1 3,1 1))")]
-#[case::twice_wound("POLYGON ((0 0,4 0,4 4,0 4,0 0,4 0,4 4,0 4,0 0))", "POLYGON ((1 1,2 1,2 2,1 2,1 1))")]
+#[case::twice_wound(
+    "POLYGON ((0 0,4 0,4 4,0 4,0 0,4 0,4 4,0 4,0 0))",
+    "POLYGON ((1 1,2 1,2 2,1 2,1 1))"
+)]
 #[case::collapsed("MULTIPOLYGON (EMPTY,((0 0,2 2,4 4,0 0)))", "LINESTRING (0 2,2 0)")]
-#[case::hole("POLYGON ((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))", "POLYGON ((4 4,6 4,6 6,4 6,4 4))")]
-#[case::touching_hole("POLYGON ((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))", "POLYGON ((3 4,6 4,6 6,3 6,3 4))")]
+#[case::hole(
+    "POLYGON ((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))",
+    "POLYGON ((4 4,6 4,6 6,4 6,4 4))"
+)]
+#[case::touching_hole(
+    "POLYGON ((0 0,10 0,10 10,0 10,0 0),(3 3,7 3,7 7,3 7,3 3))",
+    "POLYGON ((3 4,6 4,6 6,3 6,3 4))"
+)]
 #[case::empty("POLYGON EMPTY", "LINESTRING (0 0,1 1)")]
 #[case::crossing("LINESTRING (0 0,3 1)", "LINESTRING (1 -1,1 1)")]
 fn ordinary_chart_queries_match_exact_partition(
@@ -75,7 +94,11 @@ fn ordinary_chart_queries_match_exact_partition(
         FixedPredicate, Predicate, PreparedTopologyPair, predicate_matrix_value,
         topology_scalar_pair, topology_scalar_pattern,
     };
-    let (left, right) = if reverse { (right, left) } else { (left, right) };
+    let (left, right) = if reverse {
+        (right, left)
+    } else {
+        (left, right)
+    };
     let left = PreparedPlan::new(crate::io::parse_wkt(left).unwrap());
     let right = PreparedPlan::new(crate::io::parse_wkt(right).unwrap());
     let oracle = partition_relate_data(&left, &right).unwrap();
@@ -86,18 +109,43 @@ fn ordinary_chart_queries_match_exact_partition(
     let right_geo = GeographicPrepared::try_new(&right, &right_cache, frame).unwrap();
     let pair = PreparedTopologyPair::from_geographic(left_geo, right_geo);
     assert_eq!(pair.relate().unwrap(), oracle);
-    assert_eq!(graph_intersects_data_geographic(&left_geo, &right_geo).unwrap(), oracle.is_intersects());
+    assert_eq!(
+        graph_intersects_data_geographic(&left_geo, &right_geo).unwrap(),
+        oracle.is_intersects()
+    );
     for predicate in Predicate::ALL {
         let spec = predicate.spec();
         let expected = predicate_matrix_value(&spec, oracle);
-        assert_eq!(topology_scalar_pair(&spec, &pair).unwrap(), expected, "{predicate:?}");
+        assert_eq!(
+            topology_scalar_pair(&spec, &pair).unwrap(),
+            expected,
+            "{predicate:?}"
+        );
         let fixed = FixedPredicate::new(&spec, &left, true);
-        assert_eq!(fixed.geographic(left_geo, right_geo, 1).unwrap(), expected, "{predicate:?}: fixed geographic");
-        assert_eq!(fixed.cartesian(storage::ShapeRow::Shape(right.shape()), right.bounds(), 1, || Ok(&right)).unwrap(), expected, "{predicate:?}: fixed Cartesian");
+        assert_eq!(
+            fixed.geographic(left_geo, right_geo, 1).unwrap(),
+            expected,
+            "{predicate:?}: fixed geographic"
+        );
+        assert_eq!(
+            fixed
+                .cartesian(
+                    storage::ShapeRow::Shape(right.shape()),
+                    right.bounds(),
+                    1,
+                    || Ok(&right)
+                )
+                .unwrap(),
+            expected,
+            "{predicate:?}: fixed Cartesian"
+        );
     }
     for pattern in ["T********", "FF*FF****", "T*F**F***", "*********"] {
         let pattern = crate::geometry::CompiledPattern::new(pattern).unwrap();
-        assert_eq!(topology_scalar_pattern(pattern, &pair).unwrap(), oracle.matches(pattern));
+        assert_eq!(
+            topology_scalar_pattern(pattern, &pair).unwrap(),
+            oracle.matches(pattern)
+        );
     }
 }
 
@@ -122,8 +170,10 @@ fn retained_geographic_queries_match_closed_point_and_line_support(
     let plan = PreparedPlan::new(crate::io::parse_wkt(wkt).unwrap());
     let cache = crate::geometry::FrameDependentCaches::default();
     let prepared = GeographicPrepared::try_new(&plan, &cache, GeographicFrame::crs84()).unwrap();
-    let queries = prepared.prepare_point_covers(7).unwrap();
-    assert_eq!(queries.covers(point).unwrap(), covered, "{wkt}");
+    let queries = prepared
+        .prepare_point_membership(7, PointMembership::BoundaryInclusive)
+        .unwrap();
+    assert_eq!(queries.query(point).unwrap(), covered, "{wkt}");
     assert_eq!(
         prepared
             .exact_topology()
@@ -243,10 +293,7 @@ fn ordinary_geographic_relation_matches_known_matrices(
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn ordinary_country_charts_match_q_relation() {
-    const COUNTRIES: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/fixtures/osm_countries_0_1.geojson"
-    ));
+    const COUNTRIES: &str = include_str!("../../../../../fixtures/osm_countries_0_1.geojson");
 
     let frame = crate::crs::info("EPSG:4326")
         .unwrap()
@@ -719,5 +766,38 @@ fn geographic_shared_multiline_endpoint_is_not_a_boundary() {
     assert_eq!(
         graph_relate_shapes_geographic(&lines, &junction).text(),
         "0F1FF0FF2"
+    );
+}
+#[test]
+fn whole_surface_relations_and_point_queries() {
+    let full = Shape::Polygon(Polygon::full());
+    let point = Shape::Point(Point::new_raw_xy(1.0, 1.0));
+    let line = Shape::LineString(
+        LineSeq::try_new(
+            CoordSeq::try_from_points(&[Point::new_raw_xy(1.0, 1.0), Point::new_raw_xy(2.0, 1.0)])
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    for (other, expected) in [
+        (&point, "0F2FFFFFF"),
+        (&line, "102FFFFFF"),
+        (&full, "2FFFFFFFF"),
+    ] {
+        assert_eq!(
+            graph_relate_shapes_geographic(&full, other).text(),
+            expected
+        );
+    }
+    let plan = PreparedPlan::new(full);
+    let cache = crate::geometry::FrameDependentCaches::default();
+    let prepared = GeographicPrepared::try_new(&plan, &cache, GeographicFrame::crs84()).unwrap();
+    assert!(prepared.point_covers(Point::new_raw_xy(1.0, 1.0)).unwrap());
+    assert!(
+        prepared
+            .prepare_point_membership(2, PointMembership::Strict)
+            .unwrap()
+            .query(Point::new_raw_xy(1.0, 1.0))
+            .unwrap()
     );
 }

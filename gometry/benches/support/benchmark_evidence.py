@@ -8,6 +8,25 @@ from pathlib import Path
 from typing import Any
 
 
+def evidence_bundle_digest(directory: Path) -> str:
+    """Hash the published file names and bytes, allowing only a root symlink."""
+    digest = hashlib.sha256()
+    for path in sorted(directory.rglob('*')):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError(
+                f'not a regular benchmark evidence file or directory: {path}'
+            )
+        if path.is_dir():
+            continue
+        digest.update(path.relative_to(directory).as_posix().encode('utf-8'))
+        digest.update(b'\0')
+        with path.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+        digest.update(b'\0')
+    return digest.hexdigest()
+
+
 def identity_digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(',', ':')).encode()

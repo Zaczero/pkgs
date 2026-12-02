@@ -2,13 +2,14 @@
 use super::metrics::{record_partition_call, update as update_partition_metrics};
 use super::{
     Bounds, ExactDyadic, ExactPartition, ExactSourceInventory, ExpansionBudget, GeometryErrorKind,
-    IndexedTopology, KeptNodes, ResourceError, Result, RingKind, SegmentClipInterval, XY,
-    embedding, homogeneous_midpoint, partition_unique_segments,
-    partition_unique_segments_in_window, partition_unique_segments_unbudgeted,
-    rectangle_side_outward, same_point, stored_orientation_sign, symbolic_ray_crossing,
+    IndexedTopology, KeptNodes, ResourceError, Result, Segment, SegmentClipInterval, XY, embedding,
+    homogeneous_midpoint, partition_unique_segments, partition_unique_segments_in_window,
+    partition_unique_segments_unbudgeted, rectangle_side_outward, same_point,
+    stored_orientation_sign, symbolic_ray_crossing,
 };
 use crate::geometry::graph::GlobalFaces;
 use crate::geometry::numerics::product::ExactSign;
+use crate::geometry::ordinates;
 use crate::geometry::overlay::ray_crossing;
 
 impl ExactSourceInventory {
@@ -34,17 +35,20 @@ impl ExactSourceInventory {
         }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "active provenance source ordinals address the staged source-point column"
-    )]
     pub(super) fn has_source_ordinates(&self) -> bool {
-        let Some(points) = &self.source_points else {
+        if self.source_metric_states.is_none() {
             return false;
-        };
+        }
         self.provenance.iter().flatten().any(|&(source, _)| {
-            points[source as usize]
-                .points
+            let Some(ordinates::RootSourceData::PlanarEdge(points)) =
+                ordinates::RootCatalog::source_root(
+                    &self.source_catalog,
+                    ordinates::RootId::from_index(source),
+                )
+            else {
+                return false;
+            };
+            points
                 .iter()
                 .any(|point| point.z().is_some() || point.m().is_some())
         })
@@ -97,13 +101,9 @@ impl ExactSourceInventory {
                 budget,
             )?
         };
-        Ok(self.finish_partition(partition, embedding::EmbeddingDomain::Rectangle(bounds)))
+        Ok(self.finish_partition(partition, embedding::EmbeddingDomain::Plane))
     }
 
-    #[expect(
-        clippy::float_cmp,
-        reason = "a degenerate rectangle is defined by exact equality of its admitted bounds"
-    )]
     #[expect(
         clippy::indexing_slicing,
         reason = "slot, walk, span, source, and ring IDs are admitted by the checked local topology and staged inventory"
@@ -116,7 +116,7 @@ impl ExactSourceInventory {
         global: &GlobalFaces,
         bounds: Bounds,
     ) -> Result<Option<(u32, Vec<i64>)>> {
-        if bounds.minx() == bounds.maxx() || bounds.miny() == bounds.maxy() {
+        if bounds.has_collapsed_axis() {
             return Ok(None);
         }
 
@@ -138,7 +138,7 @@ impl ExactSourceInventory {
             if !partition
                 .owners(span_index)
                 .iter()
-                .any(|&(source, _)| self.source_operands[source as usize] == 1)
+                .any(|&(source, _)| self.source_operand(source as usize) == 1)
             {
                 continue;
             }
@@ -147,8 +147,7 @@ impl ExactSourceInventory {
             else {
                 continue;
             };
-            let twin = topology.twins[slot] as usize;
-            let face = global.walk_faces[topology.face_of[twin] as usize];
+            let face = global.walk_faces[topology.opposite_face(slot) as usize];
             if face == 0 {
                 return Err(GeometryErrorKind::Invalid(
                     "rectangle boundary does not separate an interior face".into(),
@@ -199,23 +198,29 @@ impl ExactSourceInventory {
         .into())
     }
 
+    /// Admitted winding carriers of the unclipped operand, in source order.
+    fn clip_subject_winding_segments(&self) -> impl Iterator<Item = (usize, Segment)> + '_ {
+        self.source_segments
+            .iter()
+            .zip(&self.source_operands)
+            .zip(&self.source_rings)
+            .filter_map(|((&segment, &operand), &ring)| {
+                if operand == 0 {
+                    self.winding_ring(ring).map(|ring| (ring as usize, segment))
+                } else {
+                    None
+                }
+            })
+    }
+
     #[expect(
         clippy::indexing_slicing,
-        reason = "source and ring IDs are admitted by source staging, and winding is sized to ring_count"
+        reason = "subject ring IDs are admitted by source staging, and winding is sized to ring_count"
     )]
     pub(super) fn source_winding_at_stored(&self, point: XY) -> (Vec<i64>, bool) {
-        let mut winding = vec![0_i64; self.ring_count];
+        let mut winding = vec![0_i64; self.ring_count()];
         let mut boundary = false;
-        for (source, &segment) in self.source_segments.iter().enumerate() {
-            if self.source_operands[source] != 0 {
-                continue;
-            }
-            let Some(ring) = self.source_rings[source] else {
-                continue;
-            };
-            if self.ring_kinds[ring as usize] != RingKind::Winding {
-                continue;
-            }
+        for (ring, segment) in self.clip_subject_winding_segments() {
             boundary |= point.x >= segment.start.x.min(segment.end.x)
                 && point.x <= segment.start.x.max(segment.end.x)
                 && point.y >= segment.start.y.min(segment.end.y)
@@ -228,34 +233,26 @@ impl ExactSourceInventory {
                     point.x,
                     point.y,
                 ) == ExactSign::Zero;
-            winding[ring as usize] =
-                winding[ring as usize].wrapping_add(i64::from(ray_crossing(segment, point)));
+            let current = &mut winding[ring];
+            *current = current.wrapping_add(i64::from(ray_crossing(segment, point)));
         }
         (winding, boundary)
     }
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "source and ring IDs are admitted by source staging, and winding is sized to ring_count"
+        reason = "subject ring IDs are admitted by source staging, and winding is sized to ring_count"
     )]
     pub(super) fn source_winding_at_symbolic(
         &self,
         point: &[ExactDyadic; 3],
         direction: [i8; 2],
     ) -> Result<Vec<i64>> {
-        let mut winding = vec![0_i64; self.ring_count];
-        for (source, &segment) in self.source_segments.iter().enumerate() {
-            if self.source_operands[source] != 0 {
-                continue;
-            }
-            let Some(ring) = self.source_rings[source] else {
-                continue;
-            };
-            if self.ring_kinds[ring as usize] != RingKind::Winding {
-                continue;
-            }
-            winding[ring as usize] = winding[ring as usize]
-                .wrapping_add(i64::from(symbolic_ray_crossing(segment, point, direction)?));
+        let mut winding = vec![0_i64; self.ring_count()];
+        for (ring, segment) in self.clip_subject_winding_segments() {
+            let current = &mut winding[ring];
+            *current =
+                current.wrapping_add(i64::from(symbolic_ray_crossing(segment, point, direction)?));
         }
         Ok(winding)
     }

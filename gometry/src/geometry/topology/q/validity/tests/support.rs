@@ -63,6 +63,7 @@ pub(super) fn shape(rings: &[Vec<(f64, f64)>], multi: bool) -> Shape {
     }
 }
 
+/// A latitude lap with a retraced meridian and no closed longitudinal cut lift.
 pub(super) fn pole_hop(longitude: f64, latitude: f64, pole: f64) -> Vec<(f64, f64)> {
     (0..=4)
         .map(|index| (longitude + 90.0 * f64::from(index), latitude))
@@ -71,6 +72,16 @@ pub(super) fn pole_hop(longitude: f64, latitude: f64, pole: f64) -> Vec<(f64, f6
             (longitude, pole),
             (longitude, latitude),
         ])
+        .collect()
+}
+
+/// Retain a closed chart cut through explicit intermediate pole records.
+pub(super) fn pole_line(longitude: f64, latitude: f64, pole: f64) -> Vec<(f64, f64)> {
+    (0..=4)
+        .map(|index| (longitude + 90.0 * f64::from(index), latitude))
+        .chain([(longitude + 360.0, pole)])
+        .chain((1..=4).map(|index| (longitude + 360.0 - 90.0 * f64::from(index), pole)))
+        .chain([(longitude, latitude)])
         .collect()
 }
 

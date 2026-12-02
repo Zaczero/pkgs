@@ -1,6 +1,7 @@
+//! S2 scalar construction and the shared hierarchical-cell interface.
+
 use crate::py::cells::{
-    Bound, GridKind, Py, PyAny, PyAnyMethods as _, PyCellArray, PyGeometry, PyResult, Python,
-    Shape, construct_s2_cell,
+    Bound, GridKind, Py, PyAny, PyAnyMethods as _, PyCellArray, PyResult, Python, construct_s2_cell,
 };
 use crate::py::errors::{ParseFormat, parse_error};
 
@@ -167,38 +168,11 @@ pub(crate) fn s2_cell_id(cell: &Bound<'_, PyAny>) -> PyResult<CellId> {
         .ok_or_else(|| parse_error(format!("invalid S2 cell token {text:?}"), ParseFormat::S2))
 }
 
-/// Which pole a cell's lon/lat boundary touches (`Some(true)` north,
-/// `Some(false)` south, `None` away from both) — drives forced antimeridian
-/// closure so a polar cell dissolves over the pole it actually contains.
-///
-/// The comparison is exact because a cell reaches a pole exactly or not at
-/// all: S2 places both poles at face centres, so a boundary that touches one
-/// carries a vertex at precisely ±90 degrees. A tolerance admits nothing the
-/// exact test misses and instead closes near-pole cells over a pole they stop
-/// short of — from level 27 the polar cell's own neighbours fall within
-/// 1e-6 degrees of it.
-pub(crate) fn cell_pole_side(boundary: &Shape) -> Option<bool> {
-    let bounds = boundary.bounds()?;
-    if bounds.maxy() >= 90.0 {
-        Some(true)
-    } else if bounds.miny() <= -90.0 {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn s2_boundary_geometry(cell: CellId) -> crate::error::Result<PyGeometry> {
-    Ok(PyGeometry::wgs84(
-        S2GeomCell::from_id(cell).boundary_shape()?,
-    ))
-}
 use pyo3::pymethods;
 
 use crate::Typed;
 use crate::geographic::lonlat::validate_lonlat_xy;
-use crate::grid::cell::{GridCell, HierarchicalCell as _};
-use crate::grid::s2::cell::Cell as S2GeomCell;
+use crate::grid::cell::HierarchicalCell as _;
 use crate::grid::s2::cellid::{CellId, S2Level};
 use crate::py::cells::cell_ops::{
     cell_boundary, cell_center, cell_contains, cell_descendant_count, cell_hash, cell_intersects,

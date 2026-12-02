@@ -56,12 +56,13 @@ impl<'a> ReferenceSourceSupport<'a> {
                 }
             },
             Shape::Empty(..) => {},
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         }
     }
 
     fn append_polygon(&mut self, polygon: &'a Polygon) {
         let first = self.rings.len();
-        self.rings.reserve(polygon.holes.len().wrapping_add(1));
+        self.rings.reserve(polygon.rings().len());
         for ring in polygon.rings() {
             self.rings.push(RingView {
                 xs: ring.xs(),
@@ -274,7 +275,10 @@ impl LocalStar<'_, '_> {
         clippy::arithmetic_side_effects,
         reason = "nonempty groups and bounded cyclic offsets keep group ordinals representable"
     )]
-    #[expect(clippy::float_cmp, reason = "exact source-coordinate equality distinguishes contact from an open ray crossing")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact source-coordinate equality distinguishes contact from an open ray crossing"
+    )]
     fn location(&mut self) -> Loc {
         if self.groups.is_empty() {
             return self.location_without_rays();

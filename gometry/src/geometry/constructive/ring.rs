@@ -1,15 +1,12 @@
-use std::simd::cmp::{SimdPartialEq as _, SimdPartialOrd as _};
 use std::simd::num::SimdFloat as _;
-use std::simd::{Select as _, StdFloat as _};
 
 use crate::error::Result;
 use crate::geographic::PeriodicAxis;
 use crate::geometry::constructive::reversed_points;
 use crate::geometry::{
-    AxisFrame, BinaryHeap, CoordSeq, Coordinates, GeometryErrorKind, Ordering, Point, REDUCE_LANES,
-    ReduceSimd, Ring, axis_pow2_scale, compare_f64, compare_points, power_of_two_exponent,
-    ring_winding, same_point, same_topological_coordinate, scale_by_power_of_two,
-    topology_coordinate_bits_simd, try_simd_map_f64, wrap_index,
+    AxisFrame, BinaryHeap, CoordSeq, Coordinates, Ordering, Point, REDUCE_LANES, ReduceSimd, Ring,
+    compare_f64, compare_points, power_of_two_exponent, ring_winding, same_point,
+    scale_by_power_of_two, wrap_index,
 };
 
 pub(crate) fn normalized_line(points: &CoordSeq) -> Result<CoordSeq> {
@@ -67,13 +64,16 @@ pub(crate) fn orient_ring<C: Coordinates + ?Sized>(points: &C, clockwise: bool) 
 }
 
 /// Orient an admitted ring without copying its coordinate columns when the
-/// requested winding already matches.
-pub(in crate::geometry) fn oriented_ring(ring: &Ring, clockwise: bool) -> Result<Ring> {
-    if ring_winding(ring).reverse_for_clockwise(clockwise) {
-        ring.reversed()
+/// requested winding already matches. Return the traversal change alongside
+/// the coordinates so selected geographic boundaries can transport their side.
+pub(in crate::geometry) fn oriented_ring(ring: &Ring, clockwise: bool) -> Result<(Ring, bool)> {
+    let reversed = ring_winding(ring).reverse_for_clockwise(clockwise);
+    let output = if reversed {
+        ring.reversed()?
     } else {
-        Ok(ring.clone())
-    }
+        ring.clone()
+    };
+    Ok((output, reversed))
 }
 
 #[cfg(test)]
@@ -220,7 +220,7 @@ mod tests {
             XY::new(-0.0, 0.0),
         ])
         .unwrap();
-        let result = canonical_ring_seq(&ring, false).unwrap();
+        let (result, _) = canonical_ring_seq(&ring, false).unwrap();
         assert_eq!(
             result.xs().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             [-0.0_f64, 1.0, 0.0, -0.0].map(f64::to_bits)
@@ -237,7 +237,8 @@ mod tests {
             (0.0, 1.0, 4.0, 44.0),
             (0.0, 0.0, 1.0, 11.0),
         ]);
-        let (oriented, allocations) = allocation_count(|| oriented_ring(&ring, false).unwrap());
+        let ((oriented, _), allocations) =
+            allocation_count(|| oriented_ring(&ring, false).unwrap());
 
         assert_eq!(oriented, ring);
         assert_eq!(allocations, 0);
@@ -327,7 +328,7 @@ mod tests {
             (2.0, 0.0, 3.0, 33.0),
             (0.0, 0.0, 1.0, 11.0),
         ]);
-        let (oriented, allocations) = allocation_count(|| oriented_ring(&ring, true).unwrap());
+        let ((oriented, _), allocations) = allocation_count(|| oriented_ring(&ring, true).unwrap());
 
         assert_eq!(oriented, ring);
         assert_eq!(allocations, 0);
@@ -335,16 +336,18 @@ mod tests {
 }
 
 /// Canonical winding and start vertex, written directly into coordinate columns.
-/// Duplicate minimum vertices use a linear least-rotation comparison.
+/// Duplicate minimum vertices use a linear least-rotation comparison. The
+/// returned flag records traversal reversal so geographic boundary owners can
+/// preserve their selected side without inferring it from the emitted ring.
 pub(in crate::geometry) fn canonical_ring_seq(
     ring: &CoordSeq,
     clockwise: bool,
-) -> Result<CoordSeq> {
+) -> Result<(CoordSeq, bool)> {
     let count = ring.coord_count();
     let closed = count > 1 && same_point(ring.point_at(0), ring.point_at(count.wrapping_sub(1)));
     let unique = if closed { count.wrapping_sub(1) } else { count };
     if unique <= 1 {
-        return Ok(ring.clone());
+        return Ok((ring.clone(), false));
     }
     let reverse = ring_winding(ring).reverse_for_clockwise(clockwise);
     let range = if reverse && closed {
@@ -353,7 +356,7 @@ pub(in crate::geometry) fn canonical_ring_seq(
         0..unique
     };
     let start = ring_rotation_start(ring, range.clone(), reverse);
-    rotated_ring_columns(ring, range, start, reverse, closed)
+    rotated_ring_columns(ring, range, start, reverse, closed).map(|ring| (ring, reverse))
 }
 
 fn rotated_ring_columns(
@@ -514,115 +517,6 @@ fn least_rotation_by(len: usize, compare: impl Fn(usize, usize) -> Ordering) -> 
         }
     }
     left.min(right)
-}
-
-/// SIMD snap of one ordinate column onto `origin + k * size`:
-/// `((v - origin) / size).round() * size + origin`. 8-wide, same op order as
-/// the scalar form (bit-identical; `StdFloat::round` is half-away). Errors with
-/// `SnapGridTooFine` if any snapped value is non-finite (the grid is finer than
-/// the coordinate's ULP) — the same condition the scalar path rejects.
-pub(crate) fn snap_column_simd(
-    column: &[f64],
-    origin: f64,
-    size: f64,
-) -> Result<Box<[f64]>, crate::error::Error> {
-    let n = column.len();
-    let mut out = vec![0.0_f64; n];
-    let (vorigin, vsize) = (ReduceSimd::splat(origin), ReduceSimd::splat(size));
-    let infinity = ReduceSimd::splat(f64::INFINITY);
-    try_simd_map_f64::<crate::error::Error>(
-        column,
-        &mut out,
-        |value| {
-            let snapped = stable_snap_ordinate(value, origin, size);
-            if !snapped.is_finite() {
-                return Err(GeometryErrorKind::SnapGridTooFine.into());
-            }
-            if same_topological_coordinate(value, snapped) {
-                Ok(value)
-            } else {
-                Ok(snapped)
-            }
-        },
-        |value| {
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "the SIMD snap lane preserves the scalar binary64 operation order"
-            )]
-            let snapped = ((value - vorigin) / vsize).round() * vsize + vorigin;
-            // SIMD path may overflow extreme value/origin pairs; fall back
-            // per-lane via the scalar stable form when any lane is non-finite.
-            if !snapped.abs().simd_lt(infinity).all() {
-                let mut out_lane = snapped.to_array();
-                let values = value.to_array();
-                for (output, value) in out_lane.iter_mut().zip(values) {
-                    if !output.is_finite() {
-                        *output = stable_snap_ordinate(value, origin, size);
-                        if !output.is_finite() {
-                            return Err(GeometryErrorKind::SnapGridTooFine.into());
-                        }
-                    }
-                }
-                let snapped = ReduceSimd::from_array(out_lane);
-                let changed = topology_coordinate_bits_simd(value)
-                    .simd_ne(topology_coordinate_bits_simd(snapped));
-                return Ok(changed.select(snapped, value));
-            }
-            let changed = topology_coordinate_bits_simd(value)
-                .simd_ne(topology_coordinate_bits_simd(snapped));
-            Ok(changed.select(snapped, value))
-        },
-    )?;
-    Ok(out.into_boxed_slice())
-}
-
-#[expect(
-    clippy::float_cmp,
-    reason = "an exact predicate's degeneracy test: these operands are compared for identity, not proximity, and a tolerance would make the predicate inexact"
-)]
-/// `((v - origin) / size).round() * size + origin` with power-of-two
-/// pre-scale so `v=1e308, origin=-1e308, size=1e308` stays finite.
-///
-/// Algebra: `k = round((v - origin) / size)`, result = `origin + k * size`.
-/// Scale `v` and `origin` together before the subtraction so the difference
-/// does not overflow; `size` stays in world units for the final multiply.
-pub(crate) fn stable_snap_ordinate(value: f64, origin: f64, size: f64) -> f64 {
-    if value == origin {
-        return value;
-    }
-    let classic = ((value - origin) / size).round() * size + origin;
-    if classic.is_finite() {
-        return classic;
-    }
-    if size == 0.0 || !size.is_finite() {
-        return classic;
-    }
-    // Avoid (value - origin) overflow: form k = round(value/size - origin/size),
-    // then result = size * (origin/size + k) so k*size never materializes alone
-    // (2 * 1e308 overflows, but 1e308 * ( -1 + 2) is fine).
-    let v_over = value / size;
-    let o_over = origin / size;
-    if v_over.is_finite() && o_over.is_finite() {
-        let k = (v_over - o_over).round();
-        let result = size * (o_over + k);
-        if result.is_finite() {
-            return result;
-        }
-    }
-    // Last resort: scale value and origin before subtraction.
-    let max_abs = value.abs().max(origin.abs());
-    if max_abs == 0.0 || !max_abs.is_finite() {
-        return classic;
-    }
-    let scale = axis_pow2_scale(max_abs);
-    let delta = value * scale - origin * scale;
-    let sized = size * scale;
-    if sized == 0.0 || !sized.is_finite() || !delta.is_finite() {
-        return classic;
-    }
-    let k = (delta / sized).round();
-    let result = (origin * scale + k * sized) / scale;
-    if result.is_finite() { result } else { classic }
 }
 
 /// Chain-wide per-axis power-of-two frame for VW scoring: optional framed

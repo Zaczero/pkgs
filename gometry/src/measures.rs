@@ -14,5 +14,5 @@ pub(crate) use metrics::{
 };
 pub(crate) use point_nav::{
     bearing, cross_track_distance, destination, destination_point_receiver, distance_rhumb,
-    point_between, reject_rhumb_unit, rhumb_destination_point_receiver,
+    point_between, rhumb_destination_point_receiver,
 };

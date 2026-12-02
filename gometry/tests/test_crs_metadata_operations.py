@@ -5,6 +5,7 @@ runtime config, cache info, and the PROJ authority metadata surface.
 import json
 import math
 from array import array
+from pathlib import Path
 from typing import Any, cast
 
 import gometry as gm
@@ -94,51 +95,95 @@ def test_crs_roundtrip_web_mercator_rejects_latitude_outside_domain() -> None:
         gm.crs_roundtrip(4326, 3857, 0.0, 90.0)
 
 
-def test_same_crs_unequal_epochs_use_a_real_plan_on_every_transform_surface() -> None:
-    """Epoch motion must not be erased by the CRS identity shortcut."""
-    source = gm.Point(1_000_000.0, 2_000_000.0, z=3_000_000.0, crs=7789, epoch=2010.0)
-    cases = [
-        lambda: gm.crs_transform(
+def test_same_crs_unequal_epochs_require_motion_for_geometry_conversion() -> None:
+    source = gm.Point(
+        1_000_000, 2_000_000, z=3_000_000, space=gm.Space(crs=7789, epoch=2010)
+    )
+    target = gm.Space(crs=7789, epoch=2020)
+    original = source.to_wkt()
+    for transform in (
+        lambda: source.to_space(target),
+        lambda: source.to_space_vertices(target),
+        lambda: gm.GeometryArray([source, None]).to_space(target),
+    ):
+        with pytest.raises(
+            gm.TransformError, match='does not provide the requested point motion'
+        ):
+            transform()
+    assert source.to_wkt() == original
+    assert source.space == gm.Space(crs=7789, epoch=2010)
+    relabeled = source.with_space(target, overwrite=True)
+    assert relabeled.to_wkt() == original
+    assert relabeled.space == target
+
+    # Low-level coordinate transforms expose PROJ's ordinary operation policy;
+    # a dispatch to PROJ alone does not establish temporal motion.
+    raw = gm.crs_transform(
+        7789,
+        7789,
+        1_000_000,
+        2_000_000,
+        3_000_000,
+        source_epoch=2010,
+        target_epoch=2020,
+    )
+    assert raw == (1_000_000, 2_000_000, 3_000_000)
+    bounds = (1_000_000, 2_000_000, 3_000_000, 1_000_001, 2_000_001, 3_000_001)
+    assert (
+        gm.crs_transform_bounds(
+            7789, 7789, bounds, densify=0, source_epoch=2010, target_epoch=2020
+        )
+        == bounds
+    )
+    assert (
+        gm.crs_roundtrip(
             7789,
             7789,
-            1_000_000.0,
-            2_000_000.0,
-            3_000_000.0,
-            source_epoch=2010.0,
-            target_epoch=2020.0,
-        ),
-        lambda: source.to_crs(7789, epoch=2020.0),
-        lambda: gm.GeometryArray([source]).to_crs(7789, epoch=2020.0),
-        lambda: gm.crs_transform_bounds(
-            7789,
-            7789,
-            (
-                1_000_000.0,
-                2_000_000.0,
-                3_000_000.0,
-                1_000_001.0,
-                2_000_001.0,
-                3_000_001.0,
-            ),
-            densify=0,
-            source_epoch=2010.0,
-            target_epoch=2020.0,
-        ),
-        lambda: gm.crs_roundtrip(
-            7789,
-            7789,
-            1_000_000.0,
-            2_000_000.0,
-            3_000_000.0,
-            source_epoch=2010.0,
-            target_epoch=2020.0,
-        ),
-    ]
-    for transform in cases:
-        gm.crs_clear_cache()
-        result = transform()
-        assert result is not None
-        assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
+            1_000_000,
+            2_000_000,
+            3_000_000,
+            source_epoch=2010,
+            target_epoch=2020,
+        )
+        == 0
+    )
+
+
+def test_same_crs_unequal_epochs_apply_the_available_velocity_grid() -> None:
+    previous = gm.crs_configure()
+    try:
+        gm.crs_configure(search_paths=[str(Path(__file__).parent / 'fixtures')])
+        assert gm.crs_grid('ca_nrc_NAD83v70VG.tif')['available']
+        source_space = gm.Space(crs=8254, epoch=2010)
+        target = gm.Space(crs=8254, epoch=2002)
+        source = gm.Point(-100, 60, z=0, space=source_space)
+        expected = (-100.00000045185277, 60.000000107285459, -0.067646995186805725)
+        array = gm.GeometryArray([source, None])
+        results = [source.to_space(target), source.to_space_vertices(target)]
+        converted = array.to_space(target)
+        assert converted.space == target
+        assert converted[1] is None
+        results.append(converted[0])
+        for result in results:
+            assert result.space == target
+            assert (result.x, result.y, result.z) == pytest.approx(
+                expected, rel=0, abs=2e-9
+            )
+        raw = gm.crs_transform(
+            8254, 8254, -100, 60, 0, source_epoch=2010, target_epoch=2002
+        )
+        assert raw == pytest.approx(expected, rel=0, abs=2e-9)
+        assert source.space == source_space
+        assert (source.x, source.y, source.z) == (-100, 60, 0)
+        relabeled = source.with_space(target, overwrite=True)
+        assert relabeled.space == target
+        assert (relabeled.x, relabeled.y, relabeled.z) == (-100, 60, 0)
+        returned = results[0].to_space(source_space)
+        assert (returned.x, returned.y, returned.z) == pytest.approx(
+            (-100, 60, 0), rel=0, abs=1e-3
+        )
+    finally:
+        gm.crs_configure(**previous)
 
 
 def test_operation_at_dynamic_epoch_matches_transform_epoch_admission() -> None:
@@ -236,8 +281,8 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
     assert utm_radian_factors['meridian_convergence'] == pytest.approx(
         math.radians(cast('float', utm_factors['meridian_convergence']))
     )
-    start = gm.Point(-73.0, 41.0, crs=4326)
-    end = gm.Point(-74.0, 42.0, crs=4326)
+    start = gm.Point(-73.0, 41.0, space=gm.Space(crs=4326))
+    end = gm.Point(-74.0, 42.0, space=gm.Space(crs=4326))
     geodesic_distance = gm.distance(start, end)
     geodesic_bearing = gm.bearing(start, end)
     assert geodesic_distance == pytest.approx(138946.2474912301)
@@ -281,10 +326,14 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
     ])
     crs_geodesic_polygon = gm.Polygon(
         [(-73.0, 41.0), (-72.0, 41.0), (-72.0, 42.0), (-73.0, 42.0), (-73.0, 41.0)],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
-    crs_geodesic_line = gm.LineString([(-73.0, 41.0), (-72.0, 42.0)], crs=4326)
-    projected_geodesic_polygon = crs_geodesic_polygon.to_crs(3857)
+    crs_geodesic_line = gm.LineString(
+        [(-73.0, 41.0), (-72.0, 42.0)], space=gm.Space(crs=4326)
+    )
+    projected_geodesic_polygon = crs_geodesic_polygon.to_space(
+        gm.Space(crs=3857, model='planar')
+    )
     expected_chart_area = chart_zone_area(
         -73.0,
         -72.0,
@@ -294,9 +343,9 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
         flattening=GEOD.f,
     )
     assert crs_geodesic_polygon.area == pytest.approx(expected_chart_area, rel=1e-14)
-    assert projected_geodesic_polygon.to_crs(4326).area == pytest.approx(
-        crs_geodesic_polygon.area
-    )
+    assert projected_geodesic_polygon.to_space(
+        gm.Space(crs=4326, model='planar')
+    ).area == pytest.approx(crs_geodesic_polygon.area)
     assert crs_geodesic_polygon.length == pytest.approx(
         chart_rectangle_perimeter(GEOD, -73.0, -72.0, 41.0, 42.0), rel=1e-14
     )
@@ -376,11 +425,18 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
     assert epoch_operation['source_epoch'] == 2010.0
     assert epoch_operation['target_epoch'] is None
     assert gm.crs_transform(4326, 3857, -1.0, 50.0) == pytest.approx(
-        tuple(gm.Point(-1.0, 50.0, crs=4326).to_crs(3857).coords.to_nested())
+        tuple(
+            gm
+            .Point(-1.0, 50.0, space=gm.Space(crs=4326))
+            .to_space(gm.Space(crs=3857, model='planar'))
+            .coords.to_nested()
+        )
     )
     raw_xs, raw_ys = gm.crs_transform(4326, 3857, [-1.0, 1.0], [50.0, 51.0])
     assert raw_xs.shape == raw_ys.shape == (2,)
-    transformed_points = gm.points([-1.0, 1.0], [50.0, 51.0], crs=4326).to_crs(3857)
+    transformed_points = gm.points(
+        [-1.0, 1.0], [50.0, 51.0], space=gm.Space(crs=4326)
+    ).to_space(gm.Space(crs=3857, model='planar'))
     assert raw_xs == pytest.approx([point.x for point in transformed_points])
     assert raw_ys == pytest.approx([point.y for point in transformed_points])
     broadcast_xs, broadcast_ys = gm.crs_transform(4326, 3857, -1.0, [50.0, 51.0])
@@ -474,8 +530,9 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
             4326, 3857, [0.0], [0.0], area_of_interest=(-181.0, 40.0, -73.0, 42.0)
         )
     with pytest.raises(ValueError, match='area must be finite'):
-        gm.Point(0.0, 0.0, crs=4326).to_crs(
-            3857, area_of_interest=(-181.0, 40.0, -73.0, 42.0)
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar'),
+            area_of_interest=(-181.0, 40.0, -73.0, 42.0),
         )
     with pytest.raises(ValueError, match='authority must be a non-empty string'):
         gm.CRS(2263).operation(4326, authority='')
@@ -524,7 +581,12 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
         gm.crs_apply('+proj=affine +xoff=1', 0.0, 0.0, direction='sideways')
     assert gm.crs_transform_bounds(
         4326, 3857, (-1.0, 50.0, 1.0, 51.0)
-    ) == pytest.approx(gm.box(-1.0, 50.0, 1.0, 51.0, crs=4326).to_crs(3857).bounds)
+    ) == pytest.approx(
+        gm
+        .box(-1.0, 50.0, 1.0, 51.0, space=gm.Space(crs=4326))
+        .to_space(gm.Space(crs=3857, model='planar'))
+        .bounds
+    )
     bounds_many = gm.crs_transform_bounds(
         4326,
         3857,
@@ -542,7 +604,10 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
         4326, 3857, (-1.0, 50.0, 3.0, 1.0, 51.0, 7.0)
     )
     assert in_core_bounds_3d[:2] + in_core_bounds_3d[3:5] == pytest.approx(
-        gm.box(-1.0, 50.0, 1.0, 51.0, crs=4326).to_crs(3857).bounds
+        gm
+        .box(-1.0, 50.0, 1.0, 51.0, space=gm.Space(crs=4326))
+        .to_space(gm.Space(crs=3857, model='planar'))
+        .bounds
     )
     assert in_core_bounds_3d[2] == pytest.approx(3.0)
     assert in_core_bounds_3d[5] == pytest.approx(7.0)

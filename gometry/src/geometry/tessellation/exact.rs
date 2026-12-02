@@ -1,7 +1,7 @@
 //! Exact stored-binary64 predicates and homogeneous constructions.
 //!
 //! Every finite binary64 is an integer times a power of two. This module owns
-//! that representation for tessellation so topology decisions and shared
+//! that representation for geometric predicates so topology decisions and shared
 //! constructed vertices never depend on a lossy coordinate frame.
 
 use std::cell::OnceCell;
@@ -56,6 +56,14 @@ pub(crate) struct ExactRational {
     denominator: ExactDyadic,
 }
 
+impl crate::HeapSize for ExactRational {
+    fn heap_bytes(&self) -> usize {
+        self.numerator
+            .heap_bytes()
+            .saturating_add(self.denominator.heap_bytes())
+    }
+}
+
 impl PartialEq for ExactRational {
     fn eq(&self, other: &Self) -> bool {
         self.try_eq_with_work(other, &mut Unmetered)
@@ -93,6 +101,12 @@ fn slices_equal_with_work<W: Work>(left: &[u64], right: &[u64], work: &mut W) ->
 impl ExactRational {
     pub(crate) const fn components(&self) -> (&ExactDyadic, &ExactDyadic) {
         (&self.numerator, &self.denominator)
+    }
+
+    /// Reverse the sign without rebuilding the already reduced denominator.
+    pub(crate) fn neg(mut self) -> Self {
+        self.numerator = self.numerator.neg();
+        self
     }
 
     pub(crate) fn new(numerator: ExactDyadic, denominator: ExactDyadic) -> Result<Self> {
@@ -142,6 +156,40 @@ impl ExactRational {
                 denominator,
             });
         }
+        // Fast 1-limb reduction: use 64-bit binary GCD + hardware division
+        // (and skip division completely when coprime, which is the common case).
+        if let ([num_word], [den_word]) = (numerator.limbs.as_slice(), denominator.limbs.as_slice())
+        {
+            if !(*num_word == 1 && numerator.exponent == 0) {
+                let shift = numerator.exponent.min(denominator.exponent);
+                let num_exp = numerator
+                    .exponent
+                    .checked_sub(shift)
+                    .ok_or(ResourceError::SizeOverflow)?;
+                let den_exp = denominator
+                    .exponent
+                    .checked_sub(shift)
+                    .ok_or(ResourceError::SizeOverflow)?;
+                let g = ExactDyadic::odd_gcd_u64_with_work(*num_word, *den_word, work)?;
+                let (n_red, d_red) = if g == 1 {
+                    (*num_word, *den_word)
+                } else {
+                    #[expect(
+                        clippy::arithmetic_side_effects,
+                        reason = "odd_gcd_u64_with_work returns a positive odd divisor >= 1"
+                    )]
+                    (*num_word / g, *den_word / g)
+                };
+                numerator.limbs = CompactLimbs::single(n_red);
+                numerator.exponent = num_exp;
+                denominator.limbs = CompactLimbs::single(d_red);
+                denominator.exponent = den_exp;
+            }
+            return Ok(Self {
+                numerator,
+                denominator,
+            });
+        }
         let common = numerator.gcd_with_work(&denominator, work)?;
         let numerator = numerator.try_exact_quotient_with_work(&common, work)?;
         let denominator = denominator.try_exact_quotient_with_work(&common, work)?;
@@ -158,6 +206,7 @@ impl ExactRational {
         })
     }
 
+    #[inline]
     pub(crate) fn try_eq_with_work<W: Work>(&self, other: &Self, work: &mut W) -> Result<bool> {
         work.charge_into_error(1)?;
         let sign = self.numerator.negative ^ self.denominator.negative;
@@ -227,6 +276,40 @@ impl ExactRational {
 
     pub(crate) const fn sign(&self) -> ExactSign {
         self.numerator.sign()
+    }
+
+    /// Exact fractional part in `[0, 1)`, also for negative values.
+    pub(crate) fn fractional(&self) -> Result<Self> {
+        self.fractional_with_work(&mut Unmetered)
+    }
+
+    /// Reduce modulo one without multiplying the quotient twice or reducing
+    /// an already coprime odd denominator again.
+    pub(crate) fn fractional_with_work<W: Work>(&self, work: &mut W) -> Result<Self> {
+        let integer = self
+            .numerator
+            .nearest_integer_quotient_ties_to_zero_with_work(&self.denominator, work)?;
+        let multiple = integer.try_product_with_work(&self.denominator, work)?;
+        let mut numerator = self.numerator.try_subtract_ref_with_work(&multiple, work)?;
+        match numerator.sign() {
+            ExactSign::Zero => return Ok(Self::zero()),
+            ExactSign::Negative => {
+                numerator = ExactDyadic::try_combine_refs_with_work(
+                    &numerator,
+                    &self.denominator,
+                    false,
+                    work,
+                )?;
+            },
+            ExactSign::Positive => {},
+        }
+        // Adding or subtracting an integer multiple of the original
+        // denominator cannot add a common odd factor. The exponent split
+        // between these dyadics does not affect rational identity.
+        Ok(Self {
+            numerator,
+            denominator: self.denominator.try_clone_with_work(work)?,
+        })
     }
 
     pub(crate) fn try_add(&self, other: &Self) -> Result<Self> {
@@ -404,12 +487,102 @@ impl ExactRational {
     pub(crate) fn try_cmp(&self, other: &Self) -> Result<Ordering> {
         self.try_cmp_with_work(other, &mut Unmetered)
     }
+}
 
+/// Convert `(-1)^negative * m * 2^exp` to an exact finite `f64` when
+/// representable without rounding (`0 < m < 2^53`).
+#[inline]
+fn exact_single_limb_to_f64(negative: bool, m: u64, exp: i64) -> Option<f64> {
+    if m >= (1_u64 << 53) {
+        return None;
+    }
+    let bits = 64_u32.wrapping_sub(m.leading_zeros());
+    let msb_exp = exp.checked_add(i64::from(bits).wrapping_sub(1))?;
+    let sign = u64::from(negative) << 63;
+    if (-1022..=1023).contains(&msb_exp) {
+        let mantissa = (m << 53_u32.wrapping_sub(bits)) & ((1_u64 << 52) - 1);
+        let biased = (msb_exp.wrapping_add(1023) as u64) << 52;
+        Some(f64::from_bits(sign | biased | mantissa))
+    } else if (-1074..-1022).contains(&msb_exp) && exp >= -1074 {
+        let mantissa = m << (exp.wrapping_add(1074) as u32);
+        Some(f64::from_bits(sign | mantissa))
+    } else {
+        None
+    }
+}
+
+impl ExactRational {
+    /// Return this rational's exact finite binary64 value when its reduced
+    /// denominator is a power of two and its significand fits IEEE 754 `f64`
+    /// without rounding. Zero always returns `+0.0`.
+    #[inline]
+    pub(crate) fn as_exact_f64(&self) -> Option<f64> {
+        if self.numerator.is_zero() {
+            return Some(0.0);
+        }
+        if self.denominator.limbs.as_slice() != [1] {
+            return None;
+        }
+        let &[m] = self.numerator.limbs.as_slice() else {
+            return None;
+        };
+        let exp = self
+            .numerator
+            .exponent
+            .checked_sub(self.denominator.exponent)?;
+        exact_single_limb_to_f64(self.numerator.negative ^ self.denominator.negative, m, exp)
+    }
+
+    /// Return a certified outward-rounded binary64 interval containing this
+    /// rational. Exact binary64 values return a point interval (`lo == hi`);
+    /// single-limb ratios with `< 2^53` limbs use one IEEE-754 division and
+    /// exact power-of-two scaling; wider ratios fall back to `ratio_interval`.
+    #[inline]
+    pub(in crate::geometry) fn interval(&self) -> Interval {
+        if let Some(value) = self.as_exact_f64() {
+            return Interval::exact(value);
+        }
+        if let ([mn], [md]) = (
+            self.numerator.limbs.as_slice(),
+            self.denominator.limbs.as_slice(),
+        ) && *mn < (1_u64 << 53)
+            && *md < (1_u64 << 53)
+            && let Some(shift) = self
+                .numerator
+                .exponent
+                .checked_sub(self.denominator.exponent)
+            && (-900..=900).contains(&shift)
+        {
+            // Both limbs convert to f64 without rounding, so IEEE-754 division
+            // is within 0.5 ULP of the exact ratio, and `next_down`/`next_up`
+            // strictly enclose it. Scaling by `2^shift` stays strictly normal
+            // (`(2^-954, 2^954)`), so the power-of-two scale is bit-exact.
+            use crate::geometry::numerics::product::exact_power_of_two;
+            let q = (*mn as f64) / (*md as f64);
+            let scale = exact_power_of_two(shift as i32);
+            let lo = q.next_down() * scale;
+            let hi = q.next_up() * scale;
+            return if self.numerator.negative == self.denominator.negative {
+                Interval { lo, hi }
+            } else {
+                Interval { lo: -hi, hi: -lo }
+            };
+        }
+        ratio_interval(&self.numerator, &self.denominator)
+    }
+
+    #[inline]
     pub(crate) fn try_cmp_with_work<W: Work>(
         &self,
         other: &Self,
         work: &mut W,
     ) -> Result<Ordering> {
+        let left_sign = self.sign();
+        let right_sign = other.sign();
+        if left_sign != right_sign || left_sign == ExactSign::Zero {
+            work.charge_into_error(1)?;
+            return Ok(left_sign.as_i8().cmp(&right_sign.as_i8()));
+        }
         if self.denominator.is_one() && other.denominator.is_one() {
             return self.numerator.cmp_with_work(&other.numerator, work);
         }
@@ -434,6 +607,10 @@ impl ExactRational {
     }
 
     pub(crate) fn round_with_work<W: Work>(&self, work: &mut W) -> Result<f64> {
+        if let Some(value) = self.as_exact_f64() {
+            work.charge_into_error(1)?;
+            return Ok(value);
+        }
         round_ratio_with_work(&self.numerator, &self.denominator, work)
     }
 
@@ -442,9 +619,15 @@ impl ExactRational {
     }
 
     pub(crate) fn outward_bounds_with_work<W: Work>(&self, work: &mut W) -> Result<(f64, f64)> {
+        if let Some(value) = self.as_exact_f64() {
+            work.charge_into_error(1)?;
+            return Ok((value, value));
+        }
         outward_ratio_bounds_with_work(&self.numerator, &self.denominator, work)
     }
+}
 
+impl ExactRational {
     pub(crate) fn round_sqrt(&self) -> Result<f64> {
         self.round_sqrt_with_work(&mut Unmetered)
     }
@@ -554,22 +737,6 @@ pub(in crate::geometry) fn incircle_dyadic_points(
         .try_product(&bcdet)?
         .try_add(blift.try_product(&cadet)?)?
         .try_add(clift.try_product(&abdet)?)
-        .map(|determinant| determinant.sign())
-}
-
-/// Exact orientation over source or generated chart coordinates retained as
-/// dyadics, without first rounding retained native-plus-lift locations to XY.
-pub(in crate::geometry) fn orient2d_dyadic_points(
-    [ax, ay]: [ExactDyadic; 2],
-    [bx, by]: [ExactDyadic; 2],
-    [cx, cy]: [ExactDyadic; 2],
-) -> Result<ExactSign> {
-    let abx = bx.try_subtract(ax.clone())?;
-    let aby = by.try_subtract(ay.clone())?;
-    let acx = cx.try_subtract(ax)?;
-    let acy = cy.try_subtract(ay)?;
-    abx.try_product(&acy)?
-        .try_subtract(aby.try_product(&acx)?)
         .map(|determinant| determinant.sign())
 }
 
@@ -898,7 +1065,7 @@ fn exact_ratio_order(
 const RATIO_ORDER_TOLERANCE: f64 = 8.0 * (f64::EPSILON / 2.0);
 
 /// The order of two exact ratios wherever signs or leading bits settle it;
-/// `None` leaves near ties, equal ratios included, to the exact products.
+/// Single-limb operands are ordered exactly; ambiguous wider ratios use the general cross products.
 fn ratio_order_filter(
     an: &ExactDyadic,
     ad: &ExactDyadic,
@@ -913,6 +1080,33 @@ fn ratio_order_filter(
     let right_sign = bn.sign().quotient(bd.sign());
     if left_sign != right_sign || left_sign == ExactSign::Zero {
         return Some(left_sign.as_i8().cmp(&right_sign.as_i8()));
+    }
+    // Four single-limb magnitudes have exact register-sized cross products.
+    // Compare their leading-bit positions first so widely separated dyadic
+    // exponents never require an oversized shift or an allocated integer.
+    if let ([a], [b], [c], [d]) = (
+        an.limbs.as_slice(),
+        ad.limbs.as_slice(),
+        bn.limbs.as_slice(),
+        bd.limbs.as_slice(),
+    ) {
+        let left = u128::from(*a).wrapping_mul(u128::from(*d));
+        let right = u128::from(*c).wrapping_mul(u128::from(*b));
+        let lz = left.leading_zeros();
+        let rz = right.leading_zeros();
+        let position = |a: i64, b: i64, zeros: u32| {
+            i128::from(a)
+                .wrapping_add(i128::from(b))
+                .wrapping_sub(i128::from(zeros))
+        };
+        let le = position(an.exponent, bd.exponent, lz);
+        let re = position(bn.exponent, ad.exponent, rz);
+        let order = le.cmp(&re).then_with(|| (left << lz).cmp(&(right << rz)));
+        return Some(if left_sign == ExactSign::Negative {
+            order.reverse()
+        } else {
+            order
+        });
     }
     let (left, left_exponent) = approximate_ratio_components(an, ad)?;
     let (right, right_exponent) = approximate_ratio_components(bn, bd)?;
@@ -1180,6 +1374,32 @@ pub(crate) fn round_ratio_with_work<W: Work>(
     if numerator.is_zero() {
         return Ok(0.0);
     }
+    // Scaling by the same power of two leaves the ratio unchanged. When both
+    // scaled operands are represented exactly, hardware division supplies the
+    // single correctly rounded result, including subnormals and signed zero.
+    if let Some(scale) = denominator.exponent.checked_neg()
+        && let Some(n) = numerator.to_f64_exact_scaled(scale)
+        && let Some(d) = denominator.to_f64_exact_scaled(scale)
+    {
+        work.charge_into_error(1)?;
+        let rounded = n / d;
+        return if rounded.is_finite() {
+            Ok(rounded)
+        } else {
+            Err(GeometryErrorKind::ExactCoordinateOutOfRange.into())
+        };
+    }
+    if denominator.limbs.as_slice() == [1]
+        && let Some(scale) = denominator.exponent.checked_neg()
+        && let Some(rounded) = numerator.round_normal_scaled(scale)
+    {
+        work.charge_into_error(1)?;
+        return Ok(if denominator.negative {
+            -rounded
+        } else {
+            rounded
+        });
+    }
     if numerator.cmp_magnitude_with_work(denominator, work)? == Ordering::Equal {
         return Ok(if sign == ExactSign::Negative {
             -1.0
@@ -1271,10 +1491,7 @@ pub(in crate::geometry) fn outward_ratio_bounds_with_work<W: Work>(
 /// The caller supplies exact nonnegative `numerator` and positive `denominator`.
 /// The comparison stays in squared space, including subnormal and overflow
 /// boundaries, so the squared ratio is never rounded before taking its root.
-pub(in crate::geometry) fn round_sqrt_ratio(
-    numerator: &ExactDyadic,
-    denominator: &ExactDyadic,
-) -> Result<f64> {
+pub(crate) fn round_sqrt_ratio(numerator: &ExactDyadic, denominator: &ExactDyadic) -> Result<f64> {
     round_sqrt_ratio_with_work(numerator, denominator, &mut Unmetered)
 }
 

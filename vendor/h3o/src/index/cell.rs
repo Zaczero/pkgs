@@ -822,6 +822,26 @@ impl CellIndex {
         }
     }
 
+    /// Visit the native unit directions before latitude/longitude conversion.
+    ///
+    /// Directions follow the counterclockwise boundary without a closing
+    /// duplicate, including every Class-III face-crossing insertion. At most
+    /// ten directions are visited. The same projection produces
+    /// [`Self::boundary`]; no public-coordinate round trip or interval midpoint
+    /// participates.
+    #[doc(hidden)]
+    pub fn visit_boundary_vectors(self, mut visit: impl FnMut([f64; 3])) {
+        let fijk = FaceIJK::from(self);
+        // Zero is a valid starting vertex for every H3 cell.
+        let start = Vertex::new_unchecked(0);
+        let emit = |point: Vec3d, _, _| visit([point.x, point.y, point.z]);
+        if self.is_pentagon() {
+            fijk.visit_pentagon_boundary(self.resolution(), start, NUM_PENT_VERTS, emit);
+        } else {
+            fijk.visit_hexagon_boundary(self.resolution(), start, NUM_HEX_VERTS, emit);
+        }
+    }
+
     /// Returns all the base cell indexes.
     ///
     /// # Example

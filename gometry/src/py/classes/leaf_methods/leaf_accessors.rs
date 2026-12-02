@@ -5,6 +5,7 @@ use crate::py::classes::leaf_methods::{
     pymethods,
 };
 use crate::py::errors::geometry_type_err_with;
+use crate::py::metric::parse_metric;
 use crate::{Bound, DistanceUnit, NavigationPath, Py, PyAny};
 
 #[derive(Clone, Copy)]
@@ -49,6 +50,13 @@ impl PyPoint {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..) => unreachable!("Point wraps a Point shape"),
+            crate::geometry::Shape::Extended(extended) => {
+                Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                )
+                .into())
+            },
         }
     }
 }
@@ -69,7 +77,10 @@ impl PyPoint {
     ///     Route model. Geodesic forms omit ``path``; rhumb forms require
     ///     ``path='rhumb'`` and a geographic CRS.
     #[doc = unit_parameter_doc!()]
-    ///     ``path='rhumb'`` uses meters and does not accept a unit override.
+    ///     Rhumb paths accept the default or an explicit metre unit.
+    /// metric : None, "cartesian", or Sphere, optional
+    ///     Measuring surface. Cartesian requires Planar Space; Sphere requires
+    ///     a geographic CRS. The default follows the CRS.
     ///
     /// Returns
     /// -------
@@ -88,12 +99,12 @@ impl PyPoint {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> point = gm.Point(0, 0, crs=4326)
-    /// >>> point.destination(90, 1000).to_wkt(precision=5)
+    /// >>> point = gm.Point(0, 0, space=gm.Space(crs=4326))
+    /// >>> point.destination(90, 1000).quantize(5).to_wkt()
     /// 'POINT (0.00898 0)'
     #[pyo3(
-        signature = (bearing, distance, *, path = NavigationPath::Geodesic, unit = None),
-        text_signature = "($self, bearing, distance, *, path='geodesic', unit=None)"
+        signature = (bearing, distance, *, path = NavigationPath::Geodesic, unit = None, metric = None),
+        text_signature = "($self, bearing, distance, *, path='geodesic', unit=None, metric=None)"
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -106,7 +117,9 @@ impl PyPoint {
         distance: &Bound<'_, PyAny>,
         path: NavigationPath,
         unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let selection = parse_metric(metric)?;
         match path {
             NavigationPath::Geodesic => crate::measures::destination_point_receiver(
                 py,
@@ -114,16 +127,16 @@ impl PyPoint {
                 bearing,
                 distance,
                 unit,
+                selection,
             ),
-            NavigationPath::Rhumb => {
-                crate::measures::reject_rhumb_unit(unit, crate::dispatch::MetricOp::Destination)?;
-                crate::measures::rhumb_destination_point_receiver(
-                    py,
-                    slf.as_super(),
-                    bearing,
-                    distance,
-                )
-            },
+            NavigationPath::Rhumb => crate::measures::rhumb_destination_point_receiver(
+                py,
+                slf.as_super(),
+                bearing,
+                distance,
+                unit,
+                selection,
+            ),
         }
     }
 
@@ -277,5 +290,140 @@ impl PyPolygon {
             .into_iter()
             .map(|ring| base.typed_shape(ring))
             .collect()
+    }
+}
+
+/// The stored members of a composite curve or surface; none for any other value.
+fn extended_members(shape: &Shape) -> &[Shape] {
+    if let Shape::Extended(extended) = shape
+        && let crate::geometry::ExtendedParts::Members(members) = extended.parts()
+    {
+        return members;
+    }
+    &[]
+}
+
+#[pymethods]
+impl crate::PyCircularString {
+    /// ``case CircularString(coords)`` destructures the control points.
+    #[classattr]
+    const fn __match_args__() -> (&'static str,) {
+        ("coords",)
+    }
+}
+
+#[pymethods]
+impl crate::PyCompoundCurve {
+    /// ``case CompoundCurve(curves)`` destructures the sections.
+    #[classattr]
+    const fn __match_args__() -> (&'static str,) {
+        ("curves",)
+    }
+
+    /// The sections in order, each a ``LineString`` or ``CircularString``.
+    ///
+    /// Returns
+    /// -------
+    /// list of LineString or CircularString
+    ///     A new list of the sections; an empty compound curve has none. Each
+    ///     section retains the curve's Space.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3's PyRef receiver is required to access the inherited PyGeometry"
+    )]
+    #[getter]
+    pub(crate) fn curves(slf: PyRef<'_, Self>) -> Vec<Typed> {
+        let base = slf.as_super();
+        extended_members(base.shape.shape())
+            .iter()
+            .map(|section| base.typed_shape(section.clone()))
+            .collect()
+    }
+}
+
+#[pymethods]
+impl crate::PyCurvePolygon {
+    /// ``case CurvePolygon(exterior, interiors)`` destructures the rings.
+    #[classattr]
+    const fn __match_args__() -> (&'static str, &'static str) {
+        ("exterior", "interiors")
+    }
+
+    /// The exterior ring: a closed ``LineString``, ``CircularString`` or
+    /// ``CompoundCurve``.
+    ///
+    /// Returns
+    /// -------
+    /// LineString, CircularString or CompoundCurve
+    ///     The first ring, or an empty ``LineString`` with the polygon's axes
+    ///     for an empty curve polygon. The ring retains the polygon's Space.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3's PyRef receiver is required to access the inherited PyGeometry"
+    )]
+    #[getter]
+    pub(crate) fn exterior(slf: PyRef<'_, Self>) -> Typed {
+        let base = slf.as_super();
+        let shape = base.shape.shape();
+        let ring = extended_members(shape)
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Shape::typed_empty(GeometryKind::LineString, shape.axes()));
+        base.typed_shape(ring)
+    }
+
+    /// The interior rings, in ring order.
+    ///
+    /// Returns
+    /// -------
+    /// list of LineString, CircularString or CompoundCurve
+    ///     A new list with one closed ring per hole. Each ring retains the
+    ///     polygon's Space.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3's PyRef receiver is required to access the inherited PyGeometry"
+    )]
+    #[getter]
+    pub(crate) fn interiors(slf: PyRef<'_, Self>) -> Vec<Typed> {
+        let base = slf.as_super();
+        base.shape
+            .interiors()
+            .into_iter()
+            .map(|ring| base.typed_shape(ring))
+            .collect()
+    }
+}
+
+#[pymethods]
+impl crate::PyTriangle {
+    /// ``case Triangle(exterior)`` destructures the ring.
+    #[classattr]
+    const fn __match_args__() -> (&'static str,) {
+        ("exterior",)
+    }
+
+    /// The closed ring of four points, first and last equal.
+    ///
+    /// Returns
+    /// -------
+    /// LineString
+    ///     The ring, or an empty ``LineString`` with the triangle's axes for an
+    ///     empty triangle. The ring retains the triangle's Space.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3's PyRef receiver is required to access the inherited PyGeometry"
+    )]
+    #[getter]
+    pub(crate) fn exterior(slf: PyRef<'_, Self>) -> PyResult<Typed> {
+        let base = slf.as_super();
+        let shape = base.shape.shape();
+        let ring = if let Shape::Extended(extended) = shape
+            && let crate::geometry::ExtendedParts::Coords(coords) = extended.parts()
+        {
+            Shape::LineString(crate::geometry::LineSeq::try_new(coords.clone())?)
+        } else {
+            Shape::typed_empty(GeometryKind::LineString, shape.axes())
+        };
+        Ok(base.typed_shape(ring))
     }
 }

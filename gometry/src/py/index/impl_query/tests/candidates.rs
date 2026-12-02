@@ -1,7 +1,9 @@
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn projected_candidate_preparation_does_not_materialize_polygon_shape() {
-    let frame = Frame::new(Some(frame::crs_arc_static("EPSG:3857")), None).unwrap();
+    use crate::geometry::storage::areal::PolygonRegions;
+
+    let frame = Space::new_planar(Some(frame::crs_arc_static("EPSG:3857")), None).unwrap();
     let array = PyGeometryArray::packed_polygons(
         CoordSeq::try_from_vecs(
             vec![0.0, 1.0, 1.0, 0.0, 0.0],
@@ -12,15 +14,27 @@ fn projected_candidate_preparation_does_not_materialize_polygon_shape() {
         .unwrap(),
         CsrOffsetColumn::<RingLevel>::try_new(vec![0, 5], 5).unwrap(),
         CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1], 1).unwrap(),
+        PolygonRegions::Planar,
         frame.clone(),
     )
     .unwrap();
-    let index = spatial_index(vec![PyGeometry::with_frame(
-        ShapeData::new(Shape::Point(Point::new_raw_xy(10.0, 10.0))),
-        frame,
-    )])
+    let index = spatial_index(
+        vec![PyGeometry::with_frame(
+            ShapeData::new(Shape::Point(Point::new_raw_xy(10.0, 10.0))),
+            frame,
+        )],
+        None,
+    )
     .unwrap();
-    let plan = PreparedIndexQuery::for_array(&index, &array, None, None, None).unwrap();
+    let plan = PreparedIndexQuery::for_array(
+        &index,
+        &array,
+        None,
+        None,
+        crate::crs::MetricSelection::Default,
+        None,
+    )
+    .unwrap();
     let row = array
         .row_operation()
         .present_row_at(0)
@@ -40,9 +54,9 @@ fn empty_cartesian_query_has_no_index_matches() {
     pyo3::Python::initialize();
     let item = PyGeometry::with_frame(
         ShapeData::new(Shape::Point(Point::new_raw_xy(0.0, 0.0))),
-        Frame::None,
+        Space::default(),
     );
-    let index = spatial_index(vec![item]).unwrap();
+    let index = spatial_index(vec![item], None).unwrap();
     let query = PreparedPlan::new(ShapeData::new(Shape::empty_polygon()));
     let matches = index
         .topological_matches(
@@ -68,7 +82,8 @@ fn topological_refinement_resolves_each_candidate_once() {
             &query,
             None,
             &Predicate::Intersects.spec(),
-            TopologyDomain::Cartesian,
+            QueryDomain::default(),
+            index,
             &mut products,
             &mut candidates,
             0,
@@ -84,17 +99,18 @@ fn topological_refinement_resolves_each_candidate_once() {
             .map(|x| {
                 PyGeometry::with_frame(
                     ShapeData::new(Shape::Point(Point::new_raw_xy(f64::from(x), 0.0))),
-                    Frame::None,
+                    Space::default(),
                 )
             })
             .collect(),
+        None,
     )
     .unwrap();
     assert_candidate_resolutions(&boxed);
 
     let packed = PyGeometryArray::packed_points(
         CoordSeq::try_from_vecs(vec![0.0, 1.0, 2.0], vec![0.0, 0.0, 0.0], None, None).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let packed = super::super::build::packed_spatial_index(&packed)
@@ -107,18 +123,24 @@ fn topological_refinement_resolves_each_candidate_once() {
 fn cartesian_topological_refinement_does_not_create_frame_sidecars() {
     let stored = PyGeometry::with_frame(
         ShapeData::new(Shape::Point(Point::new_raw_xy(0.0, 0.0))),
-        Frame::None,
+        Space::default(),
     );
     let observed = stored.clone();
-    let index = spatial_index(vec![stored]).unwrap();
+    let index = spatial_index(vec![stored], None).unwrap();
     let query = PyGeometry::with_frame(
         ShapeData::new(Shape::Point(Point::new_raw_xy(0.0, 0.0))),
-        Frame::None,
+        Space::default(),
     );
 
     assert_eq!(
         index
-            .query_exact(&query, IndexPredicate::Topological(Predicate::Intersects), None, None)
+            .query_exact(
+                &query,
+                IndexPredicate::Topological(Predicate::Intersects),
+                None,
+                crate::crs::MetricSelection::Default,
+                None
+            )
             .unwrap(),
         [0]
     );

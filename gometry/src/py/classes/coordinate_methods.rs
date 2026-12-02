@@ -41,6 +41,28 @@ impl frozen_i64_owner::Sealed for PyCoordinates {}
 impl ImmutableSliceOwner<f64> for PyCoordinates {}
 
 impl PyCoordinates {
+    /// Honor an explicit view layout when admitting coordinates to a new
+    /// geometry. A view may display missing ordinates, but a coordinate in a
+    /// geometry must carry every ordinate in its declared layout.
+    pub(crate) fn constructor_point(&self, point: Point) -> PyResult<Point> {
+        let Some(layout) = self.layout else {
+            return Ok(point);
+        };
+        let z = if layout.has_z() { point.z() } else { None };
+        let m = if layout.has_m() { point.m() } else { None };
+        if z.is_some() != layout.has_z() || m.is_some() != layout.has_m() {
+            return Err(crate::InvalidGeometryError::new_err(
+                "coordinate view is missing an ordinate in its selected layout",
+            ));
+        }
+        Ok(Point::new_raw_axes(
+            point.x,
+            point.y,
+            crate::geometry::ZOrdinate(z),
+            crate::geometry::MOrdinate(m),
+        ))
+    }
+
     pub(crate) fn to_numpy_internal(
         &self,
         py: Python<'_>,

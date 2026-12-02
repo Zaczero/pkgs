@@ -8,9 +8,15 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 import numpy as np
+import gometry as gm
 
 from _bench_chart_edge_reference import (
     country_exterior_chart_length,
@@ -82,6 +88,7 @@ from _bench_real_world_layers import (
     country_pois_10k,
     country_pois_10k_shapely,
     load_country_geojson_text,
+    load_country_features,
     load_country_parts,
 )
 
@@ -220,7 +227,11 @@ def _compare_from_arrow(
         if g is None:
             continue
         checked += 1
-        ga = g.with_crs(None) if getattr(g, 'crs', None) is not None else g
+        ga = (
+            g.with_space(g.space.__replace__(crs=None, epoch=None))
+            if getattr(g, 'crs', None) is not None
+            else g
+        )
         if not bool(shapely.equals(_as_shapely(ga), _as_shapely(s))):
             raise OracleMismatch(f'from_arrow geometry mismatch row={i}')
     if checked != 90_000:
@@ -228,7 +239,7 @@ def _compare_from_arrow(
 
 
 def _compare_to_wkb(left: object, right: object | None, context: OracleContext) -> None:
-    """Element-for-element EWKB bytes (spec §3: same include_srid/flavor path)."""
+    """Element-for-element EWKB bytes (spec §3: same automatic-SRID path)."""
     if right is None:
         raise OracleMismatch('to_wkb requires competitor')
     a = list(left)  # type: ignore[arg-type]
@@ -438,21 +449,23 @@ def _compare_repair(left: object, right: object | None, context: OracleContext) 
     )
 
 
-def _compare_to_crs(left: object, right: object | None, context: OracleContext) -> None:
+def _compare_to_space(
+    left: object, right: object | None, context: OracleContext
+) -> None:
 
     if right is None:
-        raise OracleMismatch('to_crs requires competitor')
+        raise OracleMismatch('to_space requires competitor')
     gm_arr = left
     gpd_s = right
     gm_rows = list(gm_arr)  # type: ignore[call-overload]
     gm_miss = np.array([g is None for g in gm_rows], dtype=bool)
     sh_miss = np.asarray(gpd_s.isna())  # type: ignore[union-attr]
     if not np.array_equal(gm_miss, sh_miss):
-        raise OracleMismatch('to_crs missing mask mismatch')
+        raise OracleMismatch('to_space missing mask mismatch')
     crs = getattr(gm_arr, 'crs', None)
     epsg = crs.to_epsg() if crs is not None else None
     if epsg != 3857:
-        raise OracleMismatch('to_crs result CRS not 3857', details=repr(epsg))
+        raise OracleMismatch('to_space result CRS not 3857', details=repr(epsg))
     # coordinates
     lxy = []
     rxy = []
@@ -585,38 +598,59 @@ def _compare_nearest(
 def _compare_from_geojson(
     left: object, right: object | None, context: OracleContext
 ) -> None:
+    import gometry as gm
     import shapely
 
+    if not isinstance(left, gm.Features):
+        raise OracleMismatch('from_geojson requires a feature collection')
+    geometries = left.geometries
     if right is None:
         raise OracleMismatch('from_geojson requires competitor')
     if hasattr(left, 'geometries'):
         left = left.geometries  # type: ignore[union-attr]
-    if len(left) != 217:  # type: ignore[arg-type]
+    if len(geometries) != 217:
         raise OracleMismatch(
             'from_geojson country count',
-            details=str(len(left)),  # type: ignore[arg-type]
+            details=str(len(geometries)),
         )
-    if len(right) != 217:  # type: ignore[arg-type]
+    right_geometries, properties, ids = right  # type: ignore[misc]
+
+    def same_value(actual, expected):
+        # Gometry exposes frozen JSON arrays and objects rather than lists and dicts.
+        if isinstance(expected, dict):
+            return actual.keys() == expected.keys() and all(
+                same_value(actual[key], value) for key, value in expected.items()
+            )
+        if isinstance(expected, list):
+            return len(actual) == len(expected) and all(
+                same_value(a, b) for a, b in zip(actual, expected, strict=True)
+            )
+        return actual == expected
+
+    if not same_value(left.properties, properties) or list(left.ids) != ids:
+        raise OracleMismatch('country feature properties or IDs changed row alignment')
+    if len(right_geometries) != 217:
         raise OracleMismatch(
             'from_geojson competitor count',
-            details=str(len(right)),  # type: ignore[arg-type]
+            details=str(len(right_geometries)),
         )
     # coordinate count
     n_coords = 0
-    for g in left:  # type: ignore[union-attr]
+    for g in geometries:
+        if g is None:
+            raise OracleMismatch('from_geojson country geometry is missing')
         n_coords += len(g.coords)
     if n_coords != 16_604:
         raise OracleMismatch('from_geojson coordinate count', details=str(n_coords))
     # Rowwise geometric equality is required. Equal bounds alone must NOT pass
     # unequal shapes; when exact OGC equals fails on presentation noise, accept
     # only a tiny Hausdorff distance (never bounds-as-equality).
-    for i, (g, s) in enumerate(zip(left, right, strict=True)):  # type: ignore[arg-type]
-        g_xy = g.with_crs(None) if getattr(g, 'crs', None) is not None else g
-        if bool(shapely.equals(_as_shapely(g_xy), _as_shapely(s))):
+    for i, (g, s) in enumerate(zip(geometries, right_geometries, strict=True)):
+        if bool(shapely.equals(_as_shapely(g), _as_shapely(s))):
             continue
         try:
             hausdorff = float(
-                shapely.hausdorff_distance(_as_shapely(g_xy), _as_shapely(s))
+                shapely.hausdorff_distance(_as_shapely(g), _as_shapely(s))
             )
         except Exception as exc:
             raise OracleMismatch(
@@ -766,7 +800,7 @@ def build_to_wkb() -> PublicCase:
     sh_mixed = mixed_10k_shapely()
 
     def gometry_call():
-        return gm_mixed.to_wkb(include_srid=True)
+        return gm_mixed.to_wkb(srid='auto')
 
     def competitor_call():
         import shapely
@@ -1040,13 +1074,18 @@ def build_simplify() -> PublicCase:
 def build_buffer() -> PublicCase:
     gm_p = points_10k_gometry()
     sh_p = points_10k_shapely()
+    radius = 25
+    quadrant_segments = 8
+    # The 32-edge comparator meets this quarter-metre target (its largest
+    # radial gap is about 0.1204 m). The areal oracle checks the actual outputs.
+    tolerance = 0.25
 
     def gometry_call():
         return gm_p.buffer(
-            25,
+            radius,
             cap_style='round',
             join_style='round',
-            quadrant_segments=8,
+            tolerance=tolerance,
             miter_limit=5,
             side='both',
         )
@@ -1056,8 +1095,8 @@ def build_buffer() -> PublicCase:
 
         return shapely.buffer(
             sh_p,
-            25,
-            quad_segs=8,
+            radius,
+            quad_segs=quadrant_segments,
             cap_style='round',
             join_style='round',
             mitre_limit=5,
@@ -1176,6 +1215,74 @@ def build_coverage_union() -> PublicCase:
     )
 
 
+def build_fixed_grid_dissolve() -> PublicCase:
+    """Dissolve noisy parcel boundaries into projected district footprints."""
+    import geopandas as gpd
+    import shapely
+
+    # Interleave districts as in a parcel feed, keeping source group order
+    # deliberately different from sorted key order. Overlap adjacent parcels
+    # by 0.25 m; a 1 m grid removes the overlaps without collapsing any parcel.
+    districts = np.arange(31, -1, -1)
+    district_x = districts * 100 + 500_000
+    keys = np.tile(districts, 16)
+    x = np.tile(district_x, 16) + 10 * np.repeat(np.tile(np.arange(4), 4), 32)
+    y = 5_000_000 + 10 * np.repeat(np.repeat(np.arange(4), 4), 32)
+    cells = shapely.box(x - 0.125, y - 0.125, x + 10.125, y + 10.125)
+    payloads = shapely.to_wkb(cells)
+    space = gm.Space(crs=32632, model='planar')
+    parcels = gm.from_wkb(payloads, space=space)
+    groups = keys.tolist()
+    table = gpd.GeoDataFrame({'district': keys}, geometry=cells, crs=32632)
+    expected = shapely.box(district_x, 5_000_000, district_x + 40, 5_000_040)
+
+    def left() -> object:
+        result, ordered_keys = parcels.dissolve(by=groups, grid_size=1.0)
+        return result.to_wkb(), ordered_keys, result.space
+
+    def right() -> object:
+        result = table.dissolve('district', sort=False, grid_size=1.0)
+        return result.geometry.to_wkb().to_numpy(), result.index.tolist(), result.crs
+
+    def compare(first, second, _context: OracleContext) -> None:
+        for payload, order, frame in (first, second):
+            if order != districts.tolist():
+                raise OracleMismatch('dissolve did not preserve first group order')
+            crs = frame.crs if isinstance(frame, gm.Space) else frame
+            if isinstance(frame, gm.Space) and frame != space:
+                raise OracleMismatch('dissolve changed Gometry Space')
+            geoms = shapely.from_wkb(payload)
+            if (
+                str(crs) != 'EPSG:32632'
+                or geoms.shape != expected.shape
+                or not np.all(shapely.is_valid(geoms))
+                or not np.all(shapely.equals(geoms, expected))
+            ):
+                raise OracleMismatch(
+                    'dissolve did not produce the expected district footprints'
+                )
+
+    row = 'fixed_grid/512_parcels_32_districts'
+    _reg(f'gometry.dissolve.{row}', left)
+    _reg(f'geopandas.GeoDataFrame.dissolve.{row}', right)
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='fixed-grid-dissolve',
+        useful_work={'count': len(cells), 'unit': 'input-parcels'},
+    )
+    case.fixture_metadata = {
+        'source': 'interleaved projected parcel footprints with sub-grid overlaps',
+        'sha256': sha256(b''.join(payloads) + keys.astype('<i8').tobytes()).hexdigest(),
+        'groups': len(districts),
+        'crs': 'EPSG:32632',
+        'grid_m': 1,
+        'output': 'district keys, frame and WKB',
+    }
+    return case
+
+
 def build_is_valid() -> PublicCase:
     gm_v = validity_10k_gometry()
     sh_v = validity_10k_shapely()
@@ -1250,8 +1357,7 @@ def build_intersection_with_box() -> PublicCase:
             0.0,
             1.0,
             1.0,
-            crs=data['gm'].crs,
-            epoch=data['gm'].epoch,
+            space=gm.Space(crs=data['gm'].crs, epoch=data['gm'].epoch),
         )
         return gm.intersection(data['gm'], rectangle)
 
@@ -1369,21 +1475,22 @@ def build_point_on_surface() -> PublicCase:
     )
 
 
-def build_to_crs() -> PublicCase:
+def build_to_space() -> PublicCase:
     d = masked_crs_200k()
+    target_space = gm.Space(crs=3857, model='planar')
 
     def gometry_call():
-        return d['gm'].to_crs(3857)
+        return d['gm'].to_space(target_space)
 
     def competitor_call():
         return d['gpd'].to_crs(3857)
 
-    _reg('gometry.to_crs.masked/200k_points_10pct_missing', gometry_call)
+    _reg('gometry.to_space.masked/200k_points_10pct_missing', gometry_call)
     _reg('geopandas.GeoSeries.to_crs/200k_points_10pct_missing', competitor_call)
     return _case(
         gometry_call,
         competitor_call,
-        _compare_to_crs,
+        _compare_to_space,
         kind='exact_coordinates',
         unit='m_3857',
     )
@@ -1858,16 +1965,126 @@ def build_from_geojson() -> PublicCase:
     def competitor_call():
         import shapely
 
-        return shapely.get_parts(shapely.from_geojson(text))
+        features = json.loads(text)['features']
+        return (
+            [shapely.geometry.shape(feature['geometry']) for feature in features],
+            [feature.get('properties', {}) for feature in features],
+            [feature.get('id') for feature in features],
+        )
 
     _reg('gometry.from_geojson/217_countries_2_26mb', gometry_call)
-    _reg('shapely.from_geojson/217_countries_2_26mb', competitor_call)
+    _reg('shapely.shape.feature_rows/217_countries_2_26mb', competitor_call)
     return _case(
         gometry_call,
         competitor_call,
         _compare_from_geojson,
         kind='rowwise_geometry_hausdorff',
     )
+
+
+def build_geoparquet_viewport() -> PublicCase:
+    """Read the same covering-indexed file and return exact viewport hits."""
+    import geopandas as gpd
+
+    # Both readers use Arrow's dataset engine; load it before native identity capture.
+    import pyarrow.dataset  # ruff: ignore[unused-import]
+    import shapely
+
+    axis = np.arange(128) * 10
+    x = 500_000 + np.tile(axis, 128)
+    y = 5_000_000 + np.repeat(axis, 128)
+    xmin, ymin = 500_300, 5_000_400
+    bbox = (xmin, ymin, xmin + 165, ymin + 165)
+    window = shapely.box(*bbox)
+    # These witnesses distinguish bbox candidates from exact closed hits.
+    miss = shapely.Polygon([
+        (xmin - 3, ymin + 1),
+        (xmin + 1, ymin - 3),
+        (xmin - 3, ymin - 3),
+    ])
+    touch = shapely.box(xmin - 3, ymin + 3, xmin, ymin + 7)
+    geoms = np.concatenate((shapely.box(x, y, x + 8, y + 8), [miss, touch]))
+    ids = np.arange(len(geoms))
+    hits = shapely.intersects(geoms, window)
+    if not shapely.intersects(shapely.box(*miss.bounds), window) or hits[
+        -2:
+    ].tolist() != [False, True]:
+        raise OracleMismatch(
+            'viewport fixture did not distinguish bbox-only and boundary hits'
+        )
+
+    fixture = TemporaryDirectory(prefix='gometry-bench-parcels-')
+    path = Path(fixture.name) / 'parcels.parquet'
+    try:
+        gpd.GeoDataFrame({'parcel_id': ids}, geometry=geoms, crs=32632).to_parquet(
+            path,
+            index=False,
+            schema_version='1.1.0',
+            write_covering_bbox=True,
+            compression='zstd',
+            row_group_size=512,
+        )
+        dataset_digest = sha256(path.read_bytes()).hexdigest()
+    except BaseException:
+        fixture.cleanup()
+        raise
+
+    def left() -> object:
+        return gm.from_geoparquet(
+            path, bbox=bbox, columns=['parcel_id'], use_threads=False
+        )
+
+    def right() -> object:
+        candidates = gpd.read_parquet(
+            path, bbox=bbox, columns=['parcel_id', 'geometry'], use_threads=False
+        )
+        return candidates.loc[candidates.geometry.intersects(window)]
+
+    def compare(first, second, _context: OracleContext) -> None:
+        frame = first.geometries.space
+        if (
+            frame.model != 'planar'
+            or frame.crs is None
+            or not frame.crs.same_as(32632, mode='exact')
+            or second.crs is None
+            or second.crs.to_epsg() != 32632
+        ):
+            raise OracleMismatch('GeoParquet viewport changed the projected frame')
+        for row_ids, values in (
+            (
+                list(first.column('parcel_id')),
+                shapely.from_wkb(first.geometries.to_wkb()),
+            ),
+            (second['parcel_id'].to_numpy(), second.geometry.to_numpy()),
+        ):
+            if not np.array_equal(row_ids, ids[hits]):
+                raise OracleMismatch('GeoParquet viewport changed result IDs or order')
+            if not np.all(
+                shapely.equals_exact(values, geoms[hits], tolerance=0, normalize=True)
+            ):
+                raise OracleMismatch('GeoParquet viewport changed source geometry')
+
+    _reg('gometry.from_geoparquet.viewport/16k_parcels', left)
+    _reg('geopandas.read_parquet.refined_viewport/16k_parcels', right)
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='parquet-viewport',
+        useful_work={'count': int(np.count_nonzero(hits)), 'unit': 'returned-parcels'},
+    )
+    case.close = fixture.cleanup
+    case.fixture_metadata = {
+        'source': 'one spatially ordered, WKB GeoParquet 1.1 file with covering columns',
+        'sha256': dataset_digest,
+        'input_rows': len(geoms),
+        'row_group_size': 512,
+        'query': bbox,
+        'crs': 'EPSG:32632',
+        'compression': 'zstd',
+        'output': 'ordered complete intersecting geometries and parcel IDs',
+    }
+    return case
 
 
 def build_chart_edge_area() -> PublicCase:
@@ -1924,11 +2141,912 @@ def build_chart_edge_length() -> PublicCase:
     )
 
 
+_SPHERE_RADIUS_M = 6_371_000.0
+# A millimetre absolute allowance protects short point distances; one part in
+# 10^10 permits a few millimetres on a half-circumference. These are benchmark
+# agreement budgets in metres, checked against analytic arcs, not API guarantees.
+_SPHERE_DISTANCE_RTOL = 1e-10
+_SPHERE_DISTANCE_ATOL_M = 1e-3
+
+
+def _require_space(space: object, *geometries: object) -> None:
+    if any(getattr(geometry, 'space', None) != space for geometry in geometries):
+        raise OracleMismatch('benchmark input did not retain its declared Space')
+
+
+def build_spherical_line_length(vertices: int) -> PublicCase:
+    import spherely
+
+    feature = next(
+        feature
+        for feature in load_country_features()
+        if ((feature.get('properties') or {}).get('tags') or {}).get('ISO3166-1:alpha2')
+        == 'BR'
+    )
+    geometry = feature['geometry']
+    polygons = (
+        geometry['coordinates']
+        if geometry['type'] == 'MultiPolygon'
+        else [geometry['coordinates']]
+    )
+    ring = np.asarray(max((polygon[0] for polygon in polygons), key=len))
+    # Sample the same boundary at each resolution. Both libraries receive the
+    # same stored vertices and interpret each consecutive pair as a great arc.
+    stations = np.arange(len(ring))
+    samples = np.linspace(0, stations[-1], vertices)
+    coordinates = np.column_stack([
+        np.interp(samples, stations, axis) for axis in ring.T[:2]
+    ])
+    space = gm.Space(crs=4326, model='spherical')
+    metric = gm.Sphere(_SPHERE_RADIUS_M)
+    line = gm.LineString(coordinates, space=space)
+    reference = spherely.create_linestring(coordinates)
+
+    equator = gm.LineString([(0.0, 0.0), (1.0, 0.0)], space=space)
+
+    def left() -> object:
+        return gm.length(line, metric=metric)
+
+    def right() -> object:
+        return spherely.length(reference, radius=_SPHERE_RADIUS_M)
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        metric_allclose(
+            a, b, context, rtol=_SPHERE_DISTANCE_RTOL, atol=_SPHERE_DISTANCE_ATOL_M
+        )
+        if not np.isclose(
+            float(gm.length(equator, metric=metric)),
+            _SPHERE_RADIUS_M * np.pi / 180.0,
+            rtol=1e-10,
+            atol=1e-3,
+        ):
+            raise OracleMismatch('equatorial line length control failed')
+
+    def validate(value: object) -> None:
+        if not np.isfinite(float(value)) or float(value) <= 0:
+            raise ValueError('spherical line length must be finite and positive')
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='metric_allclose',
+        unit='m_spherical',
+        preconditions=(lambda: _require_space(space, line),),
+        useful_work={'count': vertices, 'unit': 'source-vertices'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': 'OSM Brazil exterior sampled by source vertex position',
+        'sha256': sha256(coordinates.tobytes()).hexdigest(),
+        'vertices': vertices,
+        'crs': 'EPSG:4326',
+        'model': 'spherical',
+        'sphere_radius_m': _SPHERE_RADIUS_M,
+        'axes': 'XY',
+    }
+    return case
+
+
+def build_spherical_distance(count: int = 10_000) -> PublicCase:
+    """Matched point distances, including a near-antipodal pair."""
+    import spherely
+
+    source_x = np.resize(np.array([0.0, 12.0, 0.0, 179.9, 0.0]), count)
+    source_y = np.resize(np.array([0.0, 35.0, 0.0, 5.0, 89.999]), count)
+    target_x = np.resize(np.array([1.0, 13.0, 179.999, -179.9, 180.0]), count)
+    target_y = np.resize(np.array([0.0, 35.0, 0.0, 5.0, 89.999]), count)
+    space = gm.Space(crs=4326, model='spherical')
+    metric = gm.Sphere(_SPHERE_RADIUS_M)
+    gm_a = gm.points(source_x, source_y, space=space)
+    gm_b = gm.points(target_x, target_y, space=space)
+    sp_a = spherely.points(source_x, source_y)
+    sp_b = spherely.points(target_x, target_y)
+
+    def left() -> object:
+        return gm.distance(gm_a, gm_b, metric=metric)
+
+    def right() -> object:
+        return spherely.distance(sp_a, sp_b, radius=_SPHERE_RADIUS_M)
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        metric_allclose(
+            a, b, context, rtol=_SPHERE_DISTANCE_RTOL, atol=_SPHERE_DISTANCE_ATOL_M
+        )
+        expected = _SPHERE_RADIUS_M * np.pi / 180.0
+        values = np.asarray(a, dtype=np.float64)
+        if (
+            values.shape != (count,)
+            or not np.all(np.isfinite(values))
+            or not np.isclose(values[0], expected, rtol=1e-10, atol=1e-3)
+        ):
+            raise OracleMismatch('spherical equatorial distance control failed')
+        controls = {
+            2: _SPHERE_RADIUS_M * np.deg2rad(179.999),
+            3: 2
+            * _SPHERE_RADIUS_M
+            * np.arcsin(np.cos(np.deg2rad(5.0)) * np.sin(np.deg2rad(0.1))),
+            4: _SPHERE_RADIUS_M * np.deg2rad(0.002),
+        }
+        for index, expected_distance in controls.items():
+            if index < count and not np.isclose(
+                values[index],
+                expected_distance,
+                rtol=_SPHERE_DISTANCE_RTOL,
+                atol=_SPHERE_DISTANCE_ATOL_M,
+            ):
+                raise OracleMismatch(
+                    'spherical antipodal, seam or polar distance control failed'
+                )
+
+    def validate(value: object) -> None:
+        values = np.asarray(value, dtype=np.float64)
+        if values.shape != (count,) or not np.all(np.isfinite(values)):
+            raise ValueError(
+                'spherical distance output has incorrect rows or nonfinite values'
+            )
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='metric_allclose',
+        unit='m_spherical',
+        preconditions=(lambda: _require_space(space, gm_a, gm_b),),
+        useful_work={'count': count, 'unit': 'point-pairs'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': 'equatorial, midlatitude, near-antipodal, seam and polar point pairs',
+        'sha256': sha256(
+            b''.join(a.tobytes() for a in (source_x, source_y, target_x, target_y))
+        ).hexdigest(),
+        'rows': count,
+        'crs': 'EPSG:4326',
+        'model': 'spherical',
+        'sphere_radius_m': _SPHERE_RADIUS_M,
+        'axes': 'XY',
+    }
+    return case
+
+
+def build_spherical_contains(*, load: bool = False, count: int = 12_000) -> PublicCase:
+    """Compare repeated queries or fresh WKB admission plus preparation."""
+    import shapely
+    import spherely
+
+    polygon_wkb = shapely.to_wkb(
+        shapely.Polygon([(-4, -3), (4, -3), (4, 3), (-4, 3), (-4, -3)])
+    )
+    xs = np.resize(np.array([0.0, 1.0, 12.0, -12.0]), count)
+    ys = np.resize(np.array([0.0, 1.0, 0.0, 0.0]), count)
+    space = gm.Space(crs=4326, model='spherical')
+    gm_points = gm.points(xs, ys, space=space)
+    sp_points = spherely.points(xs, ys)
+    gm_polygon = gm.from_wkb(polygon_wkb, space=space, convention='smaller')
+    sp_polygon = spherely.from_wkb(polygon_wkb, planar=False, oriented=False)
+    spherely.prepare(sp_polygon)
+
+    def left() -> object:
+        polygon = (
+            gm.from_wkb(polygon_wkb, space=space, convention='smaller')
+            if load
+            else gm_polygon
+        )
+        return gm.contains(polygon, gm_points)
+
+    def right() -> object:
+        if load:
+            polygon = spherely.from_wkb(polygon_wkb, planar=False, oriented=False)
+            spherely.prepare(polygon)
+        else:
+            polygon = sp_polygon
+        return spherely.contains(polygon, sp_points)
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        exact_mask(a, b, context)
+        expected = np.resize(np.array([True, True, False, False]), count)
+        if not np.array_equal(np.asarray(a), expected):
+            raise OracleMismatch('spherical interior/exterior control failed')
+
+    def validate(value: object) -> None:
+        result = np.asarray(value)
+        if result.shape != (len(xs),) or result.dtype != np.bool_:
+            raise ValueError('spherical predicate output has incorrect rows or dtype')
+
+    def precondition() -> None:
+        _require_space(space, gm_polygon, gm_points)
+        if not spherely.is_prepared(sp_polygon):
+            raise OracleMismatch('spherical model or comparator preparation is missing')
+        # Check boundary policy once, outside the timing sample.
+        boundary = gm.points([-4.0], [-3.0], space=space)
+        reference_boundary = spherely.points(np.array([-4.0]), np.array([-3.0]))
+        if bool(gm.contains(gm_polygon, boundary)[0]) or bool(
+            spherely.contains(sp_polygon, reference_boundary)[0]
+        ):
+            raise OracleMismatch('contains includes the polygon vertex')
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='exact_mask',
+        preconditions=(precondition,),
+        useful_work={'count': len(xs), 'unit': 'predicate-results'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': 'small WKB polygon and deterministic interior/exterior probes',
+        'sha256': sha256(polygon_wkb + xs.tobytes() + ys.tobytes()).hexdigest(),
+        'rows': len(xs),
+        'crs': 'EPSG:4326',
+        'model': 'spherical',
+        'edges': 'great-circle',
+        'interior': 'smaller',
+        'axes': 'XY',
+        'preparation': 'fresh WKB and in-place preparation'
+        if load
+        else 'prepared reuse',
+    }
+    return case
+
+
+def build_spherical_country_area() -> PublicCase:
+    """Compare one real spherical region under the same measuring sphere."""
+    import shapely
+    import spherely
+
+    feature = next(
+        feature
+        for feature in load_country_features()
+        if ((feature.get('properties') or {}).get('tags') or {}).get('ISO3166-1:alpha2')
+        == 'BR'
+    )
+    payload = shapely.to_wkb(shapely.from_geojson(json.dumps(feature['geometry'])))
+    space = gm.Space(crs=4326, model='spherical')
+    polygon = gm.from_wkb(payload, space=space, convention='smaller')
+    comparator = spherely.from_wkb(payload, planar=False, oriented=False)
+    metric = gm.Sphere(_SPHERE_RADIUS_M)
+    # An octant is bounded by three orthogonal great-circle arcs and has
+    # exactly pi*R^2/2 area, independently of the country comparator.
+    octant_wkb = shapely.to_wkb(shapely.Polygon([(0, 0), (90, 0), (0, 90), (0, 0)]))
+    octant = gm.from_wkb(octant_wkb, space=space, convention='smaller')
+    reference_octant = spherely.from_wkb(octant_wkb, planar=False, oriented=False)
+
+    def left() -> object:
+        return gm.area(polygon, metric=metric)
+
+    def right() -> object:
+        return spherely.area(comparator, radius=_SPHERE_RADIUS_M)
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        # One part per billion of country area, plus one square metre near
+        # zero, is an agreement budget for independent spherical summations.
+        metric_allclose(a, b, context, rtol=1e-9, atol=1.0)
+        if not np.isfinite(float(a)) or float(a) <= 0:
+            raise OracleMismatch('Brazil spherical area must be finite and positive')
+
+    def validate(value: object) -> None:
+        if not np.isfinite(float(value)) or float(value) <= 0:
+            raise ValueError('Brazil spherical area must be finite and positive')
+
+    def precondition() -> None:
+        _require_space(space, polygon, octant)
+        expected = np.pi * _SPHERE_RADIUS_M**2 / 2
+        for value in (
+            gm.area(octant, metric=metric),
+            spherely.area(reference_octant, radius=_SPHERE_RADIUS_M),
+        ):
+            if not np.isclose(float(value), expected, rtol=1e-9, atol=1.0):
+                raise OracleMismatch('spherical octant area control failed')
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='metric_allclose',
+        unit='m2_spherical',
+        preconditions=(precondition,),
+        useful_work={'count': 1, 'unit': 'country-area'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': 'osm_countries_0_1.geojson / ISO3166-1:alpha2=BR',
+        'sha256': sha256(payload).hexdigest(),
+        'rows': 1,
+        'crs': 'EPSG:4326',
+        'model': 'spherical',
+        'edges': 'great-circle',
+        'interior': 'smaller',
+        'sphere_radius_m': _SPHERE_RADIUS_M,
+        'axes': 'XY',
+    }
+    return case
+
+
+def build_spherical_country_contains(
+    *, load: bool = False, count: int = 10_000
+) -> PublicCase:
+    """Classify country-derived POIs against a multipart country with a hole."""
+    import shapely
+    import spherely
+
+    feature = next(
+        item
+        for item in load_country_features()
+        if ((item.get('properties') or {}).get('tags') or {}).get('ISO3166-1:alpha2')
+        == 'ZA'
+    )
+    source = shapely.from_geojson(json.dumps(feature['geometry']))
+    parts = shapely.get_parts(source)
+    if len(parts) != 2 or sum(len(part.interiors) for part in parts) == 0:
+        raise ValueError(
+            'South Africa fixture must retain its island and interior hole'
+        )
+    component_points = shapely.point_on_surface(parts)
+    original_pois = country_pois_10k()
+    sample = np.linspace(0, len(original_pois) - 1, count - 4, dtype=np.intp)
+    xs = np.concatenate((
+        np.asarray(shapely.get_x(component_points), dtype=np.float64),
+        np.array([27.5, -0.1278]),
+        np.asarray(original_pois.coords.x, dtype=np.float64)[sample],
+    ))
+    ys = np.concatenate((
+        np.asarray(shapely.get_y(component_points), dtype=np.float64),
+        np.array([-29.31, 51.5074]),
+        np.asarray(original_pois.coords.y, dtype=np.float64)[sample],
+    ))
+    payload = shapely.to_wkb(source)
+    space = gm.Space(crs=4326, model='spherical')
+    polygon = gm.from_wkb(payload, space=space, convention='smaller')
+    points = gm.points(xs, ys, space=space)
+    reference = spherely.from_wkb(payload, planar=False, oriented=False)
+    reference_points = spherely.points(xs, ys)
+    spherely.prepare(reference)
+
+    def left() -> object:
+        region = (
+            gm.from_wkb(payload, space=space, convention='smaller') if load else polygon
+        )
+        return gm.contains(region, points)
+
+    def right() -> object:
+        if load:
+            region = spherely.from_wkb(payload, planar=False, oriented=False)
+            spherely.prepare(region)
+        else:
+            region = reference
+        return spherely.contains(region, reference_points)
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        exact_mask(a, b, context)
+        result = np.asarray(a)
+        if result.shape != (count,) or not np.array_equal(
+            result[:4], [True, True, False, False]
+        ):
+            raise OracleMismatch('country component, hole or exterior control failed')
+        if not np.any(result[4:]) or np.all(result[4:]):
+            raise OracleMismatch('country-derived probes must contain hits and misses')
+
+    def precondition() -> None:
+        _require_space(space, polygon, points)
+        if len(points) != count or np.any(points.is_missing):
+            raise OracleMismatch(
+                'country query input changed its row domain or missingness'
+            )
+        if not spherely.is_prepared(reference):
+            raise OracleMismatch('country comparator preparation is missing')
+
+    def validate(value: object) -> None:
+        result = np.asarray(value)
+        if result.shape != (count,) or result.dtype != np.bool_:
+            raise ValueError('country queries must return one boolean per source row')
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='exact_mask',
+        preconditions=(precondition,),
+        useful_work={'count': count, 'unit': 'predicate-results'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': 'osm_countries_0_1.geojson / ISO3166-1:alpha2=ZA and country POIs',
+        'sha256': sha256(payload + xs.tobytes() + ys.tobytes()).hexdigest(),
+        'rows': count,
+        'components': len(parts),
+        'holes': sum(len(part.interiors) for part in parts),
+        'vertices': int(shapely.get_num_coordinates(source)),
+        'crs': 'EPSG:4326',
+        'model': 'spherical',
+        'edges': 'great-circle',
+        'interior': 'smaller',
+        'axes': 'XY',
+        'preparation': 'fresh WKB and in-place preparation'
+        if load
+        else 'prepared reuse',
+    }
+    return case
+
+
+def build_spherical_intersection_wkb() -> PublicCase:
+    """Consume spherical overlays as WKB and compare their selected support."""
+    import shapely
+    import spherely
+
+    # Rigid rotations preserve the analytic intersection but change how its
+    # great circles meet the coordinate axes. Include distinct ordinary and
+    # oblique rows rather than time repeated copies of one pair.
+    def direction(coordinate: tuple[float, ...]) -> np.ndarray:
+        longitude, latitude = map(math.radians, coordinate[:2])
+        return np.array([
+            math.cos(latitude) * math.cos(longitude),
+            math.cos(latitude) * math.sin(longitude),
+            math.sin(latitude),
+        ])
+
+    def lon_lat(rays: np.ndarray) -> np.ndarray:
+        x, y, z = rays.T
+        return np.degrees(
+            np.column_stack((np.arctan2(y, x), np.arctan2(z, np.hypot(x, y))))
+        )
+
+    rotations = []
+    left_input, right_input = [], []
+    for roll, yaw in ((0.0, 0.0), (0.0, 0.31), (0.17, 0.0), (0.53, 0.0)):
+        cr, sr = math.cos(roll), math.sin(roll)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        rotation = np.array([
+            [cy, -sy * cr, sy * sr],
+            [sy, cy * cr, -cy * sr],
+            [0.0, sr, cr],
+        ])
+        rotations.append(rotation)
+        for polygon, payloads in (
+            (shapely.box(-4, -3, 2, 3), left_input),
+            (shapely.box(-1, -2, 4, 2), right_input),
+        ):
+            rays = np.stack([direction(point) for point in polygon.exterior.coords])
+            payloads.append(shapely.to_wkb(shapely.Polygon(lon_lat(rays @ rotation.T))))
+    row_count = len(rotations)
+    # Reuse the rotated probes outside both timing arms.
+    probes = []
+    for x, expected in ((0.0, True), (-3.0, False), (3.0, False)):
+        locations = lon_lat(np.stack([direction((x, 0.0)) @ r.T for r in rotations]))
+        probes.append((spherely.points(locations[:, 0], locations[:, 1]), expected))
+    space = gm.Space(crs=4326, model='spherical')
+    gm_left = gm.from_wkb(left_input, space=space, convention='smaller')
+    gm_right = gm.from_wkb(right_input, space=space, convention='smaller')
+    sp_left = spherely.from_wkb(left_input, planar=False, oriented=False)
+    sp_right = spherely.from_wkb(right_input, planar=False, oriented=False)
+
+    def left() -> object:
+        return gm.intersection(gm_left, gm_right).to_wkb()
+
+    def right() -> object:
+        return spherely.to_wkb(spherely.intersection(sp_left, sp_right))
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        if b is None or len(a) != row_count or len(b) != row_count:
+            raise OracleMismatch('spherical overlay row count mismatch')
+        # On the right input's latitude-2 great circle, the intersections
+        # with longitude 2 have latitude atan(tan(2°) cos(.5°)/cos(2.5°)).
+        # This binary64 value is independently rounded from that expression.
+        phi = 2.0018276563922823
+        corners = [(-1.0, -2.0), (2.0, -phi), (2.0, phi), (-1.0, 2.0)]
+        angular_tolerance = math.radians(1e-12)
+
+        def angle(first: np.ndarray, second: np.ndarray) -> float:
+            return math.atan2(
+                float(np.linalg.norm(np.cross(first, second))), float(first @ second)
+            )
+
+        corner_rays = [direction(corner) for corner in corners]
+
+        def follows_boundary(
+            coordinates: object, rotation: np.ndarray, *, reverse: bool
+        ) -> bool:
+            coordinates = list(coordinates)
+            if any(
+                len(coordinate) != 2
+                or not all(math.isfinite(value) for value in coordinate)
+                for coordinate in coordinates
+            ):
+                return False
+            points = [direction(coordinate) @ rotation for coordinate in coordinates]
+            if len(points) < 5 or angle(points[0], points[-1]) > angular_tolerance:
+                return False
+            points.pop()
+            for start, point in enumerate(points):
+                if angle(point, corner_rays[0]) > angular_tolerance:
+                    continue
+                ordered = points[start:] + points[:start] + [point]
+                indices = [0, 3, 2, 1, 0] if reverse else [0, 1, 2, 3, 0]
+                edge = 0
+                previous = 0.0
+                for position, current in enumerate(ordered[1:], start=1):
+                    first, last = (
+                        corner_rays[indices[edge]],
+                        corner_rays[indices[edge + 1]],
+                    )
+                    length = angle(first, last)
+                    along = angle(first, current)
+                    remaining = angle(current, last)
+                    # Both minor-arc membership and monotone traversal are
+                    # required; visiting the right vertices alone is insufficient.
+                    normal = np.cross(first, last)
+                    cross_track = abs(float(current @ normal)) / float(
+                        np.linalg.norm(normal)
+                    )
+                    if (
+                        cross_track > angular_tolerance
+                        or along + remaining > length + angular_tolerance
+                        or along + angular_tolerance < previous
+                    ):
+                        break
+                    if remaining <= angular_tolerance:
+                        edge += 1
+                        previous = 0.0
+                        if edge == 4:
+                            return position == len(ordered) - 1
+                    else:
+                        previous = along
+            return False
+
+        for label, values in (('gometry', a), ('spherely', b)):
+            for row, (geometry, rotation) in enumerate(
+                zip(shapely.from_wkb(values), rotations, strict=True)
+            ):
+                if (
+                    geometry is None
+                    or geometry.geom_type != 'Polygon'
+                    or geometry.is_empty
+                    or len(geometry.interiors) != 0
+                    or not (
+                        follows_boundary(
+                            geometry.exterior.coords, rotation, reverse=False
+                        )
+                        or follows_boundary(
+                            geometry.exterior.coords, rotation, reverse=True
+                        )
+                    )
+                ):
+                    raise OracleMismatch(
+                        f'{label} spherical overlay row {row} does not follow the analytic boundary'
+                    )
+        ga = spherely.from_wkb(a, planar=False, oriented=False)
+        sb = spherely.from_wkb(b, planar=False, oriented=False)
+        for output in (ga, sb):
+            if not np.all(np.asarray(spherely.get_dimension(output)) == 2):
+                raise OracleMismatch('spherical overlay did not retain areal support')
+            for probe, expected in probes:
+                if not np.all(np.asarray(spherely.contains(output, probe)) == expected):
+                    raise OracleMismatch(
+                        'spherical overlay inside/outside control failed'
+                    )
+
+    def validate(value: object) -> None:
+        if len(value) != row_count or any(item is None for item in value):
+            raise ValueError('spherical overlay output has missing or incorrect rows')
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='spherical-support',
+        preconditions=(lambda: _require_space(space, gm_left, gm_right),),
+        useful_work={'count': row_count, 'unit': 'serialized-overlays'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': 'distinct overlapping great-circle polygons, aligned and oblique',
+        'sha256': sha256(b''.join(left_input + right_input)).hexdigest(),
+        'rows': row_count,
+        'crs': 'EPSG:4326',
+        'model': 'spherical',
+        'edges': 'great-circle',
+        'interior': 'smaller',
+        'axes': 'XY',
+    }
+    return case
+
+
+def build_vertex_transform_roads() -> PublicCase:
+    """Compare vertex-only reprojection with GeoPandas' vertex operation."""
+    import geopandas as gpd
+    import shapely
+
+    source = roads_10k_gometry()
+    reference = gpd.GeoSeries(roads_10k_shapely(), crs=32634)
+    target = gm.Space(crs=4326, model='planar')
+
+    def left() -> object:
+        return source.to_space_vertices(target)
+
+    def right() -> object:
+        return reference.to_crs(4326)
+
+    def coordinates(value: object) -> np.ndarray:
+        if isinstance(value, gm.GeometryArray):
+            geometry = shapely.from_wkb(value.to_wkb())
+        else:
+            geometry = value.array
+        return np.asarray(shapely.get_coordinates(geometry), dtype=np.float64)
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        if b is None or len(a) != 10_000 or len(b) != 10_000:
+            raise OracleMismatch('vertex transform row count mismatch')
+        exact_coordinates(coordinates(a), coordinates(b), context)
+
+    def validate(value: object) -> None:
+        if len(value) != 10_000 or coordinates(value).shape != (100_000, 2):
+            raise ValueError('vertex transform changed row or coordinate count')
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='exact_coordinates',
+        unit='deg',
+        useful_work={'count': 100_000, 'unit': 'transformed-vertices'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': '_bench_public_fixtures.roads_10k_shapely',
+        'sha256': sha256(b''.join(shapely.to_wkb(reference.array))).hexdigest(),
+        'rows': 10_000,
+        'vertices': 100_000,
+        'source_crs': 'EPSG:32634',
+        'target_crs': 'EPSG:4326',
+        'model': 'planar',
+        'operation': 'vertices-only',
+    }
+    return case
+
+
+def build_columnar_gather_workflow() -> PublicCase:
+    """Import, gather nullable rows, transform vertices, measure and export."""
+    import geopandas as gpd
+    import shapely
+
+    source = arrow_mixed_100k()
+    indices = np.array([99_999, 0, 9, 9, 50_000, 77_777, 25_001], dtype=np.int64)
+    target = gm.Space(crs=3857, model='planar')
+    digest = sha256()
+    for payload in shapely.to_wkb(gpd.GeoSeries.from_arrow(source).array):
+        digest.update(b'\0' if payload is None else b'\1' + payload)
+
+    def left() -> object:
+        values = gm.from_arrow(source)[indices].to_space_vertices(target)
+        return gm.area(values, metric='cartesian'), values.to_wkb()
+
+    def right() -> object:
+        values = gpd.GeoSeries.from_arrow(source).iloc[indices].to_crs(3857)
+        return np.asarray(values.area), shapely.to_wkb(values.array)
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        if b is None:
+            raise OracleMismatch('columnar workflow has no comparator result')
+        area_a, payload_a = a
+        area_b, payload_b = b
+        metric_allclose(area_a, area_b, context, rtol=1e-9, atol=1e-3)
+        left_shapes = shapely.from_wkb(payload_a)
+        right_shapes = shapely.from_wkb(payload_b)
+        if not np.array_equal(
+            shapely.is_missing(left_shapes), shapely.is_missing(right_shapes)
+        ):
+            raise OracleMismatch('columnar gather changed missing rows')
+        valid = ~shapely.is_missing(left_shapes)
+        if not np.all(
+            shapely.equals_exact(
+                left_shapes[valid], right_shapes[valid], tolerance=1e-7
+            )
+        ):
+            raise OracleMismatch('columnar transformed output differs')
+
+    def validate(value: object) -> None:
+        area_values, payloads = value
+        if len(area_values) != len(indices) or len(payloads) != len(indices):
+            raise ValueError('columnar workflow changed the gather row count')
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='columnar-workflow',
+        unit='m2',
+        useful_work={'count': len(indices), 'unit': 'exported-rows'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': '_bench_public_fixtures.arrow_mixed_100k',
+        'sha256': digest.hexdigest(),
+        'input_rows': 100_000,
+        'selection': indices.tolist(),
+        'source_crs': 'EPSG:32634',
+        'target_crs': 'EPSG:3857',
+        'model': 'planar',
+        'missing_fraction': 0.1,
+        'operation': 'vertices-only',
+    }
+    return case
+
+
+def build_viewport_refine_workflow(tolerance: float = 10.0) -> PublicCase:
+    """Select chart roads, refine their images, clip and consume WKB."""
+    import geopandas as gpd
+    import pyproj
+    import shapely
+
+    row = np.arange(256)
+    x0 = 8.1 + (row % 8) * 0.5
+    y0 = 44.0 + (row % 12) * 0.4
+    source_shapes = np.asarray(
+        [
+            shapely.LineString([
+                (x, y),
+                (x + 1.2, y + 0.8),
+            ])
+            for x, y in zip(x0, y0, strict=True)
+        ],
+        dtype=object,
+    )
+    payloads = shapely.to_wkb(source_shapes)
+    source_space = gm.Space(crs=4326, model='chart')
+    target_space = gm.Space(crs=3857, model='planar')
+    source = gm.from_wkb(payloads, space=source_space)
+    source_window = gm.box(9.0, 45.0, 11.0, 49.0, space=source_space)
+    reference_window = shapely.box(9.0, 45.0, 11.0, 49.0)
+    transformer = pyproj.Transformer.from_crs(4326, 3857, always_xy=True)
+    minx, miny = transformer.transform(9.0, 45.0)
+    maxx, maxy = transformer.transform(11.0, 49.0)
+    target_window = gm.box(minx, miny, maxx, maxy, space=target_space)
+    reference_target = shapely.box(minx, miny, maxx, maxy)
+
+    # Web Mercator x is affine in longitude. Its y second derivative per
+    # degree is R*(pi/180)^2*sec(latitude)*tan(latitude). Every chart
+    # segment's latitude lies within [-49.2, 49.2] degrees, so M*h^2/8
+    # bounds deviation from its target chord for a source step h.
+    latitude_limit = np.deg2rad(49.2)
+    mercator_radius = 6_378_137.0
+    curvature_bound = (
+        mercator_radius
+        * (np.pi / 180.0) ** 2
+        * np.tan(latitude_limit)
+        / np.cos(latitude_limit)
+    )
+    segment_step = 0.9 * np.sqrt(8.0 * tolerance / curvature_bound)
+    # Convert a distance-to-curve bound into a vertical error and then bound
+    # the horizontal-cut endpoint shift. All source segments rise monotonically.
+    slope_min = (0.8 / 1.2) / np.cos(np.deg2rad(44.0))
+    slope_max = (0.8 / 1.2) / np.cos(latitude_limit)
+    clip_factor = np.hypot(1.0, slope_max) * np.hypot(1.0, 1.0 / slope_min)
+
+    # Independent monotone line/window interval arithmetic establishes each
+    # selected logical row without using either implementation's predicate.
+    start = np.maximum.reduce((np.zeros(256), (9.0 - x0) / 1.2, (45.0 - y0) / 0.8))
+    end = np.minimum.reduce((np.ones(256), (11.0 - x0) / 1.2, (49.0 - y0) / 0.8))
+    expected_rows = np.flatnonzero(start < end)
+    parameter = (start[expected_rows] + end[expected_rows]) * 0.5
+    witness_x = x0[expected_rows] + 1.2 * parameter
+    witness_y = y0[expected_rows] + 0.8 * parameter
+    witness_points = shapely.points(
+        mercator_radius * np.deg2rad(witness_x),
+        mercator_radius * np.arcsinh(np.tan(np.deg2rad(witness_y))),
+    )
+    if np.any(
+        shapely.distance(witness_points, reference_target.boundary) <= tolerance + 1e-4
+    ):
+        raise ValueError('viewport midpoint controls require interior clipping margin')
+
+    def left() -> object:
+        rows = np.flatnonzero(np.asarray(gm.intersects(source, source_window)))
+        selected = source[rows]
+        transformed = selected.to_space(target_space, tolerance=tolerance)
+        return rows, gm.intersection(transformed, target_window).to_wkb()
+
+    def right() -> object:
+        rows = np.flatnonzero(shapely.intersects(source_shapes, reference_window))
+        selected = source_shapes[rows]
+        refined = shapely.segmentize(selected, max_segment_length=segment_step)
+        transformed = gpd.GeoSeries(refined, crs=4326).to_crs(3857)
+        return rows, shapely.to_wkb(
+            shapely.intersection(transformed.array, reference_target)
+        )
+
+    def compare(a: object, b: object | None, context: OracleContext) -> None:
+        if b is None:
+            raise OracleMismatch('viewport comparator output is missing')
+        rows_a, payload_a = a
+        rows_b, payload_b = b
+        if not np.array_equal(rows_a, expected_rows) or not np.array_equal(
+            rows_b, expected_rows
+        ):
+            raise OracleMismatch(
+                'viewport source selection changed logical row identities'
+            )
+        a_shapes = shapely.from_wkb(payload_a)
+        b_shapes = shapely.from_wkb(payload_b)
+        slack = 1e-4  # metres for binary64 projection and distance evaluation
+        for shapes in (a_shapes, b_shapes):
+            if (
+                np.any(shapely.is_missing(shapes))
+                or np.any(shapely.is_empty(shapes))
+                or not np.all(shapely.get_dimensions(shapes) == 1)
+            ):
+                raise OracleMismatch(
+                    'viewport output changed line support or missingness'
+                )
+            if np.any(shapely.distance(shapes, witness_points) > tolerance + slack):
+                raise OracleMismatch(
+                    'viewport output exceeds its independent midpoint budget'
+                )
+        separation = shapely.hausdorff_distance(a_shapes, b_shapes, densify=0.25)
+        if np.any(~np.isfinite(separation)) or np.any(
+            separation > 2 * clip_factor * tolerance + slack
+        ):
+            raise OracleMismatch(
+                'viewport output exceeds the combined target-space error budget'
+            )
+
+    def validate(value: object) -> None:
+        rows, output = value
+        if not np.array_equal(rows, expected_rows) or len(output) != len(expected_rows):
+            raise ValueError(
+                'viewport must retain the independently selected row identities'
+            )
+
+    case = _case(
+        left,
+        right,
+        compare,
+        kind='linework',
+        unit='m',
+        useful_work={'count': len(source_shapes), 'unit': 'source-roads'},
+        output_validator=validate,
+    )
+    case.fixture_metadata = {
+        'source': 'deterministic chart road segments in a local geographic viewport',
+        'sha256': sha256(b''.join(payloads)).hexdigest(),
+        'rows': len(source_shapes),
+        'source_crs': 'EPSG:4326',
+        'source_model': 'chart',
+        'target_crs': 'EPSG:3857',
+        'target_model': 'planar',
+        'refinement': {
+            'target_error_m_per_arm': tolerance,
+            'baseline_step_degrees': float(segment_step),
+            'max_abs_latitude_degrees': 49.2,
+            'mercator_second_derivative_bound_m_per_degree2': float(curvature_bound),
+            'clip_amplification_bound': float(clip_factor),
+            'pairwise_clipped_budget_m': float(2 * clip_factor * tolerance),
+        },
+        'axes': 'XY',
+        'output': 'clipped WKB',
+    }
+    return case
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
 BUILDERS: dict[str, Callable[[], PublicCase]] = {
+    'gometry.space.spherical.contains/prepared_12k_points': build_spherical_contains,
+    'gometry.space.spherical.load_contains/12k_points': lambda: (
+        build_spherical_contains(load=True)
+    ),
+    'gometry.space.spherical.intersection_wkb/4_distinct_pairs': build_spherical_intersection_wkb,
+    'gometry.space.spherical.distance/10k_pairs': build_spherical_distance,
+    'gometry.space.spherical.area/osm_brazil': build_spherical_country_area,
+    'gometry.space.spherical.contains/osm_south_africa_10k': build_spherical_country_contains,
+    'gometry.space.spherical.load_contains/osm_south_africa_10k': lambda: (
+        build_spherical_country_contains(load=True)
+    ),
+    'gometry.to_space_vertices/10k_roads_100k_vertices': build_vertex_transform_roads,
+    'gometry.space.columnar/gather_transform_area_wkb': build_columnar_gather_workflow,
+    'gometry.space.viewport/refine_clip_export_256_roads': build_viewport_refine_workflow,
     'gometry.from_wkb.batch/10k_mixed_ewkb': build_from_wkb,
     'gometry.from_arrow/100k_mixed_10pct_missing': build_from_arrow,
     'gometry.to_wkb.batch/10k_mixed_ewkb': build_to_wkb,
@@ -1947,11 +3065,12 @@ BUILDERS: dict[str, Callable[[], PublicCase]] = {
     'gometry.intersects/pairwise_1k_irregular_polygons': build_intersects_pairs,
     'gometry.union_all/1024_service_areas': build_union_all,
     'gometry.coverage_union_all/10k_edge_matched_parcels': build_coverage_union,
+    'gometry.dissolve.fixed_grid/512_parcels_32_districts': build_fixed_grid_dissolve,
     'gometry.is_valid/10k_mixed_polygons_20pct_invalid': build_is_valid,
     'gometry.repair.linework/1k_invalid_polygons': build_repair,
     'gometry.intersection/10k_realistic_linework_categories': build_intersection_with_box,
     'gometry.point_on_surface/10k_concave_holed_buildings': build_point_on_surface,
-    'gometry.to_crs.masked/200k_points_10pct_missing': build_to_crs,
+    'gometry.to_space.masked/200k_points_10pct_missing': build_to_space,
     'gometry.crs_transform/10k_epsg4326_to3857': build_crs_transform,
     'gometry.distance.geodesic/10k_wgs84_pairs': build_distance_geodesic,
     'gometry.destination.geodesic/10k_wgs84': build_destination,
@@ -1972,6 +3091,7 @@ BUILDERS: dict[str, Callable[[], PublicCase]] = {
     ),
     'gometry.index.build/10k_polygons': build_index_build,
     'gometry.from_geojson/217_countries_2_26mb': build_from_geojson,
+    'gometry.from_geoparquet.viewport/16k_parcels': build_geoparquet_viewport,
     'gometry.chart_edge_area/217_countries': build_chart_edge_area,
     'gometry.chart_edge_length/1034_exteriors_16135_vertices': build_chart_edge_length,
 }

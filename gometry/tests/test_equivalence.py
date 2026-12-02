@@ -35,8 +35,8 @@ class StorageCase:
     fn: Callable[[gm.GeometryArray], object]
 
 
-_PROBE = lambda: gm.Point(0.0, 10.0, crs=3857)
-_BOX = lambda: gm.box(-1.0, 9.0, 2.0, 12.0, crs=3857)
+_PROBE = lambda: gm.Point(0.0, 10.0, space=gm.Space(crs=3857))
+_BOX = lambda: gm.box(-1.0, 9.0, 2.0, 12.0, space=gm.Space(crs=3857))
 STORAGE_CASES = [
     StorageCase('iter', 'XYZM', lambda a: [g.to_wkt() for g in a]),
     StorageCase('getitem', 'XYZM', lambda a: (a[1].to_wkt(), a[-1].to_wkt())),
@@ -58,7 +58,11 @@ STORAGE_CASES = [
         'XYZM',
         lambda a: (a.to_wkt(), [gm.from_wkb(b).to_wkt() for b in a.to_wkb()]),
     ),
-    StorageCase('geojson', 'XY', lambda a: a.with_crs(None).to_geojson()),
+    StorageCase(
+        'geojson',
+        'XY',
+        lambda a: a.with_space(a.space.__replace__(crs=None, epoch=None)).to_geojson(),
+    ),
     StorageCase(
         'metrics',
         'XY',
@@ -73,7 +77,7 @@ STORAGE_CASES = [
         'predicates',
         'XY',
         lambda a: (
-            gm.equals(a, gm.Point(1.0, 11.0, crs=3857)),
+            gm.equals(a, gm.Point(1.0, 11.0, space=gm.Space(crs=3857))),
             gm.intersects(a, _BOX()),
             gm.within(a, _BOX()),
             gm.relate(a, _PROBE()),
@@ -100,8 +104,13 @@ STORAGE_CASES = [
         'frame_ops',
         'XYZM',
         lambda a: (
-            a.with_crs(4326, overwrite=True).crs,
-            a.with_crs(None).crs,
+            a.with_space(
+                a.space.__replace__(
+                    crs=4326,
+                ),
+                overwrite=True,
+            ).crs,
+            a.with_space(a.space.__replace__(crs=None, epoch=None)).crs,
             gm.require(a, crs=3857).crs,
         ),
     ),
@@ -261,14 +270,18 @@ class SpellingCase:
         return self.attr or self.name
 
 
-_Z_LINE = lambda: gm.LineString([(0.0, 0.0, 1.0), (3.0, 4.0, 5.0)], crs=3857)
-_POLY = lambda: gm.box(0.0, 0.0, 2.0, 3.0, crs=3857)
+_Z_LINE = lambda: gm.LineString(
+    [(0.0, 0.0, 1.0), (3.0, 4.0, 5.0)], space=gm.Space(crs=3857)
+)
+_POLY = lambda: gm.box(0.0, 0.0, 2.0, 3.0, space=gm.Space(crs=3857))
 SPELLING_CASES = [
     SpellingCase('to_wkt', _Z_LINE),
     SpellingCase('to_wkb', _Z_LINE),
     SpellingCase(
         'to_geojson',
-        lambda: gm.LineString([(0.0, 0.0, 1.0), (3.0, 4.0, 5.0)], crs=4326),
+        lambda: gm.LineString(
+            [(0.0, 0.0, 1.0), (3.0, 4.0, 5.0)], space=gm.Space(crs=4326)
+        ),
     ),
     SpellingCase('validate', _POLY),
     SpellingCase('with_coordinates', _Z_LINE, kwargs={'z': None}),
@@ -290,24 +303,30 @@ SPELLING_CASES = [
     SpellingCase('translate', _Z_LINE, (2.0, 3.0)),
     SpellingCase('rotate', _POLY, (90.0), {'origin': (0.0, 0.0)}),
     SpellingCase('scale', _POLY, (2.0, 3.0), {'origin': (0.0, 0.0)}),
-    SpellingCase('snap', _POLY, (gm.Point(0.1, 0.1, crs=3857), 0.5)),
+    SpellingCase('snap', _POLY, (gm.Point(0.1, 0.1, space=gm.Space(crs=3857)), 0.5)),
     SpellingCase('affine_transform', _Z_LINE, ((1.0, 0.0, 0.0, 1.0, 5.0, 6.0),)),
-    SpellingCase('intersection', _POLY, (gm.box(1.0, 1.0, 3.0, 4.0, crs=3857))),
-    SpellingCase('union', _POLY, (gm.box(1.0, 1.0, 3.0, 4.0, crs=3857))),
-    SpellingCase('distance', _POLY, (gm.Point(5.0, 0.0, crs=3857))),
-    SpellingCase('intersects', _POLY, (gm.Point(1.0, 1.0, crs=3857))),
     SpellingCase(
-        'area-geodesic', lambda: gm.box(20.0, 51.0, 21.0, 52.0, crs=4326), attr='area'
+        'intersection', _POLY, (gm.box(1.0, 1.0, 3.0, 4.0, space=gm.Space(crs=3857)))
+    ),
+    SpellingCase(
+        'union', _POLY, (gm.box(1.0, 1.0, 3.0, 4.0, space=gm.Space(crs=3857)))
+    ),
+    SpellingCase('distance', _POLY, (gm.Point(5.0, 0.0, space=gm.Space(crs=3857)))),
+    SpellingCase('intersects', _POLY, (gm.Point(1.0, 1.0, space=gm.Space(crs=3857)))),
+    SpellingCase(
+        'area-geodesic',
+        lambda: gm.box(20.0, 51.0, 21.0, 52.0, space=gm.Space(crs=4326)),
+        attr='area',
     ),
     SpellingCase(
         'length-geodesic',
-        lambda: gm.box(20.0, 51.0, 21.0, 52.0, crs=4326),
+        lambda: gm.box(20.0, 51.0, 21.0, 52.0, space=gm.Space(crs=4326)),
         attr='length',
     ),
     SpellingCase(
         'distance-geodesic',
-        lambda: gm.Point(21.0, 52.0, crs=4326),
-        (gm.Point(21.1, 52.1, crs=4326)),
+        lambda: gm.Point(21.0, 52.0, space=gm.Space(crs=4326)),
+        (gm.Point(21.1, 52.1, space=gm.Space(crs=4326))),
         attr='distance',
     ),
 ]
@@ -366,9 +385,10 @@ def test_array_and_free_spellings_agree(case: SpellingCase) -> None:
         assert canon(via_array_raw)[0] == canon(scalar_raw)
 
 
-_FRAME_POLY = lambda: gm.box(0.0, 0.0, 2.0, 3.0, crs=3857, epoch=2020.0)
+_FRAME_POLY = lambda: gm.box(0.0, 0.0, 2.0, 3.0, space=gm.Space(crs=3857, epoch=2020.0))
 _FRAME_SITES = lambda: gm.MultiPoint(
-    [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)], crs=3857, epoch=2020.0
+    [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)],
+    space=gm.Space(crs=3857, epoch=2020.0),
 )
 FRAME_CASES: list[tuple[str, Callable[[], object]]] = [
     ('quantize', lambda: _FRAME_POLY().quantize(2)),
@@ -383,7 +403,11 @@ FRAME_CASES: list[tuple[str, Callable[[], object]]] = [
     ('simplify', lambda: _FRAME_POLY().simplify(0.5)),
     (
         'snap',
-        lambda: gm.snap(_FRAME_POLY(), gm.Point(0.1, 0.1, crs=3857, epoch=2020.0), 0.5),
+        lambda: gm.snap(
+            _FRAME_POLY(),
+            gm.Point(0.1, 0.1, space=gm.Space(crs=3857, epoch=2020.0)),
+            0.5,
+        ),
     ),
     (
         'intersection',
@@ -394,7 +418,8 @@ FRAME_CASES: list[tuple[str, Callable[[], object]]] = [
     (
         'union',
         lambda: gm.union(
-            _FRAME_POLY(), gm.box(1.0, 1.0, 3.0, 4.0, crs=3857, epoch=2020.0)
+            _FRAME_POLY(),
+            gm.box(1.0, 1.0, 3.0, 4.0, space=gm.Space(crs=3857, epoch=2020.0)),
         ),
     ),
     ('parts', lambda: _FRAME_SITES().parts),
@@ -485,25 +510,28 @@ def test_derived_ops_have_fixed_2d_results(
     assert fn().coordinate_axes == 'XY', name
 
 
-def test_overlay_drops_conflicting_zm_and_force_2d_flattens() -> None:
+def test_overlay_drops_only_conflicting_measure_and_force_2d_flattens() -> None:
     other = gm.from_wkt('POLYGON ZM ((0 0 1 10, 4 0 2 20, 0 4 3 30, 0 0 1 10))')
-    assert gm.intersection(_ZM_POLY(), other).coordinate_axes == 'XY'
-    assert gm.intersection(_ZM_POLY(), other).force_2d().coordinate_axes == 'XY'
-
-    def staircase(x0: float, y0: float, steps: int) -> gm.Geometry:
-        pts = [(x0, y0)]
-        x, y = (x0, y0)
-        for _ in range(steps):
-            x += 1.0
-            pts.append((x, y))
-            y += 1.0
-            pts.append((x, y))
-        pts += [(x0, y), (x0, y0)]
-        wkt = ', '.join((f'{px} {py} {i % 9}' for i, (px, py) in enumerate(pts)))
-        return gm.from_wkt(f'POLYGON Z (({wkt}))')
-
-    union = gm.union(staircase(0.0, 0.0, 8), staircase(0.6, -0.3, 8))
-    assert union.coordinate_axes == 'XY'
+    for first, second in [(_ZM_POLY(), other), (other, _ZM_POLY())]:
+        result = gm.intersection(first, second)
+        assert isinstance(result, gm.Polygon)
+        assert result.coordinate_axes == 'XYZ'
+        assert result.area == 4.0
+        # The diagonal and the opposite hypotenuse meet halfway along
+        # both edges: M=20 vs 25 conflicts, Z=2 vs 2.5 averages to 2.25.
+        assert {tuple(p) for p in result.exterior.coords} == {
+            (0.0, 0.0, 1.0),
+            (4.0, 0.0, 2.0),
+            (2.0, 2.0, 2.25),
+        }
+        flat = result.force_2d()
+        assert isinstance(flat, gm.Polygon)
+        assert flat.coordinate_axes == 'XY'
+        assert {tuple(p) for p in flat.exterior.coords} == {
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (2.0, 2.0),
+        }
 
 
 _KIND_WKTS = {
@@ -544,7 +572,7 @@ def test_wkt_wkb_round_trip_identity(wkt: str) -> None:
     assert geom.to_wkt() == wkt
     assert gm.from_wkt(geom.to_wkt()).to_wkt() == wkt
     assert gm.from_wkb(geom.to_wkb()).to_wkt() == wkt
-    ewkb = gm.from_wkb(geom.to_wkb(include_srid=True))
+    ewkb = gm.from_wkb(geom.to_wkb(srid='auto'))
     assert ewkb.to_wkt() == wkt
     assert ewkb.crs == gm.CRS('EPSG:4326')
     if set(geom.coordinate_axes) <= {'X', 'Y', 'Z'}:
@@ -609,13 +637,16 @@ def test_sequence_semantics_match_python_lists(
 
 def test_geodesic_mode_consistency_invariants() -> None:
     a_plain, b_plain = (gm.Point(0.0, 0.0), gm.Point(1.0, 0.0))
-    a_geo, b_geo = (gm.Point(0.0, 0.0, crs=4326), gm.Point(1.0, 0.0, crs=4326))
+    a_geo, b_geo = (
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+    )
     assert gm.distance(a_plain, b_plain) == 1.0
     one_degree = gm.distance(a_geo, b_geo)
     assert one_degree == pytest.approx(111319.49, rel=0.0001)
     assert gm.distance(a_geo, b_geo) == gm.distance(b_geo, a_geo)
     assert gm.distance(a_plain, b_plain) == gm.distance(b_plain, a_plain)
-    line = gm.LineString([(0.0, 0.0), (1.0, 0.0)], crs=4326)
+    line = gm.LineString([(0.0, 0.0), (1.0, 0.0)], space=gm.Space(crs=4326))
     assert line.length == pytest.approx(one_degree, rel=1e-09)
     assert gm.dwithin(a_geo, b_geo, one_degree * 1.001)
     assert not gm.dwithin(a_geo, b_geo, one_degree * 0.999)
@@ -623,11 +654,14 @@ def test_geodesic_mode_consistency_invariants() -> None:
         not gm.dwithin(a_plain, b_plain, 0.999)
     )
     midpoint = line.line_interpolate(0.5, normalized=True)
-    start, end = (gm.Point(0.0, 0.0, crs=4326), gm.Point(1.0, 0.0, crs=4326))
+    start, end = (
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+    )
     assert gm.distance(midpoint, start) == pytest.approx(
         gm.distance(midpoint, end), rel=1e-09
     )
-    c_geo = gm.Point(0.5, 0.5, crs=4326)
+    c_geo = gm.Point(0.5, 0.5, space=gm.Space(crs=4326))
     assert (
         gm.distance(a_geo, b_geo)
         <= gm.distance(a_geo, c_geo) + gm.distance(c_geo, b_geo) + 1e-06
@@ -656,16 +690,16 @@ def test_subnormal_separation_keeps_nonzero_distance() -> None:
 
 
 def test_antimeridian_and_pole_geodesics_are_symmetric() -> None:
-    west = gm.Point(179.5, 10.0, crs=4326)
-    east = gm.Point(-179.5, 10.0, crs=4326)
+    west = gm.Point(179.5, 10.0, space=gm.Space(crs=4326))
+    east = gm.Point(-179.5, 10.0, space=gm.Space(crs=4326))
     crossing = gm.distance(west, east)
     assert crossing == gm.distance(east, west)
-    assert crossing < gm.distance(gm.Point(170.0, 10.0, crs=4326), west)
-    pole = gm.Point(0.0, 90.0, crs=4326)
+    assert crossing < gm.distance(gm.Point(170.0, 10.0, space=gm.Space(crs=4326)), west)
+    pole = gm.Point(0.0, 90.0, space=gm.Space(crs=4326))
     for lon in (0.0, 90.0, 180.0):
-        spoke = gm.Point(lon, 89.0, crs=4326)
+        spoke = gm.Point(lon, 89.0, space=gm.Space(crs=4326))
         assert gm.distance(pole, spoke) == pytest.approx(
-            gm.distance(pole, gm.Point(0.0, 89.0, crs=4326)), rel=1e-09
+            gm.distance(pole, gm.Point(0.0, 89.0, space=gm.Space(crs=4326))), rel=1e-09
         )
 
 

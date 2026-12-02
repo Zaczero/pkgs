@@ -34,6 +34,9 @@ FLAT_FAMILY_EXPORTS = {
     'crs_unit',
     'crs_units',
     'crs_utm_zones',
+    'cell_difference',
+    'cell_intersection',
+    'cell_union',
     'h3_base_cells',
     'h3_bounding_cell',
     'h3_cells',
@@ -98,6 +101,155 @@ def test_consolidated_algorithm_families_have_one_canonical_dispatch_surface() -
         measured.line_interpolate(count=2, basis='m')
 
 
+@pytest.mark.parametrize('packed', [False, True], ids=['scalar', 'packed'])
+def test_earcut_metric_preserves_original_boundary_ordinates(packed: bool) -> None:
+    space = gm.Space(
+        crs='+proj=longlat +a=7000000 +rf=150 +type=crs',
+        model='chart',
+    )
+    source = gm.from_wkt(
+        'POLYGON ZM ((10 5 0 0, 80 5 1 10, 70 65 100 1000, 10 5 0 0))',
+        space=space,
+    )
+
+    def boundary_values(triangles):
+        return [
+            record[2:]
+            for triangle in triangles
+            for record in triangle.exterior.coords
+            if record[0] == 45.0 and record[1] == 40.0
+        ]
+
+    original = boundary_values(source.triangulate(method='earcut'))
+    assert original
+    expected = original[0]
+    assert all(math.isfinite(value) for value in expected)
+    # This cut lies at coordinate fraction 7/12 on the original inclined edge.
+    # Its ellipsoidal arclength fraction is different from that angular fraction.
+    assert abs(expected[0] - 100.0 * (7.0 / 12.0)) > 1e-3
+    if packed:
+        selected = gm.GeometryArray([source]).triangulate(
+            method='earcut', metric=gm.Sphere(1.0)
+        )[0]
+        assert selected is not None
+    else:
+        selected = source.triangulate(method='earcut', metric=gm.Sphere(1.0))
+    values = boundary_values(selected)
+    assert values
+    for value in values:
+        np.testing.assert_allclose(value, expected, rtol=1e-12, atol=1e-8)
+    assert selected.space == space
+
+
+def test_geometry_conversion_uses_complete_space_methods() -> None:
+    point = gm.Point(1.0, 2.0)
+    rows = gm.GeometryArray([point])
+
+    assert callable(point.to_space)
+    assert callable(point.to_space_vertices)
+    for geometry in (point, rows):
+        assert not hasattr(geometry, 'to_crs')
+        assert not hasattr(geometry, 'with_crs')
+        assert not hasattr(geometry, 'with_epoch')
+
+
+def test_triangulate_metric_matches_the_space_model() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    planar_sites = gm.MultiPoint(
+        [(0, 0), (2, 0), (1, 2), (1, 0.5)],
+        space=planar,
+    )
+    default_planar = planar_sites.triangulate(method='delaunay')
+    explicit_planar = planar_sites.triangulate(
+        method='delaunay',
+        metric='cartesian',
+    )
+    assert len(default_planar) > 0
+    assert [triangle.to_wkb() for triangle in default_planar] == [
+        triangle.to_wkb() for triangle in explicit_planar
+    ]
+    planar_region = gm.Polygon(
+        [(0, 0), (2, 0), (0, 2)],
+        space=planar,
+    )
+    assert (
+        planar_region.triangulate(method='earcut', metric=gm.Sphere()).space == planar
+    )
+    geographic_planar_region = gm.Polygon(
+        [(0, 60), (0.01, 60), (0.01, 60.01), (0, 60.01)],
+        space=planar,
+    )
+    physical_region = geographic_planar_region.triangulate(
+        method='constrained',
+        max_area=100_000,
+    )
+    cartesian_region = geographic_planar_region.triangulate(
+        method='constrained',
+        max_area=100_000,
+        metric='cartesian',
+    )
+    sphere_region = geographic_planar_region.triangulate(
+        method='constrained',
+        max_area=100_000,
+        metric=gm.Sphere(radius=6_000_000),
+    )
+    assert len(physical_region) > len(cartesian_region)
+    assert len(sphere_region) > len(cartesian_region)
+    assert (
+        physical_region.space == sphere_region.space == cartesian_region.space == planar
+    )
+
+    chart = gm.Space(crs=4326, model='chart')
+    chart_region = gm.Polygon([(0, 0), (2, 0), (0, 2)], space=chart)
+    assert chart_region.triangulate(method='earcut').space == chart
+
+    spherical = gm.Space(crs=4326, model='spherical')
+    spherical_sites = gm.MultiPoint(
+        [(0, 0), (90, 0), (0, 90), (180, -20)],
+        space=spherical,
+    )
+    spherical_default = spherical_sites.triangulate(method='delaunay')
+    spherical_authalic = spherical_sites.triangulate(
+        method='delaunay',
+        metric=gm.Sphere(),
+    )
+    spherical_custom = spherical_sites.triangulate(
+        method='delaunay',
+        metric=gm.Sphere(radius=1_000_000),
+    )
+    assert len(spherical_default) > 0
+    assert [triangle.to_wkb() for triangle in spherical_default] == [
+        triangle.to_wkb() for triangle in spherical_authalic
+    ]
+    assert [triangle.to_wkb() for triangle in spherical_default] == [
+        triangle.to_wkb() for triangle in spherical_custom
+    ]
+    spherical_region = gm.Polygon(
+        [(0, 0), (20, 0), (0, 20)],
+        space=spherical,
+    )
+    assert (
+        spherical_region.triangulate(method='constrained', metric=gm.Sphere()).space
+        == spherical
+    )
+    grouped = gm.GeometryArray([spherical_sites], space=spherical).triangulate(
+        method='delaunay',
+        metric=gm.Sphere(),
+    )
+    assert len(grouped[0]) > 0
+
+    with pytest.raises(gm.CRSError, match='Chart point-site Delaunay'):
+        gm.MultiPoint(
+            [(0, 0), (1, 0), (0, 1)], space=gm.Space(crs=4326, model='chart')
+        ).triangulate(method='delaunay')
+    with pytest.raises(gm.CRSError, match='requires Spherical Space'):
+        planar_sites.triangulate(method='delaunay', metric=gm.Sphere())
+    with pytest.raises(
+        gm.GeometryError, match="metric='cartesian' requires a planar Space"
+    ):
+        spherical_sites.triangulate(method='delaunay', metric='cartesian')
+
+
 def test_geometry_array_vectorizes_homogeneous_shapely_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -142,7 +294,7 @@ def _normalize_boundary_cases(
 
 def test_public_integer_boundaries_raise_value_error_not_overflow() -> None:
     huge = 10**100
-    area = gm.box(-1, -1, 1, 1, crs=4326)
+    area = gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326))
     h3_cell = gm.H3Cell(0, 0, resolution=5)
     s2_cell = gm.S2Cell(0, 0, level=5)
     idx = gm.SpatialIndex(gm.points([0, 1], [0, 1]))
@@ -157,13 +309,12 @@ def test_public_integer_boundaries_raise_value_error_not_overflow() -> None:
         (lambda: h3_cell.parent(-1), 'H3 resolution'),
         (lambda: h3_cell.children(huge), 'H3 resolution'),
         (lambda: h3_cell.grid_disk(-1), 'H3 grid distance'),
-        (lambda: h3_cell.grid_ring(huge), 'H3 grid distance'),
         (lambda: gm.CellArray([-1], type=gm.H3Cell).polygon, 'H3Cell id'),
         (lambda: gm.CellArray([huge], type=gm.H3Cell).polygon, 'H3Cell id'),
         (lambda: s2_cell.parent(-1), 'S2 level'),
         (lambda: gm.CellArray([-1], type=gm.S2Cell).polygon, 'S2Cell id'),
         (lambda: gm.CellArray([huge], type=gm.S2Cell).polygon, 'S2Cell id'),
-        (lambda: gm.Point(0, 0).buffer(1, quadrant_segments=-1), 'quadrant_segments'),
+        (lambda: gm.Point(0, 0).buffer(1, tolerance=-1), 'tolerance'),
         (lambda: idx.nearest(gm.Point(0, 0), k=-1), 'nearest k'),
         (
             lambda: gm.crs_transform_bounds(4326, 3857, (-1, 0, 1, 1), densify=huge),
@@ -177,9 +328,14 @@ def test_public_integer_boundaries_raise_value_error_not_overflow() -> None:
         ),
         (lambda: gm.CRS(-1), 'EPSG code'),
         (lambda: gm.CRS(huge), 'EPSG code'),
-        (lambda: gm.Point(0, 0, crs=-1), 'EPSG code'),
-        (lambda: gm.Point(0, 0).with_crs(huge), 'EPSG code'),
-        (lambda: gm.Point(0, 0, crs=4326).to_crs(-1), 'EPSG code'),
+        (lambda: gm.Point(0, 0, space=gm.Space(crs=-1)), 'EPSG code'),
+        (lambda: gm.Point(0, 0).with_space(gm.Space(crs=huge)), 'EPSG code'),
+        (
+            lambda: gm.Point(0, 0, space=gm.Space(crs=4326)).to_space(
+                gm.Space(crs=-1, model='planar')
+            ),
+            'EPSG code',
+        ),
         (lambda: gm.crs_catalog('WGS 84', limit=0), 'CRS catalog limit'),
     ]
     for call, error_type, message in _normalize_boundary_cases(cases, ValueError):
@@ -190,8 +346,8 @@ def test_public_integer_boundaries_raise_value_error_not_overflow() -> None:
 
 def test_crs_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
     huge = 10**1000
-    geom = gm.Point(0, 0, crs=4326)
-    array = gm.points([0], [0], crs=4326)
+    geom = gm.Point(0, 0, space=gm.Space(crs=4326))
+    array = gm.points([0], [0], space=gm.Space(crs=4326))
     cases = [
         (
             lambda: gm.CRS(4326).operation(3857, source_epoch=huge),
@@ -278,9 +434,13 @@ def test_crs_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
             ValueError,
             'accuracy',
         ),
-        (lambda: geom.to_crs(3857, epoch=huge), TypeError, 'epoch'),
-        (lambda: geom.to_crs(3857, accuracy=huge), TypeError, 'accuracy'),
-        (lambda: array.to_crs(3857, epoch=huge), TypeError, 'epoch'),
+        (lambda: geom.to_space(gm.Space(crs=3857), epoch=huge), TypeError, 'epoch'),
+        (
+            lambda: geom.to_space(gm.Space(crs=3857, model='planar'), accuracy=huge),
+            TypeError,
+            'accuracy',
+        ),
+        (lambda: array.to_space(gm.Space(crs=3857), epoch=huge), TypeError, 'epoch'),
     ]
     for call, error_type, message in cases:
         with pytest.raises(error_type, match=message):
@@ -289,34 +449,33 @@ def test_crs_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
 
 def test_public_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
     huge = 10**1000
-    geom = gm.Point(0, 0, crs=4326)
-    other = gm.Point(1, 1, crs=4326)
-    array = gm.points([0], [0], crs=4326)
+    geom = gm.Point(0, 0, space=gm.Space(crs=4326))
+    other = gm.Point(1, 1, space=gm.Space(crs=4326))
+    array = gm.points([0], [0], space=gm.Space(crs=4326))
     line = gm.LineString([(0, 0), (1, 0)])
     polygon = gm.box(0, 0, 1, 1)
-    sites = gm.MultiPoint([(0, 0), (1, 0), (0, 1)])
     idx = gm.SpatialIndex(array)
     cases = [
         (lambda: gm.Point(huge, 0), gm.InvalidGeometryError, 'x must be finite'),
-        (lambda: gm.Point(0, 0, epoch=huge), 'epoch'),
+        (lambda: gm.Point(0, 0, space=gm.Space(epoch=huge)), 'epoch'),
         (lambda: gm.Point(0, 0, z=huge), gm.InvalidGeometryError, 'z must be finite'),
-        (lambda: gm.Point(0, 0, z=1, epoch=huge), 'epoch'),
+        (lambda: gm.Point(0, 0, z=1, space=gm.Space(epoch=huge)), 'epoch'),
         (lambda: gm.Point(0, 0, m=huge), gm.InvalidGeometryError, 'm must be finite'),
-        (lambda: gm.Point(0, 0, m=1, epoch=huge), 'epoch'),
+        (lambda: gm.Point(0, 0, m=1, space=gm.Space(epoch=huge)), 'epoch'),
         (
             lambda: gm.Point(0, 0, z=1, m=huge),
             gm.InvalidGeometryError,
             'm must be finite',
         ),
-        (lambda: gm.Point(0, 0, z=1, m=2, epoch=huge), 'epoch'),
+        (lambda: gm.Point(0, 0, z=1, m=2, space=gm.Space(epoch=huge)), 'epoch'),
         (
-            lambda: gm.Point(huge, 0, crs=4326),
+            lambda: gm.Point(huge, 0, space=gm.Space(crs=4326)),
             gm.InvalidGeometryError,
             'x must be finite',
         ),
-        (lambda: gm.Point(0, 0, epoch=huge, crs=4326), 'epoch'),
+        (lambda: gm.Point(0, 0, space=gm.Space(epoch=huge, crs=4326)), 'epoch'),
         (lambda: gm.box(huge, 0, 1, 1), gm.InvalidGeometryError, 'minx must be finite'),
-        (lambda: gm.box(0, 0, 1, 1, epoch=huge), 'epoch'),
+        (lambda: gm.box(0, 0, 1, 1, space=gm.Space(epoch=huge)), 'epoch'),
         (lambda: gm.points([huge], [0]), gm.InvalidGeometryError, 'x must be finite'),
         (lambda: gm.points([0], [huge]), gm.InvalidGeometryError, 'y must be finite'),
         (
@@ -324,7 +483,7 @@ def test_public_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
             gm.InvalidGeometryError,
             'z must be finite',
         ),
-        (lambda: gm.points([0], [0], epoch=huge), 'epoch'),
+        (lambda: gm.points([0], [0], space=gm.Space(epoch=huge)), 'epoch'),
         (
             lambda: gm.LineString([(huge, 0), (1, 1)]),
             gm.InvalidGeometryError,
@@ -335,18 +494,29 @@ def test_public_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
             gm.InvalidGeometryError,
             'z must be finite',
         ),
-        (lambda: gm.LineString([(0, 0), (1, 1)], epoch=huge), 'epoch'),
+        (lambda: gm.LineString([(0, 0), (1, 1)], space=gm.Space(epoch=huge)), 'epoch'),
         (
             lambda: gm.Polygon([(huge, 0), (1, 0), (0, 1)]),
             gm.InvalidGeometryError,
             'coordinate must be finite',
         ),
-        (lambda: gm.Polygon([(0, 0), (1, 0), (0, 1)], epoch=huge), 'epoch'),
-        (lambda: gm.MultiPoint([(0, 0)], epoch=huge), 'epoch'),
-        (lambda: gm.MultiLineString([[(0, 0), (1, 1)]], epoch=huge), 'epoch'),
-        (lambda: gm.MultiPolygon([[[(0, 0), (1, 0), (0, 1)]]], epoch=huge), 'epoch'),
-        (lambda: gm.GeometryCollection([geom], epoch=huge), 'epoch'),
-        (lambda: gm.GeometryArray([geom], epoch=huge), 'epoch'),
+        (
+            lambda: gm.Polygon([(0, 0), (1, 0), (0, 1)], space=gm.Space(epoch=huge)),
+            'epoch',
+        ),
+        (lambda: gm.MultiPoint([(0, 0)], space=gm.Space(epoch=huge)), 'epoch'),
+        (
+            lambda: gm.MultiLineString([[(0, 0), (1, 1)]], space=gm.Space(epoch=huge)),
+            'epoch',
+        ),
+        (
+            lambda: gm.MultiPolygon(
+                [[[(0, 0), (1, 0), (0, 1)]]], space=gm.Space(epoch=huge)
+            ),
+            'epoch',
+        ),
+        (lambda: gm.GeometryCollection([geom], space=gm.Space(epoch=huge)), 'epoch'),
+        (lambda: gm.GeometryArray([geom], space=gm.Space(epoch=huge)), 'epoch'),
         (lambda: line.simplify(huge), 'tolerance'),
         (lambda: line.simplify(huge), 'tolerance'),
         (lambda: line.offset_curve(huge), 'distance'),
@@ -373,8 +543,6 @@ def test_public_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
         (lambda: polygon.concave_hull(length_threshold=huge), 'length_threshold'),
         (lambda: polygon.polylabel(tolerance=huge), TypeError, 'tolerance'),
         (lambda: polygon.polylabel(tolerance=huge), 'tolerance'),
-        (lambda: sites.voronoi(output='polygons', tolerance=huge), OverflowError, None),
-        (lambda: sites.voronoi(output='edges', tolerance=huge), OverflowError, None),
         (
             lambda: gm.contains(geom, x=huge, y=0),
             gm.InvalidGeometryError,
@@ -439,8 +607,26 @@ def test_public_scalar_boundaries_raise_geometry_errors_not_overflow() -> None:
             call()
 
 
+@pytest.mark.parametrize('output', ['polygons', 'edges'])
+def test_voronoi_tolerance_distinguishes_ingress_from_numeric_domain(output) -> None:
+    sites = gm.MultiPoint([(0, 0), (1, 0), (0, 1)])
+    rows = gm.GeometryArray([sites, None])
+    for target in (sites, rows):
+        for value in (10**1000, 'not a number'):
+            with pytest.raises(TypeError, match='tolerance must be a finite float'):
+                target.voronoi(output=output, tolerance=value)
+        for value in (math.inf, -1.0):
+            with pytest.raises(
+                gm.GeometryError, match='tolerance must be a non-negative finite number'
+            ):
+                target.voronoi(output=output, tolerance=value)
+    for value in (0.0, None):
+        assert len(sites.voronoi(output=output, tolerance=value)) == 3
+        assert len(rows.voronoi(output=output, tolerance=value)) == 2
+
+
 def test_public_signatures_keep_pythonic_defaults_after_native_validation() -> None:
-    _ = gm.box(-1, -1, 1, 1, crs=4326)
+    _ = gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326))
     idx = gm.SpatialIndex(gm.points([0], [0]))
     geom = gm.Point(0, 0)
     arr = gm.GeometryArray([geom])
@@ -451,6 +637,8 @@ def test_public_signatures_keep_pythonic_defaults_after_native_validation() -> N
     signatures = {
         'Geometry.buffer': str(inspect.signature(geom.buffer)),
         'GeometryArray.buffer': str(inspect.signature(arr.buffer)),
+        'Geometry.offset_curve': str(inspect.signature(geom.offset_curve)),
+        'GeometryArray.offset_curve': str(inspect.signature(arr.offset_curve)),
         'Geometry.segmentize': str(inspect.signature(geom.segmentize)),
         'GeometryArray.segmentize': str(inspect.signature(arr.segmentize)),
         'SpatialIndex.nearest': str(inspect.signature(idx.nearest)),
@@ -461,6 +649,9 @@ def test_public_signatures_keep_pythonic_defaults_after_native_validation() -> N
         'gm.point_between': str(inspect.signature(gm.point_between)),
         'gm.h3_cover': str(inspect.signature(gm.h3_cover)),
         'gm.s2_cover': str(inspect.signature(gm.s2_cover)),
+        'gm.cell_union': str(inspect.signature(gm.cell_union)),
+        'gm.cell_intersection': str(inspect.signature(gm.cell_intersection)),
+        'gm.cell_difference': str(inspect.signature(gm.cell_difference)),
         'gm.hausdorff_distance': str(inspect.signature(gm.hausdorff_distance)),
         'GeometryArray': str(inspect.signature(gm.GeometryArray)),
         'Point': str(inspect.signature(gm.Point)),
@@ -477,70 +668,77 @@ def test_public_signatures_keep_pythonic_defaults_after_native_validation() -> N
         'gm.crs_transform_bounds': str(inspect.signature(gm.crs_transform_bounds)),
         'gm.crs_roundtrip': str(inspect.signature(gm.crs_roundtrip)),
     }
-    assert 'quadrant_segments=8' in signatures['Geometry.buffer']
-    assert 'quadrant_segments=8' in signatures['GeometryArray.buffer']
+    for method in (
+        'Geometry.buffer',
+        'GeometryArray.buffer',
+        'Geometry.offset_curve',
+        'GeometryArray.offset_curve',
+    ):
+        assert 'tolerance=None' in signatures[method]
+        assert 'metric=None' in signatures[method]
+    assert "mode='clean'" in signatures['Geometry.offset_curve']
+    assert "mode='clean'" in signatures['GeometryArray.offset_curve']
     assert (
         signatures['Geometry.segmentize']
-        == '(max_length=None, /, *, fraction=None, path=None, unit=None)'
+        == '(max_length=None, /, *, fraction=None, path=None, metric=None, unit=None)'
     )
     assert signatures['GeometryArray.segmentize'] == signatures['Geometry.segmentize']
     assert 'k=1' in signatures['SpatialIndex.nearest']
     assert 'k=1' in signatures['gm.nearest']
-    assert signatures['gm.bearing'] == "(left, right, *, path='geodesic')"
-    assert signatures['gm.distance'] == "(left, right, *, path='geodesic', unit=None)"
+    assert signatures['gm.bearing'] == "(left, right, *, path='geodesic', metric=None)"
+    assert (
+        signatures['gm.distance']
+        == "(left, right, *, path='geodesic', unit=None, metric=None)"
+    )
     assert (
         signatures['Geometry.destination']
-        == "(bearing, distance, *, path='geodesic', unit=None)"
+        == "(bearing, distance, *, path='geodesic', unit=None, metric=None)"
     )
     assert (
         signatures['gm.point_between']
-        == "(left, right, distance, *, normalized=False, path='geodesic', unit=None)"
+        == "(left, right, distance, *, normalized=False, path='geodesic', unit=None, metric=None)"
     )
     assert "cell_rule='overlap'" in signatures['gm.h3_cover']
+    assert signatures['gm.cell_union'] == '(left, right)'
+    assert signatures['gm.cell_intersection'] == '(left, right)'
+    assert signatures['gm.cell_difference'] == '(left, right)'
     assert signatures['gm.s2_cover'] == (
         '(geom, level=None, *, target_cells=8, min_level=None, max_level=None, '
         "level_mod=1, cell_rule='overlap', max_cells=1000000)"
     )
     assert (
         signatures['gm.hausdorff_distance']
-        == '(left, right, *, max_error=None, unit=None)'
+        == '(left, right, *, max_error=None, unit=None, metric=None)'
     )
-    assert signatures['GeometryArray'] == '(values, *, crs=None, epoch=None)'
-    assert (
-        signatures['Point']
-        == '(x=None, y=None, *, z=None, m=None, crs=None, epoch=None)'
-    )
+    assert signatures['GeometryArray'] == '(values, *, space=None)'
+    assert signatures['Point'] == '(x=None, y=None, *, z=None, m=None, space=None)'
     assert (
         signatures['LineString']
-        == '(coordinates=None, *, x=None, y=None, z=None, m=None, crs=None, epoch=None)'
+        == '(coordinates=None, *, x=None, y=None, z=None, m=None, space=None)'
     )
     assert (
         signatures['MultiPoint']
-        == '(coordinates=None, *, x=None, y=None, z=None, m=None, crs=None, epoch=None)'
+        == '(coordinates=None, *, x=None, y=None, z=None, m=None, space=None)'
     )
-    assert signatures['MultiLineString'] == '(lines=None, *, crs=None, epoch=None)'
-    assert signatures['MultiPolygon'] == '(polygons=None, *, crs=None, epoch=None)'
-    assert (
-        signatures['GeometryCollection'] == '(geometries=None, *, crs=None, epoch=None)'
-    )
+    assert signatures['MultiLineString'] == '(lines=None, *, space=None)'
+    assert signatures['MultiPolygon'] == '(polygons=None, *, space=None)'
+    assert signatures['GeometryCollection'] == '(geometries=None, *, space=None)'
     assert (
         signatures['box']
-        == '(minx, miny, maxx, maxy, *, crs=None, ccw=True, epoch=None)'
+        == '(minx, miny, maxx, maxy, *, space=None, ccw=None, tolerance=None, unit=None)'
     )
     assert (
         signatures['boxes']
-        == '(minx, miny, maxx, maxy, *, crs=None, ccw=True, epoch=None)'
+        == '(minx, miny, maxx, maxy, *, space=None, ccw=None, tolerance=None, unit=None)'
     )
-    assert (
-        signatures['points'] == '(x, y=None, *, z=None, m=None, crs=None, epoch=None)'
-    )
+    assert signatures['points'] == '(x, y=None, *, z=None, m=None, space=None)'
     assert (
         signatures['from_geojson']
-        == "(data, *, as_features=False, crs='OGC:CRS84', epoch=None)"
+        == '(data, *, as_features=False, crs=Ellipsis, epoch=None, space=None)'
     )
     assert (
         signatures['Polygon']
-        == '(shell=None, holes=None, *, x=None, y=None, z=None, m=None, crs=None, epoch=None)'
+        == '(shell=None, holes=None, *, x=None, y=None, z=None, m=None, space=None)'
     )
     assert 'densify=21' in signatures['gm.crs_transform_bounds']
     assert 'iterations=1' in signatures['gm.crs_roundtrip']
@@ -556,10 +754,19 @@ def test_rectangle_intersection_is_the_single_public_clipping_operation() -> Non
 
 
 def test_readme_quickstart_stays_executable() -> None:
-    point = gm.Point(21.0, 52.0, crs=4326)
-    area = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-    wrapped_area = gm.box(170.0, -10.0, -170.0, 10.0, crs=4326)
-    multi = gm.MultiPolygon([area], crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    city = gm.box(2.0, 48.0, 3.0, 49.0, space=chart)
+    station = gm.Point(2.35, 48.85, space=chart)
+    planar_city = gm.box(2.0, 48.0, 3.0, 49.0, space=gm.Space(crs=4326, model='planar'))
+    assert gm.contains(city, station)
+    assert f'{city.area / 1_000_000.0:.1f} km²' == '8217.7 km²'
+    assert f'{gm.area(planar_city, metric="cartesian"):.4f} degree²' == '1.0000 degree²'
+    point = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
+    area = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326))
+    wrapped_area = gm.box(
+        170.0, -10.0, -170.0, 10.0, space=gm.Space(crs=4326, model='chart')
+    )
+    multi = gm.MultiPolygon([area], space=gm.Space(crs=4326))
     assert point.geometry_type == 'Point'
     assert area.geometry_type == 'Polygon'
     assert wrapped_area.geometry_type == 'MultiPolygon'
@@ -571,11 +778,11 @@ def test_readme_quickstart_stays_executable() -> None:
     np.testing.assert_array_equal(
         gm.intersects(area, x=[21.0, 30.0], y=[52.0, 52.0]), [True, False]
     )
-    distance_m = gm.distance(point, gm.Point(22.0, 52.0, crs=4326))
-    bearing_deg = gm.bearing(point, gm.Point(22.0, 52.0, crs=4326))
+    distance_m = gm.distance(point, gm.Point(22.0, 52.0, space=gm.Space(crs=4326)))
+    bearing_deg = gm.bearing(point, gm.Point(22.0, 52.0, space=gm.Space(crs=4326)))
     east_1km = point.destination(90.0, 1000.0)
     midpoint = gm.point_between(
-        point, gm.Point(22.0, 52.0, crs=4326), 0.5, normalized=True
+        point, gm.Point(22.0, 52.0, space=gm.Space(crs=4326)), 0.5, normalized=True
     )
     area_m2 = area.area
     perimeter_m = area.length
@@ -591,20 +798,25 @@ def test_readme_quickstart_stays_executable() -> None:
     s2_cells = gm.s2_cover(area, level=12)
     assert s2_cell.level == 12
     assert len(s2_cells) > 0
-    idx = gm.SpatialIndex(gm.points([21.0, 30.0], [52.0, 52.0], crs=4326))
+    idx = gm.SpatialIndex(
+        gm.points([21.0, 30.0], [52.0, 52.0], space=gm.Space(crs=4326))
+    )
     np.testing.assert_allclose(idx.candidates(area), [0])
     np.testing.assert_allclose(idx.query(area, predicate='contains'), [0])
     np.testing.assert_allclose(idx.query(area, predicate='covers'), [0])
     np.testing.assert_allclose(
-        idx.query(point, predicate='dwithin', distance=1.0, unit='planar'), [0]
+        idx.query(point, predicate='dwithin', distance=1.0, metric='cartesian'), [0]
     )
-    projected = area.to_crs(area.estimate_local_crs())
+    projected = area.to_space(gm.Space(crs=area.estimate_local_crs(), model='planar'))
     assert projected.crs and str(projected.crs).startswith('EPSG:')
-    wkb = gm.Point(21.012345, 52.987654, crs=4326).to_wkb(
-        include_srid=True, precision=5
+    wkb = (
+        gm
+        .Point(21.012345, 52.987654, space=gm.Space(crs=4326))
+        .quantize(5)
+        .to_wkb(srid='auto')
     )
     same = gm.from_wkb(wkb)
-    same_ewkb = gm.from_wkb(point.to_wkb(include_srid=True))
+    same_ewkb = gm.from_wkb(point.to_wkb(srid='auto'))
     assert same.crs == gm.CRS('EPSG:4326')
     assert same_ewkb.crs == point.crs
     roundtrip = cast(
@@ -639,6 +851,18 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
         'geodesic',
         'crs_clear_grid_cache',
         'crs_download_grid',
+        'geohash_union',
+        'geohash_intersection',
+        'geohash_difference',
+        'h3_union',
+        'h3_intersection',
+        'h3_difference',
+        's2_union',
+        's2_intersection',
+        's2_difference',
+        'tile_union',
+        'tile_intersection',
+        'tile_difference',
     }
     expected = [
         'AccuracyWarning',
@@ -649,7 +873,10 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
         'CellArray',
         'Circle',
         'CircleArray',
+        'CircularString',
+        'CompoundCurve',
         'Coordinates',
+        'CurvePolygon',
         'Extremes',
         'Feature',
         'Features',
@@ -670,20 +897,27 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
         'LineString',
         'MVTLayer',
         'MVTSource',
+        'MultiCurve',
         'MultiLineString',
         'MultiPoint',
         'MultiPolygon',
+        'MultiSurface',
         'ParseError',
         'Point',
         'Polygon',
         'PolygonizeResult',
+        'PolyhedralSurface',
         'RepresentabilityError',
         'ResourceLimitError',
+        'Space',
+        'Sphere',
         'S2Cell',
         'SpatialIndex',
+        'TIN',
         'Tile',
         'TileBounds',
         'TransformError',
+        'Triangle',
         'ValidationReport',
         'area',
         'bearing',
@@ -787,7 +1021,9 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
     assert callable(gm.h3_cover)
     assert callable(gm.s2_cells)
     assert callable(gm.s2_cover)
-    assert callable(gm.s2_cover)
+    assert callable(gm.cell_union)
+    assert callable(gm.cell_intersection)
+    assert callable(gm.cell_difference)
     assert not hasattr(gm, 'get_coordinates')
     assert not hasattr(gm, 'geodesic')
     assert not hasattr(gm, 'Planar')
@@ -860,12 +1096,16 @@ def test_nary_reductions_are_consistent_across_the_trio() -> None:
 def test_geographic_array_nary_reductions_use_seam_topology() -> None:
     """Collection reductions over a geographic array use seam topology."""
     left = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 20), (170, 20), (170, 0)], crs='OGC:CRS84'
+        [(170, 0), (-170, 0), (-170, 20), (170, 20), (170, 0)],
+        space=gm.Space(crs='OGC:CRS84'),
     )
     right = gm.Polygon(
-        [(175, 10), (-175, 10), (-175, 30), (175, 30), (175, 10)], crs='OGC:CRS84'
+        [(175, 10), (-175, 10), (-175, 30), (175, 30), (175, 10)],
+        space=gm.Space(crs='OGC:CRS84'),
     )
-    values = gm.GeometryArray([left, right]).with_epoch(2020.5)
+    values = gm.GeometryArray([left, right]).with_space(
+        gm.Space(crs='OGC:CRS84', epoch=2020.5)
+    )
 
     left, right = values
     for name, binary in (
@@ -883,9 +1123,13 @@ def test_geographic_array_nary_reductions_use_seam_topology() -> None:
 
         # Missing rows are skipped and one row reduces to itself, through the
         # same frame-aware dispatch.
-        with_missing = gm.GeometryArray([left, None, right]).with_epoch(2020.5)
+        with_missing = gm.GeometryArray([left, None, right]).with_space(
+            gm.Space(crs='OGC:CRS84', epoch=2020.5)
+        )
         assert gm.equals(getattr(gm, name)(with_missing), expected)
-        single = gm.GeometryArray([left]).with_epoch(2020.5)
+        single = gm.GeometryArray([left]).with_space(
+            gm.Space(crs='OGC:CRS84', epoch=2020.5)
+        )
         assert gm.equals(getattr(gm, name)(single), left)
 
 

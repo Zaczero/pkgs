@@ -1,39 +1,42 @@
 use crate::boundary::buffer_endian::{buffer_item_count, try_typed_buffer};
 use crate::boundary::coordinate_input::broadcast_optional_coordinate_input;
-use crate::boundary::metadata::resolve_frame_rows;
+use crate::boundary::coordinates::checked_vector_len;
+use crate::geometry::space::{ModelConstraint, SpaceRequest, SpaceResolver};
 use crate::geometry::{GeometryKind, MOrdinate, Point, Shape, ZOrdinate};
 use crate::py::errors::geometry_type_err_with;
 use crate::py::functions::constructors::{
-    Bound, CoordSeq, Frame, InvalidGeometryError, PyAny, PyAnyMethods as _, PyGeometry,
-    PyGeometryArray, PyResult, Python, Typed, broadcast_coordinate_group,
-    broadcast_crs_coordinate_inputs, build_box_shape, build_geometry_array,
-    coordinate_column_values_from_buffer, coordinate_epoch_option, finite_coordinate_required,
-    optional_coordinate_column_values_from_buffer, parse_crs, parse_crs_epoch, pyfunction,
+    Bound, CoordSeq, InvalidGeometryError, PyAny, PyAnyMethods as _, PyGeometry, PyGeometryArray,
+    PyResult, Python, Space, Typed, broadcast_coordinate_group, broadcast_crs_coordinate_inputs,
+    build_box_shape, build_geometry_array, coordinate_column_values_from_buffer,
+    finite_coordinate_required, optional_coordinate_column_values_from_buffer, pyfunction,
 };
 use crate::py::numpy;
+use crate::py::space::{PySpace, declared_space};
+use crate::{F64Param, PyErr};
 
 /// Create a rectangular polygon from bounds ``(minx, miny, maxx, maxy)``.
 ///
 /// Parameters
 /// ----------
 /// minx, miny, maxx, maxy : float
-///     Finite rectangle bounds. With a geographic CRS, ``minx > maxx`` selects
-///     the interval crossing the frame's longitude seam.
+///     Finite rectangle bounds.
 ///
-/// crs : CRS-like, optional
-///     CRS label (EPSG code, authority string, or WKT); attached as metadata,
-///     coordinates are not transformed.
-///     With a geographic CRS, bounds within the frame's native longitude and
-///     latitude ranges use chart edges along parallels and meridians. A
-///     seam-crossing interval returns a `MultiPolygon`; ``(-half_period,
-///     half_period)`` selects the full longitude band. Ordered bounds outside
-///     those ranges retain the corner-only, unwrapped construction.
+/// space : Space, optional
+///     Complete interpretation assigned to the rectangle. Coordinates are not
+///     transformed. A geographic CRS alone does not enable wrapping. Chart and
+///     Spherical bounds may use ``minx > maxx`` for a seam-crossing interval.
 ///
-/// ccw : bool, default True
-///     If ``True`` the ring is counter-clockwise; ``False`` makes it clockwise.
+/// tolerance : float, optional
+///     Positional tolerance in metres for Spherical refinement. Omission selects
+///     a scale-aware default; zero requests the highest practical fidelity under
+///     the construction budget.
 ///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// unit : {'meters'} or None, default None
+///     ``tolerance`` is a physical distance in metres.
+///
+/// ccw : bool or None, default None
+///     Select ring winding for Planar bounds. ``None`` uses the ordinary
+///     orientation; explicit values are not accepted for geographic models.
 ///
 /// Returns
 /// -------
@@ -44,11 +47,9 @@ use crate::py::numpy;
 /// ------
 /// InvalidGeometryError
 ///     If a bound is non-finite or south exceeds north.
-/// CRSError
-///     If ``epoch`` is set without ``crs``.
 /// GeometryError
-///     If ``epoch`` is invalid, bounds are unordered outside a valid geographic
-///     seam crossing, or seam-crossing bounds lie outside their CRS frame.
+///     If Planar bounds are unordered, geographic bounds lie outside their
+///     frame, or ``ccw`` is supplied for Chart/Spherical Space.
 ///
 /// Examples
 /// --------
@@ -57,32 +58,34 @@ use crate::py::numpy;
 /// 'POLYGON ((0 0, 2 0, 2 1, 0 1, 0 0))'
 /// >>> gm.box(0, 0, 2, 1, ccw=False).to_wkt()
 /// 'POLYGON ((0 0, 0 1, 2 1, 2 0, 0 0))'
-/// >>> gm.box(170, -10, -170, 10, crs=4326).bounds
+/// >>> gm.box(170, -10, -170, 10, space=gm.Space(crs=4326, model='chart')).bounds
 /// (170.0, -10.0, -170.0, 10.0)
 #[pyfunction(name = "box")]
-#[pyo3(
-    signature = (minx, miny, maxx, maxy, *, crs = None, ccw = true, epoch = None)
-)]
+#[pyo3(signature = (minx, miny, maxx, maxy, *, space = None, ccw = None, tolerance = None, unit = None))]
 pub(super) fn box_(
     minx: &Bound<'_, PyAny>,
     miny: &Bound<'_, PyAny>,
     maxx: &Bound<'_, PyAny>,
     maxy: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    ccw: bool,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
+    ccw: Option<bool>,
+    tolerance: Option<&Bound<'_, PyAny>>,
+    unit: Option<&str>,
 ) -> PyResult<Typed> {
+    validate_box_unit(unit)?;
     let minx = finite_coordinate_required("minx", minx)?;
     let miny = finite_coordinate_required("miny", miny)?;
     let maxx = finite_coordinate_required("maxx", maxx)?;
     let maxy = finite_coordinate_required("maxy", maxy)?;
-    let crs = parse_crs(crs)?;
-    let epoch = coordinate_epoch_option("epoch", epoch)?;
-    let shape = build_box_shape(minx, miny, maxx, maxy, crs.as_ref(), ccw)?;
-    Ok(Typed(PyGeometry::with_frame(
-        shape,
-        Frame::new(crs, epoch)?,
-    )))
+    let tolerance = tolerance
+        .map(|value| crate::finite_f64_required("tolerance", value))
+        .transpose()?;
+    if let Some(tolerance) = tolerance {
+        crate::NonNegative::try_new("tolerance", tolerance).map_err(PyErr::from)?;
+    }
+    let space = space.map_or_else(Space::default, |space| space.value.clone());
+    let shape = build_box_shape(minx, miny, maxx, maxy, &space, ccw, tolerance)?;
+    Ok(Typed(PyGeometry::with_frame(shape, space)))
 }
 
 /// Create a ``GeometryArray`` of points from parallel coordinate columns.
@@ -101,12 +104,11 @@ pub(super) fn box_(
 /// z, m : float or sequence of float, optional
 ///     Z and M ordinates, broadcast like ``x``/``y``.
 ///
-/// crs : CRS-like, optional
-///     CRS label (EPSG code, authority string, or WKT); attached as metadata,
-///     coordinates are not transformed.
-///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// space : Space, optional
+///     Complete interpretation assigned to raw coordinates and checked against
+///     native points. Omission infers native context or defaults raw coordinates
+///     to unreferenced planar. Mixed chart/spherical native points require an
+///     explicit common Space. Coordinates are not transformed.
 ///
 /// Returns
 /// -------
@@ -118,9 +120,11 @@ pub(super) fn box_(
 /// InvalidGeometryError
 ///     If columns differ in length or are non-finite.
 /// CRSError
-///     If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+///     If a native input CRS cannot be resolved.
+/// CRSMismatchError
+///     If native points have incompatible coordinate reference systems or epochs.
 /// GeometryError
-///     If ``epoch`` is invalid.
+///     If native point models require an explicit common Space.
 ///
 /// See Also
 /// --------
@@ -136,18 +140,20 @@ pub(super) fn box_(
 /// >>> gm.points([(1, 2), (3, 4)]).to_wkt()
 /// ['POINT (1 2)', 'POINT (3 4)']
 #[pyfunction]
-#[pyo3(signature = (x, y = None, *, z = None, m = None, crs = None, epoch = None))]
+#[pyo3(
+    signature = (x, y = None, *, z = None, m = None, space = None)
+)]
 pub(super) fn points(
     py: Python<'_>,
     x: &Bound<'_, PyAny>,
     y: Option<&Bound<'_, PyAny>>,
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
 ) -> PyResult<PyGeometryArray> {
+    let request = SpaceRequest::from(space);
     let Some(y) = y else {
-        return points_from_rows(py, x, z, m, crs, epoch);
+        return points_from_rows(py, x, z, m, request);
     };
     for (name, value) in [("x", x), ("y", y)] {
         crate::reject_multidimensional_coordinate_array(value, name)?;
@@ -165,7 +171,7 @@ pub(super) fn points(
     // Contiguous non-scalar buffers → final Arc columns (Item 12). Scalar
     // broadcast and arbitrary iterators keep the CoordinateInput path below.
     if let Some(seq) = try_points_from_arc_columns(py, x, y, z, m)? {
-        let frame = parse_crs_epoch(crs, epoch)?;
+        let frame = request.into_raw();
         return Ok(PyGeometryArray::packed_points(seq, frame)?);
     }
     // Sibling length pin (D11): a list/buffer column establishes the count so
@@ -197,7 +203,7 @@ pub(super) fn points(
         established.or_else(|| z.as_ref().filter(|c| !c.scalar).map(|c| c.values.len()));
     let mut m = crate::optional_coordinate_input_with_expected(py, m, "m", established)?;
     broadcast_crs_coordinate_inputs(&mut x, &mut y, &mut z, &mut m)?;
-    let frame = parse_crs_epoch(crs, epoch)?;
+    let frame = request.into_raw();
     let seq = CoordSeq::from_owned_columns(
         x.values,
         y.values,
@@ -216,54 +222,74 @@ fn points_from_rows(
     values: &Bound<'_, PyAny>,
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<PyGeometryArray> {
     numpy::reject_masked_array(values)?;
-    let iter = values.try_iter()?;
-    let row_capacity = crate::optional_len(values)?.unwrap_or_default();
-    let mut shapes = Vec::with_capacity(row_capacity);
-    let mut frames: Option<Vec<Frame>> = None;
-    for (row, item) in iter.enumerate() {
-        let item = item?;
-        crate::check_python_signals(py, row)?;
-        let (shape, frame) = if let Some(geometry) = crate::exact_geometry(&item) {
-            match geometry.shape.shape() {
-                Shape::Point(_) | Shape::Empty(GeometryKind::Point, _) => {
-                    (geometry.shape.shape().clone(), geometry.frame.clone())
-                },
-                shape @ (Shape::MultiPoint(_)
-                | Shape::LineString(_)
-                | Shape::MultiLineString(_)
-                | Shape::Polygon(_)
-                | Shape::MultiPolygon(_)
-                | Shape::GeometryCollection(_)
-                | Shape::Empty(..)) => {
-                    return Err(crate::note_array_row(
-                        geometry_type_err_with(
-                            format!("points rows must be Points, got {}", shape.geometry_type()),
-                            "Point",
-                            Some(shape.geometry_type()),
-                        ),
-                        row,
-                    ));
-                },
-            }
-        } else {
-            let point = crate::extract_coordinate(&item)
+    let mut resolver = SpaceResolver::default();
+    let mut shapes = if let Ok(native) = values.cast_exact::<crate::PyCoordinates>() {
+        let coords = native.get();
+        let len = coords.view.len_for_python(py)?;
+        let capacity = checked_vector_len::<Shape>(len, "point rows")?;
+        let mut shapes = Vec::with_capacity(capacity);
+        let mut cursor = coords.view.point_cursor(false);
+        while let Some(point) = cursor.next_point() {
+            let row = shapes.len();
+            crate::check_python_signals(py, row)?;
+            let point = coords
+                .constructor_point(point)
                 .map_err(|error| crate::note_array_row(error, row))?;
-            (Shape::Point(point), Frame::None)
-        };
-        if let Some(frames) = &mut frames {
-            frames.push(frame);
-        } else if !matches!(frame, Frame::None) {
-            let mut row_frames = Vec::with_capacity(row_capacity);
-            row_frames.resize(shapes.len(), Frame::None);
-            row_frames.push(frame);
-            frames = Some(row_frames);
+            shapes.push(Shape::Point(point));
         }
-        shapes.push(shape);
-    }
+        shapes
+    } else {
+        let iter = values.try_iter()?;
+        let row_capacity = crate::optional_len(values)?.unwrap_or_default();
+        let mut shapes = Vec::with_capacity(row_capacity);
+        if let Some(space) = declared_space(values) {
+            resolver.push(space, ModelConstraint::Declared, 0, "points source")?;
+        }
+        for (row, item) in iter.enumerate() {
+            let item = item?;
+            crate::check_python_signals(py, row)?;
+            let shape = if let Some(geometry) = crate::exact_geometry(&item) {
+                match geometry.shape.shape() {
+                    Shape::Point(_) | Shape::Empty(GeometryKind::Point, _) => {
+                        resolver.push(&geometry.frame, ModelConstraint::Points, row, "points")?;
+                        geometry.shape.shape().clone()
+                    },
+                    shape @ (Shape::MultiPoint(_)
+                    | Shape::LineString(_)
+                    | Shape::MultiLineString(_)
+                    | Shape::Polygon(_)
+                    | Shape::MultiPolygon(_)
+                    | Shape::GeometryCollection(_)
+                    | Shape::Empty(..)) => {
+                        return Err(crate::note_array_row(
+                            geometry_type_err_with(
+                                format!("points rows must be Points, got {}", shape.geometry_type()),
+                                "Point",
+                                Some(shape.geometry_type()),
+                            ),
+                            row,
+                        ));
+                    },
+                    crate::geometry::Shape::Extended(extended) => {
+                        return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                            "this operation",
+                            extended.kind(),
+                        )
+                        .into());
+                    },
+                }
+            } else {
+                let point = crate::extract_coordinate(&item)
+                    .map_err(|error| crate::note_array_row(error, row))?;
+                Shape::Point(point)
+            };
+            shapes.push(shape);
+        }
+        shapes
+    };
 
     let mut z = crate::optional_coordinate_input_with_expected(py, z, "z", Some(shapes.len()))?;
     let mut m = crate::optional_coordinate_input_with_expected(py, m, "m", Some(shapes.len()))?;
@@ -334,24 +360,23 @@ fn points_from_rows(
                 | GeometryKind::MultiLineString
                 | GeometryKind::Polygon
                 | GeometryKind::MultiPolygon
-                | GeometryKind::GeometryCollection,
+                | GeometryKind::GeometryCollection
+                | crate::geometry::GeometryKind::CircularString
+                | crate::geometry::GeometryKind::CompoundCurve
+                | crate::geometry::GeometryKind::CurvePolygon
+                | crate::geometry::GeometryKind::MultiCurve
+                | crate::geometry::GeometryKind::MultiSurface
+                | crate::geometry::GeometryKind::PolyhedralSurface
+                | crate::geometry::GeometryKind::Tin
+                | crate::geometry::GeometryKind::Triangle,
                 _,
-            ) => unreachable!("point row admission accepts only Point geometries"),
+            )
+            | Shape::Extended(_) => {
+                unreachable!("point row admission accepts only Point geometries")
+            },
         }
     }
-    let explicit = parse_crs_epoch(crs, epoch)?;
-    let frame = if let Some(mut frames) = frames {
-        resolve_frame_rows(
-            &mut frames,
-            crate::FrameAdoption {
-                crs: explicit.crs_owned(),
-                epoch: explicit.epoch(),
-            },
-            "points",
-        )?
-    } else {
-        explicit
-    };
+    let frame = resolver.finish(request, "points")?;
     Ok(PyGeometryArray::from_shapes(shapes, frame)?)
 }
 
@@ -421,16 +446,22 @@ fn try_points_from_arc_columns(
 ///     Rectangle bounds per row. Scalars broadcast numpy-style; four scalar
 ///     bounds produce a one-row array.
 ///
-/// crs : CRS-like, optional
-///     CRS applied to every box. Geographic rows follow the same native-range
-///     chart-edge and corner-only unwrapped rules as `box`; west > east selects
-///     a seam-crossing interval.
+/// space : Space, optional
+///     Complete interpretation assigned to every box. A geographic CRS alone
+///     does not enable wrapping. Chart and Spherical bounds may use ``minx >
+///     maxx`` for a seam-crossing interval.
 ///
-/// ccw : bool, default True
-///     If ``True`` each ring is counter-clockwise; ``False`` makes it clockwise.
+/// tolerance : float or sequence of float, optional
+///     Positional tolerance in metres for Spherical refinement. Omission selects
+///     a per-row scale-aware default; zero requests the highest practical fidelity
+///     under each row's budget.
 ///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// unit : {'meters'} or None, default None
+///     ``tolerance`` is a physical distance in metres.
+///
+/// ccw : bool or None, default None
+///     Select ring winding for Planar bounds. ``None`` uses the ordinary
+///     orientation; explicit values are not accepted for geographic models.
 ///
 /// Returns
 /// -------
@@ -441,31 +472,31 @@ fn try_points_from_arc_columns(
 /// ------
 /// InvalidGeometryError
 ///     If a bound is non-finite or south exceeds north in any row.
-/// CRSError
-///     If ``epoch`` is set without ``crs``.
 /// GeometryError
-///     If ``epoch`` is invalid, bounds are unordered outside a valid geographic
-///     seam crossing, or seam-crossing bounds lie outside their CRS frame.
+///     If Planar bounds are unordered, geographic bounds lie outside their
+///     frame, or ``ccw`` is supplied for Chart/Spherical Space.
 ///
 /// Examples
 /// --------
 /// >>> import gometry as gm
 /// >>> gm.boxes(0, 0, [1, 2], [1, 2]).to_wkt()
 /// ['POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))', 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))']
-/// >>> gm.boxes([170], [-10], [-170], [10], crs=4326)[0].bounds
+/// >>> gm.boxes([170], [-10], [-170], [10], space=gm.Space(crs=4326, model='chart'))[0].bounds
 /// (170.0, -10.0, -170.0, 10.0)
 #[pyfunction]
-#[pyo3(signature = (minx, miny, maxx, maxy, *, crs = None, ccw = true, epoch = None))]
+#[pyo3(signature = (minx, miny, maxx, maxy, *, space = None, ccw = None, tolerance = None, unit = None))]
 pub(super) fn boxes(
     py: Python<'_>,
     minx: &Bound<'_, PyAny>,
     miny: &Bound<'_, PyAny>,
     maxx: &Bound<'_, PyAny>,
     maxy: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    ccw: bool,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
+    ccw: Option<bool>,
+    tolerance: Option<&Bound<'_, PyAny>>,
+    unit: Option<&str>,
 ) -> PyResult<PyGeometryArray> {
+    validate_box_unit(unit)?;
     // A known sibling length pins a bare iterator before any other column is
     // drained, so paired infinite inputs stop at the first excess item.
     let mut expected = crate::coordinate_sequence_len_hint(minx, "minx")?;
@@ -502,20 +533,44 @@ pub(super) fn boxes(
         ],
         "minx, miny, maxx, and maxy",
     )?;
-    let frame = parse_crs_epoch(crs, epoch)?;
+    let space_value = space.map_or_else(Space::default, |space| space.value.clone());
+    let tolerance = tolerance
+        .map(|value| F64Param::parse(value, "tolerance", minx.values.len()))
+        .transpose()?;
+    if let Some(tolerance) = &tolerance {
+        tolerance.require_non_negative("tolerance")?;
+    }
     // The broadcast coordinate columns establish the exact output-row count.
     let mut rows = crate::array::StreamingShapes::with_capacity(0, minx.values.len());
-    for (((minx, miny), maxx), maxy) in minx
+    for (row, (((minx, miny), maxx), maxy)) in minx
         .values
         .iter()
         .zip(miny.values.iter())
         .zip(maxx.values.iter())
         .zip(maxy.values.iter())
+        .enumerate()
     {
-        let shape = build_box_shape(*minx, *miny, *maxx, *maxy, frame.crs_ref(), ccw)?;
+        let shape = build_box_shape(
+            *minx,
+            *miny,
+            *maxx,
+            *maxy,
+            &space_value,
+            ccw,
+            tolerance.as_ref().map(|values| values.get(row)),
+        )?;
         rows.try_push(shape)?;
     }
-    Ok(rows.finish(frame)?)
+    Ok(rows.finish(space_value)?)
+}
+
+fn validate_box_unit(unit: Option<&str>) -> PyResult<()> {
+    if unit.is_some_and(|unit| unit != "meters") {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "unit must be 'meters' or None",
+        ));
+    }
+    Ok(())
 }
 
 /// Create a ``GeometryArray`` of linestrings from coordinate rows or Linestrings.
@@ -526,11 +581,11 @@ pub(super) fn boxes(
 ///     Each member is a ``LineString`` or a raw coordinate sequence accepted
 ///     by `LineString`.
 ///
-/// crs : CRS-like, optional
-///     CRS applied to every linestring.
-///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// space : Space, optional
+///     Complete interpretation assigned to raw rows and checked against native
+///     rows. Omission infers native context or defaults raw coordinates to
+///     unreferenced planar. Native curves must already use the selected model.
+///     Coordinates are not transformed.
 ///
 /// Returns
 /// -------
@@ -544,11 +599,11 @@ pub(super) fn boxes(
 /// TypeError
 ///     If a geometry row is not a ``LineString``.
 /// CRSError
-///     If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+///     If a native input CRS cannot be resolved.
 /// CRSMismatchError
-///     If geometry rows do not share a CRS or coordinate epoch.
+///     If native rows have incompatible coordinate reference systems or epochs.
 /// GeometryError
-///     If ``epoch`` is not a finite decimal year.
+///     If native models cannot be combined in the selected Space.
 ///
 /// Examples
 /// --------
@@ -557,13 +612,14 @@ pub(super) fn boxes(
 /// >>> len(lines)
 /// 2
 #[pyfunction]
-#[pyo3(signature = (values, *, crs = None, epoch = None))]
+#[pyo3(
+    signature = (values, *, space = None)
+)]
 pub(super) fn line_strings(
     values: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
 ) -> PyResult<PyGeometryArray> {
-    build_geometry_array(values, crs, epoch, GeometryKind::LineString)
+    build_geometry_array(values, SpaceRequest::from(space), GeometryKind::LineString)
 }
 
 /// Create a ``GeometryArray`` of polygons from raw coordinates or Polygons.
@@ -574,11 +630,11 @@ pub(super) fn line_strings(
 ///     Each member is a ``Polygon``, a raw shell coordinate sequence, or
 ///     ``[shell, *holes]``.
 ///
-/// crs : CRS-like, optional
-///     CRS applied to every polygon.
-///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// space : Space, optional
+///     Complete interpretation assigned to raw rows and checked against native
+///     rows. Omission infers native context or defaults raw coordinates to
+///     unreferenced planar. Native curves must already use the selected model.
+///     Coordinates are not transformed.
 ///
 /// Returns
 /// -------
@@ -592,11 +648,11 @@ pub(super) fn line_strings(
 /// TypeError
 ///     If a geometry row is not a ``Polygon``.
 /// CRSError
-///     If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+///     If a native input CRS cannot be resolved.
 /// CRSMismatchError
-///     If geometry rows do not share a CRS or coordinate epoch.
+///     If native rows have incompatible coordinate reference systems or epochs.
 /// GeometryError
-///     If ``epoch`` is not a finite decimal year.
+///     If native models cannot be combined in the selected Space.
 ///
 /// Examples
 /// --------
@@ -605,13 +661,14 @@ pub(super) fn line_strings(
 /// >>> len(polys)
 /// 1
 #[pyfunction]
-#[pyo3(signature = (values, *, crs = None, epoch = None))]
+#[pyo3(
+    signature = (values, *, space = None)
+)]
 pub(super) fn polygons(
     values: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
 ) -> PyResult<PyGeometryArray> {
-    build_geometry_array(values, crs, epoch, GeometryKind::Polygon)
+    build_geometry_array(values, SpaceRequest::from(space), GeometryKind::Polygon)
 }
 
 /// Create a ``GeometryArray`` of multipoints from per-row inputs.
@@ -622,11 +679,11 @@ pub(super) fn polygons(
 ///     Each member is a ``MultiPoint`` or input accepted by `MultiPoint`,
 ///     including ``Point`` members and raw coordinate values.
 ///
-/// crs : CRS-like, optional
-///     CRS applied to every multipoint.
-///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// space : Space, optional
+///     Complete interpretation assigned to raw coordinates and checked against
+///     native members. Omission infers native context or defaults raw coordinates
+///     to unreferenced planar. Mixed chart/spherical native points require an
+///     explicit common Space. Coordinates are not transformed.
 ///
 /// Returns
 /// -------
@@ -641,11 +698,11 @@ pub(super) fn polygons(
 ///     If a geometry row is not a ``MultiPoint``, or a member is not a
 ///     ``Point``.
 /// CRSError
-///     If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+///     If a native input CRS cannot be resolved.
 /// CRSMismatchError
 ///     If geometry rows or multipart members do not share a CRS or epoch.
 /// GeometryError
-///     If ``epoch`` is not a finite decimal year.
+///     If native models cannot be combined in the selected Space.
 ///
 /// Examples
 /// --------
@@ -653,13 +710,14 @@ pub(super) fn polygons(
 /// >>> gm.multi_points([[(0, 0), (1, 1)]]).to_wkt()
 /// ['MULTIPOINT ((0 0), (1 1))']
 #[pyfunction]
-#[pyo3(signature = (values, *, crs = None, epoch = None))]
+#[pyo3(
+    signature = (values, *, space = None)
+)]
 pub(super) fn multi_points(
     values: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
 ) -> PyResult<PyGeometryArray> {
-    build_geometry_array(values, crs, epoch, GeometryKind::MultiPoint)
+    build_geometry_array(values, SpaceRequest::from(space), GeometryKind::MultiPoint)
 }
 
 /// Create a ``GeometryArray`` of multilinestrings from per-row inputs.
@@ -670,11 +728,11 @@ pub(super) fn multi_points(
 ///     Each member is a ``MultiLineString`` or input accepted by
 ///     `MultiLineString`, including ``LineString`` members.
 ///
-/// crs : CRS-like, optional
-///     CRS applied to every multilinestring.
-///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// space : Space, optional
+///     Complete interpretation assigned to raw coordinates and checked against
+///     native members. Omission infers native context or defaults raw coordinates
+///     to unreferenced planar. Native curves must already use the selected model.
+///     Coordinates are not transformed.
 ///
 /// Returns
 /// -------
@@ -689,11 +747,11 @@ pub(super) fn multi_points(
 ///     If a geometry row is not a ``MultiLineString``, or a member is not a
 ///     ``LineString``.
 /// CRSError
-///     If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+///     If a native input CRS cannot be resolved.
 /// CRSMismatchError
 ///     If geometry rows or multipart members do not share a CRS or epoch.
 /// GeometryError
-///     If ``epoch`` is not a finite decimal year.
+///     If native models cannot be combined in the selected Space.
 ///
 /// Examples
 /// --------
@@ -701,13 +759,18 @@ pub(super) fn multi_points(
 /// >>> gm.multi_line_strings([[[(0, 0), (1, 1)]]]).to_wkt()
 /// ['MULTILINESTRING ((0 0, 1 1))']
 #[pyfunction]
-#[pyo3(signature = (values, *, crs = None, epoch = None))]
+#[pyo3(
+    signature = (values, *, space = None)
+)]
 pub(super) fn multi_line_strings(
     values: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
 ) -> PyResult<PyGeometryArray> {
-    build_geometry_array(values, crs, epoch, GeometryKind::MultiLineString)
+    build_geometry_array(
+        values,
+        SpaceRequest::from(space),
+        GeometryKind::MultiLineString,
+    )
 }
 
 /// Create a ``GeometryArray`` of multipolygons from per-row inputs.
@@ -718,11 +781,11 @@ pub(super) fn multi_line_strings(
 ///     Each member is a ``MultiPolygon`` or input accepted by `MultiPolygon`,
 ///     including ``Polygon`` members and shell/ring coordinate shorthand.
 ///
-/// crs : CRS-like, optional
-///     CRS applied to every multipolygon.
-///
-/// epoch : numeric scalar or 0-D numeric array, optional
-///     Coordinate epoch (decimal year) for time-dependent frames.
+/// space : Space, optional
+///     Complete interpretation assigned to raw coordinates and checked against
+///     native members. Omission infers native context or defaults raw coordinates
+///     to unreferenced planar. Native curves must already use the selected model.
+///     Coordinates are not transformed.
 ///
 /// Returns
 /// -------
@@ -737,11 +800,11 @@ pub(super) fn multi_line_strings(
 ///     If a geometry row is not a ``MultiPolygon``, or a member is not a
 ///     ``Polygon``.
 /// CRSError
-///     If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+///     If a native input CRS cannot be resolved.
 /// CRSMismatchError
 ///     If geometry rows or multipart members do not share a CRS or epoch.
 /// GeometryError
-///     If ``epoch`` is not a finite decimal year.
+///     If native models cannot be combined in the selected Space.
 ///
 /// Examples
 /// --------
@@ -749,11 +812,16 @@ pub(super) fn multi_line_strings(
 /// >>> gm.multi_polygons([[[[(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]]]]).to_wkt()
 /// ['MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)))']
 #[pyfunction]
-#[pyo3(signature = (values, *, crs = None, epoch = None))]
+#[pyo3(
+    signature = (values, *, space = None)
+)]
 pub(super) fn multi_polygons(
     values: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
 ) -> PyResult<PyGeometryArray> {
-    build_geometry_array(values, crs, epoch, GeometryKind::MultiPolygon)
+    build_geometry_array(
+        values,
+        SpaceRequest::from(space),
+        GeometryKind::MultiPolygon,
+    )
 }

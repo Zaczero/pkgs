@@ -1,45 +1,39 @@
 use std::cmp::Ordering;
 
-use super::super::exact_delaunay::MeshCoordinates as _;
 use super::*;
-use crate::error::{ErrorKind, Result};
-use crate::geographic::GeographicFrame;
+use crate::error::ErrorKind;
+use crate::geometry::open_xy_cycle_magnitude;
 use crate::geometry::tessellation::test_support::points;
-use crate::geometry::{GeometryErrorKind, open_xy_cycle_magnitude};
 include!("tests/support.rs");
 
 #[test]
-fn retained_cdt_refinement_uses_exact_sites_after_chart_rounding() {
-    let frame = GeographicFrame::crs84();
-    let next = 0.2_f64.next_up();
-    let source_points = [
-        Point::new_raw_xy(0.2, 0.0),
-        Point::new_raw_xy(next, 0.0),
-        Point::new_raw_xy(0.2, 1.0),
-    ];
-    let sites = source_points
-        .iter()
-        .enumerate()
-        .map(|(ordinal, &point)| {
-            ChartPointSite::from_lifted_source(frame, point, ordinal, 1).unwrap()
-        })
-        .collect::<Vec<_>>();
-    let coordinates = CdtCoordinates::retained(frame, &sites, &sites).unwrap();
+fn known_open_constraints_recover_without_ring_parity() {
+    let points = points(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (1.0, 1.0)]);
+    let mut plan = prepare_known_constraint_plan(&points, &[[0, 4], [4, 2], [1, 4], [4, 3]])
+        .unwrap()
+        .expect("the noded open constraints have an areal Delaunay mesh");
 
-    assert_eq!(
-        coordinates.site_xy(0).x,
-        coordinates.site_xy(1).x,
-        "adjacent retained chart X values have one rounded proposal"
-    );
-    let triangle = [0, 1, 2];
-    let queries = triangle.map(|site| coordinates.site_query(site));
-    assert_eq!(coordinates.orient(queries).unwrap(), ExactSign::Positive);
+    assert_eq!(plan.faces.len(), 4);
+    assert_eq!(plan.source_constraints.len(), 4);
     assert!(
-        coordinates
-            .triangle_exceeds_area(triangle, 1.0e-18)
-            .unwrap()
+        plan.faces
+            .iter()
+            .all(|face| face.iter().all(|&site| site < 5))
     );
-    assert!(coordinates.circumcenter(triangle).unwrap().is_some());
+    plan.validate_certificate().unwrap();
+    assert!(
+        plan.face_uses
+            .iter()
+            .flat_map(|face| &face.sides)
+            .filter(|side| side.boundary.is_some())
+            .all(|side| side.twin_selected)
+    );
+    let _ = plan.faces.pop().unwrap();
+    drop(plan.face_uses.pop().unwrap());
+    assert!(
+        plan.validate_certificate().is_err(),
+        "discarding a selected incident face must not retain a valid constraint certificate"
+    );
 }
 
 #[test]
@@ -264,50 +258,80 @@ fn refinement_meets_an_area_target_and_needs_no_budget_when_already_complete() {
 }
 
 #[rstest::rstest]
-#[case::no_insertions(0, 1, 4)]
-#[case::three_insertions(3, 4, 7)]
-fn refinement_budget_refusal_counts_the_next_required_generated_vertex(
-    #[case] limit: usize,
-    #[case] required: usize,
-    #[case] final_vertices: usize,
-) {
+#[case::no_insertions(0)]
+#[case::one_allowed_insertion(1)]
+#[case::impossible_target_with_three_allowed_insertions(3)]
+fn refinement_budget_retains_complete_mesh(#[case] limit: usize) {
     let mut pts = points(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]);
     let edges = [[0, 1], [1, 2], [2, 3], [3, 0]];
     let mut mesh = ConstrainedMesh::build(&pts, &edges).unwrap();
-    let error = mesh.refine(&mut pts, None, Some(0.5), limit).unwrap_err();
-    assert!(matches!(
-        error.kind(),
-        ErrorKind::Geometry(GeometryErrorKind::GeneratedOutputTooLarge {
-            operation: "triangulate",
-            parameter: "max_area",
-            produced,
-            limit: reported_limit,
-        }) if *produced == required && *reported_limit == limit
-    ));
-    assert_eq!(pts.len(), final_vertices);
+    let initial_sites = pts.len();
+    // Even three interior insertions could give only eight triangles, far
+    // fewer than the 800 needed at this area target.
+    mesh.refine(&mut pts, None, Some(0.5), limit).unwrap();
+    let added = pts.len().checked_sub(initial_sites).unwrap();
+    assert!((usize::from(limit > 0)..=limit).contains(&added));
+    let (area, largest) = mesh
+        .mesh
+        .face_ids()
+        .zip(mesh.inside_faces())
+        .filter(|&(face, inside)| inside && mesh.mesh.alive(face))
+        .map(|(face, _)| {
+            let [a, b, c] = mesh.mesh.triangle(face);
+            open_xy_cycle_magnitude(&[pts[a].xy(), pts[b].xy(), pts[c].xy()]).get()
+        })
+        .fold((0.0, 0.0_f64), |(total, largest), area| {
+            (total + area, largest.max(area))
+        });
+    assert!((area - 400.0).abs() < 1.0e-9);
+    if limit > 0 {
+        // A useful insertion must improve on the two initial area-200 faces.
+        assert!(largest < 200.0);
+    }
 }
 
 #[rstest::rstest]
-#[case::angle_only(None, "min_angle")]
-#[case::both_constraints(Some(0.5), "min_angle/max_area")]
-fn refinement_budget_refusal_names_the_active_quality_constraints(
-    #[case] max_area: Option<f64>,
-    #[case] parameter: &str,
-) {
+#[case::angle_only(None)]
+#[case::both_constraints(Some(0.5))]
+fn refinement_budget_preserves_an_existing_mesh(#[case] max_area: Option<f64>) {
     let mut pts = points(&[(0.0, 0.0), (20.0, 0.0), (20.0, 0.25), (0.125, 0.0625)]);
     let edges = [[0, 1], [1, 2], [2, 3], [3, 0]];
     let mut mesh = ConstrainedMesh::build(&pts, &edges).unwrap();
-    let error = mesh.refine(&mut pts, Some(25.0), max_area, 0).unwrap_err();
-    assert!(matches!(
-        error.kind(),
-        ErrorKind::Geometry(GeometryErrorKind::GeneratedOutputTooLarge {
-            operation: "triangulate",
-            parameter: reported_parameter,
-            produced: 1,
-            limit: 0,
-        }) if *reported_parameter == parameter
-    ));
+    mesh.refine(&mut pts, Some(25.0), max_area, 0).unwrap();
     assert_eq!(pts.len(), 4);
+    assert!(mesh.inside_faces().iter().any(|inside| *inside));
+}
+
+#[test]
+fn fixed_acute_corner_does_not_drive_unbounded_angle_refinement() {
+    let mut pts = points(&[(0.0, 0.0), (10.0, 0.0), (0.1, 1.0)]);
+    let mut mesh = ConstrainedMesh::build(&pts, &[[0, 1], [1, 2], [2, 0]]).unwrap();
+    mesh.refine(&mut pts, Some(30.0), None, 1_000).unwrap();
+    assert_eq!(pts.len(), 3);
+    assert_eq!(
+        mesh.inside_faces().iter().filter(|inside| **inside).count(),
+        1
+    );
+}
+
+#[test]
+fn an_over_budget_area_target_has_one_useful_finite_frontier() {
+    let mut pts = points(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]);
+    let mut mesh = ConstrainedMesh::build(&pts, &[[0, 1], [1, 2], [2, 3], [3, 0]]).unwrap();
+    let _ = take_refinement_work_counters();
+    mesh.refine(&mut pts, None, Some(1.0e-100), 16).unwrap();
+    let work = take_refinement_work_counters();
+    assert!(
+        pts.len() > 4,
+        "area work is not suppressed by count infeasibility"
+    );
+    assert!(work.quality_checks > 0);
+    assert!(
+        work.quality_checks <= 16,
+        "an impossible target does not recursively replenish its frontier"
+    );
+    let plan = mesh.finish_plan(pts, true).unwrap();
+    plan.validate_certificate().unwrap();
 }
 
 #[test]
@@ -315,10 +339,6 @@ fn refinement_keeps_construction_recipes_and_exact_boundary_roots() {
     let mut points = points(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]);
     let edges: Vec<[usize; 2]> = (0..4).map(|index| [index, (index + 1) % 4]).collect();
     let mut mesh = ConstrainedMesh::build(&points, &edges).unwrap();
-    let refinement = super::super::CdtRefinement::On {
-        min_angle: None,
-        max_area: Some(crate::Positive::try_new("max_area", 25.0).unwrap()),
-    };
     mesh.refine(&mut points, None, Some(25.0), 10_000).unwrap();
 
     assert!(mesh.provenance.iter().any(|origin| {
@@ -337,7 +357,7 @@ fn refinement_keeps_construction_recipes_and_exact_boundary_roots() {
             .is_ok_and(std::cmp::Ordering::is_eq)
     }));
 
-    let plan = mesh.finish_plan(points, refinement, true).unwrap();
+    let plan = mesh.finish_plan(points, true).unwrap();
     assert!(
         plan.provenance
             .iter()
@@ -358,27 +378,13 @@ fn refinement_keeps_construction_recipes_and_exact_boundary_roots() {
 
 #[test]
 fn constraint_recovery_composes_exact_root_parameters_through_a_site() {
-    let frame = GeographicFrame::crs84();
     let points = points(&[
         (170.0, 0.0),
-        (-170.0, 0.0),
+        (190.0, 0.0),
         (177.0, 0.0),
         (190.0, 4.0),
         (170.0, 4.0),
     ]);
-    let chart_sites = points
-        .iter()
-        .enumerate()
-        .map(|(ordinal, &point)| {
-            ChartPointSite::from_lifted_source(
-                frame,
-                point,
-                ordinal,
-                i64::from(matches!(ordinal, 1 | 3)),
-            )
-        })
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
     let start = *points.first().expect("fixture has its first source site");
     let end = *points.get(1).expect("fixture has its second source site");
     let source = SourceConstraint {
@@ -393,15 +399,14 @@ fn constraint_recovery_composes_exact_root_parameters_through_a_site() {
     };
     let sources = [source];
     let source_rings = [SourceRingStart::new(0, RingOwner::new(0, 0))];
-    let source_locations = chart_sites.iter().copied().take(2).collect::<Vec<_>>();
-    let coordinates = CdtCoordinates::retained(frame, &chart_sites, &source_locations).unwrap();
+    let coordinates = CdtCoordinates::raw(&points, &points[..2]);
     let mut mesh =
         ConstrainedMesh::build_with_sources(&points, &sources, source_rings.to_vec(), coordinates)
             .unwrap()
             .expect("the five source sites have a non-collinear mesh");
     let pieces = mesh
         .constraint_pieces
-        .take_ordered(&sources, &[], &source_rings, &mesh.coordinates)
+        .take_ordered(&sources, Some(&source_rings), &mesh.coordinates)
         .unwrap();
     let third = exact::ExactRational::new(
         exact::ExactDyadic::from_f64(7.0),
@@ -456,23 +461,16 @@ fn refinement_initializes_global_state_once() {
 }
 
 #[test]
-fn rounded_source_midpoint_is_rejected_before_mesh_mutation() {
+fn rounded_source_midpoint_stalls_without_losing_the_mesh() {
     let next = 1.0_f64.next_up();
     let mut pts = points(&[(1.0, 0.0), (next, 1.0), (1.0, 0.5)]);
     let before = pts.clone();
     let edges = vec![[0, 1], [1, 2], [2, 0]];
     let mut mesh = ConstrainedMesh::build(&pts, &edges).expect("non-collinear source");
-    let error = mesh
-        .refine(&mut pts, None, Some(1.0e-30), 32)
-        .expect_err("the rounded midpoint collides with an existing source vertex");
-    assert!(matches!(
-        error.kind(),
-        ErrorKind::Geometry(GeometryErrorKind::UnrepresentableOutput {
-            operation: "triangulate",
-            ..
-        })
-    ));
-    assert_eq!(pts, before, "rejected source split does not append a site");
+    mesh.refine(&mut pts, None, Some(1.0e-30), 32)
+        .expect("an unrepresentable split retains the existing mesh");
+    assert_eq!(pts, before, "a stalled split does not append a site");
+    assert!(mesh.inside_faces().iter().any(|inside| *inside));
 }
 
 #[test]

@@ -246,6 +246,23 @@ pub(super) fn certified_vector_latitude(point: Vec3Bound) -> Option<Bound> {
     if horizontal.contains_zero() {
         return None;
     }
+    if point.z.is_exact_zero() {
+        return Bound::exact(0.0);
+    }
+    if point.z.contains_zero() {
+        // Latitude increases with z for every strictly positive horizontal
+        // radius. Enclose the two endpoint families independently so a ray
+        // window crossing the equator does not require a strict z sign.
+        let lower = certified_vector_latitude(Vec3Bound {
+            z: Bound::exact(point.z.lo)?,
+            ..point
+        })?;
+        let upper = certified_vector_latitude(Vec3Bound {
+            z: Bound::exact(point.z.hi)?,
+            ..point
+        })?;
+        return Bound::new(lower.lo, upper.hi);
+    }
     let h = horizontal.lo.certified_midpoint(horizontal.hi)?;
     let z = point.z.lo.certified_midpoint(point.z.hi)?;
     let proposal = z.atan2(h);

@@ -190,6 +190,14 @@ fn assert_target_cap_certificate(target: Resolution, north: u64, south: u64) {
             panic!("target {target:?}, depth {depth:?} needs a sub-hemisphere cap")
         });
         assert!(radius.hi < HALF_PI_LO);
+        assert!(
+            radius
+                .add_nonnegative(cap.published_area_allowance)
+                .unwrap()
+                .hi
+                < HALF_PI_LO,
+            "target {target:?}, depth {depth:?} must enclose published cell regions locally"
+        );
     }
     for (owner, northern) in [(north, true), (south, false)] {
         let owner = h3o::CellIndex::try_from(owner).unwrap();

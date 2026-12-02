@@ -157,19 +157,22 @@ fn chart_perimeter_cancels_partial_periodic_seam_overlaps() {
 #[case::negative_longitude_179_0(-179.0)]
 #[case::longitude_180_0(180.0)]
 #[case::negative_longitude_180_0(-180.0)]
-fn stepped_and_hop_polar_closures_measure_one_parallel(#[case] longitude: f64) {
+fn noded_polar_boundaries_measure_one_parallel(#[case] longitude: f64) {
     let metric = metric();
     let expected = analytic_parallel_circumference(&metric, 60.0);
 
-    for hop in [false, true] {
-        let shape = Shape::Polygon(Polygon::new(
-            ring(&north_closure(longitude, 60.0, hop)),
-            Vec::new(),
-        ));
+    for noded in [false, true] {
+        let mut points = (0..=4)
+            .map(|index| (longitude + 90.0 * f64::from(index), 60.0))
+            .collect::<Vec<_>>();
+        if noded {
+            points.insert(1, (longitude + 45.0, 60.0));
+        }
+        let shape = Shape::Polygon(Polygon::new(ring(&points), Vec::new()));
         let actual = perimeter(&metric, &shape, metric.frame);
         assert!(
             (actual - expected).abs() <= 1.0e-8 * expected,
-            "longitude={longitude}, hop={hop}: {actual:.12} != {expected:.12}"
+            "longitude={longitude}, noded={noded}: {actual:.12} != {expected:.12}"
         );
     }
 }
@@ -267,7 +270,7 @@ fn fractional_collinear_cut_node_keeps_polar_closure_perimeter() {
     );
 }
 #[test]
-fn world_bands_and_explicit_period_cap_keep_their_parallel_boundaries() {
+fn world_bands_and_polar_cap_keep_their_parallel_boundaries() {
     let metric = metric();
     let one_parallel = analytic_parallel_circumference(&metric, 60.0);
     for longitude in [0.0, 40.0, -180.0] {
@@ -284,23 +287,40 @@ fn world_bands_and_explicit_period_cap_keep_their_parallel_boundaries() {
     }
 
     let cap = Shape::Polygon(Polygon::new(
-        ring(&[(0.0, 60.0), (360.0, 60.0), (360.0, 90.0), (0.0, 90.0)]),
+        ring(&[
+            (0.0, 60.0),
+            (90.0, 60.0),
+            (180.0, 60.0),
+            (270.0, 60.0),
+            (360.0, 60.0),
+        ]),
         Vec::new(),
     ));
     let cap_length = perimeter(&metric, &cap, metric.frame);
     assert!(
         (cap_length - one_parallel).abs() <= 1.0e-8 * one_parallel,
-        "explicit-period cap={cap_length:.12}, expected={one_parallel:.12}"
+        "polar cap={cap_length:.12}, expected={one_parallel:.12}"
     );
 
     let shifted_band = Shape::Polygon(Polygon::new(
-        ring(&[(40.0, -60.0), (400.0, -60.0), (400.0, 60.0), (40.0, 60.0)]),
+        ring(&[
+            (40.0, -60.0),
+            (130.0, -60.0),
+            (220.0, -60.0),
+            (310.0, -60.0),
+            (400.0, -60.0),
+            (400.0, 60.0),
+            (310.0, 60.0),
+            (220.0, 60.0),
+            (130.0, 60.0),
+            (40.0, 60.0),
+        ]),
         Vec::new(),
     ));
     let shifted_length = perimeter(&metric, &shifted_band, metric.frame);
     assert!(
         (shifted_length - 2.0 * one_parallel).abs() <= 1.0e-8 * one_parallel,
-        "explicit-period band={shifted_length:.12}, expected={:.12}",
+        "shifted band={shifted_length:.12}, expected={:.12}",
         2.0 * one_parallel
     );
 }
@@ -314,8 +334,6 @@ fn split_north_cap_at_eighty_degrees_has_the_analytic_parallel_perimeter() {
             (0.0, 80.0),
             (90.0, 80.0),
             (180.0, 80.0),
-            (180.0, 90.0),
-            (-180.0, 90.0),
         ]),
         Vec::new(),
     ));
@@ -333,6 +351,9 @@ fn split_north_cap_at_eighty_degrees_has_the_analytic_parallel_perimeter() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn public_scalar_length_uses_the_polar_chart_cut_perimeter() {
+    use crate::crs::frame::Frame;
+    use crate::geometry::space::{DirectedRegionAdmission, GeometryModel};
+
     crate::test_support::initialize_python();
     let metric = metric();
     let cap = Polygon::new(
@@ -342,12 +363,15 @@ fn public_scalar_length_uses_the_polar_chart_cut_perimeter() {
             (0.0, 80.0),
             (90.0, 80.0),
             (180.0, 80.0),
-            (180.0, 90.0),
-            (-180.0, 90.0),
         ]),
         Vec::new(),
     );
-    let geometry = crate::PyGeometry::wgs84(Shape::Polygon(cap));
+    let source = Shape::Polygon(cap);
+    let source = DirectedRegionAdmission::default()
+        .admit(&source)
+        .expect("planar fixture requires directed region admission");
+    let space = crate::Space::new(Frame::Crs("EPSG:4326".into()), GeometryModel::Chart).unwrap();
+    let geometry = crate::PyGeometry::with_frame(source, space);
     let actual = pyo3::Python::attach(|py| crate::length_natural_scalar(py, &geometry)).unwrap();
     let expected = analytic_parallel_circumference(&metric, 80.0);
     assert!(
@@ -383,9 +407,14 @@ fn seam_split_and_mixed_orientation_keep_only_the_exterior_boundary(#[case] reve
     };
     let east = box_polygon(170.0, -10.0, 180.0, 10.0);
     let east_ring = if reverse_east {
-        east.shell.reversed().unwrap()
+        east.shell()
+            .expect("fixture polygon has a stored shell")
+            .reversed()
+            .unwrap()
     } else {
-        east.shell
+        east.shell()
+            .expect("fixture polygon has a stored shell")
+            .clone()
     };
     let east_member = Polygon::new(east_ring, Vec::new());
     let shape = multi_polygon(vec![east_member, box_polygon(-180.0, -10.0, -170.0, 10.0)]);
@@ -525,7 +554,19 @@ fn selected_grad_period_cancels_retraced_edges_within_a_ring() {
     let frame = GeographicFrame::try_new(factor, factor, 0.0).unwrap();
     let metric = metric_with_flattening_and_frame(1.0 / 298.257_223_563, frame);
     let shape = Shape::Polygon(Polygon::new(
-        ring(&[(40.0, 10.0), (50.0, 20.0), (450.0, 20.0), (440.0, 10.0)]),
+        ring(&[
+            (40.0, 10.0),
+            (50.0, 20.0),
+            (150.0, 20.0),
+            (250.0, 20.0),
+            (350.0, 20.0),
+            (450.0, 20.0),
+            (440.0, 10.0),
+            (340.0, 10.0),
+            (240.0, 10.0),
+            (140.0, 10.0),
+            (40.0, 10.0),
+        ]),
         Vec::new(),
     ));
     let actual = perimeter(&metric, &shape, frame);

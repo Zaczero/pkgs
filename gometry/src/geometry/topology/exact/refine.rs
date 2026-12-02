@@ -2,19 +2,16 @@ use std::cmp::Ordering;
 
 use super::events::{ContactPoint, exact_piece_contacts, insert_cut_event};
 use super::{
-    CutEvent, ExactChartPiece, ExactChartPoint, ExactGeographicChartInventory, ExactQuotientKey,
-    FallibleAvl, parameter_on_exact_segment, point_on_exact_segment, quotient_key,
-    source_chart_point,
+    ChartNoder, ChartNodingSource, CutEvent, ExactChartPiece, ExactChartPoint, ExactQuotientKey,
+    FallibleAvl, NodingGrowth, parameter_on_exact_segment, point_on_exact_segment, quotient_key,
 };
 use crate::error::{ResourceError, Result};
 use crate::geometry::segments::ordering::try_sort_by_with_work;
 use crate::geometry::tessellation::exact::ExactRational;
-use crate::geometry::{
-    Bounds, ExpansionBudget, GeometryErrorKind, Segment, for_each_overlapping_bounds_cross_pair,
-};
+use crate::geometry::{Bounds, GeometryErrorKind, Segment, for_each_overlapping_bounds_cross_pair};
 use crate::work::Work;
 
-impl ExactGeographicChartInventory {
+impl<S: ChartNodingSource> ChartNoder<'_, S> {
     /// Noding is planar inside each chart strip; only pieces incident to
     /// opposite seam lifts can acquire new contacts after quotienting.
     #[expect(
@@ -27,7 +24,7 @@ impl ExactGeographicChartInventory {
         constructed_nodes: &mut FallibleAvl<ExactQuotientKey>,
         compare_cuts: &mut impl FnMut(&CutEvent, &CutEvent, &mut W) -> Result<Ordering>,
         compare_keys: &mut impl FnMut(&ExactQuotientKey, &ExactQuotientKey, &mut W) -> Result<Ordering>,
-        budget: &mut ExpansionBudget,
+        budget: &mut impl NodingGrowth,
         work: &mut W,
     ) -> Result<()> {
         let axis = self.frame.longitude();
@@ -149,24 +146,34 @@ impl ExactGeographicChartInventory {
         proxyable: &[bool],
         work: &mut W,
     ) -> Result<()> {
-        if self.points.is_empty() || self.pieces.is_empty() {
+        if self.source.point_count() == 0 || self.pieces.is_empty() {
             return Ok(());
         }
         let axis = self.frame.longitude();
         let half = ExactRational::from_f64(axis.half_period());
         let negative_half = ExactRational::from_f64(-axis.half_period());
         let point_capacity = self
-            .points
-            .len()
+            .source
+            .point_count()
             .checked_mul(2)
             .ok_or(ResourceError::SizeOverflow)?;
         work.charge_into_error(
             u64::try_from(point_capacity).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
+        let [south, north] = [
+            crate::geographic::ChartPole::South,
+            crate::geographic::ChartPole::North,
+        ]
+        .map(|pole| ExactRational::from_f64(self.frame.chart_pole_latitude(pole)));
         let mut point_coordinates = Vec::with_capacity(point_capacity);
-        for source in &self.points {
+        for source in 0..self.source.point_count() {
             work.charge_into_error(1)?;
-            let point = source_chart_point(self.frame, source.point);
+            let point = self.source.point(source);
+            // Pole points get their own port at the common quotient node.
+            // Their longitude does not subdivide an encoding-only gauge.
+            if point.y.try_eq_with_work(&south, work)? || point.y.try_eq_with_work(&north, work)? {
+                continue;
+            }
             if point.x.try_cmp(&half)?.is_eq() || point.x.try_cmp(&negative_half)?.is_eq() {
                 work.charge_into_error(2)?;
                 let y = point.y;
@@ -234,45 +241,23 @@ impl ExactGeographicChartInventory {
             ));
         }
         if !piece_bounds.is_empty() && !point_bounds.is_empty() {
-            let mut failure = None;
-            let candidates = for_each_overlapping_bounds_cross_pair(
-                &piece_bounds,
-                &point_bounds,
-                |piece_index, point_index| {
-                    if let Err(error) = work.charge_into_error(1) {
-                        failure = Some(error);
-                        return std::ops::ControlFlow::Break(());
-                    }
-                    let Some(&piece_id) = proxy_piece_ids.get(piece_index) else {
-                        failure = Some(
-                            GeometryErrorKind::Invalid(
-                                "Q point sweep has an unknown chart piece".into(),
-                            )
-                            .into(),
-                        );
-                        return std::ops::ControlFlow::Break(());
-                    };
-                    let Some(point) = proxy_points.get(point_index) else {
-                        failure = Some(
-                            GeometryErrorKind::Invalid(
-                                "Q point sweep has an unknown source point".into(),
-                            )
-                            .into(),
-                        );
-                        return std::ops::ControlFlow::Break(());
-                    };
-                    match self.refine_piece_point(piece_id, point, cuts, compare_cuts, work) {
-                        Ok(()) => std::ops::ControlFlow::Continue(()),
-                        Err(error) => {
-                            failure = Some(error);
-                            std::ops::ControlFlow::Break(())
-                        },
-                    }
-                },
-            )?;
-            if candidates.is_break() {
-                return Err(failure.expect("a failed exact point contact stores its error"));
-            }
+            let std::ops::ControlFlow::Continue(()) =
+                crate::geometry::for_each_overlapping_bounds_cross_pair_with_work(
+                    &piece_bounds,
+                    &point_bounds,
+                    work,
+                    |piece_index, point_index, work| {
+                        work.charge_into_error(1)?;
+                        #[expect(
+                            clippy::indexing_slicing,
+                            reason = "cross sweep emits ordinals of the bounds arrays built alongside these proxy columns"
+                        )]
+                        let (piece, point) =
+                            (proxy_piece_ids[piece_index], &proxy_points[point_index]);
+                        self.refine_piece_point(piece, point, cuts, compare_cuts, work)?;
+                        Ok(std::ops::ControlFlow::<!>::Continue(()))
+                    },
+                )?;
         }
         for point in &unproxyable_points {
             for piece_index in 0..self.pieces.len() {
@@ -323,7 +308,7 @@ impl ExactGeographicChartInventory {
         constructed_nodes: &mut FallibleAvl<ExactQuotientKey>,
         compare_cuts: &mut impl FnMut(&CutEvent, &CutEvent, &mut W) -> Result<Ordering>,
         compare_keys: &mut impl FnMut(&ExactQuotientKey, &ExactQuotientKey, &mut W) -> Result<Ordering>,
-        budget: &mut ExpansionBudget,
+        budget: &mut impl NodingGrowth,
         work: &mut W,
     ) -> Result<()> {
         let [left, right] = pair;
@@ -339,7 +324,7 @@ impl ExactGeographicChartInventory {
                 ContactPoint::Constructed(point) => {
                     let key = quotient_key(self.frame, &point)?;
                     if constructed_nodes.insert_with_work(key, work, compare_keys)? {
-                        budget.add(1)?;
+                        budget.charge_generated(1)?;
                     }
                     point
                 },

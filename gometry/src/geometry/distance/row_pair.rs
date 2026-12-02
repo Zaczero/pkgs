@@ -146,7 +146,8 @@ impl<'a> Boundary<'a> {
                 | Shape::LineString(_)
                 | Shape::MultiLineString(_)
                 | Shape::MultiPolygon(_)
-                | Shape::GeometryCollection(_) => return false,
+                | Shape::GeometryCollection(_)
+                | crate::geometry::Shape::Extended(_) => return false,
             },
             ShapeRow::Point(_) | ShapeRow::Packed(PackedRow::Points { .. }) => unreachable!(),
         }

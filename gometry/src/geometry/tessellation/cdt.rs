@@ -5,7 +5,7 @@
 //! segment crosses until none remain, every crossing decided by exact
 //! `orient2d`; once present it is never flipped again, and a cavity search
 //! never crosses it, so later insertions keep it. Faces inside the polygon
-//! are found by the same parity flood the old engine used: from the hull
+//! are found by a parity flood from the hull
 //! inwards, crossing a constraint toggles inside and outside. Refinement is
 //! Ruppert's: a retained face that misses the angle or area target has its
 //! circumcenter inserted, unless that center encroaches a constraint's
@@ -13,26 +13,27 @@
 //! instead. A constrained split evaluates the original source segment at an
 //! exact parameter and certifies the nearest binary64 point within half an ulp
 //! per axis. A center outside binary64 uses the explicit longest-edge midpoint
-//! construction; resource and invariant failures remain errors. The vertex
-//! budget bounds the loop, and a mesh the budget could not finish is rejected
-//! rather than returned as if it met the request.
+//! construction; resource and invariant failures remain errors. Refinement
+//! retains the complete mesh when its optional work budget is exhausted.
 
 use rstar::{AABB, RTree};
 
 use super::super::RingOwner;
+use super::exact_delaunay;
 use super::exact_delaunay::{FaceId, Located, Mesh};
-use super::{CdtRefinement, exact_delaunay};
 use crate::collections::HashMap;
-use crate::geographic::ChartPointSite;
+use crate::error::Result;
 use crate::geometry::numerics::product::ExactSign;
-use crate::geometry::publication::DirectedChartRestrictionUse;
 use crate::geometry::tessellation::exact;
-use crate::geometry::{Point, XY};
+use crate::geometry::{GeometryErrorKind, Point, XY};
 
 #[path = "cdt/coordinates.rs"]
 mod coordinates;
 #[path = "cdt/mesh.rs"]
 mod mesh;
+#[path = "cdt/metric_region.rs"]
+mod metric_region;
+pub(in crate::geometry::tessellation) use metric_region::prepare_planar_metric_region;
 #[path = "cdt/plan.rs"]
 mod plan;
 #[path = "cdt/refinement.rs"]
@@ -45,13 +46,6 @@ pub(super) enum CdtQuery {
     Point(XY),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CdtPointLocation {
-    Outside,
-    Boundary,
-    Inside,
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(in crate::geometry::tessellation) struct CdtKey([exact::ExactDyadic; 2]);
 
@@ -59,20 +53,12 @@ pub(in crate::geometry::tessellation) struct CdtKey([exact::ExactDyadic; 2]);
 struct CdtPosition {
     exact: [exact::ExactDyadic; 2],
     proposal: XY,
-    retained: Option<ChartPointSite>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CdtCoordinateModel {
-    Raw,
-    Retained,
-}
-
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct CdtCoordinates {
     sites: Vec<CdtPosition>,
     source_occurrences: Vec<CdtPosition>,
-    model: CdtCoordinateModel,
 }
 
 #[cfg(test)]
@@ -159,26 +145,6 @@ pub(crate) struct SourcePiece {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RestrictionConstraint {
-    pub(crate) id: usize,
-    pub(crate) owner: RingOwner,
-    pub(crate) start_site: usize,
-    pub(crate) end_site: usize,
-    pub(crate) use_: DirectedChartRestrictionUse,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct RestrictionPiece {
-    pub(crate) restriction: usize,
-    pub(crate) owner: RingOwner,
-    pub(crate) start_site: usize,
-    pub(crate) end_site: usize,
-    pub(crate) start: exact::ExactRational,
-    pub(crate) end: exact::ExactRational,
-    pub(crate) use_: DirectedChartRestrictionUse,
-}
-
-#[derive(Clone, Debug)]
 struct ConstraintPiece {
     constraint: usize,
     start_site: usize,
@@ -197,12 +163,10 @@ struct CertifiedBoundarySplit {
     half_ulp: [exact::ExactDyadic; 2],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum NodeProvenance {
     /// A vertex in the source point slice supplied to the mesh builder.
     SourceSite,
-    /// A producer-generated cut or pole vertex with no source record.
-    ChartRestrictionSite,
     ConstraintSplit {
         certificate: usize,
     },
@@ -216,24 +180,12 @@ pub(crate) enum NodeProvenance {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RefinementConstruction {
     Circumcenter,
+    /// Rounded affine barycenter of the recorded literal parent triangle.
+    Centroid,
+    /// Selected physical metric's circumcenter, lifted into the literal chart.
+    MetricCircumcenter,
     EdgeMidpoint([usize; 2]),
     LongestEdgeMidpoint([usize; 2]),
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CdtSourceUse {
-    pub(crate) source: usize,
-    pub(crate) owner: RingOwner,
-    pub(crate) start: exact::ExactRational,
-    pub(crate) end: exact::ExactRational,
-    pub(crate) forward: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum CdtSideBoundaryUse {
-    Source(usize),
-    /// Index into the plan's directed chart-restriction piece table.
-    Restriction(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -243,7 +195,8 @@ pub(crate) struct CdtSideUse {
     pub(crate) end_site: usize,
     pub(crate) twin: Option<usize>,
     pub(crate) twin_selected: bool,
-    pub(crate) boundary: Option<CdtSideBoundaryUse>,
+    /// Source-piece index, absent on an unconstrained interior side.
+    pub(crate) boundary: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -256,7 +209,7 @@ pub(crate) struct CdtFaceUse {
 
 /// One constrained mesh and its checked publication inputs.
 ///
-/// Selected faces, authored source intervals, chart-restriction uses, and
+/// Selected faces, authored source intervals and
 /// generated-node provenance stay together so publishers cannot reconstruct a
 /// different mesh result from exported points.
 #[derive(Debug)]
@@ -264,18 +217,24 @@ pub(crate) struct ConstrainedMeshPlan {
     pub(crate) vertices: Vec<Point>,
     pub(crate) faces: Vec<[usize; 3]>,
     pub(crate) face_uses: Vec<CdtFaceUse>,
+    /// Whether constraints bound the selected region or may lie inside its hull.
+    constraint_coverage: ConstraintCoverage,
     coordinates: CdtCoordinates,
     face_slot_count: usize,
     pub(crate) provenance: Vec<NodeProvenance>,
     pub(crate) source_constraints: Vec<SourceConstraint>,
-    pub(crate) source_uses: Vec<CdtSourceUse>,
-    pub(crate) restrictions: Vec<RestrictionConstraint>,
-    source_rings: Vec<SourceRingStart>,
     pub(crate) constraint_pieces: Vec<SourcePiece>,
-    pub(crate) restriction_pieces: Vec<RestrictionPiece>,
     split_certificates: Vec<CertifiedBoundarySplit>,
-    pub(crate) refinement: super::CdtRefinement,
     pub(crate) force_xy: bool,
+}
+
+/// The selected face domain determines how authored constraints are covered.
+#[derive(Clone, Copy, Debug)]
+enum ConstraintCoverage {
+    /// Each source boundary has exactly one selected incident face.
+    RegionBoundary,
+    /// An embedded constraint retains both selected incident faces.
+    Embedded,
 }
 
 struct PreparedSplit {
@@ -290,6 +249,7 @@ struct PreparedConstraintSplit {
     certificate: CertifiedBoundarySplit,
 }
 
+#[derive(Clone)]
 struct PieceNode {
     piece: Option<ConstraintPiece>,
     next: Option<usize>,
@@ -302,22 +262,59 @@ enum PieceCursor {
 
 // Constraint IDs own the first slots. A split replaces its existing slot so
 // predecessors remain valid when the edge-index key changes.
+#[derive(Clone)]
 struct ConstraintPieces {
     edges: HashMap<(usize, usize), usize>,
     nodes: Vec<PieceNode>,
 }
 
 /// The mesh with its constraint flags, one per halfedge slot.
+#[derive(Clone)]
 pub(super) struct ConstrainedMesh {
     pub(super) mesh: Mesh,
     pub(super) constrained: Vec<bool>,
     coordinates: CdtCoordinates,
     source_constraints: Vec<SourceConstraint>,
-    restrictions: Vec<RestrictionConstraint>,
-    source_rings: Vec<SourceRingStart>,
+    source_rings: Option<Vec<SourceRingStart>>,
     constraint_pieces: ConstraintPieces,
     provenance: Vec<NodeProvenance>,
     split_certificates: Vec<CertifiedBoundarySplit>,
+}
+
+/// Build a triangle mesh over canonical source sites and recover their known,
+/// already-noded open spans without ring parity or source-shape staging.
+///
+/// The caller retains the mapping from each edge ordinal to original source
+/// roots and parameters. This plan's constraint IDs are only local span IDs.
+pub(crate) fn prepare_known_constraint_plan(
+    points: &[Point],
+    edges: &[[usize; 2]],
+) -> Result<Option<ConstrainedMeshPlan>> {
+    let mut sources = Vec::with_capacity(edges.len());
+    for (id, &[start_site, end_site]) in edges.iter().enumerate() {
+        let start = *points.get(start_site).ok_or_else(|| {
+            GeometryErrorKind::Invalid("known constraint start site is absent".into())
+        })?;
+        let end = *points.get(end_site).ok_or_else(|| {
+            GeometryErrorKind::Invalid("known constraint end site is absent".into())
+        })?;
+        sources.push(SourceConstraint {
+            id,
+            source_root: id,
+            start,
+            end,
+            start_site,
+            end_site,
+            start_occurrence: start_site,
+            end_occurrence: end_site,
+        });
+    }
+    let coordinates = CdtCoordinates::raw(points, points);
+    let Some(mesh) = ConstrainedMesh::build_with_known_constraints(points, &sources, coordinates)?
+    else {
+        return Ok(None);
+    };
+    mesh.finish_known_plan(points.to_vec(), false).map(Some)
 }
 
 struct FaceLabels(Vec<Option<bool>>);
@@ -327,6 +324,7 @@ struct BadTriangle {
     face: FaceId,
     triangle: [usize; 3],
     corners: [XY; 3],
+    area_bad: bool,
     angle: f64,
     area: f64,
 }
@@ -338,6 +336,7 @@ struct ConstraintCircle {
     envelope: AABB<[f64; 2]>,
 }
 
+#[derive(Clone)]
 struct ConstraintIndex {
     tree: RTree<ConstraintCircle>,
 }

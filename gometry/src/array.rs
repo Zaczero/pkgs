@@ -27,17 +27,15 @@ pub(crate) use crate::py::errors::{CRSError, GeometryError, InvalidGeometryError
 use crate::py::numpy::bool_array;
 use crate::{
     Arc, ArrowEncoding, Bounds, CoordSeq, CoordinateAxes, Crs, DefaultedF64Input, DistanceUnit,
-    F64Param, Frame, FrameAdoption, FrameEdit, GeometryKind, GeometryTransformFrame, HeapSize,
-    I64Param, InterpolatePlan, OriginSpec, OverlayOp, Point, PyCoordinates, PyCrs, PyGeometry,
-    PyTypeError, PyValidationReport, PyValueError, RepairMethod, SVG_ARRAY_PREVIEW, Shape,
-    SimplifyMethod, SpatialCurve, TransformOptionArgs, Typed, VoronoiClipInput, VoronoiOutput,
-    cdt_refinement_values, coerce_present_geometry_items, coordinate_epoch_option, coordinates,
-    crs, crs_arc, crs_label, curves, exact_geometry, exact_geometry_array,
-    expected_geometry_or_array, geometry, geometry_array_svg_grid_html_masked, io,
-    line_interpolate_points_coordseq, line_interpolate_points_shape, line_locate_coordseq,
-    map_coordinates_callback, note_array_row, overlay_operator, owned_voronoi_boundary,
-    parse_coordinate_replacement, parse_crs, parse_curve_bounds, parse_interpolate_plan,
-    parse_precision, positive_int, pyclass, require_geojson_crs, resolve_metric, row_sample_seed,
+    F64Param, GeometryKind, HeapSize, I64Param, InterpolatePlan, OriginSpec, OverlayOp, Point,
+    PyCoordinates, PyCrs, PyGeometry, PyTypeError, PyValidationReport, PyValueError, RepairMethod,
+    SVG_ARRAY_PREVIEW, Shape, SimplifyMethod, Space, SpatialCurve, TransformOptionArgs, Typed,
+    VoronoiOutput, cdt_refinement_values, coerce_present_geometry_items, coordinates, crs, crs_arc,
+    crs_label, curves, exact_geometry, exact_geometry_array, expected_geometry_or_array, geometry,
+    geometry_array_svg_grid_html_masked, io, line_interpolate_points_coordseq,
+    line_interpolate_points_shape, line_locate_coordseq, map_coordinates_callback, note_array_row,
+    overlay_operator, parse_coordinate_replacement, parse_curve_bounds, parse_interpolate_plan,
+    positive_int, pyclass, require_geojson_crs, resolve_metric, row_sample_seed,
     validate_densify_fraction, validate_equals_exact_tolerance, validate_max_segment_length,
     validate_subdivide_max_vertices,
 };
@@ -73,10 +71,10 @@ pub struct PyGeometryArray {
     /// Mixed storage retains a hidden placeholder at each missing position.
     rows: ArrayRows,
     /// The coordinate reference frame shared by every row (CRS + optional
-    /// epoch). One `Frame` makes epoch-without-CRS unrepresentable (#37); the
+    /// epoch). One `Space` makes epoch-without-CRS unrepresentable (#37); the
     /// `crs`/`epoch` Python getters and the `crs_ref`/`crs_str` internal
     /// accessors derive from it.
-    pub(crate) frame: Frame,
+    pub(crate) frame: Space,
     /// Lazy per-element bounding boxes, shared across clones — built once from
     /// the packed columns when explicitly required and reused by every
     /// predicate refutation. The array is frozen, so the cache cannot become

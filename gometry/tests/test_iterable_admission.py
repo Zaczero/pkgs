@@ -400,7 +400,7 @@ from pathlib import Path
 import gometry as gm
 from gometry._viz import _attribute_table
 from gometry._geoparquet import _normalize_attribute_columns
-a = gm.GeometryArray([gm.Point(0, 0, crs=4326)])
+a = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))])
 errs = []
 try:
     _attribute_table(M(), 1)
@@ -596,7 +596,7 @@ def test_to_geoparquet_userdict_attributes_succeeds() -> None:
     attrs = collections.UserDict({'v': [1]})
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / 'userdict.parquet')
-        gm.GeometryArray([gm.Point(0, 0, crs=4326)]).to_geoparquet(
+        gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))]).to_geoparquet(
             path, attributes=attrs
         )
         assert Path(path).is_file()
@@ -606,12 +606,11 @@ def test_to_geoparquet_userdict_attributes_succeeds() -> None:
 
 
 def test_to_geoparquet_infinite_attribute_column_terminates() -> None:
-    script = """\
-import itertools, tempfile
+    script = """import itertools, tempfile
 from pathlib import Path
 import gometry as gm
 path = str(Path(tempfile.mkdtemp()) / "hang.parquet")
-a = gm.GeometryArray([gm.Point(0, 0, crs=4326)])
+a = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))])
 try:
     a.to_geoparquet(path, attributes={"x": itertools.repeat(1)})
 except Exception as e:
@@ -644,8 +643,8 @@ def test_geoparquet_and_viz_accept_finite_attributes() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / 'honest.parquet')
         arr = gm.GeometryArray([
-            gm.Point(0, 0, crs=4326),
-            gm.Point(1, 1, crs=4326),
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(1, 1, space=gm.Space(crs=4326)),
         ])
         arr.to_geoparquet(path, attributes={'x': [1, 2]})
         restored = gm.from_geoparquet(path)
@@ -664,12 +663,11 @@ def test_geoparquet_and_viz_accept_finite_attributes() -> None:
 
 
 def test_from_geoparquet_infinite_columns_terminates() -> None:
-    script = """\
-import itertools, tempfile
+    script = """import itertools, tempfile
 from pathlib import Path
 import gometry as gm
 path = str(Path(tempfile.mkdtemp()) / "cols.parquet")
-gm.GeometryArray([gm.Point(0, 0, crs=4326)]).to_geoparquet(
+gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))]).to_geoparquet(
     path, attributes={"id": [1]}
 )
 try:
@@ -687,7 +685,7 @@ except Exception as e:
 def test_from_geoparquet_honest_columns_selection() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / 'cols.parquet')
-        gm.GeometryArray([gm.Point(0, 0, crs=4326)]).to_geoparquet(
+        gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))]).to_geoparquet(
             path, attributes={'id': [1], 'label': ['a']}
         )
         features = gm.from_geoparquet(path, columns=['id'])

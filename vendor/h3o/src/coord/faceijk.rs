@@ -30,6 +30,16 @@ fn hex2int(value: CoordIJK) -> Hex2Int {
     Hex2Int::new(2 * i - j - k, j - k)
 }
 
+// Both substrate axes are scaled by positive constants in Vec2d. Work in
+// the integer coordinates so a seam through a corner cannot issue a second
+// boundary vertex just because the projected intersection rounds differently.
+fn on_face_edge(point: Hex2Int, [start, end]: [Hex2Int; 2]) -> bool {
+    // The substrate limits and IJK coordinates originate in i32.
+    let difference = |left, right| i128::from(left) - i128::from(right);
+    difference(end.x2, start.x2) * difference(point.y_sqrt3, start.y_sqrt3)
+        == difference(end.y_sqrt3, start.y_sqrt3) * difference(point.x2, start.x2)
+}
+
 /// Builds the finite native data set which bounds all target descendants.
 ///
 /// Every entry is made with the same aperture, neighbour, and rotation
@@ -430,6 +440,44 @@ impl FaceIJK {
         length: u8,
     ) -> ProjectedBoundary {
         let mut boundary = ProjectedBoundary::new();
+        self.visit_pentagon_boundary(resolution, start, length, |point, seed, edge| {
+            boundary.push(point.into(), seed, edge);
+        });
+        boundary
+    }
+
+    /// Visit native directions and their original projection inputs in boundary order.
+    pub(crate) fn visit_pentagon_boundary(
+        &self,
+        resolution: Resolution,
+        start: Vertex,
+        length: u8,
+        mut visit: impl FnMut(Vec3d, ProjectionSeed, u8),
+    ) {
+        self.walk_pentagon_boundary::<true>(resolution, start, length, |point, seed, edge| {
+            visit(point.expect("native projection requested"), seed, edge);
+        });
+    }
+
+    pub(crate) fn visit_pentagon_boundary_seeds(
+        &self,
+        resolution: Resolution,
+        start: Vertex,
+        length: u8,
+        mut visit: impl FnMut(ProjectionSeed, u8),
+    ) {
+        self.walk_pentagon_boundary::<false>(resolution, start, length, |_, seed, edge| {
+            visit(seed, edge);
+        });
+    }
+
+    fn walk_pentagon_boundary<const PROJECT: bool>(
+        &self,
+        resolution: Resolution,
+        start: Vertex,
+        length: u8,
+        mut visit: impl FnMut(Option<Vec3d>, ProjectionSeed, u8),
+    ) {
         let start = u8::from(start);
         let mut center = *self;
         let mut vertices = [Self::default(); NUM_PENT_VERTS as usize];
@@ -493,14 +541,16 @@ impl FaceIJK {
 
                 // Find the intersection and add the lat/lng point to the
                 // result.
-                let nvec = Vec3d::from_vec2d(
-                    Vec2d::intersection((orig2d0, orig2d1), (edge0, edge1)),
-                    tmp_fijk.face,
-                    adjusted_resolution,
-                    true,
-                );
-                boundary.push(
-                    nvec.into(),
+                let nvec = PROJECT.then(|| {
+                    Vec3d::from_vec2d(
+                        Vec2d::intersection((orig2d0, orig2d1), (edge0, edge1)),
+                        tmp_fijk.face,
+                        adjusted_resolution,
+                        true,
+                    )
+                });
+                visit(
+                    nvec,
                     ProjectionSeed::Intersection {
                         face: u8::from(tmp_fijk.face),
                         segment: [hex2int(last_fijk.coord), hex2int(tmp_fijk.coord)],
@@ -516,14 +566,16 @@ impl FaceIJK {
             // vert == start + NUM_PENT_VERTS is only used to test for possible
             // intersection on last edge
             if vert < start + NUM_PENT_VERTS {
-                let nvec = Vec3d::from_vec2d(
-                    Vec2d::from(fijk.coord),
-                    fijk.face,
-                    adjusted_resolution,
-                    true,
-                );
-                boundary.push(
-                    nvec.into(),
+                let nvec = PROJECT.then(|| {
+                    Vec3d::from_vec2d(
+                        Vec2d::from(fijk.coord),
+                        fijk.face,
+                        adjusted_resolution,
+                        true,
+                    )
+                });
+                visit(
+                    nvec,
                     ProjectionSeed::Point {
                         face: u8::from(fijk.face),
                         point: hex2int(fijk.coord),
@@ -536,8 +588,6 @@ impl FaceIJK {
 
             last_fijk = fijk;
         }
-
-        boundary
     }
 
     /// Generates the cell boundary in spherical coordinates for a cell given by
@@ -562,6 +612,44 @@ impl FaceIJK {
         length: u8,
     ) -> ProjectedBoundary {
         let mut boundary = ProjectedBoundary::new();
+        self.visit_hexagon_boundary(resolution, start, length, |point, seed, edge| {
+            boundary.push(point.into(), seed, edge);
+        });
+        boundary
+    }
+
+    /// Visit native directions and their original projection inputs in boundary order.
+    pub(crate) fn visit_hexagon_boundary(
+        &self,
+        resolution: Resolution,
+        start: Vertex,
+        length: u8,
+        mut visit: impl FnMut(Vec3d, ProjectionSeed, u8),
+    ) {
+        self.walk_hexagon_boundary::<true>(resolution, start, length, |point, seed, edge| {
+            visit(point.expect("native projection requested"), seed, edge);
+        });
+    }
+
+    pub(crate) fn visit_hexagon_boundary_seeds(
+        &self,
+        resolution: Resolution,
+        start: Vertex,
+        length: u8,
+        mut visit: impl FnMut(ProjectionSeed, u8),
+    ) {
+        self.walk_hexagon_boundary::<false>(resolution, start, length, |_, seed, edge| {
+            visit(seed, edge);
+        });
+    }
+
+    fn walk_hexagon_boundary<const PROJECT: bool>(
+        &self,
+        resolution: Resolution,
+        start: Vertex,
+        length: u8,
+        mut visit: impl FnMut(Option<Vec3d>, ProjectionSeed, u8),
+    ) {
         let start = u8::from(start);
         let mut center = *self;
         let mut vertices = [Self::default(); NUM_HEX_VERTS as usize];
@@ -625,20 +713,25 @@ impl FaceIJK {
                         _ => unreachable!("invalid adjacent face direction"),
                     };
 
-                // Find the intersection and add the lat/lng point to the result
-                let intersection = Vec2d::intersection((orig2d0, orig2d1), (edge0, edge1));
+                let segment = [hex2int(vertices[last_v].coord), hex2int(vertices[v].coord)];
+                let face_edge = [edge0_seed, edge1_seed];
                 // If a point of intersection occurs at a hexagon vertex, then
                 // each adjacent hexagon edge will lie completely on a single
                 // icosahedron face, and no additional vertex is required.
-                if !(orig2d0 == intersection || orig2d1 == intersection) {
-                    let nvec =
-                        Vec3d::from_vec2d(intersection, center.face, adjusted_resolution, true);
-                    boundary.push(
-                        nvec.into(),
+                if !segment
+                    .into_iter()
+                    .any(|point| on_face_edge(point, face_edge))
+                {
+                    let nvec = PROJECT.then(|| {
+                        let intersection = Vec2d::intersection((orig2d0, orig2d1), (edge0, edge1));
+                        Vec3d::from_vec2d(intersection, center.face, adjusted_resolution, true)
+                    });
+                    visit(
+                        nvec,
                         ProjectionSeed::Intersection {
                             face: u8::from(center.face),
-                            segment: [hex2int(vertices[last_v].coord), hex2int(vertices[v].coord)],
-                            face_edge: [edge0_seed, edge1_seed],
+                            segment,
+                            face_edge,
                             resolution: u8::from(adjusted_resolution),
                             substrate: true,
                         },
@@ -652,14 +745,16 @@ impl FaceIJK {
             // `vert == start + NUM_HEX_VERTS` is only used to test for possible
             // intersection on last edge.
             if vert < start + NUM_HEX_VERTS {
-                let nvec = Vec3d::from_vec2d(
-                    Vec2d::from(fijk.coord),
-                    fijk.face,
-                    adjusted_resolution,
-                    true,
-                );
-                boundary.push(
-                    nvec.into(),
+                let nvec = PROJECT.then(|| {
+                    Vec3d::from_vec2d(
+                        Vec2d::from(fijk.coord),
+                        fijk.face,
+                        adjusted_resolution,
+                        true,
+                    )
+                });
+                visit(
+                    nvec,
                     ProjectionSeed::Point {
                         face: u8::from(fijk.face),
                         point: hex2int(fijk.coord),
@@ -673,8 +768,6 @@ impl FaceIJK {
             last_face = fijk.face.into();
             last_overage = overage;
         }
-
-        boundary
     }
 
     /// Returns the vertices of a cell as substrate `FaceIJK` addresses.

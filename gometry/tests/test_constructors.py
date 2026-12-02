@@ -10,13 +10,24 @@ import pytest
 
 
 def test_point_and_crs_metadata() -> None:
-    point = gm.Point(21.0, 52.0, crs=4326)
+    point = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
     assert point.geometry_type == 'Point'
     assert point.crs == gm.CRS('EPSG:4326')
     assert point.x == 21.0
     assert point.y == 52.0
     assert point.bounds == (21.0, 52.0, 21.0, 52.0)
     assert point.__geo_interface__ == {'type': 'Point', 'coordinates': [21.0, 52.0]}
+
+
+def test_constructors_require_complete_space_metadata() -> None:
+    with pytest.raises(TypeError):
+        gm.Point(1, 2, crs=4326)
+    with pytest.raises(TypeError):
+        gm.points([1], [2], epoch=2020.0)
+    with pytest.raises(TypeError):
+        gm.GeometryArray([gm.Point(1, 2)], model='spherical')
+    with pytest.raises(TypeError):
+        gm.box(0, 0, 1, 1, crs=4326)
 
 
 def test_point_accepts_one_coordinate_sequence() -> None:
@@ -26,13 +37,13 @@ def test_point_accepts_one_coordinate_sequence() -> None:
 
 
 def test_point_copy_preserves_axes_and_frame() -> None:
-    original = gm.Point(5, 6, z=7, crs=4326, epoch=2020.0)
+    original = gm.Point(5, 6, z=7, space=gm.Space(crs=4326, epoch=2020.0))
     copied = gm.Point(original)
     assert copied == original
     assert copied.coordinate_axes == 'XYZ'
     assert copied.crs == gm.CRS('EPSG:4326')
     assert copied.epoch == 2020.0
-    assert gm.Point(original, crs=4326, epoch=2020.0) == original
+    assert gm.Point(original, space=gm.Space(crs=4326, epoch=2020.0)) == original
 
 
 def test_point_coordinate_rejects_conflicting_embedded_ordinates() -> None:
@@ -46,9 +57,9 @@ def test_point_coordinate_rejects_malformed_dimensions() -> None:
 
 
 def test_point_copy_reconciles_explicit_crs() -> None:
-    original = gm.Point(5, 6, crs=4326)
-    with pytest.raises(gm.CRSMismatchError, match='shared CRS'):
-        gm.Point(original, crs=3857)
+    original = gm.Point(5, 6, space=gm.Space(crs=4326))
+    with pytest.raises(gm.CRSMismatchError, match='matching CRS metadata'):
+        gm.Point(original, space=gm.Space(crs=3857))
 
 
 def test_box_ccw_controls_ring_orientation() -> None:
@@ -60,15 +71,20 @@ def test_box_ccw_controls_ring_orientation() -> None:
 
 
 def test_geographic_box_splits_antimeridian_crossing_bounds() -> None:
-    wrapped = gm.box(170, -10, -170, 10, crs=4326)
-    whole_world = gm.box(-180, -10, 180, 10, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    wrapped = gm.box(170, -10, -170, 10, space=chart)
+    whole_world = gm.box(-180, -10, 180, 10, space=chart)
     assert wrapped.geometry_type == 'MultiPolygon'
     assert wrapped.crs == gm.CRS('EPSG:4326')
     assert wrapped.bounds == (170.0, -10.0, -170.0, 10.0)
-    assert gm.LineString([(170, 0), (-170, 0)], crs=4326).crosses_antimeridian
+    assert gm.LineString([(170, 0), (-170, 0)], space=chart).crosses_antimeridian
+    assert gm.contains(wrapped, gm.Point(179, 0, space=chart))
+    assert gm.contains(wrapped, gm.Point(-179, 0, space=chart))
+    assert not gm.contains(wrapped, gm.Point(0, 0, space=chart))
+    assert wrapped.area > 0.0
     assert np.array_equal(
-        gm.GeometryArray([wrapped, whole_world], crs=4326).crosses_antimeridian,
-        [False, True],
+        gm.GeometryArray([wrapped, whole_world], space=chart).crosses_antimeridian,
+        [True, True],
     )
     assert [part.to_wkt() for part in wrapped.parts] == [
         'POLYGON ((170 -10, 180 -10, 180 10, 170 10, 170 -10))',
@@ -76,43 +92,97 @@ def test_geographic_box_splits_antimeridian_crossing_bounds() -> None:
     ]
     assert whole_world.bounds == (-180.0, -10.0, 180.0, 10.0)
     assert whole_world.area > 0.0
+    assert gm.contains(whole_world, gm.Point(0, 0, space=chart))
+    assert not gm.contains(whole_world, gm.Point(0, 20, space=chart))
+    full = gm.box(-180, -90, 180, 90, space=chart)
+    assert gm.equals(full, gm.Polygon.full(space=chart))
     with pytest.raises(ValueError, match='geographic CRS'):
-        _ = gm.LineString([(170, 0), (-170, 0)], crs=3857).crosses_antimeridian
-    assert gm.LineString([(170, 0), (-170, 0)]).crosses_antimeridian
+        _ = gm.LineString(
+            [(170, 0), (-170, 0)], space=gm.Space(crs=3857)
+        ).crosses_antimeridian
+    with pytest.raises(gm.CRSError, match='geographic CRS'):
+        _ = gm.LineString([(170, 0), (-170, 0)]).crosses_antimeridian
     with pytest.raises(gm.GeometryError):
         gm.box(170, -10, -170, 10)
+    with pytest.raises(gm.InvalidGeometryError):
+        gm.box(170, -10, -170, 10, space=gm.Space(crs=4326))
     with pytest.raises(gm.GeometryError):
-        gm.box(170, -10, -170, 10, crs=3857)
+        gm.box(170, -10, -170, 10, space=gm.Space(crs=3857))
     with pytest.raises(TypeError, match='unexpected keyword argument'):
-        gm.box(170, -10, -170, 10, crs=4326, wrap=cast('Any', 'split'))
+        gm.box(170, -10, -170, 10, space=chart, wrap=cast('Any', 'split'))
     with pytest.raises(TypeError, match='unexpected keyword argument'):
-        gm.boxes([170], [-10], [-170], [10], crs=4326, wrap=cast('Any', 'split'))
+        gm.boxes(
+            [170],
+            [-10],
+            [-170],
+            [10],
+            space=chart,
+            wrap=cast('Any', 'split'),
+        )
 
 
 def test_seam_crossing_box_keeps_wide_and_degenerate_intervals() -> None:
-    wide = gm.box(-10, -5, -170, 5, crs=4326)
-    expected_parts = [
-        gm.box(-10, -5, 180, 5, crs=4326),
-        gm.box(-180, -5, -170, 5, crs=4326),
-    ]
-    assert [part.to_wkb() for part in wide.parts] == [
-        part.to_wkb() for part in expected_parts
-    ]
+    chart = gm.Space(crs=4326, model='chart')
+    wide = gm.box(-10, -5, -170, 5, space=chart)
+    assert len(wide.parts) == 2
+    for longitude in (0, 100, 179, -175):
+        assert gm.contains(wide, gm.Point(longitude, 0, space=chart))
+    assert not gm.contains(wide, gm.Point(-160, 0, space=chart))
     assert wide.bounds == (-10.0, -5.0, -170.0, 5.0)
-    wide_round_trip = gm.box(*wide.bounds, crs=wide.crs, epoch=wide.epoch)
+    wide_round_trip = gm.box(*wide.bounds, space=chart)
     assert gm.equals(wide, wide_round_trip)
-    assert wide.area > gm.box(-10, -5, 170, 5, crs=4326).area
+    assert wide.area > gm.box(-10, -5, 170, 5, space=chart).area
 
-    degenerate = gm.box(170, 0, -170, 0, crs=4326)
+    degenerate = gm.box(170, 0, -170, 0, space=chart)
     assert degenerate.geometry_type == 'MultiPolygon'
-    assert [part.to_wkb() for part in degenerate.parts] == [
-        gm.box(170, 0, 180, 0, crs=4326).to_wkb(),
-        gm.box(-180, 0, -170, 0, crs=4326).to_wkb(),
-    ]
+    assert len(degenerate.parts) == 2
+    for longitude in (175, -175):
+        assert gm.covers(degenerate, gm.Point(longitude, 0, space=chart))
+    assert not gm.covers(degenerate, gm.Point(0, 0, space=chart))
+    assert degenerate.area == 0.0
+
+
+def test_spherical_box_keeps_selected_region_and_full_bounds() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    ordinary = gm.box(-10, -5, 10, 5, space=space)
+    assert gm.contains(ordinary, gm.Point(0, 0, space=space))
+    assert not gm.contains(ordinary, gm.Point(0, 20, space=space))
+
+    wrapped = gm.box(170, -10, -170, 10, space=space)
+    assert gm.contains(wrapped, gm.Point(179, 0, space=space))
+    assert gm.contains(wrapped, gm.Point(-179, 0, space=space))
+    assert not gm.contains(wrapped, gm.Point(0, 0, space=space))
+    assert wrapped.area > 0.0
+
+    full = gm.box(-180, -90, 180, 90, space=space)
+    assert gm.equals(full, gm.Polygon.full(space=space))
+    degenerate = gm.box(10, 0, 10, 5, space=space)
+    assert degenerate.geometry_type == 'Polygon'
+    assert degenerate.area == 0.0
+
+
+@pytest.mark.parametrize(
+    ('minx', 'miny', 'maxx', 'maxy'),
+    [
+        (0.0, 100.0, 0.0, 110.0),
+        (0.0, 100.0, 1.0, 100.0),
+    ],
+    ids=['zero-longitude-width', 'zero-latitude-height'],
+)
+def test_chart_degenerate_boxes_still_validate_geographic_latitudes(
+    minx: float,
+    miny: float,
+    maxx: float,
+    maxy: float,
+) -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    with pytest.raises(gm.GeometryError, match='geographic rectangle bounds'):
+        gm.box(minx, miny, maxx, maxy, space=chart)
 
 
 def test_geographic_box_preserves_wide_directed_longitude_interval() -> None:
     """Wide geographic boxes keep their eastward longitude span unambiguous."""
+    chart = gm.Space(crs=4326, model='chart')
     # A box narrower than half the longitude period needs only its four
     # corners, with the same canonical ring spelling as an ordinary polygon.
     for extent in [
@@ -126,9 +196,9 @@ def test_geographic_box_preserves_wide_directed_longitude_interval() -> None:
         minx, miny, maxx, maxy = extent
         legacy = gm.Polygon(
             [(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy), (minx, miny)],
-            crs=4326,
+            space=chart,
         )
-        actual = gm.box(*extent, crs=4326)
+        actual = gm.box(*extent, space=chart)
         assert len(actual.exterior.coords) == 5
         assert actual.to_wkb() == legacy.to_wkb()
         assert actual.area == legacy.area
@@ -146,7 +216,7 @@ def test_geographic_box_preserves_wide_directed_longitude_interval() -> None:
         (358.0, 7),
         (360.0, 9),
     ]:
-        band = gm.box(-span / 2.0, -10.0, span / 2.0, 10.0, crs=4326)
+        band = gm.box(-span / 2.0, -10.0, span / 2.0, 10.0, space=chart)
         coordinates = np.asarray(band.coords, dtype=np.float64)
         assert len(band.exterior.coords) == expected_positions
         steps = np.diff(coordinates[:, 0])
@@ -158,12 +228,12 @@ def test_geographic_box_preserves_wide_directed_longitude_interval() -> None:
     # `box(-100, ..., 100, ...)` is the 200-degree band, not the 160-degree
     # complement, and every public region consumer sees that same band.
     assert (
-        gm.box(-100.0, -10.0, 100.0, 10.0, crs=4326).area
-        > gm.box(-80.0, -10.0, 80.0, 10.0, crs=4326).area
+        gm.box(-100.0, -10.0, 100.0, 10.0, space=chart).area
+        > gm.box(-80.0, -10.0, 80.0, 10.0, space=chart).area
     )
     for span in (160.0, 180.1, 200.0, 358.0, 360.0):
-        band = gm.box(-span / 2.0, -10.0, span / 2.0, 10.0, crs=4326)
-        point = gm.Point(0.0, 0.0, crs=4326)
+        band = gm.box(-span / 2.0, -10.0, span / 2.0, 10.0, space=chart)
+        point = gm.Point(0.0, 0.0, space=chart)
         h3 = gm.h3_cover(band, resolution=0)
         s2 = gm.s2_cover(band, level=1)
         assert band.bounds == (-span / 2.0, -10.0, span / 2.0, 10.0)
@@ -177,21 +247,35 @@ def test_geographic_box_preserves_wide_directed_longitude_interval() -> None:
 
 
 def test_geographic_box_building_leaves_projected_and_split_boxes_unchanged() -> None:
-    projected = gm.box(0.0, 0.0, 1000.0, 1000.0, crs=3857)
+    projected = gm.box(0.0, 0.0, 1000.0, 1000.0, space=gm.Space(crs=3857))
     assert projected.to_wkt() == 'POLYGON ((0 0, 1000 0, 1000 1000, 0 1000, 0 0))'
-    split = gm.box(170.0, -10.0, -170.0, 10.0, crs=4326)
+    split = gm.box(170.0, -10.0, -170.0, 10.0, space=gm.Space(crs=4326, model='chart'))
     assert [part.to_wkt() for part in split.parts] == [
         'POLYGON ((170 -10, 180 -10, 180 10, 170 10, 170 -10))',
         'POLYGON ((-180 -10, -170 -10, -170 10, -180 10, -180 -10))',
     ]
 
     values = gm.boxes(
-        [-100.0, 20.0], [-10.0, 51.0], [100.0, 21.0], [10.0, 52.0], crs=4326
+        [-100.0, 20.0],
+        [-10.0, 51.0],
+        [100.0, 21.0],
+        [10.0, 52.0],
+        space=gm.Space(crs=4326, model='chart'),
     )
     assert [len(values[index].exterior.coords) for index in range(2)] == [7, 5]
-    assert values[0].to_wkb() == gm.box(-100.0, -10.0, 100.0, 10.0, crs=4326).to_wkb()
-    assert values[1].to_wkb() == gm.box(20.0, 51.0, 21.0, 52.0, crs=4326).to_wkb()
-    literal = gm.box(-200.0, -10.0, 200.0, 10.0, crs=4326)
+    assert (
+        values[0].to_wkb()
+        == gm.box(
+            -100.0, -10.0, 100.0, 10.0, space=gm.Space(crs=4326, model='chart')
+        ).to_wkb()
+    )
+    assert (
+        values[1].to_wkb()
+        == gm.box(
+            20.0, 51.0, 21.0, 52.0, space=gm.Space(crs=4326, model='chart')
+        ).to_wkb()
+    )
+    literal = gm.box(-200.0, -10.0, 200.0, 10.0, space=gm.Space(crs=4326))
     assert list(literal.exterior.coords) == [
         (-200.0, -10.0),
         (200.0, -10.0),
@@ -201,13 +285,32 @@ def test_geographic_box_building_leaves_projected_and_split_boxes_unchanged() ->
     ]
 
 
+def test_spherical_box_refines_with_shared_controls_and_scalar_array_parity() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    scalar = gm.box(-45, 30, 45, 40, space=space, tolerance=1000)
+    array = gm.boxes(
+        [-45],
+        [30],
+        [45],
+        [40],
+        space=space,
+        tolerance=[1000],
+        unit='meters',
+    )
+
+    assert scalar.space == array.space == space
+    assert scalar == array[0]
+    with pytest.raises(ValueError, match='ccw is a Planar box control'):
+        gm.box(-45, 30, 45, 40, space=space, ccw=False)
+
+
 def test_explicit_z_m_point_constructors_preserve_axes_without_affecting_xy_topology() -> (
     None
 ):
-    xy = gm.Point(1, 2, crs=4326)
-    xyz = gm.Point(1, 2, z=3, crs=4979)
-    xym = gm.Point(1, 2, m=4, crs=4326)
-    xyzm = gm.Point(1, 2, z=3, m=4, crs=4326)
+    xy = gm.Point(1, 2, space=gm.Space(crs=4326))
+    xyz = gm.Point(1, 2, z=3, space=gm.Space(crs=4979))
+    xym = gm.Point(1, 2, m=4, space=gm.Space(crs=4326))
+    xyzm = gm.Point(1, 2, z=3, m=4, space=gm.Space(crs=4326))
     line = gm.LineString([(0, 0), (1, 1)], z=[10, 11], m=[20, 21])
     values = gm.GeometryArray([xy, xyzm])
     assert xyz.coordinate_axes == 'XYZ'
@@ -228,8 +331,8 @@ def test_explicit_z_m_point_constructors_preserve_axes_without_affecting_xy_topo
     assert gm.equals_exact(xy, xyzm, include_z=False, include_m=False)
     assert not gm.equals_exact(xy, xyzm)
     with pytest.raises(ValueError, match='matching CRS'):
-        gm.equals_exact(xyzm, gm.Point(1, 2, z=3, m=4, crs=3857))
-    assert not gm.equals_exact(xyzm, gm.Point(1, 2, z=3, m=5, crs=4326))
+        gm.equals_exact(xyzm, gm.Point(1, 2, z=3, m=4, space=gm.Space(crs=3857)))
+    assert not gm.equals_exact(xyzm, gm.Point(1, 2, z=3, m=5, space=gm.Space(crs=4326)))
     assert list(xyzm.coords.select('XYZM')) == [(1.0, 2.0, 3.0, 4.0)]
     assert xyzm.quantize(0).coords.to_nested() == [1.0, 2.0, 3.0, 4.0]
     assert xyzm.with_coordinates(z=None, m=None).coordinate_axes == 'XY'
@@ -253,7 +356,7 @@ def test_explicit_z_m_point_constructors_preserve_axes_without_affecting_xy_topo
     wkb = xyzm.to_wkb()
     assert int.from_bytes(wkb[1:5], 'little') == 3001
     assert gm.from_wkb(wkb).coords.to_nested() == [1.0, 2.0, 3.0, 4.0]
-    ewkb = xyzm.to_wkb(include_srid=True)
+    ewkb = xyzm.to_wkb(srid='auto')
     assert int.from_bytes(ewkb[1:5], 'little') == 3758096385
     assert gm.from_wkb(ewkb).crs == gm.CRS('EPSG:4326')
     assert gm.from_wkb(ewkb).coords.to_nested() == [1.0, 2.0, 3.0, 4.0]
@@ -319,7 +422,7 @@ def test_points_numpy_columns_copy_values_and_preserve_zm_axes() -> None:
     y = np.array([3.0, 4.0], dtype=np.float64)
     z = np.array([5.0, 6.0], dtype=np.float64)
     m = np.array([7.0, 8.0], dtype=np.float64)
-    points = gm.points(x, y, z=z, m=m, crs=4326)
+    points = gm.points(x, y, z=z, m=m, space=gm.Space(crs=4326))
 
     assert points[0].coordinate_axes == 'XYZM'
     assert points[0].crs == gm.CRS('EPSG:4326')
@@ -395,29 +498,33 @@ def test_points_numpy_rejects_nonfinite_coordinates() -> None:
 
 
 def test_lonlat_range_validation_on_grid_paths() -> None:
-    match_lon = r'invalid longitude/latitude \(181, 0\)'
     match_lat = r'invalid longitude/latitude \(0, 91\)'
-    with pytest.raises(ValueError, match=match_lon):
-        gm.h3_cover(gm.box(181, 0, 182, 1, crs=4326), resolution=1)
-    with pytest.raises(ValueError, match=match_lon):
-        gm.s2_cover(gm.box(181, 0, 182, 1, crs=4326), level=1)
+    for cover, kwargs in [
+        (gm.h3_cover, {'resolution': 1}),
+        (gm.s2_cover, {'level': 1}),
+    ]:
+        aliased = gm.box(181, 0, 182, 1, space=gm.Space(crs=4326))
+        canonical = gm.box(-179, 0, -178, 1, space=gm.Space(crs=4326))
+        assert {str(cell) for cell in cover(aliased, **kwargs)} == {
+            str(cell) for cell in cover(canonical, **kwargs)
+        }
     # A reflected selection image requires |latitude| > 90. Cover ingress
     # rejects it, so it can never replace raw source authority on a public
     # H3/S2 path.
     with pytest.raises(ValueError, match=match_lat):
-        gm.h3_cover(gm.box(0, 91, 1, 92, crs=4326), resolution=1)
+        gm.h3_cover(gm.box(0, 91, 1, 92, space=gm.Space(crs=4326)), resolution=1)
     with pytest.raises(ValueError, match=match_lat):
-        gm.s2_cover(gm.box(0, 91, 1, 92, crs=4326), level=1)
+        gm.s2_cover(gm.box(0, 91, 1, 92, space=gm.Space(crs=4326)), level=1)
 
-    bad = gm.Point(0.0, 95.0, crs=4326)
+    bad = gm.Point(0.0, 95.0, space=gm.Space(crs=4326))
     match_point = r'invalid longitude/latitude \(0, 95\)'
     with pytest.raises(ValueError, match=match_point):
         gm.h3_cover(gm.GeometryArray([bad]), resolution=1)
     with pytest.raises(ValueError, match=match_point):
         gm.geohash_cells(gm.GeometryArray([bad]), precision=6)
 
-    geographic = gm.box(13.4, 52.5, 13.5, 52.6, crs=4326)
-    projected = geographic.to_crs(3857)
+    geographic = gm.box(13.4, 52.5, 13.5, 52.6, space=gm.Space(crs=4326, model='chart'))
+    projected = geographic.to_space(gm.Space(crs=3857, model='planar'))
     assert list(gm.h3_cover(projected, resolution=5)) == list(
         gm.h3_cover(geographic, resolution=5)
     )
@@ -516,6 +623,6 @@ def test_empty_multipart_sequences_construct_typed_empties() -> None:
     ):
         assert empty.to_wkt() == 'MULTIPOINT EMPTY'
 
-    tagged = gm.MultiPoint([], crs=4326)
+    tagged = gm.MultiPoint([], space=gm.Space(crs=4326))
     assert tagged.to_wkt() == 'MULTIPOINT EMPTY'
     assert tagged.crs == gm.CRS('EPSG:4326')

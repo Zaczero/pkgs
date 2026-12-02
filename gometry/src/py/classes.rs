@@ -6,6 +6,8 @@ pub(crate) use coordinate_methods::{
     PyCoordinates, PyCoordinatesIter, map_coordinates_callback, parse_coordinate_replacement,
 };
 pub(crate) use geometry_methods::{
-    PyGeometry, PyGeometryCollection, PyGeometryParts, PyGeometryPartsIter, PyLineString,
-    PyMultiLineString, PyMultiPoint, PyMultiPolygon, PyPoint, PyPolygon, Typed,
+    PyCircularString, PyCompoundCurve, PyCurvePolygon, PyGeometry, PyGeometryCollection,
+    PyGeometryParts, PyGeometryPartsIter, PyLineString, PyMultiCurve, PyMultiLineString,
+    PyMultiPoint, PyMultiPolygon, PyMultiSurface, PyPoint, PyPolygon, PyPolyhedralSurface, PyTin,
+    PyTriangle, Typed,
 };

@@ -1,11 +1,11 @@
 use super::{
     CdtRefinement, CertifiedDelaunay, ConstrainedSourcePlan, CoordinateAxes, EMPTY,
-    ExpansionBudget, GENERATED_ITEM_LIMIT, GeographicFrame, GeometryErrorKind, HasM, HasZ,
-    MOrdinate, MeshEdgeRole, MeshProducer, MeshSiteLocation, MeshUseId, Point, PointSelectionChart,
-    PreparedMeshBoundaryUse, PreparedMeshFace, PreparedMeshPublication, PreparedMeshSite, Result,
-    RetainedPointCoordinates, Ring, RingOwner, Site, ZOrdinate, cdt, certified_delaunay,
+    ExpansionBudget, GeographicFrame, GeometryErrorKind, HasM, HasZ, MOrdinate, MeshEdgeRole,
+    MeshProducer, MeshSiteLocation, MeshUseId, Point, PointSelectionChart, PreparedMeshBoundaryUse,
+    PreparedMeshFace, PreparedMeshPublication, PreparedMeshSite, Result, RetainedPointCoordinates,
+    Ring, RingOwner, Site, ZOrdinate, cdt, certified_delaunay,
     certified_delaunay_for_retained_points, constrained_source_plan, effective_refinement,
-    exact_delaunay, validate_refinement_request,
+    exact_delaunay,
 };
 #[cfg(test)]
 use super::{note_constrained_output_reserve, note_delaunay_output_reserve};
@@ -180,8 +180,7 @@ pub(crate) fn prepare_constrained_triangle_plan<'a>(
     rings: impl Iterator<Item = (RingOwner, &'a Ring)>,
     area: f64,
     refinement: CdtRefinement,
-    domain: crate::geometry::TopologyDomain,
-    chart: Option<&PointSelectionChart>,
+    remaining_output: usize,
 ) -> Result<cdt::ConstrainedMeshPlan> {
     let mut ring_list = Vec::new();
     for ring in rings {
@@ -192,28 +191,19 @@ pub(crate) fn prepare_constrained_triangle_plan<'a>(
     let ConstrainedSourcePlan {
         mut vertices,
         sources,
-        restrictions,
         source_rings,
         coordinates,
-        chart_area,
-    } = constrained_source_plan(&rings, domain, chart)?;
+    } = constrained_source_plan(&rings)?;
     drop(rings);
-    let exact_chart_area = chart_area.as_ref();
-    let refinement = effective_refinement(area, exact_chart_area, refinement);
-    validate_refinement_request(area, exact_chart_area, refinement)?;
-    let Some(mut cdt) = cdt::ConstrainedMesh::build_with_restrictions(
-        &vertices,
-        &sources,
-        &restrictions,
-        source_rings,
-        coordinates,
-    )?
+    let refinement = effective_refinement(area, refinement);
+    let Some(mut cdt) =
+        cdt::ConstrainedMesh::build_with_sources(&vertices, &sources, source_rings, coordinates)?
     else {
         return Err(GeometryErrorKind::triangulation(
             "constrained triangulation needs three non-collinear vertices",
         ));
     };
-    drop((sources, restrictions));
+    drop(sources);
     if let CdtRefinement::On {
         min_angle,
         max_area,
@@ -222,7 +212,14 @@ pub(crate) fn prepare_constrained_triangle_plan<'a>(
         // The refinement admission is for vertices inserted by refinement;
         // input constraint vertices are not generated output and must not
         // consume this operation's cap.
-        let limit = GENERATED_ITEM_LIMIT;
+        // This coordinate-plane publisher writes exactly four records per
+        // triangle. Each insertion adds at most two selected triangles.
+        let initial_faces = cdt
+            .inside_faces()
+            .into_iter()
+            .filter(|inside| *inside)
+            .count();
+        let limit = (remaining_output / 4).saturating_sub(initial_faces) / 2;
         cdt.refine(
             &mut vertices,
             min_angle.map(crate::Positive::get),
@@ -230,7 +227,7 @@ pub(crate) fn prepare_constrained_triangle_plan<'a>(
             limit,
         )?;
     }
-    cdt.finish_plan(vertices, refinement, force_xy)
+    cdt.finish_plan(vertices, force_xy)
 }
 
 pub(crate) fn publish_constrained_plan(
@@ -243,9 +240,6 @@ pub(crate) fn publish_constrained_plan(
         .len()
         .checked_mul(4)
         .ok_or(crate::error::ResourceError::SizeOverflow)?;
-    for &[a, b, c] in faces {
-        plan.validate_refined_triangle([a, b, c], plan.refinement)?;
-    }
     budget.check_additional(capacity)?;
     #[cfg(test)]
     note_constrained_output_reserve();
@@ -270,7 +264,11 @@ pub(crate) fn publish_constrained_plan(
     clippy::indexing_slicing,
     reason = "the selected face contains only site IDs produced by the mesh over this point column"
 )]
-fn selected_triangle_points(points: &[Point], [a, b, c]: [usize; 3], force_xy: bool) -> [Point; 4] {
+pub(in crate::geometry::tessellation) fn selected_triangle_points(
+    points: &[Point],
+    [a, b, c]: [usize; 3],
+    force_xy: bool,
+) -> [Point; 4] {
     let points = [points[a], points[b], points[c]];
     if force_xy {
         return [

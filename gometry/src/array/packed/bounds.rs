@@ -153,7 +153,7 @@ mod tests {
     use pyo3::prelude::*;
 
     use super::*;
-    use crate::Frame;
+    use crate::geometry::space::Space;
     use crate::geometry::storage::ValidityMask;
 
     #[test]
@@ -166,7 +166,7 @@ mod tests {
             for hidden in [first.clone(), Shape::empty_point()] {
                 let array = PyGeometryArray::from_shapes(
                     vec![first.clone(), hidden, last.clone()],
-                    Frame::None,
+                    Space::default(),
                 )
                 .unwrap()
                 .with_missing_mask(ValidityMask::from_sparse(3, &[1]))

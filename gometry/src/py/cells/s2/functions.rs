@@ -1,24 +1,25 @@
-use crate::Typed;
 use crate::geographic::lonlat::validate_lonlat_xy;
 use crate::geometry::CoordSeq;
+use crate::grid::cell::GridCell;
+use crate::grid::cell_set::compact_with_floor;
 use crate::grid::s2::bounding;
 use crate::grid::s2::cell::Cell as S2GeomCell;
 use crate::grid::s2::cellid::{CellId, S2Level};
 use crate::grid::s2::projection::MAX_LEVEL as S2_MAX_LEVEL;
 use crate::py::cells::coverage_ops::{
-    GridCoverError, GridDissolver, GridSourceAdmission, SortedCells, admit_grid_geometry,
-    dissolve_grid_cells,
+    GridCoverError, GridSourceAdmission, SortedCells, admit_grid_geometry,
 };
-use crate::py::cells::s2::parse::S2LevelBudget;
-use crate::py::cells::s2::{
-    PyS2Cell, cell_pole_side, parse_s2_adaptive_budget, parse_s2_fixed_budget, register,
-    s2_boundary_geometry,
+use crate::py::cells::grid_outline::{
+    full_spherical_outline, polygonize_spherical_outline, union_spherical_shapes,
 };
+use crate::py::cells::s2::parse::{S2LevelBudget, S2TargetCells, parse_s2_target_cells};
+use crate::py::cells::s2::{PyS2Cell, parse_s2_adaptive_budget, parse_s2_fixed_budget, register};
 use crate::py::cells::{
     Bound, CellArrayError, CellRule, GeometryError, GridKind, Py, PyAny, PyCellArray, PyResult,
-    Python, Shape, bounding_query_bounds, coverage_ops, dispatch_grid_cell_array,
-    grid_cover_dispatch, parse_error, pyfunction,
+    Python, bounding_query_bounds, coverage_ops, dispatch_grid_cell_array, grid_cover_dispatch,
+    parse_error, pyfunction,
 };
+use crate::{PyGeometry, Typed};
 /// Build S2 cells from points, coordinate rows, or parallel lon/lat columns.
 ///
 /// Parameters
@@ -147,7 +148,7 @@ pub(crate) fn _unpickle_s2_cell_v1(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
 /// >>> gm.s2_bounding_cell(berlin).level
 /// 8
 #[pyfunction]
@@ -190,77 +191,55 @@ fn bounding_cell_result(cell: Option<CellId>) -> PyResult<PyS2Cell> {
     })
 }
 
-/// Dissolve a slice of S2 cells into one outline geometry — the shared engine
-/// behind `CellArray.to_polygon`.
-///
-/// Topology fast path (uniform-level sets). An S2 cell edge is interior to the
-/// set iff the edge-neighbour across it is also present, so the dissolved
-/// outline is exactly the cell edges whose neighbour is absent — a pure
-/// grid-adjacency test that materialises no geometry for the (typically >90%)
-/// interior cells. Each quad edge `k` (corners `vertices[k] -> vertices[k+1]`)
-/// is across `edge_neighbours[k]` (both use the same face IJ axes). Only
-/// uniform-level sets cancel by id identity; mixed-level sets fall through to
-/// the general union, as do antimeridian-straddling edges (caught per edge).
-///
+/// Dissolve S2 cell boundaries using the shared spherical topology owner.
 pub(crate) fn s2_dissolve(cells: &[CellId]) -> Result<Typed, CellArrayError> {
-    let owned = cells.to_vec();
-    dissolve_grid_cells::<S2Dissolver>(SortedCells::new(owned))
-}
-
-struct S2Dissolver;
-
-impl GridDissolver for S2Dissolver {
-    type Cell = CellId;
-
-    fn fast_path_cells(
-        cells: &SortedCells<Self::Cell>,
-    ) -> Result<Option<SortedCells<Self::Cell>>, CellArrayError> {
-        let Some(first) = cells.as_slice().first() else {
-            return Ok(None);
-        };
-        let level = first.level();
-        Ok(cells
-            .as_slice()
+    // S2 descendants tile their parent. Remove covered descendants in cell
+    // space before decoding corners, but retain the supplied outline levels
+    // for cells without a present ancestor.
+    let cells = compact_with_floor(cells.to_vec(), S2_MAX_LEVEL);
+    let cells = cells.as_slice();
+    let Some(first) = cells.first() else {
+        return Err(CellArrayError::Geometry(
+            "a coverage needs at least one cell to dissolve into a polygon".to_owned(),
+        ));
+    };
+    let space = <CellId as GridCell>::geometry_space()?;
+    if let [only] = cells {
+        let shape = S2GeomCell::from_id(*only).boundary_shape()?;
+        return Ok(Typed(PyGeometry::with_frame(shape, space)));
+    }
+    let level = first.level();
+    if !cells.iter().all(|cell| cell.level() == level) {
+        // Unequal-depth neighbors share partial edges, so ID adjacency cannot
+        // cancel their outline without the spherical overlay owner.
+        let shapes = cells
             .iter()
-            .all(|cell| cell.level() == level)
-            .then(|| cells.clone()))
+            .map(|cell| S2GeomCell::from_id(*cell).boundary_shape())
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(union_spherical_shapes(&shapes, space)?);
     }
-
-    fn adjacency_neighbors(cell: Self::Cell) -> impl Iterator<Item = Self::Cell> {
-        cell.edge_neighbors().into_iter()
-    }
-
-    fn exterior_edge_segments(
-        cell: Self::Cell,
-        is_member: &dyn Fn(Self::Cell) -> bool,
-    ) -> Result<Vec<CoordSeq>, CellArrayError> {
-        let vertices = S2GeomCell::from_id(cell).vertices_lonlat();
-        let [first, second, third, fourth] = vertices;
+    // At one level, descendant-range and CellId order are the same.
+    let is_member = |cell: CellId| cells.binary_search(&cell).is_ok();
+    let mut outline = Vec::with_capacity(cells.len().saturating_mul(2));
+    let mut outside = None;
+    for &cell in cells {
+        let [first, second, third, fourth] = S2GeomCell::from_id(cell).vertices_lonlat();
         let edges = [[first, second], [second, third], [third, fourth], [
             fourth, first,
         ]];
-        let mut segments = Vec::with_capacity(4);
         for (neighbor, [start, end]) in cell.edge_neighbors().into_iter().zip(edges) {
             if is_member(neighbor) {
                 continue;
             }
-            segments.push(CoordSeq::try_from_points(&[start, end])?);
+            if outside.is_none() {
+                outside = Some(S2GeomCell::from_id(neighbor).center_lonlat());
+            }
+            outline.push(CoordSeq::try_from_points(&[start, end])?);
         }
-        Ok(segments)
     }
-
-    fn crosses_seam(segment: &CoordSeq) -> bool {
-        (segment.point_at(0).x - segment.point_at(1).x).abs() > 180.0
-    }
-
-    fn fallback_shape(cell: Self::Cell) -> Result<Shape, CellArrayError> {
-        // S2 cells can straddle the antimeridian; polar cells need forced pole
-        // closure so the seam split cannot choose the opposite cap.
-        let boundary = s2_boundary_geometry(cell)?.shape.shape().clone();
-        Ok(cell_pole_side(&boundary).map_or_else(
-            || boundary.split_antimeridian(),
-            |north| boundary.split_antimeridian_over_pole(north),
-        )?)
+    match outside {
+        Some(outside) => Ok(polygonize_spherical_outline(outline, outside, space)?),
+        None => Ok(full_spherical_outline(space)?),
     }
 }
 
@@ -314,48 +293,54 @@ impl GridDissolver for S2Dissolver {
 ///
 /// Returns
 /// -------
-/// CellArray or ListArray of CellArray
+/// CellArray or Groups of CellArray
 ///     A scalar returns its coverage; an array returns one cell group per row.
 ///
 /// Raises
 /// ------
 /// GeometryError
-///     If the geometry, level, or a coverage parameter is invalid, or if fixed
-///     and non-default adaptive controls are combined.
+///     If the geometry, level, or a coverage parameter is invalid, if fixed
+///     and non-default adaptive controls are combined, or if the cover exceeds
+///     ``max_cells``.
 /// InvalidGeometryError
 ///     If a scalar geometry is empty or coordinates leave the lon/lat domain.
-/// ResourceLimitError
-///     If the cover exceeds ``max_cells``.
 ///
 /// See Also
 /// --------
 /// s2_cells : Build S2 cells from lon/lat columns.
+/// s2_cover : Cover with fixed or adaptive levels.
 ///
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
+/// >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
 /// >>> cov = gm.s2_cover(p, level=12)
-/// >>> (len(cov), cov.token)
-/// (1, ['8085809'])
+/// >>> cell = cov[0]
+/// >>> assert cell is not None
+/// >>> (len(cov), cell.token)
+/// (1, '8085809')
 #[pyfunction]
 #[pyo3(
-    signature = (geom, level = None, *, target_cells = 8, min_level = None, max_level = None, level_mod = 1, cell_rule = CellRule::Overlap, max_cells = Some(1_000_000)),
+    signature = (geom, level = None, *, target_cells = S2TargetCells::Default, min_level = None, max_level = None, level_mod = 1, cell_rule = CellRule::Overlap, max_cells = Some(1_000_000)),
     text_signature = "(geom, level=None, *, target_cells=8, min_level=None, max_level=None, level_mod=1, cell_rule='overlap', max_cells=1000000)"
 )]
 pub(crate) fn s2_cover(
     py: Python<'_>,
     geom: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = crate::strict_optional_i64)] level: Option<i64>,
-    #[pyo3(from_py_with = crate::strict_i64)] target_cells: i64,
+    #[pyo3(from_py_with = parse_s2_target_cells)] target_cells: S2TargetCells,
     #[pyo3(from_py_with = crate::strict_optional_i64)] min_level: Option<i64>,
     #[pyo3(from_py_with = crate::strict_optional_i64)] max_level: Option<i64>,
     #[pyo3(from_py_with = crate::strict_i64)] level_mod: i64,
     cell_rule: CellRule,
-    #[pyo3(from_py_with = crate::strict_optional_i64)] max_cells: Option<i64>,
+    #[pyo3(from_py_with = coverage_ops::parse_max_cells)] max_cells: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
     let budget = if let Some(level) = level {
-        if target_cells != 8 || min_level.is_some() || max_level.is_some() || level_mod != 1 {
+        if !target_cells.is_default(py)?
+            || min_level.is_some()
+            || max_level.is_some()
+            || level_mod != 1
+        {
             return Err(GeometryError::new_err(
                 "fixed S2 level cannot be combined with adaptive cover controls",
             ));
@@ -363,6 +348,7 @@ pub(crate) fn s2_cover(
         parse_s2_fixed_budget(level, max_cells)?
     } else {
         parse_s2_adaptive_budget(
+            py,
             target_cells,
             min_level.unwrap_or(0),
             max_level.unwrap_or(30),

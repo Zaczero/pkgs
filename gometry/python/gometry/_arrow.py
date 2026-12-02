@@ -101,8 +101,10 @@ def _geoarrow_parse_error(message: str) -> Exception:
     return error
 
 
-def _metadata_frame(serialized: bytes) -> tuple[str | None, float | None]:
-    """Parse GeoArrow extension metadata via the native boundary parser."""
+def _metadata_frame(
+    serialized: bytes,
+) -> tuple[str | None, float | None, str]:
+    """Parse CRS, epoch and curve-model metadata at the native boundary."""
     from gometry._lib import _parse_geoarrow_extension_metadata
 
     return _parse_geoarrow_extension_metadata(serialized)
@@ -116,6 +118,7 @@ def _extension_type(
     epoch: float | None,
     has_z: bool = False,
     has_m: bool = False,
+    model: str = 'planar',
 ) -> Any:
     """One GeoArrow extension type, parametrized by layout and frame metadata.
 
@@ -133,7 +136,9 @@ def _extension_type(
         storage_type = _coordinate_type(pa, has_z, has_m)
         for _ in range(depth):
             storage_type = pa.list_(storage_type)
-    return _extension_type_from_storage(pa, extension_name, storage_type, crs, epoch)
+    return _extension_type_from_storage(
+        pa, extension_name, storage_type, crs, epoch, model=model
+    )
 
 
 def _restore_extension_type_v1(
@@ -154,8 +159,17 @@ def _extension_type_from_storage(
     storage_type: Any,
     crs: str | None,
     epoch: float | None,
+    *,
+    model: str = 'planar',
 ) -> Any:
     """GeoArrow extension semantics over an exact producer storage type."""
+    if model == 'chart':
+        raise _geoarrow_parse_error(
+            'GeoArrow cannot represent the chart curve model; explicitly convert '
+            'the geometry before export'
+        )
+    if model not in ('planar', 'spherical'):
+        raise _geoarrow_parse_error(f'unknown geometry model {model!r}')
     metadata: dict[str, Any] = {}
     if crs is not None:
         definition = crs if isinstance(crs, str) else crs.definition
@@ -172,9 +186,11 @@ def _extension_type_from_storage(
         if crs is None:
             raise _geoarrow_parse_error(
                 'invalid GeoArrow extension metadata: a coordinate epoch requires '
-                'a CRS; attach one with crs= (or with_crs(...)) before tagging an epoch'
+                'a CRS in the complete Space'
             )
         metadata['epoch'] = epoch
+    if model == 'spherical':
+        metadata['edges'] = 'spherical'
 
     return _serialized_extension_type(
         pa,

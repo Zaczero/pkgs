@@ -2,27 +2,27 @@ use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
 use crate::{
-    BufferCapStyle, BufferJoinStyle, BufferSide, DefaultedF64Input, DefaultedI64Input,
-    DistanceUnit, F64Param, GeometryArrayStorage, GridOrigin, NavigationPath, OriginSpec,
-    PyGeometry, PyGeometryArray, QUADRANT_SEGMENTS_DEFAULT_I64, SimplifyMethod, SmoothMethod,
-    angle_radians, finite_f64_required, parse_affine_matrix, parse_grid_size,
-    validate_buffer_miter_limit, validate_densify_fraction, validate_max_segment_length,
-    validate_quadrant_segments, validate_smooth_iterations,
+    BufferCapStyle, BufferJoinStyle, BufferSide, DefaultedF64Input, DistanceUnit, F64Param,
+    GeometryArrayStorage, GridOrigin, NavigationPath, OriginSpec, PyGeometry, PyGeometryArray,
+    SimplifyMethod, SmoothMethod, angle_radians, finite_f64_required, parse_affine_matrix,
+    parse_snap_grid, validate_buffer_miter_limit, validate_densify_fraction,
+    validate_max_segment_length,
 };
 
 method_doc! {
     doc_buffer;
-    pre: r"Buffer a geometry by ``distance``, returning the offset region (measured for
-the CRS). Buffer boundaries are synthesized in XY; Z/M ordinates are not
-fabricated.
+    pre: r"Construct an XY buffer region while preserving the complete input Space.
 
-On a geographic CRS, stored source-chart edges are refined when their projected
-curves cannot be certified within the local-frame input budget before the planar
-kernel runs. This input-fidelity budget is separate from the 0.1% frame-fit
-limit and from round-arc resolution, which ``quadrant_segments`` controls; it
-does not promise an end-to-end ellipsoidal distance error.
-For single-sided buffers, chord directions determine endpoint normals, so the
-input-fidelity budget does not bound output endpoint displacement.
+The ordinary positive round buffer is the closed metric neighborhood, including
+selected source interiors. Negative distances erode areal support; a point or
+line has an empty buffer at nonpositive distance. Empty remains empty, and a
+full geographic surface remains full for every finite distance.
+
+Geographic construction follows the retained Chart or Spherical source curves
+on the selected measuring surface. Physical Planar geographic results stay on their
+original longitude sheet; a pole-enclosing or full-period result requires
+``to_space()`` with a geographic Space. Cartesian construction requires Planar
+Space. Every buffer synthesizes XY and preserves CRS and coordinate epoch.
 
 Parameters
 ----------";
@@ -36,7 +36,8 @@ distance : float
 Returns
 -------
 Polygon or MultiPolygon
-    The offset region.
+    The selected buffer region. Point buffers are Polygon-valued, including
+    Empty and geographic Full.
 
 ");
     array: (r"
@@ -50,7 +51,8 @@ distance : float or sequence of float
 Returns
 -------
 GeometryArray
-    One offset region per row.
+    One buffer region per row, preserving missing rows. Each row has its own
+    generated-work allowance.
 
 ");
     post: concat!(r"cap_style : {'round', 'flat', 'square'}, default 'round'
@@ -63,8 +65,11 @@ join_style : {'round', 'miter', 'bevel'}, default 'round'
     Interior corner style for both two-sided and sided line buffers, including
     180-degree reversals.
 
-quadrant_segments : int, default 8
-    Segments used to approximate a quarter-circle join in either buffer mode.
+tolerance : float or None, default None
+    Scalar nonnegative finite positional target in the active construction
+    units. Automatic quality uses the sagitta of a 32-chord circle at
+    ``abs(distance)``. Zero requests highest practical fidelity. This changes
+    boundary approximation, not the requested radius or source topology.
 
 miter_limit : float, default 5.0
     With ``join_style='miter'``: how far a mitered corner may reach, in
@@ -74,9 +79,15 @@ miter_limit : float, default 5.0
 side : {'both', 'left', 'right'}, default 'both'
     Which side(s) of lineal input to buffer. ``'left'``/``'right'`` build
     the one-sided strip between the line and its offset curve, with flat ends.
-    These sides honor the join parameters: ``join_style``,
-    ``quadrant_segments``, and ``miter_limit``. The distance must be
+    These sides honor ``join_style``, ``tolerance``, and ``miter_limit``.
+    Their input must be lineal and the distance must be
     non-negative.
+
+metric : {'cartesian'}, Sphere, or None, default None
+    Measuring surface, independent of the retained source curves. The default
+    uses the CRS-natural metric. ``'cartesian'`` uses the Planar coordinate
+    plane without geographic clipping or wrapping; ``Sphere`` requires a geographic CRS. Geographic carried styles
+    require their supported local construction domain.
 
 ", unit_parameter_doc!());
     tail: r"
@@ -86,35 +97,42 @@ InvalidGeometryError
     If coordinates are non-finite or buffer arithmetic produces a non-finite
     derived coordinate.
 GeometryError
-    If ``distance``/``quadrant_segments``/style parameters are invalid, or
-    ``unit='meters'`` is requested for a CRS-free geometry.
+    If distance, tolerance, styles, metric or units are invalid, or the result
+    cannot be represented in its input Space. Geographic Planar branch errors
+    name ``to_space()``.
 ResourceLimitError
-    If generated output exceeds its budget.
+    If required output or generated construction work exceeds its budget.
 GeometryTypeError
     If ``side`` is ``'left'``/``'right'`` and the geometry is not lineal.
 
 See Also
 --------
-offset_curve : One-sided raw parallel curve of a line.
+offset_curve : Visible or raw signed source-corresponding line offsets.
 
 Examples
 --------
 >>> import gometry as gm
 >>> disc = gm.Point(0, 0).buffer(10)
->>> round(disc.area)  # ~ pi * 10²
-312";
+>>> assert gm.covers(disc, gm.Point(0, 0))";
 }
 
 method_doc! {
     doc_offset_curve;
-    pre: r"Compute a line offset to one side of a linestring by ``distance`` (measured
-for the CRS).
+    pre: r"Construct a signed line offset, keeping its visible boundary pieces by default.
 
-Geographic input uses the same local-frame admission and source-chart edge
-refinement as ``buffer``. Its input-fidelity budget is separate from the 0.1%
-frame-fit limit and round-join resolution, which ``quadrant_segments`` controls.
-Chord directions determine endpoint normals, so the input-fidelity budget does
-not bound output endpoint displacement.
+Positive distance selects the source's left side; negative distance selects its
+right side. Clean visibility uses the whole supplied lineal geometry's
+two-sided styled buffer at ``abs(distance)``, with the same joins and miter
+limit and round line-end caps. GeometryCollection member structure, including
+emptied members, is retained. Array rows remain independent.
+
+Both modes preserve Space, CRS, epoch and original-source Z/M. New cuts use
+original source parameters; artificial subdivisions add no attribute weight.
+Geographic source fields use the original CRS ellipsoid independently of a
+selected Sphere. A zero offset preserves the admitted source value.
+Available Z records are averaged at coalesced locations. M is retained only
+when eligible measures numerically agree; conflicts drop M from the output
+component independently of Z.
 
 Parameters
 ----------";
@@ -122,33 +140,28 @@ Parameters
 distance : float
     Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
     CRS, native linear units on a projected CRS, raw coordinate units when
-    CRS-free. The result is the raw parallel
-    curve: where the input folds back within ``distance`` the curve can
-    self-intersect; ``buffer(side=...)`` gives the trimmed area instead. Must
-    be finite.
+    CRS-free. Must be finite.
 ", r"
 
 Returns
 -------
-LineString, MultiLineString, or GeometryCollection
-    The raw offset curve, of the input's kind.
+Geometry
+    Visible offset support, possibly multipart, mixed-dimensional or empty.
+    A single raw LineString yields a continuous LineString or a collapsed Point.
 
 ");
     array: (r"
 distance : float or sequence of float
     Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
     CRS, native linear units on a projected CRS, raw coordinate units when
-    CRS-free — a scalar applies to every
-    geometry, or pass one value per geometry. The result is the raw
-    parallel curve: where the input folds back within ``distance`` the
-    curve can self-intersect; ``buffer(side=...)`` gives the trimmed area
-    instead. Every distance must be finite.
+    CRS-free. A scalar applies to every geometry, or pass one value per geometry.
+    Every distance must be finite.
 ", r"
 
 Returns
 -------
 GeometryArray
-    One offset curve per row.
+    One offset result per row, preserving missing rows and independent visibility.
 
 ");
     post: concat!(r"join_style : {'round', 'miter', 'bevel'}, default 'round'
@@ -156,27 +169,38 @@ GeometryArray
     ``'miter'`` extends the carriers to their crossing (clipped at
     ``miter_limit``), ``'bevel'`` connects the offsets directly.
 
-quadrant_segments : int, default 8
-    Segments per quarter circle of every round join.
+tolerance : float or None, default None
+    Scalar nonnegative finite positional target in the active construction
+    units. Automatic quality uses the sagitta of a 32-chord circle at
+    ``abs(distance)``; zero requests highest practical fidelity.
 
 miter_limit : float, default 5.0
     With ``join_style='miter'``: how far a mitered corner may reach, in
-    multiples of ``distance``, before it is clipped flat.
+    multiples of ``abs(distance)``, before it is clipped flat.
+
+mode : {'clean', 'raw'}
+    Omission selects ``'clean'``.
+    ``'clean'`` retains requested pieces on the owning geometry's styled buffer
+    boundary; close approaches can split or hide them. ``'raw'`` retains the
+    untrimmed construction, including reversals, excursions and self-intersections.
+    Visible collapsed support is returned as points rather than zero-length lines.
+
+metric : {'cartesian'}, Sphere, or None, default None
+    Measuring surface. Cartesian offsets require Planar Space. Physical offsets
+    preserve the original Chart, Spherical or Planar geographic interpretation
+    and require the supported local carried-style domain. Global focal or
+    repeated-wrap continuation is not supported. An unrepresentable Planar
+    geographic branch names ``to_space()``.
 
 ", unit_parameter_doc!());
     tail: r"
 Raises
 ------
 GeometryError
-    If ``distance``/``quadrant_segments``/style parameters are invalid, or
-    ``unit='meters'`` is requested for a CRS-free geometry.
-GeometryTypeError
-    If the geometry is not lineal.
-InvalidGeometryError
-    If coordinates are non-finite or offset arithmetic produces a non-finite
-    derived coordinate.
+    If distance, tolerance, styles, metric or units are invalid, or the requested
+    construction is outside its supported domain or cannot preserve its Space.
 ResourceLimitError
-    If generated output exceeds its budget.
+    If required output or generated construction work exceeds its budget.
 
 See Also
 --------
@@ -186,8 +210,8 @@ Examples
 --------
 >>> import gometry as gm
 >>> path = gm.LineString([(0, 0), (4, 0)])
->>> (path.offset_curve(1)).to_wkt()
-'LINESTRING (0 1, 4 1)'";
+>>> shifted = path.offset_curve(1)
+>>> assert shifted.space == path.space";
 }
 
 method_doc! {
@@ -200,25 +224,25 @@ same distance scale:
   significant vertices first — the smallest effective triangle spanned
   with its two neighbors — for a smoother, more natural cartographic
   result. The effective-area threshold is ``tolerance**2 / 2``.
-- ``'dp'`` (Douglas-Peucker) compares exact distances to the closed retained
-  chord against ``tolerance``. Equal maximum distances select the earliest
-  source vertex.
+- ``'dp'`` (Douglas-Peucker) uses distance to a retained shortcut. In spherical
+  Space, each removal bounds the complete original normal-arc window,
+  including arcs whose intermediate vertices were removed earlier.
 
-On geographic input, metre tolerances are conservatively converted to chart
-units using the ellipsoid's global maximum principal radius and the angular
-axes. This has no local-projection extent limit, but can retain extra detail,
-especially near the poles. Selection still uses source-chart distances and
-effective triangle areas, not geodesic replacement edges. VW is an effective-
-area criterion, not a maximum-displacement guarantee. Original selected
-vertices, including their Z/M ordinates, survive unchanged.
+Geographic VW measures the smaller physical filling of each deviation cycle
+on the selected surface, retaining literal Planar, periodic Chart, or spherical
+normal-arc edges. Geographic Planar and Chart DP use conservative chart-unit
+tolerance conversion. Conservative retention can keep extra vertices, especially
+near the poles. VW is an effective-area criterion, not a maximum-displacement guarantee.
+Retained vertices keep their qualified Z/M fields. Simplified spherical curves
+use canonical native XY.
 
 Parameters
 ----------";
     scalar: (r"
 tolerance : float
-    Distance scale of removable detail: metres for geographic CRSs,
-    native linear units for projected CRSs, and
-    raw coordinate units when CRS-free.
+    Distance scale of removable detail in the selected metric's units. The
+    default uses metres for geographic CRSs, native linear units for projected
+    CRSs, and raw coordinate units when CRS-free.
 ", r"
 
 Returns
@@ -229,10 +253,10 @@ Geometry
 ");
     array: (r"
 tolerance : float or sequence of float
-    Distance scale of removable detail — metres for geographic CRSs,
-    native linear units for projected CRSs, and raw
-    coordinate units when CRS-free. A scalar applies to every geometry, or
-    pass one value per geometry.
+    Distance scale of removable detail in the selected metric's units. The
+    default uses metres for geographic CRSs, native linear units for projected
+    CRSs, and raw coordinate units when CRS-free. A scalar applies to every
+    geometry, or pass one value per geometry.
 ", r"
 
 Returns
@@ -246,17 +270,20 @@ GeometryArray
     based (Douglas-Peucker).
 
 preserve_topology : bool, default True
-    Preserve topology within each geometry checked: valid polygonal components
-    stay valid and non-collapsed, and simple lineal components stay simple. A
-    ``GeometryCollection`` is checked child by child; relationships between
-    separate children are not preserved. The raw algorithm runs first (the
-    fast path); a guarded pass only runs when a component fails those checks.
-    ``False`` skips the guarded check; collapsed areal rings are still removed.
+    Preserve valid, non-collapsed components and their contacts, connectivity
+    and containment within each geometry, including nested collection and
+    point members. Extra vertices may be retained to preserve these relationships.
+    Separate array rows are simplified independently.
+    ``False`` permits topology changes.
 
-unit : {'meters', 'planar'} or None, default None
-    Override the CRS-natural tolerance scale. ``'planar'`` uses native chart
-    units, including angular units on geographic input. ``'meters'`` requires
-    a CRS and converts projected linear units to metres.";
+metric : {'cartesian'} or Sphere or None, default None
+    Select the measuring surface without changing stored coordinates or Space.
+    Geographic CRSs use their ellipsoid by default; ``Sphere`` selects a
+    sphere. ``'cartesian'`` is available only in planar Space.
+
+unit : {'meters'} or None, default None
+    Override the resolved metric's tolerance scale. ``'meters'`` requires
+    a CRS and expresses the tolerance in metres.";
     tail: r"
 Raises
 ------
@@ -283,21 +310,19 @@ method_doc! {
     pre: r"Smooth line and polygon boundary linework (planar).
 Two algorithms, selected by ``method``:
 
-- ``'chaikin'`` (the default) applies corner-cutting quadratic B-spline
-  refinement. Each iteration replaces every edge with points at
-  one-quarter and three-quarters along it (~doubling vertices). Open
-  lines honor ``keep_endpoints``; polygon rings are always treated as
-  cyclic.
-- ``'catmull_rom'`` subdivides each segment with a centripetal Catmull-Rom
-  cubic that passes through every original vertex. ``iterations`` sets the
-  per-segment sample count as ``2**iterations`` (``0`` is identity).
-  It always interpolates endpoints, so ``keep_endpoints=False`` is rejected.
+- ``'chaikin'`` (the default) samples quadratic spans between neighboring
+  edge midpoints. Open lines honor ``keep_endpoints``; polygon rings are
+  always treated as cyclic.
+- ``'catmull_rom'`` samples a centripetal cubic through every original
+  vertex, regardless of ``keep_endpoints``.
 
 Parameters
 ----------";
     scalar: (r"
-iterations : int
-    Smoothing strength; ``0`` returns the input unchanged.
+tolerance : float, optional
+    Finite non-negative XY positional target in native coordinate units.
+    ``None`` selects an automatic local target; zero requests best-effort
+    refinement at the available numerical and work limits.
 ", r"
 
 Returns
@@ -307,9 +332,10 @@ Geometry
 
 ");
     array: (r"
-iterations : int or sequence of int
-    Smoothing strength — a scalar applies to every geometry, or pass one
-    value per geometry. ``0`` returns the input unchanged.
+tolerance : float, optional
+    One finite non-negative XY positional target in native coordinate units.
+    ``None`` selects an automatic target independently for each curve; zero
+    requests best-effort refinement.
 ", r"
 
 Returns
@@ -319,25 +345,23 @@ GeometryArray
 
 ");
     post: r"method : {'chaikin', 'catmull_rom'}, default 'chaikin'
-    ``'chaikin'`` corner-cuts every edge; ``'catmull_rom'`` subdivides
-    with a centripetal interpolating cubic.
+    ``'chaikin'`` uses quadratic spans; ``'catmull_rom'`` uses a
+    centripetal interpolating cubic.
 
 keep_endpoints : bool, default True
     For open lines under ``'chaikin'``, hold the first and last vertices
-    fixed. Rings are cyclic; Catmull-Rom requires ``True``.";
+    fixed. Rings are cyclic; Catmull-Rom always retains its control points.";
     tail: r"
 Raises
 ------
 GeometryError
-    If ``iterations`` is negative.
-ResourceLimitError
-    If smoothing would generate more coordinates than its output budget allows.
+    If ``tolerance`` is negative or non-finite, or the Space is nonplanar.
 
 Examples
 --------
 >>> import gometry as gm
 >>> square = gm.box(0, 0, 1, 1)
->>> square.smooth(iterations=1).area < square.area
+>>> square.smooth().area < square.area
 True";
 }
 
@@ -389,8 +413,8 @@ GeometryArray
 Raises
 ------
 GeometryError
-    If ``grid_size`` or ``origin`` is invalid, or the grid is too fine for the
-    coordinate magnitude.
+    If ``grid_size`` or ``origin`` is invalid, or a nearest grid coordinate
+    cannot be represented as a finite float.
 InvalidGeometryError
     If ``repair=True`` and repair would have to invent Z/M ordinates, or
     the snap-repair loop cannot converge.
@@ -405,15 +429,21 @@ Examples
 
 method_doc! {
     doc_remove_repeated_points;
-    pre: r"Drop consecutive duplicate coordinates within ``tolerance``.
+    pre: r"Drop consecutive nearby coordinates while retaining the source path.
+
+Candidates are measured from the last retained vertex. Deletion also checks the
+complete original span against its retained shortcut, including removed detail.
+Unresolved spans retain their vertices. Zero uses exact model positions; necessary
+longitude laps, directed half-turn records and pole departures survive. Retained
+vertices keep their own Z/M and selected polygon interiors are not reselected.
 
 Parameters
 ----------";
     scalar: (r"
 tolerance : float, default 0.0
-    Finite non-negative coordinate-space tolerance: native angular units for
-    geographic CRSs, native linear units for projected CRSs, and raw coordinate
-    units when CRS-free.
+    Finite non-negative distance scale in the selected metric. Geographic CRSs
+    default to metres even for Planar values; projected CRSs use native linear
+    units and CRS-free values use raw coordinate units.
 ", r"
 
 Returns
@@ -424,10 +454,10 @@ Geometry
 ");
     array: (r"
 tolerance : float or sequence of float, default 0.0
-    Finite non-negative coordinate-space tolerance — native angular units for
-    geographic CRSs, native linear units for projected CRSs, and raw coordinate
-    units when CRS-free. A scalar applies to every geometry, or pass one value
-    per geometry.
+    Finite non-negative distance scale in the selected metric. Geographic CRSs
+    default to metres even for Planar values; projected CRSs use native linear
+    units and CRS-free values use raw coordinate units. A scalar applies to every
+    geometry, or pass one value per geometry.
 ", r"
 
 Returns
@@ -436,7 +466,13 @@ GeometryArray
     One deduplicated geometry per row (kinds preserved).
 
 ");
-    post: r"";
+    post: r"
+metric : None, 'cartesian', or Sphere, optional
+    Measuring surface, independently of the curve model. Cartesian requires
+    Planar values.
+unit : None or 'meters', optional
+    Override the tolerance's distance units.
+";
     tail: r"
 Raises
 ------
@@ -453,16 +489,12 @@ Examples
 
 method_doc! {
     doc_segmentize;
-    pre: r"Densify linework by inserting vertices so no segment exceeds
-``max_length`` (or a fraction of its length).
+    pre: r"Insert vertices along stored edges or explicitly selected routes.
 
-By default, each geographic edge keeps its stored shape: the straight line
-between its longitude/latitude vertices. ``max_length`` is measured along that
-edge on the ellipsoid. ``path='geodesic'`` or ``path='rhumb'`` instead places
-new vertices along the shortest ellipsoidal route or the constant-bearing route
-between each pair of endpoints. The result remains a polyline with straight
-longitude/latitude edges, so its length approaches the selected route length as
-the pieces get shorter.
+By default, subdivision follows the source Space's edges, measured under
+``metric``. ``path='geodesic'`` or ``path='rhumb'`` instead samples a route
+between each pair of original vertices. The result reconnects those samples
+using the source Space's edge model.
 
 Projected geometries use native linear units, and
 CRS-free geometries use raw coordinate units.
@@ -485,7 +517,7 @@ fraction : float, optional
     the subdivision is naturally relative rather than expressed in units.
 path : {'geodesic', 'rhumb'}, optional
     Route for inserted geographic vertices. ``None`` keeps each stored edge;
-    ``'geodesic'`` follows the shortest ellipsoidal route and is planar for
+    ``'geodesic'`` follows the shortest route on the measuring surface and is planar for
     projected or CRS-free inputs; ``'rhumb'`` follows a constant-bearing route
     and requires a geographic CRS. ``fraction`` is measured along the selected
     route.
@@ -508,7 +540,7 @@ fraction : float or sequence of float, optional
     applies to every geometry, or pass one value per geometry.
 path : {'geodesic', 'rhumb'}, optional
     Route for inserted geographic vertices. ``None`` keeps each stored edge;
-    ``'geodesic'`` follows the shortest ellipsoidal route and is planar for
+    ``'geodesic'`` follows the shortest route on the measuring surface and is planar for
     projected or CRS-free inputs; ``'rhumb'`` follows a constant-bearing route
     and requires a geographic CRS. ``fraction`` is measured along the selected
     route.
@@ -521,25 +553,29 @@ GeometryArray
 
 ");
     post: concat!(
-        unit_parameter_doc!(),
         r"
-    The override applies only to ``max_length``; ``fraction`` has no unit
-    and cannot be combined with ``unit``. ``path`` cannot be combined with
-    ``unit``; geographic route distances are meters."
+metric : {'cartesian'} or Sphere, optional
+    Measuring surface. ``None`` uses the CRS metric; ``'cartesian'`` requires
+    Planar Space. ``Sphere()`` selects the CRS authalic sphere and
+    ``Sphere(radius)`` selects a positive finite radius in metres. An explicit
+    route cannot be combined with ``'cartesian'``.
+",
+        unit_parameter_doc!(),
+        r"    The override applies only to ``max_length``; ``fraction`` has no unit
+    and cannot be combined with ``unit``. Physical route distances are metres."
     );
     tail: r"
 Raises
 ------
 CRSError
     If ``unit='meters'`` is requested and the CRS lacks linear axis units, or
-    ``path='rhumb'`` is requested without a geographic CRS, or the selected
-    geodesic route has multiple shortest paths.
+    ``path='rhumb'`` is requested without a geographic CRS.
 GeometryError
     If neither or both constraints are supplied, ``max_length`` is not a
     positive finite number, ``fraction`` is outside ``(0, 1]``, ``unit`` is
-    combined with ``fraction``, ``path`` is combined with ``unit``,
-    ``unit='meters'`` is requested for a CRS-free geometry.
-RepresentabilityError
+    combined with ``fraction``, an explicit route uses ``metric='cartesian'``,
+    or ``unit='meters'`` is requested for a CRS-free geometry.
+OverflowError
     If endpoint-preserving binary64 output cannot satisfy ``max_length``.
 ResourceLimitError
     If generated coordinates exceed the output budget.
@@ -550,7 +586,7 @@ Examples
 >>> gm.LineString([(0, 0), (4, 0)]).segmentize(2).to_wkt()
 'LINESTRING (0 0, 2 0, 4 0)'
 >>> # On a geographic CRS the bound is meters along the ellipsoid.
->>> line = gm.LineString([(0, 0), (1, 0)], crs=4326)
+>>> line = gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326))
 >>> len(list(line.segmentize(20_000).coords))
 7";
 }
@@ -584,6 +620,66 @@ GeometryArray
 >>> messy = gm.from_wkt('MULTIPOINT ((1 1), (0 0))')
 >>> messy.normalize().to_wkt()
 'MULTIPOINT ((0 0), (1 1))'";
+}
+
+method_doc! {
+    doc_linearize;
+    body: r"Replace curves and surfaces with simple features.
+
+Each circular arc becomes equal-angle chords through both of its stored
+endpoints, as PostGIS ``ST_CurveToLine`` produces, and Z and M vary linearly
+along the arc through its middle control point. ``CircularString`` and
+``CompoundCurve`` become ``LineString``; ``CurvePolygon`` and ``Triangle``
+become ``Polygon``; ``MultiCurve`` becomes ``MultiLineString``; and
+``MultiSurface``, ``PolyhedralSurface`` and ``TIN`` become ``MultiPolygon``.
+Straight-edged surfaces convert exactly, and simple features return
+unchanged. The Space and coordinate axes are preserved.
+
+Parameters
+----------
+quadrant_segments : int, optional
+    Chords per quarter circle, at least 1. The default is 32, as in PostGIS.
+max_deviation : float, optional
+    Largest distance between an arc and its chords, in coordinate units. Pass
+    at most one of ``quadrant_segments`` and ``max_deviation``.";
+    scalar: r"
+
+Returns
+-------
+Geometry
+    The geometry with every arc replaced by chords.
+
+Raises
+------
+GeometryError
+    If both parameters are given, or either is not positive.
+ResourceLimitError
+    If the chords would exceed the generated-vertex limit.
+
+";
+    array: r"
+
+Returns
+-------
+GeometryArray
+    One geometry per row with every arc replaced by chords.
+
+Raises
+------
+GeometryError
+    If both parameters are given, or either is not positive.
+ResourceLimitError
+    If the chords for a row would exceed the generated-vertex limit.
+
+";
+    tail: r"Examples
+--------
+>>> import gometry as gm
+>>> arc = gm.CircularString([(0, 0), (1, 1), (2, 0)])
+>>> arc.linearize(quadrant_segments=1).to_wkt()
+'LINESTRING (0 0, 1 1, 2 0)'
+>>> len(arc.linearize().coords)
+65";
 }
 
 method_doc! {
@@ -720,8 +816,9 @@ method_doc! {
     doc_subdivide;
     body: r"Split geometry into parts of bounded complexity. Recursively clips
 across the longer axis until every part has at most ``max_vertices``
-coordinates (the PostGIS ``ST_Subdivide`` shape). Linework with no
-representable rectangular cut is divided between source vertices. Parts cover
+coordinates (the PostGIS ``ST_Subdivide`` shape). Spherical linework and Chart
+linework whose admitted longitude branch cannot use a literal rectangular cut
+are divided at source vertices, as is linework with no representable cut. Parts cover
 the input up to binary64 rounding at constructed cut vertices. Source
 ordinates are carried where meaningful; synthesized clip vertices use the
 operation's natural XY result. On geographic input, recursively generated cut
@@ -745,7 +842,7 @@ GeometryArray
 
 Returns
 -------
-ListArray of GeometryArray
+Groups of GeometryArray
     One ragged group of parts per input geometry, in input order (row ``i``
     is ``self[i].subdivide(...)``).
 
@@ -755,11 +852,10 @@ Raises
 ------
 GeometryError
     If ``max_vertices`` is below ``8``.
-RepresentabilityError
-    If exact partitioning cannot produce parts within the requested bound,
-    or no adjacent binary64 assignment preserves the exact subdivision.
+OverflowError
+    If exact partitioning cannot produce parts within the requested bound.
 ResourceLimitError
-    If generated output or the bounded embedding search exceeds its budget.
+    If generated output exceeds its budget.
 
 Examples
 --------
@@ -830,14 +926,7 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Raises
-------
-GeometryError
-    If ``x_offset`` or ``y_offset`` is non-finite.
-InvalidGeometryError
-    If transformed coordinates overflow to non-finite values.
-
-Examples
+    tail: r"Examples
 --------
 >>> import gometry as gm
 >>> gm.Point(1, 2).translate(10, 20).to_wkt()
@@ -875,17 +964,10 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Raises
-------
-GeometryError
-    If ``angle`` is non-finite or ``origin`` is invalid.
-InvalidGeometryError
-    If transformed coordinates overflow to non-finite values.
-
-Examples
+    tail: r"Examples
 --------
 >>> import gometry as gm
->>> gm.Point(1, 0).rotate(90, origin=(0, 0)).to_wkt(precision=6)
+>>> gm.Point(1, 0).rotate(90, origin=(0, 0)).quantize(6).to_wkt()
 'POINT (0 1)'";
 }
 
@@ -917,14 +999,7 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Raises
-------
-GeometryError
-    If ``x_factor``/``y_factor`` is non-finite or ``origin`` is invalid.
-InvalidGeometryError
-    If transformed coordinates overflow to non-finite values.
-
-Examples
+    tail: r"Examples
 --------
 >>> import gometry as gm
 >>> gm.box(0, 0, 1, 1).scale(2, 2, origin=(0, 0)).bounds
@@ -963,17 +1038,10 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Raises
-------
-GeometryError
-    If ``x_angle``/``y_angle`` is non-finite or ``origin`` is invalid.
-InvalidGeometryError
-    If transformed coordinates overflow to non-finite values.
-
-Examples
+    tail: r"Examples
 --------
 >>> import gometry as gm
->>> gm.Point(0, 2).skew(x_angle=45, origin=(0, 0)).to_wkt(precision=6)
+>>> gm.Point(0, 2).skew(x_angle=45, origin=(0, 0)).quantize(6).to_wkt()
 'POINT (2 2)'";
 }
 

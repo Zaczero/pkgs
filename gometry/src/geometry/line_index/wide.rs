@@ -5,14 +5,15 @@
 //! visible even when a later segment makes the total exceed binary64.
 
 use super::{
-    CoordSeq, GeometryErrorKind, LineIndex, LineSeq, MeasureRange, OrdinateSegment, PlanarMetric,
-    Point, Result, Shape, point_distance, push_distinct_active_position,
+    GeometryErrorKind, LineIndex, MeasureRange, OrdinateSegment, PlanarMetric, Point, Result,
+    RetainedSegmentMetric, SegmentMetric, Shape, point_distance, push_distinct_active_position,
 };
 use crate::HeapSize as _;
+use crate::collections::try_partition_point;
 use crate::geometry::numerics::product::exact_power_of_two;
 use crate::geometry::segments::projection::segment_projection;
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
-use crate::geometry::{Ordering, Segment, lerp_point};
+use crate::geometry::{Ordering, Segment, linear};
 
 pub(super) struct WidePrefix {
     values: Box<[ExactDyadic]>,
@@ -58,6 +59,22 @@ impl WidePrefix {
                 length
             };
             total = total.try_add(length)?;
+            values.push(total.clone());
+        }
+        Ok(Self {
+            values: values.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn build_retained(
+        segments: &[OrdinateSegment],
+        metric: &impl RetainedSegmentMetric,
+    ) -> Result<Self> {
+        let mut values = Vec::with_capacity(segments.len().saturating_add(1));
+        let mut total = ExactDyadic::zero();
+        values.push(total.clone());
+        for segment in segments {
+            total = total.try_add(metric.admitted_exact_length(segment.start, segment.end)?)?;
             values.push(total.clone());
         }
         Ok(Self {
@@ -112,25 +129,21 @@ impl WidePrefix {
     }
 
     pub(super) fn segment_at(&self, target: &ExactRational) -> Result<usize> {
-        let mut low = 0;
-        let mut high = self.values.len();
-        while low < high {
-            let middle = low.midpoint(high);
-            if self.boundary(middle).try_cmp(target)?.is_lt() {
-                low = middle.wrapping_add(1);
-            } else {
-                high = middle;
-            }
-        }
+        let low = try_partition_point(&self.values, |value| {
+            Ok(ExactRational::from_dyadic(value.clone())
+                .try_cmp(target)?
+                .is_lt())
+        })?;
         Ok(low
             .saturating_sub(1)
             .min(self.values.len().saturating_sub(2)))
     }
 
-    pub(super) fn interpolate(
+    pub(super) fn interpolate_with(
         &self,
         segments: &[OrdinateSegment],
         target: &ExactRational,
+        metric: &impl SegmentMetric,
     ) -> Result<Point> {
         let index = self.segment_at(target)?;
         let start = self.boundary(index);
@@ -148,7 +161,13 @@ impl WidePrefix {
             .try_subtract(&start)?
             .try_quotient(&end.try_subtract(&start)?)?
             .round()?;
-        Ok(lerp_point(segment.start, segment.end, fraction))
+        metric.interpolate(
+            segment.start,
+            segment.end,
+            0.0,
+            fraction,
+            super::InterpolationProvenance::Independent,
+        )
     }
 
     pub(super) fn locate(
@@ -159,14 +178,25 @@ impl WidePrefix {
         normalized: bool,
         scale: f64,
     ) -> Result<f64> {
-        let start = self.boundary(ordinal);
-        let end = self.boundary(ordinal.wrapping_add(1));
         let source = Segment {
             start: segment.start.xy(),
             end: segment.end.xy(),
         };
         let fraction = segment_projection(probe, source)?.exact_fraction()?;
-        let station = start.try_add(&end.try_subtract(&start)?.try_product(&fraction)?)?;
+        self.locate_fraction(ordinal, &fraction, normalized, scale)
+    }
+
+    /// Resolve a retained source-edge arclength fraction in the wide prefix.
+    pub(super) fn locate_fraction(
+        &self,
+        ordinal: usize,
+        fraction: &ExactRational,
+        normalized: bool,
+        scale: f64,
+    ) -> Result<f64> {
+        let start = self.boundary(ordinal);
+        let end = self.boundary(ordinal.wrapping_add(1));
+        let station = start.try_add(&end.try_subtract(&start)?.try_product(fraction)?)?;
         let value = if normalized {
             station.try_quotient(&self.total())?
         } else {
@@ -188,6 +218,61 @@ impl WidePrefix {
 }
 
 impl LineIndex {
+    /// Interpolate a retained geographic source path in physical units.
+    pub(crate) fn interpolate_retained(
+        &self,
+        distance: f64,
+        normalized: bool,
+        metric: &impl RetainedSegmentMetric,
+    ) -> Result<Point> {
+        if self.wide.is_none() && self.total == 0.0 {
+            return self.interpolate_route_position(distance, normalized, metric);
+        }
+        let temporary = if self.wide.is_none() && distance != 0.0 && !distance.is_normal() {
+            Some(WidePrefix::build_retained(&self.segments, metric)?)
+        } else {
+            None
+        };
+        if let Some(wide) = self.wide.as_deref().or(temporary.as_ref()) {
+            if wide.total().is_zero() {
+                return Ok(if normalized && distance >= 1.0 {
+                    self.last
+                } else {
+                    self.first
+                });
+            }
+            let target = wide.target(distance, normalized, 1.0)?;
+            if self.has_zero_segments && target.try_cmp(&wide.total())?.is_eq() {
+                return Ok(self.last);
+            }
+            return wide.interpolate_with(&self.segments, &target, metric);
+        }
+        self.interpolate_route_position(distance, normalized, metric)
+    }
+
+    /// Extract a physical interval on retained geographic source curves.
+    pub(crate) fn substring_retained(
+        &self,
+        range: MeasureRange,
+        normalized: bool,
+        metric: &impl RetainedSegmentMetric,
+    ) -> Result<Shape> {
+        if self.wide.is_none() && self.total == 0.0 {
+            return self.substring(range, normalized, metric);
+        }
+        let exceptional = |value: f64| value != 0.0 && !value.is_normal();
+        let temporary =
+            if self.wide.is_none() && (exceptional(range.start()) || exceptional(range.end())) {
+                Some(WidePrefix::build_retained(&self.segments, metric)?)
+            } else {
+                None
+            };
+        let Some(wide) = self.wide.as_deref().or(temporary.as_ref()) else {
+            return self.substring(range, normalized, metric);
+        };
+        self.substring_wide(range, normalized, 1.0, metric, wide)
+    }
+
     /// Interpolate in output units without rounding an extreme native station.
     pub(crate) fn interpolate_planar(
         &self,
@@ -214,7 +299,7 @@ impl LineIndex {
             if self.has_zero_segments && target.try_cmp(&wide.total())?.is_eq() {
                 return Ok(self.last);
             }
-            return wide.interpolate(&self.segments, &target);
+            return wide.interpolate_with(&self.segments, &target, &PlanarMetric);
         }
         self.interpolate_route_position(native, normalized, &PlanarMetric)
     }
@@ -256,17 +341,66 @@ impl LineIndex {
             };
             return self.substring(native, normalized, &PlanarMetric);
         };
+        self.substring_wide(range, normalized, scale, &PlanarMetric, wide)
+    }
+
+    /// The supported wide metrics place an interval by fraction without a
+    /// separately representable binary64 segment length.
+    fn substring_wide(
+        &self,
+        range: MeasureRange,
+        normalized: bool,
+        scale: f64,
+        metric: &impl SegmentMetric,
+        wide: &WidePrefix,
+    ) -> Result<Shape> {
         let start = wide.target(range.start(), normalized, scale)?;
         let end = wide.target(range.end(), normalized, scale)?;
         if start.try_cmp(&end)?.is_gt() {
             return Err(GeometryErrorKind::SubstringOrder(range.start(), range.end()).into());
         }
         if start.try_cmp(&end)?.is_eq() {
-            return Ok(Shape::Point(wide.interpolate(&self.segments, &start)?));
+            if self.has_zero_segments && start.try_cmp(&wide.total())?.is_eq() {
+                return Ok(Shape::Point(self.last));
+            }
+            return Ok(Shape::Point(wide.interpolate_with(
+                &self.segments,
+                &start,
+                metric,
+            )?));
         }
         let mut points = Vec::new();
+        let mut pieces = Vec::new();
         let first = wide.segment_at(&start)?;
-        for (index, segment) in self.segments.iter().enumerate().skip(first) {
+        let terminal_tie = self.has_zero_segments && end.try_cmp(&wide.total())?.is_eq();
+        let last = if terminal_tie {
+            self.segments.len().saturating_sub(1)
+        } else {
+            wide.segment_at(&end)?
+        };
+        let first_point = wide.interpolate_with(&self.segments, &start, metric)?;
+        let last_point = if terminal_tie {
+            self.last
+        } else {
+            wide.interpolate_with(&self.segments, &end, metric)?
+        };
+        let mut breaks = self
+            .component_ends
+            .iter()
+            .copied()
+            .skip_while(|&boundary| boundary <= first)
+            .peekable();
+        for (index, segment) in self
+            .segments
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(last.saturating_sub(first).saturating_add(1))
+        {
+            if breaks.peek().is_some_and(|&boundary| boundary == index) {
+                linear::push_line_piece(&mut points, &mut pieces)?;
+                breaks.next();
+            }
             let left = wide.boundary(index);
             let right = wide.boundary(index.wrapping_add(1));
             if right.try_cmp(&start)?.is_lt() {
@@ -276,9 +410,24 @@ impl LineIndex {
                 break;
             }
             if left.try_cmp(&right)?.is_eq() {
-                if left.try_cmp(&start)?.is_ge() && left.try_cmp(&end)?.is_le() {
+                if left.try_cmp(&start)?.is_gt() && left.try_cmp(&end)?.is_lt() {
                     push_distinct_active_position(&mut points, segment.start);
                     push_distinct_active_position(&mut points, segment.end);
+                }
+                if index == first {
+                    push_distinct_active_position(&mut points, first_point);
+                }
+                if index == last {
+                    push_distinct_active_position(&mut points, last_point);
+                }
+                continue;
+            }
+            if right.try_cmp(&start)?.is_eq() || left.try_cmp(&end)?.is_eq() {
+                if index == first {
+                    push_distinct_active_position(&mut points, first_point);
+                }
+                if index == last {
+                    push_distinct_active_position(&mut points, last_point);
                 }
                 continue;
             }
@@ -293,16 +442,23 @@ impl LineIndex {
             } else {
                 1.0
             };
-            push_distinct_active_position(
+            metric.append_embedded_interval(
+                segment.start,
+                segment.end,
+                0.0,
+                from,
+                to,
                 &mut points,
-                lerp_point(segment.start, segment.end, from),
-            );
-            push_distinct_active_position(&mut points, lerp_point(segment.start, segment.end, to));
+            )?;
         }
-        Ok(match points.as_slice() {
-            [] => Shape::Point(wide.interpolate(&self.segments, &start)?),
-            [point] => Shape::Point(*point),
-            _ => Shape::LineString(LineSeq::from_proven(CoordSeq::try_from_points(&points)?)),
-        })
+        linear::push_line_piece(&mut points, &mut pieces)?;
+        if pieces.is_empty() {
+            return Ok(Shape::Point(wide.interpolate_with(
+                &self.segments,
+                &start,
+                metric,
+            )?));
+        }
+        linear::assemble_line_pieces(pieces, self.first.axes())
     }
 }

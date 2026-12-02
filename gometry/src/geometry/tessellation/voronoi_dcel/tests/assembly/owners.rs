@@ -143,15 +143,31 @@ fn interior_first_separator_order_emits_one_full_chain() {
     let primal_edges = certified_delaunay(&sites).unwrap().primal_edges();
     let adjacency = certified_site_adjacency(&primal_edges, sites.len()).unwrap();
     graft_components(&mut subdivision, &sites, &adjacency).unwrap();
-    let assembled = assemble_edges(&subdivision).unwrap();
     let separator = [SiteId(0), SiteId(1)];
-    let matching: Vec<_> = assembled
+    let mut group: Vec<_> = subdivision
+        .edges
         .iter()
-        .filter(|chain| chain.separator == separator)
+        .enumerate()
+        .filter(|(_, edge)| edge.separator == Some(separator))
+        .map(|(index, _)| (separator, EdgeId(index as u32)))
         .collect();
-    assert_eq!(matching.len(), 1);
-    assert_eq!(matching[0].edges.len(), 3);
-    assert_eq!(matching[0].vertices.len(), 4);
+    assert_eq!(group.len(), 3);
+    let mut degree = std::collections::BTreeMap::<VertexId, usize>::new();
+    for (_, edge_id) in &group {
+        for vertex in subdivision.edges[edge_id.0 as usize].endpoints {
+            *degree.entry(vertex).or_default() += 1;
+        }
+    }
+    let interior = group
+        .iter()
+        .position(|(_, edge)| {
+            subdivision.edges[edge.0 as usize]
+                .endpoints
+                .iter()
+                .all(|vertex| degree[vertex] == 2)
+        })
+        .unwrap();
+    group.swap(0, interior);
     let known = [
         XY::new(-1.0, 0.0),
         XY::new(-0.5, 0.0),
@@ -165,21 +181,7 @@ fn interior_first_separator_order_emits_one_full_chain() {
             .map_or_else(|| vertex.point.round_nearest_even(), Ok)
             .unwrap()
     };
-    let assembled_coordinates: Vec<_> = matching[0].vertices.iter().copied().map(round).collect();
-    assert_eq!(assembled_coordinates.as_slice(), known.as_slice());
-    let mut group: Vec<_> = matching[0]
-        .edges
-        .iter()
-        .map(|&edge| (separator, edge))
-        .collect();
-    group.rotate_left(1);
     let [left, right] = subdivision.edges[group[0].1.0 as usize].endpoints;
-    let mut degree = std::collections::BTreeMap::<VertexId, usize>::new();
-    for (_, edge_id) in &group {
-        for vertex in subdivision.edges[edge_id.0 as usize].endpoints {
-            *degree.entry(vertex).or_default() += 1;
-        }
-    }
     assert_eq!(degree[&left], 2);
     assert_eq!(degree[&right], 2);
     let mut chains = Vec::new();
@@ -230,9 +232,11 @@ fn owner_local_hosting_keeps_every_noncollinear_interior_hole() {
             .map(|hole| exact_ring_coordinate_key(&subdivision, hole)),
     );
     emitted_rings.sort_unstable();
-    let mut source_rings = Vec::with_capacity(1 + clip.holes.len());
-    source_rings.push(ring_coordinate_key(&clip.shell));
-    source_rings.extend(clip.holes.iter().map(ring_coordinate_key));
+    let mut source_rings = Vec::with_capacity(1 + clip.holes().len());
+    source_rings.push(ring_coordinate_key(
+        clip.shell().expect("fixture polygon has a stored shell"),
+    ));
+    source_rings.extend(clip.holes().map(ring_coordinate_key));
     source_rings.sort_unstable();
     assert_eq!(
         emitted_rings, source_rings,
@@ -275,22 +279,28 @@ fn noncollinear_tangent_holes_preserve_owner_parts_and_rings_across_both_separat
     let mut budget = ExpansionBudget::new("test", "tangent holes across both separators");
     assembly::reset_owner_local_work();
     let cells = site_shape(&[(500.0, 5.0), (1500.0, 5.0), (1000.0, 7.0)])
-        .voronoi_cells_budgeted(0.0, VoronoiBoundary::Polygon(&clip), &mut budget)
+        .planar_voronoi_cells(Some(&Shape::Polygon(clip)), &mut budget)
         .unwrap();
     let work = assembly::owner_local_work();
     let mut output_parts = Vec::with_capacity(cells.len());
     let mut output_holes = 0;
     for cell in &cells {
-        let Shape::Polygon(polygon) = cell else {
-            panic!("Voronoi polygon output contains only polygons");
+        let polygons: &[Polygon] = match cell {
+            Shape::Polygon(polygon) => std::slice::from_ref(polygon),
+            Shape::MultiPolygon(polygons) => polygons,
+            Shape::Empty(..) => &[],
+            Shape::Point(_) | Shape::MultiPoint(_) | Shape::LineString(_) | Shape::MultiLineString(_) | Shape::GeometryCollection(_) => panic!("Voronoi cells are polygonal"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         };
-        output_holes += polygon.holes.len();
-        let (shell, holes) = polygon_ring_keys(polygon);
-        output_parts.push((shell, holes));
+        for polygon in polygons {
+            output_holes += polygon.holes().len();
+            let (shell, holes) = polygon_ring_keys(polygon);
+            output_parts.push((shell, holes));
+        }
     }
     output_parts.sort_unstable();
 
-    assert_eq!(cells.len(), 5);
+    assert_eq!(cells.len(), 3);
     assert_eq!(output_holes, 8);
     assert_eq!(budget.used(), 34);
     assert_eq!(output_parts, expected_parts);

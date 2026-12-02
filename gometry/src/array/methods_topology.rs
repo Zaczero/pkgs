@@ -1,59 +1,45 @@
 use crate::array::{
-    Arc, ArrayRows, Bound, CRSError, CoordinateAxes, FrameEdit, GeometryTransformFrame, Py, PyAny,
-    PyErr, PyGeometryArray, PyResult, Python, TransformOptionArgs, coordinate_epoch_option, crs,
-    note_array_row, parse_crs, pymethods,
+    Bound, ComputedCaches, CoordinateAxes, Py, PyAny, PyGeometryArray, PyResult, Python,
+    TransformOptionArgs, crs, note_array_row, pymethods,
 };
-use crate::geometry::storage::{GeometryArrayStorage, ShapeRow};
-use crate::geometry::{OrdinateAxis, set_point_ordinate};
+use crate::geometry::space::{GeometryModel, ReinterpretationAdmission};
+use crate::geometry::storage::GeometryArrayStorage;
+use crate::geometry::{OrdinateAxis, SpaceShapeTransform, set_point_ordinate};
 use crate::predicates::unary;
+use crate::py::classes::geometry_methods::parse_shape_transform_controls;
 use crate::py::crs::drain_accuracy_warning;
 use crate::py::functions;
+use crate::py::space::PySpace;
 
-fn transform_failure_pyerr(failure: crate::crs::TransformFailure) -> PyErr {
-    let error: PyErr = failure.error.into();
-    match failure.coordinate {
-        Some(row) => note_array_row(error, row),
-        None => error,
-    }
-}
-
-fn admit_identity_array_rows(
-    transformer: &crs::TransformPlan,
-    rows: &ArrayRows,
-) -> std::result::Result<(), crate::crs::TransformFailure> {
-    match rows.storage() {
-        GeometryArrayStorage::Mixed(shapes) => {
-            for (logical, shape) in shapes.iter().enumerate() {
-                if rows.missing().is_none_or(|mask| !mask.is_missing(logical)) {
-                    transformer.admit_identity_shape_at(logical, shape)?;
-                }
-            }
-            Ok(())
-        },
-        GeometryArrayStorage::Packed(_) => {
-            let columns = rows
-                .packed_columns()
-                .expect("packed storage resolves to packed columns");
-            columns.try_for_each_present_row(|logical, row| {
-                transformer.admit_identity_row_at(logical, ShapeRow::from_packed(row))
-            })
-        },
-    }
+/// Whether any present logical row contains geometry support. A vertex count
+/// cannot establish emptiness because Full values have no stored coordinates.
+fn has_nonempty_present_rows(array: &PyGeometryArray) -> bool {
+    array
+        .row_operation()
+        .present_rows()
+        .any(|row| !row.row().is_empty())
 }
 
 #[pymethods]
 impl PyGeometryArray {
-    /// Relabel the CRS of all geometries without moving coordinates (see
-    /// `Geometry.with_crs`; replacing a different declared CRS requires
-    /// ``overwrite=True``).
+    /// Reinterpret every row in one complete Space without moving coordinates.
+    ///
+    /// Geometry kinds, axes, row order and missingness are preserved, including
+    /// on empty or all-missing columns. Changed interpretation acquires fresh
+    /// computational products while sharing immutable coordinate storage.
+    /// Planar polygon rings first entering a geographic model select their left
+    /// side. Existing geographic polygon sides survive Chart/Spherical changes.
+    /// A Planar target drops those sides only when each shell and hole selects
+    /// its bounded planar region.
     ///
     /// Parameters
     /// ----------
-    /// crs : CRS-like
-    ///     Any supported CRS-like input.
+    /// space : Space
+    ///     Complete target interpretation, including CRS, model and epoch.
     ///
     /// overwrite : bool, default False
-    ///     Allow replacing an existing, different CRS label.
+    ///     Allow replacing a present, different CRS or epoch. Attaching, clearing
+    ///     and restating metadata, or changing only the model, need no flag.
     ///
     /// Returns
     /// -------
@@ -62,86 +48,63 @@ impl PyGeometryArray {
     /// Raises
     /// ------
     /// CRSError
-    ///     If ``crs`` is not a recognized CRS, or it would silently replace a
-    ///     different declared CRS without ``overwrite``.
-    ///
-    /// Examples
-    /// --------
-    /// >>> import gometry as gm
-    /// >>> gm.GeometryArray([gm.Point(1, 2)]).with_crs(4326).crs
-    /// CRS("EPSG:4326")
-    #[pyo3(signature = (crs, *, overwrite = false))]
-    pub fn with_crs(&self, crs: &Bound<'_, PyAny>, overwrite: bool) -> PyResult<Self> {
-        let frame = FrameEdit::SetCrs {
-            crs: parse_crs(Some(crs))?,
-            overwrite,
-        }
-        .apply(&self.frame)?;
-        Ok(self.retag_frame(frame))
-    }
-
-    /// Declare (or clear) the array's coordinate epoch (see
-    /// `Geometry.with_epoch`). The CRS frame must admit an epoch. ``None``
-    /// clears it; changing a present epoch needs ``overwrite=True``.
-    ///
-    /// Parameters
-    /// ----------
-    /// epoch : numeric scalar, 0-D numeric array, or None
-    ///     Decimal year, or ``None`` to clear.
-    ///
-    /// overwrite : bool, default False
-    ///     Allow replacing an existing, different epoch.
-    ///
-    /// Returns
-    /// -------
-    /// GeometryArray
-    ///     A copy carrying the new epoch.
-    ///
-    /// Raises
-    /// ------
-    /// CRSError
-    ///     If the CRS frame cannot carry an epoch or a present epoch would
-    ///     change without ``overwrite=True``.
+    ///     If a present CRS or epoch would change without ``overwrite=True``.
     /// GeometryError
-    ///     If ``epoch`` is not a finite decimal year.
+    ///     If a present row is outside the target geographic domain or contains
+    ///     an undefined antipodal spherical edge, or has Full or an unrepresentable
+    ///     selected ring support under a Planar target. The error identifies its row.
     ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> arr = gm.GeometryArray([gm.Point(-122.4, 37.8, crs=4326)])
-    /// >>> arr.with_epoch(2015.0).epoch
-    /// 2015.0
-    #[pyo3(signature = (epoch, *, overwrite = false))]
-    pub fn with_epoch(&self, epoch: Option<&Bound<'_, PyAny>>, overwrite: bool) -> PyResult<Self> {
-        let epoch = coordinate_epoch_option("epoch", epoch)?;
-        let frame = FrameEdit::SetEpoch { epoch, overwrite }.apply(&self.frame)?;
-        Ok(self.retag_frame(frame))
+    /// >>> gm.GeometryArray([gm.Point(1, 2)]).with_space(gm.Space(crs=4326)).crs
+    /// CRS("EPSG:4326")
+    #[pyo3(signature = (space, *, overwrite = false))]
+    pub fn with_space(&self, space: &PySpace, overwrite: bool) -> PyResult<Self> {
+        self.frame
+            .frame()
+            .check_retag(space.value.frame(), overwrite)?;
+        if self.frame == space.value {
+            return Ok(self.clone());
+        }
+        if let Some(admission) = ReinterpretationAdmission::new(&self.frame, &space.value)? {
+            for row in self.row_operation().present_rows() {
+                admission
+                    .row(row.row())
+                    .map_err(|error| note_array_row(error.into(), row.logical()))?;
+            }
+        }
+        let mut result = self.retag_frame(space.value.clone());
+        if self.frame.model() != GeometryModel::Planar
+            && space.value.model() == GeometryModel::Planar
+        {
+            result.rows = self.rows.with_planar_regions()?;
+        }
+        Ok(result)
     }
 
-    /// Reproject all geometries to a target CRS.
-    /// The source coordinate epoch is the array's own ``epoch`` metadata
-    /// (stamp it with ``with_epoch`` first when the operation needs one);
-    /// ``epoch`` here labels the *output* coordinate epoch.
+    /// Transform every represented row into a target Space.
+    ///
+    /// Curves are refined when the target cannot represent their coordinate
+    /// image directly. Polygon shell/hole ownership and selected interiors are
+    /// carried through the transformation. Present row kinds may change; row
+    /// order, missing rows and GeometryCollection member structure remain.
+    /// Empty and all-missing arrays retain the exact requested Space.
     ///
     /// Parameters
     /// ----------
-    /// crs : CRS-like
-    ///     Any supported CRS-like input.
+    /// space : Space
+    ///     Complete target interpretation, including CRS, model and epoch.
     ///
     /// area_of_interest : sequence of float, optional
-    ///     Bounding ``(west, south, east, north)`` to pick the best transform.
-    ///
-    /// epoch : numeric scalar or 0-D numeric array, optional
-    ///     Output coordinate epoch (decimal year) to tag on the result. Omitted
-    ///     keeps the source epoch when the CRS is unchanged or the target admits
-    ///     geometry epochs; otherwise the output has no epoch.
+    ///     Bounding ``(west, south, east, north)`` used to select a coordinate
+    ///     operation.
     ///
     /// authority : str, optional
-    ///     Restrict candidate coordinate operations to this authority
-    ///     (e.g. ``'EPSG'``).
+    ///     Restrict candidate coordinate operations to this authority.
     ///
     /// accuracy : float, optional
-    ///     Maximum acceptable operation accuracy, in meters.
+    ///     Maximum acceptable coordinate-operation accuracy, in meters.
     ///
     /// allow_ballpark : bool, optional
     ///     Allow low-accuracy ballpark operations when no precise one exists.
@@ -149,126 +112,66 @@ impl PyGeometryArray {
     /// only_best : bool, optional
     ///     Use only the single best operation; no fallback.
     ///
-    /// force_over : bool, optional
-    ///     Keep coordinates on the source side of the antimeridian instead of
-    ///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-    ///     ``only_best``, this also collapses operation selection to a single
-    ///     candidate, so enumerating surfaces return exactly one operation.
+    /// force_over : bool, default False
+    ///     Preserve coordinates on the source side of the antimeridian instead
+    ///     of wrapping them into ``[-180, 180]``.
+    ///
+    /// tolerance : float, optional
+    ///     Nonnegative target-space error target for representing transformed
+    ///     curves. Omission selects the operation's default target.
+    ///
+    /// unit : {"meters"} or None, default None
+    ///     Interpret ``tolerance`` in meters. Without this option, the target
+    ///     CRS's natural distance units apply.
     ///
     /// Returns
     /// -------
     /// GeometryArray
+    ///     The transformed rows in the requested Space. Present row kinds may
+    ///     change; missing rows remain missing.
     ///
     /// Raises
     /// ------
-    /// TransformError
-    ///     If no transform exists between the frames or it fails to apply.
     /// CRSError
-    ///     If a CRS is invalid or the source is missing.
+    ///     If present rows require transformation but exactly one endpoint lacks
+    ///     CRS metadata, or ``unit='meters'`` requires a target CRS with a
+    ///     known length unit.
+    /// TransformError
+    ///     If no coordinate operation exists or a represented path cannot be
+    ///     transformed continuously.
     /// GeometryError
-    ///     If ``epoch`` is not a finite decimal year.
-    ///
-    /// Examples
-    /// --------
-    /// >>> import gometry as gm
-    /// >>> arr = gm.GeometryArray([gm.Point(1, 2, crs=4326)])
-    /// >>> round(float(arr.to_crs(3857).coords.x[0]), 2)
-    /// 111319.49
+    ///     If a present row or selected region cannot be represented in the
+    ///     target model, ``tolerance`` is negative or nonfinite, or ``unit``
+    ///     is unsupported. Row errors identify the logical row.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 exposes independent to_space keywords; the binding gathers them into transform controls"
+    )]
     #[pyo3(signature = (
-        crs,
+        space,
         *,
         area_of_interest = None,
-        epoch = None,
         authority = None,
         accuracy = None,
         allow_ballpark = None,
         only_best = None,
-        force_over = false
+        force_over = false,
+        tolerance = None,
+        unit = None
     ))]
-    pub fn to_crs(
+    pub fn to_space(
         &self,
         py: Python<'_>,
-        crs: &Bound<'_, PyAny>,
+        space: &PySpace,
         area_of_interest: Option<&Bound<'_, PyAny>>,
-        epoch: Option<&Bound<'_, PyAny>>,
         authority: Option<String>,
         accuracy: Option<&Bound<'_, PyAny>>,
         allow_ballpark: Option<bool>,
         only_best: Option<bool>,
         force_over: bool,
+        tolerance: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
     ) -> PyResult<Self> {
-        if self.missing().is_some() && matches!(self.storage(), GeometryArrayStorage::Mixed(_)) {
-            let target =
-                parse_crs(Some(crs))?.ok_or_else(|| CRSError::new_err("target CRS is required"))?;
-            let options = TransformOptionArgs {
-                area_of_interest,
-                source_epoch: None,
-                target_epoch: None,
-                authority,
-                accuracy,
-                allow_ballpark,
-                only_best,
-                force_over,
-            }
-            .parse()?;
-            let frame = GeometryTransformFrame::new(
-                &self.frame,
-                target,
-                coordinate_epoch_option("epoch", epoch)?,
-                options,
-            )?;
-            let transformer = crs::TransformPlan::from_geometry_frame(frame)?;
-            let output = transformer.output_frame().clone();
-            if transformer.is_identity() {
-                let rows = self.rows.clone();
-                py.detach(move || admit_identity_array_rows(&transformer, &rows))
-                    .map_err(transform_failure_pyerr)?;
-                return Ok(self.retag_frame(output));
-            }
-            let execution = transformer.execution();
-            let rows = self.row_owner().clone();
-            let converted_rows = py
-                .detach(move || {
-                    let missing = rows
-                        .missing()
-                        .expect("mixed nullable rows carry a validity mask");
-                    let GeometryArrayStorage::Mixed(shapes) = rows.storage() else {
-                        unreachable!("this transform path handles mixed nullable rows");
-                    };
-                    let present: Vec<_> = shapes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(row, shape)| (!missing.is_missing(row)).then_some(shape))
-                        .collect();
-                    let converted = transformer
-                        .transform_shapes_with_computed_edges_indexed(&present)
-                        .map_err(|failure| {
-                            let coordinate = failure
-                                .coordinate
-                                .and_then(|rank| rows.present_logical_indices().nth(rank));
-                            failure.with_coordinate(coordinate)
-                        })?;
-                    let mut converted = converted.into_iter();
-                    let output = rows
-                        .logical_rows()
-                        .map(|row| match row {
-                            crate::geometry::storage::LogicalRow::Missing { .. } => {
-                                ArrayRows::missing_placeholder()
-                            },
-                            crate::geometry::storage::LogicalRow::Present { .. } => {
-                                converted.next().expect("present row count is stable")
-                            },
-                        })
-                        .collect();
-                    Ok::<_, crate::crs::TransformFailure>((output, missing.clone()))
-                })
-                .map_err(transform_failure_pyerr)?;
-            drain_accuracy_warning(py, &execution)?;
-            return Ok(Self::from_shapes(converted_rows.0, output)?
-                .with_missing_mask(Some(converted_rows.1))?);
-        }
-        let target =
-            parse_crs(Some(crs))?.ok_or_else(|| CRSError::new_err("target CRS is required"))?;
         let options = TransformOptionArgs {
             area_of_interest,
             source_epoch: None,
@@ -280,52 +183,146 @@ impl PyGeometryArray {
             force_over,
         }
         .parse()?;
-        let frame = GeometryTransformFrame::new(
-            &self.frame,
+        let (tolerance, meters) = parse_shape_transform_controls(tolerance, unit)?;
+        let target = space.value.clone();
+        let source = self.row_owner().clone();
+        if !has_nonempty_present_rows(self) {
+            // No vertices need transformation, but an empty curve still requires a planar frame.
+            if target.model() != GeometryModel::Planar {
+                self.reject_curves("to_space")?;
+            }
+            if meters && target.crs_str().is_none() {
+                return Err(crate::CRSError::new_err(
+                    "unit='meters' requires a target CRS with a known length unit",
+                ));
+            }
+            return Ok(Self::from_admitted_rows(
+                source,
+                target,
+                ComputedCaches::fresh(),
+            ));
+        }
+        // A curve can never be transformed, so report that before any CRS admission error.
+        self.reject_curves("to_space")?;
+        let transform = SpaceShapeTransform::new(&self.frame, target, options, tolerance, meters)?;
+        let target = transform.target().clone();
+        let execution = transform.execution();
+        let rows = py.detach(move || transform.transform_rows(&source))?;
+        if let Some(execution) = &execution {
+            drain_accuracy_warning(py, execution)?;
+        }
+        Ok(Self::from_admitted_rows(
+            rows,
             target,
-            coordinate_epoch_option("epoch", epoch)?,
-            options,
-        )?;
-        let transformer = crs::TransformPlan::from_geometry_frame(frame)?;
-        let output = transformer.output_frame().clone();
-        if transformer.is_identity() {
-            let rows = self.rows.clone();
-            py.detach(move || admit_identity_array_rows(&transformer, &rows))
-                .map_err(transform_failure_pyerr)?;
-            return Ok(self.retag_frame(output));
+            ComputedCaches::fresh(),
+        ))
+    }
+
+    /// Transform stored vertices into a complete target Space.
+    ///
+    /// Geometry kind, component layout, row order and missingness are preserved.
+    /// Intervening curves are reconnected between transformed vertices without
+    /// approximation, so this method does not claim shape preservation. Target
+    /// model admission checks geographic coordinates, spherical edges and
+    /// selected polygon regions.
+    ///
+    /// Z follows the coordinate operation's computed output and remains an
+    /// ordinate when the target CRS is 2D. A 2D source CRS cannot feed a
+    /// geocentric target from a carried Z alone; the source Space must declare
+    /// a physical 3D CRS and the geometry must contain Z. Geocentric source Z
+    /// participates in transformed X/Y; a geocentric source without Z cannot
+    /// supply a 2D target.
+    ///
+    /// Parameters
+    /// ----------
+    /// space : Space
+    ///     Complete target interpretation, including CRS, model and epoch.
+    ///
+    /// area_of_interest : sequence of float, optional
+    ///     Bounding ``(west, south, east, north)`` used to select a coordinate
+    ///     operation.
+    ///
+    /// authority : str, optional
+    ///     Restrict candidate coordinate operations to this authority.
+    ///
+    /// accuracy : float, optional
+    ///     Maximum acceptable coordinate-operation accuracy, in meters.
+    ///
+    /// allow_ballpark : bool, optional
+    ///     Allow low-accuracy ballpark operations when no precise one exists.
+    ///
+    /// only_best : bool, optional
+    ///     Use only the single best operation; no fallback.
+    ///
+    /// force_over : bool, default False
+    ///     Preserve coordinates on the source side of the antimeridian instead
+    ///     of wrapping them into ``[-180, 180]``.
+    ///
+    /// Returns
+    /// -------
+    /// GeometryArray
+    ///     The transformed rows in the requested Space.
+    ///     Empty and all-missing arrays retain that exact target Space.
+    ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     If present rows require transformation but exactly one endpoint lacks
+    ///     CRS metadata.
+    /// TransformError
+    ///     If no coordinate operation exists or it fails to apply.
+    /// GeometryError
+    ///     If a present row is inadmissible in the target model. The error
+    ///     identifies its logical row.
+    #[pyo3(signature = (
+        space,
+        *,
+        area_of_interest = None,
+        authority = None,
+        accuracy = None,
+        allow_ballpark = None,
+        only_best = None,
+        force_over = false
+    ))]
+    pub fn to_space_vertices(
+        &self,
+        py: Python<'_>,
+        space: &PySpace,
+        area_of_interest: Option<&Bound<'_, PyAny>>,
+        authority: Option<String>,
+        accuracy: Option<&Bound<'_, PyAny>>,
+        allow_ballpark: Option<bool>,
+        only_best: Option<bool>,
+        force_over: bool,
+    ) -> PyResult<Self> {
+        self.reject_curves("to_space_vertices")?;
+        let options = TransformOptionArgs {
+            area_of_interest,
+            source_epoch: None,
+            target_epoch: None,
+            authority,
+            accuracy,
+            allow_ballpark,
+            only_best,
+            force_over,
         }
-        let execution = transformer.execution();
-        if let GeometryArrayStorage::Mixed(_) = self.storage() {
-            // Borrow array-owned shapes — no deep clone before the batched
-            // PROJ transform; land outputs in array-owned mixed/packed.
-            let storage = Arc::clone(self.storage_arc());
-            let shapes = py
-                .detach(move || {
-                    let GeometryArrayStorage::Mixed(shapes) = storage.as_ref() else {
-                        unreachable!("matched Mixed");
-                    };
-                    let borrowed: Vec<_> = shapes.iter().collect();
-                    transformer.transform_shapes_with_computed_edges_indexed(&borrowed)
-                })
-                .map_err(transform_failure_pyerr)?;
-            drain_accuracy_warning(py, &execution)?;
-            Ok(Self::from_storage(
-                GeometryArrayStorage::Mixed(shapes),
-                output,
-            )?)
-        } else {
-            let result = self
-                .map_packed_to_crs_detached(py, output, transformer)?
-                .ok_or_else(|| {
-                    PyErr::from(crate::error::Error::from(
-                        crate::geometry::GeometryErrorKind::Projection(
-                            "packed to_crs failed".into(),
-                        ),
-                    ))
-                })?;
-            drain_accuracy_warning(py, &execution)?;
-            Ok(result)
+        .parse()?;
+        let target = space.value.clone();
+        if !has_nonempty_present_rows(self) {
+            return Ok(self.retag_frame(target));
         }
+        let transform = crs::SpaceCoordinateTransform::new(&self.frame, target.clone(), options)?;
+        let execution = transform.execution();
+        let source = self.row_owner().clone();
+        let rows = py.detach(move || transform.transform_vertices_rows(&source))?;
+        if let Some(execution) = &execution {
+            drain_accuracy_warning(py, execution)?;
+        }
+        Ok(Self::from_admitted_rows(
+            rows,
+            target,
+            ComputedCaches::fresh(),
+        ))
     }
     /// Per-element validity mask (see `Geometry.is_valid`).
     ///

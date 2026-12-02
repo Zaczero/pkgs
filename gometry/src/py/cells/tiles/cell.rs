@@ -4,7 +4,7 @@ use pyo3::types::{PyAny, PyAnyMethods as _};
 
 use crate::Typed;
 use crate::curves::morton_interleave;
-use crate::grid::cell::{GridCell, HierarchicalCell as _};
+use crate::grid::cell::{GridCell as _, HierarchicalCell as _};
 use crate::grid::tile::{TILE_MAX_ZOOM, Tile};
 use crate::py::cells::cell_ops::{
     cell_boundary, cell_center, cell_contains, cell_descendant_count, cell_hash, cell_intersects,

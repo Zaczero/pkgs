@@ -30,9 +30,9 @@ def geopandas_available() -> None:
 @pytest.fixture
 def points() -> gm.GeometryArray:
     return gm.GeometryArray([
-        gm.Point(0, 0, crs=4326),
-        gm.box(0, 0, 1, 1, crs=4326),
-        gm.Point(2, 3, crs=4326),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)),
+        gm.Point(2, 3, space=gm.Space(crs=4326)),
     ])
 
 
@@ -117,14 +117,14 @@ def test_extension_assignment_views_and_copies(
     view = array.view()
     copied = array.copy()
 
-    replacement = gm.Point(9, 9, crs=4326)
+    replacement = gm.Point(9, 9, space=gm.Space(crs=4326))
     array[0] = replacement
     assert view[0] == replacement
     assert copied[0] == points[0]
 
-    array[indexer] = [None, gm.Point(8, 8, crs=4326)]
+    array[indexer] = [None, gm.Point(8, 8, space=gm.Space(crs=4326))]
     assert view[1] is None
-    assert view[2] == gm.Point(8, 8, crs=4326)
+    assert view[2] == gm.Point(8, 8, space=gm.Space(crs=4326))
     assert copied.geometry_array.to_wkt() == points.to_wkt()
 
 
@@ -160,9 +160,9 @@ def test_extension_array_pickle_preserves_readonly(points: gm.GeometryArray) -> 
     values._readonly = True
     restored = pickle.loads(pickle.dumps(values))
     with pytest.raises(ValueError, match='read-only'):
-        restored[0] = gm.Point(9, 8, crs=4326)
+        restored[0] = gm.Point(9, 8, space=gm.Space(crs=4326))
     with pytest.raises(ValueError, match='read-only'):
-        restored[0:1] = [gm.Point(9, 8, crs=4326)]
+        restored[0:1] = [gm.Point(9, 8, space=gm.Space(crs=4326))]
 
 
 def test_geometry_array_to_pandas_series_and_frame(points: gm.GeometryArray) -> None:
@@ -221,7 +221,7 @@ def test_from_pandas_keeps_geopandas_crs_on_the_metadata_aware_path() -> None:
 
 
 def test_format_readers_normalize_nullable_pandas_columns() -> None:
-    point = gm.Point(1, 2, crs=4326)
+    point = gm.Point(1, 2, space=gm.Space(crs=4326))
     wkts = pd.Series(['POINT (1 2)', pd.NA], dtype='string')
     wkbs = pd.Series([point.to_wkb(), pd.NA], dtype=object)
     geojson = pd.Series(
@@ -295,7 +295,7 @@ def test_extension_array_take_allow_fill_canonicalizes_missing_ordinates() -> No
 
 
 def test_pandas_formatter_accepts_coordinate_epoch() -> None:
-    values = gm.GeometryArray([gm.Point(1, 2, crs=4326, epoch=2020.0)])
+    values = gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326, epoch=2020.0))])
     assert 'POINT (1 2)' in str(values.to_pandas())
 
 
@@ -311,14 +311,16 @@ def test_extension_array_take_allow_fill_custom_fill(points: gm.GeometryArray) -
 
 
 def test_extension_array_take_allow_fill_custom_fill_from_empty_source() -> None:
-    source = gm.GeometryArray([], crs=4326).with_epoch(2020.0)
+    source = gm.GeometryArray([], space=gm.Space(crs=4326)).with_space(
+        gm.GeometryArray([], space=gm.Space(crs=4326)).space.__replace__(epoch=2020.0)
+    )
     data = GeometryExtensionArray(source)
-    fill = gm.Point(9, 9, crs=4326, epoch=2020.0)
+    fill = gm.Point(9, 9, space=gm.Space(crs=4326, epoch=2020.0))
 
     taken = data.take([-1, -1], allow_fill=True, fill_value=fill)
 
     assert taken.isna().tolist() == [False, False]
-    assert taken.geometry_array.to_wkt(drop_epoch=True) == [
+    assert taken.geometry_array.to_wkt() == [
         'POINT (9 9)',
         'POINT (9 9)',
     ]
@@ -328,12 +330,12 @@ def test_extension_array_take_allow_fill_custom_fill_from_empty_source() -> None
 
 def test_extension_array_take_allow_fill_custom_fill_scatter_preserves_rows() -> None:
     source = gm.GeometryArray([
-        gm.Point(0, 0, crs=4326),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(2, 2, crs=4326),
+        gm.Point(2, 2, space=gm.Space(crs=4326)),
     ])
     data = GeometryExtensionArray(source)
-    fill = gm.Point(9, 9, crs=4326)
+    fill = gm.Point(9, 9, space=gm.Space(crs=4326))
 
     taken = data.take([-1, 2, -1, 0], allow_fill=True, fill_value=fill)
 
@@ -391,7 +393,7 @@ def test_extension_array_take_preserves_view_and_copy_ownership(
     data = GeometryExtensionArray(points)
     view = data.view()
     copied = data.copy()
-    fill = gm.Point(9, 9, crs=4326)
+    fill = gm.Point(9, 9, space=gm.Space(crs=4326))
 
     taken = data.take([-1, 1], allow_fill=True, fill_value=fill)
 
@@ -421,12 +423,53 @@ def test_extension_array_factorize_groupby_unique(points: gm.GeometryArray) -> N
     assert len(duplicated.unique()) == 3
 
 
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_factorize_and_unique_preserve_geographic_space(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    points = gm.GeometryArray(
+        [
+            gm.Point(1, 2, space=space),
+            gm.Point(3, 4, space=space),
+            gm.Point(1, 2, space=space),
+        ],
+        space=space,
+    )
+    series = to_pandas(points)
+
+    codes, uniques = pd.factorize(series)
+
+    assert codes.tolist() == [0, 1, 0]
+    assert uniques.array.geometry_array.space == space
+    assert pd.unique(series).geometry_array.space == space
+
+
+def test_factorize_unique_and_sort_keep_full_and_selected_right_values() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    full = gm.Polygon.full(space=space)
+    right = gm.from_wkt(
+        'POLYGON ((0 0, 0 1, 1 1, 1 0, 0 0))',
+        space=space,
+        convention='postgis_geography',
+    )
+    series = to_pandas(gm.GeometryArray([full, right, full, right], space=space))
+
+    codes, uniques = pd.factorize(series)
+    distinct = pd.unique(series)
+
+    assert codes.tolist() == [0, 1, 0, 1]
+    assert len(uniques) == len(distinct) == 2
+    assert uniques.array.geometry_array.space == distinct.geometry_array.space == space
+    assert any(value == full for value in distinct)
+    assert any(value == right for value in distinct)
+    assert series.sort_values().array.geometry_array.space == space
+
+
 def test_empty_geometry_is_a_value_not_missing() -> None:
     """Empty geometries are VALUES (dropna keeps them); only None/pd.NA rows
     are missing — the geopandas-compatible model.
     """
     arr = gm.GeometryArray([
-        gm.Point(0, 0, crs=4326),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
         gm.from_wkt('POINT EMPTY', crs=4326),
     ])
     data = GeometryExtensionArray(arr)
@@ -470,9 +513,9 @@ def test_core_missing_rows_are_first_class() -> None:
 def test_pandas_nullable_packed_roundtrip_preserves_payload_rows(
     rows: list[object],
 ) -> None:
-    values = gm.GeometryArray(rows, crs=4326).with_epoch(2020.0)
+    values = gm.GeometryArray(rows).with_space(gm.Space(crs=4326, epoch=2020.0))
     restored = from_pandas(to_pandas(values))
-    assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+    assert restored.to_wkt() == values.to_wkt()
     assert restored.is_missing.tolist() == [False, True, False]
     assert restored.crs == values.crs
     assert restored.epoch == values.epoch
@@ -483,12 +526,21 @@ def test_from_pandas_imports_geoarrow_backed_arrow_dtype() -> None:
     authored = gm.CRS(4326)
     values = gm.GeometryArray(
         [
-            gm.Point(1.0, 2.0, z=3.0, m=4.0, crs=authored),
+            gm.Point(1.0, 2.0, z=3.0, m=4.0, space=gm.Space(crs=authored)),
             None,
-            gm.Point(5.0, 6.0, z=7.0, m=8.0, crs=authored),
+            gm.Point(5.0, 6.0, z=7.0, m=8.0, space=gm.Space(crs=authored)),
         ],
-        crs=authored,
-    ).with_epoch(2020.0)
+        space=gm.Space(crs=authored),
+    ).with_space(
+        gm.GeometryArray(
+            [
+                gm.Point(1.0, 2.0, z=3.0, m=4.0, space=gm.Space(crs=authored)),
+                None,
+                gm.Point(5.0, 6.0, z=7.0, m=8.0, space=gm.Space(crs=authored)),
+            ],
+            space=gm.Space(crs=authored),
+        ).space.__replace__(epoch=2020.0)
+    )
     arrow = values.to_arrow()
     chunks = pa.chunked_array([arrow.slice(0, 1), arrow.slice(1)])
     series = pd.Series(chunks, dtype=pd.ArrowDtype(chunks.type))
@@ -497,7 +549,7 @@ def test_from_pandas_imports_geoarrow_backed_arrow_dtype() -> None:
     assert not isinstance(series.array, GeometryExtensionArray)
     restored = from_pandas(series)
 
-    assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+    assert restored.to_wkt() == values.to_wkt()
     assert restored.crs is not None
     assert restored.crs.definition == authored.definition
     assert restored.epoch == values.epoch
@@ -519,7 +571,11 @@ def test_from_pandas_keeps_unrelated_arrow_dtypes_out_of_geometry_import() -> No
 
 
 def test_empty_selection_take_and_all_missing_mutation_preserve_frame() -> None:
-    arr = gm.GeometryArray([gm.Point(0, 0, crs=4326)]).with_epoch(2020.0)
+    arr = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))]).with_space(
+        gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))]).space.__replace__(
+            epoch=2020.0
+        )
+    )
     series = to_pandas(arr)
 
     selected = series[np.array([False])]
@@ -550,7 +606,10 @@ def test_elementwise_equality() -> None:
     # frames are part of the value (scalar __eq__ parity)
     tagged = pd.Series(
         GeometryExtensionArray(
-            gm.GeometryArray([gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=4326)])
+            gm.GeometryArray([
+                gm.Point(0, 0, space=gm.Space(crs=4326)),
+                gm.Point(1, 1, space=gm.Space(crs=4326)),
+            ])
         )
     )
     assert (left == tagged).tolist() == [False, False]
@@ -572,14 +631,25 @@ def test_from_geopandas_roundtrip(points: gm.GeometryArray) -> None:
 
 
 @pytest.mark.usefixtures('geopandas_available')
-def test_to_geopandas_rejects_epoch_loss_without_flag(points: gm.GeometryArray) -> None:
-    epoch_points = points.with_epoch(2020.0)
-    with pytest.raises(ValueError, match='drop_epoch=True'):
-        epoch_points.to_geopandas()
-    restored = gm.from_geopandas(epoch_points.to_geopandas(drop_epoch=True))
+def test_to_geopandas_omits_coordinate_epoch_without_permission_flag(
+    points: gm.GeometryArray,
+) -> None:
+    epoch_points = points.with_space(points.space.__replace__(epoch=2020.0))
+    restored = gm.from_geopandas(epoch_points.to_geopandas())
     assert canon(restored) == canon(points)
     assert restored.crs == points.crs
     assert restored.epoch is None
+
+
+@pytest.mark.usefixtures('geopandas_available')
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_to_geopandas_rejects_non_planar_space(model: str) -> None:
+    values = gm.points([1.0], [2.0], space=gm.Space(crs=4326, model=model))
+
+    with pytest.raises(gm.GeometryError, match='GeoPandas uses planar geometry'):
+        values.to_geopandas()
+    with pytest.raises(gm.GeometryError, match='GeoPandas uses planar geometry'):
+        gm.to_geopandas(gm.Features(values))
 
 
 @pytest.mark.usefixtures('geopandas_available')
@@ -631,6 +701,22 @@ def test_geodataframe_features_preserve_explicit_ids_and_attributes(
     as_property = gm.from_geopandas(exported, id_column=None)
     assert as_property.ids == (None, None)
     assert as_property.column('fid')[:] == (42, 0)
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_geodataframe_nullable_numeric_ids(points: gm.GeometryArray) -> None:
+    import geopandas as gpd
+
+    frame = gpd.GeoDataFrame(geometry=points.to_geopandas())
+    for dtype in ('float64', 'object'):
+        frame['fid'] = pd.Series([7, np.nan, 0], dtype=dtype)
+        assert gm.from_geopandas(frame, id_column='fid').ids == (7, None, 0)
+    frame['fid'] = [7.0, np.inf, np.nan]
+    with pytest.raises(gm.GeometryError, match='finite'):
+        gm.from_geopandas(frame, id_column='fid')
+    frame['fid'] = pd.Series(['2020-01-01', None, None], dtype='datetime64[ns]')
+    with pytest.raises(TypeError, match='feature ids'):
+        gm.from_geopandas(frame, id_column='fid')
 
 
 @pytest.mark.usefixtures('geopandas_available')
@@ -723,21 +809,27 @@ def test_gometry_extension_array_from_geopandas(points: gm.GeometryArray) -> Non
 
 def test_extension_setitem_iterable_values() -> None:
     arr = gm.GeometryArray([
-        gm.Point(0, 0, crs=4326),
-        gm.Point(1, 1, crs=4326),
-        gm.Point(2, 2, crs=4326),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 1, space=gm.Space(crs=4326)),
+        gm.Point(2, 2, space=gm.Space(crs=4326)),
     ])
     data = GeometryExtensionArray(arr)
 
-    data[[0, 1]] = iter([gm.Point(9, 9, crs=4326), gm.Point(8, 8, crs=4326)])
+    data[[0, 1]] = iter([
+        gm.Point(9, 9, space=gm.Space(crs=4326)),
+        gm.Point(8, 8, space=gm.Space(crs=4326)),
+    ])
     assert data.geometry_array.to_wkt()[:2] == ['POINT (9 9)', 'POINT (8 8)']
     assert data.geometry_array.crs == gm.CRS('EPSG:4326')
 
-    data[[0, 1]] = [gm.Point(3, 3, crs=4326), gm.Point(4, 4, crs=4326)]
+    data[[0, 1]] = [
+        gm.Point(3, 3, space=gm.Space(crs=4326)),
+        gm.Point(4, 4, space=gm.Space(crs=4326)),
+    ]
     assert data.geometry_array.to_wkt()[:2] == ['POINT (3 3)', 'POINT (4 4)']
 
     with pytest.raises(ValueError, match='cannot set'):
-        data[[0, 1]] = [gm.Point(0, 0, crs=4326)]
+        data[[0, 1]] = [gm.Point(0, 0, space=gm.Space(crs=4326))]
 
 
 def test_pandas_setitem_identity() -> None:
@@ -781,11 +873,11 @@ def test_extension_array_slice_setitem_preserves_slice_positions(
     key: slice, selected_rows: list[int]
 ) -> None:
     original = gm.GeometryArray([
-        gm.Point(float(i), float(i), crs=4326) for i in range(6)
+        gm.Point(float(i), float(i), space=gm.Space(crs=4326)) for i in range(6)
     ])
     data = GeometryExtensionArray(original)
     values = [
-        gm.Point(10.0 + offset, -10.0 - offset, crs=4326)
+        gm.Point(10.0 + offset, -10.0 - offset, space=gm.Space(crs=4326))
         for offset in range(len(selected_rows))
     ]
     expected = original.to_wkt()
@@ -799,11 +891,11 @@ def test_extension_array_slice_setitem_preserves_slice_positions(
 
 
 def test_extension_array_slice_setitem_preserves_crs_errors() -> None:
-    original = gm.GeometryArray([gm.Point(1.0, 2.0, crs=4326)])
+    original = gm.GeometryArray([gm.Point(1.0, 2.0, space=gm.Space(crs=4326))])
     data = GeometryExtensionArray(original)
 
     with pytest.raises(gm.CRSMismatchError):
-        data[0:1] = [gm.Point(3.0, 4.0, crs=3857)]
+        data[0:1] = [gm.Point(3.0, 4.0, space=gm.Space(crs=3857))]
 
     assert canon(data.geometry_array) == canon(original)
     assert data.geometry_array.crs == original.crs

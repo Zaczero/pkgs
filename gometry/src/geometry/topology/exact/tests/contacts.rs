@@ -2,7 +2,8 @@ use std::ops::ControlFlow;
 
 use super::super::events::{ContactPoint, compare_cut_events, exact_piece_contacts};
 use super::super::{
-    CutEvent, ExactChartPoint, ExactQuotientKey, FallibleAvl, compare_quotient_keys, quotient_key,
+    ChartNoder, CutEvent, ExactChartPoint, ExactQuotientKey, FallibleAvl, compare_quotient_keys,
+    quotient_key,
 };
 use super::support::{degrees, inventory, line, ring};
 use crate::error::ErrorKind;
@@ -228,6 +229,11 @@ fn grid_contacts_reuse_seeded_endpoints_without_constructed_key_search() {
         .collect::<Vec<_>>();
     let mut pairs = 0;
     let mut contacts = 0;
+    let noder = ChartNoder {
+        frame: sources.frame,
+        pieces: &sources.pieces,
+        source: &sources,
+    };
     let result = for_each_candidate_pair(
         &proxies,
         |index| u32::try_from(index).unwrap(),
@@ -244,7 +250,7 @@ fn grid_contacts_reuse_seeded_endpoints_without_constructed_key_search() {
                 },
             )
             .unwrap();
-            sources
+            noder
                 .refine_piece_pair(
                     [left, right],
                     None,

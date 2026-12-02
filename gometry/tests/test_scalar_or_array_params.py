@@ -21,6 +21,8 @@ The methods covered: ``buffer``/``offset_curve``, ``simplify``,
 ``maximum_inscribed_circle``.
 """
 
+import math
+
 import gometry as gm
 import numpy as np
 import pytest
@@ -182,15 +184,17 @@ def _shapely_array(geometries: gm.GeometryArray):
     return shapely.from_wkt([g.to_wkt() for g in geometries])
 
 
-def test_buffer_per_element_matches_shapely() -> None:
-    """Per-element buffer areas agree with shapely's vectorised ``buffer``."""
-    shapely = pytest.importorskip('shapely')
+def test_buffer_per_element_matches_rounded_box_areas() -> None:
+    """Each row uses its own radius on a unit square."""
     boxes = _three_boxes()
     distances = [1.0, 2.0, 3.0]
-    ours = list(boxes.buffer(distances).area)
-    theirs = shapely.area(shapely.buffer(_shapely_array(boxes), np.array(distances)))
-    for got, want in zip(ours, theirs, strict=True):
-        assert got == pytest.approx(float(want), rel=1e-06)
+    for area, radius in zip(boxes.buffer(distances).area, distances, strict=True):
+        tolerance = 2.0 * radius * math.sin(math.pi / 64.0) ** 2
+        # The four full-width side strips are straight; only the four
+        # quarter-disk corners can lose area to chord approximation.
+        straight_area = 1.0 + 4.0 * radius
+        assert straight_area + math.pi * (radius - tolerance) ** 2 <= area
+        assert area <= straight_area + math.pi * radius**2
 
 
 def test_simplify_per_element_matches_shapely() -> None:
@@ -365,12 +369,13 @@ def test_polylabel_accepts_per_element_tolerance() -> None:
     assert centre.y == pytest.approx(5.0, abs=1.0)
 
 
-def test_maximum_inscribed_circle_accepts_per_element_tolerance() -> None:
-    """``maximum_inscribed_circle`` takes a per-row search tolerance."""
+def test_maximum_inscribed_circle_uses_one_shared_tolerance() -> None:
+    """Circle arrays use one optimization tolerance for the operation."""
     polys = gm.GeometryArray([gm.box(0, 0, 10, 10), gm.box(0, 0, 10, 10)])
-    scalar = polys.maximum_inscribed_circle(tolerance=1.0).to_polygon()
-    per_element = polys.maximum_inscribed_circle(tolerance=[1.0, 1.0]).to_polygon()
-    assert [g.to_wkt() for g in scalar] == [g.to_wkt() for g in per_element]
+    circles = polys.maximum_inscribed_circle(tolerance=1.0)
+    assert circles[0] == circles[1]
+    with pytest.raises(gm.GeometryError, match='scalar'):
+        polys.maximum_inscribed_circle(tolerance=[1.0, 1.0])
 
 
 def test_snap_accepts_per_element_tolerance() -> None:

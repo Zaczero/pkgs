@@ -7,24 +7,37 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::error::{ResourceError, Result};
-use crate::geographic::retained_exact::edges::retained_source_interval_reads_as;
-use crate::geographic::retained_exact::sites::split_rational_native_site_with_work;
+use crate::collections::csr::CsrRows;
+use crate::error::Result;
 use crate::geographic::{
     GeographicFrame, Latitude, RetainedChartDisplacement, RingDomain, RingSummary, SeamIdentity,
 };
 #[cfg(test)]
 use crate::geometry::XY;
+use crate::geometry::exact_point::exact_orientation_with_work;
 use crate::geometry::numerics::product::ExactSign;
+use crate::geometry::sources::SourceCatalog;
 use crate::geometry::tessellation::exact::{CompactLimbs, ExactDyadic, ExactRational};
+use crate::geometry::types::SurfaceSide;
 use crate::geometry::{GeometryErrorKind, Point, RingKind};
 use crate::work::{Unmetered, Work};
 
 mod collect;
+mod derived;
+pub(super) use derived::{
+    ContractedIntervals, DeferredPeriodicHosts, DetachedPeriodicEdge, GridRowSlab,
+    IndependentPeriodicStation, MandatoryPointStation, PairedMeridians, PeriodicGridRoute,
+    PeriodicGroups, PeriodicHostReview, PeriodicMovedSource, PeriodicRetryStart,
+    PeriodicRouteProof, SharedWord, SignedGridEncoding,
+};
+pub(in crate::geometry::topology) use derived::{grid_link_reads_as, node_derived_pieces};
 mod events;
+pub(in crate::geometry::topology) use events::{ContactPoint, exact_segment_contacts};
 mod fallible_avl;
 mod keys;
 mod node;
+mod noding;
+use noding::{ChartNoder, ChartNodingSource, NodingGrowth, ProofNodingGrowth};
 mod refine;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -201,32 +214,6 @@ pub(super) fn quotient_key_with_work(
     ))
 }
 
-pub(super) fn quotient_key_for_chart_position(
-    frame: GeographicFrame,
-    point: &ExactChartPoint,
-) -> Result<ExactQuotientKey> {
-    let mut work = Unmetered;
-    quotient_key_for_chart_position_with_work(frame, point, &mut work)
-}
-
-pub(super) fn quotient_key_for_chart_position_with_work(
-    frame: GeographicFrame,
-    point: &ExactChartPoint,
-    work: &mut impl Work,
-) -> Result<ExactQuotientKey> {
-    let (native, _) = split_rational_native_site_with_work(
-        &point.x,
-        frame.longitude().period(),
-        frame.longitude().half_period(),
-        work,
-    )?;
-    quotient_key_with_work(
-        frame,
-        &ExactChartPoint::from_rationals(native.into_owned(), point.y.try_clone_with_work(work)?),
-        work,
-    )
-}
-
 pub(super) fn compare_quotient_keys(
     left: &ExactQuotientKey,
     right: &ExactQuotientKey,
@@ -270,12 +257,16 @@ pub(super) fn source_chart_point(frame: GeographicFrame, point: Point) -> ExactC
     )
 }
 
-pub(in crate::geometry) fn vector_difference(
-    start: &ExactChartPoint,
-    end: &ExactChartPoint,
-) -> Result<(ExactRational, ExactRational)> {
-    let mut work = Unmetered;
-    vector_difference_with_work(start, end, &mut work)
+/// Physical side represented by native chart-left for this axis basis.
+pub(in crate::geometry::topology) const fn chart_left_surface_side(
+    frame: GeographicFrame,
+) -> SurfaceSide {
+    let axes = frame.orientation();
+    if axes.longitude_east() == axes.latitude_north() {
+        SurfaceSide::Left
+    } else {
+        SurfaceSide::Right
+    }
 }
 
 pub(in crate::geometry) fn vector_difference_with_work(
@@ -287,14 +278,6 @@ pub(in crate::geometry) fn vector_difference_with_work(
         end.x.try_subtract_with_work(&start.x, work)?,
         end.y.try_subtract_with_work(&start.y, work)?,
     ))
-}
-
-pub(in crate::geometry) fn vector_cross(
-    left: &(ExactRational, ExactRational),
-    right: &(ExactRational, ExactRational),
-) -> Result<ExactRational> {
-    let mut work = Unmetered;
-    vector_cross_with_work(left, right, &mut work)
 }
 
 pub(in crate::geometry) fn vector_cross_with_work(
@@ -322,10 +305,29 @@ pub(in crate::geometry) fn point_on_exact_segment_with_work(
     end: &ExactChartPoint,
     work: &mut impl Work,
 ) -> Result<bool> {
-    let line = vector_difference_with_work(start, end, work)?;
-    let offset = vector_difference_with_work(start, point, work)?;
-    if !vector_cross_with_work(&line, &offset, work)?.is_zero() {
+    if exact_orientation_with_work(start, end, point, work)? != ExactSign::Zero {
         return Ok(false);
+    }
+    within_segment_bounds_with_work(point, start, end, work)
+}
+
+/// Closed bounding-box test after the caller has established exact collinearity.
+pub(in crate::geometry) fn within_segment_bounds_with_work(
+    point: &ExactChartPoint,
+    start: &ExactChartPoint,
+    end: &ExactChartPoint,
+    work: &mut impl Work,
+) -> Result<bool> {
+    if let (Some(px), Some(py), Some(ax), Some(ay), Some(bx), Some(by)) = (
+        point.x.as_exact_f64(),
+        point.y.as_exact_f64(),
+        start.x.as_exact_f64(),
+        start.y.as_exact_f64(),
+        end.x.as_exact_f64(),
+        end.y.as_exact_f64(),
+    ) {
+        work.charge_into_error(1)?;
+        return Ok(px >= ax.min(bx) && px <= ax.max(bx) && py >= ay.min(by) && py <= ay.max(by));
     }
     let (min_x, max_x) = if start.x.try_cmp_with_work(&end.x, work)?.is_le() {
         (&start.x, &end.x)
@@ -348,17 +350,26 @@ pub(super) fn parameter_on_exact_segment(
     start: &ExactChartPoint,
     end: &ExactChartPoint,
 ) -> Result<ExactRational> {
-    if !start.x.try_cmp(&end.x)?.is_eq() {
+    parameter_on_exact_segment_with_work(point, start, end, &mut Unmetered)
+}
+
+fn parameter_on_exact_segment_with_work(
+    point: &ExactChartPoint,
+    start: &ExactChartPoint,
+    end: &ExactChartPoint,
+    work: &mut impl Work,
+) -> Result<ExactRational> {
+    if !start.x.try_cmp_with_work(&end.x, work)?.is_eq() {
         return point
             .x
-            .try_subtract(&start.x)?
-            .try_quotient(&end.x.try_subtract(&start.x)?);
+            .try_subtract_with_work(&start.x, work)?
+            .try_quotient_with_work(&end.x.try_subtract_with_work(&start.x, work)?, work);
     }
-    if !start.y.try_cmp(&end.y)?.is_eq() {
+    if !start.y.try_cmp_with_work(&end.y, work)?.is_eq() {
         return point
             .y
-            .try_subtract(&start.y)?
-            .try_quotient(&end.y.try_subtract(&start.y)?);
+            .try_subtract_with_work(&start.y, work)?
+            .try_quotient_with_work(&end.y.try_subtract_with_work(&start.y, work)?, work);
     }
     Err(
         GeometryErrorKind::Invalid("a point parameter requires a nondegenerate exact span".into())
@@ -366,21 +377,21 @@ pub(super) fn parameter_on_exact_segment(
     )
 }
 
-pub(super) fn interpolate_exact_segment(
+pub(super) fn interpolate_exact_segment_with_work(
     start: &ExactChartPoint,
     end: &ExactChartPoint,
     parameter: &ExactRational,
+    work: &mut impl Work,
 ) -> Result<ExactChartPoint> {
-    let (dx, dy) = vector_difference(start, end)?;
+    let (dx, dy) = vector_difference_with_work(start, end, work)?;
     Ok(ExactChartPoint::from_rationals(
-        start.x.try_add(&dx.try_product(parameter)?)?,
-        start.y.try_add(&dy.try_product(parameter)?)?,
+        start
+            .x
+            .try_add_with_work(&dx.try_product_with_work(parameter, work)?, work)?,
+        start
+            .y
+            .try_add_with_work(&dy.try_product_with_work(parameter, work)?, work)?,
     ))
-}
-
-pub(super) fn in_unit_interval(parameter: &ExactRational) -> Result<bool> {
-    let mut work = Unmetered;
-    in_unit_interval_with_work(parameter, &mut work)
 }
 
 pub(in crate::geometry) fn in_unit_interval_with_work(
@@ -400,6 +411,11 @@ pub(super) struct ExactSourceRange {
 }
 
 impl ExactSourceRange {
+    /// Whether this interval retains the full clock of its source carrier.
+    pub(super) fn is_whole(&self) -> bool {
+        self.start.is_zero() && self.end.is_one()
+    }
+
     pub(super) fn compose_with_work(
         &self,
         local_start: &ExactRational,
@@ -433,56 +449,21 @@ pub(super) enum SourceEdgeKind {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ExactSourceEdge {
+    /// Stable chart-graph edge ID.
     pub id: SourceEdgeId,
-    pub source: [Point; 2],
+    /// Source-catalog path identity; original coordinates stay in that owner.
+    pub path: usize,
+    /// Retained periodic longitude branch for the source edge.
     longitude: RetainedChartDisplacement,
+    /// Operand row that owns this edge.
     pub row: SourceRowId,
+    /// Line or polygon-boundary interpretation used by chart topology.
     pub kind: SourceEdgeKind,
 }
 
 impl ExactSourceEdge {
     pub(super) const fn retained_longitude(&self) -> RetainedChartDisplacement {
         self.longitude
-    }
-
-    pub(super) fn source_interval_reads_as(
-        &self,
-        frame: GeographicFrame,
-        reversed: bool,
-        start: Point,
-        end: Point,
-    ) -> Result<bool> {
-        let [source_start, source_end] = if reversed {
-            [self.source[1], self.source[0]]
-        } else {
-            self.source
-        };
-        let longitude = if reversed {
-            let [first, second] = *self.longitude.endpoints();
-            RetainedChartDisplacement::from_native_endpoints(
-                [second, first],
-                self.longitude
-                    .periods()
-                    .checked_neg()
-                    .ok_or(ResourceError::SizeOverflow)?,
-            )
-        } else {
-            self.longitude
-        };
-        let readback = frame
-            .longitude()
-            .chart_step(start.x, end.x)
-            .map_err(|error| GeometryErrorKind::Invalid(error.to_string().into()))?;
-        retained_source_interval_reads_as(
-            longitude,
-            frame,
-            [source_start.y, source_end.y],
-            0.0,
-            1.0,
-            readback,
-            start,
-            end,
-        )
     }
 }
 
@@ -520,7 +501,6 @@ pub(super) struct ChartPort {
 #[derive(Clone, Debug)]
 pub(super) struct QuotientNode {
     pub id: QuotientNodeId,
-    pub ports: Range<usize>,
     pub key: ExactQuotientKey,
 }
 
@@ -546,14 +526,161 @@ pub(super) struct ExactChartAtom {
     pub owners: Box<[ExactSpanOwner]>,
 }
 
+/// An axis-forced attachment on the candidate wire partition. These
+/// rational bounds locate drawn incidences, not original field samples.
+#[derive(Debug)]
+pub(super) struct ForcedWireInterval {
+    pub source: SourceEdgeId,
+    pub range: ExactSourceRange,
+}
+
+impl ForcedWireInterval {
+    pub(super) fn covers(
+        intervals: &[Self],
+        source: SourceEdgeId,
+        range: &ExactSourceRange,
+        work: &mut impl Work,
+    ) -> Result<bool> {
+        for interval in intervals {
+            work.charge_into_error(1)?;
+            if interval.source == source
+                && !range
+                    .start
+                    .try_cmp_with_work(&interval.range.start, work)?
+                    .is_lt()
+                && !range
+                    .end
+                    .try_cmp_with_work(&interval.range.end, work)?
+                    .is_gt()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn starts_at(
+        intervals: &[Self],
+        source: SourceEdgeId,
+        clock: &ExactRational,
+        forward: bool,
+        work: &mut impl Work,
+    ) -> Result<bool> {
+        for interval in intervals {
+            work.charge_into_error(1)?;
+            if interval.source == source
+                && clock.try_eq_with_work(
+                    if forward {
+                        &interval.range.start
+                    } else {
+                        &interval.range.end
+                    },
+                    work,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Original occurrences whose polar hosts require one native comparison.
+#[derive(Debug)]
+pub(super) struct PolarGridStation {
+    pub pole: crate::geographic::ChartPole,
+    /// At most one incident meridian; scalar transfers add no dart.
+    pub line: Option<PolarLineStation>,
+    /// Stored point ordinals in source order, independently pinned to the same pole.
+    pub points: Vec<usize>,
+    /// Rows with a forced surviving boundary at this physical pole.
+    pub forced_rows: Vec<SourceRowId>,
+}
+
+/// A meridian station forwarded for native pole fan and host review.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PolarLineStation {
+    pub source: SourceEdgeId,
+    /// Source endpoint ordinal (clock zero or one), independent of the pole node.
+    pub end: bool,
+    pub kind: PolarLineStationKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PolarLineStationKind {
+    Authored,
+    Approached(crate::geometry::XY),
+}
+
 #[derive(Debug)]
 pub(super) struct NodedExactChart {
+    /// Field-only choices from original events, not drawn link boundaries.
+    pub grid_field_choices: derived::ChartGridFieldChoices,
+    /// Verified attached slices of originally private wires.
+    pub grid_forced_wires: Vec<ForcedWireInterval>,
+    pub grid_polar_station: Option<PolarGridStation>,
+    /// Whole original links on an axis-confined principal path whose signed
+    /// word must be encoded only if the native selection retains it.
+    pub grid_fixed_axial_sources: Vec<SourceEdgeId>,
     pub ports: Box<[ChartPort]>,
     pub nodes: Box<[QuotientNode]>,
-    pub node_ports: Box<[ChartPortId]>,
+    node_ports: CsrRows<ChartPortId>,
     pub atoms: Box<[ExactChartAtom]>,
     pub source_edge_ports: Box<[[ChartPortId; 2]]>,
     pub source_point_ports: Box<[ChartPortId]>,
+}
+
+impl NodedExactChart {
+    /// Resolve a spelling-specific port issued by this chart, not another drawing.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "noding issues dense port IDs for this immutable port table"
+    )]
+    pub(super) fn port(&self, id: ChartPortId) -> &ChartPort {
+        &self.ports[id.0 as usize]
+    }
+
+    /// Directed endpoint spellings of an input edge to this noding operation.
+    /// The edge ordinal belongs to this chart's input, not another drawing or a field donor.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "noding issues both endpoint ports for every admitted input edge"
+    )]
+    pub(super) fn edge_ports(&self, source: SourceEdgeId) -> [ChartPortId; 2] {
+        self.source_edge_ports[source.0 as usize]
+    }
+
+    /// All coordinate ports of one physical node, in chart membership order.
+    pub(super) fn ports_at(&self, id: QuotientNodeId) -> &[ChartPortId] {
+        self.node_ports.row(id.0 as usize)
+    }
+
+    /// Deterministic first port; every physical node was issued from a nonempty group.
+    pub(super) fn first_port_at(&self, id: QuotientNodeId) -> ChartPortId {
+        self.ports_at(id)
+            .first()
+            .copied()
+            .expect("each physical chart node has a port")
+    }
+
+    /// Physical nodes with their port rows from the same admitted chart.
+    pub(super) fn nodes_with_ports(&self) -> impl Iterator<Item = (&QuotientNode, &[ChartPortId])> {
+        self.nodes.iter().zip(self.node_ports.rows())
+    }
+
+    /// Membership rows used when transferring the exact chart into a cut graph.
+    pub(super) const fn port_memberships(&self) -> &CsrRows<ChartPortId> {
+        &self.node_ports
+    }
+
+    /// Resolve a physical quotient node issued by this chart.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "noding assigns node IDs in the immutable node table's order"
+    )]
+    pub(super) fn node(&self, id: QuotientNodeId) -> &QuotientNode {
+        &self.nodes[id.0 as usize]
+    }
 }
 
 struct AtomOccurrence {
@@ -577,12 +704,6 @@ pub(super) struct FallibleAvl<T> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ExactSourcePoint {
-    pub point: Point,
-    pub row: SourceRowId,
-}
-
-#[derive(Clone, Copy, Debug)]
 pub(super) struct ExactLineBoundary {
     pub row: SourceRowId,
     pub line: SourceLineId,
@@ -602,6 +723,9 @@ pub(super) struct ExactSourceRing {
     pub id: SourceRingId,
     pub polygon: SourcePolygonId,
     pub hole: bool,
+    /// Polygon-interior side of the original stored traversal; None retains
+    /// coordinate-plane shell/hole interpretation.
+    pub interior: Option<SurfaceSide>,
     pub kind: RingKind,
     pub summary: RingSummary,
     pub source_edges: Range<usize>,
@@ -618,10 +742,223 @@ impl ExactSourceRing {
     }
 }
 
+/// Active boundary fragments of one original polygon, partitioned by
+/// certified occupied cycle in the active region inventory.
+/// A reversed boundary contribution never reverses the original edge clock.
+#[derive(Debug)]
+struct GridReturnProjection {
+    original_edge_count: usize,
+    edges: Box<[GridReturnEdge]>,
+    /// Original winding-cancelled intervals, retained only for measured
+    /// publication at an independently established original site.
+    cancelled: Box<[GridReturnFieldEdge]>,
+}
+
+#[derive(Debug)]
+struct GridReturnFieldEdge {
+    /// Original edge request alias, shared with any surviving fragments.
+    root: SourceEdgeId,
+    intervals: Vec<GridReturnClip>,
+}
+
+#[derive(Debug)]
+struct GridReturnEdge {
+    original: usize,
+    /// Active alias used to request this original root, independent of fragment.
+    donor: SourceEdgeId,
+    reversed: bool,
+    clip: Option<GridReturnClip>,
+}
+
+#[derive(Debug)]
+struct GridReturnClip {
+    endpoints: [Point; 2],
+    range: ExactSourceRange,
+}
+
+impl ExactGeographicChartInventory {
+    /// Resolve an edge of this chart's active topology. Donor aliases and
+    /// original catalog roots are separate domains, not active edge indices.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "active edge IDs index the chart inventory that issued them"
+    )]
+    pub(super) fn active_edge(&self, edge: SourceEdgeId) -> &ExactSourceEdge {
+        &self.edges[edge.0 as usize]
+    }
+
+    /// Ring in the active chart inventory, not a source catalogue path ordinal.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "active ring IDs are issued in this inventory's ring order"
+    )]
+    pub(super) fn active_ring(&self, ring: SourceRingId) -> &ExactSourceRing {
+        &self.rings[ring.0 as usize]
+    }
+
+    /// Line in the active chart inventory, not a source catalogue path ordinal.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "active line IDs are issued in this inventory's line order"
+    )]
+    pub(super) fn active_line(&self, line: SourceLineId) -> &ExactSourceLine {
+        &self.lines[line.0 as usize]
+    }
+
+    /// Owning row of an active polygon in this chart's inventory.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "active polygon IDs index the chart inventory that issued them"
+    )]
+    pub(super) fn polygon_row(&self, polygon: SourcePolygonId) -> SourceRowId {
+        self.polygons[polygon.0 as usize].row
+    }
+
+    /// The active rings of one polygon, in its retained member order.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "active polygon ring ranges are recorded while appending their rings to this inventory"
+    )]
+    pub(super) fn polygon_rings(&self, polygon: &ExactSourcePolygon) -> &[ExactSourceRing] {
+        &self.rings[polygon.rings.clone()]
+    }
+
+    /// The optional shared-return record for an active chart edge.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "shared-return projection publishes one record per active edge"
+    )]
+    fn grid_edge_projection(&self, edge: SourceEdgeId) -> Option<&GridReturnEdge> {
+        self.grid_return_projection
+            .as_ref()
+            .map(|projection| &projection.edges[edge.0 as usize])
+    }
+
+    /// Translate a drawing's edge, point, or passive field request into the
+    /// original catalog. Shared-return field-only edge aliases follow all
+    /// active edges and point roots. Original path ordinals never change.
+    fn original_grid_root_index(&self, active: usize) -> Option<usize> {
+        if let Some(projection) = &self.grid_return_projection {
+            if let Some(edge) = projection.edges.get(active) {
+                return Some(edge.original);
+            }
+            // Roots after the edge fragments are the original points, then
+            // aliases into the original edge namespace (no new field donors).
+            let trailing = active.wrapping_sub(projection.edges.len());
+            return trailing
+                .checked_sub(self.source_catalog.points.len())
+                .map_or_else(
+                    || projection.original_edge_count.checked_add(trailing),
+                    Some,
+                );
+        }
+        let Some(edges) = &self.retained_grid_edges else {
+            return Some(active);
+        };
+        edges.get(active).copied().or_else(|| {
+            // A miss is at or beyond the complete active edge range. Restore
+            // the original point-root offset without narrowing an unknown ID.
+            self.source_catalog
+                .edge_count()
+                .checked_add(active.wrapping_sub(edges.len()))
+        })
+    }
+
+    /// The active regions are occupied components of one original polygon,
+    /// not independently authored polygon members or Boolean operands.
+    pub(super) const fn has_projected_grid_components(&self) -> bool {
+        self.grid_return_projection.is_some()
+    }
+
+    /// Original-root vote identity in the active request namespace. Distinct
+    /// geometric fragments of a root must produce the same request root, but
+    /// their exact original clock remains a separate request value.
+    pub(super) fn grid_donor_edge(&self, active: SourceEdgeId) -> SourceEdgeId {
+        self.grid_edge_projection(active)
+            .map_or(active, |projection| projection.donor)
+    }
+
+    /// Whether this source edge contributes against its original clock direction.
+    pub(super) fn grid_boundary_reversed(&self, active: SourceEdgeId) -> bool {
+        self.grid_edge_projection(active)
+            .is_some_and(|projection| projection.reversed)
+    }
+
+    /// Geometry exposed to the grid cursor, whose affine parameter runs
+    /// over only the retained interval. The root catalog stays original.
+    fn chart_grid_edge_points(&self, active: SourceEdgeId) -> [Point; 2] {
+        self.grid_edge_projection(active)
+            .and_then(|projection| projection.clip.as_ref())
+            .map_or_else(|| self.source_edge_points(active), |clip| clip.endpoints)
+    }
+
+    /// Return a grid word's local clock interval to the original occurrence.
+    pub(super) fn original_grid_range(
+        &self,
+        active: SourceEdgeId,
+        local: &ExactSourceRange,
+        work: &mut impl Work,
+    ) -> Result<ExactSourceRange> {
+        if let Some(clip) = self
+            .grid_edge_projection(active)
+            .and_then(|projection| projection.clip.as_ref())
+        {
+            clip.range.compose_with_work(&local.start, &local.end, work)
+        } else {
+            Ok(ExactSourceRange {
+                start: local.start.try_clone_with_work(work)?,
+                end: local.end.try_clone_with_work(work)?,
+            })
+        }
+    }
+
+    /// A retained cut endpoint is an original edge clock, not a stored vertex.
+    pub(super) fn original_grid_endpoints(
+        &self,
+        active: SourceEdgeId,
+        work: &mut impl Work,
+    ) -> Result<ExactSourceRange> {
+        self.original_grid_range(
+            active,
+            &ExactSourceRange {
+                start: ExactRational::zero(),
+                end: ExactRational::one(),
+            },
+            work,
+        )
+    }
+
+    /// Read an original edge from the shared path owner; chart incidence stores
+    /// only edge identity and transformed chart fragments.
+    pub(super) fn source_edge_points(&self, source: SourceEdgeId) -> [Point; 2] {
+        let edge = self.active_edge(source);
+        let original = self
+            .original_grid_root_index(source.0 as usize)
+            .expect("an admitted active edge retains its original ordinal");
+        self.source_catalog
+            .paths
+            .get(edge.path)
+            .expect("chart source path belongs to the shared catalog")
+            .edge_points(original)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ExactSourcePolygon {
     pub row: SourceRowId,
+    /// Declared fields of this member, even where its boundary cannot donate.
+    pub axes: crate::geometry::CoordinateAxes,
+    /// Stored boundary records of this nonempty polygon. A boundary-free
+    /// polygon is Full; typed Empty components have no polygon record.
     pub rings: Range<usize>,
+}
+
+impl ExactSourcePolygon {
+    /// Whether this present areal source occupies the entire surface without
+    /// stored boundaries.
+    pub(super) fn is_full(&self) -> bool {
+        self.rings.is_empty()
+    }
 }
 
 /// All source identities needed by predicates and Q are captured before any
@@ -630,12 +967,18 @@ pub(super) struct ExactSourcePolygon {
 pub(super) struct ExactGeographicChartInventory {
     pub frame: GeographicFrame,
     pub row_count: usize,
+    /// Authoritative original coordinates, identities and occurrence weights.
+    pub source_catalog: SourceCatalog,
+    /// Preflight literals of independent point roots in the active grid, if prepared.
+    grid_point_latitudes: Vec<Option<f64>>,
     pub edges: Vec<ExactSourceEdge>,
+    /// Active edge IDs mapped to original catalog IDs after hole retirement.
+    retained_grid_edges: Option<Vec<usize>>,
+    grid_return_projection: Option<GridReturnProjection>,
     pub pieces: Vec<ExactChartPiece>,
     pub lines: Vec<ExactSourceLine>,
     pub rings: Vec<ExactSourceRing>,
     pub polygons: Vec<ExactSourcePolygon>,
-    pub points: Vec<ExactSourcePoint>,
     pub line_boundaries: Vec<ExactLineBoundary>,
 }
 
@@ -646,6 +989,7 @@ impl crate::heap_size::HeapSize for ExactGeographicChartInventory {
     )]
     fn heap_bytes(&self) -> usize {
         self.edges.capacity() * std::mem::size_of::<ExactSourceEdge>()
+            + self.grid_point_latitudes.capacity() * std::mem::size_of::<Option<f64>>()
             + self.pieces.capacity() * std::mem::size_of::<ExactChartPiece>()
             + self
                 .pieces
@@ -659,8 +1003,8 @@ impl crate::heap_size::HeapSize for ExactGeographicChartInventory {
             + self.lines.capacity() * std::mem::size_of::<ExactSourceLine>()
             + self.rings.capacity() * std::mem::size_of::<ExactSourceRing>()
             + self.polygons.capacity() * std::mem::size_of::<ExactSourcePolygon>()
-            + self.points.capacity() * std::mem::size_of::<ExactSourcePoint>()
             + self.line_boundaries.capacity() * std::mem::size_of::<ExactLineBoundary>()
+            + self.source_catalog.heap_bytes()
     }
 }
 
@@ -680,7 +1024,12 @@ impl crate::heap_size::HeapSize for NodedExactChart {
         reason = "HeapSize estimates retained bytes from already-allocated exact chart buffers"
     )]
     fn heap_bytes(&self) -> usize {
-        self.ports.len() * std::mem::size_of::<ChartPort>()
+        self.grid_forced_wires
+            .iter()
+            .map(|wire| std::mem::size_of::<ForcedWireInterval>() + wire.range.heap_bytes())
+            .sum::<usize>()
+            + self.grid_fixed_axial_sources.len() * std::mem::size_of::<SourceEdgeId>()
+            + self.ports.len() * std::mem::size_of::<ChartPort>()
             + self
                 .ports
                 .iter()
@@ -692,7 +1041,7 @@ impl crate::heap_size::HeapSize for NodedExactChart {
                 .iter()
                 .map(|node| quotient_key_heap_bytes(&node.key))
                 .sum::<usize>()
-            + self.node_ports.len() * std::mem::size_of::<ChartPortId>()
+            + self.node_ports.buffer_bytes()
             + self.atoms.len() * std::mem::size_of::<ExactChartAtom>()
             + self
                 .atoms
@@ -708,6 +1057,7 @@ impl crate::heap_size::HeapSize for NodedExactChart {
                 .sum::<usize>()
             + self.source_edge_ports.len() * std::mem::size_of::<[ChartPortId; 2]>()
             + self.source_point_ports.len() * std::mem::size_of::<ChartPortId>()
+            + self.grid_field_choices.heap_bytes()
     }
 }
 

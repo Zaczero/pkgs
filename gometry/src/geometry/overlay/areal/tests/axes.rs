@@ -40,7 +40,7 @@ fn overlay_preserves_input_vertices_bit_exactly() {
         .flat_map(Polygon::rings)
         .flat_map(|ring| ring.iter_coords().collect::<Vec<_>>())
         .collect();
-    for original in left.shell.coords().iter_coords() {
+    for original in left.shell().unwrap().coords().iter_coords() {
         assert!(
             output
                 .iter()
@@ -106,7 +106,7 @@ fn disjoint_invalid_zm_area_and_line_use_the_same_ordinate_path(#[case] op: Over
 #[rstest::rstest]
 #[case::overlayop_union(OverlayOp::Union)]
 #[case::overlayop_symmetricdifference(OverlayOp::SymmetricDifference)]
-fn empty_ordinate_disjoint_paths_return_the_same_error(#[case] op: OverlayOp) {
+fn empty_ordinate_does_not_widen_disjoint_components(#[case] op: OverlayOp) {
     let polygon = square(0.0, 0.0, 1.0, 1.0);
     let empty_z = Shape::Empty(GeometryKind::Polygon, CoordinateAxes::XYZ);
     let remote = square(3.0, 3.0, 4.0, 4.0);
@@ -123,9 +123,109 @@ fn empty_ordinate_disjoint_paths_return_the_same_error(#[case] op: OverlayOp) {
         op,
         Strictness::Strict,
     );
-    let (certified, forced) = (certified.unwrap_err(), forced.unwrap_err());
-    assert_eq!(certified.to_string(), forced.to_string(), "{}", op.name());
-    assert!(certified.to_string().contains("cannot represent Z/M"));
+    let (certified, forced) = (certified.unwrap(), forced.unwrap());
+    for result in [&certified, &forced] {
+        assert_eq!(result.coordinate_axes(), "XY");
+        let points = result.points_vec().unwrap();
+        assert_eq!(points.len(), 10);
+        for (x, y) in [(0.0, 0.0), (1.0, 1.0), (3.0, 3.0), (4.0, 4.0)] {
+            assert!(
+                points
+                    .iter()
+                    .any(|p| (p.x, p.y, p.z(), p.m()) == (x, y, None, None))
+            );
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::union(OverlayOp::Union)]
+#[case::symmetric_difference(OverlayOp::SymmetricDifference)]
+fn disjoint_components_keep_independent_fields_on_both_paths(#[case] op: OverlayOp) {
+    let xy = square(0.0, 0.0, 1.0, 1.0);
+    let xyz = z_square(3.0, 3.0, 4.0, 4.0, 10.0);
+    let xym = m_square(6.0, 6.0, 7.0, 7.0, 20.0);
+    let empty = Shape::Empty(GeometryKind::Polygon, CoordinateAxes::XYZ);
+    let inputs = [&xy, &xyz, &empty, &xym];
+    for strictness in [Strictness::Lenient, Strictness::Strict] {
+        let certified = overlay_all(&inputs, TopologyDomain::Cartesian, op, strictness).unwrap();
+        let forced = super::super::nary::overlay_all_without_bounds_certificates(
+            &inputs,
+            TopologyDomain::Cartesian,
+            op,
+            strictness,
+        )
+        .unwrap();
+        for result in [&certified, &forced] {
+            assert_eq!(result.coordinate_axes(), "XYZM");
+            let Shape::GeometryCollection(parts) = result else {
+                panic!("independent polygon fields require a collection: {result:?}");
+            };
+            assert_eq!(parts.len(), 3);
+            for axes in ["XY", "XYZ", "XYM"] {
+                assert_eq!(
+                    parts
+                        .iter()
+                        .filter(|part| part.coordinate_axes() == axes)
+                        .count(),
+                    1
+                );
+            }
+            let points = result.points_vec().unwrap();
+            assert_eq!(points.len(), 15);
+            for (x, y, z, m) in [
+                (0.0, 0.0, None, None),
+                (3.0, 3.0, Some(16.0), None),
+                (6.0, 6.0, None, Some(32.0)),
+            ] {
+                assert!(
+                    points
+                        .iter()
+                        .any(|p| (p.x, p.y, p.z(), p.m()) == (x, y, z, m)),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::union(OverlayOp::Union)]
+#[case::symmetric_difference(OverlayOp::SymmetricDifference)]
+fn disjoint_lines_keep_independent_fields_on_both_paths(#[case] op: OverlayOp) {
+    let xy = crate::io::parse_wkt("LINESTRING (0 0, 1 0)").unwrap();
+    let xyz = crate::io::parse_wkt("LINESTRING Z (3 0 7, 4 0 8)").unwrap();
+    let xym = crate::io::parse_wkt("LINESTRING M (6 0 10, 7 0 11)").unwrap();
+    let inputs = [&xy, &xyz, &xym];
+    for strictness in [Strictness::Lenient, Strictness::Strict] {
+        let certified = overlay_all(&inputs, TopologyDomain::Cartesian, op, strictness).unwrap();
+        let forced = super::super::nary::overlay_all_without_bounds_certificates(
+            &inputs,
+            TopologyDomain::Cartesian,
+            op,
+            strictness,
+        )
+        .unwrap();
+        for result in [&certified, &forced] {
+            let points = result.points_vec().unwrap();
+            assert_eq!(points.len(), 6);
+            for (x, z, m) in [
+                (0.0, None, None),
+                (1.0, None, None),
+                (3.0, Some(7.0), None),
+                (4.0, Some(8.0), None),
+                (6.0, None, Some(10.0)),
+                (7.0, None, Some(11.0)),
+            ] {
+                assert!(
+                    points
+                        .iter()
+                        .any(|p| (p.x, p.y, p.z(), p.m()) == (x, 0.0, z, m)),
+                    "{result:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -181,10 +281,10 @@ fn overlay_resolves_conflicting_z_and_equal_m_independently() {
     );
 
     let result = left.union(&right, Strictness::Lenient).unwrap();
-    assert_eq!(result.coordinate_axes(), "XYM");
+    assert_eq!(result.coordinate_axes(), "XYZM");
     result.for_each_point(|point| {
         assert_eq!(point.m(), Some(if point.x == 0.0 { 7.0 } else { 9.0 }));
-        assert!(point.z().is_none());
+        assert_eq!(point.z(), Some(if point.x == 0.0 { 6.0 } else { 8.0 }));
     });
 }
 
@@ -279,7 +379,7 @@ fn commutative_overlay_operand_reversal_keeps_axes_and_ordinates(#[case] op: Ove
 }
 
 #[test]
-fn line_merge_drops_only_conflicting_shared_node_axes() {
+fn line_merge_averages_shared_node_z_and_keeps_m() {
     let line = |z, m, end| {
         LineSeq::try_new(
             CoordSeq::try_from_points(&[
@@ -308,9 +408,17 @@ fn line_merge_drops_only_conflicting_shared_node_axes() {
     ])
     .unwrap();
     let merged = Shape::MultiLineString(lines).line_merge().unwrap();
-    assert_eq!(merged.coordinate_axes(), "XYM");
-    merged.for_each_point(|point| assert!(point.z().is_none()));
-    merged.for_each_point(|point| assert!(point.m().is_some()));
+    assert_eq!(merged.coordinate_axes(), "XYZM");
+    merged.for_each_point(|point| {
+        let (z, m) = if point.x == 0.0 {
+            (1.0, 10.0)
+        } else if matches!(point.x, 1.0) {
+            (50.5, 11.0)
+        } else {
+            (100.0, 12.0)
+        };
+        assert_eq!((point.z(), point.m()), (Some(z), Some(m)));
+    });
 }
 
 #[test]
@@ -318,7 +426,7 @@ fn geographic_line_merge_does_not_node_disconnected_crossings() {
     let axes = CoordinateAxes::XYZ;
     let input = geographic_line_merge_crossing_grid(axes);
     let context = crate::geometry::SourceArcContext::new(
-        TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+        TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
         None,
     );
 

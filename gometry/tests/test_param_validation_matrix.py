@@ -100,10 +100,8 @@ WRONG_LENGTH_CASES: list[WrongLength] = [
     ),
     (
         'maximum_inscribed_circle',
-        lambda: (
-            _three_boxes().maximum_inscribed_circle(tolerance=[0.1, 0.2]).to_polygon()
-        ),
-        'tolerance must be a float or a length-3',
+        lambda: _three_boxes().maximum_inscribed_circle(tolerance=[0.1, 0.2]),
+        'circle tolerance must be a scalar',
     ),
 ]
 
@@ -212,38 +210,30 @@ NON_FINITE_CASES: list[NonFinite] = [
         'polylabel_nan',
         lambda: _three_boxes()[0].polylabel(tolerance=NAN),
         lambda: _three_boxes().polylabel(tolerance=[0.1, NAN, 0.2]),
-        'tolerance must be a positive finite number, got NaN',
+        'tolerance must be a non-negative finite number, got NaN',
         gm.GeometryError,
     ),
     (
         'polylabel_inf',
         lambda: _three_boxes()[0].polylabel(tolerance=POS_INF),
         lambda: _three_boxes().polylabel(tolerance=[0.1, POS_INF, 0.2]),
-        'tolerance must be a positive finite number, got inf',
+        'tolerance must be a non-negative finite number, got inf',
         gm.GeometryError,
     ),
     (
         'maximum_inscribed_circle_nan',
-        lambda: _three_boxes()[0].maximum_inscribed_circle(tolerance=NAN).to_polygon(),
-        lambda: (
-            _three_boxes()
-            .maximum_inscribed_circle(tolerance=[0.1, NAN, 0.2])
-            .to_polygon()
-        ),
-        'tolerance must be finite',
+        lambda: _three_boxes()[0].maximum_inscribed_circle(tolerance=NAN).to_geometry(),
+        lambda: _three_boxes().maximum_inscribed_circle(tolerance=NAN),
+        'tolerance must be a non-negative finite number',
         gm.GeometryError,
     ),
     (
         'maximum_inscribed_circle_inf',
         lambda: (
-            _three_boxes()[0].maximum_inscribed_circle(tolerance=POS_INF).to_polygon()
+            _three_boxes()[0].maximum_inscribed_circle(tolerance=POS_INF).to_geometry()
         ),
-        lambda: (
-            _three_boxes()
-            .maximum_inscribed_circle(tolerance=[0.1, POS_INF, 0.2])
-            .to_polygon()
-        ),
-        'tolerance must be finite',
+        lambda: _three_boxes().maximum_inscribed_circle(tolerance=POS_INF),
+        'tolerance must be a non-negative finite number',
         gm.GeometryError,
     ),
     (
@@ -319,17 +309,15 @@ NEGATIVE_CASES: list[NegativeInvalid] = [
         'polylabel',
         lambda: _three_boxes()[0].polylabel(tolerance=-0.1),
         lambda: _three_boxes().polylabel(tolerance=[-0.1, 0.1, 0.1]),
-        'tolerance must be a positive finite number',
+        'tolerance must be a non-negative finite number',
     ),
     (
         'maximum_inscribed_circle',
-        lambda: _three_boxes()[0].maximum_inscribed_circle(tolerance=-0.1).to_polygon(),
         lambda: (
-            _three_boxes()
-            .maximum_inscribed_circle(tolerance=[-0.1, 0.1, 0.1])
-            .to_polygon()
+            _three_boxes()[0].maximum_inscribed_circle(tolerance=-0.1).to_geometry()
         ),
-        'tolerance must be a positive finite number',
+        lambda: _three_boxes().maximum_inscribed_circle(tolerance=-0.1),
+        'tolerance must be a non-negative finite number',
     ),
     (
         'concave_hull_concavity',
@@ -375,6 +363,23 @@ def test_negative_where_invalid_raises(
         array_call()
 
 
+@pytest.mark.parametrize('method', ['buffer', 'offset_curve'])
+@pytest.mark.parametrize(
+    'bad',
+    [-1.0, NAN, POS_INF, NEG_INF, [0.1, 0.2]],
+    ids=['negative', 'nan', 'infinity', 'negative-infinity', 'vector'],
+)
+def test_constructive_tolerance_is_one_finite_nonnegative_scalar(
+    method: str, bad: object
+) -> None:
+    line = gm.LineString([(0, 0), (2, 0)])
+    for source in (line, gm.GeometryArray([line, None])):
+        operation = getattr(source, method)
+        with pytest.raises(gm.GeometryError, match='tolerance') as error:
+            operation(1.0, tolerance=bad)
+        assert error.value.param == 'tolerance'
+
+
 def test_offset_curve_accepts_signed_negative_distance() -> None:
     """Negative distance is valid for ``offset_curve`` (side selection)."""
     lines = _three_lines()
@@ -399,14 +404,14 @@ def test_boundary_valid_values_still_work() -> None:
     assert len(mps.concave_hull(concavity=0.0, length_threshold=0.0)) == 3
     # polylabel/mic require positive tolerance
     assert len(boxes.polylabel(tolerance=1e-3)) == 3
-    assert len(boxes.maximum_inscribed_circle(tolerance=1e-3).to_polygon()) == 3
+    assert len(boxes.maximum_inscribed_circle(tolerance=1e-3).to_geometry()) == 3
     assert len(lines.line_interpolate(count=1)) == 3
     # ndarray path for a representative vector param
     out = lines.offset_curve(np.array([1.0, 2.0, 3.0]))
     assert len(out) == 3
 
 
-def test_defaulted_params_reject_explicit_none_and_honor_omission() -> None:
+def test_optional_parameters_and_nonnullable_defaults() -> None:
     poly = gm.Polygon([(0, 0), (3, 0), (3, 3), (0, 3), (0, 0)])
     # Omission uses documented defaults.
     assert isinstance(poly.concave_hull(), gm.Polygon)
@@ -417,10 +422,11 @@ def test_defaulted_params_reject_explicit_none_and_honor_omission() -> None:
     assert isinstance(snapped, (gm.Polygon, gm.MultiPolygon))
     rotated = poly.rotate(0.0)
     assert isinstance(rotated, (gm.Polygon, gm.MultiPolygon))
-    voronoi = gm.MultiPoint([(0, 0), (1, 0), (0, 1)]).voronoi()
-    assert len(voronoi) >= 1
+    sites = gm.MultiPoint([(0, 0), (1, 0), (0, 1)])
+    voronoi = sites.voronoi()
+    assert len(voronoi) == 3
+    assert sites.voronoi(clip=None).to_wkb() == voronoi.to_wkb()
 
-    # Explicit None raises (TypeError-ish).
     with pytest.raises(TypeError):
         poly.concave_hull(concavity=None)
     with pytest.raises(TypeError):
@@ -429,8 +435,7 @@ def test_defaulted_params_reject_explicit_none_and_honor_omission() -> None:
         poly.remove_repeated_points(tolerance=None)
     with pytest.raises(TypeError):
         gm.equals_exact(gm.Point(0, 0), gm.Point(0, 0), None)
-    with pytest.raises(TypeError):
-        poly.smooth(iterations=None)
+    assert poly.smooth(tolerance=None).geometry_type == 'Polygon'
     with pytest.raises(TypeError):
         poly.snap_to_grid(1.0, origin=None)
     with pytest.raises(TypeError):
@@ -440,6 +445,4 @@ def test_defaulted_params_reject_explicit_none_and_honor_omission() -> None:
     with pytest.raises(TypeError):
         poly.skew(origin=None)
     with pytest.raises(gm.GeometryError):
-        gm.MultiPoint([(0, 0), (1, 0), (0, 1)]).voronoi(output='triangles')
-    with pytest.raises(TypeError):
-        gm.MultiPoint([(0, 0), (1, 0), (0, 1)]).voronoi(output='polygons', clip=None)
+        sites.voronoi(output='triangles')

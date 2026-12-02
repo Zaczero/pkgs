@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::storage::areal::PolygonRegions;
 
 #[test]
 fn shapes_iter_size_hint_exact_mixed() {
@@ -103,6 +104,7 @@ fn shapes_iter_size_hint_exact_polygons_identity_window_gather() {
         coords: Arc::clone(&coords),
         ring_offsets: ring_offsets.clone(),
         polygon_offsets: polygon_offsets.clone(),
+        regions: PolygonRegions::Planar,
         row_map: RowSelection::Identity,
     });
     assert_shapes_iter_exact(&identity);
@@ -111,6 +113,7 @@ fn shapes_iter_size_hint_exact_polygons_identity_window_gather() {
         coords: Arc::clone(&coords),
         ring_offsets: ring_offsets.clone(),
         polygon_offsets: polygon_offsets.clone(),
+        regions: PolygonRegions::Planar,
         row_map: row_selection_from_logical_rows(RowSelectionRef::Identity, 2, 1..2),
     });
     assert_shapes_iter_exact(&window);
@@ -119,6 +122,7 @@ fn shapes_iter_size_hint_exact_polygons_identity_window_gather() {
         coords,
         ring_offsets,
         polygon_offsets,
+        regions: PolygonRegions::Planar,
         row_map: RowSelection::gather_checked_native(vec![1_usize, 0], 2).unwrap(),
     });
     assert_shapes_iter_exact(&gather);

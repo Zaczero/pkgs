@@ -37,7 +37,9 @@ pub(crate) fn drain_accuracy_warning(
 /// Returns
 /// -------
 /// dict
-///     Local grid metadata and availability.
+///     Local grid metadata and availability. Availability requires readable
+///     native grid headers, independently of grid coverage at a particular
+///     coordinate or the transformation's required channels.
 ///
 /// Examples
 /// --------
@@ -158,7 +160,7 @@ pub(crate) fn crs_operations<'py>(
 ))]
 /// Reproject raw coordinates from one CRS to another.
 ///
-/// For geometries use ``to_crs``; this is
+/// For geometries use ``to_space``; this is
 /// the lower-level coordinate-column form.
 ///
 /// Parameters
@@ -218,7 +220,7 @@ pub(crate) fn crs_operations<'py>(
 ///
 /// See Also
 /// --------
-/// Geometry.to_crs : Reproject a geometry.
+/// Geometry.to_space : Convert a geometry to a complete target Space.
 /// crs_apply : Apply an explicit PROJ operation or pipeline.
 ///
 /// Examples

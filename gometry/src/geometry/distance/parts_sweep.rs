@@ -215,7 +215,8 @@ fn puntal_brute_operands<'a>(a: &'a Shape, b: &'a Shape) -> Option<(PuntalProbe<
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
-        | Shape::Empty(..) => None,
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => None,
     };
     let (points, other) = match (puntal(a), puntal(b)) {
         (Some(points), None) => (points, b),

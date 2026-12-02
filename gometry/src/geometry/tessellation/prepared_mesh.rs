@@ -6,6 +6,7 @@ use crate::geometry::Point;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MeshProducer {
     Delaunay,
+    #[cfg(test)]
     Earcut,
 }
 
@@ -13,6 +14,8 @@ pub(crate) enum MeshProducer {
 pub(crate) enum MeshSiteLocation {
     Cartesian,
     Retained(ChartPointSite),
+    /// Original geographic site; its incident sides are minor great circles.
+    Spherical,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,8 +64,11 @@ impl MeshUseId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MeshEdgeRole {
     Delaunay,
+    #[cfg(test)]
     EarcutBoundary,
+    #[cfg(test)]
     EarcutDiagonal,
+    #[cfg(test)]
     EarcutBridge,
 }
 
@@ -108,6 +114,7 @@ pub(crate) struct PreparedMeshFace {
     pub(crate) selected_sites: [usize; 3],
     pub(crate) output_sites: [usize; 3],
     pub(crate) output_to_selected: [u8; 3],
+    /// Whether output traversal reverses the selected face's directed side.
     pub(crate) reversed: bool,
     pub(crate) output_vertices: Range<usize>,
     pub(crate) boundary_uses: [PreparedMeshBoundaryUse; 3],

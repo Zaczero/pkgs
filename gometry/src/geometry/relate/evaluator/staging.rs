@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::types::PolygonRegion;
 
 pub(super) fn row_certificates(row: ShapeRow<'_>) -> Result<SourceCertificates> {
     let mut certificates = SourceCertificates::default();
@@ -57,10 +58,20 @@ pub(super) fn collect_shape_certificates(
                 certificates.point |= line.coord_count() != 0 && !line_has_nonzero_segment;
             },
             crate::geometry::Component::Polygon(polygon) => {
-                if polygon.holes.is_empty()
-                    && super::super::graph_matrix::ring_has_area(&polygon.shell)
-                {
-                    certificates.hole_free_area = true;
+                match &polygon.region {
+                    PolygonRegion::Planar { shell, holes } => {
+                        if holes.is_empty() && super::super::graph_matrix::ring_has_area(shell) {
+                            certificates.hole_free_area = true;
+                        }
+                    },
+                    PolygonRegion::Full => {
+                        certificates.hole_free_area = true;
+                    },
+                    PolygonRegion::Surface { .. } => {
+                        // A coordinate-plane shoelace sign does not prove
+                        // occupied area for a selected geographic boundary.
+                        // Leave this optional shortcut to physical refinement.
+                    },
                 }
             },
         }

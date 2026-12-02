@@ -1,21 +1,25 @@
 use std::borrow::Borrow;
 use std::ops::ControlFlow;
 
-use crate::Frame;
+use super::axis_groups::{AxisParts, OutputAxesGroups};
 use crate::error::Result;
 use crate::geographic::lonlat::geographic_admission_error;
 use crate::geographic::{GeographicFrame, GeographicInputs, GeographicViewError};
-use crate::geometry::ordinates::AxisValue;
+use crate::geometry::ordinates::{SourceValue, resolve_original_values};
 use crate::geometry::output::build_certified_shape;
 use crate::geometry::overlay::{
     ExactSourceInventory, OverlayOp, OverlayPolygonPartWithSources, Strictness,
     intersect_rectangle, overlay_declared_axes, rectangle_bounds,
 };
+use crate::geometry::sources::SourceCatalog;
+use crate::geometry::space::Space;
+use crate::geometry::storage::ShapeRow;
+use crate::geometry::topology::spherical_overlay;
 use crate::geometry::{
-    Bounds, CoordSeq, CoordinateAxes, Coordinates as _, Dimension, GeographicTopologyRoute,
-    GeometryErrorKind, GeometryKind, HashSet, Loc, Point, PointKey, Shape, SharedShapeOwners,
+    Bounds, CoordinateAxes, Coordinates as _, Dimension, GeographicTopologyRoute,
+    GeometryErrorKind, GeometryKind, HashSet, Point, PointKey, Shape, SharedShapeOwners,
     SourceArcContext, SourceArcMetricAccess, TopologyDomain, XY, carry_overlay_ordinates,
-    cartesian_point_location, unique_xy_points,
+    unique_xy_points,
 };
 
 mod publication;
@@ -183,12 +187,15 @@ fn overlay_all_inner<S: Borrow<Shape>, M: crate::geometry::ChartMetric>(
                 ExactPartitionBudget::Charge,
             );
         }
-        if let Some(shape) = exact_cartesian_line_polygon_overlay(
+        if matches!(
+            op,
+            OverlayOp::Intersection | OverlayOp::Union | OverlayOp::Difference
+        ) && let Some(shape) = binary_simple_polygon_overlay(
             left,
             right,
             op,
-            strictness,
-            ExactPartitionBudget::Charge,
+            overlay_operand_bounds(known_bounds, 0, left),
+            overlay_operand_bounds(known_bounds, 1, right),
         )? {
             return Ok(shape);
         }
@@ -222,6 +229,203 @@ fn overlay_all_inner<S: Borrow<Shape>, M: crate::geometry::ChartMetric>(
         }
     }
     overlay_all_with_bounds_certificates_and_metric(geometries, &context, op, strictness, true)
+}
+
+/// Exact Jordan-curve fast path for two hole-free XY-only Cartesian polygons
+/// whose boundaries are strictly disjoint (`∂A ∩ ∂B = ∅`).
+///
+/// Any boundary contact, hole, non-XY axis, or non-simple ring falls through
+/// to `ExactPartition` so self-intersections, collinear vertices, and Z/M
+/// interpolation keep their canonical overlay semantics.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "edge indices stay within 0..ring.len() - 1 for closed rings of length >= 4"
+)]
+fn binary_simple_polygon_overlay(
+    left: &Shape,
+    right: &Shape,
+    op: OverlayOp,
+    left_bounds: Option<Bounds>,
+    right_bounds: Option<Bounds>,
+) -> Result<Option<Shape>> {
+    use crate::geometry::numerics::product::ExactSign;
+    use crate::geometry::segments::contact::{Contact, segment_contact_exact_impl};
+    use crate::geometry::segments::stored_orientation_sign;
+    use crate::geometry::{CoordSeq, Segment, segment_envelopes_disjoint};
+
+    const MAX_SIMPLE_VERTICES: usize = 33;
+
+    let (Shape::Polygon(poly_a), Shape::Polygon(poly_b)) = (left, right) else {
+        return Ok(None);
+    };
+    if poly_a.axes() != CoordinateAxes::XY
+        || poly_b.axes() != CoordinateAxes::XY
+        || poly_a.is_full()
+        || poly_b.is_full()
+        || poly_a.holes().next().is_some()
+        || poly_b.holes().next().is_some()
+    {
+        return Ok(None);
+    }
+    let (Some(shell_a), Some(shell_b), Some(ba), Some(bb)) =
+        (poly_a.shell(), poly_b.shell(), left_bounds, right_bounds)
+    else {
+        return Ok(None);
+    };
+    if bounds_disjoint(ba, bb) {
+        if op == OverlayOp::Intersection {
+            return Ok(Some(Shape::typed_empty(
+                GeometryKind::Polygon,
+                CoordinateAxes::XY,
+            )));
+        }
+        return Ok(None);
+    }
+    let sa = shell_a.coords();
+    let sb = shell_b.coords();
+    if sa.len() < 4
+        || sb.len() < 4
+        || sa.len() > MAX_SIMPLE_VERTICES
+        || sb.len() > MAX_SIMPLE_VERTICES
+    {
+        return Ok(None);
+    }
+    let (axs, ays) = (sa.xs(), sa.ys());
+    let (bxs, bys) = (sb.xs(), sb.ys());
+    let a_edges = axs.len().wrapping_sub(1);
+    let b_edges = bxs.len().wrapping_sub(1);
+
+    // Verify ∂A ∩ ∂B = ∅ (strictly disjoint boundaries: no crossing, touch, or shared vertex).
+    for i in 0..a_edges {
+        let next_i = i.wrapping_add(1);
+        let ea = Segment {
+            start: XY::new(axs[i], ays[i]),
+            end: XY::new(axs[next_i], ays[next_i]),
+        };
+        for j in 0..b_edges {
+            let next_j = j.wrapping_add(1);
+            let eb = Segment {
+                start: XY::new(bxs[j], bys[j]),
+                end: XY::new(bxs[next_j], bys[next_j]),
+            };
+            if !segment_envelopes_disjoint(ea, eb)
+                && segment_contact_exact_impl!(ea, eb) != Contact::Disjoint
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    let a_contains_bb = bounds_contain(ba, bb);
+    let b_contains_ba = bounds_contain(bb, ba);
+    if !a_contains_bb && !b_contains_ba {
+        // Connected curves ∂A and ∂B are disjoint and neither lies inside the
+        // other's envelope, so A ∩ B = ∅.
+        if op == OverlayOp::Intersection {
+            return Ok(Some(Shape::typed_empty(
+                GeometryKind::Polygon,
+                CoordinateAxes::XY,
+            )));
+        }
+        return Ok(None);
+    }
+
+    let ring_is_strictly_simple = |coords: &CoordSeq| -> bool {
+        let (xs, ys) = (coords.xs(), coords.ys());
+        let edges = xs.len().wrapping_sub(1);
+        for i in 0..edges {
+            let prev = if i == 0 {
+                edges.wrapping_sub(1)
+            } else {
+                i.wrapping_sub(1)
+            };
+            let next = i.wrapping_add(1);
+            if stored_orientation_sign(xs[prev], ys[prev], xs[i], ys[i], xs[next], ys[next])
+                == ExactSign::Zero
+            {
+                return false;
+            }
+        }
+        for i in 0..edges {
+            let next_i = i.wrapping_add(1);
+            let ei = Segment {
+                start: XY::new(xs[i], ys[i]),
+                end: XY::new(xs[next_i], ys[next_i]),
+            };
+            for j in i.wrapping_add(2)..edges {
+                if i == 0 && j == edges.wrapping_sub(1) {
+                    continue;
+                }
+                let next_j = j.wrapping_add(1);
+                let ej = Segment {
+                    start: XY::new(xs[j], ys[j]),
+                    end: XY::new(xs[next_j], ys[next_j]),
+                };
+                if !segment_envelopes_disjoint(ei, ej)
+                    && segment_contact_exact_impl!(ei, ej) != Contact::Disjoint
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let point_in_simple_ring = |p: XY, coords: &CoordSeq| -> bool {
+        let (xs, ys) = (coords.xs(), coords.ys());
+        let mut winding = 0_i32;
+        for i in 0..xs.len().wrapping_sub(1) {
+            let next_i = i.wrapping_add(1);
+            let (ax, ay) = (xs[i], ys[i]);
+            let (bx, by) = (xs[next_i], ys[next_i]);
+            if ay <= p.y {
+                if by > p.y
+                    && stored_orientation_sign(ax, ay, bx, by, p.x, p.y) == ExactSign::Positive
+                {
+                    winding = winding.wrapping_add(1);
+                }
+            } else if by <= p.y
+                && stored_orientation_sign(ax, ay, bx, by, p.x, p.y) == ExactSign::Negative
+            {
+                winding = winding.wrapping_sub(1);
+            }
+        }
+        winding != 0
+    };
+
+    if !ring_is_strictly_simple(sa) || !ring_is_strictly_simple(sb) {
+        return Ok(None);
+    }
+
+    if a_contains_bb && point_in_simple_ring(XY::new(bxs[0], bys[0]), sa) {
+        // B ⊂ int(A)
+        return Ok(match op {
+            OverlayOp::Intersection => Some(right.normalize()?),
+            OverlayOp::Union => Some(left.normalize()?),
+            OverlayOp::Difference | OverlayOp::SymmetricDifference => None,
+        });
+    }
+    if b_contains_ba && point_in_simple_ring(XY::new(axs[0], ays[0]), sb) {
+        // A ⊂ int(B)
+        return Ok(match op {
+            OverlayOp::Intersection => Some(left.normalize()?),
+            OverlayOp::Union => Some(right.normalize()?),
+            OverlayOp::Difference => Some(Shape::typed_empty(
+                GeometryKind::Polygon,
+                CoordinateAxes::XY,
+            )),
+            OverlayOp::SymmetricDifference => None,
+        });
+    }
+    // Strictly disjoint simple polygons.
+    Ok(match op {
+        OverlayOp::Intersection => Some(Shape::typed_empty(
+            GeometryKind::Polygon,
+            CoordinateAxes::XY,
+        )),
+        OverlayOp::Difference => Some(left.normalize()?),
+        OverlayOp::Union | OverlayOp::SymmetricDifference => None,
+    })
 }
 
 fn overlay_operand_bounds(
@@ -355,7 +559,7 @@ pub(crate) fn overlay_all_geographic_chart<S: Borrow<Shape>, M: crate::geometry:
         strictness,
         true,
         ExactPartitionBudget::Charge,
-        &SourceArcContext::new(TopologyDomain::Geographic(frame), metric_access),
+        &SourceArcContext::new(TopologyDomain::Chart(frame), metric_access),
     )
 }
 
@@ -375,11 +579,8 @@ pub(in crate::geometry) fn overlay_all_geographic_chart_with_sources(
         )
         .into());
     }
-    ExactSourceInventory::from_shapes(geometries)?.overlay_polygon_parts_with_source_roles(
-        operation,
-        0,
-        GeographicFrame::crs84(),
-    )
+    ExactSourceInventory::from_shapes_xy(geometries)?
+        .overlay_polygon_parts_in_frame(operation, GeographicFrame::crs84())
 }
 
 pub(crate) fn overlay_all_geographic_with_metric_and_frame<
@@ -388,7 +589,7 @@ pub(crate) fn overlay_all_geographic_with_metric_and_frame<
 >(
     geometries: &[S],
     frame: GeographicFrame,
-    output_frame: &Frame,
+    output_frame: &Space,
     op: OverlayOp,
     strictness: Strictness,
     metric_access: &SourceArcMetricAccess<'_, '_, M>,
@@ -401,7 +602,7 @@ pub(crate) fn overlay_all_geographic_with_metric_and_frame<
     }
     let originals = GeographicInputs::try_from_shapes(frame, geometries.iter().map(Borrow::borrow))
         .map_err(|error| overlay_view_error(&error))?;
-    let context = SourceArcContext::new(TopologyDomain::Geographic(frame), Some(metric_access));
+    let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(metric_access));
     publication::overlay_all_geographic_from_with_output_frame(
         &originals,
         op,
@@ -468,7 +669,7 @@ fn overlay_all_with_bounds_certificates_and_metric<
                 ExactPartitionBudget::Charge,
             )
         },
-        TopologyDomain::Geographic(frame) => {
+        TopologyDomain::Chart(frame) => {
             let originals = GeographicInputs::try_from_shapes(
                 frame,
                 geometries.iter().map(std::borrow::Borrow::borrow),
@@ -481,6 +682,9 @@ fn overlay_all_with_bounds_certificates_and_metric<
                 bounds_certificates,
                 context,
             )
+        },
+        TopologyDomain::Spherical(_) => {
+            spherical_overlay(geometries, op, strictness.is_strict(), context)
         },
     }
 }
@@ -501,11 +705,6 @@ fn exact_cartesian_overlay(
     bounds_certificates: bool,
     partition_budget: ExactPartitionBudget,
 ) -> Result<Shape> {
-    if operation == OverlayOp::Intersection
-        && let [input] = inputs.as_slice()
-    {
-        return Ok((**input).clone());
-    }
     exact_partition_overlay_with_bounds_certificates::<crate::crs::GeodesicMetric>(
         inputs,
         operation,
@@ -547,79 +746,6 @@ fn exact_cartesian_binary_puntal_overlay(
     )
 }
 
-fn exact_cartesian_line_polygon_overlay(
-    left: &Shape,
-    right: &Shape,
-    operation: OverlayOp,
-    strictness: Strictness,
-    partition_budget: ExactPartitionBudget,
-) -> Result<Option<Shape>> {
-    let polygonal = |shape: &Shape| {
-        matches!(
-            shape,
-            Shape::Polygon(_)
-                | Shape::MultiPolygon(_)
-                | Shape::Empty(GeometryKind::Polygon | GeometryKind::MultiPolygon, _)
-        )
-    };
-    let (line_shape, line, polygon) = match (operation, left, right) {
-        (
-            OverlayOp::Intersection | OverlayOp::Difference,
-            line_shape @ Shape::LineString(line),
-            polygon,
-        ) if line.len() <= 3 && polygonal(polygon) => (line_shape, line, polygon),
-        (OverlayOp::Intersection, polygon, line_shape @ Shape::LineString(line))
-            if line.len() <= 3 && polygonal(polygon) =>
-        {
-            (line_shape, line, polygon)
-        },
-        _ => return Ok(None),
-    };
-    let mut inputs = [left, right];
-    sort_overlay_inputs!(inputs, operation);
-    let [first, _] = inputs;
-    let line_operand = u32::from(!matches!(first, Shape::LineString(_)));
-    if operation == OverlayOp::Intersection && polygon.is_empty() {
-        return Ok(Some(empty_nary_overlay_shape(&inputs, operation)));
-    }
-    if line_shape
-        .bounds()
-        .zip(polygon.bounds())
-        .is_some_and(|(line, polygon)| !line.intersects(polygon))
-    {
-        return Ok((operation == OverlayOp::Intersection)
-            .then(|| empty_nary_overlay_shape(&inputs, operation)));
-    }
-    if let Some(shape) = ExactSourceInventory::contact_free_xy_line(line, polygon, operation) {
-        return Ok(Some(if shape.is_empty() {
-            empty_nary_overlay_shape(&inputs, operation)
-        } else {
-            shape.normalize()?
-        }));
-    }
-    let inventory = ExactSourceInventory::from_shapes(&inputs)?;
-    let mut budget = match partition_budget {
-        ExactPartitionBudget::Charge => Some(crate::geometry::ExpansionBudget::new(
-            operation.name(),
-            "exact partition",
-        )),
-        ExactPartitionBudget::Ignore => None,
-    };
-    let shape = inventory.overlay_line_polygon(
-        polygon,
-        line_operand,
-        operation,
-        overlay_declared_axes(&inputs, operation),
-        strictness.is_strict(),
-        budget.as_mut(),
-    )?;
-    Ok(Some(if shape.is_empty() {
-        empty_nary_overlay_shape(&inputs, operation)
-    } else {
-        shape.normalize()?
-    }))
-}
-
 // Point support is a set within each operand. XOR counts those operand sets,
 // while all incident occurrences still participate in ordinate reconciliation.
 #[expect(
@@ -634,18 +760,18 @@ fn exact_puntal_nary_overlay<M: crate::geometry::ChartMetric>(
 ) -> Result<Option<Shape>> {
     struct Membership {
         xy: XY,
-        z: AxisValue,
-        m: AxisValue,
+        values: Vec<SourceValue>,
         last_operand: usize,
         odd: bool,
     }
     let quotient_frame = match context.domain() {
         TopologyDomain::Cartesian => None,
-        TopologyDomain::Geographic(frame) => Some(frame),
+        TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => Some(frame),
     };
     let mut membership =
         crate::geometry::HashMap::with_hasher(crate::collections::collection_hash_state()?.clone());
     let mut points = Vec::new();
+    let declared_axes = overlay_declared_axes(inputs, operation);
     let identity = |point: Point| {
         quotient_frame.map_or_else(
             || (PointKey::new(point), point.xy()),
@@ -682,8 +808,7 @@ fn exact_puntal_nary_overlay<M: crate::geometry::ChartMetric>(
             let (key, xy) = identity(point);
             let value = membership.entry(key).or_insert_with(|| Membership {
                 xy,
-                z: AxisValue::default(),
-                m: AxisValue::default(),
+                values: Vec::new(),
                 last_operand: usize::MAX,
                 odd: false,
             });
@@ -693,8 +818,26 @@ fn exact_puntal_nary_overlay<M: crate::geometry::ChartMetric>(
                 value.last_operand = operand;
                 value.odd = !value.odd;
             }
-            value.z.observe(point.z());
-            value.m.observe(point.m());
+        }
+    }
+    let sources = if declared_axes.has_z() || declared_axes.has_m() {
+        Some(SourceCatalog::collect(
+            context.domain(),
+            inputs.iter().map(|shape| ShapeRow::Shape(shape)),
+            declared_axes,
+        )?)
+    } else {
+        None
+    };
+    if let Some(sources) = &sources {
+        for source in &sources.points {
+            let (key, _) = identity(source.point);
+            let Some(value) = membership.get_mut(&key) else {
+                continue;
+            };
+            value
+                .values
+                .push(SourceValue::vertex(source.record, 0, source.point));
         }
     }
     if order_sources {
@@ -730,38 +873,56 @@ fn exact_puntal_nary_overlay<M: crate::geometry::ChartMetric>(
         }
     }
     points.clear();
-    points.reserve(membership.len());
-    for value in membership.into_values() {
+    let Some(sources) = sources else {
+        points.reserve(membership.len());
+        points.extend(
+            membership
+                .into_values()
+                .filter(|value| operation == OverlayOp::Union || value.odd)
+                .map(|value| Point::new_raw_xy(value.xy.x, value.xy.y)),
+        );
+        return if points.is_empty() {
+            Ok(Some(empty_nary_overlay_shape(inputs, operation)))
+        } else {
+            build_certified_shape(points, Vec::new(), Vec::new()).map(Some)
+        };
+    };
+    let mut groups = [points, Vec::new(), Vec::new(), Vec::new()];
+    for mut value in membership.into_values() {
         if operation == OverlayOp::Union || value.odd {
-            points.push(Point::new_raw_axes(
-                value.xy.x,
-                value.xy.y,
-                crate::geometry::ZOrdinate(value.z.value()),
-                crate::geometry::MOrdinate(value.m.value()),
-            ));
+            let requested = value.values.iter().fold(CoordinateAxes::XY, |axes, value| {
+                axes.union(CoordinateAxes::new(
+                    crate::geometry::HasZ(value.z.is_some()),
+                    crate::geometry::HasM(value.m.is_some()),
+                ))
+            });
+            let (z, m) = resolve_original_values(&mut value.values, declared_axes, |record| {
+                sources.original_record_weight(record)
+            })?;
+            let point = Point::new_raw_axes(value.xy.x, value.xy.y, z, m);
+            if strictness.is_strict() && point.axes() != requested {
+                return Err(GeometryErrorKind::ordinate_dropped(operation.name()));
+            }
+            let [xy, xyz, xym, xyzm] = &mut groups;
+            match (point.axes().has_z(), point.axes().has_m()) {
+                (false, false) => xy,
+                (true, false) => xyz,
+                (false, true) => xym,
+                (true, true) => xyzm,
+            }
+            .push(point);
         }
     }
-    if points.is_empty() {
-        return Ok(Some(empty_nary_overlay_shape(inputs, operation)));
-    }
-    let axes = points
-        .iter()
-        .map(|point| point.axes())
-        .reduce(CoordinateAxes::intersection)
-        .expect("nonempty point result");
-    let declared_axes = overlay_declared_axes(inputs, operation);
-    if strictness.is_strict() && axes != declared_axes {
-        return Err(GeometryErrorKind::ordinate_dropped(operation.name()));
-    }
-    for point in &mut points {
-        *point = Point::new_raw_axes(
-            point.x,
-            point.y,
-            crate::geometry::ZOrdinate(point.z().filter(|_| axes.has_z())),
-            crate::geometry::MOrdinate(point.m().filter(|_| axes.has_m())),
-        );
-    }
-    build_certified_shape(points, Vec::new(), Vec::new()).map(Some)
+    let groups = groups
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .map(|group| build_certified_shape(group, Vec::new(), Vec::new()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(match <[Shape; 1]>::try_from(groups) {
+        Ok([shape]) => shape,
+        Err(groups) if groups.is_empty() => empty_nary_overlay_shape(inputs, operation),
+        Err(groups) => Shape::geometry_collection(groups)?,
+    }))
 }
 
 fn compare_puntal_sources(
@@ -863,9 +1024,7 @@ fn exact_partition_overlay_with_bounds_certificates<M: crate::geometry::ChartMet
     })
 }
 
-/// Point-set operations do not need an arrangement. A higher-dimensional
-/// operand remains its original value when the point result is absorbed or
-/// added alongside it.
+/// Stored point sets need no constructed sites or encoded edge admission.
 fn exact_cartesian_puntal_overlay(
     inputs: &[&Shape],
     operation: OverlayOp,
@@ -899,78 +1058,8 @@ fn exact_cartesian_puntal_overlay(
             )
             .map(Some)
         },
-        (Some(points), None) => {
-            one_puntal_overlay(points, right, true, inputs, operation, strictness)
-        },
-        (None, Some(points)) => {
-            one_puntal_overlay(points, left, false, inputs, operation, strictness)
-        },
-        (None, None) => Ok(None),
+        (Some(_) | None, None) | (None, Some(_)) => Ok(None),
     }
-}
-
-fn one_puntal_overlay(
-    points: Vec<Point>,
-    other: &Shape,
-    puntal_is_left: bool,
-    inputs: &[&Shape],
-    operation: OverlayOp,
-    strictness: Strictness,
-) -> Result<Option<Shape>> {
-    let mut points = unique_xy_points(points)?;
-    if operation == OverlayOp::Difference && !puntal_is_left {
-        return Ok((other.topological_dimension() > Dimension::Point).then(|| other.clone()));
-    }
-
-    points.retain(|&point| {
-        let covered = cartesian_point_location(other, point) != Loc::Exterior;
-        match operation {
-            OverlayOp::Intersection => covered,
-            OverlayOp::Difference | OverlayOp::Union | OverlayOp::SymmetricDifference => !covered,
-        }
-    });
-
-    if operation == OverlayOp::Intersection || operation == OverlayOp::Difference {
-        return point_overlay_shape(
-            points,
-            inputs,
-            operation,
-            strictness,
-            &SourceArcContext::cartesian(),
-        )
-        .map(Some);
-    }
-
-    if points.is_empty() {
-        return Ok(Some(if other.is_empty() {
-            empty_nary_overlay_shape(inputs, operation)
-        } else {
-            other.clone()
-        }));
-    }
-    let point_shape = point_overlay_shape(
-        points,
-        inputs,
-        operation,
-        strictness,
-        &SourceArcContext::cartesian(),
-    )?;
-    if other.is_empty() {
-        return Ok(Some(point_shape));
-    }
-
-    let mut parts = Vec::new();
-    parts.push(point_shape);
-    if let Shape::GeometryCollection(collection) = other
-        && other.nesting_depth() == crate::geometry::MAX_NESTING
-    {
-        // Preserve the collection as a member unless another layer would exceed
-        // the admitted depth; then move its existing members up intact.
-        parts.extend(collection.iter().cloned());
-    } else {
-        parts.push(other.clone());
-    }
-    Shape::geometry_collection(parts).map(Some)
 }
 
 fn point_overlay_shape(
@@ -1030,87 +1119,53 @@ fn collect_puntal_points(
         | Shape::MultiLineString(_)
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
-        | Shape::Empty(..) => return false,
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => return false,
     }
     true
 }
 
-/// Independently partitioned results retain one common ordinate axis per
-/// dimension, just as a single exact partition does.
+/// Join independent partitions without discarding their component fields.
 fn join_components(shapes: &[Shape]) -> Result<Shape> {
-    let mut points = Vec::new();
-    let mut lines = Vec::new();
-    let mut polygons = Vec::new();
+    let mut groups = OutputAxesGroups::default();
     for shape in shapes {
-        append_overlay_parts(shape, &mut points, &mut lines, &mut polygons)?;
-    }
-    let common = |axes: &mut dyn Iterator<Item = CoordinateAxes>| {
-        axes.reduce(CoordinateAxes::intersection)
-            .unwrap_or(CoordinateAxes::XY)
-    };
-    let restricted = |coords: &CoordSeq, axes: CoordinateAxes| -> Result<CoordSeq> {
-        let coords = if axes.has_z() {
-            coords.clone()
-        } else {
-            coords.replace_z(None, false)?
-        };
-        if axes.has_m() {
-            Ok(coords)
-        } else {
-            coords.replace_m(None, false)
-        }
-    };
-    let point_axes = common(&mut points.iter().map(|point| point.axes()));
-    for point in &mut points {
-        *point = crate::geometry::Point::new_raw_axes(
-            point.x,
-            point.y,
-            crate::geometry::ZOrdinate(point.z().filter(|_| point_axes.has_z())),
-            crate::geometry::MOrdinate(point.m().filter(|_| point_axes.has_m())),
-        );
-    }
-    let line_axes = common(&mut lines.iter().map(CoordSeq::axes));
-    for line in &mut lines {
-        if line.axes() != line_axes {
-            *line = restricted(line, line_axes)?;
-        }
-    }
-    let polygon_axes = common(&mut polygons.iter().map(crate::geometry::Polygon::axes));
-    for polygon in &mut polygons {
-        if polygon.axes() != polygon_axes {
-            let mut holes = Vec::with_capacity(polygon.holes.len());
-            for hole in polygon.holes.iter() {
-                holes.push(crate::geometry::Ring::try_from_closed(restricted(
-                    hole.coords(),
-                    polygon_axes,
-                )?)?);
+        shape.for_each_component(&mut |component| {
+            let axes = match &component {
+                crate::geometry::Component::Point(point) => point.axes(),
+                crate::geometry::Component::LineString(line) => line.as_coords().axes(),
+                crate::geometry::Component::Polygon(polygon) => polygon.axes(),
+            };
+            let AxisParts {
+                points,
+                lines,
+                polygons,
+            } = groups.for_axes(axes);
+            match component {
+                crate::geometry::Component::Point(point) => points.push(point),
+                crate::geometry::Component::LineString(line) => {
+                    lines.push(line.as_coords().clone());
+                },
+                crate::geometry::Component::Polygon(polygon) => polygons.push(polygon.clone()),
             }
-            let shell = crate::geometry::Ring::try_from_closed(restricted(
-                polygon.shell.coords(),
-                polygon_axes,
-            )?)?;
-            *polygon = crate::geometry::Polygon::new(shell, holes);
-        }
+        });
     }
-    build_certified_shape(points, lines, polygons)
-}
-
-fn append_overlay_parts(
-    shape: &Shape,
-    points: &mut Vec<crate::geometry::Point>,
-    lines: &mut Vec<CoordSeq>,
-    polygons: &mut Vec<crate::geometry::Polygon>,
-) -> Result<()> {
-    shape.try_for_each_component(&mut |component| {
-        match component {
-            crate::geometry::Component::Point(point) => points.push(point),
-            crate::geometry::Component::LineString(line) => {
-                lines.push(line.as_coords().clone());
-            },
-            crate::geometry::Component::Polygon(polygon) => polygons.push(polygon.clone()),
-        }
-        Ok(())
-    })
+    let mut output = Vec::new();
+    for (
+        _,
+        AxisParts {
+            points,
+            lines,
+            polygons,
+        },
+    ) in groups.into_nonempty()
+    {
+        output.push(build_certified_shape(points, lines, polygons)?);
+    }
+    match <[Shape; 1]>::try_from(output) {
+        Ok([shape]) => Ok(shape),
+        Err(parts) if parts.is_empty() => build_certified_shape(Vec::new(), Vec::new(), Vec::new()),
+        Err(parts) => Shape::geometry_collection(parts),
+    }
 }
 
 /// One exact Cartesian partition over the already canonical-ordered inputs.
@@ -1131,20 +1186,28 @@ fn exact_partition_overlay<M: crate::geometry::ChartMetric>(
         Some(inventory) => inventory,
         None => ExactSourceInventory::from_shapes(inputs)?,
     };
-    let mut partition = match partition_budget {
+    let mut budget = match partition_budget {
         ExactPartitionBudget::Charge => {
-            let mut budget =
-                crate::geometry::ExpansionBudget::new(operation.name(), "exact partition");
-            inventory.partition(&mut budget)?
+            crate::geometry::ExpansionBudget::new(operation.name(), "exact partition")
         },
-        ExactPartitionBudget::Ignore => inventory.partition_without_budget()?,
+        ExactPartitionBudget::Ignore => {
+            crate::geometry::ExpansionBudget::for_input(operation.name(), "exact partition")
+        },
     };
-    if let TopologyDomain::Geographic(frame) = context.domain() {
+    let mut partition = inventory.partition(&mut budget)?;
+    if let TopologyDomain::Chart(frame) = context.domain() {
         // Chart-collinear vertices still define separate geographic metric
         // edges, so exact planar simplification must not merge them.
         partition.set_geographic_frame(frame);
     }
-    inventory.overlay_shape(&partition, operation, declared_axes, strict, context)
+    inventory.overlay_shape(
+        &partition,
+        operation,
+        declared_axes,
+        strict,
+        context,
+        &mut budget,
+    )
 }
 
 #[cfg(test)]
@@ -1190,15 +1253,6 @@ pub(in crate::geometry) fn binary_cartesian_difference_without_partition_budget(
             ExactPartitionBudget::Ignore,
         );
     }
-    if let Some(shape) = exact_cartesian_line_polygon_overlay(
-        left,
-        right,
-        operation,
-        strictness,
-        ExactPartitionBudget::Ignore,
-    )? {
-        return Ok(shape);
-    }
     exact_cartesian_overlay(
         inputs,
         operation,
@@ -1206,15 +1260,6 @@ pub(in crate::geometry) fn binary_cartesian_difference_without_partition_budget(
         true,
         ExactPartitionBudget::Ignore,
     )
-}
-
-pub(in crate::geometry) fn binary_cartesian_intersection_with_edge_roles(
-    generated: &Shape,
-    preserved: &Shape,
-) -> Result<Vec<OverlayPolygonPartWithSources>> {
-    let inputs = [generated, preserved];
-    ExactSourceInventory::from_shapes(&inputs)?
-        .overlay_polygon_parts_with_preserved_operand(OverlayOp::Intersection, 1)
 }
 
 /// Geographic overlays share one chart classifier. Ordinary charts use the
@@ -1231,7 +1276,7 @@ pub(in crate::geometry) fn overlay_all_geographic_from(
         op,
         strictness,
         bounds_certificates,
-        &SourceArcContext::new(TopologyDomain::Geographic(originals.frame()), None),
+        &SourceArcContext::new(TopologyDomain::Chart(originals.frame()), None),
     )
 }
 
@@ -1280,10 +1325,10 @@ fn canonical_geographic_rectangle_bounds(
     let Shape::Polygon(polygon) = shape else {
         return None;
     };
-    if !polygon.holes.is_empty() || polygon.axes() != CoordinateAxes::XY {
+    if polygon.holes().next().is_some() || polygon.axes() != CoordinateAxes::XY {
         return None;
     }
-    let ring = polygon.shell.coords();
+    let ring = polygon.shell()?.coords();
     let coordinate_count = ring.coord_count();
     if coordinate_count < 5 || !coordinate_count.wrapping_sub(3).is_multiple_of(2) {
         return None;
@@ -1657,7 +1702,9 @@ pub(crate) const fn empty_shape_for_dimension_with_axes(
 #[cfg(test)]
 mod geographic_chart_route_tests {
     use super::*;
-    use crate::geometry::{Polygon, Ring, graph_relate_shapes};
+    use crate::geometry::{
+        CoordSeq, ExactGeographicTopology, Loc, Polygon, Ring, graph_relate_shapes,
+    };
 
     fn rectangle(west: f64, south: f64, east: f64, north: f64) -> Shape {
         let points = [
@@ -1700,10 +1747,49 @@ mod geographic_chart_route_tests {
                     .unwrap();
             let q = overlay_all_geographic_q_from(&originals, operation, Strictness::Lenient, true)
                 .unwrap();
+            let comparison = GeographicInputs::try_from_shapes(
+                GeographicFrame::crs84(),
+                [&routed, &q].into_iter(),
+            )
+            .unwrap();
+            let relation = ExactGeographicTopology::from_views(
+                GeographicFrame::crs84(),
+                comparison.views().iter().copied(),
+            )
+            .unwrap()
+            .relate_pair()
+            .unwrap();
             assert!(
-                graph_relate_shapes(&routed, &q).unwrap().is_equal_topo(),
-                "{operation:?}: ExactPartition and Q outputs differ"
+                relation.is_equal_topo(),
+                "{operation:?}: {routed:?} != {q:?}"
             );
+            if operation == OverlayOp::Difference {
+                for shape in [&routed, &q] {
+                    let input = GeographicInputs::try_from_shapes(
+                        GeographicFrame::crs84(),
+                        [shape].into_iter(),
+                    )
+                    .unwrap();
+                    let topology = ExactGeographicTopology::from_views(
+                        GeographicFrame::crs84(),
+                        input.views().iter().copied(),
+                    )
+                    .unwrap();
+                    for (x, expected) in [
+                        (0.0, Loc::Exterior),
+                        (5.0, Loc::Interior),
+                        (20.0, Loc::Exterior),
+                    ] {
+                        assert_eq!(
+                            topology
+                                .locate_point(Point::new_raw_xy(x, 0.0))
+                                .unwrap()
+                                .geometry,
+                            expected
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1750,4 +1836,8 @@ mod geographic_chart_route_tests {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions in test-only helpers report failed checks while Result propagates setup errors"
+)]
 mod extracted_tests;

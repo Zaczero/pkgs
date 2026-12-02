@@ -198,7 +198,11 @@ def test_crs_error_on_invalid_crs() -> None:
     with pytest.raises(errors.CRSError, match='cannot create CRS'):
         gm.CRS('not-a-crs')
     with pytest.raises(errors.CRSError, match='re-tag'):
-        gm.Point(0, 0, crs=4326).with_crs(3857)
+        gm.Point(0, 0, space=gm.Space(crs=4326)).with_space(
+            gm.Point(0, 0, space=gm.Space(crs=4326)).space.__replace__(
+                crs=3857,
+            )
+        )
 
 
 def test_crs_mismatch_error_on_index_frame_guard() -> None:
@@ -206,7 +210,7 @@ def test_crs_mismatch_error_on_index_frame_guard() -> None:
     with pytest.raises(
         errors.CRSMismatchError, match='requires matching CRS metadata'
     ) as query:
-        index.query(gm.box(0, 0, 1, 1, crs=4326))
+        index.query(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)))
     assert (
         query.value.field,
         query.value.left,
@@ -214,12 +218,12 @@ def test_crs_mismatch_error_on_index_frame_guard() -> None:
         query.value.index,
     ) == ('crs', None, 'EPSG:4326', None)
     with pytest.raises(errors.CRSMismatchError, match='requires matching CRS metadata'):
-        index.insert(gm.Point(1, 1, crs=4326))
+        index.insert(gm.Point(1, 1, space=gm.Space(crs=4326)))
 
 
 def test_direct_frame_mismatch_paths_keep_structured_attributes() -> None:
     bare = gm.GeometryArray([gm.Point(0, 0)])
-    tagged = gm.GeometryArray([gm.Point(1, 1, crs=4326)])
+    tagged = gm.GeometryArray([gm.Point(1, 1, space=gm.Space(crs=4326))])
     with pytest.raises(gm.CRSMismatchError) as concat:
         bare.concat(tagged)
     assert (
@@ -229,7 +233,7 @@ def test_direct_frame_mismatch_paths_keep_structured_attributes() -> None:
         concat.value.index,
     ) == ('crs', None, 'EPSG:4326', 1)
     with pytest.raises(gm.CRSMismatchError) as required:
-        gm.require(gm.Point(0, 0, crs=3857), crs=4326)
+        gm.require(gm.Point(0, 0, space=gm.Space(crs=3857)), crs=4326)
     assert (required.value.field, required.value.left, required.value.right) == (
         'crs',
         'EPSG:4326',
@@ -238,13 +242,16 @@ def test_direct_frame_mismatch_paths_keep_structured_attributes() -> None:
 
 
 def test_crs_mismatch_error_on_frame_conflicts() -> None:
-    tagged = gm.Point(1, 1, crs=4326)
+    tagged = gm.Point(1, 1, space=gm.Space(crs=4326))
     bare = gm.box(0, 0, 2, 2)
     with pytest.raises(errors.CRSMismatchError, match='matching CRS metadata'):
         gm.contains(bare, tagged)
-    with pytest.raises(errors.CRSMismatchError, match='one shared CRS'):
-        gm.GeometryArray([tagged, gm.Point(0, 0, crs=3857)])
-    epoch = gm.Point(0, 0, crs=4326, epoch=2020.5)
+    with pytest.raises(
+        errors.CRSMismatchError,
+        match=r'GeometryArray requires matching CRS metadata:.*EPSG:4326.*EPSG:3857',
+    ):
+        gm.GeometryArray([tagged, gm.Point(0, 0, space=gm.Space(crs=3857))])
+    epoch = gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.5))
     with pytest.raises(errors.CRSMismatchError, match='coordinate epoch'):
         gm.distance(tagged, epoch)
 
@@ -252,15 +259,17 @@ def test_crs_mismatch_error_on_frame_conflicts() -> None:
 def test_epoch_without_crs_is_a_crs_error_not_a_mismatch() -> None:
     with pytest.raises(
         errors.CRSError,
-        match=r'^a coordinate epoch requires a CRS; attach one with crs= \(or with_crs\(\.\.\.\)\) before tagging an epoch$',
+        match=r'^a coordinate epoch requires a CRS in the complete Space$',
     ) as raised:
-        gm.Point(0, 0, epoch=2020.0)
+        gm.Point(0, 0, space=gm.Space(epoch=2020.0))
     assert not isinstance(raised.value, errors.CRSMismatchError)
 
 
 def test_transform_error_on_transform_failures() -> None:
     with pytest.raises(errors.TransformError, match='finite Web Mercator') as excinfo:
-        gm.Point(0, 90.0, crs=4326).to_crs(3857)
+        gm.Point(0, 90.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        )
     assert excinfo.value.source is None
     assert excinfo.value.target is None
 
@@ -283,7 +292,7 @@ def test_from_wkb_rejects_multipoint_members_with_mismatched_axes() -> None:
 
 
 def test_geometry_error_on_grid_parameters() -> None:
-    square = gm.box(0, 0, 1, 1, crs=4326)
+    square = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     with pytest.raises(errors.GeometryError, match='H3 resolution must be between'):
         gm.h3_cover(square, resolution=99)
     with pytest.raises(errors.GeometryError, match='S2 level'):
@@ -302,8 +311,8 @@ def test_geometry_error_on_grid_parameters() -> None:
 def test_geometry_error_on_cross_domain_parameters() -> None:
     with pytest.raises(errors.GeometryError, match='unknown buffer cap_style'):
         gm.Point(0, 0).buffer(1.0, cap_style='fancy')
-    with pytest.raises(errors.GeometryError, match='quadrant_segments'):
-        gm.Point(0, 0).buffer(1.0, quadrant_segments=0)
+    with pytest.raises(errors.GeometryError, match='tolerance'):
+        gm.Point(0, 0).buffer(1.0, tolerance=-1)
 
 
 def test_non_finite_scalar_parameters_carry_attrs() -> None:
@@ -363,12 +372,12 @@ def test_parse_error_covers_content_violations() -> None:
 def test_export_srid_without_epsg_is_crs_error() -> None:
     # CRS84 is a PostGIS wire alias (encodes as SRID 4326); a truly non-EPSG
     # non-alias CRS still raises CRSError.
-    ewkb = gm.Point(0, 0, crs='OGC:CRS84').to_wkb(include_srid=True)
+    ewkb = gm.Point(0, 0, space=gm.Space(crs='OGC:CRS84')).to_wkb(srid='auto')
     assert gm.from_wkb(ewkb).crs == gm.CRS('EPSG:4326')
     with pytest.raises(
         errors.CRSError, match='EWKB SRID requires an EPSG-authority CRS'
     ):
-        gm.Point(0, 0, crs='ESRI:102001').to_wkb(include_srid=True)
+        gm.Point(0, 0, space=gm.Space(crs='ESRI:102001')).to_wkb(srid='auto')
 
 
 def test_from_arrow_rejects_non_arrow_objects() -> None:
@@ -384,9 +393,10 @@ def test_from_arrow_rejects_bare_capsule_tuple() -> None:
 
 def test_index_construction_frame_conflict() -> None:
     with pytest.raises(
-        errors.CRSMismatchError, match='spatial index requires one shared CRS'
+        errors.CRSMismatchError,
+        match=r'spatial index requires matching CRS metadata:.*None.*EPSG:4326',
     ):
-        gm.SpatialIndex([gm.Point(0, 0), gm.Point(1, 1, crs=4326)])
+        gm.SpatialIndex([gm.Point(0, 0), gm.Point(1, 1, space=gm.Space(crs=4326))])
 
 
 def test_frechet_separates_kind_from_content() -> None:
@@ -394,6 +404,9 @@ def test_frechet_separates_kind_from_content() -> None:
     line = gm.from_wkt('LINESTRING (0 0, 1 1)')
     with pytest.raises(errors.GeometryTypeError, match='Frechet distance requires'):
         gm.frechet_distance(gm.box(0, 0, 1, 1), line)
+    polygon = gm.box(0, 0, 1, 1)
+    with pytest.raises(errors.GeometryTypeError, match='Frechet distance requires'):
+        gm.frechet_distance(polygon, polygon, densify=1e-12)
     assert gm.frechet_distance(gm.from_wkt('LINESTRING EMPTY'), line) == math.inf
 
     polygons = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(1, 1, 2, 2)])
@@ -410,7 +423,7 @@ def test_frechet_empty_geographic_degrades_like_the_planar_lane() -> None:
     error — but emptiness is total on both lanes.
     """
     empty = gm.from_wkt('LINESTRING EMPTY', crs=4326)
-    line = gm.LineString([(0, 0), (1, 1)], crs=4326)
+    line = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
     assert gm.frechet_distance(empty, line) == math.inf
     assert gm.frechet_distance(line, empty) == math.inf
 
@@ -456,7 +469,9 @@ def test_unknown_token_suggestions_keep_public_error_shape() -> None:
 
 def test_web_mercator_projection_domain_error_has_transform_type() -> None:
     with pytest.raises(errors.TransformError) as excinfo:
-        gm.Point(1e30, 1e30, crs=4326).to_crs(3857)
+        gm.Point(1e30, 1e30, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        )
     message = str(excinfo.value)
     assert 'finite Web Mercator projection domain' in message
     assert '1000000000000000' not in message
@@ -493,7 +508,7 @@ def test_masked_array_error_note_uses_original_logical_row() -> None:
 
 def test_errors_carry_structured_attributes() -> None:
     with pytest.raises(gm.CRSMismatchError) as excinfo:
-        gm.contains(gm.Point(0, 0), gm.Point(1, 1, crs=4326))
+        gm.contains(gm.Point(0, 0), gm.Point(1, 1, space=gm.Space(crs=4326)))
     assert excinfo.value.field == 'crs'
     assert excinfo.value.right == 'EPSG:4326'
     assert excinfo.value.left is None
@@ -512,7 +527,7 @@ def test_errors_carry_structured_attributes() -> None:
             call()
         assert info.value.format == expected
     with pytest.raises(gm.CRSMismatchError) as excinfo3:
-        gm.union_all([gm.Point(0, 0), gm.Point(1, 1, crs=4326)])
+        gm.union_all([gm.Point(0, 0), gm.Point(1, 1, space=gm.Space(crs=4326))])
     assert excinfo3.value.field == 'crs'
     assert excinfo3.value.right == 'EPSG:4326'
     assert gm.CRSMismatchError('boom').left is None

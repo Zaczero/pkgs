@@ -1,7 +1,7 @@
 use super::super::test_support::test_ring;
 use super::test_support::{
     assert_disjoint_certificate_matches_graph, assert_disjoint_results_match, line, point, polygon,
-    regular_polygon, square, wkb,
+    square, wkb,
 };
 use crate::geometry::overlay::{OverlayOp, Strictness, overlay_all};
 use crate::geometry::{CoordSeq, CoordinateAxes, GeometryKind, LineSeq, Point, Polygon, Shape};
@@ -97,11 +97,8 @@ fn bounds_components_partition_alone_and_match_one_arrangement() {
     }
 }
 
-/// Emission checks run where rounding moved a crossing, and nested
-/// operands, whose emitted nodes are all stored, skip them.
 #[test]
-fn emission_checks_run_only_where_rounding_moved_a_crossing() {
-    use crate::geometry::overlay::exact_partition::{partition_metrics, reset_partition_builds};
+fn nested_intersection_retains_inner_support() {
     let outer = Shape::Polygon(Polygon::new(
         test_ring(&[
             (0.0, 0.0),
@@ -124,15 +121,12 @@ fn emission_checks_run_only_where_rounding_moved_a_crossing() {
         ]),
         Vec::new(),
     ));
-    for (right, moved) in [(inner, false), (regular_polygon(4.0, 4.0, 1.5, 7), true)] {
-        reset_partition_builds();
-        overlay_all(
-            &[&outer, &right],
-            crate::geometry::TopologyDomain::Cartesian,
-            OverlayOp::Intersection,
-            Strictness::Strict,
-        )
-        .unwrap();
-        assert_eq!(partition_metrics().unmoved_emissions == 0, moved);
-    }
+    let result = overlay_all(
+        &[&outer, &inner],
+        crate::geometry::TopologyDomain::Cartesian,
+        OverlayOp::Intersection,
+        Strictness::Strict,
+    )
+    .unwrap();
+    assert!(result.equals(&inner).unwrap());
 }

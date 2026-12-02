@@ -150,6 +150,9 @@ impl CheckedRingWindow {
 }
 
 pub(crate) fn polygon_pack_axes(polygon: &Polygon) -> Option<CoordinateAxes> {
+    if polygon.is_full() {
+        return Some(CoordinateAxes::XY);
+    }
     let mut axes: Option<CoordinateAxes> = None;
     for seq in polygon.rings() {
         CheckedRingWindow::checked(seq, 0..seq.len()).ok()?;

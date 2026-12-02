@@ -11,6 +11,32 @@ import numpy as np
 import pytest
 
 
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+@pytest.mark.parametrize(
+    'edit',
+    [
+        pytest.param(lambda g: g.affine_transform([1, 0, 0, 1, 0, 0]), id='affine'),
+        pytest.param(lambda g: g.translate(1, 2), id='translate'),
+        pytest.param(lambda g: g.rotate(30), id='rotate'),
+        pytest.param(lambda g: g.scale(2), id='scale'),
+        pytest.param(lambda g: g.skew(1, 2), id='skew'),
+        pytest.param(lambda g: g.smooth(), id='smooth'),
+        pytest.param(
+            lambda g: g.minimum_rotated_rectangle(), id='minimum-rotated-rectangle'
+        ),
+        pytest.param(lambda g: g.minimum_width(), id='minimum-width'),
+    ],
+)
+def test_coordinate_plane_operations_require_planar_space(model, edit) -> None:
+    space = gm.Space(crs=4326, model=model)
+    line = gm.LineString([(0, 0), (1, 1), (2, 0)], space=gm.Space(crs=4326)).with_space(
+        space
+    )
+    for geometry in (line, gm.GeometryArray([line, None])):
+        with pytest.raises(gm.GeometryError, match='planar Space'):
+            edit(geometry)
+
+
 @pytest.mark.parametrize(
     ('apply', 'make', 'expected'),
     [
@@ -143,7 +169,7 @@ def _packed_transform_cases():
             [3.0, -4.0, 99.0],
             z=[5.0, 6.0, 99.0],
             m=[7.0, 8.0, 99.0],
-            crs=3857,
+            space=gm.Space(crs=3857),
         )._with_missing([False, False, True]),
         gm.GeometryArray(
             [
@@ -151,13 +177,13 @@ def _packed_transform_cases():
                     [(0.0, 0.0), (1.0, 2.0), (3.0, 5.0)],
                     z=[10.0, 11.0, 12.0],
                     m=[20.0, 21.0, 22.0],
-                    crs=3857,
+                    space=gm.Space(crs=3857),
                 ),
                 gm.LineString(
                     [(-1.0, 4.0), (2.0, 8.0), (4.0, 9.0)],
                     z=[13.0, 14.0, 15.0],
                     m=[23.0, 24.0, 25.0],
-                    crs=3857,
+                    space=gm.Space(crs=3857),
                 ),
                 None,
             ],
@@ -168,13 +194,13 @@ def _packed_transform_cases():
                     [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0), (0.0, 0.0)],
                     z=[1.0, 2.0, 3.0, 4.0, 1.0],
                     m=[5.0, 6.0, 7.0, 8.0, 5.0],
-                    crs=3857,
+                    space=gm.Space(crs=3857),
                 ),
                 gm.Polygon(
                     [(4.0, 1.0), (7.0, 1.0), (7.0, 3.0), (4.0, 3.0), (4.0, 1.0)],
                     z=[9.0, 10.0, 11.0, 12.0, 9.0],
                     m=[13.0, 14.0, 15.0, 16.0, 13.0],
-                    crs=3857,
+                    space=gm.Space(crs=3857),
                 ),
                 None,
             ],

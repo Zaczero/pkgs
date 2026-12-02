@@ -3,85 +3,74 @@ use crate::geographic::{
     ComputedEdgeIntent, ComputedVertexIntent, GeographicFrame, QuotientVertex,
 };
 use crate::geometry::{
-    CoordSeq, ExpansionBudget, GeometryErrorKind, GeometryKind, LineSeq, MultiLineString, Point,
-    PointKey, Shape, SourceArcContext, publish_native_computed_chain,
+    CoordSeq, ExpansionBudget, GeometryErrorKind, LineSeq, Point, PointKey, SourceArcContext,
+    publish_native_computed_chain,
 };
 
-pub(super) fn directed_geographic_line_merge(
-    input: &Shape,
-    lines: &MultiLineString,
+/// Publish one joined chain with its original per-part chart branches intact.
+/// Endpoints at the same quotient site remain separate until publication can
+/// distinguish alias connections from actual retained source edges.
+pub(super) fn publish_geographic_merge_chain(
+    chain: CoordSeq,
+    origins: &[(usize, usize)],
     frame: GeographicFrame,
     context: &SourceArcContext<'_, '_>,
-) -> Result<Shape> {
-    for line in lines {
-        crate::crs::ensure_geographic_coordseq_in_frame(frame, line)?;
-    }
-    let (chains, origins) = super::merge_directed_geographic_chains(lines, frame)?;
-    if chains.is_empty() {
-        return Ok(Shape::typed_empty(
-            GeometryKind::MultiLineString,
-            input.axes(),
-        ));
-    }
-    let mut output = Vec::with_capacity(chains.len());
-    let mut budget = ExpansionBudget::for_input("line_merge", "retained chart edges");
-    for (chain, origins) in chains.into_iter().zip(origins) {
-        let aliases_join =
-            origins
-                .array_windows::<2>()
-                .enumerate()
-                .any(|(edge, &[_, (_, vertex)])| {
-                    vertex == 0
-                        && PointKey::new(chain.point_at(edge))
-                            != PointKey::new(chain.point_at(edge.wrapping_add(1)))
-                });
-        if !aliases_join {
-            output.push(LineSeq::from_proven(chain));
-            continue;
-        }
-        let published = publish_native_computed_chain(
+    budget: &mut ExpansionBudget,
+) -> Result<LineSeq> {
+    let is_join = |edge: usize| {
+        let &[(left, _), (right, _)] = origins
+            .get(edge..edge.saturating_add(2))
+            .and_then(<[_]>::first_chunk::<2>)
+            .expect("each emitted edge has two source occurrences");
+        left != right
+    };
+    let aliases_join = chain
+        .iter()
+        .zip(chain.iter().skip(1))
+        .enumerate()
+        .any(|(edge, (start, end))| is_join(edge) && PointKey::new(start) != PointKey::new(end));
+    if aliases_join
+        && let Some(points) = publish_native_computed_chain(
             frame,
             &chain,
             false,
-            &mut budget,
+            budget,
             context,
             |edge, start, end| {
-                let &(line, vertex) = origins
-                    .get(edge.wrapping_add(1))
-                    .expect("every emitted edge ends at its recorded source occurrence");
-                if vertex != 0 {
-                    let source = lines.get(line).expect("origin selects its source line");
-                    let source_start = source.point_at(vertex.wrapping_sub(1));
-                    let site = frame.quotient_vertex(source_start.x, source_start.y);
-                    if matches!(site, QuotientVertex::ChartPole(_))
-                        && site == frame.quotient_vertex(end.x, end.y)
-                    {
-                        // A pole-only edge has point support. Keep its endpoint
-                        // ordinates without sampling a zero-arclength interior.
-                        return coincident_site_intent(frame, source_start, end);
-                    }
-                    return ComputedEdgeIntent::retained_chart_connection(frame, [
-                        source_start.x,
-                        end.x,
-                    ]);
+                if is_join(edge) {
+                    return coincident_site_intent(frame, start, end);
                 }
-                coincident_site_intent(frame, start, end)
+                let site = frame.quotient_vertex(start.x, start.y);
+                if matches!(site, QuotientVertex::ChartPole(_))
+                    && site == frame.quotient_vertex(end.x, end.y)
+                {
+                    return coincident_site_intent(frame, start, end);
+                }
+                ComputedEdgeIntent::retained_chart_connection(frame, [start.x, end.x])
             },
             |_, _| ComputedVertexIntent::Sampled,
-        )?;
-        output.push(LineSeq::try_new(match published {
-            Some(points) => CoordSeq::try_from_points(&points)?,
-            None => chain,
-        })?);
+        )?
+    {
+        return LineSeq::try_new(CoordSeq::try_from_points(&points)?);
     }
-    Ok(Shape::narrow_lines(input.axes(), output))
+    if !origins.array_windows().any(|[a, b]| a.0 != b.0) {
+        return Ok(LineSeq::from_proven(chain));
+    }
+    let mut points = Vec::with_capacity(chain.len());
+    for (index, point) in chain.iter().enumerate() {
+        if index.checked_sub(1).is_some_and(is_join) && points.last() == Some(&point) {
+            continue;
+        }
+        points.push(point);
+    }
+    LineSeq::try_new(CoordSeq::try_from_points(&points)?)
 }
 
 fn coincident_site_intent(
     frame: GeographicFrame,
     start: Point,
     end: Point,
-) -> Result<ComputedEdgeIntent<'static>> {
+) -> Result<ComputedEdgeIntent> {
     debug_assert_eq!(
         frame.quotient_vertex(start.x, start.y),
         frame.quotient_vertex(end.x, end.y),

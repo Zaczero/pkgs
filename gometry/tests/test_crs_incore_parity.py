@@ -909,17 +909,19 @@ def test_non_metre_scalar_batch_bit_identity(source: str, target: str) -> None:
     lon, lat = _pick_test_lonlat(source, target) or (0.0, 0.0)
     gm.crs_clear_cache()
     assert last_transform_engine() is None
-    point = gm.Point(lon, lat, crs=source)
-    scalar_forward = point.to_crs(target)
-    batch_forward = gm.GeometryArray([point] * 1000).to_crs(target)
+    point = gm.Point(lon, lat, space=gm.Space(crs=source))
+    scalar_forward = point.to_space(gm.Space(crs=target, model='planar'))
+    batch_forward = gm.GeometryArray([point] * 1000).to_space(
+        gm.Space(crs=target, model='planar')
+    )
     expected_forward = (_f64_bits(scalar_forward.x), _f64_bits(scalar_forward.y))
     assert all(
         (_f64_bits(row.x), _f64_bits(row.y)) == expected_forward
         for row in batch_forward
     ), f'{source} -> {target} scalar/batch forward bits differ'
 
-    scalar_inverse = scalar_forward.to_crs(source)
-    batch_inverse = batch_forward.to_crs(source)
+    scalar_inverse = scalar_forward.to_space(gm.Space(crs=source, model='planar'))
+    batch_inverse = batch_forward.to_space(gm.Space(crs=source, model='planar'))
     expected_inverse = (_f64_bits(scalar_inverse.x), _f64_bits(scalar_inverse.y))
     assert all(
         (_f64_bits(row.x), _f64_bits(row.y)) == expected_inverse
@@ -941,9 +943,11 @@ def test_each_non_metre_unit_family_is_in_core(
 
 def test_non_metre_zero_origin_preserves_exact_zero_bits() -> None:
     # EPSG:6861 has both false origins equal to zero and foot axes.
-    point = gm.Point(-122.5, 44.083333333333336, crs='EPSG:6783')
-    scalar = point.to_crs('EPSG:6861')
-    batch = gm.GeometryArray([point]).to_crs('EPSG:6861')[0]
+    point = gm.Point(-122.5, 44.083333333333336, space=gm.Space(crs='EPSG:6783'))
+    scalar = point.to_space(gm.Space(crs='EPSG:6861', model='planar'))
+    batch = gm.GeometryArray([point]).to_space(
+        gm.Space(crs='EPSG:6861', model='planar')
+    )[0]
     assert (_f64_bits(scalar.x), _f64_bits(scalar.y)) == (0, 0)
     assert (_f64_bits(batch.x), _f64_bits(batch.y)) == (0, 0)
 

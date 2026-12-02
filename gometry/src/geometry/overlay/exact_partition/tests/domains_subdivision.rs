@@ -1,80 +1,4 @@
 #[test]
-fn planar_embedding_domain_admits_finite_coordinates_only() {
-    let domain = embedding::EmbeddingDomain::Plane;
-    let nearest = XY::new(0.0, 0.0);
-    assert!(domain.admits(nearest, nearest));
-    assert!(domain.admits(XY::new(0.0, 0.0), XY::new(f64::MAX, f64::MIN)));
-    assert!(!domain.admits(XY::new(0.0, 0.0), XY::new(f64::INFINITY, 0.0)));
-    assert!(!domain.admits(XY::new(0.0, 0.0), XY::new(0.0, f64::NAN)));
-}
-
-#[test]
-fn rectangle_embedding_domain_keeps_candidates_in_the_closed_window() {
-    let bounds = Bounds::new(-2.0, -3.0, 4.0, 5.0).unwrap();
-    let domain = embedding::EmbeddingDomain::Rectangle(bounds);
-    let nearest = XY::new(0.0, 0.0);
-    assert!(domain.admits(nearest, nearest));
-    assert!(domain.admits(nearest, XY::new(-2.0, 5.0)));
-    assert!(domain.admits(nearest, XY::new(4.0, -3.0)));
-    assert!(!domain.admits(nearest, XY::new((-2.0_f64).next_down(), 0.0)));
-    assert!(!domain.admits(nearest, XY::new(4.0_f64.next_up(), 0.0)));
-}
-
-#[test]
-fn geographic_embedding_domain_uses_frame_limits_and_existing_singular_lines() {
-    use crate::geographic::{AngularFactor, GeographicFrame};
-
-    let grad = AngularFactor::try_new("test angle", std::f64::consts::PI / 200.0).unwrap();
-    let frame = GeographicFrame::try_new(grad, grad, 0.0).unwrap();
-    let domain = embedding::EmbeddingDomain::Geographic(frame);
-    let half_period = frame.longitude().half_period();
-    let pole = frame.pole();
-    let ordinary = XY::new(0.0, 0.0);
-
-    assert!(domain.admits(ordinary, ordinary));
-    assert!(domain.admits(ordinary, XY::new(25.0, 40.0)));
-    assert!(!domain.admits(ordinary, XY::new(half_period, 0.0)));
-    assert!(!domain.admits(ordinary, XY::new(0.0, pole)));
-    assert!(!domain.admits(ordinary, XY::new(half_period.next_up(), 0.0)));
-    assert!(!domain.admits(ordinary, XY::new(0.0, pole.next_up().next_up())));
-
-    let seam = XY::new(-half_period, 0.0);
-    assert!(domain.admits(seam, XY::new(-half_period, 1.0)));
-    let pole_node = XY::new(0.0, pole);
-    assert!(domain.admits(pole_node, XY::new(1.0, pole)));
-    assert!(domain.admits(pole_node, XY::new(1.0, pole.next_up())));
-}
-
-#[test]
-#[expect(
-    clippy::float_cmp,
-    reason = "the certified rectangle must retain its exact supplied bounds"
-)]
-fn rectangle_partition_uses_its_clip_window_as_embedding_domain() {
-    let Shape::Polygon(polygon) =
-        crate::io::parse_wkt("POLYGON ((-1 -1,1 -1,1 1,-1 1,-1 -1))").unwrap()
-    else {
-        panic!("expected polygon");
-    };
-    let bounds = Bounds::new(-0.5, -0.5, 0.5, 0.5).unwrap();
-    let rectangle = rect_polygon(bounds).unwrap();
-    let (inventory, intervals) =
-        ExactSourceInventory::from_polygon_rect_clip(&[&polygon], &rectangle, bounds, false)
-            .unwrap()
-            .expect("the rectangle clips the polygon");
-    let mut budget = ExpansionBudget::new("intersection", "embedding domain test");
-    let partition = inventory
-        .partition_in_window(&intervals, bounds, &mut budget)
-        .unwrap();
-
-    assert!(matches!(
-        partition.embedding_domain,
-        embedding::EmbeddingDomain::Rectangle(actual)
-            if actual.into_array() == bounds.into_array()
-    ));
-}
-
-#[test]
 fn geographic_frame_installs_domain_and_preserves_all_source_vertices() {
     let source = crate::io::parse_wkt("LINESTRING (0 0,2 0)").unwrap();
     let inventory = ExactSourceInventory::from_shapes(&[&source]).unwrap();
@@ -110,75 +34,23 @@ fn subdivision_children(source: &Shape, split_x: bool, cut: f64) -> [Shape; 2] {
     let inventory = ExactSourceInventory::from_shapes(&[source, &left, &right]).unwrap();
     let mut budget = ExpansionBudget::new("subdivide", "shared seam");
     let partition = inventory.partition(&mut budget).unwrap();
-    let (topology, edges) = partition.local_topology().unwrap();
-    let global = partition.global_faces(&topology, &edges).unwrap();
-    let rings = inventory.winding_source_rings();
-    let facts = inventory
-        .build_cell_facts(&partition, &topology, &edges, &global, &rings, false)
+    let drawing =
+        super::retained::RetainedDrawing::build(&partition, "subdivide", &mut budget).unwrap();
+    let rows = drawing
+        .row_support(&inventory, &partition, false, &mut crate::work::Unmetered)
         .unwrap();
-    let first = inventory.select_subdivision_cells(&partition, &topology, &global, &facts, 0, 1);
-    let second = inventory.select_subdivision_cells(&partition, &topology, &global, &facts, 0, 2);
-    for ((&left, &right), &source) in first
-        .faces
-        .iter()
-        .zip(&second.faces)
-        .zip(facts.face_membership.iter().step_by(3))
-    {
+    let first = CellSelection::intersection_pair(&rows, [0, 1]);
+    let second = CellSelection::intersection_pair(&rows, [0, 2]);
+    let parent = CellSelection::intersection_pair(&rows, [0, 0]);
+    for ((&left, &right), &source) in first.faces.iter().zip(&second.faces).zip(&parent.faces) {
         assert_eq!(left || right, source);
         assert!(!(left && right));
     }
-    for ((&left, &right), &source) in first
-        .spans
-        .iter()
-        .zip(&second.spans)
-        .zip(facts.span_support.iter().step_by(3))
-    {
+    for ((&left, &right), &source) in first.spans.iter().zip(&second.spans).zip(&parent.spans) {
         assert_eq!(left || right, source);
     }
-    let parent = inventory.select_subdivision_cells(&partition, &topology, &global, &facts, 0, 0);
     for ((&left, &right), &source) in first.nodes.iter().zip(&second.nodes).zip(&parent.nodes) {
         assert_eq!(left || right, source);
-    }
-    let plans: Vec<_> = [first, second]
-        .iter()
-        .map(|cells| {
-            cells
-                .emission_plan(&partition, &topology, &edges, &global)
-                .unwrap()
-        })
-        .collect();
-    let emissions: Vec<_> = plans
-        .iter()
-        .map(|plan| plan.emission(&topology, &edges))
-        .collect();
-    let refs: Vec<_> = emissions.iter().collect();
-    let embedding = partition.embed(&refs, "subdivide").unwrap();
-    if emissions
-        .iter()
-        .any(|emission| embedding::rounding_moves(&partition, &emission.items))
-    {
-        let segments: Vec<Vec<_>> = emissions
-            .iter()
-            .map(|emission| {
-                emission
-                    .items
-                    .iter()
-                    .map(|&item| embedding::Embedding::segment_at(embedding.coordinates(), item))
-                    .collect()
-            })
-            .collect();
-        let views: Vec<_> = segments.iter().map(Vec::as_slice).collect();
-        assert!(
-            embedding::certify(
-                &partition,
-                &embedding,
-                &refs,
-                &views,
-                &mut embedding::FirstFailure::default()
-            )
-            .unwrap()
-            .is_continue()
-        );
     }
     let children = inventory
         .subdivision_parts::<crate::crs::GeodesicMetric>(
@@ -192,7 +64,9 @@ fn subdivision_children(source: &Shape, split_x: bool, cut: f64) -> [Shape; 2] {
         )
         .unwrap();
     let [first, second] = &children;
-    assert!(first.relate(second).unwrap().starts_with('F'));
+    if if split_x { minx < maxx } else { miny < maxy } {
+        assert!(first.relate(second).unwrap().starts_with('F'));
+    }
     assert!(
         Shape::union_all(&children, Strictness::Lenient)
             .unwrap()
@@ -201,6 +75,21 @@ fn subdivision_children(source: &Shape, split_x: bool, cut: f64) -> [Shape; 2] {
             .is_none()
     );
     children
+}
+
+#[test]
+fn subdivision_preserves_a_selected_zero_length_source_record() {
+    let source = crate::io::parse_wkt("LINESTRING (0 0,0 0)").unwrap();
+    for child in subdivision_children(&source, true, 0.0) {
+        let Shape::LineString(line) = child else {
+            panic!("a collapsed source line retains its source-order line record");
+        };
+        assert_eq!(line.len(), 2);
+        assert!(
+            line.iter()
+                .all(|point| PointKey::new(point) == PointKey::new(Point::new_raw_xy(0.0, 0.0)))
+        );
+    }
 }
 
 #[test]
@@ -217,7 +106,7 @@ fn subdivision_rounds_the_exterior_crossing_without_cracking_the_seam() {
     let Shape::Polygon(polygon) = union else {
         panic!("one shell");
     };
-    assert!(polygon.holes.is_empty());
+    assert!(polygon.holes().next().is_none());
 }
 
 #[test]
@@ -239,7 +128,11 @@ fn subdivision_through_a_component_gap_has_no_shared_seam() {
         panic!("two shells");
     };
     assert_eq!(polygons.len(), 2);
-    assert!(polygons.iter().all(|polygon| polygon.holes.is_empty()));
+    assert!(
+        polygons
+            .iter()
+            .all(|polygon| polygon.holes().next().is_none())
+    );
 }
 
 #[test]
@@ -270,11 +163,8 @@ fn subdivision_keeps_a_hole_vertex_on_the_other_childs_dissolved_seam() {
     let [left, right] = subdivision_children(&source, true, 0.0);
     let vertex = XY::new(0.0, 0.0);
     let mut left_keeps = false;
-    let mut right_keeps = false;
     left.for_each_point(|point| left_keeps |= point.xy() == vertex);
-    right.for_each_point(|point| right_keeps |= point.xy() == vertex);
     assert!(left_keeps);
-    assert!(!right_keeps);
     assert!(
         crate::geometry::boundary_with_metric::<crate::crs::GeodesicMetric>(
             &crate::geometry::PreparedPlan::transient(&right),
@@ -296,5 +186,5 @@ fn subdivision_keeps_a_hole_vertex_on_the_other_childs_dissolved_seam() {
     let Shape::Polygon(polygon) = union else {
         panic!("one shell");
     };
-    assert_eq!(polygon.holes.len(), 1);
+    assert_eq!(polygon.holes().len(), 1);
 }

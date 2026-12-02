@@ -1,8 +1,10 @@
 use super::{
     Arc, ArrayRows, ComputedCaches, CoordSeq, CoordSeqBuilder, CsrOffsetColumn, FinishedGeometry,
-    Frame, GeometryArrayStorage, PackedStorage, PolygonLevel, PyGeometryArray, RingLevel,
-    RowSelection, Shape, StorageLayout, ValidityMask, prepared, storage,
+    GeometryArrayStorage, PackedStorage, PolygonLevel, PyGeometryArray, RingLevel, RowSelection,
+    Shape, Space, StorageLayout, ValidityMask, prepared, storage,
 };
+use crate::geometry::space::GeometryModel;
+use crate::geometry::storage::areal::PolygonRegions;
 
 impl PyGeometryArray {
     /// Materialize compact point validity into coordinate placeholders for an
@@ -53,12 +55,7 @@ impl PyGeometryArray {
             return Ok(self);
         }
         let rows = self.rows.remask(mask)?;
-        Ok(Self::from_selected_rows(
-            &self,
-            rows,
-            self.frame.clone(),
-            0..self.len(),
-        ))
+        Ok(Self::from_selected_rows(&self, rows, 0..self.len()))
     }
 
     /// Publish a row-aligned result from a dense present-only computation.
@@ -89,7 +86,7 @@ impl PyGeometryArray {
 
     pub(crate) fn from_storage_arc(
         storage: Arc<GeometryArrayStorage>,
-        frame: Frame,
+        frame: Space,
     ) -> crate::error::Result<Self> {
         Self::from_result_storage(
             storage,
@@ -105,7 +102,7 @@ impl PyGeometryArray {
     /// products are always fresh.
     pub(crate) fn from_result_storage(
         storage: Arc<GeometryArrayStorage>,
-        frame: Frame,
+        frame: Space,
         missing: Option<ValidityMask>,
         layout: StorageLayout,
         caches: ComputedCaches,
@@ -125,7 +122,7 @@ impl PyGeometryArray {
 
     pub(crate) fn from_admitted_rows(
         rows: ArrayRows,
-        frame: Frame,
+        frame: Space,
         caches: ComputedCaches,
     ) -> Self {
         let len = rows.len();
@@ -138,12 +135,11 @@ impl PyGeometryArray {
         }
     }
 
-    /// Publish a source-derived selection with products selected independently
-    /// from its admitted payload rows.
+    /// Publish unchanged source rows in their source Space, selecting products
+    /// independently from the admitted payload rows.
     pub(in crate::array) fn from_selected_rows(
         source: &Self,
         rows: ArrayRows,
-        frame: Frame,
         source_rows: impl IntoIterator<Item = usize>,
     ) -> Self {
         let products = if rows.missing().is_some_and(|mask| mask.present_count() == 0) {
@@ -154,7 +150,7 @@ impl PyGeometryArray {
         let caches = ComputedCaches::fresh();
         Self {
             rows,
-            frame,
+            frame: source.frame.clone(),
             bounds_cache: caches.bounds_cache,
             total_bounds_cache: caches.total_bounds_cache,
             row_products: products,
@@ -163,34 +159,40 @@ impl PyGeometryArray {
 
     pub(crate) fn from_storage(
         storage: GeometryArrayStorage,
-        frame: Frame,
+        frame: Space,
     ) -> crate::error::Result<Self> {
         Self::from_storage_arc(Arc::new(storage), frame)
     }
 
-    pub(crate) fn retag_frame(&self, frame: Frame) -> Self {
-        // Frame products carry exact dependency keys, so retaining this owner
-        // preserves valid products while segregating changed-frame products.
+    pub(crate) fn retag_frame(&self, frame: Space) -> Self {
+        if self.frame == frame {
+            return self.clone();
+        }
         let mut result = self.clone();
+        if self.frame.model() == GeometryModel::Planar && frame.model() != GeometryModel::Planar {
+            result.rows = self.rows.with_directed_regions();
+        }
         result.frame = frame;
+        result.row_products = prepared::RowProducts::fresh(self.len());
+        result.bounds_cache = Arc::new(std::sync::OnceLock::new());
         result.total_bounds_cache = Arc::new(std::sync::OnceLock::new());
         result
     }
 
     /// Wrap plain shapes as `Mixed` storage with an explicit array frame.
-    pub(crate) fn mixed_shapes(shapes: Vec<Shape>, frame: Frame) -> crate::error::Result<Self> {
+    pub(crate) fn mixed_shapes(shapes: Vec<Shape>, frame: Space) -> crate::error::Result<Self> {
         Self::from_storage(GeometryArrayStorage::Mixed(shapes), frame)
     }
 
     /// Wrap a homogeneous point column as packed `Points` storage — no per-row
     /// `PyGeometry` allocation. The shared frame applies to every row.
-    pub(crate) fn packed_points(seq: CoordSeq, frame: Frame) -> crate::error::Result<Self> {
+    pub(crate) fn packed_points(seq: CoordSeq, frame: Space) -> crate::error::Result<Self> {
         Self::packed_points_mapped(seq, frame, RowSelection::Identity)
     }
 
     pub(crate) fn packed_points_mapped(
         seq: CoordSeq,
-        frame: Frame,
+        frame: Space,
         row_map: RowSelection,
     ) -> crate::error::Result<Self> {
         Self::from_storage(
@@ -228,13 +230,14 @@ impl PyGeometryArray {
                 }
             },
             Some(Shape::Polygon(_)) => {
-                if let Some((coords, ring_offsets, polygon_offsets)) =
+                if let Some((coords, ring_offsets, polygon_offsets, regions)) =
                     Self::uniform_polygon_column(shapes.iter())?
                 {
                     return Ok(GeometryArrayStorage::Packed(PackedStorage::Polygons {
                         coords: Arc::new(coords),
                         ring_offsets,
                         polygon_offsets,
+                        regions,
                         row_map: RowSelection::Identity,
                     }));
                 }
@@ -248,7 +251,7 @@ impl PyGeometryArray {
     /// uniform-axes results pack into one shared `CoordSeq` without ever
     /// materializing per-row wrappers; anything else lands in array-owned
     /// `Mixed` shape storage (no per-row `PyGeometry` / `ShapeData`).
-    pub(crate) fn from_shapes(shapes: Vec<Shape>, frame: Frame) -> crate::error::Result<Self> {
+    pub(crate) fn from_shapes(shapes: Vec<Shape>, frame: Space) -> crate::error::Result<Self> {
         Self::from_storage(Self::storage_from_shapes(shapes)?, frame)
     }
 
@@ -257,7 +260,7 @@ impl PyGeometryArray {
     pub(crate) fn packed_lines(
         coords: CoordSeq,
         offsets: CsrOffsetColumn,
-        frame: Frame,
+        frame: Space,
     ) -> crate::error::Result<Self> {
         Self::packed_lines_mapped(coords, offsets, frame, RowSelection::Identity)
     }
@@ -265,7 +268,7 @@ impl PyGeometryArray {
     pub(crate) fn packed_lines_mapped(
         coords: CoordSeq,
         offsets: CsrOffsetColumn,
-        frame: Frame,
+        frame: Space,
         row_map: RowSelection,
     ) -> crate::error::Result<Self> {
         Self::from_storage(
@@ -282,12 +285,14 @@ impl PyGeometryArray {
         coords: CoordSeq,
         ring_offsets: CsrOffsetColumn<RingLevel>,
         polygon_offsets: CsrOffsetColumn<PolygonLevel>,
-        frame: Frame,
+        regions: PolygonRegions,
+        frame: Space,
     ) -> crate::error::Result<Self> {
         Self::packed_polygons_mapped(
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             frame,
             RowSelection::Identity,
         )
@@ -297,7 +302,8 @@ impl PyGeometryArray {
         coords: CoordSeq,
         ring_offsets: CsrOffsetColumn<RingLevel>,
         polygon_offsets: CsrOffsetColumn<PolygonLevel>,
-        frame: Frame,
+        regions: PolygonRegions,
+        frame: Space,
         row_map: RowSelection,
     ) -> crate::error::Result<Self> {
         Self::from_storage(
@@ -305,6 +311,7 @@ impl PyGeometryArray {
                 coords: Arc::new(coords),
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }),
             frame,

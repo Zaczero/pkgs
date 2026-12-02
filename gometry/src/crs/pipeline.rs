@@ -15,11 +15,20 @@ use crate::crs::{
 use crate::error::{ErrorKind, Result};
 use crate::geographic::{GeographicFrame, Latitude};
 
+mod observations;
+pub(crate) use observations::ProjectionTrace;
+#[cfg(test)]
+pub(crate) use observations::TracePass;
+
 /// Preserve PROJ's structured coordinate-domain errno while retaining its
 /// existing rendered error message for every other transform failure.
 fn map_proj_transform_error(error: i32) -> crate::error::Error {
     if error == proj_sys::PROJ_ERR_COORD_TRANSFM_OUTSIDE_PROJECTION_DOMAIN as i32 {
         GeometryErrorKind::projection_domain(proj_transform_error(error))
+    } else if error == proj_sys::PROJ_ERR_COORD_TRANSFM_MISSING_TIME as i32 {
+        GeometryErrorKind::projection(
+            "transform requires a coordinate epoch; pass t= or source_epoch=",
+        )
     } else {
         GeometryErrorKind::projection(proj_transform_error(error))
     }
@@ -192,10 +201,14 @@ impl ProjPipeline {
         direction: ProjDirection,
         execution: &TransformExecution,
     ) -> Result<()> {
-        self.transform_lanes_indexed(x, y, z, t, direction, execution)
+        self.transform_lanes_indexed(x, y, z, t, direction, execution, None)
             .map_err(|failure| failure.error)
     }
 
+    /// Execute either native direction with optional same-call stage observations.
+    ///
+    /// Lane admission precedes the one ordinary executor; an observer neither
+    /// selects a different operation nor changes its direction or error policy.
     pub(crate) fn transform_lanes_indexed(
         &self,
         x: &mut [f64],
@@ -204,9 +217,10 @@ impl ProjPipeline {
         t: Option<&mut [f64]>,
         direction: ProjDirection,
         execution: &TransformExecution,
+        trace: Option<&mut ProjectionTrace>,
     ) -> std::result::Result<(), TransformFailure> {
         validate_lane_lengths(x, y, z.as_deref(), t.as_deref())?;
-        self.transform_lanes_validated_indexed(x, y, z, t, direction, execution)
+        self.transform_lanes_validated_indexed(x, y, z, t, direction, execution, trace)
     }
 
     /// Validate default CRS-plan source latitudes before PROJ overwrites their
@@ -217,9 +231,33 @@ impl ProjPipeline {
         source_frame: Option<GeographicFrame>,
         x: &mut [f64],
         y: &mut [f64],
+        z: Option<&mut [f64]>,
+        t: Option<&mut [f64]>,
+        execution: &TransformExecution,
+    ) -> std::result::Result<(), TransformFailure> {
+        self.transform_default_source_lanes_observed_indexed(
+            source_frame,
+            x,
+            y,
+            z,
+            t,
+            execution,
+            None,
+        )
+    }
+
+    /// Run the same source admission and executor with optional native projection
+    /// observations. Whole-curve consumers capture one source sample per call;
+    /// collecting an event never admits its surrounding curve or interior.
+    pub(crate) fn transform_default_source_lanes_observed_indexed(
+        &self,
+        source_frame: Option<GeographicFrame>,
+        x: &mut [f64],
+        y: &mut [f64],
         mut z: Option<&mut [f64]>,
         mut t: Option<&mut [f64]>,
         execution: &TransformExecution,
+        trace: Option<&mut ProjectionTrace>,
     ) -> std::result::Result<(), TransformFailure> {
         validate_lane_lengths(x, y, z.as_deref(), t.as_deref())?;
 
@@ -247,6 +285,7 @@ impl ProjPipeline {
                     prefix_t,
                     ProjDirection::Forward,
                     execution,
+                    trace,
                 )?;
             }
             return Err(TransformFailure::at(
@@ -255,7 +294,7 @@ impl ProjPipeline {
             ));
         }
 
-        self.transform_lanes_validated_indexed(x, y, z, t, ProjDirection::Forward, execution)
+        self.transform_lanes_validated_indexed(x, y, z, t, ProjDirection::Forward, execution, trace)
     }
 
     fn transform_lanes_validated_indexed(
@@ -266,6 +305,89 @@ impl ProjPipeline {
         mut t: Option<&mut [f64]>,
         direction: ProjDirection,
         execution: &TransformExecution,
+        mut trace: Option<&mut ProjectionTrace>,
+    ) -> std::result::Result<(), TransformFailure> {
+        let Some((source_epoch, target_epoch)) = execution.point_motion() else {
+            return self.transform_lanes_once_indexed(x, y, z, t, direction, execution, trace);
+        };
+        let (source_epoch, target_epoch, inverse) = match direction {
+            ProjDirection::Forward => (source_epoch, target_epoch, 0),
+            ProjDirection::Inverse => (target_epoch, source_epoch, 1),
+        };
+        let broadcast_time = t
+            .as_deref()
+            .filter(|lane| lane.len() == 1)
+            .map(|lane| *lane.first().expect("a broadcast lane contains one value"));
+        let mut final_broadcast = broadcast_time;
+        for index in 0..x.len() {
+            let end = index.wrapping_add(1);
+            let mut local_time = broadcast_time.map(|value| [value]);
+            let time = local_time
+                .as_mut()
+                .map(<[f64; 1]>::as_mut_slice)
+                .or_else(|| {
+                    t.as_deref_mut().map(|lane| {
+                        lane.get_mut(index..end)
+                            .expect("validated time lane contains each coordinate")
+                    })
+                });
+            let height = z.as_deref_mut().map(|lane| {
+                lane.get_mut(index..end)
+                    .expect("validated height lane contains each coordinate")
+            });
+            self.transform_lanes_once_indexed(
+                x.get_mut(index..end)
+                    .expect("validated X lane contains each coordinate"),
+                y.get_mut(index..end)
+                    .expect("validated Y lane contains each coordinate"),
+                height,
+                time,
+                direction,
+                execution,
+                trace.as_deref_mut(),
+            )
+            .map_err(|failure| failure.offset_coordinate(index, end))?;
+            // SAFETY: The cached PJ is live and thread-confined. Its immediately
+            // preceding synchronous transform selected the candidate inspected
+            // here; the helper borrows that candidate without retaining it.
+            let selected_motion = unsafe {
+                proj_sys::gometry_proj_selected_point_motion(
+                    self.transform.as_ptr(),
+                    source_epoch,
+                    target_epoch,
+                    inverse,
+                )
+            };
+            if selected_motion == 0 {
+                return Err(TransformFailure::at(
+                    GeometryErrorKind::projection(
+                        "the selected coordinate operation does not provide the requested point motion",
+                    ),
+                    index,
+                ));
+            }
+            if let Some([value]) = local_time {
+                final_broadcast = Some(value);
+            }
+        }
+        if let (Some(lane), Some(value)) = (t, final_broadcast) {
+            *lane
+                .first_mut()
+                .expect("a broadcast lane contains one value") = value;
+        }
+        Ok(())
+    }
+
+    /// Execute one native batch after its lane lengths have been admitted.
+    fn transform_lanes_once_indexed(
+        &self,
+        x: &mut [f64],
+        y: &mut [f64],
+        mut z: Option<&mut [f64]>,
+        mut t: Option<&mut [f64]>,
+        direction: ProjDirection,
+        execution: &TransformExecution,
+        trace: Option<&mut ProjectionTrace>,
     ) -> std::result::Result<(), TransformFailure> {
         // The `unsafe` `proj_trans_generic` call below reads/writes each lane
         // up to `x.len()` elements, so a length mismatch would be an
@@ -293,22 +415,51 @@ impl ProjPipeline {
                 t.as_deref_mut().map_or((ptr::null_mut(), 0, 0), |t| {
                     (t.as_mut_ptr(), stride, t.len())
                 });
-            let transformed = proj_sys::proj_trans_generic(
-                transform,
-                direction.to_proj(),
-                x.as_mut_ptr(),
-                stride,
-                x.len(),
-                y.as_mut_ptr(),
-                stride,
-                y.len(),
-                z_ptr,
-                z_stride,
-                z_count,
-                t_ptr,
-                t_stride,
-                t_count,
-            );
+            let transformed = if let Some(trace) = trace {
+                let mut selected_candidate = -1;
+                // SAFETY: The lane proof above also covers this native entry.
+                // Both stack values are exclusively borrowed until the call
+                // returns; the callback only copies inert observation fields.
+                // Native registration is restored before either borrow ends.
+                let count = proj_sys::gometry_proj_trans_generic_staged(
+                    transform,
+                    direction.to_proj(),
+                    x.as_mut_ptr(),
+                    stride,
+                    x.len(),
+                    y.as_mut_ptr(),
+                    stride,
+                    y.len(),
+                    z_ptr,
+                    z_stride,
+                    z_count,
+                    t_ptr,
+                    t_stride,
+                    t_count,
+                    &raw mut selected_candidate,
+                    Some(observations::capture_stage),
+                    ptr::from_mut(trace).cast(),
+                );
+                trace.record_selection(selected_candidate);
+                count
+            } else {
+                proj_sys::proj_trans_generic(
+                    transform,
+                    direction.to_proj(),
+                    x.as_mut_ptr(),
+                    stride,
+                    x.len(),
+                    y.as_mut_ptr(),
+                    stride,
+                    y.len(),
+                    z_ptr,
+                    z_stride,
+                    z_count,
+                    t_ptr,
+                    t_stride,
+                    t_count,
+                )
+            };
             let result = if transformed == x.len()
                 && coordinates_are_finite(x, y, z.as_deref(), t.as_deref())
             {
@@ -590,6 +741,7 @@ mod tests {
                 None,
                 ProjDirection::Forward,
                 &execution,
+                None,
             )
             .unwrap_err();
         assert!(
@@ -610,6 +762,7 @@ mod tests {
                 None,
                 ProjDirection::Forward,
                 &execution,
+                None,
             )
             .unwrap_err();
         assert!(
@@ -630,6 +783,7 @@ mod tests {
                 Some(&mut two_t),
                 ProjDirection::Forward,
                 &execution,
+                None,
             )
             .unwrap_err();
         assert!(
@@ -650,6 +804,7 @@ mod tests {
                 Some(&mut singleton_t),
                 ProjDirection::Forward,
                 &execution,
+                None,
             )
             .unwrap();
         assert_eq!(x, [1.0, 2.0]);

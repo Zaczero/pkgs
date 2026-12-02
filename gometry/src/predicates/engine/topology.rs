@@ -29,6 +29,18 @@ pub(crate) fn topology_scalar_pair(
                 GateOperand::from_prepared(&right),
             )
         },
+        PreparedTopologyPair::Spherical { left, right, frame } => {
+            for (target, query, target_is_left) in [(left, right, true), (right, left, false)] {
+                let query = ShapeRow::Shape(query.shape());
+                if query.point().is_some()
+                    && let Some(answer) = super::FixedPredicate::new(spec, target, target_is_left)
+                        .spherical_point(query, frame)?
+                {
+                    return Ok(answer);
+                }
+            }
+            return Ok(predicate_matrix_value(spec, operands.relate()?));
+        },
     };
     // The array, index and coverer paths all run the pre-topology gates before
     // admitting a pair to the relation; the scalar pair was the one lane that
@@ -95,6 +107,7 @@ pub(crate) fn topology_scalar_pattern(
             }
             Ok(operands.relate()?.matches(pattern))
         },
+        PreparedTopologyPair::Spherical { .. } => Ok(operands.relate()?.matches(pattern)),
     }
 }
 

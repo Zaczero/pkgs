@@ -56,6 +56,23 @@ def _wkb_signature(geometries: Iterable[gm.Geometry | None]) -> tuple[bytes, ...
     return tuple(signature)
 
 
+def _cell_wkb_by_site(
+    sites: Sequence[tuple[float, float]],
+    cells: Iterable[gm.Geometry | None],
+) -> dict[tuple[float, float], bytes]:
+    result = {}
+    for site, cell in zip(sites, cells, strict=True):
+        assert cell is not None
+        result[site] = cell.to_wkb()
+    return result
+
+
+def _bounds_clip(source: gm.Geometry) -> gm.Polygon:
+    bounds = source.bounds
+    assert bounds is not None
+    return gm.box(*bounds, space=source.space)
+
+
 def _orders(
     sites: Sequence[tuple[float, float]],
 ) -> tuple[tuple[tuple[float, float], ...], ...]:
@@ -71,8 +88,9 @@ def _swept_orders() -> Iterable[tuple[int, tuple[tuple[float, float], ...]]]:
 
 def test_polygons_and_edges_share_identical_synthesized_vertex_bits() -> None:
     source = gm.MultiPoint(SITES[:6])
-    polygons = source.voronoi(output='polygons', clip='envelope')
-    edges = source.voronoi(output='edges', clip='envelope')
+    clip = _bounds_clip(source)
+    polygons = source.voronoi(output='polygons', clip=clip)
+    edges = source.voronoi(output='edges', clip=clip)
     polygon_vertices = _vertex_bits(polygons)
     edge_vertices = _vertex_bits(edges)
     shared = polygon_vertices.keys() & edge_vertices.keys()
@@ -99,31 +117,25 @@ def test_polygons_and_edges_share_identical_synthesized_vertex_bits() -> None:
     ],
     ids=['integer-six', 'fractional-six', 'integer-eleven'],
 )
-def test_named_and_explicit_equal_envelopes_are_byte_identical(
+def test_bounds_derived_clip_preserves_site_space(
     sites: tuple[tuple[float, float], ...],
 ) -> None:
     source = gm.MultiPoint(sites)
-    named = source.voronoi(output='polygons', clip='envelope')
-    bounds = source.bounds
-    assert bounds is not None
-    min_x, min_y, max_x, max_y = bounds
-    explicit = source.voronoi(
-        output='polygons', clip=gm.box(min_x, min_y, max_x, max_y)
-    )
-
-    assert _wkb_signature(named) == _wkb_signature(explicit)
-    for left, right in zip(named, explicit, strict=True):
-        assert left is not None and right is not None
-        assert gm.equals_identical(left, right)
+    clip = _bounds_clip(source)
+    cells = source.voronoi(output='polygons', clip=clip)
+    assert all(cell.space == source.space for cell in cells)
+    assert gm.equals(gm.union_all(cells), clip)
 
 
 def test_integer_site_sweep_polygons_and_edges_share_vertex_bits() -> None:
     for count, order in _swept_orders():
         source = gm.MultiPoint(order)
         polygon_vertices = _vertex_bits(
-            source.voronoi(output='polygons', clip='envelope')
+            source.voronoi(output='polygons', clip=_bounds_clip(source))
         )
-        edge_vertices = _vertex_bits(source.voronoi(output='edges', clip='envelope'))
+        edge_vertices = _vertex_bits(
+            source.voronoi(output='edges', clip=_bounds_clip(source))
+        )
         shared = polygon_vertices.keys() & edge_vertices.keys()
 
         assert shared, (count, order)
@@ -136,8 +148,8 @@ def test_integer_site_sweep_emits_only_positive_zero() -> None:
     for count, order in _swept_orders():
         source = gm.MultiPoint(order)
         for vertices in (
-            _vertex_bits(source.voronoi(output='polygons', clip='envelope')),
-            _vertex_bits(source.voronoi(output='edges', clip='envelope')),
+            _vertex_bits(source.voronoi(output='polygons', clip=_bounds_clip(source))),
+            _vertex_bits(source.voronoi(output='edges', clip=_bounds_clip(source))),
         ):
             assert all(
                 bits == _float_bits(0.0)
@@ -148,42 +160,37 @@ def test_integer_site_sweep_emits_only_positive_zero() -> None:
             ), (count, order)
 
 
-def test_integer_site_sweep_named_and_explicit_clips_are_byte_identical() -> None:
-    for count, order in _swept_orders():
-        source = gm.MultiPoint(order)
-        bounds = source.bounds
-        assert bounds is not None
-        named = _wkb_signature(source.voronoi(output='polygons', clip='envelope'))
-        explicit = _wkb_signature(
-            source.voronoi(output='polygons', clip=gm.box(*bounds)),
-        )
-
-        assert named == explicit, (count, order)
-
-
 @pytest.mark.parametrize('count', range(5, 13))
-def test_integer_site_sweep_default_lane_is_permutation_deterministic(
+def test_integer_site_sweep_explicit_bounds_clip_is_permutation_deterministic(
     count: int,
 ) -> None:
-    signatures = {
-        _wkb_signature(gm.MultiPoint(order).voronoi(output='polygons', clip='envelope'))
-        for order in _orders(SITES[:count])
-    }
+    by_site = []
+    for order in _orders(SITES[:count]):
+        source = gm.MultiPoint(order)
+        by_site.append(
+            _cell_wkb_by_site(
+                order,
+                source.voronoi(output='polygons', clip=_bounds_clip(source)),
+            )
+        )
 
-    assert len(signatures) == 1, (count, len(signatures))
+    assert all(signature == by_site[0] for signature in by_site[1:]), count
 
 
 @pytest.mark.parametrize('count', range(5, 13))
 def test_integer_site_sweep_explicit_polygon_lane_is_permutation_deterministic(
     count: int,
 ) -> None:
-    signatures = set()
+    by_site = []
     for order in _orders(SITES[:count]):
         source = gm.MultiPoint(order)
         bounds = source.bounds
         assert bounds is not None
-        signatures.add(
-            _wkb_signature(source.voronoi(output='polygons', clip=gm.box(*bounds)))
+        by_site.append(
+            _cell_wkb_by_site(
+                order,
+                source.voronoi(output='polygons', clip=gm.box(*bounds)),
+            )
         )
 
-    assert len(signatures) == 1, (count, len(signatures))
+    assert all(signature == by_site[0] for signature in by_site[1:]), count

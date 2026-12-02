@@ -5,7 +5,6 @@ use crate::error::Result as CrateResult;
 use crate::geometry::types::ensure_coordseq_vertex_capacity;
 use crate::geometry::{
     CoordSeq, CoordSeqBuilder, CoordWindow, CsrOffsetBuilder, CsrOffsetColumn, GeometryErrorKind,
-    storage,
 };
 
 /// One point per output row — direct column push, no `Vec<Point>` staging.
@@ -269,48 +268,9 @@ impl PackedColumnBuilder {
     }
 }
 
-/// Join packed line columns in one append pass. Pairwise prefix concat copies
-/// already-merged vertices again on every extra column.
-pub(crate) fn concat_packed_line_columns(
-    columns: Vec<(CoordSeq, CsrOffsetColumn)>,
-) -> CrateResult<(CoordSeq, CsrOffsetColumn)> {
-    let mut vertices = 0_usize;
-    let mut rows = 0_usize;
-    for (_, offsets) in &columns {
-        let n_lines = offsets.len().saturating_sub(1);
-        if n_lines == 0 {
-            continue;
-        }
-        vertices = storage::admit_packed_total(
-            vertices,
-            storage::csr_value_window(offsets.as_slice(), 0..n_lines).len(),
-        )?;
-        rows = rows
-            .checked_add(n_lines)
-            .ok_or(crate::error::ResourceError::SizeOverflow)?;
-    }
-    let Some((first_coords, _)) = columns.iter().find(|(_, offsets)| offsets.len() > 1) else {
-        return Ok((
-            CoordSeq::try_from_vecs(Vec::new(), Vec::new(), None, None)?,
-            CsrOffsetColumn::try_new(vec![0], 0)?,
-        ));
-    };
-    let mut builder = PackedColumnBuilder::like(first_coords, vertices, rows);
-    for (coords, offsets) in columns {
-        let n_lines = offsets.len().saturating_sub(1);
-        if n_lines == 0 {
-            continue;
-        }
-        for [start, end] in offsets.as_slice().array_windows::<2>() {
-            builder.push_window_admitted(&coords, *start as usize..*end as usize)?;
-        }
-    }
-    builder.finish(vertices)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CoordSeq, CsrOffsetColumn, PackedColumnBuilder, concat_packed_line_columns};
+    use super::{CoordSeq, PackedColumnBuilder};
 
     #[test]
     fn affine_error_preserves_completed_rows_and_all_ordinate_columns() {
@@ -338,30 +298,5 @@ mod tests {
         assert_eq!(output.zs().unwrap(), &[6.0, 7.0]);
         assert_eq!(output.ms().unwrap(), &[9.0, 10.0]);
         assert_eq!(offsets.as_slice(), &[0, 2]);
-    }
-
-    #[test]
-    fn concat_packed_line_columns_appends_coordinates_in_input_order() {
-        let first = CoordSeq::try_from_vecs(vec![0.0, 1.0], vec![0.0, 0.0], None, None).unwrap();
-        let first_offsets = CsrOffsetColumn::try_new(vec![0, 2], 2).unwrap();
-        let second = CoordSeq::try_from_vecs(
-            vec![2.0, 3.0, 3.0, 4.0],
-            vec![2.0, 2.0, 2.0, 3.0],
-            None,
-            None,
-        )
-        .unwrap();
-        let second_offsets = CsrOffsetColumn::try_new(vec![0, 2, 4], 4).unwrap();
-        let empty = CoordSeq::try_from_vecs(Vec::new(), Vec::new(), None, None).unwrap();
-        let empty_offsets = CsrOffsetColumn::try_new(vec![0], 0).unwrap();
-        let (coords, offsets) = concat_packed_line_columns(vec![
-            (first, first_offsets),
-            (empty, empty_offsets),
-            (second, second_offsets),
-        ])
-        .unwrap();
-        assert_eq!(coords.xs(), &[0.0, 1.0, 2.0, 3.0, 3.0, 4.0]);
-        assert_eq!(coords.ys(), &[0.0, 0.0, 2.0, 2.0, 2.0, 3.0]);
-        assert_eq!(offsets.as_slice(), &[0, 2, 4, 6]);
     }
 }

@@ -1,14 +1,18 @@
 use super::events::compare_cut_events;
 use super::keys::find_chart_port_with_work;
 use super::{
-    AtomOccurrence, ChartPort, ChartPortId, CutEvent, ExactChartAtom, ExactChartPoint,
-    ExactGeographicChartInventory, ExactQuotientKey, ExactSpanOwner, FallibleAvl, NodedExactChart,
-    QuotientNode, QuotientNodeId, compare_quotient_keys, quotient_key, source_chart_point,
+    AtomOccurrence, ChartNoder, ChartNodingSource, ChartPort, ChartPortId, CutEvent,
+    ExactChartAtom, ExactChartPoint, ExactGeographicChartInventory, ExactQuotientKey,
+    ExactSpanOwner, FallibleAvl, NodedExactChart, NodingGrowth, ProofNodingGrowth, QuotientNode,
+    QuotientNodeId, SourceEdgeId, compare_quotient_keys, quotient_key,
 };
+use crate::collections::csr::CsrBuilder;
 use crate::error::{ResourceError, Result};
+#[cfg(test)]
+use crate::geometry::ExpansionBudget;
+use crate::geometry::segment_index::sweep::for_each_candidate_pair_with_work;
 use crate::geometry::segments::ordering::try_sort_by_with_work;
 use crate::geometry::tessellation::exact::ExactRational;
-use crate::geometry::{ExpansionBudget, for_each_candidate_pair};
 #[cfg(test)]
 use crate::work::Unmetered;
 use crate::work::Work;
@@ -22,7 +26,9 @@ impl ExactGeographicChartInventory {
         let mut work = Unmetered;
         self.node_with_work(budget, &mut work)
     }
+}
 
+impl<S: ChartNodingSource> ChartNoder<'_, S> {
     #[expect(
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,
@@ -30,7 +36,7 @@ impl ExactGeographicChartInventory {
     )]
     pub(in crate::geometry::topology) fn node_with_work<W: Work>(
         &self,
-        budget: &mut ExpansionBudget,
+        budget: &mut impl NodingGrowth,
         work: &mut W,
     ) -> Result<NodedExactChart> {
         let cut_capacity = self
@@ -46,7 +52,7 @@ impl ExactGeographicChartInventory {
             work.charge_into_error(1)?;
             compare_cut_events(left, right)
         };
-        for piece in &self.pieces {
+        for piece in self.pieces {
             work.charge_into_error(1)?;
             cuts.insert_with_work(
                 CutEvent {
@@ -83,25 +89,25 @@ impl ExactGeographicChartInventory {
         for key in source_keys {
             constructed_nodes.insert_with_work(key, work, &mut compare_keys)?;
         }
-        for piece in &self.pieces {
+        for piece in self.pieces {
             work.charge_into_error(1)?;
             if !piece.source_range.start.is_zero() {
                 let key = quotient_key(self.frame, &piece.start)?;
                 if constructed_nodes.insert_with_work(key, work, &mut compare_keys)? {
-                    budget.add(1)?;
+                    budget.charge_generated(1)?;
                 }
             }
             if !piece.source_range.end.is_one() {
                 let key = quotient_key(self.frame, &piece.end)?;
                 if constructed_nodes.insert_with_work(key, work, &mut compare_keys)? {
-                    budget.add(1)?;
+                    budget.charge_generated(1)?;
                 }
             }
         }
         let mut proxy_piece_ids = Vec::with_capacity(self.pieces.len());
         let mut proxies = Vec::with_capacity(self.pieces.len());
         let mut proxyable = Vec::with_capacity(self.pieces.len());
-        for piece in &self.pieces {
+        for piece in self.pieces {
             work.charge_into_error(1)?;
             if let Some(proxy) = piece.outward_proxy()? {
                 proxy_piece_ids.push(piece.id.0 as usize);
@@ -113,19 +119,14 @@ impl ExactGeographicChartInventory {
         }
         u32::try_from(proxies.len()).map_err(|_| ResourceError::SizeOverflow)?;
 
-        let mut failure = None;
-        let candidates = for_each_candidate_pair(
+        let std::ops::ControlFlow::Continue(()) = for_each_candidate_pair_with_work(
             &proxies,
             |index| index as u32,
-            |left, right| {
-                if let Err(error) = work.charge_into_error(1) {
-                    failure = Some(error);
-                    return std::ops::ControlFlow::Break(());
-                }
-                let left_piece = proxy_piece_ids[left];
-                let right_piece = proxy_piece_ids[right];
-                match self.refine_piece_pair(
-                    [left_piece, right_piece],
+            work,
+            |left, right, work| {
+                work.charge_into_error(1)?;
+                self.refine_piece_pair(
+                    [proxy_piece_ids[left], proxy_piece_ids[right]],
                     None,
                     &mut cuts,
                     &mut constructed_nodes,
@@ -133,18 +134,10 @@ impl ExactGeographicChartInventory {
                     &mut compare_keys,
                     budget,
                     work,
-                ) {
-                    Ok(()) => std::ops::ControlFlow::Continue(()),
-                    Err(error) => {
-                        failure = Some(error);
-                        std::ops::ControlFlow::Break(())
-                    },
-                }
+                )?;
+                Ok(std::ops::ControlFlow::<!>::Continue(()))
             },
         )?;
-        if candidates.is_break() {
-            return Err(failure.expect("a failed exact pair stores its first error"));
-        }
 
         // Proxy-declined pieces have no conservative broadphase interval.
         // Enumerate every pair involving one, without imposing a candidate cap.
@@ -235,11 +228,54 @@ impl ExactGeographicChartInventory {
             previous_cut = Some(cut_index);
         }
 
+        self.materialize_occurrences_with_work(occurrences, budget, work)
+    }
+
+    /// Assemble the caller's existing chart pieces without discovering contacts.
+    ///
+    /// Representation seam splits were already established by collection. This
+    /// path does not visit candidate pairs, refine source points, or add contact
+    /// events. Its consumer must reject improper known incidence before using
+    /// rotation or global faces.
+    pub(in crate::geometry::topology) fn known_pieces_with_work(
+        &self,
+        work: &mut impl Work,
+    ) -> Result<NodedExactChart> {
+        let mut occurrences = Vec::with_capacity(self.pieces.len());
+        for piece in self.pieces {
+            work.charge_into_error(1)?;
+            if !piece.start.same_position(&piece.end)? {
+                occurrences.push(AtomOccurrence {
+                    start: piece.start.clone(),
+                    end: piece.end.clone(),
+                    source_edge: piece.source_edge,
+                    source_range: piece.source_range.clone(),
+                    lift: piece.lift,
+                });
+            }
+        }
+        // These are proof-view representation cuts of an already-sized
+        // candidate, not generated output controlled by approximation tolerance.
+        self.materialize_occurrences_with_work(occurrences, &mut ProofNodingGrowth, work)
+    }
+
+    /// Intern admitted occurrence ports and retain their original directed uses.
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "dense occurrence, port and node columns are created together"
+    )]
+    fn materialize_occurrences_with_work(
+        &self,
+        occurrences: Vec<AtomOccurrence>,
+        budget: &mut impl NodingGrowth,
+        work: &mut impl Work,
+    ) -> Result<NodedExactChart> {
         let port_capacity = occurrences
             .len()
             .checked_mul(2)
-            .and_then(|count| self.edges.len().checked_mul(2)?.checked_add(count))
-            .and_then(|count| count.checked_add(self.points.len()))
+            .and_then(|count| self.source.edge_count().checked_mul(2)?.checked_add(count))
+            .and_then(|count| count.checked_add(self.source.point_count()))
             .ok_or(ResourceError::SizeOverflow)?;
         work.charge_into_error(
             u64::try_from(port_capacity).map_err(|_| ResourceError::SizeOverflow)?,
@@ -249,15 +285,15 @@ impl ExactGeographicChartInventory {
             work.charge_into_error(2)?;
             port_points.extend([occurrence.start.clone(), occurrence.end.clone()]);
         }
-        for edge in &self.edges {
-            for point in edge.source {
+        for edge in 0..self.source.edge_count() {
+            for point in self.source.edge_points(SourceEdgeId(edge as u32)) {
                 work.charge_into_error(1)?;
-                port_points.push(source_chart_point(self.frame, point));
+                port_points.push(point);
             }
         }
-        for source in &self.points {
+        for point in 0..self.source.point_count() {
             work.charge_into_error(1)?;
-            port_points.push(source_chart_point(self.frame, source.point));
+            port_points.push(self.source.point(point));
         }
         try_sort_by_with_work(&mut port_points, work, |left, right, work| {
             work.charge_into_error(1)?;
@@ -294,33 +330,26 @@ impl ExactGeographicChartInventory {
         }
 
         work.charge_into_error(
-            u64::try_from(self.edges.len()).map_err(|_| ResourceError::SizeOverflow)?,
+            u64::try_from(self.source.edge_count()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
-        let mut source_edge_ports = Vec::with_capacity(self.edges.len());
-        for edge in &self.edges {
+        let mut source_edge_ports = Vec::with_capacity(self.source.edge_count());
+        for edge in 0..self.source.edge_count() {
             work.charge_into_error(1)?;
+            let [start, end] = self.source.edge_points(SourceEdgeId(edge as u32));
             source_edge_ports.push([
-                find_chart_port_with_work(
-                    &ports,
-                    &source_chart_point(self.frame, edge.source[0]),
-                    work,
-                )?,
-                find_chart_port_with_work(
-                    &ports,
-                    &source_chart_point(self.frame, edge.source[1]),
-                    work,
-                )?,
+                find_chart_port_with_work(&ports, &start, work)?,
+                find_chart_port_with_work(&ports, &end, work)?,
             ]);
         }
         work.charge_into_error(
-            u64::try_from(self.points.len()).map_err(|_| ResourceError::SizeOverflow)?,
+            u64::try_from(self.source.point_count()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
-        let mut source_point_ports = Vec::with_capacity(self.points.len());
-        for point in &self.points {
+        let mut source_point_ports = Vec::with_capacity(self.source.point_count());
+        for point in 0..self.source.point_count() {
             work.charge_into_error(1)?;
             source_point_ports.push(find_chart_port_with_work(
                 &ports,
-                &source_chart_point(self.frame, point.point),
+                &self.source.point(point),
                 work,
             )?);
         }
@@ -345,14 +374,13 @@ impl ExactGeographicChartInventory {
         work.charge_into_error(
             u64::try_from(ports.len()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
-        let mut node_ports = Vec::with_capacity(ports.len());
+        let mut node_ports = CsrBuilder::<_, usize>::with_capacity(ports.len(), 0);
         let mut port_cursor = 0;
         while port_cursor < quotient_keys.len() {
             work.charge_into_error(1)?;
             let node_id = QuotientNodeId(
                 u32::try_from(nodes.len()).map_err(|_| ResourceError::SizeOverflow)?,
             );
-            let start = node_ports.len();
             let key = quotient_keys[port_cursor].0.clone();
             while port_cursor < quotient_keys.len() {
                 work.charge_into_error(1)?;
@@ -361,14 +389,11 @@ impl ExactGeographicChartInventory {
                 }
                 let port = quotient_keys[port_cursor].1;
                 ports[port.0 as usize].node = node_id;
-                node_ports.push(port);
+                node_ports.values_mut().push(port);
                 port_cursor += 1;
             }
-            nodes.push(QuotientNode {
-                id: node_id,
-                ports: start..node_ports.len(),
-                key,
-            });
+            node_ports.push_end(node_ports.len())?;
+            nodes.push(QuotientNode { id: node_id, key });
         }
 
         work.charge_into_error(
@@ -402,11 +427,11 @@ impl ExactGeographicChartInventory {
             if !source.is_eq() {
                 return Ok(source);
             }
-            let start = left.2.start.try_cmp(&right.2.start)?;
+            let start = left.2.start.try_cmp_with_work(&right.2.start, work)?;
             if !start.is_eq() {
                 return Ok(start);
             }
-            let end = left.2.end.try_cmp(&right.2.end)?;
+            let end = left.2.end.try_cmp_with_work(&right.2.end, work)?;
             Ok(if end.is_eq() {
                 left.3.cmp(&right.3).then_with(|| left.4.cmp(&right.4))
             } else {
@@ -417,17 +442,20 @@ impl ExactGeographicChartInventory {
             u64::try_from(atom_occurrences.len()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut atoms = Vec::with_capacity(atom_occurrences.len());
-        for group in atom_occurrences.chunk_by(|left, right| left.0 == right.0) {
+        let mut occurrences = atom_occurrences.into_iter().peekable();
+        while let Some(first) = occurrences.peek() {
             work.charge_into_error(1)?;
-            let endpoints = group[0].0;
-            let mut owners = Vec::with_capacity(group.len());
-            for (_, source_edge, source_range, lift, reversed) in group {
+            let endpoints = first.0;
+            let mut owners = Vec::new();
+            while let Some((_, source_edge, source_range, lift, reversed)) =
+                occurrences.next_if(|entry| entry.0 == endpoints)
+            {
                 work.charge_into_error(1)?;
                 owners.push(ExactSpanOwner {
-                    source_edge: *source_edge,
-                    source_range: source_range.clone(),
-                    reversed: *reversed,
-                    lift: *lift,
+                    source_edge,
+                    source_range,
+                    reversed,
+                    lift,
                 });
             }
             atoms.push(ExactChartAtom {
@@ -438,12 +466,16 @@ impl ExactGeographicChartInventory {
 
         let distinct_sources = self.distinct_source_piece_count_with_work(work)?;
         let net_atom_growth = atoms.len().saturating_sub(distinct_sources);
-        budget.add(net_atom_growth)?;
+        budget.charge_generated(net_atom_growth)?;
 
         Ok(NodedExactChart {
+            grid_field_choices: super::derived::ChartGridFieldChoices::default(),
+            grid_forced_wires: Vec::new(),
+            grid_polar_station: None,
+            grid_fixed_axial_sources: Vec::new(),
             ports: ports.into_boxed_slice(),
             nodes: nodes.into_boxed_slice(),
-            node_ports: node_ports.into_boxed_slice(),
+            node_ports: node_ports.finish_rows()?,
             atoms: atoms.into_boxed_slice(),
             source_edge_ports: source_edge_ports.into_boxed_slice(),
             source_point_ports: source_point_ports.into_boxed_slice(),
@@ -455,30 +487,24 @@ impl ExactGeographicChartInventory {
         work: &mut W,
     ) -> Result<Vec<ExactQuotientKey>> {
         let source_endpoints = self
-            .edges
-            .len()
+            .source
+            .edge_count()
             .checked_mul(2)
-            .and_then(|count| count.checked_add(self.points.len()))
+            .and_then(|count| count.checked_add(self.source.point_count()))
             .ok_or(ResourceError::SizeOverflow)?;
         work.charge_into_error(
             u64::try_from(source_endpoints).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut keys = Vec::with_capacity(source_endpoints);
-        for edge in &self.edges {
-            for point in edge.source {
+        for edge in 0..self.source.edge_count() {
+            for point in self.source.edge_points(SourceEdgeId(edge as u32)) {
                 work.charge_into_error(1)?;
-                keys.push(quotient_key(
-                    self.frame,
-                    &source_chart_point(self.frame, point),
-                )?);
+                keys.push(quotient_key(self.frame, &point)?);
             }
         }
-        for point in &self.points {
+        for point in 0..self.source.point_count() {
             work.charge_into_error(1)?;
-            keys.push(quotient_key(
-                self.frame,
-                &source_chart_point(self.frame, point.point),
-            )?);
+            keys.push(quotient_key(self.frame, &self.source.point(point))?);
         }
         try_sort_by_with_work(&mut keys, work, |left, right, work| {
             work.charge_into_error(1)?;
@@ -504,12 +530,16 @@ impl ExactGeographicChartInventory {
         Ok(unique)
     }
 
-    fn distinct_source_piece_count_with_work<W: Work>(&self, work: &mut W) -> Result<usize> {
+    /// Unique admitted source carriers before constructive atom growth.
+    pub(in crate::geometry::topology) fn distinct_source_piece_count_with_work<W: Work>(
+        &self,
+        work: &mut W,
+    ) -> Result<usize> {
         work.charge_into_error(
             u64::try_from(self.pieces.len()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut endpoints = Vec::with_capacity(self.pieces.len());
-        for piece in &self.pieces {
+        for piece in self.pieces {
             work.charge_into_error(1)?;
             let (start, end) = if piece.start.compare_lex(&piece.end)?.is_le() {
                 (piece.start.clone(), piece.end.clone())

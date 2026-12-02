@@ -1,0 +1,6 @@
+Alabama NAD83 / NAD83(HARN) horizontal offset grid.
+
+Unmodified resource: https://cdn.proj.org/us_noaa_alhpgn.tif
+Producer: NOAA National Geodetic Survey, distributed by PROJ-data.
+SHA-256: bc633833c2b03ec4c9776c7b89952e6a50e926f9cc1202302bb9e36df8e93383
+Size: 5677 bytes.

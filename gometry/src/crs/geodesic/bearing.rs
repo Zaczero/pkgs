@@ -1,23 +1,18 @@
+//! Directional calculations on resolved ellipsoids and their shape metadata.
+
 use geographiclib_rs::Geodesic;
 
-use crate::crs::RuntimeState;
 use crate::crs::geodesic::{
-    CrsError, DirectGeodesic as _, Result, ensure_geographic_lonlat, inverse_azimuths,
-    inverse_distance_azimuths, with_geodesic_at,
+    CrsError, DirectGeodesic as _, Result, ensure_geographic_lonlat, with_geodesic_at,
 };
 use crate::crs::local::bearing_from_azimuth;
-
-pub(crate) fn geodesic_for_crs_at(crs: &str, state: &RuntimeState) -> Result<Geodesic> {
-    with_geodesic_at(crs, state, |geodesic| Ok(*geodesic))
-}
+use crate::geometry::Point;
 
 #[derive(Clone, Copy)]
 pub(crate) enum GeodesicCalculation {
     Bearing,
     Destination,
     Distance,
-    FrechetDistance,
-    HausdorffDistance,
     Interpolate,
 }
 
@@ -27,8 +22,6 @@ impl GeodesicCalculation {
             Self::Bearing => "geodesic bearing",
             Self::Destination => "geodesic destination",
             Self::Distance => "geodesic distance",
-            Self::FrechetDistance => "geodesic Fréchet distance",
-            Self::HausdorffDistance => "geodesic Hausdorff distance",
             Self::Interpolate => "geodesic interpolate",
         }
     }
@@ -43,9 +36,12 @@ pub(crate) fn geodesic_bearing(
     lon2: f64,
     lat2: f64,
 ) -> Result<f64> {
-    ensure_geographic_lonlat(lon1, lat1)?;
-    ensure_geographic_lonlat(lon2, lat2)?;
-    let (azimuth, _) = inverse_azimuths(geodesic, lon1, lat1, lon2, lat2);
+    let azimuth = super::route::checked_geodesic_route(
+        geodesic,
+        Point::new_raw_xy(lon1, lat1),
+        Point::new_raw_xy(lon2, lat2),
+    )?
+    .azimuth;
     finite(azimuth, GeodesicCalculation::Bearing).map(bearing_from_azimuth)
 }
 
@@ -68,19 +64,6 @@ pub(crate) fn geodesic_destination(
     Ok((lon2, lat2))
 }
 
-pub(crate) fn geodesic_destination_crs_at(
-    crs: &str,
-    lon: f64,
-    lat: f64,
-    azimuth: f64,
-    meters: f64,
-    state: &RuntimeState,
-) -> Result<(f64, f64)> {
-    with_geodesic_at(crs, state, |geodesic| {
-        geodesic_destination(geodesic, lon, lat, azimuth, meters)
-    })
-}
-
 /// Point-between kernel: one inverse (distance+azimuth) + optional direct.
 ///
 /// Returns `(lon, lat, ratio)` where `ratio` is the clamped fraction used
@@ -96,13 +79,18 @@ pub(crate) fn geodesic_point_between(
     distance: f64,
     normalized: bool,
 ) -> Result<(f64, f64, f64)> {
-    ensure_geographic_lonlat(lon1, lat1)?;
-    ensure_geographic_lonlat(lon2, lat2)?;
+    if geodesic.f.abs().to_bits() == 0.0_f64.to_bits() {
+        return spherical_point_between(geodesic, lon1, lat1, lon2, lat2, distance, normalized);
+    }
     // One inverse yields both the total length (absolute-distance ratio) and
     // the forward azimuth for the direct step — never a separate distance-only
     // inverse first.
-    let (total, azimuth, _) = inverse_distance_azimuths(geodesic, lon1, lat1, lon2, lat2);
-    let total = finite(total, GeodesicCalculation::Distance)?;
+    let route = super::route::checked_geodesic_route(
+        geodesic,
+        Point::new_raw_xy(lon1, lat1),
+        Point::new_raw_xy(lon2, lat2),
+    )?;
+    let total = finite(route.length, GeodesicCalculation::Distance)?;
     let ratio = if normalized {
         distance
     } else if total == 0.0 {
@@ -117,10 +105,98 @@ pub(crate) fn geodesic_point_between(
     if crate::geometry::same_topological_coordinate(ratio, 1.0) {
         return Ok((lon2, lat2, ratio));
     }
-    let (lat, lon): (f64, f64) = geodesic.direct(lat1, lon1, azimuth, total * ratio);
+    let (lat, lon): (f64, f64) = geodesic.direct(lat1, lon1, route.azimuth, total * ratio);
     finite(lon, GeodesicCalculation::Interpolate)?;
     finite(lat, GeodesicCalculation::Interpolate)?;
     Ok((lon, lat, ratio))
+}
+
+/// Interpolate a spherical route while retaining its physical scale until division.
+fn spherical_point_between(
+    geodesic: &Geodesic,
+    lon1: f64,
+    lat1: f64,
+    lon2: f64,
+    lat2: f64,
+    distance: f64,
+    normalized: bool,
+) -> Result<(f64, f64, f64)> {
+    enum SphericalRoute {
+        Arc(crate::geographic::NormalArc),
+        Unit(super::route::GeodesicRoute),
+    }
+
+    use std::cmp::Ordering;
+
+    use crate::geometry::{ExactDyadic, ExactRational};
+
+    ensure_geographic_lonlat(lon1, lat1)?;
+    ensure_geographic_lonlat(lon2, lat2)?;
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let source = [Point::new_raw_xy(lon1, lat1), Point::new_raw_xy(lon2, lat2)];
+    let arc = match crate::geographic::NormalArc::from_admitted(frame, &source) {
+        Ok(arc) => arc,
+        Err(error)
+            if matches!(
+                error.kind(),
+                crate::error::ErrorKind::Geometry(
+                    crate::geometry::GeometryErrorKind::AntipodalSphericalEdge
+                )
+            ) =>
+        {
+            None
+        },
+        Err(error) => return Err(error),
+    };
+    let route = if let Some(arc) = arc {
+        SphericalRoute::Arc(arc)
+    } else {
+        let unit = Geodesic::new(1.0, 0.0);
+        let [start, end] = source;
+        let route = super::route::checked_geodesic_route(&unit, start, end)?;
+        SphericalRoute::Unit(route)
+    };
+    let angle = match &route {
+        SphericalRoute::Arc(arc) => arc.angle().clone(),
+        SphericalRoute::Unit(route) => ExactDyadic::from_f64(route.length),
+    };
+    let total = angle.try_product(&ExactDyadic::from_f64(geodesic.a))?;
+    let ratio = if normalized {
+        distance.clamp(0.0, 1.0)
+    } else if distance <= 0.0 || total.is_zero() {
+        0.0
+    } else {
+        let distance = ExactDyadic::from_f64(distance);
+        if distance.cmp(&total) == Ordering::Less {
+            ExactRational::from_dyadic(distance)
+                .try_quotient(&ExactRational::from_dyadic(total))?
+                .round()?
+        } else {
+            1.0
+        }
+    };
+    if crate::geometry::same_topological_coordinate(ratio, 0.0) {
+        return Ok((lon1, lat1, ratio));
+    }
+    if crate::geometry::same_topological_coordinate(ratio, 1.0) {
+        return Ok((lon2, lat2, ratio));
+    }
+    match route {
+        SphericalRoute::Arc(arc) => {
+            let point = arc.point_at_parameter(frame, source, ratio)?;
+            Ok((point.x, point.y, ratio))
+        },
+        SphericalRoute::Unit(route) => {
+            let unit = Geodesic::new(1.0, 0.0);
+            let (lat, lon): (f64, f64) =
+                unit.direct(lat1, lon1, route.azimuth, route.length * ratio);
+            Ok((
+                finite(lon, GeodesicCalculation::Interpolate)?,
+                finite(lat, GeodesicCalculation::Interpolate)?,
+                ratio,
+            ))
+        },
+    }
 }
 
 pub(crate) fn finite(value: f64, operation: GeodesicCalculation) -> Result<f64> {
@@ -132,57 +208,6 @@ pub(crate) fn finite(value: f64, operation: GeodesicCalculation) -> Result<f64> 
             operation.name()
         )))
     }
-}
-
-pub(crate) fn geodesic_cross_track_crs_at(
-    crs: &str,
-    point: (f64, f64),
-    start: (f64, f64),
-    end: (f64, f64),
-    state: &RuntimeState,
-) -> Result<f64> {
-    let radius = geodesic_cross_track_radius_crs_at(crs, state)?;
-    geodesic_cross_track_with_radius(radius, point, start, end)
-}
-
-pub(crate) fn geodesic_cross_track_radius_crs_at(crs: &str, state: &RuntimeState) -> Result<f64> {
-    let shape = super::ellipsoid_shape_at(crs, state)?;
-    Ok(shape.semi_major.get() * (1.0 - shape.flattening / 3.0))
-}
-
-pub(crate) fn geodesic_cross_track_with_radius(
-    radius: f64,
-    point: (f64, f64),
-    start: (f64, f64),
-    end: (f64, f64),
-) -> Result<f64> {
-    for (lon, lat) in [point, start, end] {
-        ensure_geographic_lonlat(lon, lat)?;
-    }
-    let angle_to_point = sphere_central_angle(start, point);
-    let bearing_to_point = sphere_initial_bearing(start, point);
-    let bearing_of_path = sphere_initial_bearing(start, end);
-    Ok((angle_to_point.sin() * (bearing_of_path - bearing_to_point).sin()).asin() * radius)
-}
-
-/// Haversine central angle between two lon/lat points (radians).
-pub(crate) fn sphere_central_angle((lon1, lat1): (f64, f64), (lon2, lat2): (f64, f64)) -> f64 {
-    let (lat1, lat2) = (lat1.to_radians(), lat2.to_radians());
-    let half_dlat = (lat2 - lat1) / 2.0;
-    let half_dlon = (lon2 - lon1).to_radians() / 2.0;
-    let h = half_dlat.sin() * half_dlat.sin()
-        + lat1.cos() * lat2.cos() * half_dlon.sin() * half_dlon.sin();
-    2.0 * h.sqrt().clamp(0.0, 1.0).asin()
-}
-
-/// Spherical initial bearing from one lon/lat point toward another
-/// (radians clockwise from north).
-pub(crate) fn sphere_initial_bearing((lon1, lat1): (f64, f64), (lon2, lat2): (f64, f64)) -> f64 {
-    let (lat1, lat2) = (lat1.to_radians(), lat2.to_radians());
-    let dlon = (lon2 - lon1).to_radians();
-    let y = dlon.sin() * lat2.cos();
-    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
-    y.atan2(x)
 }
 
 /// Validated ellipsoid semi-major axis (meters) and flattening.

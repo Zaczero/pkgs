@@ -9,18 +9,23 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use super::embedding::{Embedding, Emission};
-use super::{ArealCells, ExactPartition, ExactSourceInventory, KeptNodes, NodeId, rings_occupied};
+#[cfg(test)]
+use super::ArealCells;
+#[cfg(test)]
+use super::embedding::Embedding;
+use super::embedding::Emission;
+use super::{ExactPartition, KeptNodes, NodeId};
+use crate::collections::minimum_components::MinimumComponents;
 use crate::error::ResourceError;
 use crate::geometry::arrangement::IndexedTopology;
 use crate::geometry::graph::{GlobalFaces, RayAxis as Axis, RayPoints};
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::segments::contact::point_on_segment;
 use crate::geometry::segments::{stored_cross_sign, stored_orientation_sign};
-use crate::geometry::tessellation::exact::{ExactPoint, ExactRational};
-use crate::geometry::{
-    Bounds, CoordSeq, GeometryErrorKind, Point, Polygon, Result, Ring, XY, same_point,
-};
+use crate::geometry::topology::TraceParameter;
+#[cfg(test)]
+use crate::geometry::{CoordSeq, Point, Ring, same_point};
+use crate::geometry::{GeometryErrorKind, Polygon, Result, XY};
 use crate::work::{Unmetered, Work};
 
 pub(super) struct CellFacts {
@@ -37,39 +42,17 @@ pub(super) struct PlannedChord {
     pub(super) sides: [u32; 2],
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(in crate::geometry) struct OverlaySourceLocation {
-    pub(in crate::geometry) operand: u32,
-    pub(in crate::geometry) ring: u32,
-    pub(in crate::geometry) edge: u32,
-}
-
 #[derive(Clone, Debug)]
 pub(in crate::geometry) struct OverlaySourceEdgeUse {
     pub(in crate::geometry) source_id: u32,
-    pub(in crate::geometry) location: OverlaySourceLocation,
-    pub(in crate::geometry) start_parameter: ExactRational,
-    pub(in crate::geometry) end_parameter: ExactRational,
+    pub(in crate::geometry) start_parameter: TraceParameter,
+    pub(in crate::geometry) end_parameter: TraceParameter,
 }
 
 pub(in crate::geometry) struct OverlayPolygonPartWithSources {
     pub(in crate::geometry) polygon: Polygon,
     pub(in crate::geometry) edge_sources: Vec<Vec<Vec<OverlaySourceEdgeUse>>>,
-    pub(in crate::geometry) vertices: Vec<Vec<OverlayNodeReceipt>>,
 }
-
-#[derive(Clone)]
-pub(in crate::geometry) struct OverlayNodeReceipt {
-    pub(in crate::geometry) id: u32,
-    pub(in crate::geometry) exact_point: ExactPoint,
-    pub(in crate::geometry) assignment: XY,
-}
-
-type EmittedRing = Option<(
-    Ring,
-    Vec<Vec<OverlaySourceEdgeUse>>,
-    Vec<OverlayNodeReceipt>,
-)>;
 
 pub(super) struct BoundaryPlan {
     pub(super) source_darts: Vec<u32>,
@@ -89,74 +72,14 @@ pub(super) struct NodeParts {
     pub(super) polygons: Vec<Vec<Vec<NodeId>>>,
 }
 
-pub(super) struct CoverageFaceState {
-    pub(super) polygon_occupied: Vec<bool>,
-    pub(super) row_polygon_counts: Vec<usize>,
-    pub(super) active_positions: Vec<usize>,
-    pub(super) active_rows: Vec<usize>,
-}
-
-impl CoverageFaceState {
-    pub(super) fn new(polygon_count: usize, row_count: usize) -> Self {
-        Self {
-            polygon_occupied: vec![false; polygon_count],
-            row_polygon_counts: vec![0; row_count],
-            active_positions: vec![usize::MAX; row_count],
-            active_rows: Vec::with_capacity(row_count),
-        }
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "winding ring IDs, polygon owners, and operand rows are constructed together by the exact source inventory"
-    )]
-    pub(super) fn update_ring(
-        &mut self,
-        inventory: &ExactSourceInventory,
-        winding: &mut [i64],
-        ring: u32,
-        delta: i64,
-    ) {
-        let ring_index = ring as usize;
-        let before = winding[ring_index] != 0;
-        winding[ring_index] = winding[ring_index].wrapping_add(delta);
-        let after = winding[ring_index] != 0;
-        if before == after {
-            return;
-        }
-        let polygon = inventory.ring_polygons[ring_index] as usize;
-        let occupied = rings_occupied(
-            winding,
-            inventory.polygon_ring_ranges[polygon].clone(),
-            false,
-        );
-        if occupied == self.polygon_occupied[polygon] {
-            return;
-        }
-        self.polygon_occupied[polygon] = occupied;
-        let row = inventory.polygon_operands[polygon] as usize;
-        if occupied {
-            let count = &mut self.row_polygon_counts[row];
-            let was_empty = *count == 0;
-            *count = count.wrapping_add(1);
-            if was_empty {
-                let position = self.active_rows.len();
-                self.active_rows.push(row);
-                self.active_positions[row] = position;
-            }
-        } else {
-            let count = &mut self.row_polygon_counts[row];
-            *count = count.wrapping_sub(1);
-            if *count == 0 {
-                let position = self.active_positions[row];
-                self.active_rows.swap_remove(position);
-                if position < self.active_rows.len() {
-                    let moved = self.active_rows[position];
-                    self.active_positions[moved] = position;
-                }
-                self.active_positions[row] = usize::MAX;
-            }
-        }
+impl NodeParts {
+    /// Actual published site identities, including routed additions and closures.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.points
+            .iter()
+            .copied()
+            .chain(self.lines.iter().flatten().copied())
+            .chain(self.polygons.iter().flatten().flatten().copied())
     }
 }
 
@@ -202,48 +125,6 @@ impl BoundaryPlan {
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "selected span and node IDs come from the paired partition and local topology"
-    )]
-    pub(super) fn from_non_areal_selection(
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edges: &[u32],
-        spans: &[u32],
-        points: &[NodeId],
-        extra_protected: Option<&[bool]>,
-    ) -> Result<Self> {
-        let protected = Self::protected_nodes(partition, extra_protected)?;
-        let mut retained = vec![false; partition.spans.len()];
-        for &span in spans {
-            retained[span as usize] = true;
-        }
-        let mut source_darts = Vec::with_capacity(spans.len());
-        let lines = Self::line_chords(
-            partition,
-            topology,
-            edges,
-            spans.iter().copied(),
-            &mut source_darts,
-            |left, right| {
-                let node = topology.owners[right as usize] as usize;
-                !protected[node]
-                    && Self::can_join_selected_darts(
-                        partition, topology, edges, &retained, node, left, right,
-                    )
-            },
-            |_slot| [0, 0],
-        );
-        Ok(Self {
-            source_darts,
-            walks: Vec::new(),
-            lines,
-            points: points.iter().map(|&node| (node, 0)).collect(),
-            face_quotient: Vec::new(),
-        })
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
         reason = "dart, span, and node IDs address the same partition's admitted local topology"
     )]
     fn can_join_selected_darts(
@@ -255,68 +136,12 @@ impl BoundaryPlan {
         left: u32,
         right: u32,
     ) -> bool {
-        let row = topology.starts[node] as usize..topology.starts[node.wrapping_add(1)] as usize;
+        let row = topology.node_slots(node);
         // A two-slot row has only the incoming twin and retained departure.
         if row.len() != 2 && row.filter(|&slot| retained[edges[slot] as usize]).count() != 2 {
             return false;
         }
         source_darts_are_collinear(partition, edges, left, right)
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "node and dart IDs come from the checked partition and local topology"
-    )]
-    pub(super) fn from_non_areal_partition(
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edges: &[u32],
-        bounds: Bounds,
-    ) -> Result<Self> {
-        // The clipping window is an implicit ring: its straight-run vertices dissolve.
-        let mut joins = vec![false; partition.node_count()];
-        for (node, &[start, end]) in topology.starts.array_windows::<2>().enumerate() {
-            if end.wrapping_sub(start) != 2 {
-                continue;
-            }
-            let id = NodeId(node as u32);
-            joins[node] = (partition
-                .compare_axis_to(id, Axis::X, bounds.minx())?
-                .is_eq()
-                || partition
-                    .compare_axis_to(id, Axis::X, bounds.maxx())?
-                    .is_eq()
-                || partition
-                    .compare_axis_to(id, Axis::Y, bounds.miny())?
-                    .is_eq()
-                || partition
-                    .compare_axis_to(id, Axis::Y, bounds.maxy())?
-                    .is_eq())
-                && source_darts_are_collinear(partition, edges, start, start.wrapping_add(1));
-        }
-        for &node in &partition.point_nodes {
-            joins[node.0 as usize] = false;
-        }
-        for &(node, _) in &partition.point_sources {
-            joins[node.0 as usize] = false;
-        }
-        let mut source_darts = Vec::with_capacity(partition.spans.len());
-        let lines = Self::line_chords(
-            partition,
-            topology,
-            edges,
-            (0..partition.spans.len()).map(|span| span as u32),
-            &mut source_darts,
-            |left, _right| joins[topology.targets[left as usize] as usize],
-            |_slot| [0, 0],
-        );
-        Ok(Self {
-            source_darts,
-            walks: Vec::new(),
-            lines,
-            points: partition.isolated.iter().map(|&node| (node, 0)).collect(),
-            face_quotient: Vec::new(),
-        })
     }
 
     #[expect(
@@ -354,9 +179,12 @@ impl BoundaryPlan {
         let continuation = |slot: u32, remaining: &[bool]| {
             let node = topology.targets[slot as usize] as usize;
             let twin = topology.twins[slot as usize];
-            (topology.starts[node]..topology.starts[node.wrapping_add(1)]).find(|&next| {
-                next != twin && remaining[edges[next as usize] as usize] && can_join(slot, next)
-            })
+            topology
+                .node_slots(node)
+                .map(|slot| slot as u32)
+                .find(|&next| {
+                    next != twin && remaining[edges[next as usize] as usize] && can_join(slot, next)
+                })
         };
         for span in lines {
             if !remaining[span as usize] {
@@ -385,18 +213,11 @@ impl BoundaryPlan {
         planned
     }
 
-    fn chord_count(&self) -> usize {
-        self.walks
-            .iter()
-            .map(Vec::len)
-            .chain(std::iter::once(self.lines.len()))
-            .fold(0, usize::wrapping_add)
-    }
-
     fn area_chord_count(&self) -> usize {
         self.walks.iter().map(Vec::len).fold(0, usize::wrapping_add)
     }
 
+    #[cfg(test)]
     fn chord_is_preserved(
         &self,
         chord: &PlannedChord,
@@ -430,78 +251,38 @@ impl BoundaryPlan {
         })
     }
 
-    fn chord_source_uses(
-        &self,
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edge_of_slot: &[u32],
-        chord: &PlannedChord,
-        source_locations: &[OverlaySourceLocation],
-        source_segments: &[crate::geometry::Segment],
-    ) -> Result<Vec<OverlaySourceEdgeUse>> {
-        let mut result = Vec::new();
-        for source_index in chord.sources.clone() {
-            let slot = self
-                .source_darts
-                .get(source_index)
-                .copied()
-                .ok_or_else(|| {
-                    GeometryErrorKind::Invalid("source edge-use dart is unknown".into())
-                })? as usize;
-            let span = *edge_of_slot.get(slot).ok_or_else(|| {
-                GeometryErrorKind::Invalid("source edge-use span is unknown".into())
-            })?;
-            let output_start = NodeId(*topology.owners.get(slot).ok_or_else(|| {
-                GeometryErrorKind::Invalid("source edge-use start is unknown".into())
-            })?);
-            let output_end = NodeId(*topology.targets.get(slot).ok_or_else(|| {
-                GeometryErrorKind::Invalid("source edge-use end is unknown".into())
-            })?);
-            for &(source_id, _) in partition.provenance.owners(span as usize) {
-                let segment = *source_segments.get(source_id as usize).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("source edge-use segment is unknown".into())
-                })?;
-                let start_parameter =
-                    partition.parameter_on_source_segment(segment, output_start)?;
-                let end_parameter = partition.parameter_on_source_segment(segment, output_end)?;
-                let location = *source_locations.get(source_id as usize).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("source edge-use origin is unknown".into())
-                })?;
-                result.push(OverlaySourceEdgeUse {
-                    source_id,
-                    location,
-                    start_parameter,
-                    end_parameter,
-                });
-            }
-        }
-        Ok(result)
-    }
-
+    #[cfg(test)]
     pub(super) fn polygonize_emission(
         &self,
         topology: &IndexedTopology,
         edge_of_slot: &[u32],
     ) -> Emission {
         debug_assert!(self.walks.is_empty());
-        self.emission_with_areal_chords(topology, edge_of_slot, self.chord_count())
+        self.build_emission(topology, edge_of_slot, true)
     }
 
     #[expect(
         clippy::indexing_slicing,
         reason = "source ranges and slot IDs belong to this plan and the topology built from the same partition"
     )]
-    fn emission_with_areal_chords(
+    fn build_emission(
         &self,
         topology: &IndexedTopology,
         edge_of_slot: &[u32],
-        areal_chords: usize,
+        polygonize: bool,
     ) -> Emission {
-        let chords = self.chord_count();
-        debug_assert!(areal_chords <= chords);
-        let mut items = Vec::with_capacity(chords);
+        let boundary_chords = self.area_chord_count();
+        let chords = boundary_chords.wrapping_add(self.lines.len());
+        let events = chords.wrapping_add(self.points.len());
+        let mut items = Vec::with_capacity(events);
+        #[cfg(not(test))]
+        let _ = (edge_of_slot, polygonize);
+        #[cfg(test)]
+        let areal_chords = if polygonize { chords } else { boundary_chords };
+        #[cfg(test)]
         let mut fan_spans = Vec::with_capacity(if areal_chords == 0 { 0 } else { chords });
-        let mut faces = (areal_chords > 0).then(|| Vec::with_capacity(chords));
+        #[cfg(test)]
+        let mut faces = (areal_chords > 0).then(|| Vec::with_capacity(events));
         for chord in self.walks.iter().flatten().chain(&self.lines) {
             let first = self.source_darts[chord.sources.start] as usize;
             let last = self.source_darts[chord.sources.end.wrapping_sub(1)] as usize;
@@ -509,35 +290,40 @@ impl BoundaryPlan {
                 NodeId(topology.owners[first]),
                 NodeId(topology.targets[last]),
             ]);
+            #[cfg(test)]
             if areal_chords > 0 {
                 fan_spans.push([edge_of_slot[first], edge_of_slot[last]]);
             }
+            #[cfg(test)]
             if let Some(faces) = &mut faces {
                 faces.push(chord.sides);
             }
         }
-        items.reserve(self.points.len());
-        if let Some(faces) = &mut faces {
-            faces.reserve(self.points.len());
-        }
         for &(node, host) in &self.points {
             items.push([node, node]);
+            #[cfg(not(test))]
+            let _ = host;
+            #[cfg(test)]
             if let Some(faces) = &mut faces {
                 faces.push([host, host]);
             }
         }
-        debug_assert_eq!(items.len(), chords.wrapping_add(self.points.len()));
+        debug_assert_eq!(items.len(), events);
         Emission {
             items,
+            #[cfg(test)]
             chords,
+            #[cfg(test)]
             areal_chords,
+            #[cfg(test)]
             fan_spans,
+            #[cfg(test)]
             faces,
         }
     }
 
     pub(super) fn emission(&self, topology: &IndexedTopology, edge_of_slot: &[u32]) -> Emission {
-        self.emission_with_areal_chords(topology, edge_of_slot, self.area_chord_count())
+        self.build_emission(topology, edge_of_slot, false)
     }
 
     #[expect(
@@ -605,23 +391,38 @@ impl BoundaryPlan {
         walks
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "ring owners and line-walk indices are produced from this same boundary plan; coordinate columns are emitted in walk order"
-    )]
+    #[cfg(test)]
     pub(super) fn emit_xy_parts(
         &self,
         partition: &ExactPartition<'_>,
         topology: &IndexedTopology,
         edge_of_slot: &[u32],
         operation: &'static str,
+        budget: &mut crate::geometry::ExpansionBudget,
     ) -> Result<(Vec<Point>, Vec<CoordSeq>, Vec<Polygon>)> {
         let groups = self.polygon_walks(partition, topology)?;
         let line_walks = self.line_walks(topology);
         let emission = self.emission(topology, edge_of_slot);
         let emissions = [&emission];
-        let embedding = partition.embed(&emissions, operation)?;
+        let embedding = partition.embed(&emissions, operation, budget)?;
         let coordinates = embedding.coordinates();
+        if let Some(retained) = &embedding.retained {
+            let parts = retained
+                .output(partition, self, topology, edge_of_slot, &emission)?
+                .parts()?;
+            let points = parts
+                .points
+                .into_iter()
+                .map(|node| Embedding::xy_at(coordinates, node).point())
+                .collect();
+            let lines = parts
+                .lines
+                .iter()
+                .map(|nodes| super::xy_sequence_for_nodes(nodes, coordinates))
+                .collect::<Result<Vec<_>>>()?;
+            let polygons = super::polygons_from_xy_nodes(parts.polygons, coordinates)?;
+            return Ok((points, lines, polygons));
+        }
         let mut remaining = emission.items.as_slice();
         let mut rings = Vec::with_capacity(self.walks.len());
         for walk in &self.walks {
@@ -711,115 +512,12 @@ impl BoundaryPlan {
         Ok((points, lines, polygons))
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "slot and span IDs are produced by this exact partition and its topology"
-    )]
-    pub(super) fn emit_xy_polygon_parts_with_source_roles(
-        &self,
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edge_of_slot: &[u32],
-        operation: &'static str,
-        preserved_spans: &[bool],
-        source_locations: &[OverlaySourceLocation],
-        source_segments: &[crate::geometry::Segment],
-    ) -> Result<Vec<OverlayPolygonPartWithSources>> {
-        if preserved_spans.len() != partition.spans.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "source edge roles do not match the exact partition".into(),
-            )
-            .into());
-        }
-        let groups = self.polygon_walks(partition, topology)?;
-        let emission = self.emission(topology, edge_of_slot);
-        let embedding = partition.embed(&[&emission], operation)?;
-        let coordinates = embedding.coordinates();
-        let mut remaining = emission.items.as_slice();
-        let mut rings: Vec<EmittedRing> = Vec::with_capacity(self.walks.len());
-        rings.resize_with(self.walks.len(), || None);
-        for (ring_index, walk) in self.walks.iter().enumerate() {
-            let (chords, rest) = remaining.split_at(walk.len());
-            remaining = rest;
-            let mut nodes: Vec<_> = chords.iter().map(|chord| chord[0]).collect();
-            let mut points: Vec<_> = nodes
-                .iter()
-                .map(|&node| Embedding::xy_at(coordinates, node))
-                .collect();
-            let mut edge_sources = Vec::with_capacity(walk.len());
-            for chord in walk {
-                edge_sources.push(self.chord_source_uses(
-                    partition,
-                    topology,
-                    edge_of_slot,
-                    chord,
-                    source_locations,
-                    source_segments,
-                )?);
-            }
-            let start = points
-                .iter()
-                .enumerate()
-                .min_by(|(_, left), (_, right)| {
-                    left.x.total_cmp(&right.x).then(left.y.total_cmp(&right.y))
-                })
-                .map_or(0, |(index, _)| index);
-            points.rotate_left(start);
-            nodes.rotate_left(start);
-            edge_sources.rotate_left(start);
-            let vertices = nodes
-                .iter()
-                .map(|&node| {
-                    let point = partition.exact(node)?.into_owned();
-                    Ok(OverlayNodeReceipt {
-                        id: node.0,
-                        exact_point: ExactPoint::from_homogeneous_dyadics(point),
-                        assignment: Embedding::xy_at(coordinates, node),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let ring = closed_ring(points.into_iter())?;
-            rings[ring_index] = Some((ring, edge_sources, vertices));
-        }
-        let mut polygons = Vec::with_capacity(groups.len());
-        for group in groups {
-            let mut indices = group.into_iter();
-            let (shell, shell_sources, shell_vertices) = rings
-                [indices.next().expect("polygon has a shell")]
-            .take()
-            .expect("each ring has one polygon owner");
-            let mut holes_with_roles = Vec::with_capacity(indices.len());
-            let mut edge_sources = Vec::with_capacity(indices.len().wrapping_add(1));
-            let mut edge_vertices = Vec::with_capacity(indices.len().wrapping_add(1));
-            edge_sources.push(shell_sources);
-            edge_vertices.push(shell_vertices);
-            for index in indices {
-                let (hole, source_uses, vertices) = rings[index]
-                    .take()
-                    .expect("each ring has one polygon owner");
-                holes_with_roles.push((hole, source_uses, vertices));
-            }
-            holes_with_roles.sort_unstable_by(|(left, ..), (right, ..)| {
-                crate::geometry::compare_point_slices(left.coords(), right.coords())
-            });
-            let mut holes = Vec::with_capacity(holes_with_roles.len());
-            for (hole, source_uses, vertices) in holes_with_roles {
-                holes.push(hole);
-                edge_sources.push(source_uses);
-                edge_vertices.push(vertices);
-            }
-            polygons.push(OverlayPolygonPartWithSources {
-                polygon: Polygon::new(shell, holes),
-                edge_sources,
-                vertices: edge_vertices,
-            });
-        }
-        Ok(polygons)
-    }
-
+    #[cfg(test)]
     pub(super) fn polygon_edge_roles(
         &self,
         partition: &ExactPartition<'_>,
+        embedding: &Embedding<'_>,
+        parts: &NodeParts,
         topology: &IndexedTopology,
         edges: &[u32],
         preserved_spans: &[bool],
@@ -829,6 +527,9 @@ impl BoundaryPlan {
                 "source edge roles do not match partition spans".into(),
             )
             .into());
+        }
+        if let Some(retained) = &embedding.retained {
+            return retained.polygon_edge_roles(parts, preserved_spans);
         }
         let groups = self.polygon_walks(partition, topology)?;
         let mut ring_roles = Vec::with_capacity(self.walks.len());
@@ -1022,25 +723,6 @@ impl BoundaryPlan {
         }
         Ok(nodes)
     }
-
-    pub(super) fn emit_boundary_node_parts(
-        &self,
-        partition: &ExactPartition<'_>,
-        emission: &Emission,
-    ) -> Result<NodeParts> {
-        let mut remaining = emission.items.as_slice();
-        let mut lines = Vec::with_capacity(self.walks.len());
-        for walk in &self.walks {
-            let (chords, rest) = remaining.split_at(walk.len());
-            remaining = rest;
-            lines.push(Self::ring_node_walk(partition, chords)?);
-        }
-        Ok(NodeParts {
-            points: self.points.iter().map(|&(node, _)| node).collect(),
-            lines,
-            polygons: Vec::new(),
-        })
-    }
 }
 
 /// Every bounded face of the arrangement as its own polygon, in face order.
@@ -1049,6 +731,7 @@ impl BoundaryPlan {
 /// coordinates instead of re-rounding the edges it shares with neighbors.
 /// Dangling edges inside a face bound nothing and are neither certified nor
 /// emitted.
+#[cfg(test)]
 pub(super) fn polygonize_emission(
     partition: &ExactPartition<'_>,
     topology: &IndexedTopology,
@@ -1059,10 +742,7 @@ pub(super) fn polygonize_emission(
     polygonize_emission_with_spans(partition, topology, edges, global, spans)
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "polygonization slot and face IDs belong to this checked topology and exact partition"
-)]
+#[cfg(test)]
 fn polygonize_boundary_spans(
     partition: &ExactPartition<'_>,
     topology: &IndexedTopology,
@@ -1073,12 +753,13 @@ fn polygonize_boundary_spans(
     let mut spans = flags(partition.spans.len());
     for (slot, &span) in edges.iter().enumerate() {
         let face = global.walk_faces[topology.face_of[slot] as usize];
-        let other = global.walk_faces[topology.face_of[topology.twins[slot] as usize] as usize];
+        let other = global.walk_faces[topology.opposite_face(slot) as usize];
         spans[span as usize] |= face != other;
     }
     spans
 }
 
+#[cfg(test)]
 fn polygonize_emission_with_spans(
     partition: &ExactPartition<'_>,
     topology: &IndexedTopology,
@@ -1096,10 +777,7 @@ fn polygonize_emission_with_spans(
     Ok(plan.polygonize_emission(topology, edges))
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "diagnostic spans, side labels, and endpoint slots belong to this checked partition and topology"
-)]
+#[cfg(test)]
 pub(super) fn polygonize_full_emission(
     partition: &ExactPartition<'_>,
     topology: &IndexedTopology,
@@ -1126,10 +804,9 @@ pub(super) fn polygonize_full_emission(
             if topology.owners[slot] != partition.spans[span].start.0 {
                 continue;
             }
-            let twin = topology.twins[slot] as usize;
             side_labels[span] = [
                 global.walk_faces[topology.face_of[slot] as usize],
-                global.walk_faces[topology.face_of[twin] as usize],
+                global.walk_faces[topology.opposite_face(slot) as usize],
             ];
         }
         for (span, &diagnostic) in extra_spans.iter().enumerate() {
@@ -1164,16 +841,16 @@ pub(super) fn polygonize_full_emission(
     Ok(emission)
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "boundary darts and node IDs come from the same checked topology and embedding"
-)]
+#[cfg(test)]
 pub(super) fn polygonize_node_groups(
     partition: &ExactPartition<'_>,
     topology: &IndexedTopology,
     global: &GlobalFaces,
     embedding: &Embedding<'_>,
 ) -> Result<Vec<Vec<Vec<NodeId>>>> {
+    if let Some(retained) = &embedding.retained {
+        return retained.polygon_groups();
+    }
     let face_of = |slot: usize| global.walk_faces[topology.face_of[slot] as usize];
     let walks = global.boundary_walks(topology, |face, other| face != 0 && face != other);
     let mut shells = Vec::with_capacity(global.count as usize);
@@ -1214,6 +891,7 @@ pub(super) fn polygonize_node_groups(
     Ok(polygons.into_iter().map(|(_, rings)| rings).collect())
 }
 
+#[cfg(test)]
 fn canonicalize_open_nodes_by_xy(coordinates: &[XY], nodes: &mut [NodeId]) {
     let Some((&first, remaining)) = nodes.split_first() else {
         return;
@@ -1326,6 +1004,7 @@ pub(super) fn canonicalize_closed_nodes(
 }
 
 /// A closed ring through `vertices`, rotated to start at its least vertex.
+#[cfg(test)]
 pub(super) fn closed_ring(vertices: impl ExactSizeIterator<Item = XY>) -> Result<Ring> {
     let count = vertices.len().wrapping_add(1);
     let mut xs = Vec::new();
@@ -1346,6 +1025,7 @@ pub(super) fn closed_ring(vertices: impl ExactSizeIterator<Item = XY>) -> Result
     Ring::try_from_closed(CoordSeq::try_from_vecs(xs, ys, None, None)?)
 }
 
+#[cfg(test)]
 pub(super) fn canonicalize_closed_xy(xs: &mut [f64], ys: &mut [f64]) {
     let Some((closing_x, open_x)) = xs.split_last_mut() else {
         return;
@@ -1571,11 +1251,11 @@ impl GlobalFaces {
     )]
     pub(super) fn node_host_face(&self, topology: &IndexedTopology, node: NodeId) -> u32 {
         let index = node.0 as usize;
-        let first = topology.starts[index] as usize;
-        if topology.starts[index] == topology.starts[index + 1] {
+        let row = topology.node_slots(index);
+        if row.is_empty() {
             self.component_hosts[topology.component_of[index] as usize]
         } else {
-            self.walk_faces[topology.face_of[first] as usize]
+            self.walk_faces[topology.face_of[row.start] as usize]
         }
     }
 
@@ -1635,7 +1315,7 @@ impl GlobalFaces {
         let mut state = Vec::with_capacity(topology.targets.len());
         for (slot, &walk) in topology.face_of.iter().enumerate() {
             work.charge_into_error(1)?;
-            let other = topology.face_of[topology.twins[slot] as usize];
+            let other = topology.opposite_face(slot);
             state.push(
                 if bounds(
                     self.walk_faces[walk as usize] as usize,
@@ -1688,8 +1368,7 @@ impl GlobalFaces {
                     work.charge_into_error(1)?;
                     walks.push(cycle);
                 }
-                let first = topology.starts[target] as usize;
-                let end = topology.starts[target.wrapping_add(1)] as usize;
+                let std::ops::Range { start: first, end } = topology.node_slots(target);
                 let twin = topology.twins[slot] as usize;
                 // Skip omitted wedges clockwise from the incoming twin.
                 slot = twin;
@@ -1724,30 +1403,18 @@ impl GlobalFaces {
         edges: &[u32],
         retained: &[bool],
     ) -> Vec<u32> {
-        let mut parents = Vec::with_capacity(self.count as usize);
-        parents.extend(0..self.count);
+        let mut components = MinimumComponents::new(self.count);
         for (slot, &edge) in edges.iter().enumerate() {
             let twin = topology.twins[slot] as usize;
             if slot > twin || retained[edge as usize] {
                 continue;
             }
-            let mut left = self.walk_faces[topology.face_of[slot] as usize];
-            let mut right = self.walk_faces[topology.face_of[twin] as usize];
-            while parents[left as usize] != left {
-                parents[left as usize] = parents[parents[left as usize] as usize];
-                left = parents[left as usize];
-            }
-            while parents[right as usize] != right {
-                parents[right as usize] = parents[parents[right as usize] as usize];
-                right = parents[right as usize];
-            }
+            let left = self.walk_faces[topology.face_of[slot] as usize];
+            let right = self.walk_faces[topology.face_of[twin] as usize];
             // Keep infinity's identity when its face absorbs a bounded face.
-            parents[left.max(right) as usize] = left.min(right);
+            components.join(left, right);
         }
-        for face in 0..parents.len() {
-            parents[face] = parents[parents[face] as usize];
-        }
-        parents
+        components.into_representatives()
     }
 }
 

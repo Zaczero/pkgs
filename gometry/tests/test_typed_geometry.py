@@ -53,7 +53,7 @@ def test_geometry_base_is_not_constructible() -> None:
 def test_constructors_return_typed_instances() -> None:
     assert type(gm.Point(1, 2)) is gm.Point
     assert type(gm.Point(1, 2, z=3, m=4)) is gm.Point
-    assert type(gm.Point(1, 2, crs=4326)) is gm.Point
+    assert type(gm.Point(1, 2, space=gm.Space(crs=4326))) is gm.Point
     assert type(gm.LineString([(0, 0), (1, 1)])) is gm.LineString
     assert type(gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)])) is gm.Polygon
     assert type(gm.box(0, 0, 1, 1)) is gm.Polygon
@@ -153,7 +153,9 @@ def test_structural_equality_and_hash() -> None:
 
 
 def test_equality_considers_crs_and_zm() -> None:
-    assert gm.Point(1, 2, crs=3857) != gm.Point(1, 2, crs=4326)
+    assert gm.Point(1, 2, space=gm.Space(crs=3857)) != gm.Point(
+        1, 2, space=gm.Space(crs=4326)
+    )
     assert gm.Point(1, 2, z=3) != gm.Point(1, 2)
 
 
@@ -175,8 +177,8 @@ def test_orient_polygons_ccw() -> None:
 
 def test_empty_polygon_shell_kwarg_spelling() -> None:
     """Unique empty-Polygon spelling: shell=[] with CRS (matrices cover bare ctors)."""
-    assert gm.Polygon(shell=[], crs=4326).to_wkt() == 'POLYGON EMPTY'
-    assert gm.Polygon(shell=[], crs=4326).crs == gm.CRS('EPSG:4326')
+    assert gm.Polygon(shell=[], space=gm.Space(crs=4326)).to_wkt() == 'POLYGON EMPTY'
+    assert gm.Polygon(shell=[], space=gm.Space(crs=4326)).crs == gm.CRS('EPSG:4326')
 
 
 _EMPTY_CTORS = [
@@ -243,14 +245,14 @@ def test_explicit_empty_linestring_input_is_typed() -> None:
 
 
 @pytest.mark.parametrize(('ctor', 'gtype', 'wkt'), _EMPTY_CTORS)
-def test_empty_constructors_carry_crs_and_epoch(
-    ctor: type, gtype: str, wkt: str
-) -> None:
-    geom = ctor(crs=4326, epoch=2020.0)
+def test_empty_constructors_carry_space(ctor: type, gtype: str, wkt: str) -> None:
+    geom = ctor(space=gm.Space(crs=4326, model='chart', epoch=2020.0))
+    assert type(geom) is ctor
     assert geom.geometry_type == gtype
     assert geom.is_empty
-    assert geom.crs == gm.CRS('EPSG:4326')
-    assert geom.epoch == pytest.approx(2020.0)
+    assert geom.coordinate_axes == 'XY'
+    assert geom.to_wkt() == wkt
+    assert geom.space == gm.Space(crs='EPSG:4326', model='chart', epoch=2020.0)
 
 
 def test_empty_collection_constructors_wkb_round_trip() -> None:

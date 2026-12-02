@@ -406,7 +406,7 @@ def validate_exact_paired_matrix(
                 f'resource-{mode}' for mode in RESOURCE_MODES
             }:
                 raise SystemExit(
-                    'release sampling plan must retain all four required resource probes'
+                    'release sampling plan must retain all required resource probes'
                 )
         artifact_name = payload.get('sampling_plan_artifact')
         expected_digest = sampling.get('plan_sha256')

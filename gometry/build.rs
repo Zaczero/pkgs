@@ -182,39 +182,44 @@ fn target_flag_variable(prefix: &str, target: &str) -> String {
     format!("{prefix}_{}", target.replace('-', "_"))
 }
 
+/// Packaging boundary of a source directory being walked.
+#[derive(Clone, Copy)]
+enum SourceTree {
+    Rust,
+    Native,
+    CargoRoot,
+}
+
 fn source_input_digests(manifest_dir: &Path) -> std::io::Result<(String, String)> {
     // The compiler is identified by the release manifest's `rustc --version`,
     // not by the rolling monorepo toolchain channel.
-    let mut files = vec![("gometry/build.rs".to_owned(), manifest_dir.join("build.rs"))];
+    let mut package_files = vec![("gometry/build.rs".to_owned(), manifest_dir.join("build.rs"))];
     // Maturin normalizes Cargo manifests and pyproject.toml, omits the
     // checkout-only Cargo config, and prunes unrelated workspace packages from
     // Cargo.lock when it builds from an sdist. Hash only inputs preserved
     // byte-for-byte across both checkout and sdist builds; dependency
     // resolution is checked separately against the archived lock.
-    let mut source_files = Vec::new();
     collect_files(
         &manifest_dir.join("src"),
         "gometry/src",
-        &mut source_files,
-        false,
+        &mut package_files,
+        SourceTree::Rust,
     )?;
     let mut native_files = Vec::new();
     collect_files(
         &manifest_dir.join("native"),
         "gometry/native",
         &mut native_files,
-        true,
+        SourceTree::Native,
     )?;
-    for (logical_root, source_root) in source_roots(manifest_dir)? {
+    for (logical_root, source_root, tree) in source_roots(manifest_dir)? {
         println!("cargo:rerun-if-changed={}", source_root.display());
-        collect_files(&source_root, &logical_root, &mut native_files, true)?;
+        collect_files(&source_root, &logical_root, &mut native_files, tree)?;
     }
-    files.extend(source_files);
-    files.extend(native_files.clone());
-    Ok((digest_files(&files)?, digest_files(&native_files)?))
+    digest_files(package_files, native_files)
 }
 
-fn source_roots(manifest_dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+fn source_roots(manifest_dir: &Path) -> std::io::Result<Vec<(String, PathBuf, SourceTree)>> {
     let workspace_root = manifest_dir
         .parent()
         .ok_or_else(|| std::io::Error::other("gometry manifest has no workspace parent"))?;
@@ -245,12 +250,16 @@ fn source_roots(manifest_dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> 
                     manifest.display()
                 )));
             };
-            if !matches!(kind, "cargo" | "root") || relative.is_empty() {
-                return Err(std::io::Error::other(format!(
-                    "invalid source root in {}: {line:?}",
-                    manifest.display()
-                )));
-            }
+            let tree = match kind {
+                "cargo" => SourceTree::CargoRoot,
+                "root" => SourceTree::Native,
+                _ => {
+                    return Err(std::io::Error::other(format!(
+                        "invalid source root in {}: {line:?}",
+                        manifest.display()
+                    )));
+                },
+            };
             let relative_path = Path::new(relative);
             if relative_path.is_absolute()
                 || relative_path
@@ -262,35 +271,54 @@ fn source_roots(manifest_dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> 
                     manifest.display()
                 )));
             }
-            Ok((relative.to_owned(), workspace_root.join(relative)))
+            Ok((relative.to_owned(), workspace_root.join(relative), tree))
         })
         .collect()
 }
 
-fn digest_files(files: &[(String, PathBuf)]) -> std::io::Result<String> {
-    let mut files = files.to_vec();
+/// Hash the full source inventory and its native subset in v1 logical-path order.
+fn digest_files(
+    package_files: Vec<(String, PathBuf)>,
+    native_files: Vec<(String, PathBuf)>,
+) -> std::io::Result<(String, String)> {
+    let mut files: Vec<_> = package_files
+        .into_iter()
+        .map(|(logical, path)| (logical, path, false))
+        .chain(
+            native_files
+                .into_iter()
+                .map(|(logical, path)| (logical, path, true)),
+        )
+        .collect();
     files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let mut digest = Sha256::new();
-    for (logical, path) in files {
+    let mut source_digest = Sha256::new();
+    let mut native_digest = Sha256::new();
+    for (logical, path, is_native) in files {
         let payload = fs::read(&path).map_err(|error| {
             std::io::Error::new(
                 error.kind(),
                 format!("cannot read build input {}: {error}", path.display()),
             )
         })?;
-        digest.update(logical.as_bytes());
-        digest.update([0]);
-        digest.update(&payload);
-        digest.update([0]);
+        // Both digests must observe the same payload for each native record.
+        for part in [logical.as_bytes(), b"\0", &payload, b"\0"] {
+            source_digest.update(part);
+            if is_native {
+                native_digest.update(part);
+            }
+        }
     }
-    Ok(digest_encoding::hex_lower(&digest.finalize()).to_string())
+    Ok((
+        digest_encoding::hex_lower(&source_digest.finalize()).to_string(),
+        digest_encoding::hex_lower(&native_digest.finalize()).to_string(),
+    ))
 }
 
 fn collect_files(
     root: &Path,
     logical_root: &str,
     files: &mut Vec<(String, PathBuf)>,
-    skip_hidden: bool,
+    tree: SourceTree,
 ) -> std::io::Result<()> {
     let mut entries = fs::read_dir(root)
         .map_err(|error| {
@@ -324,7 +352,7 @@ fn collect_files(
             continue;
         }
         let logical = format!("{logical_root}/{}", entry.file_name().to_string_lossy());
-        if skip_hidden
+        if !matches!(tree, SourceTree::Rust)
             && logical
                 .split('/')
                 .any(|component| component.starts_with('.'))
@@ -332,7 +360,16 @@ fn collect_files(
             continue;
         }
         if path.is_dir() {
-            collect_files(&path, &logical, files, skip_hidden)?;
+            // Cargo excludes only a package-root `target` directory when
+            // enumerating sources for Maturin. A nested `src/target` is source.
+            if matches!(tree, SourceTree::CargoRoot) && entry.file_name() == "target" {
+                continue;
+            }
+            let child = match tree {
+                SourceTree::Rust => SourceTree::Rust,
+                SourceTree::Native | SourceTree::CargoRoot => SourceTree::Native,
+            };
+            collect_files(&path, &logical, files, child)?;
         } else if path.is_file() {
             files.push((logical, path));
         }

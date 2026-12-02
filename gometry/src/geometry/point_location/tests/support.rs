@@ -12,10 +12,10 @@ fn closed_ring(pts: &[(f64, f64)]) -> Ring {
 }
 
 fn unit_square() -> Polygon {
-    Polygon {
-        shell: closed_ring(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]),
-        holes: SharedSlice::empty(),
-    }
+    Polygon::new(
+        closed_ring(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]),
+        Vec::new(),
+    )
 }
 
 fn dense_square_points() -> Vec<(f64, f64)> {
@@ -31,10 +31,10 @@ fn dense_square_points() -> Vec<(f64, f64)> {
 }
 
 fn dense_square() -> Shape {
-    Shape::Polygon(Polygon {
-        shell: closed_ring(&dense_square_points()),
-        holes: SharedSlice::empty(),
-    })
+    Shape::Polygon(Polygon::new(
+        closed_ring(&dense_square_points()),
+        Vec::new(),
+    ))
 }
 
 fn exact_location_indexes(
@@ -144,22 +144,22 @@ fn exact_direction(x: f64, y: f64) -> [ExactDyadic; 2] {
 }
 
 fn square_with_hole() -> Polygon {
-    Polygon {
-        shell: closed_ring(&[
+    Polygon::new(
+        closed_ring(&[
             (0.0, 0.0),
             (10.0, 0.0),
             (10.0, 10.0),
             (0.0, 10.0),
             (0.0, 0.0),
         ]),
-        holes: SharedSlice::from_vec(vec![closed_ring(&[
+        vec![closed_ring(&[
             (3.0, 3.0),
             (7.0, 3.0),
             (7.0, 7.0),
             (3.0, 7.0),
             (3.0, 3.0),
-        ])]),
-    }
+        ])],
+    )
 }
 
 #[cfg(debug_assertions)]

@@ -13,8 +13,7 @@ def _permuted_take() -> tuple[gm.GeometryArray, gm.GeometryArray]:
     points = gm.points(
         [0.0, 1.0, 2.0, 3.0],
         [10.0, 11.0, 12.0, 13.0],
-        crs='EPSG:4326',
-        epoch=1.0,
+        space=gm.Space(crs='EPSG:4326', epoch=1.0),
     )
     permuted = points[[2, 0]]
     oracle = gm.GeometryArray([points[2], points[0]])
@@ -34,8 +33,7 @@ def test_packed_points_non_contiguous_filter_matches_materialized() -> None:
     points = gm.points(
         [0.0, 1.0, 2.0, 3.0],
         [10.0, 11.0, 12.0, 13.0],
-        crs='EPSG:4326',
-        epoch=1.0,
+        space=gm.Space(crs='EPSG:4326', epoch=1.0),
     )
     mask = np.array([False, True, True, False])
     filtered = points[mask]

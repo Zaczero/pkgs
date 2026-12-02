@@ -1,5 +1,4 @@
-//! CSR topology shared by the exact Cartesian partition and geographic
-//! quotient topology.
+//! Geometry-independent CSR topology and cyclic graph walks.
 
 mod indexed;
 mod walk;

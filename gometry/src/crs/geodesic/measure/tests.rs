@@ -11,6 +11,7 @@ use crate::geometry::{
 };
 
 mod area;
+mod length;
 mod perimeter;
 mod support;
 

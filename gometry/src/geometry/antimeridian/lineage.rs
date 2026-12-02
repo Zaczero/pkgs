@@ -1,19 +1,25 @@
 use crate::error::{ResourceError, Result};
 use crate::geographic::{GeographicFrame, RetainedChartDisplacement};
+#[cfg(test)]
+use crate::geometry::Point;
 use crate::geometry::ordinates::{
     NodeOrdinates, RequestRowInput, RootCatalog, RootEvaluationContext, RootEvaluationStates,
     RootId, RootRange, RootRequest, RootSourceData, SourceArcMetricAccess,
 };
 use crate::geometry::publication::ChartRestriction;
+use crate::geometry::sources::SourceCatalog;
+#[cfg(test)]
+use crate::geometry::sources::SourcePathKind;
 use crate::geometry::tessellation::exact::ExactRational;
+use crate::geometry::topology::TraceParameter;
 use crate::geometry::{
-    ChartMetric, CoordinateAxes, GeometryErrorKind, MultiMember, Point, Polygon, Shape,
+    ChartMetric, CoordinateAxes, GeometryErrorKind, MultiMember, Polygon, Shape,
 };
 use crate::work::{Unmetered, Work};
 
 struct SplitEdgeRoot {
     member: MemberId,
-    points: [Point; 2],
+    source_edge: usize,
     longitude: RetainedChartDisplacement,
 }
 
@@ -39,7 +45,9 @@ pub(super) struct SplitEdgeUse {
 
 pub(super) struct LineageCatalog {
     frame: GeographicFrame,
+    sources: SourceCatalog,
     roots: Vec<SplitEdgeRoot>,
+    next_source_edge: usize,
     evaluation_states: RootEvaluationStates,
     next_member: u32,
     events: Vec<SplitEvent>,
@@ -49,27 +57,72 @@ pub(super) struct LineageCatalog {
 pub(super) struct LineageRootCatalog<'a> {
     frame: GeographicFrame,
     roots: &'a [SplitEdgeRoot],
+    sources: &'a SourceCatalog,
 }
 
 impl RootCatalog for LineageRootCatalog<'_> {
-    fn frame(&self) -> GeographicFrame {
-        self.frame
-    }
-
     fn source_root(&self, root: RootId) -> Option<RootSourceData<'_>> {
         let edge = self.roots.get(root.index())?;
-        Some(RootSourceData::Edge {
-            points: &edge.points,
+        let source_root = RootId::from_index(u32::try_from(edge.source_edge).ok()?);
+        let Some(RootSourceData::ChartEdge { points, .. }) =
+            RootCatalog::source_root(self.sources, source_root)
+        else {
+            return None;
+        };
+        Some(RootSourceData::ChartEdge {
+            frame: &self.frame,
+            points,
             longitude: Some(edge.longitude),
         })
+    }
+
+    fn source_record(&self, root: RootId) -> usize {
+        let ordinal = root.index();
+        self.roots.get(ordinal).map_or(ordinal, |edge| {
+            let source = RootId::from_index(
+                u32::try_from(edge.source_edge).expect("source root ordinal fits RootId"),
+            );
+            RootCatalog::source_record(self.sources, source)
+        })
+    }
+
+    fn source_edge(&self, root: RootId) -> usize {
+        let ordinal = root.index();
+        self.roots
+            .get(ordinal)
+            .map_or(ordinal, |edge| edge.source_edge)
+    }
+
+    fn source_vertex(&self, root: RootId, end: bool) -> usize {
+        let endpoint = usize::from(end);
+        self.roots.get(root.index()).map_or(endpoint, |edge| {
+            let source = RootId::from_index(
+                u32::try_from(edge.source_edge).expect("source root ordinal fits RootId"),
+            );
+            RootCatalog::source_vertex(self.sources, source, end)
+        })
+    }
+
+    fn source_weight(&self, record: usize) -> Option<&crate::geometry::ExactDyadic> {
+        RootCatalog::source_weight(self.sources, record)
     }
 }
 
 impl LineageCatalog {
+    #[cfg(test)]
     pub(super) fn new(frame: GeographicFrame) -> Self {
+        Self::with_sources(
+            frame,
+            SourceCatalog::empty(crate::geometry::TopologyDomain::Chart(frame), 1),
+        )
+    }
+
+    pub(super) fn with_sources(frame: GeographicFrame, sources: SourceCatalog) -> Self {
         Self {
             frame,
+            sources,
             roots: Vec::new(),
+            next_source_edge: 0,
             evaluation_states: RootEvaluationStates::default(),
             next_member: 0,
             events: Vec::new(),
@@ -77,8 +130,44 @@ impl LineageCatalog {
         }
     }
 
-    pub(super) const fn frame(&self) -> GeographicFrame {
-        self.frame
+    /// Borrow the fixed original records without permitting replacement after
+    /// roots and events have acquired identities in this catalog.
+    pub(super) const fn sources(&self) -> &SourceCatalog {
+        &self.sources
+    }
+
+    pub(super) fn reset_graph(&mut self) {
+        self.roots.clear();
+        self.next_source_edge = 0;
+        self.evaluation_states = RootEvaluationStates::default();
+        self.next_member = 0;
+        self.events.clear();
+        self.edge_uses.clear();
+    }
+
+    pub(super) fn next_source_edge(&mut self) -> Result<usize> {
+        let source = self.next_source_edge;
+        if source >= self.sources.edge_count() {
+            return Err(GeometryErrorKind::Invalid(
+                "split lineage exhausted its captured source edges".into(),
+            )
+            .into());
+        }
+        u32::try_from(source).map_err(|_| ResourceError::SizeOverflow)?;
+        self.next_source_edge = source.checked_add(1).ok_or(ResourceError::SizeOverflow)?;
+        Ok(source)
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_source_path(
+        &mut self,
+        coordinates: &crate::geometry::CoordSeq,
+        kind: SourcePathKind,
+        weight: Option<&crate::geometry::ExactDyadic>,
+    ) -> Result<usize> {
+        let first = self.sources.edge_count();
+        self.sources.append_path(coordinates, kind, weight)?;
+        Ok(first)
     }
 
     fn member_of_root(&self, root: RootId) -> Result<MemberId> {
@@ -103,13 +192,25 @@ impl LineageCatalog {
     pub(super) fn edge_root(
         &mut self,
         member: MemberId,
-        points: &[Point; 2],
+        source_edge: usize,
         longitude: RetainedChartDisplacement,
     ) -> Result<RootId> {
+        let source_edge_id = RootId::from_index(
+            u32::try_from(source_edge).map_err(|_| ResourceError::SizeOverflow)?,
+        );
+        if !matches!(
+            RootCatalog::source_root(&self.sources, source_edge_id),
+            Some(RootSourceData::ChartEdge { .. })
+        ) {
+            return Err(GeometryErrorKind::Invalid(
+                "split lineage source edge is outside the source catalog".into(),
+            )
+            .into());
+        }
         let index = u32::try_from(self.roots.len()).map_err(|_| ResourceError::SizeOverflow)?;
         self.roots.push(SplitEdgeRoot {
             member,
-            points: *points,
+            source_edge,
             longitude,
         });
         Ok(RootId::from_index(index))
@@ -149,11 +250,11 @@ impl LineageCatalog {
         let mut requests = Vec::with_capacity(request_count);
         for &event in events {
             for range in self.event_uses(event) {
-                requests.push(RootRequest::new_with_work(
-                    range.root(),
-                    range.source_start().try_clone_with_work(&mut work)?,
-                    &mut work,
-                )?);
+                requests.push(
+                    range
+                        .request_at_with_work(range.producer_start(), &mut work)?
+                        .expect("event source range contains its producer start"),
+                );
             }
         }
         self.resolve_requests(requests, axes, metric_access, &mut work)
@@ -170,6 +271,7 @@ impl LineageCatalog {
         let roots = LineageRootCatalog {
             frame: self.frame,
             roots: &self.roots,
+            sources: &self.sources,
         };
         let mut context =
             RootEvaluationContext::new(&roots, metric_access, &mut self.evaluation_states);
@@ -291,6 +393,19 @@ impl LineageCatalog {
         member: MemberId,
         uses: impl IntoIterator<Item = (EdgeUseId, &'a ExactRational)>,
     ) -> Result<EventId> {
+        self.event_from_edge_samples(
+            member,
+            uses.into_iter()
+                .map(|(edge, parameter)| (edge, TraceParameter::Retained(parameter))),
+        )
+    }
+
+    /// Bind an event from exact producer locations without erasing projection tags.
+    pub(super) fn event_from_edge_samples<'a>(
+        &mut self,
+        member: MemberId,
+        uses: impl IntoIterator<Item = (EdgeUseId, TraceParameter<&'a ExactRational>)>,
+    ) -> Result<EventId> {
         let mut work = Unmetered;
         let mut roots: Vec<RootRange> = Vec::new();
         for (edge, parameter) in uses {
@@ -302,16 +417,10 @@ impl LineageCatalog {
                 .into());
             }
             for range in &source.roots {
-                let Some(source_parameter) = range.parameter_at_with_work(parameter, &mut work)?
-                else {
+                let Some(request) = parameter.request_at(range, &mut work)? else {
                     continue;
                 };
-                let candidate = RootRange::point_with_work(
-                    range.root(),
-                    source_parameter,
-                    ExactRational::zero(),
-                    &mut work,
-                )?;
+                let candidate = request.point_range_with_work(ExactRational::zero(), &mut work)?;
                 let mut found = false;
                 for existing in &roots {
                     if existing.try_eq_with_work(&candidate, &mut work)? {
@@ -354,6 +463,32 @@ impl LineageCatalog {
         &mut self,
         member: MemberId,
         source_uses: impl IntoIterator<Item = (EdgeUseId, &'a ExactRational, &'a ExactRational)>,
+        restriction: Option<ChartRestriction>,
+    ) -> Result<EdgeUseId> {
+        self.compose_sampled_edge_uses(
+            member,
+            source_uses.into_iter().map(|(edge, start, end)| {
+                (
+                    edge,
+                    TraceParameter::Retained(start),
+                    TraceParameter::Retained(end),
+                )
+            }),
+            restriction,
+        )
+    }
+
+    /// Preserve exact local projection meaning through inherited source intervals.
+    pub(super) fn compose_sampled_edge_uses<'a>(
+        &mut self,
+        member: MemberId,
+        source_uses: impl IntoIterator<
+            Item = (
+                EdgeUseId,
+                TraceParameter<&'a ExactRational>,
+                TraceParameter<&'a ExactRational>,
+            ),
+        >,
         mut restriction: Option<ChartRestriction>,
     ) -> Result<EdgeUseId> {
         let mut work = Unmetered;
@@ -376,19 +511,23 @@ impl LineageCatalog {
                 restriction = Some(inherited);
             }
             for range in &source.roots {
-                let Some(child) = range.compose_with_work(local_start, local_end, &mut work)?
-                else {
-                    continue;
-                };
-                let mut found = false;
-                for existing in &roots {
-                    if existing.try_eq_with_work(&child, &mut work)? {
-                        found = true;
-                        break;
+                let start = roots.len();
+                local_start.append_composed(&local_end, range, &mut roots, &mut work)?;
+                let mut index = start;
+                while let Some(incoming) = roots.get(index) {
+                    let (earlier, _) = roots.split_at(index);
+                    let mut found = false;
+                    for existing in earlier {
+                        if existing.try_eq_with_work(incoming, &mut work)? {
+                            found = true;
+                            break;
+                        }
                     }
-                }
-                if !found {
-                    roots.push(child);
+                    if found {
+                        roots.remove(index);
+                    } else {
+                        index = index.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -438,12 +577,11 @@ impl LineageCatalog {
             },
             Shape::Polygon(polygon) => {
                 let member = self.member()?;
-                let shell = sequence(self, member, polygon.shell.coords().len())?;
-                let mut holes = Vec::with_capacity(polygon.holes.len());
-                for hole in polygon.holes.iter() {
-                    holes.push(sequence(self, member, hole.coords().len())?);
+                let mut rings = Vec::with_capacity(polygon.rings().len());
+                for ring in polygon.rings() {
+                    rings.push(sequence(self, member, ring.coords().len())?);
                 }
-                Ok(ShapeLineage::Polygon(LineagePolygon { shell, holes }))
+                Ok(ShapeLineage::Polygon(LineagePolygon { rings }))
             },
             Shape::MultiPolygon(polygons) => {
                 let mut members = Vec::with_capacity(polygons.member_count());
@@ -452,12 +590,11 @@ impl LineageCatalog {
                         MultiMember::Empty => None,
                         MultiMember::Value(polygon) => {
                             let member = self.member()?;
-                            let shell = sequence(self, member, polygon.shell.coords().len())?;
-                            let mut holes = Vec::with_capacity(polygon.holes.len());
-                            for hole in polygon.holes.iter() {
-                                holes.push(sequence(self, member, hole.coords().len())?);
+                            let mut rings = Vec::with_capacity(polygon.rings().len());
+                            for ring in polygon.rings() {
+                                rings.push(sequence(self, member, ring.coords().len())?);
                             }
-                            Some(LineagePolygon { shell, holes })
+                            Some(LineagePolygon { rings })
                         },
                     });
                 }
@@ -471,6 +608,12 @@ impl LineageCatalog {
                 Ok(ShapeLineage::GeometryCollection(members))
             },
             Shape::Empty(..) => Ok(ShapeLineage::Empty),
+            crate::geometry::Shape::Extended(extended) => {
+                Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ))
+            },
         }
     }
 }
@@ -482,10 +625,30 @@ pub(super) struct LineageSequence {
     pub(super) edges: Vec<EdgeUseId>,
 }
 
+/// Coordinate provenance in stored ring order; Full has no ring records.
 #[derive(Clone)]
 pub(super) struct LineagePolygon {
-    pub(super) shell: LineageSequence,
-    pub(super) holes: Vec<LineageSequence>,
+    pub(super) rings: Vec<LineageSequence>,
+}
+
+impl LineagePolygon {
+    /// Combine a stored shell and its holes without changing their order.
+    pub(super) fn new(shell: LineageSequence, holes: Vec<LineageSequence>) -> Self {
+        let mut rings = Vec::with_capacity(holes.len().wrapping_add(1));
+        rings.push(shell);
+        rings.extend(holes);
+        Self { rings }
+    }
+
+    /// Exterior coordinate provenance, absent for Full.
+    pub(super) fn shell(&self) -> Option<&LineageSequence> {
+        self.rings.first()
+    }
+
+    /// Hole coordinate provenance, absent for Full.
+    pub(super) fn holes(&self) -> &[LineageSequence] {
+        self.rings.get(1..).unwrap_or_default()
+    }
 }
 
 pub(super) struct PolygonWithLineage {
@@ -517,7 +680,7 @@ mod tests {
         reset_root_range_mapping_counts, reset_root_work_counters, root_request_table_builds,
         root_work_counters,
     };
-    use crate::geometry::{MOrdinate, ZOrdinate};
+    use crate::geometry::{CoordSeq, MOrdinate, ZOrdinate};
 
     fn edge_root(
         catalog: &mut LineageCatalog,
@@ -530,8 +693,21 @@ mod tests {
             .chart_connection(points[0].x, points[1].x)
             .expect("test edge longitudes are admitted")
             .retained();
+        let coordinates =
+            CoordSeq::try_from_points(points).expect("test source edge coordinates are admitted");
+        let unit_weight = crate::geometry::ExactDyadic::one();
+        let source_edge = catalog
+            .register_source_path(
+                &coordinates,
+                SourcePathKind::Line {
+                    row: 0,
+                    endpoint_odd: true,
+                },
+                Some(&unit_weight),
+            )
+            .expect("test source path is admitted");
         catalog
-            .edge_root(member, points, longitude)
+            .edge_root(member, source_edge, longitude)
             .expect("test source root fits the catalog")
     }
 
@@ -558,6 +734,37 @@ mod tests {
         let points = [Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(10.0, 20.0)];
         let root = edge_root(&mut catalog, member, frame, &points);
         (catalog, member, root)
+    }
+
+    #[test]
+    fn local_roots_keep_the_original_source_edge_identity() {
+        let frame = GeographicFrame::crs84();
+        let mut catalog = LineageCatalog::new(frame);
+        let dummy = CoordSeq::try_from_points(&[
+            Point::new_raw_xy(-10.0, 0.0),
+            Point::new_raw_xy(-5.0, 1.0),
+        ])
+        .expect("dummy source coordinates are admitted");
+        catalog
+            .register_source_path(
+                &dummy,
+                SourcePathKind::Line {
+                    row: 0,
+                    endpoint_odd: true,
+                },
+                None,
+            )
+            .expect("dummy source path is admitted");
+        let member = catalog.member().expect("test member fits the catalog");
+        let points = [Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(10.0, 20.0)];
+        let root = edge_root(&mut catalog, member, frame, &points);
+        let roots = LineageRootCatalog {
+            frame,
+            roots: &catalog.roots,
+            sources: &catalog.sources,
+        };
+
+        assert_eq!(RootCatalog::source_edge(&roots, root), 1);
     }
 
     #[test]
@@ -675,6 +882,32 @@ mod tests {
     }
 
     #[test]
+    fn full_polygon_lineage_is_present_without_coordinate_records() {
+        let mut catalog = LineageCatalog::new(GeographicFrame::crs84());
+        let ShapeLineage::Polygon(lineage) = catalog
+            .identity_shape(&Shape::Polygon(Polygon::full()))
+            .unwrap()
+        else {
+            panic!("Full retains polygon presence");
+        };
+        assert!(lineage.rings.is_empty());
+        let source =
+            Shape::multi_polygon(CoordinateAxes::XY, vec![Polygon::full(), Polygon::full()]);
+        let ShapeLineage::MultiPolygon { members } = catalog.identity_shape(&source).unwrap()
+        else {
+            panic!("multipart Full values retain their members");
+        };
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().all(|member| {
+            member
+                .as_ref()
+                .is_some_and(|polygon| polygon.rings.is_empty())
+        }));
+        assert!(catalog.events.is_empty());
+        assert!(catalog.edge_uses.is_empty());
+    }
+
+    #[test]
     #[expect(
         clippy::panic_in_result_fn,
         reason = "request-table assertions are the test oracle while Result propagates setup errors"
@@ -723,7 +956,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn zero_length_root_conflicts_are_axis_local_and_direction_independent() {
+    fn zero_length_root_resolves_original_records_independently() {
         let frame = GeographicFrame::crs84();
         let metric = crs84_metric();
         let metric_access = || Ok(&metric);
@@ -744,6 +977,22 @@ mod tests {
                 .expect("zero-length root resolves without choosing an endpoint");
             assert_eq!(middle.z.value(), None);
             assert_eq!(middle.m.value(), Some(7.0));
+
+            let first = catalog
+                .event(member, vec![
+                    RootRange::point(root, ExactRational::zero(), ExactRational::zero()).unwrap(),
+                ])
+                .unwrap();
+            let last = catalog
+                .event(member, vec![
+                    RootRange::point(root, ExactRational::one(), ExactRational::zero()).unwrap(),
+                ])
+                .unwrap();
+            let collapsed = catalog
+                .resolve_vertex_ordinates(&[first, last], axes, Some(metric_access))
+                .unwrap();
+            assert_eq!(collapsed.z.value(), Some(15.0));
+            assert_eq!(collapsed.m.value(), Some(7.0));
         }
 
         let no_metric: Option<&SourceArcMetricAccess<'_, '_, crate::crs::GeodesicMetric>> = None;
@@ -755,6 +1004,8 @@ mod tests {
             .expect("authentic end endpoint needs no metric");
         assert_eq!(first.z.value(), Some(10.0));
         assert_eq!(last.z.value(), Some(20.0));
+        assert_eq!(first.m.value(), Some(7.0));
+        assert_eq!(last.m.value(), Some(7.0));
     }
 
     #[test]
@@ -792,7 +1043,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn numerical_zero_length_underflow_is_an_error() {
+    fn nonzero_subnormal_parallel_retains_its_source_fields() {
         let frame = GeographicFrame::crs84();
         let metric = crs84_metric();
         let metric_access = || Ok(&metric);
@@ -805,11 +1056,10 @@ mod tests {
         let metric_access: &SourceArcMetricAccess<'_, '_, crate::crs::GeodesicMetric> =
             &metric_access;
 
-        let result = catalog.resolve_root(root, &half, CoordinateAxes::XYZM, Some(metric_access));
-
-        let Err(error) = result else {
-            panic!("a nonzero edge whose metric underflows must fail");
-        };
-        assert!(error.to_string().contains("underflow"), "{error}");
+        let result = catalog
+            .resolve_root(root, &half, CoordinateAxes::XYZM, Some(metric_access))
+            .expect("parallel arclength ratio does not require representable full length");
+        assert_eq!(result.z.value(), Some(20.0));
+        assert_eq!(result.m.value(), Some(30.0));
     }
 }

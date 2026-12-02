@@ -1,5 +1,8 @@
 use super::*;
-use crate::geometry::{axis_pow2_scale, scaled_residual};
+use crate::geometry::{
+    CoordinateAxes, MOrdinate, MultiLineString, MultiMember, ZOrdinate, axis_pow2_scale,
+    scaled_residual,
+};
 use crate::io::MAX_NESTING;
 
 #[test]
@@ -20,7 +23,7 @@ fn buffer_keeps_a_vertex_below_the_removed_input_simplification_tolerance() {
             1.0,
             BufferCapStyle::Flat,
             BufferJoinStyle::Bevel,
-            NonZeroU32::new(1).unwrap(),
+            None,
             Positive::try_new("miter_limit", 5.0).unwrap(),
         )
         .unwrap();
@@ -34,13 +37,13 @@ fn offset_curve_unavailability_stays_empty_while_budget_errors_propagate() {
         Point::new_raw_xy(1.5e308, 1.0),
     ])
     .unwrap();
-    let mut overflow_budget = ExpansionBudget::new("offset_curve", "quadrant_segments");
+    let mut overflow_budget = ExpansionBudget::new("offset_curve", "tolerance");
     assert!(
         offset_curve_points(
             &overflow,
             -1.5e308,
             WalkJoinRule::Arc,
-            NonZeroU32::new(8).unwrap(),
+            None,
             &mut overflow_budget,
         )
         .unwrap()
@@ -50,17 +53,119 @@ fn offset_curve_unavailability_stays_empty_while_budget_errors_propagate() {
     let line =
         CoordSeq::try_from_points(&[Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(1.0, 0.0)])
             .unwrap();
-    let mut budget = ExpansionBudget::new("offset_curve", "quadrant_segments");
+    let mut budget = ExpansionBudget::new("offset_curve", "tolerance");
     budget.add(crate::geometry::GENERATED_ITEM_LIMIT).unwrap();
-    offset_curve_points(
-        &line,
-        1.0,
-        WalkJoinRule::Arc,
-        NonZeroU32::new(1).unwrap(),
-        &mut budget,
-    )
-    .unwrap_err();
+    offset_curve_points(&line, 1.0, WalkJoinRule::Arc, None, &mut budget).unwrap_err();
 }
+
+#[test]
+fn coalesced_raw_corner_images_keep_original_record_weights() {
+    let tiny = f64::from_bits(1);
+    let points = CoordSeq::try_from_vecs(
+        vec![0.0, 0.0, tiny, 1.0],
+        vec![0.0, 0.0, tiny, 1.0],
+        Some(vec![2.0, 4.0, 10.0, 14.0]),
+        None,
+    )
+    .unwrap();
+    for distance in [-1.0, 1.0] {
+        let result = offset_curve_points(
+            &points,
+            distance,
+            WalkJoinRule::Miter { limit: 5.0 },
+            None,
+            &mut ExpansionBudget::new("offset_curve", "tolerance"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            result.len() > 1,
+            "this must not use the fully collapsed shortcut"
+        );
+        assert_eq!(result.first().unwrap().z(), Some(16.0 / 3.0));
+        assert_eq!(result.last().unwrap().z(), Some(14.0));
+    }
+}
+
+#[test]
+fn collapsed_raw_offset_keeps_original_record_consensus() {
+    let tiny = f64::from_bits(1);
+    for distance in [-1.0, 1.0] {
+        for (end_m, expected_m) in [(5.0, Some(5.0)), (9.0, None)] {
+            let points = [
+                Point::new_axes(0.0, 0.0, ZOrdinate(Some(0.0)), MOrdinate(Some(5.0))).unwrap(),
+                Point::new_axes(tiny, tiny, ZOrdinate(Some(100.0)), MOrdinate(Some(end_m)))
+                    .unwrap(),
+            ];
+            let source = Shape::LineString(
+                LineSeq::try_new(CoordSeq::try_from_points(&points).unwrap()).unwrap(),
+            );
+            let unchanged = source
+                .offset_curve_budgeted(
+                    0.0,
+                    BufferJoinStyle::Round,
+                    None,
+                    Positive::try_new("miter_limit", 5.0).unwrap(),
+                    crate::geometry::OffsetMode::Raw,
+                    &mut ExpansionBudget::new("offset_curve", "tolerance"),
+                )
+                .unwrap();
+            assert_eq!(unchanged, source);
+            let result = source
+                .offset_curve_budgeted(
+                    distance,
+                    BufferJoinStyle::Round,
+                    None,
+                    Positive::try_new("miter_limit", 5.0).unwrap(),
+                    crate::geometry::OffsetMode::Raw,
+                    &mut ExpansionBudget::new("offset_curve", "tolerance"),
+                )
+                .unwrap();
+            let Shape::Point(point) = result else {
+                panic!("a numerically collapsed walk is a point");
+            };
+            assert_eq!(point.z(), Some(50.0));
+            assert_eq!(point.m(), expected_m);
+        }
+    }
+}
+
+#[test]
+fn collapsed_multipart_offset_preserves_collection_members() {
+    let tiny = f64::from_bits(1);
+    let line = |end| {
+        LineSeq::try_new(CoordSeq::try_from_points(&[Point::new_raw_xy(0.0, 0.0), end]).unwrap())
+            .unwrap()
+    };
+    let multipart = MultiLineString::try_new(CoordinateAxes::XY, vec![
+        MultiMember::Value(line(Point::new_raw_xy(tiny, tiny))),
+        MultiMember::Empty,
+        MultiMember::Value(line(Point::new_raw_xy(2.0, 0.0))),
+    ])
+    .unwrap();
+    let source = Shape::geometry_collection(vec![Shape::MultiLineString(multipart)]).unwrap();
+    let result = source
+        .offset_curve_budgeted(
+            -1.0,
+            BufferJoinStyle::Round,
+            None,
+            Positive::try_new("miter_limit", 5.0).unwrap(),
+            crate::geometry::OffsetMode::Raw,
+            &mut ExpansionBudget::new("offset_curve", "tolerance"),
+        )
+        .unwrap();
+    let Shape::GeometryCollection(outer) = result else {
+        panic!("the source collection remains a collection");
+    };
+    let [Shape::GeometryCollection(parts), ..] = outer.as_slice() else {
+        panic!("mixed multipart offset remains one collection member");
+    };
+    let [Shape::Point(_), empty, Shape::LineString(_), ..] = parts.as_slice() else {
+        panic!("the point and line retain their slots around the empty member");
+    };
+    assert!(empty.is_empty());
+}
+
 #[test]
 fn buffer_accepts_an_edge_whose_raw_delta_overflows_when_offsets_are_finite() {
     // Mutation: restoring the removed raw-delta admission guard rejects this
@@ -77,7 +182,7 @@ fn buffer_accepts_an_edge_whose_raw_delta_overflows_when_offsets_are_finite() {
             radius,
             BufferCapStyle::Round,
             BufferJoinStyle::Round,
-            NonZeroU32::new(8).unwrap(),
+            None,
             Positive::try_new("miter_limit", 5.0).unwrap(),
         )
         .expect("finite emitted offsets");
@@ -126,7 +231,7 @@ fn buffer_keeps_vertical_diagonal_and_tiny_source_geometry_finite(
                 radius,
                 cap_style,
                 BufferJoinStyle::Miter,
-                NonZeroU32::new(4).unwrap(),
+                None,
                 Positive::try_new("miter_limit", 5.0).unwrap(),
             )
             .expect("representable buffer output");
@@ -155,7 +260,7 @@ fn buffer_rejects_a_coordinate_that_the_requested_offset_cannot_represent() {
         1.5e308,
         BufferCapStyle::Flat,
         BufferJoinStyle::Round,
-        NonZeroU32::new(1).unwrap(),
+        None,
         Positive::try_new("miter_limit", 5.0).unwrap(),
     );
     assert!(
@@ -170,7 +275,6 @@ fn buffer_rejects_a_coordinate_that_the_requested_offset_cannot_represent() {
 mod winding_buffer_tests {
     use super::*;
     use crate::geometry::Coordinates as _;
-    use crate::geometry::constructive::winding::degenerate::ring_as_open_line;
 
     fn ring(points: &[(f64, f64)]) -> Ring {
         Ring::from_closed(
@@ -186,26 +290,7 @@ mod winding_buffer_tests {
     }
 
     #[test]
-    fn open_degenerate_ring_preserves_ordinates_without_allocating() {
-        let source = CoordSeq::try_from_vecs(
-            vec![1.0, 2.0, 3.0, 1.0],
-            vec![4.0, 5.0, 6.0, 4.0],
-            Some(vec![7.0, 8.0, 9.0, 7.0]),
-            Some(vec![10.0, 11.0, 12.0, 10.0]),
-        )
-        .unwrap();
-        let (open, allocations) =
-            crate::test_support::allocation_count(|| ring_as_open_line(&source));
-        assert_eq!(allocations, 0);
-        drop(source);
-        assert_eq!(open.xs(), &[1.0, 2.0, 3.0]);
-        assert_eq!(open.ys(), &[4.0, 5.0, 6.0]);
-        assert_eq!(open.zs().unwrap(), &[7.0, 8.0, 9.0]);
-        assert_eq!(open.ms().unwrap(), &[10.0, 11.0, 12.0]);
-    }
-
-    #[test]
-    fn degenerate_buffer_at_collection_limit_returns_an_error() {
+    fn degenerate_buffer_at_collection_limit_keeps_selected_line_support() {
         let degenerate = Shape::MultiPolygon(
             MultiPolygon::from_dense(vec![Polygon::new(
                 ring(&[(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (0.0, 0.0)]),
@@ -217,12 +302,36 @@ mod winding_buffer_tests {
         for _ in 0..MAX_NESTING {
             nested = Shape::geometry_collection(vec![nested]).unwrap();
         }
-        let error = nested.buffer(1.0).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("geometry collection nesting exceeds the limit of 128")
-        );
+        let output = nested.buffer(1.0).unwrap();
+        assert!(!output.is_empty());
+        let target = 1.0 - (std::f64::consts::PI / 32.0).cos();
+        assert!(output.area() >= 4.0 + std::f64::consts::PI * (1.0 - target).powi(2));
+        assert!(output.area() <= 4.0 + std::f64::consts::PI);
+    }
+
+    #[test]
+    fn cancelled_original_area_has_no_boundary_neighborhood_to_expand() {
+        let source =
+            crate::io::parse_wkt("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (0 0, 4 0, 4 4, 0 4, 0 0))")
+                .unwrap();
+        for distance in [-0.25, 0.0, 0.25] {
+            assert!(source.buffer(distance).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn erosion_uses_the_original_union_without_an_internal_member_seam() {
+        let source = crate::io::parse_wkt(
+            "MULTIPOLYGON (((0 0, 3 0, 3 2, 0 2, 0 0)), ((1 0, 4 0, 4 2, 1 2, 1 0)))",
+        )
+        .unwrap();
+        let expected = crate::io::parse_wkt(
+            "POLYGON ((0.25 0.25, 3.75 0.25, 3.75 1.75, 0.25 1.75, 0.25 0.25))",
+        )
+        .unwrap();
+        let output = source.buffer(-0.25).unwrap();
+        assert!(output.equals(&expected).unwrap());
+        assert_eq!(output.area(), 5.25);
     }
 
     /// Full annihilation under erosion must yield the empty polygon even
@@ -246,9 +355,8 @@ mod winding_buffer_tests {
             std::slice::from_ref(&polygon),
             3.938_095_265_107_087_5,
             WalkJoinRule::Arc,
-            NonZeroU32::new(8).unwrap(),
-        )
-        .unwrap();
+            None,
+        );
         assert!(eroded.is_empty(), "expected empty, got {eroded:?}");
     }
 
@@ -278,16 +386,18 @@ mod winding_buffer_tests {
             std::slice::from_ref(&with_hole),
             0.5,
             WalkJoinRule::Arc,
-            NonZeroU32::new(4).unwrap(),
-        )
-        .unwrap();
-        let expected =
-            100.0 + 4.0 * (10.0 * 0.5) + 0.5 * 16.0 * 0.25 * (std::f64::consts::PI / 8.0).sin()
-                - 1.0;
+            None,
+        );
+        let expected = 100.0 + 40.0 * 0.5 + std::f64::consts::PI * 0.25 - 1.0;
+        let tolerance = 0.5 * (1.0 - (std::f64::consts::PI / 32.0).cos());
+        // Only the four round corners approximate curved area. Their total
+        // arclength times the positional target bounds the missing circular band.
+        let area_bound = std::f64::consts::TAU * 0.5 * tolerance;
+        let floor = 128.0 * f64::EPSILON * expected;
+        let error = expected - buffered.area();
         assert!(
-            (buffered.area() - expected).abs() < 1e-9,
-            "{}",
-            buffered.area()
+            error >= -floor && error <= area_bound + floor,
+            "area error {error} exceeds the positional construction allowance {area_bound}",
         );
 
         // Vanished hole: distance beyond the inradius cancels exactly.
@@ -295,9 +405,8 @@ mod winding_buffer_tests {
             std::slice::from_ref(&with_hole),
             1.5,
             WalkJoinRule::Arc,
-            NonZeroU32::new(4).unwrap(),
-        )
-        .unwrap();
+            None,
+        );
         let solid = Polygon::new(
             ring(&[
                 (0.0, 0.0),
@@ -308,13 +417,8 @@ mod winding_buffer_tests {
             ]),
             Vec::new(),
         );
-        let solid_buffered = winding_buffer(
-            std::slice::from_ref(&solid),
-            1.5,
-            WalkJoinRule::Arc,
-            NonZeroU32::new(4).unwrap(),
-        )
-        .unwrap();
+        let solid_buffered =
+            winding_buffer(std::slice::from_ref(&solid), 1.5, WalkJoinRule::Arc, None);
         assert!((vanished.area() - solid_buffered.area()).abs() < 1e-9);
 
         // Deep notch seals; the result covers the input.
@@ -331,13 +435,7 @@ mod winding_buffer_tests {
             ]),
             Vec::new(),
         );
-        let sealed = winding_buffer(
-            std::slice::from_ref(&notched),
-            0.3,
-            WalkJoinRule::Arc,
-            NonZeroU32::new(2).unwrap(),
-        )
-        .unwrap();
+        let sealed = winding_buffer(std::slice::from_ref(&notched), 0.3, WalkJoinRule::Arc, None);
         assert!(sealed.covers(&Shape::Polygon(notched)).unwrap());
     }
 
@@ -355,17 +453,16 @@ mod winding_buffer_tests {
         );
         let parts = std::slice::from_ref(&square);
         let miter = WalkJoinRule::Miter { limit: 5.0 };
-        let mitered = winding_buffer(parts, 1.0, miter, NonZeroU32::new(8).unwrap()).unwrap();
+        let mitered = winding_buffer(parts, 1.0, miter, None);
         assert!((mitered.area() - 36.0).abs() < 1e-12, "{}", mitered.area());
-        let bevelled =
-            winding_buffer(parts, 1.0, WalkJoinRule::Bevel, NonZeroU32::new(8).unwrap()).unwrap();
+        let bevelled = winding_buffer(parts, 1.0, WalkJoinRule::Bevel, None);
         assert!(
             (bevelled.area() - 34.0).abs() < 1e-12,
             "{}",
             bevelled.area()
         );
         for rule in [WalkJoinRule::Arc, WalkJoinRule::Bevel, miter] {
-            let eroded = winding_erosion(parts, 1.0, rule, NonZeroU32::new(8).unwrap()).unwrap();
+            let eroded = winding_erosion(parts, 1.0, rule, None);
             assert!((eroded.area() - 4.0).abs() < 1e-12, "{}", eroded.area());
         }
     }
@@ -383,27 +480,9 @@ mod winding_buffer_tests {
         let parts = std::slice::from_ref(&spike);
         let distance = 0.5;
         let limit = 2.0;
-        let clipped = winding_buffer(
-            parts,
-            distance,
-            WalkJoinRule::Miter { limit },
-            NonZeroU32::new(8).unwrap(),
-        )
-        .unwrap();
-        let bevelled = winding_buffer(
-            parts,
-            distance,
-            WalkJoinRule::Bevel,
-            NonZeroU32::new(8).unwrap(),
-        )
-        .unwrap();
-        let unlimited = winding_buffer(
-            parts,
-            distance,
-            WalkJoinRule::Miter { limit: 1e9 },
-            NonZeroU32::new(8).unwrap(),
-        )
-        .unwrap();
+        let clipped = winding_buffer(parts, distance, WalkJoinRule::Miter { limit }, None);
+        let bevelled = winding_buffer(parts, distance, WalkJoinRule::Bevel, None);
+        let unlimited = winding_buffer(parts, distance, WalkJoinRule::Miter { limit: 1e9 }, None);
         assert!(bevelled.area() < clipped.area() && clipped.area() < unlimited.area());
         // The farthest output vertex from the spike tip sits at the clip:
         // its bisector projection is exactly `limit * distance`.
@@ -412,7 +491,8 @@ mod winding_buffer_tests {
             panic!("expected a polygon, got {clipped:?}");
         };
         let reach = out
-            .shell
+            .shell()
+            .unwrap()
             .coords()
             .iter_coords()
             .map(|point| {
@@ -444,9 +524,9 @@ mod winding_buffer_tests {
             ]),
             Vec::new(),
         );
-        let q = NonZeroU32::new(8).unwrap();
+        let tolerance = None;
         // Accept: distance 1 < inradius 5 → simple eroded square area 64.
-        let accepted = convex_buffer(&box_poly, -1.0, WalkJoinRule::Arc, q).unwrap();
+        let accepted = convex_buffer(&box_poly, -1.0, WalkJoinRule::Arc, tolerance).unwrap();
         assert!(
             (accepted.area() - 64.0).abs() < 1e-12,
             "accepted area {}",
@@ -456,11 +536,15 @@ mod winding_buffer_tests {
         // Reject certificate past inradius: convex_buffer returns None and
         // winding_erosion yields empty (the public buffer path composes both).
         assert!(
-            convex_buffer(&box_poly, -6.0, WalkJoinRule::Arc, q).is_none(),
+            convex_buffer(&box_poly, -6.0, WalkJoinRule::Arc, tolerance).is_none(),
             "over-erosion must reject the certificate"
         );
-        let empty =
-            winding_erosion(std::slice::from_ref(&box_poly), 6.0, WalkJoinRule::Arc, q).unwrap();
+        let empty = winding_erosion(
+            std::slice::from_ref(&box_poly),
+            6.0,
+            WalkJoinRule::Arc,
+            tolerance,
+        );
         assert!(empty.is_empty(), "expected empty, got {empty:?}");
         // Concave L-shape must never take the certificate (not convex).
         let l_shape = Polygon::new(
@@ -476,7 +560,7 @@ mod winding_buffer_tests {
             Vec::new(),
         );
         assert!(
-            convex_buffer(&l_shape, -1.2, WalkJoinRule::Bevel, q).is_none(),
+            convex_buffer(&l_shape, -1.2, WalkJoinRule::Bevel, tolerance).is_none(),
             "concave input must not enter the certificate path"
         );
     }
@@ -502,16 +586,9 @@ mod winding_buffer_tests {
             Vec::new(),
         );
         let parts = std::slice::from_ref(&l_shape);
-        let kept =
-            winding_erosion(parts, 1.2, WalkJoinRule::Bevel, NonZeroU32::new(8).unwrap()).unwrap();
+        let kept = winding_erosion(parts, 1.2, WalkJoinRule::Bevel, None);
         assert!((kept.area() - 0.08).abs() < 1e-12, "{}", kept.area());
-        let gone = winding_erosion(
-            parts,
-            4.0 / 3.0 + 1e-9,
-            WalkJoinRule::Bevel,
-            NonZeroU32::new(8).unwrap(),
-        )
-        .unwrap();
+        let gone = winding_erosion(parts, 4.0 / 3.0 + 1e-9, WalkJoinRule::Bevel, None);
         assert!(gone.is_empty(), "expected empty, got {gone:?}");
     }
 
@@ -528,21 +605,14 @@ mod winding_buffer_tests {
         .unwrap();
         let chains = [&chain];
         let miter = WalkJoinRule::Miter { limit: 5.0 };
-        let mitered = winding_stroke(
-            &chains,
-            0.5,
-            BufferCapStyle::Flat,
-            miter,
-            NonZeroU32::new(8).unwrap(),
-        )
-        .unwrap();
+        let mitered = winding_stroke(&chains, 0.5, BufferCapStyle::Flat, miter, None).unwrap();
         assert!((mitered.area() - 4.0).abs() < 1e-12, "{}", mitered.area());
         let bevelled = winding_stroke(
             &chains,
             0.5,
             BufferCapStyle::Flat,
             WalkJoinRule::Bevel,
-            NonZeroU32::new(8).unwrap(),
+            None,
         )
         .unwrap();
         assert!(
@@ -553,7 +623,7 @@ mod winding_buffer_tests {
     }
 
     /// Puntal and collection routing: a point buffers to the exact
-    /// inscribed circle (arc doctrine), a zero-length chain has the same
+    /// inscribed metric disk, a zero-length chain has the same
     /// sampled disk, negative distances annihilate puntal/lineal input to
     /// the typed empty polygon, and a mixed collection buffers in one
     /// winding pass covering every part.
@@ -562,9 +632,12 @@ mod winding_buffer_tests {
         let disc = Shape::Point(Point::new(1.0, 1.0).unwrap())
             .buffer(2.0)
             .unwrap();
-        // Inscribed 32-gon: area = n/2 * r² * sin(tau/n).
-        let expected = 16.0 * 4.0 * (std::f64::consts::TAU / 32.0).sin();
-        assert!((disc.area() - expected).abs() < 1e-12, "{}", disc.area());
+        let radius = 2.0;
+        let tolerance = radius * (1.0 - (std::f64::consts::PI / 32.0).cos());
+        let upper = std::f64::consts::PI * radius * radius;
+        let lower = std::f64::consts::PI * (radius - tolerance).powi(2);
+        let floor = 128.0 * f64::EPSILON * upper;
+        assert!((lower - floor..=upper + floor).contains(&disc.area()));
 
         let zero_chain = CoordSeq::try_from_points(&[
             Point::new(1.0, 1.0).unwrap(),
@@ -574,7 +647,7 @@ mod winding_buffer_tests {
         let stroked = Shape::LineString(LineSeq::try_new(zero_chain).expect("test line is valid"))
             .buffer(2.0)
             .unwrap();
-        assert!(stroked.equals_exact(&disc, 128.0 * f64::EPSILON, false, false));
+        assert!(stroked.equals(&disc).unwrap());
 
         for shape in [
             Shape::Point(Point::new(0.0, 0.0).unwrap()),
@@ -662,44 +735,60 @@ mod winding_buffer_tests {
     }
 
     #[test]
-    fn grouped_zero_support_uses_one_partition_for_nested_signed_sources() {
-        let bowtie = Polygon::new(
-            ring(&[(0.0, 0.0), (4.0, 4.0), (4.0, 0.0), (0.0, 4.0), (0.0, 0.0)]),
+    fn grouped_zero_support_unions_nested_areas_and_excludes_lines() {
+        let frame = Polygon::new(
+            ring(&[
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+                (0.0, 0.0),
+            ]),
+            vec![ring(&[
+                (3.0, 3.0),
+                (7.0, 3.0),
+                (7.0, 7.0),
+                (3.0, 7.0),
+                (3.0, 3.0),
+            ])],
+        );
+        let overlap = Polygon::new(
+            ring(&[(5.0, 4.0), (9.0, 4.0), (9.0, 6.0), (5.0, 6.0), (5.0, 4.0)]),
             Vec::new(),
         );
-        let collapsed_shell = Polygon::new(
-            ring(&[(6.0, 0.0), (8.0, 0.0), (10.0, 0.0), (6.0, 0.0)]),
-            Vec::new(),
-        );
-        let shell = ring(&[
-            (10.0, 0.0),
-            (14.0, 0.0),
-            (14.0, 4.0),
-            (10.0, 4.0),
-            (10.0, 0.0),
-        ]);
-        let collapsed_hole = Polygon::new(shell, vec![ring(&[
-            (11.0, 2.0),
-            (12.0, 2.0),
-            (13.0, 2.0),
-            (11.0, 2.0),
-        ])]);
-        let nested = Shape::geometry_collection(vec![
-            Shape::Polygon(bowtie),
-            Shape::geometry_collection(vec![
-                Shape::Polygon(collapsed_shell),
-                Shape::Polygon(collapsed_hole),
-            ])
+        let line = Shape::LineString(
+            LineSeq::try_new(
+                CoordSeq::try_from_points(&[
+                    Point::new(12.0, 0.0).unwrap(),
+                    Point::new(14.0, 0.0).unwrap(),
+                ])
+                .unwrap(),
+            )
             .unwrap(),
+        );
+        let nested = Shape::geometry_collection(vec![
+            Shape::Polygon(frame),
+            Shape::geometry_collection(vec![Shape::Polygon(overlap), line.clone()]).unwrap(),
         ])
         .unwrap();
 
         reset_partition_calls();
         let normalized = nested.buffer(0.0).unwrap();
-
         assert_eq!(partition_calls(), 1);
-        approx::assert_relative_eq!(normalized.area(), 20.0, max_relative = 64.0 * f64::EPSILON);
-        assert!(!normalized.is_empty());
+
+        // Frame area 84 plus four square units filled inside its hole.
+        approx::assert_relative_eq!(normalized.area(), 88.0, max_relative = 64.0 * f64::EPSILON);
+        assert!(
+            normalized
+                .covers(&Shape::Point(Point::new(6.0, 5.0).unwrap()))
+                .unwrap()
+        );
+        assert!(
+            !normalized
+                .covers(&Shape::Point(Point::new(4.0, 5.0).unwrap()))
+                .unwrap()
+        );
+        assert!(!normalized.covers(&line).unwrap());
     }
 
     #[test]
@@ -853,12 +942,8 @@ mod winding_buffer_tests {
         );
     }
 
-    /// `buffer(0)` is the d -> 0 limit through the engine: a valid
-    /// polygon is returned as-is (holes included), a self-crossing
-    /// bowtie keeps its positively-wound lobe (NOT empty, the old geo
-    /// answer), and puntal/lineal input annihilates exactly.
     #[test]
-    fn zero_distance_buffer_is_the_winding_limit() {
+    fn zero_distance_buffer_preserves_holes_and_excludes_lines() {
         let holed = Shape::Polygon(Polygon::new(
             ring(&[
                 (0.0, 0.0),
@@ -877,13 +962,6 @@ mod winding_buffer_tests {
         ));
         let same = holed.buffer(0.0).unwrap();
         assert!((same.area() - 96.0).abs() < 1e-12, "{}", same.area());
-
-        let bowtie = Shape::Polygon(Polygon::new(
-            ring(&[(0.0, 0.0), (4.0, 4.0), (4.0, 0.0), (0.0, 4.0), (0.0, 0.0)]),
-            Vec::new(),
-        ));
-        let lobe = bowtie.buffer(0.0).unwrap();
-        assert!((lobe.area() - 4.0).abs() < 1e-12, "{}", lobe.area());
 
         let line = Shape::LineString(
             LineSeq::try_new(

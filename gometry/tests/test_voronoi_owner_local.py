@@ -7,7 +7,7 @@ import pytest
 
 
 @pytest.mark.parametrize(
-    ('hole_count', 'polygon_count', 'output_hole_count'),
+    ('hole_count', 'part_count', 'output_hole_count'),
     [
         (667, 4, 666),
         (1334, 5, 1332),
@@ -15,7 +15,7 @@ import pytest
     ids=['667-tangent-holes', '1334-tangent-holes'],
 )
 def test_noncollinear_tangent_hole_clip_preserves_public_output(
-    hole_count: int, polygon_count: int, output_hole_count: int
+    hole_count: int, part_count: int, output_hole_count: int
 ) -> None:
     holes = []
     for index in range(hole_count):
@@ -25,11 +25,20 @@ def test_noncollinear_tangent_hole_clip_preserves_public_output(
         [(0.0, 0.0), (2000.0, 0.0), (2000.0, 10.0), (0.0, 10.0), (0.0, 0.0)],
         holes=holes,
     )
-    sites = gm.MultiPoint([(500.0, 5.0), (1500.0, 5.0), (1000.0, 7.0)])
+    points = [(500.0, 5.0), (1500.0, 5.0), (1000.0, 7.0)]
+    sites = gm.MultiPoint(points)
 
     cells = sites.voronoi(output='polygons', clip=clip)
 
-    assert len(cells) == polygon_count
-    assert all(cell.is_valid for cell in cells)
-    assert sum(len(cell.interiors) for cell in cells) == output_hole_count
+    parts = []
+    for cell, site in zip(cells, points, strict=True):
+        assert cell.is_valid
+        assert gm.covers(cell, gm.Point(*site))
+        if isinstance(cell, gm.MultiPolygon):
+            parts.extend(cell)
+        else:
+            assert isinstance(cell, gm.Polygon)
+            parts.append(cell)
+    assert len(parts) == part_count
+    assert sum(len(part.interiors) for part in parts) == output_hole_count
     assert sum(cell.area for cell in cells) == pytest.approx(clip.area, abs=1e-9)

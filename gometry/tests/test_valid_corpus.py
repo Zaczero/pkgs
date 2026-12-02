@@ -8,6 +8,7 @@ tiny ones).
 
 from __future__ import annotations
 
+import json
 import pickle
 import struct
 from typing import TYPE_CHECKING
@@ -81,9 +82,9 @@ def _corpus_geometries() -> list[tuple[str, gm.Geometry]]:
         ('point_negzero', gm.Point(-0.0, 0.0)),
         ('point_huge', gm.Point(1e300, -1e300)),
         ('point_tiny', gm.Point(1e-300, -1e-300)),
-        ('point_crs4326', gm.Point(1.0, 2.0, crs=4326)),
-        ('point_crs3857', gm.Point(1000.0, 2000.0, crs=3857)),
-        ('point_epoch', gm.Point(1.0, 2.0, crs=4326, epoch=2010.5)),
+        ('point_crs4326', gm.Point(1.0, 2.0, space=gm.Space(crs=4326))),
+        ('point_crs3857', gm.Point(1000.0, 2000.0, space=gm.Space(crs=3857))),
+        ('point_epoch', gm.Point(1.0, 2.0, space=gm.Space(crs=4326, epoch=2010.5))),
         ('linestring', gm.LineString([(0, 0), (1, 1), (2, 0)])),
         ('linestring_z', gm.from_wkt('LINESTRING Z (0 0 1, 1 1 2)')),
         ('polygon', gm.Polygon(_shell())),
@@ -175,20 +176,20 @@ def _geojson_roundtrip_eligible(g: gm.Geometry) -> bool:
 def _roundtrip_self_output(label: str, g: gm.Geometry) -> None:
     """Every codec that can carry the geometry must accept gometry's own output."""
     # Plain WKT never carries CRS/epoch — compare axes+WKT body only.
-    wkt = g.to_wkt(drop_epoch=True)
+    wkt = g.to_wkt()
     from_wkt = gm.from_wkt(wkt)
     assert from_wkt.to_wkt() == wkt, f'{label}/wkt body'
     assert from_wkt.coordinate_axes == g.coordinate_axes, f'{label}/wkt axes'
 
-    # Plain WKB: shape+axes; CRS only when include_srid embeds an EPSG code.
-    wkb = g.to_wkb(drop_epoch=True)
+    # Plain WKB: shape+axes; CRS only when automatic SRID selection embeds it.
+    wkb = g.to_wkb()
     from_wkb = gm.from_wkb(wkb)
     assert from_wkb.to_wkt() == wkt, f'{label}/wkb body'
     assert from_wkb.coordinate_axes == g.coordinate_axes, f'{label}/wkb axes'
 
     if g.crs is not None:
         try:
-            ewkb = g.to_wkb(include_srid=True, drop_epoch=True)
+            ewkb = g.to_wkb(srid='auto')
         except (gm.GeometryError, gm.CRSError, ValueError):
             # Non-EPSG CRS cannot embed SRID — skip EWKB path.
             ewkb = None
@@ -205,14 +206,24 @@ def _roundtrip_self_output(label: str, g: gm.Geometry) -> None:
     # GeoJSON round-trip case.
     if _geojson_roundtrip_eligible(g):
         try:
-            geojson = g.to_geojson(drop_epoch=True)
+            geojson = g.to_geojson()
         except gm.InvalidGeometryError:
             geojson = None
         if geojson is None:
             return
         gj = gm.from_geojson(geojson)
-        left = g if g.crs is None else g.with_crs(None, overwrite=True)
-        right = gj if gj.crs is None else gj.with_crs(None, overwrite=True)
+        left = (
+            g
+            if g.crs is None
+            else g.with_space(g.space.__replace__(crs=None, epoch=None), overwrite=True)
+        )
+        right = (
+            gj
+            if gj.crs is None
+            else gj.with_space(
+                gj.space.__replace__(crs=None, epoch=None), overwrite=True
+            )
+        )
         assert gm.equals(left, right), f'{label}/geojson'
 
     # Pickle and Arrow must reproduce exactly (including CRS + epoch).
@@ -327,10 +338,10 @@ def test_corpus_malformed_wkt_still_rejected(bad: str) -> None:
 def test_corpus_geoparquet_wkb_and_native_roundtrips(tmp_path: Path) -> None:
     values = gm.GeometryArray(
         [
-            gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
-            gm.LineString([(2.0, 2.0), (3.0, 3.0)], crs=4326),
+            gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326)),
+            gm.LineString([(2.0, 2.0), (3.0, 3.0)], space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     attributes = {'id': [1, 2], 'name': ['a', 'b']}
 
@@ -351,79 +362,151 @@ def test_corpus_geoparquet_wkb_and_native_roundtrips(tmp_path: Path) -> None:
     assert list(native_features.column('name')) == ['a', 'b']
 
 
-def test_corpus_geoparquet_native_plain_list_struct_linestring(tmp_path: Path) -> None:
-    """R09: declared encoding resolves depth without embedded ExtensionType."""
-    from gometry._geoparquet import _native_geoarrow_column
+@pytest.mark.parametrize('model', ['planar', 'spherical'])
+def test_corpus_geoparquet_native_plain_list_struct_linestring(
+    tmp_path: Path, model: str
+) -> None:
+    """Declared native encoding supplies the meaning of plain Arrow storage."""
+    import pyarrow.parquet as pq
 
     coords = pa.StructArray.from_arrays(
-        [
-            pa.array([0.0, 1.0, 2.0, 3.0]),
-            pa.array([0.0, 1.0, 2.0, 3.0]),
-        ],
+        [pa.array([0.0, 1.0, 2.0, 3.0]), pa.array([0.0, 1.0, 2.0, 3.0])],
         names=['x', 'y'],
     )
-    offsets = pa.array([0, 2, 4], type=pa.int32())
-    storage = pa.ListArray.from_arrays(offsets, coords)
-    chunked = pa.chunked_array([storage])
-    # No extension type — plain list<struct<x,y>> with declared linestring encoding.
-    out = _native_geoarrow_column(
-        pa,
-        chunked,
-        encoding='linestring',
-        crs='OGC:CRS84',
-        epoch=None,
-    )
-    arr = gm.from_arrow(out, crs='OGC:CRS84')
-    assert list(arr.geometry_type) == ['LineString', 'LineString']
-    assert arr.to_wkt() == [
+    storage = pa.ListArray.from_arrays(pa.array([0, 2, 4], type=pa.int32()), coords)
+    column = {'encoding': 'linestring', 'geometry_types': ['LineString']}
+    if model == 'spherical':
+        column['edges'] = 'spherical'
+    metadata = {
+        'version': '1.1.0',
+        'primary_column': 'geometry',
+        'columns': {'geometry': column},
+    }
+    table = pa.table({'geometry': storage, 'id': [31, 47]}).replace_schema_metadata({
+        b'geo': json.dumps(metadata).encode()
+    })
+    path = tmp_path / f'plain-{model}.parquet'
+    pq.write_table(table, path)
+    restored = gm.from_geoparquet(path)
+    assert restored.geometries.to_wkt() == [
         'LINESTRING (0 0, 1 1)',
         'LINESTRING (2 2, 3 3)',
     ]
+    assert restored.geometries.space == gm.Space(crs='OGC:CRS84', model=model)
+    assert list(restored.column('id')) == [31, 47]
 
-
-def test_corpus_geoparquet_extension_disagreement_still_rejected() -> None:
-    """D10: embedded extension that disagrees with declared encoding is rejected."""
-    from gometry._arrow import GEOARROW_POINT, _extension_type_from_storage
-    from gometry._geoparquet import _native_geoarrow_column
-
-    storage = pa.StructArray.from_arrays(
-        [pa.array([1.0]), pa.array([2.0])],
-        names=['x', 'y'],
-    )
-    ext_type = _extension_type_from_storage(
-        pa, GEOARROW_POINT, storage.type, None, None
-    )
-    ext = pa.ExtensionArray.from_storage(ext_type, storage)
-    chunked = pa.chunked_array([ext])
-    with pytest.raises(gm.GeometryError, match=r'conflicts with.*extension|encoding'):
-        _native_geoarrow_column(
-            pa,
-            chunked,
-            encoding='linestring',
-            crs=None,
-            epoch=None,
+    if model == 'spherical':
+        # An explicit null is unknown, not GeoParquet's omitted-CRS default.
+        column['crs'] = None
+        invalid = tmp_path / 'unknown-spherical.parquet'
+        pq.write_table(
+            table.replace_schema_metadata({b'geo': json.dumps(metadata).encode()}),
+            invalid,
         )
+        with pytest.raises(gm.ParseError):
+            gm.from_geoparquet(invalid)
 
 
-def test_corpus_geoparquet_antimeridian_bbox_absent_crs() -> None:
-    """R10: west>east bbox is legal under default CRS84."""
-    from gometry._geoparquet import _validate_column_metadata
+def test_corpus_geoparquet_extension_disagreement_still_rejected(
+    tmp_path: Path,
+) -> None:
+    """A multipoint extension cannot masquerade as a same-depth linestring."""
+    import pyarrow.parquet as pq
 
-    meta, encoding, crs, _ = _validate_column_metadata(
-        {
-            'columns': {
-                'geometry': {
-                    'encoding': 'WKB',
-                    'geometry_types': [],
-                    'bbox': [177.0, -20.0, -178.0, -16.0],
-                }
+    coords = pa.StructArray.from_arrays(
+        [pa.array([1.0, 3.0]), pa.array([2.0, 4.0])], names=['x', 'y']
+    )
+    storage = pa.ListArray.from_arrays(pa.array([0, 2], type=pa.int32()), coords)
+    metadata = {
+        'version': '1.1.0',
+        'primary_column': 'geometry',
+        'columns': {
+            'geometry': {'encoding': 'linestring', 'geometry_types': ['LineString']}
+        },
+    }
+    field = pa.field(
+        'geometry',
+        storage.type,
+        metadata={b'ARROW:extension:name': b'geoarrow.multipoint'},
+    )
+    table = pa.Table.from_arrays(
+        [storage],
+        schema=pa.schema([field], metadata={b'geo': json.dumps(metadata).encode()}),
+    )
+    matching = pa.field(
+        'geometry',
+        storage.type,
+        metadata={b'ARROW:extension:name': b'geoarrow.linestring'},
+    )
+    valid = tmp_path / 'matching.parquet'
+    pq.write_table(
+        table.cast(pa.schema([matching], metadata=table.schema.metadata)), valid
+    )
+    assert gm.from_geoparquet(valid).geometries.to_wkt() == ['LINESTRING (1 2, 3 4)']
+    path = tmp_path / 'disagreement.parquet'
+    pq.write_table(table, path)
+    with pytest.raises(gm.GeometryError, match=r'conflicts with.*extension|encoding'):
+        gm.from_geoparquet(path)
+
+
+def test_corpus_geoparquet_antimeridian_bbox_absent_crs(tmp_path: Path) -> None:
+    """A wrapped CRS84 metadata bbox does not imply spherical edges."""
+    import pyarrow.parquet as pq
+
+    points = [gm.Point(179.5, -18), gm.Point(-179.5, -18), gm.Point(177.25, -18)]
+    metadata = {
+        'version': '1.1.0',
+        'primary_column': 'geometry',
+        'columns': {
+            'geometry': {
+                'encoding': 'WKB',
+                'geometry_types': ['Point'],
+                'bbox': [177.0, -20.0, -178.0, -16.0],
             }
         },
-        'geometry',
+    }
+    table = pa.table({
+        'geometry': pa.array([point.to_wkb() for point in points], type=pa.binary()),
+        'id': [61, 67, 71],
+    }).replace_schema_metadata({b'geo': json.dumps(metadata).encode()})
+    path = tmp_path / 'wrapped.parquet'
+    pq.write_table(table, path, row_group_size=1)
+    restored = gm.from_geoparquet(path)
+    assert restored.geometries.space == gm.Space(crs='OGC:CRS84', model='planar')
+    assert restored.geometries.to_wkt() == [
+        'POINT (179.5 -18)',
+        'POINT (-179.5 -18)',
+        'POINT (177.25 -18)',
+    ]
+    selected = gm.from_geoparquet(path, bbox=(179.0, -19.0, 180.0, -17.0))
+    assert list(selected.column('id')) == [61]
+    assert selected.geometries.to_wkt() == ['POINT (179.5 -18)']
+    with pytest.raises(gm.InvalidGeometryError):
+        gm.from_geoparquet(path, bbox=(179.0, -19.0, -179.0, -17.0))
+
+    # Periodic query semantics come from the explicitly spherical model,
+    # not from the geographic CRS or the wrapped metadata bbox alone.
+    metadata['columns']['geometry']['edges'] = 'spherical'
+    spherical = tmp_path / 'wrapped-spherical.parquet'
+    pq.write_table(
+        table.replace_schema_metadata({b'geo': json.dumps(metadata).encode()}),
+        spherical,
+        row_group_size=1,
     )
-    assert encoding == 'WKB'
-    assert meta['bbox'] == [177.0, -20.0, -178.0, -16.0]
-    assert crs == 'OGC:CRS84'
+    selected = gm.from_geoparquet(spherical, bbox=(179.0, -19.0, -179.0, -17.0))
+    assert selected.geometries.space == gm.Space(crs='OGC:CRS84', model='spherical')
+    assert list(selected.column('id')) == [61, 67]
+    assert selected.geometries.to_wkt() == ['POINT (179.5 -18)', 'POINT (-179.5 -18)']
+
+    metadata['columns']['geometry'].pop('edges')
+    metadata['columns']['geometry']['crs'] = None
+    unknown = tmp_path / 'wrapped-unknown.parquet'
+    pq.write_table(
+        table.replace_schema_metadata({b'geo': json.dumps(metadata).encode()}), unknown
+    )
+    unknown_features = gm.from_geoparquet(unknown)
+    assert unknown_features.geometries.space == gm.Space(crs=None, model='planar')
+    assert unknown_features.geometries.to_wkt() == restored.geometries.to_wkt()
 
 
 # ---------------------------------------------------------------------------

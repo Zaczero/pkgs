@@ -38,7 +38,11 @@ mod wide;
 
 use build::{LineSegments, OrdinateSegment};
 pub(crate) use locate::locate_planar_route;
-pub(crate) use metric::{InterpolationProvenance, PlanarMetric, SegmentMetric};
+pub(crate) use metric::{
+    InterpolationProvenance, LiteralSegmentMetric, PlanarMetric, RetainedSegmentMetric,
+    SegmentMetric, SphericalSegmentMetric,
+};
+pub(super) use route::literal_route_witness;
 
 /// Cache slot for a built (or unbuildable) [`LineIndex`].
 ///
@@ -61,7 +65,9 @@ impl LineIndexSlot {
             Err(error) => match error.kind() {
                 ErrorKind::Geometry(GeometryErrorKind::EmptyLinework) => Ok(Self::Empty),
                 ErrorKind::Geometry(GeometryErrorKind::LineStringRequired) => Ok(Self::NotLineal),
-                ErrorKind::Resource(_) => Err(error),
+                ErrorKind::Resource(_)
+                | ErrorKind::SelectionPolicyChanged
+                | ErrorKind::IntegrationIncomplete { .. } => Err(error),
                 ErrorKind::Geometry(_)
                 | ErrorKind::Crs(_)
                 | ErrorKind::Io(_)
@@ -91,6 +97,8 @@ pub(crate) struct LineIndex<S = Box<[OrdinateSegment]>> {
     /// `mul_add(length, fraction, offset)` and every interpolation walk read
     /// them back instead of re-measuring.
     prefix: Box<[f64]>,
+    /// Segment ordinals ending each nonfinal source component.
+    component_ends: Box<[usize]>,
     wide: Option<Box<wide::WidePrefix>>,
     /// Stored separately: deriving it added 0.17–2.08% instructions in measured paths.
     total: f64,
@@ -114,6 +122,7 @@ impl<S: LineSegments> HeapSize for LineIndex<S> {
         self.segments
             .heap_bytes()
             .saturating_add(self.prefix.heap_bytes())
+            .saturating_add(self.component_ends.heap_bytes())
             .saturating_add(self.wide.as_ref().map_or(0, |wide| {
                 size_of::<wide::WidePrefix>().saturating_add(wide.heap_bytes())
             }))

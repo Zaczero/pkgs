@@ -26,12 +26,10 @@ fn reject_fabricated_pole_ordinates<'a>(
         return Ok(());
     }
     let fabricated_pole_vertex = polygons.any(|polygon| {
-        std::iter::once(polygon.shell.coords())
-            .chain(polygon.holes.iter().map(Ring::coords))
-            .any(|ring| {
-                ring.iter_coords()
-                    .any(|coord| coord.y == 90.0 || coord.y == -90.0)
-            })
+        polygon.rings().map(Ring::coords).any(|ring| {
+            ring.iter_coords()
+                .any(|coord| coord.y == 90.0 || coord.y == -90.0)
+        })
     });
     if fabricated_pole_vertex {
         Err(GeometryErrorKind::AntimeridianPoleOrdinates.into())
@@ -315,9 +313,8 @@ fn append_polygon_edge_uses(
     lineage: &super::super::lineage::LineagePolygon,
     output: &mut Vec<super::super::lineage::EdgeUseId>,
 ) {
-    output.extend(lineage.shell.edges.iter().copied());
-    for hole in &lineage.holes {
-        output.extend(hole.edges.iter().copied());
+    for ring in &lineage.rings {
+        output.extend(ring.edges.iter().copied());
     }
 }
 
@@ -360,36 +357,22 @@ fn overlay_ring_lineage<M: ChartMetric>(
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
     catalog: &mut super::super::lineage::LineageCatalog,
 ) -> Result<(Ring, super::super::lineage::LineageSequence)> {
-    let vertices = part.vertices.get(ring_index).ok_or_else(|| {
-        GeometryErrorKind::Invalid("overlay polygon has no source-node ring".into())
-    })?;
     let edge_sources = part.edge_sources.get(ring_index).ok_or_else(|| {
         GeometryErrorKind::Invalid("overlay polygon has no source-edge ring".into())
     })?;
-    if vertices.len() != edge_sources.len() {
+    let coordinates = part
+        .polygon
+        .rings()
+        .nth(ring_index)
+        .ok_or_else(|| GeometryErrorKind::Invalid("overlay polygon source ring is unknown".into()))?
+        .coords();
+    let vertex_count = coordinates
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| GeometryErrorKind::Invalid("overlay polygon source ring is empty".into()))?;
+    if vertex_count != edge_sources.len() {
         return Err(GeometryErrorKind::Invalid(
-            "overlay polygon source nodes and edges disagree".into(),
-        )
-        .into());
-    }
-    let coordinates = if ring_index == 0 {
-        part.polygon.shell.coords()
-    } else {
-        let hole_index = ring_index
-            .checked_sub(1)
-            .ok_or(ResourceError::SizeOverflow)?;
-        part.polygon
-            .holes
-            .get(hole_index)
-            .ok_or_else(|| {
-                GeometryErrorKind::Invalid("overlay polygon source hole is unknown".into())
-            })?
-            .coords()
-    };
-    let vertex_count = vertices.len();
-    if coordinates.len() != vertex_count.saturating_add(1) {
-        return Err(GeometryErrorKind::Invalid(
-            "overlay polygon source-node count does not match its ring".into(),
+            "overlay polygon source-edge count does not match its ring".into(),
         )
         .into());
     }
@@ -416,7 +399,7 @@ fn overlay_ring_lineage<M: ChartMetric>(
                         "overlay edge use references an unknown split edge".into(),
                     )
                 })?,
-                source.end_parameter.try_clone_with_work(&mut Unmetered)?,
+                source.end_parameter.as_ref(),
             ));
         }
         for source in edge_sources
@@ -429,13 +412,10 @@ fn overlay_ring_lineage<M: ChartMetric>(
                         "overlay edge use references an unknown split edge".into(),
                     )
                 })?,
-                source.start_parameter.try_clone_with_work(&mut Unmetered)?,
+                source.start_parameter.as_ref(),
             ));
         }
-        let events = vec![catalog.event_from_edge_parameters(
-            member,
-            uses.iter().map(|(edge, parameter)| (*edge, parameter)),
-        )?];
+        let events = vec![catalog.event_from_edge_samples(member, uses.into_iter())?];
         let ordinates = catalog.resolve_vertex_ordinates(&events, axes, metric_access)?;
         let z = if axes.has_z() {
             ordinates.z.value()
@@ -478,8 +458,8 @@ fn overlay_ring_lineage<M: ChartMetric>(
                         "overlay edge use references an unknown split edge".into(),
                     )
                 })?,
-                source.start_parameter.try_clone_with_work(&mut Unmetered)?,
-                source.end_parameter.try_clone_with_work(&mut Unmetered)?,
+                source.start_parameter.as_ref(),
+                source.end_parameter.as_ref(),
             ));
         }
         let next = if index
@@ -500,11 +480,7 @@ fn overlay_ring_lineage<M: ChartMetric>(
         } else {
             None
         };
-        lineage_edges.push(catalog.compose_edge_uses(
-            member,
-            sources.iter().map(|(edge, start, end)| (*edge, start, end)),
-            restriction,
-        )?);
+        lineage_edges.push(catalog.compose_sampled_edge_uses(member, sources, restriction)?);
     }
     Ok((output_ring, super::super::lineage::LineageSequence {
         member,
@@ -524,9 +500,10 @@ fn overlay_parts_shape<M: ChartMetric>(
     let mut polygons = Vec::with_capacity(parts.len());
     let mut lineages = Vec::with_capacity(parts.len());
     for part in parts {
-        let mut rings = Vec::with_capacity(part.vertices.len());
-        for index in 0..part.vertices.len() {
-            rings.push(overlay_ring_lineage(
+        let mut rings = Vec::with_capacity(part.polygon.rings().len());
+        let mut index = 0_usize;
+        let polygon = part.polygon.try_map_stored_rings(|_, _| {
+            let (ring, lineage) = overlay_ring_lineage(
                 &part,
                 index,
                 axes,
@@ -534,23 +511,13 @@ fn overlay_parts_shape<M: ChartMetric>(
                 member,
                 metric_access,
                 catalog,
-            )?);
-        }
-        let mut rings = rings.into_iter();
-        let (shell, shell_lineage) = rings
-            .next()
-            .ok_or_else(|| GeometryErrorKind::Invalid("overlay polygon has no shell".into()))?;
-        let mut holes = Vec::new();
-        let mut hole_lineages = Vec::new();
-        for (hole, lineage) in rings {
-            holes.push(hole);
-            hole_lineages.push(lineage);
-        }
-        polygons.push(Polygon::new(shell, holes));
-        lineages.push(Some(super::super::lineage::LineagePolygon {
-            shell: shell_lineage,
-            holes: hole_lineages,
-        }));
+            )?;
+            index = index.wrapping_add(1);
+            rings.push(lineage);
+            Ok::<_, crate::error::Error>((ring, false))
+        })?;
+        polygons.push(polygon);
+        lineages.push(Some(super::super::lineage::LineagePolygon { rings }));
     }
     match polygons.len() {
         0 => Ok((
@@ -621,7 +588,7 @@ fn overlay_hole_difference<M: ChartMetric>(
             || {
                 crate::geometry::overlay_all(
                     operands,
-                    TopologyDomain::Geographic(frame),
+                    TopologyDomain::Chart(frame),
                     crate::geometry::OverlayOp::Difference,
                     Strictness::Strict,
                 )
@@ -629,7 +596,7 @@ fn overlay_hole_difference<M: ChartMetric>(
             |metric_access| {
                 crate::geometry::overlay_all_with_metric(
                     operands,
-                    TopologyDomain::Geographic(frame),
+                    TopologyDomain::Chart(frame),
                     crate::geometry::OverlayOp::Difference,
                     Strictness::Strict,
                     metric_access,
@@ -655,22 +622,37 @@ fn split_polygon_core<M: ChartMetric>(
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
     mut catalog: Option<&mut super::super::lineage::LineageCatalog>,
 ) -> Result<Vec<(Polygon, Option<super::super::lineage::LineagePolygon>)>> {
-    let preferred = match preferred {
-        PoleClosure::Auto => pole_closure_for_ring(&polygon.shell),
-        closure @ PoleClosure::Chart(_) => closure,
-    };
-    if source_lineage.is_some_and(|lineage| lineage.holes.len() != polygon.holes.len()) {
+    if source_lineage.is_some_and(|lineage| lineage.rings.len() != polygon.rings().len()) {
         return Err(GeometryErrorKind::Invalid(
-            "antimeridian polygon holes and lineage disagree".into(),
+            "antimeridian polygon rings and lineage disagree".into(),
         )
         .into());
     }
+    if polygon.is_full() {
+        return Ok(vec![(polygon.clone(), source_lineage.cloned())]);
+    }
+    let stored_shell = polygon
+        .shell()
+        .expect("a non-Full polygon has a stored shell");
+    let source_shell = source_lineage.map(|lineage| {
+        lineage
+            .shell()
+            .expect("the admitted non-Full polygon retains shell lineage")
+    });
+    let preferred = match preferred {
+        PoleClosure::Auto => pole_closure_for_ring(stored_shell),
+        closure @ PoleClosure::Chart(_) => closure,
+    };
     let mut crossing_holes = Vec::new();
     let mut stationary_holes = Vec::new();
-    for (index, hole) in polygon.holes.iter().enumerate() {
+    for (index, hole) in polygon.holes().enumerate() {
         let points = collect_points(hole.coords());
-        let hole_lineage = source_lineage.and_then(|lineage| lineage.holes.get(index));
-        match split_ring_at_seam_with_metric(&points, GeographicFrame::crs84(), metric_access)? {
+        let hole_lineage = source_lineage.and_then(|lineage| lineage.holes().get(index));
+        match split_ring_at_seam_with_coordinates(
+            hole.coords(),
+            GeographicFrame::crs84(),
+            metric_access,
+        )? {
             SeamRing::Whole(spelled) if !ring_follows_seam(&points) => {
                 let lineage = match hole_lineage {
                     Some(lineage) => Some(seam_piece_lineage(
@@ -697,20 +679,20 @@ fn split_polygon_core<M: ChartMetric>(
     }
 
     if !crossing_holes.is_empty() {
-        let axes = polygon.shell.coords().axes();
+        let axes = polygon.axes();
         let (holes, hole_lineages): (Vec<_>, Vec<_>) = stationary_holes.into_iter().unzip();
-        let shell_only = Polygon::new(polygon.shell.clone(), holes);
-        let shell_only_lineage = if let Some(source_lineage) = source_lineage {
+        let shell_only = Polygon::new(stored_shell.clone(), holes);
+        let shell_only_lineage = if source_lineage.is_some() {
             let holes = hole_lineages
                 .into_iter()
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| {
                     GeometryErrorKind::Invalid("captured stationary hole has no lineage".into())
                 })?;
-            Some(super::super::lineage::LineagePolygon {
-                shell: source_lineage.shell.clone(),
+            Some(super::super::lineage::LineagePolygon::new(
+                source_shell.expect("captured shell lineage exists").clone(),
                 holes,
-            })
+            ))
         } else {
             None
         };
@@ -728,10 +710,10 @@ fn split_polygon_core<M: ChartMetric>(
         for (hole, hole_sequence) in crossing_holes {
             let hole_polygon = Polygon::new(hole.clone(), Vec::new());
             let hole_lineage = match (hole_sequence, source_lineage) {
-                (Some(shell), Some(_)) => Some(super::super::lineage::LineagePolygon {
+                (Some(shell), Some(_)) => Some(super::super::lineage::LineagePolygon::new(
                     shell,
-                    holes: Vec::new(),
-                }),
+                    Vec::new(),
+                )),
                 (None, None) => None,
                 _ => {
                     return Err(GeometryErrorKind::Invalid(
@@ -762,7 +744,7 @@ fn split_polygon_core<M: ChartMetric>(
             if use_quotient {
                 overlay_mode = HoleOverlayMode::Quotient;
             }
-            if let Some(source_lineage) = source_lineage {
+            if source_lineage.is_some() {
                 let mut source_edges = Vec::new();
                 append_shape_edge_uses(
                     result_lineage.as_ref().ok_or_else(|| {
@@ -784,7 +766,7 @@ fn split_polygon_core<M: ChartMetric>(
                 let (shape, lineage) = overlay_parts_shape(
                     parts,
                     axes,
-                    source_lineage.shell.member,
+                    source_shell.expect("captured shell lineage exists").member,
                     &source_edges,
                     metric_access,
                     catalog.as_deref_mut().ok_or_else(|| {
@@ -821,7 +803,7 @@ fn split_polygon_core<M: ChartMetric>(
             charted.extend(split_polygon_core(
                 &polygon,
                 lineage.as_ref(),
-                pole_closure_for_ring(&polygon.shell),
+                PoleClosure::Auto,
                 HoleOverlayMode::Chart,
                 metric_access,
                 catalog.as_deref_mut(),
@@ -830,13 +812,16 @@ fn split_polygon_core<M: ChartMetric>(
         return Ok(charted);
     }
 
-    let shell_points = collect_points(polygon.shell.coords());
-    match split_ring_at_seam_with_metric(&shell_points, GeographicFrame::crs84(), metric_access)? {
+    match split_ring_at_seam_with_coordinates(
+        stored_shell.coords(),
+        GeographicFrame::crs84(),
+        metric_access,
+    )? {
         SeamRing::Whole(shell) => {
             let shell_lineage = match source_lineage {
-                Some(source_lineage) => Some(seam_piece_lineage(
+                Some(_) => Some(seam_piece_lineage(
                     &shell,
-                    &source_lineage.shell,
+                    source_shell.expect("captured shell lineage exists"),
                     true,
                     catalog.as_deref_mut().ok_or_else(|| {
                         GeometryErrorKind::Invalid(
@@ -857,12 +842,9 @@ fn split_polygon_core<M: ChartMetric>(
             }
             let polygon = Polygon::new(shell, holes);
             let lineage = match (source_lineage, shell_lineage) {
-                (Some(_), Some(shell)) if hole_lineages.len() == polygon.holes.len() => {
-                    Some(super::super::lineage::LineagePolygon {
-                        shell,
-                        holes: hole_lineages,
-                    })
-                },
+                (Some(_), Some(shell)) if hole_lineages.len() == polygon.holes().len() => Some(
+                    super::super::lineage::LineagePolygon::new(shell, hole_lineages),
+                ),
                 (None, None) => None,
                 _ => {
                     return Err(GeometryErrorKind::Invalid(
@@ -877,9 +859,9 @@ fn split_polygon_core<M: ChartMetric>(
             let mut segments = Vec::with_capacity(pieces.len());
             for piece in pieces {
                 let lineage = match source_lineage {
-                    Some(source_lineage) => Some(seam_piece_lineage(
+                    Some(_) => Some(seam_piece_lineage(
                         &piece,
-                        &source_lineage.shell,
+                        source_shell.expect("captured shell lineage exists"),
                         true,
                         catalog.as_deref_mut().ok_or_else(|| {
                             GeometryErrorKind::Invalid(
@@ -991,11 +973,8 @@ fn shape_has_longitude_turn_in_frame(shape: &Shape, frame: GeographicFrame) -> R
     }
 
     fn polygon_has_longitude_turn(polygon: &Polygon, frame: GeographicFrame) -> Result<bool> {
-        if ring_has_longitude_turn(&polygon.shell, frame)? {
-            return Ok(true);
-        }
-        for hole in polygon.holes.iter() {
-            if ring_has_longitude_turn(hole, frame)? {
+        for ring in polygon.rings() {
+            if ring_has_longitude_turn(ring, frame)? {
                 return Ok(true);
             }
         }
@@ -1025,6 +1004,9 @@ fn shape_has_longitude_turn_in_frame(shape: &Shape, frame: GeographicFrame) -> R
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
         | Shape::Empty(..) => Ok(false),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }
 

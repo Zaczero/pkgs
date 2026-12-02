@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::storage::areal::PolygonRegions;
 use crate::geometry::storage::packed_columns::{PackedColumnOutput, map_selected_points};
 use crate::geometry::storage::{RowSelectionRef, ShapeRow, validity as missing};
 use crate::geometry::{CoordWindow, GeometryKind, LineSeq, MColumn, SharedSlice};
@@ -45,6 +46,7 @@ fn prior_storage_heap_bytes(layout: &GeometryArrayStorage) -> usize {
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map,
         }) => {
             let map = row_map.as_deref();
@@ -73,6 +75,7 @@ fn prior_storage_heap_bytes(layout: &GeometryArrayStorage) -> usize {
                 .saturating_add(
                     polygon_offsets.logical_heap_bytes_for_count(rows.saturating_add(1)),
                 )
+                .saturating_add(regions.logical_heap_bytes(rows, ring_count))
                 .saturating_add(row_map.heap_bytes())
         },
     })
@@ -151,6 +154,7 @@ fn prior_range_heap_bytes(array: &PyGeometryArray, rows: std::ops::Range<usize>)
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map,
         }) => {
             let map = row_map.as_deref();
@@ -180,6 +184,7 @@ fn prior_range_heap_bytes(array: &PyGeometryArray, rows: std::ops::Range<usize>)
                 .saturating_add(
                     polygon_offsets.logical_heap_bytes_for_count(rows.len().saturating_add(1)),
                 )
+                .saturating_add(regions.logical_heap_bytes(rows.len(), ring_count))
                 .saturating_add(prior_selected_row_map_heap_bytes(map, rows))
         },
     })
@@ -195,7 +200,7 @@ fn measured_lines() -> PyGeometryArray {
         )
         .unwrap(),
         CsrOffsetColumn::try_new(vec![0, 2, 2, 5, 8, 9], 9).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap()
 }
@@ -211,7 +216,8 @@ fn measured_polygons() -> PyGeometryArray {
         .unwrap(),
         CsrOffsetColumn::<RingLevel>::try_new(vec![0, 4, 8, 13, 17, 17], 17).unwrap(),
         CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1, 1, 3, 5], 5).unwrap(),
-        Frame::None,
+        PolygonRegions::Planar,
+        Space::default(),
     )
     .unwrap()
 }
@@ -225,7 +231,7 @@ fn measured_points() -> PyGeometryArray {
             Some((0..5).map(|row| f64::from(row) * 4.0).collect()),
         )
         .unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap()
 }

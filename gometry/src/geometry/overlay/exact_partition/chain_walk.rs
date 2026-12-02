@@ -1,14 +1,4 @@
-use super::{ExactSpan, GeometryErrorKind, IndexedTopology, NodeId, Range, Result};
-
-pub(super) fn node_source_range(records: &[(NodeId, u32)], node: NodeId) -> Range<usize> {
-    let start = records.partition_point(|(record_node, _)| record_node.0 < node.0);
-    let count = records
-        .iter()
-        .skip(start)
-        .take_while(|(record_node, _)| record_node.0 == node.0)
-        .count();
-    start..start.wrapping_add(count)
-}
+use super::{ExactSpan, GeometryErrorKind, IndexedTopology, NodeId, Result};
 
 #[expect(
     clippy::indexing_slicing,
@@ -20,8 +10,7 @@ pub(super) fn next_incident_span(
     node: NodeId,
     incoming: u32,
 ) -> Option<u32> {
-    let range =
-        topology.starts[node.0 as usize] as usize..topology.starts[node.0 as usize + 1] as usize;
+    let range = topology.node_slots(node.0 as usize);
     edge_of_slot[range]
         .iter()
         .copied()

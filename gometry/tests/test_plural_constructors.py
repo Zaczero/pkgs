@@ -46,11 +46,16 @@ def test_points_accept_coordinate_rows_and_ndarrays() -> None:
 
 
 def test_points_accept_point_rows_and_reconcile_frames() -> None:
-    framed = gm.points([gm.Point(1, 2, crs=4326), gm.Point(3, 4, crs=4326)])
+    framed = gm.points([
+        gm.Point(1, 2, space=gm.Space(crs=4326, model='chart', epoch=2020)),
+        gm.Point(3, 4, space=gm.Space(crs=4326, model='chart', epoch=2020)),
+    ])
     assert framed.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
-    assert framed.crs == gm.CRS('EPSG:4326')
-    with pytest.raises(gm.CRSMismatchError, match='one shared CRS'):
-        gm.points([gm.Point(1, 2, crs=4326), gm.Point(3, 4)])
+    expected_space = gm.Space(crs='EPSG:4326', model='chart', epoch=2020)
+    assert framed.space == expected_space
+    assert all(point.space == expected_space for point in framed)
+    with pytest.raises(gm.CRSMismatchError):
+        gm.points([gm.Point(1, 2, space=gm.Space(crs=4326)), gm.Point(3, 4)])
 
 
 def test_points_ordinate_columns_do_not_override_embedded_values() -> None:
@@ -62,8 +67,8 @@ def test_points_ordinate_columns_do_not_override_embedded_values() -> None:
 def test_points_param_names_match_point() -> None:
     point_params = set(inspect.signature(gm.Point).parameters) - {'self'}
     points_params = set(inspect.signature(gm.points).parameters) - {'self'}
-    assert {'x', 'y', 'z', 'm', 'crs', 'epoch'} <= point_params
-    assert {'x', 'y', 'z', 'm', 'crs', 'epoch'} <= points_params
+    assert {'x', 'y', 'z', 'm', 'space'} <= point_params
+    assert {'x', 'y', 'z', 'm', 'space'} <= points_params
 
 
 def test_boxes_columnar_broadcast() -> None:
@@ -85,7 +90,7 @@ def test_boxes_param_names_match_box() -> None:
 
 def test_line_strings_round_trip() -> None:
     data = [[(0, 0), (1, 1)], [(2, 2), (3, 3)]]
-    lines = gm.line_strings(data, crs=4326)
+    lines = gm.line_strings(data, space=gm.Space(crs=4326))
     assert len(lines) == 2
     assert (lines[0]).to_wkt() == 'LINESTRING (0 0, 1 1)'
     assert (lines[1]).to_wkt() == 'LINESTRING (2 2, 3 3)'
@@ -168,9 +173,9 @@ def test_multipoint_preserves_xyzm_columns_and_typed_empty_members() -> None:
 
 def test_polygons_round_trip() -> None:
     shell = [(0, 0), (1, 0), (1, 1), (0, 1)]
-    polys = gm.polygons([shell], crs=4326)
+    polys = gm.polygons([shell], space=gm.Space(crs=4326))
     assert len(polys) == 1
-    assert gm.equals(polys[0], gm.Polygon(shell, crs=4326))
+    assert gm.equals(polys[0], gm.Polygon(shell, space=gm.Space(crs=4326)))
 
 
 def test_polygons_one_shot_iterator_keeps_shell_and_hole() -> None:
@@ -192,7 +197,7 @@ def test_polygons_one_shot_iterator_keeps_shell_and_hole() -> None:
     [
         pytest.param(
             np.array([(0, 0), (1, 0)], dtype=np.float64),
-            'polygon rings require at least three coordinates, got 2',
+            'polygon rings require at least three coordinates, or four including the closing coordinate; got 2',
             id='too-short-at-row-three',
         ),
         pytest.param(
@@ -265,18 +270,22 @@ def test_multipolygon_one_shot_iterator_keeps_shell_and_hole() -> None:
 
 def test_multi_points_round_trip() -> None:
     data = [[(0, 0), (1, 1)], [(2, 2)]]
-    multipoints = gm.multi_points(data, crs=4326)
+    multipoints = gm.multi_points(data, space=gm.Space(crs=4326))
     assert len(multipoints) == 2
-    assert gm.equals(multipoints[0], gm.MultiPoint(data[0], crs=4326))
-    assert gm.equals(multipoints[1], gm.MultiPoint(data[1], crs=4326))
+    assert gm.equals(multipoints[0], gm.MultiPoint(data[0], space=gm.Space(crs=4326)))
+    assert gm.equals(multipoints[1], gm.MultiPoint(data[1], space=gm.Space(crs=4326)))
 
 
 def test_multi_line_strings_round_trip() -> None:
     data = [[[(0, 0), (1, 1)]], [[(2, 2), (3, 3)], [(4, 4), (5, 5)]]]
-    multilines = gm.multi_line_strings(data, crs=4326)
+    multilines = gm.multi_line_strings(data, space=gm.Space(crs=4326))
     assert len(multilines) == 2
-    assert gm.equals(multilines[0], gm.MultiLineString(data[0], crs=4326))
-    assert gm.equals(multilines[1], gm.MultiLineString(data[1], crs=4326))
+    assert gm.equals(
+        multilines[0], gm.MultiLineString(data[0], space=gm.Space(crs=4326))
+    )
+    assert gm.equals(
+        multilines[1], gm.MultiLineString(data[1], space=gm.Space(crs=4326))
+    )
 
 
 def test_nested_numpy_arrays_keep_multiline_and_multipolygon_rows() -> None:
@@ -443,49 +452,53 @@ def test_object_outer_arrays_capture_numeric_multiline_and_multipolygon_rows() -
 def test_multi_polygons_round_trip() -> None:
     left = [[(0, 0), (1, 0), (1, 1)]]
     right = [[(2, 2), (3, 2), (3, 3)]]
-    multipolys = gm.multi_polygons([[left, right]], crs=4326)
+    multipolys = gm.multi_polygons([[left, right]], space=gm.Space(crs=4326))
     assert len(multipolys) == 1
-    assert gm.equals(multipolys[0], gm.MultiPolygon([left, right], crs=4326))
+    assert gm.equals(
+        multipolys[0], gm.MultiPolygon([left, right], space=gm.Space(crs=4326))
+    )
 
 
 def test_line_strings_accepts_existing_line_rows() -> None:
-    line = gm.LineString([(0, 0), (1, 1)], crs=4326)
+    line = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
     assert gm.line_strings([line]).crs == gm.CRS('EPSG:4326')
 
 
 def test_polygons_accepts_existing_polygon_rows() -> None:
-    polygon = gm.Polygon([(0, 0), (2, 0), (0, 2)], crs=4326)
+    polygon = gm.Polygon([(0, 0), (2, 0), (0, 2)], space=gm.Space(crs=4326))
     assert gm.polygons([polygon]).crs == gm.CRS('EPSG:4326')
 
 
 def test_multi_points_accepts_multipoint_rows() -> None:
-    multipoint = gm.MultiPoint([gm.Point(0, 0, crs=4326)])
+    multipoint = gm.MultiPoint([gm.Point(0, 0, space=gm.Space(crs=4326))])
     assert gm.multi_points([multipoint]).crs == gm.CRS('EPSG:4326')
 
 
 def test_multi_points_accepts_point_members_in_rows() -> None:
-    assert gm.multi_points([[gm.Point(1, 2, crs=4326)]]).crs == gm.CRS('EPSG:4326')
+    assert gm.multi_points([[gm.Point(1, 2, space=gm.Space(crs=4326))]]).crs == gm.CRS(
+        'EPSG:4326'
+    )
 
 
 def test_multi_line_strings_accepts_multiline_rows() -> None:
-    line = gm.LineString([(0, 0), (1, 1)], crs=4326)
+    line = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
     multiline = gm.MultiLineString([line])
     assert gm.multi_line_strings([multiline]).crs == gm.CRS('EPSG:4326')
 
 
 def test_multi_line_strings_accepts_line_members_in_rows() -> None:
-    line = gm.LineString([(0, 0), (1, 1)], crs=4326)
+    line = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
     assert gm.multi_line_strings([[line]]).crs == gm.CRS('EPSG:4326')
 
 
 def test_multi_polygons_accepts_multipolygon_rows() -> None:
-    polygon = gm.Polygon([(0, 0), (2, 0), (0, 2)], crs=4326)
+    polygon = gm.Polygon([(0, 0), (2, 0), (0, 2)], space=gm.Space(crs=4326))
     multipolygon = gm.MultiPolygon([polygon])
     assert gm.multi_polygons([multipolygon]).crs == gm.CRS('EPSG:4326')
 
 
 def test_multi_polygons_accepts_polygon_members_in_rows() -> None:
-    polygon = gm.Polygon([(0, 0), (2, 0), (0, 2)], crs=4326)
+    polygon = gm.Polygon([(0, 0), (2, 0), (0, 2)], space=gm.Space(crs=4326))
     assert gm.multi_polygons([[polygon]]).crs == gm.CRS('EPSG:4326')
 
 
@@ -548,25 +561,35 @@ def test_plural_factories_reject_wrong_geometry_row_kinds(factory, values) -> No
 
 
 def test_scalar_multipart_constructors_reconcile_member_frames() -> None:
-    points = [gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=4326)]
-    lines = [gm.LineString([(0, 0), (1, 1)], crs=4326)]
-    polygons = [gm.Polygon([(0, 0), (1, 0), (1, 1)], crs=4326)]
-    assert gm.MultiPoint(points).crs == gm.CRS('EPSG:4326')
-    assert gm.MultiLineString(lines).crs == gm.CRS('EPSG:4326')
-    assert gm.MultiPolygon(polygons).crs == gm.CRS('EPSG:4326')
+    space = gm.Space(crs=4326, model='chart', epoch=2020)
+    points = [
+        gm.Point(0, 0, space=space),
+        gm.Point(1, 1, space=space),
+    ]
+    lines = [gm.LineString([(0, 0), (1, 1)], space=space)]
+    polygons = [gm.Polygon([(0, 0), (1, 0), (1, 1)], space=space)]
+    expected_space = gm.Space(crs='EPSG:4326', model='chart', epoch=2020)
     for constructor, values in (
         (gm.MultiPoint, points),
         (gm.MultiLineString, lines),
         (gm.MultiPolygon, polygons),
     ):
+        result = constructor(values)
+        assert result.space == expected_space
+        assert [part.to_wkt() for part in result.parts] == [
+            part.to_wkt() for part in values
+        ]
+        assert all(part.space == expected_space for part in result.parts)
         with pytest.raises(gm.CRSMismatchError):
-            constructor(values, crs=3857)
+            constructor(values, space=gm.Space(crs=3857, epoch=2020))
+        with pytest.raises(gm.CRSMismatchError):
+            constructor(values, space=gm.Space(crs=4326, model='chart', epoch=2021))
 
 
 def test_multipoint_resolves_member_frames_before_axes_admission() -> None:
     points = [
-        gm.Point(0, 0, crs=4326),
-        gm.Point(1, 1, z=2, crs=3857),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 1, z=2, space=gm.Space(crs=3857)),
     ]
 
     with pytest.raises(gm.CRSMismatchError):
@@ -582,7 +605,7 @@ def test_polygon_xy_column_form() -> None:
 
 def test_from_arrow_accepts_epoch() -> None:
     pytest.importorskip('pyarrow')
-    values = gm.points([0, 1], [2, 3], crs=4326)
+    values = gm.points([0, 1], [2, 3], space=gm.Space(crs=4326))
     table = (values).to_arrow()
     arr = gm.from_arrow(table, epoch=2020.5)
     assert isinstance(arr, gm.GeometryArray)

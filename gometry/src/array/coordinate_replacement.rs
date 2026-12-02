@@ -3,7 +3,7 @@ use pyo3::{PyResult, Python};
 use crate::array::PyGeometryArray;
 use crate::error::{BatchError, BatchResult, Result};
 use crate::geometry::ShapeCountQuery;
-use crate::geometry::storage::packed_columns::validate_replacement_ring;
+use crate::geometry::storage::packed_columns::{PackedColumns, validate_replacement_ring};
 use crate::geometry::storage::replacement::{
     CoordinateReplacement, replace_shape_coordinates, slice_replacement_for_shape,
 };
@@ -77,6 +77,11 @@ impl PyGeometryArray {
         if self.has_missing() {
             return Ok(None);
         }
+        if let Some(PackedColumns::Polygons(columns)) = self.packed_columns()
+            && !columns.supports_output_axes(replacement.output_axes(columns.coords().axes()))
+        {
+            return Ok(None);
+        }
         let result = match self.storage() {
             GeometryArrayStorage::Packed(PackedStorage::Points { coords, row_map })
                 if row_map.is_identity() =>
@@ -100,6 +105,7 @@ impl PyGeometryArray {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) if row_map.is_identity() => {
                 debug_assert_eq!(coords.len(), replacement.len);
@@ -111,6 +117,7 @@ impl PyGeometryArray {
                     coords,
                     ring_offsets.clone(),
                     polygon_offsets.clone(),
+                    regions.clone(),
                     self.frame.clone(),
                 )?
             },
@@ -131,8 +138,8 @@ mod tests {
     use pyo3::types::{PyCFunction, PyDict, PyTuple};
 
     use super::*;
-    use crate::Frame;
     use crate::geometry::Shape;
+    use crate::geometry::space::Space;
     use crate::test_support::initialize_python;
 
     fn array(wkts: &[&str]) -> PyGeometryArray {
@@ -140,7 +147,7 @@ mod tests {
             wkts.iter()
                 .map(|wkt| crate::io::parse_wkt(wkt).unwrap())
                 .collect(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }

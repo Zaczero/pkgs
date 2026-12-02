@@ -23,13 +23,13 @@ mod matrix_predicates;
 pub(crate) use de9im::{De9im, Loc};
 pub(crate) use evaluator::{
     pattern as evaluate_cartesian_pattern, predicate as evaluate_cartesian_predicate,
-    predicate_prepared_row as evaluate_cartesian_prepared_row, predicate_rows,
-    rectangle_intersects_row,
+    predicate_prepared_row_with_bounds as evaluate_cartesian_prepared_row_with_bounds,
+    predicate_rows, predicate_rows_with_bounds,
 };
 pub(crate) use graph_matrix::{
-    GeographicPointQueries, GeographicPrepared, graph_intersects_data_geographic,
+    GeographicPrepared, exposed_box_side_intersects, graph_intersects_data_geographic,
     graph_relate_data, graph_relate_data_geographic, graph_relate_shapes,
-    is_axis_aligned_rectangle, is_axis_aligned_rectangle_row,
+    is_axis_aligned_rectangle, is_axis_aligned_rectangle_row, polygon_intersects_rectangle_fast,
 };
 pub(crate) use interval::{De9imInterval, OperandShape};
 

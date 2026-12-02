@@ -3,14 +3,41 @@ use geographiclib_rs::Geodesic;
 use crate::crs::RuntimeState;
 use crate::crs::geodesic::{
     CrsError, DirectGeodesic as _, EllipsoidMetric, GeodesicDirectInfo,
-    ensure_geographic_domain_in_frame, geographic_metric_frame_at, inverse_distance, normalize,
-    with_geodesic_at, with_geographic_metric_erased_at,
+    with_geographic_metric_erased_at,
 };
 use crate::error::Result;
 use crate::geographic::GeographicFrame;
 use crate::geometry::{
-    ChartMetric, Coordinates, Point, Shape, canonicalize_zero, same_topological_coordinate,
+    ChartMetric, Coordinates, ExactDyadic, Point, Shape, canonicalize_zero,
+    same_topological_coordinate,
 };
+
+/// Consecutive original XY endpoint pairs from aligned coordinate columns.
+pub(super) fn source_edges<'a>(
+    xs: &'a [f64],
+    ys: &'a [f64],
+) -> impl Iterator<Item = [Point; 2]> + 'a {
+    debug_assert_eq!(xs.len(), ys.len());
+    xs.array_windows::<2>()
+        .zip(ys.array_windows::<2>())
+        .map(|(&[x, nx], &[y, ny])| [Point::new_raw_xy(x, y), Point::new_raw_xy(nx, ny)])
+}
+
+/// Sum source-edge measurement products without prematurely rounding tiny terms.
+///
+/// The coordinate owner has admitted aligned finite columns. The callback binds
+/// each original endpoint pair to its own curve model and source frame.
+pub(super) fn source_line_length_columns(
+    xs: &[f64],
+    ys: &[f64],
+    mut measure: impl FnMut(&[Point; 2]) -> Result<ExactDyadic>,
+) -> Result<ExactDyadic> {
+    let mut total = ExactDyadic::zero();
+    for records in source_edges(xs, ys) {
+        total = total.try_add(measure(&records)?)?;
+    }
+    Ok(total)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DistanceMode {
@@ -83,25 +110,57 @@ pub(crate) fn chart_shape_area(
     shape: &Shape,
     frame: GeographicFrame,
 ) -> Result<f64> {
+    geographic_shape_area(
+        metric,
+        shape,
+        frame,
+        crate::geometry::GeographicAreaCurve::Chart,
+    )
+}
+
+/// Measure literal planar source rings on a geographic measuring surface.
+pub(crate) fn planar_geographic_shape_area(
+    metric: &impl ChartMetric,
+    shape: &Shape,
+    frame: GeographicFrame,
+) -> Result<f64> {
+    geographic_shape_area(
+        metric,
+        shape,
+        frame,
+        crate::geometry::GeographicAreaCurve::Planar,
+    )
+}
+
+fn geographic_shape_area(
+    metric: &impl ChartMetric,
+    shape: &Shape,
+    frame: GeographicFrame,
+    curve: crate::geometry::GeographicAreaCurve,
+) -> Result<f64> {
     let area = match shape {
         Shape::Polygon(polygon) => {
-            crate::geometry::geographic_polygon_area(metric, polygon, frame)?
+            crate::geometry::geographic_polygon_area(metric, polygon, frame, curve)?
         },
-        Shape::MultiPolygon(polygons) => compensated_sum(
-            polygons
-                .iter()
-                .map(|polygon| crate::geometry::geographic_polygon_area(metric, polygon, frame)),
-        )?,
+        Shape::MultiPolygon(polygons) => compensated_sum(polygons.iter().map(|polygon| {
+            crate::geometry::geographic_polygon_area(metric, polygon, frame, curve)
+        }))?,
         Shape::GeometryCollection(geometries) => compensated_sum(
             geometries
                 .iter()
-                .map(|geometry| chart_shape_area(metric, geometry, frame)),
+                .map(|geometry| geographic_shape_area(metric, geometry, frame, curve)),
         )?,
         Shape::Point(_)
         | Shape::MultiPoint(_)
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
         | Shape::Empty(..) => 0.0,
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            ));
+        },
     };
     Ok(canonicalize_zero(area))
 }
@@ -130,6 +189,12 @@ pub(crate) fn chart_shape_length(
                 .iter()
                 .map(|geometry| chart_shape_length(metric, geometry, None)),
         )?,
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            ));
+        },
     };
     Ok(canonicalize_zero(length))
 }
@@ -176,36 +241,6 @@ fn compensated_sum(values: impl IntoIterator<Item = Result<f64>>) -> Result<f64>
         add_compensated(&mut sum, &mut correction, value?);
     }
     Ok(sum)
-}
-
-pub(crate) fn geodesic_witness_distance_at(
-    crs: &str,
-    shape: &Shape,
-    state: &RuntimeState,
-) -> Result<f64> {
-    let frame = geographic_metric_frame_at(crs, state)?;
-    ensure_geographic_domain_in_frame(frame, shape)?;
-    let Shape::LineString(line) = shape else {
-        unreachable!("minimum-clearance witness is a two-point line")
-    };
-    debug_assert_eq!(line.coord_count(), 2);
-    let start = frame
-        .to_geodesic_point(line.nth_coord(0))
-        .expect("geographic coordinates were admitted");
-    let end = frame
-        .to_geodesic_point(line.nth_coord(1))
-        .expect("geographic coordinates were admitted");
-    let crs = normalize(crs)?;
-    with_geodesic_at(&crs, state, |geodesic| {
-        let distance = inverse_distance(geodesic, start.x, start.y, end.x, end.y);
-        if distance.is_finite() {
-            Ok(distance)
-        } else {
-            Err(CrsError::invalid(
-                "geodesic witness distance is not representable in binary64 metres",
-            ))
-        }
-    })
 }
 
 pub(crate) fn geodesic_direct_on_ellipsoid(

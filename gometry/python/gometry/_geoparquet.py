@@ -28,6 +28,7 @@ from gometry._lib import (
     Geometry,
     GeometryArray,
     GeometryError,
+    GeometryTypeError,
     _GeoParquetPhysicalLayout,
 )
 from gometry._optional import missing_optional_dependency
@@ -151,6 +152,13 @@ def _build_geo_metadata(
 
     if arr.epoch is not None:
         column_meta['epoch'] = arr.epoch
+    if arr.space.model == 'spherical':
+        column_meta['edges'] = 'spherical'
+    elif arr.space.model == 'chart':
+        raise GeometryError(
+            'GeoParquet cannot represent the chart curve model; explicitly '
+            'convert the geometry before export'
+        )
 
     # The JSON bbox cannot express M without Z; native statistics retain M bounds.
     if arr.has_z.any():
@@ -266,7 +274,8 @@ def to_geoparquet(
     values : Geometry, GeometryArray or Features
         Geometry rows or an aligned feature snapshot. A scalar is stored as
         a single-row table.
-        Serialization describes the receiver CRS (use ``with_crs`` first).
+        Serialization describes the receiver CRS; use ``with_space`` when the
+        stored coordinates need an explicit CRS assignment.
     path : str, path-like, or binary stream
         Output Parquet path or caller-owned binary writable stream. Text
         streams are not supported; the writer leaves streams open.
@@ -511,6 +520,7 @@ def _native_geoarrow_column(
     encoding: str,
     crs: str | None,
     epoch: float | None,
+    model: str,
     field: Any | None = None,
     column_name: str = 'geometry',
     layout: _GeoParquetPhysicalLayout | None = None,
@@ -532,6 +542,7 @@ def _native_geoarrow_column(
     has_extension = layout.has_extension
     embedded_crs = layout.embedded_crs
     embedded_epoch = layout.embedded_epoch
+    embedded_model = layout.embedded_model
     # Absent CRS/epoch is "no opinion" (GeoParquet declared frame wins).
     # GeoArrow explicit ``"crs": null`` is rejected during native metadata
     # admission; ``None`` here means the extension made no CRS declaration.
@@ -545,13 +556,17 @@ def _native_geoarrow_column(
         raise _metadata_error(
             'geoparquet metadata conflicts with Arrow extension metadata'
         )
+    if has_extension and embedded_model != model:
+        raise _metadata_error(
+            'GeoParquet edge metadata conflicts with Arrow extension metadata'
+        )
     effective_epoch = (
         epoch if declared_epoch_present or embedded_epoch is None else embedded_epoch
     )
     try:
         storage_type = getattr(column.type, 'storage_type', column.type)
         extension_type = _extension_type_from_storage(
-            pa, extension_name, storage_type, crs, effective_epoch
+            pa, extension_name, storage_type, crs, effective_epoch, model=model
         )
         chunks = []
         for chunk in column.chunks:
@@ -572,6 +587,7 @@ def _decode_geometry_column(
     encoding: str,
     crs: str | None,
     epoch: float | None,
+    model: Literal['planar', 'spherical'] = 'planar',
     field: Any | None = None,
     layout: _GeoParquetPhysicalLayout | None = None,
     allow_m: bool = False,
@@ -607,6 +623,10 @@ def _decode_geometry_column(
             raise _metadata_error(
                 'geoparquet metadata conflicts with Arrow extension metadata'
             )
+        if has_extension and layout.embedded_model != model:
+            raise _metadata_error(
+                'GeoParquet edge metadata conflicts with Arrow extension metadata'
+            )
         if 'epoch' not in column_metadata and embedded_epoch is not None:
             epoch = embedded_epoch
         # Unwrap dictionary (top-level or under ExtensionType storage) before
@@ -621,6 +641,7 @@ def _decode_geometry_column(
             encoding,
             crs,
             epoch,
+            model,
             field,
             column_name=column_name,
             layout=layout,
@@ -634,8 +655,11 @@ def _decode_geometry_column(
         from gometry._lib import _from_geoparquet_arrow
 
         result: GeometryArray[Geometry | None] = _from_geoparquet_arrow(
-            source, layout, crs=crs, epoch=epoch
+            source, layout, crs=crs, epoch=epoch, model=model
         )
+    except GeometryTypeError:
+        # A decoded geometry kind can be unsupported even when its storage is valid.
+        raise
     except (AttributeError, TypeError, pa.ArrowInvalid) as error:
         raise _layout_error(
             f'invalid native GeoParquet {encoding!r} storage layout'
@@ -904,8 +928,9 @@ def from_geoparquet(
         repetitions. One-shot iterables are materialized once.
     bbox : iterable of four floats, optional
         Closed query rectangle ``(xmin, ymin, xmax, ymax)`` in the selected
-        geometry column's CRS. Geographic rectangles may cross the longitude
-        seam. Available covering columns or native statistics prune reads;
+        geometry column's Space. Planar bounds require ``xmin <= xmax``, even
+        with a geographic CRS. Chart and spherical rectangles may cross the
+        longitude seam. Available covering columns or native statistics prune reads;
         exact intersection refinement removes bbox-only candidates. Empty and
         missing geometries do not match.
     filesystem : object, optional
@@ -929,10 +954,9 @@ def from_geoparquet(
         If column names are duplicated, the selected ``id_column`` is missing
         or names a geometry column, or ``bbox`` is invalid.
     ParseError
-        If declarations are malformed or inconsistent, or edge interpolation is
-        incompatible with gometry's straight source-chart edges. Native Parquet
-        GEOMETRY files can be read without GeoParquet metadata. M ordinates
-        require native GEOMETRY / GeoParquet 2.0.
+        If declarations are malformed or inconsistent, or an edge model has no
+        matching gometry Space. Native Parquet GEOMETRY files can be read without
+        GeoParquet metadata. M ordinates require native GEOMETRY / GeoParquet 2.0.
     """
     pa = _pyarrow()
     pq = _pyarrow_parquet()
@@ -1036,7 +1060,7 @@ def from_geoparquet(
             raise GeometryError(
                 f'feature ID column {id_column!r} is missing or is geometry'
             )
-        column_metadata, encoding, crs, epoch = _validate_column_metadata(
+        column_metadata, encoding, crs, epoch, model = _validate_column_metadata(
             geo_metadata, selected_geometry
         )
         # Schema is known: validate columns online (bounded by finite attribute set).
@@ -1085,18 +1109,27 @@ def from_geoparquet(
 
         rectangle = None
         if bbox is not None:
-            rectangle, bounds = query_rectangle(bbox, crs, epoch)
+            from gometry import Space
+
+            space = Space(crs=crs, epoch=epoch, model=model)
+            rectangle, bounds = query_rectangle(bbox, space)
             covering = coverings.get(selected_geometry)
             if covering is not None:
-                spatial_filter = covering_filter(covering, bounds, crs)
-                filters = (
-                    spatial_filter
-                    if filters is None
-                    else pq.filters_to_expression(filters) & spatial_filter
+                spatial_filter = covering_filter(
+                    covering,
+                    bounds,
+                    space,
+                    geometry_metadata[selected_geometry]['geometry_types'],
                 )
+                if spatial_filter is not None:
+                    filters = (
+                        spatial_filter
+                        if filters is None
+                        else pq.filters_to_expression(filters) & spatial_filter
+                    )
             if selected_geometry in native_columns:
                 candidates = candidate_groups(
-                    parquet_file, selected_geometry, bounds, crs
+                    parquet_file, selected_geometry, bounds, space
                 )
                 groups = (
                     range(parquet_file.num_row_groups)
@@ -1156,6 +1189,7 @@ def from_geoparquet(
         encoding,
         crs,
         epoch,
+        model,
         field=geometry_field,
         layout=layout,
         allow_m=geo_metadata['version'].startswith('2.'),
@@ -1177,9 +1211,13 @@ def from_geoparquet(
         if name == id_column:
             continue
         if name in geometry_metadata:
-            meta, secondary_encoding, secondary_crs, secondary_epoch = (
-                _validate_column_metadata(geo_metadata, name)
-            )
+            (
+                meta,
+                secondary_encoding,
+                secondary_crs,
+                secondary_epoch,
+                secondary_model,
+            ) = _validate_column_metadata(geo_metadata, name)
             column = table[name]
             if name in native_columns:
                 column = pa.chunked_array(
@@ -1194,6 +1232,7 @@ def from_geoparquet(
                 secondary_encoding,
                 secondary_crs,
                 secondary_epoch,
+                secondary_model,
                 field=schema.field(name),
                 layout=admitted_layouts[name],
                 allow_m=geo_metadata['version'].startswith('2.'),

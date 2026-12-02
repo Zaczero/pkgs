@@ -7,7 +7,7 @@ import math
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import gometry as gm
 import numpy as np
@@ -15,11 +15,74 @@ import pytest
 
 from tests._support import WEST_RADIAN_SOUTH_GRAD_CRS, box_in_frame, ids, pair_rows
 
+_CHART = gm.Space(crs=4326, model='chart')
+
 
 def seam_box() -> gm.Polygon:
     return gm.Polygon(
-        [(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)], crs=4326
+        [(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)],
+        space=_CHART,
     )
+
+
+@pytest.mark.parametrize(
+    'coordinates',
+    [
+        pytest.param(
+            [(0, 90), (180, 0), (90, 90), (0, 90)],
+            id='unsplit-pole-incident-edges',
+        ),
+        pytest.param(
+            [
+                (0, 90),
+                (90, 45),
+                (180, 0),
+                (135, 45),
+                (90, 90),
+                (0, 90),
+            ],
+            id='midpoint-subdivision',
+        ),
+    ],
+)
+def test_chart_pole_lens_preserves_area_under_midpoint_subdivision(
+    coordinates: list[tuple[int, int]],
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    source = gm.Polygon(coordinates, space=space)
+    positions = [
+        (112.5, 45),
+        (157.5, 45),
+        (90, 45),
+        (135, 45),
+        (180, 0),
+        (-180, 0),
+        (0, 90),
+        (270, 90),
+    ]
+    points = gm.GeometryArray([gm.Point(x, y, space=space) for x, y in positions])
+    xs = np.array([x for x, _ in positions], dtype=float)
+    ys = np.array([y for _, y in positions], dtype=float)
+    expected_contains = [True, False, False, False, False, False, False, False]
+    expected_covers = [True, False, True, True, True, True, True, True]
+    expected_touches = [False, False, True, True, True, True, True, True]
+
+    for polygon in (source, source.reverse()):
+        assert polygon.space == space
+        assert polygon.is_valid
+        np.testing.assert_array_equal(gm.contains(polygon, points), expected_contains)
+        np.testing.assert_array_equal(gm.covers(polygon, points), expected_covers)
+        np.testing.assert_array_equal(gm.touches(polygon, points), expected_touches)
+        np.testing.assert_array_equal(
+            gm.contains(polygon, x=xs, y=ys), expected_contains
+        )
+        for (x, y), contains, covers, touches in zip(
+            positions, expected_contains, expected_covers, expected_touches, strict=True
+        ):
+            point = gm.Point(x, y, space=space)
+            assert gm.contains(polygon, point) == contains
+            assert gm.covers(polygon, point) == covers
+            assert gm.touches(polygon, point) == touches
 
 
 def test_xy_predicate_batches_preserve_strict_and_inclusive_seam_membership() -> None:
@@ -34,7 +97,7 @@ def test_xy_predicate_batches_preserve_strict_and_inclusive_seam_membership() ->
 
 
 def test_xy_predicate_batches_use_prepared_membership_for_an_ordinary_chart() -> None:
-    geometry = gm.box(0, 0, 2, 2, crs=4326)
+    geometry = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326))
 
     assert gm.intersects(geometry, x=np.array([2.0]), y=np.array([1.0])).tolist() == [
         True
@@ -47,9 +110,12 @@ def test_xy_predicate_batches_use_prepared_membership_for_an_ordinary_chart() ->
 def _north_polar_cap() -> gm.Polygon:
     return gm.Polygon(
         [(-180, 80), (-90, 80), (0, 80), (90, 80), (180, 80), (-180, 80)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
 
+
+_T2_CHART = _CHART
+_T2_PLANAR = gm.Space(crs=4326, model='planar')
 
 _T2_NOTCHED_SHELL = [
     (-180, 5),
@@ -61,16 +127,21 @@ _T2_NOTCHED_SHELL = [
     (10, 5),
     (90, 5),
     (180, 5),
-    (180, 90),
-    (90, 90),
-    (0, 90),
-    (-90, 90),
-    (-180, 90),
     (-180, 5),
 ]
 
 
+def _t2_smaller_region(
+    boundary: list[tuple[int, int]],
+    holes: list[list[tuple[int, int]]] | None = None,
+) -> gm.Geometry:
+    """Admit the represented smaller region independently of ring direction."""
+    literal = gm.Polygon(boundary, holes=holes or [], space=_T2_PLANAR)
+    return gm.from_wkb(literal.to_wkb(), space=_T2_CHART, convention='smaller')
+
+
 def _t2_chart_area(geometry: gm.Geometry) -> float:
+    geometry = geometry.to_space(_T2_PLANAR)
     polygons = (
         [geometry] if geometry.geometry_type == 'Polygon' else list(geometry.parts)
     )
@@ -89,6 +160,23 @@ def _t2_chart_area(geometry: gm.Geometry) -> float:
         - sum(ring_area(hole.coords) for hole in polygon.interiors)
         for polygon in polygons
     )
+
+
+def _t2_meridian_length(south: float, north: float) -> float:
+    """Independent Simpson integral of the WGS84 meridian radius, in metres."""
+    a = 6_378_137.0
+    f = 1.0 / 298.257_223_563
+    e2 = f * (2.0 - f)
+    start, end = math.radians(south), math.radians(north)
+    steps = 256
+    width = (end - start) / steps
+    total = 0.0
+    for index in range(steps + 1):
+        latitude = start + index * width
+        radius = a * (1.0 - e2) / (1.0 - e2 * math.sin(latitude) ** 2) ** 1.5
+        weight = 1 if index in (0, steps) else 4 if index % 2 else 2
+        total += weight * radius
+    return abs(total * width / 3.0)
 
 
 def _assert_t2_boundary_omits_pole_and_identification_traces(
@@ -230,10 +318,10 @@ _COLLINEAR_BOX_CASES: tuple[tuple[str, BoxRings], ...] = (
 
 
 def _polygonal_box(rings: BoxRings) -> gm.Geometry:
-    polygons = [gm.Polygon(ring, crs=4326) for ring in rings]
+    polygons = [gm.Polygon(ring, space=gm.Space(crs=4326)) for ring in rings]
     if len(polygons) == 1:
         return polygons[0]
-    return gm.MultiPolygon(polygons, crs=4326)
+    return gm.MultiPolygon(polygons, space=gm.Space(crs=4326))
 
 
 def _densify_box_edges(
@@ -310,7 +398,7 @@ def test_geographic_predicates_ignore_collinear_box_subdivision(
     densified = _densify_box_edges(minimal)
 
     points = [
-        gm.Point(longitude, latitude, crs=4326)
+        gm.Point(longitude, latitude, space=gm.Space(crs=4326))
         for longitude, latitude in [
             (-180.0, -90.0),
             (-180.0, 85.0),
@@ -420,7 +508,7 @@ def test_geographic_measures_ignore_collinear_box_subdivision(
     assert minimal.area == pytest.approx(densified.area, rel=1e-13, abs=1e-7), name
     assert minimal.length == pytest.approx(densified.length, rel=1e-13, abs=1e-7), name
 
-    values = gm.GeometryArray([minimal, densified], crs=4326)
+    values = gm.GeometryArray([minimal, densified], space=gm.Space(crs=4326))
     assert values.area[0] == pytest.approx(values.area[1], rel=1e-13, abs=1e-7), name
     assert values.length[0] == pytest.approx(values.length[1], rel=1e-13, abs=1e-7), (
         name
@@ -537,8 +625,8 @@ def _indexed_exact_covers(
 
 def test_quotient_seam_membership_reaches_every_topology_consumer() -> None:
     source = seam_box()
-    point = gm.Point(180, 0, crs=4326)
-    outside = gm.Point(0, 0, crs=4326)
+    point = gm.Point(180, 0, space=_CHART)
+    outside = gm.Point(0, 0, space=_CHART)
 
     assert gm.intersects(source, point)
     assert gm.intersects(point, source)
@@ -573,28 +661,31 @@ def test_quotient_seam_membership_reaches_every_topology_consumer() -> None:
         gm.SpatialIndex([source, point]).self_join(predicate='intersects')
     ) == [(0, 1)]
 
-    assert gm.intersection(source, point).to_wkt() == point.to_wkt()
+    result = gm.intersection(source, point)
+    assert result.space == source.space
+    assert isinstance(result, gm.Point)
+    assert gm.equals(result, point)
     assert len(gm.h3_cover(source, resolution=2, cell_rule='center')) > 0
-    assert gm.intersects(source, gm.box(179, -1, 180, 1, crs=4326))
+    assert gm.intersects(source, gm.box(179, -1, 180, 1, space=_CHART))
 
 
 def test_subnormal_seam_crossing_keeps_exact_predicate_and_nary_contacts() -> None:
-    """S2's lifted edge reaches the seam at t=1/4 and exact latitude δ/4."""
-    point = gm.Point(180, 0, crs=4326)
+    """The lifted edge reaches the seam at an exact positive subnormal fraction."""
+    point = gm.Point(180, 0, space=_CHART)
     delta = math.ulp(0.0)
     cases = (
         (
-            gm.LineString([(170, 0), (-160, delta)], crs=4326),
+            gm.LineString([(170, 0), (-160, delta)], space=_CHART),
             False,
             'FF1FF00F2',
         ),
         (
-            gm.LineString([(170, 0), (-150, delta)], crs=4326),
+            gm.LineString([(170, 0), (-150, delta)], space=_CHART),
             False,
             'FF1FF00F2',
         ),
         (
-            gm.LineString([(170, 0), (-160, 0)], crs=4326),
+            gm.LineString([(170, 0), (-160, 0)], space=_CHART),
             True,
             '0F1FF0FF2',
         ),
@@ -622,11 +713,11 @@ def test_ordinary_geographic_polygons_relate_like_their_planar_twins() -> None:
     hexagon = gm.Polygon(
         [(math.cos(t), math.sin(t)) for t in (i * math.pi / 3 for i in range(6))]
         + [(1.0, 0.0)],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
-    whole = gm.box(-10, -10, 10, 10, crs=4326)
-    partial = gm.box(-10, -10, 0.25, 10, crs=4326)
-    apart = gm.box(5, 5, 10, 10, crs=4326)
+    whole = gm.box(-10, -10, 10, 10, space=gm.Space(crs=4326))
+    partial = gm.box(-10, -10, 0.25, 10, space=gm.Space(crs=4326))
+    apart = gm.box(5, 5, 10, 10, space=gm.Space(crs=4326))
     for left, right in ((hexagon, whole), (hexagon, partial), (hexagon, apart)):
         expected = relate(from_wkt(left.to_wkt()), from_wkt(right.to_wkt()))
         assert gm.relate(left, right) == expected
@@ -636,7 +727,9 @@ def test_ordinary_geographic_polygons_relate_like_their_planar_twins() -> None:
     assert gm.relate(hexagon, whole) == '2FF1FF212'
     assert gm.relate(hexagon, partial) == '212101212'
     assert gm.relate(hexagon, hexagon) == '2FFF1FFF2'
-    boundary_vertex = gm.Point(math.cos(math.pi / 3), math.sin(math.pi / 3), crs=4326)
+    boundary_vertex = gm.Point(
+        math.cos(math.pi / 3), math.sin(math.pi / 3), space=gm.Space(crs=4326)
+    )
     assert gm.relate(hexagon, boundary_vertex) == 'FF20F1FF2'
     assert gm.intersects(hexagon, gm.GeometryArray([whole, apart])).tolist() == [
         True,
@@ -665,7 +758,7 @@ def test_country_union_rounding_residuals_are_nearest_even_crossings() -> None:
     source_data = json.loads(fixture_bytes)
     collection = gm.from_geojson(fixture_bytes.decode('utf-8'), crs=4326)
     assert isinstance(collection, gm.Features)
-    country_array = collection.geometries
+    country_array = collection.geometries.with_space(_CHART, overwrite=True)
     countries = list(country_array)
     assert len(countries) == 217
     validity = [country.is_valid for country in countries]
@@ -716,7 +809,8 @@ def test_country_union_rounding_residuals_are_nearest_even_crossings() -> None:
     assert candidate_240 in candidates
 
     candidate_points = [
-        gm.Point(longitude, latitude, crs=4326) for _, longitude, latitude in candidates
+        gm.Point(longitude, latitude, space=_CHART)
+        for _, longitude, latitude in candidates
     ]
     # The index supplies only a bounding-box prefilter; exact public `covers`
     # decides source membership for every candidate row.
@@ -727,7 +821,7 @@ def test_country_union_rounding_residuals_are_nearest_even_crossings() -> None:
         union,
         gm.MultiPoint(
             [(longitude, latitude) for _, longitude, latitude in candidates],
-            crs=4326,
+            space=_CHART,
         ),
     )
     if union_intersection.is_empty:
@@ -789,7 +883,7 @@ def test_country_union_rounding_residuals_are_nearest_even_crossings() -> None:
             math.nextafter(latitude, math.inf),
         )
         neighbors = [
-            gm.Point(neighbor_x, neighbor_y, crs=4326)
+            gm.Point(neighbor_x, neighbor_y, space=_CHART)
             for neighbor_x in neighbor_longitudes
             for neighbor_y in latitudes
         ]
@@ -802,9 +896,9 @@ def test_country_union_rounding_residuals_are_nearest_even_crossings() -> None:
 
 def test_geographic_overlay_uses_pole_equivalence_for_binary_and_aggregates() -> None:
     """A pole has one location even when its source vertices spell it differently."""
-    left = gm.Polygon([(0, 90), (10, 80), (-10, 80), (0, 90)], crs=4326)
-    right = gm.Polygon([(100, 90), (90, 80), (110, 80), (100, 90)], crs=4326)
-    pole = gm.Point(-120, 90, crs=4326)
+    left = gm.Polygon([(0, 90), (-10, 80), (10, 80), (0, 90)], space=_CHART)
+    right = gm.Polygon([(100, 90), (90, 80), (110, 80), (100, 90)], space=_CHART)
+    pole = gm.Point(-120, 90, space=_CHART)
 
     # Predicates already use the quotient. Overlay must agree for both its
     # binary dispatcher and shared all-input assembly.
@@ -821,33 +915,36 @@ def test_geographic_overlay_uses_pole_equivalence_for_binary_and_aggregates() ->
 def test_geographic_overlay_keeps_seam_and_polar_area_membership() -> None:
     """The quotient graph augments, rather than replaces, the seam chart."""
     seam_left = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 20), (170, 20), (170, 0)], crs=4326
+        [(170, 0), (-170, 0), (-170, 20), (170, 20), (170, 0)], space=_CHART
     )
     seam_right = gm.Polygon(
-        [(175, 10), (-175, 10), (-175, 30), (175, 30), (175, 10)], crs=4326
+        [(175, 10), (-175, 10), (-175, 30), (175, 30), (175, 10)],
+        space=_CHART,
     )
     cap = gm.Polygon(
         [(-180, 80), (-90, 80), (0, 80), (90, 80), (180, 80), (-180, 80)],
-        crs=4326,
+        space=_CHART,
     )
     polar_hole = gm.Polygon(
         [(-180, 70), (-90, 70), (0, 70), (90, 70), (180, 70), (-180, 70)],
-        holes=[[(-180, 80), (-90, 80), (0, 80), (90, 80), (180, 80), (-180, 80)]],
-        crs=4326,
+        holes=[[(180, 80), (90, 80), (0, 80), (-90, 80), (-180, 80), (180, 80)]],
+        space=_CHART,
     )
-    polar_triangle = gm.Polygon([(120, 90), (110, 85), (130, 85), (120, 90)], crs=4326)
-    full_band = gm.box(-180, -10, 180, 10, crs=4326)
-    band_window = gm.box(20, -5, 40, 5, crs=4326)
+    polar_triangle = gm.Polygon(
+        [(120, 90), (110, 85), (130, 85), (120, 90)], space=_CHART
+    )
+    full_band = gm.box(-180, -10, 180, 10, space=_CHART)
+    band_window = gm.box(20, -5, 40, 5, space=_CHART)
     full_band_index = gm.SpatialIndex([full_band])
 
     for longitude in (-180, 180):
-        seam_point = gm.Point(longitude, 0, crs=4326)
+        seam_point = gm.Point(longitude, 0, space=_CHART)
         assert gm.covers(full_band, seam_point)
         assert gm.intersects(full_band, seam_point)
         assert ids(full_band_index.query(seam_point, predicate='intersects')) == [0]
 
     seam_intersection = gm.intersection_all([seam_left, seam_right])
-    assert gm.covers(seam_intersection, gm.Point(180, 15, crs=4326))
+    assert gm.covers(seam_intersection, gm.Point(180, 15, space=_CHART))
     assert gm.equals(gm.intersection(cap, polar_triangle), polar_triangle)
     assert gm.intersection(polar_hole, polar_triangle).is_empty
     assert gm.equals(gm.intersection(full_band, band_window), band_window)
@@ -855,14 +952,16 @@ def test_geographic_overlay_keeps_seam_and_polar_area_membership() -> None:
 
 @pytest.mark.parametrize('ccw', [True, False])
 def test_canonical_full_band_union_keeps_its_chart_region(ccw: bool) -> None:
-    band = gm.box(-180.0, -80.0, 180.0, 80.0, ccw=ccw, crs=4326)
+    band = gm.box(-180.0, -80.0, 180.0, 80.0, ccw=ccw, space=gm.Space(crs=4326))
     result = gm.union_all([band])
     assert result.geometry_type == 'Polygon'
     assert result.is_valid
     assert result.area == pytest.approx(band.area, rel=2e-12)
     for longitude in (-179.0, 0.0, 179.0):
-        assert gm.covers(result, gm.Point(longitude, 0.0, crs=4326))
-        assert not gm.covers(result, gm.Point(longitude, 85.0, crs=4326))
+        assert gm.covers(result, gm.Point(longitude, 0.0, space=gm.Space(crs=4326)))
+        assert not gm.covers(
+            result, gm.Point(longitude, 85.0, space=gm.Space(crs=4326))
+        )
 
 
 def test_oriented_mixed_unit_full_band_overlay_keeps_its_source_boundary() -> None:
@@ -871,19 +970,23 @@ def test_oriented_mixed_unit_full_band_overlay_keeps_its_source_boundary() -> No
         -10.0 * 10.0 / 9.0,
         math.pi,
         10.0 * 10.0 / 9.0,
-        crs=WEST_RADIAN_SOUTH_GRAD_CRS,
+        space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS),
     )
     window = gm.box(
         -math.radians(40.0),
         -5.0 * 10.0 / 9.0,
         -math.radians(20.0),
         5.0 * 10.0 / 9.0,
-        crs=WEST_RADIAN_SOUTH_GRAD_CRS,
+        space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS),
     )
     result = gm.intersection(band, window)
-    interior = gm.Point(-math.radians(30.0), 0.0, crs=WEST_RADIAN_SOUTH_GRAD_CRS)
+    interior = gm.Point(
+        -math.radians(30.0), 0.0, space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS)
+    )
     exterior = gm.Point(
-        -math.radians(30.0), -20.0 * 10.0 / 9.0, crs=WEST_RADIAN_SOUTH_GRAD_CRS
+        -math.radians(30.0),
+        -20.0 * 10.0 / 9.0,
+        space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS),
     )
 
     assert gm.equals(result, window)
@@ -892,31 +995,50 @@ def test_oriented_mixed_unit_full_band_overlay_keeps_its_source_boundary() -> No
     assert not gm.covers(band, exterior)
 
 
-def test_canceled_parallel_levels_do_not_fill_the_intervening_band() -> None:
-    polygon = gm.Polygon(
-        [
-            (0, 10),
-            (360, 10),
-            (360, 15),
-            (0, 15),
-            (0, 20),
-            (360, 20),
-            (360, 0),
-            (0, 0),
-            (0, 10),
-        ],
-        crs=4326,
+@pytest.mark.parametrize('reverse_ring', [False, True])
+@pytest.mark.parametrize('method', ['linework', 'structure'])
+def test_canceled_parallel_levels_do_not_fill_the_intervening_band(
+    reverse_ring: bool, method: Literal['linework', 'structure']
+) -> None:
+    vertices = [
+        (0, 10),
+        (360, 10),
+        (360, 15),
+        (0, 15),
+        (0, 20),
+        (360, 20),
+        (360, 0),
+        (0, 0),
+        (0, 10),
+    ]
+    if reverse_ring:
+        vertices.reverse()
+    # A pair of longitude aliases cannot author a full-latitude lap.
+    collapsed = gm.Polygon(vertices, space=_CHART)
+    assert collapsed.validate().code == 'ring_collapsed'
+    assert gm.equals(
+        collapsed.repair(method=method),
+        gm.LineString([(0, 0), (0, 20)], space=_CHART),
     )
-    probes = gm.GeometryArray([
-        gm.Point(90, 5, crs=4326),
-        gm.Point(90, 12, crs=4326),
-        gm.Point(90, 17, crs=4326),
-    ])
 
-    assert gm.covers(polygon, gm.Point(90, 5, crs=4326))
-    assert not gm.covers(polygon, gm.Point(90, 12, crs=4326))
-    assert gm.covers(polygon, gm.Point(90, 17, crs=4326))
-    assert gm.covers(polygon, probes).tolist() == [True, False, True]
+    lifted = []
+    for (x, y), (next_x, next_y) in pairwise(vertices):
+        lifted.append((x, y))
+        if y == next_y and abs(next_x - x) == 360:
+            quarter = (next_x - x) // 4
+            lifted.extend((x + step * quarter, y) for step in (1, 2, 3))
+    lifted.append(vertices[-1])
+    # The turns leave two nonzero-winding bands separated by a zero-winding
+    # gap, but retraced meridian edges make the authored shell invalid.
+    polygon = gm.Polygon(lifted, space=_CHART)
+    assert not polygon.is_valid
+    result = polygon.repair(method=method)
+    assert isinstance(result, gm.MultiPolygon)
+    assert result.is_valid
+    probes = gm.points([90, 90, 90, 90], [5, 12, 17, 25], space=_CHART)
+    expected = [True, False, True, False]
+    assert [gm.covers(result, point) for point in probes] == expected
+    assert gm.covers(result, probes).tolist() == expected
 
 
 def test_geographic_bounds_use_primitive_periodic_support_across_storage_paths() -> (
@@ -925,15 +1047,25 @@ def test_geographic_bounds_use_primitive_periodic_support_across_storage_paths()
     def width(bounds: tuple[float, float, float, float]) -> float:
         return (bounds[2] - bounds[0]) % 360.0
 
-    cloud = gm.MultiPoint([(0, 0), (120, 0), (-120, 0), (180, 0)], crs=4326)
+    cloud = gm.MultiPoint([(0, 0), (120, 0), (-120, 0), (180, 0)], space=_CHART)
     assert width(cloud.bounds) == pytest.approx(240.0)
-    assert gm.Point(180, 3, crs=4326).bounds == (-180.0, 3.0, -180.0, 3.0)
-    assert gm.Point(-180, 3, crs=4326).bounds == (-180.0, 3.0, -180.0, 3.0)
+    assert gm.Point(180, 3, space=_CHART).bounds == (
+        -180.0,
+        3.0,
+        -180.0,
+        3.0,
+    )
+    assert gm.Point(-180, 3, space=_CHART).bounds == (
+        -180.0,
+        3.0,
+        -180.0,
+        3.0,
+    )
 
     packed = gm.points(
         [0.0, 120.0, -120.0, 180.0, 999.0],
         [0.0, 0.0, 0.0, 0.0, 999.0],
-        crs=4326,
+        space=_CHART,
     )
     nullable = packed._with_missing([False, False, False, False, True])
     for selected in (
@@ -945,10 +1077,10 @@ def test_geographic_bounds_use_primitive_periodic_support_across_storage_paths()
 
     mixed = gm.GeometryArray(
         [
-            gm.MultiPoint([(0, 0), (120, 0), (-120, 0)], crs=4326),
-            gm.Point(180, 0, crs=4326),
+            gm.MultiPoint([(0, 0), (120, 0), (-120, 0)], space=_CHART),
+            gm.Point(180, 0, space=_CHART),
         ],
-        crs=4326,
+        space=_CHART,
     )
     assert width(mixed.total_bounds) == pytest.approx(240.0)
 
@@ -958,10 +1090,10 @@ def test_packed_geographic_polygon_bounds_keep_periodic_support_on_windows_and_g
 ):
     seam = gm.Polygon(
         [(170.0, 0.0), (-170.0, 0.0), (-170.0, 10.0), (170.0, 10.0)],
-        crs=4326,
+        space=_CHART,
     )
-    ordinary = gm.box(10.0, 10.0, 20.0, 20.0, crs=4326)
-    packed = gm.GeometryArray([seam, ordinary, seam], crs=4326)
+    ordinary = gm.box(10.0, 10.0, 20.0, 20.0, space=_CHART)
+    packed = gm.GeometryArray([seam, ordinary, seam], space=_CHART)
     expected = (170.0, 0.0, -170.0, 10.0)
     selections = (
         packed[:1],
@@ -979,95 +1111,125 @@ def test_packed_geographic_polygon_bounds_keep_periodic_support_on_windows_and_g
 
 
 def test_south_full_turn_ring_emits_its_polar_shell() -> None:
-    cap = gm.Polygon([(0, -80), (90, -80), (180, -80), (-90, -80), (0, -80)], crs=4326)
+    cap = gm.Polygon(
+        [(0, -80), (-90, -80), (-180, -80), (90, -80), (0, -80)],
+        space=_CHART,
+    )
 
     result = gm.union_all([cap])
 
     assert result.geometry_type == 'Polygon'
     assert result.is_valid
-    assert gm.contains(result, gm.Point(0, -85, crs=4326))
-    assert not gm.contains(result, gm.Point(0, -70, crs=4326))
+    assert gm.contains(result, gm.Point(0, -85, space=_CHART))
+    assert not gm.contains(result, gm.Point(0, -70, space=_CHART))
 
 
 def test_explicit_period_edges_keep_q_on_the_lifted_chart_side() -> None:
-    bump = gm.Polygon([(0, 60), (360, 60), (315, 65), (0, 60)], crs=4326)
-    hop_closure = gm.Polygon(
-        [
-            (45, 60),
-            (135, 60),
-            (225, 60),
-            (315, 60),
-            (405, 60),
-            (405, 90),
-            (45, 90),
-            (45, 60),
-        ],
-        crs=4326,
-    )
-    oblique_closure = gm.Polygon(
-        [
-            (0, 60),
-            (90, 60),
-            (180, 60),
-            (270, 60),
-            (360, 60),
-            (450, 90),
-            (360, 90),
-            (270, 90),
-            (180, 90),
-            (90, 90),
-            (0, 60),
-        ],
-        crs=4326,
-    )
+    # The original 0 -> 360 pair is stationary and the remaining edges retrace
+    # one spur. A real eastward lap visits intermediate longitudes and inserts
+    # the bump into the boundary itself, rather than retracing it after a lap.
+    alias = gm.Polygon([(0, 60), (360, 60), (315, 65), (0, 60)], space=_CHART)
+    assert not alias.is_valid
+    bump = [
+        (0, 60),
+        (90, 60),
+        (180, 60),
+        (270, 60),
+        (315, 60),
+        (330, 65),
+        (0, 60),
+    ]
+    # Both cut meridians are the same on the surface. The westward pole lap
+    # has zero surface extent but closes the bounded single-sheet source lift.
+    hop_closure = [
+        (45, 60),
+        (135, 60),
+        (225, 60),
+        (315, 60),
+        (405, 60),
+        (405, 90),
+        (315, 90),
+        (225, 90),
+        (135, 90),
+        (45, 90),
+        (45, 60),
+    ]
+    oblique_closure = [
+        (0, 60),
+        (90, 60),
+        (180, 60),
+        (270, 60),
+        (360, 60),
+        (450, 90),
+        (360, 90),
+        (270, 90),
+        (180, 90),
+        (90, 90),
+        (0, 60),
+    ]
 
-    for point in [(0, 80), (150, 80), (150, 62), (310, 62), (305, 63)]:
-        assert gm.contains(bump, gm.Point(*point, crs=4326)), point
-    assert not gm.contains(bump, gm.Point(150, 50, crs=4326))
-
-    for shape in [hop_closure, oblique_closure]:
-        assert gm.contains(shape, gm.Point(0, 75, crs=4326))
-        assert gm.contains(shape, gm.Point(200, 75, crs=4326))
-        assert not gm.contains(shape, gm.Point(0, 50, crs=4326))
-        assert not gm.contains(shape, gm.Point(0, -50, crs=4326))
+    for vertices, inside, outside in (
+        (
+            bump,
+            [(0, 80), (150, 80), (150, 62), (310, 62), (305, 63)],
+            [(150, 50), (330, 62)],
+        ),
+        (hop_closure, [(0, 75), (200, 75)], [(0, 50), (0, -50)]),
+        (oblique_closure, [(0, 75), (200, 75)], [(0, 50), (0, -50)]),
+    ):
+        shape = gm.Polygon(vertices, space=_CHART)
+        opposite = gm.Polygon(vertices[::-1], space=_CHART)
+        assert shape.is_valid
+        assert opposite.is_valid
+        for xy in inside:
+            point = gm.Point(*xy, space=_CHART)
+            assert gm.contains(shape, point), xy
+            assert not gm.covers(opposite, point), xy
+        for xy in outside:
+            point = gm.Point(*xy, space=_CHART)
+            assert not gm.covers(shape, point), xy
+            assert gm.contains(opposite, point), xy
 
 
 def test_intersection_emits_a_new_shell_at_the_north_pole() -> None:
-    cap = gm.Polygon([(0, 80), (90, 80), (180, 80), (-90, 80), (0, 80)], crs=4326)
-    wedge = gm.Polygon([(120, 90), (110, 75), (130, 75), (120, 90)], crs=4326)
+    cap = gm.Polygon(
+        [(0, 80), (90, 80), (180, 80), (-90, 80), (0, 80)], space=_T2_CHART
+    )
+    wedge = gm.Polygon([(120, 90), (110, 75), (130, 75), (120, 90)], space=_T2_CHART)
 
     result = gm.intersection(cap, wedge)
 
     assert result.geometry_type == 'Polygon'
     assert result.is_valid
-    assert gm.contains(result, gm.Point(120, 85, crs=4326))
-    assert not gm.contains(result, gm.Point(120, 78, crs=4326))
+    assert gm.contains(result, gm.Point(120, 85, space=_T2_CHART))
+    assert not gm.contains(result, gm.Point(120, 78, space=_T2_CHART))
     assert not gm.equals(result, cap)
     assert not gm.equals(result, wedge)
 
 
 def test_difference_emits_a_new_shell_across_the_seam() -> None:
     source = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 20), (170, 20), (170, 0)], crs=4326
+        [(170, 0), (-170, 0), (-170, 20), (170, 20), (170, 0)], space=_T2_CHART
     )
     cutter = gm.Polygon(
-        [(175, 10), (-175, 10), (-175, 30), (175, 30), (175, 10)], crs=4326
+        [(175, 10), (-175, 10), (-175, 30), (175, 30), (175, 10)],
+        space=_T2_CHART,
     )
 
     result = gm.difference(source, cutter)
 
     assert result.geometry_type == 'Polygon'
     assert result.is_valid
-    assert gm.contains(result, gm.Point(172, 15, crs=4326))
-    assert gm.contains(result, gm.Point(180, 5, crs=4326))
-    assert not gm.contains(result, gm.Point(180, 15, crs=4326))
+    assert gm.contains(result, gm.Point(172, 15, space=_T2_CHART))
+    assert gm.contains(result, gm.Point(180, 5, space=_T2_CHART))
+    assert not gm.contains(result, gm.Point(180, 15, space=_T2_CHART))
     assert not gm.equals(result, source)
     assert not gm.equals(result, cutter)
 
 
 def test_t2_notched_intersection_pairs_winding_cycles_without_a_pole() -> None:
-    source = gm.Polygon(_T2_NOTCHED_SHELL, crs=4326)
-    band = gm.box(-180, -30, 180, 30, crs=4326)
+    source = gm.Polygon(_T2_NOTCHED_SHELL, space=_T2_CHART)
+    band = gm.box(-180, -30, 180, 30, space=_T2_CHART)
     reference = gm.Polygon(
         [
             (-90, 5),
@@ -1087,33 +1249,39 @@ def test_t2_notched_intersection_pairs_winding_cycles_without_a_pole() -> None:
             (-135, 5),
             (-90, 5),
         ],
-        crs=4326,
+        space=_T2_PLANAR,
     )
 
     assert source.is_valid
     result = gm.intersection(source, band)
 
-    assert result.geometry_type == 'Polygon'
+    assert result.geometry_type in ('Polygon', 'MultiPolygon')
     assert result.is_valid
     assert reference.is_valid
     assert result.area == pytest.approx(reference.area, rel=1e-14)
-    assert result.length == pytest.approx(reference.length, rel=1e-14)
+    assert result.length == pytest.approx(
+        reference.length - 2 * _t2_meridian_length(5, 30), rel=0.0, abs=0.01
+    )
     assert gm.relate(result, band) == '2FF11F212'
     assert _t2_chart_area(result) == 9300.0
     _assert_t2_boundary_omits_pole_and_identification_traces(result)
-    assert gm.contains(result, gm.Point(0, -5, crs=4326))
-    assert gm.contains(result, gm.Point(0, 20, crs=4326))
+    assert gm.contains(result, gm.Point(0, -5, space=_T2_CHART))
+    assert gm.contains(result, gm.Point(0, 20, space=_T2_CHART))
     for point in (
         (50, 0),
         (0, 60),
         (0, 90),
         (0, -90),
     ):
-        assert not gm.contains(result, gm.Point(*point, crs=4326)), point
+        assert not gm.contains(result, gm.Point(*point, space=_T2_CHART)), point
     for point in ((50, 5), (50, 30)):
-        assert gm.covers(result, gm.Point(*point, crs=4326)), point
-    assert gm.covers(result, gm.Point(180, 20, crs=4326))
-    assert gm.covers(result, gm.Point(-180, 20, crs=4326))
+        assert gm.covers(result, gm.Point(*point, space=_T2_CHART)), point
+    assert gm.contains(result, gm.Point(180, 20, space=_T2_CHART))
+    assert gm.contains(result, gm.Point(-180, 20, space=_T2_CHART))
+    cut = result.to_space(_T2_PLANAR)
+    assert gm.area(cut, metric='cartesian') == 9300.0
+    assert cut.length == pytest.approx(reference.length, rel=0.0, abs=0.01)
+    assert gm.touches(cut, gm.Point(180, 20, space=_T2_PLANAR))
 
 
 @pytest.mark.parametrize(
@@ -1125,8 +1293,8 @@ def test_t2_array_and_group_reduction_preserve_support_crs_and_lenient_axes(
     with_z: bool,
     with_m: bool,
 ) -> None:
-    source = gm.Polygon(_T2_NOTCHED_SHELL, crs=4326)
-    band = gm.box(-180, -30, 180, 30, crs=4326)
+    source = gm.Polygon(_T2_NOTCHED_SHELL, space=_T2_CHART)
+    band = gm.box(-180, -30, 180, 30, space=_T2_CHART)
     reference = gm.Polygon(
         [
             (-90, 5),
@@ -1146,16 +1314,22 @@ def test_t2_array_and_group_reduction_preserve_support_crs_and_lenient_axes(
             (-135, 5),
             (-90, 5),
         ],
-        crs=4326,
+        space=_T2_PLANAR,
     )
     ordinary = gm.intersection(
-        gm.GeometryArray([source, band], crs=4326),
+        gm.GeometryArray([source, band], space=_T2_CHART),
         band,
     )
     gathered = gm.intersection(
-        gm.GeometryArray([source, band, None], crs=4326)[[1, 2, 0]],
+        gm.GeometryArray([source, band, None], space=_T2_CHART)[[1, 2, 0]],
         band,
     )
+    empty = gm.from_wkt('POLYGON EMPTY', space=_T2_CHART)
+    empty_rows = gm.intersection(gm.GeometryArray([empty, None, source]), band)
+    assert empty_rows.is_missing.tolist() == [False, True, False]
+    assert empty_rows[0].is_empty
+    assert empty_rows[1] is None
+    assert not empty_rows[2].is_empty
 
     assert ordinary.crs == gm.CRS('EPSG:4326')
     assert ordinary.coordinate_axes == ['XY', 'XY']
@@ -1167,10 +1341,12 @@ def test_t2_array_and_group_reduction_preserve_support_crs_and_lenient_axes(
         assert geometry.is_valid
         assert gm.relate(geometry, band) == '2FF11F212'
         assert geometry.area == pytest.approx(reference.area, rel=1e-14)
-        assert geometry.length == pytest.approx(reference.length, rel=1e-14)
-        assert gm.contains(geometry, gm.Point(0, -5, crs=4326))
-        assert gm.contains(geometry, gm.Point(0, 20, crs=4326))
-        assert not gm.contains(geometry, gm.Point(0, 90, crs=4326))
+        assert geometry.length == pytest.approx(
+            reference.length - 2 * _t2_meridian_length(5, 30), rel=0.0, abs=0.01
+        )
+        assert gm.contains(geometry, gm.Point(0, -5, space=_T2_CHART))
+        assert gm.contains(geometry, gm.Point(0, 20, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(0, 90, space=_T2_CHART))
         _assert_t2_boundary_omits_pole_and_identification_traces(geometry)
     for geometry in (ordinary[1], gathered[0]):
         assert geometry.is_valid
@@ -1192,48 +1368,58 @@ def test_t2_array_and_group_reduction_preserve_support_crs_and_lenient_axes(
     assert len(strip_faces) == 1
     strip_face = strip_faces[0]
     assert strip_face.area == pytest.approx(reference.area, rel=1e-14)
-    assert strip_face.length == pytest.approx(reference.length, rel=1e-14)
-    assert gm.contains(strip_face, gm.Point(0, -5, crs=4326))
-    assert gm.contains(strip_face, gm.Point(0, 20, crs=4326))
-    assert not gm.contains(strip_face, gm.Point(0, 90, crs=4326))
+    assert strip_face.length == pytest.approx(
+        reference.length - 2 * _t2_meridian_length(5, 30), rel=0.0, abs=0.01
+    )
+    assert gm.contains(strip_face, gm.Point(0, -5, space=_T2_CHART))
+    assert gm.contains(strip_face, gm.Point(0, 20, space=_T2_CHART))
+    assert not gm.contains(strip_face, gm.Point(0, 90, space=_T2_CHART))
     _assert_t2_boundary_omits_pole_and_identification_traces(strip_face)
 
     pole_cap_coordinates = [
-        (-180, -5),
-        (-90, -5),
-        (0, -5),
-        (90, -5),
         (180, -5),
+        (90, -5),
+        (0, -5),
+        (-90, -5),
         (-180, -5),
+        (180, -5),
     ]
     connector = gm.Polygon(
         [(-10, -20), (10, -20), (10, 10), (-10, 10), (-10, -20)],
         z=[11, 11, 11, 11, 11] if with_z else None,
         m=[110, 110, 110, 110, 110] if with_m else None,
-        crs=4326,
+        space=_T2_CHART,
     )
     pole_cap = gm.Polygon(
         pole_cap_coordinates,
         z=[7] * len(pole_cap_coordinates) if with_z else None,
         m=[70] * len(pole_cap_coordinates) if with_m else None,
-        crs=4326,
+        space=_T2_CHART,
     )
     scalar_lenient = gm.union(pole_cap, connector)
-    assert scalar_lenient.coordinate_axes == 'XY'
-    assert gm.contains(scalar_lenient, gm.Point(0, -85, crs=4326))
-    assert not gm.contains(scalar_lenient, gm.Point(0, 85, crs=4326))
+    expected_axes = 'XYZ' if with_z else 'XY'
+    assert scalar_lenient.coordinate_axes == expected_axes
+    assert gm.contains(scalar_lenient, gm.Point(0, -85, space=_T2_CHART))
+    assert not gm.contains(scalar_lenient, gm.Point(0, 85, space=_T2_CHART))
 
     lenient = gm.union(
-        gm.GeometryArray([pole_cap, None, pole_cap], crs=4326)[[2, 1, 0]],
+        gm.GeometryArray([pole_cap, None, pole_cap], space=_T2_CHART)[[2, 1, 0]],
         connector,
     )
     assert lenient.crs == gm.CRS('EPSG:4326')
-    assert lenient.coordinate_axes == ['XY', None, 'XY']
+    assert lenient.coordinate_axes == [expected_axes, None, expected_axes]
     assert lenient.is_missing.tolist() == [False, True, False]
     assert lenient[1] is None
     for geometry in (lenient[0], lenient[2]):
-        assert gm.contains(geometry, gm.Point(0, -85, crs=4326))
-        assert not gm.contains(geometry, gm.Point(0, 85, crs=4326))
+        assert gm.contains(geometry, gm.Point(0, -85, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(0, 85, space=_T2_CHART))
+        if with_z:
+            coordinates = np.asarray(geometry.coords, dtype=np.float64)
+            crossings = coordinates[
+                (np.abs(coordinates[:, 0]) == 10.0) & (coordinates[:, 1] == -5.0)
+            ]
+            assert set(crossings[:, 0]) == {-10.0, 10.0}
+            np.testing.assert_allclose(crossings[:, 2], 9.0, rtol=0.0, atol=1e-12)
         _assert_t2_boundary_omits_pole_and_identification_traces(geometry)
 
 
@@ -1244,13 +1430,12 @@ def test_t2_bounded_exclusion_and_finite_hole_share_the_selected_strip(
     winding_hole = [(0, 30), (90, 30), (180, 30), (-90, 30), (0, 30)]
     if reverse_winding_hole:
         winding_hole.reverse()
-    shell = gm.Polygon(_T2_NOTCHED_SHELL, crs=4326)
-    polar_exclusion = gm.Polygon(winding_hole, crs=4326)
+    shell = gm.Polygon(_T2_NOTCHED_SHELL, space=_T2_CHART)
+    polar_exclusion = _t2_smaller_region(winding_hole)
     finite_exclusion = gm.Polygon(
-        [(20, 10), (30, 10), (30, 15), (20, 15), (20, 10)],
-        crs=4326,
+        [(20, 10), (30, 10), (30, 15), (20, 15), (20, 10)], space=_T2_CHART
     )
-    band = gm.box(-180, -30, 180, 30, crs=4326)
+    band = gm.box(-180, -30, 180, 30, space=_T2_CHART)
     reference = gm.Polygon(
         [
             (-10, 5),
@@ -1278,7 +1463,7 @@ def test_t2_bounded_exclusion_and_finite_hole_share_the_selected_strip(
             (-10, 5),
         ],
         holes=[[(20, 10), (20, 15), (30, 15), (30, 10), (20, 10)]],
-        crs=4326,
+        space=_T2_PLANAR,
     )
 
     assert shell.is_valid
@@ -1290,44 +1475,37 @@ def test_t2_bounded_exclusion_and_finite_hole_share_the_selected_strip(
     assert without_finite_hole.is_valid
     result = gm.intersection(without_finite_hole, band)
 
-    assert result.geometry_type == 'Polygon'
+    assert result.geometry_type in ('Polygon', 'MultiPolygon')
     assert result.is_valid
     assert reference.is_valid
     assert result.area == pytest.approx(reference.area, rel=1e-14)
-    assert result.length == pytest.approx(reference.length, rel=1e-14)
+    assert result.length == pytest.approx(
+        reference.length - 2 * _t2_meridian_length(5, 30), rel=0.0, abs=0.01
+    )
     assert gm.relate(result, band) == '2FF11F212'
     assert gm.relate(result, finite_exclusion) == 'FF2F112F2'
     assert _t2_chart_area(result) == 9250.0
     _assert_t2_boundary_omits_pole_and_identification_traces(result)
-    assert gm.contains(result, gm.Point(0, -5, crs=4326))
-    assert gm.contains(result, gm.Point(35, 12, crs=4326))
-    assert not gm.contains(result, gm.Point(25, 12, crs=4326))
-    assert gm.covers(result, gm.Point(20, 12, crs=4326))
-    assert not gm.contains(result, gm.Point(0, 60, crs=4326))
-    split = result.split_antimeridian()
-    assert split.is_valid
-    assert not gm.contains(split, gm.Point(25, 12, crs=4326))
-    reused = gm.intersection(split, band)
+    assert gm.contains(result, gm.Point(0, -5, space=_T2_CHART))
+    assert gm.contains(result, gm.Point(35, 12, space=_T2_CHART))
+    assert not gm.contains(result, gm.Point(25, 12, space=_T2_CHART))
+    assert gm.covers(result, gm.Point(20, 12, space=_T2_CHART))
+    assert not gm.contains(result, gm.Point(0, 60, space=_T2_CHART))
+    reused = gm.intersection(result, band)
     assert reused.is_valid
-    assert not gm.contains(reused, gm.Point(25, 12, crs=4326))
-    assert gm.contains(reused, gm.Point(35, 12, crs=4326))
+    assert not gm.contains(reused, gm.Point(25, 12, space=_T2_CHART))
+    assert gm.contains(reused, gm.Point(35, 12, space=_T2_CHART))
+    cut = result.to_space(_T2_PLANAR)
+    assert gm.area(cut, metric='cartesian') == 9250.0
+    assert cut.length == pytest.approx(reference.length, rel=0.0, abs=0.01)
 
 
 def _t2_north_closed_cap(
     boundary: list[tuple[int, int]],
 ) -> gm.Polygon:
-    return gm.Polygon(
-        [
-            *boundary,
-            (180, 90),
-            (90, 90),
-            (0, 90),
-            (-90, 90),
-            (-180, 90),
-            boundary[0],
-        ],
-        crs=4326,
-    )
+    # Eastward traversal selects the north side; the seam endpoints are the
+    # same geographic site and need no poleward closing spur.
+    return gm.Polygon([*boundary, boundary[0]], space=_T2_CHART)
 
 
 def test_t2_two_ambiguous_selected_cycles_form_one_pole_free_support() -> None:
@@ -1361,33 +1539,34 @@ def test_t2_two_ambiguous_selected_cycles_form_one_pole_free_support() -> None:
             (-135, -5),
             (-90, 10),
         ],
-        crs=4326,
+        space=_T2_PLANAR,
     )
 
     assert lower.is_valid
     assert upper.is_valid
     result = gm.difference(lower, upper)
 
-    assert result.geometry_type == 'Polygon'
+    assert result.geometry_type in ('Polygon', 'MultiPolygon')
     assert result.is_valid
     assert reference.is_valid
     assert result.area == pytest.approx(reference.area, rel=1e-14)
-    assert result.length == pytest.approx(reference.length, rel=1e-14)
+    assert result.length == pytest.approx(
+        reference.length - 2 * _t2_meridian_length(-20, -15), rel=0.0, abs=0.01
+    )
     assert gm.relate(result, upper) == 'FF2F112F2'
     assert _t2_chart_area(result) == 1800.0
     _assert_t2_boundary_omits_pole_and_identification_traces(result)
     for point in ((0, -17), (90, 12), (-90, 12), (180, -17), (-180, -17)):
-        assert gm.contains(result, gm.Point(*point, crs=4326)), point
+        assert gm.contains(result, gm.Point(*point, space=_T2_CHART)), point
     for point in ((0, 0), (0, -30), (0, 90), (0, -90)):
-        assert not gm.contains(result, gm.Point(*point, crs=4326)), point
-    split = result.split_antimeridian()
-    assert split.is_valid
-    assert gm.contains(split, gm.Point(0, -17, crs=4326))
-    assert not gm.contains(split, gm.Point(0, 0, crs=4326))
-    reused = gm.intersection(split, gm.box(-180, -30, 180, 30, crs=4326))
+        assert not gm.contains(result, gm.Point(*point, space=_T2_CHART)), point
+    reused = gm.intersection(result, gm.box(-180, -30, 180, 30, space=_T2_CHART))
     assert reused.is_valid
-    assert gm.contains(reused, gm.Point(0, -17, crs=4326))
-    assert not gm.contains(reused, gm.Point(0, 0, crs=4326))
+    assert gm.contains(reused, gm.Point(0, -17, space=_T2_CHART))
+    assert not gm.contains(reused, gm.Point(0, 0, space=_T2_CHART))
+    cut = result.to_space(_T2_PLANAR)
+    assert gm.area(cut, metric='cartesian') == 1800.0
+    assert cut.length == pytest.approx(reference.length, rel=0.0, abs=0.01)
 
 
 @pytest.mark.parametrize(
@@ -1420,14 +1599,18 @@ def test_t2_generated_equator_crossing_cap_closes_only_its_selected_pole(
         (20, hole_latitude + 5),
         (20, hole_latitude - 5),
     ]
-    cap = gm.Polygon(boundary, holes=[finite_hole], crs=4326)
-    connector = gm.box(-10, -20, 10, 10, crs=4326)
+    cap = _t2_smaller_region(boundary, [finite_hole])
+    connector = gm.box(-10, -20, 10, 10, space=_T2_CHART)
 
     assert cap.is_valid
+    assert gm.contains(cap, gm.Point(0, inside_latitude, space=_T2_CHART))
+    assert not gm.contains(cap, gm.Point(0, outside_latitude, space=_T2_CHART))
+    assert not gm.contains(cap, gm.Point(25, hole_latitude, space=_T2_CHART))
     result = gm.union(cap, connector)
-    split = result.split_antimeridian()
-    reimported = gm.from_wkb(result.to_wkb(include_srid=True))
-    reused = gm.union(split, connector)
+    reimported = gm.from_wkb(
+        result.to_wkb(convention='left'), space=_T2_CHART, convention='left'
+    )
+    reused = gm.union(result, connector)
     if pole_latitude < 0:
         reference = gm.Polygon(
             [
@@ -1448,7 +1631,7 @@ def test_t2_generated_equator_crossing_cap_closes_only_its_selected_pole(
                 (-90, -5),
             ],
             holes=[[(20, -55), (20, -45), (30, -45), (30, -55), (20, -55)]],
-            crs=4326,
+            space=gm.Space(crs=4326),
         )
     else:
         reference = gm.Polygon(
@@ -1470,56 +1653,60 @@ def test_t2_generated_equator_crossing_cap_closes_only_its_selected_pole(
                 (-90, 5),
             ],
             holes=[[(20, 45), (20, 55), (30, 55), (30, 45), (20, 45)]],
-            crs=4326,
+            space=gm.Space(crs=4326),
         )
 
     assert reference.is_valid
     assert gm.relate(result, connector) == '212F11FF2'
-    for geometry in (result, split, reimported, reused):
+    for geometry in (result, reimported, reused):
         assert geometry.geometry_type in ('Polygon', 'MultiPolygon')
         assert geometry.is_valid
         assert geometry.validate().is_valid
         assert geometry.area == pytest.approx(reference.area, rel=1e-14)
-        assert geometry.length == pytest.approx(reference.length, rel=1e-14)
+        assert geometry.length == pytest.approx(
+            reference.length - 2 * _t2_meridian_length(5, 90), rel=0.0, abs=0.01
+        )
         _assert_t2_boundary_omits_pole_and_identification_traces(geometry)
-        assert gm.contains(geometry, gm.Point(0, inside_latitude, crs=4326))
-        assert gm.contains(geometry, gm.Point(0, 0, crs=4326))
-        assert not gm.contains(geometry, gm.Point(50, 0, crs=4326))
-        assert not gm.contains(geometry, gm.Point(0, outside_latitude, crs=4326))
-        assert not gm.contains(geometry, gm.Point(25, hole_latitude, crs=4326))
-        assert gm.contains(geometry, gm.Point(35, hole_latitude, crs=4326))
+        assert gm.contains(geometry, gm.Point(0, inside_latitude, space=_T2_CHART))
+        assert gm.contains(geometry, gm.Point(0, 0, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(50, 0, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(0, outside_latitude, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(25, hole_latitude, space=_T2_CHART))
+        assert gm.contains(geometry, gm.Point(35, hole_latitude, space=_T2_CHART))
         assert gm.covers(
             geometry,
-            gm.Point(-180, -10 if pole_latitude < 0 else 10, crs=4326),
+            gm.Point(-180, -10 if pole_latitude < 0 else 10, space=_T2_CHART),
         )
         assert gm.covers(
             geometry,
-            gm.Point(180, -10 if pole_latitude < 0 else 10, crs=4326),
+            gm.Point(180, -10 if pole_latitude < 0 else 10, space=_T2_CHART),
         )
-    assert split.split_antimeridian().to_wkt() == split.to_wkt()
+    cut = result.to_space(_T2_PLANAR)
+    assert cut.length == pytest.approx(reference.length, rel=0.0, abs=0.01)
 
 
 def _t2_produced_strip() -> gm.Geometry:
-    source = gm.Polygon(_T2_NOTCHED_SHELL, crs=4326)
-    band = gm.box(-180, -30, 180, 30, crs=4326)
+    source = gm.Polygon(_T2_NOTCHED_SHELL, space=_T2_CHART)
+    band = gm.box(-180, -30, 180, 30, space=_T2_CHART)
     return gm.intersection(source, band)
 
 
 def test_t2_reimported_strip_preserves_support_and_metrics() -> None:
     strip = _t2_produced_strip()
-    reimported = gm.from_wkb(strip.to_wkb(include_srid=True))
-    split = strip.split_antimeridian()
-
-    for geometry in (strip, reimported, split):
+    payload = strip.to_wkb(convention='left')
+    literal = gm.from_wkb(payload, crs=4326)
+    assert literal.space == _T2_PLANAR
+    reimported = gm.from_wkb(payload, space=_T2_CHART, convention='left')
+    for geometry in (strip, reimported):
         assert geometry.is_valid
         assert geometry.validate().is_valid
-        assert gm.contains(geometry, gm.Point(0, -5, crs=4326))
-        assert gm.contains(geometry, gm.Point(0, 20, crs=4326))
-        assert not gm.contains(geometry, gm.Point(50, 0, crs=4326))
-        assert not gm.contains(geometry, gm.Point(0, 90, crs=4326))
-        assert not gm.contains(geometry, gm.Point(0, -90, crs=4326))
-        assert gm.covers(geometry, gm.Point(180, 20, crs=4326))
-        assert gm.covers(geometry, gm.Point(-180, 20, crs=4326))
+        assert gm.contains(geometry, gm.Point(0, -5, space=_T2_CHART))
+        assert gm.contains(geometry, gm.Point(0, 20, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(50, 0, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(0, 90, space=_T2_CHART))
+        assert not gm.contains(geometry, gm.Point(0, -90, space=_T2_CHART))
+        assert gm.contains(geometry, gm.Point(180, 20, space=_T2_CHART))
+        assert gm.contains(geometry, gm.Point(-180, 20, space=_T2_CHART))
         assert geometry.area == pytest.approx(strip.area)
         assert geometry.length == pytest.approx(strip.length)
         assert gm.distance(geometry, strip) == 0.0
@@ -1528,74 +1715,81 @@ def test_t2_reimported_strip_preserves_support_and_metrics() -> None:
 
 def test_t2_reused_strip_enters_exact_spatial_index_refinement() -> None:
     strip = _t2_produced_strip()
-    reimported = gm.from_wkb(strip.to_wkb(include_srid=True))
-    split = strip.split_antimeridian()
-    near = gm.Point(50, 0, crs=4326)
+    reimported = gm.from_wkb(
+        strip.to_wkb(convention='left'), space=_T2_CHART, convention='left'
+    )
+    near = gm.Point(50, 0, space=_T2_CHART)
 
     assert 0.0 < gm.distance(strip, near) < 700_000.0
-    for geometry in (strip, reimported, split):
+    for geometry in (strip, reimported):
         index = gm.SpatialIndex([geometry])
-        witness = gm.Point(0, 20, crs=4326)
+        witness = gm.Point(0, 20, space=_T2_CHART)
         assert ids(index.query(witness, predicate='intersects')) == [0]
         assert ids(index.nearest(near)) == [0]
         assert ids(index.query(near, predicate='dwithin', distance=700_000.0)) == [0]
         assert ids(index.query(near, predicate='dwithin', distance=100_000.0)) == []
 
 
-def test_t2_split_strip_remains_clippable_and_overlayable() -> None:
+def test_t2_strip_remains_clippable_and_overlayable() -> None:
     strip = _t2_produced_strip()
-    split = strip.split_antimeridian()
-    band = gm.box(-180, -30, 180, 30, crs=4326)
+    band = gm.box(-180, -30, 180, 30, space=_T2_CHART)
 
     assert gm.equals(
-        gm.intersection(split, box_in_frame(split, (-180, -30, 180, 30))), strip
+        gm.intersection(strip, box_in_frame(strip, (-180, -30, 180, 30))), strip
     )
 
-    second_intersection = gm.intersection(split, band)
+    second_intersection = gm.intersection(strip, band)
     assert second_intersection.is_valid
-    assert gm.contains(second_intersection, gm.Point(0, -5, crs=4326))
-    assert not gm.contains(second_intersection, gm.Point(0, 90, crs=4326))
-    inside = gm.box(-1, 18, 1, 22, crs=4326)
-    outside = gm.box(40, -2, 60, 2, crs=4326)
-    assert gm.contains(gm.intersection(split, inside), gm.Point(0, 20, crs=4326))
-    assert not gm.contains(gm.intersection(split, outside), gm.Point(50, 0, crs=4326))
-    assert gm.contains(gm.union(split, outside), gm.Point(50, 0, crs=4326))
-    assert not gm.contains(gm.difference(split, inside), gm.Point(0, 20, crs=4326))
+    assert gm.contains(second_intersection, gm.Point(0, -5, space=_T2_CHART))
+    assert not gm.contains(second_intersection, gm.Point(0, 90, space=_T2_CHART))
+    inside = gm.box(-1, 18, 1, 22, space=_T2_CHART)
+    outside = gm.box(40, -2, 60, 2, space=_T2_CHART)
+    assert gm.contains(gm.intersection(strip, inside), gm.Point(0, 20, space=_T2_CHART))
+    assert not gm.contains(
+        gm.intersection(strip, outside), gm.Point(50, 0, space=_T2_CHART)
+    )
+    assert gm.contains(gm.union(strip, outside), gm.Point(50, 0, space=_T2_CHART))
+    assert not gm.contains(
+        gm.difference(strip, inside), gm.Point(0, 20, space=_T2_CHART)
+    )
 
 
 def test_union_merges_seam_adjacent_source_rings_into_one_shell() -> None:
-    east = gm.Polygon([(170, 0), (180, 0), (180, 10), (170, 10), (170, 0)], crs=4326)
+    east = gm.Polygon(
+        [(170, 0), (180, 0), (180, 10), (170, 10), (170, 0)], space=_CHART
+    )
     west = gm.Polygon(
-        [(-180, 0), (-170, 0), (-170, 10), (-180, 10), (-180, 0)], crs=4326
+        [(-180, 0), (-170, 0), (-170, 10), (-180, 10), (-180, 0)],
+        space=_CHART,
     )
 
     result = gm.union_all([east, west])
 
     assert result.geometry_type == 'Polygon'
     assert result.is_valid
-    assert gm.contains(result, gm.Point(175, 5, crs=4326))
-    assert gm.contains(result, gm.Point(-175, 5, crs=4326))
-    assert not gm.contains(result, gm.Point(0, 5, crs=4326))
+    assert gm.contains(result, gm.Point(175, 5, space=_CHART))
+    assert gm.contains(result, gm.Point(-175, 5, space=_CHART))
+    assert not gm.contains(result, gm.Point(0, 5, space=_CHART))
     assert not gm.equals(result, east)
     assert not gm.equals(result, west)
 
 
 def test_union_keeps_disconnected_seam_boxes_as_multipolygon() -> None:
-    east = gm.box(170, 0, 175, 5, crs=4326)
-    west = gm.box(-175, 0, -170, 5, crs=4326)
+    east = gm.box(170, 0, 175, 5, space=gm.Space(crs=4326))
+    west = gm.box(-175, 0, -170, 5, space=gm.Space(crs=4326))
 
     result = gm.union_all([east, west])
 
     assert result.geometry_type == 'MultiPolygon'
     assert len(result.parts) == 2
-    assert gm.contains(result, gm.Point(172.5, 2.5, crs=4326))
-    assert gm.contains(result, gm.Point(-172.5, 2.5, crs=4326))
-    assert not gm.contains(result, gm.Point(180, 2.5, crs=4326))
+    assert gm.contains(result, gm.Point(172.5, 2.5, space=gm.Space(crs=4326)))
+    assert gm.contains(result, gm.Point(-172.5, 2.5, space=gm.Space(crs=4326)))
+    assert not gm.contains(result, gm.Point(180, 2.5, space=gm.Space(crs=4326)))
 
 
 def test_geographic_array_candidates_keep_periodic_envelope_selectivity() -> None:
     source = seam_box()
-    distant = gm.box(-10, -1, 10, 1, crs=4326)
+    distant = gm.box(-10, -1, 10, 1, space=_CHART)
     index = gm.SpatialIndex([source, distant])
     queries = gm.GeometryArray([source])
 
@@ -1607,23 +1801,24 @@ def test_quotient_topology_ignores_z_and_m_ordinates() -> None:
     xyzm = gm.from_wkt(
         'POLYGON ZM ((170 -10 1 2, -170 -10 3 4, -170 10 5 6, '
         '170 10 7 8, 170 -10 1 2))',
-        crs=4326,
+        space=xy.space,
     )
-    point = gm.Point(180, 0, crs=4326)
+    point = gm.Point(180, 0, space=_CHART)
     assert gm.relate(xy, point) == gm.relate(xyzm, point)
 
 
 def test_epsg_4807_pole_index_candidate_reaches_exact_refinement() -> None:
+    space = gm.Space(crs=4807, model='chart')
     pole = math.nextafter(100.0, math.inf)
-    north = gm.Point(0, pole, crs=4807)
-    alternate_spelling = gm.Point(200, pole, crs=4807)
+    north = gm.Point(0, pole, space=space)
+    alternate_spelling = gm.Point(200, pole, space=space)
     index = gm.SpatialIndex([north])
     assert ids(index.candidates(alternate_spelling)) == [0]
     assert ids(index.query(alternate_spelling, predicate='intersects')) == [0]
 
     outside_pole = math.nextafter(math.nextafter(100.0, math.inf), math.inf)
     with pytest.raises(gm.InvalidGeometryError, match='latitude'):
-        gm.SpatialIndex([gm.Point(0, outside_pole, crs=4807)])
+        gm.SpatialIndex([gm.Point(0, outside_pole, space=space)])
 
 
 def test_full_turn_self_relation_keeps_the_closed_area_boundary() -> None:
@@ -1638,32 +1833,32 @@ def test_full_turn_self_relation_keeps_the_closed_area_boundary() -> None:
     assert result.area == polygon.area
 
 
-@pytest.mark.parametrize(
-    'representation',
-    ['split', 'geojson'],
-    ids=['antimeridian-split', 'geojson-round-trip'],
-)
-def test_full_turn_polar_cap_contains_pole_after_representation(
-    representation: str,
-) -> None:
-    cap = _north_polar_cap()
-    geometry = (
-        cap.split_antimeridian()
-        if representation == 'split'
-        else gm.from_geojson(cap.to_geojson())
+def test_full_turn_polar_cap_covers_pole_after_planar_conversion() -> None:
+    cap = gm.Polygon(
+        [(-180, 80), (-90, 80), (0, 80), (90, 80), (180, 80)],
+        space=gm.Space(crs=4326, model='chart'),
     )
+    geometry = cap.to_space(gm.Space(crs=4326, model='planar'))
+    assert gm.covers(geometry, gm.Point(0, 90, space=geometry.space))
 
-    assert gm.contains(geometry, gm.Point(0, 90, crs=geometry.crs))
+
+def test_geojson_does_not_reinterpret_a_spherical_polar_cap() -> None:
+    cap = gm.Polygon(
+        [(-180, 80), (-90, 80), (0, 80), (90, 80), (180, 80)],
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        cap.to_geojson()
 
 
 def test_seam_only_ring_has_line_support_not_global_area() -> None:
     polygon = gm.Polygon(
         [(-180, -85), (180, -85), (180, 85), (-180, 85), (-180, -85)],
-        crs=4326,
+        space=_CHART,
     )
-    seam_line = gm.LineString([(-180, -85), (-180, 85)], crs=4326)
-    center = gm.Point(0, 0, crs=4326)
-    near_seam = gm.Point(179, 0, crs=4326)
+    seam_line = gm.LineString([(-180, -85), (-180, 85)], space=_CHART)
+    center = gm.Point(0, 0, space=_CHART)
+    near_seam = gm.Point(179, 0, space=_CHART)
 
     assert polygon.area == 0.0
     assert not gm.contains(polygon, center)
@@ -1672,4 +1867,4 @@ def test_seam_only_ring_has_line_support_not_global_area() -> None:
     assert not gm.covers(polygon, near_seam)
     assert gm.covers(polygon, seam_line)
     assert gm.intersects(polygon, seam_line)
-    assert gm.covers(polygon, gm.Point(180, 0, crs=4326))
+    assert gm.covers(polygon, gm.Point(180, 0, space=_CHART))

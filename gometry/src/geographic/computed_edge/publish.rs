@@ -13,12 +13,12 @@ use super::{
 /// `None` means every record was already canonical and every edge was
 /// representable without inserting a vertex. A closed ring retains its first
 /// vertex and uses that complete canonical record at closure.
-pub(crate) fn publish_computed_chain<'intent, P: Coordinates + ?Sized>(
+pub(crate) fn publish_computed_chain<P: Coordinates + ?Sized>(
     frame: GeographicFrame,
     points: &P,
     closed_ring: bool,
     budget: &mut ExpansionBudget,
-    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent<'intent>>,
+    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent>,
 ) -> Result<Option<Vec<Point>>> {
     if points.coord_count() == 0 {
         return Ok(None);
@@ -45,29 +45,6 @@ pub(crate) fn publish_certified_minor_chain(
     closed_ring: bool,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<Vec<Point>>> {
-    publish_certified_minor_chain_with_vertex_intents(frame, points, closed_ring, budget, |_, _| {
-        ComputedVertexIntent::Canonical
-    })
-}
-
-pub(crate) fn publish_preserved_minor_chain(
-    frame: GeographicFrame,
-    points: &CoordSeq,
-    closed_ring: bool,
-    budget: &mut ExpansionBudget,
-) -> Result<Option<Vec<Point>>> {
-    publish_certified_minor_chain_with_vertex_intents(frame, points, closed_ring, budget, |_, _| {
-        ComputedVertexIntent::Preserved
-    })
-}
-
-fn publish_certified_minor_chain_with_vertex_intents(
-    frame: GeographicFrame,
-    points: &CoordSeq,
-    closed_ring: bool,
-    budget: &mut ExpansionBudget,
-    vertex_intent: impl Fn(usize, Point) -> ComputedVertexIntent,
-) -> Result<Option<Vec<Point>>> {
     let bound = frame.longitude().ordinary_longitude_bound();
     let mut canonical = true;
     let mut previous = None;
@@ -92,16 +69,16 @@ fn publish_certified_minor_chain_with_vertex_intents(
         closed_ring,
         budget,
         |_, start, end| ComputedEdgeIntent::certified_minor(frame, start, end),
-        vertex_intent,
+        |_, _| ComputedVertexIntent::Canonical,
     )
 }
 
-pub(crate) fn publish_computed_chain_with_vertex_intents<'intent, P: Coordinates + ?Sized>(
+pub(crate) fn publish_computed_chain_with_vertex_intents<P: Coordinates + ?Sized>(
     frame: GeographicFrame,
     points: &P,
     closed_ring: bool,
     budget: &mut ExpansionBudget,
-    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent<'intent>>,
+    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent>,
     vertex_intent: impl Fn(usize, Point) -> ComputedVertexIntent,
 ) -> Result<Option<Vec<Point>>> {
     publish_computed_chain_with_vertex_intents_and_samples(
@@ -118,27 +95,24 @@ pub(crate) fn publish_computed_chain_with_vertex_intents<'intent, P: Coordinates
     )
 }
 
-pub(crate) fn publish_computed_chain_with_vertex_intents_and_samples<
-    'intent,
-    P: Coordinates + ?Sized,
->(
+pub(crate) fn publish_computed_chain_with_vertex_intents_and_samples<P: Coordinates + ?Sized>(
     frame: GeographicFrame,
     points: &P,
     closed_ring: bool,
     budget: &mut ExpansionBudget,
-    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent<'intent>>,
+    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent>,
     vertex_intent: impl Fn(usize, Point) -> ComputedVertexIntent,
     samples: impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
     ) -> Result<ComputedSampleOrdinates>,
     on_published: impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
         Point,
@@ -170,24 +144,24 @@ pub(crate) fn publish_computed_chain_with_vertex_intents_and_samples<
     )
 }
 
-fn publish_chain_with_aliases<'intent, P: Coordinates + ?Sized>(
+fn publish_chain_with_aliases<P: Coordinates + ?Sized>(
     frame: GeographicFrame,
     points: &P,
     closed_ring: bool,
     budget: &mut ExpansionBudget,
-    edge_intents: &[ComputedEdgeIntent<'intent>],
+    edge_intents: &[ComputedEdgeIntent],
     vertex_intent: impl Fn(usize, Point) -> ComputedVertexIntent,
     mut samples: impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
     ) -> Result<ComputedSampleOrdinates>,
     mut on_published: impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
         Point,
@@ -340,30 +314,30 @@ fn publish_chain_with_aliases<'intent, P: Coordinates + ?Sized>(
     clippy::float_cmp,
     reason = "interval endpoints are exact publisher parameters and a repeated midpoint means subdivision cannot make representable progress"
 )]
-fn publish_retained_edge<'intent, P: Coordinates + ?Sized>(
+fn publish_retained_edge<P: Coordinates + ?Sized>(
     frame: GeographicFrame,
     source_endpoints: &[Point; 2],
     canonical_start: Point,
     canonical_end: Point,
-    relation: ComputedLongitudeRelation<'intent>,
-    mut end_sample: Option<SampledVertex<'intent>>,
+    relation: ComputedLongitudeRelation,
+    mut end_sample: Option<SampledVertex>,
     source_points: &P,
     edge_index: usize,
     budget: &mut ExpansionBudget,
     closed_ring: bool,
-    edge_intents: &[ComputedEdgeIntent<'intent>],
+    edge_intents: &[ComputedEdgeIntent],
     vertex_intent: &impl Fn(usize, Point) -> ComputedVertexIntent,
     samples: &mut impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
     ) -> Result<ComputedSampleOrdinates>,
     on_published: &mut impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
         Point,
@@ -480,16 +454,16 @@ fn publish_retained_edge<'intent, P: Coordinates + ?Sized>(
     Ok(())
 }
 
-fn publish_sampled_point<'intent>(
+fn publish_sampled_point(
     edge_index: usize,
     endpoints: &[Point; 2],
-    relation: ComputedLongitudeRelation<'intent>,
+    relation: ComputedLongitudeRelation,
     parameter: f64,
     retained: &RetainedComputedSample,
     samples: &mut impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
     ) -> Result<ComputedSampleOrdinates>,
@@ -504,17 +478,17 @@ fn publish_sampled_point<'intent>(
     Ok(point)
 }
 
-fn canonical_prefix<'intent, P: Coordinates + ?Sized>(
+fn canonical_prefix<P: Coordinates + ?Sized>(
     frame: GeographicFrame,
     points: &P,
     end: usize,
     closed_ring: bool,
-    edge_intents: &[ComputedEdgeIntent<'intent>],
+    edge_intents: &[ComputedEdgeIntent],
     vertex_intent: &impl Fn(usize, Point) -> ComputedVertexIntent,
     samples: &mut impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
     ) -> Result<ComputedSampleOrdinates>,

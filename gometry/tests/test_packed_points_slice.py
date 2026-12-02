@@ -11,7 +11,9 @@ from tests._support import canon
 
 def _packed_points() -> gm.GeometryArray:
     return gm.points(
-        [0.0, 1.0, 2.0, 3.0, 4.0], [10.0, 11.0, 12.0, 13.0, 14.0], crs=4326
+        [0.0, 1.0, 2.0, 3.0, 4.0],
+        [10.0, 11.0, 12.0, 13.0, 14.0],
+        space=gm.Space(crs=4326),
     )
 
 
@@ -53,7 +55,7 @@ def test_packed_points_non_contiguous_slice_copies(selector: slice) -> None:
 def test_packed_points_selected_concat_dense_matches_oracle() -> None:
     packed = _packed_points()
     selected = packed[[4, 0, 4]]
-    dense = gm.points([100.0, 101.0], [20.0, 21.0], crs=4326)
+    dense = gm.points([100.0, 101.0], [20.0, 21.0], space=gm.Space(crs=4326))
     oracle = gm.GeometryArray([packed[4], packed[0], packed[4], dense[0], dense[1]])
     assert canon(selected.concat(dense)) == canon(oracle)
     assert canon(packed.concat(selected, dense)) == canon(

@@ -1,3 +1,5 @@
+//! Planar validity helpers and source-continuum minimum-clearance selection.
+
 #[cfg(test)]
 use ahash::HashMapExt as _;
 
@@ -5,17 +7,14 @@ use ahash::HashMapExt as _;
 use crate::geometry::HashMap;
 #[cfg(test)]
 use crate::geometry::PointKey;
-use crate::geometry::ordinates::{RootId, RootRange, RootRequest};
 use crate::geometry::predicates::{LineworkChains, indexed_segments_are_simple, validate_line};
-use crate::geometry::segments::projection::segment_projection;
 use crate::geometry::{
-    ClearanceFacetBvh, ClearancePointQuery, Component, CoordSeq, Coordinates, ExactRational,
-    FacetBvh, Ordering, Point, PointSetIndex, Polygon, PreparedLinework, RefinedChainProvenance,
-    SEGMENT_INDEX_MIN_PAIRS, Segment, Shape, ShapeCountQuery, SquaredDistanceKey, VertexProvenance,
-    XY, point_distance, point_distance_squared, point_in_ccw_triangle, point_pair_distance_key,
-    point_segment_distance, point_segment_exact_distance_key, ring_winding, same_point,
+    ClearanceFacetBvh, ClearancePointQuery, Component, CoordSeq, Coordinates, FacetBvh, Ordering,
+    Point, PointSetIndex, Polygon, PreparedLinework, SEGMENT_INDEX_MIN_PAIRS, Segment, Shape,
+    ShapeCountQuery, SquaredDistanceKey, XY, point_distance, point_distance_squared,
+    point_in_ccw_triangle, point_pair_distance_key, point_segment_distance,
+    point_segment_exact_distance_key, ring_winding, same_point,
 };
-use crate::work::Unmetered;
 
 /// Iteratively remove segments with a degree-1 endpoint (dangles) from the
 /// reference linework used by the validity tests.
@@ -153,37 +152,22 @@ pub(in crate::geometry) fn face_interior_point(face: &[XY]) -> XY {
     XY::new(x, y)
 }
 
-/// The realizing pair of the minimum clearance — `(vertex, nearest other
-/// vertex or segment projection)` — or `None` when the clearance is infinite.
-/// Both scalar and witness-line surfaces finish this same selected source.
+/// Governing source geometry for the Cartesian nonareal clearance distance.
+///
+/// This retains no rounded projection or field-emission plan. The independent
+/// feature-clearance owner supplies public witness lines and their ordinates.
 #[derive(Clone, Debug)]
-pub(crate) struct MinimumClearanceWitness {
-    pub(crate) plan: [VertexProvenance; 2],
-    /// The vertices the plan indexes; witness emission and source-continuum
-    /// measurement both read them.
-    pub(crate) points: Vec<Point>,
+pub(crate) enum MinimumClearanceWitness {
+    /// Two distinct original vertices determine the distance.
+    PointPair([Point; 2]),
+    /// An original vertex and segment determine the distance before emission.
+    PointSegment { point: Point, segment: Segment },
 }
 
 impl MinimumClearanceWitness {
-    #[cfg(test)]
-    pub(crate) fn planar_distance(&self) -> crate::error::Result<f64> {
-        self.planar_distance_scaled(1.0)
-    }
-
     pub(crate) fn planar_distance_scaled(&self, scale: f64) -> crate::error::Result<f64> {
-        match self.plan.as_slice() {
-            [
-                VertexProvenance::Input(left),
-                VertexProvenance::Input(right),
-            ] => {
-                let left = *self
-                    .points
-                    .get(*left)
-                    .expect("clearance point provenance belongs to the source points");
-                let right = *self
-                    .points
-                    .get(*right)
-                    .expect("clearance point provenance belongs to the source points");
+        match *self {
+            Self::PointPair([left, right]) => {
                 let distance = point_distance(left, right);
                 if (distance.is_infinite() && scale < 1.0)
                     || (distance.is_finite() && !distance.is_normal() && scale > 1.0)
@@ -193,26 +177,7 @@ impl MinimumClearanceWitness {
                     Ok(distance * scale)
                 }
             },
-            [
-                VertexProvenance::Input(point),
-                VertexProvenance::OnSegment { i, j, .. } | VertexProvenance::OnSource { i, j, .. },
-            ] => {
-                let point = *self
-                    .points
-                    .get(*point)
-                    .expect("clearance point provenance belongs to the source points");
-                let start = *self
-                    .points
-                    .get(*i)
-                    .expect("clearance segment provenance belongs to the source points");
-                let end = *self
-                    .points
-                    .get(*j)
-                    .expect("clearance segment provenance belongs to the source points");
-                let segment = Segment {
-                    start: start.xy(),
-                    end: end.xy(),
-                };
+            Self::PointSegment { point, segment } => {
                 let distance = point_segment_distance(point, segment)?;
                 if (distance.is_infinite() && scale < 1.0)
                     || (distance.is_finite() && !distance.is_normal() && scale > 1.0)
@@ -222,7 +187,6 @@ impl MinimumClearanceWitness {
                     Ok(distance * scale)
                 }
             },
-            _ => unreachable!("clearance witnesses start at an input point"),
         }
     }
 }
@@ -253,266 +217,15 @@ pub(crate) fn minimum_clearance_witness(
     let Some(candidate) = minimum_clearance_candidates(shape, &points, &segments, &keep)? else {
         return Ok(None);
     };
-    let plan = finish_clearance_candidate(&candidate, &points, &segments)?;
-    Ok(Some(MinimumClearanceWitness { plan, points }))
-}
-
-pub(crate) fn minimum_clearance_witness_with_support(
-    sites: &Shape,
-    support: &Shape,
-    refined_chains: &[RefinedChainProvenance],
-    resolve_source_ordinates: bool,
-) -> crate::error::Result<Option<MinimumClearanceWitness>> {
-    let site_points = sites.points_vec()?;
-    if site_points.len() < 2 {
-        return Ok(None);
-    }
-    let segments = indexed_segments(support)?;
-    let mut lineages: Vec<SupportChainLineage> = Vec::new();
-    let mut refined_index = 0_usize;
-    let mut segment_cursor = 0_usize;
-    let mut mismatch = false;
-    let stop = sites.any_paired_chain(
-        support,
-        &mut |chain_index, site_start, site_chain, support_chain| {
-            let refined_lineage_index = if let Some(lineage) = refined_chains
-                .get(refined_index)
-                .filter(|lineage| lineage.chain_index == chain_index)
-            {
-                refined_index = refined_index
-                    .checked_add(1)
-                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                let piece_ends = &lineage.piece_ends;
-                if piece_ends.len() != site_chain.len().saturating_sub(1)
-                    || piece_ends.last().copied().unwrap_or(0)
-                        != support_chain.len().saturating_sub(1)
-                {
-                    mismatch = true;
-                    return Ok(true);
-                }
-                Some(refined_index.wrapping_sub(1))
-            } else {
-                if site_chain.len() != support_chain.len() {
-                    mismatch = true;
-                    return Ok(true);
-                }
-                None
-            };
-            let support_segment_count = support_chain.len().saturating_sub(1);
-            if support_segment_count > 0 {
-                lineages.push(SupportChainLineage {
-                    first_segment: segment_cursor,
-                    segment_count: support_segment_count,
-                    site_start,
-                    refined_lineage_index,
-                });
-            }
-            segment_cursor = segment_cursor
-                .checked_add(support_segment_count)
-                .ok_or(crate::error::ResourceError::SizeOverflow)?;
-            Ok(false)
-        },
-    )?;
-    if stop || mismatch || segment_cursor != segments.len() || refined_index != refined_chains.len()
-    {
-        return Err(crate::geometry::GeometryErrorKind::message(
-            "prepared minimum-clearance support lost its source-chain correspondence",
-        ));
-    }
-
-    let keep = |point: Point, segment_index: usize, _segment: Segment| {
-        let chain_index = lineages
-            .partition_point(|chain| chain.first_segment <= segment_index)
-            .saturating_sub(1);
-        let Some(chain) = lineages.get(chain_index) else {
-            return true;
-        };
-        let local_segment = segment_index.wrapping_sub(chain.first_segment);
-        if local_segment >= chain.segment_count {
-            return true;
-        }
-        let original_edge = chain.original_edge(local_segment, refined_chains);
-        let start_index = chain.site_start.wrapping_add(original_edge);
-        let end_index = start_index.wrapping_add(1);
-        let start = *site_points
-            .get(start_index)
-            .expect("paired line-chain site start belongs to the site coordinate slice");
-        let end = *site_points
-            .get(end_index)
-            .expect("paired line-chain site end belongs to the site coordinate slice");
-        !same_point(point, start) && !same_point(point, end)
-    };
-    let Some(candidate) = minimum_clearance_candidates(support, &site_points, &segments, &keep)?
-    else {
-        return Ok(None);
-    };
-    let mut plan = finish_clearance_candidate(&candidate, &site_points, &segments)?;
-    if resolve_source_ordinates
-        && (sites.axes().has_z() || sites.axes().has_m())
-        && let ClearanceSource::PointSegment { segment, .. } = candidate.source
-    {
-        let [_, second] = &mut plan;
-        let (i, j, projection) = match second {
-            VertexProvenance::OnSegment {
-                i, j, projection, ..
-            } => (*i, *j, projection.clone()),
-            VertexProvenance::Input(_) | VertexProvenance::OnSource { .. } => {
-                return Err(crate::geometry::GeometryErrorKind::Invalid(
-                    "clearance point-segment candidate lost its support projection".into(),
-                )
-                .into());
-            },
-        };
-        if let Some(root_request) = root_request_for_support_segment(
-            segment,
-            &projection,
-            &site_points,
-            &lineages,
-            refined_chains,
-        )? {
-            *second = VertexProvenance::OnSource {
-                i,
-                j,
-                projection,
-                root_request,
-            };
-        }
-    }
-    let has_segment_witness = plan.iter().any(|vertex| {
-        matches!(
-            vertex,
-            VertexProvenance::OnSegment { .. } | VertexProvenance::OnSource { .. }
-        )
-    });
-    let points = if has_segment_witness {
-        let support_points = support.points_vec()?;
-        let offset = site_points.len();
-        for vertex in &mut plan {
-            if let VertexProvenance::OnSegment { i, j, .. }
-            | VertexProvenance::OnSource { i, j, .. } = vertex
-            {
-                *i = i
-                    .checked_add(offset)
-                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                *j = j
-                    .checked_add(offset)
-                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
-            }
-        }
-        let total = offset.wrapping_add(support_points.len());
-        let mut points = Vec::with_capacity(total);
-        points.extend(site_points);
-        points.extend(support_points);
-        points
-    } else {
-        site_points
-    };
-    Ok(Some(MinimumClearanceWitness { plan, points }))
-}
-
-struct SupportChainLineage {
-    first_segment: usize,
-    segment_count: usize,
-    site_start: usize,
-    refined_lineage_index: Option<usize>,
-}
-
-impl SupportChainLineage {
-    fn original_edge(
-        &self,
-        local_segment: usize,
-        refined_chains: &[RefinedChainProvenance],
-    ) -> usize {
-        self.refined_lineage_index.map_or(local_segment, |index| {
-            refined_chains
-                .get(index)
-                .expect("refined-chain lineage index was admitted")
-                .piece_ends
-                .partition_point(|&piece_end| piece_end <= local_segment)
-        })
-    }
-}
-
-fn root_request_for_support_segment(
-    segment_index: usize,
-    projection: &crate::geometry::SegmentProjection,
-    site_points: &[Point],
-    lineages: &[SupportChainLineage],
-    refined_chains: &[RefinedChainProvenance],
-) -> crate::error::Result<Option<RootRequest>> {
-    let chain_index = lineages
-        .partition_point(|chain| chain.first_segment <= segment_index)
-        .saturating_sub(1);
-    let Some(chain) = lineages.get(chain_index) else {
-        return Ok(None);
-    };
-    let local_segment = segment_index.wrapping_sub(chain.first_segment);
-    if local_segment >= chain.segment_count {
-        return Ok(None);
-    }
-    let original_edge = chain.original_edge(local_segment, refined_chains);
-    let root_start_index = chain
-        .site_start
-        .checked_add(original_edge)
-        .ok_or(crate::error::ResourceError::SizeOverflow)?;
-    let root_end_index = root_start_index
-        .checked_add(1)
-        .ok_or(crate::error::ResourceError::SizeOverflow)?;
-    site_points.get(root_start_index).ok_or_else(|| {
-        crate::geometry::GeometryErrorKind::Invalid(
-            "clearance support root start is outside the source points".into(),
-        )
-    })?;
-    site_points.get(root_end_index).ok_or_else(|| {
-        crate::geometry::GeometryErrorKind::Invalid(
-            "clearance support root end is outside the source points".into(),
-        )
-    })?;
-    let root = RootId::from_index(
-        u32::try_from(root_start_index).map_err(|_| crate::error::ResourceError::SizeOverflow)?,
-    );
-    let (source_start, source_end) = if let Some(refined_index) = chain.refined_lineage_index {
-        let refined = refined_chains
-            .get(refined_index)
-            .expect("refined-chain lineage index was admitted");
-        let (start, end) = refined
-            .source_interval(original_edge, local_segment)
-            .ok_or_else(|| {
-                crate::geometry::GeometryErrorKind::Invalid(
-                    "clearance support segment has no exact source parameter interval".into(),
-                )
-            })?;
-        (start, end)
-    } else {
-        (0.0, 1.0)
-    };
-    let mut work = Unmetered;
-    let range = RootRange::from_mapped_with_work(
-        root,
-        ExactRational::from_f64(source_start),
-        ExactRational::from_f64(source_end),
-        ExactRational::zero(),
-        ExactRational::one(),
-        &mut work,
-    )?;
-    let parameter = projection.exact_fraction()?;
-    range
-        .request_at_with_work(&parameter, &mut work)?
-        .map_or_else(
-            || {
-                Err(crate::geometry::GeometryErrorKind::Invalid(
-                    "clearance support projection is outside its exact source interval".into(),
-                )
-                .into())
-            },
-            |request| Ok(Some(request)),
-        )
+    Ok(Some(finish_clearance_candidate(
+        &candidate, &points, &segments,
+    )))
 }
 
 fn minimum_clearance_candidates(
     shape: &Shape,
     points: &[Point],
-    segments: &[IndexedSegment],
+    segments: &[Segment],
     keep: &impl Fn(Point, usize, Segment) -> bool,
 ) -> crate::error::Result<Option<MinimumClearanceCandidate>> {
     let witness = if points
@@ -531,7 +244,7 @@ fn minimum_clearance_candidates(
 fn minimum_clearance_witness_indexed(
     shape: &Shape,
     points: &[Point],
-    segments: &[IndexedSegment],
+    segments: &[Segment],
     keep: &impl Fn(Point, usize, Segment) -> bool,
 ) -> crate::error::Result<Option<MinimumClearanceCandidate>> {
     let mut best: Option<MinimumClearanceCandidate> = None;
@@ -587,7 +300,7 @@ fn minimum_clearance_witness_indexed(
 /// Exhaustive source-key path for small multipoints / sparse linework.
 fn minimum_clearance_witness_brute(
     points: &[Point],
-    segments: &[IndexedSegment],
+    segments: &[Segment],
     keep: &impl Fn(Point, usize, Segment) -> bool,
 ) -> crate::error::Result<Option<MinimumClearanceCandidate>> {
     let mut best = None;
@@ -611,13 +324,10 @@ fn minimum_clearance_witness_brute(
     }
     for (point_index, point) in points.iter().enumerate() {
         for (segment_index, segment) in segments.iter().enumerate() {
-            if !keep(*point, segment_index, segment.xy) {
+            if !keep(*point, segment_index, *segment) {
                 continue;
             }
-            let distance_key = point_segment_exact_distance_key(point.xy(), segment.xy);
-            if distance_key.is_exact_zero()? {
-                continue;
-            }
+            let distance_key = point_segment_exact_distance_key(point.xy(), *segment);
             consider_clearance_candidate(&mut best, &MinimumClearanceCandidate {
                 source: ClearanceSource::PointSegment {
                     point: point_index,
@@ -650,79 +360,52 @@ fn consider_clearance_candidate(
 fn finish_clearance_candidate(
     candidate: &MinimumClearanceCandidate,
     points: &[Point],
-    segments: &[IndexedSegment],
-) -> crate::error::Result<[VertexProvenance; 2]> {
+    segments: &[Segment],
+) -> MinimumClearanceWitness {
+    let point = |index| {
+        *points
+            .get(index)
+            .expect("clearance point ordinal belongs to the source points")
+    };
     match candidate.source {
-        ClearanceSource::PointPair { first, second } => Ok([
-            VertexProvenance::Input(first),
-            VertexProvenance::Input(second),
-        ]),
-        ClearanceSource::PointSegment { point, segment } => {
+        ClearanceSource::PointPair { first, second } => {
+            MinimumClearanceWitness::PointPair([point(first), point(second)])
+        },
+        ClearanceSource::PointSegment {
+            point: vertex,
+            segment,
+        } => {
             let segment = *segments
                 .get(segment)
                 .expect("clearance segment ordinal belongs to the indexed source segments");
-            Ok([
-                VertexProvenance::Input(point),
-                VertexProvenance::OnSegment {
-                    i: segment.start,
-                    j: segment.end,
-                    projection: segment_projection(
-                        *points
-                            .get(point)
-                            .expect("clearance point ordinal belongs to the source points"),
-                        segment.xy,
-                    )?,
-                },
-            ])
+            MinimumClearanceWitness::PointSegment {
+                point: point(vertex),
+                segment,
+            }
         },
     }
 }
 
-#[derive(Clone, Copy)]
-struct IndexedSegment {
-    xy: Segment,
-    start: usize,
-    end: usize,
-}
-
-fn indexed_segments(shape: &Shape) -> crate::error::Result<Vec<IndexedSegment>> {
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "segment and coordinate ordinals remain within the admitted source shape's usize-sized coordinate inventory"
-    )]
-    fn line_segments_with_indices<C: Coordinates + ?Sized>(
-        coords: &C,
-        cursor: &mut usize,
-        out: &mut Vec<IndexedSegment>,
-    ) {
-        let base = *cursor;
+fn indexed_segments(shape: &Shape) -> crate::error::Result<Vec<Segment>> {
+    fn append_segments<C: Coordinates + ?Sized>(coords: &C, out: &mut Vec<Segment>) {
         for index in 0..coords.coord_count().saturating_sub(1) {
             let start = coords.nth_coord(index);
-            let end = coords.nth_coord(index + 1);
-            out.push(IndexedSegment {
-                xy: Segment {
-                    start: start.xy(),
-                    end: end.xy(),
-                },
-                start: base + index,
-                end: base + index + 1,
+            let end = coords.nth_coord(index.wrapping_add(1));
+            out.push(Segment {
+                start: start.xy(),
+                end: end.xy(),
             });
         }
-        *cursor += coords.coord_count();
     }
 
     let segment_count = ShapeCountQuery::default().segments(shape)?;
     let mut out = Vec::with_capacity(segment_count);
-    let mut cursor = 0_usize;
     shape.for_each_component(&mut |component| match component {
-        // A puntal member owns one coordinate index and no segment.
-        Component::Point(_) => {
-            cursor = cursor.wrapping_add(1);
-        },
-        Component::LineString(line) => line_segments_with_indices(line, &mut cursor, &mut out),
+        Component::Point(_) => {},
+        Component::LineString(line) => append_segments(line, &mut out),
         Component::Polygon(polygon) => {
             for ring in polygon.rings() {
-                line_segments_with_indices(ring, &mut cursor, &mut out);
+                append_segments(ring, &mut out);
             }
         },
     });
@@ -967,11 +650,11 @@ mod clearance_index_tests {
                 .unwrap()
                 .is_eq()
         );
-        let indexed_plan = finish_clearance_candidate(&indexed, &points, &segments).unwrap();
-        let exhaustive_plan = finish_clearance_candidate(&exhaustive, &points, &segments).unwrap();
+        let indexed_source = finish_clearance_candidate(&indexed, &points, &segments);
+        let exhaustive_source = finish_clearance_candidate(&exhaustive, &points, &segments);
         assert_eq!(
-            crate::geometry::emit_from_original(&points, &indexed_plan).unwrap(),
-            crate::geometry::emit_from_original(&points, &exhaustive_plan).unwrap(),
+            indexed_source.planar_distance_scaled(1.0).unwrap(),
+            exhaustive_source.planar_distance_scaled(1.0).unwrap(),
         );
         indexed
     }
@@ -1089,7 +772,7 @@ mod clearance_index_tests {
     }
 
     #[test]
-    fn indexed_zero_segment_candidate_does_not_hide_positive_clearance() {
+    fn indexed_interior_contact_keeps_zero_clearance() {
         let mut parts = vec![
             Shape::Point(Point::new_raw_xy(0.0, 0.0)),
             line(&[Point::new_raw_xy(-10.0, 0.0), Point::new_raw_xy(10.0, 0.0)]),
@@ -1106,116 +789,9 @@ mod clearance_index_tests {
 
         assert!(matches!(candidate.source, ClearanceSource::PointSegment {
             point: 0,
-            segment: 1
+            segment: 0
         }));
-    }
-
-    #[test]
-    fn refined_support_keeps_inserted_samples_out_of_clearance_site_candidates() {
-        let sites = Shape::geometry_collection(vec![
-            line(&[Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(10.0, 0.0)]),
-            Shape::Point(Point::new_raw_xy(5.0, 1.0)),
-        ])
-        .unwrap();
-        let support = Shape::geometry_collection(vec![
-            line(&[
-                Point::new_raw_xy(0.0, 0.0),
-                Point::new_raw_xy(5.0, 0.0),
-                Point::new_raw_xy(10.0, 0.0),
-            ]),
-            Shape::Point(Point::new_raw_xy(5.0, 1.0)),
-        ])
-        .unwrap();
-        let refined_chains = [RefinedChainProvenance {
-            chain_index: 0,
-            piece_ends: vec![2],
-            source_parameters: None,
-        }];
-
-        let witness =
-            minimum_clearance_witness_with_support(&sites, &support, &refined_chains, false)
-                .unwrap()
-                .expect("source line has a finite clearance");
-        assert_eq!(witness.planar_distance().unwrap(), 1.0);
-        assert!(matches!(witness.plan[0], VertexProvenance::Input(2)));
-        assert!(matches!(
-            witness.plan[1],
-            VertexProvenance::OnSegment { .. }
-        ));
-        assert_eq!(
-            crate::geometry::emit_from_original(&witness.points, &witness.plan).unwrap(),
-            [Point::new_raw_xy(5.0, 1.0), Point::new_raw_xy(5.0, 0.0)]
-        );
-
-        let subdivided_site_witness = minimum_clearance_witness(&support)
-            .unwrap()
-            .expect("subdivided line has a finite clearance");
-        assert!(matches!(
-            subdivided_site_witness.plan[0],
-            VertexProvenance::Input(_)
-        ));
-        assert!(matches!(
-            subdivided_site_witness.plan[1],
-            VertexProvenance::Input(_)
-        ));
-    }
-
-    #[test]
-    fn indexed_refined_support_preserves_original_clearance_sites() {
-        let mut source_line = Vec::with_capacity(64);
-        let mut support_line = Vec::with_capacity(65);
-        for x in 0..64 {
-            let point = Point::new_raw_xy(f64::from(x), 0.0);
-            source_line.push(point);
-            support_line.push(point);
-            if x == 31 {
-                support_line.push(Point::new_raw_xy(31.5, 0.0));
-            }
-        }
-        let sites = Shape::geometry_collection(vec![
-            line(&source_line),
-            Shape::Point(Point::new_raw_xy(31.5, 0.25)),
-        ])
-        .unwrap();
-        let support = Shape::geometry_collection(vec![
-            line(&support_line),
-            Shape::Point(Point::new_raw_xy(31.5, 0.25)),
-        ])
-        .unwrap();
-        let mut piece_ends = Vec::with_capacity(source_line.len() - 1);
-        let mut end = 0_usize;
-        for edge in 0..source_line.len() - 1 {
-            end += if edge == 31 { 2 } else { 1 };
-            piece_ends.push(end);
-        }
-        let refined_chains = [RefinedChainProvenance {
-            chain_index: 0,
-            piece_ends,
-            source_parameters: None,
-        }];
-
-        let witness =
-            minimum_clearance_witness_with_support(&sites, &support, &refined_chains, false)
-                .unwrap()
-                .expect("the point and line have a finite clearance");
-        assert_eq!(witness.planar_distance().unwrap(), 0.25);
-        assert!(matches!(witness.plan[0], VertexProvenance::Input(64)));
-        assert!(matches!(
-            witness.plan[1],
-            VertexProvenance::OnSegment { .. }
-        ));
-
-        let inserted_site_witness = minimum_clearance_witness(&support)
-            .unwrap()
-            .expect("the subdivided line has a finite clearance");
-        assert!(matches!(
-            inserted_site_witness.plan[0],
-            VertexProvenance::Input(_)
-        ));
-        assert!(matches!(
-            inserted_site_witness.plan[1],
-            VertexProvenance::Input(_)
-        ));
+        assert!(candidate.distance_key.is_exact_zero().unwrap());
     }
 
     fn public_clearance_module(py: Python<'_>) -> Bound<'_, PyModule> {
@@ -1388,7 +964,9 @@ mod clearance_index_tests {
             parts
                 .append(module.getattr("Point").unwrap().call1((0.0, 0.0)).unwrap())
                 .unwrap();
-            for coordinates in [[(-10.0, 0.0), (10.0, 0.0)], [(-1.0, 1.0), (1.0, 1.0)]] {
+            // Only an original endpoint exempts the coincident edge; an
+            // interior site on an edge would have zero clearance.
+            for coordinates in [[(0.0, 0.0), (0.0, -10.0)], [(-1.0, 1.0), (1.0, 1.0)]] {
                 let coordinates = PyList::new(py, coordinates).unwrap();
                 parts
                     .append(

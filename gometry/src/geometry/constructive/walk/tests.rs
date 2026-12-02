@@ -1,9 +1,7 @@
-use std::num::NonZeroU32;
-
 use super::*;
 use crate::geometry::CoordSeq;
 use crate::geometry::constructive::offset::{line_intersection, offset_curve_points};
-use crate::geometry::constructive::winding::stroke::raw_stroke_loop;
+use crate::geometry::constructive::winding::stroke::winding_stroke_budgeted;
 
 fn assert_plan_count_matches_materialization(
     points: &[Point],
@@ -17,13 +15,17 @@ fn assert_plan_count_matches_materialization(
         .unwrap()
         .unwrap();
     let count_budget = ExpansionBudget::new("test", "count");
-    let mut count = WalkCount::budgeted(&count_budget);
-    plan.emit_into(step_angle, &mut count).unwrap();
+    let mut count = BoundedWalkCount {
+        count: WalkCount::new(),
+        capacity: count_budget.proposal_capacity(0),
+    };
+    let tolerance = Some(distance.abs() * (1.0 - (step_angle * 0.5).cos()));
+    plan.emit_into(tolerance, &mut count).unwrap();
     let expected = count.len();
-    assert!(count.all_finite());
+    assert!(count.count.all_finite());
 
     let mut output_budget = ExpansionBudget::new("test", "count");
-    let columns = materialize_walk(&plan, step_angle, false, &mut output_budget, true)
+    let columns = materialize_walk(&plan, tolerance, false, &mut output_budget, true)
         .unwrap()
         .unwrap();
     let (mut xs, mut ys, _) = columns.into_columns();
@@ -144,15 +146,9 @@ fn stroke_walk_styles_exact_reversals_and_emits_an_exact_semicircle_midpoint() {
     assert!(matches!(round.joins[0], WalkJoin::ReversalArc { .. }));
 
     let mut budget = ExpansionBudget::new("test", "reversal arc");
-    let columns = materialize_walk(
-        &round,
-        std::f64::consts::PI / 16.0,
-        false,
-        &mut budget,
-        true,
-    )
-    .unwrap()
-    .unwrap();
+    let columns = materialize_walk(&round, None, false, &mut budget, true)
+        .unwrap()
+        .unwrap();
     let (xs, ys, _) = columns.into_columns();
     assert!(
         xs.iter()
@@ -261,27 +257,27 @@ fn stroke_reuses_each_validated_walk_plan_for_count_and_output() {
         Point::new_raw_xy(1.0, 0.0),
         Point::new_raw_xy(1.0, 1.0),
     ];
-    let mut budget = ExpansionBudget::new("buffer", "quadrant_segments");
+    let mut budget = ExpansionBudget::new("buffer", "tolerance");
     reset_walk_plan_construction_count();
     // At distance 1 the inside offset reaches the bend endpoint and is
     // correctly demoted to an excursion; keep both leg crossings interior
     // so this fixture exercises the clean fast-path certificate.
-    let (columns, clean) = raw_stroke_loop(
-        &chain,
+    let chain = CoordSeq::try_from_points(&chain).unwrap();
+    let output = winding_stroke_budgeted(
+        [&chain],
         0.1,
         BufferCapStyle::Round,
         WalkJoinRule::Arc,
-        NonZeroU32::new(8).unwrap(),
+        None,
         &mut budget,
     )
     .unwrap()
     .unwrap();
-    assert!(clean);
     assert_eq!(walk_plan_construction_count(), 2);
-    assert_eq!(columns.0.len(), columns.1.len());
-    // A deliberately doubled charge would fail this equality, while a
-    // divergent second plan would fail the exact count/output assertion.
-    assert_eq!(budget.used(), columns.0.len());
+    let mut published = 0_usize;
+    output.for_each_point(|_| published = published.wrapping_add(1));
+    assert!(published > 0);
+    assert_eq!(budget.used(), published);
 }
 #[test]
 fn styled_offset_restores_source_order_and_ordinate_provenance() {
@@ -292,13 +288,13 @@ fn styled_offset_restores_source_order_and_ordinate_provenance() {
         Some([100.0, 200.0, 300.0].into()),
     )
     .unwrap();
-    let mut budget = ExpansionBudget::new("offset_curve", "quadrant_segments");
+    let mut budget = ExpansionBudget::new("offset_curve", "tolerance");
     reset_walk_plan_construction_count();
     let output = offset_curve_points(
         &line,
         1.0,
         WalkJoinRule::Miter { limit: 5.0 },
-        NonZeroU32::new(8).unwrap(),
+        None,
         &mut budget,
     )
     .unwrap()

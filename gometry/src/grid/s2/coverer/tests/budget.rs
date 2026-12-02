@@ -235,7 +235,7 @@ fn cover_rejects_fine_min_level_before_flooding() {
         min_level: 16,
         max_level: 16,
         level_mod: 1,
-        max_cells: Some(usize::try_from(crate::grid::GRID_MAX_CELLS).unwrap()),
+        max_cells: Some(crate::grid::GRID_MAX_CELLS),
         target_cells: 8,
     };
     let err = coverer
@@ -244,7 +244,7 @@ fn cover_rejects_fine_min_level_before_flooding() {
     assert!(matches!(
         err,
         crate::grid::CoverError::Budget(error)
-            if error.limit == usize::try_from(crate::grid::GRID_MAX_CELLS).unwrap()
+            if error.limit == crate::grid::GRID_MAX_CELLS
     ));
     assert!(err.to_string().contains("max_cells"));
 }

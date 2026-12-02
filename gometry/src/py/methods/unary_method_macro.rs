@@ -57,17 +57,19 @@ macro_rules! unary_spine_shapes {
     };
 }
 
-/// Numeric-returning unary spine (`unary_scalar` / `unary_array`).
-macro_rules! unary_spine_f64 {
+/// Geometry-returning metric unary method with a selected measuring surface.
+macro_rules! unary_spine_shapes_with_metric {
     (
         scalar,
         $py:expr,
         $self:expr,
         $op:expr,
         $unit:expr,
+        $metric:expr,
         $kernel:expr
     ) => {
-        crate::dispatch::unary_scalar($py, $self, $op, $unit, $kernel)
+        
+        crate::dispatch::unary_scalar_shape_with_metric($py, $self, $op, $unit, $metric, $kernel)
             .map_err(|err| crate::py::errors::note_scalar_geometry_type_got(err, $self))
     };
     (
@@ -76,10 +78,40 @@ macro_rules! unary_spine_f64 {
         $self:expr,
         $op:expr,
         $unit:expr,
+        $metric:expr,
         $kernel:expr
     ) => {
-        crate::dispatch::unary_array($py, $self, $op, $unit, None, $kernel)
-            .map_err(|err| crate::py::errors::note_array_geometry_type_got(err, $self))
+        crate::dispatch::unary_array_shapes_with_metric(
+            $py, $self, $op, $unit, $metric, None, $kernel,
+        )
+        .map_err(|err| crate::py::errors::note_array_geometry_type_got(err, $self))
+    };
+}
+
+/// Numeric-returning unary dispatch with the same plane-only metric vocabulary
+/// in both generated methods. Invalid tokens return from the calling method.
+macro_rules! unary_spine_f64 {
+    (
+        scalar,
+        $py:expr,
+        $self:expr,
+        $op:expr,
+        $unit:expr,
+        $metric:expr,
+        $kernel:expr
+    ) => {
+        crate::dispatch::unary_scalar_with_metric($py, $self, $op, $unit, $metric, $kernel)
+    };
+    (
+        array,
+        $py:expr,
+        $self:expr,
+        $op:expr,
+        $unit:expr,
+        $metric:expr,
+        $kernel:expr
+    ) => {
+        crate::dispatch::unary_array_with_metric($py, $self, $op, $unit, $metric, None, $kernel)
     };
 }
 
@@ -110,6 +142,48 @@ macro_rules! unary_operation {
 }
 
 macro_rules! unary_shape_method {
+    ($name:ident, $op:tt, $doc:ident, $kernel:path, metric_shape) => {
+        #[pymethods]
+        impl PyGeometry {
+            #[doc = $doc!(scalar)]
+            #[pyo3(signature = (*, metric = None))]
+            pub fn $name(
+                &self,
+                py: Python<'_>,
+                metric: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<crate::Typed> {
+                crate::dispatch::unary_scalar_shape_with_metric(
+                    py,
+                    self,
+                    unary_operation!($op),
+                    None,
+                    crate::py::metric::parse_metric(metric)?,
+                    $kernel,
+                )
+            }
+        }
+
+        #[pymethods]
+        impl PyGeometryArray {
+            #[doc = $doc!(array)]
+            #[pyo3(signature = (*, metric = None))]
+            pub fn $name(
+                &self,
+                py: Python<'_>,
+                metric: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                crate::dispatch::unary_array_shapes_with_metric(
+                    py,
+                    self,
+                    unary_operation!($op),
+                    None,
+                    crate::py::metric::parse_metric(metric)?,
+                    Some(&crate::dispatch::PackedUnary::Synthesized),
+                    $kernel,
+                )
+            }
+        }
+    };
     ($name:ident, $op:tt, $doc:ident, $scalar_kernel:path, $array_kernel:path, synthesized) => {
         #[pymethods]
         impl PyGeometry {
@@ -209,96 +283,19 @@ macro_rules! unary_shape_method {
             }
         }
     };
-    ($name:ident, $op:tt, $doc:ident, $scalar_kernel:path, $array_kernel:path, unit_shape) => {
+    ($name:ident, $op:tt, $doc:ident, $kernel:path, f64_cartesian) => {
         #[pymethods]
         impl PyGeometry {
             #[doc = $doc!(scalar)]
-            #[pyo3(signature = (*, unit = None))]
-            pub fn $name(
-                &self,
-                py: Python<'_>,
-                unit: Option<DistanceUnit>,
-            ) -> PyResult<crate::Typed> {
-                unary_spine_shapes!(
-                    scalar,
-                    py,
-                    self,
-                    unary_operation!($op),
-                    unit,
-                    default,
-                    $scalar_kernel
-                )
-            }
-        }
-
-        #[pymethods]
-        impl PyGeometryArray {
-            #[doc = $doc!(array)]
-            #[pyo3(signature = (*, unit = None))]
-            pub fn $name(&self, py: Python<'_>, unit: Option<DistanceUnit>) -> PyResult<Self> {
-                unary_spine_shapes!(
-                    array,
-                    py,
-                    self,
-                    unary_operation!($op),
-                    unit,
-                    default,
-                    $array_kernel
-                )
-            }
-        }
-    };
-    ($name:ident, $op:tt, $doc:ident, $kernel:path, unit_shape) => {
-        #[pymethods]
-        impl PyGeometry {
-            #[doc = $doc!(scalar)]
-            #[pyo3(signature = (*, unit = None))]
-            pub fn $name(
-                &self,
-                py: Python<'_>,
-                unit: Option<DistanceUnit>,
-            ) -> PyResult<crate::Typed> {
-                unary_spine_shapes!(
-                    scalar,
-                    py,
-                    self,
-                    unary_operation!($op),
-                    unit,
-                    default,
-                    $kernel
-                )
-            }
-        }
-
-        #[pymethods]
-        impl PyGeometryArray {
-            #[doc = $doc!(array)]
-            #[pyo3(signature = (*, unit = None))]
-            pub fn $name(&self, py: Python<'_>, unit: Option<DistanceUnit>) -> PyResult<Self> {
-                unary_spine_shapes!(
-                    array,
-                    py,
-                    self,
-                    unary_operation!($op),
-                    unit,
-                    default,
-                    $kernel
-                )
-            }
-        }
-    };
-    ($name:ident, $op:tt, $doc:ident, $kernel:path, f64_unit) => {
-        #[pymethods]
-        impl PyGeometry {
-            #[doc = $doc!(scalar)]
-            #[pyo3(signature = (*, unit = None))]
-            pub fn $name(&self, py: Python<'_>, unit: Option<DistanceUnit>) -> PyResult<f64> {
+            #[pyo3(signature = (*, metric = None, unit = None))]
+            pub fn $name(&self, py: Python<'_>, metric: Option<&str>, unit: Option<DistanceUnit>) -> PyResult<f64> {
                 unary_spine_f64!(
                     scalar,
                     py,
                     self,
                     unary_operation!($op),
                     unit,
+                    crate::py::metric::parse_cartesian_metric(metric)?,
                     $kernel
                 )
             }
@@ -307,14 +304,15 @@ macro_rules! unary_shape_method {
         #[pymethods]
         impl PyGeometryArray {
             #[doc = $doc!(array)]
-            #[pyo3(signature = (*, unit = None))]
-            pub fn $name(&self, py: Python<'_>, unit: Option<DistanceUnit>) -> PyResult<Py<PyAny>> {
+            #[pyo3(signature = (*, metric = None, unit = None))]
+            pub fn $name(&self, py: Python<'_>, metric: Option<&str>, unit: Option<DistanceUnit>) -> PyResult<Py<PyAny>> {
                 unary_spine_f64!(
                     array,
                     py,
                     self,
                     unary_operation!($op),
                     unit,
+                    crate::py::metric::parse_cartesian_metric(metric)?,
                     $kernel
                 )
             }
@@ -324,11 +322,12 @@ macro_rules! unary_shape_method {
         #[pymethods]
         impl PyGeometry {
             #[doc = $doc!(scalar)]
-            #[pyo3(signature = (*, tolerance = None, unit = None), text_signature = "($self, *, tolerance=None, unit=None)")]
+            #[pyo3(signature = (*, tolerance = None, metric = None, unit = None), text_signature = "($self, *, tolerance=None, metric=None, unit=None)")]
             pub fn $name(
                 &self,
                 py: Python<'_>,
                 tolerance: Option<&Bound<'_, PyAny>>,
+                metric: Option<&Bound<'_, PyAny>>,
                 unit: Option<DistanceUnit>,
             ) -> PyResult<crate::Typed> {
                 let tolerance = tolerance
@@ -336,18 +335,17 @@ macro_rules! unary_shape_method {
                     .transpose()?;
                 if let Some(tolerance) = &tolerance {
                     tolerance.try_validate(|value| {
-                        crate::Positive::try_new("tolerance", value)
+                        crate::NonNegative::try_new("tolerance", value)
                             .map(|_| ())
                             .map_err(PyErr::from)
                     })?;
                 }
-                unary_spine_shapes!(
-                    scalar,
+                crate::dispatch::unary_scalar_shape_with_metric(
                     py,
                     self,
                     unary_operation!($op),
                     unit,
-                    default,
+                    crate::py::metric::parse_metric(metric)?,
                     move |data, ctx| $kernel(data, ctx, tolerance.as_ref())
                 )
             }
@@ -356,11 +354,12 @@ macro_rules! unary_shape_method {
         #[pymethods]
         impl PyGeometryArray {
             #[doc = $doc!(array)]
-            #[pyo3(signature = (*, tolerance = None, unit = None), text_signature = "($self, *, tolerance=None, unit=None)")]
+            #[pyo3(signature = (*, tolerance = None, metric = None, unit = None), text_signature = "($self, *, tolerance=None, metric=None, unit=None)")]
             pub fn $name(
                 &self,
                 py: Python<'_>,
                 tolerance: Option<&Bound<'_, PyAny>>,
+                metric: Option<&Bound<'_, PyAny>>,
                 unit: Option<DistanceUnit>,
             ) -> PyResult<Self> {
                 let tolerance = tolerance
@@ -368,18 +367,18 @@ macro_rules! unary_shape_method {
                     .transpose()?;
                 if let Some(tolerance) = &tolerance {
                     tolerance.try_validate(|value| {
-                        crate::Positive::try_new("tolerance", value)
+                        crate::NonNegative::try_new("tolerance", value)
                             .map(|_| ())
                             .map_err(PyErr::from)
                     })?;
                 }
-                unary_spine_shapes!(
-                    array,
+                crate::dispatch::unary_array_shapes_with_metric(
                     py,
                     self,
                     unary_operation!($op),
                     unit,
-                    synthesized,
+                    crate::py::metric::parse_metric(metric)?,
+                    Some(&crate::dispatch::PackedUnary::Synthesized),
                     move |data, ctx| $kernel(data, ctx, tolerance.as_ref())
                 )
             }

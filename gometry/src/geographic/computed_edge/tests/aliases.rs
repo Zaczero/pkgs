@@ -36,11 +36,12 @@ fn computed_only_zero_longitude_class_uses_canonical_spelling() {
         false,
         &mut stored_budget,
         |_, _, _| {
-            ComputedEdgeIntent::retained_chart_witness(
-                degrees(),
-                [points[0].x, points[1].x],
-                ChartStep::Shortest(EdgeDirection::Minor(0.0)),
-            )
+            Ok(ComputedEdgeIntent::retained_native(
+                degrees()
+                    .longitude()
+                    .retained_native_endpoints(points[0].x, points[1].x, 0)
+                    .unwrap(),
+            ))
         },
     )
     .unwrap()

@@ -296,6 +296,22 @@ def test_frechet_densify_refuses_an_unreachable_dp() -> None:
     assert error.value.produced > error.value.limit
 
 
+def test_undensified_frechet_identity_does_not_charge_input_pairwise_work() -> None:
+    # The input-size product exceeds the densify work ceiling, but undensified
+    # identity is settled before any quadratic DP work is needed.
+    # Coincident vertices also leave every cell inside a zero-width distance
+    # band, so the direct packed-versus-scalar path needs the XY identity exit.
+    line = gm.LineString([(0.0, 0.0)] * 31_623)
+    assert gm.frechet_distance(line, line) == 0.0
+
+    packed = gm.GeometryArray([line, line])
+    assert gm.frechet_distance(packed, packed).tolist() == [0.0, 0.0]
+    equal_line = gm.LineString([(0.0, 0.0)] * 31_623)
+    assert gm.frechet_distance(packed, equal_line).tolist() == [0.0, 0.0]
+    equal_packed = gm.GeometryArray([equal_line, equal_line])
+    assert gm.frechet_distance(packed, equal_packed).tolist() == [0.0, 0.0]
+
+
 def test_hausdorff_does_not_run_a_brute_force_oracle_per_call() -> None:
     """The exact continuous kernel is the implementation, not a cross-check.
 

@@ -3,7 +3,7 @@ use pyo3::pymethods;
 use pyo3::types::PyAny;
 
 use crate::Typed;
-use crate::grid::cell::{GridCell, HierarchicalCell as _};
+use crate::grid::cell::HierarchicalCell as _;
 use crate::grid::geohash::{GEOHASH_MAX_PRECISION, Geohash};
 use crate::py::cells::cell_ops::{
     cell_boundary, cell_center, cell_contains, cell_descendant_count, cell_hash, cell_intersects,

@@ -211,7 +211,7 @@ def _source(fixture: _Fixture) -> Any:
         geometries = gm.points(
             [(row.x + FRACTION) * UNIT for row in rows],
             [-(row.y + FRACTION) * UNIT for row in rows],
-            crs=3857,
+            space=gm.Space(crs=3857),
         )
     else:
 

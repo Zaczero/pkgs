@@ -212,7 +212,8 @@ macro_rules! simple_shape_payload_bytes {
             Shape::MultiLineString(..)
             | Shape::Polygon(..)
             | Shape::MultiPolygon(..)
-            | Shape::GeometryCollection(..) => None,
+            | Shape::GeometryCollection(..)
+            | crate::geometry::Shape::Extended(_) => None,
         }
     };
 }
@@ -319,6 +320,18 @@ impl<'py> PayloadBytesQuery<'py> {
             Shape::Point(..) | Shape::MultiPoint(..) | Shape::LineString(..) | Shape::Empty(..) => {
                 None
             },
+            crate::geometry::Shape::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    Some(sequence_payload_bytes_usize(coords))
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    members.iter().try_fold(0_usize, |bytes, member| {
+                        let member_bytes = simple_shape_payload_bytes!(member)
+                            .or_else(|| self.complex_shape_payload_bytes_usize(member))?;
+                        bytes.checked_add(member_bytes)
+                    })
+                },
+            },
         }
     }
 }
@@ -336,18 +349,17 @@ fn polygon_payload_bytes<'py>(
     py: Python<'py>,
     polygon: &Polygon,
 ) -> PyResult<ExactPayloadBytes<'py>> {
-    let mut bytes = sequence_payload_bytes(polygon.shell.coords());
-    for ring in polygon.holes.iter() {
+    let mut bytes = ExactPayloadBytes::from_native_bytes(0);
+    for ring in polygon.rings() {
         bytes = bytes.add(py, &sequence_payload_bytes(ring.coords()))?;
     }
     Ok(bytes)
 }
 
 fn polygon_payload_bytes_usize(polygon: &Polygon) -> Option<usize> {
-    polygon.holes.iter().try_fold(
-        sequence_payload_bytes_usize(polygon.shell.coords()),
-        |bytes, ring| bytes.checked_add(sequence_payload_bytes_usize(ring.coords())),
-    )
+    polygon.rings().try_fold(0_usize, |bytes, ring| {
+        bytes.checked_add(sequence_payload_bytes_usize(ring.coords()))
+    })
 }
 
 fn shape_payload_bytes<'py>(
@@ -397,6 +409,16 @@ fn shape_payload_bytes<'py>(
             Ok(bytes)
         },
         Shape::Empty(..) => Ok(ExactPayloadBytes::ZERO),
+        Shape::Extended(extended) => match extended.parts() {
+            crate::geometry::ExtendedParts::Coords(coords) => Ok(sequence_payload_bytes(coords)),
+            crate::geometry::ExtendedParts::Members(members) => {
+                let mut bytes = ExactPayloadBytes::ZERO;
+                for member in members {
+                    bytes = bytes.add(py, &shape_payload_bytes(py, member, collections)?)?;
+                }
+                Ok(bytes)
+            },
+        },
     }
 }
 

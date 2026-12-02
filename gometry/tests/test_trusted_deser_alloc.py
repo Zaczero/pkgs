@@ -26,7 +26,7 @@ def _call_no_panic(call):
 
 
 def test_cell_array_pickle_roundtrip():
-    cells = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=2)
+    cells = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=2)
     arr = gm.CellArray(list(cells))
     out = pickle.loads(pickle.dumps(arr))
     assert [c.id for c in out] == [c.id for c in arr]
@@ -42,7 +42,7 @@ def test_pickle_row_buffer_preserves_exporter_exception(
     row = _lib._RaisingBuffer(error)
 
     with pytest.raises(error_type) as excinfo:
-        _lib._unpickle_geometry_array_v1([row], None, None, None)
+        _lib._unpickle_geometry_array_v2([((2, (row, b'', None, None)),)], gm.Space())
     assert excinfo.value is error
 
 
@@ -150,27 +150,32 @@ def test_dense_multilinestring_imports(pyarrow_or_skip):
 # ---------------------------------------------------------------------------
 
 
-def test_pickle_wkb_errors_stay_parse_errors():
+def test_pickle_snapshot_errors_stay_parse_errors():
     with pytest.raises(gm.ParseError) as wkb_exc:
-        _lib._unpickle_geometry_v1(b'\x01', None, None)
+        _lib._unpickle_geometry_v2((), gm.Space())
     assert type(wkb_exc.value) is gm.ParseError
-    assert wkb_exc.value.format == 'wkb'
+    assert wkb_exc.value.format == 'pickle'
 
 
 def test_geometry_pickle_roundtrip():
-    g = gm.Point(1, 2, crs=4326)
+    g = gm.Point(1, 2, space=gm.Space(crs=4326))
     out = pickle.loads(pickle.dumps(g))
     assert out == g
     assert out.to_wkt() == g.to_wkt()
     assert str(out.crs) == str(g.crs)
 
-    arr = gm.GeometryArray([gm.Point(1, 2, crs=4326), gm.Point(3, 4, crs=4326)])
+    arr = gm.GeometryArray([
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
+        gm.Point(3, 4, space=gm.Space(crs=4326)),
+    ])
     out_arr = pickle.loads(pickle.dumps(arr))
     assert out_arr.to_wkt() == arr.to_wkt()
     assert str(out_arr.crs) == str(arr.crs)
 
     # Epoch round-trip when present (no over-rejection).
-    g_epoch = gm.Point(1, 2, crs=4326).with_epoch(2010.0)
+    g_epoch = gm.Point(1, 2, space=gm.Space(crs=4326)).with_space(
+        gm.Point(1, 2, space=gm.Space(crs=4326)).space.__replace__(epoch=2010.0)
+    )
     out_e = pickle.loads(pickle.dumps(g_epoch))
     assert out_e.epoch == g_epoch.epoch
     assert str(out_e.crs) == str(g_epoch.crs)
@@ -185,12 +190,12 @@ def test_forged_has_metadata_false_still_enforces_crs():
     # Exact audit repro: forged has_metadata=False must not disable the CRS gate.
     # Reconstructors re-derive metadata from row storage before consulting the
     # private empty-index frame bit.
-    arr = gm.GeometryArray([gm.Point(0, 0, crs=4326)])
+    arr = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))])
     with pytest.raises(TypeError):
         _lib._unpickle_spatial_index_v1(arr, [0], 1, False)  # type: ignore[call-arg]
     idx = _lib._unpickle_spatial_index_v1(arr, (0,), 1, False)
     with pytest.raises(gm.CRSMismatchError):
-        idx.query(gm.Point(0, 0, crs=3857))
+        idx.query(gm.Point(0, 0, space=gm.Space(crs=3857)))
 
 
 def test_spatial_index_validates_compact_handle_payload() -> None:
@@ -224,13 +229,16 @@ def test_spatial_index_validates_compact_handle_payload() -> None:
 
 
 def test_spatial_index_pickle_roundtrip():
-    arr = gm.GeometryArray([gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=4326)])
+    arr = gm.GeometryArray([
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 1, space=gm.Space(crs=4326)),
+    ])
     idx = gm.SpatialIndex(arr)
     out = pickle.loads(pickle.dumps(idx))
-    hits = out.query(gm.Point(0, 0, crs=4326))
+    hits = out.query(gm.Point(0, 0, space=gm.Space(crs=4326)))
     assert 0 in hits.tolist()
     with pytest.raises(gm.CRSMismatchError):
-        out.query(gm.Point(0, 0, crs=3857))
+        out.query(gm.Point(0, 0, space=gm.Space(crs=3857)))
 
 
 # ---------------------------------------------------------------------------

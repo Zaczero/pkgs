@@ -159,7 +159,7 @@ def test_filled_square_to_its_boundary_attains_the_interior_center() -> None:
     actual = gm.hausdorff_distance(square, boundary, max_error=1e-12)
 
     assert actual == pytest.approx(2.0, abs=1e-12)
-    assert gm.distance(center, boundary, unit='planar') == 2.0
+    assert gm.distance(center, boundary, metric='cartesian') == 2.0
 
 
 def test_hausdorff_empty_and_degenerate_edges() -> None:

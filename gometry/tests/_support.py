@@ -56,8 +56,8 @@ def box_in_frame(
     geometry: gm.Geometry | gm.GeometryArray,
     bounds: tuple[float, float, float, float],
 ) -> gm.Polygon | gm.MultiPolygon:
-    """Build a rectangle in the geometry's CRS and coordinate epoch."""
-    return gm.box(*bounds, crs=geometry.crs, epoch=geometry.epoch)
+    """Build a rectangle in the geometry's complete Space."""
+    return gm.box(*bounds, space=geometry.space)
 
 
 def h3_oracle() -> Any:
@@ -297,11 +297,11 @@ def pair_rows(pairs: Any) -> list[tuple[int, int]]:
 def canon(value: object) -> object:
     """Normalize results to comparable plain data (geometries to WKT)."""
     if isinstance(value, gm.Geometry):
-        return (value).to_wkt(drop_epoch=True)
+        return (value).to_wkt()
     if isinstance(value, gm.ValidationReport):
         return (value.is_valid, value.reason)
     if isinstance(value, gm.GeometryArray):
-        return [(g).to_wkt(drop_epoch=True) for g in value]
+        return [(g).to_wkt() for g in value]
     if isinstance(value, np.ndarray):
         return value.tolist()
     if isinstance(value, (list, tuple)):
@@ -311,7 +311,9 @@ def canon(value: object) -> object:
 
 def storage_twins(axes: str = 'XYZM') -> tuple[gm.GeometryArray, gm.GeometryArray]:
     if axes == 'XY':
-        packed = gm.points([0.0, 1.0, 2.0], [10.0, 11.0, 12.0], crs=3857)
+        packed = gm.points(
+            [0.0, 1.0, 2.0], [10.0, 11.0, 12.0], space=gm.Space(crs=3857)
+        )
         wkts = ['POINT (0 10)', 'POINT (1 11)', 'POINT (2 12)']
     else:
         packed = gm.points(
@@ -319,7 +321,7 @@ def storage_twins(axes: str = 'XYZM') -> tuple[gm.GeometryArray, gm.GeometryArra
             [10.0, 11.0, 12.0],
             z=[5.0, 6.0, 7.0],
             m=[50.0, 60.0, 70.0],
-            crs=3857,
+            space=gm.Space(crs=3857),
         )
         wkts = ['POINT ZM (0 10 5 50)', 'POINT ZM (1 11 6 60)', 'POINT ZM (2 12 7 70)']
     mixed = gm.from_wkt(wkts, crs=3857)
@@ -329,8 +331,8 @@ def storage_twins(axes: str = 'XYZM') -> tuple[gm.GeometryArray, gm.GeometryArra
 
 def line_storage_twins() -> tuple[gm.GeometryArray, gm.GeometryArray]:
     packed = gm.GeometryArray([
-        gm.LineString([(0.1, 0.1), (0.9, 0.9)], crs=3857),
-        gm.LineString([(1.1, 1.1), (2.1, 2.1)], crs=3857),
+        gm.LineString([(0.1, 0.1), (0.9, 0.9)], space=gm.Space(crs=3857)),
+        gm.LineString([(1.1, 1.1), (2.1, 2.1)], space=gm.Space(crs=3857)),
     ])
     mixed = gm.from_wkt(
         ['LINESTRING (0.1 0.1, 0.9 0.9)', 'LINESTRING (1.1 1.1, 2.1 2.1)'], crs=3857
@@ -340,7 +342,7 @@ def line_storage_twins() -> tuple[gm.GeometryArray, gm.GeometryArray]:
 
 def polygon_storage_twins() -> tuple[gm.GeometryArray, gm.GeometryArray]:
     packed = gm.GeometryArray([
-        gm.box(0.1, 0.1, 0.9, 0.9, crs=3857),
+        gm.box(0.1, 0.1, 0.9, 0.9, space=gm.Space(crs=3857)),
         gm.from_wkt('POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))', crs=3857),
     ])
     mixed = gm.from_wkt(
@@ -370,8 +372,8 @@ def polygon_z_storage_twins() -> tuple[gm.GeometryArray, gm.GeometryArray]:
 
 def geo_line_storage_twins() -> tuple[gm.GeometryArray, gm.GeometryArray]:
     packed = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (0.0, 10.0)], crs=4326),
-        gm.LineString([(0.0, 0.0), (10.0, 0.0)], crs=4326),
+        gm.LineString([(0.0, 0.0), (0.0, 10.0)], space=gm.Space(crs=4326)),
+        gm.LineString([(0.0, 0.0), (10.0, 0.0)], space=gm.Space(crs=4326)),
     ])
     mixed = gm.from_wkt(['LINESTRING (0 0, 0 10)', 'LINESTRING (0 0, 10 0)'], crs=4326)
     return (packed, mixed)
@@ -460,7 +462,7 @@ def _nullable_packed_linestring_arrow() -> gm.GeometryArray:
     batch = pa.RecordBatch.from_arrays([storage], schema=pa.schema([field]))
     arr = arrow_geometries(batch)
     callable_, args = arr.drop_missing().__reduce_ex__(5)
-    assert callable_.__name__ == '_unpickle_packed_array_v1'
+    assert callable_.__name__ == '_unpickle_packed_array_v2'
     assert len(args[4]) == 1
     return arr
 
@@ -505,6 +507,6 @@ def _nullable_packed_polygon_arrow() -> gm.GeometryArray:
     batch = pa.RecordBatch.from_arrays([storage], schema=pa.schema([field]))
     arr = arrow_geometries(batch)
     callable_, args = arr.drop_missing().__reduce_ex__(5)
-    assert callable_.__name__ == '_unpickle_packed_array_v1'
+    assert callable_.__name__ == '_unpickle_packed_array_v2'
     assert len(args[4]) == 2
     return arr

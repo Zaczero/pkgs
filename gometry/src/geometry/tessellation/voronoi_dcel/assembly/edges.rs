@@ -139,7 +139,7 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn assemble_edges(
         let twin = subdivision.dart(dart.twin);
         let left = walk_label(subdivision, dart.face);
         let right = walk_label(subdivision, twin.face);
-        if selected_cell_label(left) || selected_cell_label(right) {
+        if selected_cell_label(left) && selected_cell_label(right) && left.owner != right.owner {
             selected.push((separator, EdgeId(index as u32)));
         }
     }

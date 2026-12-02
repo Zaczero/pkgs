@@ -15,10 +15,13 @@ def _wkb_rows(values: gm.GeometryArray) -> list[bytes]:
 
 
 def test_bearing_scalar_and_array() -> None:
-    a = gm.Point(0, 0, crs=4326)
-    b = gm.Point(1, 0, crs=4326)
+    a = gm.Point(0, 0, space=gm.Space(crs=4326))
+    b = gm.Point(1, 0, space=gm.Space(crs=4326))
     assert gm.bearing(a, b) == pytest.approx(90.0)
-    points = gm.GeometryArray([gm.Point(0, 0, crs=4326), gm.Point(0, 1, crs=4326)])
+    points = gm.GeometryArray([
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(0, 1, space=gm.Space(crs=4326)),
+    ])
     bearings = gm.bearing(points, b)
     assert isinstance(bearings, np.ndarray)
     assert np.isfinite(bearings).all()
@@ -38,11 +41,11 @@ def test_planar_bearing_preserves_extreme_coordinate_direction() -> None:
 
 
 def test_destination_scalar_and_array() -> None:
-    start = gm.Point(0, 0, crs=4326)
+    start = gm.Point(0, 0, space=gm.Space(crs=4326))
     end = start.destination(90, 111_000)
     assert end.x == pytest.approx(1.0, abs=0.01)
     assert end.y == pytest.approx(0.0, abs=0.01)
-    points = gm.GeometryArray([start, gm.Point(0, 1, crs=4326)])
+    points = gm.GeometryArray([start, gm.Point(0, 1, space=gm.Space(crs=4326))])
     outs = points.destination(90, 111_000)
     assert isinstance(outs, gm.GeometryArray)
     assert outs[0].x == pytest.approx(1.0, abs=0.01)
@@ -62,9 +65,9 @@ def test_destination_scalar_and_array() -> None:
 
 def test_destination_masked_mixed_axis_points_falls_back_rowwise() -> None:
     points = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(1.0, 1.0, z=5.0, crs=4326),
+        gm.Point(1.0, 1.0, z=5.0, space=gm.Space(crs=4326)),
     ])
     out = points.destination(90.0, 1000.0)
     assert out.is_missing.tolist() == [False, True, False]
@@ -73,7 +76,7 @@ def test_destination_masked_mixed_axis_points_falls_back_rowwise() -> None:
     assert out[2].coordinate_axes == 'XYZ'
     assert out[2].z == 5.0
 
-    target = gm.Point(2.0, 2.0, z=9.0, crs=4326)
+    target = gm.Point(2.0, 2.0, z=9.0, space=gm.Space(crs=4326))
     between = gm.point_between(points, target, 0.5, normalized=True)
     assert between.is_missing.tolist() == [False, True, False]
     assert between[1] is None
@@ -83,15 +86,15 @@ def test_destination_masked_mixed_axis_points_falls_back_rowwise() -> None:
 
 
 def test_point_between_scalar() -> None:
-    a = gm.Point(0, 0, crs=4326)
-    b = gm.Point(1, 0, crs=4326)
+    a = gm.Point(0, 0, space=gm.Space(crs=4326))
+    b = gm.Point(1, 0, space=gm.Space(crs=4326))
     mid = gm.point_between(a, b, 0.5, normalized=True)
     assert mid.x == pytest.approx(0.5, abs=0.01)
 
 
 def test_planar_point_between_preserves_extreme_distance_ratios() -> None:
-    start = gm.Point(-1e308, 0.0, crs=2263)
-    end = gm.Point(1e308, 0.0, crs=2263)
+    start = gm.Point(-1e308, 0.0, space=gm.Space(crs=2263))
+    end = gm.Point(1e308, 0.0, space=gm.Space(crs=2263))
     half_metres = 1e308 * (1200.0 / 3937.0)
     midpoint = gm.point_between(start, end, half_metres, unit='meters')
     assert midpoint.x == pytest.approx(0.0, abs=5e292)
@@ -102,22 +105,22 @@ def test_planar_point_between_preserves_extreme_distance_ratios() -> None:
 
     crs = '+proj=utm +zone=32 +datum=WGS84 +to_meter=1e200 +type=crs'
     step = math.ulp(0.0)
-    start = gm.Point(0.0, 0.0, m=0.0, crs=crs)
-    end = gm.Point(step, step, m=1.0, crs=crs)
+    start = gm.Point(0.0, 0.0, m=0.0, space=gm.Space(crs=crs))
+    end = gm.Point(step, step, m=1.0, space=gm.Space(crs=crs))
     result = gm.point_between(start, end, step * 1e200, unit='meters')
     assert result.m == pytest.approx(1.0 / math.sqrt(2.0), rel=1e-14)
 
 
 def test_point_nav_array_parity_is_bit_identical_to_scalar_loops() -> None:
     left = [
-        gm.Point(-73.8, 40.6, z=1.0, m=10.0, crs=4326),
-        gm.Point(-10.0, 45.0, z=2.0, m=20.0, crs=4326),
-        gm.Point(12.0, -33.0, z=3.0, m=30.0, crs=4326),
+        gm.Point(-73.8, 40.6, z=1.0, m=10.0, space=gm.Space(crs=4326)),
+        gm.Point(-10.0, 45.0, z=2.0, m=20.0, space=gm.Space(crs=4326)),
+        gm.Point(12.0, -33.0, z=3.0, m=30.0, space=gm.Space(crs=4326)),
     ]
     right = [
-        gm.Point(-0.5, 51.6, z=4.0, m=40.0, crs=4326),
-        gm.Point(2.0, 45.0, z=5.0, m=50.0, crs=4326),
-        gm.Point(28.0, -20.0, z=6.0, m=60.0, crs=4326),
+        gm.Point(-0.5, 51.6, z=4.0, m=40.0, space=gm.Space(crs=4326)),
+        gm.Point(2.0, 45.0, z=5.0, m=50.0, space=gm.Space(crs=4326)),
+        gm.Point(28.0, -20.0, z=6.0, m=60.0, space=gm.Space(crs=4326)),
     ]
     lefts = gm.GeometryArray(left)
     rights = gm.GeometryArray(right)
@@ -193,19 +196,19 @@ def test_point_nav_array_parity_is_bit_identical_to_scalar_loops() -> None:
     ]
 
     probes = gm.GeometryArray([
-        gm.Point(0.5, 0.1, crs=4326),
-        gm.Point(0.5, -0.1, crs=4326),
-        gm.Point(10.5, 1.0, crs=4326),
+        gm.Point(0.5, 0.1, space=gm.Space(crs=4326)),
+        gm.Point(0.5, -0.1, space=gm.Space(crs=4326)),
+        gm.Point(10.5, 1.0, space=gm.Space(crs=4326)),
     ])
     starts = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(10.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(10.0, 0.0, space=gm.Space(crs=4326)),
     ])
     ends = gm.GeometryArray([
-        gm.Point(1.0, 0.0, crs=4326),
-        gm.Point(1.0, 0.0, crs=4326),
-        gm.Point(11.0, 0.0, crs=4326),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(11.0, 0.0, space=gm.Space(crs=4326)),
     ])
     assert np.array_equal(
         gm.cross_track_distance(probes, starts, ends),
@@ -239,28 +242,28 @@ def test_point_nav_array_parity_is_bit_identical_to_scalar_loops() -> None:
 
 def test_point_binary_plan_packed_planar_orientations_match_scalar() -> None:
     left = [
-        gm.Point(0.0, 0.0, z=1.0, m=10.0, crs=3857),
-        gm.Point(10.0, 5.0, z=2.0, m=20.0, crs=3857),
-        gm.Point(-4.0, 8.0, z=3.0, m=30.0, crs=3857),
+        gm.Point(0.0, 0.0, z=1.0, m=10.0, space=gm.Space(crs=3857)),
+        gm.Point(10.0, 5.0, z=2.0, m=20.0, space=gm.Space(crs=3857)),
+        gm.Point(-4.0, 8.0, z=3.0, m=30.0, space=gm.Space(crs=3857)),
     ]
     right = [
-        gm.Point(3.0, 4.0, z=4.0, m=40.0, crs=3857),
-        gm.Point(8.0, 12.0, z=5.0, m=50.0, crs=3857),
-        gm.Point(2.0, 1.0, z=6.0, m=60.0, crs=3857),
+        gm.Point(3.0, 4.0, z=4.0, m=40.0, space=gm.Space(crs=3857)),
+        gm.Point(8.0, 12.0, z=5.0, m=50.0, space=gm.Space(crs=3857)),
+        gm.Point(2.0, 1.0, z=6.0, m=60.0, space=gm.Space(crs=3857)),
     ]
     lefts = gm.points(
         [point.x for point in left],
         [point.y for point in left],
         z=[point.z for point in left],
         m=[point.m for point in left],
-        crs=3857,
+        space=gm.Space(crs=3857),
     )
     rights = gm.points(
         [point.x for point in right],
         [point.y for point in right],
         z=[point.z for point in right],
         m=[point.m for point in right],
-        crs=3857,
+        space=gm.Space(crs=3857),
     )
 
     assert gm.bearing(left[0], right[0]) == gm.bearing(lefts[0], rights[0])
@@ -299,16 +302,16 @@ def test_point_binary_plan_packed_planar_orientations_match_scalar() -> None:
 
 def test_point_binary_plan_mixed_axes_and_masks_preserve_rows() -> None:
     left = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=3857),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=3857)),
         None,
-        gm.Point(10.0, 0.0, z=2.0, m=20.0, crs=3857),
+        gm.Point(10.0, 0.0, z=2.0, m=20.0, space=gm.Space(crs=3857)),
     ])
     right = gm.GeometryArray([
-        gm.Point(0.0, 10.0, crs=3857),
-        gm.Point(5.0, 5.0, z=4.0, m=40.0, crs=3857),
-        gm.Point(20.0, 10.0, z=6.0, m=60.0, crs=3857),
+        gm.Point(0.0, 10.0, space=gm.Space(crs=3857)),
+        gm.Point(5.0, 5.0, z=4.0, m=40.0, space=gm.Space(crs=3857)),
+        gm.Point(20.0, 10.0, z=6.0, m=60.0, space=gm.Space(crs=3857)),
     ])
-    scalar = gm.Point(30.0, 20.0, z=10.0, m=100.0, crs=3857)
+    scalar = gm.Point(30.0, 20.0, z=10.0, m=100.0, space=gm.Space(crs=3857))
 
     for actual, expected in (
         (
@@ -373,7 +376,7 @@ def test_point_between_compact_nullable_pair_masks_preserve_rows() -> None:
         None if row % 4 == 0 else right_points[row] for row in range(12)
     ])
 
-    result = gm.point_between(left, right, 0.5, normalized=True, unit='planar')
+    result = gm.point_between(left, right, 0.5, normalized=True, metric='cartesian')
 
     expected_missing = [
         True,
@@ -417,10 +420,10 @@ def test_point_between_all_missing_compact_rows_stay_missing() -> None:
 
 
 def test_point_nav_array_errors_keep_row_notes() -> None:
-    origin = gm.Point(0.0, 0.0, crs=4326)
+    origin = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
     targets = gm.GeometryArray([
-        gm.Point(1.0, 0.0, crs=4326),
-        gm.Point(0.0, 95.0, crs=4326),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 95.0, space=gm.Space(crs=4326)),
     ])
     with pytest.raises(
         gm.InvalidGeometryError,
@@ -429,7 +432,7 @@ def test_point_nav_array_errors_keep_row_notes() -> None:
         gm.bearing(origin, targets)
     assert domain_error.value.__notes__ == ['while processing array element 1']
 
-    starts = gm.GeometryArray([origin, gm.Point(0.0, 95.0, crs=4326)])
+    starts = gm.GeometryArray([origin, gm.Point(0.0, 95.0, space=gm.Space(crs=4326))])
     with pytest.raises(
         gm.InvalidGeometryError,
         match=r'invalid longitude/latitude \(0, 95\); coordinates are \(x, y\) = \(lon, lat\) — use swap_xy\(\) for latitude-first data',
@@ -437,7 +440,10 @@ def test_point_nav_array_errors_keep_row_notes() -> None:
         starts.destination(90.0, 1_000.0)
     assert destination_error.value.__notes__ == ['while processing array element 1']
 
-    pole_crossers = gm.GeometryArray([origin, gm.Point(0.0, 89.0, crs=4326)])
+    pole_crossers = gm.GeometryArray([
+        origin,
+        gm.Point(0.0, 89.0, space=gm.Space(crs=4326)),
+    ])
     with pytest.raises(gm.InvalidGeometryError) as rhumb_destination_error:
         pole_crossers.destination(0.0, 200_000.0, path='rhumb')
     assert rhumb_destination_error.value.__notes__ == [
@@ -451,10 +457,10 @@ def test_point_nav_array_errors_keep_row_notes() -> None:
         gm.point_between(origin, targets, 0.5, normalized=True)
     assert point_between_error.value.__notes__ == ['while processing array element 1']
 
-    origins = gm.GeometryArray([origin, gm.Point(0.0, 95.0, crs=4326)])
+    origins = gm.GeometryArray([origin, gm.Point(0.0, 95.0, space=gm.Space(crs=4326))])
     valid_targets = gm.GeometryArray([
-        gm.Point(1.0, 0.0, crs=4326),
-        gm.Point(1.0, 0.0, crs=4326),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
     ])
     for operation in (
         lambda: gm.bearing(origins, targets[0]),
@@ -470,16 +476,16 @@ def test_point_nav_array_errors_keep_row_notes() -> None:
         assert row_error.value.__notes__ == ['while processing array element 1']
 
     probes = gm.GeometryArray([
-        gm.Point(0.5, 0.1, crs=4326),
-        gm.Point(0.0, 0.1, crs=4326),
+        gm.Point(0.5, 0.1, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 0.1, space=gm.Space(crs=4326)),
     ])
     starts = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
     ])
     ends = gm.GeometryArray([
-        gm.Point(1.0, 0.0, crs=4326),
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
     ])
     with pytest.raises(gm.InvalidGeometryError) as distinct_error:
         gm.cross_track_distance(probes, starts, ends)
@@ -488,36 +494,36 @@ def test_point_nav_array_errors_keep_row_notes() -> None:
 
 def test_cross_track_array_broadcast_gates_frames_and_lengths() -> None:
     probes = gm.GeometryArray([
-        gm.Point(0.5, 0.1, crs=4326),
-        gm.Point(0.5, -0.1, crs=4326),
+        gm.Point(0.5, 0.1, space=gm.Space(crs=4326)),
+        gm.Point(0.5, -0.1, space=gm.Space(crs=4326)),
     ])
     starts = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
     ])
     mismatched_starts = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=3857),
-        gm.Point(0.0, 0.0, crs=3857),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=3857)),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=3857)),
     ])
     ends = gm.GeometryArray([
-        gm.Point(1.0, 0.0, crs=4326),
-        gm.Point(1.0, 0.0, crs=4326),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
     ])
 
     with pytest.raises(gm.CRSMismatchError, match='cross_track_distance'):
         gm.cross_track_distance(probes, mismatched_starts, ends)
 
-    short_ends = gm.GeometryArray([gm.Point(1.0, 0.0, crs=4326)])
+    short_ends = gm.GeometryArray([gm.Point(1.0, 0.0, space=gm.Space(crs=4326))])
     with pytest.raises(gm.GeometryError, match='same length'):
         gm.cross_track_distance(probes, starts, short_ends)
 
 
 def test_point_binary_plan_keeps_length_before_frame_validation() -> None:
     left = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(1.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(1.0, 0.0, space=gm.Space(crs=4326)),
     ])
-    short_mismatched = gm.GeometryArray([gm.Point(0.0, 0.0, crs=3857)])
+    short_mismatched = gm.GeometryArray([gm.Point(0.0, 0.0, space=gm.Space(crs=3857))])
     for operation in (
         lambda: gm.bearing(left, short_mismatched),
         lambda: gm.point_between(left, short_mismatched, 0.5, normalized=True),
@@ -527,24 +533,39 @@ def test_point_binary_plan_keeps_length_before_frame_validation() -> None:
 
 
 def test_cross_track_distance_scalar() -> None:
-    a, b = gm.Point(0, 0, crs=4326), gm.Point(1, 0, crs=4326)
-    probe = gm.Point(0.5, 0.1, crs=4326)
+    a, b = (
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 0, space=gm.Space(crs=4326)),
+    )
+    probe = gm.Point(0.5, 0.1, space=gm.Space(crs=4326))
     assert gm.cross_track_distance(probe, a, b) / 1000 == pytest.approx(11.1, abs=0.2)
 
 
 @pytest.mark.parametrize(
     ('start', 'end'),
     [
-        (gm.Point(0, 0, crs=4326), gm.Point(360, 0, crs=4326)),
-        (gm.Point(0, 90, crs=4326), gm.Point(20, 90, crs=4326)),
-        (gm.Point(0, 0, crs=4326), gm.Point(180, 0, crs=4326)),
-        (gm.Point(0, 90, crs=4326), gm.Point(20, -90, crs=4326)),
+        (
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(360, 0, space=gm.Space(crs=4326)),
+        ),
+        (
+            gm.Point(0, 90, space=gm.Space(crs=4326)),
+            gm.Point(20, 90, space=gm.Space(crs=4326)),
+        ),
+        (
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(180, 0, space=gm.Space(crs=4326)),
+        ),
+        (
+            gm.Point(0, 90, space=gm.Space(crs=4326)),
+            gm.Point(20, -90, space=gm.Space(crs=4326)),
+        ),
     ],
 )
 def test_cross_track_rejects_coincident_and_antipodal_endpoints(
     start: gm.Point, end: gm.Point
 ) -> None:
-    probe = gm.Point(5, 10, crs=4326)
+    probe = gm.Point(5, 10, space=gm.Space(crs=4326))
     with pytest.raises(
         gm.InvalidGeometryError,
         match=r'unique great circle.*coincident and antipodal',
@@ -553,30 +574,56 @@ def test_cross_track_rejects_coincident_and_antipodal_endpoints(
 
 
 def test_cross_track_accepts_exactly_nonantipodal_nearby_endpoints() -> None:
-    probe = gm.Point(5, 10, crs=4326)
-    start = gm.Point(0, 0, crs=4326)
-    end = gm.Point(180, 1e-10, crs=4326)
+    probe = gm.Point(5, 10, space=gm.Space(crs=4326))
+    start = gm.Point(0, 0, space=gm.Space(crs=4326))
+    end = gm.Point(180, 1e-10, space=gm.Space(crs=4326))
     assert np.isfinite(gm.cross_track_distance(probe, start, end))
 
 
 def test_distance_rhumb_and_bearing_path() -> None:
-    jfk, lhr = gm.Point(-73.8, 40.6, crs=4326), gm.Point(-0.5, 51.6, crs=4326)
+    jfk, lhr = (
+        gm.Point(-73.8, 40.6, space=gm.Space(crs=4326)),
+        gm.Point(-0.5, 51.6, space=gm.Space(crs=4326)),
+    )
     rhumb = gm.distance(jfk, lhr, path='rhumb')
     assert rhumb / 1000 == pytest.approx(5771.1, abs=1.0)
     assert rhumb > gm.distance(jfk, lhr)
     assert gm.bearing(jfk, lhr, path='rhumb') == pytest.approx(77.768, abs=0.01)
-    with pytest.raises(
-        gm.GeometryError, match="does not accept unit when path='rhumb'"
-    ):
-        gm.distance(jfk, lhr, path='rhumb', unit='meters')
-    with pytest.raises(
-        gm.CRSError, match="distance\\(path='rhumb'\\) requires a geographic CRS"
-    ):
+    assert gm.distance(jfk, lhr, path='rhumb', unit='meters') == pytest.approx(rhumb)
+    with pytest.raises(gm.InvalidGeometryError, match='geographic measuring surface'):
         gm.distance(gm.Point(0, 0), gm.Point(1, 1), path='rhumb')
 
 
+def test_rhumb_sphere_equatorial_route_and_fields() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    start = gm.Point(0, 0, z=2, m=10, space=space)
+    end = gm.Point(90, 0, z=6, m=30, space=space)
+    metric = gm.Sphere(2)
+    options = {'path': 'rhumb', 'metric': metric}
+    assert gm.distance(start, end, **options) == pytest.approx(math.pi, abs=1e-12)
+    assert gm.bearing(start, end, **options) == pytest.approx(90, abs=1e-12)
+    midpoint = gm.point_between(start, end, 0.5, normalized=True, **options)
+    assert midpoint.space == space
+    assert (midpoint.x, midpoint.y, midpoint.z, midpoint.m) == pytest.approx(
+        (45, 0, 4, 20), abs=1e-12
+    )
+    rows = gm.GeometryArray([start, None, end])
+    distances = gm.distance(rows, end, **options)
+    assert distances[0] == pytest.approx(math.pi, abs=1e-12)
+    assert math.isnan(distances[1])
+    assert distances[2] == 0
+    built = gm.point_between(rows, end, 0.5, normalized=True, **options)
+    assert built[1] is None
+    assert (built[0].x, built[0].y, built[0].z, built[0].m) == pytest.approx(
+        (45, 0, 4, 20), abs=1e-12
+    )
+
+
 def test_distance_rhumb_accepts_nullable_iterable_rows() -> None:
-    jfk, lhr = gm.Point(-73.8, 40.6, crs=4326), gm.Point(-0.5, 51.6, crs=4326)
+    jfk, lhr = (
+        gm.Point(-73.8, 40.6, space=gm.Space(crs=4326)),
+        gm.Point(-0.5, 51.6, space=gm.Space(crs=4326)),
+    )
     distances = gm.distance(iter([jfk, None, lhr]), jfk, path='rhumb')
 
     assert distances[0] == pytest.approx(0.0)
@@ -585,7 +632,9 @@ def test_distance_rhumb_accepts_nullable_iterable_rows() -> None:
 
 
 def test_rhumb_destination_path_scalar() -> None:
-    end = gm.Point(-10, 45, crs=4326).destination(90, 1_000_000, path='rhumb')
+    end = gm.Point(-10, 45, space=gm.Space(crs=4326)).destination(
+        90, 1_000_000, path='rhumb'
+    )
     assert (round(end.x, 3), round(end.y, 3)) == (2.683, 45.0)
 
 
@@ -594,9 +643,9 @@ def test_rhumb_destination_mixed_axis_points_preserve_rows() -> None:
     # test_rhumb_trio_matches_rhumbsolve_oracles: due east on the 45° parallel
     # and due north from 45°S. The missing-row bearing/distance are unused.
     points = gm.GeometryArray([
-        gm.Point(-10.0, 45.0, crs=4326, epoch=2020.0),
+        gm.Point(-10.0, 45.0, space=gm.Space(crs=4326, epoch=2020.0)),
         None,
-        gm.Point(170.0, -45.0, z=12.0, m=4.0, crs=4326, epoch=2020.0),
+        gm.Point(170.0, -45.0, z=12.0, m=4.0, space=gm.Space(crs=4326, epoch=2020.0)),
     ])
     out = points.destination(
         [90.0, 270.0, 0.0],
@@ -624,9 +673,9 @@ def test_rhumb_destination_mixed_axis_points_preserve_rows() -> None:
 
 def test_rhumb_destination_nonpoint_array_keeps_row_type_error() -> None:
     rows = gm.GeometryArray([
-        gm.Point(-5.0, 10.0, crs=4326),
+        gm.Point(-5.0, 10.0, space=gm.Space(crs=4326)),
         None,
-        gm.LineString([(-5.0, 10.0), (0.0, 12.0)], crs=4326),
+        gm.LineString([(-5.0, 10.0), (0.0, 12.0)], space=gm.Space(crs=4326)),
     ])
     with pytest.raises(gm.GeometryTypeError) as err:
         rows.destination(
@@ -638,8 +687,8 @@ def test_rhumb_destination_nonpoint_array_keeps_row_type_error() -> None:
 
 
 def test_point_between_rhumb_path_matches_inverse_direct_and_array_lanes() -> None:
-    start = gm.Point(-73.8, 40.6, z=2.0, m=10.0, crs=4326)
-    end = gm.Point(-0.5, 51.6, z=6.0, m=30.0, crs=4326)
+    start = gm.Point(-73.8, 40.6, z=2.0, m=10.0, space=gm.Space(crs=4326))
+    end = gm.Point(-0.5, 51.6, z=6.0, m=30.0, space=gm.Space(crs=4326))
     total = gm.distance(start, end, path='rhumb')
     bearing = gm.bearing(start, end, path='rhumb')
 
@@ -675,19 +724,17 @@ def test_point_between_rhumb_path_matches_inverse_direct_and_array_lanes() -> No
         for a, b in zip((start, end), (end, start), strict=True)
     ]
 
-    with pytest.raises(
-        gm.GeometryError, match="does not accept unit when path='rhumb'"
-    ):
-        gm.point_between(start, end, total / 2.0, path='rhumb', unit='meters')
-    with pytest.raises(gm.CRSError, match='requires a geographic CRS'):
+    by_metres = gm.point_between(start, end, total / 2.0, path='rhumb', unit='meters')
+    assert by_metres.to_wkb() == by_distance.to_wkb()
+    with pytest.raises(gm.InvalidGeometryError, match='geographic measuring surface'):
         gm.point_between(
             gm.Point(0, 0), gm.Point(1, 0), 0.5, normalized=True, path='rhumb'
         )
 
 
 def test_geodesic_and_rhumb_between_have_distinct_known_witnesses() -> None:
-    start = gm.Point(-73.8, 40.6, crs=4326)
-    end = gm.Point(-0.5, 51.6, crs=4326)
+    start = gm.Point(-73.8, 40.6, space=gm.Space(crs=4326))
+    end = gm.Point(-0.5, 51.6, space=gm.Space(crs=4326))
 
     geodesic = gm.point_between(start, end, 0.5, normalized=True)
     rhumb = gm.point_between(start, end, 0.5, normalized=True, path='rhumb')
@@ -712,7 +759,7 @@ def test_point_between_and_rhumb_destination_path_broadcast_float_lanes() -> Non
     between_rows = gm.point_between(lefts, rights, [0.25, 0.5], normalized=True)
     assert between_rows.to_wkt() == ['POINT (2.5 0)', 'POINT (0 5)']
 
-    origin = gm.Point(-10, 45, crs=4326)
+    origin = gm.Point(-10, 45, space=gm.Space(crs=4326))
     rhumb = origin.destination([90, 90], [0, 1_000_000], path='rhumb')
     assert rhumb[0] == origin
     assert (round(rhumb[1].x, 3), round(rhumb[1].y, 3)) == (2.683, 45.0)
@@ -732,7 +779,7 @@ def test_point_between_and_rhumb_destination_path_broadcast_float_lanes() -> Non
 
 
 def test_point_navigation_uses_binary_free_functions_and_receiver_destination() -> None:
-    pt = gm.Point(0, 0, crs=4326)
+    pt = gm.Point(0, 0, space=gm.Space(crs=4326))
     points = gm.GeometryArray([pt])
     assert not hasattr(gm, 'destination')
     assert hasattr(pt, 'destination')
@@ -740,12 +787,14 @@ def test_point_navigation_uses_binary_free_functions_and_receiver_destination() 
     assert not hasattr(gm.LineString([(0, 0), (1, 0)]), 'destination')
     assert not hasattr(gm.box(0, 0, 1, 1), 'destination')
     with pytest.raises(AttributeError, match="object has no attribute 'bearing'"):
-        pt.bearing(gm.Point(1, 0, crs=4326))
+        pt.bearing(gm.Point(1, 0, space=gm.Space(crs=4326)))
     with pytest.raises(AttributeError, match="object has no attribute 'point_between'"):
-        pt.point_between(gm.Point(1, 0, crs=4326), 0.5)
-    assert gm.bearing(pt, gm.Point(1, 0, crs=4326)) == pytest.approx(90.0)
+        pt.point_between(gm.Point(1, 0, space=gm.Space(crs=4326)), 0.5)
+    assert gm.bearing(pt, gm.Point(1, 0, space=gm.Space(crs=4326))) == pytest.approx(
+        90.0
+    )
     assert gm.point_between(
-        pt, gm.Point(1, 0, crs=4326), 0.5, normalized=True
+        pt, gm.Point(1, 0, space=gm.Space(crs=4326)), 0.5, normalized=True
     ).x == pytest.approx(0.5)
 
 
@@ -759,7 +808,12 @@ def _empty() -> gm.Geometry:
         (gm.bearing, 'nan'),
         (lambda a, b: gm.bearing(a, b, path='rhumb'), 'nan'),
         (lambda a, b: gm.distance(a, b, path='rhumb'), 'inf'),
-        (lambda a, b: gm.cross_track_distance(a, b, gm.Point(2, 0, crs=4326)), 'nan'),
+        (
+            lambda a, b: gm.cross_track_distance(
+                a, b, gm.Point(2, 0, space=gm.Space(crs=4326))
+            ),
+            'nan',
+        ),
         (lambda a, b: gm.point_between(a, b, 10.0), 'POINT EMPTY'),
         (lambda a, b: gm.point_between(a, b, 10.0, path='rhumb'), 'POINT EMPTY'),
     ],
@@ -773,7 +827,7 @@ def _empty() -> gm.Geometry:
     ],
 )
 def test_navigation_answers_an_empty_point(call: Any, expected: str) -> None:
-    point = gm.Point(1, 1, crs=4326)
+    point = gm.Point(1, 1, space=gm.Space(crs=4326))
 
     def answer(value: Any) -> str:
         return value.to_wkt() if isinstance(value, gm.Geometry) else repr(float(value))
@@ -783,14 +837,14 @@ def test_navigation_answers_an_empty_point(call: Any, expected: str) -> None:
     rows = call(gm.GeometryArray([point, _empty()]), point)
     assert answer(rows[1]) == expected
     with pytest.raises(gm.GeometryTypeError, match='requires a Point'):
-        call(gm.box(0, 0, 1, 1, crs=4326), point)
+        call(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), point)
 
 
 @pytest.mark.parametrize('path', ['geodesic', 'rhumb'])
 def test_destination_from_an_empty_point_is_empty(path: str) -> None:
     assert _empty().destination(90, 10, path=path).to_wkt() == 'POINT EMPTY'
     assert _empty().destination([0, 90], 10, path=path).to_wkt() == ['POINT EMPTY'] * 2
-    rows = gm.GeometryArray([gm.Point(0, 0, crs=4326), _empty()])
+    rows = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326)), _empty()])
     assert rows.destination(90, 10, path=path).to_wkt()[1] == 'POINT EMPTY'
 
 
@@ -802,7 +856,32 @@ def test_cardinal_destinations_are_exact() -> None:
         'POINT (0 -1)',
         'POINT (-1 0)',
     ]
-    east = gm.Point(10, 50, crs=4326).destination(90, 1000, path='rhumb')
+    east = gm.Point(10, 50, space=gm.Space(crs=4326)).destination(
+        90, 1000, path='rhumb'
+    )
     assert east.y == 50.0
-    north = gm.Point(10, 50, crs=4326).destination(0, 1000, path='rhumb')
+    north = gm.Point(10, 50, space=gm.Space(crs=4326)).destination(
+        0, 1000, path='rhumb'
+    )
     assert north.x == 10.0
+
+
+def test_planar_destination_can_cancel_an_oversized_native_step() -> None:
+    space = gm.Space(
+        crs='+proj=utm +zone=31 +ellps=WGS84 +to_meter=0.5 +type=crs',
+        model='planar',
+    )
+    distance = 1.5e308
+    origin = gm.Point(-distance, 6, z=7, m=11, space=space)
+    scalar = origin.destination(90, distance, unit='meters')
+    rows = gm.GeometryArray([origin, None], space=space).destination(
+        90, distance, unit='meters'
+    )
+
+    # The native step is twice distance and overflows binary64; subtracting
+    # the origin's magnitude makes the final east coordinate representable.
+    for result in (scalar, rows[0]):
+        assert result is not None
+        assert (result.x, result.y, result.z, result.m) == (distance, 6, 7, 11)
+        assert result.space == space
+    assert rows[1] is None

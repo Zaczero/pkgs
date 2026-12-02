@@ -1,25 +1,19 @@
 use std::fmt::Write as _;
 
 use super::*;
-use crate::geometry::embedding_search::account::SearchAccount;
-use crate::geometry::embedding_search::search::Search;
-use crate::geometry::embedding_search::{ClassAssignment, GlobalCheck, Problem};
 use crate::geometry::generated_budget::PAIRWISE_WORK_LIMIT;
 use crate::geometry::graph::{
-    GlobalFaces, RayAxis as Axis, RayPoints, prefix_contact_offsets, shoot_left,
+    CellSelection, GlobalFaces, RayAxis as Axis, RayPoints, prefix_contact_offsets, shoot_left,
     shoot_left_vector_reference,
 };
-use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::overlay::Strictness;
 use crate::geometry::overlay::rect::rect_polygon;
 use crate::geometry::segments::contact::{
     SegmentEndpoint, SharedSpan, TouchEndpoint, TouchLocation,
 };
-use crate::geometry::segments::ordering::{try_sort_by, try_sort_by_with_work};
-use crate::geometry::test_support::{
-    argentina_uruguay_source_arc_polygons, argentina_uruguay_source_segments,
-};
-use crate::work::{Unmetered, Work};
+use crate::geometry::segments::ordering::try_sort_by;
+use crate::geometry::test_support::argentina_uruguay_source_arc_polygons;
+use crate::work::Work;
 
 #[test]
 fn csr_prefix_offsets_use_the_native_index_domain_past_u32_max() {

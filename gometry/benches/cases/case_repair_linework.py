@@ -33,7 +33,7 @@ def build_input(mix: str) -> gm.GeometryArray:
         gm.box(20_000.0 + index * 2.0, 0.0, 20_001.0 + index * 2.0, 1.0)
         for index in range(1000 - invalid_count)
     )
-    return gm.GeometryArray(rows, crs='EPSG:32634')
+    return gm.GeometryArray(rows, space=gm.Space(crs='EPSG:32634'))
 
 
 def main() -> None:

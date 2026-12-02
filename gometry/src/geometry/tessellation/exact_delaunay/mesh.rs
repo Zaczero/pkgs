@@ -62,6 +62,13 @@ thread_local! {
 
 impl MeshHull {
     fn new(vertices: &[usize], vertex_count: usize) -> Self {
+        if vertices.is_empty() {
+            return Self {
+                first: EMPTY,
+                links: Vec::new(),
+                len: 0,
+            };
+        }
         let mut links = vec![[EMPTY; 2]; vertex_count];
         for (&start, &end) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
             links
@@ -144,6 +151,89 @@ impl PartialEq<Vec<usize>> for MeshHull {
 }
 
 impl Mesh {
+    /// End planar hull growth before model-owned face and shared-side splits.
+    ///
+    /// Existing incidence and stable slots survive. Further mutations belong
+    /// to the admitted surface owner, which no longer expands the planar hull.
+    pub(in crate::geometry::tessellation::delaunay) fn into_surface(mut self) -> Self {
+        self.hull = MeshHull::new(&[], 0);
+        self
+    }
+
+    /// Import an already embedded triangle complex for surface-local mutations.
+    ///
+    /// Global region owners supply canonical site IDs and selected, consistently
+    /// oriented faces. This constructor does not discover a planar hull or make
+    /// a Delaunay claim; its consumers use flips/splits after model admission.
+    pub(in crate::geometry::tessellation::delaunay) fn from_surface_faces(
+        faces: &[[usize; 3]],
+        vertex_count: usize,
+    ) -> Result<Self> {
+        let triangles = faces.as_flattened().to_vec();
+        let halfedges = super::super::delaunay_halfedges(&triangles)?;
+        Self::from_surface_columns(triangles, halfedges, vertex_count)
+    }
+
+    /// Import explicit producer incidence, including distinct curves with the
+    /// same endpoint pair. The producer owns curve identity; this owner admits
+    /// reciprocal, oppositely directed halfedges and keeps their flat slots.
+    pub(in crate::geometry::tessellation::delaunay) fn from_surface_columns(
+        triangles: Vec<usize>,
+        halfedges: Vec<usize>,
+        vertex_count: usize,
+    ) -> Result<Self> {
+        if !triangles.len().is_multiple_of(3) || halfedges.len() != triangles.len() {
+            return Err(crate::geometry::GeometryErrorKind::triangulation(
+                "surface mesh incidence does not match its complete faces",
+            ));
+        }
+        let mut incident = vec![EMPTY; vertex_count];
+        for (face, vertices) in triangles.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = *vertices;
+            if a == b || b == c || c == a {
+                return Err(crate::geometry::GeometryErrorKind::triangulation(
+                    "surface mesh face does not have three distinct logical corners",
+                ));
+            }
+            for (side, &site) in vertices.iter().enumerate() {
+                let target = incident.get_mut(site).ok_or_else(|| {
+                    crate::geometry::GeometryErrorKind::triangulation(
+                        "surface mesh face references an absent site",
+                    )
+                })?;
+                *target = face.wrapping_mul(3).wrapping_add(side);
+            }
+        }
+        let face_count = triangles.len() / 3;
+        let mesh = Self {
+            triangles,
+            halfedges,
+            hull: MeshHull::new(&[], vertex_count),
+            incident,
+            free: Vec::new(),
+            stamp: vec![0; face_count],
+            epoch: 0,
+        };
+        for edge in mesh.edge_ids() {
+            let twin = mesh.twin(edge);
+            if twin == EMPTY {
+                continue;
+            }
+            if mesh.halfedges.get(twin) != Some(&edge.index()) {
+                return Err(crate::geometry::GeometryErrorKind::triangulation(
+                    "surface mesh twin incidence is not reciprocal",
+                ));
+            }
+            let twin = HalfedgeId::from_index(twin);
+            if mesh.edge_vertices(edge) != (mesh.edge_end(twin), mesh.edge_start(twin)) {
+                return Err(crate::geometry::GeometryErrorKind::triangulation(
+                    "surface mesh twins do not traverse opposite endpoint uses",
+                ));
+            }
+        }
+        Ok(mesh)
+    }
+
     #[expect(
         clippy::indexing_slicing,
         reason = "FaceId is minted by this mesh's seed and slot allocator; dead faces retain their slot"
@@ -266,9 +356,13 @@ impl Mesh {
         (0..self.halfedges.len()).map(HalfedgeId::from_index)
     }
 
+    /// Snapshot of allocated face slots, including inactive faces.
+    ///
+    /// The range owns no mesh borrow. IDs remain scoped to this mesh; callers
+    /// that mutate it separately check the slots' current liveness.
     pub(in crate::geometry::tessellation::delaunay) fn face_ids(
         &self,
-    ) -> impl Iterator<Item = FaceId> + '_ {
+    ) -> impl ExactSizeIterator<Item = FaceId> + use<> {
         (0..self.triangle_count()).map(FaceId::from_index)
     }
 
@@ -637,6 +731,154 @@ impl Mesh {
         new_edge
     }
 
+    /// Split at a fresh interior site, preserving the outer side records.
+    /// Supply one spoke record per original corner, in triangle order. Both
+    /// directions of each new spoke carry that record. The caller admits the
+    /// model geometry before requesting the split.
+    pub(in crate::geometry::tessellation::delaunay) fn split_face_carrying<T: Copy>(
+        &mut self,
+        face: FaceId,
+        site: usize,
+        side: &mut Vec<T>,
+        spokes: [T; 3],
+    ) -> [FaceId; 3] {
+        self.admit_vertex(site);
+        let [a, b, c] = self.triangle(face);
+        let old_edges = FaceSide::ALL.map(|side| HalfedgeId::in_face(face, side));
+        let outer_twins = old_edges.map(|edge| self.twin(edge));
+        let outer_records = old_edges.map(|edge| Self::side_value(side, edge));
+        let new_slots = 2_usize.saturating_sub(self.free.len());
+        let new_edges = new_slots.wrapping_mul(3);
+        self.triangles.reserve(new_edges);
+        self.halfedges.reserve(new_edges);
+        self.stamp.reserve(new_slots);
+        side.reserve(new_edges);
+        let faces @ [first, second, third] = [face, self.take_slot(), self.take_slot()];
+        let [a_spoke, b_spoke, c_spoke] = spokes;
+        side.resize(self.edge_count(), a_spoke);
+        for ((face, vertices, spoke_records), boundary) in [
+            (first, [a, b, site], [b_spoke, a_spoke]),
+            (second, [b, c, site], [c_spoke, b_spoke]),
+            (third, [c, a, site], [a_spoke, c_spoke]),
+        ]
+        .into_iter()
+        .zip(outer_records)
+        {
+            let [next_spoke, current_spoke] = spoke_records;
+            *self.face_slots_mut(face) = vertices;
+            Self::set_side_face(side, face, [boundary, next_spoke, current_spoke]);
+        }
+        for ((face, neighbor), twin) in [(first, second), (second, third), (third, first)]
+            .into_iter()
+            .zip(outer_twins)
+        {
+            let boundary = HalfedgeId::in_face(face, FaceSide::First);
+            self.set_twin(boundary, twin);
+            if twin != EMPTY {
+                self.set_twin(HalfedgeId::from_index(twin), boundary.index());
+            }
+            let edge = HalfedgeId::in_face(face, FaceSide::Second);
+            let twin = HalfedgeId::in_face(neighbor, FaceSide::Third);
+            self.set_twin(edge, twin.index());
+            self.set_twin(twin, edge.index());
+        }
+        for (site, face) in [a, b, c].into_iter().zip(faces) {
+            self.set_incident(site, HalfedgeId::in_face(face, FaceSide::First).index());
+        }
+        self.set_incident(site, HalfedgeId::in_face(face, FaceSide::Third).index());
+        faces
+    }
+
+    /// Split a model-admitted side of an imported surface mesh on both incident
+    /// faces. Each child side inherits its original boundary/source identity.
+    /// Planar hull expansion is not involved in this operation. Returned child
+    /// pairs correspond to the original edge and its optional twin, allowing
+    /// owners to carry selected-face state through the same mutation.
+    pub(in crate::geometry::tessellation::delaunay) fn split_surface_edge_carrying<T: Copy>(
+        &mut self,
+        edge: HalfedgeId,
+        site: usize,
+        side: &mut Vec<T>,
+        diagonal: T,
+    ) -> [Option<[FaceId; 2]>; 2] {
+        debug_assert_eq!(
+            self.hull.len(),
+            0,
+            "surface splits have no planar hull state"
+        );
+        self.admit_vertex(site);
+        let twin = self.twin(edge);
+        let snapshot = |edge: HalfedgeId| {
+            (
+                edge.face(),
+                [
+                    self.edge_start(edge),
+                    self.edge_end(edge),
+                    self.edge_apex(edge),
+                ],
+                [self.twin(edge.next()), self.twin(edge.prev())],
+                [
+                    Self::side_value(side, edge),
+                    Self::side_value(side, edge.next()),
+                    Self::side_value(side, edge.prev()),
+                ],
+            )
+        };
+        let snapshots = [
+            Some(snapshot(edge)),
+            (twin != EMPTY).then(|| snapshot(HalfedgeId::from_index(twin))),
+        ];
+        let mut children = [None, None];
+        let new_slots = (if twin == EMPTY { 1_usize } else { 2 }).saturating_sub(self.free.len());
+        let new_edges = new_slots.wrapping_mul(3);
+        self.triangles.reserve(new_edges);
+        self.halfedges.reserve(new_edges);
+        self.stamp.reserve(new_slots);
+        side.reserve(new_edges);
+        for (snapshot, children) in snapshots.into_iter().zip(&mut children) {
+            let Some((face, [a, b, c], outer, records)) = snapshot else {
+                continue;
+            };
+            let next = self.take_slot();
+            *children = Some([face, next]);
+            side.resize(self.edge_count(), diagonal);
+            *self.face_slots_mut(face) = [a, site, c];
+            *self.face_slots_mut(next) = [site, b, c];
+            Self::set_side_face(side, face, [records[0], diagonal, records[2]]);
+            Self::set_side_face(side, next, [records[0], records[1], diagonal]);
+            let first = HalfedgeId::in_face(face, FaceSide::First);
+            let second = HalfedgeId::in_face(next, FaceSide::First);
+            self.set_twin(first, EMPTY);
+            self.set_twin(second, EMPTY);
+            let left = HalfedgeId::in_face(face, FaceSide::Second);
+            let right = HalfedgeId::in_face(next, FaceSide::Third);
+            self.set_twin(left, right.index());
+            self.set_twin(right, left.index());
+            for (edge, twin) in [
+                (HalfedgeId::in_face(next, FaceSide::Second), outer[0]),
+                (HalfedgeId::in_face(face, FaceSide::Third), outer[1]),
+            ] {
+                self.set_twin(edge, twin);
+                if twin != EMPTY {
+                    self.set_twin(HalfedgeId::from_index(twin), edge.index());
+                }
+            }
+            self.set_incident(a, first.index());
+            self.set_incident(b, HalfedgeId::in_face(next, FaceSide::Second).index());
+            self.set_incident(c, HalfedgeId::in_face(face, FaceSide::Third).index());
+            self.set_incident(site, left.index());
+        }
+        if let [Some([a, b]), Some([c, d])] = children {
+            for (left, right) in [(a, d), (b, c)] {
+                let left = HalfedgeId::in_face(left, FaceSide::First);
+                let right = HalfedgeId::in_face(right, FaceSide::First);
+                self.set_twin(left, right.index());
+                self.set_twin(right, left.index());
+            }
+        }
+        children
+    }
+
     /// Walk from triangle `start` toward `p` by exact orientation. Every
     /// inserted site lies in the closed seed hull; a hull-edge site is
     /// classified as `OnEdge` before the walk could cross the hull.
@@ -658,7 +900,7 @@ impl Mesh {
     /// mark returns `Blocked(e)` for the edge it would have had to cross.
     /// Arithmetic errors stay in the outer Result. A constrained mesh is not
     /// Delaunay, where the walk can cycle, so a walk longer than the mesh
-    /// settles by scanning every live face.
+    /// settles by scanning its reachable unconstrained component.
     pub(in crate::geometry::tessellation::delaunay) fn locate_bounded<C: MeshCoordinates>(
         &self,
         coordinates: &C,
@@ -666,33 +908,64 @@ impl Mesh {
         point: C::Query,
         stop: &[bool],
     ) -> Result<LocationOutcome> {
+        self.locate_with(
+            start,
+            |edge| stop.get(edge.index()).is_some_and(|&stopped| stopped),
+            |face| self.classify(coordinates, face, point),
+        )
+    }
+
+    /// Geometry-independent bounded walk, shared by planar and surface
+    /// classifiers. A fallback remains inside the start's constraint component.
+    pub(in crate::geometry::tessellation::delaunay) fn locate_with(
+        &self,
+        start: FaceId,
+        blocked: impl Fn(HalfedgeId) -> bool,
+        mut classify: impl FnMut(FaceId) -> Result<LocationOutcome>,
+    ) -> Result<LocationOutcome> {
         let mut t = if self.alive(start) {
             start
         } else {
             self.any_alive()
         };
+        let seed = t;
         let mut steps = 0_usize;
         loop {
-            let e = match self.classify(coordinates, t, point)? {
+            let e = match classify(t)? {
                 LocationOutcome::Located(located) => {
                     return Ok(LocationOutcome::Located(located));
                 },
                 LocationOutcome::Blocked(edge) => edge,
             };
             let twin = self.twin(e);
-            if twin == EMPTY || stop.get(e.index()).is_some_and(|&stopped| stopped) {
+            if twin == EMPTY || blocked(e) {
                 return Ok(LocationOutcome::Blocked(e));
             }
             steps = steps.wrapping_add(1);
             if steps > self.triangle_count() {
-                for face in (0..self.triangle_count())
-                    .map(FaceId::from_index)
-                    .filter(|&face| self.alive(face))
-                {
-                    if let LocationOutcome::Located(located) =
-                        self.classify(coordinates, face, point)?
-                    {
+                let mut seen = vec![false; self.triangle_count()];
+                let mut pending = vec![seed];
+                *seen
+                    .get_mut(seed.index())
+                    .expect("the seed belongs to this face roster") = true;
+                while let Some(face) = pending.pop() {
+                    if let LocationOutcome::Located(located) = classify(face)? {
                         return Ok(LocationOutcome::Located(located));
+                    }
+                    for side in FaceSide::ALL {
+                        let edge = HalfedgeId::in_face(face, side);
+                        let twin = self.twin(edge);
+                        if twin == EMPTY || blocked(edge) {
+                            continue;
+                        }
+                        let neighbor = HalfedgeId::from_index(twin).face();
+                        let marker = seen
+                            .get_mut(neighbor.index())
+                            .expect("the twin names a face in this mesh");
+                        if !*marker {
+                            *marker = true;
+                            pending.push(neighbor);
+                        }
                     }
                 }
                 return Ok(LocationOutcome::Blocked(e));
@@ -729,15 +1002,26 @@ impl Mesh {
         t: FaceId,
         point: C::Query,
     ) -> Result<LocationOutcome> {
+        self.classify_with(
+            t,
+            |a, b| coordinates.orient([coordinates.query(a), coordinates.query(b), point]),
+            |site| coordinates.compare(point, coordinates.query(site)).is_eq(),
+        )
+    }
+
+    /// Classify through the model owner's oriented-side and site-identity
+    /// predicates, without replacing that model by planar coordinate arithmetic.
+    pub(in crate::geometry::tessellation::delaunay) fn classify_with(
+        &self,
+        t: FaceId,
+        mut orientation: impl FnMut(usize, usize) -> Result<ExactSign>,
+        coincides: impl Fn(usize) -> bool,
+    ) -> Result<LocationOutcome> {
         let mut collinear_count = 0_usize;
         let mut collinear_edge = FaceSide::First;
         for side in FaceSide::ALL {
             let edge = HalfedgeId::in_face(t, side);
-            match coordinates.orient([
-                coordinates.query(self.edge_start(edge)),
-                coordinates.query(self.edge_end(edge)),
-                point,
-            ])? {
+            match orientation(self.edge_start(edge), self.edge_end(edge))? {
                 ExactSign::Negative => return Ok(LocationOutcome::Blocked(edge)),
                 ExactSign::Zero => {
                     collinear_count = collinear_count.wrapping_add(1);
@@ -751,9 +1035,7 @@ impl Mesh {
             1 => {
                 let edge = HalfedgeId::in_face(t, collinear_edge);
                 let (a, b) = (self.edge_start(edge), self.edge_end(edge));
-                if coordinates.compare(point, coordinates.query(a)).is_eq()
-                    || coordinates.compare(point, coordinates.query(b)).is_eq()
-                {
+                if coincides(a) || coincides(b) {
                     Located::OnVertex
                 } else {
                     Located::OnEdge(edge)

@@ -435,22 +435,24 @@ def test_erroring_arrow_stream_propagates() -> None:
     """Exact repro: read_all() failure must raise, not return an empty array."""
     pa = pytest.importorskip('pyarrow')
 
-    arr = gm.points([1.0], [2.0], crs=4326).to_arrow()
-    batch = pa.record_batch([arr], names=['geometry'])
+    arr = gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
+    batch = pa.record_batch([arr, pa.array(['attribute'])], names=['geometry', 'name'])
+    error = RuntimeError('producer failed after a valid batch')
 
     def batches():
         yield batch
-        raise RuntimeError('boom')
+        raise error
 
     reader = pa.RecordBatchReader.from_batches(batch.schema, batches())
-    with pytest.raises(RuntimeError, match='boom'):
-        arrow_geometries(reader)
+    with pytest.raises(RuntimeError) as excinfo:
+        gm.from_arrow(reader)
+    assert excinfo.value is error
 
 
 def test_arrow_stream_returns_all_rows() -> None:
     pa = pytest.importorskip('pyarrow')
 
-    arr = gm.points([1.0, 3.0], [2.0, 4.0], crs=4326).to_arrow()
+    arr = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326)).to_arrow()
     batch = pa.record_batch([arr], names=['geometry'])
     reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
     restored = arrow_geometries(reader)

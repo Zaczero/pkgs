@@ -210,6 +210,10 @@ type MixedSnapshot = (
 
 enum PropertyData {
     Rows(Py<PyTuple>),
+    Broadcast {
+        mapping: Option<Py<PyDict>>,
+        len: usize,
+    },
     Tags {
         keys: Py<PyTuple>,
         values: Py<PyTuple>,
@@ -265,6 +269,48 @@ fn column_value(column: &Bound<'_, PyAny>, physical: usize) -> PyResult<Py<PyAny
 }
 
 impl FeaturePropertyRows {
+    fn broadcast(mapping: Option<Py<PyDict>>, len: usize) -> Self {
+        Self {
+            data: Some(PropertyData::Broadcast {
+                mapping: if len == 0 { None } else { mapping },
+                len,
+            }),
+            selection: RowSelection::Identity,
+            projection: None,
+        }
+    }
+
+    /// Select indices already validated against this collection's logical rows.
+    pub(crate) fn take_admitted(
+        &self,
+        py: Python<'_>,
+        rows: impl ExactSizeIterator<Item = usize>,
+    ) -> PyResult<Self> {
+        if let Some(result) = self.broadcast_view(py, rows.len()) {
+            return Ok(result);
+        }
+        let physical_len = self.physical_len(py)?;
+        Ok(Self {
+            data: Some(self.clone_data(py)?),
+            selection: row_selection_from_logical_rows(
+                self.selection.as_deref(),
+                physical_len,
+                rows,
+            ),
+            projection: self.projection.as_ref().map(|names| names.clone_ref(py)),
+        })
+    }
+
+    fn broadcast_view(&self, py: Python<'_>, len: usize) -> Option<Self> {
+        let Some(PropertyData::Broadcast { mapping, .. }) = &self.data else {
+            return None;
+        };
+        let mut result =
+            Self::broadcast(mapping.as_ref().map(|mapping| mapping.clone_ref(py)), len);
+        result.projection = self.projection.as_ref().map(|names| names.clone_ref(py));
+        Some(result)
+    }
+
     fn from_materialized_columns(
         py: Python<'_>,
         columns: &Bound<'_, PyDict>,
@@ -299,6 +345,11 @@ impl FeaturePropertyRows {
     }
 
     fn select_admitted(&self, py: Python<'_>, selected: &RowSelection) -> PyResult<Self> {
+        if let Some(PropertyData::Broadcast { len, .. }) = &self.data {
+            return Ok(self
+                .broadcast_view(py, selected.as_deref().len(*len))
+                .expect("broadcast storage"));
+        }
         let selection = if selected.is_identity() {
             self.selection.clone()
         } else if self.selection.is_identity() {
@@ -325,7 +376,9 @@ impl FeaturePropertyRows {
         Ok(match available(self.data.as_ref())? {
             PropertyData::Rows(rows) => rows.bind(py).len(),
             PropertyData::Tags { offsets, .. } => offsets.len().saturating_sub(1),
-            PropertyData::Columns { len, .. } | PropertyData::Mixed { len, .. } => *len,
+            PropertyData::Broadcast { len, .. }
+            | PropertyData::Columns { len, .. }
+            | PropertyData::Mixed { len, .. } => *len,
             PropertyData::Concat { ends, .. } => ends.last().copied().unwrap_or(0),
         })
     }
@@ -333,6 +386,10 @@ impl FeaturePropertyRows {
     fn clone_data(&self, py: Python<'_>) -> PyResult<PropertyData> {
         Ok(match available(self.data.as_ref())? {
             PropertyData::Rows(rows) => PropertyData::Rows(rows.clone_ref(py)),
+            PropertyData::Broadcast { mapping, len } => PropertyData::Broadcast {
+                mapping: mapping.as_ref().map(|mapping| mapping.clone_ref(py)),
+                len: *len,
+            },
             PropertyData::Tags {
                 keys,
                 values,
@@ -455,6 +512,13 @@ impl FeaturePropertyRows {
                 let row = rows.bind(py).get_item(physical)?;
                 if !row.is_none() {
                     for (name, value) in row.cast_exact::<PyDict>()?.iter() {
+                        emit(&name, &value)?;
+                    }
+                }
+            },
+            PropertyData::Broadcast { mapping, .. } => {
+                if let Some(mapping) = mapping {
+                    for (name, value) in mapping.bind(py).iter() {
                         emit(&name, &value)?;
                     }
                 }
@@ -634,6 +698,14 @@ impl FeaturePropertyRows {
                         }
                     }
                 },
+                PropertyData::Broadcast { mapping, .. } => {
+                    let mapping = mapping.as_ref().expect("non-null broadcast row").bind(py);
+                    for name in projection.bind(py).keys().iter() {
+                        if let Some(value) = mapping.get_item(&name)? {
+                            values.set_item(name, value)?;
+                        }
+                    }
+                },
                 PropertyData::Columns { columns, .. } => {
                     for name in projection.bind(py).keys().iter() {
                         let column = columns
@@ -652,6 +724,13 @@ impl FeaturePropertyRows {
         }
         match available(self.data.as_ref())? {
             PropertyData::Rows(rows) => expose(&rows.bind(py).get_item(physical)?),
+            PropertyData::Broadcast { mapping, .. } => expose(
+                mapping
+                    .as_ref()
+                    .expect("non-null broadcast row")
+                    .bind(py)
+                    .as_any(),
+            ),
             PropertyData::Tags { .. } => {
                 let values = PyDict::new(py);
                 self.append_tags(py, index, &values, None, None)?;
@@ -676,6 +755,7 @@ impl FeaturePropertyRows {
         let physical = self.selection.as_deref().physical(index);
         match available(self.data.as_ref())? {
             PropertyData::Rows(rows) => Ok(rows.bind(py).get_item(physical)?.is_none()),
+            PropertyData::Broadcast { mapping, .. } => Ok(mapping.is_none()),
             PropertyData::Tags { nulls, .. } => {
                 Ok(nulls.as_ref().is_some_and(|nulls| nulls[physical]))
             },
@@ -706,6 +786,15 @@ impl FeaturePropertyRows {
                 }
                 let mapping = row.cast_exact::<PyDict>()?;
                 mapping
+                    .get_item(name)?
+                    .map_or_else(|| Ok(py.None()), |value| expose(&value))
+            },
+            PropertyData::Broadcast { mapping, .. } => {
+                let Some(mapping) = mapping else {
+                    return Ok(py.None());
+                };
+                mapping
+                    .bind(py)
                     .get_item(name)?
                     .map_or_else(|| Ok(py.None()), |value| expose(&value))
             },
@@ -796,6 +885,9 @@ impl FeaturePropertyRows {
                 }
                 Ok(false)
             },
+            PropertyData::Broadcast { mapping, .. } => mapping
+                .as_ref()
+                .map_or(Ok(false), |mapping| mapping.bind(py).contains(name)),
             PropertyData::Columns { columns, .. } => columns.bind(py).contains(name),
             PropertyData::Mixed {
                 base, additions, ..
@@ -850,6 +942,23 @@ impl FeaturePropertyRows {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (mapping, len))]
+    fn from_broadcast(mapping: Option<Py<PyDict>>, len: usize) -> Self {
+        Self::broadcast(mapping, len)
+    }
+
+    #[pyo3(name = "_broadcast_shallow_size")]
+    fn broadcast_shallow_size(&self, py: Python<'_>) -> PyResult<Option<usize>> {
+        let PropertyData::Broadcast { mapping, .. } = available(self.data.as_ref())? else {
+            return Ok(None);
+        };
+        Ok(Some(match mapping {
+            Some(mapping) => mapping.bind(py).call_method0("__sizeof__")?.extract()?,
+            None => 0,
+        }))
+    }
+
+    #[staticmethod]
     fn from_columns(columns: &Bound<'_, PyDict>, len: usize) -> Self {
         Self {
             data: Some(PropertyData::Columns {
@@ -886,6 +995,20 @@ impl FeaturePropertyRows {
     #[pyo3(name = "_compact")]
     fn compact(&self, py: Python<'_>) -> PyResult<Self> {
         let len = self.__len__(py)?;
+        if let Some(PropertyData::Broadcast { mapping, .. }) = &self.data {
+            let mapping = if let (Some(mapping), Some(projection)) = (mapping, &self.projection) {
+                let selected = PyDict::new(py);
+                for (key, value) in mapping.bind(py).iter() {
+                    if projection.bind(py).contains(&key)? {
+                        selected.set_item(key, value)?;
+                    }
+                }
+                Some(selected.unbind())
+            } else {
+                mapping.as_ref().map(|mapping| mapping.clone_ref(py))
+            };
+            return Ok(Self::broadcast(mapping, len));
+        }
         let mut keys = Vec::new();
         let mut values = Vec::new();
         let mut pairs = Vec::new();
@@ -972,7 +1095,7 @@ impl FeaturePropertyRows {
     fn select(
         slf: &Bound<'_, Self>,
         geometries: &Bound<'_, PyGeometryArray>,
-        ids: &Bound<'_, PyAny>,
+        ids: Option<&Bound<'_, PyAny>>,
         id_column: Option<&Bound<'_, PyString>>,
         index: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
@@ -1007,16 +1130,7 @@ impl FeaturePropertyRows {
                 Ok(index)
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let data = self.clone_data(py)?;
-        Ok(Self {
-            data: Some(data),
-            selection: row_selection_from_logical_rows(
-                self.selection.as_deref(),
-                physical_len,
-                selected,
-            ),
-            projection: self.projection.as_ref().map(|names| names.clone_ref(py)),
-        })
+        self.take_admitted(py, selected.into_iter())
     }
 
     fn project(&self, py: Python<'_>, names: &Bound<'_, PyTuple>) -> PyResult<Self> {
@@ -1058,6 +1172,7 @@ impl FeaturePropertyRows {
                 }
             },
             PropertyData::Rows(_)
+            | PropertyData::Broadcast { .. }
             | PropertyData::Tags { .. }
             | PropertyData::Mixed { .. }
             | PropertyData::Concat { .. } => self.clone_data(py)?,
@@ -1127,6 +1242,7 @@ impl FeaturePropertyRows {
                 (base, previous)
             },
             PropertyData::Rows(_)
+            | PropertyData::Broadcast { .. }
             | PropertyData::Tags { .. }
             | PropertyData::Columns { .. }
             | PropertyData::Concat { .. } => (
@@ -1341,7 +1457,7 @@ impl FeaturePropertyRows {
                 }
                 (None, Some(PyTuple::new(py, rows)?.unbind()))
             },
-            PropertyData::Concat { .. } => {
+            PropertyData::Concat { .. } | PropertyData::Broadcast { .. } => {
                 let mut rows = Vec::with_capacity(len);
                 for index in 0..len {
                     let row = PyDict::new(py);
@@ -1402,6 +1518,7 @@ impl FeaturePropertyRows {
         visit.call(&self.projection)?;
         match &self.data {
             Some(PropertyData::Rows(rows)) => visit.call(rows),
+            Some(PropertyData::Broadcast { mapping, .. }) => visit.call(mapping),
             Some(PropertyData::Tags { keys, values, .. }) => {
                 visit.call(keys)?;
                 visit.call(values)
@@ -1438,6 +1555,23 @@ impl FeaturePropertyRows {
 pub(crate) struct FeaturePropertyColumn {
     rows: Option<Py<FeaturePropertyRows>>,
     name: Option<Py<PyString>>,
+}
+
+impl FeaturePropertyColumn {
+    pub(crate) fn take_admitted(
+        &self,
+        py: Python<'_>,
+        rows: impl ExactSizeIterator<Item = usize>,
+    ) -> PyResult<Self> {
+        let selected = available(self.rows.as_ref())?
+            .bind(py)
+            .borrow()
+            .take_admitted(py, rows)?;
+        Ok(Self {
+            rows: Some(Py::new(py, selected)?),
+            name: Some(available(self.name.as_ref())?.clone_ref(py)),
+        })
+    }
 }
 
 #[pymethods]

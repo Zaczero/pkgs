@@ -17,6 +17,9 @@ use crate::crs::{
 use crate::crs::{runtime, runtime_state_snapshot};
 use crate::error::Result;
 
+mod requests;
+pub(super) use requests::{PipelineRequest, with_proj_pipeline_requests};
+
 thread_local! {
     static TRANSFORM_OBSERVATION: std::cell::Cell<(Option<&'static str>, usize)> = const {
         std::cell::Cell::new((None, 0))
@@ -169,11 +172,6 @@ pub(super) struct CachedCrsExport {
     pub value: String,
 }
 
-pub(super) struct CachedTopologyDomain {
-    pub definition: SmolStr,
-    pub domain: crate::geometry::TopologyDomain,
-}
-
 /// Declare one thread-local CRS LRU cache and register it for clear/report.
 ///
 /// `reported` caches surface in [`cache_info`]; `internal` caches are cleared
@@ -294,62 +292,7 @@ crs_cache! {
     reported CRS_GEODESIC_CACHE, CRS_GEODESIC_CACHE_CAPACITY, CachedGeodesicObject, 256, "crs_geodesic";
     internal CRS_RHUMB_CACHE, CRS_RHUMB_CACHE_CAPACITY, CachedRhumbEllipsoid, 256;
     internal CRS_IN_CORE_DESCRIPTOR_CACHE, CRS_IN_CORE_DESCRIPTOR_CACHE_CAPACITY, super::in_core::CachedInCoreDescriptor, 256;
-    internal CRS_TOPOLOGY_DOMAIN_CACHE, CRS_TOPOLOGY_DOMAIN_CACHE_CAPACITY, CachedTopologyDomain, 256;
     reported CRS_EXPORT_CACHE, CRS_EXPORT_CACHE_CAPACITY, CachedCrsExport, 32, "crs_export";
-}
-
-/// Look up a cached `TopologyDomain` for `crs` if the current thread's CRS
-/// caches match `generation`. Checks the MRU tail first in O(1) without
-/// acquiring the global runtime `RwLock`.
-pub(crate) fn cached_topology_domain(
-    crs: &str,
-    generation: u64,
-) -> Option<crate::geometry::TopologyDomain> {
-    if !CRS_CACHE_GENERATION.with(|cached| *cached.borrow() == generation) {
-        return None;
-    }
-    CRS_TOPOLOGY_DOMAIN_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(last) = cache.last()
-            && last.definition == crs
-        {
-            return Some(last.domain);
-        }
-        let index = cache.iter().rposition(|item| item.definition == crs)?;
-        let entry = cache.remove(index);
-        let domain = entry.domain;
-        cache.push(entry);
-        Some(domain)
-    })
-}
-
-/// Record a resolved `TopologyDomain` in the current thread's generation-tagged
-/// cache after resolving `crs` under `state`.
-pub(crate) fn cache_topology_domain(
-    crs: &str,
-    domain: crate::geometry::TopologyDomain,
-    state: &RuntimeState,
-) {
-    ensure_thread_caches_current(state);
-    CRS_TOPOLOGY_DOMAIN_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(last) = cache.last()
-            && last.definition == crs
-        {
-            return;
-        }
-        if lru_promote(&mut cache, |item| item.definition == crs) {
-            return;
-        }
-        let _ = lru_insert(
-            &mut cache,
-            CRS_TOPOLOGY_DOMAIN_CACHE_CAPACITY,
-            CachedTopologyDomain {
-                definition: crs.into(),
-                domain,
-            },
-        );
-    });
 }
 
 pub(super) fn ensure_thread_caches_current(state: &RuntimeState) {
@@ -458,7 +401,7 @@ pub(super) fn with_proj_pipeline_indexed_at<R>(
     ensure_thread_caches_current(state);
     PROJ_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let (diagnostics_before, result) = {
+        let (diagnostics_before, replaced, result) = {
             let pipeline = lru_resolve(
                 &mut cache,
                 PROJ_CACHE_CAPACITY,
@@ -474,16 +417,34 @@ pub(super) fn with_proj_pipeline_indexed_at<R>(
                 },
             )?;
             let diagnostics_before = execution.diagnostic_count();
-            let result = transform(&pipeline.pipeline);
-            (diagnostics_before, result)
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                transform(&pipeline.pipeline)
+            }));
+            // SAFETY: the cache still exclusively owns this live thread-bound
+            // PJ/context. New contexts start at revision zero; any replacement
+            // requires rebuilding the operation graph before its next borrow.
+            let replaced = unsafe {
+                proj_sys::gometry_proj_grid_revision(pipeline.pipeline.transform.as_ptr()) != 0
+            };
+            (diagnostics_before, replaced, result)
         };
-        if execution.diagnostic_count() > diagnostics_before {
+        let degraded = execution.diagnostic_count() > diagnostics_before;
+        if degraded || replaced {
+            // A reader replacement can alter file-derived coordinate metadata,
+            // so a later request must recreate the native operation as well as
+            // its readers. The active borrow has ended before destruction.
+            cache.pop().expect("the executed pipeline is the MRU tail");
+        }
+        let result = match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        if degraded {
             // PROJ disables this diagnostic after the first attempted
             // coordinate on a PJ. Retaining that PJ would make a later call in
-            // another region repeat the first grid name. Evict only degraded
-            // pipelines so the next call gets a coordinate-correct selection;
-            // a batch still makes one FFI call and one failed attempt total.
-            cache.pop().expect("the degraded pipeline is the MRU tail");
+            // another region repeat the first grid name. Eviction above gives
+            // the next call a coordinate-correct selection; a batch still
+            // makes one FFI call and one failed attempt total.
             result.map_err(|failure| {
                 let message = execution.diagnostic().unwrap_or_default();
                 let error = if message.is_empty() {
@@ -541,7 +502,7 @@ pub(super) fn with_proj_diagnostic_pipeline_at<R>(
     options.validate()?;
     PROJ_DIAGNOSTIC_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let (diagnostics_before, result) = {
+        let (diagnostics_before, replaced, result) = {
             let pipeline = lru_resolve(
                 &mut cache,
                 PROJ_DIAGNOSTIC_CACHE_CAPACITY,
@@ -556,14 +517,25 @@ pub(super) fn with_proj_diagnostic_pipeline_at<R>(
                 },
             )?;
             let diagnostics_before = execution.diagnostic_count();
-            let result = inspect(&pipeline.pipeline);
-            (diagnostics_before, result)
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inspect(&pipeline.pipeline)
+            }));
+            // SAFETY: the diagnostic cache owns this live PJ on its creating
+            // thread until this borrow returns, including unwind containment.
+            let replaced = unsafe {
+                proj_sys::gometry_proj_grid_revision(pipeline.pipeline.transform.as_ptr()) != 0
+            };
+            (diagnostics_before, replaced, result)
         };
-        if execution.diagnostic_count() > diagnostics_before {
+        if execution.diagnostic_count() > diagnostics_before || replaced {
             cache
                 .pop()
                 .expect("the diagnostic pipeline is the MRU tail");
         }
+        let result = match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         result.map_err(|error| {
             preserve_resource_error(error, |error| {
                 CrsError::transform(source, target, error.to_string())
@@ -649,7 +621,7 @@ mod tests {
         (x[0], y[0])
     }
 
-    fn thread_cache_lengths() -> [usize; 18] {
+    fn thread_cache_lengths() -> [usize; 17] {
         [
             PROJ_CACHE.with(|cache| cache.borrow().len()),
             PROJ_DIAGNOSTIC_CACHE.with(|cache| cache.borrow().len()),
@@ -667,13 +639,12 @@ mod tests {
             CRS_GEODESIC_CACHE.with(|cache| cache.borrow().len()),
             CRS_RHUMB_CACHE.with(|cache| cache.borrow().len()),
             CRS_IN_CORE_DESCRIPTOR_CACHE.with(|cache| cache.borrow().len()),
-            CRS_TOPOLOGY_DOMAIN_CACHE.with(|cache| cache.borrow().len()),
             CRS_EXPORT_CACHE.with(|cache| cache.borrow().len()),
         ]
     }
 
     fn assert_thread_caches_are_empty() {
-        assert_eq!(thread_cache_lengths(), [0; 18]);
+        assert_eq!(thread_cache_lengths(), [0; 17]);
     }
 
     fn assert_some_thread_cache_is_warm() {

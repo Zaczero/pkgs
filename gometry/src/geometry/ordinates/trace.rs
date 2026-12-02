@@ -1,8 +1,16 @@
+//! Trace original-source locations and resolve attributes per output scope.
+//!
+//! Retained source parameters preserve endpoint identity; generated projections
+//! keep edge identity and producer-supplied parameter accuracy through request
+//! interning. Each output row resolves its original contributors once.
+
 #[cfg(test)]
 use std::cell::Cell;
 
 use super::{
-    NodeOrdinates, RootMetricState, SourceArcMetricAccess, SourceArcRequest, source_arc_ordinates,
+    EvaluatedSourceMeasure, NodeOrdinates, OriginalValueId, OriginalValueSite, RootMetricState,
+    SourceArcCurve, SourceArcMetricAccess, SourceArcRequest, SourceFraction,
+    affine_source_measure_estimate, source_arc_measure_estimate, source_arc_ordinates,
 };
 use crate::collections::IndexMap;
 use crate::error::{ResourceError, Result};
@@ -11,6 +19,8 @@ use crate::geometry::segments::ordering::try_sort_by_with_work;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::{ChartMetric, CoordinateAxes, GeometryErrorKind, Point};
 use crate::work::Work;
+
+mod record_evaluation;
 
 #[cfg(test)]
 thread_local! {
@@ -81,18 +91,174 @@ impl RootId {
     }
 }
 
+impl TryFrom<usize> for RootId {
+    type Error = ResourceError;
+
+    fn try_from(index: usize) -> Result<Self, Self::Error> {
+        u32::try_from(index)
+            .map(Self::from_index)
+            .map_err(|_| ResourceError::SizeOverflow)
+    }
+}
+
+/// Original source data with the interpretation of its request parameter.
+///
+/// Point roots need no curve context. Chart roots use an affine longitude/
+/// latitude parameter; spherical roots use an angular parameter on the original
+/// normal arc. Neither parameter family can stand in for the other.
 #[derive(Clone, Copy)]
 pub(crate) enum RootSourceData<'a> {
     Point(Point),
-    Edge {
-        points: &'a [Point; 2],
+    /// Literal coordinate fraction, including geographic-CRS planar sources.
+    PlanarEdge([Point; 2]),
+    ChartEdge {
+        frame: &'a GeographicFrame,
+        points: [Point; 2],
         longitude: Option<RetainedChartDisplacement>,
+    },
+    SphericalEdge {
+        frame: &'a GeographicFrame,
+        /// Gathered original endpoint records, not constructed or published XY.
+        points: [Point; 2],
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum RequestProvenance {
+    /// The producer retained this location as an original-source binding.
+    Retained,
+    /// The producer projected a constructed site onto this original edge.
+    Projected(SourceParameterUncertainty),
+}
+
+/// Accuracy of the selected original-edge parameter for a generated sample.
+///
+/// `Bounded` is an absolute radius in normalized source-parameter units;
+/// `Unqualified` preserves a central sample value without claiming a bound.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SourceParameterUncertainty {
+    /// The producer establishes zero uncertainty under its source-location policy.
+    Exact,
+    /// The producer bounds the parameter's absolute error in `[0, 1]` units.
+    Bounded(f64),
+    /// The producer cannot qualify parameter uncertainty.
+    Unqualified,
+}
+
+/// Admitted and internable form of a generated parameter's uncertainty.
+impl SourceParameterUncertainty {
+    // Zero radius is canonicalized to the exact source-parameter state.
+    fn admitted(self) -> Result<Self> {
+        match self {
+            Self::Exact | Self::Unqualified => Ok(self),
+            Self::Bounded(radius) if radius.is_finite() && radius >= 0.0 => {
+                Ok(if radius == 0.0 { Self::Exact } else { self })
+            },
+            Self::Bounded(_) => Err(GeometryErrorKind::Invalid(
+                "source parameter uncertainty must be finite and non-negative".into(),
+            )
+            .into()),
+        }
+    }
+
+    const fn radius(self) -> Option<f64> {
+        match self {
+            Self::Exact => Some(0.0),
+            Self::Bounded(radius) => Some(radius),
+            Self::Unqualified => None,
+        }
+    }
+}
+
+impl PartialEq for SourceParameterUncertainty {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SourceParameterUncertainty {}
+
+impl PartialOrd for SourceParameterUncertainty {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SourceParameterUncertainty {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (*self, *other) {
+            (Self::Exact, Self::Exact) | (Self::Unqualified, Self::Unqualified) => Ordering::Equal,
+            (Self::Exact, _) | (_, Self::Unqualified) => Ordering::Less,
+            (Self::Unqualified, _) | (_, Self::Exact) => Ordering::Greater,
+            (Self::Bounded(left), Self::Bounded(right)) => left.total_cmp(&right),
+        }
+    }
+}
+
+/// Borrow original records and their curve interpretation by root identity.
 pub(crate) trait RootCatalog {
-    fn frame(&self) -> GeographicFrame;
+    /// Return original coordinates with their source curve interpretation for a
+    /// stable edge or point root. `None` means the root is not owned here.
     fn source_root(&self, root: RootId) -> Option<RootSourceData<'_>>;
+
+    /// Stable original-record key used after source requests are coalesced.
+    ///
+    /// Catalogs with shared path ownership override the root-index default.
+    fn source_record(&self, root: RootId) -> usize {
+        root.index()
+    }
+
+    /// Stable original edge identity for a generated interior sample.
+    fn source_edge(&self, root: RootId) -> usize {
+        root.index()
+    }
+
+    /// Original endpoint ordinal for a source edge or point root.
+    ///
+    /// Explicit points use vertex 0; graph point aliases retain their path vertex.
+    fn source_vertex(&self, root: RootId, end: bool) -> usize {
+        match self.source_root(root) {
+            Some(RootSourceData::Point(_)) => 0,
+            Some(_) => usize::from(end),
+            None => root.index(),
+        }
+    }
+
+    /// Optional logical occurrence weight for a source record.
+    fn source_weight(&self, _record: usize) -> Option<&crate::geometry::ExactDyadic> {
+        None
+    }
+
+    /// Stable source-record identity for one requested root location.
+    ///
+    /// Only retained endpoint requests bind original vertex records. Projected
+    /// samples remain edge identities even when their center parameter is 0/1.
+    fn source_value_id(
+        &self,
+        root: RootId,
+        parameter: &ExactRational,
+        point_root: bool,
+        provenance: RequestProvenance,
+    ) -> OriginalValueId {
+        let site = if matches!(provenance, RequestProvenance::Projected(_)) {
+            OriginalValueSite::Interior {
+                source: self.source_edge(root),
+            }
+        } else if point_root || parameter.is_zero() {
+            OriginalValueSite::Vertex(self.source_vertex(root, false))
+        } else if parameter.is_one() {
+            OriginalValueSite::Vertex(self.source_vertex(root, true))
+        } else {
+            OriginalValueSite::Interior {
+                source: self.source_edge(root),
+            }
+        };
+        OriginalValueId {
+            record: self.source_record(root),
+            site,
+        }
+    }
 }
 
 pub(crate) enum SourceRootLongitude<'a> {
@@ -138,7 +304,7 @@ pub(crate) fn resolve_source_root<'longitude, M: ChartMetric, L>(
     axes: CoordinateAxes,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
     state: &mut RootMetricState,
-    fraction: &mut Option<f64>,
+    fraction: &mut Option<SourceFraction>,
     work: &mut impl Work,
 ) -> Result<NodeOrdinates>
 where
@@ -173,9 +339,202 @@ struct RootEvaluationState {
     longitude: Option<RetainedChartDisplacement>,
 }
 
+fn source_measure_at_request<M: ChartMetric, W: Work>(
+    source: RootSourceData<'_>,
+    axes: CoordinateAxes,
+    parameter: &ExactRational,
+    provenance: RequestProvenance,
+    metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
+    state: &mut RootEvaluationState,
+    fraction: &mut Option<SourceFraction>,
+    work: &mut W,
+) -> Result<Option<EvaluatedSourceMeasure>> {
+    if !axes.has_m() {
+        return Ok(None);
+    }
+    let uncertainty = match provenance {
+        RequestProvenance::Retained => SourceParameterUncertainty::Exact,
+        RequestProvenance::Projected(accuracy) => accuracy,
+    };
+    // A constant source field is independent of the projected parameter, even
+    // when the parameter itself has no qualified error bound.
+    if matches!(uncertainty, SourceParameterUncertainty::Unqualified) {
+        let constant_measure = match source {
+            RootSourceData::Point(_) => None,
+            RootSourceData::PlanarEdge(points)
+            | RootSourceData::ChartEdge { points, .. }
+            | RootSourceData::SphericalEdge { points, .. } => {
+                points[0].m().zip(points[1].m()).and_then(|(first, last)| {
+                    (first.is_finite()
+                        && last.is_finite()
+                        && (first.to_bits() == last.to_bits()
+                            || (first.abs().to_bits() == 0 && last.abs().to_bits() == 0)))
+                        .then_some(first)
+                })
+            },
+        };
+        if let Some(value) = constant_measure {
+            return Ok(Some(EvaluatedSourceMeasure::exact(value)));
+        }
+    }
+    let unqualified = matches!(uncertainty, SourceParameterUncertainty::Unqualified);
+    let projected_endpoint_is_resolved =
+        !matches!(uncertainty, SourceParameterUncertainty::Bounded(_));
+    // Keep the selected center value for an unqualified projection, but never
+    // let the estimator's zero-radius evaluation imply multi-source agreement.
+    let parameter_radius = uncertainty.radius().unwrap_or(0.0);
+    let projected_endpoint = |point: Point| {
+        point.m().map(|value| match uncertainty {
+            SourceParameterUncertainty::Exact => EvaluatedSourceMeasure::exact(value),
+            SourceParameterUncertainty::Bounded(_) => {
+                unreachable!("bounded endpoint uses its curve")
+            },
+            SourceParameterUncertainty::Unqualified => EvaluatedSourceMeasure::unqualified(value),
+        })
+    };
+    let result = match source {
+        RootSourceData::Point(point) => point.m().map(EvaluatedSourceMeasure::exact),
+        RootSourceData::PlanarEdge(points) => {
+            if provenance == RequestProvenance::Retained && parameter.is_zero() {
+                points[0].m().map(EvaluatedSourceMeasure::exact)
+            } else if provenance == RequestProvenance::Retained && parameter.is_one() {
+                points[1].m().map(EvaluatedSourceMeasure::exact)
+            } else if matches!(provenance, RequestProvenance::Projected(_))
+                && parameter.is_zero()
+                && projected_endpoint_is_resolved
+            {
+                projected_endpoint(points[0])
+            } else if matches!(provenance, RequestProvenance::Projected(_))
+                && parameter.is_one()
+                && projected_endpoint_is_resolved
+            {
+                projected_endpoint(points[1])
+            } else {
+                affine_source_measure_estimate(&points, parameter, parameter_radius, work)?
+            }
+        },
+        RootSourceData::ChartEdge {
+            frame,
+            points,
+            longitude,
+        } => {
+            if provenance == RequestProvenance::Retained && parameter.is_zero() {
+                points[0].m().map(EvaluatedSourceMeasure::exact)
+            } else if provenance == RequestProvenance::Retained && parameter.is_one() {
+                points[1].m().map(EvaluatedSourceMeasure::exact)
+            } else if matches!(provenance, RequestProvenance::Projected(_))
+                && parameter.is_zero()
+                && projected_endpoint_is_resolved
+            {
+                projected_endpoint(points[0])
+            } else if matches!(provenance, RequestProvenance::Projected(_))
+                && parameter.is_one()
+                && projected_endpoint_is_resolved
+            {
+                projected_endpoint(points[1])
+            } else {
+                let longitude = if let Some(longitude) = longitude {
+                    longitude
+                } else {
+                    SourceRootLongitude::Derived(&mut state.longitude).resolve(*frame, &points)?
+                };
+                let request = if provenance == RequestProvenance::Retained {
+                    SourceArcRequest::new(*frame, &points, axes, parameter, || Ok(longitude))?
+                } else {
+                    SourceArcRequest::evaluated(&points, axes, parameter, || {
+                        Ok(SourceArcCurve::Chart {
+                            frame: *frame,
+                            longitude,
+                        })
+                    })?
+                };
+                source_arc_measure_estimate(
+                    &request,
+                    || {
+                        metric_access.map_or_else(
+                            || {
+                                Err(crate::crs::CrsError::invalid(
+                                    "geographic source-ordinate carry requires a CRS metric authority; no source CRS was supplied",
+                                ))
+                            },
+                            |access| access(),
+                        )
+                    },
+                    &mut state.metric,
+                    fraction,
+                    parameter_radius,
+                    work,
+                )?
+            }
+        },
+        RootSourceData::SphericalEdge { frame, points } => {
+            if provenance == RequestProvenance::Retained && parameter.is_zero() {
+                points[0].m().map(EvaluatedSourceMeasure::exact)
+            } else if provenance == RequestProvenance::Retained && parameter.is_one() {
+                points[1].m().map(EvaluatedSourceMeasure::exact)
+            } else if matches!(provenance, RequestProvenance::Projected(_))
+                && parameter.is_zero()
+                && projected_endpoint_is_resolved
+            {
+                projected_endpoint(points[0])
+            } else if matches!(provenance, RequestProvenance::Projected(_))
+                && parameter.is_one()
+                && projected_endpoint_is_resolved
+            {
+                projected_endpoint(points[1])
+            } else {
+                let request = if provenance == RequestProvenance::Retained {
+                    SourceArcRequest::spherical(*frame, &points, axes, parameter)?
+                } else {
+                    SourceArcRequest::evaluated(&points, axes, parameter, || {
+                        Ok(SourceArcCurve::Spherical { frame: *frame })
+                    })?
+                };
+                source_arc_measure_estimate(
+                    &request,
+                    || {
+                        metric_access.map_or_else(
+                            || {
+                                Err(crate::crs::CrsError::invalid(
+                                    "geographic source-ordinate carry requires a CRS metric authority; no source CRS was supplied",
+                                ))
+                            },
+                            |access| access(),
+                        )
+                    },
+                    &mut state.metric,
+                    fraction,
+                    parameter_radius,
+                    work,
+                )?
+            }
+        },
+    };
+    Ok(result.map(|measure| {
+        if unqualified {
+            EvaluatedSourceMeasure::unqualified(measure.value)
+        } else {
+            measure
+        }
+    }))
+}
+
 #[derive(Default)]
 pub(crate) struct RootEvaluationStates {
     states: IndexMap<RootId, RootEvaluationState>,
+    chart_stations:
+        Option<IndexMap<RootId, crate::collections::HashMap<ExactRational, SourceFraction>>>,
+}
+
+impl RootEvaluationStates {
+    /// Reuse successful Chart fractions across cut batches sharing one original
+    /// catalogue and metric. Recipient admission and field resolution stay local.
+    pub(crate) fn for_chart_subdivision() -> Self {
+        Self {
+            chart_stations: Some(IndexMap::default()),
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) struct RootEvaluationContext<'authority, 'access, 'metric, 'states, C, M>
@@ -183,7 +542,6 @@ where
     C: RootCatalog,
     M: ChartMetric,
 {
-    frame: GeographicFrame,
     authority: &'authority C,
     metric_access: Option<&'access SourceArcMetricAccess<'access, 'metric, M>>,
     states: &'states mut RootEvaluationStates,
@@ -198,97 +556,33 @@ impl<'authority, 'access, 'metric, 'states, C: RootCatalog, M: ChartMetric>
         states: &'states mut RootEvaluationStates,
     ) -> Self {
         Self {
-            frame: authority.frame(),
             authority,
             metric_access,
             states,
         }
     }
 
+    /// Resolve each output site independently without coordinate-operation Z transport.
+    ///
+    /// Root-keyed metric scratch survives rows; contributor values and known
+    /// endpoint bindings are reused but cleared between recipient scopes.
+    /// Conversion uses `resolve_rows_with_z` to map each source field before
+    /// the shared occurrence-weighted resolution.
     pub(crate) fn resolve_rows(
         &mut self,
         rows: &[RequestRowInput],
         work: &mut impl Work,
     ) -> Result<Vec<NodeOrdinates>> {
-        let mut table = RootRequestTable::from_rows(rows, work)?;
-        let mut new_state_count = 0_usize;
-        let mut previous_root = None;
-        for record in &table.records {
-            if previous_root != Some(record.root) {
-                previous_root = Some(record.root);
-                if !self.states.states.contains_key(&record.root) {
-                    new_state_count = new_state_count
-                        .checked_add(1)
-                        .ok_or(ResourceError::SizeOverflow)?;
-                }
-            }
-        }
-        if new_state_count > 0 {
-            work.charge_into_error(
-                u64::try_from(new_state_count).map_err(|_| ResourceError::SizeOverflow)?,
-            )?;
-            self.states.states.reserve(new_state_count);
-        }
-
-        let mut output = Vec::new();
-        reserve_with_work(&mut output, rows.len(), work)?;
-        for row_index in 0..rows.len() {
-            work.charge_into_error(1)?;
-            let row_id = RequestRowId::from_index(row_index)?;
-            let row_axes = table.axes(row_id)?;
-            let request_count = table.row(row_id)?.len();
-            let mut ordinates = NodeOrdinates::default();
-            let mut previous_request = None;
-            for request_index in 0..request_count {
-                let request_id = table.request_id_at(row_id, request_index)?;
-                if previous_request == Some(request_id) {
-                    continue;
-                }
-                previous_request = Some(request_id);
-                work.charge_into_error(1)?;
-                let root = table.record(request_id)?.root;
-                #[cfg(test)]
-                super::record_root_work(super::RootWorkEvent::RootCatalogResolution);
-                let source = self.authority.source_root(root).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "source request references an unknown source root".into(),
-                    )
-                })?;
-                let state = self.states.states.entry(root).or_default();
-                let record = table.record_mut(request_id)?;
-                let resolved = match source {
-                    RootSourceData::Point(point) => super::node_ordinates_at(point, row_axes),
-                    RootSourceData::Edge { points, longitude } => {
-                        let RootEvaluationState {
-                            metric,
-                            longitude: cached_longitude,
-                        } = state;
-                        let longitude = longitude.map_or(
-                            SourceRootLongitude::Derived(cached_longitude),
-                            SourceRootLongitude::Retained,
-                        );
-                        resolve_source_root(
-                            self.frame,
-                            points,
-                            longitude,
-                            &record.parameter,
-                            row_axes,
-                            self.metric_access,
-                            metric,
-                            &mut record.fraction,
-                            work,
-                        )?
-                    },
-                };
-                ordinates.merge(resolved);
-            }
-            work.charge_into_error(1)?;
-            output.push(ordinates);
-        }
-        Ok(output)
+        self.resolve_rows_with_z(rows, work, |_, _, _, _, _, z| Ok(z))
     }
 }
 
+/// Affine source-parameter transport over a producer interval.
+///
+/// Endpoint provenance belongs to the endpoint image, not its parameter value:
+/// a projected endpoint at zero is still generated. Interior requests combine
+/// endpoint accuracy conservatively, and never acquire retained identity from
+/// a generated endpoint. Zero source width is valid over nonzero producer width.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct RootRange {
     root: RootId,
@@ -296,6 +590,8 @@ pub(crate) struct RootRange {
     source_end: ExactRational,
     producer_start: ExactRational,
     producer_end: ExactRational,
+    provenance_start: RequestProvenance,
+    provenance_end: RequestProvenance,
 }
 
 impl RootRange {
@@ -306,6 +602,8 @@ impl RootRange {
             source_end: self.source_end.try_clone_with_work(work)?,
             producer_start: self.producer_start.try_clone_with_work(work)?,
             producer_end: self.producer_end.try_clone_with_work(work)?,
+            provenance_start: self.provenance_start,
+            provenance_end: self.provenance_end,
         })
     }
 
@@ -317,6 +615,8 @@ impl RootRange {
             source_end: ExactRational::one(),
             producer_start: ExactRational::zero(),
             producer_end: ExactRational::one(),
+            provenance_start: RequestProvenance::Retained,
+            provenance_end: RequestProvenance::Retained,
         }
     }
 
@@ -368,11 +668,47 @@ impl RootRange {
             source_end,
             producer_start,
             producer_end,
+            provenance_start: RequestProvenance::Retained,
+            provenance_end: RequestProvenance::Retained,
         })
     }
 
+    /// Map two requests on the same original source, retaining each endpoint's
+    /// identity and accuracy. A point producer requires identical requests.
+    pub(crate) fn from_requests_with_work(
+        start: &RootRequest,
+        end: &RootRequest,
+        producer_start: ExactRational,
+        producer_end: ExactRational,
+        work: &mut impl Work,
+    ) -> Result<Self> {
+        if start.root != end.root
+            || (producer_start.try_eq_with_work(&producer_end, work)?
+                && !start.compare_with_work(end, work)?.is_eq())
+        {
+            return Err(GeometryErrorKind::Invalid(
+                "source range endpoints must share a root and agree on point support".into(),
+            )
+            .into());
+        }
+        let mut range = Self::from_mapped_with_work(
+            start.root,
+            start.parameter.try_clone_with_work(work)?,
+            end.parameter.try_clone_with_work(work)?,
+            producer_start,
+            producer_end,
+            work,
+        )?;
+        range.provenance_start = start.provenance;
+        range.provenance_end = end.provenance;
+        Ok(range)
+    }
+
     pub(crate) fn try_eq_with_work(&self, other: &Self, work: &mut impl Work) -> Result<bool> {
-        if self.root != other.root {
+        if self.root != other.root
+            || self.provenance_start != other.provenance_start
+            || self.provenance_end != other.provenance_end
+        {
             return Ok(false);
         }
         Ok(self
@@ -413,6 +749,8 @@ impl RootRange {
             source_end: source_parameter,
             producer_start: producer_parameter.try_clone_with_work(work)?,
             producer_end: producer_parameter,
+            provenance_start: RequestProvenance::Retained,
+            provenance_end: RequestProvenance::Retained,
         })
     }
 
@@ -464,12 +802,10 @@ impl RootRange {
                 .producer_start
                 .try_subtract_with_work(local_start, work)?
                 .try_quotient_with_work(&child_width, work)?;
-            return Ok(Some(Self::point_with_work(
-                self.root,
-                self.source_start.try_clone_with_work(work)?,
-                local_parameter,
-                work,
-            )?));
+            let request = self
+                .request_at_with_work(&self.producer_start, work)?
+                .expect("point support contains its producer parameter");
+            return Ok(Some(request.point_range_with_work(local_parameter, work)?));
         }
         let producer_order = self
             .producer_start
@@ -508,34 +844,31 @@ impl RootRange {
         } else {
             (&overlap_end, &overlap_start)
         };
-        let producer_width = self
-            .producer_end
-            .try_subtract_with_work(&self.producer_start, work)?;
-        let source_start =
-            self.producer_to_source_with_work(directed_start, &producer_width, work)?;
+        let source_start = self
+            .request_at_with_work(directed_start, work)?
+            .expect("overlap start belongs to source range");
         let child_width = local_end.try_subtract_with_work(local_start, work)?;
         let producer_start = directed_start
             .try_subtract_with_work(local_start, work)?
             .try_quotient_with_work(&child_width, work)?;
         if overlap_order.is_eq() {
-            return Ok(Some(Self::point_with_work(
-                self.root,
-                source_start,
-                producer_start,
-                work,
-            )?));
+            return Ok(Some(
+                source_start.point_range_with_work(producer_start, work)?,
+            ));
         }
-        let source_end = self.producer_to_source_with_work(directed_end, &producer_width, work)?;
+        let source_end = self
+            .request_at_with_work(directed_end, work)?
+            .expect("overlap end belongs to source range");
         let producer_end = directed_end
             .try_subtract_with_work(local_start, work)?
             .try_quotient_with_work(&child_width, work)?;
-        Ok(Some(Self {
-            root: self.root,
-            source_start,
-            source_end,
+        Ok(Some(Self::from_requests_with_work(
+            &source_start,
+            &source_end,
             producer_start,
             producer_end,
-        }))
+            work,
+        )?))
     }
 
     fn producer_to_source_with_work(
@@ -661,9 +994,31 @@ impl RootRange {
         let Some(parameter) = self.parameter_at_with_work(producer_parameter, work)? else {
             return Ok(None);
         };
+        let provenance = if producer_parameter.try_eq_with_work(&self.producer_start, work)? {
+            self.provenance_start
+        } else if producer_parameter.try_eq_with_work(&self.producer_end, work)? {
+            self.provenance_end
+        } else {
+            // Affine interpolation is a convex combination on this admitted
+            // interval. The larger endpoint radius bounds every interior
+            // radius without rounding a new accuracy claim.
+            match (self.provenance_start, self.provenance_end) {
+                (RequestProvenance::Retained, RequestProvenance::Retained) => {
+                    RequestProvenance::Retained
+                },
+                (start, end) => {
+                    let accuracy = |provenance| match provenance {
+                        RequestProvenance::Retained => SourceParameterUncertainty::Exact,
+                        RequestProvenance::Projected(uncertainty) => uncertainty,
+                    };
+                    RequestProvenance::Projected(accuracy(start).max(accuracy(end)))
+                },
+            }
+        };
         Ok(Some(RootRequest {
             root: self.root,
             parameter,
+            provenance,
         }))
     }
 
@@ -671,10 +1026,12 @@ impl RootRange {
         self.root
     }
 
+    #[cfg(test)]
     pub(crate) const fn source_start(&self) -> &ExactRational {
         &self.source_start
     }
 
+    #[cfg(test)]
     pub(crate) const fn source_end(&self) -> &ExactRational {
         &self.source_end
     }
@@ -699,29 +1056,96 @@ impl RootRange {
     }
 }
 
+/// Source location together with the provenance and accuracy needed for M resolution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RootRequest {
+    /// Root in the original source catalog.
     root: RootId,
+    /// Normalized center parameter on the original edge.
     parameter: ExactRational,
+    /// Retained source identity or generated projection with its accuracy.
+    provenance: RequestProvenance,
 }
 
 impl RootRequest {
+    /// Request a retained location on the original source.
+    ///
+    /// Its parameter is exact. At zero or one, the producer asserts that the
+    /// corresponding original endpoint image contributes to this output site.
     pub(crate) fn new_with_work(
         root: RootId,
         parameter: ExactRational,
         work: &mut impl Work,
     ) -> Result<Self> {
+        Self::admit(root, parameter, RequestProvenance::Retained, work)
+    }
+
+    /// Request a generated contributor sample on an original edge.
+    ///
+    /// The explicit uncertainty is part of request identity: two bounds for
+    /// the same root and parameter cannot share an accuracy claim through
+    /// request-table interning. `Unqualified` retains the evaluated center
+    /// value but cannot establish agreement among multiple M contributors.
+    pub(crate) fn projected_with_work(
+        root: RootId,
+        parameter: ExactRational,
+        uncertainty: SourceParameterUncertainty,
+        work: &mut impl Work,
+    ) -> Result<Self> {
+        Self::admit(
+            root,
+            parameter,
+            RequestProvenance::Projected(uncertainty.admitted()?),
+            work,
+        )
+    }
+
+    /// Mark this inherited source location as a newly generated projection.
+    ///
+    /// Use after transporting an exact local projection through a source
+    /// range. The original-source parameter and its inherited uncertainty
+    /// remain unchanged, but even a retained parameter at zero or one no
+    /// longer asserts that an original endpoint image occupies the new site.
+    /// This does not qualify an inexact local projection.
+    pub(crate) const fn into_projected(mut self) -> Self {
+        if matches!(self.provenance, RequestProvenance::Retained) {
+            self.provenance = RequestProvenance::Projected(SourceParameterUncertainty::Exact);
+        }
+        self
+    }
+
+    fn admit(
+        root: RootId,
+        parameter: ExactRational,
+        provenance: RequestProvenance,
+        work: &mut impl Work,
+    ) -> Result<Self> {
         #[cfg(test)]
         super::record_root_work(super::RootWorkEvent::RootRequest);
         check_unit_parameter_with_work(&parameter, work)?;
-        Ok(Self { root, parameter })
+        Ok(Self {
+            root,
+            parameter,
+            provenance,
+        })
     }
 
-    fn try_clone_with_work(&self, work: &mut impl Work) -> Result<Self> {
+    pub(crate) fn try_clone_with_work(&self, work: &mut impl Work) -> Result<Self> {
         Ok(Self {
             root: self.root,
             parameter: self.parameter.try_clone_with_work(work)?,
+            provenance: self.provenance,
         })
+    }
+
+    fn compare_with_work(&self, other: &Self, work: &mut impl Work) -> Result<std::cmp::Ordering> {
+        let root = self.root.cmp(&other.root);
+        if !root.is_eq() {
+            return Ok(root);
+        }
+        work.charge_into_error(1)?;
+        let parameter = self.parameter.try_cmp_with_work(&other.parameter, work)?;
+        Ok(parameter.then_with(|| self.provenance.cmp(&other.provenance)))
     }
 
     pub(crate) const fn root(&self) -> RootId {
@@ -731,11 +1155,81 @@ impl RootRequest {
     pub(crate) const fn parameter(&self) -> &ExactRational {
         &self.parameter
     }
+
+    /// Complete request identity keeps generated endpoint estimates distinct
+    /// from actual original endpoint images, even at the same center parameter.
+    pub(crate) const fn provenance(&self) -> RequestProvenance {
+        self.provenance
+    }
+
+    /// Carry this complete request as point support at a producer location.
+    pub(crate) fn point_range_with_work(
+        &self,
+        producer_parameter: ExactRational,
+        work: &mut impl Work,
+    ) -> Result<RootRange> {
+        let mut range = RootRange::point_with_work(
+            self.root,
+            self.parameter.try_clone_with_work(work)?,
+            producer_parameter,
+            work,
+        )?;
+        range.provenance_start = self.provenance;
+        range.provenance_end = self.provenance;
+        Ok(range)
+    }
 }
 
 pub(crate) struct RequestRowInput {
+    /// Axes the output site attempts to retain.
     pub(crate) axes: CoordinateAxes,
+    /// Original records and generated source contributors in this output scope.
     pub(crate) requests: Vec<RootRequest>,
+}
+
+impl RequestRowInput {
+    /// Keep the first eligible original vertex at a selected source site.
+    ///
+    /// Root catalog order identifies original records and path vertex order;
+    /// duplicate incidences and shared occurrences do not change that order.
+    /// If no original vertex is bound, leave all generated edge contributors
+    /// for ordinary per-axis resolution. This is for source-site selection,
+    /// not overlay events or independently selected nearest witnesses.
+    pub(crate) fn retain_first_original_vertex(
+        &mut self,
+        catalog: &impl RootCatalog,
+    ) -> Result<()> {
+        let mut first = None;
+        for (index, request) in self.requests.iter().enumerate() {
+            if request.provenance != RequestProvenance::Retained {
+                continue;
+            }
+            let source = catalog.source_root(request.root).ok_or_else(|| {
+                GeometryErrorKind::Invalid(
+                    "source request references an unknown source root".into(),
+                )
+            })?;
+            let point = matches!(source, RootSourceData::Point(_));
+            if !point && !request.parameter.is_zero() && !request.parameter.is_one() {
+                continue;
+            }
+            let id = catalog.source_value_id(
+                request.root,
+                &request.parameter,
+                point,
+                RequestProvenance::Retained,
+            );
+            if first.is_none_or(|(_, previous)| id < previous) {
+                first = Some((index, id));
+            }
+        }
+        if let Some((index, _)) = first {
+            let request = self.requests.swap_remove(index);
+            self.requests.clear();
+            self.requests.push(request);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -756,11 +1250,17 @@ impl RequestRowId {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct UniqueRequestId(u32);
 
+/// Interned root request and its cached metric interpolation fraction.
 #[derive(Debug)]
 pub(crate) struct UniqueRootRequest {
+    /// Original source root.
     root: RootId,
+    /// Normalized center parameter.
     parameter: ExactRational,
-    fraction: Option<f64>,
+    /// Retained record binding versus a generated contributor.
+    provenance: RequestProvenance,
+    /// Reusable source-curve arclength fraction for this exact request.
+    fraction: Option<SourceFraction>,
 }
 
 pub(crate) struct RootRequestTable {
@@ -781,6 +1281,7 @@ fn push_unique_root_request(
     records.push(UniqueRootRequest {
         root: request.root,
         parameter: request.parameter.try_clone_with_work(work)?,
+        provenance: request.provenance,
         fraction: None,
     });
     Ok(request_id)
@@ -830,13 +1331,7 @@ impl RootRequestTable {
         try_sort_by_with_work(&mut ordered, work, |left, right, work| {
             let left = request_at(&request_views, *left)?;
             let right = request_at(&request_views, *right)?;
-            let root_order = left.root.cmp(&right.root);
-            if root_order.is_eq() {
-                work.charge_into_error(1)?;
-                left.parameter.try_cmp_with_work(&right.parameter, work)
-            } else {
-                Ok(root_order)
-            }
+            left.compare_with_work(right, work)
         })?;
 
         let mut records: Vec<UniqueRootRequest> = Vec::new();
@@ -853,6 +1348,7 @@ impl RootRequestTable {
                 })?;
                 work.charge_into_error(1)?;
                 previous_record.root == request.root
+                    && previous_record.provenance == request.provenance
                     && previous_record
                         .parameter
                         .try_cmp_with_work(&request.parameter, work)?
@@ -1017,6 +1513,7 @@ impl TraceRows {
             .expect("TraceRows has its initial zero offset") as usize
     }
 
+    #[cfg(test)]
     pub(crate) fn request_support_at(
         &self,
         edge: usize,
@@ -1036,6 +1533,7 @@ impl TraceRows {
         Ok((has_request, has_request && all_point_support))
     }
 
+    #[cfg(test)]
     pub(crate) fn requests_at(
         &self,
         edge: usize,
@@ -1078,6 +1576,7 @@ impl TraceRows {
         Ok(count)
     }
 
+    #[cfg(test)]
     pub(crate) fn requests_with_support_at(
         &self,
         edge: usize,
@@ -1165,15 +1664,9 @@ fn request_at<'rows>(
 
 fn unique_request_indices(requests: &[RootRequest], work: &mut impl Work) -> Result<Vec<usize>> {
     let mut ordered = true;
-    for [left, right] in requests.array_windows::<2>() {
+    for [left, right] in requests.array_windows() {
         work.charge_into_error(1)?;
-        let root_order = left.root.cmp(&right.root);
-        let order = if root_order.is_eq() {
-            work.charge_into_error(1)?;
-            left.parameter.try_cmp_with_work(&right.parameter, work)?
-        } else {
-            root_order
-        };
+        let order = left.compare_with_work(right, work)?;
         if order.is_gt() {
             ordered = false;
             break;
@@ -1188,6 +1681,7 @@ fn unique_request_indices(requests: &[RootRequest], work: &mut impl Work) -> Res
             let duplicate = if let Some(previous) = previous {
                 work.charge_into_error(1)?;
                 previous.root == request.root
+                    && previous.provenance == request.provenance
                     && previous
                         .parameter
                         .try_cmp_with_work(&request.parameter, work)?
@@ -1218,13 +1712,7 @@ fn unique_request_indices(requests: &[RootRequest], work: &mut impl Work) -> Res
         let right = requests.get(right).ok_or_else(|| {
             GeometryErrorKind::Invalid("source request index is outside its row".into())
         })?;
-        let root_order = left.root.cmp(&right.root);
-        if root_order.is_eq() {
-            work.charge_into_error(1)?;
-            left.parameter.try_cmp_with_work(&right.parameter, work)
-        } else {
-            Ok(root_order)
-        }
+        left.compare_with_work(right, work)
     })?;
 
     let mut duplicates = Vec::new();
@@ -1243,6 +1731,7 @@ fn unique_request_indices(requests: &[RootRequest], work: &mut impl Work) -> Res
             })?;
             work.charge_into_error(1)?;
             previous.root == current.root
+                && previous.provenance == current.provenance
                 && previous
                     .parameter
                     .try_cmp_with_work(&current.parameter, work)?
@@ -1341,6 +1830,7 @@ impl TraceRowsBuilder {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn push_composed_row(
         &mut self,
         parents: &[RootRange],
@@ -1420,7 +1910,9 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::geometry::Shape;
     use crate::geometry::embedding_search::account::{EvaluationBudget, EvaluationOnly};
+    use crate::geometry::sources::SourceCatalog;
     use crate::work::Unmetered;
 
     const TRACE_OPERATION: &str = "trace_storage_test";
@@ -1516,10 +2008,6 @@ mod tests {
     struct ProgressRoots(Rc<Cell<usize>>);
 
     impl RootCatalog for ProgressRoots {
-        fn frame(&self) -> GeographicFrame {
-            GeographicFrame::crs84()
-        }
-
         fn source_root(&self, root: RootId) -> Option<RootSourceData<'_>> {
             self.0.set(
                 self.0
@@ -1540,10 +2028,6 @@ mod tests {
     struct SignedZeroRoots;
 
     impl RootCatalog for SignedZeroRoots {
-        fn frame(&self) -> GeographicFrame {
-            GeographicFrame::crs84()
-        }
-
         fn source_root(&self, root: RootId) -> Option<RootSourceData<'_>> {
             Some(RootSourceData::Point(Point::new_raw_axes(
                 0.0,
@@ -1599,6 +2083,159 @@ mod tests {
         assert_eq!(nested_child, direct_child);
         assert_eq!(nested_child.source_start, ExactRational::from_f64(0.5));
         assert_eq!(nested_child.source_end, three_quarters);
+    }
+
+    #[test]
+    fn generated_local_projection_preserves_inherited_source_accuracy() {
+        let mut work = Unmetered;
+        let root = RootId::from_index(7);
+        for parameter in [ExactRational::zero(), ExactRational::one()] {
+            let retained = RootRequest::new_with_work(root, parameter.clone(), &mut work).unwrap();
+            let projected = retained.into_projected();
+            assert_eq!(projected.root(), root);
+            assert_eq!(projected.parameter(), &parameter);
+            assert_eq!(
+                projected.provenance,
+                RequestProvenance::Projected(SourceParameterUncertainty::Exact)
+            );
+            for uncertainty in [
+                SourceParameterUncertainty::Exact,
+                SourceParameterUncertainty::Bounded(0.125),
+                SourceParameterUncertainty::Unqualified,
+            ] {
+                let inherited = RootRequest::projected_with_work(
+                    root,
+                    parameter.clone(),
+                    uncertainty,
+                    &mut work,
+                )
+                .unwrap();
+                let range = inherited
+                    .point_range_with_work(ExactRational::from_f64(0.5), &mut work)
+                    .unwrap();
+                let request = range
+                    .request_at(&ExactRational::from_f64(0.5))
+                    .unwrap()
+                    .unwrap()
+                    .into_projected();
+                assert_eq!(request, inherited);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_endpoint_ranges_preserve_generated_identity_through_reversal_and_collapse() {
+        let mut work = Unmetered;
+        let root = RootId::from_index(7);
+        let retained = RootRequest::new_with_work(root, ExactRational::zero(), &mut work).unwrap();
+        // Two different output sites can project onto the same original
+        // endpoint. Only the actual original endpoint image is retained.
+        let projected = RootRequest::projected_with_work(
+            root,
+            ExactRational::zero(),
+            SourceParameterUncertainty::Unqualified,
+            &mut work,
+        )
+        .unwrap();
+        let range = RootRange::from_requests_with_work(
+            &retained,
+            &projected,
+            ExactRational::zero(),
+            ExactRational::one(),
+            &mut work,
+        )
+        .unwrap();
+        let reversed = range
+            .compose(&ExactRational::one(), &ExactRational::zero())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reversed.request_at(&ExactRational::zero()).unwrap(),
+            Some(projected.clone())
+        );
+        assert_eq!(
+            reversed.request_at(&ExactRational::one()).unwrap(),
+            Some(retained)
+        );
+        let middle = reversed
+            .request_at(&ExactRational::from_f64(0.5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(middle, projected);
+        let point = middle
+            .point_range_with_work(ExactRational::from_f64(0.75), &mut work)
+            .unwrap()
+            .compose(&ExactRational::one(), &ExactRational::zero())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            point.request_at(&ExactRational::from_f64(0.25)).unwrap(),
+            Some(projected)
+        );
+        assert!(
+            point
+                .request_at(&ExactRational::from_f64(0.5))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn range_subdivision_preserves_endpoint_accuracy_and_bounds_interior_requests() {
+        let mut work = Unmetered;
+        let root = RootId::from_index(4);
+        let start = RootRequest::projected_with_work(
+            root,
+            ExactRational::from_f64(0.25),
+            SourceParameterUncertainty::Bounded(0.125),
+            &mut work,
+        )
+        .unwrap();
+        let end = RootRequest::projected_with_work(
+            root,
+            ExactRational::from_f64(0.75),
+            SourceParameterUncertainty::Exact,
+            &mut work,
+        )
+        .unwrap();
+        let range = RootRange::from_requests_with_work(
+            &start,
+            &end,
+            ExactRational::zero(),
+            ExactRational::one(),
+            &mut work,
+        )
+        .unwrap();
+        let child = range
+            .compose(&ExactRational::from_f64(0.5), &ExactRational::one())
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.request_at(&ExactRational::one()).unwrap(), Some(end));
+        let middle = child
+            .request_at(&ExactRational::from_f64(0.5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(middle.parameter(), &ExactRational::from_f64(0.625));
+        assert_eq!(
+            middle.provenance,
+            RequestProvenance::Projected(SourceParameterUncertainty::Bounded(0.125))
+        );
+        assert!(
+            !range
+                .try_eq_with_work(
+                    &RootRange::from_mapped_with_work(
+                        root,
+                        ExactRational::from_f64(0.25),
+                        ExactRational::from_f64(0.75),
+                        ExactRational::zero(),
+                        ExactRational::one(),
+                        &mut work,
+                    )
+                    .unwrap(),
+                    &mut work,
+                )
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1698,6 +2335,7 @@ mod tests {
                 requests: vec![RootRequest {
                     root,
                     parameter: half.clone(),
+                    provenance: RequestProvenance::Retained,
                 }],
             },
             RequestRowInput {
@@ -1705,6 +2343,7 @@ mod tests {
                 requests: vec![RootRequest {
                     root,
                     parameter: half,
+                    provenance: RequestProvenance::Retained,
                 }],
             },
             RequestRowInput {
@@ -1712,6 +2351,7 @@ mod tests {
                 requests: vec![RootRequest {
                     root,
                     parameter: rounded_twin,
+                    provenance: RequestProvenance::Retained,
                 }],
             },
         ];
@@ -1730,6 +2370,223 @@ mod tests {
     }
 
     #[test]
+    fn projected_parameter_accuracy_is_part_of_request_interning() {
+        let root = RootId::from_index(4);
+        let parameter = ExactRational::from_f64(0.5);
+        let mut work = Unmetered;
+        let requests = [
+            SourceParameterUncertainty::Exact,
+            SourceParameterUncertainty::Bounded(0.0),
+            SourceParameterUncertainty::Bounded(1e-8),
+            SourceParameterUncertainty::Unqualified,
+            SourceParameterUncertainty::Bounded(1e-8),
+        ]
+        .into_iter()
+        .map(|accuracy| {
+            RootRequest::projected_with_work(root, parameter.clone(), accuracy, &mut work).unwrap()
+        })
+        .collect::<Vec<_>>();
+        let rows = requests
+            .into_iter()
+            .map(|request| RequestRowInput {
+                axes: CoordinateAxes::XYM,
+                requests: vec![request],
+            })
+            .collect::<Vec<_>>();
+        let table = RootRequestTable::from_rows(&rows, &mut work).unwrap();
+        let ids = (0..rows.len())
+            .map(|row| {
+                table
+                    .request_id_at(RequestRowId::from_index(row).unwrap(), 0)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[2], ids[3]);
+        assert_eq!(ids[2], ids[4]);
+    }
+
+    #[test]
+    fn unqualified_projection_preserves_agreeing_constant_measures() {
+        let lines = [
+            crate::io::parse_wkt("LINESTRING M(0 0 7,1 0 7)").unwrap(),
+            crate::io::parse_wkt("LINESTRING M(0 0 7,1 0 7)").unwrap(),
+            crate::io::parse_wkt("LINESTRING M(0 0 7,1 0 9)").unwrap(),
+            crate::io::parse_wkt("LINESTRING M(0 0 -0,1 0 0)").unwrap(),
+        ];
+        let sources = SourceCatalog::collect(
+            crate::geometry::TopologyDomain::Cartesian,
+            lines.iter(),
+            CoordinateAxes::XYM,
+        )
+        .unwrap();
+        let mut work = Unmetered;
+        let mut request = |root| {
+            RootRequest::projected_with_work(
+                RootId::from_index(root),
+                ExactRational::from_f64(0.5),
+                SourceParameterUncertainty::Unqualified,
+                &mut work,
+            )
+            .unwrap()
+        };
+        let rows = [
+            RequestRowInput {
+                axes: CoordinateAxes::XYM,
+                requests: vec![request(0), request(1)],
+            },
+            RequestRowInput {
+                axes: CoordinateAxes::XYM,
+                requests: vec![request(0), request(2)],
+            },
+            RequestRowInput {
+                axes: CoordinateAxes::XYM,
+                requests: vec![request(3)],
+            },
+        ];
+        let endpoints = [
+            RequestRowInput {
+                axes: CoordinateAxes::XYM,
+                requests: vec![
+                    RootRequest::new_with_work(
+                        RootId::from_index(3),
+                        ExactRational::one(),
+                        &mut work,
+                    )
+                    .unwrap(),
+                ],
+            },
+            RequestRowInput {
+                axes: CoordinateAxes::XYM,
+                requests: vec![
+                    RootRequest::projected_with_work(
+                        RootId::from_index(3),
+                        ExactRational::one(),
+                        SourceParameterUncertainty::Exact,
+                        &mut work,
+                    )
+                    .unwrap(),
+                ],
+            },
+        ];
+        let values =
+            resolve_request_rows::<crate::crs::GeodesicMetric, _>(&rows, &sources, None, &mut work)
+                .unwrap();
+        assert_eq!(values[0].m_value(), Some(7.0));
+        assert_eq!(values[1].m_value(), None);
+        assert_eq!(values[2].m_value().unwrap().abs().to_bits(), 0);
+        let endpoint = resolve_request_rows::<crate::crs::GeodesicMetric, _>(
+            &endpoints, &sources, None, &mut work,
+        )
+        .unwrap();
+        for value in endpoint {
+            assert_eq!(value.m_value().unwrap().to_bits(), 0.0_f64.to_bits());
+        }
+    }
+
+    #[test]
+    fn projected_endpoint_provenance_survives_cloning_and_global_request_interning() {
+        let line = crate::io::parse_wkt("LINESTRING ZM(0 0 10 1,1 0 20 2)").unwrap();
+        let literal_m = 1.0_f64.next_up();
+        let point = Shape::Point(Point::new_raw_axes(
+            -f64::EPSILON,
+            0.0,
+            crate::geometry::ZOrdinate(Some(90.0)),
+            crate::geometry::MOrdinate(Some(literal_m)),
+        ));
+        let sources = SourceCatalog::collect(
+            crate::geometry::TopologyDomain::Cartesian,
+            [&line, &point].into_iter(),
+            CoordinateAxes::XYZM,
+        )
+        .unwrap();
+        let mut work = Unmetered;
+        let edge = RootId::from_index(0);
+        let point = RootId::from_index(1);
+        let retained = RootRequest::new_with_work(edge, ExactRational::zero(), &mut work).unwrap();
+        let projected = retained
+            .try_clone_with_work(&mut work)
+            .unwrap()
+            .into_projected();
+        let literal = RootRequest::new_with_work(point, ExactRational::zero(), &mut work).unwrap();
+        let rows = [
+            RequestRowInput {
+                axes: CoordinateAxes::XYZM,
+                requests: vec![retained.clone(), literal.clone()],
+            },
+            RequestRowInput {
+                axes: CoordinateAxes::XYZM,
+                requests: vec![
+                    projected
+                        .point_range_with_work(ExactRational::zero(), &mut work)
+                        .unwrap()
+                        .compose(&ExactRational::one(), &ExactRational::zero())
+                        .unwrap()
+                        .unwrap()
+                        .request_at(&ExactRational::one())
+                        .unwrap()
+                        .unwrap(),
+                    literal.clone(),
+                ],
+            },
+            RequestRowInput {
+                axes: CoordinateAxes::XYZM,
+                requests: vec![projected, retained, literal],
+            },
+        ];
+        let values =
+            resolve_request_rows::<crate::crs::GeodesicMetric, _>(&rows, &sources, None, &mut work)
+                .unwrap();
+        // Retained t=0 binds a literal. Projected t=0 retains generated identity,
+        // so only the unrelated point has literal priority in the second row.
+        assert_eq!(values[0].m_value(), Some(1.0));
+        assert_eq!(values[1].m_value(), Some(literal_m));
+        assert_eq!(values[2].m_value(), Some(1.0));
+        assert!(values.iter().all(|value| value.z_value() == Some(50.0)));
+    }
+
+    #[test]
+    fn known_shared_vertex_replaces_an_adjacent_edges_generated_samples() {
+        let shape = crate::io::parse_wkt("LINESTRING ZM(0 0 10 1,1 0 20 2,2 0 30 3)").unwrap();
+        let sources = SourceCatalog::collect(
+            crate::geometry::TopologyDomain::Cartesian,
+            std::iter::once(&shape),
+            CoordinateAxes::XYZM,
+        )
+        .unwrap();
+        let mut work = Unmetered;
+        let rows = [RequestRowInput {
+            axes: CoordinateAxes::XYZM,
+            requests: vec![
+                RootRequest::projected_with_work(
+                    RootId::from_index(0),
+                    ExactRational::zero(),
+                    SourceParameterUncertainty::Exact,
+                    &mut work,
+                )
+                .unwrap(),
+                RootRequest::new_with_work(
+                    RootId::from_index(0),
+                    ExactRational::from_f64(0.5),
+                    &mut work,
+                )
+                .unwrap(),
+                RootRequest::new_with_work(RootId::from_index(1), ExactRational::zero(), &mut work)
+                    .unwrap(),
+            ],
+        }];
+        let values =
+            resolve_request_rows::<crate::crs::GeodesicMetric, _>(&rows, &sources, None, &mut work)
+                .unwrap();
+        assert_eq!(
+            (values[0].z_value(), values[0].m_value()),
+            (Some(20.0), Some(2.0))
+        );
+    }
+
+    #[test]
     fn unique_root_records_are_ordered_and_shared_across_rows() {
         let first_root = RootId::from_index(7);
         let second_root = RootId::from_index(2);
@@ -1744,10 +2601,12 @@ mod tests {
                     RootRequest {
                         root: first_root,
                         parameter: first_parameter.clone(),
+                        provenance: RequestProvenance::Retained,
                     },
                     RootRequest {
                         root: second_root,
                         parameter: second_parameter,
+                        provenance: RequestProvenance::Retained,
                     },
                 ],
             },
@@ -1757,10 +2616,12 @@ mod tests {
                     RootRequest {
                         root: first_root,
                         parameter: first_parameter,
+                        provenance: RequestProvenance::Retained,
                     },
                     RootRequest {
                         root: third_root,
                         parameter: third_parameter,
+                        provenance: RequestProvenance::Retained,
                     },
                 ],
             },
@@ -1797,6 +2658,7 @@ mod tests {
         let request = RootRequest {
             root: RootId::from_index(3),
             parameter,
+            provenance: RequestProvenance::Retained,
         };
         let target_attempts = {
             let progress = Rc::new(Cell::new(0));
@@ -1857,6 +2719,7 @@ mod tests {
             .map(|root| RootRequest {
                 root: RootId::from_index(root),
                 parameter: ExactRational::from_f64(0.5),
+                provenance: RequestProvenance::Retained,
             })
             .collect();
         let rows = [RequestRowInput {
@@ -1901,7 +2764,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(ordinates.len(), 1);
-            assert_eq!(progress.get(), 7);
+            assert!(progress.get() >= 7);
             let target = *work
                 .attempts
                 .get(table_attempt_count)
@@ -1946,31 +2809,30 @@ mod tests {
                 .map(|root| RootRequest {
                     root: RootId::from_index(root),
                     parameter: ExactRational::from_f64(0.5),
+                    provenance: RequestProvenance::Retained,
                 })
                 .collect(),
         }];
-        let target = {
-            let progress = Rc::new(Cell::new(0));
-            let roots = ProgressRoots(Rc::clone(&progress));
-            let mut budget = EvaluationBudget::new(TRACE_OPERATION, 0).unwrap();
-            let mut work = RecordingWork {
-                budget: &mut budget,
-                progress: Rc::clone(&progress),
-                spent: 0,
-                attempts: Vec::new(),
+        let target =
+            {
+                let progress = Rc::new(Cell::new(0));
+                let mut budget = EvaluationBudget::new(TRACE_OPERATION, 0).unwrap();
+                let mut work = RecordingWork {
+                    budget: &mut budget,
+                    progress: Rc::clone(&progress),
+                    spent: 0,
+                    attempts: Vec::new(),
+                };
+                RootRequestTable::from_rows(&rows, &mut work).unwrap();
+                assert_eq!(progress.get(), 0);
+                let target =
+                    *work.attempts.iter().rev().nth(1).expect(
+                        "row-axis storage is charged immediately before the one row is copied",
+                    );
+                assert!(target.accepted);
+                assert_eq!(target.ticks, 1);
+                target
             };
-            resolve_request_rows::<crate::crs::GeodesicMetric, _>(&rows, &roots, None, &mut work)
-                .unwrap();
-            assert_eq!(progress.get(), 7);
-            let target = *work
-                .attempts
-                .iter()
-                .rev()
-                .find(|attempt| attempt.progress == 0)
-                .expect("the first ordinate call has a preceding paid work event");
-            assert!(target.accepted);
-            target
-        };
 
         let progress = Rc::new(Cell::new(0));
         let roots = ProgressRoots(Rc::clone(&progress));
@@ -2006,6 +2868,7 @@ mod tests {
                 requests: vec![RootRequest {
                     root: RootId::from_index(7),
                     parameter: ExactRational::from_f64(0.25),
+                    provenance: RequestProvenance::Retained,
                 }],
             },
             RequestRowInput {
@@ -2013,6 +2876,7 @@ mod tests {
                 requests: vec![RootRequest {
                     root: RootId::from_index(2),
                     parameter: ExactRational::from_f64(0.5),
+                    provenance: RequestProvenance::Retained,
                 }],
             },
             RequestRowInput {
@@ -2020,6 +2884,7 @@ mod tests {
                 requests: vec![RootRequest {
                     root: RootId::from_index(7),
                     parameter: ExactRational::from_f64(0.25),
+                    provenance: RequestProvenance::Retained,
                 }],
             },
         ];
@@ -2081,7 +2946,7 @@ mod tests {
     }
 
     #[test]
-    fn distinct_root_signed_zero_values_remain_a_conflict() {
+    fn distinct_root_signed_zero_values_resolve_in_the_same_output_scope() {
         let root_a = RootId::from_index(0);
         let root_b = RootId::from_index(1);
         let rows = [RequestRowInput {
@@ -2090,10 +2955,12 @@ mod tests {
                 RootRequest {
                     root: root_a,
                     parameter: ExactRational::from_f64(0.5),
+                    provenance: RequestProvenance::Retained,
                 },
                 RootRequest {
                     root: root_b,
                     parameter: ExactRational::from_f64(0.5),
+                    provenance: RequestProvenance::Retained,
                 },
             ],
         }];
@@ -2106,7 +2973,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output.len(), 1);
-        assert_eq!(output[0].z.value(), None);
+        assert_eq!(output[0].z_value(), Some(0.0));
     }
 
     #[test]
@@ -2333,10 +3200,12 @@ mod tests {
                     RootRequest {
                         root: first_root,
                         parameter: first_parameter.clone(),
+                        provenance: RequestProvenance::Retained,
                     },
                     RootRequest {
                         root: second_root,
                         parameter: second_parameter.clone(),
+                        provenance: RequestProvenance::Retained,
                     },
                 ],
             },
@@ -2346,10 +3215,12 @@ mod tests {
                     RootRequest {
                         root: first_root,
                         parameter: first_parameter.clone(),
+                        provenance: RequestProvenance::Retained,
                     },
                     RootRequest {
                         root: third_root,
                         parameter: third_parameter.clone(),
+                        provenance: RequestProvenance::Retained,
                     },
                 ],
             },

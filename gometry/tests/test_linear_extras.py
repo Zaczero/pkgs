@@ -22,7 +22,7 @@ def test_line_interpolate_counts_distances_and_index_reuse() -> None:
     points = line.line_interpolate([0.25, 0.75], normalized=True)
     assert [p.x for p in points] == [2.5, 7.5]
     assert line.line_interpolate(at=2.5).x == 2.5
-    geographic = gm.LineString([(0, 0), (1, 0)], crs=4326)
+    geographic = gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326))
     metre_points = geographic.line_interpolate([55000.0])
     assert metre_points.crs == gm.CRS('EPSG:4326')
     assert metre_points[0].x == pytest.approx(0.494, abs=0.01)
@@ -254,7 +254,9 @@ def test_extremes_picks_first_tied_vertex_and_carries_zm() -> None:
     assert (south.x, south.y) == (0.0, 1.0)
     assert (east.x, east.y) == (2.0, 3.0)
     assert (north.x, north.y) == (2.0, 3.0)
-    lifted = gm.LineString([(0, 0), (1, 1)], z=[5, 6], crs=3857).extremes()
+    lifted = gm.LineString(
+        [(0, 0), (1, 1)], z=[5, 6], space=gm.Space(crs=3857)
+    ).extremes()
     assert lifted.west.z == 5.0 and lifted.west.crs == gm.CRS('EPSG:3857')
     # An empty geometry has no extremes: `None`, like `bounds`.
     assert gm.from_wkt('POINT EMPTY').extremes() is None
@@ -275,43 +277,80 @@ def test_extremes_picks_first_tied_vertex_and_carries_zm() -> None:
 
 
 def test_cross_track_distance_signs_and_gates() -> None:
-    start, end = (gm.Point(0, 0, crs=4326), gm.Point(1, 0, crs=4326))
-    left = gm.cross_track_distance(gm.Point(0.5, 0.1, crs=4326), start, end)
+    start, end = (
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 0, space=gm.Space(crs=4326)),
+    )
+    left = gm.cross_track_distance(
+        gm.Point(0.5, 0.1, space=gm.Space(crs=4326)), start, end
+    )
     assert left == pytest.approx(11120, rel=0.01)
     assert gm.cross_track_distance(
-        gm.Point(0.5, -0.1, crs=4326), start, end
+        gm.Point(0.5, -0.1, space=gm.Space(crs=4326)), start, end
     ) == pytest.approx(-left, rel=1e-09)
     assert gm.cross_track_distance(
-        gm.Point(0.5, 0.1, crs=4326), end, start
+        gm.Point(0.5, 0.1, space=gm.Space(crs=4326)), end, start
     ) == pytest.approx(-left, rel=1e-09)
-    assert gm.cross_track_distance(gm.Point(0.5, 0, crs=4326), start, end) == 0.0
-    with pytest.raises(gm.CRSError, match='geographic'):
+    assert (
+        gm.cross_track_distance(gm.Point(0.5, 0, space=gm.Space(crs=4326)), start, end)
+        == 0.0
+    )
+    with pytest.raises(gm.InvalidGeometryError, match='geographic measuring surface'):
         gm.cross_track_distance(gm.Point(0.5, 0.1), gm.Point(0, 0), gm.Point(1, 0))
     with pytest.raises(gm.InvalidGeometryError, match='unique great circle'):
-        gm.cross_track_distance(gm.Point(0.5, 0.1, crs=4326), start, start)
+        gm.cross_track_distance(
+            gm.Point(0.5, 0.1, space=gm.Space(crs=4326)), start, start
+        )
     with pytest.raises(gm.CRSMismatchError):
-        gm.cross_track_distance(gm.Point(0.5, 0.1, crs=4326), gm.Point(0, 0), end)
+        gm.cross_track_distance(
+            gm.Point(0.5, 0.1, space=gm.Space(crs=4326)), gm.Point(0, 0), end
+        )
+
+
+def test_cross_track_selected_surface_extended_circle_and_missing_rows() -> None:
+    space = gm.Space(crs=4326)
+    start = gm.Point(0, 0, space=space)
+    end = gm.Point(1, 0, space=space)
+    north = gm.Point(90, 30, z=7, space=space)
+    south = gm.Point(90, -30, z=9, space=space)
+    rows = gm.GeometryArray([north, None, south])
+
+    # Meridional WGS 84 arc (Geod inverse), not a mean-radius latitude arc.
+    wgs84 = 3_320_113.397940383
+    result = gm.cross_track_distance(rows, start, end)
+    assert result[0] == pytest.approx(wgs84, abs=1e-6)
+    assert math.isnan(result[1])
+    assert result[2] == pytest.approx(-wgs84, abs=1e-6)
+    # The foot is 90° east, outside the short defining arc; its Z is irrelevant.
+    for radius in (1.0, 2.0):
+        spherical = gm.cross_track_distance(rows, start, end, metric=gm.Sphere(radius))
+        assert spherical[0] == pytest.approx(radius * math.pi / 6, abs=1e-12)
+        assert math.isnan(spherical[1])
+        assert spherical[2] == pytest.approx(-radius * math.pi / 6, abs=1e-12)
+        assert gm.cross_track_distance(
+            north, end, start, metric=gm.Sphere(radius)
+        ) == pytest.approx(-radius * math.pi / 6, abs=1e-12)
 
 
 def test_rhumb_trio_matches_rhumbsolve_oracles() -> None:
-    jfk = gm.Point(-73.8, 40.6, crs=4326)
-    lhr = gm.Point(-0.5, 51.6, crs=4326)
+    jfk = gm.Point(-73.8, 40.6, space=gm.Space(crs=4326))
+    lhr = gm.Point(-0.5, 51.6, space=gm.Space(crs=4326))
     assert gm.distance(jfk, lhr, path='rhumb') == pytest.approx(
         5771083.383328027, abs=0.0001
     )
     assert gm.bearing(jfk, lhr, path='rhumb') == pytest.approx(
         77.768389710256, abs=1e-09
     )
-    jfk_exact = gm.Point(-73.778888888889, 40.639722222222, crs=4326)
-    sin = gm.Point(103.989444444444, 1.359166666667, crs=4326)
+    jfk_exact = gm.Point(-73.778888888889, 40.639722222222, space=gm.Space(crs=4326))
+    sin = gm.Point(103.989444444444, 1.359166666667, space=gm.Space(crs=4326))
     assert gm.distance(jfk_exact, sin, path='rhumb') == pytest.approx(
         18523563.04237743, abs=0.001
     )
     assert gm.bearing(jfk_exact, sin, path='rhumb') == pytest.approx(
         103.582833003411, abs=1e-09
     )
-    east = gm.Point(170.0, 15.0, crs=4326)
-    west = gm.Point(-170.0, 15.0, crs=4326)
+    east = gm.Point(170.0, 15.0, space=gm.Space(crs=4326))
+    west = gm.Point(-170.0, 15.0, space=gm.Space(crs=4326))
     assert gm.distance(east, west, path='rhumb') == pytest.approx(
         2151009.774334714, abs=0.0001
     )
@@ -322,56 +361,119 @@ def test_rhumb_trio_matches_rhumbsolve_oracles() -> None:
         pytest.approx(71.688899882813, abs=1e-08),
         pytest.approx(0.255519824423, abs=1e-08),
     )
-    end = gm.Point(-10, 45, crs=4326).destination(90.0, 1000000.0, path='rhumb')
+    end = gm.Point(-10, 45, space=gm.Space(crs=4326)).destination(
+        90.0, 1000000.0, path='rhumb'
+    )
     assert (end.y, end.x) == (
         pytest.approx(45.0, abs=1e-12),
         pytest.approx(2.682817246984, abs=1e-08),
     )
-    end = gm.Point(170, -45, crs=4326).destination(0.0, 1000000.0, path='rhumb')
+    end = gm.Point(170, -45, space=gm.Space(crs=4326)).destination(
+        0.0, 1000000.0, path='rhumb'
+    )
     assert (end.y, end.x) == (
         pytest.approx(-35.994607984102956, abs=1e-08),
         pytest.approx(170.0, abs=0),
     )
-    end = gm.Point(40, 88, crs=4326).destination(80.0, 500000.0, path='rhumb')
+    end = gm.Point(40, 88, space=gm.Space(crs=4326)).destination(
+        80.0, 500000.0, path='rhumb'
+    )
     assert (end.y, end.x) == (
         pytest.approx(88.77734535586033, abs=1e-08),
         pytest.approx(-160.06955185679547, abs=1e-07),
     )
-    end = gm.Point(179, 10, crs=4326).destination(90.0, 500000.0, path='rhumb')
+    end = gm.Point(179, 10, space=gm.Space(crs=4326)).destination(
+        90.0, 500000.0, path='rhumb'
+    )
     assert (end.y, end.x) == (
         pytest.approx(10.0, abs=1e-12),
         pytest.approx(-176.43959412525237, abs=1e-08),
     )
-    tagged = gm.Point(0, 0, z=5.0, m=7.0, crs=4326).destination(
+    tagged = gm.Point(0, 0, z=5.0, m=7.0, space=gm.Space(crs=4326)).destination(
         90.0, 1000.0, path='rhumb'
     )
     assert tagged.crs == gm.CRS('EPSG:4326')
     assert (tagged.z, tagged.m) == (5.0, 7.0)
 
 
+@pytest.mark.parametrize(
+    ('inverse_flattening', 'expected_distance', 'expected_bearing'),
+    [
+        (100, 4_634_483.786754464, 34.22682289662967),
+        (50, 4_583_188.841661974, 34.70512218237928),
+    ],
+)
+def test_rhumb_uses_wider_admitted_oblate_ellipsoid(
+    inverse_flattening: int, expected_distance: float, expected_bearing: float
+) -> None:
+    radius = 6_378_137.0
+    space = gm.Space(crs=f'+proj=longlat +a=6378137 +rf={inverse_flattening} +type=crs')
+    origin = gm.Point(0, 0, space=space)
+    east = gm.Point(10, 0, space=space)
+    north = gm.Point(0, 40, space=space)
+
+    assert gm.distance(origin, east, path='rhumb') == pytest.approx(
+        radius * math.radians(10), rel=0, abs=1e-6
+    )
+    assert gm.bearing(origin, east, path='rhumb') == pytest.approx(
+        90.0, rel=0, abs=1e-10
+    )
+    assert gm.distance(origin, north, path='rhumb') == pytest.approx(
+        gm.distance(origin, north), rel=0, abs=1e-6
+    )
+    oblique = gm.Point(25, 35, space=space)
+    distance = gm.distance(origin, oblique, path='rhumb')
+    bearing = gm.bearing(origin, oblique, path='rhumb')
+    # Integrate the ellipsoid's meridional radius independently, then combine
+    # it with the closed-form isometric-latitude difference. The values agree
+    # at 64- and 128-point Gauss-Legendre quadrature; 10 µm accommodates the
+    # admitted binary64 meridian backend at these wider flattenings.
+    assert distance == pytest.approx(expected_distance, rel=0, abs=1e-5)
+    assert bearing == pytest.approx(expected_bearing, rel=0, abs=1e-10)
+    endpoint = origin.destination(bearing, distance, path='rhumb')
+    assert endpoint.x == pytest.approx(oblique.x, rel=0, abs=1e-8)
+    assert endpoint.y == pytest.approx(oblique.y, rel=0, abs=1e-8)
+    midpoint = gm.point_between(origin, oblique, 0.5, normalized=True, path='rhumb')
+    assert gm.distance(origin, midpoint, path='rhumb') == pytest.approx(
+        distance / 2, rel=0, abs=1e-5
+    )
+
+
 def test_rhumb_trio_error_gates() -> None:
     with pytest.raises(gm.InvalidGeometryError, match='crosses a pole'):
-        gm.Point(0, 89, crs=4326).destination(0.0, 200000.0, path='rhumb')
-    with pytest.raises(gm.CRSError, match='requires a geographic CRS'):
+        gm.Point(0, 89, space=gm.Space(crs=4326)).destination(
+            0.0, 200000.0, path='rhumb'
+        )
+    with pytest.raises(gm.InvalidGeometryError, match='geographic measuring surface'):
         gm.distance(gm.Point(0, 0), gm.Point(1, 1), path='rhumb')
-    with pytest.raises(gm.CRSError, match='requires a geographic CRS'):
-        gm.bearing(gm.Point(0, 0, crs=3857), gm.Point(1, 1, crs=3857), path='rhumb')
+    with pytest.raises(gm.InvalidGeometryError, match='geographic measuring surface'):
+        gm.bearing(
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
+            gm.Point(1, 1, space=gm.Space(crs=3857)),
+            path='rhumb',
+        )
     with pytest.raises(gm.CRSMismatchError, match="distance\\(path='rhumb'\\)"):
-        gm.distance(gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=3857), path='rhumb')
+        gm.distance(
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(1, 1, space=gm.Space(crs=3857)),
+            path='rhumb',
+        )
     with pytest.raises(gm.GeometryError, match='non-negative'):
-        gm.Point(0, 0, crs=4326).destination(90.0, -1.0, path='rhumb')
+        gm.Point(0, 0, space=gm.Space(crs=4326)).destination(90.0, -1.0, path='rhumb')
     with pytest.raises(gm.GeometryError, match='bearing'):
-        gm.Point(0, 0, crs=4326).destination(float('nan'), 1.0, path='rhumb')
+        gm.Point(0, 0, space=gm.Space(crs=4326)).destination(
+            float('nan'), 1.0, path='rhumb'
+        )
     # The last distance that stops short of the pole and the first that
     # reaches it with an east component still to spend.
     reach = 57599025.01538029
-    short = gm.Point(0, 0, crs=4326).destination(
+    short = gm.Point(0, 0, space=gm.Space(crs=4326)).destination(
         80.0, math.nextafter(reach, 0.0), path='rhumb'
     )
     assert 89.9999999 < short.y < 90.0
     with pytest.raises(gm.InvalidGeometryError, match='crosses a pole'):
-        gm.Point(0, 0, crs=4326).destination(80.0, reach, path='rhumb')
-    arrival = gm.Point(7, 0, crs=4326).destination(
+        gm.Point(0, 0, space=gm.Space(crs=4326)).destination(80.0, reach, path='rhumb')
+    arrival = gm.Point(7, 0, space=gm.Space(crs=4326)).destination(
         0.0, 10001965.729311671, path='rhumb'
     )
     assert arrival.x == 7.0
@@ -379,28 +481,42 @@ def test_rhumb_trio_error_gates() -> None:
 
 
 def test_rhumb_pole_endpoints_and_slope_continuity() -> None:
-    pole = gm.Point(0, 90, crs=4326)
-    assert gm.distance(pole, gm.Point(10, 90, crs=4326), path='rhumb') == 0.0
-    expected = gm.distance(pole, gm.Point(0, 80, crs=4326), path='rhumb')
-    assert gm.distance(
-        pole, gm.Point(180, 80, crs=4326), path='rhumb'
-    ) == pytest.approx(expected, abs=1e-06)
-    assert gm.bearing(pole, gm.Point(180, 80, crs=4326), path='rhumb') == 180.0
+    pole = gm.Point(0, 90, space=gm.Space(crs=4326))
     assert (
-        gm.bearing(gm.Point(10, 89, crs=4326), gm.Point(20, 90, crs=4326), path='rhumb')
+        gm.distance(pole, gm.Point(10, 90, space=gm.Space(crs=4326)), path='rhumb')
         == 0.0
     )
-    p = gm.Point(0, 89.999, crs=4326)
-    q1 = gm.Point(0.01, 89.99957238483734, crs=4326)
-    q2 = gm.Point(0.01, 89.99957353075293, crs=4326)
+    expected = gm.distance(
+        pole, gm.Point(0, 80, space=gm.Space(crs=4326)), path='rhumb'
+    )
+    assert gm.distance(
+        pole, gm.Point(180, 80, space=gm.Space(crs=4326)), path='rhumb'
+    ) == pytest.approx(expected, abs=1e-06)
+    assert (
+        gm.bearing(pole, gm.Point(180, 80, space=gm.Space(crs=4326)), path='rhumb')
+        == 180.0
+    )
+    assert (
+        gm.bearing(
+            gm.Point(10, 89, space=gm.Space(crs=4326)),
+            gm.Point(20, 90, space=gm.Space(crs=4326)),
+            path='rhumb',
+        )
+        == 0.0
+    )
+    p = gm.Point(0, 89.999, space=gm.Space(crs=4326))
+    q1 = gm.Point(0.01, 89.99957238483734, space=gm.Space(crs=4326))
+    q2 = gm.Point(0.01, 89.99957353075293, space=gm.Space(crs=4326))
     assert gm.distance(p, q1, path='rhumb') == pytest.approx(63.931941671, abs=0.001)
     assert gm.distance(p, q2, path='rhumb') == pytest.approx(64.059933538, abs=0.001)
 
 
 def test_interpolate_m_stations_by_geographic_chart_edge_length() -> None:
-    line = gm.LineString([(0, 0), (0, 60), (120, 60)], crs=4326)
+    line = gm.LineString([(0, 0), (0, 60), (120, 60)], space=gm.Space(crs=4326))
     geographic = [point[2] for point in line.interpolate_m(0, 100).coords]
-    planar = [point[2] for point in line.interpolate_m(0, 100, unit='planar').coords]
+    planar = [
+        point[2] for point in line.interpolate_m(0, 100, metric='cartesian').coords
+    ]
     # Independent WGS 84 values: the meridian's GeographicLib inverse is
     # 6,654,072.819490512 m; the 120-degree parallel uses N*cos(60°)*Δλ =
     # 6,696,000.188692336 m. A shortest geodesic chord for that parallel is

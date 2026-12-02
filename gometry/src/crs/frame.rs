@@ -7,6 +7,7 @@ use smol_str::SmolStr;
 use crate::crs;
 use crate::crs::CrsError;
 use crate::error::Result;
+use crate::geometry::space::Space;
 
 pub(crate) type Crs = SmolStr;
 
@@ -43,6 +44,11 @@ pub(crate) enum FrameError {
         embedded: Crs,
         source: Box<str>,
     },
+    OutputSridConflict {
+        srid: u32,
+        source: Crs,
+        destination: Crs,
+    },
     EpochRequiresCrs,
     EpochRequiresAdmittedCrs {
         crs: Crs,
@@ -59,7 +65,7 @@ impl std::fmt::Display for FrameError {
             } => write!(
                 formatter,
                 "{operation} requires matching CRS metadata: both operands must share one CRS, \
-                 or both be CRS-free; got {} and {}; use with_crs(...) or to_crs(...) \
+                 or both be CRS-free; got {} and {}; use with_space(...) or to_space(...) \
                  to align them",
                 crs_label(left.as_ref().map(Crs::as_str)),
                 crs_label(right.as_ref().map(Crs::as_str)),
@@ -107,10 +113,18 @@ impl std::fmt::Display for FrameError {
                 "crs argument {explicit:?} conflicts with the embedded {source} {embedded:?}; \
                  omit crs= or align them",
             ),
+            Self::OutputSridConflict {
+                srid,
+                source,
+                destination,
+            } => write!(
+                formatter,
+                "output SRID {srid} resolves to {destination:?}, which conflicts with the \
+                 geometry CRS {source:?}",
+            ),
             Self::EpochRequiresCrs => write!(
                 formatter,
-                "a coordinate epoch requires a CRS; attach one with crs= (or with_crs(...)) \
-                 before tagging an epoch"
+                "a coordinate epoch requires a CRS in the complete Space"
             ),
             Self::EpochRequiresAdmittedCrs { crs } => write!(
                 formatter,
@@ -147,32 +161,11 @@ pub(crate) enum Frame {
     CrsEpoch(Crs, f64),
 }
 
-/// Explicit frame metadata supplied at a collection/array construction
-/// boundary. Present fields may fill metadata-free items; conflicting tagged
-/// items still fail.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FrameAdoption {
-    pub(crate) crs: Option<Crs>,
-    pub(crate) epoch: Option<f64>,
-}
-
-/// A metadata-only frame mutation at the Python setter boundary.
-///
-/// Centralizes the silent-retag guards and `epoch => crs` invariant for
-/// `Geometry.with_crs`/`with_epoch` and their array counterparts.
-#[derive(Clone, Debug)]
-pub(crate) enum FrameEdit {
-    SetCrs { crs: Option<Crs>, overwrite: bool },
-    SetEpoch { epoch: Option<f64>, overwrite: bool },
-}
-
-/// Resolved metadata and transform options for `Geometry.to_crs` and
-/// `GeometryArray.to_crs`.
+/// Resolved metadata and transform options for a complete Space conversion.
 #[derive(Clone, Debug)]
 pub(crate) struct GeometryTransformFrame {
     pub(crate) source: Crs,
     pub(crate) target: Crs,
-    pub(crate) output: Frame,
     pub(crate) options: crs::TransformOptions,
     pub(crate) state: Arc<crs::RuntimeState>,
 }
@@ -223,32 +216,11 @@ impl Frame {
         }
     }
 
-    /// Resolve this frame's `TopologyDomain` without acquiring the global
-    /// runtime `RwLock` when the CRS is absent, WGS84 lon/lat, or warm in the
-    /// current generation's thread-local domain cache.
-    pub(crate) fn cached_topology_domain(&self) -> Option<crate::geometry::TopologyDomain> {
-        match self.crs_str() {
-            None => Some(crate::geometry::TopologyDomain::Cartesian),
-            Some(crs) if crs::is_wgs84_lonlat(crs) => {
-                Some(crate::geometry::TopologyDomain::Geographic(
-                    crate::geographic::GeographicFrame::crs84(),
-                ))
-            },
-            Some(crs) => crs::cached_topology_domain(crs, crs::runtime_generation()),
-        }
-    }
-
-    /// Resolve this frame's complete `TopologyDomain`, hitting the lock-free
-    /// generation-tagged cache first and falling back to PROJ on miss.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "convenience Frame wrapper over cached topology_domain for Wave 2 callers"
-        )
-    )]
-    pub(crate) fn topology_domain(&self) -> Result<crate::geometry::TopologyDomain> {
-        crate::geometry::topology_domain(self)
+    /// Guard an intentional metadata-only change between complete admitted
+    /// frames. Attaching, clearing and restating labels need no overwrite flag.
+    pub(crate) fn check_retag(&self, target: &Self, overwrite: bool) -> Result<()> {
+        guard_crs_retag(self.crs_str(), target.crs_str(), overwrite)?;
+        guard_epoch_retag(self.epoch(), target.epoch(), overwrite)
     }
 
     /// Resolve the common output frame for two operands.
@@ -259,41 +231,53 @@ impl Frame {
     /// preserved as output metadata — the coordinate result is commutative,
     /// the label is left-biased.
     ///
-    /// This is the *only* frame-agreement rule. There used to be a second,
-    /// stricter one for sites that select one stored label (array fill and
-    /// replace, index insertion), on the grounds that admitting a differently
-    /// spelled CRS would relabel the value. It does relabel it — but only ever
-    /// between spellings of the same frame, because the comparator rejects
-    /// every genuine difference. The practical effect of the split was that a
-    /// `GeometryArray` could measure and compare a pair of geometries it then
-    /// refused to hold, so it is gone.
-    ///
-    /// Structural identity is a different question and is *not* this: geometry
-    /// `__eq__`/`__hash__`/`equals_identical` still compare stored labels
-    /// exactly, because `CRS(4326) != CRS("OGC:CRS84")` as objects.
+    /// This is coordinate-frame compatibility for computation. Geometry
+    /// admission additionally resolves the model at the Space owner. Storage
+    /// owners can require exact retained identity for lossless readback;
+    /// structural value equality likewise keeps CRS labels distinct.
     pub(crate) fn compatible(&self, other: &Self, operation: &str) -> Result<Self> {
-        Self::compatible_parts(
+        Self::compatible_parts_at(
             self.crs_ref(),
             self.epoch(),
             other.crs_ref(),
             other.epoch(),
             operation,
+            None,
         )
     }
 
-    /// Borrowed-parts form of [`Self::compatible`] for low-level
-    /// broadcast/index helpers that already hold CRS/epoch fields separately.
-    pub(crate) fn compatible_parts(
+    /// Resolve coordinate agreement under the operation's retained provider
+    /// configuration, including alias comparison before topology preparation.
+    pub(crate) fn compatible_at(
+        &self,
+        other: &Self,
+        operation: &str,
+        state: &crs::RuntimeState,
+    ) -> Result<Self> {
+        Self::compatible_parts_at(
+            self.crs_ref(),
+            self.epoch(),
+            other.crs_ref(),
+            other.epoch(),
+            operation,
+            Some(state),
+        )
+    }
+
+    fn compatible_parts_at(
         left_crs: Option<&Crs>,
         left_epoch: Option<f64>,
         right_crs: Option<&Crs>,
         right_epoch: Option<f64>,
         operation: &str,
+        state: Option<&crs::RuntimeState>,
     ) -> Result<Self> {
         let crs = match (left_crs, right_crs) {
             (None, None) => None,
             (Some(left), Some(right)) => {
-                if crs_operationally_equal(left, right)? {
+                let equal =
+                    crs_labels_operationally_equal_at(left.as_str(), right.as_str(), state)?;
+                if equal {
                     Some(left.clone())
                 } else {
                     return Err(FrameError::CrsMismatch {
@@ -337,74 +321,71 @@ impl Frame {
     }
 }
 
-impl FrameEdit {
-    pub(crate) fn apply(&self, frame: &Frame) -> Result<Frame> {
-        match self {
-            Self::SetCrs { crs, overwrite } => {
-                guard_crs_retag(frame.crs_str(), crs.as_deref(), *overwrite)?;
-                let epoch = if crs.is_none() { None } else { frame.epoch() };
-                Frame::new(crs.clone(), epoch)
-            },
-            Self::SetEpoch { epoch, overwrite } => {
-                let next = Frame::new(frame.crs_owned(), *epoch)?;
-                guard_epoch_retag(frame.epoch(), *epoch, *overwrite)?;
-                Ok(next)
-            },
-        }
-    }
-}
-
 impl GeometryTransformFrame {
-    pub(crate) fn new(
-        source: &Frame,
-        target: Crs,
-        explicit_epoch: Option<f64>,
+    /// Bind coordinate-operation metadata to an explicitly requested Space.
+    ///
+    /// The returned Space is the caller's exact target, including its model and
+    /// an absent epoch. `None` means both frames are unreferenced and no CRS
+    /// operation is needed; it does not waive source-to-target model mapping.
+    /// A single missing CRS cannot define a coordinate map; metadata-only
+    /// attachment or removal belongs to `with_space`.
+    ///
+    /// The source and target epochs are independently passed to operation
+    /// selection. An absent target does not request temporal motion.
+    pub(crate) fn for_spaces(
+        source: &Space,
+        target: Space,
+        options: crs::TransformOptions,
+    ) -> Result<(Option<Self>, Space)> {
+        Self::for_spaces_with_state(source, target, options, crs::runtime_state_snapshot)
+    }
+
+    /// Resolve another operation in one already captured preparation runtime.
+    ///
+    /// Joint preparation uses this entry for both rendering and direct
+    /// original-Space comparisons. Epoch and CRS admission is identical to
+    /// `for_spaces`; no later global provider configuration participates.
+    pub(crate) fn for_spaces_at(
+        source: &Space,
+        target: Space,
+        options: crs::TransformOptions,
+        state: Arc<crs::RuntimeState>,
+    ) -> Result<(Option<Self>, Space)> {
+        Self::for_spaces_with_state(source, target, options, || Ok(state))
+    }
+
+    /// Resolve metadata before acquiring runtime state. Unreferenced identities
+    /// need no provider snapshot, and malformed endpoints keep their own errors.
+    fn for_spaces_with_state(
+        source: &Space,
+        target: Space,
         mut options: crs::TransformOptions,
-    ) -> Result<Self> {
-        let state = crs::runtime_state_snapshot()?;
-        let source_crs = source.crs_owned().ok_or_else(|| {
-            CrsError::message("cannot transform coordinates without source CRS metadata")
-        })?;
-        let same_crs = source_crs == target;
-        // With no explicit `epoch=`, the source epoch survives when the CRS is
-        // unchanged or the target admits geometry epochs. Otherwise the
-        // target frame cannot carry it, so the result stays compatible with
-        // epoch-free data in that frame.
-        let output_epoch = match explicit_epoch {
-            Some(epoch) => Some(epoch),
-            None if same_crs => source.epoch(),
-            None => match source.epoch() {
-                Some(epoch) if crs::admits_geometry_epoch_with_state(&target, &state)? => {
-                    Some(epoch)
-                },
-                _ => None,
+        state: impl FnOnce() -> Result<Arc<crs::RuntimeState>>,
+    ) -> Result<(Option<Self>, Space)> {
+        options.source_epoch = source.epoch();
+        options.target_epoch = target.epoch();
+        options.validate()?;
+        let (source_crs, target_crs) = match (source.crs_owned(), target.crs_owned()) {
+            (None, None) => return Ok((None, target)),
+            (Some(source_crs), Some(target_crs)) => (source_crs, target_crs),
+            _ => {
+                return Err(CrsError::message(
+                    "to_space requires both source and target CRS metadata; use with_space to change metadata without moving coordinates",
+                ));
             },
         };
-        if explicit_epoch.is_some()
-            && output_epoch.is_some()
-            && !crs::admits_geometry_epoch_with_state(&target, &state)?
-        {
-            return Err(FrameError::EpochRequiresAdmittedCrs { crs: target }.into());
-        }
-        options.source_epoch = source.epoch();
-        options.target_epoch = output_epoch;
-        Ok(Self {
+        let state = state()?;
+        let frame = Self {
             source: source_crs,
-            target: target.clone(),
-            // `explicit_epoch` is user input, so this frame is untrusted ingress
-            // and was checked against the retained runtime state above. Build
-            // the output directly so the same state is not re-snapshotted.
-            output: match output_epoch {
-                Some(epoch) => Frame::CrsEpoch(target, epoch),
-                None => Frame::Crs(target),
-            },
+            target: target_crs,
             options,
             state,
-        })
+        };
+        Ok((Some(frame), target))
     }
 }
 
-/// `with_crs` declares what coordinates already mean — silently re-tagging one
+/// `with_space` declares what coordinates already mean — silently re-tagging one
 /// declared CRS as another is almost always a reprojection mistake. Attaching
 /// (``None`` -> crs), clearing (crs -> ``None``), and identical re-tags stay
 /// free; a genuine relabel requires ``overwrite=True``.
@@ -416,8 +397,8 @@ fn guard_crs_retag(existing: Option<&str>, new: Option<&str>, overwrite: bool) -
         && existing != new
     {
         return Err(CrsError::message(format!(
-            "with_crs would re-tag CRS {existing:?} as {new:?} without moving coordinates; \
-             use to_crs to reproject, or pass overwrite=True to relabel deliberately"
+            "with_space would re-tag CRS {existing:?} as {new:?} without moving coordinates; \
+             use to_space to reproject, or pass overwrite=True to relabel deliberately"
         )));
     }
     Ok(())
@@ -436,8 +417,8 @@ fn guard_epoch_retag(existing: Option<f64>, new: Option<f64>, overwrite: bool) -
         && !epochs_equal(existing, new)
     {
         return Err(CrsError::message(format!(
-            "with_epoch would change the coordinate epoch from {existing} to {new} without \
-             reprojecting; use to_crs to transform between epochs, or pass overwrite=True to \
+            "with_space would change the coordinate epoch from {existing} to {new} without \
+             reprojecting; use to_space to transform between epochs, or pass overwrite=True to \
              relabel deliberately"
         )));
     }
@@ -483,10 +464,22 @@ pub(crate) fn crs_operationally_equal(left: &Crs, right: &Crs) -> Result<bool> {
 /// string inequality is not enough to identify a conflict. Axis order is
 /// ignored because gometry stores coordinates in explicit x/y order.
 pub(crate) fn crs_labels_operationally_equal(left: &str, right: &str) -> Result<bool> {
+    crs_labels_operationally_equal_at(left, right, None)
+}
+
+fn crs_labels_operationally_equal_at(
+    left: &str,
+    right: &str,
+    state: Option<&crs::RuntimeState>,
+) -> Result<bool> {
     if left == right {
         return Ok(true);
     }
-    crs::same(left, right, crs::CrsComparison::IgnoreAxisOrder)
+    let comparison = crs::CrsComparison::IgnoreAxisOrder;
+    state.map_or_else(
+        || crs::same(left, right, comparison),
+        |state| crs::same_with_state(left, right, comparison, state),
+    )
 }
 
 pub(crate) fn optional_crs_labels_operationally_equal(
@@ -504,8 +497,9 @@ pub(crate) fn crs_arc(value: impl Into<Crs>) -> Crs {
     value.into()
 }
 
+/// Borrow a compile-time CRS definition without allocation or an inline-size limit.
 pub(crate) const fn crs_arc_static(value: &'static str) -> Crs {
-    SmolStr::new_inline(value)
+    SmolStr::new_static(value)
 }
 
 /// The WGS84 lon/lat label gometry stamps on geometry it originates itself:
@@ -534,6 +528,7 @@ pub(crate) const fn wgs84_crs() -> Crs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crs::TransformOptions;
     #[test]
     fn new_rejects_epoch_without_crs() {
         let err = Frame::new(None, Some(2020.0)).unwrap_err();
@@ -640,145 +635,165 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn frame_edit_clears_epoch_with_crs_and_guards_retags() {
+    fn complete_frame_retag_guards_present_labels_and_allows_clearing() {
         let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), Some(2020.0)).unwrap();
 
-        let cleared = FrameEdit::SetCrs {
-            crs: None,
-            overwrite: false,
-        }
-        .apply(&frame)
-        .unwrap();
-        assert_eq!(cleared, Frame::None);
-
-        let retag = FrameEdit::SetCrs {
-            crs: Some(crs_arc_static("EPSG:3857")),
-            overwrite: false,
-        }
-        .apply(&frame)
-        .unwrap_err();
+        frame.check_retag(&Frame::None, false).unwrap();
+        frame.check_retag(&frame, false).unwrap();
+        let target = Frame::new(Some(crs_arc_static("EPSG:3857")), None).unwrap();
+        let retag = frame.check_retag(&target, false).unwrap_err();
         assert!(matches!(
             retag.kind(),
             crate::error::ErrorKind::Crs(crate::crs::CrsError::Message(_))
         ));
 
-        let epoch = FrameEdit::SetEpoch {
-            epoch: Some(2021.0),
-            overwrite: true,
-        }
-        .apply(&frame)
-        .unwrap();
-        assert_eq!(epoch.crs_str(), Some("EPSG:4326"));
-        assert_eq!(epoch.epoch(), Some(2021.0));
+        let epoch = Frame::new(Some(crs_arc_static("EPSG:4326")), Some(2021.0)).unwrap();
+        assert!(matches!(
+            frame.check_retag(&epoch, false).unwrap_err().kind(),
+            crate::error::ErrorKind::Crs(crate::crs::CrsError::Message(_)),
+        ));
+        frame.check_retag(&epoch, true).unwrap();
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn transform_frame_resolves_epoch_defaults_and_identity() {
-        let source = Frame::new(Some(crs_arc_static("EPSG:4326")), Some(2020.0)).unwrap();
-        let same = GeometryTransformFrame::new(
-            &source,
-            crs_arc_static("EPSG:4326"),
-            None,
-            crs::TransformOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(same.output.epoch(), Some(2020.0));
-        assert_eq!(same.options.source_epoch, Some(2020.0));
-        assert_eq!(same.options.target_epoch, Some(2020.0));
+    fn complete_space_target_keeps_requested_model_and_epoch() {
+        use crate::geometry::space::{GeometryModel, Space};
 
-        // EPSG:3857 derives from the WGS 84 ensemble, so the source epoch
-        // stays meaningful and survives.
-        let admitted_target = GeometryTransformFrame::new(
+        let source = Space::restored(
+            Frame::CrsEpoch(crs_arc_static("EPSG:4326"), 2020.0),
+            GeometryModel::Planar,
+        );
+        let target = Space::restored(
+            Frame::Crs(crs_arc_static("EPSG:4326")),
+            GeometryModel::Chart,
+        );
+        let (operation, output) = GeometryTransformFrame::for_spaces(
             &source,
-            crs_arc_static("EPSG:3857"),
-            None,
-            crs::TransformOptions::default(),
+            target.clone(),
+            TransformOptions::default(),
         )
         .unwrap();
-        assert_eq!(admitted_target.output.crs_str(), Some("EPSG:3857"));
-        assert_eq!(admitted_target.output.epoch(), Some(2020.0));
+        assert_eq!(output, target);
+        let operation = operation.unwrap();
+        assert_eq!(operation.options.source_epoch, Some(2020.0));
+        assert_eq!(operation.options.target_epoch, None);
+        assert!(
+            crate::crs::TransformPlan::from_geometry_frame(operation)
+                .unwrap()
+                .is_identity()
+        );
 
-        // A static plate-fixed target clears the epoch automatically.
-        let static_target = GeometryTransformFrame::new(
+        let static_target = Space::restored(
+            Frame::Crs(crs_arc_static("EPSG:2180")),
+            GeometryModel::Planar,
+        );
+        let (operation, output) = GeometryTransformFrame::for_spaces(
             &source,
-            crs_arc_static("EPSG:2180"),
-            None,
-            crs::TransformOptions::default(),
+            static_target.clone(),
+            TransformOptions::default(),
         )
         .unwrap();
-        assert_eq!(static_target.output.crs_str(), Some("EPSG:2180"));
-        assert_eq!(static_target.output.epoch(), None);
+        assert_eq!(output, static_target);
+        let operation = operation.unwrap();
+        assert_eq!(operation.options.source_epoch, Some(2020.0));
+        assert_eq!(operation.options.target_epoch, None);
 
-        let explicit = GeometryTransformFrame::new(
-            &source,
-            crs_arc_static("EPSG:3857"),
-            Some(2025.0),
-            crs::TransformOptions::default(),
+        let target = Space::restored(
+            Frame::CrsEpoch(crs_arc_static("EPSG:4326"), 2025.0),
+            GeometryModel::Spherical,
+        );
+        let (operation, output) = GeometryTransformFrame::for_spaces(
+            &static_target,
+            target.clone(),
+            TransformOptions::default(),
         )
         .unwrap();
-        assert_eq!(explicit.output.epoch(), Some(2025.0));
-        assert_eq!(explicit.options.target_epoch, Some(2025.0));
+        assert_eq!(output, target);
+        let operation = operation.unwrap();
+        assert_eq!(operation.options.source_epoch, None);
+        assert_eq!(operation.options.target_epoch, Some(2025.0));
+    }
+
+    #[test]
+    fn complete_space_operations_share_the_supplied_preparation_runtime() {
+        use crate::geometry::space::{GeometryModel, Space};
+
+        let state = Arc::new(crs::RuntimeState {
+            generation: 41,
+            config: Arc::new(crs::RuntimeConfig {
+                search_paths: Some(vec!["preparation-owned-resources".to_owned()]),
+                user_writable_directory: None,
+            }),
+        });
+        let source = Space::restored(
+            Frame::CrsEpoch(crs_arc_static("EPSG:4326"), 2020.0),
+            GeometryModel::Spherical,
+        );
+        let comparison = Space::restored(
+            Frame::CrsEpoch(crs_arc_static("EPSG:4326"), 2025.0),
+            GeometryModel::Chart,
+        );
+        let render = Space::planar(Frame::Crs(crs_arc_static("EPSG:3857")));
+        for target in [comparison, render] {
+            let (operation, output) = GeometryTransformFrame::for_spaces_at(
+                &source,
+                target.clone(),
+                TransformOptions::default(),
+                Arc::clone(&state),
+            )
+            .unwrap();
+            let operation = operation.unwrap();
+            assert!(Arc::ptr_eq(&operation.state, &state));
+            assert_eq!(output, target);
+            assert_eq!(operation.options.source_epoch, Some(2020.0));
+            assert_eq!(operation.options.target_epoch, target.epoch());
+        }
+    }
+
+    #[test]
+    fn complete_space_transform_requires_a_coordinate_map() {
+        let unreferenced = Space::default();
+        let (operation, target) = GeometryTransformFrame::for_spaces(
+            &unreferenced,
+            unreferenced.clone(),
+            TransformOptions::default(),
+        )
+        .unwrap();
+        assert!(operation.is_none());
+        assert_eq!(target, unreferenced);
+
+        let referenced = Space::planar(Frame::Crs(crs_arc_static("EPSG:4326")));
+        GeometryTransformFrame::for_spaces(
+            &unreferenced,
+            referenced.clone(),
+            TransformOptions::default(),
+        )
+        .unwrap_err();
+        GeometryTransformFrame::for_spaces(&referenced, unreferenced, TransformOptions::default())
+            .unwrap_err();
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn explicit_target_epoch_uses_the_same_frame_admission_policy() {
-        let source = Frame::new(Some(crs_arc_static("EPSG:4326")), Some(2020.0)).unwrap();
+        let source = Space::new_planar(Some(crs_arc_static("EPSG:4326")), Some(2020.0)).unwrap();
         for crs in ["EPSG:4326", "EPSG:3857", "EPSG:9000"] {
-            let target = GeometryTransformFrame::new(
+            let target = Space::new_planar(Some(crs_arc_static(crs)), Some(2025.5)).unwrap();
+            let (operation, output) = GeometryTransformFrame::for_spaces(
                 &source,
-                crs_arc_static(crs),
-                Some(2025.5),
-                crs::TransformOptions::default(),
+                target.clone(),
+                TransformOptions::default(),
             )
             .unwrap();
-            assert_eq!(target.output.crs_str(), Some(crs));
-            assert_eq!(target.output.epoch(), Some(2025.5));
-            assert_eq!(target.options.target_epoch, Some(2025.5));
+            assert_eq!(output, target);
+            assert_eq!(operation.unwrap().options.target_epoch, Some(2025.5));
         }
 
-        let err = GeometryTransformFrame::new(
-            &source,
-            crs_arc_static("EPSG:2180"),
-            Some(2025.5),
-            crs::TransformOptions::default(),
-        )
-        .unwrap_err();
+        let err = Space::new_planar(Some(crs_arc_static("EPSG:2180")), Some(2025.5)).unwrap_err();
         assert!(matches!(
             err.kind(),
             crate::error::ErrorKind::Frame(FrameError::EpochRequiresAdmittedCrs { .. })
         ));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn cached_topology_domain_tracks_runtime_generation() {
-        assert_eq!(
-            Frame::None.cached_topology_domain(),
-            Some(crate::geometry::TopologyDomain::Cartesian)
-        );
-        let wgs84 = Frame::Crs(crs_arc_static("EPSG:4326"));
-        assert!(matches!(
-            wgs84.cached_topology_domain(),
-            Some(crate::geometry::TopologyDomain::Geographic(_))
-        ));
-
-        let projected = Frame::Crs(crs_arc_static("EPSG:3857"));
-        crs::clear_cache();
-        let before_gen = crs::runtime_generation();
-        assert_eq!(projected.cached_topology_domain(), None);
-        assert_eq!(
-            projected.topology_domain().unwrap(),
-            crate::geometry::TopologyDomain::Cartesian
-        );
-        assert_eq!(
-            projected.cached_topology_domain(),
-            Some(crate::geometry::TopologyDomain::Cartesian)
-        );
-
-        crs::clear_cache();
-        assert!(crs::runtime_generation() > before_gen);
-        assert_eq!(projected.cached_topology_domain(), None);
     }
 }

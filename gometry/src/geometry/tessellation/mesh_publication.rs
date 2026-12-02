@@ -1,9 +1,10 @@
+#[cfg(test)]
 use super::earcut::{EarcutCornerId, EarcutOccurrenceId, EarcutSiteId};
+use super::prepared_mesh::{MeshEdgeRole, MeshProducer, MeshSiteLocation};
+#[cfg(test)]
 use super::prepared_mesh::{
-    MeshEdgeRole, MeshProducer, MeshSiteLocation, MeshUseId, PreparedMeshBoundaryUse,
-    PreparedMeshFace, PreparedMeshPublication, PreparedMeshSite,
+    MeshUseId, PreparedMeshBoundaryUse, PreparedMeshFace, PreparedMeshPublication, PreparedMeshSite,
 };
-use crate::Frame;
 use crate::error::Result;
 use crate::geometry::embedding_completion::literals::{FlatLiteralLayout, LiteralAddress};
 use crate::geometry::embedding_completion::storage::FrozenLiteralBuffers;
@@ -11,14 +12,20 @@ use crate::geometry::publication::{
     FinishedGeometry, ProducerDrawingReceipt, ProducerImageId, ProducerLiteral, StorageTarget,
     finish_producer_drawing,
 };
+use crate::geometry::space::{GeometryModel, Space};
+use crate::geometry::storage::areal::PolygonRegions;
 use crate::geometry::storage::{
     GeometryArrayStorage, PackedStorage, RowSelection, StorageLayout, ValidityMask,
 };
+use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{
-    CoordSeq, Coordinates as _, CsrOffsetBuilder, ExpansionBudget, GeometryErrorKind, HashMap,
-    Point, Polygon, PolygonLevel, Polygonal, PublishedTriangleVertices, RingLevel, Shape,
+    CoordSeq, CsrOffsetBuilder, GeometryErrorKind, Point, Polygon, PolygonLevel,
+    PublishedTriangleVertices, RingLevel, Shape,
 };
+#[cfg(test)]
+use crate::geometry::{Coordinates as _, ExpansionBudget, HashMap, Polygonal};
 
+#[cfg(test)]
 pub(in crate::geometry::tessellation) fn prepare_earcut_publication(
     shape: &Shape,
     budget: &mut ExpansionBudget,
@@ -43,6 +50,7 @@ pub(in crate::geometry::tessellation) fn prepare_earcut_publication(
     Ok(publication)
 }
 
+#[cfg(test)]
 fn append_earcut_polygon(
     publication: &mut PreparedMeshPublication,
     polygon: &Polygon,
@@ -277,6 +285,7 @@ fn append_earcut_polygon(
 
 pub(in crate::geometry) fn mesh_publication_array_receipt(
     published: PublishedTriangleVertices,
+    frame: &Space,
 ) -> Result<ProducerDrawingReceipt> {
     use std::sync::Arc;
 
@@ -286,15 +295,22 @@ pub(in crate::geometry) fn mesh_publication_array_receipt(
     let mut ring_ends = Vec::new();
     let mut row_map = FlatLiteralLayout::with_capacity(published.ring_ends.len());
     let mut literals = Vec::new();
+    let mut surface_sides = Vec::with_capacity(if frame.model() == GeometryModel::Planar {
+        0
+    } else {
+        published.ring_ends.len()
+    });
     append_mesh_outputs(
         published,
         None,
+        frame,
         &mut points,
         &mut ring_ends,
         &mut row_map,
         &mut literals,
+        &mut surface_sides,
     )?;
-    let storage = mesh_triangle_storage(&points, &ring_ends)?;
+    let storage = mesh_triangle_storage(&points, &ring_ends, frame, surface_sides)?;
     drop((points, ring_ends));
     let mut work = Unmetered;
     let buffers = FrozenLiteralBuffers::flat_rows(
@@ -309,15 +325,15 @@ pub(in crate::geometry) fn mesh_publication_array_receipt(
 
 pub(crate) fn finish_mesh_publication_array(
     published: PublishedTriangleVertices,
-    frame: Frame,
+    frame: Space,
 ) -> Result<FinishedGeometry> {
-    let receipt = mesh_publication_array_receipt(published)?;
+    let receipt = mesh_publication_array_receipt(published, &frame)?;
     finish_producer_drawing(receipt, frame, StorageTarget::Array)
 }
 
 pub(crate) fn finish_mesh_publication_groups(
     rows: Vec<Option<PublishedTriangleVertices>>,
-    frame: Frame,
+    frame: Space,
     missing: Option<ValidityMask>,
 ) -> Result<FinishedGeometry> {
     use std::sync::Arc;
@@ -338,6 +354,16 @@ pub(crate) fn finish_mesh_publication_groups(
     let mut ring_ends = Vec::new();
     let mut value_map = FlatLiteralLayout::with_capacity(0);
     let mut literals = Vec::new();
+    let surface_side_capacity = if frame.model() == GeometryModel::Planar {
+        0
+    } else {
+        rows.iter().flatten().try_fold(0_usize, |count, row| {
+            count
+                .checked_add(row.ring_ends.len())
+                .ok_or(crate::error::ResourceError::SizeOverflow)
+        })?
+    };
+    let mut surface_sides = Vec::with_capacity(surface_side_capacity);
     let mut offsets = Vec::with_capacity(
         rows.len()
             .checked_add(1)
@@ -359,10 +385,12 @@ pub(crate) fn finish_mesh_publication_groups(
             append_mesh_outputs(
                 published,
                 Some(group_row),
+                &frame,
                 &mut points,
                 &mut ring_ends,
                 &mut value_map,
                 &mut literals,
+                &mut surface_sides,
             )?;
         }
         offsets.push(
@@ -371,7 +399,7 @@ pub(crate) fn finish_mesh_publication_groups(
         );
     }
 
-    let storage = mesh_triangle_storage(&points, &ring_ends)?;
+    let storage = mesh_triangle_storage(&points, &ring_ends, &frame, surface_sides)?;
     drop((points, ring_ends));
     let mut work = Unmetered;
     let buffers = FrozenLiteralBuffers::flat_groups(
@@ -391,12 +419,18 @@ pub(crate) fn finish_mesh_publication_groups(
 fn append_mesh_outputs(
     published: PublishedTriangleVertices,
     group_row: Option<usize>,
+    frame: &Space,
     points: &mut Vec<Point>,
     ring_ends: &mut Vec<usize>,
     row_map: &mut FlatLiteralLayout<ProducerImageId>,
     literals: &mut Vec<ProducerLiteral>,
+    surface_sides: &mut Vec<SurfaceSide>,
 ) -> Result<()> {
     validate_published_mesh(&published)?;
+    let mut sides = (frame.model() != GeometryModel::Planar)
+        .then(|| published.output_ring_sides())
+        .transpose()?
+        .map(Vec::into_iter);
     if group_row.is_none() && !row_map.rows.is_empty() {
         return Err(GeometryErrorKind::Invalid(
             "a scalar mesh array receipt was appended to existing rows".into(),
@@ -431,7 +465,13 @@ fn append_mesh_outputs(
             value_row: value_row_address,
             output: 0,
         };
-        row_map.capture_polygon_ring(ring, first.axes, address, &mut |address, point| {
+        let side = sides
+            .as_mut()
+            .map(|sides| sides.next().expect("each emitted ring has a selected side"));
+        if let Some(side) = side {
+            surface_sides.push(side);
+        }
+        row_map.capture_polygon_ring(ring, first.axes, side, address, &mut |address, point| {
             let index = literals.len();
             index
                 .checked_add(1)
@@ -469,11 +509,15 @@ fn validate_published_mesh(published: &PublishedTriangleVertices) -> Result<()> 
     }
     let site_locations_match = mesh.sites.iter().enumerate().all(|(ordinal, site)| {
         site.producer_ordinal == ordinal
-            && matches!(
-                (mesh.producer, site.location),
-                (MeshProducer::Delaunay, MeshSiteLocation::Retained(_))
-                    | (MeshProducer::Earcut, MeshSiteLocation::Cartesian)
-            )
+            && match (mesh.producer, site.location) {
+                (
+                    MeshProducer::Delaunay,
+                    MeshSiteLocation::Retained(_) | MeshSiteLocation::Spherical,
+                ) => true,
+                #[cfg(test)]
+                (MeshProducer::Earcut, MeshSiteLocation::Cartesian) => true,
+                _ => false,
+            }
     });
     if !site_locations_match {
         return Err(GeometryErrorKind::Invalid(
@@ -508,25 +552,26 @@ fn validate_published_mesh(published: &PublishedTriangleVertices) -> Result<()> 
             let selected_side = face.output_to_selected.get(side).copied();
             let selected_site =
                 selected_side.and_then(|selected| face.selected_sites.get(usize::from(selected)));
-            let role_matches = matches!(
-                (mesh.producer, boundary.role),
-                (MeshProducer::Delaunay, MeshEdgeRole::Delaunay)
-                    | (
-                        MeshProducer::Earcut,
-                        MeshEdgeRole::EarcutBoundary
-                            | MeshEdgeRole::EarcutDiagonal
-                            | MeshEdgeRole::EarcutBridge
-                    )
-            );
-            let twin_matches_role = matches!(
-                (boundary.role, boundary.reverse),
-                (MeshEdgeRole::Delaunay, _)
-                    | (MeshEdgeRole::EarcutBoundary, None)
-                    | (
-                        MeshEdgeRole::EarcutDiagonal | MeshEdgeRole::EarcutBridge,
-                        Some(_)
-                    )
-            );
+            let role_matches = match (mesh.producer, boundary.role) {
+                (MeshProducer::Delaunay, MeshEdgeRole::Delaunay) => true,
+                #[cfg(test)]
+                (
+                    MeshProducer::Earcut,
+                    MeshEdgeRole::EarcutBoundary
+                    | MeshEdgeRole::EarcutDiagonal
+                    | MeshEdgeRole::EarcutBridge,
+                ) => true,
+                #[cfg(test)]
+                _ => false,
+            };
+            let twin_matches_role = match (boundary.role, boundary.reverse) {
+                (MeshEdgeRole::Delaunay, _) => true,
+                #[cfg(test)]
+                (MeshEdgeRole::EarcutBoundary, None)
+                | (MeshEdgeRole::EarcutDiagonal | MeshEdgeRole::EarcutBridge, Some(_)) => true,
+                #[cfg(test)]
+                _ => false,
+            };
             if usize::from(boundary.output_side) != side
                 || boundary.selected_use.face != face.selected_face
                 || selected_side != Some(boundary.selected_use.side)
@@ -558,13 +603,18 @@ fn validate_published_mesh(published: &PublishedTriangleVertices) -> Result<()> 
     Ok(())
 }
 
-fn mesh_triangle_storage(points: &[Point], ring_ends: &[usize]) -> Result<GeometryArrayStorage> {
+fn mesh_triangle_storage(
+    points: &[Point],
+    ring_ends: &[usize],
+    frame: &Space,
+    surface_sides: Vec<SurfaceSide>,
+) -> Result<GeometryArrayStorage> {
     use std::sync::Arc;
 
     let Some(first) = points.first() else {
-        if !ring_ends.is_empty() {
+        if !ring_ends.is_empty() || !surface_sides.is_empty() {
             return Err(GeometryErrorKind::Invalid(
-                "empty mesh points have nonempty ring offsets".into(),
+                "empty mesh points have nonempty rings or surface selections".into(),
             )
             .into());
         }
@@ -573,6 +623,34 @@ fn mesh_triangle_storage(points: &[Point], ring_ends: &[usize]) -> Result<Geomet
     let axes = first.axes;
     if points.iter().any(|point| point.axes != axes) {
         let shapes = Shape::triangle_shapes_from_published_rings(points, ring_ends)?;
+        if frame.model() == GeometryModel::Planar {
+            return Ok(GeometryArrayStorage::Mixed(shapes));
+        }
+        if surface_sides.len() != shapes.len() {
+            return Err(GeometryErrorKind::Invalid(
+                "mesh surface selections do not match its triangle rows".into(),
+            )
+            .into());
+        }
+        let shapes = shapes
+            .into_iter()
+            .zip(surface_sides)
+            .map(|(shape, side)| {
+                let Shape::Polygon(polygon) = shape else {
+                    return Err(GeometryErrorKind::Invalid(
+                        "published mesh ring is not a Polygon".into(),
+                    )
+                    .into());
+                };
+                let ring = polygon.shell().ok_or_else(|| {
+                    GeometryErrorKind::Invalid("published mesh Polygon has no shell".into())
+                })?;
+                Ok(Shape::Polygon(Polygon::surface(
+                    SurfaceRing::new(ring.clone(), side),
+                    Vec::new(),
+                )))
+            })
+            .collect::<Result<Vec<_>>>()?;
         return Ok(GeometryArrayStorage::Mixed(shapes));
     }
 
@@ -586,10 +664,23 @@ fn mesh_triangle_storage(points: &[Point], ring_ends: &[usize]) -> Result<Geomet
     let polygon_offsets = polygon_offsets
         .finish(ring_ends.len())?
         .cast_level::<PolygonLevel>();
+    let coords = CoordSeq::try_from_points(points)?;
+    let regions = if frame.model() == GeometryModel::Planar {
+        PolygonRegions::Planar
+    } else {
+        PolygonRegions::try_surface(
+            vec![false; polygon_offsets.len().saturating_sub(1)],
+            surface_sides,
+            coords.axes(),
+            &ring_offsets,
+            &polygon_offsets,
+        )?
+    };
     Ok(GeometryArrayStorage::Packed(PackedStorage::Polygons {
-        coords: Arc::new(CoordSeq::try_from_points(points)?),
+        coords: Arc::new(coords),
         ring_offsets,
         polygon_offsets,
+        regions,
         row_map: RowSelection::Identity,
     }))
 }

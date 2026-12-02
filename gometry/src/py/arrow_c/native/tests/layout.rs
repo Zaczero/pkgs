@@ -272,11 +272,9 @@ fn struct_child_exposes_only_the_parent_slice() {
             native_arrow_batch_from_raw_array(
                 array_ptr,
                 &admitted,
-                NativeArrowClassification {
+                NativeArrowLayout {
                     encoding: GeometryEncoding::Point,
                     wkb_offset_width: WkbOffsetWidth::Int32,
-                    crs: None,
-                    epoch: None,
                 },
                 Some(0),
             )

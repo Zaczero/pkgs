@@ -93,22 +93,24 @@ impl GeometryArrayStorage {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => {
                 let map = row_map.as_deref();
                 let coords = coords.as_ref();
-                let ring_offsets = ring_offsets.as_slice();
-                let polygon_offsets = polygon_offsets.as_slice();
                 Some((|| {
-                    let len = polygon_logical_len(polygon_offsets, map);
+                    let len = polygon_logical_len(polygon_offsets.as_slice(), map);
                     let mut output = Vec::with_capacity(len);
                     for logical in 0..len {
-                        let rings = map.csr_window(polygon_offsets, logical);
-                        let polygon_value = crate::geometry::storage::packed_polygon_view!(
+                        let polygon_value = PackedRow::polygon(
+                            logical,
                             coords,
                             ring_offsets,
-                            rings
-                        )?;
+                            polygon_offsets,
+                            regions,
+                            map,
+                        )
+                        .to_polygon()?;
                         output.push(polygon(polygon_value.as_ref())?);
                     }
                     Ok(output)
@@ -176,25 +178,27 @@ impl GeometryArrayStorage {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => {
                 let map = row_map.as_deref();
                 let coords = coords.as_ref();
-                let ring_offsets = ring_offsets.as_slice();
-                let polygon_offsets = polygon_offsets.as_slice();
                 Some((|| {
-                    let len = polygon_logical_len(polygon_offsets, map);
+                    let len = polygon_logical_len(polygon_offsets.as_slice(), map);
                     let mut output = Vec::with_capacity(len);
                     for logical in 0..len {
                         let value = if mask.is_missing(logical) {
                             false
                         } else {
-                            let rings = map.csr_window(polygon_offsets, logical);
-                            let polygon_value = crate::geometry::storage::packed_polygon_view!(
+                            let polygon_value = PackedRow::polygon(
+                                logical,
                                 coords,
                                 ring_offsets,
-                                rings
-                            )?;
+                                polygon_offsets,
+                                regions,
+                                map,
+                            )
+                            .to_polygon()?;
                             polygon(polygon_value.as_ref())?
                         };
                         output.push(value);
@@ -277,6 +281,7 @@ impl GeometryArrayStorage {
                 coords,
                 ring_offsets: ring_offsets_column,
                 polygon_offsets: polygon_offsets_column,
+                regions,
                 row_map,
             }) => {
                 let polygons = polygon_offsets_column.as_slice();
@@ -321,6 +326,7 @@ impl GeometryArrayStorage {
                     .saturating_add(
                         polygon_offsets_column.logical_heap_bytes_for_count(rows.saturating_add(1)),
                     )
+                    .saturating_add(regions.logical_heap_bytes(rows, rings))
                     .saturating_add(row_map.heap_bytes())
             },
         })
@@ -448,6 +454,7 @@ impl GeometryArrayStorage {
                 ring_offsets,
                 polygon_offsets,
                 row_map,
+                regions: _,
             }) if row_map.is_identity() => {
                 let xs = coords.xs();
                 let ys = coords.ys();

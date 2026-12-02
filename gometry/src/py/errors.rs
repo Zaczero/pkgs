@@ -34,7 +34,7 @@ create_exception!(
     gometry,
     GeometryError,
     PyValueError,
-    "A geometry, parameter value, or metadata value is invalid."
+    "A geometry, parameter, metadata value, or requested operation precision is incompatible."
 );
 create_exception!(
     gometry,
@@ -170,20 +170,6 @@ pub(crate) fn geometry_error_with_code(message: impl Into<String>, code: &'stati
     )])
 }
 
-/// Raise `ResourceLimitError` carrying its structured budget attributes.
-pub(crate) fn resource_limit_error(
-    message: impl Into<String>,
-    code: &'static str,
-    parameter: &'static str,
-    limit: usize,
-) -> PyErr {
-    with_attrs(ResourceLimitError::new_err(message.into()), &[
-        ("code", Attr::Str(code)),
-        ("parameter", Attr::Str(parameter)),
-        ("limit", Attr::Count(limit)),
-    ])
-}
-
 fn geometry_type_err_with_expected(message: String, expected: &'static str) -> PyErr {
     geometry_type_err_with(message, expected, None)
 }
@@ -217,21 +203,6 @@ pub(crate) fn float_parameter_error(message: impl Into<String>, param: &str, val
         ("param", Attr::Str(param)),
         ("value", Attr::Float(value)),
     ])
-}
-
-/// Reject a lossy serializer unless the caller explicitly acknowledges that
-/// coordinate-epoch metadata has no representation in its output format.
-pub(crate) fn require_epoch_drop(
-    epoch: Option<f64>,
-    drop_epoch: bool,
-    format: &str,
-) -> PyResult<()> {
-    if epoch.is_some() && !drop_epoch {
-        return Err(GeometryError::new_err(format!(
-            "{format} cannot encode coordinate epoch metadata; pass drop_epoch=True to acknowledge the loss"
-        )));
-    }
-    Ok(())
 }
 
 /// Construct a CRS mismatch with the same structured contract as the core
@@ -439,7 +410,12 @@ fn native_resource(error: &Error) -> Option<NativeResource> {
             ResourceError::SizeOverflow => NativeResource::Overflow,
             ResourceError::SizeOverflowContext(message) => NativeResource::OverflowContext(message),
         }),
-        ErrorKind::Geometry(_) | ErrorKind::Crs(_) | ErrorKind::Io(_) | ErrorKind::Frame(_) => None,
+        ErrorKind::Geometry(_)
+        | ErrorKind::Crs(_)
+        | ErrorKind::Io(_)
+        | ErrorKind::Frame(_)
+        | ErrorKind::IntegrationIncomplete { .. }
+        | ErrorKind::SelectionPolicyChanged => None,
     }
 }
 
@@ -464,10 +440,35 @@ impl From<Error> for PyErr {
             ErrorKind::Geometry(_)
             | ErrorKind::Crs(_)
             | ErrorKind::Frame(_)
-            | ErrorKind::Resource(_) => error.to_string(),
+            | ErrorKind::Resource(_)
+            | ErrorKind::IntegrationIncomplete { .. }
+            | ErrorKind::SelectionPolicyChanged => error.to_string(),
         };
         match error.kind() {
+            ErrorKind::SelectionPolicyChanged | ErrorKind::IntegrationIncomplete { .. } => {
+                PyRuntimeError::new_err(message)
+            },
             ErrorKind::Geometry(kind) => match kind {
+                G::PrecisionIncompatible { operation, address } => {
+                    use crate::geometry::PrecisionAddress;
+                    let (row, group) = match *address {
+                        PrecisionAddress::Scalar => (None, None),
+                        PrecisionAddress::Row(row) => (Some(row), None),
+                        PrecisionAddress::Group(group) => (None, Some(group)),
+                    };
+                    with_attrs(GeometryError::new_err(message), &[
+                        ("code", Attr::Str("precision_incompatible")),
+                        ("operation", Attr::Str(operation)),
+                        ("row", Attr::OptionalCount(row)),
+                        ("group", Attr::OptionalCount(group)),
+                    ])
+                },
+                G::ModelMismatch { operation, .. } => {
+                    with_attrs(GeometryError::new_err(message), &[
+                        ("code", Attr::Str("model_mismatch")),
+                        ("operation", Attr::Str(operation)),
+                    ])
+                },
                 // Wrong geometry kind for the operation → GeometryTypeError
                 // (a TypeError subclass — you handed the operation a geometry
                 // of the wrong type).
@@ -486,6 +487,12 @@ impl From<Error> for PyErr {
                     "LineString or single-line MultiLineString",
                 ),
                 G::SinglePolygonRequired => geometry_type_err_with_expected(message, "Polygon"),
+                G::CurveOrSurfaceUnsupported { operation, .. }
+                | G::CurveGeodesicUnsupported { operation, .. }
+                | G::ArcDistortion { operation, .. } => with_attrs(
+                    geometry_type_err_with_expected(message, "a simple-feature geometry"),
+                    &[("operation", Attr::Str(operation))],
+                ),
                 // Invalid parameter values → the generic GeometryError (the
                 // stdlib raise-ValueError idiom; the message names the kwarg).
                 G::NonFinite { param, value }
@@ -502,8 +509,13 @@ impl From<Error> for PyErr {
                 | G::InvalidGeographicRectangle
                 | G::InvalidMeasureRange(..)
                 | G::SubstringOrder(..)
-                | G::SnapGridTooFine
-                | G::InvalidDe9imPattern(_) => GeometryError::new_err(message),
+                | G::UnrepresentableGridCoordinate
+                | G::InvalidDe9imPattern(_)
+                | G::AntipodalSphericalEdge
+                | G::FullRequiresGeographicSpace
+                | G::SelectedExteriorRequiresGeographicSpace
+                | G::SelectedRingSupportRequiresGeographicSpace
+                | G::UnsupportedFullEncoding { .. } => GeometryError::new_err(message),
                 G::PicklePayload(_) => parse_error(message, ParseFormat::Pickle),
                 G::OffsetCapacityExceeded | G::ExactCoordinateOutOfRange => {
                     PyOverflowError::new_err(message)
@@ -521,7 +533,8 @@ impl From<Error> for PyErr {
                         ("operation", Attr::Str(operation)),
                     ])
                 },
-                G::ExactEmbeddingSearchLimit { operation, .. } => {
+                G::ExactEmbeddingSearchLimit { operation, .. }
+                | G::GeographicGridWorkLimit { operation, .. } => {
                     with_attrs(ResourceLimitError::new_err(message), &[
                         ("code", Attr::Str("work_limit")),
                         ("operation", Attr::Str(operation)),
@@ -647,7 +660,16 @@ impl From<Error> for PyErr {
                     ("left", Attr::OptionalStr(Some(explicit.as_str()))),
                     ("right", Attr::OptionalStr(Some(embedded.as_str()))),
                 ]),
-                // `epoch ⟹ crs` violated at a Frame::new construction boundary
+                F::OutputSridConflict {
+                    source,
+                    destination,
+                    ..
+                } => with_attrs(CRSMismatchError::new_err(message), &[
+                    ("field", Attr::Str("crs")),
+                    ("left", Attr::OptionalStr(Some(source.as_str()))),
+                    ("right", Attr::OptionalStr(Some(destination.as_str()))),
+                ]),
+                // `epoch ⟹ crs` violated at a Space::new construction boundary
                 // — a CRS-domain error, like its siblings (ValueError subclass).
                 // Deliberately no left/right/index (single-geometry invariant).
                 F::EpochRequiresCrs | F::EpochRequiresAdmittedCrs { .. } => {
@@ -748,6 +770,15 @@ mod tests {
             let error: PyErr = Error::from(GeometryErrorKind::ExactRatioZeroDenominator).into();
             assert!(error.is_instance_of::<PyRuntimeError>(py));
             assert!(!error.is_instance_of::<PyValueError>(py));
+            let error: PyErr = Error::from(crate::error::ErrorKind::IntegrationIncomplete {
+                component: "source admission",
+                missing: "complete current common-bank law".into(),
+            })
+            .into();
+            assert!(error.get_type(py).is(py.get_type::<PyRuntimeError>()));
+            assert!(!error.is_instance_of::<GeometryError>(py));
+            assert!(!error.is_instance_of::<ResourceLimitError>(py));
+            assert!(error.to_string().contains("source admission"));
         });
     }
 
@@ -773,11 +804,10 @@ mod tests {
                     "certified geodesic exponent range overflowed",
                 ),
             ] {
-                let mut error = error
+                let error = error
                     .with_parse_position(7)
                     .with_parse_position_offset(11)
                     .with_parse_path("member 3");
-                error.annotate_crs_display("EPSG:4326", Some("WGS 84"));
                 let error: PyErr = error.into();
                 assert!(error.get_type(py).is(&expected_type));
                 assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), message);

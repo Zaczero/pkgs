@@ -1,13 +1,13 @@
+use pyo3::PyErr;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::types::{PyDict, PyFloat, PyList, PyString};
-use pyo3::{PyErr, ffi};
 
 use crate::py::errors::parse_error;
 use crate::py::support::{
-    Bound, CRSError, Frame, GeometryError, Py, PyAny, PyAnyMethods as _, PyBool,
-    PyBoolMethods as _, PyDictMethods as _, PyFloatMethods as _, PyInt, PyListMethods as _,
-    PyOnceLock, PyResult, PyStringMethods as _, PyTuple, PyTupleMethods as _, PyTypeMethods as _,
-    Python, Shape, Value,
+    Bound, CRSError, GeometryError, Py, PyAny, PyAnyMethods as _, PyBool, PyBoolMethods as _,
+    PyDictMethods as _, PyFloatMethods as _, PyInt, PyListMethods as _, PyOnceLock, PyResult,
+    PyStringMethods as _, PyTuple, PyTupleMethods as _, PyTypeMethods as _, Python, Shape, Space,
+    Value,
 };
 use crate::py::wire_crs::has_ewkt_srid_prefix;
 
@@ -122,15 +122,11 @@ pub(crate) fn classify_scalar_or_iterator<'py>(
 /// Everything else remains a general iterator and must retain fail-fast row
 /// consumption semantics.
 pub(crate) fn is_concrete_batch(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    use crate::py::numpy::is_numpy_ndarray;
     if value.cast::<PyList>().is_ok() || value.cast::<PyTuple>().is_ok() {
         return Ok(true);
     }
-    let value_type = value.get_type();
-    Ok(value_type.name()? == "ndarray"
-        && value_type
-            .getattr(pyo3::intern!(value.py(), "__module__"))?
-            .extract::<&str>()?
-            == "numpy")
+    is_numpy_ndarray(value)
 }
 
 /// Materialize a recognized foreign column as native Python row values.
@@ -141,17 +137,15 @@ pub(crate) fn is_concrete_batch(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 pub(crate) fn normalize_format_column<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let mut kind = None;
     let py = value.py();
+    let mut kind = None;
     let mro = value.get_type().getattr(pyo3::intern!(py, "__mro__"))?;
     for base in mro.try_iter()? {
         let base = base?;
-        let name = base
-            .getattr(pyo3::intern!(py, "__name__"))?
-            .extract::<String>()?;
-        let module = base
-            .getattr(pyo3::intern!(py, "__module__"))?
-            .extract::<String>()?;
+        let name_obj = base.getattr(pyo3::intern!(py, "__name__"))?;
+        let module_obj = base.getattr(pyo3::intern!(py, "__module__"))?;
+        let name = name_obj.cast::<PyString>()?.to_str()?;
+        let module = module_obj.cast::<PyString>()?.to_str()?;
         if name == "Series" && (module == "pandas" || module == "pandas.core.series") {
             kind = Some("pandas");
             break;
@@ -181,8 +175,8 @@ pub(crate) fn normalize_format_column<'py>(
     }
 
     let missing = value
-        .call_method0(pyo3::intern!(py, "isna"))?
-        .call_method0(pyo3::intern!(py, "tolist"))?
+        .call_method0("isna")?
+        .call_method0("tolist")?
         .cast::<PyList>()?
         .clone();
     if missing.len() != values.len() {
@@ -305,10 +299,7 @@ fn py_int_to_json_number(value: &Bound<'_, PyAny>) -> PyResult<Value> {
         ))
         .into());
     }
-    // SAFETY: `float` is finite and the interpreter is attached. The result
-    // is a new reference, or NULL with a Python error.
-    let as_int =
-        unsafe { Bound::from_owned_ptr_or_err(value.py(), ffi::PyLong_FromDouble(float)) }?;
+    let as_int = value.py().get_type::<PyInt>().call1((float,))?;
     if value.eq(&as_int)? {
         serde_json::Number::from_f64(float)
             .map(Value::Number)
@@ -336,35 +327,16 @@ fn py_int_to_json_data_number(value: &Bound<'_, PyAny>) -> Result<Value, JsonVal
 }
 
 fn json_integer_float(value: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let py = value.py();
-    let float = if value.cast_exact::<PyInt>().is_ok() {
-        // SAFETY: `value` is a live exact Python int and the thread is attached.
-        let number = unsafe { ffi::PyLong_AsDouble(value.as_ptr()) };
-        // -1 is both a valid conversion and the C API's error sentinel.
-        #[expect(
-            clippy::float_cmp,
-            reason = "CPython returns the exact -1.0 sentinel on failure"
-        )]
-        if number == -1.0
-            && let Some(error) = PyErr::take(py)
-        {
-            Err(error)
-        } else {
-            Ok(number)
-        }
-    } else {
-        // An int subclass can override __float__; keep normal Python dispatch.
-        match value.call_method0(pyo3::intern!(py, "__float__")) {
-            Ok(float) => return float.extract(),
-            Err(error) => Err(error),
-        }
-    };
-    match float {
-        Err(error) if error.is_instance_of::<PyOverflowError>(py) => {
-            Err(crate::io::IoError::geojson("JSON number is outside the supported range").into())
+    let float = match value.call_method0(pyo3::intern!(value.py(), "__float__")) {
+        Ok(float) => float,
+        Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
+            return Err(
+                crate::io::IoError::geojson("JSON number is outside the supported range").into(),
+            );
         },
-        result => result,
-    }
+        Err(error) => return Err(error),
+    };
+    float.extract()
 }
 
 fn python_json_type_summary(
@@ -669,26 +641,125 @@ fn is_non_finite_json_number(bytes: &[u8], index: usize) -> bool {
         .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}'))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment,
+    reason = "ASCII byte splats, movemask bitmasks, and _mm256_loadu_si256 unaligned loads"
+)]
+unsafe fn find_json_structural_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8,
+    };
+
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let q = _mm256_set1_epi8(b'"' as i8);
+    let lb = _mm256_set1_epi8(b'{' as i8);
+    let rb = _mm256_set1_epi8(b'}' as i8);
+    let ls = _mm256_set1_epi8(b'[' as i8);
+    let rs = _mm256_set1_epi8(b']' as i8);
+    let cn = _mm256_set1_epi8(b'N' as i8);
+    let ci = _mm256_set1_epi8(b'I' as i8);
+
+    let mut i = 0_usize;
+    while i.wrapping_add(32) <= len {
+        // SAFETY: `i + 32 <= len`, so the 32-byte unaligned load is in bounds.
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        let m1 = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, q), _mm256_cmpeq_epi8(chunk, lb));
+        let m2 = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, rb), _mm256_cmpeq_epi8(chunk, ls));
+        let m3 = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, rs), _mm256_cmpeq_epi8(chunk, cn));
+        let m4 = _mm256_cmpeq_epi8(chunk, ci);
+        let any = _mm256_or_si256(_mm256_or_si256(m1, m2), _mm256_or_si256(m3, m4));
+        let mask = _mm256_movemask_epi8(any) as u32;
+        if mask != 0 {
+            return i.wrapping_add(mask.trailing_zeros() as usize);
+        }
+        i = i.wrapping_add(32);
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment,
+    reason = "ASCII byte splats, movemask bitmasks, and _mm256_loadu_si256 unaligned loads"
+)]
+unsafe fn find_quote_or_backslash_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8,
+    };
+    let q = _mm256_set1_epi8(b'"' as i8);
+    let bs = _mm256_set1_epi8(b'\\' as i8);
+    let mut i = 0_usize;
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    while i.wrapping_add(32) <= len {
+        // SAFETY: `i + 32 <= len`, so the 32-byte unaligned load is in bounds.
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        let any = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, q), _mm256_cmpeq_epi8(chunk, bs));
+        let mask = _mm256_movemask_epi8(any) as u32;
+        if mask != 0 {
+            return i.wrapping_add(mask.trailing_zeros() as usize);
+        }
+        i = i.wrapping_add(32);
+    }
+    i
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "all slice offsets are bounded by bytes.len() via explicit loop checks"
+)]
 fn check_json_nesting(bytes: &[u8]) -> crate::error::Result<()> {
     let mut depth = 0_usize;
-    let mut escaped = false;
-    let mut in_string = false;
-    for (index, &byte) in bytes.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
+    let mut index = 0_usize;
+    let len = bytes.len();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = len >= 64 && std::arch::is_x86_feature_detected!("avx2");
+
+    while index < len {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && len.wrapping_sub(index) >= 32 {
+            // SAFETY: AVX2 availability was checked at runtime above.
+            let step = unsafe { find_json_structural_avx2(&bytes[index..]) };
+            index = index.wrapping_add(step);
+            if index >= len {
+                break;
             }
-            continue;
         }
-        if is_non_finite_json_number(bytes, index) {
-            return Err(crate::io::IoError::geojson("JSON number must be finite"));
-        }
-        match byte {
-            b'"' => in_string = true,
+        match bytes[index] {
+            b'"' => {
+                index = index.wrapping_add(1);
+                while index < len {
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 && len.wrapping_sub(index) >= 32 {
+                        // SAFETY: AVX2 availability was checked at runtime above.
+                        let step = unsafe { find_quote_or_backslash_avx2(&bytes[index..]) };
+                        index = index.wrapping_add(step);
+                        if index >= len {
+                            return Ok(());
+                        }
+                    }
+                    let b = bytes[index];
+                    if b == b'\\' {
+                        // Skip the escaped byte (if present).
+                        index = index.wrapping_add(2);
+                    } else if b == b'"' {
+                        index = index.wrapping_add(1);
+                        break;
+                    } else {
+                        index = index.wrapping_add(1);
+                    }
+                }
+            },
             b'{' | b'[' => {
                 depth = depth.wrapping_add(1);
                 if depth > MAX_JSON_NESTING {
@@ -696,9 +767,31 @@ fn check_json_nesting(bytes: &[u8]) -> crate::error::Result<()> {
                         "GeoJSON JSON nesting exceeds the structural limit of {MAX_JSON_NESTING}"
                     )));
                 }
+                index = index.wrapping_add(1);
             },
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {},
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                index = index.wrapping_add(1);
+            },
+            b'N' => {
+                if is_non_finite_json_number(bytes, index) {
+                    return Err(crate::io::IoError::geojson("JSON number must be finite"));
+                }
+                index = index.wrapping_add(1);
+            },
+            b'I' => {
+                if is_non_finite_json_number(bytes, index)
+                    || (index > 0
+                        && bytes[index.wrapping_sub(1)] == b'-'
+                        && is_non_finite_json_number(bytes, index.wrapping_sub(1)))
+                {
+                    return Err(crate::io::IoError::geojson("JSON number must be finite"));
+                }
+                index = index.wrapping_add(1);
+            },
+            _ => {
+                index = index.wrapping_add(1);
+            },
         }
     }
     Ok(())
@@ -807,20 +900,20 @@ pub(crate) enum GeoJsonDecodeContext {
     NullableRow,
 }
 
-/// One context-aware Shape+Frame coercer for foreign GeoJSON values.
+/// One context-aware Shape+Space coercer for foreign GeoJSON values.
 ///
 /// Reconciles nested legacy ``crs`` declarations from the still-wrapped
 /// value through [`GeoJsonCrs`](crate::io::GeoJsonCrs),
 /// selects the shape payload per `context`, parses via `io::parse_geojson_at`,
-/// and returns `(Shape, Frame::new(resolved_crs, epoch))`. This is the sole
-/// Shape+Frame owner for GeoJSON coerce paths — there is no second validation
+/// and returns `(Shape, Space::new_planar(resolved_crs, epoch))`. This is the sole
+/// Shape+Space owner for GeoJSON coerce paths — there is no second validation
 /// loop or frame-attachment helper.
 pub(crate) fn coerce_geojson_geometry_value(
     value: &Value,
     context: GeoJsonDecodeContext,
     policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
     epoch: Option<f64>,
-) -> crate::error::Result<Option<(Shape, Frame)>> {
+) -> crate::error::Result<Option<(Shape, Space)>> {
     coerce_geojson_geometry_value_at(value, context, policy, epoch, "$")
 }
 
@@ -830,7 +923,7 @@ pub(crate) fn coerce_geojson_geometry_value_at(
     policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
     epoch: Option<f64>,
     base_path: &str,
-) -> crate::error::Result<Option<(Shape, Frame)>> {
+) -> crate::error::Result<Option<(Shape, Space)>> {
     let mut declarations = crate::io::GeoJsonCrs::new(policy);
     declarations.reconcile_tree(value)?;
     let resolved = declarations.into_crs();
@@ -839,7 +932,7 @@ pub(crate) fn coerce_geojson_geometry_value_at(
         return Ok(None);
     };
     let shape = crate::io::parse_geojson_at(geometry_value, &path)?;
-    let frame = Frame::new(resolved.map(crate::crs_arc), epoch)?;
+    let frame = Space::new_planar(resolved.map(crate::crs_arc), epoch)?;
     Ok(Some((shape, frame)))
 }
 
@@ -899,7 +992,7 @@ pub(crate) fn require_geojson_crs(crs: Option<&str>) -> PyResult<()> {
     } else {
         Err(CRSError::new_err(format!(
             "GeoJSON is WGS84 by specification (RFC 7946); got CRS {:?} — \
-             reproject with to_crs('OGC:CRS84') or to_crs(4326) first",
+             convert with to_space(Space(crs='OGC:CRS84', model='planar')) first",
             crs.expect("non-family CRS is Some")
         )))
     }

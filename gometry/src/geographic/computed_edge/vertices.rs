@@ -6,21 +6,21 @@ use super::{
     RetainedComputedSample, ZOrdinate,
 };
 
-pub(super) struct SampledVertex<'intent> {
+pub(super) struct SampledVertex {
     pub(super) edge_index: usize,
     pub(super) endpoints: [Point; 2],
-    pub(super) relation: ComputedLongitudeRelation<'intent>,
+    pub(super) relation: ComputedLongitudeRelation,
     pub(super) parameter: f64,
     pub(super) retained: RetainedComputedSample,
 }
 
-pub(super) fn retained_relation_at_vertex<'intent>(
-    edge_intents: &[ComputedEdgeIntent<'intent>],
+pub(super) fn retained_relation_at_vertex(
+    edge_intents: &[ComputedEdgeIntent],
     point_count: usize,
     closed_ring: bool,
     index: usize,
     preferred: Option<(usize, f64)>,
-) -> Result<(usize, ComputedLongitudeRelation<'intent>, f64)> {
+) -> Result<(usize, ComputedLongitudeRelation, f64)> {
     let edge_count = point_count.saturating_sub(1);
     let closure = (closed_ring && index == 0).then_some((edge_count.saturating_sub(1), 1.0));
     let candidates = [
@@ -51,25 +51,25 @@ pub(super) fn retained_relation_at_vertex<'intent>(
     clippy::float_cmp,
     reason = "sample parameters equal to zero or one identify exact source-record endpoints"
 )]
-pub(super) fn publish_vertex_at<'intent, P: Coordinates + ?Sized>(
+pub(super) fn publish_vertex_at<P: Coordinates + ?Sized>(
     frame: GeographicFrame,
     points: &P,
     point: Point,
     index: usize,
     intent: ComputedVertexIntent,
-    edge_intents: &[ComputedEdgeIntent<'intent>],
+    edge_intents: &[ComputedEdgeIntent],
     point_count: usize,
     closed_ring: bool,
     preferred: Option<(usize, f64)>,
     samples: &mut impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
     ) -> Result<ComputedSampleOrdinates>,
     aliases: &[ZeroLongitudeAlias],
-) -> Result<(Point, Option<SampledVertex<'intent>>)> {
+) -> Result<(Point, Option<SampledVertex>)> {
     let (point, source_sample) = match intent {
         ComputedVertexIntent::Canonical => (
             frame
@@ -122,13 +122,13 @@ pub(super) fn publish_vertex_at<'intent, P: Coordinates + ?Sized>(
     Ok((point, source_sample))
 }
 
-pub(super) fn observe_sampled_vertex<'intent>(
-    sampled: Option<&SampledVertex<'intent>>,
+pub(super) fn observe_sampled_vertex(
+    sampled: Option<&SampledVertex>,
     point: Point,
     on_published: &mut impl FnMut(
         usize,
         &[Point; 2],
-        &ComputedLongitudeRelation<'intent>,
+        &ComputedLongitudeRelation,
         f64,
         &RetainedComputedSample,
         Point,

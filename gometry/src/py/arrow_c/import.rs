@@ -6,19 +6,20 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyString, PyTuple};
 
 use crate::check_python_signals;
-use crate::py::arrow::{NativeArrowAccumulator, arrow_import_error};
+use crate::py::arrow::{ArrowSourceContext, NativeArrowAccumulator, arrow_import_error};
 use crate::py::arrow_c::{
     ArrowArrayStream, ArrowReleaseGuard, ArrowSchema, MovedArrowShell, NativeArrowClassification,
     admit_and_classify_raw_schema, empty_array, ffi, native_arrow_batch_from_capsules,
     native_arrow_batch_from_raw_array, stream_capsule_name,
 };
 use crate::py::errors::ParseError;
+use crate::py::wire_crs::InputNamespace;
 
 pub(crate) fn geometries_from_arrow_c(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    context: ArrowSourceContext,
+    namespace: Option<InputNamespace>,
 ) -> PyResult<Option<Py<PyAny>>> {
     // Pure C export has only its exported schema; do not inspect wrapper
     // objects or globals to invent field/type conflicts.
@@ -36,8 +37,8 @@ pub(crate) fn geometries_from_arrow_c(
             py,
             &schema_capsule,
             &array_capsule,
-            crs,
-            epoch,
+            context,
+            namespace,
         )
         .map(Some);
     }
@@ -46,7 +47,7 @@ pub(crate) fn geometries_from_arrow_c(
         let stream = capsule_pointer::<ArrowArrayStream>(&capsule, stream_capsule_name())?;
         // SAFETY: `capsule_pointer` checked the stream capsule name, and the
         // capsule keeps its stream alive while it is borrowed here.
-        return unsafe { import_stream(py, stream, crs, epoch) };
+        return unsafe { import_stream(py, stream, context, namespace) };
     }
     Ok(None)
 }
@@ -55,15 +56,19 @@ pub(crate) fn geometries_from_native_capsules_classified(
     py: Python<'_>,
     schema_capsule: &Bound<'_, PyAny>,
     array_capsule: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    context: ArrowSourceContext,
+    namespace: Option<InputNamespace>,
 ) -> PyResult<Py<PyAny>> {
-    let (batch, classified) = native_arrow_batch_from_capsules(schema_capsule, array_capsule)?;
-    let (classification, _) = NativeArrowClassification::from_schema(&classified);
-    let mut accumulator = NativeArrowAccumulator::new(classification);
-    py.detach(|| accumulator.push_decoded(batch.decode()?))
+    let (batch, classification) = native_arrow_batch_from_capsules(schema_capsule, array_capsule)?;
+    let collect_namespace_srids = namespace.is_some();
+    let mut accumulator = NativeArrowAccumulator::new(classification, namespace);
+    py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
         .map_err(arrow_import_error)?;
-    accumulator.finish(py, crs, epoch)
+    Ok(accumulator
+        .finish(py, context)?
+        .into_pyobject(py)?
+        .into_any()
+        .unbind())
 }
 
 pub(crate) fn capsule_pointer<T>(
@@ -144,8 +149,8 @@ unsafe fn read_metadata_len(cursor: &mut *const u8) -> PyResult<usize> {
 pub(crate) unsafe fn import_stream(
     py: Python<'_>,
     stream: *mut ArrowArrayStream,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    context: ArrowSourceContext,
+    namespace: Option<InputNamespace>,
 ) -> PyResult<Option<Py<PyAny>>> {
     if stream.is_null() {
         return Ok(None);
@@ -183,8 +188,10 @@ pub(crate) unsafe fn import_stream(
             ));
         }
         let (admitted_schema, classified) = admit_and_classify_raw_schema(schema_guard.as_ptr())?;
-        let (classification, struct_child) = NativeArrowClassification::from_schema(&classified);
-        let mut accumulator = NativeArrowAccumulator::new(classification.clone());
+        let (classification, struct_child) = NativeArrowClassification::from_schema(classified);
+        let collect_namespace_srids = namespace.is_some();
+        let layout = classification.layout();
+        let mut accumulator = NativeArrowAccumulator::new(classification, namespace);
         let mut batch_index: usize = 0;
 
         loop {
@@ -211,14 +218,20 @@ pub(crate) unsafe fn import_stream(
             let batch = native_arrow_batch_from_raw_array(
                 &raw mut array,
                 &admitted_schema,
-                classification.clone(),
+                layout,
                 struct_child,
             )?;
-            py.detach(|| accumulator.push_decoded(batch.decode()?))
+            py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
                 .map_err(arrow_import_error)?;
             batch_index = batch_index.wrapping_add(1);
         }
-        accumulator.finish(py, crs, epoch).map(Some)
+        Ok(Some(
+            accumulator
+                .finish(py, context)?
+                .into_pyobject(py)?
+                .into_any()
+                .unbind(),
+        ))
     }
 }
 

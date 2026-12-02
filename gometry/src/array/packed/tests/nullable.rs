@@ -4,7 +4,7 @@ use super::*;
 fn nullable_points_retain_only_present_coordinates_and_rank_scalar_rows() {
     let present = PyGeometryArray::packed_points(
         CoordSeq::try_from_vecs(vec![1.0, 3.0], vec![2.0, 4.0], None, None).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let GeometryArrayStorage::Packed(PackedStorage::Points {
@@ -39,7 +39,7 @@ fn nullable_points_retain_only_present_coordinates_and_rank_scalar_rows() {
 fn compact_nullable_storage_charges_present_coordinates_once() {
     let present = PyGeometryArray::packed_points(
         CoordSeq::try_from_vecs(vec![1.0, 3.0], vec![2.0, 4.0], None, None).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let compact = PyGeometryArray::scatter_present_rows(
@@ -58,7 +58,8 @@ fn compact_nullable_storage_charges_present_coordinates_once() {
 #[test]
 fn compact_point_ranges_ignore_missing_logical_rows() {
     let present =
-        PyGeometryArray::packed_points(CoordSeq::empty(CoordinateAxes::XY), Frame::None).unwrap();
+        PyGeometryArray::packed_points(CoordSeq::empty(CoordinateAxes::XY), Space::default())
+            .unwrap();
     let compact = PyGeometryArray::scatter_present_rows(
         &present,
         ValidityMask::from_vec(3, vec![true, true, true]).unwrap(),
@@ -82,7 +83,7 @@ fn drop_missing_reuses_compact_points_without_prefix_rank_work() {
             None,
         )
         .unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let array = PyGeometryArray::scatter_present_rows(
@@ -118,7 +119,7 @@ fn nullable_line_offsets_are_logical_without_missing_payload() {
     let present = PyGeometryArray::packed_lines(
         CoordSeq::try_from_vecs(vec![0.0, 1.0], vec![2.0, 3.0], None, None).unwrap(),
         CsrOffsetColumn::try_new(vec![0, 0, 2], 2).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let mask = ValidityMask::from_vec(4, vec![true, false, false, true]).unwrap();
@@ -163,7 +164,7 @@ fn nullable_line_offsets_are_logical_without_missing_payload() {
 fn point_validity_never_zips_against_present_payload_positions(#[case] missing: Vec<bool>) {
     let present = PyGeometryArray::packed_points(
         CoordSeq::try_from_vecs(vec![10.0, 20.0], vec![1.0, 2.0], None, None).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
 
@@ -188,7 +189,7 @@ fn nullable_layout_mismatch_is_rejected_at_result_admission() {
     let mask = ValidityMask::from_vec(3, vec![false, true, false]).unwrap();
     let error = PyGeometryArray::from_result_storage(
         storage,
-        Frame::None,
+        Space::default(),
         Some(mask),
         StorageLayout::LogicalRows,
         ComputedCaches::fresh(),
@@ -204,7 +205,7 @@ fn nullable_layout_mismatch_is_rejected_at_result_admission() {
 fn already_masked_results_are_not_scattered_again() {
     let present = PyGeometryArray::packed_points(
         CoordSeq::try_from_vecs(vec![1.0], vec![2.0], None, None).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let source = PyGeometryArray::scatter_present_rows(
@@ -219,13 +220,17 @@ fn already_masked_results_are_not_scattered_again() {
 
 #[test]
 fn newly_computed_data_never_reuses_source_products() {
-    let source =
-        PyGeometryArray::from_shapes(vec![Shape::Point(Point::new_raw_xy(1.0, 2.0))], Frame::None)
-            .unwrap();
+    let source = PyGeometryArray::from_shapes(
+        vec![Shape::Point(Point::new_raw_xy(1.0, 2.0))],
+        Space::default(),
+    )
+    .unwrap();
     let source_cache = source.row_products.frame_cache(0);
-    let computed =
-        PyGeometryArray::from_shapes(vec![Shape::Point(Point::new_raw_xy(1.0, 2.0))], Frame::None)
-            .unwrap();
+    let computed = PyGeometryArray::from_shapes(
+        vec![Shape::Point(Point::new_raw_xy(1.0, 2.0))],
+        Space::default(),
+    )
+    .unwrap();
     let computed_cache = computed.row_products.frame_cache(0);
     assert!(!Arc::ptr_eq(&source_cache, &computed_cache));
     assert!(
@@ -249,7 +254,7 @@ fn sliced_xyzm_selection_keeps_the_independent_m_owner_and_window() {
         CoordWindow::from_range(2..5, 6),
     )
     .unwrap();
-    let source = PyGeometryArray::packed_points(coords, Frame::None).unwrap();
+    let source = PyGeometryArray::packed_points(coords, Space::default()).unwrap();
     let selected = source.gather_logical_rows(&[2, 0]).unwrap();
     let values = selected
         .logical_rows()
@@ -353,7 +358,7 @@ fn nonidentity_nullable_compaction_reserves_selected_duplicate_payload() {
     let mask = ValidityMask::from_vec(4, vec![false, false, false, true]).unwrap();
     let result = PyGeometryArray::from_result_storage(
         storage,
-        Frame::None,
+        Space::default(),
         Some(mask),
         StorageLayout::PresentOnly,
         ComputedCaches::fresh(),
@@ -376,12 +381,13 @@ fn nonidentity_nullable_compaction_reserves_selected_duplicate_payload() {
         coords: Arc::new(coords),
         ring_offsets: CsrOffsetColumn::<RingLevel>::try_new(vec![0, 5], 5).unwrap(),
         polygon_offsets: CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1], 1).unwrap(),
+        regions: PolygonRegions::Planar,
         row_map: RowSelection::gather_checked_native(vec![0, 0], 1).unwrap(),
     }));
     let mask = ValidityMask::from_vec(3, vec![false, false, true]).unwrap();
     let result = PyGeometryArray::from_result_storage(
         storage,
-        Frame::None,
+        Space::default(),
         Some(mask),
         StorageLayout::PresentOnly,
         ComputedCaches::fresh(),

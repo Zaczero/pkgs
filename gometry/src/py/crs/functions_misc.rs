@@ -21,13 +21,13 @@ pub(crate) fn crs_engine(py: Python<'_>) -> PyResult<crs::EngineInfo> {
 }
 
 /// One required-CRS parser: borrowed `Crs`/text through the shared
-/// [`parse_crs_inner`] path (geometry `to_crs`, transforms, and normalize).
+/// [`parse_crs_inner`] path (geometry `to_space`, transforms, and normalize).
 pub(crate) fn crs_parse_required(value: &Bound<'_, PyAny>) -> PyResult<Crs> {
     parse_crs_inner(value, 0)?.ok_or_else(|| CRSError::new_err("CRS is required"))
 }
 
 // Normalized CRS definition: the same parser as `crs_parse_required` /
-// geometry `to_crs`, so syntax-only spellings ("Epsg:4326", "EPSG:4326") share
+// geometry `to_space`, so syntax-only spellings ("Epsg:4326", "EPSG:4326") share
 // one stored authority spelling without rewriting authored definitions.
 pub(crate) fn crs_normalize(value: &Bound<'_, PyAny>) -> PyResult<Crs> {
     crs_parse_required(value)

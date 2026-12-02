@@ -1,14 +1,12 @@
-use h3o::{CellIndex, LatLng, Resolution};
+use h3o::{CellIndex, Resolution};
 
 use crate::H3_MAX_RESOLUTION;
+use crate::geometry::space::GeometryModel;
 use crate::geometry::{Point, Shape};
 use crate::grid::cell::{CellPickleArg, GridCell, HierarchicalCell};
+use crate::grid::spherical_arc::h3_center_point;
 use crate::py::cells::h3::cell::h3_immediate_neighbors;
 use crate::py::cells::h3::tile::h3_cell_shape;
-
-fn h3_kernel_area_m2(cell: CellIndex) -> f64 {
-    cell.area_m2()
-}
 
 struct H3ImmediateChildren {
     cell: CellIndex,
@@ -114,6 +112,7 @@ impl GridCell for CellIndex {
     const MIN_DEPTH: u8 = 0;
     const MAX_DEPTH: u8 = H3_MAX_RESOLUTION;
     const DEPTH_NAME: &'static str = "resolution";
+    const MODEL: GeometryModel = GeometryModel::Spherical;
     fn hash_key(self) -> u64 {
         u64::from(self)
     }
@@ -123,16 +122,11 @@ impl GridCell for CellIndex {
     }
 
     fn center_point(self) -> Point {
-        let latlng = LatLng::from(self);
-        Point::new_raw_xy(latlng.lng(), latlng.lat())
+        h3_center_point(self)
     }
 
     fn boundary_shape(self) -> crate::error::Result<Shape> {
         h3_cell_shape(self)
-    }
-
-    fn area_m2(self) -> f64 {
-        h3_kernel_area_m2(self)
     }
 
     fn neighbors(self) -> Vec<Self> {

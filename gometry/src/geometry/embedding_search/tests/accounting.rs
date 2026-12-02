@@ -15,11 +15,10 @@ fn budget_grows_with_the_number_of_constructed_nodes() {
 }
 
 #[test]
-fn published_leaf_budget_has_half_at_and_above_boundary_controls() {
+fn constructed_budget_has_half_at_and_above_boundary_controls() {
     let mut budget = EvaluationBudget::new("union", 0).unwrap();
-    budget.set_published_leaves(5_472).unwrap();
     budget.set_constructed(149).unwrap();
-    let limit = 1_775_712;
+    let limit = BASE_EVALUATION_LIMIT + 149 * EVALUATIONS_PER_CONSTRUCTED_NODE;
     assert_eq!(budget.limit, limit);
 
     budget.record_completed_evaluations(limit / 2).unwrap();

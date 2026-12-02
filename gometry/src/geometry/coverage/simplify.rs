@@ -1,36 +1,30 @@
 use std::collections::BinaryHeap;
-use std::num::NonZeroUsize;
 
 use crate::error::Result;
+use crate::geometry::overlay::SourceRecordScratch;
+mod cartesian_rebuild;
 mod chain;
-#[cfg(test)]
-mod computed_edge_publication_tests;
+mod chains;
+mod chart;
 mod guard;
-#[cfg(test)]
-mod guarded_scratch_tests;
-mod publication;
-mod rebuild;
+mod measurement;
+mod normal;
 
+use cartesian_rebuild::rebuild_row;
 pub(crate) use chain::vw_area_tolerance;
-use chain::{
-    Chain, CoverageEdgeIntent, CoverageEdgeRoles, SimplifiedChain, exact_chain, simplify_chain_kept,
-};
+use chain::{Chain, SimplifiedChain, exact_chain};
 pub(in crate::geometry) use chain::{
-    simplify_chain_guarded, simplify_chain_kept_with_try_remove, triangle_area,
+    original_span_window, original_window_priority, simplify_chain_guarded,
+    simplify_chain_guarded_with_try_remove, simplify_chain_kept_with_try_remove, triangle_area,
 };
 pub(in crate::geometry) use guard::TopologyGuard;
-use publication::{publish_coverage_edge_roles, simplify_unshared_geographic_rows};
-use rebuild::{RebuildRoots, rebuild_row};
 
-use crate::geometry::coverage::{
-    AABB, HashMap, Reverse, coverage_rows, valid_coverage_rows, validate_polygonal_rows,
-};
+use crate::geometry::coverage::{AABB, Reverse, valid_coverage_rows};
 use crate::geometry::overlay::{ExactChainView, ExactPartition, ExactSourceInventory, NodeId};
 use crate::geometry::segment_index::ChordIndex;
 use crate::geometry::{
-    BulkRTree, CoordSeq, Coordinates as _, GeometryErrorKind, Orientation, Point, PointKey,
-    Polygon, Ring, Segment, Shape, SimplifyMethod, SourceArcContext, TopologyDomain, XY,
-    dedup_consecutive_points, orientation, point_segment_distance, same_point,
+    BulkRTree, GeometryErrorKind, Orientation, PointKey, Segment, Shape, SimplifyMethod,
+    SourceArcContext, TopologyDomain, XY, orientation, point_segment_distance, same_point,
     same_topological_coordinate, segment_contact_exact, undirected_segment_edge_key,
 };
 
@@ -46,6 +40,7 @@ pub(crate) fn coverage_simplify_with_context<S: std::borrow::Borrow<Shape>>(
     tolerance: f64,
     method: SimplifyMethod,
     simplify_boundary: bool,
+    metric: &crate::crs::ResolvedMetric,
     source_context: &SourceArcContext<'_, '_, crate::crs::GeodesicMetric>,
 ) -> Result<Vec<Shape>> {
     coverage_simplify_protected(
@@ -53,6 +48,7 @@ pub(crate) fn coverage_simplify_with_context<S: std::borrow::Borrow<Shape>>(
         tolerance,
         method,
         simplify_boundary,
+        metric,
         source_context,
         None,
     )
@@ -68,6 +64,7 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
     tolerance: f64,
     method: SimplifyMethod,
     simplify_boundary: bool,
+    metric: &crate::crs::ResolvedMetric,
     source_context: &SourceArcContext<'_, '_, crate::crs::GeodesicMetric>,
     protected: Option<&dyn Fn(XY) -> Result<bool>>,
 ) -> Result<Vec<Shape>> {
@@ -75,57 +72,45 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
         return Err(GeometryErrorKind::NonNegativeFinite("tolerance", tolerance).into());
     }
     let domain = source_context.domain();
+    if let crate::crs::ResolvedMetric::Geodesic(metric) = metric {
+        for row in rows {
+            crate::crs::ensure_geographic_domain_in_frame(metric.frame, row.borrow())?;
+        }
+    }
+    if matches!(domain, TopologyDomain::Spherical(_)) {
+        let crate::crs::ResolvedMetric::Geodesic(metric) = metric else {
+            return Err(crate::crs::CrsError::invalid(
+                "spherical coverage simplification requires a geographic measuring surface",
+            ));
+        };
+        return normal::simplify(
+            rows,
+            metric,
+            tolerance,
+            method,
+            simplify_boundary,
+            source_context,
+            protected,
+        );
+    }
+    if matches!(domain, TopologyDomain::Chart(_)) {
+        return chart::simplify(
+            rows,
+            metric,
+            tolerance,
+            method,
+            simplify_boundary,
+            source_context,
+            protected,
+        );
+    }
     let identity = same_topological_coordinate(tolerance, 0.0);
     if identity {
-        let prepared = match domain {
-            TopologyDomain::Cartesian => valid_coverage_rows(rows, "coverage_simplify")?.rows,
-            TopologyDomain::Geographic(_) => {
-                if !crate::geometry::coverage_is_valid_with_domain(rows, 0.0, domain)? {
-                    return Err(GeometryErrorKind::InvalidCoverage {
-                        operation: "coverage_simplify",
-                    }
-                    .into());
-                }
-                coverage_rows(rows, 0.0)?.rows
-            },
-        };
+        let prepared = valid_coverage_rows(rows, "coverage_simplify", domain)?.rows;
         return Ok(prepared.iter().map(|row| row.shape.clone()).collect());
     }
-    let geographic_frame = match domain {
-        TopologyDomain::Geographic(frame) => Some(frame),
-        TopologyDomain::Cartesian => None,
-    };
-    if let TopologyDomain::Geographic(frame) = domain {
-        validate_polygonal_rows(rows)?;
-        let analysis =
-            crate::geometry::analyze_geographic_coverage(rows, frame, 0.0, "coverage_simplify")?;
-        if !analysis.is_valid() {
-            return Err(GeometryErrorKind::InvalidCoverage {
-                operation: "coverage_simplify",
-            }
-            .into());
-        }
-        let has_shared_boundary = analysis.has_shared_boundary();
-        let ordinary_source_rings = analysis.source_rings_are_ordinary();
-        // A no-shared full-turn ring can use its source-index plan to retain
-        // directed edges. Ordinary short-chart rows keep the independent path;
-        // ordinary long edges stay on the exact-chain path.
-        if !has_shared_boundary
-            && (!ordinary_source_rings
-                || (rows.len() > 1 && analysis.source_edges_match_shortest_chart()?))
-        {
-            return simplify_unshared_geographic_rows(
-                rows,
-                tolerance,
-                method,
-                simplify_boundary,
-                frame,
-                source_context,
-            );
-        }
-    }
 
-    let mut prepared = valid_coverage_rows(rows, "coverage_simplify")?.rows;
+    let mut prepared = valid_coverage_rows(rows, "coverage_simplify", domain)?.rows;
 
     let mut all_segments = Vec::with_capacity(prepared.iter().map(|row| row.segments.len()).sum());
     for row in &mut prepared {
@@ -136,19 +121,6 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
     let inventory = ExactSourceInventory::from_shapes(&source_refs)?;
     let mut budget = crate::geometry::ExpansionBudget::new("coverage_simplify", "exact partition");
     let partition = inventory.partition(&mut budget)?;
-    let mut rebuild_roots = geographic_frame.map(|_| {
-        let root_axes = source_refs
-            .iter()
-            .fold(crate::geometry::CoordinateAxes::XY, |axes, shape| {
-                axes.union(shape.axes())
-            });
-        RebuildRoots::new(
-            &inventory,
-            source_context,
-            root_axes,
-            partition.node_count(),
-        )
-    });
     drop(source_refs);
     let views = partition.coverage_chain_views(inventory.source_operands())?;
     let source_spans = partition.source_span_views(inventory.source_segments())?;
@@ -177,7 +149,7 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
         ));
     }
     drop(chain_sources);
-    let guard = TopologyGuard::new(
+    let mut guard = TopologyGuard::new(
         &all_segments,
         all_segments
             .iter()
@@ -189,6 +161,7 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
             })
             .collect(),
     );
+    let measurement = measurement::AffineMeasurement::new(metric, tolerance, method);
     let simplified: Vec<SimplifiedChain> = chains
         .iter()
         .map(|chain| {
@@ -209,7 +182,7 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
                     .get(index)
                     .expect("simplification index is within its chain")
             };
-            let kept = if let Some(protected) = protected {
+            let pinned = if let Some(protected) = protected {
                 let mut pinned = vec![false; chain.points.len()];
                 for (index, &point) in chain.points.iter().enumerate() {
                     if protected(point)? {
@@ -226,42 +199,68 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
                         }
                     }
                 }
-                simplify_chain_kept_with_try_remove(
-                    chain.points.len(),
-                    xy,
-                    cyclic,
-                    tolerance,
-                    method,
-                    |_, vertex, _, previous, point, next| {
-                        Ok(!pinned[vertex]
-                            && guard.removal_is_safe(previous, point, next, &chain.source_segments))
-                    },
-                )?
+                if cyclic && chain.points.len() > 1 {
+                    pinned[0] |= pinned[chain.points.len() - 1];
+                }
+                Some(pinned)
             } else {
-                simplify_chain_kept(
-                    chain.points.len(),
-                    xy,
-                    cyclic,
-                    tolerance,
-                    method,
-                    &guard,
-                    &chain.source_segments,
-                )?
+                None
             };
+            let kept = simplify_chain_guarded_with_try_remove(
+                chain.points.len(),
+                xy,
+                cyclic,
+                &|before, index, after| {
+                    if pinned.as_ref().is_some_and(|pinned| pinned[index]) {
+                        return Ok(None);
+                    }
+                    measurement.candidate(
+                        0,
+                        original_span_window(before, after, chain.points.len()).count(),
+                        [xy(before), xy(index), xy(after)],
+                    )
+                },
+                |before, _index, after, previous, point, next| {
+                    if !measurement.admits(
+                        original_span_window(before, after, chain.points.len())
+                            .chain(std::iter::once(after))
+                            .map(xy),
+                        Segment {
+                            start: previous,
+                            end: next,
+                        },
+                    )? {
+                        return Ok(false);
+                    }
+                    Ok(guard.try_remove(previous, point, next, &chain.source_edge_keys))
+                },
+            )?;
             Ok(SimplifiedChain { kept })
         })
         .collect::<Result<Vec<_>>>()?;
     drop(guard);
     drop(all_segments);
+    if chains
+        .iter()
+        .zip(&simplified)
+        .all(|(chain, simplified)| chain.points.len() == simplified.kept.len())
+    {
+        return Ok(prepared.iter().map(|row| row.shape.clone()).collect());
+    }
 
     let source_ring_ranges = inventory.source_ring_segment_ranges()?;
     let mut source_ring_cursor = 0;
+    let axes = prepared
+        .iter()
+        .fold(crate::geometry::CoordinateAxes::XY, |axes, row| {
+            axes.union(row.shape.axes())
+        });
+    let mut records = SourceRecordScratch::new(&inventory, &partition, axes);
     let output = prepared
         .iter()
-        .map(|row| {
-            let mut computed_edge_budget =
-                crate::geometry::ExpansionBudget::new("coverage_simplify", "computed edges");
-            let (shape, edge_roles) = rebuild_row(
+        .enumerate()
+        .map(|(recipient, row)| {
+            rebuild_row(
                 row.shape,
                 &mut source_ring_cursor,
                 &source_ring_ranges,
@@ -271,22 +270,19 @@ pub(in crate::geometry) fn coverage_simplify_protected<S: std::borrow::Borrow<Sh
                 &chains,
                 &simplified,
                 &partition,
-                rebuild_roots.as_mut(),
-            )?;
-            match (geographic_frame, edge_roles) {
-                (Some(frame), Some(edge_roles)) => publish_coverage_edge_roles(
-                    shape,
-                    edge_roles,
-                    frame,
-                    source_context,
-                    &mut computed_edge_budget,
-                ),
-                (None, None) => Ok(shape),
-                _ => Err(GeometryErrorKind::Invalid(
-                    "coverage edge roles do not match the publication frame".into(),
-                )
-                .into()),
-            }
+                |node| {
+                    let point = partition.nearest_xy(node);
+                    let (z, m) = inventory.resolve_source_arrangement_ordinates(
+                        &partition,
+                        node,
+                        row.shape.axes(),
+                        source_context,
+                        Some(u32::try_from(recipient).expect("admitted source operand")),
+                        &mut records,
+                    )?;
+                    Ok(crate::geometry::Point::new_raw_axes(point.x, point.y, z, m))
+                },
+            )
         })
         .collect::<Result<Vec<_>>>()?;
     if source_ring_cursor != source_ring_ranges.len() {

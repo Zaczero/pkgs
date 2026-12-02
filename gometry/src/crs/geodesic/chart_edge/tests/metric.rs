@@ -6,6 +6,7 @@ fn chart_metric_trait_constructs_and_measures_a_chart_edge() {
         authalic_series: AuthalicSeries::new(&wgs84()),
         frame: degrees(),
         state: crate::crs::runtime_state_snapshot().unwrap(),
+        sphere: None,
     };
     let edge = metric
         .chart_edge(Point::new_raw_xy(0.0, 60.0), Point::new_raw_xy(90.0, 60.0))

@@ -2,13 +2,7 @@ use super::buffers::snapshot_native_buffers;
 use super::decode::NativeDecodedBatch;
 use super::layout::ArrowFormat;
 use super::node::{build_owned_node_admitted, merge_owned_row_missing, project_ancestor_missing};
-use super::{
-    AdmittedArrowSchema, ArrowArray, ArrowReleaseGuard, ArrowSchema, Bound, CaptureLayout,
-    ClassifiedGeometrySchema, GeometryEncoding, MovedArrowShell, NativeArrowBatch,
-    NativeArrowClassification, NativeArrowImportError, NativeNode, PyAny, PyResult, PyTypeError,
-    WkbOffsetWidth, admitted, array_capsule_name, arrow, capsule_pointer,
-    classify_admitted_geometry_schema, decode, errors, frame, schema_capsule_name,
-};
+use super::*;
 
 /// Snapshot selected array subtree into owned `NativeNode` while shell is live.
 ///
@@ -44,8 +38,11 @@ unsafe fn capture_selected_node(
 }
 
 impl NativeArrowBatch {
-    pub(crate) fn decode(self) -> Result<NativeDecodedBatch, NativeArrowImportError> {
-        decode::decode_batch(self)
+    pub(crate) fn decode(
+        self,
+        collect_namespace_srids: bool,
+    ) -> Result<NativeDecodedBatch, NativeArrowImportError> {
+        decode::decode_batch(self, collect_namespace_srids)
     }
 }
 
@@ -55,7 +52,7 @@ impl NativeArrowBatch {
 pub(crate) fn native_arrow_batch_from_capsules_with_classification(
     schema_capsule: &Bound<'_, PyAny>,
     array_capsule: &Bound<'_, PyAny>,
-    classification: NativeArrowClassification,
+    classification: &NativeArrowClassification,
 ) -> PyResult<NativeArrowBatch> {
     let schema = capsule_pointer::<ArrowSchema>(schema_capsule, schema_capsule_name())?;
     let array = capsule_pointer::<ArrowArray>(array_capsule, array_capsule_name())?;
@@ -64,7 +61,7 @@ pub(crate) fn native_arrow_batch_from_capsules_with_classification(
     // SAFETY: the moved schema shell pins the physical schema for capture only.
     let admitted_schema = unsafe { AdmittedArrowSchema::capture_geometry(&schema_shell) }?;
     drop(schema_shell);
-    validate_direct_physical_schema(&admitted_schema, &classification)?;
+    validate_direct_physical_schema(&admitted_schema, classification)?;
     // SAFETY: the array capsule is a live one-shot producer shell.
     let array_shell = unsafe { MovedArrowShell::take(array) }?;
     // SAFETY: only owned buffers escape this capture.
@@ -72,7 +69,7 @@ pub(crate) fn native_arrow_batch_from_capsules_with_classification(
     drop(array_shell);
     Ok(NativeArrowBatch {
         node,
-        classification,
+        layout: classification.layout(),
     })
 }
 
@@ -82,7 +79,7 @@ pub(crate) fn native_arrow_batch_from_capsules_with_classification(
 pub(crate) unsafe fn native_arrow_batch_from_raw_array(
     array: *mut ArrowArray,
     admitted_schema: &AdmittedArrowSchema,
-    classification: NativeArrowClassification,
+    layout: NativeArrowLayout,
     struct_child: Option<usize>,
 ) -> PyResult<NativeArrowBatch> {
     // The stream callback has just initialized this output shell. Install a
@@ -95,10 +92,7 @@ pub(crate) unsafe fn native_arrow_batch_from_raw_array(
     // recursive owned snapshot completes.
     let node = unsafe { capture_selected_node(&array_shell, admitted_schema, struct_child) }?;
     drop(array_shell);
-    Ok(NativeArrowBatch {
-        node,
-        classification,
-    })
+    Ok(NativeArrowBatch { node, layout })
 }
 
 /// Admit and classify a pure Arrow-C array/stream schema, then build one owned
@@ -107,7 +101,7 @@ pub(crate) unsafe fn native_arrow_batch_from_raw_array(
 pub(crate) fn native_arrow_batch_from_capsules(
     schema_capsule: &Bound<'_, PyAny>,
     array_capsule: &Bound<'_, PyAny>,
-) -> PyResult<(NativeArrowBatch, ClassifiedGeometrySchema)> {
+) -> PyResult<(NativeArrowBatch, NativeArrowClassification)> {
     let schema = capsule_pointer::<ArrowSchema>(schema_capsule, schema_capsule_name())?;
     let array = capsule_pointer::<ArrowArray>(array_capsule, array_capsule_name())?;
     // SAFETY: capsule points at a live producer schema shell.
@@ -116,7 +110,7 @@ pub(crate) fn native_arrow_batch_from_capsules(
     let admitted_schema = unsafe { AdmittedArrowSchema::capture(&schema_shell) }?;
     drop(schema_shell);
     let classified = classify_admitted_geometry_schema(&admitted_schema)?;
-    let (classification, struct_child) = NativeArrowClassification::from_schema(&classified);
+    let (classification, struct_child) = NativeArrowClassification::from_schema(classified);
     // SAFETY: capsule points at a live producer array shell.
     let array_shell = unsafe { MovedArrowShell::take(array) }?;
     // SAFETY: only the owned node escapes.
@@ -125,9 +119,9 @@ pub(crate) fn native_arrow_batch_from_capsules(
     Ok((
         NativeArrowBatch {
             node,
-            classification,
+            layout: classification.layout(),
         },
-        classified,
+        classification,
     ))
 }
 
@@ -144,12 +138,12 @@ fn validate_direct_physical_schema(
             )));
         }
         let metadata = schema.extension_metadata_bytes();
-        let (crs, epoch) =
-            arrow::parse_geoarrow_extension_metadata_for(&metadata, Some(classification.encoding))?;
+        let (crs, epoch, model) = arrow::parse_geoarrow_extension_metadata(&metadata)?;
         if !frame::optional_crs_labels_operationally_equal(
-            classification.crs.as_deref().map(String::as_str),
+            classification.crs.as_deref(),
             crs.as_deref(),
         )? || !frame::optional_epochs_equal(classification.epoch, epoch)
+            || classification.model != model
         {
             return Err(arrow::geoarrow_parse_error(
                 "Arrow C physical schema metadata conflicts with admitted Arrow metadata",

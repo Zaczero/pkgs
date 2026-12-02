@@ -32,7 +32,7 @@ def test_packed_polygons_slice_matches_mixed_and_stays_packed(slc: slice) -> Non
 
 def test_packed_lines_scalar_distance_broadcast_matches_per_row() -> None:
     packed, mixed = line_storage_twins()
-    probe = gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=3857)
+    probe = gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=3857))
     expected = [gm.distance(geom, probe) for geom in mixed]
     assert floats(gm.distance(packed, probe)) == pytest.approx(expected)
     assert floats(gm.distance(probe, packed)) == pytest.approx(expected)
@@ -40,7 +40,7 @@ def test_packed_lines_scalar_distance_broadcast_matches_per_row() -> None:
 
 def test_packed_polygons_scalar_distance_broadcast_matches_per_row() -> None:
     packed, mixed = polygon_storage_twins()
-    probe = gm.Point(0.5, 0.5, crs=3857)
+    probe = gm.Point(0.5, 0.5, space=gm.Space(crs=3857))
     expected = [gm.distance(geom, probe) for geom in mixed]
     assert floats(gm.distance(packed, probe)) == pytest.approx(expected)
     assert floats(gm.distance(probe, packed)) == pytest.approx(expected)
@@ -66,9 +66,9 @@ def test_packed_lines_contiguous_slice_window_matches_oracle() -> None:
 
 def test_packed_lines_contiguous_take_window_matches_oracle() -> None:
     packed = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (1.0, 0.0)], crs=3857),
-        gm.LineString([(10.0, 0.0), (11.0, 0.0)], crs=3857),
-        gm.LineString([(20.0, 0.0), (21.0, 0.0)], crs=3857),
+        gm.LineString([(0.0, 0.0), (1.0, 0.0)], space=gm.Space(crs=3857)),
+        gm.LineString([(10.0, 0.0), (11.0, 0.0)], space=gm.Space(crs=3857)),
+        gm.LineString([(20.0, 0.0), (21.0, 0.0)], space=gm.Space(crs=3857)),
     ])
     mixed = gm.from_wkt([(geom).to_wkt() for geom in packed], crs=packed.crs)
     got = packed[[1, 2]]
@@ -99,9 +99,9 @@ def test_packed_polygons_contiguous_slice_window_matches_oracle() -> None:
 
 def test_packed_polygons_contiguous_take_window_matches_oracle() -> None:
     packed = gm.GeometryArray([
-        gm.box(0.0, 0.0, 1.0, 1.0, crs=3857),
-        gm.box(10.0, 0.0, 11.0, 1.0, crs=3857),
-        gm.box(20.0, 0.0, 21.0, 1.0, crs=3857),
+        gm.box(0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=3857)),
+        gm.box(10.0, 0.0, 11.0, 1.0, space=gm.Space(crs=3857)),
+        gm.box(20.0, 0.0, 21.0, 1.0, space=gm.Space(crs=3857)),
     ])
     mixed = gm.from_wkt([(geom).to_wkt() for geom in packed], crs=packed.crs)
     got = packed[[1, 2]]

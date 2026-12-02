@@ -1,0 +1,218 @@
+Subject: Adapt pinned S2 0.14.0 for Gometry and supported toolchains
+
+Gometry maintains the following compatibility changes against the bundled
+google/s2geometry 0.14.0 archive. Reassess each hunk when updating S2.
+
+The bignum.cc pointer-range hunk is backported from upstream commit
+6763160dbd71828b5afeffbef3e1c2ac3cafc88d by h-vetinari
+(google/s2geometry PR #637, Fix MSVC build). std::from_chars requires
+pointers; remove this hunk when the bundled release includes that fix.
+
+--- a/src/s2/s2builder.cc
++++ b/src/s2/s2builder.cc
+@@ -67,6 +67,7 @@
+ // edge pairs can only cancel each other within a single layer (if desired).
+ 
+ #include "s2/s2builder.h"
++#include "s2/gometry_index_limits.h"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -382,6 +383,7 @@
+   // vertices once they have all been added, remove duplicates, and update the
+   // edges.
+   if (input_vertices_.empty() || v != input_vertices_.back()) {
++    gometry_spherical_detail::require_indexed_growth<InputVertexId>(input_vertices_.size(), 1);
+     if (!tracker_.AddSpace(&input_vertices_, 1)) return -1;
+     input_vertices_.push_back(v);
+   }
+@@ -479,6 +481,7 @@
+ }
+ 
+ void S2Builder::ForceVertex(const S2Point& vertex) {
++  gometry_spherical_detail::require_indexed_growth<SiteId>(sites_.size(), 1);
+   if (!tracker_.AddSpace(&sites_, 1)) return;
+   sites_.push_back(vertex);
+ }
+@@ -698,9 +701,21 @@
+   s2shapeutil::VisitCrossingEdgePairs(
+       input_edge_index, s2shapeutil::CrossingType::INTERIOR,
+       [this, &new_vertices](const s2shapeutil::ShapeEdge& a,
+                             const s2shapeutil::ShapeEdge& b, bool) {
++        // Symbolic crossing order can report an exact endpoint-on-edge contact.
++        // That endpoint is already a site candidate. A second rounded crossing
++        // would create a microscopic shared span when separation is zero.
++        const auto on_edge = [](const S2Point& point,
++                                const s2shapeutil::ShapeEdge& edge) {
++          return s2pred::CompareEdgeDistance(point, edge.v0(), edge.v1(),
++                                             S1ChordAngle::Zero()) == 0;
++        };
++        if (on_edge(a.v0(), b) || on_edge(a.v1(), b) ||
++            on_edge(b.v0(), a) || on_edge(b.v1(), a)) {
++          return true;
++        }
+         if (!tracker_.AddSpace(&new_vertices, 1)) return false;
+         new_vertices.push_back(
+             S2::GetIntersection(a.v0(), a.v1(), b.v0(), b.v1()));
+         return true;
+       });
+@@ -707,6 +722,7 @@
+   if (new_vertices.empty()) return;
+ 
+   snapping_needed_ = true;
++  gometry_spherical_detail::require_indexed_growth<InputVertexId>(input_vertices_.size(), new_vertices.size());
+   if (!tracker_.AddSpaceExact(&input_vertices_, new_vertices.size())) return;
+   input_vertices_.insert(input_vertices_.end(),
+                          new_vertices.begin(), new_vertices.end());
+@@ -779,6 +795,7 @@
+       }
+     }
+     if (add_site) {
++      gometry_spherical_detail::require_indexed_growth<SiteId>(sites_.size(), 1);
+       if (!tracker_.TallyIndexedSite()) return;
+       site_index->Add(site, sites_.size());
+       if (!tracker_.AddSpace(&sites_, 1)) return;
+@@ -1063,6 +1080,7 @@
+                              const MutableS2ShapeIndex& input_edge_index,
+                              flat_hash_set<InputEdgeId>* edges_to_resnap) {
+   if (!sites_.empty()) ABSL_DCHECK_NE(new_site, sites_.back());
++  gometry_spherical_detail::require_indexed_growth<SiteId>(sites_.size(), 1);
+   if (!tracker_.AddSpace(&sites_, 1)) return;
+   SiteId new_site_id = sites_.size();
+   sites_.push_back(new_site);
+@@ -1429,6 +1447,7 @@
+ inline void S2Builder::AddSnappedEdge(
+     SiteId src, SiteId dst, InputEdgeIdSetId id, EdgeType edge_type,
+     vector<Edge>* edges, vector<InputEdgeIdSetId>* input_edge_ids) const {
++  gometry_spherical_detail::require_indexed_growth<EdgeId>(edges->size(), edge_type == EdgeType::UNDIRECTED ? 2 : 1);
+   edges->push_back(Edge(src, dst));
+   input_edge_ids->push_back(id);
+   if (edge_type == EdgeType::UNDIRECTED) {
+--- a/src/s2/s2builder_graph.cc
++++ b/src/s2/s2builder_graph.cc
+@@ -115,9 +115,9 @@
+ 
+ void Graph::VertexOutMap::Init(const Graph& g) {
+   edges_ = &g.edges();
+-  edge_begins_.reserve(g.num_vertices() + 1);
++  edge_begins_.reserve(g.vertices().size() + 1);
+   EdgeId e = 0;
+-  for (VertexId v = 0; v <= g.num_vertices(); ++v) {
++  for (size_t v = 0; v <= g.vertices().size(); ++v) {
+     while (e < g.num_edges() && g.edge(e).first < v) ++e;
+     edge_begins_.push_back(e);
+   }
+@@ -125,9 +125,9 @@
+ 
+ void Graph::VertexInMap::Init(const Graph& g) {
+   in_edge_ids_ = g.GetInEdgeIds();
+-  in_edge_begins_.reserve(g.num_vertices() + 1);
++  in_edge_begins_.reserve(g.vertices().size() + 1);
+   EdgeId e = 0;
+-  for (VertexId v = 0; v <= g.num_vertices(); ++v) {
++  for (size_t v = 0; v <= g.vertices().size(); ++v) {
+     while (e < g.num_edges() && g.edge(in_edge_ids_[e]).second < v) ++e;
+     in_edge_begins_.push_back(e);
+   }
+--- a/src/s2/sequence_lexicon.h
++++ b/src/s2/sequence_lexicon.h
+@@ -26,6 +26,7 @@
+ #include <limits>
+ #include <utility>
+ #include <vector>
++#include "s2/gometry_index_limits.h"
+ 
+ #include "s2/_fp_contract_off.h"  // IWYU pragma: keep
+ #include "s2/util/gtl/dense_hash_set.h"
+@@ -274,6 +275,8 @@
+   for (; begin != end; ++begin) {
+     values_.push_back(*begin);
+   }
++  gometry_spherical_detail::require_indexed_growth<uint32_t>(0, values_.size());
++  gometry_spherical_detail::require_indexed_growth<uint32_t>(begins_.size() - 1, 1);
+   begins_.push_back(values_.size());
+   uint32_t id = begins_.size() - 2;
+   auto result = id_set_.insert(id);
+--- a/src/s2/util/gtl/compact_array.h
++++ b/src/s2/util/gtl/compact_array.h
+@@ -49,7 +49,7 @@
+ #include <type_traits>
+ #include <utility>
+ 
+-#include "absl/base/internal/throw_delegate.h"
++#include "absl/base/throw_delegate.h"
+ #include "absl/base/macros.h"
+ #include "absl/base/optimization.h"
+ #include "absl/log/absl_check.h"
+@@ -246,7 +246,7 @@
+   iterator Insert(const_iterator p, const value_type& v) {
+     if (ABSL_PREDICT_FALSE(size() >= kMaxSize)) {
+       // NOLINTNEXTLINE(build/namespaces)
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");
+     }
+     iterator r = make_hole(p, 1);
+     *r = v;
+@@ -261,7 +261,7 @@
+   void insert(const_iterator p, size_type n, const value_type& v) {
+     if (ABSL_PREDICT_FALSE(n > kMaxSize - size())) {
+       // NOLINTNEXTLINE(build/namespaces)
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");
+     }
+     value_insert(p, n, v);
+   }
+@@ -322,7 +322,7 @@
+   reference at(size_type n) {
+     if (ABSL_PREDICT_FALSE(n >= size_)) {
+       // NOLINTNEXTLINE(build/namespaces)
+-      absl::base_internal::ThrowStdOutOfRange("compact_array_base::at");
++      absl::ThrowStdOutOfRange("compact_array_base::at");
+     }
+     return Array()[n];
+   }
+@@ -330,7 +330,7 @@
+   const_reference at(size_type n) const {
+     if (ABSL_PREDICT_FALSE(n >= size_)) {
+       // NOLINTNEXTLINE(build/namespaces)
+-      absl::base_internal::ThrowStdOutOfRange("compact_array_base::at");
++      absl::ThrowStdOutOfRange("compact_array_base::at");
+     }
+     return ConstArray()[n];
+   }
+@@ -478,7 +478,7 @@
+   void value_insert(const_iterator p, size_type n, const value_type& v) {
+     if (ABSL_PREDICT_FALSE(n > kMaxSize - size())) {
+       // NOLINTNEXTLINE(build/namespaces)
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");
+     }
+     iterator hole = make_hole(p, n);
+     std::fill(hole, hole + n, v);
+@@ -499,7 +499,7 @@
+     size_type n = std::distance(first, last);
+     if (ABSL_PREDICT_FALSE(n > kMaxSize - size())) {
+       // NOLINTNEXTLINE(build/namespaces)
+-      absl::base_internal::ThrowStdLengthError("compact_array size exceeded");
++      absl::ThrowStdLengthError("compact_array size exceeded");
+     }
+     std::copy(first, last, make_hole(p, n));
+   }
+diff --git a/src/s2/util/math/exactfloat/bignum.cc b/src/s2/util/math/exactfloat/bignum.cc
+--- a/src/s2/util/math/exactfloat/bignum.cc
++++ b/src/s2/util/math/exactfloat/bignum.cc
+@@ -112,3 +112,3 @@
+   // Consume optional +/- at the front.
+-  auto begin = s.cbegin();
++  const char* begin = s.data();  // std::from_chars needs pointers, not iterators
+   if ((*begin == '+' || *begin == '-')) {
+@@ -119,6 +119,6 @@
+-  const auto end = s.cend();
++  const char* end = s.data() + s.size();
+   while (begin < end) {
+-    size_t chunk_len = std::min(static_cast<size_t>(std::distance(begin, end)),
+-                                kMaxChunkDigits);
++    size_t chunk_len =
++        std::min(static_cast<size_t>(end - begin), kMaxChunkDigits);
+     Bigit chunk = 0;
+     auto result = std::from_chars(begin, begin + chunk_len, chunk);

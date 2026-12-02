@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain, islice
@@ -24,14 +24,12 @@ from typing import (
 import numpy as np
 
 from gometry._lib import (
-    CRS,
     CRSError,
-    CRSMismatchError,
     Geometry,
     GeometryArray,
     GeometryError,
     InvalidGeometryError,
-    Point,
+    Space,
     Tile,
     _FeaturePropertyRows,
     _mvt_decode_local,
@@ -40,18 +38,15 @@ from gometry._lib import (
     _mvt_prepare_grid,
     _mvt_validate_inputs,
     _mvt_validate_layer,
-    _MVTSpatialIndex,
+    _MVTCoverageSource,
+    _MVTOriginalSource,
     box,
-    coverage_is_valid,
-    equals_identical,
 )
 from gometry._types import (
     Buffer,
-    CrsInput,
     Features,
     FloatScalar,
     ScalarFloatArray,
-    _EpochInput,
 )
 
 _MVTScalar: TypeAlias = str | bool | int | float | None
@@ -72,26 +67,12 @@ class _PrepareOptions(_TileOptions, total=False):
     drop_zm: bool
 
 
-def _crs_mismatch_error(
-    message: str,
-    *,
-    field: Literal['crs', 'epoch'],
-    left: str | float | None,
-    right: str | float | None,
-) -> CRSMismatchError:
-    error = CRSMismatchError(message)
-    error.field = field
-    error.left = left
-    error.right = right
-    return error
-
-
 def _extent(value: SupportsIndex) -> int:
     if isinstance(value, (bool, np.bool_)):
         raise TypeError('extent must be a positive uint32')
     result = index(value)
     if not 0 < result <= (1 << 32) - 1:
-        raise GeometryError('extent must be a positive uint32')
+        raise ValueError('extent must be a positive uint32')
     return result
 
 
@@ -100,7 +81,7 @@ def _buffer(value: SupportsIndex) -> int:
         raise TypeError('buffer must be a nonnegative integer')
     result = index(value)
     if result < 0:
-        raise GeometryError('buffer must be a nonnegative integer')
+        raise ValueError('buffer must be a nonnegative integer')
     return result
 
 
@@ -120,18 +101,16 @@ def _outward(value: Fraction, *, upper: bool) -> float:
 class TileBounds:
     """A tile rectangle and the coordinate frame in which it is expressed."""
 
-    __slots__ = ('_bounds', '_crs', '_epoch')
+    __slots__ = ('_bounds', '_space')
 
     _bounds: tuple[float, float, float, float]
-    _crs: CRS | None
-    _epoch: float | None
+    _space: Space
 
     def __init__(
         self,
         bounds: Iterable[float],
         *,
-        crs: CrsInput | None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> None:
         """Define a rectangular tile coordinate frame.
 
@@ -140,18 +119,23 @@ class TileBounds:
         bounds : iterable of float
             The ``(minx, miny, maxx, maxy)`` rectangle, with positive width
             and height.
-        crs : CrsInput or None
-            Coordinate reference system of the bounds, or ``None`` for an
-            unreferenced frame.
-        epoch : float or None, default None
-            Coordinate epoch associated with the frame.
+        space : Space or None, default None
+            Complete planar interpretation of the bounds. Omission means an
+            unreferenced plane. A geographic CRS is valid with the planar
+            model; chart and spherical models are not affine tile frames.
+
+        Returns
+        -------
+        TileBounds
+            The immutable tile rectangle and its coordinate frame.
 
         Raises
         ------
-        CRSError
-            If the coordinate reference system or epoch is invalid.
+        TypeError
+            If ``space`` is not a Space.
         GeometryError
-            If the bounds cannot define a valid rectangle.
+            If the Space is not Planar or the bounds do not define a rectangle
+            with positive width and height.
         """
         bounds = tuple(islice(bounds, 5))
         if len(bounds) != 4:
@@ -162,25 +146,35 @@ class TileBounds:
         minx, miny, maxx, maxy = rectangle_bounds
         if minx >= maxx or miny >= maxy:
             raise GeometryError('tile bounds must have positive width and height')
-        frame = Point(0, 0, crs=crs, epoch=epoch)
+        space = Space() if space is None else space
+        if not isinstance(space, Space):
+            raise TypeError('space must be a Space')
+        if space.model != 'planar':
+            raise GeometryError('tile frames require a planar Space')
         object.__setattr__(self, '_bounds', (minx, miny, maxx, maxy))
-        object.__setattr__(self, '_crs', frame.crs)
-        object.__setattr__(self, '_epoch', frame.epoch)
+        object.__setattr__(self, '_space', space)
 
     @property
     def bounds(self) -> tuple[float, float, float, float]:
-        """The frame rectangle as ``(minx, miny, maxx, maxy)``."""
+        """The frame rectangle.
+
+        Returns
+        -------
+        tuple of float
+            Bounds as ``(minx, miny, maxx, maxy)``.
+        """
         return self._bounds
 
     @property
-    def crs(self) -> CRS | None:
-        """The coordinate reference system, or ``None`` if unreferenced."""
-        return self._crs
+    def space(self) -> Space:
+        """The complete planar coordinate interpretation.
 
-    @property
-    def epoch(self) -> float | None:
-        """The coordinate epoch, or ``None`` if unset."""
-        return self._epoch
+        Returns
+        -------
+        Space
+            The frame's CRS, model and coordinate epoch.
+        """
+        return self._space
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError('TileBounds is immutable')
@@ -198,17 +192,15 @@ class TileBounds:
         self,
         *,
         bounds: Iterable[float] | EllipsisType = ...,
-        crs: CrsInput | EllipsisType | None = ...,
-        epoch: _EpochInput | EllipsisType | None = ...,
+        space: Space | EllipsisType | None = ...,
     ) -> TileBounds:
         return TileBounds(
             self.bounds if bounds is ... else bounds,
-            crs=self.crs if crs is ... else crs,
-            epoch=self.epoch if epoch is ... else epoch,
+            space=self.space if space is ... else space,
         )
 
     def __repr__(self) -> str:
-        return f'TileBounds({self.bounds!r}, crs={self.crs!r}, epoch={self.epoch!r})'
+        return f'TileBounds({self.bounds!r}, space={self.space!r})'
 
 
 class MVTLayer:
@@ -230,18 +222,10 @@ class MVTLayer:
         extent : int, default 4096
             Positive integer width and height of the tile grid.
 
-        Raises
-        ------
-        TypeError
-            If ``features`` is not a ``Features`` instance or ``extent`` is not
-            an integer.
-        GeometryError
-            If ``extent`` is non-positive or feature coordinates/properties are
-            invalid for MVT encoding.
-        GeometryTypeError
-            If ``features`` contains a ``GeometryCollection``.
-        CRSError
-            If local layer geometries carry CRS or coordinate-epoch metadata.
+        Returns
+        -------
+        MVTLayer
+            The immutable local layer.
         """
         if not isinstance(features, Features):
             raise TypeError('MVTLayer requires Features')
@@ -264,17 +248,35 @@ class MVTLayer:
 
     @property
     def features(self) -> _MVTFeatures:
-        """The layer's local geometry, sparse properties, and optional IDs."""
+        """The layer's feature snapshot.
+
+        Returns
+        -------
+        Features
+            Local geometry, sparse properties and optional IDs.
+        """
         return self._features
 
     @property
     def extent(self) -> int:
-        """Integer width and height of the tile grid."""
+        """The tile-grid extent.
+
+        Returns
+        -------
+        int
+            Integer width and height of the grid.
+        """
         return self._extent
 
     @property
     def version(self) -> int:
-        """The MVT wire version number (always ``2``)."""
+        """The MVT wire version.
+
+        Returns
+        -------
+        int
+            The version number, always 2.
+        """
         return 2
 
     @overload
@@ -282,8 +284,9 @@ class MVTLayer:
         self,
         *,
         tile: Tile,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        target_space: Space | None = None,
+        tolerance: float | None = None,
+        unit: Literal['meters'] | None = None,
     ) -> _MVTFeatures: ...
 
     @overload
@@ -291,8 +294,9 @@ class MVTLayer:
         self,
         *,
         frame: TileBounds,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        target_space: Space | None = None,
+        tolerance: float | None = None,
+        unit: Literal['meters'] | None = None,
     ) -> _MVTFeatures: ...
 
     def to_features(
@@ -300,8 +304,9 @@ class MVTLayer:
         *,
         tile: Tile | None = None,
         frame: TileBounds | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        target_space: Space | None = None,
+        tolerance: float | None = None,
+        unit: Literal['meters'] | None = None,
     ) -> _MVTFeatures:
         """Locate local coordinates in an XYZ tile or custom frame.
 
@@ -311,11 +316,18 @@ class MVTLayer:
             XYZ address in Web Mercator. Supply exactly one of ``tile`` and
             ``frame``.
         frame : TileBounds
-            Custom rectangle and coordinate reference system.
-        crs : CrsInput or None, default None
-            Optional output coordinate reference system.
-        epoch : float or None, default None
-            Optional output coordinate epoch.
+            Custom rectangle and complete planar Space.
+        target_space : Space or None, default None
+            Additional shape conversion after affine placement in the tile or
+            frame Space. Omission retains that Space. An explicit target owns
+            its complete CRS, model and epoch; ``epoch=None`` clears the
+            placement epoch.
+        tolerance : float or None, default None
+            Positional objective for shape conversion, in the target Space's
+            natural units unless ``unit='meters'``.
+        unit : {'meters'} or None, default None
+            Unit for the conversion objective, with the ordinary ``to_space``
+            meaning. Omitted target means the unchanged placement Space.
 
         Returns
         -------
@@ -335,30 +347,24 @@ class MVTLayer:
             raise TypeError('tile must be a Tile')
         if frame is not None and not isinstance(frame, TileBounds):
             raise TypeError('frame must be a TileBounds')
+        if target_space is not None and not isinstance(target_space, Space):
+            raise TypeError('target_space must be a Space')
         address = None if tile is None else (tile.zoom, tile.x, tile.y)
         bounds = None if frame is None else frame.bounds
         geometries = _mvt_locate_grid(
             self.features.geometries, bounds, address, self.extent
         )
-        source_crs: CRS | None
-        if tile is not None:
-            source_crs = CRS(3857)
-            source_epoch = None
-        else:
-            assert frame is not None
-            source_crs = frame.crs
-            source_epoch = frame.epoch
-        if source_crs is not None:
-            geometries = geometries.with_crs(source_crs)
-        if source_epoch is not None:
-            geometries = geometries.with_epoch(source_epoch)
-        if crs is not None or epoch is not None:
-            if source_crs is None:
-                raise CRSError(
-                    'a CRS-free tile frame cannot be reprojected or assigned an epoch'
-                )
-            geometries = geometries.to_crs(
-                source_crs if crs is None else crs, epoch=epoch
+        source_space = (
+            Space(crs=3857, model='planar')
+            if tile is not None
+            else cast('TileBounds', frame).space
+        )
+        geometries = geometries.with_space(source_space)
+        if target_space is not None or tolerance is not None or unit is not None:
+            geometries = geometries.to_space(
+                source_space if target_space is None else target_space,
+                tolerance=tolerance,
+                unit=unit,
             )
         return self.features.with_geometries(geometries)
 
@@ -408,7 +414,7 @@ def mvt_query_regions(
     extent: SupportsIndex = 4096,
     buffer: SupportsIndex = 64,
 ) -> tuple[TileBounds, ...]:
-    """Return conservative source-frame rectangles for clipped tile preparation.
+    """Return conservative preparation-Space rectangles for clipped tiles.
 
     Parameters
     ----------
@@ -424,16 +430,9 @@ def mvt_query_regions(
     Returns
     -------
     tuple of TileBounds
-        Conservative query rectangles. XYZ rectangles are in EPSG:3857 and
-        may be split at the world seam.
-
-    Raises
-    ------
-    TypeError
-        If neither or both of ``tile`` and ``frame`` are supplied, or an
-        argument has the wrong type.
-    GeometryError
-        If ``extent`` is not positive or ``buffer`` is negative.
+        Conservative query rectangles in the custom frame's Space, or planar
+        EPSG:3857 for XYZ tiles. XYZ rectangles may be split at the world seam.
+        These are not inverse-projected windows in an arbitrary dataset Space.
     """
     if (tile is None) == (frame is None):
         raise TypeError('choose exactly one tile or frame')
@@ -447,8 +446,7 @@ def mvt_query_regions(
         return (
             TileBounds(
                 _frame_query_bounds(frame, extent, buffer),
-                crs=frame.crs,
-                epoch=frame.epoch,
+                space=frame.space,
             ),
         )
 
@@ -456,7 +454,8 @@ def mvt_query_regions(
     regions = _tile_block_regions(
         tile.zoom, tile.x, tile.x, tile.y, tile.y, extent, buffer
     )
-    return tuple(TileBounds(bounds, crs=3857) for bounds in sorted(regions))
+    space = Space(crs=3857, model='planar')
+    return tuple(TileBounds(bounds, space=space) for bounds in sorted(regions))
 
 
 def _frame_query_bounds(
@@ -518,14 +517,14 @@ def _policy(
     ):
         raise TypeError('clip and drop_zm must be boolean')
     if method not in ('vw', 'dp'):
-        raise GeometryError("method must be 'vw' or 'dp'")
+        raise ValueError("method must be 'vw' or 'dp'")
     if on_collapse not in ('omit', 'raise'):
-        raise GeometryError("on_collapse must be 'omit' or 'raise'")
+        raise ValueError("on_collapse must be 'omit' or 'raise'")
     if isinstance(tolerance, np.ndarray) and tolerance.ndim != 0:
         raise TypeError('tolerance must be a scalar')
     tolerance = float(cast('Any', tolerance))
     if not math.isfinite(tolerance) or tolerance < 0:
-        raise GeometryError('tolerance must be finite and nonnegative')
+        raise ValueError('tolerance must be finite and nonnegative')
     return _Policy(
         extent, buffer, tolerance, method, bool(clip), on_collapse, bool(drop_zm)
     )
@@ -536,107 +535,42 @@ def _validate_features(
     *,
     drop_zm: bool,
     coverage: bool,
+    row_offset: int = 0,
 ) -> None:
     _mvt_validate_inputs(
-        features.geometries, features._properties, features.ids, len(features)
+        features.geometries,
+        features._properties,
+        features.ids,
+        len(features),
+        row_offset,
     )
     geometries = features.geometries
     active = ~(geometries.is_missing | geometries.is_empty)
-    invalid = np.flatnonzero(~geometries.is_valid & active)
-    if invalid.size:
-        raise InvalidGeometryError(f'feature {int(invalid[0])} is invalid')
-    if not drop_zm and ((geometries.has_z | geometries.has_m) & active).any():
-        raise InvalidGeometryError('tile preparation requires explicit Z/M removal')
-    if coverage and not coverage_is_valid(geometries):
-        raise InvalidGeometryError('source is not a valid polygonal coverage')
-
-
-def _project_features(
-    features: Features,
-    geometries: GeometryArray[Geometry | None],
-    destination: CRS | None,
-    destination_epoch: float | None,
-    *,
-    drop_zm: bool,
-) -> Features:
-    if geometries.crs != destination or geometries.epoch != destination_epoch:
-        if geometries.crs is None or destination is None:
-            raise _crs_mismatch_error(
-                'tile frame and geometry must have compatible CRS metadata',
-                field='crs',
-                left=None if geometries.crs is None else str(geometries.crs),
-                right=None if destination is None else str(destination),
-            )
-        geometries = geometries.to_crs(destination, epoch=destination_epoch)
-        if geometries.epoch != destination_epoch:
-            raise _crs_mismatch_error(
-                'tile frame and geometry must have compatible epochs',
-                field='epoch',
-                left=geometries.epoch,
-                right=destination_epoch,
-            )
-        active = ~(geometries.is_missing | geometries.is_empty)
+    if not coverage:
         invalid = np.flatnonzero(~geometries.is_valid & active)
         if invalid.size:
             raise InvalidGeometryError(
-                f'feature {int(invalid[0])} is invalid after reprojection'
+                f'feature {row_offset + int(invalid[0])} is invalid'
             )
-    if drop_zm:
-        geometries = geometries.force_2d()
-    return features.with_geometries(geometries)
+    if not drop_zm and ((geometries.has_z | geometries.has_m) & active).any():
+        raise InvalidGeometryError('tile preparation requires explicit Z/M removal')
 
 
-def _admit_features(
+def _capture_source_batch(
     features: Features,
-    destination: CRS | None,
-    destination_epoch: float | None,
+    target: Space,
     *,
     drop_zm: bool,
-    coverage: bool,
-    xyz: bool,
-) -> Features:
-    _validate_features(features, drop_zm=drop_zm, coverage=coverage)
-    geometries = features.geometries
-    if xyz and geometries.crs is not None and geometries.crs.is_geographic:
-        geometries = geometries.split_antimeridian()
-    return _project_features(
-        features, geometries, destination, destination_epoch, drop_zm=drop_zm
-    )
+    row_offset: int = 0,
+) -> _MVTOriginalSource:
+    _validate_features(features, drop_zm=drop_zm, coverage=False, row_offset=row_offset)
+    return _MVTOriginalSource(features.geometries, target, row_offset)
 
 
-def _admit_source_batch(
-    features: Features,
-    destination: CRS | None,
-    destination_epoch: float | None,
-    *,
-    drop_zm: bool,
-    coverage: bool,
-) -> tuple[Features, Features]:
-    _validate_features(features, drop_zm=drop_zm, coverage=coverage)
-    geometries = features.geometries
-    literal = _project_features(
-        features, geometries, destination, destination_epoch, drop_zm=drop_zm
-    )
-    if (
-        destination != CRS(3857)
-        or geometries.crs is None
-        or not geometries.crs.is_geographic
-    ):
-        return literal, literal
-    split = geometries.split_antimeridian()
-    if np.all(equals_identical(geometries, split) | geometries.is_missing):
-        return literal, literal
-    xyz = _project_features(
-        features, split, destination, destination_epoch, drop_zm=drop_zm
-    )
-    return literal, xyz
-
-
-def _concatenate_features(
-    parts: list[Features], *, crs: CRS | None, epoch: float | None
-) -> Features:
+def _concatenate_features(parts: list[Features]) -> Features:
+    """Join already-local prepared batches with aligned attributes and IDs."""
     if not parts:
-        return Features(GeometryArray([], crs=crs, epoch=epoch))
+        return Features(GeometryArray([]))
     if len(parts) == 1:
         return parts[0]
     geometries = parts[0].geometries.concat(*(part.geometries for part in parts[1:]))
@@ -657,15 +591,17 @@ def _compact_features(features: Features) -> Features:
 
 @dataclass(frozen=True, slots=True)
 class _SourceData:
-    features: Features
-    index: _MVTSpatialIndex
-    xyz_features: Features
-    xyz_index: _MVTSpatialIndex
-    coverage: bool
+    sources: tuple[_MVTOriginalSource, ...] | _MVTCoverageSource
+    properties: _FeaturePropertyRows
+    ids: Sequence[int | None]
+    id_column: str | None
+    arrow_schema: Any
+    geometry_column: str | None
+    target_space: Space
 
 
 class MVTSource:
-    """A projected immutable feature source with reusable spatial selection."""
+    """An immutable original feature source with reusable spatial selection."""
 
     __slots__ = ('_data', '_policy')
 
@@ -676,8 +612,7 @@ class MVTSource:
         self,
         features: Features | Iterable[Features],
         *,
-        crs: CrsInput | None = 3857,
-        epoch: _EpochInput | None = None,
+        target_space: Space | None = None,
         coverage: bool = False,
         **options: Unpack[_PrepareOptions],
     ) -> None:
@@ -687,11 +622,10 @@ class MVTSource:
         ----------
         features : Features or iterable of Features
             Input features or batches. Batches are consumed once.
-        crs : CrsInput or None, default 3857
-            Coordinate reference system of the indexed source. XYZ tiles
-            require EPSG:3857 without an epoch.
-        epoch : float or None, default None
-            Coordinate epoch of the indexed source.
+        target_space : Space or None, default None
+            Complete planar preparation Space. Omission means planar
+            EPSG:3857 without an epoch, as required by XYZ tiles. Source
+            geometries retain their original Spaces until actual conversion.
         coverage : bool, default False
             Treat the source as a polygonal coverage and validate it jointly.
         **options
@@ -703,68 +637,86 @@ class MVTSource:
         Returns
         -------
         MVTSource
-            The projected snapshot and reusable spatial index.
+            The original snapshot and reusable source index.
 
         Raises
         ------
         CRSError
-            If input geometries cannot be transformed into the source frame.
+            If source and target CRS metadata do not admit the requested
+            coordinate operation.
         GeometryError
             If an input geometry or declared coverage is invalid.
         """
         if not isinstance(coverage, (bool, np.bool_)):
             raise TypeError('coverage must be boolean')
         policy = _policy(**options)
-        frame = Point(0, 0, crs=crs, epoch=epoch)
-        if isinstance(features, Features):
-            admitted, xyz_admitted = _admit_source_batch(
-                features,
-                frame.crs,
-                frame.epoch,
-                drop_zm=policy.drop_zm,
-                coverage=bool(coverage),
-            )
-        else:
-            parts = []
-            xyz_parts = []
-            has_distinct_xyz = False
-            for batch in features:
-                if not isinstance(batch, Features):
-                    raise TypeError('source batches must contain Features')
-                part, xyz_part = _admit_source_batch(
+        target_space = (
+            Space(crs=3857, model='planar') if target_space is None else target_space
+        )
+        if not isinstance(target_space, Space):
+            raise TypeError('target_space must be a Space')
+        if target_space.model != 'planar':
+            raise ValueError('tile preparation requires a planar target Space')
+        parts: list[Features] = []
+        sources: list[_MVTOriginalSource] = []
+        row_offset = 0
+        for batch in (features,) if isinstance(features, Features) else features:
+            if not isinstance(batch, Features):
+                raise TypeError('source batches must contain Features')
+            if coverage:
+                _validate_features(
                     batch,
-                    frame.crs,
-                    frame.epoch,
                     drop_zm=policy.drop_zm,
-                    coverage=False,
+                    coverage=True,
+                    row_offset=row_offset,
                 )
-                parts.append(part)
-                xyz_parts.append(xyz_part)
-                has_distinct_xyz |= xyz_part is not part
-            admitted = _concatenate_features(parts, crs=frame.crs, epoch=frame.epoch)
-            xyz_admitted = (
-                _concatenate_features(xyz_parts, crs=frame.crs, epoch=frame.epoch)
-                if has_distinct_xyz
-                else admitted
-            )
-        if coverage and (
-            not coverage_is_valid(admitted.geometries)
-            or (
-                xyz_admitted is not admitted
-                and not coverage_is_valid(xyz_admitted.geometries)
-            )
-        ):
-            raise InvalidGeometryError('source is not a valid polygonal coverage')
-        spatial = _MVTSpatialIndex(admitted.geometries, frame.crs == CRS(3857))
-        xyz_spatial = (
-            spatial
-            if xyz_admitted is admitted
-            else _MVTSpatialIndex(xyz_admitted.geometries, True)
+            else:
+                sources.append(
+                    _capture_source_batch(
+                        batch,
+                        target_space,
+                        drop_zm=policy.drop_zm,
+                        row_offset=row_offset,
+                    )
+                )
+            parts.append(batch)
+            row_offset += len(batch)
+        properties = (
+            parts[0]._properties
+            if len(parts) == 1
+            else _FeaturePropertyRows.concatenate([part._properties for part in parts])
+        )
+        ids = cast(
+            'Sequence[int | None]',
+            (
+                parts[0].ids
+                if len(parts) == 1
+                else tuple(chain.from_iterable(part.ids for part in parts))
+            ),
+        )
+        id_column = (
+            parts[0]._id_column
+            if len(parts) == 1
+            else 'id'
+            if any(part._id_column is not None for part in parts)
+            else None
         )
         object.__setattr__(
             self,
             '_data',
-            _SourceData(admitted, spatial, xyz_admitted, xyz_spatial, bool(coverage)),
+            _SourceData(
+                _MVTCoverageSource(
+                    tuple(part.geometries for part in parts), target_space
+                )
+                if coverage
+                else tuple(sources),
+                properties,
+                ids,
+                id_column,
+                parts[0]._arrow_schema if len(parts) == 1 else None,
+                parts[0]._geometry_column if len(parts) == 1 else None,
+                target_space,
+            ),
         )
         object.__setattr__(self, '_policy', policy)
 
@@ -781,13 +733,6 @@ class MVTSource:
         -------
         MVTSource
             A source sharing the indexed snapshot with the new tile policy.
-
-        Raises
-        ------
-        TypeError
-            If an unsupported option name or wrong option type is supplied.
-        GeometryError
-            If an option value is out of range or unknown.
         """
         allowed = {'extent', 'buffer', 'tolerance', 'method', 'clip', 'on_collapse'}
         if unsupported := options.keys() - allowed:
@@ -868,21 +813,12 @@ def mvt_prepare(
     MVTLayer
         Prepared local integer geometry and aligned properties and IDs.
 
-    Raises
-    ------
-    TypeError
-        If neither or both of ``tile`` and ``frame`` are supplied, or an
-        argument has the wrong type.
-    GeometryError
-        If preparation options are invalid or a geometry collapses under
-        ``on_collapse='raise'``.
-    GeometryTypeError
-        If an input row is a ``GeometryCollection``.
-    CRSMismatchError
-        If feature CRS or epoch metadata disagrees with ``frame`` or an
-        ``MVTSource``.
-    CRSError
-        If reprojection to ``EPSG:3857`` or the target frame fails.
+    Notes
+    -----
+    Coordinate conversion uses the original geometry's Space and a positional
+    objective of 0.1 continuous grid units for this tile, before integer rounding
+    and optional simplification. ``drop_zm=True`` permits Z/M loss in the tile;
+    physical source Z still participates in coordinate conversion.
     """
     if (tile is None) == (frame is None):
         raise TypeError('choose exactly one tile or frame')
@@ -890,90 +826,72 @@ def mvt_prepare(
         raise TypeError('tile must be a Tile')
     if frame is not None and not isinstance(frame, TileBounds):
         raise TypeError('frame must be a TileBounds')
+    target = (
+        Space(crs=3857, model='planar')
+        if tile is not None
+        else cast('TileBounds', frame).space
+    )
     if not isinstance(features, (Features, MVTSource)):
         policy = _policy(**options)
         parts = []
+        row_offset = 0
         for batch in features:
             if not isinstance(batch, Features):
                 raise TypeError('feature batches must contain Features')
-            prepared_batch = (
-                mvt_prepare(batch, tile=tile, **options)
-                if tile is not None
-                else mvt_prepare(batch, frame=cast('TileBounds', frame), **options)
+            prepared_batch = _prepare_layer(
+                batch, tile, frame, target, row_offset, **options
             ).features
             if len(prepared_batch):
                 parts.append(_compact_features(prepared_batch))
-        return MVTLayer._from_decoded(
-            _concatenate_features(parts, crs=None, epoch=None), policy.extent
-        )
+            row_offset += len(batch)
+        return MVTLayer._from_decoded(_concatenate_features(parts), policy.extent)
+    return _prepare_layer(features, tile, frame, target, 0, **options)
+
+
+def _prepare_layer(
+    features: Features | MVTSource,
+    tile: Tile | None,
+    frame: TileBounds | None,
+    target: Space,
+    row_offset: int,
+    **options: Unpack[_TileOptions],
+) -> MVTLayer:
+    """Prepare one batch, retaining global diagnostics and local row selectors."""
     if isinstance(features, MVTSource):
         if options:
             raise TypeError('an MVTSource owns its preparation settings')
         source = features
         policy = source._policy
-        rows = source._data.xyz_features if tile is not None else source._data.features
-        destination = CRS(3857) if tile is not None else cast('TileBounds', frame).crs
-        destination_epoch = (
-            None if tile is not None else cast('TileBounds', frame).epoch
-        )
-        if rows.geometries.crs != destination:
-            raise _crs_mismatch_error(
-                'source and tile frame must have matching CRS',
-                field='crs',
-                left=None if rows.geometries.crs is None else str(rows.geometries.crs),
-                right=None if destination is None else str(destination),
-            )
-        if rows.geometries.epoch != destination_epoch:
-            raise _crs_mismatch_error(
-                'source and tile frame must have matching epoch',
-                field='epoch',
-                left=rows.geometries.epoch,
-                right=destination_epoch,
-            )
-        if policy.clip:
-            regions = (
-                _tile_block_regions(
-                    tile.zoom,
-                    tile.x,
-                    tile.x,
-                    tile.y,
-                    tile.y,
-                    policy.extent,
-                    policy.buffer,
-                )
-                if tile is not None
-                else [
-                    _frame_query_bounds(
-                        cast('TileBounds', frame), policy.extent, policy.buffer
-                    )
-                ]
-            )
-            spatial = source._data.xyz_index if tile is not None else source._data.index
-            selected = spatial.candidates(regions, tile is not None)
-            rows = rows[selected]
+        data = source._data
+        data.target_space._validate_compatible(target, 'mvt_prepare')
+        native_sources = data.sources
+        properties = data.properties
+        ids = data.ids
+        id_column = data.id_column
+        arrow_schema = data.arrow_schema
+        geometry_column = data.geometry_column
     else:
-        source = None
         policy = _policy(**options)
-        destination = CRS(3857) if tile is not None else cast('TileBounds', frame).crs
-        destination_epoch = (
-            None if tile is not None else cast('TileBounds', frame).epoch
+        native_sources = (
+            _capture_source_batch(
+                features,
+                target,
+                drop_zm=policy.drop_zm,
+                row_offset=row_offset,
+            ),
         )
-        rows = _admit_features(
-            features,
-            destination,
-            destination_epoch,
-            drop_zm=policy.drop_zm,
-            coverage=False,
-            xyz=tile is not None,
-        )
-    geometries = rows.geometries
+        properties = features._properties
+        ids = cast('Sequence[int | None]', features.ids)
+        id_column = features._id_column
+        arrow_schema = features._arrow_schema
+        geometry_column = features._geometry_column
     tile_address = None if tile is None else (tile.zoom, tile.x, tile.y)
     bounds = None if frame is None else frame.bounds
     encoded_buffer = policy.buffer.to_bytes(
         (policy.buffer.bit_length() + 7) // 8, 'little'
     )
     prepared, selected = _mvt_prepare_grid(
-        geometries,
+        native_sources,
         bounds,
         tile_address,
         policy.extent,
@@ -982,9 +900,17 @@ def mvt_prepare(
         policy.on_collapse == 'raise',
         policy.tolerance,
         policy.method == 'dp',
-        source is not None and source._data.coverage,
+        row_offset,
     )
-    selected_features = rows[selected].with_geometries(prepared)
+    selected_rows = tuple(selected)
+    selected_features = Features._from_property_rows(
+        prepared,
+        properties._take(selected_rows),
+        tuple(ids[row] for row in selected_rows),
+        id_column,
+        arrow_schema,
+        geometry_column,
+    )
     return MVTLayer._from_decoded(selected_features, policy.extent)
 
 
@@ -994,6 +920,7 @@ def from_mvt(
     *,
     layer: str,
     properties: Iterable[str] | None = None,
+    target_space: None = None,
 ) -> MVTLayer: ...
 
 
@@ -1003,6 +930,7 @@ def from_mvt(
     *,
     layers: Iterable[str] | None = None,
     properties: Iterable[str] | None = None,
+    target_space: None = None,
 ) -> dict[str, MVTLayer]: ...
 
 
@@ -1013,8 +941,9 @@ def from_mvt(
     layer: str,
     tile: Tile,
     properties: Iterable[str] | None = None,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    target_space: Space | None = None,
+    tolerance: float | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> _MVTFeatures: ...
 
 
@@ -1025,8 +954,9 @@ def from_mvt(
     layer: str,
     frame: TileBounds,
     properties: Iterable[str] | None = None,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    target_space: Space | None = None,
+    tolerance: float | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> _MVTFeatures: ...
 
 
@@ -1037,8 +967,9 @@ def from_mvt(
     tile: Tile,
     layers: Iterable[str] | None = None,
     properties: Iterable[str] | None = None,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    target_space: Space | None = None,
+    tolerance: float | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> dict[str, _MVTFeatures]: ...
 
 
@@ -1049,8 +980,9 @@ def from_mvt(
     frame: TileBounds,
     layers: Iterable[str] | None = None,
     properties: Iterable[str] | None = None,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    target_space: Space | None = None,
+    tolerance: float | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> dict[str, _MVTFeatures]: ...
 
 
@@ -1062,8 +994,9 @@ def from_mvt(
     properties: Iterable[str] | None = None,
     tile: Tile | None = None,
     frame: TileBounds | None = None,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    target_space: Space | None = None,
+    tolerance: float | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> MVTLayer | dict[str, MVTLayer] | _MVTFeatures | dict[str, _MVTFeatures]:
     """Decode raw MVT bytes into local or located feature layers.
 
@@ -1082,10 +1015,17 @@ def from_mvt(
         Locate geometries in an XYZ tile. Mutually exclusive with ``frame``.
     frame : TileBounds or None
         Locate geometries in a custom frame.
-    crs : CrsInput or None
-        Optional output coordinate reference system for located geometries.
-    epoch : float or None
-        Optional output coordinate epoch for located geometries.
+    target_space : Space or None, default None
+        Additional actual shape conversion after locating the grid in its
+        planar tile/frame Space. Omission retains the placement Space; an
+        explicit target supplies its complete model and epoch, including
+        clearing the placement epoch with ``epoch=None``. Requires a tile
+        or frame.
+    tolerance : float or None
+        Positional objective for located shape conversion, with the ordinary
+        ``to_space`` meaning rather than tile-grid simplification units.
+    unit : {'meters'} or None
+        Unit for that objective. Omitted target retains the placement Space.
 
     Returns
     -------
@@ -1106,8 +1046,18 @@ def from_mvt(
         raise TypeError('layer and layers are mutually exclusive')
     if tile is not None and frame is not None:
         raise TypeError('tile and frame are mutually exclusive')
-    if tile is None and frame is None and (crs is not None or epoch is not None):
-        raise TypeError('crs and epoch require a tile or frame')
+    if (
+        tile is None
+        and frame is None
+        and (target_space is not None or tolerance is not None or unit is not None)
+    ):
+        raise TypeError('conversion options require a tile or frame')
+    if target_space is not None and not isinstance(target_space, Space):
+        raise TypeError('target_space must be a Space')
+    if tile is not None and not isinstance(tile, Tile):
+        raise TypeError('tile must be a Tile')
+    if frame is not None and not isinstance(frame, TileBounds):
+        raise TypeError('frame must be a TileBounds')
     if layer is not None and not isinstance(layer, str):
         raise TypeError('layer must be a string')
     selected = [layer] if layer is not None else _names(layers, 'layers')
@@ -1120,13 +1070,18 @@ def from_mvt(
     if tile is not None or frame is not None:
         located = (
             {
-                name: value.to_features(tile=tile, crs=crs, epoch=epoch)
+                name: value.to_features(
+                    tile=tile, target_space=target_space, tolerance=tolerance, unit=unit
+                )
                 for name, value in result.items()
             }
             if tile is not None
             else {
                 name: value.to_features(
-                    frame=cast('TileBounds', frame), crs=crs, epoch=epoch
+                    frame=cast('TileBounds', frame),
+                    target_space=target_space,
+                    tolerance=tolerance,
+                    unit=unit,
                 )
                 for name, value in result.items()
             }
@@ -1226,20 +1181,6 @@ def to_mvt(
     -------
     bytes
         Uncompressed MVT data.
-
-    Raises
-    ------
-    TypeError
-        If layer arguments, ``tile``/``frame`` selectors, or preparation options
-        are invalid or incompatible.
-    GeometryError
-        If layer names are duplicated or preparation options are invalid.
-    GeometryTypeError
-        If a layer contains a ``GeometryCollection``.
-    CRSMismatchError
-        If feature CRS or epoch metadata disagrees with the target frame.
-    OverflowError
-        If an integer property value, feature ID, or dictionary exceeds MVT limits.
     """
     layers: Mapping[str, MVTLayer | Features | MVTSource | Iterable[Features]]
     if not isinstance(values, Mapping):
@@ -1261,7 +1202,7 @@ def to_mvt(
         if not isinstance(name, str):
             raise TypeError('layers must map string names to feature inputs')
         if name in seen:
-            raise GeometryError(f'duplicate layer name {name!r}')
+            raise ValueError(f'duplicate layer name {name!r}')
         seen.add(name)
         if isinstance(value, MVTLayer):
             if tile is not None or frame is not None or options:
@@ -1379,17 +1320,6 @@ def mvt_tiles(
     -------
     generator of (Tile, bytes)
         Tile addresses and their uncompressed MVT data.
-
-    Raises
-    ------
-    TypeError
-        If ``sources`` is not a mapping of ``MVTSource`` objects or ``tiles``
-        is combined with ``min_zoom``/``max_zoom``.
-    CRSError
-        If any source is not in ``EPSG:3857`` without an epoch.
-    GeometryError
-        If ``min_zoom``/``max_zoom`` are invalid or out of ``0..=29``, or a
-        source is unclipped during automatic traversal.
     """
     if not isinstance(sources, Mapping):
         raise TypeError('sources must map layer names to MVTSource objects')
@@ -1400,10 +1330,10 @@ def mvt_tiles(
     ):
         raise TypeError('sources must map layer names to MVTSource objects')
     for _, source in layers:
-        geometries = source._data.features.geometries
-        if geometries.crs != CRS(3857) or geometries.epoch is not None:
+        target = source._data.target_space
+        if target != Space(crs=3857, model='planar'):
             raise CRSError(
-                'XYZ tile generation requires a source in EPSG:3857 without an epoch'
+                'XYZ tile generation requires a planar EPSG:3857 target Space without an epoch'
             )
     if tiles is not None:
         if min_zoom is not None or max_zoom is not None:
@@ -1425,9 +1355,9 @@ def mvt_tiles(
         raise TypeError('zoom must be an integer from 0 to 29')
     low, high = index(min_zoom), index(max_zoom)
     if not 0 <= low <= high <= 29:
-        raise GeometryError('zoom range must be within 0 through 29')
+        raise ValueError('zoom range must be within 0 through 29')
     if any(not source._policy.clip for _, source in layers):
-        raise GeometryError('automatic tile traversal requires clip=True')
+        raise ValueError('automatic tile traversal requires clip=True')
 
     def automatic() -> Generator[tuple[Tile, bytes] | None, None, None]:
         yield None
@@ -1441,7 +1371,13 @@ def mvt_tiles(
                 regions = _tile_block_regions(
                     zoom, xmin, xmax, ymin, ymax, policy.extent, policy.buffer
                 )
-                if source._data.xyz_index.candidates(regions, True):
+                data_sources = source._data.sources
+                snapshots = (
+                    (data_sources,)
+                    if isinstance(data_sources, _MVTCoverageSource)
+                    else data_sources
+                )
+                if any(snapshot.candidates(regions, True) for snapshot in snapshots):
                     possible = True
                     break
             if not possible:

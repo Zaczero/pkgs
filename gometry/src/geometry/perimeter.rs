@@ -1,19 +1,24 @@
+//! Physical perimeter of chart polygons, removing retraced source arcs and seam cuts.
+//!
+//! Scalar and packed rows share the same source scan and cancellation. Surface
+//! records supply polygon-interior sides; coordinate-plane records use their
+//! shell/hole roles and bounded orientation.
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use super::area::lifted_ring_area_sign;
 use super::storage::PackedRow;
+use super::storage::areal::PolygonRegionRow;
 use super::storage::packed_columns::PolygonColumns;
+use super::types::SurfaceSide;
 use super::{Bounds, ChartMetric, CoordSeq, Point, Polygon, Ring, Shape, XY, canonicalize_zero};
 use crate::crs::ChartEdge;
 use crate::error::Result;
 use crate::geographic::lonlat::geographic_admission_error;
 use crate::geographic::{GeographicFrame, GeographicLocation, Latitude, SeamIdentity, ring_gate};
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
-
-const SHELL_ROLE: i8 = 1;
-const HOLE_ROLE: i8 = -1;
 
 pub(crate) fn geographic_polygonal_perimeter(
     metric: &impl ChartMetric,
@@ -126,11 +131,16 @@ fn geographic_perimeter_slow(
     for (ring_index, (ring, &needs_orientation)) in
         ring_data.iter_mut().zip(&needs_orientation).enumerate()
     {
-        let area =
-            lifted_ring_area_sign(frame, ring.source.xs(), ring.source.ys(), needs_orientation)?;
+        let coordinate_plane = matches!(ring.source.role, PerimeterRingRole::Planar { .. });
+        let area = lifted_ring_area_sign(
+            frame,
+            ring.source.xs(),
+            ring.source.ys(),
+            needs_orientation && coordinate_plane,
+        )?;
         ring.orientation = area.orientation;
         ring.lifted_extent_at_least_period = area.full_extent;
-        if check_full_turn_gate {
+        if check_full_turn_gate && coordinate_plane {
             let first = ring.source.first_point();
             ring_gate(
                 area.chart_turn,
@@ -155,7 +165,7 @@ fn geographic_perimeter_slow(
     cancel_seam_pieces(
         metric,
         frame,
-        &mut ring_data,
+        &ring_data,
         &seam_pieces,
         &mut perimeter,
         &mut correction,
@@ -174,10 +184,10 @@ enum PerimeterOperand<'a> {
 impl<'a> PerimeterOperand<'a> {
     fn ring_count(&self) -> usize {
         match self {
-            Self::Shape(Shape::Polygon(polygon)) => polygon.holes.len().saturating_add(1),
+            Self::Shape(Shape::Polygon(polygon)) => polygon.rings().len(),
             Self::Shape(Shape::MultiPolygon(polygons)) => {
                 polygons.iter().fold(0_usize, |count, polygon| {
-                    count.saturating_add(polygon.holes.len()).saturating_add(1)
+                    count.saturating_add(polygon.rings().len())
                 })
             },
             Self::Shape(_) => 0,
@@ -202,6 +212,15 @@ impl<'a> PerimeterOperand<'a> {
                 let rings = row
                     .polygon_rings()
                     .expect("packed perimeter source contains polygon rings");
+                let sides = match row
+                    .polygon_region()
+                    .expect("packed perimeter source has polygon interpretation")
+                {
+                    PolygonRegionRow::Surface(sides) => Some(sides),
+                    PolygonRegionRow::Empty | PolygonRegionRow::Planar | PolygonRegionRow::Full => {
+                        None
+                    },
+                };
                 for (ordinal, index) in rings.enumerate() {
                     let window = row
                         .polygon_ring_window(index)
@@ -209,7 +228,12 @@ impl<'a> PerimeterOperand<'a> {
                     visit(PerimeterRing {
                         coords,
                         window,
-                        role: if ordinal == 0 { SHELL_ROLE } else { HOLE_ROLE },
+                        role: PerimeterRingRole::from_interior(
+                            sides.map(|sides| {
+                                *sides.get(ordinal).expect("stored ring side was admitted")
+                            }),
+                            ordinal != 0,
+                        ),
                     })?;
                 }
                 Ok(())
@@ -231,15 +255,49 @@ impl<'a> PerimeterOperand<'a> {
     }
 }
 
+/// Boundary interpretation for a stored ring's seam contributions.
+#[derive(Clone, Copy)]
+enum PerimeterRingRole {
+    /// Coordinate-plane fill normalizes shell/hole orientation separately.
+    Planar { hole: bool },
+    /// Both shell and hole records name the polygon-interior side.
+    Surface(SurfaceSide),
+}
+
+impl PerimeterRingRole {
+    const fn from_interior(interior: Option<SurfaceSide>, hole: bool) -> Self {
+        match interior {
+            Some(side) => Self::Surface(side),
+            None => Self::Planar { hole },
+        }
+    }
+
+    const fn boundary_direction(self, orientation: Option<i8>) -> i8 {
+        match self {
+            Self::Surface(SurfaceSide::Left) => 1,
+            Self::Surface(SurfaceSide::Right) => -1,
+            Self::Planar { hole } => {
+                let orientation =
+                    orientation.expect("multi-ring coordinate-plane seam atom has an orientation");
+                if hole {
+                    orientation.wrapping_neg()
+                } else {
+                    orientation
+                }
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PerimeterRing<'a> {
     coords: &'a CoordSeq,
     window: std::ops::Range<usize>,
-    role: i8,
+    role: PerimeterRingRole,
 }
 
 impl<'a> PerimeterRing<'a> {
-    fn from_ring(ring: &'a Ring, role: i8) -> Self {
+    fn from_ring(ring: &'a Ring, role: PerimeterRingRole) -> Self {
         Self {
             coords: ring.coords(),
             window: 0..ring.len(),
@@ -275,9 +333,11 @@ fn visit_polygon_rings<'a>(
     polygon: &'a Polygon,
     visit: &mut impl FnMut(PerimeterRing<'a>) -> Result<()>,
 ) -> Result<()> {
-    visit(PerimeterRing::from_ring(&polygon.shell, SHELL_ROLE))?;
-    for ring in polygon.holes.iter() {
-        visit(PerimeterRing::from_ring(ring, HOLE_ROLE))?;
+    for (index, ring) in polygon.rings().enumerate() {
+        visit(PerimeterRing::from_ring(
+            ring,
+            PerimeterRingRole::from_interior(polygon.ring_interior(index), index != 0),
+        ))?;
     }
     Ok(())
 }
@@ -534,8 +594,6 @@ struct ArcSource {
     edge: ChartEdge,
     start_longitude: ExactRational,
     end_longitude: ExactRational,
-    circle: bool,
-    parallel: bool,
 }
 
 struct ArcPiece {
@@ -564,7 +622,6 @@ fn in_ring_arc_groups(
         if !ring.lifted_extent_at_least_period {
             continue;
         }
-        let axis = frame.longitude();
         for_each_lifted_edge(frame, &ring.source, |start, end| {
             if is_pole_line(start.latitude.round()?, end.latitude.round()?, frame.pole())
                 || (start.seam && end.seam)
@@ -573,16 +630,11 @@ fn in_ring_arc_groups(
             }
 
             let edge = metric.chart_edge(start.point, end.point)?;
-            let step = axis
-                .chart_step(start.point.x, end.point.x)
-                .expect("geographic perimeter receives admitted longitudes");
             let source_index = sources.len();
             sources.push(ArcSource {
                 edge,
                 start_longitude: start.longitude.clone(),
                 end_longitude: end.longitude.clone(),
-                circle: step.is_circle(),
-                parallel: start.latitude == end.latitude,
             });
             append_window_pieces(
                 frame,
@@ -973,15 +1025,6 @@ fn arc_atom_length(
     let source = sources
         .get(piece.source)
         .expect("arc piece belongs to its source table");
-    if source.circle && source.parallel {
-        let full_circle = metric.chart_edge_length(&source.edge)?;
-        let width = upper.try_subtract(lower)?;
-        let fraction = width.try_quotient(&ExactRational::from_f64(
-            metric.chart_frame().longitude().period(),
-        ))?;
-        return Ok(full_circle * fraction.round()?);
-    }
-
     if let LineKey::Vertical(longitude) = &group.line {
         let edge = metric.chart_edge(
             Point::new_raw_xy(longitude.round()?, lower.round()?),
@@ -1027,7 +1070,7 @@ fn source_parameter(
 fn cancel_seam_pieces(
     metric: &impl ChartMetric,
     frame: GeographicFrame,
-    rings: &mut [RingData<'_>],
+    rings: &[RingData<'_>],
     pieces: &[SeamPiece],
     perimeter: &mut f64,
     correction: &mut f64,
@@ -1086,14 +1129,9 @@ fn cancel_seam_pieces(
             let mut undetermined = 0_u128;
             for &ring_index in &touched {
                 let ring = rings
-                    .get_mut(ring_index)
+                    .get(ring_index)
                     .expect("seam ring index fits its orientation table");
-                let epsilon = i128::from(ring.source.role)
-                    .checked_mul(i128::from(
-                        ring.orientation
-                            .expect("multi-ring seam atom has a ring orientation"),
-                    ))
-                    .expect("shell/hole orientation product fits i128");
+                let epsilon = i128::from(ring.source.role.boundary_direction(ring.orientation));
                 let winding = i128::from(
                     fluxes
                         .get(ring_index)
@@ -1192,6 +1230,110 @@ mod tests {
             GeographicFrame::crs84(),
             cached,
         )
+    }
+
+    fn packed_surface_perimeter(
+        metric: &impl super::ChartMetric,
+        polygon: &Polygon,
+        frame: GeographicFrame,
+    ) -> f64 {
+        use crate::geometry::storage::RowSelectionRef;
+        use crate::geometry::storage::areal::PolygonRegions;
+        use crate::geometry::storage::packed_columns::PolygonColumns;
+        use crate::geometry::{CoordSeq, CsrOffsetColumn};
+
+        let mut points = Vec::new();
+        let mut ends = vec![0];
+        let mut sides = Vec::new();
+        for (index, ring) in polygon.rings().enumerate() {
+            points.extend(ring.iter());
+            ends.push(points.len());
+            sides.push(polygon.ring_interior(index).expect("Surface fixture"));
+        }
+        let coords = CoordSeq::try_from_points(&points).unwrap();
+        let ring_offsets = CsrOffsetColumn::try_new(ends, coords.len()).unwrap();
+        let polygon_offsets = CsrOffsetColumn::try_new(vec![0, sides.len()], sides.len()).unwrap();
+        let regions = PolygonRegions::try_surface(
+            vec![polygon.is_full()],
+            sides,
+            coords.axes(),
+            &ring_offsets,
+            &polygon_offsets,
+        )
+        .unwrap();
+        let columns = PolygonColumns::from_parts(
+            &coords,
+            &ring_offsets,
+            &polygon_offsets,
+            &regions,
+            RowSelectionRef::Identity,
+        );
+        super::geographic_packed_polygonal_perimeter(metric, &columns, 0, frame, None).unwrap()
+    }
+
+    #[test]
+    fn directed_pole_lap_perimeter_matches_two_meridians_in_scalar_and_packed_storage() {
+        use super::geographic_polygonal_perimeter;
+
+        let sphere = geographiclib_rs::Geodesic::new(1.0, 0.0);
+        let metric = crate::crs::EllipsoidMetric::for_crs84_geometry_test(&sphere);
+        let source = Polygon::new(
+            Ring::closed(
+                [
+                    (0.0, -90.0),
+                    (0.0, 90.0),
+                    (90.0, 90.0),
+                    (90.0, -90.0),
+                    (180.0, -90.0),
+                    (270.0, -90.0),
+                    (360.0, -90.0),
+                    (450.0, -90.0),
+                ]
+                .into_iter()
+                .map(|(x, y)| Point::new_raw_xy(x, y))
+                .collect(),
+            )
+            .unwrap(),
+            Vec::new(),
+        )
+        .into_directed_surface();
+        let expected = std::f64::consts::TAU;
+        // Two antipodal meridian lengths, with room for backend and summation rounding.
+        let roundoff = 64.0 * f64::EPSILON * expected;
+        for polygon in [source.clone(), source.reverse().unwrap()] {
+            let scalar = geographic_polygonal_perimeter(
+                &metric,
+                &Shape::Polygon(polygon.clone()),
+                GeographicFrame::crs84(),
+                None,
+            )
+            .unwrap();
+            let packed = packed_surface_perimeter(&metric, &polygon, GeographicFrame::crs84());
+            for actual in [scalar, packed] {
+                assert!(
+                    (actual - expected).abs() <= roundoff,
+                    "{actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coordinate_free_full_has_zero_scalar_and_packed_perimeter() {
+        use super::geographic_polygonal_perimeter;
+
+        let sphere = geographiclib_rs::Geodesic::new(1.0, 0.0);
+        let metric = crate::crs::EllipsoidMetric::for_crs84_geometry_test(&sphere);
+        let polygon = Polygon::full();
+        let full = Shape::Polygon(polygon.clone());
+        assert_eq!(
+            geographic_polygonal_perimeter(&metric, &full, GeographicFrame::crs84(), None).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            packed_surface_perimeter(&metric, &polygon, GeographicFrame::crs84()),
+            0.0
+        );
     }
 
     #[test]

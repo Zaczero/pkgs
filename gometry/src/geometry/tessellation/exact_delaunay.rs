@@ -27,8 +27,13 @@ use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::tessellation::exact;
 use crate::geometry::{Point, XY, canonicalize_zero};
 
+#[path = "exact_delaunay/constraints.rs"]
+mod constraints;
+#[path = "exact_delaunay/homogeneous.rs"]
+mod homogeneous;
 #[path = "exact_delaunay/mesh.rs"]
 mod mesh;
+pub(in crate::geometry::tessellation) use homogeneous::HomogeneousCoordinates;
 #[path = "exact_delaunay/ordering.rs"]
 mod ordering;
 
@@ -80,7 +85,16 @@ pub(super) enum FaceSide {
 impl FaceSide {
     pub(super) const ALL: [Self; 3] = [Self::First, Self::Second, Self::Third];
 
-    const fn offset(self) -> usize {
+    /// Visit a triangle's side rows in winding order from this side, without reversing them.
+    pub(super) fn cycle_from<T>(self, [first, second, third]: [T; 3]) -> [T; 3] {
+        match self {
+            Self::First => [first, second, third],
+            Self::Second => [second, third, first],
+            Self::Third => [third, first, second],
+        }
+    }
+
+    pub(super) const fn offset(self) -> usize {
         match self {
             Self::First => 0,
             Self::Second => 1,
@@ -417,13 +431,14 @@ pub(super) struct OutsideInsertion {
     pub(super) legalization: Vec<HalfedgeId>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct MeshHull {
     first: usize,
     links: Vec<[usize; 2]>,
     len: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Mesh {
     triangles: Vec<usize>,
     halfedges: Vec<usize>,

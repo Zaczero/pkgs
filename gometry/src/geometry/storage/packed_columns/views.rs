@@ -5,6 +5,7 @@ use super::{
     admit_packed_total, csr_value_window, materialized_packed_lines_len,
     materialized_packed_polygons_len, storage,
 };
+use crate::geometry::storage::areal::{PolygonRegionRow, PolygonRegions, PolygonRegionsBuilder};
 
 /// Logical point rows over packed coordinates.
 ///
@@ -52,6 +53,7 @@ pub(crate) struct PolygonColumns<'a> {
     pub(super) coords: &'a CoordSeq,
     pub(super) ring_offsets: &'a CsrOffsetColumn<RingLevel>,
     pub(super) polygon_offsets: &'a CsrOffsetColumn<PolygonLevel>,
+    pub(super) regions: &'a PolygonRegions,
     pub(super) row_map: RowSelectionRef<'a>,
     pub(super) missing: Option<&'a ValidityMask>,
 }
@@ -385,6 +387,17 @@ impl<'a> PolygonColumns<'a> {
     pub(crate) const fn selection(&self) -> RowSelectionRef<'a> {
         self.row_map
     }
+    /// Full always stays XY, so adding axes requires heterogeneous scalar output.
+    pub(crate) fn supports_output_axes(&self, axes: crate::geometry::CoordinateAxes) -> bool {
+        axes == crate::geometry::CoordinateAxes::XY
+            || !(0..self.rows()).any(|row| {
+                !self.is_missing(row)
+                    && matches!(
+                        self.packed_row(row).polygon_region(),
+                        Some(PolygonRegionRow::Full),
+                    )
+            })
+    }
 
     pub(crate) const fn coords(&self) -> &CoordSeq {
         self.coords
@@ -425,6 +438,7 @@ impl<'a> PolygonColumns<'a> {
             self.coords,
             self.ring_offsets,
             self.polygon_offsets,
+            self.regions,
             self.row_map,
         )
     }
@@ -433,9 +447,17 @@ impl<'a> PolygonColumns<'a> {
         coords: &'a CoordSeq,
         ring_offsets: &'a CsrOffsetColumn<RingLevel>,
         polygon_offsets: &'a CsrOffsetColumn<PolygonLevel>,
+        regions: &'a PolygonRegions,
         row_map: RowSelectionRef<'a>,
     ) -> Self {
-        resolve_polygon_columns(coords, ring_offsets, polygon_offsets, row_map, None)
+        resolve_polygon_columns(
+            coords,
+            ring_offsets,
+            polygon_offsets,
+            regions,
+            row_map,
+            None,
+        )
     }
 
     pub(crate) fn materialized_sizes(&self) -> crate::error::Result<(usize, usize)> {
@@ -468,23 +490,28 @@ impl<'a> PolygonColumns<'a> {
         CoordSeq,
         CsrOffsetColumn<RingLevel>,
         CsrOffsetColumn<PolygonLevel>,
+        PolygonRegions,
     )> {
         let (vertices, rings) = self.materialized_sizes()?;
         let mut builder = PackedColumnBuilder::like(self.coords, vertices, rings);
         let mut polygon_builder = CsrOffsetBuilder::with_capacity(self.rows());
+        let mut regions = PolygonRegionsBuilder::new(self.rows(), rings);
         let mut ring_index = 0_usize;
         for logical in 0..self.rows() {
             let row = self.packed_row(logical);
-            let row_rings = row
-                .polygon_rings()
-                .expect("packed polygon row has a ring range");
-            for ring in row_rings.clone() {
-                let window = row
-                    .polygon_ring_window(ring)
-                    .expect("ring lies in its admitted polygon row");
+            let windows = row
+                .polygon_ring_windows()
+                .expect("packed polygon row has ring windows");
+            let row_ring_count = windows.len();
+            regions.push_reversed(
+                row.polygon_region()
+                    .expect("packed polygon row has region metadata"),
+                logical,
+            );
+            for window in windows {
                 builder.push_reversed_window_admitted(self.coords, window)?;
             }
-            ring_index = ring_index.wrapping_add(row_rings.len());
+            ring_index = ring_index.wrapping_add(row_ring_count);
             polygon_builder.push_end(ring_index, ring_index)?;
         }
         let cap = builder.vertex_len();
@@ -493,7 +520,8 @@ impl<'a> PolygonColumns<'a> {
         let out_polygon_offsets = polygon_builder
             .finish(out_ring_offsets.len().saturating_sub(1))?
             .cast_level::<PolygonLevel>();
-        Ok((out_coords, out_ring_offsets, out_polygon_offsets))
+        let regions = regions.finish(out_coords.axes(), &out_ring_offsets, &out_polygon_offsets)?;
+        Ok((out_coords, out_ring_offsets, out_polygon_offsets, regions))
     }
 }
 

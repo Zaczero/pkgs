@@ -52,104 +52,114 @@ pub(crate) use frame::{
 #[cfg(test)]
 pub(crate) use test_support::RecordingWork;
 mod area;
+pub(crate) mod circular_arc;
 pub(crate) mod expansion;
 mod geographic_area;
 pub(crate) mod interval;
 pub(crate) mod numerics;
+pub(crate) mod proximity;
 pub(crate) use access::{
     Component, CoordRun, Lineal, MetricSupportRun, PointSet, Polygonal, REDUCE_LANES,
     REDUCE_SIMD_MIN, ReduceSimd, RunIdentity, SharedShapeOwners, SupportRunKind, canonicalize_zero,
-    centroid_ring_sums, column_all_finite, column_mean2, column_minmax, line_length_3d_columns,
-    line_length_columns, pair_map4_guarded_f64, pair_select_mask, shape_axes_all_z,
-    simd_argmin_f64, simd_indexed_map_f64, simd_xy_map_f64, squared_norm_untrusted_mask,
-    try_simd_map_f64, xy_bounds_columns, xy_finite_bounds_columns,
+    centroid_ring_sums, column_all_finite, column_mean2, column_minmax,
+    for_each_parity_leaf_with_work, for_each_weighted_leaf, for_each_weighted_leaf_with_work,
+    line_length_3d_columns, line_length_columns, pair_map4_guarded_f64, pair_select_mask,
+    shape_axes_all_z, simd_argmin_f64, simd_indexed_map_f64, simd_xy_map_f64,
+    squared_norm_untrusted_mask, try_simd_map_f64, xy_bounds_columns, xy_finite_bounds_columns,
 };
 #[cfg(test)]
 pub(crate) use area::open_point_cycle_magnitude;
 pub(crate) use area::{
     ExactFactorialArea, ExactRationalArea, RingWinding, closed_columns_winding,
-    open_point_cycle_winding, open_xy_cycle_magnitude, open_xy_cycle_winding,
-    polygon_area_columns_scaled, polygon_area_measure_columns, polygon_area_measure_with,
-    ring_winding, shape_area_scaled,
+    open_point_cycle_winding, open_xy_cycle_magnitude, polygon_area_columns_scaled,
+    polygon_area_measure_columns, polygon_area_measure_with, ring_winding, shape_area_scaled,
 };
 pub(crate) use geographic_area::{
-    GeographicAreaDensity, MAX_AUTHALIC_HARMONICS, polygon_area as geographic_polygon_area,
+    GeographicAreaCurve, GeographicAreaDensity, GeographicDeviationArea, MAX_AUTHALIC_HARMONICS,
+    normal_arc_boundary_integral, normal_multipolygon_area, normal_polygon_area,
+    normal_ring_signed_area, normal_surface_area, polygon_area as geographic_polygon_area,
+    round_geographic_area,
 };
 pub(crate) use segments::interpolation::held_axis_interpolate;
 pub(crate) use segments::{Orientation, orientation};
 mod metric;
+pub(crate) use metric::{PointEdgeSampleOrigin, round_nonnegative_distance};
 mod prepared;
+pub(crate) mod space;
+mod space_conversion;
+pub(crate) use space_conversion::{
+    CompletePointImage, CoverageBounds, CoverageRun, RequestedImage, RetainedShapeSource,
+    SpaceShapeTransform, TileCoverageSource, TileShapeImage,
+};
 pub(crate) mod storage;
 pub(crate) mod types;
+pub(crate) use distance::{
+    PhysicalInscribedCircle, physical_bounding_circle, physical_inscribed_circle,
+    spherical_enclosing_angle,
+};
 pub(crate) use prepared::{
-    ChartBox, ChartEdgeDifferential, ChartEdgeDifferentialBounds, ChartMetric,
-    ChartPointDistanceSample, DwithinOutcome, FrameDependentCachePair, FrameDependentCaches,
-    GeodesicMetric, GeodesicNumericalPolicy, IndexedSegment, IntoSharedShape, PointEdgeMinimum,
-    PointEdgeQuery, PointEdgeQueryResult, PointKey, PolygonizeFull, PreparedPlan, ShapeData,
-    ValidationIssue, canonical_f64_bits,
+    ChartBox, ChartMetric, ChartPointDistanceSample, DwithinOutcome, FrameDependentCachePair,
+    FrameDependentCaches, GeodesicMetric, GeodesicNumericalPolicy, IndexedSegment, IntoSharedShape,
+    MetricEstimate, NearestDistanceBounds, PointEdgeMinimum, PointEdgeQuery, PointEdgeQueryResult,
+    PointKey, PolygonizeFull, PreparedPlan, ShapeData, SourceCurveDifferential,
+    SourceCurveDifferentialBounds, ValidationIssue, canonical_f64_bits,
 };
 pub(crate) use types::{
     Bounds, BufferCapStyle, BufferJoinStyle, BufferSide, CoordSeq, CoordSeqBuilder, CoordWindow,
     CoordinateAxes, Coordinates, CsrOffsetBuilder, CsrOffsetColumn, CsrOffsetWindow, DistanceParts,
-    GeometryErrorKind, GeometryKind, HasM, HasZ, LineSeq, MAX_NESTING, MColumn, MOrdinate,
-    MultiLineString, MultiMember, MultiPoint, MultiPolygon, Point, Polygon, PolygonLevel,
-    RebasedCsrWindow, RepairMethod, Ring, RingLevel, Segment, Shape, ShapeCountQuery,
-    ShapeOwnerKey, SharedSlice, SimplifyMethod, SmoothMethod, VisiblePointRunKey, VisibleXYKey,
-    VoronoiBoundary, XY, ZOrdinate, coerce_to_common_axes,
+    ExtendedParts, ExtendedShape, GeometryErrorKind, GeometryKind, HasM, HasZ, LineSeq,
+    MAX_NESTING, MColumn, MOrdinate, MultiLineString, MultiMember, MultiPoint, MultiPolygon,
+    OffsetMode, Point, Polygon, PolygonLevel, RepairMethod, Ring, RingLevel, Segment, Shape,
+    ShapeCountQuery, ShapeOwnerKey, SharedSlice, SimplifyMethod, SmoothMethod, VisiblePointRunKey,
+    VisibleXYKey, VoronoiBoundary, XY, ZOrdinate, coerce_to_common_axes, extended_kind,
 };
 mod antimeridian;
 mod boundary;
 #[cfg(test)]
 pub(crate) use antimeridian::self_intersections_in_frame;
 pub(crate) use antimeridian::{
-    DerivedPointStrategy, GeographicDerivedPointScan, GeographicTopologyRoute, SplitDrawing,
-    antimeridian_frame, chain_crosses_antimeridian, classify_geographic_chart,
+    DerivedPointStrategy, GeographicDerivedPointScan, GeographicTopologyRoute,
+    antimeridian_query_frame, chain_crosses_antimeridian, classify_geographic_chart,
     classify_geographic_validity_chart, crosses_antimeridian_in_frame, faithful_geographic_chain,
     geographic_crossing_bounds, geographic_topology_route, is_ring_data_in_frame,
     is_simple_data_in_frame, repair_data_in_frame, repair_shape_in_frame,
-    self_intersections_data_in_frame, topology_domain, topology_domain_at,
-    unary_antimeridian_centroid, unary_antimeridian_derived, unwrap_contact_chart,
-    validate_data_in_frame, validate_shape_in_frame,
+    represented_crosses_antimeridian, self_intersections_data_in_frame, topology_domain,
+    topology_domain_at, unary_antimeridian_derived, unwrap_contact_chart, validate_data_in_frame,
+    validate_shape_in_frame,
 };
 pub(crate) use boundary::{boundary_array_with_metric, boundary_with_metric};
 mod computed_shape;
 pub(crate) use computed_shape::{
-    PolygonPartEdgeRoles, PublishedTriangleVertices, PublishedVoronoiEdgeColumn,
-    PublishedVoronoiPolygonOutputs, VoronoiReceiptHold, map_computed_shape_chains,
-    publish_cdt_triangle_vertex_stream_budgeted, publish_changed_raw_computed_shape,
-    publish_computed_point_or_raw_shape, publish_earcut_mesh_publication_for_domain,
-    publish_mesh_publication_for_domain, publish_native_computed_chain,
-    publish_polygon_parts_with_edge_roles, publish_polygon_with_edge_roles_and_context,
+    PolygonPartEdgeRoles, PublishedTriangleVertices, publish_mesh_publication_for_domain,
+    publish_native_computed_chain, publish_polygon_parts_with_edge_roles,
     publish_raw_computed_shape, publish_raw_computed_shape_with_budget_and_context,
-    publish_raw_computed_shape_with_capture, publish_raw_computed_shape_with_context,
-    publish_raw_computed_shapes_with_budget_and_context, publish_stored_computed_shape,
-    publish_transformed_chain, publish_transformed_shape, publish_triangle_vertex_stream_budgeted,
-    publish_voronoi_edge_column_with_budget, publish_voronoi_polygon_outputs,
-};
-pub(in crate::geometry) use computed_shape::{
-    publish_voronoi_edge_column, publish_voronoi_polygon_shape,
+    publish_raw_computed_shape_with_context, publish_stored_computed_shape,
 };
 mod arrangement;
 mod bvh_code;
 mod chart_bvh;
-mod constructive;
+pub(crate) mod clearance;
+pub(crate) mod constructive;
 mod coverage;
 pub(crate) mod graph;
 pub(crate) use coverage::vw_area_tolerance;
 mod dimension;
 pub(crate) use dimension::{Dimension, dimension, ring_is_collinear};
-mod derived;
+pub(crate) mod derived;
 pub(crate) use derived::{
-    CircleSolution, CircleStateV1, PointSetCenter, PointStateV1, centroid_line_row_columns,
+    CircleSolution, PointSetCenter, PointStateV1, centroid_line_row_columns,
     centroid_polygon_row_columns, centroid_polygon_row_columns_with_bounds,
-    exact_point_chart_centroid, geometric_xy_cmp, minimum_area_rectangle_chart, minimum_width,
-    monotone_chain_chart_hull, native_concave_hull, point_on_surface_line_columns,
+    exact_point_chart_centroid, minimum_width, planar_concave_hull_scaled,
+    point_on_surface_in_domain, point_on_surface_line_columns,
     point_on_surface_polygon_row_columns, point_set_center_summary, point_set_surface_point_at,
-    shape_from_selected_hull,
+    shape_from_selected_hull, source_concave_hull, spherical_hull, spherical_polygon_is_convex,
 };
 mod distance;
 pub(in crate::geometry) use distance::{ExactPoint, point_segment_distance_squared_exact};
-pub(crate) use distance::{RowMetricPair, discrete_frechet_distance_with_scratch};
+pub(crate) use distance::{
+    RowMetricPair, cartesian_feature_clearance, discrete_frechet_distance_with_scratch,
+    physical_feature_clearance, same_xy_coordinates,
+};
 pub(crate) use types::coordinate_columns_eq;
 pub(crate) mod embedding_completion;
 mod embedding_search;
@@ -167,59 +177,74 @@ mod line_index;
 mod linear;
 mod linear_3d;
 mod ordinates;
+mod source_curve;
+mod spherical_envelope;
+pub(crate) use spherical_envelope::{SphericalBounds, spherical_shape_bounds};
+mod spherical_rectangle;
 #[cfg(test)]
 pub(crate) use ordinates::source_ordinate_values_at_fraction;
 pub(crate) use ordinates::{
     NodeOrdinates, RootMetricState, SourceArcCapture, SourceArcContext, SourceArcMetricAccess,
-    computed_native_sample_ordinates, interpolate_source_projection, resolve_source_root,
-    source_arc_ordinates_eligible,
+    computed_native_sample_ordinates, resolve_request_rows, resolve_source_root,
 };
 #[cfg(test)]
 pub(crate) use ordinates::{
     RootWorkCounters, RootWorkEvent, record_root_work, reset_root_work_counters, root_work_counters,
 };
+pub(crate) use source_curve::{
+    MappedCurveSample, SourceCurve, approximate_mapped_interval_xy, mapped_coordinate_floor,
+};
 mod perimeter;
 pub(crate) use perimeter::{geographic_packed_polygonal_perimeter, geographic_polygonal_perimeter};
+pub(crate) use spherical_rectangle::{
+    spherical_parallel_point_set, spherical_rectangle, spherical_rectangle_tolerance,
+};
 pub(crate) mod output;
 mod overlay;
 pub(in crate::geometry) use overlay::overlay_all_geographic_chart_with_sources;
 pub(crate) use overlay::{
-    occupied_cartesian_area, occupied_cartesian_area_scaled, occupied_support_shape, overlay_all,
-    overlay_all_geographic_chart, overlay_all_geographic_output_with_metric_and_frame,
+    occupied_cartesian_area, occupied_cartesian_area_scaled, occupied_support_shape,
+    operation_rows, overlay_all, overlay_all_geographic_chart, overlay_binary_cartesian_with_bounds,
+    overlay_all_geographic_output_with_metric_and_frame,
     overlay_all_geographic_with_metric_and_frame, overlay_all_with_metric,
-    overlay_binary_cartesian_with_bounds,
 };
 pub(crate) mod packed_line_metrics;
 mod point_location;
 pub(crate) mod predicate_spec;
 mod predicates;
-mod provenance;
-pub(crate) use provenance::{
-    GeographicProvenancePlan, RefinedChainProvenance, VertexProvenance, emit_from_original,
-    emit_from_original_with_source_roots, emit_from_original_xy,
-};
 mod relate;
-pub(crate) use relate::rectangle_intersects_row;
 mod relate_pattern;
 pub(crate) use relate_pattern::CompiledPattern;
 mod segment_index;
-pub(crate) use segment_index::{EdgeId, EdgeYIndex, uses_linear_plan_for_len};
+pub(crate) use segment_index::uses_linear_plan_for_len;
 pub(in crate::geometry) use segment_index::{OrderTree, PersistentOrder};
 pub(crate) mod segments;
+mod source_complex;
 pub(crate) mod source_support;
+pub(in crate::geometry) mod sources;
+pub(in crate::geometry) use source_complex::OriginalSource;
+pub(crate) use source_complex::SourceEnvelope;
 pub(in crate::geometry) use source_support::compare_rays;
 pub(crate) use source_support::{
     RingKind, RingView, cartesian_area_covers_point, cartesian_point_covers,
-    cartesian_point_location, cartesian_polygon_point_location, edge_winding, ring_kind_columns,
+    cartesian_point_location, edge_winding, ring_kind_columns,
 };
 mod tessellation;
 mod tile_grid;
-pub(crate) use tile_grid::{TileGrid, buffer_from_bytes, floor_exact};
+pub(crate) use tile_grid::{TileGrid, buffer_from_bytes, ceil_exact, floor_exact};
 mod topology;
 pub(crate) use topology::overlay::exact_geographic_polygonize_full_from_shapes;
 pub(crate) use topology::{
     ExactGeographicRectangleLocation, ExactGeographicTopology, GeographicCoverageAnalysis,
-    TopologyDomain, VertexKey, analyze_geographic_coverage, analyze_geographic_coverage_with_work,
+    NativeChartCurve, NativeChartQuery, NativeChartSource, PlanarImageActivity,
+    PlanarImageContactRange, PlanarImageCurve, PlanarImageQuery, PlanarImageSource,
+    PreparedSphericalPoints, SelectedSphericalComplex, SelectedSphericalSupport, SphericalCoverage,
+    SphericalDiagram, SphericalDiagramPiece, TopologyDomain, VertexKey,
+    analyze_geographic_coverage, analyze_geographic_coverage_with_work, spherical_boundary,
+    spherical_is_ring, spherical_node, spherical_overlay, spherical_point_on_surface,
+    spherical_polygonize, spherical_relate, spherical_repair, spherical_self_intersections,
+    spherical_shape_area, spherical_simple, spherical_site, spherical_subdivide,
+    spherical_validity,
 };
 
 mod util;
@@ -229,55 +254,62 @@ use std::collections::BinaryHeap;
 use std::fmt;
 
 use access::{
-    compare_f64, compare_point_slices, compare_point_slices_with_work, compare_points,
-    compare_polygons, compare_polygons_with_work, compare_shapes, line_length,
-    linework_first_point, simd_reduce_f64, simd_xy_map_one_f64,
+    compare_f64, compare_point_slices, compare_points, compare_polygons, compare_shapes,
+    line_length, linework_first_point, simd_reduce_f64, simd_xy_map_one_f64,
 };
 pub(crate) use bvh_code::{BvhCode, BvhNode};
 pub(crate) use chart_bvh::ChartEdgeBvh;
+#[cfg(test)]
+pub(crate) use constructive::snap_point_to_grid;
 pub(crate) use constructive::{
-    AffineLinear, ChartSourceParameters, DEFAULT_MITER_LIMIT, GeographicRdpGuard, OriginAffine,
-    OriginSpec, PlanarRdpGuard, RdpEdgeSpanGuard, SegmentPlacement, SegmentPlacementOwned,
-    densify_points_budgeted_with_placement, rdp_keep_with_edge_guard,
-    segmentize_chart_points_with_piece_counts_budgeted, segmentize_points_budgeted,
-    segmentize_points_with_piece_counts_budgeted, stable_affine_xy, stable_snap_ordinate, vw_keep,
-    vw_keep_geographic,
+    AffineLinear, DEFAULT_MITER_LIMIT, GeographicBufferOptions, GeographicOffsetOptions,
+    GeographicRdpGuard, OriginAffine, OriginSpec, PlanarRdpGuard, RdpEdgeSpanGuard,
+    SegmentPlacement, SegmentPlacementOwned, buffer_has_areal_component, buffer_source_nonempty,
+    densify_points_budgeted_with_placement, geographic_buffer, geographic_clean_offset,
+    geographic_raw_offset, normal_edge_offset, rdp_keep_with_edge_guard,
+    segmentize_points_budgeted, stable_affine_xy, vw_keep, vw_keep_geographic, vw_keep_physical,
+    zero_buffer_in_domain,
 };
-use constructive::{
-    SnapReference, orient_ring, quantize_decimal, snap_ring_to_reference,
-    snap_ring_to_reference_with_context,
-};
+use constructive::{SnapReference, orient_ring, quantize_decimal, snap_ring_to_reference};
 #[cfg(test)]
 pub(crate) use coverage::coverage_clean;
 pub(crate) use coverage::{
-    CoverageCleanOutput, CoverageOverlapRule, HashMapExt, coverage_clean_output,
-    coverage_invalid_edges_cartesian, coverage_invalid_edges_geographic_finished,
-    coverage_is_valid, coverage_is_valid_with_domain, coverage_simplify_with_context,
-    coverage_union_packed_polygons_cartesian, coverage_union_topo,
+    CoverageCleanOutput, CoverageMetricAccess, CoverageOverlapRule, HashMapExt,
+    coverage_clean_output, coverage_invalid_edges_geographic_finished,
+    coverage_invalid_edges_measured, coverage_is_valid, coverage_is_valid_with_domain,
+    coverage_simplify_with_context, coverage_union_topo,
 };
 pub(in crate::geometry) use coverage::{TopologyGuard, simplify_chain_guarded, triangle_area};
 #[cfg(test)]
 pub(crate) use coverage::{coverage_invalid_edges, coverage_invalid_edges_geographic_analysis};
 use distance::line_length_3d;
 pub(crate) use distance::{
-    ChartParts, DirectedOptimizationResult, Distance3dParts, FrechetDpScratch, PreparedSupport,
-    bounds_distance_squared, directed_inradius_scaled, distance_3d_with_parts,
-    distance_3d_with_parts_scaled, ensure_geographic_hausdorff_linework,
-    frechet_distance_line_columns, frechet_distance_line_columns_batch, hausdorff_distance,
+    ChartParts, DirectedOptimizationResult, Distance3dParts, FrechetDpScratch, LiteralPairSearch,
+    LiteralPointSearch, NormalRoutePosition, NormalRouteWitness, PreparedSupport,
+    SelectedNormalSearch, bounds_distance_squared, directed_inradius_scaled,
+    distance_3d_with_parts, distance_3d_with_parts_scaled, frechet_distance_line_columns,
+    frechet_distance_line_columns_batch, geographic_hausdorff_distance, hausdorff_distance,
     hausdorff_distance_line_columns, hausdorff_distance_line_columns_batch,
+    point_normal_route_witness, point_selected_normal_distance, point_selected_normal_dwithin,
+    selected_normal_nearest, selected_oblate_distance, selected_oblate_dwithin,
+    selected_sphere_distance, selected_sphere_dwithin,
 };
 pub(crate) use facet_bvh::{
     BVH_MIN_INDEXED_SEGMENTS, ClearanceFacetBvh, FacetBvh, NearestCandidate, NearestTarget,
     PreparedLinework,
 };
-pub(crate) use generated_budget::{ExpansionBudget, GENERATED_ITEM_LIMIT};
+#[cfg(test)]
+pub(crate) use generated_budget::GENERATED_ITEM_LIMIT;
+pub(crate) use generated_budget::{ExpansionBudget, ProposalCapacity};
 pub(crate) use line_index::{
-    ChartLineIndex, LineIndex, LineIndexSlot, PlanarMetric, SegmentMetric, locate_planar_route,
+    ChartLineIndex, LineIndex, LineIndexSlot, LiteralSegmentMetric, PlanarMetric,
+    RetainedSegmentMetric, SegmentMetric, SphericalSegmentMetric, locate_planar_route,
 };
 use linear::normalize_line_distance;
 pub(crate) use linear::{MeasureRange, MeasuredLineIndex, MeasuredLineIndexSlot};
 use ordinates::carry_ordinates;
 pub(crate) use ordinates::carry_overlay_ordinates;
+pub(crate) use overlay::cartesian_grid::{Column as GridColumn, GridInvocation};
 #[cfg(test)]
 pub(crate) use overlay::cartesian_support_nonempty;
 use overlay::polygon_parts_to_shape;
@@ -286,7 +318,8 @@ pub(crate) use packed_line_metrics::PackedLineColumnView;
 pub(in crate::geometry) use point_location::{
     AreaLocationLabels, ExactLocationIndex, ExactLocationPoints,
 };
-pub(crate) use point_location::{PointBatchTester, PolygonPointIndex, PreparedPointQueries};
+pub(crate) use point_location::{PointBatchTester, PreparedPointQueries};
+pub(in crate::geometry) use predicates::PolygonContact;
 #[cfg(test)]
 pub(crate) use predicates::ring_bounded_pole;
 use predicates::{
@@ -296,7 +329,6 @@ use predicates::{
     segment_intersection_is_simple, segments_are_adjacent, settle_touches, shell_is_convex,
     simplified_polygon_delta_is_simple, visit_interacting_pairs,
 };
-pub(in crate::geometry) use predicates::{PolygonContact, remove_antenna_vertices};
 pub(crate) use predicates::{
     RingClass, fan_alternations, line_is_ccw, line_is_closed_in_domain, line_is_simple,
     line_is_valid, polygon_is_valid, ring_classify_point_columns, shape_encloses_pole_in_frame,
@@ -306,11 +338,13 @@ pub(crate) use predicates::{
 };
 pub(in crate::geometry) use segments::clip::{SegmentParameter, clip_segment_parameter};
 pub(in crate::geometry) use segments::{DdInterval, dd_strict_cmp};
+pub(crate) use types::PrecisionAddress;
 pub(crate) use util::{
     bounds_to_shape, columns_within, coord_within_simd, dedup_consecutive_points, empty_geometry,
-    geographic_bounds_chart, geographic_bounds_to_shape, point_equals_exact, points_equal_exact,
-    push_distinct_active_position, push_distinct_xy_position, same_active_position, same_point,
-    same_topological_coordinate, topology_coordinate_bits_simd, unique_xy_points, wrap_index,
+    geographic_bounds_chart, geographic_bounds_to_shape, geographic_rectangle_side,
+    point_equals_exact, points_equal_exact, push_distinct_active_position,
+    push_distinct_xy_position, same_active_position, same_point, same_topological_coordinate,
+    topology_coordinate_bits_simd, unique_xy_points, wrap_index,
 };
 
 /// Which optional ordinate an edit replaces or clears.
@@ -350,6 +384,7 @@ pub(crate) fn set_point_ordinate(
 ///
 /// Longitude spellings cannot be compared as Cartesian coordinates across the
 /// seam, at a pole, or when the frame would canonicalize either bound edge.
+/// Selected surface regions can occupy the other side of their stored bounds.
 /// A rectangle supplies no shape, so it only needs the latter check.
 pub(crate) fn raw_coordinate_bounds_are_sound_in_frame(
     shape: Option<&Shape>,
@@ -357,7 +392,8 @@ pub(crate) fn raw_coordinate_bounds_are_sound_in_frame(
     frame: crate::geographic::GeographicFrame,
 ) -> bool {
     shape.is_none_or(|shape| {
-        !crosses_antimeridian_in_frame(shape, frame)
+        !shape.has_surface_regions()
+            && !crosses_antimeridian_in_frame(shape, frame)
             && !shape_reaches_geographic_pole_in_frame(shape, frame)
     }) && {
         let unmoved = |x: f64| {
@@ -371,10 +407,12 @@ pub(crate) fn raw_coordinate_bounds_are_sound_in_frame(
 }
 
 pub(crate) use relate::{
-    De9im, De9imInterval, GeographicPointQueries, GeographicPrepared, Loc, OperandShape,
-    evaluate_cartesian_pattern, evaluate_cartesian_predicate, evaluate_cartesian_prepared_row,
-    graph_intersects_data_geographic, graph_relate_data, graph_relate_data_geographic,
-    graph_relate_shapes, is_axis_aligned_rectangle, is_axis_aligned_rectangle_row, predicate_rows,
+    De9im, De9imInterval, GeographicPrepared, Loc, OperandShape, evaluate_cartesian_pattern,
+    evaluate_cartesian_predicate, evaluate_cartesian_prepared_row_with_bounds,
+    exposed_box_side_intersects, graph_intersects_data_geographic, graph_relate_data,
+    graph_relate_data_geographic, graph_relate_shapes, is_axis_aligned_rectangle,
+    is_axis_aligned_rectangle_row, polygon_intersects_rectangle_fast, predicate_rows,
+    predicate_rows_with_bounds,
 };
 #[cfg(test)]
 pub(crate) use segment_index::{CLEARANCE_POINT_LEAVES, CLEARANCE_POINT_NODES};
@@ -392,9 +430,7 @@ use segments::contact::{
     segment_envelopes_disjoint, segments_intersect, shared_segment_part,
     undirected_segment_edge_key,
 };
-pub(crate) use segments::contact::{RectContact, line_segments, point_on_segment, segment_vs_rect};
-#[cfg(test)]
-pub(crate) use segments::distance::CLEARANCE_STRIP_SUPPORT_FALLBACKS;
+pub(crate) use segments::contact::{line_segments, point_on_segment};
 use segments::distance::{
     clearance_aabb_filter, point_pair_distance_key, point_segment_distance_squared,
     point_segment_exact_distance_key,
@@ -415,21 +451,18 @@ pub(crate) use segments::interpolation::{
 };
 use segments::{CCW_ERRBOUND_A, SquaredDistanceKey, orientation_xy, ray_crossing_is_right};
 pub(crate) use segments::{SegmentProjection, WitnessRole};
-#[expect(
-    unused_imports,
-    reason = "the geographic CDT preparation and finalization functions share this internal drawing type"
-)]
-pub(crate) use tessellation::PreparedCdtDrawing;
 pub(crate) use tessellation::exact::{
-    ExactDyadic, ExactRational, round_ratio, round_ratio_with_work,
+    ExactDyadic, ExactRational, round_ratio, round_ratio_with_work, round_sqrt_ratio,
 };
 #[cfg(test)]
 pub(in crate::geometry) use tessellation::mesh_publication_array_receipt;
+use tessellation::point_in_ccw_triangle;
 pub(crate) use tessellation::{
-    CdtGroupsDrawingWriter, CdtRefinement, PreparedMeshPublication, PreparedSampling,
-    VoronoiEdgeColumn, VoronoiPolygonOutput, VoronoiPolygonOutputs, finish_mesh_publication_array,
-    finish_mesh_publication_groups, prepare_geographic_cdt_drawing, publish_cdt_array,
-    publish_sampling_array, publish_sampling_groups, row_sample_seed,
+    CdtGroupsDrawingWriter, CdtRefinement, PreparedCdtDrawing, PreparedMeshPublication,
+    PreparedSampling, SamplingMetric, VoronoiArcTarget, finish_mesh_publication_array,
+    finish_mesh_publication_groups, prepare_geographic_subdivision_drawing,
+    prepare_physical_cdt_drawing, publish_cdt_array, publish_sampling_array,
+    publish_sampling_groups, row_sample_seed,
 };
 #[expect(
     unused_imports,
@@ -439,16 +472,16 @@ pub(crate) use tessellation::{
     EarcutCornerId, EarcutOccurrenceId, EarcutSiteId, GeographicSampleSegment, SampleDraw,
     SampleOccurrenceId, SampleRecipe, SampleSupport,
 };
-use tessellation::{delaunay_triangulation, point_in_ccw_triangle};
 pub(in crate::geometry) use types::GeographicMetricKey;
 
 use crate::collections::{HashMap, HashSet};
 use crate::error::Result;
+use crate::geometry::space::Space;
 
 pub(crate) fn geographic_node_pending_row<M: ChartMetric>(
     shape: &Shape,
     context: &SourceArcContext<'_, '_, M>,
-    publication_frame: &crate::Frame,
+    publication_frame: &Space,
     logical_row: usize,
 ) -> Result<publication::PendingPublicationRow> {
     topology::overlay::exact_geographic_linework_pending_row(
@@ -465,7 +498,7 @@ pub(crate) fn geographic_node_pending_row<M: ChartMetric>(
 pub(crate) fn geographic_build_area_pending_row<M: ChartMetric>(
     shape: &Shape,
     context: &SourceArcContext<'_, '_, M>,
-    publication_frame: &crate::Frame,
+    publication_frame: &Space,
     logical_row: usize,
 ) -> Result<publication::PendingPublicationRow> {
     topology::overlay::exact_geographic_linework_pending_row(
@@ -483,7 +516,7 @@ pub(crate) fn geographic_build_area_with_publication_frame<M: ChartMetric>(
     shape: &Shape,
     strict: bool,
     context: &SourceArcContext<'_, '_, M>,
-    publication_frame: crate::Frame,
+    publication_frame: Space,
 ) -> Result<Shape> {
     topology::overlay::exact_geographic_linework_from_shapes(
         &[shape],
@@ -523,48 +556,6 @@ pub(crate) fn nearest_line(pair: Option<&(Point, Point)>, common: CoordinateAxes
     match pair {
         Some((start, end)) => Ok(Shape::LineString(LineSeq::segment(*start, *end)?)),
         None => Ok(Shape::typed_empty(GeometryKind::LineString, common)),
-    }
-}
-
-/// Publish a computed nearest-pair line with the displacement retained by its
-/// metric producer.
-pub(crate) fn nearest_line_with_intent<M: ChartMetric>(
-    pair: Option<&(Point, Point)>,
-    common: CoordinateAxes,
-    frame: crate::geographic::GeographicFrame,
-    intent: crate::geographic::ComputedEdgeIntent<'_>,
-    source_capture: &SourceArcCapture<'_, '_, M>,
-) -> Result<Shape> {
-    let Some(pair) = pair else {
-        return nearest_line(None, common);
-    };
-    let points: [Point; 2] = coerce_to_common_axes(pair.0, pair.1).into();
-    let mut budget = ExpansionBudget::new("shortest_line", "computed edges");
-    let published = match source_capture.context() {
-        Some(source_context) => publish_native_computed_chain(
-            frame,
-            points.as_slice(),
-            false,
-            &mut budget,
-            source_context,
-            |_, _, _| Ok(intent),
-            |_, _| crate::geographic::ComputedVertexIntent::Canonical,
-        )?,
-        None => crate::geographic::publish_computed_chain(
-            frame,
-            points.as_slice(),
-            false,
-            &mut budget,
-            |_, _, _| Ok(intent),
-        )?,
-    };
-    match published {
-        Some(points) => Ok(Shape::LineString(LineSeq::from_proven(
-            CoordSeq::try_from_points(&points)?,
-        ))),
-        None => Ok(Shape::LineString(LineSeq::from_proven(
-            CoordSeq::try_from_points(&points)?,
-        ))),
     }
 }
 
@@ -722,6 +713,7 @@ impl Shape {
             Self::GeometryCollection(geometries) => {
                 geometries.iter().map(Self::coordinate_bytes).sum()
             },
+            Self::Extended(extended) => extended.coordinate_bytes(),
         }
     }
 
@@ -749,6 +741,7 @@ impl Shape {
             | Self::Polygon(_)
             | Self::MultiPolygon(_)
             | Self::Empty(..) => {},
+            Self::Extended(_) => unreachable!("test fixtures hold simple features only"),
         }
     }
 
@@ -793,26 +786,20 @@ impl Shape {
 }
 
 impl Polygon {
-    pub fn new(shell: Ring, holes: Vec<Ring>) -> Self {
-        Self {
-            shell,
-            holes: SharedSlice::from_vec(holes),
-        }
-    }
-
     pub fn points(&self) -> impl Iterator<Item = Point> + '_ {
-        self.shell.iter().chain(self.holes.iter().flatten())
-    }
-
-    /// The shell followed by every hole, each as a borrowed coordinate column.
-    pub fn rings(&self) -> impl Iterator<Item = &Ring> + '_ {
-        std::iter::once(&self.shell).chain(self.holes.iter())
+        self.rings().flat_map(|ring| ring.iter())
     }
 
     fn area(&self) -> f64 {
+        // This reducer is used only after coordinate-plane admission. A
+        // surface ring can retain its metadata after explicit reinterpretation
+        // as Planar; Full cannot be reinterpreted as a coordinate-plane value.
+        let shell = self
+            .shell()
+            .expect("coordinate-plane polygons have a stored shell");
         polygon_area_measure_with(|visit| {
-            visit(self.shell.coords().xs(), self.shell.coords().ys(), false);
-            for hole in self.holes.iter() {
+            visit(shell.coords().xs(), shell.coords().ys(), false);
+            for hole in self.holes() {
                 visit(hole.coords().xs(), hole.coords().ys(), true);
             }
         })
@@ -832,10 +819,10 @@ impl Polygon {
     }
 
     fn length(&self) -> f64 {
-        line_length(self.shell.coords())
+        self.shell()
+            .map_or(0.0, |shell| line_length(shell.coords()))
             + self
-                .holes
-                .iter()
+                .holes()
                 .map(|hole| line_length(hole.coords()))
                 .sum::<f64>()
     }
@@ -863,12 +850,43 @@ impl Polygon {
         path: &str,
         contacts: Option<&mut Vec<PolygonContact>>,
     ) -> crate::error::Result<Option<ValidationIssue>> {
-        if let Some(issue) = validate_ring(self.shell.coords(), || {
+        let Some(shell) = self.shell() else {
+            return Ok(None);
+        };
+        if let Some(issue) = validate_ring(shell.coords(), || {
             (format!("{name} shell"), format!("{path}.shell"))
         }) {
             return Ok(Some(issue));
         }
-        for (idx, hole) in self.holes.iter().enumerate() {
+        // Fast O(1) validity certificate for simple hole-free triangles and
+        // strictly convex quadrilaterals (e.g. grid parcels, boxes): `validate_ring`
+        // already verified closure, finiteness, and non-zero area; same-sign strict
+        // turns on 3 or 4 vertices prove zero self-intersections with zero allocations.
+        if contacts.is_none() && self.holes().next().is_none() {
+            use crate::geometry::numerics::product::ExactSign;
+            use crate::geometry::tessellation::exact::orient2d;
+            let coords = shell.coords();
+            let xs = coords.xs();
+            let ys = coords.ys();
+            if let (&[x0, x1, x2, _], &[y0, y1, y2, _]) = (xs, ys) {
+                if orient2d(XY::new(x0, y0), XY::new(x1, y1), XY::new(x2, y2)) != ExactSign::Zero {
+                    return Ok(None);
+                }
+            } else if let (&[x0, x1, x2, x3, _], &[y0, y1, y2, y3, _]) = (xs, ys) {
+                let p0 = XY::new(x0, y0);
+                let p1 = XY::new(x1, y1);
+                let p2 = XY::new(x2, y2);
+                let p3 = XY::new(x3, y3);
+                let t0 = orient2d(p0, p1, p2);
+                let t1 = orient2d(p1, p2, p3);
+                let t2 = orient2d(p2, p3, p0);
+                let t3 = orient2d(p3, p0, p1);
+                if t0 != ExactSign::Zero && t0 == t1 && t1 == t2 && t2 == t3 {
+                    return Ok(None);
+                }
+            }
+        }
+        for (idx, hole) in self.holes().enumerate() {
             if let Some(issue) = validate_ring(hole.coords(), || {
                 (format!("{name} hole"), format!("{path}.holes[{idx}]"))
             }) {
@@ -879,11 +897,12 @@ impl Polygon {
     }
 
     fn contains_point(&self, point: Point) -> bool {
-        ring_classify_point(self.shell.coords(), point) == RingClass::Interior
-            && !self
-                .holes
-                .iter()
-                .any(|hole| ring_classify_point(hole.coords(), point) != RingClass::Exterior)
+        self.is_full()
+            || (self.shell().is_some_and(|shell| {
+                ring_classify_point(shell.coords(), point) == RingClass::Interior
+            }) && !self
+                .holes()
+                .any(|hole| ring_classify_point(hole.coords(), point) != RingClass::Exterior))
     }
 
     fn quantize(&self, precision: i32) -> Result<Self> {
@@ -900,28 +919,6 @@ impl Polygon {
         E: From<crate::error::Error>,
     {
         self.try_map_ring_seqs(|ring| ring.try_map_xy_with(op))
-    }
-
-    /// Fallible per-ring `CoordSeq` transform over the shell and every hole,
-    /// generic over the error. The columnar counterpart to
-    /// [`map_ring_seqs`](Self::map_ring_seqs): preserves ring validity
-    /// (closure and length) with no `AoS` `Vec<Point>` round-trip, and is
-    /// the ring engine behind the SIMD affine / snap-to-grid column kernels
-    /// (and any other fallible column map).
-    fn try_map_ring_seqs<E>(
-        &self,
-        mut transform: impl FnMut(&CoordSeq) -> Result<CoordSeq, E>,
-    ) -> Result<Self, E>
-    where
-        E: From<crate::error::Error>,
-    {
-        let shell = Ring::try_from_closed(transform(self.shell.coords())?)?;
-        let mut holes = Vec::with_capacity(self.holes.len());
-        for hole in self.holes.iter() {
-            holes.push(Ring::try_from_closed(transform(hole.coords())?)?);
-        }
-        let holes = SharedSlice::from_vec(holes);
-        Ok(Self { shell, holes })
     }
 
     fn segmentize_budgeted(
@@ -946,33 +943,6 @@ impl Polygon {
         })
     }
 
-    fn reverse(&self) -> Result<Self> {
-        self.map_ring_seqs(CoordSeq::reversed)
-    }
-
-    /// Rebuild every ring through a transform that may collapse it: `None`
-    /// from the transform, or a closed ring shorter than four coordinates,
-    /// drops a hole and collapses the whole polygon (`None`) for the shell.
-    pub(crate) fn map_rings_collapsing(
-        &self,
-        mut transform: impl FnMut(&CoordSeq) -> Result<Option<CoordSeq>>,
-    ) -> Result<Option<Self>> {
-        let closed = |ring: Option<CoordSeq>| ring.and_then(Ring::from_closed);
-        let Some(shell) = closed(transform(self.shell.coords())?) else {
-            return Ok(None);
-        };
-        let mut holes = Vec::with_capacity(self.holes.len());
-        for hole in self.holes.iter() {
-            if let Some(hole) = closed(transform(hole.coords())?) {
-                holes.push(hole);
-            }
-        }
-        Ok(Some(Self {
-            shell,
-            holes: SharedSlice::from_vec(holes),
-        }))
-    }
-
     /// Rebuild every ring through a columnar transform that preserves ring
     /// validity (closure and length) — no `AoS` `Vec<Point>` round-trip.
     pub(crate) fn map_ring_seqs(
@@ -980,50 +950,6 @@ impl Polygon {
         mut transform: impl FnMut(&CoordSeq) -> Result<CoordSeq>,
     ) -> Result<Self> {
         self.try_map_ring_seqs(|ring| transform(ring))
-    }
-
-    fn orient(&self, exterior_cw: bool) -> Result<Self> {
-        let shell = constructive::oriented_ring(&self.shell, exterior_cw)?;
-        let mut holes = Vec::with_capacity(self.holes.len());
-        for hole in self.holes.iter() {
-            holes.push(constructive::oriented_ring(hole, !exterior_cw)?);
-        }
-        Ok(Self::new(shell, holes))
-    }
-
-    fn normalize(&self) -> Result<Self> {
-        // Canonical winding follows RFC 7946 (GeoJSON): exterior CCW, holes
-        // CW. Rings rotate min-vertex-first; holes sort ascending like every
-        // other canonical sequence.
-        let mut holes = Vec::with_capacity(self.holes.len());
-        for hole in self.holes.iter() {
-            holes.push(Ring::try_from_closed(constructive::canonical_ring_seq(
-                hole.coords(),
-                true,
-            )?)?);
-        }
-        holes.sort_unstable_by(compare_point_slices);
-        Ok(Self::new(
-            Ring::try_from_closed(constructive::canonical_ring_seq(
-                self.shell.coords(),
-                false,
-            )?)?,
-            holes,
-        ))
-    }
-
-    fn equals_exact_impl<const Z: bool, const M: bool>(
-        &self,
-        other: &Self,
-        tolerance: f64,
-    ) -> bool {
-        points_equal_exact::<Z, M, _, _>(&self.shell, &other.shell, tolerance)
-            && self.holes.len() == other.holes.len()
-            && self
-                .holes
-                .iter()
-                .zip(other.holes.iter())
-                .all(|(left, right)| points_equal_exact::<Z, M, _, _>(left, right, tolerance))
     }
 
     fn force_2d(&self) -> Result<Self> {
@@ -1038,16 +964,9 @@ impl Polygon {
     }
 
     /// Snap every ring onto the reference; `None` when the shell collapses.
-    fn snap_to_reference<M: ChartMetric>(
-        &self,
-        reference: &SnapReference,
-        context: Option<&SourceArcContext<'_, '_, M>>,
-    ) -> Result<Option<Self>> {
+    fn snap_to_reference(&self, reference: &SnapReference) -> Result<Option<Self>> {
         self.map_rings_collapsing(|ring| {
-            let points = match context {
-                Some(context) => snap_ring_to_reference_with_context(ring, reference, context)?,
-                None => snap_ring_to_reference(ring, reference)?,
-            };
+            let points = snap_ring_to_reference(ring, reference)?;
             CoordSeq::try_from_points(&points).map(Some)
         })
     }

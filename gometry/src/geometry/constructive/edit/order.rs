@@ -32,6 +32,30 @@ impl Shape {
                 Self::GeometryCollection(geometries.try_map_members(Self::reverse)?)
             },
             Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    crate::geometry::ExtendedShape::from_coords(
+                        extended.kind(),
+                        coords.reversed()?,
+                    )?
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    let mut reversed = members
+                        .iter()
+                        .map(Self::reverse)
+                        .collect::<Result<Vec<_>>>()?;
+                    // A compound curve's sections run end to end, so reversing the curve also
+                    // reverses their order.
+                    if extended.kind() == crate::geometry::GeometryKind::CompoundCurve {
+                        reversed.reverse();
+                    }
+                    crate::geometry::ExtendedShape::from_members(
+                        extended.kind(),
+                        extended.axes(),
+                        reversed,
+                    )?
+                },
+            },
         })
     }
 
@@ -75,6 +99,12 @@ impl Shape {
             | Self::LineString(_)
             | Self::MultiLineString(_)
             | Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 
@@ -113,6 +143,12 @@ impl Shape {
                 Self::GeometryCollection(geometries.try_rebuild_members(members)?)
             },
             Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 }

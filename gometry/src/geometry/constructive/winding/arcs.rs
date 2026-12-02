@@ -56,38 +56,49 @@ pub(crate) fn unit_right_normal(from: Point, to: Point) -> Option<(f64, f64)> {
 
 /// Emit the inscribed arc points of a join/cap around `center` from
 /// `from_angle` sweeping counter-clockwise by `sweep` (normalized into
-/// `[0, tau)`), stepping at most `step_angle`.
-pub(crate) fn emit_arc<S: WalkSink>(
+/// `[0, tau)`). Refinement measures the actual mapped arc, with later required
+/// walk coordinates reserved by the sink. Only accepted interior samples emit.
+pub(crate) fn emit_arc<S: WalkSink + ?Sized>(
     center: Point,
     from_angle: f64,
     mut sweep: f64,
     distance: f64,
-    step_angle: f64,
+    tolerance: Option<f64>,
     source: u32,
     sink: &mut S,
 ) -> Result<()> {
     if sweep < 0.0 {
         sweep += std::f64::consts::TAU;
     }
-    let steps = (sweep / step_angle).ceil() as usize;
-    if steps <= 1 {
+    let capacity = sink.optional_capacity();
+    if sweep == 0.0 || capacity == 0 {
         return Ok(());
     }
-    // Rotation recurrence: two `sin_cos` calls per ARC instead of two
-    // libm calls per vertex; drift over <= a full circle of steps is
-    // far below the join placement tolerance.
-    let (sin_step, cos_step) = (sweep / steps as f64).sin_cos();
-    let (mut sin_theta, mut cos_theta) = from_angle.sin_cos();
-    for _ in 1..steps {
-        (cos_theta, sin_theta) = (
-            cos_theta * cos_step - sin_theta * sin_step,
-            sin_theta * cos_step + cos_theta * sin_step,
-        );
-        sink.push(
-            center.x + distance * cos_theta,
-            center.y + distance * sin_theta,
-            source,
-        )?;
+    let tolerance =
+        tolerance.unwrap_or_else(|| distance.abs() * (1.0 - (std::f64::consts::PI / 32.0).cos()));
+    let interval = crate::geometry::approximate_mapped_interval_xy(
+        [0.0, 1.0],
+        crate::geometry::TopologyDomain::Cartesian,
+        tolerance,
+        capacity,
+        |parameter| {
+            let (sin, cos) = (from_angle + parameter * sweep).sin_cos();
+            let x = center.x + distance * cos;
+            let y = center.y + distance * sin;
+            // The refinement projector consumes these samples before walk
+            // admission; exact projection requires finite coordinates.
+            if !x.is_finite() || !y.is_finite() {
+                return Err(GeometryErrorKind::message(
+                    "buffer calculation produced non-finite coordinates",
+                ));
+            }
+            Ok(Point::new_raw_xy(x, y))
+        },
+        |left, right| (left.x - right.x).hypot(left.y - right.y),
+    )?;
+    let interior = interval.samples.len().saturating_sub(2);
+    for sample in interval.samples.into_iter().skip(1).take(interior) {
+        sink.push_optional(sample.point.x, sample.point.y, source)?;
     }
     Ok(())
 }
@@ -96,31 +107,31 @@ pub(crate) fn emit_arc<S: WalkSink>(
 /// endpoint's cap circle included as noding vertices. Chord-only arcs can
 /// otherwise cross at an interior point of two chords, which is inside both
 /// circles even though the true circle intersection is on both loci.
-pub(super) fn emit_cap_with_peer<S: WalkSink>(
+pub(in crate::geometry::constructive) fn emit_cap_with_peer<S: WalkSink + ?Sized>(
     tip: Point,
     nx: f64,
     ny: f64,
     peer: Point,
     distance: f64,
     cap_style: BufferCapStyle,
-    step_angle: f64,
+    tolerance: Option<f64>,
     source: u32,
     sink: &mut S,
 ) -> Result<()> {
     if !matches!(cap_style, BufferCapStyle::Round) {
-        return emit_cap(tip, nx, ny, distance, cap_style, step_angle, source, sink);
+        return emit_cap(tip, nx, ny, distance, cap_style, tolerance, source, sink);
     }
     let from_angle = ny.atan2(nx);
     let breaks = cap_circle_intersections(tip, peer, distance.abs(), from_angle)?;
     if breaks.iter().all(Option::is_none) {
-        return emit_cap(tip, nx, ny, distance, cap_style, step_angle, source, sink);
+        return emit_cap(tip, nx, ny, distance, cap_style, tolerance, source, sink);
     }
     emit_arc_with_breaks(
         tip,
         from_angle,
         std::f64::consts::PI,
         distance,
-        step_angle,
+        tolerance,
         source,
         &breaks,
         sink,
@@ -251,14 +262,14 @@ fn cap_circle_intersections(
 }
 
 /// Emit an arc whose interior contains exact circle intersections. Ordinary
-/// arcs stay on the recurrence fast path; this bounded path only subdivides
-/// the few cap intervals that contain an endpoint-circle crossing.
-fn emit_arc_with_breaks<S: WalkSink>(
+/// intervals use the same mapped-arc sampler, while each circle crossing is a
+/// mandatory event independent of positional tolerance.
+fn emit_arc_with_breaks<S: WalkSink + ?Sized>(
     center: Point,
-    mut from_angle: f64,
+    from_angle: f64,
     mut sweep: f64,
     distance: f64,
-    step_angle: f64,
+    tolerance: Option<f64>,
     source: u32,
     breaks: &[Option<(f64, Point)>; 2],
     sink: &mut S,
@@ -297,43 +308,7 @@ fn emit_arc_with_breaks<S: WalkSink>(
             }
         }
     }
-    let mut unique = 1_usize;
-    for index in 1..count {
-        let previous = unique.wrapping_sub(1);
-        let angle = *angles
-            .get(index)
-            .expect("arc break index belongs to the break array");
-        let previous_angle = *angles
-            .get(previous)
-            .expect("unique arc break index belongs to the break array");
-        if angle - previous_angle <= 1e-12 {
-            if exact
-                .get(previous)
-                .expect("unique arc break index belongs to the exact-point array")
-                .is_none()
-            {
-                let exact_point = *exact
-                    .get(index)
-                    .expect("arc break index belongs to the exact-point array");
-                *exact
-                    .get_mut(previous)
-                    .expect("unique arc break index belongs to the exact-point array") =
-                    exact_point;
-            }
-            continue;
-        }
-        *angles
-            .get_mut(unique)
-            .expect("unique arc break fits the fixed break array") = angle;
-        *exact
-            .get_mut(unique)
-            .expect("unique arc break fits the exact-point array") = *exact
-            .get(index)
-            .expect("arc break index belongs to the exact-point array");
-        unique = unique.wrapping_add(1);
-    }
-    from_angle += *angles.first().expect("arc break array has a start angle");
-    let last_interval = unique.wrapping_sub(1);
+    let last_interval = count.wrapping_sub(1);
     for interval in 0..last_interval {
         let next = interval.wrapping_add(1);
         let span = *angles
@@ -342,30 +317,16 @@ fn emit_arc_with_breaks<S: WalkSink>(
             - *angles
                 .get(interval)
                 .expect("arc interval start belongs to the break array");
-        let steps = (span / step_angle).ceil() as usize;
-        for step in 1..=steps {
-            if next == last_interval && step == steps {
-                continue;
-            }
-            if step == steps
-                && let Some(point) = *exact
-                    .get(next)
-                    .expect("arc interval endpoint belongs to the exact-point array")
-            {
-                sink.push(point.x, point.y, source)?;
-                continue;
-            }
-            let theta = from_angle
-                + *angles
-                    .get(interval)
-                    .expect("arc interval start belongs to the break array")
-                + span * step as f64 / steps as f64;
-            let (sin_theta, cos_theta) = theta.sin_cos();
-            sink.push(
-                center.x + distance * cos_theta,
-                center.y + distance * sin_theta,
-                source,
-            )?;
+        let angle = from_angle
+            + *angles
+                .get(interval)
+                .expect("arc interval start belongs to the break array");
+        emit_arc(center, angle, span, distance, tolerance, source, sink)?;
+        if let Some(point) = *exact
+            .get(next)
+            .expect("arc interval endpoint belongs to the exact-point array")
+        {
+            sink.push(point.x, point.y, source)?;
         }
     }
     Ok(())

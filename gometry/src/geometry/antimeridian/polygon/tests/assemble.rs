@@ -42,11 +42,16 @@ fn seam_edge_of_a_one_sided_polygon_keeps_it_whole() {
 }
 
 #[test]
-fn crs84_zero_to_full_turn_band_rewrites() {
+fn crs84_explicit_longitude_laps_rewrite_the_band() {
     let shape = Shape::Polygon(Polygon::new(
-        closed_ring(&[0.0, 360.0, 360.0, 0.0, 0.0], &[
-            -30.0, -30.0, 30.0, 30.0, -30.0,
-        ]),
+        closed_ring(
+            &[
+                0.0, 90.0, 180.0, 270.0, 360.0, 360.0, 270.0, 180.0, 90.0, 0.0, 0.0,
+            ],
+            &[
+                -30.0, -30.0, -30.0, -30.0, -30.0, 30.0, 30.0, 30.0, 30.0, 30.0, -30.0,
+            ],
+        ),
         Vec::new(),
     ));
     let split = split_crs84(&shape);

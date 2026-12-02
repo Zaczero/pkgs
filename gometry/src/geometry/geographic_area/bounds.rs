@@ -163,7 +163,7 @@ pub(super) fn exact_difference_product(left: f64, right: f64, scale: f64) -> Res
 
 pub(super) fn scaled_x(
     frame: GeographicFrame,
-    canonical_x: f64,
+    source_x: f64,
     turn: i64,
     origin: f64,
     coordinate_scale: Bounded,
@@ -173,7 +173,7 @@ pub(super) fn scaled_x(
     } else {
         f64::INFINITY
     };
-    let mut lifted = Bounded::exact(canonical_x);
+    let mut lifted = Bounded::exact(source_x);
     if turn != 0 {
         lifted = lifted.add(Bounded::exact(frame.longitude().period()).mul(Bounded {
             value: turn as f64,

@@ -1,16 +1,13 @@
 use super::super::receipt::ProducerDrawingReceipt;
 use super::*;
 use crate::crs::frame::crs_arc_static;
-use crate::dispatch::kernels::unary_convex_hull_array;
 use crate::geometry::embedding_completion::literals::{
     LiteralPoint, LiteralRowLayout, ShapeLiteralLayout, ShapeStructure,
 };
-use crate::geometry::topology::QSourceImage;
 use crate::geometry::{CoordinateAxes, MOrdinate, ZOrdinate};
 
 fn small_voronoi_writer() -> PublicationRows {
-    use crate::geographic::GeographicFrame;
-    use crate::geometry::{ExpansionBudget, VoronoiBoundary};
+    use crate::geometry::ExpansionBudget;
     let source = Shape::MultiPoint(
         vec![
             Point::new_raw_xy(-1.0, -1.0),
@@ -20,34 +17,28 @@ fn small_voronoi_writer() -> PublicationRows {
         ]
         .into(),
     );
-    let frame = GeographicFrame::crs84();
     let mut budget = ExpansionBudget::new("voronoi_cells", "mesh receipt omission");
-    let outputs = source
-        .voronoi_polygon_outputs_in_frame_budgeted(
-            0.0,
-            VoronoiBoundary::Padded,
-            Some(frame),
-            &mut budget,
-        )
-        .unwrap();
+    let outputs = source.planar_voronoi_cells(None, &mut budget).unwrap();
     let mut writer = PublicationRows::with_producer_drawing_capacity(0);
-    writer
-        .push_voronoi_polygon_outputs(outputs, frame, &mut budget)
-        .unwrap();
+    for shape in outputs {
+        writer
+            .try_push_drawing(shape, writer.next_value_row(), "voronoi_cells")
+            .unwrap();
+    }
     writer
 }
 
 #[test]
 fn voronoi_receipt_omission_is_rejected_by_final_readback() {
     let (control_values, _) = small_voronoi_writer()
-        .finish_geometry(Frame::None)
+        .finish_geometry(Space::default())
         .unwrap()
         .into_array()
         .unwrap();
     assert_eq!(control_values.len(), 4);
     let mut writer = small_voronoi_writer();
     writer.records.pop().expect("Voronoi output has literals");
-    match writer.finish_geometry(Frame::None) {
+    match writer.finish_geometry(Space::default()) {
         Err(error) => assert!(matches!(
             error.kind(),
             crate::error::ErrorKind::Geometry(GeometryErrorKind::Invalid(_))
@@ -61,17 +52,14 @@ fn xyzm(x: f64, y: f64, z: f64, m: f64) -> Point {
 
 fn captured(
     pending: &mut PendingPublicationRow,
-) -> (
-    &mut LiteralRowLayout<PublicationImage>,
-    &mut Vec<CheckedPublicationLiteral>,
-) {
+) -> (&mut LiteralAddress, &mut Vec<ProducerLiteral>) {
     let PendingAdmission::Checked {
-        layout, records, ..
+        address, records, ..
     } = &mut pending.admission
     else {
         panic!("the fixture owns an independently captured drawing");
     };
-    (layout, records)
+    (address, records)
 }
 
 fn drawing_pending(shape: Shape, row: usize) -> PendingPublicationRow {
@@ -81,6 +69,182 @@ fn drawing_pending(shape: Shape, row: usize) -> PendingPublicationRow {
         ProducerDrawingReceipt::drawing_layout(&shape, row, None, None, &mut image, &mut outputs)
             .unwrap();
     PendingPublicationRow::producer_drawing(shape, layout, literals, row, "domain test").unwrap()
+}
+
+#[test]
+fn checked_scalar_receipts_survive_batch_transfer_and_detect_record_changes() {
+    fn build(corrupt: bool) -> Result<crate::PyGeometryArray> {
+        let frame = Space::default();
+        let shapes = [
+            crate::io::parse_wkt("LINESTRING ZM (0 0 1 2, 3 4 5 6)")?,
+            crate::io::parse_wkt("POLYGON ((0 0, 2 0, 2 2, 0 0))")?,
+        ];
+        let mut rows = PublicationRows::with_producer_drawing_capacity(shapes.len());
+        for (logical_row, shape) in shapes.into_iter().enumerate() {
+            let finished = super::super::finish::finish_producer_drawing(
+                ProducerDrawingReceipt::drawing(shape)?,
+                frame.clone(),
+                StorageTarget::Scalar,
+            )?;
+            let mut pending = finished.into_pending_row(
+                logical_row,
+                EvaluationBudget::new("checked scalar transfer", 4)?,
+                &frame,
+            )?;
+            if corrupt && logical_row == 0 {
+                let PendingAdmission::Checked { records, .. } = &mut pending.admission else {
+                    panic!("the transferred scalar must retain checked records");
+                };
+                records[0].record =
+                    Point::new_raw_axes(0.0, 0.0, ZOrdinate(Some(1.0)), MOrdinate(Some(9.0)));
+            }
+            rows.try_push(GeometryOutput::Pending(pending))?;
+        }
+        rows.finish(frame)
+    }
+
+    assert_eq!(build(false).unwrap().len(), 2);
+    assert!(
+        build(true).is_err(),
+        "the final batch must compare retained M ordinates"
+    );
+}
+
+#[test]
+fn checked_scalar_transfer_ignores_unvisited_snapshot_entries() {
+    fn pending(remaining: Option<u128>) -> PendingPublicationRow {
+        let point = xyzm(2.0, 3.0, 4.0, 5.0);
+        let mut receipt = ProducerDrawingReceipt::drawing(Shape::Point(point)).unwrap();
+        let original = &receipt.literals[0];
+        let address = original.address;
+        let image = original.image;
+        receipt
+            .literals
+            .push(ProducerLiteral::from_point(address, image, point));
+        receipt.literals.push(ProducerLiteral::from_point(
+            LiteralAddress {
+                logical_row: 1,
+                ..address
+            },
+            image,
+            xyzm(8.0, 9.0, 10.0, 11.0),
+        ));
+        receipt.literals.push(ProducerLiteral::from_point(
+            address,
+            ProducerImageId::new(42),
+            point,
+        ));
+        let frame = Space::default();
+        let finished = super::super::finish::finish_producer_drawing(
+            receipt,
+            frame.clone(),
+            StorageTarget::Scalar,
+        )
+        .unwrap();
+        let work = remaining.map_or_else(
+            || EvaluationBudget::new("scalar receipt transfer", 1).unwrap(),
+            |ticks| {
+                EvaluationBudget::with_remaining_ticks_for_test("scalar receipt transfer", 1, ticks)
+                    .unwrap()
+            },
+        );
+        finished.into_pending_row(0, work, &frame).unwrap()
+    }
+
+    let mut rows = PublicationRows::with_producer_drawing_capacity(1);
+    rows.try_push(GeometryOutput::Pending(pending(None)))
+        .unwrap();
+    assert_eq!(rows.finish(Space::default()).unwrap().len(), 1);
+
+    let mut rows = PublicationRows::with_producer_drawing_capacity(1);
+    rows.try_push(GeometryOutput::Pending(pending(Some(2))))
+        .expect("one checked literal and one row consume two ticks");
+}
+
+#[test]
+fn unused_scalar_snapshot_entry_does_not_block_empty_normalization() {
+    let frame = Space::default();
+    let mut receipt = ProducerDrawingReceipt::drawing(Shape::empty_point()).unwrap();
+    receipt.literals.push(ProducerLiteral::from_point(
+        LiteralAddress {
+            operation: 0,
+            logical_row: 0,
+            group_row: None,
+            value_row: None,
+            output: 0,
+        },
+        ProducerImageId::new(0),
+        xyzm(1.0, 2.0, 3.0, 4.0),
+    ));
+    let finished = super::super::finish::finish_producer_drawing(
+        receipt,
+        frame.clone(),
+        StorageTarget::Scalar,
+    )
+    .unwrap();
+    let mut pending = finished
+        .into_pending_row(
+            0,
+            EvaluationBudget::new("empty scalar transfer", 0).unwrap(),
+            &frame,
+        )
+        .unwrap();
+    pending
+        .replace_empty_shape(Shape::Empty(
+            crate::geometry::GeometryKind::LineString,
+            CoordinateAxes::XY,
+        ))
+        .unwrap();
+    let mut rows = PublicationRows::with_producer_drawing_capacity(1);
+    rows.try_push(GeometryOutput::Pending(pending)).unwrap();
+    assert_eq!(rows.finish(frame).unwrap().len(), 1);
+}
+
+#[test]
+fn transferred_scalar_keeps_producer_selected_surface_side() {
+    use crate::geometry::types::{SurfaceRing, SurfaceSide};
+
+    let Shape::Polygon(planar) = crate::io::parse_wkt("POLYGON ((0 0, 2 0, 2 2, 0 0))").unwrap()
+    else {
+        panic!("the fixture is a polygon");
+    };
+    let ring = planar.shell().unwrap().clone();
+    let surface = |side| {
+        Shape::Polygon(crate::geometry::Polygon::surface(
+            SurfaceRing::new(ring.clone(), side),
+            vec![],
+        ))
+    };
+    let frame = Space::default();
+    for change_side in [false, true] {
+        let mut rows = PublicationRows::with_producer_drawing_capacity(2);
+        for (logical_row, shape) in [
+            Shape::geometry_collection(vec![Shape::Point(Point::new_raw_xy(1.0, 1.0))]).unwrap(),
+            surface(SurfaceSide::Right),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let finished = super::super::finish::finish_producer_drawing(
+                ProducerDrawingReceipt::drawing(shape).unwrap(),
+                frame.clone(),
+                StorageTarget::Scalar,
+            )
+            .unwrap();
+            let mut pending = finished
+                .into_pending_row(
+                    logical_row,
+                    EvaluationBudget::new("surface side transfer", 4).unwrap(),
+                    &frame,
+                )
+                .unwrap();
+            if change_side && logical_row == 1 {
+                pending.shape = surface(SurfaceSide::Left);
+            }
+            rows.try_push(GeometryOutput::Pending(pending)).unwrap();
+        }
+        assert_eq!(rows.finish(frame.clone()).is_err(), change_side);
+    }
 }
 
 #[test]
@@ -94,7 +258,7 @@ fn final_writer_rejects_present_to_missing() {
     let mut writer = StreamingShapes::with_capacity(0, 1);
     writer.try_push_missing().unwrap();
     rows.writer = writer;
-    let Err(error) = rows.finish(Frame::default()) else {
+    let Err(error) = rows.finish(Space::default()) else {
         panic!("the final writer dropped an accepted present row");
     };
     assert!(matches!(
@@ -140,7 +304,7 @@ fn array_batch_preserves_missing_and_other_producer_row_domains(
         accounts: Vec::new(),
         drawing_only: false,
     };
-    let result = finish_array_batch(batch, Frame::default(), &mut Unmetered);
+    let result = finish_array_batch(batch, Space::default(), &mut Unmetered);
     if correct {
         assert!(matches!(result.unwrap(), PublicationOutcome::Pass(_)));
     } else {
@@ -173,7 +337,7 @@ fn final_writer_rejects_typed_empty_substitution() {
         ))
         .unwrap();
     rows.writer = writer;
-    let Err(error) = rows.finish(Frame::default()) else {
+    let Err(error) = rows.finish(Space::default()) else {
         panic!("the final writer substituted typed-empty metadata");
     };
     assert!(matches!(
@@ -243,7 +407,7 @@ fn final_writer_rejects_changed_logical_domains(
         }
     }
     rows.writer = writer;
-    let Err(error) = rows.finish(Frame::default()) else {
+    let Err(error) = rows.finish(Space::default()) else {
         panic!("{name}: changed final domain was published");
     };
     assert!(
@@ -273,7 +437,7 @@ fn final_writer_preserves_empty_and_missing_domains(#[case] expected: Vec<Option
             rows.try_push_missing().unwrap();
         }
     }
-    let result = rows.finish(Frame::default()).unwrap();
+    let result = rows.finish(Space::default()).unwrap();
     assert_eq!(result.len(), expected.len());
 }
 
@@ -301,7 +465,7 @@ fn final_writer_rejects_changed_container_structure(
         .try_push(crate::io::parse_wkt(actual).unwrap())
         .unwrap();
     rows.writer = writer;
-    let Err(error) = rows.finish(Frame::default()) else {
+    let Err(error) = rows.finish(Space::default()) else {
         panic!("{expected} was replaced with {actual}");
     };
     assert!(matches!(
@@ -324,7 +488,39 @@ fn final_writer_accepts_authorized_typed_empty_normalization() {
         .unwrap();
     let mut rows = PublicationRows::with_producer_drawing_capacity(1);
     rows.try_push(GeometryOutput::Pending(pending)).unwrap();
-    assert_eq!(rows.finish(Frame::default()).unwrap().len(), 1);
+    assert_eq!(rows.finish(Space::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn replaced_empty_collection_keeps_only_its_new_structure() {
+    let original = crate::io::parse_wkt(
+        "GEOMETRYCOLLECTION (POINT EMPTY, GEOMETRYCOLLECTION (LINESTRING EMPTY))",
+    )
+    .unwrap();
+    let replacement =
+        crate::io::parse_wkt("GEOMETRYCOLLECTION (POLYGON EMPTY, POINT EMPTY)").unwrap();
+
+    for substitute_original in [false, true] {
+        let mut pending = drawing_pending(original.clone(), 0);
+        pending.replace_empty_shape(replacement.clone()).unwrap();
+        if substitute_original {
+            pending.shape = original.clone();
+        }
+        let mut rows = PublicationRows::with_producer_drawing_capacity(1);
+        rows.try_push(GeometryOutput::Pending(pending)).unwrap();
+        let result = rows.finish(Space::default());
+        if substitute_original {
+            let Err(error) = result else {
+                panic!("the original collection replaced the accepted structure");
+            };
+            assert!(matches!(
+                error.kind(),
+                crate::error::ErrorKind::Geometry(GeometryErrorKind::Invalid(_))
+            ));
+        } else {
+            assert_eq!(result.unwrap().len(), 1);
+        }
+    }
 }
 
 #[test]
@@ -339,7 +535,7 @@ fn pending_append_preserves_captured_empty_structure() {
     pending.shape = Shape::Empty(crate::geometry::GeometryKind::Point, CoordinateAxes::XY);
     let mut rows = PublicationRows::with_producer_drawing_capacity(1);
     rows.try_push(GeometryOutput::Pending(pending)).unwrap();
-    let Err(error) = rows.finish(Frame::default()) else {
+    let Err(error) = rows.finish(Space::default()) else {
         panic!("append recovered its expectation from substituted output geometry");
     };
     assert!(matches!(
@@ -365,7 +561,7 @@ fn final_writer_rejects_xym_record_corruption_without_domain_changes(#[case] act
     let mut writer = StreamingShapes::with_capacity(0, 1);
     writer.try_push(Shape::Point(actual)).unwrap();
     rows.writer = writer;
-    let Err(error) = rows.finish(Frame::default()) else {
+    let Err(error) = rows.finish(Space::default()) else {
         panic!("the final writer changed active XYM bits or axes");
     };
     assert!(matches!(
@@ -380,7 +576,7 @@ fn final_groups_reject_changed_empty_group_domains() {
         let mut rows = PublicationRows::with_groups_capacity(1);
         rows.end_group(expected).unwrap();
         let missing = ValidityMask::from_vec(1, vec![actual]);
-        let Err(error) = rows.finish_groups(Frame::default(), missing) else {
+        let Err(error) = rows.finish_groups(Space::default(), missing) else {
             panic!("an empty group's presence changed");
         };
         assert!(matches!(
@@ -395,7 +591,7 @@ fn final_groups_reject_changed_empty_group_domains() {
         panic!("the group builder owns its offsets");
     };
     offsets.pop();
-    let Err(error) = rows.finish_groups(Frame::default(), None) else {
+    let Err(error) = rows.finish_groups(Space::default(), None) else {
         panic!("a trailing empty group was deleted");
     };
     assert!(matches!(
@@ -425,7 +621,7 @@ fn final_groups_preserve_empty_missing_and_typed_empty_values() {
     rows.end_group(false).unwrap();
     let groups = rows
         .finish_groups(
-            Frame::default(),
+            Space::default(),
             ValidityMask::from_vec(5, vec![false, true, false, false, false]),
         )
         .unwrap();
@@ -455,7 +651,7 @@ fn final_groups_reject_a_typed_empty_value_substitution() {
         ))
         .unwrap();
     rows.writer = writer;
-    let Err(error) = rows.finish_groups(Frame::default(), None) else {
+    let Err(error) = rows.finish_groups(Space::default(), None) else {
         panic!("the final Groups writer replaced an accepted typed-empty value");
     };
     assert!(matches!(
@@ -483,7 +679,7 @@ fn final_groups_reject_shifted_value_boundaries() {
         panic!("the group builder owns its offsets");
     };
     offsets[1] = 1;
-    let Err(error) = rows.finish_groups(Frame::default(), None) else {
+    let Err(error) = rows.finish_groups(Space::default(), None) else {
         panic!("a value moved into another group");
     };
     assert!(matches!(
@@ -492,9 +688,9 @@ fn final_groups_reject_shifted_value_boundaries() {
     ));
 }
 
-fn array_batch(stored: Point, expected: Point) -> (ArrayPublicationBatch, Frame) {
-    let frame = Frame::default();
-    let image = PublicationImage::SourceOnly(QSourceImage::PublicationSample(0));
+fn array_batch(stored: Point, expected: Point) -> (ArrayPublicationBatch, Space) {
+    let frame = Space::default();
+    let image = ProducerImageId::new(0);
     let mut writer = StreamingShapes::with_capacity(0, 1);
     writer.try_push(Shape::Point(stored)).unwrap();
     let (storage, missing, layout) = writer.finish_parts().unwrap();
@@ -517,7 +713,7 @@ fn array_batch(stored: Point, expected: Point) -> (ArrayPublicationBatch, Frame)
             },
         })
         .unwrap();
-    let records = vec![CheckedPublicationLiteral {
+    let records = vec![ProducerLiteral {
         address: LiteralAddress {
             operation: 0,
             logical_row: 0,
@@ -545,40 +741,26 @@ fn array_batch(stored: Point, expected: Point) -> (ArrayPublicationBatch, Frame)
     )
 }
 
-fn geographic_hull_pending() -> (PendingPublicationRow, Frame) {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+fn geographic_drawing_pending() -> (PendingPublicationRow, Space) {
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let shape = crate::io::parse_wkt(
         "MULTIPOINT ZM ((0 0 0 0), (3 0 10 100), (2 2 20 200), (0 2 30 300), (1 1 40 400))",
     )
     .unwrap();
-    let mut scratch = crate::dispatch::MetricScratch::default();
-    let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-        .resolve_topology_ctx(&frame, &mut scratch)
-        .unwrap();
-    let data = crate::geometry::PreparedPlan::new(shape);
-    let context = crate::dispatch::MetricRowContext {
-        frame: &frame,
-        domain,
-        metric,
-        lane: crate::dispatch::Lane::Array(0),
-        frame_caches: None,
-    };
-    let GeometryOutput::Pending(pending) = unary_convex_hull_array(&data, &context).unwrap() else {
-        panic!("geographic array hull captures a pending producer row");
-    };
+    let pending = PendingPublicationRow::drawing(shape, 0, "drawing test").unwrap();
     (pending, frame)
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn geographic_array_hull_final_writer_rejects_m_only_corruption() {
-    let (pending, frame) = geographic_hull_pending();
+fn geographic_array_drawing_final_writer_rejects_m_only_corruption() {
+    let (pending, frame) = geographic_drawing_pending();
     let expected = pending.shape.points_vec().unwrap();
     let changed = std::cell::Cell::new(false);
     let corrupted = pending
         .shape
         .map_points(&|point| {
-            let m = point.m().expect("the hull retains its M ordinate");
+            let m = point.m().expect("the drawing retains its M ordinate");
             let m = if changed.replace(true) {
                 m
             } else {
@@ -592,7 +774,10 @@ fn geographic_array_hull_final_writer_rejects_m_only_corruption() {
             ))
         })
         .unwrap();
-    assert!(changed.get(), "the hull has at least one captured literal");
+    assert!(
+        changed.get(),
+        "the drawing has at least one captured literal"
+    );
     let corrupted_points = corrupted.points_vec().unwrap();
     assert_eq!(expected.len(), corrupted_points.len());
     assert!(
@@ -626,8 +811,8 @@ fn geographic_array_hull_final_writer_rejects_m_only_corruption() {
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn geographic_array_hull_final_writer_rejects_an_omitted_literal() {
-    let (pending, frame) = geographic_hull_pending();
+fn geographic_array_drawing_final_writer_rejects_an_omitted_literal() {
+    let (pending, frame) = geographic_drawing_pending();
     let mut rows = PublicationRows::with_producer_drawing_capacity(1);
     rows.try_push(GeometryOutput::Pending(pending)).unwrap();
     assert!(rows.records.pop().is_some());
@@ -640,13 +825,13 @@ fn geographic_array_hull_final_writer_rejects_an_omitted_literal() {
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn geographic_array_hull_final_writer_rejects_a_wrong_logical_identity() {
-    let (pending, frame) = geographic_hull_pending();
+fn geographic_array_drawing_final_writer_rejects_a_wrong_logical_identity() {
+    let (pending, frame) = geographic_drawing_pending();
     let mut rows = PublicationRows::with_producer_drawing_capacity(1);
     rows.try_push(GeometryOutput::Pending(pending)).unwrap();
     rows.records
         .first_mut()
-        .expect("the hull contains a literal")
+        .expect("the drawing contains a literal")
         .address
         .logical_row = 1;
     assert!(
@@ -659,7 +844,16 @@ fn finish_group_with_receipt_identity_error(
     corrupt_group_identity: bool,
 ) -> crate::error::Result<Groups> {
     let shape = Shape::Point(xyzm(1.0, 2.0, 3.0, 4.0));
-    let (layout, literals) = ProducerDrawingReceipt::point_selection_layout(&shape)?;
+    let mut next_image = 0;
+    let mut outputs = (0, 0, 0);
+    let (layout, literals) = ProducerDrawingReceipt::drawing_layout(
+        &shape,
+        0,
+        None,
+        None,
+        &mut next_image,
+        &mut outputs,
+    )?;
     let mut pending =
         PendingPublicationRow::producer_drawing(shape, layout, literals, 0, "Groups test")?;
     let (layout, records) = captured(&mut pending);
@@ -680,7 +874,7 @@ fn finish_group_with_receipt_identity_error(
     let mut rows = PublicationRows::with_groups_capacity(1);
     rows.try_push(GeometryOutput::Pending(pending))?;
     rows.end_group(false)?;
-    rows.finish_groups(Frame::default(), None)
+    rows.finish_groups(Space::default(), None)
 }
 
 #[test]
@@ -707,9 +901,7 @@ fn final_array_storage_m_corruption_is_rejected() {
     let mut work = Unmetered;
     match finish_array_batch(batch, frame, &mut work).unwrap() {
         PublicationOutcome::Reject(PublicationRejection::Batch(images)) => {
-            assert_eq!(images, [PublicationImage::SourceOnly(
-                QSourceImage::PublicationSample(0)
-            )]);
+            assert_eq!(images, [ProducerImageId::new(0)]);
         },
         PublicationOutcome::Pass(finished) => {
             let (rows, _) = finished.into_array().expect("array output is admitted");
@@ -724,11 +916,7 @@ fn final_array_storage_m_corruption_is_rejected() {
                 "an omitted final-storage binder must not publish corrupted M"
             );
         },
-        PublicationOutcome::Reject(
-            PublicationRejection::Native
-            | PublicationRejection::SourceOnly(_)
-            | PublicationRejection::ProducerDrawing(_),
-        ) => {
+        PublicationOutcome::Reject(PublicationRejection::ProducerDrawing(_)) => {
             panic!("array storage cannot return a Q candidate rejection")
         },
     }

@@ -20,6 +20,7 @@ pub(super) fn metric_with_semimajor_and_frame(
         authalic_series,
         frame,
         state: crate::crs::runtime_state_snapshot().unwrap(),
+        sphere: None,
     }
 }
 
@@ -61,7 +62,12 @@ pub(super) fn chart_polygon_area(
     polygon: &Polygon,
     frame: GeographicFrame,
 ) -> crate::error::Result<f64> {
-    crate::geometry::geographic_polygon_area(metric, polygon, frame)
+    let curve = if polygon.is_surface() {
+        crate::geometry::GeographicAreaCurve::Chart
+    } else {
+        crate::geometry::GeographicAreaCurve::Planar
+    };
+    crate::geometry::geographic_polygon_area(metric, polygon, frame, curve)
 }
 
 pub(super) fn perimeter(metric: &impl ChartMetric, shape: &Shape, frame: GeographicFrame) -> f64 {
@@ -86,6 +92,7 @@ pub(super) fn raw_stored_perimeter(metric: &impl ChartMetric, shape: &Shape) -> 
         | Shape::MultiLineString(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => panic!("raw perimeter fixture is polygonal"),
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     };
     let mut sum = 0.0;
     let mut correction = 0.0;

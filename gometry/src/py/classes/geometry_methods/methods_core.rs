@@ -1,19 +1,24 @@
 use pyo3::types::PyTupleMethods as _;
 
 use crate::boundary::coordinates::measure_shape;
+#[cfg(test)]
+use crate::crs::frame::Frame;
 use crate::dispatch::{MetricOp, kernels};
+#[cfg(test)]
+use crate::geometry::space::Space;
 use crate::predicates::unary;
 use crate::py::classes::geometry_methods::{
     Bound, Py, PyAny, PyAnyMethods as _, PyDict, PyGeometry, PyResult, PyTuple, Python, Typed,
     pymethods,
 };
-use crate::py::support::geojson_domain_metric;
+use crate::py::space::PySpace;
 use crate::{
-    Arc, Bounds, Frame, PyCoordinates, PyCrs, PyTypeError, Shape, coordinates,
-    map_coordinates_callback, parse_coordinate_replacement, render_shape_html, render_shape_svg,
-    require_geojson_crs,
+    Arc, Bounds, PyCoordinates, PyCrs, PyTypeError, Shape, coordinates, map_coordinates_callback,
+    parse_coordinate_replacement, render_shape_html, render_shape_svg, require_geojson_crs,
 };
 
+// The leading underscore is the Python convention for a module-private helper, and pickle stores
+// these names in its stream, so the name is a wire contract rather than a Rust style choice.
 #[pymethods]
 impl PyGeometry {
     #[new]
@@ -50,6 +55,18 @@ impl PyGeometry {
     pub fn geometry_type(&self) -> &'static str {
         self.shape.geometry_type()
     }
+    /// Complete coordinate frame and geometry-model interpretation.
+    ///
+    /// Returns
+    /// -------
+    /// Space
+    #[getter]
+    pub(crate) fn space(&self) -> PySpace {
+        PySpace {
+            value: self.frame.clone(),
+        }
+    }
+
     /// CRS attached to this geometry, or ``None``.
     ///
     /// Returns
@@ -140,31 +157,34 @@ impl PyGeometry {
     /// -------
     /// tuple or None
     #[getter]
-    pub fn bounds(&self, py: Python<'_>) -> Option<(f64, f64, f64, f64)> {
-        if matches!(self.frame, Frame::None)
+    pub fn bounds(&self, py: Python<'_>) -> PyResult<Option<(f64, f64, f64, f64)>> {
+        if self.frame.is_unreferenced()
             && matches!(self.shape.shape(), Shape::Point(_) | Shape::Empty(..))
         {
-            return self.shape.bounds().map(Bounds::into_tuple);
+            return Ok(self.shape.bounds().map(Bounds::into_tuple));
         }
-        if matches!(self.frame, Frame::None)
+        if self.frame.is_unreferenced()
             && let Some(bounds) = self.shape.existing_bounds()
         {
-            return Some(bounds.into_tuple());
+            return Ok(Some(bounds.into_tuple()));
         }
-        py.detach(|| {
-            let raw = self.shape.bounds();
-            if let Ok(crate::geometry::TopologyDomain::Geographic(frame)) =
-                crate::geometry::topology_domain(&self.frame)
-            {
-                return crate::geographic::GeographicSupportProducts::public_bounds_for_shape(
-                    frame,
-                    self.shape.shape(),
-                    raw,
-                )
-                .map(Bounds::into_tuple);
+        let bounds = py.detach(|| {
+            use crate::geometry::TopologyDomain;
+            match crate::geometry::topology_domain(&self.frame) {
+                Ok(TopologyDomain::Spherical(frame)) => {
+                    crate::geometry::spherical_shape_bounds(self.shape.shape(), frame)
+                },
+                Ok(TopologyDomain::Chart(frame)) => Ok(
+                    crate::geographic::GeographicSupportProducts::public_bounds_for_shape(
+                        frame,
+                        self.shape.shape(),
+                        self.shape.bounds(),
+                    ),
+                ),
+                _ => Ok(self.shape.bounds()),
             }
-            raw.map(Bounds::into_tuple)
-        })
+        })?;
+        Ok(bounds.map(Bounds::into_tuple))
     }
     /// Indexable, iterable view over this geometry's vertices.
     ///
@@ -290,7 +310,7 @@ impl PyGeometry {
         }
         unary::is_empty_scalar(py, self).expect("is_empty is infallible")
     }
-    /// Number of top-level parts: ``1`` for a single point/line/polygon,
+    /// Number of top-level parts: ``1`` for a single-part geometry,
     /// including a typed empty; the member count for a multi/collection, and
     /// ``0`` for an empty multipart or collection. Explicit empty members
     /// still count in their multipart's member count.
@@ -323,15 +343,15 @@ impl PyGeometry {
     pub fn is_ring(&self, py: Python<'_>) -> PyResult<bool> {
         unary::is_ring_scalar(py, self)
     }
-    /// Whether a closed ``LineString`` winds counter-clockwise.
-    /// ``False`` for open lines and non-lineal geometry.
+    /// Whether a closed ``LineString``, ``CircularString`` or ``CompoundCurve``
+    /// winds counter-clockwise. ``False`` for open curves and every other kind.
     ///
     /// Returns
     /// -------
     /// bool
     #[getter]
-    pub fn is_ccw(&self, py: Python<'_>) -> bool {
-        unary::is_ccw_scalar(py, self).expect("is_ccw is infallible")
+    pub fn is_ccw(&self, py: Python<'_>) -> PyResult<bool> {
+        unary::is_ccw_scalar(py, self)
     }
     /// Whether the geometry has no self-intersections or self-tangencies.
     /// Repeated CONSECUTIVE vertices are removable redundancy, not a
@@ -404,34 +424,27 @@ impl PyGeometry {
 
     #[getter("__geo_interface__")]
     pub fn geo_interface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.reject_curves("__geo_interface__")?;
         require_geojson_crs(self.crs_str())?;
-        if self.has_m(py) || self.epoch().is_some() {
-            return Err(PyTypeError::new_err(crate::io::geojson_interface_error()));
+        if self.has_m(py) {
+            return Err(PyTypeError::new_err(crate::io::GEOJSON_M_ERROR));
         }
         let shape = std::sync::Arc::clone(&self.shape);
-        let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = geojson_domain_metric(self.crs_str(), &mut metric_scratch)?;
-        let metric_access = move || {
-            metric.geographic_chart_metric()?.ok_or_else(|| {
-                crate::crs::CrsError::invalid(
-                    "geographic GeoJSON source ordinates require the geometry CRS metric",
-                )
-            })
-        };
-        let text = py.detach(move || {
-            crate::io::to_geojson_string_with_metric(shape.shape(), domain, &metric_access)
-        })?;
+        let frame = self.frame.clone();
+        let text =
+            py.detach(move || crate::io::to_geojson_string_for_space(shape.shape(), &frame))?;
         let geometry = crate::boundary::json_text_to_py(py, &text)?;
         Ok(geometry.bind(py).clone().cast_into()?)
     }
     /// Area in CRS-natural units for the geometry's CRS.
     ///
-    /// A geographic CRS gives ellipsoidal square meters for the region bounded
-    /// by edges straight in longitude/latitude;
-    /// a projected CRS gives squared native linear units; a CRS-free geometry
-    /// gives squared raw coordinate units. Use ``to_crs`` to
-    /// change frame. Geographic polygons measure their longitude/latitude chart
-    /// interior, including regions larger than half the ellipsoid.
+    /// A geographic CRS uses its ellipsoid by default, while the complete Space
+    /// still selects the represented paths and polygon interior: Planar keeps
+    /// coordinate-plane topology, Chart uses straight periodic longitude/
+    /// latitude edges, and Spherical uses great-circle arcs. Projected CRSs use
+    /// squared native linear units; CRS-free values use squared coordinate units.
+    /// Use ``to_space`` to transform coordinates or ``with_space`` to
+    /// deliberately reinterpret them.
     ///
     /// A ``GeometryCollection`` counts overlapping members once, as the area
     /// of their union. Parts of a valid ``MultiPolygon`` cannot overlap.
@@ -455,12 +468,12 @@ impl PyGeometry {
     }
     /// Length (curves) or perimeter (areal), measured for the geometry's CRS.
     ///
-    /// A geographic CRS gives ellipsoidal meters along edges straight in
-    /// longitude/latitude; a projected CRS gives native linear units; a CRS-free
-    /// geometry gives raw coordinate units. Use ``to_crs`` to change frame.
-    ///
-    /// Geographic polygon perimeter measures straight chart edges and resolves
-    /// seam aliases in the CRS-native periodic longitude frame.
+    /// A geographic CRS uses its ellipsoid by default, while the complete Space
+    /// still selects the represented paths: Planar keeps coordinate-plane
+    /// edges, Chart uses straight periodic longitude/latitude edges, and
+    /// Spherical uses great-circle arcs. Projected CRSs use native linear units;
+    /// CRS-free values use raw coordinate units. Use ``to_space`` to transform
+    /// coordinates or ``with_space`` to deliberately reinterpret them.
     ///
     /// A ``GeometryCollection`` sums every member's length or perimeter,
     /// including overlapping members.
@@ -610,7 +623,7 @@ mod extent_tests {
             ] {
                 let geometry = PyGeometry::with_frame(
                     crate::io::parse_wkt(wkt).expect("valid geometry"),
-                    Frame::None,
+                    Space::default(),
                 );
                 assert_eq!(
                     [
@@ -629,23 +642,33 @@ mod extent_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn scalar_bounds_keep_cached_cartesian_and_periodic_geographic_results() {
+        use crate::geometry::space::GeometryModel;
+
         crate::test_support::initialize_python();
         Python::attach(|py| {
             let shape = crate::io::parse_wkt("LINESTRING (179 -2, 181 4)").unwrap();
             for (frame, expected) in [
-                (Frame::None, (179.0, -2.0, 181.0, 4.0)),
+                (Space::default(), (179.0, -2.0, 181.0, 4.0)),
                 (
-                    Frame::Crs(crs_arc_static("EPSG:3857")),
+                    Space::planar(Frame::Crs(crs_arc_static("EPSG:3857"))),
                     (179.0, -2.0, 181.0, 4.0),
                 ),
                 (
-                    Frame::Crs(crs_arc_static("OGC:CRS84")),
+                    Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84"))),
+                    (179.0, -2.0, 181.0, 4.0),
+                ),
+                (
+                    Space::new(
+                        Frame::Crs(crs_arc_static("OGC:CRS84")),
+                        GeometryModel::Chart,
+                    )
+                    .unwrap(),
                     (179.0, -2.0, -179.0, 4.0),
                 ),
             ] {
                 let geometry = PyGeometry::with_frame(shape.clone(), frame);
-                assert_eq!(geometry.bounds(py), Some(expected));
-                assert_eq!(geometry.bounds(py), Some(expected));
+                assert_eq!(geometry.bounds(py).unwrap(), Some(expected));
+                assert_eq!(geometry.bounds(py).unwrap(), Some(expected));
             }
         });
     }

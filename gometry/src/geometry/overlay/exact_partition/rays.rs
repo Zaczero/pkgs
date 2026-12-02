@@ -133,7 +133,7 @@ impl RayPointsWithWork for PointArena<'_> {
             record_axis_complete();
             return Ok(Ordering::Greater);
         }
-        if left == right || (self.is_stored(left) && self.is_stored(right)) {
+        if left == right || (self.is_exact_xy(left) && self.is_exact_xy(right)) {
             #[cfg(test)]
             record_axis_complete();
             return Ok(Ordering::Equal);
@@ -166,7 +166,7 @@ impl RayPointsWithWork for PointArena<'_> {
     ) -> Result<ExactSign> {
         #[cfg(test)]
         record_orientation_attempt();
-        if self.is_stored(a) && self.is_stored(b) && self.is_stored(c) {
+        if self.is_exact_xy(a) && self.is_exact_xy(b) && self.is_exact_xy(c) {
             let [a, b, c] = [a, b, c].map(|index| self.rounded[index as usize]);
             #[cfg(test)]
             record_orientation_complete();
@@ -228,21 +228,15 @@ impl RayPointsWithWork for PointArena<'_> {
 }
 
 /// Emitted node coordinates, exact as the stored doubles they are.
+#[cfg(test)]
 pub(super) struct EmittedPoints<'p>(pub(super) &'p [XY]);
 
+#[cfg(test)]
 impl RayPoints for EmittedPoints<'_> {
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "emitted node IDs index the coordinate slice produced for the same partition"
-    )]
     fn rounded(&self, index: u32) -> XY {
         self.0[index as usize]
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "emitted node IDs index the coordinate slice produced for the same partition"
-    )]
     fn compare_axis(&self, left: u32, right: u32, axis: Axis) -> Result<Ordering> {
         let (left, right) = (
             axis.of(self.0[left as usize]),
@@ -257,16 +251,13 @@ impl RayPoints for EmittedPoints<'_> {
         })
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "emitted node IDs index the coordinate slice produced for the same partition"
-    )]
     fn orientation(&self, a: u32, b: u32, c: u32) -> Result<ExactSign> {
         let [a, b, c] = [a, b, c].map(|index| self.0[index as usize]);
         Ok(stored_orientation_sign(a.x, a.y, b.x, b.y, c.x, c.y))
     }
 }
 
+#[cfg(test)]
 impl RayPointsWithWork for EmittedPoints<'_> {
     fn compare_axis_with_work<W: Work>(
         &self,
@@ -290,6 +281,10 @@ impl RayPointsWithWork for EmittedPoints<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions in test-only helpers report failed checks while Result propagates setup errors"
+)]
 mod tests {
     use std::cmp::Ordering;
 
@@ -651,8 +646,10 @@ mod tests {
         let progress = ray_work_progress();
         assert_eq!(progress.orientation_attempted, 1);
         assert_eq!(progress.orientation_completed, 0);
-        assert_eq!(progress.axis_attempted, 4);
-        assert_eq!(progress.axis_completed, 4);
+        // Both departures have strictly positive exact Y even though their
+        // rounded positions coincide with the origin. X is not needed.
+        assert_eq!(progress.axis_attempted, 2);
+        assert_eq!(progress.axis_completed, 2);
 
         let mut unmetered = Unmetered;
         assert_eq!(
@@ -669,6 +666,28 @@ mod tests {
             );
         }
         assert_eq!(ordinary_budget.spent_ticks_for_test(), ordinary_spend);
+        Ok(())
+    }
+
+    #[test]
+    fn native_ray_horizontal_ties_use_exact_x_before_orientation() -> Result<()> {
+        use crate::geometry::numerics::product::exact_power_of_two;
+
+        let mut points = PointArena::with_capacity(&[], 3);
+        let rounded = XY::new(1.0, 1.0);
+        let step = exact_power_of_two(-256);
+        for x in [ExactDyadic::one(), add_f64(1.0, -step), add_f64(1.0, step)] {
+            push_point(&mut points, rounded, x, ExactDyadic::one());
+        }
+        reset_ray_work_progress();
+        assert_eq!(
+            compare_departures_with_work(&points, 0, 1, 2, &mut Unmetered)?,
+            Ordering::Greater,
+        );
+        let progress = ray_work_progress();
+        assert_eq!(progress.axis_attempted, 4);
+        assert_eq!(progress.axis_completed, 4);
+        assert_eq!(progress.orientation_attempted, 0);
         Ok(())
     }
 }

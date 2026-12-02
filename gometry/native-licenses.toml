@@ -123,3 +123,32 @@ cargo-forbidden-features = ["sqlcipher", "bundled-sqlcipher", "bundled-sqlcipher
 notice-start = "/*\n** 2001-09-15"
 notice-end = "*/"
 notice-sha256 = "cc65d76f325d884dd49e319acf3764d5513920f34ad18e34347b8dedc6ddd2ec"
+[[component]]
+name          = "S2 Geometry"
+version       = "0.14.0"
+license       = "Apache-2.0"
+homepage      = "https://s2geometry.io"
+archive       = "vendor/s2geometry/s2geometry-0.14.0.tar.gz"
+notice        = "s2geometry-0.14.0/LICENSE"
+archive-sha256 = "8c1f0a4b98472ed9df9807f5ec10ee57928cca388e16c13f430b652790d3ad8b"
+notice-sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[[component]]
+name          = "S2 Geometry attribution"
+version       = "0.14.0"
+license       = "Apache-2.0"
+homepage      = "https://s2geometry.io"
+archive       = "vendor/s2geometry/s2geometry-0.14.0.tar.gz"
+notice        = "s2geometry-0.14.0/NOTICE"
+archive-sha256 = "8c1f0a4b98472ed9df9807f5ec10ee57928cca388e16c13f430b652790d3ad8b"
+notice-sha256 = "5b5bb92c704c1efa680a62fedcbda2933355613d7d694190383773e49e5c1913"
+
+[[component]]
+name          = "Abseil"
+version       = "20260817.0"
+license       = "Apache-2.0"
+homepage      = "https://abseil.io"
+archive       = "vendor/abseil-cpp/abseil-cpp-20260817.0.tar.gz"
+notice        = "abseil-cpp-20260817.0/LICENSE"
+archive-sha256 = "f7e05179df39c45434cad433f5783840bb3788ef322976f9138bc6b72b3a107d"
+notice-sha256 = "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747"

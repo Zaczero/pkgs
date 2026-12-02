@@ -38,7 +38,7 @@ def _packed_rows(kind: str, axes: str, count: int = 4) -> gm.GeometryArray:
         for row in range(count)
     ])
     callable_, args = rows.__reduce_ex__(5)
-    assert callable_.__name__ == '_unpickle_packed_array_v1'
+    assert callable_.__name__ == '_unpickle_packed_array_v2'
     assert len(args[4]) == {'point': 0, 'line': 1, 'polygon': 2}[kind]
     return rows
 
@@ -127,11 +127,13 @@ def test_packed_payload_omits_unselected_parent_coordinates(
 def test_nullable_packed_pickle_keeps_present_payload_and_logical_mask(
     rows: list[object],
 ) -> None:
-    values = gm.GeometryArray(rows, crs=4326).with_epoch(2020.0)
+    values = gm.GeometryArray(rows).with_space(
+        gm.Space(crs=4326, epoch=2020.0), overwrite=True
+    )
     _, args = values.__reduce_ex__(5)
     assert bytes(args[-1].raw()) == b'\x00\x01\x00'
     restored = pickle.loads(pickle.dumps(values, protocol=5))
-    assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+    assert restored.to_wkt() == values.to_wkt()
     assert restored.is_missing.tolist() == [False, True, False]
     assert restored.crs == values.crs
     assert restored.epoch == values.epoch
@@ -141,17 +143,18 @@ def test_nullable_packed_pickle_keeps_present_payload_and_logical_mask(
 
 
 def test_protocol_five_pickle_buffers_roundtrip_after_source_drop() -> None:
+    space = gm.Space(crs=4326, epoch=2020.5)
     sources = [
-        gm.points([0.0, 1.0, 2.0], [2.0, 3.0, 4.0], crs=4326, epoch=2020.5)[1:],
-        gm.points([0.0, 1.0], [2.0, 3.0], crs=4326, epoch=2020.5)[[1, 0]],
+        gm.points([0.0, 1.0, 2.0], [2.0, 3.0, 4.0], space=space)[1:],
+        gm.points([0.0, 1.0], [2.0, 3.0], space=space)[[1, 0]],
         gm.GeometryArray([
-            gm.LineString([(0, 0), (1, 1)], z=[2, 3], m=[4, 5], crs=4326),
+            gm.LineString([(0, 0), (1, 1)], z=[2, 3], m=[4, 5], space=space),
             None,
-            gm.LineString([(2, 2), (3, 3)], z=[6, 7], m=[8, 9], crs=4326),
-        ]).with_epoch(2020.5),
+            gm.LineString([(2, 2), (3, 3)], z=[6, 7], m=[8, 9], space=space),
+        ]),
         gm.GeometryArray([
-            gm.Point(0, 0, crs=4326),
-            gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)], crs=4326),
+            gm.Point(0, 0, space=space),
+            gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)], space=space),
             None,
         ]),
     ]
@@ -162,7 +165,7 @@ def test_protocol_five_pickle_buffers_roundtrip_after_source_drop() -> None:
         payload = pickle.dumps(source, protocol=5, buffer_callback=buffers.append)
         assert buffers
         assert all(buffer.raw().readonly for buffer in buffers)
-        pickles.append((payload, buffers, source.to_wkt(drop_epoch=True)))
+        pickles.append((payload, buffers, source.to_wkt()))
 
     del source
     del sources
@@ -176,7 +179,7 @@ def test_protocol_five_pickle_buffers_roundtrip_after_source_drop() -> None:
 
         restored = pickle.loads(payload, buffers=buffers)
         assert isinstance(restored, gm.GeometryArray)
-        assert restored.to_wkt(drop_epoch=True) == expected_wkt
+        assert restored.to_wkt() == expected_wkt
 
 
 @pytest.mark.parametrize(
@@ -226,92 +229,99 @@ def test_packed_pickle_rejects_payloads_that_would_panic() -> None:
     square_xs = doubles(0.0, 1.0, 1.0, 0.0)
     square_ys = doubles(0.0, 0.0, 1.0, 0.0)
     rejected = {
-        'mixed mask length': lambda: _lib._unpickle_geometry_array_v1(
-            [gm.Point(0, 0).to_wkb()], None, None, bytes([0, 0])
+        'mixed partial coordinate value': lambda: _lib._unpickle_geometry_array_v2(
+            [((2, (b'\x00', b'\x00', None, None)),)], gm.Space()
         ),
-        'point all-present mask too short': lambda: _lib._unpickle_packed_array_v1(
-            doubles(1.0), doubles(2.0), None, None, (), None, None, b''
+        'point all-present mask too short': lambda: _lib._unpickle_packed_array_v2(
+            doubles(1.0), doubles(2.0), None, None, (), None, gm.Space(), b''
         ),
-        'point all-present mask too long': lambda: _lib._unpickle_packed_array_v1(
-            doubles(1.0), doubles(2.0), None, None, (), None, None, b'\x00\x00'
+        'point all-present mask too long': lambda: _lib._unpickle_packed_array_v2(
+            doubles(1.0), doubles(2.0), None, None, (), None, gm.Space(), b'\x00\x00'
         ),
-        'line all-present mask too short': lambda: _lib._unpickle_packed_array_v1(
+        'line all-present mask too short': lambda: _lib._unpickle_packed_array_v2(
             doubles(0.0, 1.0),
             doubles(0.0, 1.0),
             None,
             None,
             (offsets(0, 2),),
             None,
-            None,
+            gm.Space(),
             b'',
         ),
-        'line all-present mask too long': lambda: _lib._unpickle_packed_array_v1(
+        'line all-present mask too long': lambda: _lib._unpickle_packed_array_v2(
             doubles(0.0, 1.0),
             doubles(0.0, 1.0),
             None,
             None,
             (offsets(0, 2),),
             None,
-            None,
+            gm.Space(),
             b'\x00\x00',
         ),
-        'polygon all-present mask too short': lambda: _lib._unpickle_packed_array_v1(
-            b'', b'', None, None, (offsets(0), offsets(0, 0)), None, None, b''
+        'polygon all-present mask too short': lambda: _lib._unpickle_packed_array_v2(
+            b'', b'', None, None, (offsets(0), offsets(0, 0)), None, gm.Space(), b''
         ),
-        'polygon all-present mask too long': lambda: _lib._unpickle_packed_array_v1(
+        'polygon all-present mask too long': lambda: _lib._unpickle_packed_array_v2(
             b'',
             b'',
             None,
             None,
             (offsets(0), offsets(0, 0)),
             None,
-            None,
+            gm.Space(),
             b'\x00\x00\x00',
         ),
-        'one-vertex line': lambda: _lib._unpickle_packed_array_v1(
-            square_xs, square_ys, None, None, (offsets(0, 1, 4),), None, None, None
+        'one-vertex line': lambda: _lib._unpickle_packed_array_v2(
+            square_xs,
+            square_ys,
+            None,
+            None,
+            (offsets(0, 1, 4),),
+            None,
+            gm.Space(),
+            None,
         ),
-        'short ring': lambda: _lib._unpickle_packed_array_v1(
+        'short ring': lambda: _lib._unpickle_packed_array_v2(
             doubles(0.0, 1.0),
             doubles(0.0, 0.0),
             None,
             None,
             (offsets(0, 2), offsets(0, 1)),
             None,
-            None,
+            gm.Space(),
             None,
         ),
-        'open ring': lambda: _lib._unpickle_packed_array_v1(
+        'open ring': lambda: _lib._unpickle_packed_array_v2(
             doubles(0.0, 1.0, 1.0, 0.5),
             doubles(0.0, 0.0, 1.0, 1.0),
             None,
             None,
             (offsets(0, 4), offsets(0, 1)),
             None,
-            None,
+            gm.Space(),
             None,
         ),
-        'ring past columns': lambda: _lib._unpickle_packed_array_v1(
+        'ring past columns': lambda: _lib._unpickle_packed_array_v2(
             square_xs,
             square_ys,
             None,
             None,
             (offsets(0, 99), offsets(0, 1)),
             None,
-            None,
+            gm.Space(),
             None,
         ),
-        'empty ring': lambda: _lib._unpickle_packed_array_v1(
-            b'', b'', None, None, (offsets(0, 0), offsets(0, 1)), None, None, None
+        'empty ring': lambda: _lib._unpickle_packed_array_v2(
+            b'', b'', None, None, (offsets(0, 0), offsets(0, 1)), None, gm.Space(), None
         ),
-        'descending polygon offsets': lambda: _lib._unpickle_packed_array_v1(
+        'descending polygon offsets': lambda: _lib._unpickle_packed_array_v2(
             square_xs,
             square_ys,
             None,
             None,
             (offsets(0, 4), offsets(0, 1, 0)),
             None,
-            None,
+            gm.Space(),
             None,
         ),
     }
@@ -322,8 +332,8 @@ def test_packed_pickle_rejects_payloads_that_would_panic() -> None:
         assert type(excinfo.value).__name__ != 'PanicException', name
 
     # Zero-row packed polygon remains valid: [0]/[0] offsets, empty columns.
-    empty = _lib._unpickle_packed_array_v1(
-        b'', b'', None, None, (offsets(0), offsets(0)), None, None, None
+    empty = _lib._unpickle_packed_array_v2(
+        b'', b'', None, None, (offsets(0), offsets(0)), None, gm.Space(), None
     )
     assert len(empty) == 0
 
@@ -337,14 +347,14 @@ def test_packed_pickle_rejects_descending_offsets_with_valid_terminal_count() ->
     polygon_offsets = struct.pack('<4i', 0, 1, 0, 1)
 
     with pytest.raises(gm.ParseError) as error:
-        _lib._unpickle_packed_array_v1(
+        _lib._unpickle_packed_array_v2(
             xs,
             ys,
             None,
             None,
             (ring_offsets, polygon_offsets),
             None,
-            None,
+            gm.Space(),
             None,
         )
     assert error.value.format == 'pickle'
@@ -375,7 +385,7 @@ def test_packed_pickle_rejects_partial_coordinate_values(
             ms = valid + trailing
 
     with pytest.raises(gm.ParseError, match='coordinate byte length') as error:
-        _lib._unpickle_packed_array_v1(xs, ys, zs, ms, (), None, None, None)
+        _lib._unpickle_packed_array_v2(xs, ys, zs, ms, (), None, gm.Space(), None)
     assert error.value.format == 'pickle'
 
 
@@ -403,65 +413,72 @@ def test_packed_pickle_rejects_partial_offset_values(
         offsets = (line_offsets, polygon_offsets + trailing)
 
     with pytest.raises(gm.ParseError, match='offset byte length') as error:
-        _lib._unpickle_packed_array_v1(xs, ys, None, None, offsets, None, None, None)
+        _lib._unpickle_packed_array_v2(
+            xs, ys, None, None, offsets, None, gm.Space(), None
+        )
     assert error.value.format == 'pickle'
 
 
 def test_packed_pickle_accepts_present_zero_ring_polygon() -> None:
-    empty = _lib._unpickle_packed_array_v1(
+    empty = _lib._unpickle_packed_array_v2(
         b'',
         b'',
         None,
         None,
         (struct.pack('<i', 0), struct.pack('<2i', 0, 0)),
         None,
-        None,
+        gm.Space(),
         None,
     )
 
     assert empty.to_wkt() == ['POLYGON EMPTY']
-    present_mask = _lib._unpickle_packed_array_v1(
+    present_mask = _lib._unpickle_packed_array_v2(
         b'',
         b'',
         None,
         None,
         (struct.pack('<i', 0), struct.pack('<2i', 0, 0)),
         None,
-        None,
+        gm.Space(),
         b'\x00',
     )
     assert present_mask.to_wkt() == ['POLYGON EMPTY']
     assert present_mask.is_missing.tolist() == [False]
 
 
-def test_mixed_pickle_accepts_matching_all_present_mask() -> None:
-    rows = [gm.Point(1.0, 2.0).to_wkb(), gm.Point(3.0, 4.0).to_wkb()]
-    restored = _lib._unpickle_geometry_array_v1(rows, None, None, b'\x00\x00')
+def test_mixed_pickle_retains_present_and_missing_rows() -> None:
+    rows = [
+        gm.Point(1.0, 2.0).__reduce__()[1][0],
+        None,
+        gm.Point(3.0, 4.0).__reduce__()[1][0],
+    ]
+    restored = _lib._unpickle_geometry_array_v2(rows, gm.Space())
 
-    assert restored.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
+    assert restored.to_wkt() == ['POINT (1 2)', None, 'POINT (3 4)']
+    assert restored.is_missing.tolist() == [False, True, False]
 
 
 def test_packed_pickle_accepts_matching_all_present_masks_for_points_and_lines() -> (
     None
 ):
-    point = _lib._unpickle_packed_array_v1(
+    point = _lib._unpickle_packed_array_v2(
         struct.pack('<d', 1.0),
         struct.pack('<d', 2.0),
         None,
         None,
         (),
         None,
-        None,
+        gm.Space(),
         b'\x00',
     )
-    line = _lib._unpickle_packed_array_v1(
+    line = _lib._unpickle_packed_array_v2(
         struct.pack('<2d', 0.0, 1.0),
         struct.pack('<2d', 0.0, 1.0),
         None,
         None,
         (struct.pack('<2i', 0, 2),),
         None,
-        None,
+        gm.Space(),
         b'\x00',
     )
 
@@ -488,30 +505,30 @@ def test_polygon_pickle_rejects_active_ordinate_unclosed_rings() -> None:
 
     # Z closes in XY but not Z (1 != 2) — the audit repro.
     with pytest.raises(gm.ParseError, match=r'closed|ring') as excinfo:
-        _lib._unpickle_packed_array_v1(
-            xs, ys, f([1.0, 1.0, 1.0, 2.0]), None, (ring, poly), None, None, None
+        _lib._unpickle_packed_array_v2(
+            xs, ys, f([1.0, 1.0, 1.0, 2.0]), None, (ring, poly), None, gm.Space(), None
         )
     assert excinfo.value.format == 'pickle'
     assert type(excinfo.value).__name__ != 'PanicException'
 
     # M-only unclosed (first M != last M).
     with pytest.raises(gm.ParseError, match=r'closed|ring') as excinfo:
-        _lib._unpickle_packed_array_v1(
-            xs, ys, None, f([1.0, 1.0, 1.0, 2.0]), (ring, poly), None, None, None
+        _lib._unpickle_packed_array_v2(
+            xs, ys, None, f([1.0, 1.0, 1.0, 2.0]), (ring, poly), None, gm.Space(), None
         )
     assert excinfo.value.format == 'pickle'
     assert type(excinfo.value).__name__ != 'PanicException'
 
     # ZM unclosed on both extra ordinates.
     with pytest.raises(gm.ParseError, match=r'closed|ring') as excinfo:
-        _lib._unpickle_packed_array_v1(
+        _lib._unpickle_packed_array_v2(
             xs,
             ys,
             f([1.0, 1.0, 1.0, 2.0]),
             f([3.0, 3.0, 3.0, 4.0]),
             (ring, poly),
             None,
-            None,
+            gm.Space(),
             None,
         )
     assert excinfo.value.format == 'pickle'
@@ -519,8 +536,8 @@ def test_polygon_pickle_rejects_active_ordinate_unclosed_rings() -> None:
 
     # Genuinely closed 3D ring still unpickles into packed storage.
     zs_closed = f([1.0, 1.0, 1.0, 1.0])
-    ok_z = _lib._unpickle_packed_array_v1(
-        xs, ys, zs_closed, None, (ring, poly), None, None, None
+    ok_z = _lib._unpickle_packed_array_v2(
+        xs, ys, zs_closed, None, (ring, poly), None, gm.Space(), None
     )
     assert len(ok_z) == 1
     assert list(ok_z[0].exterior.coords.z) == [1.0, 1.0, 1.0, 1.0]
@@ -528,8 +545,8 @@ def test_polygon_pickle_rejects_active_ordinate_unclosed_rings() -> None:
     assert list(restored_z[0].exterior.coords.z) == [1.0, 1.0, 1.0, 1.0]
 
     # Native 2D closed ring still accepts.
-    ok_2d = _lib._unpickle_packed_array_v1(
-        xs, ys, None, None, (ring, poly), None, None, None
+    ok_2d = _lib._unpickle_packed_array_v2(
+        xs, ys, None, None, (ring, poly), None, gm.Space(), None
     )
     assert len(ok_2d) == 1
     assert ok_2d[0].to_wkt().startswith('POLYGON')
@@ -575,9 +592,9 @@ def _assert_packed_mask_pickle_round_trips(
     restored_f = pickle.loads(pickle.dumps(filtered))
     assert restored_f.to_wkt() == expected_dropped
 
-    # Transformed-mask path (to_crs keeps packed lines/polys + missing mask).
+    # Conversion must preserve the logical mask as well as stored values.
     if base.crs is not None:
-        transformed = base.to_crs(3857).drop_missing()
+        transformed = base.to_space(gm.Space(crs=3857)).drop_missing()
         restored_t = pickle.loads(pickle.dumps(transformed))
         assert len(restored_t) == len(expected_dropped)
         assert not restored_t.is_missing.any()
@@ -610,22 +627,42 @@ def test_pickle_packed_polygon_drop_missing_gather_filter_round_trip() -> None:
     )
 
 
-def test_pickle_malformed_wkb_polygon_stays_mixed_not_packed() -> None:
-    """The mixed WKB unpickler must not opportunistically pack.
-
-    Uses a *valid, pack-admissible* polygon WKB so replacing the mixed
-    unpickler with ``PyGeometryArray::from_shapes`` would produce packed storage and fail
-    the reduce-name check (malformed WKB demotes under pack_admission and
-    would not detect that swap).
-    """
-    # Closed 4-vertex polygon — the standard shape builder packs it.
-    wkb = gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)]).to_wkb()
-    arr = _lib._unpickle_geometry_array_v1([wkb], None, None, None)
+def test_mixed_snapshot_roundtrip_retains_owning_polygon_value() -> None:
+    polygon = gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)])
+    state, space = polygon.__reduce__()[1]
+    arr = _lib._unpickle_geometry_array_v2([state], space)
     assert len(arr) == 1
     assert arr[0] is not None
     assert arr[0].is_valid
-    # Unpickler must force Mixed: reduce stays on the mixed WKB lane.
-    assert arr.__reduce_ex__(5)[0].__name__ == '_unpickle_geometry_array_v1'
     restored = pickle.loads(pickle.dumps(arr))
-    assert restored.__reduce_ex__(5)[0].__name__ == '_unpickle_geometry_array_v1'
+    assert restored[0] == polygon
     assert restored[0].is_valid
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+@pytest.mark.parametrize('protocol', [4, 5])
+def test_owning_pickle_retains_full_empty_and_reversed_surface_after_source_drop(
+    model: str, protocol: int
+) -> None:
+    space = gm.Space(crs=4326, model=model, epoch=2020.25)
+    full = gm.Polygon.full(space=space)
+    empty = gm.from_wkt('POLYGON EMPTY').with_space(space, overwrite=True)
+    surface = gm.Polygon([(0, 0), (4, 0), (0, 4), (0, 0)], space=space).reverse()
+    values = gm.GeometryArray([full, None, empty, surface])[[3, 2, 1, 0, 3]]
+    expected = [surface, empty, None, full, surface]
+    buffers: list[pickle.PickleBuffer] = []
+    kwargs = {'buffer_callback': buffers.append} if protocol == 5 else {}
+    payload = pickle.dumps(values, protocol=protocol, **kwargs)
+    full_payload = pickle.dumps(full, protocol=protocol)
+    del values
+    gc.collect()
+
+    restored = pickle.loads(payload, buffers=buffers)
+    assert restored.space == space
+    assert restored.is_missing.tolist() == [False, False, True, False, False]
+    assert list(restored) == expected
+    assert restored[1].is_empty
+    assert not restored[3].is_empty
+    restored_full = pickle.loads(full_payload)
+    assert restored_full == full
+    assert restored_full != empty

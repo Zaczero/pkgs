@@ -656,6 +656,10 @@ def _materialize_quality_package(
                     or not package_root.is_dir()
                 ):
                     raise
+            else:
+                # The rename publishes the tree we just verified. Only a
+                # pre-existing or competing tree needs a separate verification.
+                return package_root
     _verify_materialized_quality_package(package_root, inspection, python_members)
     return package_root
 
@@ -890,6 +894,8 @@ def prepare_quality_runtime(root: Path, *, scratch: Path) -> dict[str, Any]:
         'dev',
         '--interpreter',
         sys.executable,
+        '--compression-method',
+        'stored',
     ]
     with tempfile.TemporaryDirectory(
         prefix='quality-build-', dir=scratch

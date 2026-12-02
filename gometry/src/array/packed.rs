@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use crate::array::{
     ArrayRows, Bounds, CoordSeq, CoordinateAxes, Crs, CsrOffsetBuilder, CsrOffsetColumn,
-    ElementBounds, Frame, LogicalRow, LogicalRows, OriginSpec, Point, PolygonLevel, Py, PyAny,
-    PyGeometry, PyGeometryArray, PyResult, Python, RingLevel, Shape, StorageLayout,
-    TotalBoundsCache, prepared,
+    ElementBounds, LogicalRow, LogicalRows, OriginSpec, Point, PolygonLevel, Py, PyAny, PyGeometry,
+    PyGeometryArray, PyResult, Python, RingLevel, Shape, Space, StorageLayout, TotalBoundsCache,
+    prepared,
 };
 use crate::geometry::publication::FinishedGeometry;
 use crate::geometry::storage::kernels::packed_per_row_self_origin_affine_columns;
@@ -60,6 +60,12 @@ impl PyGeometryArray {
         self.rows.storage()
     }
 
+    /// The first curve or surface kind among the rows. Packed storage holds only
+    /// simple features, so only mixed rows are scanned.
+    pub(crate) fn extended_kind(&self) -> Option<crate::geometry::GeometryKind> {
+        self.storage().extended_kind()
+    }
+
     pub(crate) const fn storage_arc(&self) -> &Arc<GeometryArrayStorage> {
         self.rows.storage_arc()
     }
@@ -88,10 +94,10 @@ impl PyGeometryArray {
         self.rows.is_compact_nullable()
     }
 
-    /// Whether a scalar geometry shares this array's frame (CRS + epoch) —
+    /// Whether a scalar geometry shares this array's complete Space —
     /// the precondition for element-level `__eq__` comparisons.
     pub(crate) fn frame_matches(&self, geom: &PyGeometry) -> bool {
-        self.crs_ref() == geom.crs_ref() && self.epoch() == geom.epoch()
+        self.frame == geom.frame
     }
 
     /// Whether any present row carries a Z ordinate.
@@ -157,7 +163,7 @@ impl PyGeometryArray {
         Some(axes.unwrap_or(CoordinateAxes::XY))
     }
 
-    // --- Frame accessors (#37 migration; see PyGeometry::crs_ref) -----------
+    // --- Space accessors (#37 migration; see PyGeometry::crs_ref) -----------
     /// The array's CRS as a borrow — internal counterpart to the `crs` getter
     /// (which clones into `PyCrs`). Replaces `self.crs_ref()`.
     pub(crate) const fn crs_ref(&self) -> Option<&Crs> {
@@ -195,7 +201,7 @@ mod packed_simplify_keep_tests {
         )
         .unwrap();
         let offsets = CsrOffsetColumn::try_new(vec![0, 3, 6], 6).unwrap();
-        let array = PyGeometryArray::packed_lines(coords, offsets, Frame::None).unwrap();
+        let array = PyGeometryArray::packed_lines(coords, offsets, Space::default()).unwrap();
         let GeometryArrayStorage::Packed(PackedStorage::Lines {
             coords, offsets, ..
         }) = array.storage()
@@ -229,7 +235,7 @@ mod packed_simplify_keep_tests {
         )
         .unwrap();
         let offsets = CsrOffsetColumn::try_new(vec![0, 3], 3).unwrap();
-        let array = PyGeometryArray::packed_lines(coords, offsets, Frame::None).unwrap();
+        let array = PyGeometryArray::packed_lines(coords, offsets, Space::default()).unwrap();
         let GeometryArrayStorage::Packed(PackedStorage::Lines {
             coords, offsets, ..
         }) = array.storage()
@@ -261,7 +267,7 @@ mod packed_simplify_keep_tests {
         )
         .unwrap();
         let offsets = CsrOffsetColumn::try_new(vec![0, 3, 6], 6).unwrap();
-        let array = PyGeometryArray::packed_lines(coords, offsets, Frame::None).unwrap();
+        let array = PyGeometryArray::packed_lines(coords, offsets, Space::default()).unwrap();
         let GeometryArrayStorage::Packed(PackedStorage::Lines {
             coords, offsets, ..
         }) = array.storage()

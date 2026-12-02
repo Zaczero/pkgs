@@ -33,7 +33,6 @@ impl CoordSeq {
 
     /// `Some` when `rows` is a non-empty strictly increasing run by `1` — the
     /// `take`/`filter` fast-path predicate for zero-copy `view`.
-    #[cfg(test)]
     pub(crate) fn contiguous_row_window(
         rows: &[usize],
         physical_len: usize,
@@ -51,7 +50,6 @@ impl CoordSeq {
 
     /// Gather selected rows — zero-copy `view` when `rows` is contiguous,
     /// column-wise `select` otherwise (scatter / reversed stride).
-    #[cfg(test)]
     pub fn select_rows(&self, rows: &[usize]) -> Result<Self> {
         Self::contiguous_row_window(rows, self.len()).map_or_else(
             || self.select(rows.iter().copied()),

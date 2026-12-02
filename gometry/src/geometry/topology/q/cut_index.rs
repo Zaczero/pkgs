@@ -1,16 +1,71 @@
+//! Exact latitude intervals and per-component face runs along the chart cut.
+
+use std::ops::Range;
+
+use super::model::QNodeFans;
 use super::{
     ChartPole, ChartSpan, CutIntervalId, ExactGeographicChartInventory, ExactRational,
-    GeographicFrame, GeometryErrorKind, GlobalFaceId, HeapSize, Ordering, QComponentCutRuns,
-    QComponentId, QCutEvent, QCutIndex, QCutInterval, QDart, QDartId, QFaceChart, QLocalFaceId,
-    QNodeId, QNodeKey, QPortId, QSpanOwner, QuotientFaces, ResourceError, Result, RingTransition,
-    SourceEdgeId, SourceEdgeKind, face_at_pole_longitude, face_in_direction, rational_heap_bytes,
-    try_sort_by,
+    GeographicFrame, GeometryErrorKind, GlobalFaceId, HeapSize, Ordering, QComponentId, QCutEvent,
+    QCutInterval, QDart, QFaceChart, QLocalFace, QLocalFaceId, QNodeId, QPortId, QSpanOwner,
+    QuotientFaces, ResourceError, Result, RingTransition, SourceEdgeId, SourceEdgeKind,
+    face_west_of_cut_at_pole, face_west_of_cut_with_work, rational_heap_bytes,
 };
+use crate::collections::try_partition_point;
+
+/// Contiguous event and face rows for a component along the cut.
+#[derive(Debug)]
+struct ComponentRuns {
+    event_range: Range<usize>,
+    face_range: Range<usize>,
+}
+
+/// Index of exact cut events and the face runs of the rotation that issued them.
+#[derive(Debug)]
+pub(in crate::geometry::topology) struct QCutIndex {
+    pub(super) events: Box<[QCutEvent]>,
+    pub(super) intervals: Box<[QCutInterval]>,
+    local_event_indices: Box<[usize]>,
+    component_runs: Box<[ComponentRuns]>,
+    run_faces: Box<[QLocalFaceId]>,
+    root_ports: Box<[Option<QPortId>]>,
+}
 
 impl QCutIndex {
+    /// Number of components in the issuing rotation, including isolated nodes.
+    pub(super) const fn component_count(&self) -> usize {
+        self.component_runs.len()
+    }
+
+    /// The off-pole root port of each component, in rotation component order.
+    pub(super) const fn root_ports(&self) -> &[Option<QPortId>] {
+        &self.root_ports
+    }
+
+    /// Faces of every component along the cut, in rotation component order.
+    pub(super) fn component_face_runs(&self) -> impl Iterator<Item = &[QLocalFaceId]> {
+        self.component_runs.iter().map(|runs| self.faces(runs))
+    }
+
+    /// Faces along the cut for one admitted component; empty for an isolated node.
     #[expect(
         clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
+        reason = "the issuing rotation sizes the cut run directory"
+    )]
+    pub(super) fn component_faces(&self, component: QComponentId) -> &[QLocalFaceId] {
+        self.faces(&self.component_runs[component.0 as usize])
+    }
+
+    /// Resolve a row through the same face bank that supplied its range.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the cut build records the start and end of each row as it appends faces"
+    )]
+    fn faces(&self, runs: &ComponentRuns) -> &[QLocalFaceId] {
+        &self.run_faces[runs.face_range.clone()]
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
         reason = "Q node, component, event, and CSR ordinals are admitted from the exact graph columns"
     )]
     pub(in crate::geometry::topology::q) fn build(
@@ -19,28 +74,22 @@ impl QCutIndex {
         node_components: &[QComponentId],
         component_count: usize,
         darts: &[QDart],
-        outgoing: &[QDartId],
-        outgoing_offsets: &[usize],
+        fans: QNodeFans<'_>,
         dart_faces: &[QLocalFaceId],
+        local_faces: &[QLocalFace],
+        work: &mut impl crate::work::Work,
     ) -> Result<Self> {
+        work.charge_product_into_error(component_count, 5)?;
         let mut events = Vec::new();
         let mut south_pole_face = None;
         let mut north_pole_face = None;
         for node in chart.nodes {
-            let start = outgoing_offsets[node.id.0 as usize];
-            let end = outgoing_offsets[node.id.0 as usize + 1];
-            if start == end {
+            work.charge_into_error(1)?;
+            let Some(first_departure) = fans.row(node.id.0 as usize).first() else {
                 continue;
-            }
+            };
             if let Some(pole) = node.pole {
-                let face = face_at_pole_longitude(
-                    chart,
-                    darts,
-                    outgoing,
-                    outgoing_offsets,
-                    dart_faces,
-                    node.id,
-                )?;
+                let face = face_west_of_cut_at_pole(chart, darts, fans, dart_faces, node.id)?;
                 let value = (node_components[node.id.0 as usize], face);
                 let slot = match pole {
                     ChartPole::South => &mut south_pole_face,
@@ -54,35 +103,34 @@ impl QCutIndex {
                 }
                 continue;
             }
-            if let QNodeKey::Cut(y) = &node.key {
+            // Any departure names this nonpolar node's physical position.
+            // Source lookup keys are not geometry: conditioning may introduce
+            // proper working nodes without any original source-node identity.
+            let departure = &darts[first_departure.0 as usize];
+            let point = &chart.port(departure.from_port).point;
+            if point.x.try_cmp_with_work(chart.cut, work)?.is_eq()
+                || point.x.try_cmp_with_work(chart.cut_east, work)?.is_eq()
+            {
+                work.charge_into_error(1)?;
                 events.push(QCutEvent {
-                    y: y.clone(),
+                    y: point.y.try_clone_with_work(work)?,
                     node: node.id,
                     component: node_components[node.id.0 as usize],
-                    south_face: face_in_direction(
-                        chart,
-                        darts,
-                        outgoing,
-                        outgoing_offsets,
-                        dart_faces,
-                        node.id,
-                        &(ExactRational::zero(), ExactRational::from_f64(-1.0)),
+                    south_face: face_west_of_cut_with_work(
+                        chart, darts, fans, dart_faces, node.id, false, work,
                     )?,
-                    north_face: face_in_direction(
-                        chart,
-                        darts,
-                        outgoing,
-                        outgoing_offsets,
-                        dart_faces,
-                        node.id,
-                        &(ExactRational::zero(), ExactRational::one()),
+                    north_face: face_west_of_cut_with_work(
+                        chart, darts, fans, dart_faces, node.id, true, work,
                     )?,
                 });
             }
         }
-        try_sort_by(&mut events, |left, right| left.y.try_cmp(&right.y))?;
-        for [left, right] in events.array_windows::<2>() {
-            if left.y.try_cmp(&right.y)?.is_eq() {
+        super::try_sort_by_with_work(&mut events, work, |left, right, work| {
+            left.y.try_cmp_with_work(&right.y, work)
+        })?;
+        for [left, right] in events.array_windows() {
+            work.charge_into_error(1)?;
+            if left.y.try_cmp_with_work(&right.y, work)?.is_eq() {
                 return Err(GeometryErrorKind::Invalid(
                     "two exact Q cut events have the same quotient latitude".into(),
                 )
@@ -90,13 +138,14 @@ impl QCutIndex {
             }
         }
 
+        work.charge_product_into_error(events.len(), 3)?;
         let mut local_event_indices = (0..events.len()).collect::<Vec<_>>();
-        try_sort_by(&mut local_event_indices, |left, right| {
+        super::try_sort_by_with_work(&mut local_event_indices, work, |left, right, work| {
             let left = &events[*left];
             let right = &events[*right];
             let component = left.component.cmp(&right.component);
             Ok(if component.is_eq() {
-                left.y.try_cmp(&right.y)?
+                left.y.try_cmp_with_work(&right.y, work)?
             } else {
                 component
             })
@@ -127,9 +176,9 @@ impl QCutIndex {
 
         let mut root_ports = vec![None; component_count];
         for port in chart.ports {
-            if chart.nodes[port.node.0 as usize].pole.is_some()
-                || outgoing_offsets[port.node.0 as usize]
-                    == outgoing_offsets[port.node.0 as usize + 1]
+            work.charge_into_error(1)?;
+            if chart.physical_node(port.node).pole.is_some()
+                || fans.row(port.node.0 as usize).is_empty()
             {
                 continue;
             }
@@ -137,6 +186,14 @@ impl QCutIndex {
             if root_ports[component].is_none() {
                 root_ports[component] = Some(port.id);
             }
+        }
+        work.charge_product_into_error(component_count, 1)?;
+        let mut sole_faces = vec![(None, false); component_count];
+        for (id, face) in local_faces.iter().enumerate() {
+            work.charge_into_error(1)?;
+            let (previous, multiple) = &mut sole_faces[face.component.0 as usize];
+            let id = QLocalFaceId(u32::try_from(id).map_err(|_| ResourceError::SizeOverflow)?);
+            *multiple |= previous.replace(id).is_some();
         }
         let west = (ExactRational::from_f64(-1.0), ExactRational::zero());
         let mut component_runs = Vec::with_capacity(component_count);
@@ -146,9 +203,13 @@ impl QCutIndex {
                 .checked_add(component_count)
                 .ok_or(ResourceError::SizeOverflow)?,
         );
-        for component in 0..component_count {
-            let event_range =
-                component_event_offsets[component]..component_event_offsets[component + 1];
+        let component_rows = component_event_offsets
+            .array_windows()
+            .zip(sole_faces)
+            .zip(&root_ports);
+        for (component, ((&[start, end], sole_face), &root_port)) in component_rows.enumerate() {
+            work.charge_into_error(1)?;
+            let event_range = start..end;
             let local_events = &local_event_indices[event_range.clone()];
             let face_start = run_faces.len();
             if local_events.is_empty() {
@@ -171,16 +232,12 @@ impl QCutIndex {
                 }
                 let face = if let Some(face) = south.or(north) {
                     Some(face)
-                } else if let Some(port) = root_ports[component] {
-                    let node = chart.ports[port.0 as usize].node;
-                    Some(face_in_direction(
-                        chart,
-                        darts,
-                        outgoing,
-                        outgoing_offsets,
-                        dart_faces,
-                        node,
-                        &west,
+                } else if let (Some(face), false) = sole_face {
+                    Some(face)
+                } else if let Some(port) = root_port {
+                    let node = chart.port(port).node;
+                    Some(super::rotation::face_in_direction_with_work(
+                        chart, darts, fans, dart_faces, node, &west, work,
                     )?)
                 } else {
                     None
@@ -235,7 +292,7 @@ impl QCutIndex {
                     .into());
                 }
             }
-            component_runs.push(QComponentCutRuns {
+            component_runs.push(ComponentRuns {
                 event_range,
                 face_range: face_start..run_faces.len(),
             });
@@ -247,36 +304,36 @@ impl QCutIndex {
             .len()
             .checked_add(1)
             .ok_or(ResourceError::SizeOverflow)?;
+        work.charge_product_into_error(interval_count, 1)?;
         let mut intervals = Vec::with_capacity(interval_count);
-        for index in 0..interval_count {
-            let low = if index == 0 {
-                south_y.clone()
-            } else {
-                events[index - 1].y.clone()
-            };
-            let high = if index == events.len() {
-                north_y.clone()
-            } else {
-                events[index].y.clone()
-            };
-            if !low.try_cmp(&high)?.is_lt() {
+        // Join each event's upper side to the next event's lower side;
+        // the native poles supply the two outer endpoints.
+        let lows = std::iter::once(None).chain(events.iter().map(Some));
+        let highs = events.iter().map(Some).chain(std::iter::once(None));
+        for (index, (lower, upper)) in lows.zip(highs).enumerate() {
+            work.charge_into_error(1)?;
+            let low = lower
+                .map_or(&south_y, |event| &event.y)
+                .try_clone_with_work(work)?;
+            let high = upper
+                .map_or(&north_y, |event| &event.y)
+                .try_clone_with_work(work)?;
+            if !low.try_cmp_with_work(&high, work)?.is_lt() {
                 return Err(GeometryErrorKind::Invalid(
                     "Q cut intervals are not strictly ordered".into(),
                 )
                 .into());
             }
-            let low_event = index.checked_sub(1);
-            let high_event = (index < events.len()).then_some(index);
-            let (low_face, low_component) = low_event
+            let (low_face, low_component) = lower
                 .map_or(south_pole_face, |event| {
-                    Some((events[event].component, events[event].north_face))
+                    Some((event.component, event.north_face))
                 })
                 .map_or((None, None), |(component, face)| {
                     (Some(face), Some(component))
                 });
-            let (high_face, high_component) = high_event
+            let (high_face, high_component) = upper
                 .map_or(north_pole_face, |event| {
-                    Some((events[event].component, events[event].south_face))
+                    Some((event.component, event.south_face))
                 })
                 .map_or((None, None), |(component, face)| {
                     (Some(face), Some(component))
@@ -301,17 +358,27 @@ impl QCutIndex {
         })
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        reason = "Q component and event IDs index the dense component-local cut runs built above"
-    )]
     pub(in crate::geometry::topology::q) fn local_face_at(
         &self,
         component: QComponentId,
         latitude: &ExactRational,
         side: i8,
     ) -> Result<QLocalFaceId> {
+        self.local_face_at_with_work(component, latitude, side, &mut crate::work::Unmetered)
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "each local event row names events from the same cut"
+    )]
+    pub(in crate::geometry::topology::q) fn local_face_at_with_work(
+        &self,
+        component: QComponentId,
+        latitude: &ExactRational,
+        side: i8,
+        work: &mut impl crate::work::Work,
+    ) -> Result<QLocalFaceId> {
+        work.charge_into_error(1)?;
         let runs = self
             .component_runs
             .get(component.0 as usize)
@@ -324,60 +391,28 @@ impl QCutIndex {
             )
             .into());
         }
-        let (mut low, mut high) = (runs.event_range.start, runs.event_range.end);
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let event_id = self.local_event_indices[middle];
-            let order = self.events[event_id].y.try_cmp(latitude)?;
-            if order.is_lt() || (order.is_eq() && side > 0) {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        let face = runs.face_range.start + (low - runs.event_range.start);
-        self.run_faces.get(face).copied().ok_or_else(|| {
+        let events = &self.local_event_indices[runs.event_range.clone()];
+        let boundary = try_partition_point(events, |&event_id| {
+            let order = self.events[event_id].y.try_cmp_with_work(latitude, work)?;
+            Ok(order.is_lt() || (order.is_eq() && side > 0))
+        })?;
+        self.faces(runs).get(boundary).copied().ok_or_else(|| {
             GeometryErrorKind::Invalid("Q cut run has no face for the selected interval".into())
                 .into()
         })
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        reason = "the binary search maintains low <= high <= the sorted exact event count"
-    )]
     pub(in crate::geometry::topology::q) fn interval_at(
         &self,
         latitude: &ExactRational,
         side: i8,
     ) -> Result<&QCutInterval> {
-        let mut low = 0_usize;
-        let mut high = self.events.len();
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let order = self.events[middle].y.try_cmp(latitude)?;
-            if order.is_lt() || (order.is_eq() && side > 0) {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
+        let low = try_partition_point(&self.events, |event| {
+            let order = event.y.try_cmp(latitude)?;
+            Ok(order.is_lt() || (order.is_eq() && side > 0))
+        })?;
         self.intervals.get(low).ok_or_else(|| {
             GeometryErrorKind::Invalid("Q cut query is outside the latitude domain".into()).into()
-        })
-    }
-
-    pub(in crate::geometry::topology) fn interval_boundary_nodes(
-        &self,
-    ) -> impl ExactSizeIterator<Item = [Option<QNodeId>; 2]> + '_ {
-        self.intervals.iter().enumerate().map(|(index, _)| {
-            let low = index
-                .checked_sub(1)
-                .and_then(|event| self.events.get(event))
-                .map(|event| event.node);
-            let high = self.events.get(index).map(|event| event.node);
-            [low, high]
         })
     }
 
@@ -471,14 +506,9 @@ pub(in crate::geometry::topology::q) fn apply_cut_event_winding(
     node_id: QNodeId,
     winding: &mut [i64],
 ) -> Result<()> {
-    let node = topology
-        .nodes
-        .get(node_id.0 as usize)
-        .ok_or_else(|| GeometryErrorKind::Invalid("Q cut event has an unknown node".into()))?;
     let ports = topology
-        .node_ports
-        .get(node.ports.clone())
-        .ok_or_else(|| GeometryErrorKind::Invalid("Q cut event has an invalid port run".into()))?;
+        .node_port_ids(node_id)
+        .ok_or_else(|| GeometryErrorKind::Invalid("Q cut event has an unknown node".into()))?;
     let mut east_port = None;
     for &port_id in ports {
         let port = topology
@@ -493,18 +523,10 @@ pub(in crate::geometry::topology::q) fn apply_cut_event_winding(
     let east_port = east_port.ok_or_else(|| {
         GeometryErrorKind::Invalid("Q cut event has no east-side chart port".into())
     })?;
-    let start = *topology
-        .outgoing_offsets
-        .get(node_id.0 as usize)
-        .ok_or_else(|| GeometryErrorKind::Invalid("Q cut event has no fan start".into()))?;
-    let end = *topology
-        .outgoing_offsets
-        .get(node_id.0 as usize + 1)
-        .ok_or_else(|| GeometryErrorKind::Invalid("Q cut event has no fan end".into()))?;
     let fan = topology
-        .outgoing
-        .get(start..end)
-        .ok_or_else(|| GeometryErrorKind::Invalid("Q cut event has an invalid fan".into()))?;
+        .node_fans()
+        .get_row(node_id.0 as usize)
+        .ok_or_else(|| GeometryErrorKind::Invalid("Q cut event has no fan start".into()))?;
     for &dart_id in fan {
         let dart = topology
             .darts
@@ -613,12 +635,19 @@ pub(in crate::geometry::topology::q) fn source_ring_transition(
         .rings
         .get(ring.0 as usize)
         .ok_or_else(|| GeometryErrorKind::Invalid("Q span has an unknown source ring".into()))?;
-    if !source_ring.has_areal_winding() {
+    // Native side selection is calibrated from the interpreted trace. Raw
+    // collinearity can disappear when longitude branches are selected; only
+    // coordinate-plane rings can use the stored-coordinate winding shortcut.
+    if source_ring.interior.is_none() && !source_ring.has_areal_winding() {
         return Ok(None);
     }
     Ok(Some(RingTransition {
         ring,
-        delta: if reversed { 1 } else { -1 },
+        delta: if reversed == sources.grid_boundary_reversed(source_edge) {
+            -1
+        } else {
+            1
+        },
     }))
 }
 
@@ -643,15 +672,8 @@ impl HeapSize for QCutIndex {
                 })
                 .sum::<usize>()
             + self.local_event_indices.len() * std::mem::size_of::<usize>()
-            + self.component_runs.len() * std::mem::size_of::<QComponentCutRuns>()
+            + self.component_runs.len() * std::mem::size_of::<ComponentRuns>()
             + self.run_faces.len() * std::mem::size_of::<QLocalFaceId>()
             + self.root_ports.len() * std::mem::size_of::<Option<QPortId>>()
-    }
-}
-impl QuotientFaces {
-    pub(in crate::geometry::topology) fn cut_interval_boundary_nodes(
-        &self,
-    ) -> impl ExactSizeIterator<Item = [Option<QNodeId>; 2]> + '_ {
-        self.cut_index.interval_boundary_nodes()
     }
 }

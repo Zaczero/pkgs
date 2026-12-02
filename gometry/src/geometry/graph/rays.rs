@@ -319,12 +319,44 @@ pub(in crate::geometry) fn compare_departures_with_work<R: RayPointsWithWork + ?
     work: &mut W,
 ) -> Result<Ordering> {
     work.charge_into_error(4)?;
-    let left_y = points.compare_axis_with_work(left, origin, RayAxis::Y, work)?;
-    let left_x = points.compare_axis_with_work(left, origin, RayAxis::X, work)?;
-    let right_y = points.compare_axis_with_work(right, origin, RayAxis::Y, work)?;
-    let right_x = points.compare_axis_with_work(right, origin, RayAxis::X, work)?;
-    let upper = |y: Ordering, x: Ordering| y.is_gt() || (y.is_eq() && x.is_gt());
-    let halves = upper(right_y, right_x).cmp(&upper(left_y, left_x));
+    let [left_half, right_half] = [
+        departure_half_with_work(points, origin, left, work)?,
+        departure_half_with_work(points, origin, right, work)?,
+    ];
+    compare_classified_departures_with_work(
+        points,
+        [origin, left, right],
+        [left_half, right_half],
+        work,
+    )
+}
+
+/// The departure's sign in Y, with X breaking only a horizontal tie.
+/// Its reciprocal departure has the reversed sign in the same chart.
+pub(in crate::geometry) fn departure_half_with_work<R: RayPointsWithWork + ?Sized, W: Work>(
+    points: &R,
+    origin: u32,
+    target: u32,
+    work: &mut W,
+) -> Result<Ordering> {
+    let y = points.compare_axis_with_work(target, origin, RayAxis::Y, work)?;
+    if y.is_eq() {
+        points.compare_axis_with_work(target, origin, RayAxis::X, work)
+    } else {
+        Ok(y)
+    }
+}
+
+pub(in crate::geometry) fn compare_classified_departures_with_work<
+    R: RayPointsWithWork + ?Sized,
+    W: Work,
+>(
+    points: &R,
+    [origin, left, right]: [u32; 3],
+    [left_half, right_half]: [Ordering; 2],
+    work: &mut W,
+) -> Result<Ordering> {
+    let halves = right_half.is_gt().cmp(&left_half.is_gt());
     if !halves.is_eq() {
         return Ok(halves);
     }

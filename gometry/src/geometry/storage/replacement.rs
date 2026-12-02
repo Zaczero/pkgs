@@ -48,21 +48,31 @@ fn replacement_seq(
     let start = cursor.get();
     let end = start.wrapping_add(old.len());
     cursor.set(end);
-    CoordSeq::try_from_vecs(
+    let range = start..end;
+    let window = |values: &SharedSlice<f64>| replacement_window(values, range.clone());
+    CoordSeq::from_shared_columns(
         replacement
-            .x_column_for_seq(old, start..end)
-            .as_slice()
-            .to_vec(),
+            .xs
+            .as_ref()
+            .map_or_else(|| old.carried_xs(), window),
         replacement
-            .y_column_for_seq(old, start..end)
-            .as_slice()
-            .to_vec(),
-        replacement
-            .z_column_for_seq(old, start..end)
-            .map(|values| values.as_slice().to_vec()),
-        replacement
-            .m_column_for_seq(old, start..end)
-            .map(|values| values.as_slice().to_vec()),
+            .ys
+            .as_ref()
+            .map_or_else(|| old.carried_ys(), window),
+        replacement.axis_column_for_seq(
+            &replacement.zs,
+            old.axes().has_z(),
+            || old.carried_zs(),
+            std::convert::identity,
+            range.clone(),
+        ),
+        replacement.axis_column_for_seq(
+            &replacement.ms,
+            old.axes().has_m(),
+            || old.carried_ms(),
+            MColumn::Shared,
+            range,
+        ),
     )
 }
 
@@ -113,6 +123,15 @@ fn validate_shape_rings(shape: &Shape) -> Result<()> {
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
         | Shape::Empty(..) => {},
+        // Curve and surface rebuilds re-run their own admission; polygon patches still
+        // need the ring check.
+        Shape::Extended(extended) => {
+            if let crate::geometry::ExtendedParts::Members(members) = extended.parts() {
+                for member in members {
+                    validate_shape_rings(member)?;
+                }
+            }
+        },
     }
     Ok(())
 }
@@ -124,7 +143,14 @@ pub(crate) fn replace_shape_coordinates(
     #[cfg(test)]
     boundary_probe::record("shape replacement");
     let cursor = Cell::new(0);
-    let mut replaced = shape.try_map_coordseqs(
+    let replaced = shape.try_map_coordinate_axes(
+        |axes| {
+            if replacement.positional {
+                axes
+            } else {
+                replacement.output_axes(axes)
+            }
+        },
         |seq| replacement_seq(seq, replacement, &cursor),
         |point| replacement_point(point, replacement, &cursor),
     )?;
@@ -135,45 +161,10 @@ pub(crate) fn replace_shape_coordinates(
             cursor.get(),
         )));
     }
-    let replaces_axis = !matches!(&replacement.zs, ReplacementAxis::Carry)
-        || !matches!(&replacement.ms, ReplacementAxis::Carry);
-    if replaces_axis && has_empty_axis_change(&replaced, replacement) {
-        replaced = retag_empty_axes(&replaced, replacement)?;
-    }
     validate_shape_rings(&replaced)?;
     #[cfg(test)]
     boundary_probe::record("shape replacement finished");
     Ok(replaced)
-}
-
-fn has_empty_axis_change(shape: &Shape, replacement: &CoordinateReplacement) -> bool {
-    match shape {
-        Shape::Empty(_, axes) => replacement.output_axes(*axes) != *axes,
-        Shape::GeometryCollection(geometries) => geometries
-            .iter()
-            .any(|geometry| has_empty_axis_change(geometry, replacement)),
-        Shape::Point(_)
-        | Shape::MultiPoint(_)
-        | Shape::LineString(_)
-        | Shape::MultiLineString(_)
-        | Shape::Polygon(_)
-        | Shape::MultiPolygon(_) => false,
-    }
-}
-
-fn retag_empty_axes(shape: &Shape, replacement: &CoordinateReplacement) -> Result<Shape> {
-    match shape {
-        Shape::Empty(kind, axes) => Ok(Shape::typed_empty(*kind, replacement.output_axes(*axes))),
-        Shape::GeometryCollection(geometries) => Ok(Shape::GeometryCollection(
-            geometries.try_map_members(|geometry| retag_empty_axes(geometry, replacement))?,
-        )),
-        Shape::Point(_)
-        | Shape::MultiPoint(_)
-        | Shape::LineString(_)
-        | Shape::MultiLineString(_)
-        | Shape::Polygon(_)
-        | Shape::MultiPolygon(_) => Ok(shape.clone()),
-    }
 }
 
 pub(crate) fn slice_replacement_for_shape(
@@ -182,14 +173,7 @@ pub(crate) fn slice_replacement_for_shape(
     len: usize,
 ) -> CoordinateReplacement {
     let end = start.wrapping_add(len);
-    let slice = |values: &SharedSlice<f64>| {
-        SharedSlice::from_vec(
-            values
-                .get(start..end)
-                .expect("replacement range is bounded by admitted coordinates")
-                .to_vec(),
-        )
-    };
+    let slice = |values: &SharedSlice<f64>| replacement_window(values, start..end);
     let axis = |values: &ReplacementAxis| match values {
         ReplacementAxis::Replace(values) => ReplacementAxis::Replace(slice(values)),
         ReplacementAxis::Carry => ReplacementAxis::Carry,
@@ -203,6 +187,24 @@ pub(crate) fn slice_replacement_for_shape(
         len,
         axes: replacement.axes,
         positional: replacement.positional,
+    }
+}
+
+/// Keep the full immutable column when it is the requested window. A small edit
+/// extracted from a large owner copies only its visible values and does not pin the rest.
+fn replacement_window(
+    values: &SharedSlice<f64>,
+    range: std::ops::Range<usize>,
+) -> SharedSlice<f64> {
+    if range == (0..values.len()) {
+        values.clone()
+    } else {
+        SharedSlice::from_vec(
+            values
+                .get(range)
+                .expect("replacement window is inside admitted coordinates")
+                .to_vec(),
+        )
     }
 }
 
@@ -228,60 +230,21 @@ impl CoordinateReplacement {
         self.positional && !member_has_axis
     }
 
-    fn axis_column_for_seq(
+    fn axis_column_for_seq<T>(
         &self,
         axis: &ReplacementAxis,
         member_has_axis: bool,
-        carried: impl FnOnce() -> Option<SharedSlice<f64>>,
+        carry: impl FnOnce() -> Option<T>,
+        wrap: impl FnOnce(SharedSlice<f64>) -> T,
         range: std::ops::Range<usize>,
-    ) -> Option<SharedSlice<f64>> {
+    ) -> Option<T> {
         match axis {
-            ReplacementAxis::Replace(values) => {
-                if self.ignore_union_padding_for_missing_axis(member_has_axis) {
-                    return None;
-                }
-                Some(SharedSlice::from_vec(
-                    values
-                        .get(range)
-                        .expect("replacement range is bounded by its admitted coordinate count")
-                        .to_vec(),
-                ))
-            },
-            ReplacementAxis::Carry => carried(),
+            ReplacementAxis::Replace(values) => (!self
+                .ignore_union_padding_for_missing_axis(member_has_axis))
+            .then(|| wrap(replacement_window(values, range))),
+            ReplacementAxis::Carry => carry(),
             ReplacementAxis::Drop => None,
         }
-    }
-
-    pub(crate) fn x_column_for_seq(
-        &self,
-        seq: &CoordSeq,
-        range: std::ops::Range<usize>,
-    ) -> SharedSlice<f64> {
-        self.xy_column_for_seq(self.xs.as_ref(), seq.carried_xs(), range)
-    }
-
-    pub(crate) fn y_column_for_seq(
-        &self,
-        seq: &CoordSeq,
-        range: std::ops::Range<usize>,
-    ) -> SharedSlice<f64> {
-        self.xy_column_for_seq(self.ys.as_ref(), seq.carried_ys(), range)
-    }
-
-    fn xy_column_for_seq(
-        &self,
-        replacement: Option<&SharedSlice<f64>>,
-        carried: SharedSlice<f64>,
-        range: std::ops::Range<usize>,
-    ) -> SharedSlice<f64> {
-        replacement.map_or(carried, |values| {
-            SharedSlice::from_vec(
-                values
-                    .get(range)
-                    .expect("replacement range is bounded by its admitted coordinate count")
-                    .to_vec(),
-            )
-        })
     }
 
     pub(crate) fn x_at(&self, old: Point, index: usize) -> f64 {
@@ -298,30 +261,6 @@ impl CoordinateReplacement {
                 .get(index)
                 .expect("replacement index is bounded by its admitted coordinate count")
         })
-    }
-
-    pub(crate) fn z_column_for_seq(
-        &self,
-        seq: &CoordSeq,
-        range: std::ops::Range<usize>,
-    ) -> Option<SharedSlice<f64>> {
-        self.axis_column_for_seq(&self.zs, seq.axes().has_z(), || seq.carried_zs(), range)
-    }
-
-    pub(crate) fn m_column_for_seq(
-        &self,
-        seq: &CoordSeq,
-        range: std::ops::Range<usize>,
-    ) -> Option<SharedSlice<f64>> {
-        self.axis_column_for_seq(
-            &self.ms,
-            seq.axes().has_m(),
-            || {
-                seq.ms()
-                    .map(|values| SharedSlice::from_vec(values.to_vec()))
-            },
-            range,
-        )
     }
 
     fn axis_at(

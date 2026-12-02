@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 from copy import deepcopy
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -137,105 +136,61 @@ def test_ar_uy_symmetric_difference_wkb_is_stable_across_hash_seed_processes() -
     assert digests[0] == digests[1]
 
 
-def test_moved_crossing_node_interpolates_exact_zm_ordinates() -> None:
+@pytest.mark.parametrize('with_z', [True, False], ids=['xyz-m', 'xy-m'])
+def test_rounded_crossing_carries_the_exact_source_parameters(with_z: bool) -> None:
+    a = gm.LineString([(0, 0), (3, 3)], z=[-1, 8] if with_z else None, m=[-1, 8])
+    b = gm.LineString([(0, 1), (1, -1)], z=[2, -4] if with_z else None, m=[2, -4])
+    noded = gm.GeometryCollection([a, b]).node()
+
+    # y=x and y=1-2x meet at (1/3,1/3). Source fractions are 1/9
+    # and 1/3, respectively, so z and m each cancel to zero on both
+    # original edges. Projecting the rounded output back does not cancel.
+    xy = (1 / 3, 1 / 3)
+    expected = (*xy, 0.0, 0.0) if with_z else (*xy, 0.0)
+    assert noded.coordinate_axes == ('XYZM' if with_z else 'XYM')
+    assert noded.num_geometries == 4
+    nodes = [
+        tuple(p) for edge in noded.parts for p in edge.coords if tuple(p[:2]) == xy
+    ]
+    assert nodes == [expected] * 4
+    assert len({tuple(p[:2]) for edge in noded.parts for p in edge.coords}) == 5
+
+    conflict = gm.LineString([(0, 1), (1, -1)], z=[5, 8] if with_z else None, m=[3, -3])
+    crossing = gm.intersection(a, conflict)
+    assert isinstance(crossing, gm.Point)
+    assert (crossing.x, crossing.y) == xy
+    # Its M=1 disagrees with A's M=0. If present, Z=6 and Z=0 average to 3.
+    assert crossing.coordinate_axes == ('XYZ' if with_z else 'XY')
+    if with_z:
+        assert crossing.z == 3.0
+
+
+def test_coalesced_crossings_do_not_choose_an_arbitrary_original_event() -> None:
     ulp = 2.0**-52
 
     def lattice(i: int, j: int) -> tuple[float, float]:
         return 1.0 + i * ulp, 1.0 + j * ulp
 
     sources = gm.GeometryCollection([
-        gm.LineString(
-            [lattice(-1, -1), lattice(1, 1)],
-            z=[-12, 12],
-            m=[1, -1],
-        ),
-        gm.LineString(
-            [lattice(0, 1), lattice(1, -1)],
-            z=[7, -2],
-            m=[2, -5],
-        ),
-        gm.LineString(
-            [lattice(0, 0), lattice(2, 1)],
-            z=[0, 17],
-            m=[0, -4],
-        ),
+        gm.LineString([lattice(-1, -1), lattice(1, 1)], z=[-12, 12], m=[1, -1]),
+        gm.LineString([lattice(0, 1), lattice(1, -1)], z=[7, -2], m=[2, -5]),
+        gm.LineString([lattice(0, 0), lattice(2, 1)], z=[0, 17], m=[0, -4]),
     ])
     noded = sources.node()
 
-    assert noded.coordinate_axes == 'XYZM'
-    source_vertices = {
-        lattice(-1, -1),
-        lattice(1, 1),
-        lattice(0, 1),
-        lattice(1, -1),
-        lattice(0, 0),
-        lattice(2, 1),
-    }
-    neighboring_floats = {
-        math.nextafter(1.0, -math.inf),
-        1.0,
-        math.nextafter(1.0, math.inf),
-    }
-    moved = {
-        (coordinate[2], coordinate[3])
-        for line in noded.parts
-        for coordinate in line.coords
-        if (coordinate[0], coordinate[1])
-        in {(x, y) for x in neighboring_floats for y in neighboring_floats}
-        and (coordinate[0], coordinate[1]) not in source_vertices
-        and (coordinate[0], coordinate[1]) != (1.0, 1.0)
-    }
-    assert moved == {
-        (4.0, float(Fraction(-1, 3))),
-        (float(Fraction(17, 5)), float(Fraction(-4, 5))),
-    }
-
-
-def test_moved_xym_crossings_preserve_exact_m_ordinates() -> None:
-    ulp = 2.0**-52
-
-    def lattice(i: int, j: int) -> tuple[float, float]:
-        return 1.0 + i * ulp, 1.0 + j * ulp
-
-    sources = gm.GeometryCollection([
-        gm.LineString([lattice(-1, -1), lattice(1, 1)], m=[1, -1]),
-        gm.LineString([lattice(0, 1), lattice(1, -1)], m=[2, -5]),
-        gm.LineString([lattice(0, 0), lattice(2, 1)], m=[0, -4]),
-    ])
-    noded = sources.node()
-
-    assert noded.coordinate_axes == 'XYM'
-    source_vertices = {
-        lattice(-1, -1),
-        lattice(1, 1),
-        lattice(0, 1),
-        lattice(1, -1),
-        lattice(0, 0),
-        lattice(2, 1),
-    }
-    neighboring_floats = {
-        math.nextafter(1.0, -math.inf),
-        1.0,
-        math.nextafter(1.0, math.inf),
-    }
-    moved = {
-        coordinate[2]
-        for line in noded.parts
-        for coordinate in line.coords
-        if (coordinate[0], coordinate[1])
-        in {(x, y) for x in neighboring_floats for y in neighboring_floats}
-        and (coordinate[0], coordinate[1]) not in source_vertices
-        and (coordinate[0], coordinate[1]) != (1.0, 1.0)
-    }
-    assert moved == {
-        float(Fraction(-1, 3)),
-        float(Fraction(-4, 5)),
-    }
+    # Distinct exact intersections encode as one site. The first two
+    # contributors project at fractions 1/2 and 2/5, supplying Z=0 and
+    # Z=17/5, while the third supplies its literal Z=0. M=0 and -4/5 disagree.
+    assert noded.coordinate_axes == 'XYZ'
+    center = [z for edge in noded.parts for x, y, z in edge.coords if (x, y) == (1, 1)]
+    assert center == [17 / 15] * 5
 
 
 def test_difference_keeps_a_nearby_point_separate_and_pins_exact_axes() -> None:
     smallest = math.ulp(0.0)
-    line = gm.LineString([(-1.0, 0.0), (7.0, smallest)])
+    # Both cut endpoint heights must survive rounding, unlike a rise of
+    # just one subnormal across the whole original segment.
+    line = gm.LineString([(-1.0, 0.0), (7.0, 8 * smallest)])
     point = gm.Point(1.0, 0.0)
     assert not gm.intersects(line, point)
     source = gm.GeometryCollection([line, point])
@@ -255,6 +210,6 @@ def test_difference_keeps_a_nearby_point_separate_and_pins_exact_axes() -> None:
     assert len(lines) == 1
     coordinates = list(lines[0].coords)
     assert len(coordinates) == 2
-    assert {coordinate[0] for coordinate in coordinates} == {0.0, 2.0}
+    assert {tuple(p) for p in coordinates} == {(0.0, smallest), (2.0, 3 * smallest)}
     assert not gm.intersects(lines[0], point)
     assert lines[0].length > 1.9

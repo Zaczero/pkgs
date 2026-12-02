@@ -366,12 +366,14 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         return False
 
     def _values_for_argsort(self) -> ObjectArray:
-        """WKB bytes: a deterministic (not spatial) order so pandas internals
-        that sort — groupby keys, ``value_counts``, ``unstack`` — work on an
-        otherwise unordered dtype. Scalar geometries still refuse ``<``.
+        """Use native hashes for a non-spatial sort key.
+
+        Sorting order is unspecified; collisions and process hash seeds can
+        change the relative order of distinct geometries.
         """
-        rows = self._geoms.to_wkb(drop_epoch=True)
-        return np.asarray([b'' if row is None else row for row in rows], dtype=object)
+        return np.asarray(
+            [0 if row is None else hash(row) for row in self._geoms], dtype=object
+        )
 
     def isna(self) -> BoolArray:
         # writable copy: pandas mutates this in place (ffill limit_area)
@@ -418,9 +420,7 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         safe_indices: IndexArray = np.where(fill_positions, 0, indices_arr)
         if len(self) == 0:
             n = len(indices_arr)
-            rebuilt = GeometryArray(
-                [None] * n, crs=self._geoms.crs, epoch=self._geoms.epoch
-            )
+            rebuilt = GeometryArray([None] * n, space=self._geoms.space)
             if not fill_missing:
                 fill_geom = cast('Geometry', fill_value)
                 rebuilt = rebuilt._replace_at(
@@ -448,7 +448,7 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         return type(self)(replaced)
 
     def _values_for_factorize(self) -> tuple[ObjectArray, object]:
-        return np.asarray(self._geoms.to_wkb(drop_epoch=True), dtype=object), None
+        return np.asarray(list(self._geoms), dtype=object), None
 
     def copy(self) -> GeometryExtensionArray:
         return type(self)(self._geoms)
@@ -482,18 +482,24 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         values: ObjectArray,
         original: object,
     ) -> GeometryExtensionArray:
-        from gometry import from_wkb
-
-        crs = None
-        epoch = None
-        if isinstance(original, GeometryExtensionArray):
-            crs = original._geoms.crs
-            epoch = original._geoms.epoch
-        # ``ndarray`` implements the buffer protocol as well as iteration, so
-        # passing it directly is ambiguous to static overload resolution. The
-        # factorized payload is row-wise WKB; make that batch shape explicit.
-        encoded: list[bytes | None] = values.tolist()
-        return cls(from_wkb(encoded, crs=crs, epoch=epoch))
+        space = (
+            original._geoms.space
+            if isinstance(original, GeometryExtensionArray)
+            else None
+        )
+        rows = values.tolist()
+        geometries: list[Geometry | None] = []
+        for index, value in enumerate(rows):
+            if _is_missing_scalar(value):
+                geometries.append(None)
+            elif isinstance(value, Geometry):
+                geometries.append(value)
+            else:
+                raise TypeError(
+                    f'pandas factorization returned {type(value).__name__} '
+                    f'at position {index}, expected Geometry or missing'
+                )
+        return cls(GeometryArray(geometries, space=space))
 
     @classmethod
     def _concat_same_type(

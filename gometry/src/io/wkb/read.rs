@@ -1,23 +1,45 @@
+//! Decode WKB/EWKB structure and retain wire identifiers for frame admission.
+//!
+//! Ordinary parsing enforces numeric parent/member SRID consistency. Readers
+//! with a database namespace instead collect each distinct identifier in source
+//! order and compare their resolved CRS frames after structural decoding.
+
+use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroUsize};
 
+use ::wkb::{ByteOrder as WkbByteOrder, HeaderError, Kind, Prefix};
+
 use crate::geometry::{
-    CoordinateAxes, HasM, HasZ, MOrdinate, MultiLineString, MultiMember, MultiPoint, MultiPolygon,
-    ZOrdinate,
+    CoordinateAxes, ExtendedShape, HasM, HasZ, MOrdinate, MultiLineString, MultiMember, MultiPoint,
+    MultiPolygon, ZOrdinate,
 };
 use crate::io::wkb::{
-    CoordSeq, EWKB_M_FLAG, EWKB_SRID_FLAG, EWKB_Z_FLAG, GeometryErrorKind, GeometryKind, IoError,
-    LineSeq, MAX_NESTING, ParseFormat, Point, Polygon, Result, Ring, Shape, WKB_COUNT,
-    WKB_HEADER_BASE, WkbGeometry, iso_dimension_offset, parse_content, wkb_dimension,
+    CoordSeq, GeometryErrorKind, GeometryKind, IoError, LineSeq, MAX_NESTING, ParseFormat, Point,
+    Polygon, Result, Ring, Shape, WKB_COUNT, WKB_HEADER_BASE, WkbGeometry, parse_content,
+    wkb_dimension,
 };
 
 pub(crate) fn parse_wkb(value: &[u8]) -> Result<WkbGeometry> {
-    parse_wkb_inner(value)
+    parse_wkb_mode(value, false)
+}
+
+pub(crate) fn parse_wkb_with_namespace(value: &[u8]) -> Result<WkbGeometry> {
+    parse_wkb_mode(value, true)
+}
+
+fn parse_wkb_mode(value: &[u8], collect_namespace_ids: bool) -> Result<WkbGeometry> {
+    parse_wkb_inner(value, collect_namespace_ids)
         .map_err(|error| parse_content(ParseFormat::Wkb, error))
         .map_err(|error| error.with_parse_position(value.len()))
 }
 
-fn parse_wkb_inner(value: &[u8]) -> Result<WkbGeometry> {
-    let mut reader = WkbReader { value, offset: 0 };
+fn parse_wkb_inner(value: &[u8], collect_namespace_ids: bool) -> Result<WkbGeometry> {
+    let mut reader = WkbReader {
+        value,
+        offset: 0,
+        namespace_srids: collect_namespace_ids.then(Vec::new),
+        seen_namespace_srids: collect_namespace_ids.then(BTreeSet::new),
+    };
     let (shape, srid) = reader
         .read_shape()
         .map_err(|error| error.with_parse_position(reader.offset))?;
@@ -30,34 +52,12 @@ fn parse_wkb_inner(value: &[u8]) -> Result<WkbGeometry> {
             ),
         ));
     }
-    Ok(WkbGeometry { shape, srid })
+    Ok(WkbGeometry {
+        shape,
+        srid,
+        namespace_srids: reader.namespace_srids,
+    })
 }
-fn parse_wkb_type(value: u32) -> Result<(u32, CoordinateAxes)> {
-    let ewkb_z = value & EWKB_Z_FLAG != 0;
-    let ewkb_m = value & EWKB_M_FLAG != 0;
-    let mut base = value & !(EWKB_Z_FLAG | EWKB_M_FLAG | EWKB_SRID_FLAG);
-    let mut iso_z = false;
-    let mut iso_m = false;
-    for (candidate_z, candidate_m) in [(true, true), (false, true), (true, false)] {
-        let offset = iso_dimension_offset(candidate_z, candidate_m);
-        if base >= offset {
-            base = base.wrapping_sub(offset);
-            iso_z = candidate_z;
-            iso_m = candidate_m;
-            break;
-        }
-    }
-    if (ewkb_z || ewkb_m) && (iso_z || iso_m) {
-        return Err(IoError::wkb(
-            "WKB geometry type mixes ISO and EWKB dimensional encodings",
-        ));
-    }
-    Ok((
-        base,
-        CoordinateAxes::new(HasZ(ewkb_z || iso_z), HasM(ewkb_m || iso_m)),
-    ))
-}
-
 /// OGC empty-point sentinel: every ordinate present in the WKB type is `NaN`.
 fn wkb_point_is_empty(
     x: f64,
@@ -78,15 +78,14 @@ fn wkb_point_is_empty(
     true
 }
 
-#[derive(Clone, Copy)]
-enum WkbByteOrder {
-    BigEndian,
-    LittleEndian,
-}
-
 struct WkbReader<'a> {
     value: &'a [u8],
     offset: usize,
+    /// Unique wire identifiers in first-seen order, used only by namespaced
+    /// admission to compare resolved frames without losing error precedence.
+    namespace_srids: Option<crate::io::WkbNamespaceSrids>,
+    /// Keeps collection proportional to distinct identifiers in a nested value.
+    seen_namespace_srids: Option<BTreeSet<NonZeroU32>>,
 }
 
 impl WkbReader<'_> {
@@ -396,20 +395,42 @@ impl WkbReader<'_> {
                 "WKB geometry nesting exceeds the limit of {MAX_NESTING}"
             )));
         }
-        let byte_order = match self.read_u8()? {
-            0 => WkbByteOrder::BigEndian,
-            1 => WkbByteOrder::LittleEndian,
-            _ => return self.error("invalid WKB byte order"),
-        };
-        let raw_geometry_type = self.read_u32(byte_order)?;
-        let (geometry_type, axes) = parse_wkb_type(raw_geometry_type)?;
-        let local_srid = if raw_geometry_type & EWKB_SRID_FLAG != 0 {
-            Some(self.read_u32(byte_order)?)
-        } else {
-            None
-        };
+        let mut input = self.value.get(self.offset..).expect("reader within input");
+        let prefix = Prefix::read(&mut input).map_err(|err| {
+            IoError::wkb_at(self.value.len().wrapping_sub(input.len()), match err {
+                HeaderError::InvalidOrder => "invalid WKB byte order",
+                HeaderError::MissingOrder | HeaderError::TruncatedWord => "unexpected end of WKB",
+            })
+        })?;
+        self.offset = self.value.len().wrapping_sub(input.len());
+        let byte_order = prefix.order;
+        let word = prefix.ty;
+        if word.mixed_dimensions() {
+            return self.error("WKB geometry type mixes ISO and EWKB dimensional encodings");
+        }
+        let (raw_geometry_type, geometry_type) = (word.raw(), word.base());
+        let axes = CoordinateAxes::new(HasZ(word.has_z()), HasM(word.has_m()));
+        let local_srid = prefix
+            .read_srid(&mut input)
+            .map_err(|_| IoError::wkb_at(self.offset, "unexpected end of WKB"))?;
+        self.offset = self.value.len().wrapping_sub(input.len());
         let local_srid = crate::io::normalize_wire_srid(local_srid);
-        let mut srid = resolve_nested_srid(inherited, local_srid, path)?;
+        if let (Some(ids), Some(seen), Some(code)) = (
+            &mut self.namespace_srids,
+            &mut self.seen_namespace_srids,
+            local_srid,
+        ) && seen.insert(code)
+        {
+            ids.push((
+                code,
+                path.map_or_else(|| "root".to_owned(), WkbMemberPath::render),
+            ));
+        }
+        let mut srid = if self.namespace_srids.is_some() {
+            local_srid.or(inherited)
+        } else {
+            resolve_nested_srid(inherited, local_srid, path)?
+        };
         let Some(kind) = super::wkb_geometry_kind(geometry_type) else {
             return Err(IoError::wkb(unsupported_wkb_geometry_type_message(
                 raw_geometry_type,
@@ -439,6 +460,7 @@ impl WkbReader<'_> {
                         | Shape::Polygon(_)
                         | Shape::MultiPolygon(_)
                         | Shape::GeometryCollection(_)
+                        | Shape::Extended(_)
                         | Shape::Empty(..) => Err(IoError::wkb("MULTIPOINT member must be Point")),
                     },
                     depth,
@@ -479,6 +501,7 @@ impl WkbReader<'_> {
                         | Shape::Polygon(_)
                         | Shape::MultiPolygon(_)
                         | Shape::GeometryCollection(_)
+                        | Shape::Extended(_)
                         | Shape::Empty(..) => {
                             Err(IoError::wkb("MULTILINESTRING member must be LineString"))
                         },
@@ -516,6 +539,7 @@ impl WkbReader<'_> {
                         | Shape::MultiLineString(_)
                         | Shape::MultiPolygon(_)
                         | Shape::GeometryCollection(_)
+                        | Shape::Extended(_)
                         | Shape::Empty(..) => {
                             Err(IoError::wkb("MULTIPOLYGON member must be Polygon"))
                         },
@@ -539,17 +563,35 @@ impl WkbReader<'_> {
                     Shape::geometry_collection(members)?
                 }
             },
+            GeometryKind::CircularString => {
+                let count = self.read_u32(byte_order)? as usize;
+                if count == 0 {
+                    return Ok((Shape::typed_empty(GeometryKind::CircularString, axes), srid));
+                }
+                ExtendedShape::circular_string(self.read_coordseq(byte_order, axes, count)?)?
+            },
+            GeometryKind::Triangle => {
+                match self.read_u32(byte_order)? {
+                    0 => return Ok((Shape::typed_empty(GeometryKind::Triangle, axes), srid)),
+                    1 => {},
+                    _ => return Err(IoError::wkb("TRIANGLE must have exactly one ring")),
+                }
+                let ring = crate::io::admit_closed_ring(self.read_ring(byte_order, axes)?)?;
+                ExtendedShape::triangle(ring.coords().clone())?
+            },
+            kind @ (GeometryKind::CompoundCurve
+            | GeometryKind::CurvePolygon
+            | GeometryKind::MultiCurve
+            | GeometryKind::MultiSurface
+            | GeometryKind::PolyhedralSurface
+            | GeometryKind::Tin) => {
+                let (members, effective) =
+                    self.read_nested_shapes(byte_order, geometry_type, srid, path, depth)?;
+                srid = effective;
+                ExtendedShape::composite(kind, axes, members)?
+            },
         };
         Ok((shape, srid))
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        let value = *self
-            .value
-            .get(self.offset)
-            .ok_or_else(|| IoError::wkb_at(self.offset, "unexpected end of WKB"))?;
-        self.offset = self.offset.wrapping_add(1);
-        Ok(value)
     }
 
     fn read_u32(&mut self, byte_order: WkbByteOrder) -> Result<u32> {
@@ -763,19 +805,7 @@ impl WkbReader<'_> {
 }
 
 fn unsupported_wkb_geometry_type_message(raw: u32, base: u32) -> String {
-    let name = match base {
-        8 => Some("CircularString"),
-        9 => Some("CompoundCurve"),
-        10 => Some("CurvePolygon"),
-        11 => Some("MultiCurve"),
-        12 => Some("MultiSurface"),
-        13 => Some("Curve"),
-        14 => Some("Surface"),
-        15 => Some("PolyhedralSurface"),
-        16 => Some("TIN"),
-        17 => Some("Triangle"),
-        _ => None,
-    };
+    let name = Kind::from_code(base).map(Kind::name);
     match name {
         Some(name) if raw == base => format!("unsupported WKB geometry type {name} ({base})"),
         Some(name) => format!("unsupported WKB geometry type {name} ({base}; raw {raw})"),

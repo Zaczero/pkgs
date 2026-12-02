@@ -46,13 +46,12 @@ fn assigned_clip_host_conflicts_seed_and_blame_separator_only_class() {
     let rings = vec![cycle(&shell_points), cycle(&hole_points)];
     let chart_fixed = vec![shell.clone(), hole.clone()];
     let fixed = vec![shell, hole];
-    let source = Some(&clip_polygon);
-    let geometry = Some(clip_polygon.clone());
+    let geometry = Some(Shape::Polygon(clip_polygon));
     let clip = NormalizedClip {
         rings,
         fixed,
         chart_fixed,
-        source,
+        component_ends: vec![2],
         geometry,
         polygon_baseline: None,
         contacts: Vec::new(),
@@ -164,7 +163,7 @@ fn assigned_clip_host_conflicts_seed_and_blame_separator_only_class() {
         problem
             .check_global(&accepted_assignment, &mut budget)
             .unwrap(),
-        GlobalCheck::Pass(())
+        GlobalCheck::Pass
     ));
 
     for (candidate, ring) in [(XY::new(12.0, 5.0), 0), (XY::new(5.0, 5.0), 1)] {
@@ -227,13 +226,16 @@ fn shifted_six_site_diagram_has_a_certified_binary64_partition() {
             .collect::<Vec<_>>()
             .into(),
     );
-    let cells = source
-        .voronoi_cells(0.0, VoronoiBoundary::Envelope)
-        .unwrap();
     let clip = Polygon::new(
         rectangle(offset, offset, offset + 10.0, offset + 10.0),
         Vec::new(),
     );
+    let cells = source
+        .planar_voronoi_cells(
+            Some(&Shape::Polygon(clip.clone())),
+            &mut ExpansionBudget::new("voronoi", "test output"),
+        )
+        .unwrap();
     assert_eq!(cells.len(), 6);
     assert!(coverage_is_valid(&cells, 0.0).unwrap());
     assert_cells_cover_clip(&cells, &clip);
@@ -317,17 +319,16 @@ fn pinned_clip_vertices_exhaust_a_constructed_nodes_adjacent_float_domain() {
         (
             "voronoi_cells",
             source
-                .voronoi_cells(0.0, VoronoiBoundary::Polygon(&clip))
+                .planar_voronoi_cells(
+                    Some(&Shape::Polygon(clip.clone())),
+                    &mut ExpansionBudget::new("voronoi", "test output"),
+                )
                 .map(|_| ()),
         ),
         (
             "voronoi_edge_lines",
             source
-                .voronoi_edge_column_budgeted(
-                    0.0,
-                    VoronoiBoundary::Polygon(&clip),
-                    &mut edge_budget,
-                )
+                .planar_voronoi_edges(Some(&Shape::Polygon(clip)), &mut edge_budget)
                 .map(|_| ()),
         ),
     ] {
@@ -372,7 +373,7 @@ fn polygon_clip_with_many_disjoint_holes_is_budgeted_by_output() {
     let mut budget = ExpansionBudget::new("voronoi_cells", "sites/clip topology");
     budget.add(GENERATED_ITEM_LIMIT - 7).unwrap();
     let cells = source
-        .voronoi_cells_budgeted(0.0, VoronoiBoundary::Polygon(&polygon), &mut budget)
+        .planar_voronoi_cells(Some(&Shape::Polygon(polygon)), &mut budget)
         .expect("stored input rings do not spend the seven generated-item credits");
 
     assert_eq!(cells.len(), 2);
@@ -386,10 +387,13 @@ fn polygon_clip_with_many_disjoint_holes_is_budgeted_by_output() {
             unreachable!("Voronoi polygon output contains only polygons");
         };
         (
-            holes + polygon.holes.len(),
+            holes + polygon.holes().len(),
             coords
-                + polygon.shell.len()
-                + polygon.holes.iter().map(|ring| ring.len()).sum::<usize>(),
+                + polygon
+                    .shell()
+                    .expect("fixture polygon has a stored shell")
+                    .len()
+                + polygon.holes().map(|ring| ring.len()).sum::<usize>(),
         )
     });
     assert_eq!(hole_count, 8);
@@ -442,11 +446,9 @@ fn polygon_clip_never_publishes_separator_edges_through_holes() {
     assert!(polygon_is_valid(&polygon).unwrap());
 
     let mut edge_budget = ExpansionBudget::new("voronoi_edge_lines", "sites/clip topology");
-    let (coordinates, offsets) = match source.voronoi_edge_column_budgeted(
-        0.0,
-        VoronoiBoundary::Polygon(&polygon),
-        &mut edge_budget,
-    ) {
+    let edges = match source
+        .planar_voronoi_edges(Some(&Shape::Polygon(polygon.clone())), &mut edge_budget)
+    {
         Ok(output) => output,
         Err(error) => {
             assert!(
@@ -464,17 +466,18 @@ fn polygon_clip_never_publishes_separator_edges_through_holes() {
             return;
         },
     };
-    assert!(offsets.as_slice().len() > 1);
-    assert_eq!(
-        offsets.as_slice().last().copied().map(|end| end as usize),
-        Some(coordinates.len())
-    );
+    assert!(!edges.is_empty());
 
     let mut polygon_budget = ExpansionBudget::new("voronoi_cells", "sites/clip topology");
     let cells = source
-        .voronoi_cells_budgeted(0.0, VoronoiBoundary::Polygon(&polygon), &mut polygon_budget)
+        .planar_voronoi_cells(Some(&Shape::Polygon(polygon)), &mut polygon_budget)
         .expect("the same clip publishes polygon cells for the edge coverage check");
-    assert_separator_chains_covered_by_cells(&coordinates, offsets.as_slice(), &cells);
+    for edge in &edges {
+        assert!(
+            cells.iter().any(|cell| cell.covers(edge).unwrap()),
+            "each shared interface belongs to the cell coverage"
+        );
+    }
 }
 
 #[test]
@@ -497,7 +500,14 @@ fn sparse_collinear_edges_do_not_charge_clip_scan_work() {
         }
     }
     let polygon = Polygon::new(Ring::closed(boundary).unwrap(), Vec::new());
-    assert_eq!(polygon.shell.len() - 1, 32);
+    assert_eq!(
+        polygon
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .len()
+            - 1,
+        32
+    );
 
     let sites = (0_u32..9)
         .map(|index| Point::new_raw_xy(0.0, -0.5 + f64::from(index) / 8.0))
@@ -507,12 +517,15 @@ fn sparse_collinear_edges_do_not_charge_clip_scan_work() {
     budget
         .add(GENERATED_ITEM_LIMIT - 24)
         .expect("leave credits for eight separators and their endpoints");
-    let (coordinates, offsets) = source
-        .voronoi_edge_column_budgeted(0.0, VoronoiBoundary::Polygon(&polygon), &mut budget)
+    let edges = source
+        .planar_voronoi_edges(Some(&Shape::Polygon(polygon)), &mut budget)
         .expect("clip scans do not consume the 24 output credits");
 
-    assert_eq!(offsets.as_slice().len(), 9);
-    assert_eq!(offsets.as_slice().last(), Some(&16));
-    assert_eq!(coordinates.len(), 16);
+    assert_eq!(edges.len(), 8);
+    assert!(
+        edges
+            .iter()
+            .all(|edge| matches!(edge, Shape::LineString(line) if line.len() == 2))
+    );
     assert_eq!(budget.used(), GENERATED_ITEM_LIMIT);
 }

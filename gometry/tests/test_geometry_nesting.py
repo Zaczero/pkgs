@@ -142,16 +142,18 @@ def test_structure_preserving_operations_accept_boundary() -> None:
         shape.boundary(),
     ]
     assert all(result.geometry_type == 'GeometryCollection' for result in results)
-    assert gm.from_wkt(shape.to_wkt(), crs=4326).to_crs(3857).geometry_type == (
-        'GeometryCollection'
-    )
+    assert gm.from_wkt(shape.to_wkt(), crs=4326).to_space(
+        gm.Space(crs=3857, model='planar')
+    ).geometry_type == ('GeometryCollection')
 
 
 def test_pickle_reconstruction_rejects_129() -> None:
     import gometry._lib as native
 
-    with pytest.raises(gm.ParseError, match='nesting exceeds'):
-        native._unpickle_geometry_v1(nested_wkb(129), None, None)
+    nodes = [(1, (0.0, 0.0, None, None))]
+    nodes.extend((7, [child]) for child in range(129))
+    with pytest.raises(gm.InvalidGeometryError, match='nesting exceeds'):
+        native._unpickle_geometry_v2(tuple(nodes), gm.Space())
 
 
 def test_constructor_rejects_50000_without_process_crash() -> None:
@@ -184,7 +186,7 @@ import math
 import sys
 import gometry as gm
 
-shape = gm.Point(0.0, -0.0, z=7.0, m=29.0, crs=4326)
+shape = gm.Point(0.0, -0.0, z=7.0, m=29.0, space=gm.Space(crs=4326))
 for _ in range(128):
     shape = gm.GeometryCollection([shape, shape])
 
@@ -200,7 +202,7 @@ assert shape.topological_dimension == 0
 assert shape.has_z and shape.has_m and not shape.is_empty
 assert shape.min_z == 7.0
 assert shape.max_m == 29.0
-assert shape.minimum_bounding_circle().to_polygon().geometry_type == 'Point'
+assert shape.minimum_bounding_circle().to_geometry().geometry_type == 'Point'
 bounds = shape.bounds
 assert all(math.copysign(1.0, bounds[i]) == 1.0 for i in (0, 2))
 assert all(math.copysign(1.0, bounds[i]) == -1.0 for i in (1, 3))
@@ -216,6 +218,19 @@ print(sys.argv[1])
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'depth-128-ok'
+
+
+def test_shared_line_support_equality_preserves_relation_endpoint_parity() -> None:
+    line = gm.LineString([(0.0, 0.0), (2.0, 0.0)])
+    inner = gm.GeometryCollection([line])
+    shared = gm.GeometryCollection([inner, inner])
+    literal = gm.from_wkb(shared.to_wkb())
+    assert gm.equals(shared, line)
+    assert gm.equals(line, shared)
+    assert not gm.equals(shared, gm.LineString([(0.0, 0.0), (1.0, 0.0)]))
+    endpoint = gm.Point(0.0, 0.0)
+    assert gm.relate(shared, endpoint) == gm.relate(literal, endpoint)
+    assert gm.relate(shared, endpoint) != gm.relate(line, endpoint)
 
 
 @pytest.mark.parametrize(
@@ -244,9 +259,9 @@ import pytest
 
 operation = sys.argv[1]
 source = (
-    gm.LineString([(2.9, 39.0), (3.1, 39.0)], crs=4326)
+    gm.LineString([(2.9, 39.0), (3.1, 39.0)], space=gm.Space(crs=4326))
     if operation == 'offset_curve'
-    else gm.box(2.9, 39.0, 3.1, 39.2, crs=4326)
+    else gm.box(2.9, 39.0, 3.1, 39.2, space=gm.Space(crs=4326))
 )
 shape = source
 for _ in range(128):
@@ -257,22 +272,24 @@ def run(value):
     if operation in ('buffer', 'offset_curve'):
         return method(100.0)
     if operation == 'maximum_inscribed_circle':
-        return method(tolerance=1.0).to_polygon()
+        return method(tolerance=1.0).to_geometry()
     if operation == 'polylabel':
         return method(tolerance=1.0)
     if operation == 'minimum_bounding_circle':
-        return method().to_polygon()
+        return method().to_geometry()
     if operation == 'concave_hull':
         return method(concavity=10.0)
+    if operation == 'minimum_width':
+        return method(metric='cartesian')
     return method()
 
-expected = run(source)
 if operation in ('polylabel', 'maximum_inscribed_circle'):
     # These operations admit Polygon/MultiPolygon, not collections; shared
     # preparation must reach the type error without occurrence expansion.
     with pytest.raises(gm.GeometryTypeError, match='a Polygon or MultiPolygon is required'):
         run(shape)
     sys.exit(0)
+expected = run(source)
 actual = run(shape)
 if isinstance(actual, float):
     assert math.isclose(actual, expected, rel_tol=1e-12, abs_tol=1e-8), (actual, expected)
@@ -281,6 +298,11 @@ elif operation == 'estimate_local_crs':
 else:
     assert actual.crs == gm.CRS('EPSG:4326')
     assert gm.equals(actual, expected), (actual, expected)
+    if operation == 'offset_curve':
+        # The rebuilt collection duplicates the offset endpoints, changing
+        # boundary parity but leaving the occupied support the same.
+        assert gm.equals(expected, actual)
+        assert not gm.equals(actual, source)
 """
     result = subprocess.run(
         [sys.executable, '-c', script, operation],
@@ -336,16 +358,16 @@ import gometry as gm
 operation = __import__('sys').argv[1]
 if operation == 'geojson':
     shape = gm.GeometryCollection([
-        gm.Point(181.0, 0.0, crs=4326),
-        gm.Point(0.0, 91.0, crs=4326),
+        gm.Point(181.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 91.0, space=gm.Space(crs=4326)),
     ])
     for _ in range(127):
         shape = gm.GeometryCollection([shape, shape])
     shape.to_geojson()
 else:
     shape = gm.GeometryCollection([
-        gm.Point(0.0, 86.0, crs=4326),
-        gm.Point(0.0, 89.0, crs=4326),
+        gm.Point(0.0, 86.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 89.0, space=gm.Space(crs=4326)),
     ])
     for _ in range(127):
         shape = gm.GeometryCollection([shape, shape])
@@ -412,15 +434,14 @@ assert rendered.endswith('>')
 def test_shared_depth_8_geojson_output_matches_expanded_occurrences() -> None:
     def expanded(depth: int) -> gm.Geometry:
         if depth == 0:
-            return gm.Point(13.0, 52.0, crs=4326)
+            return gm.Point(13.0, 52.0, space=gm.Space(crs=4326))
         return gm.GeometryCollection(
-            [expanded(depth - 1), expanded(depth - 1)],
-            crs=4326,
+            [expanded(depth - 1), expanded(depth - 1)], space=gm.Space(crs=4326)
         )
 
-    shared: gm.Geometry = gm.Point(13.0, 52.0, crs=4326)
+    shared: gm.Geometry = gm.Point(13.0, 52.0, space=gm.Space(crs=4326))
     for _ in range(8):
-        shared = gm.GeometryCollection([shared, shared], crs=4326)
+        shared = gm.GeometryCollection([shared, shared], space=gm.Space(crs=4326))
 
     assert shared.to_geojson() == expanded(8).to_geojson()
 
@@ -515,14 +536,25 @@ def test_nonadjacent_shared_zero_bounds_and_extrema() -> None:
 
 
 def test_geographic_crossing_bounds_replay_shared_run_extrema() -> None:
-    line = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], crs=4326)
-    middle = gm.Point(0.0, -0.0, crs=4326)
-    shape = gm.GeometryCollection([line, middle, line], crs=4326)
-
-    bounds = shape.bounds
-
-    assert bounds[0] > bounds[2]
-    assert bounds[1] == bounds[3] == 0.0
+    chart = gm.Space(crs=4326, model='chart')
+    line = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], space=chart)
+    # The point extends the west end past the line's own envelope.
+    middle = gm.Point(160.0, -0.0, space=chart)
+    assert gm.GeometryCollection([line, middle, line], space=chart).bounds == (
+        160.0,
+        0.0,
+        -170.0,
+        0.0,
+    )
+    planar = gm.Space(crs=4326)
+    raw = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], space=planar)
+    raw_middle = gm.Point(160.0, -0.0, space=planar)
+    assert gm.GeometryCollection([raw, raw_middle, raw], space=planar).bounds == (
+        -170.0,
+        0.0,
+        170.0,
+        0.0,
+    )
 
 
 def test_shared_packed_array_windows_remain_distinct_in_point_sets() -> None:
@@ -552,12 +584,7 @@ def test_geodesic_concave_hull_keeps_first_source_ordinates_in_depth_128() -> No
 import math
 import gometry as gm
 
-shape = gm.MultiPoint(
-    [(-0.0, 1.0), (0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (-0.0, 2.0)],
-    z=[50.0, 10.0, 20.0, 30.0, 40.0],
-    m=[5.0, 1.0, 2.0, 3.0, 4.0],
-    crs=4326,
-)
+shape = gm.MultiPoint([(-0.0, 1.0), (0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (-0.0, 2.0)], z=[50.0, 10.0, 20.0, 30.0, 40.0], m=[5.0, 1.0, 2.0, 3.0, 4.0], space=gm.Space(crs=4326))
 for _ in range(128):
     shape = gm.GeometryCollection([shape, shape])
 
@@ -582,26 +609,25 @@ def test_shared_depth_128_geodesic_concave_hull_preserves_domain_error() -> None
     script = r"""
 import gometry as gm
 
-source = gm.MultiPoint([(10.0, 20.0), (0.0, 91.0)], crs=4326)
+source = gm.MultiPoint([(10.0, 20.0), (0.0, 91.0)], space=gm.Space(crs=4326))
 
 def error(shape):
     try:
         shape.concave_hull(concavity=1.0)
-    except gm.CRSError as caught:
+    except gm.InvalidGeometryError as caught:
         return type(caught).__name__, str(caught)
     raise AssertionError('out-of-domain latitude was accepted')
 
-expected = (
-    'CRSError',
-    'local CRS estimation requires finite longitude/latitude coordinates '
-    'within the geographic domain',
-)
-assert error(source) == expected
+expected = error(source)
+assert expected[0] == 'InvalidGeometryError'
+assert 'latitude 91 is outside the physical axis limits' in expected[1]
 
 shared = source
 for _ in range(128):
     shared = gm.GeometryCollection([shared, shared])
-assert error(shared) == expected
+actual = error(shared)
+assert actual[0] == expected[0]
+assert 'latitude 91 is outside the physical axis limits' in actual[1]
 """
     result = subprocess.run(
         [sys.executable, '-c', script],
@@ -684,11 +710,11 @@ for coordinates in (
     [(0.0, 0.0), (1.0, 0.0)],
     [(179.0, 0.0), (-179.0, 0.0)],
 ):
-    source = gm.LineString(coordinates, crs=4326)
+    source = gm.LineString(coordinates, space=gm.Space(crs=4326))
     for _ in range(128):
-        source = gm.GeometryCollection([source, source], crs=4326)
+        source = gm.GeometryCollection([source, source], space=gm.Space(crs=4326))
 
-    target = gm.LineString(coordinates, crs=4326)
+    target = gm.LineString(coordinates, space=gm.Space(crs=4326))
     assert gm.distance(source, target) == 0.0
     assert gm.dwithin(source, target, 0.0)
     left, right = gm.nearest_points(source, target)

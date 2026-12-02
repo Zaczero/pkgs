@@ -24,6 +24,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import operator
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import EllipsisType  # ruff: ignore[typing-only-standard-library-import] — core runtime annotations
@@ -354,6 +355,7 @@ __all__ = [
     'LineReferenceBasis',
     'NavigationPath',
     'NestedCoordinates',
+    'OffsetMode',
     'Origin',
     'PandasDataFrame',
     'PandasIndex',
@@ -384,7 +386,6 @@ __all__ = [
     'TopologicalPredicate',
     'TransformDirection',
     'TriangulationMethod',
-    'VoronoiClip',
     'VoronoiOutput',
     'WktAxisRule',
     'WktVersion',
@@ -400,6 +401,8 @@ CoverageOverlapRule: TypeAlias = Literal[
 CapStyle: TypeAlias = Literal['round', 'flat', 'square']
 #: Which side(s) of lineal input ``buffer`` grows.
 BufferSide: TypeAlias = Literal['both', 'left', 'right']
+#: Whole-input visible offset support or the untrimmed construction walk.
+OffsetMode: TypeAlias = Literal['clean', 'raw']
 
 #: Simplification algorithm for ``simplify`` / ``coverage_simplify``:
 #: ``'vw'`` (Visvalingam-Whyatt, area-based) or ``'dp'`` (Douglas-Peucker,
@@ -420,7 +423,6 @@ NavigationPath: TypeAlias = Literal['geodesic', 'rhumb']
 #: Corner join shape for ``buffer``.
 JoinStyle: TypeAlias = Literal['round', 'miter', 'bevel']
 #: Voronoi clipping mode (a ``Polygon`` clip is passed as the geometry itself).
-VoronoiClip: TypeAlias = Literal['padded', 'envelope']
 #: Geometry representation returned by ``Geometry.voronoi`` and
 #: ``GeometryArray.voronoi``.
 VoronoiOutput: TypeAlias = Literal['polygons', 'edges']
@@ -476,7 +478,7 @@ class Cell(Protocol):
 
     @property
     def center(self) -> Point:
-        """Cell center as a WGS 84 ``Point`` (lon/lat).
+        """Cell center as a longitude/latitude ``Point`` in the grid's complete WGS 84 Space.
 
         Returns
         -------
@@ -489,7 +491,8 @@ class Cell(Protocol):
     def polygon(self) -> Polygon:
         """The cell as a filled WGS 84 ``Polygon`` (lon/lat).
 
-        H3 and S2 emit planar chord proxies for their true spherical edges.
+        H3 and S2 use Spherical Space with great-circle edges. Geohash and
+        tile cells use Chart Space with straight meridian and parallel edges.
 
         Returns
         -------
@@ -588,10 +591,10 @@ class Cell(Protocol):
         ...
 
     def intersects(self, other: Self | str) -> bool:
-        """Whether this cell and ``other`` share any area.
+        """Whether either cell hierarchically contains the other.
 
-        Hierarchy cells cannot partially overlap, so this holds exactly when
-        one of the two contains the other.
+        This compares cell IDs. Use ``gometry.intersects`` on the cells'
+        ``polygon`` geometries to test their closed geographic support.
 
         Parameters
         ----------
@@ -711,7 +714,7 @@ GridOrigin: TypeAlias = Iterable[float]
 #: distances use ellipsoidal geodesics. ``'planar'`` uses Cartesian coordinate
 #: space (native angular units for geographic data); ``'meters'`` uses the CRS
 #: metric and requires a CRS.
-DistanceUnit: TypeAlias = Literal['planar', 'meters']
+DistanceUnit: TypeAlias = Literal['meters']
 #: Equality strictness for ``CRS`` comparisons.
 CrsComparison: TypeAlias = Literal['ignore_axis_order', 'exact']
 
@@ -738,6 +741,14 @@ GeometryType: TypeAlias = Literal[
     'Polygon',
     'MultiPolygon',
     'GeometryCollection',
+    'CircularString',
+    'CompoundCurve',
+    'CurvePolygon',
+    'MultiCurve',
+    'MultiSurface',
+    'PolyhedralSurface',
+    'TIN',
+    'Triangle',
 ]
 
 
@@ -748,6 +759,9 @@ FeatureId: TypeAlias = str | int | float | None
 
 def _feature_id(value: Any) -> FeatureId:
     if isinstance(value, np.generic):
+        # datetime64/timedelta64.item() can return an integer for nanosecond units.
+        if value.dtype.kind in 'Mm':
+            raise TypeError('feature ids must be strings, numbers, or None')
         value = value.item()
     if value is None:
         return None
@@ -1118,9 +1132,77 @@ def _restore_feature_v1(
     return Feature(geometry, properties=properties, id=id)
 
 
+def _nullable_numpy_column(values: np.ma.MaskedArray) -> Iterable[Any]:
+    """Keep masked cells out of snapshots; retain the dense path when no mask is set."""
+    if values.ndim != 1:
+        raise ValueError('masked feature columns must be one-dimensional')
+    mask = np.ma.getmask(values)
+    if not isinstance(mask, np.ndarray) or not mask.any():
+        return values.data
+    return (
+        None if missing else value
+        for value, missing in zip(values.data, mask, strict=True)
+    )
+
+
+class _MissingFeatureIds(Sequence[None]):
+    """Immutable all-null logical column with no per-row allocation."""
+
+    __slots__ = ('_length',)
+    _length: int
+
+    def __new__(cls, length: int) -> Self:
+        instance = super().__new__(cls)
+        object.__setattr__(instance, '_length', length)
+        return instance
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f'cannot set attribute {name!r} on missing feature IDs')
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f'cannot delete attribute {name!r} on missing feature IDs')
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self) -> Iterator[None]:
+        return itertools.repeat(None, self._length)
+
+    @overload
+    def __getitem__(self, index: SupportsIndex, /) -> None: ...
+
+    @overload
+    def __getitem__(self, index: slice, /) -> tuple[None, ...]: ...
+
+    def __getitem__(self, index: SupportsIndex | slice, /) -> tuple[None, ...] | None:
+        if isinstance(index, slice):
+            return (None,) * len(range(*index.indices(self._length)))
+        row = operator.index(index)
+        if not -self._length <= row < self._length:
+            raise IndexError('tuple index out of range')
+        return None
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _MissingFeatureIds):
+            return self._length == other._length
+        if isinstance(other, tuple):
+            return self._length == len(other) and all(value is None for value in other)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return repr(tuple(self))
+
+    def __hash__(self) -> int:
+        return hash(tuple(self))
+
+    def __reduce__(self) -> tuple[type[tuple], tuple[tuple[None, ...]]]:
+        # The public sequence retains its original standalone pickle type.
+        return tuple, (tuple(self),)
+
+
 def _snapshot_feature_ids(ids: Iterable[Any] | None, rows: int) -> Sequence[FeatureId]:
     if ids is None:
-        return (None,) * rows
+        return _MissingFeatureIds(rows)
     from gometry._lib import _ArrowColumn
 
     if isinstance(ids, _ArrowColumn):
@@ -1133,6 +1215,8 @@ def _snapshot_feature_ids(ids: Iterable[Any] | None, rows: int) -> Sequence[Feat
             'Sequence[FeatureId]',
             PropertyRows.from_columns({'id': ids}, rows).column('id'),
         )
+    if isinstance(ids, np.ma.MaskedArray):
+        ids = _nullable_numpy_column(ids)
     if isinstance(ids, np.ndarray):
         array = np.asarray(ids)
         if array.ndim != 1:
@@ -1197,6 +1281,8 @@ def _snapshot_feature_ids(ids: Iterable[Any] | None, rows: int) -> Sequence[Feat
         raise GeometryError(
             f'ids length {len(result)} does not match geometries length {rows}'
         )
+    # Explicit Python IDs are snapshotted as a tuple, including an all-null input.
+    # Only omitted IDs have known missingness without inspecting any values.
     return result
 
 
@@ -1205,16 +1291,17 @@ def _snapshot_property_rows(
     rows: int,
 ) -> PropertyRows:
     if properties is None:
-        values: tuple[dict[str, Any] | None, ...] = (None,) * rows
-    elif isinstance(properties, Mapping) or callable(getattr(properties, 'keys', None)):
+        return PropertyRows.from_broadcast(None, rows)
+    if isinstance(properties, Mapping) or callable(getattr(properties, 'keys', None)):
         snapshot = _snapshot_feature_value(properties, 'properties')
-        values = (snapshot,) * rows
-    else:
-        if isinstance(properties, (str, bytes, bytearray)) or not isinstance(
-            properties, Iterable
-        ):
-            raise TypeError('properties must be a mapping, iterable, or None')
-        values = _snapshot_feature_rows(properties, rows)
+        return PropertyRows.from_broadcast(snapshot, rows)
+    if isinstance(properties, (str, bytes, bytearray)) or not isinstance(
+        properties, Iterable
+    ):
+        raise TypeError('properties must be a mapping, iterable, or None')
+    values = _snapshot_feature_rows(properties, rows)
+    if all(value is None for value in values):
+        return PropertyRows.from_broadcast(None, rows)
     return PropertyRows(values)
 
 
@@ -1229,6 +1316,8 @@ def _snapshot_feature_columns(
     for name, values in mapping_as_dict(columns).items():
         if not isinstance(name, str):
             raise TypeError('column names must be strings')
+        if isinstance(values, np.ma.MaskedArray):
+            values = _nullable_numpy_column(values)
         if isinstance(values, (_ArrowColumn, GeometryArray)):
             if len(values) != rows:
                 raise GeometryError(
@@ -1453,29 +1542,21 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         ids: tuple[FeatureId, ...],
     ) -> Self:
         """Finish native decoding after side-data admission and alignment."""
-        instance = object.__new__(cls)
-        object.__setattr__(instance, '_geometries', geometries)
-        object.__setattr__(
-            instance,
-            '_properties',
-            PropertyRows(_snapshot_feature_rows(properties, len(properties))),
+        rows = len(geometries)
+        has_ids = any(value is not None for value in ids)
+        return cls._from_property_rows(
+            geometries,
+            _snapshot_property_rows(properties, rows),
+            ids if has_ids else None,
+            'id' if has_ids else None,
         )
-        object.__setattr__(instance, '_ids', ids)
-        object.__setattr__(
-            instance,
-            '_id_column',
-            'id' if any(value is not None for value in ids) else None,
-        )
-        object.__setattr__(instance, '_arrow_schema', None)
-        object.__setattr__(instance, '_geometry_column', None)
-        return instance
 
     @classmethod
     def _from_property_rows(
         cls,
         geometries: GeometryArray[Geometry | None],
         properties: PropertyRows,
-        ids: Sequence[FeatureId],
+        ids: Sequence[FeatureId] | None,
         id_column: str | None,
         arrow_schema: Any = None,
         geometry_column: str | None = None,
@@ -1483,7 +1564,11 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         instance = object.__new__(cls)
         object.__setattr__(instance, '_geometries', geometries)
         object.__setattr__(instance, '_properties', properties)
-        object.__setattr__(instance, '_ids', ids)
+        object.__setattr__(
+            instance,
+            '_ids',
+            _MissingFeatureIds(len(geometries)) if ids is None else ids,
+        )
         object.__setattr__(instance, '_id_column', id_column)
         object.__setattr__(instance, '_arrow_schema', arrow_schema)
         object.__setattr__(instance, '_geometry_column', geometry_column)
@@ -1565,7 +1650,8 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             One geometry or ``None`` per row.
         columns : mapping
             Property names and equally sized value columns. Inputs are
-            snapshotted so later changes cannot alter the features.
+            snapshotted so later changes cannot alter the features. Masked NumPy
+            cells in columns and IDs become ``None``.
         ids : iterable or None
             Optional row-aligned feature IDs.
 
@@ -1600,16 +1686,17 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
     def __sizeof__(self) -> int:
         """Report the shallow retained footprint of the feature columns."""
+        row_size = self._properties._broadcast_shallow_size()
+        if row_size is None:
+            row_size = sum(
+                row.__sizeof__() for row in self.properties if row is not None
+            )
         return (
             object.__sizeof__(self)
             + self.geometries.__sizeof__()
             + self.properties.__sizeof__()
             + self.ids.__sizeof__()
-            + sum(
-                property_row.__sizeof__()
-                for property_row in self.properties
-                if property_row is not None
-            )
+            + row_size
         )
 
     def __eq__(self, other: object) -> bool:
@@ -2282,6 +2369,8 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
                 data,
                 self.ids._snapshot()
                 if isinstance(self.ids, PropertyColumn)
+                else None
+                if isinstance(self.ids, _MissingFeatureIds)
                 else self.ids,
                 self._id_column,
                 self._arrow_schema,
@@ -2323,16 +2412,16 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
     def __getitem__(self, index: Any, /) -> Feature | Features:
         """Select a row or select aligned rows by slice, indices or mask."""
-        result = self._properties.select(
-            self.geometries, self.ids, self._id_column, index
-        )
+        ids = None if isinstance(self.ids, _MissingFeatureIds) else self.ids
+        result = self._properties.select(self.geometries, ids, self._id_column, index)
         return self._retain_metadata(result) if isinstance(result, Features) else result
 
     def __iter__(self) -> Iterator[Feature[_FeatureG_co, _FeatureV_co, _FeatureId_co]]:
         """Iterate feature rows in their current order."""
+        ids = None if isinstance(self.ids, _MissingFeatureIds) else self.ids
         return cast(
             'Iterator[Feature[_FeatureG_co, _FeatureV_co, _FeatureId_co]]',
-            _iter_feature_rows(self.geometries, self._properties, self.ids),
+            _iter_feature_rows(self.geometries, self._properties, ids),
         )
 
     def __repr__(self) -> str:
@@ -2433,20 +2522,10 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         )
 
 
-def _restore_features_v1(
-    geometries: GeometryArray[Geometry | None],
-    properties: tuple[dict[str, Any] | None, ...],
-    ids: tuple[FeatureId, ...],
-) -> Features:
-    return Features(
-        geometries, properties, ids if any(id is not None for id in ids) else None
-    )
-
-
 def _restore_features_v2(
     geometries: GeometryArray[Geometry | None],
     data: tuple[str, Any],
-    ids: Iterable[Any],
+    ids: Iterable[Any] | None,
     id_column: str | None,
     arrow_schema: Any,
     geometry_column: str | None,

@@ -29,9 +29,12 @@ class RowMapKind:
 
 def _line_permuted_take_20() -> tuple[gm.GeometryArray, gm.GeometryArray]:
     lines = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (1.0, 0.5), (2.0, 0.0)], crs=3857),
-        gm.LineString([(10.0, 10.0), (11.0, 11.0)], crs=3857),
-        gm.LineString([(20.0, 20.0), (21.0, 1.0), (22.0, 20.0), (23.0, 1.0)], crs=3857),
+        gm.LineString([(0.0, 0.0), (1.0, 0.5), (2.0, 0.0)], space=gm.Space(crs=3857)),
+        gm.LineString([(10.0, 10.0), (11.0, 11.0)], space=gm.Space(crs=3857)),
+        gm.LineString(
+            [(20.0, 20.0), (21.0, 1.0), (22.0, 20.0), (23.0, 1.0)],
+            space=gm.Space(crs=3857),
+        ),
     ])
     permuted = lines[[2, 0]]
     oracle = gm.GeometryArray([lines[2], lines[0]])
@@ -40,8 +43,8 @@ def _line_permuted_take_20() -> tuple[gm.GeometryArray, gm.GeometryArray]:
 
 def _polygon_permuted_take_20() -> tuple[gm.GeometryArray, gm.GeometryArray]:
     polys = gm.GeometryArray([
-        gm.box(0.0, 0.0, 1.0, 1.0, crs=3857),
-        gm.box(10.0, 10.0, 11.0, 11.0, crs=3857),
+        gm.box(0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=3857)),
+        gm.box(10.0, 10.0, 11.0, 11.0, space=gm.Space(crs=3857)),
         gm.from_wkt('POLYGON ((20 20, 30 20, 30 30, 20 30, 20 20))', crs=3857),
     ])
     permuted = polys[[2, 0]]
@@ -65,9 +68,9 @@ def _line_total_bounds_case() -> tuple[
     gm.GeometryArray, gm.GeometryArray, tuple[float, ...]
 ]:
     lines = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=3857),
-        gm.LineString([(100.0, 100.0), (101.0, 101.0)], crs=3857),
-        gm.LineString([(2.0, 2.0), (3.0, 3.0)], crs=3857),
+        gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=3857)),
+        gm.LineString([(100.0, 100.0), (101.0, 101.0)], space=gm.Space(crs=3857)),
+        gm.LineString([(2.0, 2.0), (3.0, 3.0)], space=gm.Space(crs=3857)),
     ])
     selected = lines[[0, 2]]
     oracle = gm.GeometryArray([lines[0], lines[2]])
@@ -78,9 +81,9 @@ def _polygon_total_bounds_case() -> tuple[
     gm.GeometryArray, gm.GeometryArray, tuple[float, ...]
 ]:
     polys = gm.GeometryArray([
-        gm.box(0.0, 0.0, 1.0, 1.0, crs=3857),
-        gm.box(100.0, 100.0, 101.0, 101.0, crs=3857),
-        gm.box(2.0, 2.0, 3.0, 3.0, crs=3857),
+        gm.box(0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=3857)),
+        gm.box(100.0, 100.0, 101.0, 101.0, space=gm.Space(crs=3857)),
+        gm.box(2.0, 2.0, 3.0, 3.0, space=gm.Space(crs=3857)),
     ])
     selected = polys[[0, 2]]
     oracle = gm.GeometryArray([polys[0], polys[2]])
@@ -89,19 +92,19 @@ def _polygon_total_bounds_case() -> tuple[
 
 def _scattered_lines() -> gm.GeometryArray:
     return gm.GeometryArray([
-        gm.LineString([(5.0, 5.0), (5.1, 5.1)], crs=3857),
-        gm.LineString([(0.0, 0.0), (0.1, 0.1)], crs=3857),
-        gm.LineString([(5.0, 0.0), (5.1, 0.1)], crs=3857),
-        gm.LineString([(0.0, 5.0), (0.1, 5.1)], crs=3857),
+        gm.LineString([(5.0, 5.0), (5.1, 5.1)], space=gm.Space(crs=3857)),
+        gm.LineString([(0.0, 0.0), (0.1, 0.1)], space=gm.Space(crs=3857)),
+        gm.LineString([(5.0, 0.0), (5.1, 0.1)], space=gm.Space(crs=3857)),
+        gm.LineString([(0.0, 5.0), (0.1, 5.1)], space=gm.Space(crs=3857)),
     ])
 
 
 def _scattered_polygons() -> gm.GeometryArray:
     return gm.GeometryArray([
-        gm.box(5.0, 5.0, 5.1, 5.1, crs=3857),
-        gm.box(0.0, 0.0, 0.1, 0.1, crs=3857),
-        gm.box(5.0, 0.0, 5.1, 0.1, crs=3857),
-        gm.box(0.0, 5.0, 0.1, 5.1, crs=3857),
+        gm.box(5.0, 5.0, 5.1, 5.1, space=gm.Space(crs=3857)),
+        gm.box(0.0, 0.0, 0.1, 0.1, space=gm.Space(crs=3857)),
+        gm.box(5.0, 0.0, 5.1, 0.1, space=gm.Space(crs=3857)),
+        gm.box(0.0, 5.0, 0.1, 5.1, space=gm.Space(crs=3857)),
     ])
 
 
@@ -155,8 +158,8 @@ def test_packed_row_map_to_arrow_matches_oracle(kind: RowMapKind) -> None:
 
 def test_repeated_packed_line_rows_can_exceed_source_vertex_count() -> None:
     lines = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (1.0, 0.5), (2.0, 0.0)], crs=3857),
-        gm.LineString([(10.0, 10.0), (11.0, 11.0)], crs=3857),
+        gm.LineString([(0.0, 0.0), (1.0, 0.5), (2.0, 0.0)], space=gm.Space(crs=3857)),
+        gm.LineString([(10.0, 10.0), (11.0, 11.0)], space=gm.Space(crs=3857)),
     ])
     repeated = lines[[0, 0, 0]]
     oracle = gm.GeometryArray([lines[0], lines[0], lines[0]])
@@ -230,10 +233,12 @@ def test_packed_selected_reverse_matches_oracle() -> None:
 
 
 @pytest.mark.parametrize('kind', ROW_MAP_KINDS, ids=lambda k: k.name)
-def test_packed_row_map_to_crs_matches_oracle(kind: RowMapKind) -> None:
+def test_packed_row_map_to_space_matches_oracle(kind: RowMapKind) -> None:
     permuted, oracle = kind.permuted_take_20()
     target = 'EPSG:4326'
-    assert canon(permuted.to_crs(target)) == canon(oracle.to_crs(target))
+    assert canon(permuted.to_space(gm.Space(crs=target, model='planar'))) == canon(
+        oracle.to_space(gm.Space(crs=target, model='planar'))
+    )
 
 
 @pytest.mark.parametrize('kind', ROW_MAP_KINDS, ids=lambda k: k.name)
@@ -270,14 +275,14 @@ def _external_hole_polygon() -> gm.Polygon:
         (10.0, 11.0),
         (10.0, 10.0),
     ]
-    return gm.Polygon(shell, [external_hole], crs=3857)
+    return gm.Polygon(shell, [external_hole], space=gm.Space(crs=3857))
 
 
 def _external_hole_array(*, degenerate_sibling: bool = False) -> gm.GeometryArray:
     rows: list[gm.Polygon] = [_external_hole_polygon()]
     if degenerate_sibling:
-        rows.append(gm.Polygon([(0.0, 0.0)] * 4, crs=3857))
-    return gm.GeometryArray(rows, crs=3857)
+        rows.append(gm.Polygon([(0.0, 0.0)] * 4, space=gm.Space(crs=3857)))
+    return gm.GeometryArray(rows, space=gm.Space(crs=3857))
 
 
 def test_packed_polygon_scalar_bounds_include_external_hole() -> None:
@@ -293,12 +298,8 @@ def test_packed_polygon_per_row_bounds_include_external_hole() -> None:
 
 def test_packed_polygon_bounds_keep_empty_and_missing_rows() -> None:
     values = gm.GeometryArray(
-        [
-            _external_hole_polygon(),
-            gm.Polygon([], crs=3857),
-            None,
-        ],
-        crs=3857,
+        [_external_hole_polygon(), gm.Polygon([], space=gm.Space(crs=3857)), None],
+        space=gm.Space(crs=3857),
     )
     np.testing.assert_array_equal(
         values.bounds,
@@ -403,11 +404,15 @@ def test_packed_row_map_column_maps_match_oracle(
 
 
 @pytest.mark.parametrize('kind', ROW_MAP_KINDS, ids=lambda k: k.name)
-def test_packed_row_map_to_crs_preserves_row_map(kind: RowMapKind) -> None:
+def test_packed_row_map_to_space_preserves_row_map(kind: RowMapKind) -> None:
     permuted, _ = kind.permuted_take_20()
-    transformed = permuted.to_crs('EPSG:4326')
-    assert gm.equals(transformed[0], permuted[0].to_crs('EPSG:4326'))
-    assert gm.equals(transformed[1], permuted[1].to_crs('EPSG:4326'))
+    transformed = permuted.to_space(gm.Space(crs='EPSG:4326', model='planar'))
+    assert gm.equals(
+        transformed[0], permuted[0].to_space(gm.Space(crs='EPSG:4326', model='planar'))
+    )
+    assert gm.equals(
+        transformed[1], permuted[1].to_space(gm.Space(crs='EPSG:4326', model='planar'))
+    )
 
 
 @pytest.mark.parametrize('kind', ROW_MAP_KINDS, ids=lambda k: k.name)
@@ -415,7 +420,9 @@ def test_packed_row_map_pickle_round_trip(kind: RowMapKind) -> None:
     permuted, oracle = kind.permuted_take_20()
     restored = pickle.loads(pickle.dumps(permuted))
     assert restored.to_arrow() == oracle.to_arrow()
-    assert canon(restored.to_crs('EPSG:4326')) == canon(permuted.to_crs('EPSG:4326'))
+    assert canon(restored.to_space(gm.Space(crs='EPSG:4326', model='planar'))) == canon(
+        permuted.to_space(gm.Space(crs='EPSG:4326', model='planar'))
+    )
 
 
 @pytest.mark.parametrize('kind', ROW_MAP_KINDS, ids=lambda k: k.name)
@@ -494,10 +501,10 @@ def test_nullable_spatial_keys_ignore_hidden_payload(
 
 def _point_gather_array() -> tuple[gm.GeometryArray, gm.GeometryArray]:
     points = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs='EPSG:4326'),
-        gm.Point(1.0, 0.0, crs='EPSG:4326'),
-        gm.Point(2.0, 0.0, crs='EPSG:4326'),
-        gm.Point(3.0, 0.0, crs='EPSG:4326'),
+        gm.Point(0.0, 0.0, space=gm.Space(crs='EPSG:4326')),
+        gm.Point(1.0, 0.0, space=gm.Space(crs='EPSG:4326')),
+        gm.Point(2.0, 0.0, space=gm.Space(crs='EPSG:4326')),
+        gm.Point(3.0, 0.0, space=gm.Space(crs='EPSG:4326')),
     ])
     gathered = points[[3, 1]]
     oracle = gm.GeometryArray([points[3], points[1]])
@@ -506,13 +513,13 @@ def _point_gather_array() -> tuple[gm.GeometryArray, gm.GeometryArray]:
 
 def test_packed_points_row_map_geodesic_distance_matches_oracle() -> None:
     gathered, oracle = _point_gather_array()
-    target = gm.Point(0.5, 0.1, crs='EPSG:4326')
+    target = gm.Point(0.5, 0.1, space=gm.Space(crs='EPSG:4326'))
     assert floats(gm.distance(gathered, target)) == floats(gm.distance(oracle, target))
 
 
 def test_packed_points_row_map_geodesic_dwithin_matches_oracle() -> None:
     gathered, oracle = _point_gather_array()
-    target = gm.Point(0.5, 0.1, crs='EPSG:4326')
+    target = gm.Point(0.5, 0.1, space=gm.Space(crs='EPSG:4326'))
     assert bools(gm.dwithin(gathered, target, 2000000.0)) == bools(
         gm.dwithin(oracle, target, 2000000.0)
     )
@@ -537,42 +544,44 @@ def test_packed_row_map_densify_matches_oracle(kind: RowMapKind) -> None:
     [
         ('with_coordinates', (), {'z': 7.0}),
         ('quantize', (3), {}),
-        ('to_crs', ('EPSG:4326'), {}),
+        ('to_space', (gm.Space(crs='EPSG:4326', model='planar'),), {}),
     ],
 )
 def test_packed_row_map_compact_output_after_column_maps(
     method: str, args: tuple[object, ...], kwargs: dict[str, object]
 ) -> None:
     lines = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (1.0, 0.5), (2.0, 0.0)], crs=3857),
-        gm.LineString([(10.0, 10.0), (11.0, 11.0)], crs=3857),
-        gm.LineString([(20.0, 20.0), (21.0, 1.0), (22.0, 20.0), (23.0, 1.0)], crs=3857),
+        gm.LineString([(0.0, 0.0), (1.0, 0.5), (2.0, 0.0)], space=gm.Space(crs=3857)),
+        gm.LineString([(10.0, 10.0), (11.0, 11.0)], space=gm.Space(crs=3857)),
+        gm.LineString(
+            [(20.0, 20.0), (21.0, 1.0), (22.0, 20.0), (23.0, 1.0)],
+            space=gm.Space(crs=3857),
+        ),
     ])
     permuted = lines[[2, 0]]
     call_args = args if isinstance(args, tuple) else (args,)
-    if method == 'to_crs':
-        result = permuted.to_crs(*call_args, **kwargs)
-    else:
-        result = getattr(permuted, method)(*call_args, **kwargs)
+    result = getattr(permuted, method)(*call_args, **kwargs)
     assert result.to_arrow().type.extension_name == 'geoarrow.linestring'
-    assert gm.equals(
-        result[0], permuted[0] if method != 'to_crs' else permuted[0].to_crs(*call_args)
-    )
-    assert gm.equals(
-        result[1], permuted[1] if method != 'to_crs' else permuted[1].to_crs(*call_args)
-    )
+    assert gm.equals(result[0], getattr(permuted[0], method)(*call_args, **kwargs))
+    assert gm.equals(result[1], getattr(permuted[1], method)(*call_args, **kwargs))
 
 
-def test_masked_z_and_empty_lines_scatter_through_to_crs() -> None:
+def test_masked_z_and_empty_lines_scatter_through_to_space() -> None:
     lines = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (1.0, 1.0)], z=[10.0, 11.0], crs=4326),
+        gm.LineString(
+            [(0.0, 0.0), (1.0, 1.0)], z=[10.0, 11.0], space=gm.Space(crs=4326)
+        ),
         None,
         gm.from_wkt('LINESTRING EMPTY', crs=4326),
-        gm.LineString([(2.0, 2.0), (3.0, 3.0)], z=[12.0, 13.0], crs=4326),
+        gm.LineString(
+            [(2.0, 2.0), (3.0, 3.0)], z=[12.0, 13.0], space=gm.Space(crs=4326)
+        ),
     ])
     scattered = lines[[3, 1, 2, 0]]
-    expected = gm.GeometryArray([lines[3], None, lines[2], lines[0]]).to_crs(3857)
-    transformed = scattered.to_crs(3857)
+    expected = gm.GeometryArray([lines[3], None, lines[2], lines[0]]).to_space(
+        gm.Space(crs=3857, model='planar')
+    )
+    transformed = scattered.to_space(gm.Space(crs=3857, model='planar'))
     assert transformed.is_missing.tolist() == [False, True, False, False]
     assert transformed[1] is None
     assert transformed[2].to_wkt() == 'LINESTRING EMPTY'
@@ -581,23 +590,23 @@ def test_masked_z_and_empty_lines_scatter_through_to_crs() -> None:
     assert transformed.crs == expected.crs
 
 
-def test_masked_packed_points_to_crs_preserves_rows_axes_and_order() -> None:
+def test_masked_packed_points_to_space_preserves_rows_axes_and_order() -> None:
     values = gm.GeometryArray(
         [
-            gm.Point(-73.0, 41.0, z=10.0, m=7.0),
+            gm.Point(-73.0, 41.0, z=10.0, m=7.0, space=gm.Space(crs=4326)),
             None,
-            gm.Point(-72.5, 41.25, z=20.0, m=8.0),
+            gm.Point(-72.5, 41.25, z=20.0, m=8.0, space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
 
     selected = values[[2, 1, 0]]
-    transformed = selected.to_crs(3857)
+    transformed = selected.to_space(gm.Space(crs=3857, model='planar'))
     assert transformed.is_missing.tolist() == [False, True, False]
     assert transformed[1] is None
     assert transformed.crs.to_epsg() == 3857
     for row in (0, 2):
-        expected = selected[row].to_crs(3857)
+        expected = selected[row].to_space(gm.Space(crs=3857, model='planar'))
         actual = transformed[row]
         np.testing.assert_allclose([actual.x, actual.y], [expected.x, expected.y])
         assert actual.z == expected.z

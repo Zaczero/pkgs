@@ -73,7 +73,7 @@ fn rounded_clip_segment_certificate(
             })
             .collect::<Result<Vec<_>>>()?,
     );
-    let point_index = PolygonPointIndex::build(&polygon)?;
+    let point_index = PointBatchTester::new(&Shape::Polygon(polygon))?;
     let edge_ids: Vec<_> = (0..clip_edges.len()).collect();
     let y_index = YStabbingIndex::build(edge_ids, |&edge| {
         let [start, end] = clip_edges[edge].rounded;
@@ -107,7 +107,7 @@ fn rounded_segment_certificate_matches_closed_clip_membership() {
     let hole = cycle(&hole_points);
     let hole_xy = cycle_xy(&hole_points);
     let mut events = Vec::new();
-    let mut parity = ClipRingParity::new(2);
+    let mut parity = ClipRingParity::new(&[2]);
     assert!(
         rounded_clip_segment_certificate(
             Segment {
@@ -476,7 +476,7 @@ fn embedded_clip_admission_rejects_crossed_polygon() {
         Point::new_raw_xy(0.0, 0.0),
     ])
     .unwrap();
-    assert!(admit_embedded_clip(&Polygon::new(ring, Vec::new())).is_err());
+    assert!(admit_embedded_clip(&Shape::Polygon(Polygon::new(ring, Vec::new()))).is_err());
 }
 
 fn reversed_cycles(cycles: &[Vec<exact::ExactPoint>]) -> Vec<Vec<exact::ExactPoint>> {
@@ -718,12 +718,12 @@ fn public_polygon_admits_sites_on_and_outside_clip_aabb() {
         }),
         "old frame halfplane still holds on every frame-only atom"
     );
-    build(
+    build_planar_region_product(
         &sites,
-        VoronoiBoundary::Polygon(&polygon),
+        Some(std::slice::from_ref(&polygon)),
         &mut budget,
-        true,
         &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Both,
     )
     .unwrap();
 }
@@ -732,23 +732,14 @@ fn public_polygon_admits_sites_on_and_outside_clip_aabb() {
 fn subnormal_clip_aabb_exact_lane_admits_sites_on_corners() {
     let step = f64::from_bits(4);
     let sites = sites_xy(&[(0.0, 0.0), (step, 0.0), (0.0, step)]);
-    let mut envelope_budget = ExpansionBudget::new("test", "units4 envelope");
-    build(
-        &sites,
-        VoronoiBoundary::Envelope,
-        &mut envelope_budget,
-        false,
-        &certified_delaunay(&sites).unwrap(),
-    )
-    .unwrap();
     let polygon = Polygon::new(rectangle(0.0, 0.0, step, step), Vec::new());
     let mut polygon_budget = ExpansionBudget::new("test", "units4 polygon");
-    build(
+    build_planar_region_product(
         &sites,
-        VoronoiBoundary::Polygon(&polygon),
+        Some(std::slice::from_ref(&polygon)),
         &mut polygon_budget,
-        true,
         &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Both,
     )
     .unwrap();
 }
@@ -875,12 +866,5 @@ fn transition_and_budget_mutants_report_distinct_restored_values() {
         plus_one_rejected,
         exact != GENERATED_ITEM_LIMIT,
         "limit+1 rejected={plus_one_rejected}, exact admitted={exact}"
-    );
-    let finite_product = ExpansionBudget::product("test", "work", 4, 4).unwrap();
-    let overflow_rejected = ExpansionBudget::product("test", "work", usize::MAX, 2).is_err();
-    assert_ne!(
-        overflow_rejected,
-        finite_product != 16,
-        "overflow rejected={overflow_rejected}, restored product={finite_product}"
     );
 }

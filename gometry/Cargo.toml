@@ -35,6 +35,7 @@ geographiclib-rs = { version = "0.2.7", default-features = false, features = [
   "accurate"
 ] }
 getrandom = { version = "0.4.3", default-features = false, features = ["std"] }
+gometry-spherical-sys = { path = "../native/spherical-sys" }
 # Root-vendored from HydroniumLabs/h3o with local carriers and correctness fixes.
 h3o = { path = "../vendor/h3o", default-features = false, features = [
   "std"
@@ -73,6 +74,7 @@ serde_json = { workspace = true, default-features = false, features = [
 smol_str = { version = "0.3.6", default-features = false, features = ["std"] }
 thiserror = { workspace = true, default-features = false, features = ["std"] }
 zerocopy.workspace = true
+wkb.workspace = true
 zmij = { version = "1.0.21", default-features = false }
 
 [dev-dependencies]

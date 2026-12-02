@@ -24,7 +24,7 @@ fn chart_edge_bounds_contain_conditioned_positions_across_native_frames(
     let start = Point::new_raw_xy(axis.degrees_to_native(170.0), frame.pole() * 0.6);
     let end = Point::new_raw_xy(axis.degrees_to_native(-170.0), frame.pole() * 0.9);
     let edge = ChartEdge::new(start, end, frame).unwrap();
-    let bounds = edge.bounds();
+    let bounds = edge.geodesic_bounds();
     for sample in 0..=64 {
         let parameter = f64::from(sample) / 64.0;
         let chart = edge.chart_position(parameter).unwrap();
@@ -52,7 +52,7 @@ fn huge_source_alias_has_a_conservative_metric_box_and_authentic_endpoint_distan
         let end = Point::new_raw_xy(0.0, 0.0);
         let query = Point::new_raw_xy(48.0, 0.0);
         let edge = metric.chart_edge(start, end)?;
-        let bounds = edge.bounds();
+        let bounds = edge.geodesic_bounds();
         let lower = metric.point_envelope_bound(query)(bounds);
         let endpoint_distance = metric.segment_length(query, end);
         let independently_known_equatorial_distance = 6_378_137.0 * 48.0_f64.to_radians();
@@ -98,15 +98,128 @@ fn conditioned_position_does_not_lift_a_computed_site_from_a_huge_source_alias()
 
 #[test]
 fn explicit_full_turn_circle_has_full_longitude_bounds() {
-    let circle = ChartEdge::new(
-        Point::new_raw_xy(10.0, 60.0),
-        Point::new_raw_xy(370.0, 60.0),
-        degrees(),
-    )
-    .unwrap();
-    let bounds = circle.bounds();
+    let frame = degrees();
+    let start = Point::new_raw_xy(10.0, 60.0);
+    let end = Point::new_raw_xy(370.0, 60.0);
+    let retained = frame
+        .longitude()
+        .retained_native_endpoints(start.x, end.x, 1)
+        .unwrap();
+    let circle = ChartEdge::from_retained(start, end, frame, retained).unwrap();
+    let bounds = circle.geodesic_bounds();
     assert_eq!(bounds.west.to_bits(), (-180.0_f64).to_bits());
     assert_eq!(bounds.east.to_bits(), 180.0_f64.to_bits());
+}
+
+#[rstest::rstest]
+#[case::degrees(degrees())]
+#[case::grads(grads())]
+#[case::south_degrees(south_axis_degrees())]
+fn full_turn_correspondence_keeps_the_retained_traversal_and_interval_sheet(
+    #[case] frame: GeographicFrame,
+) {
+    let geodesic = wgs84();
+    let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+    let source_start = frame
+        .point_from_geodesic(Point::new_raw_xy(10.0, 60.0))
+        .unwrap();
+    let target_start = frame
+        .point_from_geodesic(Point::new_raw_xy(10.0, 60.01))
+        .unwrap();
+    let source_end =
+        source_start.with_xy_raw(source_start.x + frame.longitude().period(), source_start.y);
+    let target_end =
+        target_start.with_xy_raw(target_start.x + frame.longitude().period(), target_start.y);
+    let source = ChartEdge::from_retained(
+        source_start,
+        source_end,
+        frame,
+        frame
+            .longitude()
+            .retained_native_endpoints(source_start.x, source_end.x, 1)
+            .unwrap(),
+    )
+    .unwrap();
+    for reverse in [false, true] {
+        let (start, end, periods) = if reverse {
+            (target_end, target_start, -1)
+        } else {
+            (target_start, target_end, 1)
+        };
+        let target = ChartEdge::from_retained(
+            start,
+            end,
+            frame,
+            frame
+                .longitude()
+                .retained_native_endpoints(start.x, end.x, periods)
+                .unwrap(),
+        )
+        .unwrap();
+        for interval in [[0.0, 1.0], [0.25, 0.75]] {
+            let target_interval = if reverse {
+                [1.0 - interval[0], 1.0 - interval[1]]
+            } else {
+                interval
+            };
+            let source_points = interval.map(|parameter| source.chart_position(parameter).unwrap());
+            let target_points =
+                target_interval.map(|parameter| target.chart_position(parameter).unwrap());
+            let distances = [0, 1]
+                .map(|index| metric.segment_length(source_points[index], target_points[index]));
+            let upper = source
+                .moving_correspondence_upper(
+                    &target,
+                    interval,
+                    target_interval,
+                    &source_points,
+                    &target_points,
+                    distances,
+                    &geodesic,
+                )
+                .expect("the actual parallel traversal has a finite complete upper");
+            let expected = metric.segment_length(source_start, target_start);
+            assert!(upper >= expected);
+            assert!(upper - expected < 0.001);
+        }
+    }
+}
+
+#[test]
+fn matching_physical_endpoints_do_not_prove_a_full_turn_correspondence() {
+    let frame = degrees();
+    let geodesic = wgs84();
+    let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+    let start = Point::new_raw_xy(10.0, 60.0);
+    let end = Point::new_raw_xy(370.0, 60.0);
+    let retained = frame
+        .longitude()
+        .retained_native_endpoints(start.x, end.x, 1)
+        .unwrap();
+    let source = ChartEdge::from_retained(start, end, frame, retained).unwrap();
+    let target = ChartEdge::new(
+        Point::new_raw_xy(10.0, 60.01),
+        Point::new_raw_xy(10.0, 60.01),
+        frame,
+    )
+    .unwrap();
+    let source_points = [0.0, 1.0].map(|parameter| source.chart_position(parameter).unwrap());
+    let target_points = [target.chart_position(0.0).unwrap(); 2];
+    let distances =
+        [0, 1].map(|index| metric.segment_length(source_points[index], target_points[index]));
+    if let Some(upper) = source.moving_correspondence_upper(
+        &target,
+        [0.0, 1.0],
+        [0.0, 1.0],
+        &source_points,
+        &target_points,
+        distances,
+        &geodesic,
+    ) {
+        assert!(
+            upper >= metric.segment_length(source.chart_position(0.5).unwrap(), target_points[0])
+        );
+    }
 }
 
 #[test]
@@ -119,7 +232,7 @@ fn chart_edge_bounds_keep_authentic_longitude_endpoints() {
         degrees(),
     )
     .unwrap();
-    let bounds = edge.bounds();
+    let bounds = edge.geodesic_bounds();
     assert_eq!(bounds.west.to_bits(), start.to_bits());
     assert_eq!(bounds.east.to_bits(), end.to_bits());
 }

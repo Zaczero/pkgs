@@ -21,7 +21,7 @@ fn antimeridian_pole_closure_maps_physical_pole_to_native_axis() {
     };
     let summary = crate::geographic::RingSummary::try_new(
         frame,
-        &crate::geographic::GeographicRing::from_ring(&source_polygon.shell),
+        &crate::geographic::GeographicRing::from_ring(source_polygon.shell().unwrap()),
     )
     .unwrap();
     assert_eq!(summary.bounded_pole(), Some(ChartPole::North));
@@ -79,6 +79,7 @@ fn crs84_half_period_endpoint_is_identity() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn frame_only_capture_requires_metric_authority_for_interior_ordinates() {
+
     let source = Shape::LineString(
         LineSeq::try_new(
             CoordSeq::try_from_vecs(
@@ -92,8 +93,7 @@ fn frame_only_capture_requires_metric_authority_for_interior_ordinates() {
         .expect("test source line is valid"),
     );
 
-    let runtime =
-        crate::crs::runtime_state_snapshot().expect("CRS runtime state is available");
+    let runtime = crate::crs::runtime_state_snapshot().expect("CRS runtime state is available");
     let split_with_metric = |crs: &str| {
         crate::crs::with_ellipsoid_metric_at(crs, &[], &runtime, |metric| {
             let metric_access = || Ok(metric);
@@ -101,7 +101,7 @@ fn frame_only_capture_requires_metric_authority_for_interior_ordinates() {
                 GeographicFrame::crs84(),
                 Some(&metric_access),
             )?;
-            let finished = drawing.finish_scalar(crate::Frame::None)?;
+            let finished = drawing.finish_scalar(Space::default())?;
             let (split, _) = finished.into_scalar()?;
             Ok(split)
         })
@@ -117,9 +117,7 @@ fn frame_only_capture_requires_metric_authority_for_interior_ordinates() {
         values
     };
     let wgs84 = seam_z(&split_with_metric("OGC:CRS84"));
-    let sphere = seam_z(&split_with_metric(
-        "+proj=longlat +R=6371000 +type=crs",
-    ));
+    let sphere = seam_z(&split_with_metric("+proj=longlat +R=6371000 +type=crs"));
     assert_eq!(wgs84.len(), 2);
     assert_eq!(sphere.len(), 2);
     assert!(
@@ -134,16 +132,15 @@ fn frame_only_capture_requires_metric_authority_for_interior_ordinates() {
     );
     assert!((wgs84[0] - sphere[0]).abs() > 0.03);
 
-    let result = source.split_antimeridian_captured_in_frame_with_metric::<
-        crate::crs::GeodesicMetric,
-    >(GeographicFrame::crs84(), None);
+    let result = source
+        .split_antimeridian_captured_in_frame_with_metric::<crate::crs::GeodesicMetric>(
+            GeographicFrame::crs84(),
+            None,
+        );
     let Err(error) = result else {
         panic!("a chart frame alone must not supply an ellipsoid");
     };
-    assert!(
-        error.to_string().contains("CRS metric"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("CRS metric"), "{error}");
 }
 
 #[test]
@@ -168,7 +165,7 @@ fn frame_only_capture_keeps_authentic_endpoints_without_metric_authority() {
         )
         .expect("authentic endpoints need no metric authority");
     let finished = drawing
-        .finish_scalar(crate::Frame::None)
+        .finish_scalar(Space::default())
         .expect("captured line drawing finishes");
     let (split, _) = finished
         .into_scalar()
@@ -232,6 +229,7 @@ fn multiline_split_preserves_logical_empty_and_repeated_members() {
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => None,
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
     .expect("multipart line remains a multipart line");
     assert_eq!(split_lines.axes(), CoordinateAxes::XY);
@@ -300,6 +298,7 @@ fn multipolygon_chart_split_preserves_logical_empty_and_repeated_members() {
         | Shape::Polygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => None,
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
     .expect("multipart polygon remains a multipart polygon");
     assert_eq!(split_polygons.axes(), CoordinateAxes::XY);
@@ -368,6 +367,7 @@ fn multipolygon_forced_pole_split_preserves_logical_empty_and_repeated_members()
         | Shape::Polygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => None,
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
     .expect("forced pole split remains a multipart polygon");
     let mut groups = Vec::<Vec<Polygon>>::new();

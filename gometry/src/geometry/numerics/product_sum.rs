@@ -228,11 +228,22 @@ impl ExactSum {
     /// canonical `+0.0`; a nonzero negative result that underflows keeps its
     /// `-0.0` sign. The caller owns finite-coordinate admission for infinity.
     pub(crate) fn round_to_binary64(&self) -> f64 {
+        self.round_scaled_to_binary64(0)
+    }
+
+    /// Round after multiplying by `2^shift`, without rounding the unscaled sum first.
+    /// `shift` is a binary64 normalization shift (or the sum of two such shifts),
+    /// in `-2046..=2044`.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "two binary64 normalization shifts added to the product quantum fit i32"
+    )]
+    pub(in crate::geometry) fn round_scaled_to_binary64(&self, shift: i32) -> f64 {
         let (sign, magnitude) = self.signed_magnitude();
         if sign == Ordering::Equal {
             return 0.0;
         }
-        let value = round_nonnegative(&magnitude, PRODUCT_MIN_EXP);
+        let value = round_nonnegative(&magnitude, PRODUCT_MIN_EXP + shift);
         if sign == Ordering::Less {
             -value
         } else {
@@ -627,32 +638,49 @@ fn subtract_magnitude<const N: usize>(larger: &[u64; N], smaller: &[u64; N]) -> 
 
 /// Round a nonnegative exact sum whose limb quantum is `2^quantum_exp`.
 /// Rounding is nearest-even, including subnormal and overflow boundaries.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "the supported quantum range fits i32 exponent arithmetic; branch guards bound bit positions and shift counts"
+)]
 fn round_nonnegative(magnitude: &[u64; LIMBS], quantum_exp: i32) -> f64 {
     let Some(k) = most_significant_bit(magnitude) else {
         return 0.0;
     };
-    let normal_threshold = usize::try_from((-1022_i32).wrapping_sub(quantum_exp))
-        .expect("product-sum normal threshold fits usize");
-    if k < normal_threshold {
-        let subnormal_shift = usize::try_from((-1074_i32).wrapping_sub(quantum_exp))
-            .expect("product-sum subnormal shift fits usize");
+    let exponent = i32::try_from(k)
+        .expect("fixed accumulator bit index fits i32")
+        .wrapping_add(quantum_exp);
+    if exponent < -1022 {
+        if quantum_exp >= -1074 {
+            // Scaling can make the exact limb quantum at least one subnormal
+            // unit. In this branch the entire significant integer fits in 52 bits.
+            let width = u32::try_from(k.wrapping_add(1)).expect("subnormal width fits u32");
+            return f64::from_bits(bits_from(magnitude, k, width) << (quantum_exp + 1074));
+        }
+        let subnormal_shift = usize::try_from(-1074 - quantum_exp)
+            .expect("positive product-sum subnormal shift fits usize");
         let mut units = bits_from(magnitude, subnormal_shift.wrapping_add(51), 52);
         let guard = limb_bit(magnitude, subnormal_shift.wrapping_sub(1));
-        let sticky = or_bits_through(magnitude, subnormal_shift.wrapping_sub(2));
+        let sticky = subnormal_shift >= 2 && or_bits_through(magnitude, subnormal_shift - 2);
         if guard && (sticky || units & 1 != 0) {
             units = units.wrapping_add(1);
         }
         f64::from_bits(units)
     } else {
+        if k <= 52 {
+            // An exact significand with fewer than 53 bits needs no rounding.
+            let width = u32::try_from(k.wrapping_add(1)).expect("significand width fits u32");
+            let mantissa = bits_from(magnitude, k, width) << (52 - k);
+            let biased = (exponent + 1023) as u64;
+            let fraction = mantissa & ((1_u64 << 52) - 1);
+            return f64::from_bits((biased << 52) | fraction);
+        }
         let mut mantissa = bits_from(magnitude, k, 53);
         let guard = limb_bit(magnitude, k.wrapping_sub(53));
-        let sticky = or_bits_through(magnitude, k.wrapping_sub(54));
+        let sticky = k >= 54 && or_bits_through(magnitude, k - 54);
         if guard && (sticky || mantissa & 1 != 0) {
             mantissa = mantissa.wrapping_add(1);
         }
-        let mut exponent = i32::try_from(k)
-            .expect("fixed accumulator bit index fits i32")
-            .wrapping_add(quantum_exp);
+        let mut exponent = exponent;
         if mantissa == 1_u64 << 53 {
             mantissa = 1_u64 << 52;
             exponent = exponent.wrapping_add(1);
@@ -1177,6 +1205,24 @@ mod tests {
             cubic.signed_magnitude(),
             (Ordering::Equal, [0; CUBIC_LIMBS])
         );
+    }
+
+    #[test]
+    fn scaled_sum_recovers_bits_below_the_unscaled_subnormal_grid() {
+        let least = f64::from_bits(1);
+        let mut sum = ExactSum::zero();
+        sum.add_product(least, least);
+        assert_eq!(sum.round_to_binary64().to_bits(), 0);
+        assert_eq!(sum.round_scaled_to_binary64(1074).to_bits(), 1);
+        assert_eq!(
+            sum.round_scaled_to_binary64(2044).to_bits(),
+            (2.0_f64.powi(-104)).to_bits()
+        );
+
+        // Half of the least subnormal rounds to even; a sticky bit rounds up.
+        assert_eq!(sum.round_scaled_to_binary64(1073).to_bits(), 0);
+        sum.add_product(least, 2.0 * least);
+        assert_eq!(sum.round_scaled_to_binary64(1073).to_bits(), 2);
     }
 
     #[test]

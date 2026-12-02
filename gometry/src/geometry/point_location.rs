@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 pub(in crate::geometry) use arrangement::{
     AreaLocationLabels, ExactLocationCells, ExactLocationDart, ExactLocationEdge,
-    ExactLocationIndex, ExactLocationPoints, SourceLocationLabels,
+    ExactLocationIndex, ExactLocationPoints, PeriodicBoundaryActivity, PeriodicImageBoundary,
+    PeriodicPlanarImageQuery, SourceLocationLabels,
 };
 #[cfg(all(test, debug_assertions))]
 pub(in crate::geometry) use arrangement::{
@@ -30,6 +31,8 @@ pub(crate) use prepared::PreparedPointQueries;
 
 use crate::HeapSize;
 use crate::error::Result;
+#[cfg(test)]
+use crate::geometry::RingClass;
 use crate::geometry::segment_index::{EdgeId, EdgeYIndex, YStabbingIndex, checked_index_count};
 use crate::geometry::source_support::{
     PointMembership, PointQuery, QueryAxis, RingEdgeCandidates, SourcePointLocation,
@@ -38,8 +41,8 @@ use crate::geometry::source_support::{
 #[cfg(test)]
 use crate::geometry::tessellation::exact::ExactDyadic;
 use crate::geometry::{
-    Bounds, CoordSeq, Loc, Point, Polygon, Ring, RingClass, RingView, Shape, SharedSlice, XY,
-    edge_winding, ring_kind_columns, xy_bounds_columns,
+    Bounds, CoordSeq, Loc, Point, Polygon, Ring, RingView, Shape, SharedSlice, XY, edge_winding,
+    ring_kind_columns, xy_bounds_columns,
 };
 
 mod batch;

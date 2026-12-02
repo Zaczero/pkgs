@@ -3,6 +3,7 @@ use super::{
     GeographicMetricKey, GeographicPrepared, HeapSize, LineIndex, LineIndexSlot, MeasuredLineIndex,
     MeasuredLineIndexSlot, OnceLock, PlanarMetric, PreparedPlan, Result,
 };
+use crate::geometry::RetainedSegmentMetric;
 
 /// Shape-derived metric products shared by persistent and transient plans.
 #[derive(Default)]
@@ -90,6 +91,27 @@ impl PreparedPlan {
         Ok(frame_cache.merge_line_index(&key, &index).unwrap_or(index))
     }
 
+    /// Reuse the physical prefix for this row's admitted literal or spherical path.
+    pub(crate) fn retained_line_index(
+        &self,
+        frame_cache: &FrameDependentCaches,
+        crs: &str,
+        semi_major: f64,
+        flattening: f64,
+        runtime_generation: u64,
+        metric: &impl RetainedSegmentMetric,
+    ) -> Result<Arc<LineIndex>> {
+        let key =
+            GeographicMetricKey::new_at_generation(crs, semi_major, flattening, runtime_generation);
+        if let Some(index) = frame_cache.cached_retained_line_index(&key) {
+            return Ok(index);
+        }
+        let index = Arc::new(LineIndex::build_retained(self.shape(), metric)?);
+        Ok(frame_cache
+            .merge_retained_line_index(&key, &index)
+            .unwrap_or(index))
+    }
+
     pub(crate) fn measured_chart_parts(
         &self,
         frame_cache: &FrameDependentCaches,
@@ -107,7 +129,7 @@ impl PreparedPlan {
             return Ok(parts);
         }
         let index = admission.plan().measured_line_index()?;
-        let parts = Arc::new(ChartParts::measured_route(index.points(), metric)?);
+        let parts = Arc::new(ChartParts::measured_route(index.parts(), metric)?);
         Ok(frame_cache
             .merge_measured_chart_parts(&key, &parts)
             .unwrap_or(parts))

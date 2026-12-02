@@ -5,10 +5,9 @@ use pyo3::prelude::*;
 use crate::array::{ArrayRow, line_locate_point_on_lines};
 use crate::broadcast::{
     CollectRows as _, GeometryInput, classify_required, degrade_linref_float, detach_collect_f64,
-    validate_paired_arrays,
 };
-use crate::crs::frame::Frame;
 use crate::dispatch::operation::{MetricOp, Operation};
+use crate::geometry::space::{ModelConstraint, ReinterpretationAdmission, SpaceUse};
 use crate::geometry::storage::PackedStorage;
 use crate::geometry::storage::validity::union_many;
 use crate::geometry::{FrameDependentCaches, Point, PreparedPlan};
@@ -22,6 +21,7 @@ use crate::{
 #[derive(Clone, Copy)]
 struct Locate<'a> {
     model: &'a crate::crs::MetricModel,
+    domain: crate::geometry::TopologyDomain,
     basis: LineReferenceBasis,
     normalized: bool,
 }
@@ -33,11 +33,27 @@ impl Locate<'_> {
         cache: &FrameDependentCaches,
         query: Point,
     ) -> crate::error::Result<()> {
+        if plan.shape().lineal().is_none() {
+            return Err(crate::geometry::GeometryErrorKind::LineStringRequired.into());
+        }
         if let crate::crs::MetricModel::Geodesic { frame, .. } = self.model {
-            crate::geometry::GeographicPrepared::try_new(plan, cache, *frame)?;
+            match self.domain {
+                crate::geometry::TopologyDomain::Chart(_) => {
+                    crate::geometry::GeographicPrepared::try_new(plan, cache, *frame)?;
+                },
+                crate::geometry::TopologyDomain::Spherical(frame) => {
+                    ReinterpretationAdmission::Spherical(frame).row(plan.shape().into())?;
+                },
+                crate::geometry::TopologyDomain::Cartesian => {
+                    crate::crs::ensure_geographic_domain_in_frame(*frame, plan.shape())?;
+                },
+            }
             if !query.x.is_nan() {
                 crate::crs::ensure_geographic_lonlat_in_frame(*frame, query.x, query.y)?;
             }
+        }
+        if self.basis == LineReferenceBasis::M && !plan.shape().is_empty() {
+            plan.measured_line_index()?;
         }
         Ok(())
     }
@@ -49,8 +65,15 @@ impl Locate<'_> {
         cache: &FrameDependentCaches,
         query: Point,
     ) -> crate::error::Result<(PreparedLineLocate<'a>, f64)> {
+        if !plan.shape().is_empty()
+            && !query.x.is_nan()
+            && let crate::crs::ResolvedMetric::Geodesic(metric) = metric
+        {
+            metric.ensure_measuring_surface()?;
+        }
         prepare_line_locate(
             metric,
+            self.domain,
             plan,
             cache,
             query,
@@ -93,30 +116,32 @@ pub(crate) fn line_locate_input(
     basis: LineReferenceBasis,
     normalized: bool,
     unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
     let op_name = MetricOp::LineLocate.name();
     let points = classify_required(points)?;
-    let (crs, frame) = match lines {
-        GeometryInput::One(line) => (line.crs_str(), &line.frame),
-        GeometryInput::Many(array) => (array.crs_str(), &array.frame),
-    };
-    let (point_crs, point_epoch) = match &points {
-        GeometryInput::One(point) => (point.crs_ref(), point.epoch()),
-        GeometryInput::Many(points) => (points.crs_ref(), points.epoch()),
-    };
+    let frame = lines.space();
     if let (GeometryInput::Many(array), GeometryInput::Many(points)) = (&lines, &points) {
-        validate_paired_arrays(array, points, op_name)?;
+        crate::ensure_same_len(array.len(), points.len())?;
     }
-    Frame::compatible_parts(
-        frame.crs_ref(),
-        frame.epoch(),
-        point_crs,
-        point_epoch,
+    let resolved_space = frame.resolve_pair(
+        ModelConstraint::Declared,
+        points.space(),
+        ModelConstraint::Points,
+        SpaceUse::Relationship,
         op_name,
     )?;
-    let model = crate::broadcast::resolve_metric(crs, unit, MetricOp::LineLocate)?;
+    let domain = crate::geometry::topology_domain(&resolved_space)?;
+    let model = crate::broadcast::resolve_selected_metric_at(
+        &resolved_space,
+        selection,
+        unit,
+        MetricOp::LineLocate,
+        None,
+    )?;
     let locate = Locate {
         model: &model,
+        domain,
         basis,
         normalized,
     };
@@ -127,6 +152,9 @@ pub(crate) fn line_locate_input(
             let cache = line.frame_cache();
             let result = py.detach(move || {
                 locate.admit_query(&plan, &cache, query)?;
+                if plan.shape().is_empty() || query.x.is_nan() {
+                    return Ok(f64::NAN);
+                }
                 let metric = crate::crs::ResolvedMetric::from_model(locate.model)?;
                 locate
                     .prepare(&metric, &plan, &cache, query)
@@ -161,6 +189,10 @@ pub(crate) fn line_locate_input(
                                     locate.admit_query(&plan, &cache, query).map(|()| f64::NAN)
                                 })?;
                                 return Ok(values);
+                            }
+                            if plan.shape().is_empty() || query.x.is_nan() {
+                                values.push(f64::NAN);
+                                continue;
                             }
                             let metric = crate::crs::ResolvedMetric::from_model(locate.model)
                                 .map_err(|error| (row_index, error))?;
@@ -202,6 +234,9 @@ pub(crate) fn line_locate_input(
                             let cache = rows.frame_cache(row);
                             let result = (|| {
                                 locate.admit_query(&line, &cache, query)?;
+                                if line.shape().is_empty() || query.x.is_nan() {
+                                    return Ok(f64::NAN);
+                                }
                                 if metric.is_none() {
                                     metric =
                                         Some(crate::crs::ResolvedMetric::from_model(locate.model)?);
@@ -221,6 +256,9 @@ pub(crate) fn line_locate_input(
         },
         (GeometryInput::Many(array), GeometryInput::Many(points)) => {
             if basis == LineReferenceBasis::Distance
+                && selection == crate::crs::MetricSelection::Default
+                && (!matches!(&model, crate::crs::MetricModel::Geodesic { .. })
+                    || matches!(domain, crate::geometry::TopologyDomain::Chart(_)))
                 && !array.is_compact_nullable()
                 && !points.is_compact_nullable()
                 && let GeometryArrayStorage::Packed(PackedStorage::Lines {
@@ -260,6 +298,9 @@ pub(crate) fn line_locate_input(
                         let cache = rows.frame_cache(row);
                         let result = (|| {
                             locate.admit_query(&line, &cache, query)?;
+                            if line.shape().is_empty() || query.x.is_nan() {
+                                return Ok(f64::NAN);
+                            }
                             if metric.is_none() {
                                 metric =
                                     Some(crate::crs::ResolvedMetric::from_model(locate.model)?);
@@ -283,14 +324,17 @@ pub(crate) fn line_interpolate_points_scalar(
     geometry: &PyGeometry,
     plan: &InterpolatePlan,
     unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
 ) -> PyResult<PyGeometryArray> {
     let mut scratch = crate::dispatch::MetricScratch::default();
-    let context = Operation::Metric(MetricOp::LineInterpolate)
+    let (domain, context) = Operation::Metric(MetricOp::LineInterpolate)
         .resolver_with_unit(unit)
-        .resolve_ctx(&geometry.frame, &mut scratch)?;
+        .with_metric(selection)
+        .resolve_topology_ctx(&geometry.frame, &mut scratch)?;
     let metric = context.require_resolved(MetricOp::LineInterpolate)?;
     let line = geometry.prepared_plan();
-    let shapes = line_interpolate_points_shape(metric, &line, &geometry.frame_cache(), plan)?;
+    let shapes =
+        line_interpolate_points_shape(metric, domain, &line, &geometry.frame_cache(), plan)?;
     Ok(PyGeometryArray::from_shapes(
         shapes,
         geometry.frame.clone(),

@@ -16,7 +16,9 @@ fn reciprocal_ribbon_keeps_the_physical_nearest_edge() {
         .unwrap(),
         Vec::new(),
     ));
-    let center = polylabel_point(&shape, None).expect("finite ribbon");
+    let center = polylabel_point(&shape, None)
+        .expect("finite ribbon")
+        .expect("nonempty support");
     assert_eq!(center, Point::new_raw_xy(0.0, 0.0));
 }
 
@@ -24,7 +26,7 @@ fn reciprocal_ribbon_keeps_the_physical_nearest_edge() {
 fn dense_reciprocal_polygon_retains_a_physical_center() {
     let shape = dense_reciprocal_polygon(256);
     assert_eq!(
-        shape.polylabel(None).unwrap(),
+        shape.polylabel_scaled(None, 1.0).unwrap(),
         Shape::Point(Point::new_raw_xy(0.0, 0.0)),
     );
 }
@@ -45,7 +47,9 @@ fn polylabel_refines_the_frontier_to_the_right_triangle_inradius() {
         Vec::new(),
     ));
     let tolerance = 0.01;
-    let center = polylabel_point(&source, Some(tolerance)).expect("finite triangle pole");
+    let center = polylabel_point(&source, Some(tolerance))
+        .expect("finite triangle pole")
+        .expect("nonempty support");
     let expected_radius = 10.0 - 5.0 * 2.0_f64.sqrt();
     let clearance = center
         .x

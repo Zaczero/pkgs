@@ -1,932 +1,690 @@
-#[test]
-fn independent_overlapping_logical_rings_bind_across_wall_faces() {
-    let coordinates = [
-        (0.0, 0.0),
-        (2.0, 0.0),
-        (3.0, 0.0),
-        (4.0, 0.0),
-        (4.0, 4.0),
-        (3.0, 4.0),
-        (2.0, 4.0),
-        (0.0, 4.0),
-        (2.0, -1.0),
-        (3.0, -1.0),
-        (3.0, 5.0),
-        (2.0, 5.0),
-    ];
-    let atoms = vec![
-        [0, 1],
-        [1, 2],
-        [2, 3],
-        [3, 4],
-        [4, 5],
-        [5, 6],
-        [6, 7],
-        [7, 0],
-        [8, 9],
-        [9, 2],
-        [2, 5],
-        [5, 10],
-        [10, 11],
-        [11, 6],
-        [6, 1],
-        [1, 8],
-    ];
+use crate::geometry::embedding_completion::areal::{ProofSpan, VertexHost};
+use crate::geometry::embedding_completion::rounding::RoundedCells;
+
+fn face_germ_fixture(
+    coordinates: &[(f64, f64)],
+    edges: &[[u32; 2]],
+    edge_darts: &[u32],
+    vertex_ids: &[Option<u32>],
+) -> (RoundedCells, Vec<ProofSpan>, Vec<Option<u32>>) {
+    use crate::geometry::embedding_completion::rounding::RoundedCells;
+    use crate::geometry::graph::CellTopology as _;
+
+    assert_eq!(edges.len(), edge_darts.len());
+    assert_eq!(coordinates.len(), vertex_ids.len());
+    let sites = coordinates.iter().map(|&(x, y)| XY::new(x, y)).collect();
     let mut work = Unmetered;
-    let graph =
-        admit_known_graph(points(&coordinates), atoms, (0..12).collect(), &mut work).unwrap();
-    let layout = admit_logical_layout(
-        &graph,
-        vec![
-            LogicalArealWalk {
-                output: 0,
-                walk: 0,
-                vertices: vec![0, 1, 2, 3, 4, 5, 6, 7, 0],
-            },
-            LogicalArealWalk {
-                output: 1,
-                walk: 0,
-                vertices: vec![8, 9, 2, 5, 10, 11, 6, 1, 8],
-            },
-        ],
-        None,
-        &mut work,
-    )
-    .unwrap();
-    assert_eq!(
-        layout
-            .areal
-            .as_ref()
-            .map(|proof| proof.signature.face_keys.len()),
-        Some(6),
-        "the wall arrangement has Exterior and five bounded faces"
-    );
-    assert!(
-        admit_candidate(&graph, &layout, graph.points.clone(), &mut work)
-            .unwrap()
-            .is_some(),
-        "the unchanged noded reference must admit both complete ring walks"
-    );
+    let cells = match RoundedCells::from_literal(sites, edges, &mut work).unwrap() {
+        std::ops::ControlFlow::Continue(cells) => cells,
+        std::ops::ControlFlow::Break(_) => panic!("the source cells have known incidence"),
+    };
+    let mut spans = Vec::with_capacity(cells.span_count());
+    for span in 0..cells.span_count() {
+        let use_row = cells.first_span_input(span);
+        let stable_dart = *edge_darts
+            .get(use_row.input)
+            .expect("each admitted edge retains its source dart");
+        spans.push(ProofSpan::Wall(stable_dart).oriented(use_row.reversed));
+    }
+    let vertices = cells
+        .graph
+        .representatives
+        .iter()
+        .map(|&source| {
+            *vertex_ids
+                .get(source as usize)
+                .expect("each admitted site retains its source identity")
+        })
+        .collect();
+    (cells, spans, vertices)
+}
 
-    let affine = points(&coordinates.map(|(x, y)| (x + y, y)));
-    assert!(
-        admit_candidate(&graph, &layout, affine, &mut work)
-            .unwrap()
-            .is_some(),
-        "an exact orientation-preserving affine image keeps the same wall correspondence"
-    );
-
-    let make_ring = |vertices: &[u32]| -> Result<Ring> {
-        let records = vertices
-            .iter()
-            .map(|&vertex| {
-                let xy = graph
-                    .points
-                    .rounded
-                    .get(vertex as usize)
-                    .copied()
-                    .ok_or_else(|| {
-                        crate::geometry::GeometryErrorKind::Invalid(
-                            "overlapping collection ring vertex is unknown".into(),
-                        )
-                    })
-                    .unwrap();
-                Ok(Point::new_raw_xy(xy.x, xy.y))
+fn local_face_germ_darts(
+    spans: &[ProofSpan],
+    stable_germ_dart: u32,
+    reverse_native: bool,
+) -> Vec<u32> {
+    spans
+        .iter()
+        .enumerate()
+        .filter_map(|(span, role)| {
+            let ProofSpan::Wall(dart) = *role else {
+                return None;
+            };
+            let normalized = dart ^ u32::from(reverse_native);
+            (normalized / 2 == stable_germ_dart / 2).then(|| {
+                u32::try_from(span.wrapping_mul(2))
+                    .expect("admitted paired darts")
+                    .wrapping_add((normalized ^ stable_germ_dart) & 1)
             })
-            .collect::<Result<Vec<_>>>()
-            .unwrap();
-        Ring::try_from_closed(CoordSeq::try_from_points(&records).unwrap())
-    };
-    let left_vertices = [0, 1, 2, 3, 4, 5, 6, 7, 0];
-    let right_vertices = [8, 9, 2, 5, 10, 11, 6, 1, 8];
-    let sink = Shape::geometry_collection(vec![
-        Shape::Polygon(Polygon::new(make_ring(&left_vertices).unwrap(), Vec::new())),
-        Shape::Polygon(Polygon::new(
-            make_ring(&right_vertices).unwrap(),
-            Vec::new(),
-        )),
-    ])
-    .unwrap();
-    let literal_layout = ShapeLiteralLayout {
-        structure: Some(ShapeStructure::capture(&sink)),
-        points: Vec::new(),
-        lines: Vec::new(),
-        polygons: vec![
-            LiteralPolygon {
-                output: 0,
-                axes: CoordinateAxes::XY,
-                shell: LiteralSequence {
-                    output: 0,
-                    axes: CoordinateAxes::XY,
-                    images: vec![0, 1, 2, 3, 4, 5, 6, 7, 0],
-                },
-                holes: Vec::new(),
-            },
-            LiteralPolygon {
-                output: 1,
-                axes: CoordinateAxes::XY,
-                shell: LiteralSequence {
-                    output: 1,
-                    axes: CoordinateAxes::XY,
-                    images: vec![8, 9, 2, 5, 10, 11, 6, 1, 8],
-                },
-                holes: Vec::new(),
-            },
-        ],
-    };
-    let mut receiver = TestLiteralReceiver {
-        images: ImageRows(graph.points.exact.clone()),
-    };
-    assert!(matches!(
-        bind_literals(
-            FrozenLiteralBuffers::shapes(sink, literal_layout),
-            &mut receiver,
-            &mut work,
+        })
+        .collect()
+}
+
+#[test]
+fn source_wall_fan_preserves_cyclic_order_through_movement() {
+    use crate::geometry::embedding_completion::areal::{ArealSignature, ProofSpan};
+
+    let edges = [[0, 1], [1, 2], [2, 0], [0, 3], [0, 4]];
+    let darts = [0, 2, 4, 6, 8];
+    let vertices = [Some(0), Some(1), Some(2), Some(3), Some(4)];
+    let signature = |coordinates: &[(f64, f64)]| {
+        let (cells, mut spans, vertices) =
+            face_germ_fixture(coordinates, &edges, &darts, &vertices);
+        for span in &mut spans {
+            if let ProofSpan::Wall(dart @ (6..=9)) = *span {
+                *span = ProofSpan::Line(dart);
+            }
+        }
+        ArealSignature::from_cells_with_exterior(
+            &cells,
+            &spans,
+            &vertices,
+            0,
+            false,
+            &mut Unmetered,
         )
-        .unwrap(),
-        LiteralCheck::Pass(_)
-    ));
-}
-
-#[test]
-fn exterior_identity_tracks_global_face_zero_not_the_first_stable_key() {
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        points(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
-        vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-        vec![0, 1, 2, 3],
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 3, 0]);
-    let proof = layout.areal.as_ref().unwrap();
-    let [interior, exterior] = proof.signature.face_keys.as_slice() else {
-        panic!("the square has distinct interior and exterior wall faces");
+        .unwrap()
+        .signature
     };
-
-    // On this CCW square the interior's stable boundary starts at dart 0,
-    // so it sorts before the unbounded face's stable boundary at dart 1.
-    assert_eq!(interior.first(), Some(&0));
-    assert_eq!(exterior.first(), Some(&1));
-    assert_eq!(proof.signature.exterior_face, 1);
-}
-
-#[test]
-fn areal_fan_uses_cyclic_order_not_opposed_ray_identity() {
-    let mut work = Unmetered;
-    let graph_points = points(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (-1.0, 0.0), (0.0, -1.0)]);
-    let graph = admit_known_graph(
-        graph_points,
-        vec![[0, 1], [1, 2], [2, 0], [0, 3], [0, 4]],
-        vec![0, 1, 2, 3, 4],
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 0]);
-
-    // A half-turn changes the angular sort cut, not the anchored stable-dart cycle.
-    let rotated = points(&[(0.0, 0.0), (-2.0, 0.0), (0.0, -2.0), (1.0, 0.0), (0.0, 1.0)]);
-    assert!(
-        admit_candidate(&graph, &layout, rotated.clone(), &mut work)
-            .unwrap()
-            .is_some()
-    );
-
-    // The area triangle stays fixed; its attached line rays bend through
-    // opposite directions while retaining their cyclic order.
-    let opposition_changed = points(&[
+    let reference = signature(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (-1.0, 0.0), (0.0, -1.0)]);
+    let moved = signature(&[
         (0.0, 0.0),
         (2.0, 0.0),
         (0.0, 2.0),
         (-1.0, -1.0),
         (1.0, -1.0),
     ]);
-    assert!(
-        admit_candidate(&graph, &layout, opposition_changed, &mut work)
-            .unwrap()
-            .is_some()
-    );
-
-    // Swapping the two stable line darts changes the actual rotation.
-    let reordered = points(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (0.0, -1.0), (-1.0, 0.0)]);
-    assert!(
-        admit_candidate(&graph, &layout, reordered, &mut work)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(rotated.rounded[0], XY::new(0.0, 0.0));
+    let reordered = signature(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (0.0, -1.0), (-1.0, 0.0)]);
+    assert!(reference.matches(&moved));
+    assert!(reference.rotation_matches(&moved, 0));
+    assert!(!reference.rotation_matches(&reordered, 0));
+    assert!(!reference.matches(&reordered));
 }
 
 #[test]
-fn known_graph_accepts_admitted_midpoint_repair_that_changes_opposition() {
-    use crate::geometry::numerics::product::exact_power_of_two;
-    let two_to_53 = 1_i64 << 53;
-    let ratio = |numerator, denominator| {
-        ExactRational::new(
-            ExactDyadic::from_i64(numerator),
-            ExactDyadic::from_i64(denominator),
+fn line_only_fan_retains_rotation_without_creating_wall_faces() {
+    use crate::geometry::embedding_completion::areal::{ArealSignature, ProofSpan};
+
+    let edges = [[0, 1], [0, 2], [0, 3], [0, 4]];
+    let darts = [0, 2, 4, 6];
+    let vertices = [Some(0), Some(1), Some(2), Some(3), None];
+    let signature = |coordinates: &[(f64, f64)], reversed| {
+        let (cells, mut spans, vertices) =
+            face_germ_fixture(coordinates, &edges, &darts, &vertices);
+        for span in &mut spans {
+            let ProofSpan::Wall(dart) = *span else {
+                unreachable!("the fixture begins with its source-labelled spans");
+            };
+            *span = if dart / 2 == 3 {
+                ProofSpan::Omitted
+            } else {
+                ProofSpan::Line(dart)
+            };
+        }
+        let result = ArealSignature::from_cells_without_walls(
+            &cells,
+            &spans,
+            &vertices,
+            reversed,
+            &mut Unmetered,
+        )
+        .unwrap();
+        assert_eq!(result.wall_component_extent(), 0);
+        assert!(result.native_face_ranks().iter().all(|&face| face == 0));
+        result.signature
+    };
+    let original = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (-2.0, 0.0), (0.0, -2.0)];
+    let reference = signature(&original, false);
+    let moved_scaffold = signature(
+        &[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (-2.0, 0.0), (1.0, -2.0)],
+        false,
+    );
+    assert!(reference.matches(&moved_scaffold));
+    let reflected = original.map(|(x, y)| (-x, y));
+    let correctly_oriented = signature(&reflected, true);
+    let wrong_orientation = signature(&reflected, false);
+    assert!(reference.matches(&correctly_oriented));
+    assert!(correctly_oriented.matches(&reference));
+    assert!(reference.rotation_matches(&correctly_oriented, 0));
+    assert!(!reference.rotation_matches(&wrong_orientation, 0));
+    assert!(
+        reference
+            .mismatched_vertices(&wrong_orientation)
+            .contains(&0)
+    );
+    assert!(
+        wrong_orientation
+            .mismatched_vertices(&reference)
+            .contains(&0)
+    );
+    assert!(!reference.matches(&wrong_orientation));
+    assert!(!wrong_orientation.matches(&reference));
+}
+
+#[test]
+fn isolated_source_vertex_keeps_its_original_wall_host() {
+    use crate::geometry::embedding_completion::areal::ArealSignature;
+
+    let edges = [[0, 1], [1, 2], [2, 3], [3, 0]];
+    let darts = [0, 2, 4, 6];
+    let vertices = [Some(0), Some(1), Some(2), Some(3), Some(4)];
+    let signature = |x| {
+        let (cells, spans, vertices) = face_germ_fixture(
+            &[(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0), (x, 1.0)],
+            &edges,
+            &darts,
+            &vertices,
+        );
+        ArealSignature::from_cells_with_exterior(
+            &cells,
+            &spans,
+            &vertices,
+            0,
+            false,
+            &mut Unmetered,
+        )
+        .unwrap()
+        .signature
+    };
+    let outside = signature(2.0);
+    let same_host = signature(3.0);
+    let inside = signature(0.5);
+    assert_eq!(outside.vertex_host(4), same_host.vertex_host(4));
+    assert_ne!(outside.vertex_host(4), inside.vertex_host(4));
+    assert!(outside.matches(&same_host));
+    assert!(!outside.matches(&inside));
+}
+
+#[test]
+fn source_face_germ_selects_its_directed_side_across_native_reversal() {
+    use crate::geometry::embedding_completion::areal::{ArealSignature, CellArealReference};
+    use crate::geometry::graph::CellTopology as _;
+
+    let coordinates = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)];
+    let edges = [[0, 1], [1, 2], [2, 0]];
+    let edge_darts = [0, 2, 4];
+    let vertex_ids = [Some(0), Some(1), Some(2)];
+    let (cells, spans, vertices) =
+        face_germ_fixture(&coordinates, &edges, &edge_darts, &vertex_ids);
+    let mut work = Unmetered;
+    let closed =
+        ArealSignature::from_closed_cells(&cells, &spans, &vertices, 0, false, &mut work).unwrap();
+    assert_eq!(closed.reference, CellArealReference::ClosedWallComponent);
+    assert_eq!(closed.signature.vertex_host(0), Some(VertexHost::Anchor));
+    assert_eq!(closed.signature.vertex_host(3), None);
+    let mut work = Unmetered;
+    let source =
+        ArealSignature::from_cells_with_face_germ(&cells, &spans, &vertices, 0, false, &mut work)
+            .unwrap();
+    let CellArealReference::SourceFaceGerm {
+        stable_dart,
+        stable_face,
+    } = source.reference
+    else {
+        panic!("the source reference remains a directed face germ");
+    };
+    assert_eq!(stable_dart, 0);
+    assert_eq!(source.signature.exterior_face(), None);
+    let germ_darts = local_face_germ_darts(&spans, stable_dart, false);
+    let [source_dart] = germ_darts.as_slice() else {
+        panic!("the unsplit germ occurs once");
+    };
+    assert_eq!(
+        source.canonical_face(cells.left_face(*source_dart)),
+        stable_face
+    );
+    assert_ne!(
+        source.canonical_face(cells.left_face(*source_dart ^ 1)),
+        stable_face,
+        "the directed source dart selects its left face, not its twin"
+    );
+
+    let reflected = coordinates.map(|(x, y)| (x, -y));
+    let (cells, spans, vertices) = face_germ_fixture(&reflected, &edges, &edge_darts, &vertex_ids);
+    let mut work = Unmetered;
+    let reversed =
+        ArealSignature::from_cells_with_face_germ(&cells, &spans, &vertices, 0, true, &mut work)
+            .unwrap();
+    assert_eq!(source.reference, reversed.reference);
+    assert!(source.signature.matches(&reversed.signature));
+    let germ_darts = local_face_germ_darts(&spans, 0, true);
+    let [source_dart] = germ_darts.as_slice() else {
+        panic!("the reversed native germ occurs once");
+    };
+    assert_eq!(
+        reversed.canonical_face(cells.left_face(*source_dart)),
+        stable_face
+    );
+}
+
+#[test]
+fn source_face_germ_is_invariant_under_wall_subdivision() {
+    use crate::geometry::embedding_completion::areal::{ArealSignature, CellArealReference};
+    use crate::geometry::graph::CellTopology as _;
+
+    let original = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)];
+    let original_edges = [[0, 1], [1, 2], [2, 0]];
+    let original_darts = [0, 2, 4];
+    let original_vertices = [Some(0), Some(1), Some(2)];
+    let (cells, spans, vertices) = face_germ_fixture(
+        &original,
+        &original_edges,
+        &original_darts,
+        &original_vertices,
+    );
+    let mut work = Unmetered;
+    let source =
+        ArealSignature::from_cells_with_face_germ(&cells, &spans, &vertices, 0, false, &mut work)
+            .unwrap();
+
+    let subdivided = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (1.0, 0.0)];
+    let subdivided_edges = [[0, 3], [3, 1], [1, 2], [2, 0]];
+    let subdivided_darts = [0, 0, 2, 4];
+    let subdivided_vertices = [Some(0), Some(1), Some(2), None];
+    let (cells, spans, vertices) = face_germ_fixture(
+        &subdivided,
+        &subdivided_edges,
+        &subdivided_darts,
+        &subdivided_vertices,
+    );
+    let mut work = Unmetered;
+    let refined =
+        ArealSignature::from_cells_with_face_germ(&cells, &spans, &vertices, 0, false, &mut work)
+            .unwrap();
+    let CellArealReference::SourceFaceGerm {
+        stable_dart,
+        stable_face,
+    } = refined.reference
+    else {
+        panic!("subdivision preserves the source face germ");
+    };
+    let occurrences = local_face_germ_darts(&spans, stable_dart, false);
+    assert_eq!(occurrences.len(), 2);
+    assert!(
+        occurrences
+            .iter()
+            .all(|&dart| { refined.canonical_face(cells.left_face(dart)) == stable_face })
+    );
+    assert!(source.signature.matches(&refined.signature));
+    assert_eq!(source.reference, refined.reference);
+}
+
+#[test]
+fn source_face_germ_roots_nested_and_disconnected_wall_hosts() {
+    use crate::geometry::embedding_completion::areal::{ArealSignature, CellArealReference};
+
+    let coordinates = [
+        (-10.0, -10.0),
+        (10.0, -10.0),
+        (10.0, 10.0),
+        (-10.0, 10.0),
+        (-3.0, -3.0),
+        (3.0, -3.0),
+        (3.0, 3.0),
+        (-3.0, 3.0),
+        (20.0, 0.0),
+        (24.0, 0.0),
+        (24.0, 4.0),
+        (20.0, 4.0),
+    ];
+    let edges = [
+        [0, 1],
+        [1, 2],
+        [2, 3],
+        [3, 0],
+        [4, 5],
+        [5, 6],
+        [6, 7],
+        [7, 4],
+        [8, 9],
+        [9, 10],
+        [10, 11],
+        [11, 8],
+    ];
+    let edge_darts: [u32; 12] =
+        std::array::from_fn(|edge| u32::try_from(edge.wrapping_mul(2)).unwrap());
+    let vertex_ids: [Option<u32>; 12] =
+        std::array::from_fn(|vertex| Some(u32::try_from(vertex).unwrap()));
+    let (cells, spans, vertices) =
+        face_germ_fixture(&coordinates, &edges, &edge_darts, &vertex_ids);
+    let mut work = Unmetered;
+    let source =
+        ArealSignature::from_cells_with_face_germ(&cells, &spans, &vertices, 0, false, &mut work)
+            .unwrap();
+    let CellArealReference::SourceFaceGerm { stable_face, .. } = source.reference else {
+        panic!("the nested arrangement is rooted at its source germ");
+    };
+    assert_eq!(source.signature.face_keys.len(), 4);
+
+    let mut work = Unmetered;
+    let exterior =
+        ArealSignature::from_cells_with_exterior(&cells, &spans, &vertices, 0, false, &mut work)
+            .unwrap();
+    assert_eq!(exterior.reference, CellArealReference::ExteriorFace);
+    let exterior_face = exterior
+        .signature
+        .exterior_face()
+        .expect("planar source owner labels its exterior");
+    assert_eq!(source.signature.face_keys, exterior.signature.face_keys);
+    let face_for_cycles = |cycles: &[u32]| {
+        u32::try_from(
+            source
+                .signature
+                .face_keys
+                .iter()
+                .position(|key| key.as_slice() == cycles)
+                .expect("the source topology retains each named face cycle"),
         )
         .unwrap()
     };
-    let one = ExactRational::one();
-    let zero = ExactRational::zero();
-    let quarter = ratio(1, 4);
-    let half = ratio(1, 2);
-    let three_quarters = ratio(3, 4);
-    let midpoint_x = ratio(two_to_53 + 1, two_to_53);
-    let upper_x = ratio(two_to_53 + 2, two_to_53);
-    let reference_points = exact_points(&[
-        (one.clone(), zero),                // A
-        (midpoint_x.clone(), half.clone()), // B
-        (upper_x.clone(), one.clone()),     // C
-        (midpoint_x, three_quarters),       // F
-        (one.clone(), half),                // D
-        (one, quarter),                     // E
-    ]);
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        reference_points,
-        vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]],
-        vec![0, 1, 2, 3, 4, 5],
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 3, 4, 5, 0]);
+    let annulus_face = face_for_cycles(&[0, 9]);
+    let inner_face = face_for_cycles(&[8]);
+    let disconnected_face = face_for_cycles(&[16]);
+    assert_eq!(stable_face, annulus_face);
+    assert_eq!(exterior_face, face_for_cycles(&[1, 17]));
 
-    let nearest = exact_points(&[
-        (ExactRational::from_f64(1.0), ExactRational::zero()),
-        (ExactRational::from_f64(1.0), ExactRational::from_f64(0.5)),
-        (upper_x.clone(), ExactRational::one()),
-        (ExactRational::from_f64(1.0), ExactRational::from_f64(0.75)),
-        (ExactRational::from_f64(1.0), ExactRational::from_f64(0.5)),
-        (ExactRational::from_f64(1.0), ExactRational::from_f64(0.25)),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, nearest, &mut work)
-            .unwrap()
-            .is_none()
+    assert_eq!(source.parent_faces.host(annulus_face), None);
+    assert_eq!(source.parent_faces.host(exterior_face), Some(annulus_face));
+    assert_eq!(source.parent_faces.host(inner_face), Some(annulus_face));
+    assert_eq!(
+        source.parent_faces.host(disconnected_face),
+        Some(exterior_face)
+    );
+    assert_eq!(exterior.parent_faces.host(exterior_face), None);
+    assert_eq!(
+        exterior.parent_faces.host(annulus_face),
+        Some(exterior_face)
+    );
+    assert_eq!(exterior.parent_faces.host(inner_face), Some(annulus_face));
+    assert_eq!(
+        exterior.parent_faces.host(disconnected_face),
+        Some(exterior_face)
     );
 
-    let repaired = exact_points(&[
-        (ExactRational::from_f64(1.0), ExactRational::zero()),
-        (upper_x, ExactRational::from_f64(0.5)),
-        (
-            ExactRational::from_f64(1.0 + exact_power_of_two(-52)),
-            ExactRational::one(),
-        ),
-        (ExactRational::from_f64(1.0), ExactRational::from_f64(0.75)),
-        (ExactRational::from_f64(1.0), ExactRational::from_f64(0.5)),
-        (ExactRational::from_f64(1.0), ExactRational::from_f64(0.25)),
-    ]);
-    let Some(assignment) = admit_candidate(&graph, &layout, repaired.clone(), &mut work).unwrap()
-    else {
-        panic!("the prescribed upper-neighbor assignment preserves this known graph");
-    };
-    let ring_points = [0_u32, 1, 2, 3, 4, 5, 0]
-        .into_iter()
-        .map(|index| {
-            let point = repaired
-                .rounded
-                .get(index as usize)
-                .copied()
-                .ok_or_else(|| {
-                    crate::geometry::GeometryErrorKind::Invalid(
-                        "repaired point is outside its written ring".into(),
-                    )
-                })?;
-            Ok(Point::new_raw_xy(point.x, point.y))
-        })
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-    let shape = Shape::Polygon(Polygon::new(
-        Ring::try_from_closed(CoordSeq::try_from_points(&ring_points).unwrap()).unwrap(),
-        Vec::new(),
-    ));
-    let layout = ShapeLiteralLayout {
-        structure: Some(ShapeStructure::capture(&shape)),
-        points: Vec::new(),
-        lines: Vec::new(),
-        polygons: vec![LiteralPolygon {
-            output: 0,
-            axes: CoordinateAxes::XY,
-            shell: LiteralSequence {
-                output: 0,
-                axes: CoordinateAxes::XY,
-                images: vec![0, 1, 2, 3, 4, 5, 0],
-            },
-            holes: Vec::new(),
-        }],
-    };
-    let mut receiver = TestLiteralReceiver {
-        images: ImageRows(assignment.points().exact.clone()),
-    };
-    assert!(matches!(
-        bind_literals(
-            FrozenLiteralBuffers::shapes(shape, layout),
-            &mut receiver,
-            &mut work,
-        )
-        .unwrap(),
-        LiteralCheck::Pass(_)
-    ));
+    for vertex in 0..8 {
+        assert_eq!(
+            source.signature.vertex_host(vertex),
+            Some(VertexHost::OpenFace(stable_face)),
+            "nested wall component vertex {vertex} is hosted by the germ face"
+        );
+    }
+    for vertex in 8..12 {
+        assert_eq!(
+            source.signature.vertex_host(vertex),
+            Some(VertexHost::OpenFace(exterior_face)),
+            "disconnected wall component vertex {vertex} is hosted by Exterior"
+        );
+    }
+    for vertex in 0..4 {
+        assert_eq!(
+            exterior.signature.vertex_host(vertex),
+            Some(VertexHost::OpenFace(exterior_face)),
+            "outer wall component vertex {vertex} is hosted by Exterior"
+        );
+    }
+    for vertex in 4..8 {
+        assert_eq!(
+            exterior.signature.vertex_host(vertex),
+            Some(VertexHost::OpenFace(annulus_face)),
+            "inner wall component vertex {vertex} is hosted by the annulus"
+        );
+    }
 }
 
 #[test]
-fn degree_three_areal_fan_accepts_opposition_change_without_reordering() {
-    use crate::geometry::numerics::product::exact_power_of_two;
-    let two_to_53 = 1_i64 << 53;
-    let epsilon = ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(two_to_53)).unwrap();
-    let constructed_y = ExactRational::one().try_add(&epsilon).unwrap();
-    let reference = exact_points(&[
-        (ExactRational::zero(), ExactRational::zero()), // O
-        (ExactRational::one(), ExactRational::from_f64(-1.0)), // P
-        (ExactRational::zero(), ExactRational::one()),  // R
-        (ExactRational::from_f64(-1.0), constructed_y), // Q
-        (ExactRational::from_f64(-1.0), ExactRational::one()), // fixed collision
-    ]);
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        reference,
-        vec![[0, 1], [1, 2], [2, 0], [0, 3]],
-        vec![0, 1, 2, 3, 4],
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 0]);
-    let nearest = points(&[
-        (0.0, 0.0),
-        (1.0, -1.0),
-        (0.0, 1.0),
-        (-1.0, 1.0),
-        (-1.0, 1.0),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, nearest, &mut work)
-            .unwrap()
-            .is_none()
-    );
-    let upper = points(&[
-        (0.0, 0.0),
-        (1.0, -1.0),
-        (0.0, 1.0),
-        (-1.0, 1.0 + exact_power_of_two(-52)),
-        (-1.0, 1.0),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, upper, &mut work)
-            .unwrap()
-            .is_some()
-    );
-}
+fn source_face_germ_rejects_absent_and_inconsistent_wall_labels() {
+    use crate::geometry::embedding_completion::areal::ArealSignature;
 
-#[test]
-fn reflected_closed_line_seals_beside_an_unrelated_polygon() {
-    use crate::geometry::numerics::product::exact_power_of_two;
-    let half_ulp =
-        ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(1_i64 << 54)).unwrap();
-    let line_apex_y = ExactRational::one().try_add(&half_ulp).unwrap();
-    let reference = exact_points(&[
-        (ExactRational::from_f64(-4.0), ExactRational::from_f64(-4.0)),
-        (ExactRational::from_f64(-2.0), ExactRational::from_f64(-4.0)),
-        (ExactRational::from_f64(-2.0), ExactRational::from_f64(-2.0)),
-        (ExactRational::from_f64(-4.0), ExactRational::from_f64(-2.0)),
-        (ExactRational::zero(), ExactRational::one()),
-        (ExactRational::from_f64(2.0), ExactRational::one()),
-        (ExactRational::one(), line_apex_y),
-    ]);
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        reference,
-        vec![
-            [0, 1],
-            [1, 2],
-            [2, 3],
-            [3, 0], // polygon wall
-            [4, 5],
-            [5, 6],
-            [6, 4], // separate closed line
-        ],
-        (0..7).collect(),
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 3, 0]);
-
-    let nearest = points(&[
-        (-4.0, -4.0),
-        (-2.0, -4.0),
-        (-2.0, -2.0),
-        (-4.0, -2.0),
-        (0.0, 1.0),
-        (2.0, 1.0),
-        (1.0, 1.0),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, nearest, &mut work)
-            .unwrap()
-            .is_none()
+    let triangle = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)];
+    let triangle_edges = [[0, 1], [1, 2], [2, 0]];
+    let triangle_darts = [0, 2, 4];
+    let triangle_vertices = [Some(0), Some(1), Some(2)];
+    let (cells, spans, vertices) = face_germ_fixture(
+        &triangle,
+        &triangle_edges,
+        &triangle_darts,
+        &triangle_vertices,
     );
-
-    let lower = 1.0 - exact_power_of_two(-53);
-    let repaired = points(&[
-        (-4.0, -4.0),
-        (-2.0, -4.0),
-        (-2.0, -2.0),
-        (-4.0, -2.0),
-        (0.0, 1.0),
-        (2.0, 1.0),
-        (1.0, lower),
-    ]);
     assert!(
-        admit_candidate(&graph, &layout, repaired.clone(), &mut work)
-            .unwrap()
-            .is_some()
-    );
-
-    let polygon = Shape::Polygon(Polygon::new(
-        Ring::try_from_closed(
-            CoordSeq::try_from_points(&[
-                Point::new_raw_xy(-4.0, -4.0),
-                Point::new_raw_xy(-2.0, -4.0),
-                Point::new_raw_xy(-2.0, -2.0),
-                Point::new_raw_xy(-4.0, -2.0),
-                Point::new_raw_xy(-4.0, -4.0),
-            ])
-            .unwrap(),
+        ArealSignature::from_cells_with_face_germ(
+            &cells,
+            &spans,
+            &vertices,
+            100,
+            false,
+            &mut Unmetered,
         )
-        .unwrap(),
-        Vec::new(),
-    ));
-    let line = Shape::LineString(LineSeq::from_proven(
-        CoordSeq::try_from_points(&[
-            Point::new_raw_xy(0.0, 1.0),
-            Point::new_raw_xy(2.0, 1.0),
-            Point::new_raw_xy(1.0, lower),
-            Point::new_raw_xy(0.0, 1.0),
-        ])
-        .unwrap(),
-    ));
-    let sink = Shape::geometry_collection(vec![polygon, line]).unwrap();
-    let literal_layout = ShapeLiteralLayout {
-        structure: Some(ShapeStructure::capture(&sink)),
-        points: Vec::new(),
-        lines: vec![LiteralSequence {
-            output: 0,
-            axes: CoordinateAxes::XY,
-            images: vec![4, 5, 6, 4],
-        }],
-        polygons: vec![LiteralPolygon {
-            output: 0,
-            axes: CoordinateAxes::XY,
-            shell: LiteralSequence {
-                output: 0,
-                axes: CoordinateAxes::XY,
-                images: vec![0, 1, 2, 3, 0],
-            },
-            holes: Vec::new(),
-        }],
-    };
-    let mut receiver = TestLiteralReceiver {
-        images: ImageRows(repaired.exact),
-    };
-    assert!(matches!(
-        bind_literals(
-            FrozenLiteralBuffers::shapes(sink, literal_layout),
-            &mut receiver,
-            &mut work,
-        )
-        .unwrap(),
-        LiteralCheck::Pass(_)
-    ));
-}
-
-#[test]
-fn point_leaving_a_closed_line_face_keeps_its_areal_host() {
-    use crate::geometry::numerics::product::exact_power_of_two;
-    let half_ulp =
-        ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(1_i64 << 54)).unwrap();
-    let point_y = ExactRational::one().try_add(&half_ulp).unwrap();
-    let reference = exact_points(&[
-        (ExactRational::from_f64(-4.0), ExactRational::from_f64(-4.0)),
-        (ExactRational::from_f64(-2.0), ExactRational::from_f64(-4.0)),
-        (ExactRational::from_f64(-2.0), ExactRational::from_f64(-2.0)),
-        (ExactRational::from_f64(-4.0), ExactRational::from_f64(-2.0)),
-        (ExactRational::zero(), ExactRational::one()),
-        (ExactRational::from_f64(2.0), ExactRational::one()),
-        (ExactRational::one(), ExactRational::from_f64(2.0)),
-        (ExactRational::one(), point_y),
-    ]);
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        reference,
-        vec![
-            [0, 1],
-            [1, 2],
-            [2, 3],
-            [3, 0], // polygon wall
-            [4, 5],
-            [5, 6],
-            [6, 4], // closed line, not a wall
-        ],
-        (0..8).collect(),
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 3, 0]);
-
-    let nearest = points(&[
-        (-4.0, -4.0),
-        (-2.0, -4.0),
-        (-2.0, -2.0),
-        (-4.0, -2.0),
-        (0.0, 1.0),
-        (2.0, 1.0),
-        (1.0, 2.0),
-        (1.0, 1.0),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, nearest, &mut work)
-            .unwrap()
-            .is_none()
+        .is_err(),
+        "an absent source dart cannot choose a face by fallback"
     );
 
-    let lower = 1.0 - exact_power_of_two(-53);
-    let repaired = points(&[
-        (-4.0, -4.0),
-        (-2.0, -4.0),
-        (-2.0, -2.0),
-        (-4.0, -2.0),
-        (0.0, 1.0),
-        (2.0, 1.0),
-        (1.0, 2.0),
-        (1.0, lower),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, repaired.clone(), &mut work)
-            .unwrap()
-            .is_some()
-    );
-
-    let polygon = Shape::Polygon(Polygon::new(
-        Ring::try_from_closed(
-            CoordSeq::try_from_points(&[
-                Point::new_raw_xy(-4.0, -4.0),
-                Point::new_raw_xy(-2.0, -4.0),
-                Point::new_raw_xy(-2.0, -2.0),
-                Point::new_raw_xy(-4.0, -2.0),
-                Point::new_raw_xy(-4.0, -4.0),
-            ])
-            .unwrap(),
-        )
-        .unwrap(),
-        Vec::new(),
-    ));
-    let line = Shape::LineString(LineSeq::from_proven(
-        CoordSeq::try_from_points(&[
-            Point::new_raw_xy(0.0, 1.0),
-            Point::new_raw_xy(2.0, 1.0),
-            Point::new_raw_xy(1.0, 2.0),
-            Point::new_raw_xy(0.0, 1.0),
-        ])
-        .unwrap(),
-    ));
-    let point = Shape::Point(Point::new_raw_xy(1.0, lower));
-    let sink = Shape::geometry_collection(vec![polygon, line, point]).unwrap();
-    let literal_layout = ShapeLiteralLayout {
-        structure: Some(ShapeStructure::capture(&sink)),
-        points: vec![LiteralPoint {
-            output: 0,
-            axes: CoordinateAxes::XY,
-            image: 7,
-        }],
-        lines: vec![LiteralSequence {
-            output: 0,
-            axes: CoordinateAxes::XY,
-            images: vec![4, 5, 6, 4],
-        }],
-        polygons: vec![LiteralPolygon {
-            output: 0,
-            axes: CoordinateAxes::XY,
-            shell: LiteralSequence {
-                output: 0,
-                axes: CoordinateAxes::XY,
-                images: vec![0, 1, 2, 3, 0],
-            },
-            holes: Vec::new(),
-        }],
-    };
-    let mut receiver = TestLiteralReceiver {
-        images: ImageRows(repaired.exact),
-    };
-    assert!(matches!(
-        bind_literals(
-            FrozenLiteralBuffers::shapes(sink, literal_layout),
-            &mut receiver,
-            &mut work,
-        )
-        .unwrap(),
-        LiteralCheck::Pass(_)
-    ));
-}
-
-#[test]
-fn moving_a_point_across_an_areal_wall_changes_its_host() {
-    use crate::geometry::numerics::product::exact_power_of_two;
-    let half_ulp =
-        ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(1_i64 << 54)).unwrap();
-    let point_x = ExactRational::one().try_add(&half_ulp).unwrap();
-    let reference = exact_points(&[
-        (ExactRational::zero(), ExactRational::zero()),
-        (ExactRational::one(), ExactRational::zero()),
-        (ExactRational::one(), ExactRational::from_f64(2.0)),
-        (ExactRational::zero(), ExactRational::from_f64(2.0)),
-        (point_x, ExactRational::one()),
-    ]);
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        reference,
-        vec![[0, 1], [1, 2], [2, 3], [3, 0]],
-        vec![0, 1, 2, 3, 4],
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 3, 0]);
-
-    let nearest = points(&[(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0), (1.0, 1.0)]);
-    assert!(
-        admit_candidate(&graph, &layout, nearest, &mut work)
-            .unwrap()
-            .is_none()
-    );
-
-    let lower = points(&[
-        (0.0, 0.0),
-        (1.0, 0.0),
-        (1.0, 2.0),
-        (0.0, 2.0),
-        (1.0 - exact_power_of_two(-53), 1.0),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, lower, &mut work)
-            .unwrap()
-            .is_none()
-    );
-
-    let upper = points(&[
-        (0.0, 0.0),
-        (1.0, 0.0),
-        (1.0, 2.0),
-        (0.0, 2.0),
-        (1.0 + exact_power_of_two(-52), 1.0),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, upper, &mut work)
-            .unwrap()
-            .is_some()
-    );
-}
-
-#[test]
-fn attached_chord_between_wall_vertices_uses_the_areal_host_view() {
-    use crate::geometry::numerics::product::exact_power_of_two;
-    let half_ulp =
-        ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(1_i64 << 54)).unwrap();
-    let line_midpoint_y = ExactRational::one().try_add(&half_ulp).unwrap();
-    let reference = exact_points(&[
-        (ExactRational::zero(), ExactRational::zero()),
-        (ExactRational::from_f64(2.0), ExactRational::zero()),
-        (ExactRational::from_f64(2.0), ExactRational::from_f64(2.0)),
-        (ExactRational::zero(), ExactRational::from_f64(2.0)),
-        (ExactRational::one(), line_midpoint_y),
-    ]);
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        reference,
-        vec![[0, 1], [1, 2], [2, 3], [3, 0], [0, 4], [4, 2]],
-        (0..5).collect(),
-        &mut work,
-    )
-    .unwrap();
-    let layout = polygon_layout(&graph, &[0, 1, 2, 3, 0]);
-
-    let nearest = points(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (1.0, 1.0)]);
-    assert!(
-        admit_candidate(&graph, &layout, nearest, &mut work)
-            .unwrap()
-            .is_some()
-    );
-    let lower = points(&[
+    let coordinates = [
         (0.0, 0.0),
         (2.0, 0.0),
-        (2.0, 2.0),
-        (0.0, 2.0),
-        (1.0, 1.0 - exact_power_of_two(-53)),
-    ]);
+        (1.0, 2.0),
+        (5.0, 0.0),
+        (7.0, 0.0),
+        (6.0, 2.0),
+    ];
+    let edges = [[0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3]];
+    let edge_darts = [0, 10, 12, 2, 10, 6];
+    let vertex_ids = [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)];
+    let (cells, spans, vertices) =
+        face_germ_fixture(&coordinates, &edges, &edge_darts, &vertex_ids);
     assert!(
-        admit_candidate(&graph, &layout, lower, &mut work)
-            .unwrap()
-            .is_some()
+        ArealSignature::from_cells_with_face_germ(
+            &cells,
+            &spans,
+            &vertices,
+            10,
+            false,
+            &mut Unmetered,
+        )
+        .is_err(),
+        "two occurrences of one germ dart cannot select different source faces"
     );
 }
 
 #[test]
-fn line_bridge_between_areal_components_keeps_each_wall_host() {
-    use crate::geometry::numerics::product::exact_power_of_two;
-    let half_ulp =
-        ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(1_i64 << 54)).unwrap();
-    let bridge_y = ExactRational::one().try_add(&half_ulp).unwrap();
-    let reference = exact_points(&[
-        (ExactRational::zero(), ExactRational::zero()), // left lower-left
-        (ExactRational::one(), ExactRational::zero()),  // left lower-right
-        (ExactRational::one(), ExactRational::one()),   // left upper-right
-        (ExactRational::zero(), ExactRational::one()),  // left upper-left
-        (ExactRational::from_f64(3.0), ExactRational::zero()), // right lower-left
-        (ExactRational::from_f64(4.0), ExactRational::zero()), // right lower-right
-        (ExactRational::from_f64(4.0), ExactRational::one()), // right upper-right
-        (ExactRational::from_f64(3.0), ExactRational::one()), // right upper-left
-        (ExactRational::from_f64(2.0), bridge_y),       // bridge vertex
-    ]);
-    let mut work = Unmetered;
-    let graph = admit_known_graph(
-        reference,
-        vec![
-            [0, 1],
-            [1, 2],
-            [2, 3],
-            [3, 0],
-            [4, 5],
-            [5, 6],
-            [6, 7],
-            [7, 4],
-            [2, 8],
-            [8, 7],
-        ],
-        (0..9).collect(),
-        &mut work,
-    )
-    .unwrap();
-    let layout = admit_logical_layout(
-        &graph,
-        vec![
-            LogicalArealWalk {
-                output: 0,
-                walk: 0,
-                vertices: vec![0, 1, 2, 3, 0],
-            },
-            LogicalArealWalk {
-                output: 1,
-                walk: 0,
-                vertices: vec![4, 5, 6, 7, 4],
-            },
-        ],
-        None,
-        &mut work,
-    )
-    .unwrap();
+fn coarsened_wall_cycles_skip_internal_lines_and_omitted_spans() {
+    use crate::geometry::embedding_completion::areal::{
+        ArealSignature, CellArealReference, ProofSpan,
+    };
+    use crate::geometry::graph::CellTopology as _;
 
-    let nearest = points(&[
-        (0.0, 0.0),
-        (1.0, 0.0),
-        (1.0, 1.0),
-        (0.0, 1.0),
-        (3.0, 0.0),
-        (4.0, 0.0),
-        (4.0, 1.0),
-        (3.0, 1.0),
-        (2.0, 1.0),
-    ]);
-    assert!(
-        admit_candidate(&graph, &layout, nearest, &mut work)
-            .unwrap()
-            .is_some()
+    let coordinates = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+    let edges = [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2]];
+    let edge_darts = [2, 4, 6, 8, 0];
+    let vertex_ids = [Some(0), Some(1), Some(2), Some(3)];
+    let (cells, walls, vertices) =
+        face_germ_fixture(&coordinates, &edges, &edge_darts, &vertex_ids);
+    let diagonal = walls
+        .iter()
+        .position(|role| matches!(role, ProofSpan::Wall(0 | 1)))
+        .unwrap();
+    let ProofSpan::Wall(diagonal_tag) = walls[diagonal] else {
+        unreachable!();
+    };
+    let [left, right] = cells.span_faces(diagonal);
+    assert_ne!(left, right);
+    for (role, expected_fan) in [
+        (ProofSpan::Line(diagonal_tag), &[0, 2, 9][..]),
+        (ProofSpan::Omitted, &[2, 9][..]),
+    ] {
+        let mut spans = walls.clone();
+        spans[diagonal] = role;
+        let result = ArealSignature::from_cells_with_face_germ(
+            &cells,
+            &spans,
+            &vertices,
+            2,
+            false,
+            &mut Unmetered,
+        )
+        .unwrap();
+        assert_eq!(result.signature.face_keys, [vec![2], vec![3]]);
+        assert_eq!(result.canonical_face(left), 0);
+        assert_eq!(result.canonical_face(right), 0);
+        assert_eq!(result.reference, CellArealReference::SourceFaceGerm {
+            stable_dart: 2,
+            stable_face: 0
+        });
+        assert!(result.parent_faces.keys().eq([None, Some(3)]));
+        assert!(result.parent_faces.hosts().eq([None, Some(0)]));
+        let (_, fan) = result
+            .signature
+            .fan_rows
+            .iter()
+            .find(|(vertex, _)| *vertex == 0)
+            .unwrap();
+        assert_eq!(fan, expected_fan);
+    }
+}
+
+#[test]
+fn parent_face_hosts_follow_wall_component_incidence_not_minimum_dart_twins() {
+    use crate::geometry::embedding_completion::areal::ArealSignature;
+    use crate::geometry::graph::CellTopology as _;
+
+    let coordinates = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+    let edges = [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2]];
+    // The diagonal has the minimum stable edge ID. Its two directed sides bound
+    // the two bounded faces, so each minimum-dart twin points at its sibling.
+    let edge_darts = [2, 4, 6, 8, 0];
+    let vertex_ids = [Some(0), Some(1), Some(2), Some(3)];
+    let (cells, spans, vertices) =
+        face_germ_fixture(&coordinates, &edges, &edge_darts, &vertex_ids);
+    let mut work = Unmetered;
+    let exterior =
+        ArealSignature::from_cells_with_exterior(&cells, &spans, &vertices, 0, false, &mut work)
+            .unwrap();
+    let exterior_face = exterior
+        .signature
+        .exterior_face()
+        .expect("the source names a distinguished planar exterior");
+    assert_eq!(
+        exterior.parent_faces.len(),
+        exterior.signature.face_keys.len()
     );
-    let lower = points(&[
-        (0.0, 0.0),
-        (1.0, 0.0),
-        (1.0, 1.0),
-        (0.0, 1.0),
-        (3.0, 0.0),
-        (4.0, 0.0),
-        (4.0, 1.0),
-        (3.0, 1.0),
-        (2.0, 1.0 - exact_power_of_two(-53)),
-    ]);
+    assert_eq!(exterior.parent_faces.host(exterior_face), None);
+    let bounded_faces = (0..exterior.signature.face_keys.len())
+        .filter(|&face| face as u32 != exterior_face)
+        .collect::<Vec<_>>();
+    assert_eq!(bounded_faces.len(), 2);
+    for face in bounded_faces {
+        let &[minimum_dart] = exterior.signature.face_keys[face].as_slice() else {
+            panic!("each triangular face has one boundary cycle");
+        };
+        assert_eq!(
+            minimum_dart / 2,
+            0,
+            "the shared diagonal is the minimum edge"
+        );
+        let darts = local_face_germ_darts(&spans, minimum_dart, false);
+        let [dart] = darts.as_slice() else {
+            panic!("the diagonal occurs once in the admitted graph");
+        };
+        let twin_face = exterior.canonical_face(cells.left_face(*dart ^ 1));
+        assert_ne!(twin_face, exterior_face);
+        assert_ne!(
+            twin_face, face as u32,
+            "the twin belongs to the sibling face"
+        );
+        assert_eq!(
+            exterior.parent_faces.host(face as u32),
+            Some(exterior_face),
+            "both bounded faces inherit the host of their actual parent wall component"
+        );
+    }
+
+    let mut work = Unmetered;
+    let closed =
+        ArealSignature::from_closed_cells(&cells, &spans, &vertices, 0, false, &mut work).unwrap();
     assert!(
-        admit_candidate(&graph, &layout, lower, &mut work)
-            .unwrap()
-            .is_some()
+        closed.parent_faces.hosts().all(|host| host.is_none()),
+        "the unhosted closed-wall anchor remains an unhosted face parent"
     );
 }
 
 #[test]
-fn line_only_cycle_does_not_acquire_areal_orientation_or_host_obligations() {
-    let reference = points(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)]);
-    let reversed = points(&[(0.0, 0.0), (2.0, 0.0), (0.0, -2.0)]);
-    let edges = vec![[0, 1], [1, 2], [2, 0]];
-    let identities = vec![0, 1, 2];
+fn undivided_surface_reference_admits_wall_free_quotients_only() {
+    use crate::geometry::embedding_completion::areal::{
+        ArealSignature, CellArealReference, ProofSpan,
+    };
+
+    let empty_coordinates: [(f64, f64); 0] = [];
+    let empty_edges: [[u32; 2]; 0] = [];
+    let empty_darts: [u32; 0] = [];
+    let empty_vertices: [Option<u32>; 0] = [];
+    let (cells, spans, vertices) = face_germ_fixture(
+        &empty_coordinates,
+        &empty_edges,
+        &empty_darts,
+        &empty_vertices,
+    );
     let mut work = Unmetered;
-    let line_graph = admit_known_graph(
-        points(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)]),
-        edges.clone(),
-        identities.clone(),
+    let empty =
+        ArealSignature::from_cells_without_walls(&cells, &spans, &vertices, false, &mut work)
+            .unwrap();
+    assert_eq!(empty.reference, CellArealReference::UndividedSurface);
+    assert_eq!(empty.signature.exterior_face(), None);
+    assert_eq!(empty.signature.face_keys.len(), 1);
+    assert!(empty.parent_faces.hosts().eq([None]));
+
+    let point_coordinates = [(5.0, 6.0)];
+    let point_ids = [Some(7)];
+    let (cells, spans, vertices) =
+        face_germ_fixture(&point_coordinates, &empty_edges, &empty_darts, &point_ids);
+    let mut work = Unmetered;
+    let point =
+        ArealSignature::from_cells_without_walls(&cells, &spans, &vertices, false, &mut work)
+            .unwrap();
+    assert_eq!(point.reference, CellArealReference::UndividedSurface);
+    assert_eq!(
+        point.signature.vertex_host(7),
+        Some(VertexHost::OpenFace(0))
+    );
+    assert!(point.parent_faces.hosts().eq([None]));
+
+    let triangle = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)];
+    let triangle_edges = [[0, 1], [1, 2], [2, 0]];
+    let triangle_darts = [0, 2, 4];
+    let triangle_ids = [Some(0), Some(1), Some(2)];
+    let (cells, wall_spans, vertices) =
+        face_germ_fixture(&triangle, &triangle_edges, &triangle_darts, &triangle_ids);
+    let line_spans = wall_spans
+        .iter()
+        .map(|span| match *span {
+            ProofSpan::Wall(dart) | ProofSpan::Line(dart) => ProofSpan::Line(dart),
+            ProofSpan::Omitted => ProofSpan::Omitted,
+        })
+        .collect::<Vec<_>>();
+    let mut work = Unmetered;
+    let line =
+        ArealSignature::from_cells_without_walls(&cells, &line_spans, &vertices, false, &mut work)
+            .unwrap();
+    assert_eq!(line.reference, CellArealReference::UndividedSurface);
+    assert_eq!(line.signature.face_keys.len(), 1);
+    assert!(line.native_face_ranks().iter().all(|&face| face == 0));
+
+    let omitted_spans = vec![ProofSpan::Omitted; wall_spans.len()];
+    let mut work = Unmetered;
+    let omitted = ArealSignature::from_cells_without_walls(
+        &cells,
+        &omitted_spans,
+        &vertices,
+        false,
         &mut work,
     )
     .unwrap();
-    let line_layout = admit_logical_layout(&line_graph, Vec::new(), None, &mut work).unwrap();
-    assert!(
-        admit_candidate(&line_graph, &line_layout, reversed.clone(), &mut work)
-            .unwrap()
-            .is_some()
-    );
+    assert_eq!(omitted.reference, CellArealReference::UndividedSurface);
+    assert_eq!(omitted.signature.face_keys.len(), 1);
 
-    let polygon_graph = admit_known_graph(reference, edges, identities, &mut work).unwrap();
-    let layout = polygon_layout(&polygon_graph, &[0, 1, 2, 0]);
-    assert!(
-        admit_candidate(&polygon_graph, &layout, reversed, &mut work)
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn line_only_actual_shape_seals_while_reversed_polygon_face_is_rejected() {
-    let reference = points(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)]);
-    let reversed = points(&[(0.0, 0.0), (2.0, 0.0), (0.0, -2.0)]);
-    let edges = vec![[0, 1], [1, 2], [2, 0]];
-    let identities = vec![0, 1, 2];
     let mut work = Unmetered;
-    let line_graph = admit_known_graph(
-        points(&[(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)]),
-        edges.clone(),
-        identities.clone(),
-        &mut work,
-    )
-    .unwrap();
-    let Some(_assignment) = admit_candidate(
-        &line_graph,
-        &admit_logical_layout(&line_graph, Vec::new(), None, &mut work).unwrap(),
-        reversed.clone(),
-        &mut work,
-    )
-    .unwrap() else {
-        panic!("closed line accepts its preserved incidence after reflection");
-    };
-
-    let line = Shape::LineString(LineSeq::from_proven(
-        CoordSeq::try_from_points(&[
-            Point::new_raw_xy(0.0, 0.0),
-            Point::new_raw_xy(2.0, 0.0),
-            Point::new_raw_xy(0.0, -2.0),
-            Point::new_raw_xy(0.0, 0.0),
-        ])
-        .unwrap(),
-    ));
-    let literal_layout = ShapeLiteralLayout {
-        structure: Some(ShapeStructure::capture(&line)),
-        points: Vec::<LiteralPoint<u32>>::new(),
-        lines: vec![LiteralSequence {
-            output: 0,
-            axes: CoordinateAxes::XY,
-            images: vec![0, 1, 2, 0],
-        }],
-        polygons: Vec::new(),
-    };
-    let mut receiver = TestLiteralReceiver {
-        images: ImageRows(vec![
-            ExactChartPoint::from_rationals(
-                ExactRational::from_f64(0.0),
-                ExactRational::from_f64(0.0),
-            ),
-            ExactChartPoint::from_rationals(
-                ExactRational::from_f64(2.0),
-                ExactRational::from_f64(0.0),
-            ),
-            ExactChartPoint::from_rationals(
-                ExactRational::from_f64(0.0),
-                ExactRational::from_f64(-2.0),
-            ),
-        ]),
-    };
-    let sealed = match bind_literals(
-        FrozenLiteralBuffers::shapes(line, literal_layout),
-        &mut receiver,
-        &mut work,
-    )
-    .unwrap()
-    {
-        LiteralCheck::Pass(sealed) => sealed,
-        LiteralCheck::Reject(_) => panic!("actual closed-line slots match their images"),
-    };
-    assert!(matches!(
-        sealed.into_shape().expect("scalar sink owns a shape"),
-        Shape::LineString(_)
-    ));
-
-    let polygon_graph = admit_known_graph(reference, edges, identities, &mut work).unwrap();
-    let layout = polygon_layout(&polygon_graph, &[0, 1, 2, 0]);
     assert!(
-        admit_candidate(&polygon_graph, &layout, reversed, &mut work)
-            .unwrap()
-            .is_none()
+        ArealSignature::from_cells_without_walls(&cells, &wall_spans, &vertices, false, &mut work,)
+            .is_err(),
+        "a retained areal wall cannot use the wall-free reference"
     );
 }

@@ -420,6 +420,12 @@ impl<Q: PointQuery> StreamingLocation<Q> {
             | Shape::LineString(_)
             | Shape::MultiLineString(_)
             | Shape::Empty(..) => {},
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         }
         Ok(())
     }
@@ -473,21 +479,42 @@ impl<Q: PointQuery> StreamingLocation<Q> {
             ray_start: self.rays.len(),
         };
         if xs.len() >= 2 && ys.len() >= 2 {
-            for ([ax, bx], [ay, by]) in xs.array_windows::<2>().zip(ys.array_windows::<2>()) {
-                scan_ring_edge!(
-                    self,
-                    &mut state,
-                    infer_kind,
-                    XY::new(*ax, *ay),
-                    XY::new(*bx, *by)
-                )?;
+            // Determine ring non-collinearity in a tiny prefix scan so the main
+            // height-filtered edge loop doesn't branch on `infer_kind` or load
+            // `xs` for edges that miss the query Y coordinate.
+            if infer_kind && let Some(first) = state.first {
+                for (&x, &y) in xs.iter().zip(ys.iter()).skip(1) {
+                    let pt = XY::new(x, y);
+                    if !same_point(pt, first) {
+                        if let Some(second) = state.distinct {
+                            if stored_orientation_sign(
+                                first.x, first.y, second.x, second.y, pt.x, pt.y,
+                            ) != ExactSign::Zero
+                            {
+                                state.non_collinear = true;
+                                break;
+                            }
+                        } else {
+                            state.distinct = Some(pt);
+                        }
+                    }
+                }
+            }
+            for (i, &[ay, by]) in ys.array_windows::<2>().enumerate() {
+                if !self.query.misses_height(ay, by)
+                    && let Some([ax, bx]) = xs
+                        .get(i..i.wrapping_add(2))
+                        .and_then(|s| <[f64; 2]>::try_from(s).ok())
+                {
+                    scan_ring_edge!(self, &mut state, false, XY::new(ax, ay), XY::new(bx, by))?;
+                }
             }
             if let (Some(first), Some(last)) = (
                 xs.first().zip(ys.first()).map(|(&x, &y)| XY::new(x, y)),
                 xs.last().zip(ys.last()).map(|(&x, &y)| XY::new(x, y)),
             ) && !same_point(first, last)
             {
-                scan_ring_edge!(self, &mut state, infer_kind, last, first)?;
+                scan_ring_edge!(self, &mut state, false, last, first)?;
             }
         }
         Ok(self.finish_ring(&state, kind_hint, shell))

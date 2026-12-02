@@ -2,9 +2,12 @@
 //!
 //! The public entry point and its typed-context helper stay private in the
 //! parent `crs` module, reached via `use super::*`; re-exported at `crs`.
+//! Availability admits actual native grid headers in the caller's resource
+//! context, independently of coordinate coverage or operation-specific channels.
 
 use crate::crs::{
-    CString, CrsError, GridDatabaseInfo, ProjContext, cstring, ptr, with_proj_context,
+    CString, CrsError, GridDatabaseInfo, ProjContext, cstring, proj_context_error_message, ptr,
+    with_proj_context,
 };
 use crate::error::Result;
 
@@ -17,6 +20,10 @@ pub(crate) fn grid_info(name: &str) -> Result<GridDatabaseInfo> {
     with_proj_context(|context| grid_info_for_context(context, name, &grid_name))?
 }
 
+/// Resolve database metadata and native grid headers on one resource context.
+///
+/// Known absent or invalid grid files are unavailable; unknown names and native
+/// inspection exceptions remain errors. No coordinate or channel use is admitted.
 pub(super) fn grid_info_for_context(
     context: &ProjContext,
     name: &str,
@@ -45,70 +52,78 @@ pub(super) fn grid_info_for_context(
     if found == 0 {
         return Err(CrsError::message(format!("unknown PROJ grid {name:?}")));
     }
-    // The database flag only proves that the configured filename exists. Probe
-    // the grid itself so malformed caller-supplied files do not advertise an
-    // executable transformation. Creating a shift operation is the narrow
-    // context-bound probe: it uses the caller's search paths and works for both
-    // horizontal and vertical legacy grid formats.
-    let grid_is_usable = if available != 0 {
-        let definition = cstring(format!("+proj=hgridshift +grids={name} +ellps=WGS84"))?;
-        // SAFETY: typed live context and live definition; each non-null PJ is
-        // destroyed immediately after the probe.
-        let horizontal = unsafe { proj_sys::proj_create(context.as_ptr(), definition.as_ptr()) };
-        if horizontal.is_null() {
-            let definition = cstring(format!("+proj=vgridshift +grids={name} +ellps=WGS84"))?;
-            // SAFETY: typed live context and live definition; each non-null PJ
-            // is destroyed immediately after the probe.
-            let vertical = unsafe { proj_sys::proj_create(context.as_ptr(), definition.as_ptr()) };
-            if vertical.is_null() {
-                false
-            } else {
-                // SAFETY: `vertical` is a live PROJ operation and the
-                // coordinate is a by-value input.
-                let coordinate = unsafe {
-                    proj_sys::proj_coord((-104.0_f64).to_radians(), 40.0_f64.to_radians(), 0.0, 0.0)
-                };
-                // SAFETY: `vertical` remains live for this synchronous probe;
-                // PROJ writes no borrowed data into the coordinate.
-                let usable = unsafe {
-                    proj_sys::proj_trans(vertical, proj_sys::PJ_DIRECTION_PJ_FWD, coordinate);
-                    proj_sys::proj_errno(vertical) == 0
-                };
-                // SAFETY: uniquely owned probe object.
-                unsafe {
-                    proj_sys::proj_destroy(vertical);
-                }
-                usable
-            }
-        } else {
-            // SAFETY: `horizontal` is a live PROJ operation and the
-            // coordinate is a by-value input.
-            let coordinate = unsafe {
-                proj_sys::proj_coord((-104.0_f64).to_radians(), 40.0_f64.to_radians(), 0.0, 0.0)
-            };
-            // Creation is lazy for grid-backed operations. Execute one
-            // coordinate so availability means the grid can actually open.
-            // SAFETY: `horizontal` remains live for this synchronous probe;
-            // PROJ writes no borrowed data into the coordinate.
-            let usable = unsafe {
-                proj_sys::proj_trans(horizontal, proj_sys::PJ_DIRECTION_PJ_FWD, coordinate);
-                proj_sys::proj_errno(horizontal) == 0
-            };
-            // SAFETY: uniquely owned probe object.
-            unsafe {
-                proj_sys::proj_destroy(horizontal);
-            }
-            usable
+    // Copy context-owned database strings before opening another resource on
+    // this same context. Availability requires native header admission, not an
+    // unrelated coordinate or an assumed shift-channel interpretation.
+    let full_name = proj_c_string!(full_name);
+    let package_name = proj_c_string!(package_name);
+    let url = proj_c_string!(url);
+    let grid_is_readable = if available != 0 {
+        // SAFETY: the typed context and CString are live on this thread. Native
+        // readers are owned and destroyed inside the synchronous call.
+        match unsafe {
+            proj_sys::gometry_proj_grid_is_readable(context.as_ptr(), grid_name.as_ptr())
+        } {
+            1 => true,
+            0 => false,
+            _ => {
+                return Err(CrsError::message(format!(
+                    "cannot inspect PROJ grid {name:?}: {}",
+                    proj_context_error_message(context)
+                )));
+            },
         }
     } else {
         false
     };
     Ok(GridDatabaseInfo {
         name: name.to_owned(),
-        full_name: proj_c_string!(full_name),
-        package_name: proj_c_string!(package_name),
-        url: proj_c_string!(url),
+        full_name,
+        package_name,
+        url,
         direct_download: direct_download != 0,
-        available: grid_is_usable,
+        available: grid_is_readable,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crs::{OwnedPj, RuntimeConfig, RuntimeState};
+
+    #[rstest::rstest]
+    #[case::velocity("ca_nrc_NAD83v70VG.tif")]
+    #[case::regional_horizontal("us_noaa_alhpgn.tif")]
+    #[case::implicit_null("null")]
+    #[cfg_attr(miri, ignore = "Miri cannot open native PROJ grid readers")]
+    fn grid_headers_open_without_sampling_or_consuming_prior_native_errors(#[case] name: &str) {
+        let state = RuntimeState {
+            generation: 0,
+            config: std::sync::Arc::new(RuntimeConfig {
+                search_paths: Some(vec![crate::test_support::package_path("tests/fixtures")]),
+                user_writable_directory: None,
+            }),
+        };
+        let context = ProjContext::new_with_state(&state).unwrap();
+        // SAFETY: the context and definition are live on this thread. Adopt any
+        // unexpectedly created object immediately so an assertion cannot leak it.
+        let invalid = unsafe {
+            OwnedPj::try_from_owned(proj_sys::proj_create(
+                context.as_ptr(),
+                c"+proj=unknown-grid-metadata-control".as_ptr(),
+            ))
+        };
+        assert!(invalid.is_none());
+        // SAFETY: the typed context remains live on its creating thread.
+        let previous_error = unsafe { proj_sys::proj_context_errno(context.as_ptr()) };
+        assert_ne!(previous_error, 0);
+
+        let grid_name = cstring(name).unwrap();
+        let info = grid_info_for_context(&context, name, &grid_name).unwrap();
+        assert!(info.available, "{info:?}");
+        assert_eq!(info.name, name);
+        // SAFETY: all header readers have closed; this same context remains live.
+        let actual_error = unsafe { proj_sys::proj_context_errno(context.as_ptr()) };
+        assert_eq!(actual_error, previous_error);
+    }
 }

@@ -137,6 +137,7 @@ fn exact_cells_trim_collapsed_shells_by_areal_and_point_holes() {
     }
 
     #[test]
+#[expect(clippy::float_cmp, reason = "the exact crossing node has literal coordinates")]
 fn exact_node_keeps_node_identity_and_late_ordinate_failures() {
         let crossing = shape("MULTILINESTRING ((0 0,2 2),(0 2,2 0))");
         let noded = crossing
@@ -150,6 +151,25 @@ fn exact_node_keeps_node_identity_and_late_ordinate_failures() {
 
         let left = shape("LINESTRING Z (0 0 0,2 2 0)");
         let right = shape("LINESTRING Z (0 2 1,2 0 1)");
+        let noded_z = crate::geometry::Shape::geometry_collection(vec![left, right])
+            .unwrap()
+            .node_with_context(
+                crate::geometry::Strictness::Strict,
+                &crate::geometry::SourceArcContext::cartesian(),
+            )
+            .unwrap();
+        assert_eq!(noded_z.coordinate_axes(), "XYZ");
+        let node_points = noded_z
+            .points_vec()
+            .unwrap()
+            .into_iter()
+            .filter(|point| point.x == 1.0 && point.y == 1.0)
+            .collect::<Vec<_>>();
+        assert_eq!(node_points.len(), 4);
+        assert!(node_points.iter().all(|point| point.z() == Some(0.5)));
+
+        let left = shape("LINESTRING M (0 0 0,2 2 0)");
+        let right = shape("LINESTRING M (0 2 1,2 0 1)");
         let error = crate::geometry::Shape::geometry_collection(vec![left, right])
             .unwrap()
             .node_with_context(
@@ -209,19 +229,17 @@ fn exact_overlay_retains_xy_collinear_ordinate_knots() {
     }
 
     #[test]
-fn exact_overlay_checks_both_ordinates_of_zero_length_occurrences() {
+fn exact_overlay_resolves_all_original_zero_length_occurrences() {
         let source = shape("POLYGON Z ((0 0 1,0 0 2,0 0 1,0 0 1))");
-        let error = crate::geometry::overlay_all(
+        let result = crate::geometry::overlay_all(
             &[&source],
             crate::geometry::TopologyDomain::Cartesian,
             crate::geometry::OverlayOp::Union,
             crate::geometry::Strictness::Strict,
         )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("cannot represent Z/M"),
-            "{error}"
-        );
+        .unwrap();
+        assert_eq!(result.coordinate_axes(), "XYZ");
+        assert_eq!(result.points_vec().unwrap()[0].z(), Some(4.0 / 3.0));
     }
 
     #[test]

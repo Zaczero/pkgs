@@ -1,9 +1,12 @@
+//! Geographic predicate preflight over borrowed packed coordinates.
+
 use std::ops::Range;
 
-use super::{LineColumns, PackedColumns, PointColumns, PolygonColumns};
+use super::{LineColumns, PackedColumns, PointColumns, PolygonColumns, XyColumns};
 use crate::geographic::GeographicFrame;
 use crate::geometry::storage::RowSelectionRef;
 use crate::geometry::storage::validity::ValidityMask;
+use crate::geometry::{CoordSeq, CsrOffsetWindow};
 
 struct OrdinaryBounds {
     longitude: f64,
@@ -48,17 +51,22 @@ impl OrdinaryBounds {
         true
     }
 
-    fn chains(&self, xs: &[f64], ys: &[f64], offsets: &[i32]) -> bool {
-        for pair in offsets.array_windows::<2>() {
-            let Some(vertices) = offset_pair(pair) else {
-                return false;
-            };
-            let (Some(run_xs), Some(run_ys)) = (xs.get(vertices.clone()), ys.get(vertices)) else {
-                return false;
-            };
+    fn chains<Level: Copy>(&self, coords: &CoordSeq, window: CsrOffsetWindow<'_, Level>) -> bool {
+        if window.row_count() == 0 {
+            return true;
+        }
+        let Some(XyColumns { mut xs, mut ys }) = xy_window(coords, window.values()) else {
+            return false;
+        };
+        // Admission makes the row lengths telescope to the borrowed coordinate span.
+        for len in window.row_lengths() {
+            let (run_xs, rest_xs) = xs.split_at(len);
+            let (run_ys, rest_ys) = ys.split_at(len);
             if !self.chain(run_xs, run_ys) {
                 return false;
             }
+            xs = rest_xs;
+            ys = rest_ys;
         }
         true
     }
@@ -66,74 +74,40 @@ impl OrdinaryBounds {
     fn line_columns(&self, columns: &LineColumns<'_>) -> bool {
         if let Some(rows) = dense_window(
             columns.selection(),
-            columns.offsets().len().saturating_sub(1),
+            columns.offsets.len().saturating_sub(1),
             columns.missing,
         ) {
-            let Some(offsets) = row_offsets(columns.offsets(), rows) else {
-                return false;
-            };
-            return self.chains(columns.coords().xs(), columns.coords().ys(), offsets);
+            return columns
+                .offsets
+                .window(rows)
+                .is_ok_and(|window| self.chains(columns.coords, window));
         }
-        for logical in 0..columns.rows() {
-            if columns.is_missing(logical) {
-                continue;
-            }
-            if !self.line_row(columns, logical) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn line_row(&self, columns: &LineColumns<'_>, logical: usize) -> bool {
-        let vertices = columns.row_window(logical);
-        let (Some(xs), Some(ys)) = (
-            columns.coords().xs().get(vertices.clone()),
-            columns.coords().ys().get(vertices),
-        ) else {
-            return false;
-        };
-        self.chain(xs, ys)
+        (0..columns.rows()).all(|logical| {
+            columns.is_missing(logical)
+                || xy_window(columns.coords, columns.row_window(logical))
+                    .is_some_and(|xy| self.chain(xy.xs, xy.ys))
+        })
     }
 
     fn polygon_columns(&self, columns: &PolygonColumns<'_>) -> bool {
+        let chains = |rings| {
+            columns
+                .ring_offsets
+                .window(rings)
+                .is_ok_and(|window| self.chains(columns.coords, window))
+        };
         if let Some(rows) = dense_window(
             columns.row_map,
-            columns.polygon_offsets().len().saturating_sub(1),
+            columns.polygon_offsets.len().saturating_sub(1),
             columns.missing,
         ) {
-            let Some(polygon_offsets) = row_offsets(columns.polygon_offsets(), rows) else {
-                return false;
-            };
-            let (Some(first_ring), Some(last_ring)) =
-                (polygon_offsets.first(), polygon_offsets.last())
-            else {
-                return false;
-            };
-            let (Ok(first_ring), Ok(last_ring)) =
-                (usize::try_from(*first_ring), usize::try_from(*last_ring))
-            else {
-                return false;
-            };
-            let Some(ring_offsets) = row_offsets(columns.ring_offsets(), first_ring..last_ring)
-            else {
-                return false;
-            };
-            return self.chains(columns.coords().xs(), columns.coords().ys(), ring_offsets);
+            return columns
+                .polygon_offsets
+                .window(rows)
+                .is_ok_and(|window| chains(window.values()));
         }
-        for logical in 0..columns.rows() {
-            if columns.is_missing(logical) {
-                continue;
-            }
-            let Some(offsets) = row_offsets(columns.ring_offsets(), columns.polygon_rings(logical))
-            else {
-                return false;
-            };
-            if !self.chains(columns.coords().xs(), columns.coords().ys(), offsets) {
-                return false;
-            }
-        }
-        true
+        (0..columns.rows())
+            .all(|logical| columns.is_missing(logical) || chains(columns.polygon_rings(logical)))
     }
 
     fn point_columns(&self, columns: &PointColumns<'_>) -> bool {
@@ -178,16 +152,9 @@ impl PackedColumns<'_> {
                 if columns.is_missing(row) {
                     return true;
                 }
-                let vertices = columns.row_window(row);
-                match (
-                    columns.coords().xs().get(vertices.clone()),
-                    columns.coords().ys().get(vertices),
-                ) {
-                    (Some(xs), Some(ys)) => {
-                        crate::geometry::faithful_geographic_chain(xs, ys, frame)
-                    },
-                    _ => false,
-                }
+                xy_window(columns.coords, columns.row_window(row)).is_some_and(|xy| {
+                    crate::geometry::faithful_geographic_chain(xy.xs, xy.ys, frame)
+                })
             }),
             Self::Polygons(columns) => (0..columns.rows()).all(|row| {
                 if columns.is_missing(row) {
@@ -200,21 +167,11 @@ impl PackedColumns<'_> {
                 if rings.len() != 1 {
                     return false;
                 }
-                let Some(offsets) = row_offsets(columns.ring_offsets(), rings) else {
-                    return false;
-                };
-                let Some(vertices) = offset_pair(offsets) else {
-                    return false;
-                };
-                match (
-                    columns.coords().xs().get(vertices.clone()),
-                    columns.coords().ys().get(vertices),
-                ) {
-                    (Some(xs), Some(ys)) => {
-                        crate::geometry::faithful_geographic_chain(xs, ys, frame)
-                    },
-                    _ => false,
-                }
+                columns.ring_offsets.window(rings).is_ok_and(|window| {
+                    xy_window(columns.coords, window.values()).is_some_and(|xy| {
+                        crate::geometry::faithful_geographic_chain(xy.xs, xy.ys, frame)
+                    })
+                })
             }),
         }
     }
@@ -236,16 +193,10 @@ fn dense_window(
     (range.end <= physical_rows).then_some(range)
 }
 
-fn row_offsets(offsets: &[i32], rows: Range<usize>) -> Option<&[i32]> {
-    let end = rows.end.checked_add(1)?;
-    offsets.get(rows.start..end)
-}
-
-fn offset_pair(offsets: &[i32]) -> Option<Range<usize>> {
-    let [start, end] = offsets else {
-        return None;
-    };
-    let start = usize::try_from(*start).ok()?;
-    let end = usize::try_from(*end).ok()?;
-    Some(start..end)
+/// Bind a value range to the actual coordinate owner once before walking runs.
+fn xy_window(coords: &CoordSeq, vertices: Range<usize>) -> Option<XyColumns<'_>> {
+    Some(XyColumns {
+        xs: coords.xs().get(vertices.clone())?,
+        ys: coords.ys().get(vertices)?,
+    })
 }

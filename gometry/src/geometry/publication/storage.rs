@@ -1,13 +1,17 @@
+//! Batched producer-record publication into arrays and grouped values.
+//!
+//! Per-row evaluation accounts follow checked rows through final binding.
+//! Row addresses, validity and group offsets stay with the actual destination.
+
 use std::sync::Arc;
 
 use super::binding::CheckedLiteralSnapshot;
 use super::finish::FinishedGeometry;
 use super::receipt::{
-    ArrayPublicationBatch, CheckedPublicationLiteral, GeometryOutput, PendingAdmission,
-    PendingPublicationRow, ProducerImageId, ProducerReceipt, PublicationCall, PublicationImage,
-    PublicationOutcome, PublicationRejection, StorageTarget,
+    ArrayPublicationBatch, GeometryOutput, PendingAdmission, PendingPublicationRow,
+    ProducerImageId, ProducerLiteral, ProducerReceipt, PublicationCall, PublicationOutcome,
+    PublicationRejection, StorageTarget,
 };
-use crate::Frame;
 use crate::array::StreamingShapes;
 use crate::error::{ResourceError, Result};
 use crate::geometry::embedding_completion::binding::{
@@ -20,14 +24,20 @@ use crate::geometry::embedding_completion::storage::{
     FrozenLiteralBuffers, LiteralCheck, admit_flat_rows,
 };
 use crate::geometry::embedding_search::account::EvaluationBudget;
-use crate::geometry::storage::{ArrayRows, LogicalRow, ShapeRow, ValidityMask};
-use crate::geometry::{Coordinates as _, GeometryErrorKind, Point, Shape, ShapeCountQuery};
+use crate::geometry::space::Space;
+use crate::geometry::storage::{ArrayRows, LogicalRow, ValidityMask};
+use crate::geometry::{GeometryErrorKind, Point, Shape, ShapeCountQuery};
 use crate::py::vectors::Groups;
 use crate::work::{Unmetered, Work};
 
+/// Row admission starts with presence only and promotes once when a receipt needs binding.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one writer owns this state; keep its promoted layout inline rather than adding an allocation to publication"
+)]
 enum ExpectedRows {
     Unreceipted(Vec<bool>),
-    Checked(FlatLiteralLayout<PublicationImage>),
+    Checked(FlatLiteralLayout<ProducerImageId>),
 }
 
 impl ExpectedRows {
@@ -38,7 +48,7 @@ impl ExpectedRows {
         }
     }
 
-    fn checked(&mut self) -> &mut FlatLiteralLayout<PublicationImage> {
+    fn checked(&mut self) -> &mut FlatLiteralLayout<ProducerImageId> {
         if let Self::Unreceipted(present) = self {
             let mut layout = FlatLiteralLayout::with_capacity(present.capacity());
             layout.rows.extend(
@@ -67,7 +77,7 @@ enum Destination {
 pub(crate) struct PublicationRows {
     writer: StreamingShapes,
     expected: ExpectedRows,
-    records: Vec<CheckedPublicationLiteral>,
+    records: Vec<ProducerLiteral>,
     accounts: Vec<(usize, EvaluationBudget)>,
     destination: Destination,
     drawing_only: bool,
@@ -140,35 +150,6 @@ impl PublicationRows {
         )?))
     }
 
-    pub(in crate::geometry) fn try_push_drawing_line(
-        &mut self,
-        row: ShapeRow<'_>,
-        logical_row: usize,
-        operation: &'static str,
-    ) -> Result<()> {
-        let coordinates = row
-            .line_coords()
-            .ok_or_else(|| invalid("drawing line has no coordinate window"))?;
-        let count = coordinates.coord_count();
-        let mut work = EvaluationBudget::new(operation, count)?;
-        work.charge(
-            u64::try_from(count)
-                .map_err(|_| ResourceError::SizeOverflow)?
-                .checked_add(1)
-                .ok_or(ResourceError::SizeOverflow)?,
-        )?;
-        let address = self.next_address(logical_row);
-        let records = &mut self.records;
-        let layout = self.expected.checked();
-        if records.is_empty() {
-            records.reserve_exact(layout.rows.capacity());
-        }
-        layout.capture_line(&coordinates, row.axes(), address, &mut |address, record| {
-            Ok(capture_record(records, address, record))
-        })?;
-        self.writer.try_push_row(Some(row))
-    }
-
     pub(crate) fn try_push(&mut self, output: GeometryOutput) -> Result<()> {
         match output {
             GeometryOutput::Shape(shape) => {
@@ -192,6 +173,7 @@ impl PublicationRows {
                     },
                     PendingAdmission::Checked {
                         layout,
+                        address,
                         records,
                         mut work,
                         #[cfg(test)]
@@ -199,18 +181,18 @@ impl PublicationRows {
                     } => {
                         #[cfg(not(test))]
                         let producer_drawing = false;
-                        let ticks = u64::try_from(records.len())
+                        let ticks = u64::try_from(layout.scalar_literal_count())
                             .map_err(|_| ResourceError::SizeOverflow)?
                             .checked_add(1)
                             .ok_or(ResourceError::SizeOverflow)?;
                         work.charge(ticks)?;
-                        if layout.logical_row != logical_row {
+                        if address.logical_row != logical_row {
                             return Err(invalid(
                                 "pending row changed its accepted logical address",
                             ));
                         }
                         let index = self.expected.len();
-                        self.expected.checked().push_layout(layout)?;
+                        self.expected.checked().push_scalar(*layout, address)?;
                         self.records.extend(records);
                         if !producer_drawing {
                             self.accounts.push((index, work));
@@ -264,20 +246,11 @@ impl PublicationRows {
         }
     }
 
-    pub(in crate::geometry) const fn next_drawing_row(&self) -> usize {
-        match &self.destination {
-            Destination::DrawingGroups {
-                expected_present, ..
-            } => expected_present.len(),
-            Destination::Rows | Destination::ReceiptedRows => self.next_value_row(),
-        }
-    }
-
-    pub(crate) fn finish(self, frame: Frame) -> Result<crate::PyGeometryArray> {
+    pub(crate) fn finish(self, frame: Space) -> Result<crate::PyGeometryArray> {
         crate::PyGeometryArray::from_finished(self.finish_geometry(frame)?)
     }
 
-    pub(crate) fn finish_geometry(self, frame: Frame) -> Result<FinishedGeometry> {
+    pub(crate) fn finish_geometry(self, frame: Space) -> Result<FinishedGeometry> {
         if matches!(self.destination, Destination::DrawingGroups { .. }) {
             return Err(invalid(
                 "a Groups publication must finish through finish_groups",
@@ -324,20 +297,17 @@ impl PublicationRows {
         )? {
             PublicationOutcome::Pass(finished) => Ok(finished),
             PublicationOutcome::Reject(PublicationRejection::Batch(images)) => Err(
-                changed_records("array", "checked Q output records", images.len()),
+                changed_records("array", "checked output records", images.len()),
             ),
             PublicationOutcome::Reject(PublicationRejection::ProducerDrawing(images)) => Err(
                 changed_records("array", "producer literal images", images.len()),
             ),
-            PublicationOutcome::Reject(_) => Err(invalid(
-                "array publication returned a geometric admission rejection",
-            )),
         }
     }
 
     pub(crate) fn finish_groups(
         self,
-        frame: Frame,
+        frame: Space,
         missing: Option<ValidityMask>,
     ) -> Result<Groups> {
         Groups::from_finished(self.finish_groups_geometry(frame, missing)?)
@@ -345,7 +315,7 @@ impl PublicationRows {
 
     pub(crate) fn finish_groups_geometry(
         self,
-        frame: Frame,
+        frame: Space,
         missing: Option<ValidityMask>,
     ) -> Result<FinishedGeometry> {
         let Destination::DrawingGroups {
@@ -395,11 +365,9 @@ impl PublicationRows {
         )?;
         let mut receiver = CheckedLiteralSnapshot::new(self.records)?;
         match bind_final_literals(buffers, &mut receiver, &mut work)? {
-            LiteralCheck::Pass(sealed) => Ok(FinishedGeometry::from_sealed(
-                sealed,
-                frame,
-                std::convert::identity,
-            )),
+            LiteralCheck::Pass(sealed) => {
+                Ok(FinishedGeometry::from_sealed(sealed, frame, Vec::new()))
+            },
             LiteralCheck::Reject(images) => Err(changed_records(
                 "Groups",
                 "producer literal images",
@@ -411,7 +379,7 @@ impl PublicationRows {
 
 pub(super) fn finish_array_batch<W: Work>(
     batch: ArrayPublicationBatch,
-    frame: Frame,
+    frame: Space,
     work: &mut W,
 ) -> Result<PublicationOutcome> {
     let ArrayPublicationBatch {
@@ -432,7 +400,7 @@ pub(super) fn finish_array_batch<W: Work>(
         let images = if accounts.peek().is_some_and(|(row, _)| *row == logical) {
             let (_, mut row_work) = accounts.next().expect("the account was peeked");
             let Some(LogicalRow::Present { row, .. }) = rows.logical_row(logical) else {
-                return Err(invalid("checked Q account has no present final row"));
+                return Err(invalid("checked account has no present final row"));
             };
             let coordinates = row.coordinates(&mut ShapeCountQuery::default())?;
             row_work.charge_into_error(
@@ -447,17 +415,7 @@ pub(super) fn finish_array_batch<W: Work>(
         };
         if !images.is_empty() {
             let rejection = if drawing_only {
-                PublicationRejection::ProducerDrawing(
-                    images
-                        .into_iter()
-                        .map(|image| match image {
-                            PublicationImage::ProducerDrawn(image) => Ok(image),
-                            PublicationImage::Native(_) | PublicationImage::SourceOnly(_) => {
-                                Err(invalid("drawing publication contains a Q image"))
-                            },
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                )
+                PublicationRejection::ProducerDrawing(images)
             } else {
                 PublicationRejection::Batch(images)
             };
@@ -465,9 +423,7 @@ pub(super) fn finish_array_batch<W: Work>(
         }
     }
     if accounts.next().is_some() {
-        return Err(invalid(
-            "Q work account is outside the final logical domain",
-        ));
+        return Err(invalid("work account is outside the final logical domain"));
     }
     Ok(PublicationOutcome::Pass(
         FinishedGeometry::from_admitted_rows(rows, frame),
@@ -479,13 +435,13 @@ fn invalid(message: &'static str) -> crate::error::Error {
 }
 
 fn capture_record(
-    records: &mut Vec<CheckedPublicationLiteral>,
+    records: &mut Vec<ProducerLiteral>,
     address: LiteralAddress,
     record: Point,
-) -> PublicationImage {
+) -> ProducerImageId {
     let index = records.len();
-    let image = PublicationImage::ProducerDrawn(ProducerImageId::new(index));
-    records.push(CheckedPublicationLiteral {
+    let image = ProducerImageId::new(index);
+    records.push(ProducerLiteral {
         address,
         image,
         record,
@@ -503,5 +459,9 @@ fn changed_records(target: &'static str, kind: &'static str, count: usize) -> cr
 mod boundary_tests;
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions in test-only helpers report failed checks while Result propagates setup errors"
+)]
 #[path = "storage/tests.rs"]
 mod tests;

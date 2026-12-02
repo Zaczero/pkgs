@@ -70,6 +70,19 @@ fn intersection_native_point(
     segment: [Hex2Int; 2],
     face_edge: [Hex2Int; 2],
 ) -> Option<(Bound, Bound)> {
+    let ([x, y], denominator) = intersection_lattice_ratio(segment, face_edge)?;
+    let denominator = Bound::from_i128(denominator)?;
+    Some((
+        Bound::from_i128(x)?.div(denominator)?,
+        Bound::from_i128(y)?.div(denominator)?,
+    ))
+}
+
+/// Exact homogeneous coordinates of the crossing in doubled lattice axes.
+pub(super) fn intersection_lattice_ratio(
+    segment: [Hex2Int; 2],
+    face_edge: [Hex2Int; 2],
+) -> Option<([i128; 2], i128)> {
     let sx = i128::from(segment[0].x2);
     let sy = i128::from(segment[0].y_sqrt3);
     let dx = i128::from(segment[1].x2).checked_sub(sx)?;
@@ -86,10 +99,13 @@ fn intersection_native_point(
         ex.checked_sub(sx)?,
         ey.checked_sub(sy)?,
     )?;
-    let t = Bound::from_i128(numerator)?.div(Bound::from_i128(denominator)?)?;
-    let x2 = Bound::from_i128(sx)?.add(Bound::from_i128(dx)?.mul(t)?)?;
-    let y_sqrt3 = Bound::from_i128(sy)?.add(Bound::from_i128(dy)?.mul(t)?)?;
-    Some((x2, y_sqrt3))
+    let x = sx
+        .checked_mul(denominator)?
+        .checked_add(dx.checked_mul(numerator)?)?;
+    let y = sy
+        .checked_mul(denominator)?
+        .checked_add(dy.checked_mul(numerator)?)?;
+    Some(([x, y], denominator))
 }
 /// Exact raw-seed segment parameter with a positive denominator.  An
 /// arithmetic failure is an undecidable carrier, not wrapped lattice data.

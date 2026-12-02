@@ -1,9 +1,10 @@
-//! Geographic polygon area from original-coordinate chart moments.
+//! Physical polygon area from original-coordinate longitude/latitude moments.
+//!
+//! Planar rings integrate their literal coordinate domain, including repeated
+//! physical sheets. Native Chart rings retain their admitted longitude lifts.
 
 use crate::error::Result;
-use crate::geographic::{
-    ChartPole, ChartStep, GeodeticPole, GeographicFrame, GeographicRing, RingSummary,
-};
+use crate::geographic::{ChartStep, GeodeticPole, GeographicFrame, GeographicRing, RingSummary};
 use crate::geometry::numerics::product::{two_product, two_sum};
 use crate::geometry::tessellation::exact::{ExactDyadic, outward_ratio_bounds, round_ratio};
 use crate::geometry::{
@@ -13,10 +14,11 @@ use crate::geometry::{
 use crate::scratch_pool::{RetainScratch, ScratchPool, flat_vec_retained_bytes};
 
 mod bounds;
-mod closed_form;
 mod density;
+mod deviation;
 mod exact;
 mod fast;
+mod normal_ring;
 
 use self::bounds::{
     Bounded, BoundedSum, PositiveBound, accept_work_budget, area_scale_bound, ceil_log2,
@@ -27,8 +29,32 @@ use self::density::{
     AreaCoefficient, INITIAL_TAYLOR_ORDER, LATITUDE_SCALE, MIN_SUBNORMAL, TaylorTail,
 };
 pub(crate) use self::density::{GeographicAreaDensity, MAX_AUTHALIC_HARMONICS};
+pub(crate) use self::deviation::GeographicDeviationArea;
 use self::exact::accumulate_exact;
-use self::fast::accumulate_fast;
+use self::fast::{FastAreaChart, accumulate_fast};
+pub(crate) use self::normal_ring::{
+    normal_multipolygon_area, normal_polygon_area, normal_ring_signed_area, normal_surface_area,
+};
+
+/// Round a wide physical area once, preserving the infinity result on overflow.
+/// Exact-arithmetic resource failures propagate.
+pub(crate) fn round_geographic_area(area: &ExactDyadic) -> Result<f64> {
+    match round_ratio(area, &ExactDyadic::one()) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                crate::error::ErrorKind::Geometry(GeometryErrorKind::ExactCoordinateOutOfRange)
+            ) =>
+        {
+            Ok(if area.negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            })
+        },
+        result => result,
+    }
+}
 
 #[derive(Default)]
 struct GeographicAreaScratch {
@@ -72,24 +98,422 @@ thread_local! {
         }) };
 }
 
+/// Edge interpretation used by the physical longitude/latitude reducer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GeographicAreaCurve {
+    /// Literal planar source edges, including repeated longitude turns.
+    Planar,
+    /// Periodic chart edges.
+    Chart,
+}
+
+/// Whether integration composes stored polygon sides or only its boundary trace.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AreaSelection {
+    /// Published polygon measurement retains its admitted selected interior.
+    Stored,
+    /// A temporary deviation trace has no input-polygon side to compose.
+    Deviation,
+}
+
+/// Signed physical-area contribution of an oriented normal-sphere minor arc.
+///
+/// `start` and `end` are admitted finite unit rays defining a non-antipodal
+/// arc. `density` is constructed at the north pole with colatitude zero.
+/// The arc must avoid the pole opposite `regular_pole`, where that gauge is
+/// singular. The caller owns ring or face selection, surface offsets and
+/// accumulation; this integral neither chooses nor clamps an area.
+pub(crate) fn normal_arc_boundary_integral(
+    density: &GeographicAreaDensity,
+    start: [f64; 3],
+    end: [f64; 3],
+    regular_pole: GeodeticPole,
+    work: &mut impl crate::work::Work,
+) -> Result<f64> {
+    let north = matches!(regular_pole, GeodeticPole::North);
+    normal_arc_integral(
+        start,
+        end,
+        |z| density.normal_boundary_potential(z, north),
+        work,
+    )
+}
+
+/// Signed area correction from the authalic sphere to the measuring ellipsoid.
+///
+/// The density is constructed at zero colatitude at the north pole. Endpoints
+/// are admitted finite unit rays defining a non-antipodal minor arc. Unlike
+/// either individual polar gauge, the correction is regular at both poles.
+// An exactly zero longitude numerator has no correction contribution.
+pub(crate) fn normal_arc_authalic_correction(
+    density: &GeographicAreaDensity,
+    start: [f64; 3],
+    end: [f64; 3],
+    work: &mut impl crate::work::Work,
+) -> Result<f64> {
+    if !density.has_normal_authalic_correction() {
+        return Ok(0.0);
+    }
+    let [ax, ay, az] = start;
+    let [bx, by, bz] = end;
+    if ax * by - ay * bx == 0.0 {
+        return Ok(0.0);
+    }
+    if (az < 0.0 && bz > 0.0) || (az > 0.0 && bz < 0.0) {
+        // The correction potential is odd in latitude. Splitting at the
+        // equator avoids asking relative-error refinement to resolve a small
+        // residual of two much larger opposite-sign contributions.
+        let t = -az / (bz - az);
+        let x = ax + t * (bx - ax);
+        let y = ay + t * (by - ay);
+        let norm = x.hypot(y);
+        let middle = [x / norm, y / norm, 0.0];
+        let left = normal_arc_integral(
+            start,
+            middle,
+            |z| density.normal_authalic_correction_potential(z),
+            work,
+        )?;
+        let right = normal_arc_integral(
+            middle,
+            end,
+            |z| density.normal_authalic_correction_potential(z),
+            work,
+        )?;
+        Ok(left + right)
+    } else {
+        normal_arc_integral(
+            start,
+            end,
+            |z| density.normal_authalic_correction_potential(z),
+            work,
+        )
+    }
+}
+
+// Zero longitude numerator contributes exactly zero to this gauge.
+fn normal_arc_integral(
+    start: [f64; 3],
+    end: [f64; 3],
+    potential: impl Fn(f64) -> f64,
+    work: &mut impl crate::work::Work,
+) -> Result<f64> {
+    let [ax, ay, az] = start;
+    let [bx, by, bz] = end;
+    let [dx, dy, dz] = [bx - ax, by - ay, bz - az];
+    let longitude_numerator = ax * dy - ay * dx;
+    if longitude_numerator == 0.0 {
+        return Ok(0.0);
+    }
+    crate::crs::integrate_source_parameter(
+        0.0,
+        1.0,
+        |t| {
+            let x = ax + t * dx;
+            let y = ay + t * dy;
+            let z = az + t * dz;
+            let norm_squared = x * x + y * y + z * z;
+            let z = (z / norm_squared.sqrt()).clamp(-1.0, 1.0);
+            potential(z) * longitude_numerator / norm_squared
+        },
+        work,
+    )
+}
+
+/// Reduce longitude/latitude ring moments in square metres.
+///
+/// Planar boundaries retain literal longitudes and source-sheet multiplicity;
+/// native Chart boundaries retain their selected lifts. The caller supplies
+/// the source curve from the value's Space, not its stored ring metadata.
+/// Full uses the complete surface area in Chart and is invalid in Planar.
+/// Coordinates are already admitted.
 pub(crate) fn polygon_area(
     metric: &impl ChartMetric,
     polygon: &Polygon,
     frame: GeographicFrame,
+    curve: GeographicAreaCurve,
+) -> Result<f64> {
+    polygon_area_with_selection(metric, polygon, frame, curve, AreaSelection::Stored)
+}
+
+/// Direct closed-form authalic odd-harmonic integration along ordinary chart or
+/// planar geographic rings, avoiding Taylor-moment error-interval loops and
+/// `ExactDyadic` construction when rings have zero chart turn and well-conditioned
+/// cancellation. Returns `Ok(None)` to fall back to the certified exact path.
+fn try_fast_harmonic_area(
+    metric: &impl ChartMetric,
+    polygon: &Polygon,
+    frame: GeographicFrame,
+    curve: GeographicAreaCurve,
+    selection: AreaSelection,
+) -> Result<Option<f64>> {
+    if polygon.shell().is_none()
+        || frame.longitude_orientation_sign() <= 0.0
+        || frame.latitude_orientation_sign() <= 0.0
+    {
+        return Ok(None);
+    }
+    let density = metric.chart_area_density(0.0, GeodeticPole::North);
+    let count = density.count;
+    if count == 0 || count > MAX_AUTHALIC_HARMONICS {
+        return Ok(None);
+    }
+    let area_factor = 0.5 * density.semi_major * density.semi_major;
+    if !area_factor.is_normal() {
+        return Ok(None);
+    }
+    // Recover sine-series coefficients for q(phi) = sum_k c[k] * sin((2k+1) * phi).
+    let mut coeffs = [0.0_f64; MAX_AUTHALIC_HARMONICS];
+    for k in 0..count {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "k < count <= MAX_AUTHALIC_HARMONICS"
+        )]
+        let raw = density.harmonics[k].coefficient;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "k < count <= MAX_AUTHALIC_HARMONICS"
+        )]
+        {
+            coeffs[k] = if k % 2 == 0 { raw } else { -raw };
+        }
+    }
+
+    let axis = frame.longitude();
+    let lon_unit = axis.radians_per_unit();
+    let lat_unit = frame.latitude_radians_per_unit();
+    let half_period = axis.half_period();
+    let period = axis.period();
+    if !lon_unit.is_normal() || !lat_unit.is_normal() {
+        return Ok(None);
+    }
+
+    let mut poly_hi = 0.0_f64;
+    let mut poly_lo = 0.0_f64;
+    let mut poly_abs = 0.0_f64;
+
+    for (ring_index, ring) in polygon.rings().enumerate() {
+        let coords = ring.coords();
+        let n = coords.len();
+        if n < 4 {
+            return Ok(None);
+        }
+        let xs = coords.xs();
+        let ys = coords.ys();
+        #[expect(clippy::indexing_slicing, reason = "n >= 4")]
+        let y_ref = ys[0];
+        let phi_ref = y_ref * lat_unit;
+        if !phi_ref.is_finite() {
+            return Ok(None);
+        }
+
+        let mut ring_hi = 0.0_f64;
+        let mut ring_lo = 0.0_f64;
+        let mut ring_abs = 0.0_f64;
+        let mut chart_turn = 0_i64;
+        let mut ring_min_x = f64::INFINITY;
+        let mut ring_max_x = f64::NEG_INFINITY;
+
+        for (&[x0, x1], &[y0, y1]) in xs.array_windows::<2>().zip(ys.array_windows::<2>()) {
+            ring_min_x = ring_min_x.min(x0).min(x1);
+            ring_max_x = ring_max_x.max(x0).max(x1);
+            let dlon = if curve == GeographicAreaCurve::Chart {
+                if x0.abs() > half_period || x1.abs() > half_period {
+                    return Ok(None);
+                }
+                let dx = x1 - x0;
+                let abs_dx = dx.abs();
+                if abs_dx < half_period {
+                    dx * lon_unit
+                } else if dx > half_period {
+                    chart_turn = chart_turn.wrapping_sub(1);
+                    (dx - period) * lon_unit
+                } else if dx < -half_period {
+                    chart_turn = chart_turn.wrapping_add(1);
+                    (dx + period) * lon_unit
+                } else {
+                    // Exact half-turn edge or non-finite coordinate.
+                    return Ok(None);
+                }
+            } else {
+                (x1 - x0) * lon_unit
+            };
+            if dlon == 0.0 {
+                continue;
+            }
+            if !dlon.is_finite() {
+                return Ok(None);
+            }
+            let phi0 = y0 * lat_unit;
+            let phi1 = y1 * lat_unit;
+            if phi0.abs() > 1.57 || phi1.abs() > 1.57 {
+                // Near-pole vertices (|lat| > ~89.95 deg) need exact pole-phase handling.
+                return Ok(None);
+            }
+            // Subtract `y_ref` and `y0` before scaling to radians so sub-meter
+            // cells retain full 53-bit precision without midpoint cancellation.
+            let beta = 0.25 * ((y0 - y_ref) + (y1 - y_ref)) * lat_unit;
+            let h = 0.5 * (y1 - y0) * lat_unit;
+            let alpha = phi_ref + beta;
+            let (sa1, ca1) = alpha.sin_cos();
+            let (sb1, cb1) = beta.sin_cos();
+            let sm1 = sa1.mul_add(cb1, ca1 * sb1);
+
+            let c2a = 2.0_f64.mul_add(ca1 * ca1, -1.0);
+            let c2b = 2.0_f64.mul_add(-(sb1 * sb1), 1.0);
+            let c2m = 2.0_f64.mul_add(-(sm1 * sm1), 1.0);
+
+            let small_h = h.abs() <= 0.01;
+            let (mut sh_prev, mut sh_curr, c2h) = if small_h {
+                (0.0, 0.0, 0.0)
+            } else {
+                let (sh1, _) = h.sin_cos();
+                let c2h = 2.0_f64.mul_add(-(sh1 * sh1), 1.0);
+                (sh1, sh1 * (3.0 - 4.0 * sh1 * sh1), c2h)
+            };
+
+            let mut ca_prev = ca1;
+            let mut ca_curr = ca1 * (4.0 * ca1 * ca1 - 3.0);
+            let mut sb_prev = sb1;
+            let mut sb_curr = sb1 * (3.0 - 4.0 * sb1 * sb1);
+            let mut sm_prev = sm1;
+            let mut sm_curr = sm1 * (3.0 - 4.0 * sm1 * sm1);
+
+            let mut q_mean = 0.0_f64;
+            for (k, &coeff) in coeffs.iter().take(count).enumerate() {
+                let (ca, sb, sm, sinc_loss) = if k == 0 {
+                    let sl = if small_h {
+                        let u2 = h * h;
+                        u2 * (1.0 / 6.0
+                            + u2 * (-1.0 / 120.0 + u2 * (1.0 / 5_040.0 - u2 / 362_880.0)))
+                    } else {
+                        1.0 - sh_prev / h
+                    };
+                    (ca_prev, sb_prev, sm_prev, sl)
+                } else {
+                    let (ca, sb, sm, sh) = if k == 1 {
+                        (ca_curr, sb_curr, sm_curr, sh_curr)
+                    } else {
+                        let ca_n = (2.0 * c2a).mul_add(ca_curr, -ca_prev);
+                        let sb_n = (2.0 * c2b).mul_add(sb_curr, -sb_prev);
+                        let sm_n = (2.0 * c2m).mul_add(sm_curr, -sm_prev);
+                        ca_prev = ca_curr;
+                        ca_curr = ca_n;
+                        sb_prev = sb_curr;
+                        sb_curr = sb_n;
+                        sm_prev = sm_curr;
+                        sm_curr = sm_n;
+                        let sh_n = if small_h {
+                            0.0
+                        } else {
+                            let v = (2.0 * c2h).mul_add(sh_curr, -sh_prev);
+                            sh_prev = sh_curr;
+                            sh_curr = v;
+                            v
+                        };
+                        (ca_n, sb_n, sm_n, sh_n)
+                    };
+                    let order = (k.wrapping_mul(2).wrapping_add(1)) as f64;
+                    let sl = if small_h {
+                        let u = order * h;
+                        let u2 = u * u;
+                        u2 * (1.0 / 6.0
+                            + u2 * (-1.0 / 120.0 + u2 * (1.0 / 5_040.0 - u2 / 362_880.0)))
+                    } else {
+                        1.0 - sh / (order * h)
+                    };
+                    (ca, sb, sm, sl)
+                };
+                q_mean += coeff * ((2.0 * ca).mul_add(sb, -(sm * sinc_loss)));
+            }
+            let edge = -dlon * q_mean;
+            let (s, e) = two_sum(ring_hi, edge);
+            ring_hi = s;
+            ring_lo += e;
+            ring_abs += edge.abs();
+        }
+
+        if chart_turn != 0
+            || (curve == GeographicAreaCurve::Planar && (ring_max_x - ring_min_x) >= period)
+        {
+            return Ok(None);
+        }
+        let ring_signed = ring_hi + ring_lo;
+        // Require well-conditioned non-cancellation headroom (>= 13 decimal
+        // digits of relative precision) and non-tiny ring magnitude; otherwise
+        // fall back to the certified exact/Taylor integrator.
+        if !ring_signed.is_finite()
+            || !ring_abs.is_finite()
+            || ring_signed.abs() <= 1e-20
+            || ring_signed.abs() <= 1e-3 * ring_abs
+        {
+            return Ok(None);
+        }
+        if curve == GeographicAreaCurve::Chart
+            && selection == AreaSelection::Stored
+            && chart_ring_opposes_lift(polygon, ring_index, ring_signed > 0.0)?
+        {
+            return Ok(None);
+        }
+        let ring_mag = ring_signed.abs();
+        let signed_ring = if ring_index == 0 { ring_mag } else { -ring_mag };
+        let (s, e) = two_sum(poly_hi, signed_ring);
+        poly_hi = s;
+        poly_lo += e;
+        poly_abs += ring_mag;
+    }
+
+    let poly_signed = poly_hi + poly_lo;
+    if !poly_signed.is_finite()
+        || !poly_abs.is_finite()
+        || poly_signed.abs() <= 1e-20
+        || poly_signed.abs() <= 1e-3 * poly_abs
+    {
+        return Ok(None);
+    }
+    let (prod_hi, prod_lo) = two_product(poly_hi, area_factor);
+    let area = canonicalize_zero(prod_hi + (prod_lo + poly_lo * area_factor));
+    if area.is_finite() {
+        Ok(Some(area))
+    } else {
+        Ok(None)
+    }
+}
+
+fn polygon_area_with_selection(
+    metric: &impl ChartMetric,
+    polygon: &Polygon,
+    frame: GeographicFrame,
+    curve: GeographicAreaCurve,
+    selection: AreaSelection,
 ) -> Result<f64> {
     use crate::geometry::numerics::product::exact_power_of_two;
-    if let Some(area) = closed_form::try_closed_form_polygon_area(metric, polygon, frame)? {
+    if let Some(area) = try_fast_harmonic_area(metric, polygon, frame, curve, selection)? {
         return Ok(area);
     }
+    let Some(shell) = polygon.shell() else {
+        return match curve {
+            GeographicAreaCurve::Planar => {
+                Err(GeometryErrorKind::FullRequiresGeographicSpace.into())
+            },
+            GeographicAreaCurve::Chart => {
+                let area = normal_surface_area(metric, &mut crate::work::Unmetered)?;
+                round_geographic_area(&area)
+            },
+        };
+    };
     // Shell and holes share one basis so signed source moments can cancel
     // before ring magnitudes or the final ellipsoid scale are rounded.
-    let first = polygon.shell.nth_coord(0);
+    let first = shell.nth_coord(0);
     let axis = frame.longitude();
-    let x_origin = axis
-        .chart_connection(first.x, polygon.shell.nth_coord(1).x)
-        .expect("area geometry longitude was admitted")
-        .start
-        .get();
+    let x_origin = if curve == GeographicAreaCurve::Chart {
+        axis.chart_connection(first.x, shell.nth_coord(1).x)
+            .expect("area geometry longitude was admitted")
+            .start
+            .get()
+    } else {
+        first.x
+    };
     let y_origin = first.y;
     // Admitted rings are closed with at least four coordinates, and their
     // edge total is bounded by the coordinates held in memory.
@@ -99,6 +523,8 @@ pub(crate) fn polygon_area(
         .fold(0_usize, usize::wrapping_add);
     let exponent_bits = ceil_log2(edges.wrapping_add(2));
     let x_exponent = 0_i32.wrapping_sub_unsigned(exponent_bits.wrapping_add(3));
+    // Longitude enters each moment linearly. Literal source spans may exceed
+    // this fast scale; exact contraction retains them without a turn-count bound.
     let longitude_scale = exact_power_of_two(x_exponent);
     let longitude_coordinate_scale =
         Bounded::exact(axis.radians_per_unit() * frame.longitude_orientation_sign())
@@ -143,11 +569,13 @@ pub(crate) fn polygon_area(
                 resize_moments(polygon_moments, coefficients.len());
                 accumulate_fast(
                     polygon,
-                    frame,
-                    x_origin,
-                    y_origin,
-                    longitude_coordinate_scale,
-                    latitude_coordinate_scale,
+                    curve,
+                    selection,
+                    FastAreaChart {
+                        frame,
+                        origin: [x_origin, y_origin],
+                        scale: [longitude_coordinate_scale, latitude_coordinate_scale],
+                    },
                     coefficients,
                     ring_moments,
                     polygon_moments,
@@ -191,6 +619,7 @@ pub(crate) fn polygon_area(
                 if let Some((area, scale_error)) =
                     scale_area_fast(fast.integral.value, &density, x_exponent)
                     && !fast.sign_uncertain
+                    && !fast.needs_surface_offset
                 {
                     let arithmetic_error =
                         positive_sum([fast.source_error, fast.dot_error, fast.coefficient_error])?;
@@ -240,11 +669,11 @@ pub(crate) fn polygon_area(
         }
 
         if exact_mode {
-            if order == INITIAL_TAYLOR_ORDER && reversed_source_zero(polygon, frame) {
+            if order == INITIAL_TAYLOR_ORDER && reversed_source_zero(polygon, frame, curve) {
                 return Ok(0.0);
             }
             density.fill_exact_derivatives(order, &mut scratch.exact_coefficients)?;
-            let (area, source_bounds) = {
+            let (area, source_bounds, surface_offset) = {
                 let GeographicAreaScratch {
                     exact_coefficients,
                     exact_ring_moments,
@@ -256,6 +685,8 @@ pub(crate) fn polygon_area(
                 accumulate_exact(
                     polygon,
                     frame,
+                    curve,
+                    selection,
                     x_origin,
                     y_origin,
                     longitude_scale,
@@ -286,7 +717,14 @@ pub(crate) fn polygon_area(
             let physical_error = exact_scale.try_product(&taylor_error.to_exact()?)?;
             let lattice = ExactDyadic::try_from_u128(false, 1, -1075)?;
             if gamma_accept || physical_error.cmp(&lattice).is_le() {
-                return Ok(canonicalize_zero(area.scaled_round(&exact_scale)?));
+                let rounded = if surface_offset == 0 {
+                    area.scaled_round(&exact_scale)?
+                } else {
+                    let offset = normal_surface_area(metric, &mut crate::work::Unmetered)?
+                        .try_product(&ExactDyadic::from_i64(surface_offset))?;
+                    area.scaled_round_with_offset(&exact_scale, &offset)?
+                };
+                return Ok(canonicalize_zero(rounded));
             }
             if order >= ceiling.expect("the exact source established its ceiling") {
                 return Err(GeometryErrorKind::message(
@@ -315,7 +753,11 @@ pub(crate) fn polygon_area(
     }
 }
 
-fn reversed_source_zero(polygon: &Polygon, frame: GeographicFrame) -> bool {
+fn reversed_source_zero(
+    polygon: &Polygon,
+    frame: GeographicFrame,
+    curve: GeographicAreaCurve,
+) -> bool {
     polygon.rings().all(|ring| {
         let count = ring.coord_count();
         if count < 2 {
@@ -332,6 +774,9 @@ fn reversed_source_zero(polygon: &Polygon, frame: GeographicFrame) -> bool {
             if source_vertices_differ {
                 return false;
             }
+        }
+        if curve == GeographicAreaCurve::Planar {
+            return true;
         }
         let axis = frame.longitude();
         for index in 0..count.wrapping_sub(1).div_ceil(2) {
@@ -366,10 +811,64 @@ fn ring_summary(ring: &Ring, frame: GeographicFrame) -> RingSummary {
         .expect("geographic area input was admitted before measurement")
 }
 
-fn selected_pole(summary: RingSummary) -> ChartPole {
-    summary
-        .bounded_pole()
-        .expect("geographic area admission rejects ambiguous full-turn pole selection")
+/// Native latitude used to close a full-turn source lift for integration.
+///
+/// Preserve the established bounded-pole gauge for existing source rings.
+/// An equator-crossing lift has no bounded pole, so physical north provides
+/// a consistent gauge for its selected-side calculation.
+fn area_closure_latitude(summary: RingSummary, frame: GeographicFrame) -> f64 {
+    summary.bounded_pole().map_or_else(
+        || frame.native_latitude_pole(GeodeticPole::North),
+        |pole| frame.chart_pole_latitude(pole),
+    )
+}
+
+/// Whether the retained side opposes the signed closed lift.
+fn chart_ring_opposes_lift(polygon: &Polygon, ring_index: usize, positive: bool) -> Result<bool> {
+    use crate::geometry::types::SurfaceSide;
+    let interior = polygon.ring_interior(ring_index).ok_or_else(|| {
+        GeometryErrorKind::message("geographic source polygons require admitted interior sides")
+    })?;
+    let side = if ring_index == 0 {
+        interior
+    } else {
+        interior.reversed()
+    };
+    Ok(matches!(side, SurfaceSide::Left) != positive)
+}
+
+/// Whether a valid ring selects the complement of its closed lift.
+///
+/// Invalid stored rings retain the ordinary arithmetic magnitude. Validity is
+/// only needed when that magnitude differs from the directed selected side.
+fn chart_ring_complement(
+    polygon: &Polygon,
+    ring: &Ring,
+    ring_index: usize,
+    frame: GeographicFrame,
+    positive: bool,
+) -> Result<bool> {
+    use crate::geometry::types::SurfaceRing;
+    if !chart_ring_opposes_lift(polygon, ring_index, positive)? {
+        return Ok(false);
+    }
+    let interior = polygon
+        .ring_interior(ring_index)
+        .expect("side checked above");
+    let side = if ring_index == 0 {
+        interior
+    } else {
+        interior.reversed()
+    };
+    let shape = crate::geometry::Shape::Polygon(Polygon::surface(
+        SurfaceRing::new(ring.clone(), side),
+        Vec::new(),
+    ));
+    Ok(crate::geometry::validate_shape_in_frame(
+        &shape,
+        crate::geometry::TopologyDomain::Chart(frame),
+    )?
+    .is_none())
 }
 
 fn resize_moments(values: &mut Vec<BoundedSum>, count: usize) {

@@ -1,7 +1,8 @@
 //! Clamped segment projection and its source-distance certificates.
 
-#[cfg(test)]
-use super::distance::point_segment_selection;
+mod rational;
+pub(in crate::geometry) use rational::{project_rational_line, project_rational_segment};
+
 use super::distance::{
     exact_witness_cmp_with_identity, point_distance, squared_norm_is_trustworthy,
     try_point_distance_squared,
@@ -627,28 +628,6 @@ pub(super) fn source_projection_squared(point: XY, segment: Segment) -> Result<f
 impl PointSegmentSelection {
     pub(crate) const fn distance(&self) -> f64 {
         self.distance
-    }
-
-    pub(crate) fn projection(&self, point: XY, segment: Segment) -> Result<SegmentProjection> {
-        match &self.projection {
-            SelectionProjectionSource::Classified(classification) => {
-                projection_from_classification(point, segment, *classification)
-            },
-            SelectionProjectionSource::Ready(projection) => match projection {
-                SegmentProjection::ExactInterior(inner) => Ok(SegmentProjection::ExactInterior(
-                    Box::new(ExactSegmentProjection {
-                        numerator: inner.numerator.clone(),
-                        denominator: inner.denominator.clone(),
-                        fraction: inner.fraction,
-                        emitted_foot: inner.emitted_foot,
-                    }),
-                )),
-                other @ (SegmentProjection::Start
-                | SegmentProjection::Interior(_)
-                | SegmentProjection::CertifiedInterior(_)
-                | SegmentProjection::End) => Ok(other.clone()),
-            },
-        }
     }
 
     const fn witness(&self, point: XY, segment: Segment) -> ExactDistanceWitness {

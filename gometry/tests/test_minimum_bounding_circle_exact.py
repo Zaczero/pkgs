@@ -186,19 +186,33 @@ def permutations_for(
 
 
 @pytest.mark.parametrize('name', list(CASES), ids=list(CASES))
-def test_planar_radius_matches_independent_exact_support_oracle(name: str) -> None:
+def test_planar_numerical_disk_matches_independent_support_oracle(name: str) -> None:
     points = CASES[name]
     expected = exhaustive(points)
     assert expected is not None
-    expected_radius = round_sqrt(expected.radius_squared)
     for order in permutations_for(points):
-        actual = gm.MultiPoint(order).minimum_bounding_circle(unit='planar').radius
-        assert actual.hex() == expected_radius.hex(), (
-            name,
-            order,
-            actual,
-            expected_radius,
+        circle = gm.MultiPoint(order).minimum_bounding_circle(metric='cartesian')
+        center = q((circle.center.x, circle.center.y))
+        # The numerical disk is owned at its published center. In particular,
+        # an unrepresentable exact midpoint must not halve its required radius.
+        spacing_squared = sum(
+            Fraction(math.ulp(float(value))) ** 2 for value in expected.center
         )
+        assert distance_squared(center, expected.center) <= 4 * spacing_squared
+        required_squared = max(distance_squared(center, q(point)) for point in points)
+        required_radius = round_sqrt(required_squared)
+        actual = circle.radius
+        if math.isinf(required_radius):
+            assert math.isinf(actual)
+        else:
+            # Canonical significand rounding and final display rounding can
+            # differ from a single exact square-root rounding by a few ULPs.
+            assert abs(actual - required_radius) <= 2 * math.ulp(required_radius), (
+                name,
+                order,
+                actual,
+                required_radius,
+            )
         assert is_certificate(expected, tuple(q(point) for point in points))
 
 
@@ -217,7 +231,9 @@ def test_planar_circle_is_valid_and_exactly_source_enclosing(name: str) -> None:
     points = CASES[name]
     expected = exhaustive(points)
     assert expected is not None and expected.radius_squared > 0
-    circle = gm.MultiPoint(points).minimum_bounding_circle(unit='planar').to_polygon()
+    circle = (
+        gm.MultiPoint(points).minimum_bounding_circle(metric='cartesian').to_geometry()
+    )
     assert circle.geometry_type == 'Polygon'
     assert circle.is_valid
     vertices = [q((x, y)) for x, y in list(circle.coords)[:-1]]
@@ -228,7 +244,7 @@ def test_planar_circle_is_valid_and_exactly_source_enclosing(name: str) -> None:
         for index in range(len(vertices))
     ]
     direction = next((1 if turn > 0 else -1 for turn in turns if turn), 0)
-    assert direction and all(turn * direction > 0 for turn in turns)
+    assert direction and all(turn * direction >= 0 for turn in turns)
     assert all(
         orientation(left, right, point) * direction >= 0
         for left, right in zip(vertices, vertices[1:] + vertices[:1], strict=True)
@@ -240,7 +256,10 @@ def test_planar_circle_is_valid_and_exactly_source_enclosing(name: str) -> None:
 def test_zero_exact_radius_returns_the_source_point(name: str) -> None:
     source = CASES[name][0]
     result = (
-        gm.MultiPoint(CASES[name]).minimum_bounding_circle(unit='planar').to_polygon()
+        gm
+        .MultiPoint(CASES[name])
+        .minimum_bounding_circle(metric='cartesian')
+        .to_geometry()
     )
     assert result.geometry_type == 'Point'
     assert (result.x, result.y) == (float(source[0]), float(source[1]))
@@ -249,9 +268,9 @@ def test_zero_exact_radius_returns_the_source_point(name: str) -> None:
 def assert_circumscribes(circle: gm.Geometry, expected: OracleCircle) -> None:
     assert circle.geometry_type == 'Polygon'
     vertices = [q((x, y)) for x, y in list(circle.coords)[:-1]]
-    assert len(vertices) == 64
+    assert len(vertices) >= 3
     assert all(
-        distance_squared(expected.center, point) > expected.radius_squared
+        distance_squared(expected.center, point) >= expected.radius_squared
         for point in vertices
     )
     assert all(
@@ -262,42 +281,45 @@ def assert_circumscribes(circle: gm.Geometry, expected: OracleCircle) -> None:
     )
 
 
-def test_retained_disk_does_not_reconstruct_its_proof_from_the_rounded_center() -> None:
+def numerical_disk(circle: gm.Circle) -> OracleCircle:
+    """The finite published disk, distinct from the ideal support optimizer."""
+    return OracleCircle(
+        q((circle.center.x, circle.center.y)), Fraction(circle.radius) ** 2, ()
+    )
+
+
+def test_retained_disk_covers_the_source_at_its_published_center() -> None:
     points = CASES['adjacent-at-one']
     expected = exhaustive(points)
     assert expected is not None
     circle = gm.MultiPoint(points).minimum_bounding_circle()
     assert circle.center.x == 1.0
-    assert circle.radius == 2.0**-53
-    # The exact midpoint is halfway between adjacent floats. Its rounded center
-    # and rounded radius do not enclose the right support, but the retained disk does.
-    assert gm.distance(circle.center, gm.Point(*points[1])) > circle.radius
-    assert_circumscribes(circle.to_polygon(), expected)
+    # The exact midpoint rounds to the left point, so the retained numerical
+    # radius must still cover the right point from that published center.
+    assert gm.distance(circle.center, gm.Point(*points[1])) <= circle.radius
+    assert_circumscribes(circle.to_geometry(), numerical_disk(circle))
     assert circle.center.x == 1.0
-    assert circle.radius == 2.0**-53
+    assert circle.radius >= 2.0**-52
 
 
 @pytest.mark.parametrize(
     'name', ['adjacent-at-one', 'adjacent-at-2^60', 'translated-acute']
 )
 def test_planar_circle_inflates_a_disk_below_the_coordinate_spacing(name: str) -> None:
-    # A disk this far below the spacing of its center's coordinates has no
-    # circumscribed ring at its own radius; the realization inflates it until
-    # the rounded ring certifies, which a one-ulp search never reached.
-    expected = exhaustive(CASES[name])
-    assert expected is not None
-    circle = (
-        gm.MultiPoint(CASES[name]).minimum_bounding_circle(unit='planar').to_polygon()
-    )
-    assert_circumscribes(circle, expected)
+    # Publication spacing can require a larger enclosing polygon without
+    # changing the retained numerical disk.
+    source = gm.MultiPoint(CASES[name])
+    circle = source.minimum_bounding_circle(metric='cartesian')
+    realization = circle.to_geometry()
+    assert_circumscribes(realization, numerical_disk(circle))
+    assert gm.covers(realization, source)
 
 
-def test_planar_circle_rejects_a_positive_radius_below_the_minimum_subnormal() -> None:
-    with pytest.raises(OverflowError, match='contained geometry') as caught:
-        gm.MultiPoint(CASES['minsub-adjacent']).minimum_bounding_circle(
-            unit='planar'
-        ).to_polygon()
-    assert caught.value.operation == 'minimum_bounding_circle'
+def test_planar_circle_covers_adjacent_subnormal_sites() -> None:
+    source = gm.MultiPoint(CASES['minsub-adjacent'])
+    circle = source.minimum_bounding_circle(metric='cartesian')
+    assert circle.radius >= math.ulp(0.0)
+    assert gm.covers(circle.to_geometry(), source)
 
 
 def test_planar_circle_emits_a_minimum_subnormal_diameter() -> None:
@@ -305,26 +327,29 @@ def test_planar_circle_emits_a_minimum_subnormal_diameter() -> None:
     expected = exhaustive(points)
     assert expected is not None
     assert_circumscribes(
-        gm.MultiPoint(points).minimum_bounding_circle(unit='planar').to_polygon(),
+        gm.MultiPoint(points).minimum_bounding_circle(metric='cartesian').to_geometry(),
         expected,
     )
 
 
 def test_planar_circle_rejects_overflowed_output_without_changing_radius() -> None:
     points = gm.MultiPoint(CASES['max-diagonal-overflow'])
-    assert math.isinf(points.minimum_bounding_circle(unit='planar').radius)
-    with pytest.raises(OverflowError, match='contained geometry'):
-        points.minimum_bounding_circle(unit='planar').to_polygon()
+    assert math.isinf(points.minimum_bounding_circle(metric='cartesian').radius)
+    with pytest.raises(OverflowError) as failure:
+        points.minimum_bounding_circle(metric='cartesian').to_geometry()
+    assert failure.value.code == 'output_unrepresentable'
 
 
 def test_planar_circle_emits_a_full_range_finite_diameter() -> None:
     points = CASES['max-diameter']
     expected = exhaustive(points)
     assert expected is not None
-    circle = gm.MultiPoint(points).minimum_bounding_circle(unit='planar').to_polygon()
+    circle = (
+        gm.MultiPoint(points).minimum_bounding_circle(metric='cartesian').to_geometry()
+    )
     assert circle.geometry_type == 'Polygon'
     vertices = [q((x, y)) for x, y in list(circle.coords)[:-1]]
-    assert len(vertices) == 64
+    assert len(vertices) >= 4
     assert all(math.isfinite(float(value)) for point in vertices for value in point)
     assert all(
         distance_squared(expected.center, point) > expected.radius_squared
@@ -341,14 +366,14 @@ def test_planar_circle_emits_a_full_range_finite_diameter() -> None:
 def test_planar_radius_array_matches_scalar_and_preserves_missing_rows() -> None:
     points = gm.MultiPoint(CASES['acute'])
     array = gm.GeometryArray([points, None, gm.LineString([])])
-    values = array.minimum_bounding_circle(unit='planar').radius
+    values = array.minimum_bounding_circle(metric='cartesian').radius
     np.testing.assert_array_equal(
         values.view(np.uint64),
         np.array(
             [
-                np.float64(points.minimum_bounding_circle(unit='planar').radius).view(
-                    np.uint64
-                ),
+                np.float64(
+                    points.minimum_bounding_circle(metric='cartesian').radius
+                ).view(np.uint64),
                 np.float64(np.nan).view(np.uint64),
                 np.float64(np.nan).view(np.uint64),
             ],
@@ -368,6 +393,9 @@ def test_planar_radius_matches_every_permutation_of_small_grid_subsets() -> None
             expected_radius = round_sqrt(expected.radius_squared)
             for order in permutations(subset):
                 actual = (
-                    gm.MultiPoint(order).minimum_bounding_circle(unit='planar').radius
+                    gm
+                    .MultiPoint(order)
+                    .minimum_bounding_circle(metric='cartesian')
+                    .radius
                 )
                 assert actual.hex() == expected_radius.hex(), (subset, order)

@@ -1,5 +1,3 @@
-use std::num::NonZeroU32;
-
 use crate::Positive;
 use crate::geometry::constructive::offset::offset_curve_points;
 use crate::geometry::constructive::{

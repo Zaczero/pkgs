@@ -20,7 +20,7 @@ static type.
 from __future__ import annotations
 
 import types
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -44,10 +44,11 @@ if TYPE_CHECKING:
 
 POINT = gm.Point(1, 1)
 LINE = gm.LineString([(0, 0), (1, 1), (2, 0)])
-GEOGRAPHIC_POINT = gm.Point(0, 0, crs=4326)
-GEOGRAPHIC_LINE = gm.LineString([(0, 0), (1, 1), (2, 0)], crs=4326)
-METER_LINE = gm.LineString([(0, 0), (1, 1), (2, 0)], crs=3857)
-METER_POINT = gm.Point(1, 1, crs=3857)
+GEOGRAPHIC_POINT = gm.Point(0, 0, space=gm.Space(crs=4326))
+GEOGRAPHIC_LINE = gm.LineString([(0, 0), (1, 1), (2, 0)], space=gm.Space(crs=4326))
+GEOGRAPHIC_POINTS = gm.GeometryArray([GEOGRAPHIC_POINT, None])
+METER_LINE = gm.LineString([(0, 0), (1, 1), (2, 0)], space=gm.Space(crs=3857))
+METER_POINT = gm.Point(1, 1, space=gm.Space(crs=3857))
 METER_LINES = gm.GeometryArray([METER_LINE])
 GEOGRAPHIC_LINES = gm.GeometryArray([GEOGRAPHIC_LINE])
 MEASURED_LINE = gm.LineString([(0, 0, 0, 0), (1, 1, 0, 10), (2, 0, 0, 20)])
@@ -57,8 +58,8 @@ M_STATION_COLUMN = cast(
 )
 MEASURED_LINES = gm.GeometryArray([MEASURED_LINE])
 NULLABLE_MEASURED_LINES = gm.GeometryArray([MEASURED_LINE, None])
-PROJECTED_LINE = gm.LineString([(0, 0), (1, 1)], crs=3857)
-PROJECTED_POINT = gm.Point(1, 1, crs=3857)
+PROJECTED_LINE = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=3857))
+PROJECTED_POINT = gm.Point(1, 1, space=gm.Space(crs=3857))
 POLY = gm.box(0, 0, 2, 2)
 MULTILINE = gm.MultiLineString([LINE])
 MULTIPOINT = gm.MultiPoint([POINT, gm.Point(2, 2)])
@@ -128,68 +129,106 @@ def _check_epoch_input_families(
     coordinate_rows: np.ndarray[tuple[int], np.dtype[np.float64]],
     features: bool,
 ) -> None:
-    reveal_type(gm.Point(epoch=None))
-    reveal_type(gm.Point(POINT, crs=4326, epoch=float_epoch))
-    reveal_type(gm.Point(1, 2, crs=4326, epoch=float_epoch))
-    reveal_type(gm.Point(1, 2, crs=4326, epoch=decimal_epoch))
-    reveal_type(gm.Point(1, 2, crs=4326, epoch=fraction_epoch))
-    reveal_type(gm.LineString([(0, 0), (1, 1)], crs=4326, epoch=index_epoch))
-    reveal_type(gm.LineString(x=[0, 1], y=[0, 1], crs=4326, epoch=numpy_float_epoch))
+    reveal_type(gm.Point())
+    reveal_type(gm.Point(POINT, space=gm.Space(crs=4326, epoch=float_epoch)))
+    reveal_type(gm.Point(1, 2, space=gm.Space(crs=4326, epoch=float_epoch)))
+    reveal_type(gm.Point(1, 2, space=gm.Space(crs=4326, epoch=decimal_epoch)))
+    reveal_type(gm.Point(1, 2, space=gm.Space(crs=4326, epoch=fraction_epoch)))
     reveal_type(
-        gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 0)], crs=4326, epoch=numpy_float_epoch)
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326, epoch=index_epoch))
+    )
+    reveal_type(
+        gm.LineString(
+            x=[0, 1], y=[0, 1], space=gm.Space(crs=4326, epoch=numpy_float_epoch)
+        )
+    )
+    reveal_type(
+        gm.Polygon(
+            [(0, 0), (1, 0), (1, 1), (0, 0)],
+            space=gm.Space(crs=4326, epoch=numpy_float_epoch),
+        )
     )
     reveal_type(
         gm.Polygon(
             x=[0, 1, 1, 0],
             y=[0, 0, 1, 0],
-            crs=4326,
-            epoch=numpy_array_epoch,
+            space=gm.Space(crs=4326, epoch=numpy_array_epoch),
         )
     )
-    reveal_type(gm.MultiPoint([(0, 0), (1, 1)], crs=4326, epoch=numpy_index_epoch))
-    reveal_type(gm.MultiPoint(x=[0, 1], y=[0, 1], crs=4326, epoch=numpy_array_epoch))
     reveal_type(
-        gm.MultiLineString([[(0, 0), (1, 1)]], crs=4326, epoch=numpy_array_epoch)
+        gm.MultiPoint(
+            [(0, 0), (1, 1)], space=gm.Space(crs=4326, epoch=numpy_index_epoch)
+        )
+    )
+    reveal_type(
+        gm.MultiPoint(
+            x=[0, 1], y=[0, 1], space=gm.Space(crs=4326, epoch=numpy_array_epoch)
+        )
+    )
+    reveal_type(
+        gm.MultiLineString(
+            [[(0, 0), (1, 1)]], space=gm.Space(crs=4326, epoch=numpy_array_epoch)
+        )
     )
     reveal_type(
         gm.MultiPolygon(
             [[[(0, 0), (1, 0), (1, 1), (0, 0)]]],
-            crs=4326,
-            epoch=float_epoch,
+            space=gm.Space(crs=4326, epoch=float_epoch),
         )
     )
-    reveal_type(gm.GeometryCollection([POINT], crs=4326, epoch=index_epoch))
+    reveal_type(
+        gm.GeometryCollection([POINT], space=gm.Space(crs=4326, epoch=index_epoch))
+    )
 
-    reveal_type(gm.GeometryArray([POINT], crs=4326, epoch=numpy_index_epoch))
-    reveal_type(gm.GeometryArray([POINT, None], crs=4326, epoch=numpy_array_epoch))
-    reveal_type(gm.box(0, 0, 1, 1, crs=4326, epoch=float_epoch))
-    reveal_type(gm.box(170, -10, -170, 10, crs=4326, epoch=index_epoch))
-    reveal_type(gm.boxes(0, 0, [1, 2], [1, 2], crs=4326, epoch=index_epoch))
+    reveal_type(
+        gm.GeometryArray([POINT], space=gm.Space(crs=4326, epoch=numpy_index_epoch))
+    )
+    reveal_type(
+        gm.GeometryArray(
+            [POINT, None], space=gm.Space(crs=4326, epoch=numpy_array_epoch)
+        )
+    )
+    reveal_type(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326, epoch=float_epoch)))
+    reveal_type(gm.box(170, -10, -170, 10, space=gm.Space(crs=4326, epoch=index_epoch)))
+    reveal_type(
+        gm.boxes(0, 0, [1, 2], [1, 2], space=gm.Space(crs=4326, epoch=index_epoch))
+    )
     reveal_type(
         gm.boxes(
             [170, -10],
             [-10, -10],
             [-170, 10],
             [10, 10],
-            crs=4326,
-            epoch=numpy_float_epoch,
+            space=gm.Space(crs=4326, epoch=numpy_float_epoch),
         )
     )
-    reveal_type(gm.points([(0, 0), (1, 1)], crs=4326, epoch=numpy_float_epoch))
-    reveal_type(gm.points([0, 1], [0, 1], crs=4326, epoch=index_epoch))
-    reveal_type(gm.line_strings([[(0, 0), (1, 1)]], crs=4326, epoch=numpy_index_epoch))
     reveal_type(
-        gm.polygons([[(0, 0), (1, 0), (1, 1), (0, 0)]], crs=4326, epoch=index_epoch)
+        gm.points([(0, 0), (1, 1)], space=gm.Space(crs=4326, epoch=numpy_float_epoch))
     )
-    reveal_type(gm.multi_points([[(0, 0), (1, 1)]], crs=4326, epoch=float_epoch))
+    reveal_type(gm.points([0, 1], [0, 1], space=gm.Space(crs=4326, epoch=index_epoch)))
     reveal_type(
-        gm.multi_line_strings([[[(0, 0), (1, 1)]]], crs=4326, epoch=numpy_array_epoch)
+        gm.line_strings(
+            [[(0, 0), (1, 1)]], space=gm.Space(crs=4326, epoch=numpy_index_epoch)
+        )
+    )
+    reveal_type(
+        gm.polygons(
+            [[(0, 0), (1, 0), (1, 1), (0, 0)]],
+            space=gm.Space(crs=4326, epoch=index_epoch),
+        )
+    )
+    reveal_type(
+        gm.multi_points([[(0, 0), (1, 1)]], space=gm.Space(crs=4326, epoch=float_epoch))
+    )
+    reveal_type(
+        gm.multi_line_strings(
+            [[[(0, 0), (1, 1)]]], space=gm.Space(crs=4326, epoch=numpy_array_epoch)
+        )
     )
     reveal_type(
         gm.multi_polygons(
             [[[[(0, 0), (1, 0), (1, 1), (0, 0)]]]],
-            crs=4326,
-            epoch=numpy_float_epoch,
+            space=gm.Space(crs=4326, epoch=numpy_float_epoch),
         )
     )
 
@@ -246,12 +285,50 @@ def _check_epoch_input_families(
     reveal_type(gm.from_arrow(arrow_column, crs=4326, epoch=numpy_index_epoch))
     reveal_type(gm.from_polars(polars_column, crs=4326, epoch=index_epoch))
 
-    reveal_type(POINT.with_epoch(numpy_float_epoch))
-    reveal_type(POINT.with_epoch(None))
-    reveal_type(POINT.__replace__(epoch=index_epoch))
-    reveal_type(POINT.to_crs(3857, epoch=numpy_index_epoch))
-    reveal_type(POINTS.with_epoch(numpy_array_epoch))
-    reveal_type(POINTS.to_crs(3857, epoch=float_epoch))
+    reveal_type(POINT.with_space(POINT.space.__replace__(epoch=numpy_float_epoch)))
+    reveal_type(POINT.with_space(POINT.space.__replace__(epoch=None)))
+    reveal_type(POINT.__replace__(space=POINT.space.__replace__(epoch=index_epoch)))
+    reveal_type(
+        POINT.to_space(gm.Space(crs=3857, model='planar', epoch=numpy_index_epoch))
+    )
+    reveal_type(POINTS.with_space(POINTS.space.__replace__(epoch=numpy_array_epoch)))
+    reveal_type(POINTS.to_space(gm.Space(crs=3857, model='planar', epoch=float_epoch)))
+    assert_type(POINT.to_space(gm.Space(crs=3857, model='planar')), gm.Point)
+    assert_type(
+        POINTS.to_space(gm.Space(crs=3857, model='planar')),
+        gm.GeometryArray[gm.Point],
+    )
+    assert_type(
+        NULLABLE_POINTS.to_space(gm.Space(crs=3857, model='planar')),
+        gm.GeometryArray[gm.Point | None],
+    )
+    assert_type(
+        POINT.to_space_vertices(
+            gm.Space(crs=3857, model='planar'),
+            accuracy=numpy_array_epoch,
+        ),
+        gm.Point,
+    )
+    assert_type(
+        POINTS.to_space_vertices(gm.Space(crs=3857, model='planar')),
+        gm.GeometryArray[gm.Point],
+    )
+    assert_type(
+        NULLABLE_POINTS.to_space_vertices(
+            gm.Space(crs=3857, model='planar'),
+            accuracy=numpy_array_epoch,
+        ),
+        gm.GeometryArray[gm.Point | None],
+    )
+    accuracy: np.ndarray[tuple[()], np.dtype[np.float64]] = np.array(1.0)
+    assert_type(
+        POINT.to_space_vertices(gm.Space(crs=3857), accuracy=accuracy),
+        gm.Point,
+    )
+    assert_type(
+        POINTS.to_space_vertices(gm.Space(crs=3857), accuracy=accuracy),
+        gm.GeometryArray[gm.Point],
+    )
     reveal_type(
         gm.CRS(4326).operation(3857, source_epoch=index_epoch, target_epoch=float_epoch)
     )
@@ -475,6 +552,10 @@ def _check_require_row_types(
 ) -> None:
     assert_type(gm.require(nullable_array), gm.GeometryArray[gm.Point | None])
     assert_type(
+        gm.require(nullable_array, space=gm.Space(crs=4326, model='chart')),
+        gm.GeometryArray[gm.Point | None],
+    )
+    assert_type(
         gm.require(nullable_groups),
         gm.GeometryArray[gm.Point | None],
     )
@@ -483,7 +564,10 @@ def _check_require_row_types(
         gm.require(nullable_group_rows.values),
         gm.GeometryArray[gm.Point],
     )
-    assert_type(gm.require(nullable_rows), gm.GeometryArray[gm.Point | None])
+    assert_type(
+        gm.require(nullable_rows, model='spherical', epoch=2020.0),
+        gm.GeometryArray[gm.Point | None],
+    )
     assert_type(
         gm.require(foreign_rows),
         gm.GeometryArray[gm.Geometry | None],
@@ -508,6 +592,34 @@ def _check_geoparquet_binary_stream_types(
     )
     POINTS.to_geoparquet(binary_stream)
     POINTS.to_geoparquet(arrow_file)
+
+
+def _check_complete_space_import_overloads(
+    reader: pa.RecordBatchReader,
+    table: pa.Table,
+    geojson_geometry: sht.GeoJsonGeometry,
+) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    assert_type(
+        gm.from_arrow(table, space=space, crs=None, epoch=None, model=None),
+        gm.Features,
+    )
+    assert_type(
+        gm.from_arrow_batches(
+            reader,
+            space=space,
+            crs=None,
+            epoch=None,
+            model=None,
+        ),
+        Generator[gm.Features, None, None],
+    )
+    assert_type(
+        gm.from_geojson(
+            geojson_geometry, space=gm.Space(crs=4326), crs=None, epoch=None
+        ),
+        gm.Geometry,
+    )
 
 
 def _check_cell_projection_row_types(
@@ -580,6 +692,10 @@ def _check_fixed_output_nullability(
     assert_type(values.polylabel(), gm.GeometryArray[gm.Point | None])
     assert_type(values.minimum_clearance_line(), gm.GeometryArray[gm.LineString | None])
     assert_type(
+        values.minimum_clearance_line(metric='cartesian'),
+        gm.GeometryArray[gm.LineString | None],
+    )
+    assert_type(
         values.boundary(),
         gm.GeometryArray[
             gm.MultiPoint
@@ -599,7 +715,10 @@ def _check_fixed_output_nullability(
     )
     assert_type(
         gm.intersection(
-            values, gm.box(0.0, 0.0, 1.0, 1.0, crs=values.crs, epoch=values.epoch)
+            values,
+            gm.box(
+                0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=values.crs, epoch=values.epoch)
+            ),
         ),
         gm.GeometryArray[gm.Geometry | None],
     )
@@ -626,11 +745,11 @@ def _check_fixed_output_nullability(
     assert_type(values.make_valid(), gm.GeometryArray[gm.Geometry | None])
     assert_type(values.line_interpolate(distances), gm.GeometryArray[gm.Point | None])
     assert_type(
-        values.maximum_inscribed_circle(tolerance=distances).to_polygon(),
+        values.maximum_inscribed_circle(tolerance=1.0).to_geometry(),
         gm.GeometryArray[gm.Point | gm.Polygon | None],
     )
     assert_type(
-        values.minimum_bounding_circle().to_polygon(),
+        values.minimum_bounding_circle().to_geometry(),
         gm.GeometryArray[gm.Point | gm.Polygon | None],
     )
     assert_type(
@@ -639,16 +758,26 @@ def _check_fixed_output_nullability(
     )
     assert_type(values.point_on_surface(), gm.GeometryArray[gm.Point | None])
     assert_type(values.extremes(), gm.Extremes[gm.GeometryArray[gm.Point | None]])
-    assert_type(values.split_antimeridian(), gm.GeometryArray[gm.Geometry | None])
+    assert_type(
+        values.to_space(gm.Space(crs=4326, model='planar')),
+        gm.GeometryArray[gm.Geometry | None],
+    )
     assert_type(
         values.offset_curve(distances),
         gm.GeometryArray[
-            gm.LineString | gm.MultiLineString | gm.GeometryCollection | None
+            gm.Point
+            | gm.LineString
+            | gm.MultiPoint
+            | gm.MultiLineString
+            | gm.GeometryCollection
+            | None
         ],
     )
     assert_type(
         values.envelope(),
-        gm.GeometryArray[gm.Point | gm.LineString | gm.Polygon | None],
+        gm.GeometryArray[
+            gm.Point | gm.LineString | gm.Polygon | gm.MultiPolygon | None
+        ],
     )
     assert_type(values.centroid(), gm.GeometryArray[gm.Point | None])
     assert_type(values.snap_to_grid(1.0), gm.GeometryArray[gm.Geometry | None])
@@ -715,24 +844,37 @@ def _check_kind_narrowing(
     assert_type(line.snap_to_grid(1.0, repair=True), gm.LineString | gm.MultiLineString)
     assert_type(polygon.snap_to_grid(1.0, repair=True), gm.Polygon | gm.MultiPolygon)
     assert_type(geometry.snap_to_grid(1.0, repair=True), gm.Geometry)
-    assert_type(multipolygon.split_antimeridian(), gm.MultiPolygon)
-    assert_type(line.split_antimeridian(), gm.LineString | gm.MultiLineString)
-    assert_type(polygon.split_antimeridian(), gm.Polygon | gm.MultiPolygon)
-    assert_type(line.offset_curve(1.0), gm.LineString)
+    assert_type(multipolygon.to_space(gm.Space(crs=4326, model='planar')), gm.Geometry)
+    assert_type(line.to_space(gm.Space(crs=4326, model='planar')), gm.Geometry)
+    assert_type(polygon.to_space(gm.Space(crs=4326, model='planar')), gm.Geometry)
+    assert_type(
+        line.offset_curve(1.0),
+        gm.Point
+        | gm.LineString
+        | gm.MultiPoint
+        | gm.MultiLineString
+        | gm.GeometryCollection,
+    )
+    assert_type(line.offset_curve(1.0, mode='raw'), gm.Point | gm.LineString)
     assert_type(collection.offset_curve(1.0), gm.GeometryCollection)
     assert_type(
         geometry.offset_curve(1.0),
-        gm.LineString | gm.MultiLineString | gm.GeometryCollection,
+        gm.Point
+        | gm.LineString
+        | gm.MultiPoint
+        | gm.MultiLineString
+        | gm.GeometryCollection,
     )
     assert_type(line.line_merge(), gm.LineString)
     assert_type(multiline.line_merge(), gm.LineString | gm.MultiLineString)
     assert_type(
-        gm.intersection(point, gm.box(0, 0, 1, 1, crs=point.crs, epoch=point.epoch)),
+        gm.intersection(point, gm.box(0, 0, 1, 1, space=point.space)),
         gm.Point,
     )
     assert_type(
         gm.intersection(
-            multipoint, gm.box(0, 0, 1, 1, crs=multipoint.crs, epoch=multipoint.epoch)
+            multipoint,
+            gm.box(0, 0, 1, 1, space=multipoint.space),
         ),
         gm.MultiPoint | gm.Point,
     )
@@ -802,15 +944,38 @@ def _check_kind_narrowing(
         nullable_lines.snap_to_grid(1.0, repair=True),
         gm.GeometryArray[gm.LineString | gm.MultiLineString | None],
     )
-    assert_type(points.split_antimeridian(), gm.GeometryArray[gm.Point])
     assert_type(
-        nullable_polygons.split_antimeridian(),
-        gm.GeometryArray[gm.Polygon | gm.MultiPolygon | None],
+        points.to_space(gm.Space(crs=4326, model='planar')),
+        gm.GeometryArray[gm.Point],
     )
-    assert_type(lines.offset_curve(1.0), gm.GeometryArray[gm.LineString])
+    assert_type(
+        nullable_polygons.to_space(gm.Space(crs=4326, model='planar')),
+        gm.GeometryArray[gm.Geometry | None],
+    )
+    assert_type(
+        lines.offset_curve(1.0),
+        gm.GeometryArray[
+            gm.Point
+            | gm.LineString
+            | gm.MultiPoint
+            | gm.MultiLineString
+            | gm.GeometryCollection
+        ],
+    )
+    assert_type(
+        lines.offset_curve(1.0, mode='raw'),
+        gm.GeometryArray[gm.Point | gm.LineString],
+    )
+    assert_type(
+        nullable_lines.offset_curve(1.0, mode='raw'),
+        gm.GeometryArray[gm.Point | gm.LineString | None],
+    )
     assert_type(nullable_lines.line_merge(), gm.GeometryArray[gm.LineString | None])
     assert_type(
-        gm.intersection(points, gm.box(0, 0, 1, 1, crs=points.crs, epoch=points.epoch)),
+        gm.intersection(
+            points,
+            gm.box(0, 0, 1, 1, space=gm.Space(crs=points.crs, epoch=points.epoch)),
+        ),
         gm.GeometryArray[gm.Point],
     )
     assert_type(polygons.unique_points(), gm.GeometryArray[gm.MultiPoint])
@@ -838,6 +1003,20 @@ def _check_overlay_narrowing(
     collection: gm.GeometryCollection,
     other: object,
 ) -> None:
+    assert_type(gm.intersection(point, polygon, grid_size=1), gm.Point)
+    assert_type(
+        gm.intersection(polygon, nullable_points, grid_size=(2, 3), origin=(0, 0)),
+        gm.GeometryArray[gm.Point | None],
+    )
+    assert_type(gm.union_all(nullable_points, grid_size=1), gm.Point | gm.MultiPoint)
+    assert_type(
+        points.dissolve(['district'], grid_size=1),
+        tuple[gm.GeometryArray[gm.Geometry], list[str]],
+    )
+    assert_type(
+        nullable_points.dissolve([[1]], grid_size=1),
+        tuple[gm.GeometryArray[gm.Geometry], list[list[int]]],
+    )
     assert_type(gm.intersection(point, polygon), gm.Point)
     assert_type(gm.intersection(polygon, point), gm.Point)
     assert_type(gm.intersection(multipoint, polygon), gm.MultiPoint | gm.Point)
@@ -1035,7 +1214,7 @@ class _GeoInterfaceObject:
 
 
 assert_type(LINE.simplify(0.1), gm.LineString)
-assert_type(LINE.simplify(1.0, unit='planar'), gm.LineString)
+assert_type(LINE.simplify(1.0, metric='cartesian'), gm.LineString)
 assert_type(POINT.reverse(), gm.Point)
 assert_type(LINE.line_merge(directed=True), gm.LineString)
 assert_type(LINE.segments(), gm.GeometryArray[gm.LineString])
@@ -1163,7 +1342,17 @@ assert_type(
 buffered = POINTS.buffer(1.0)[0]
 assert buffered is not None
 assert_type(buffered.area, float)
-assert_type(gm.require(POINTS.with_crs(4326), crs=4326), gm.GeometryArray[gm.Point])
+assert_type(
+    gm.require(
+        POINTS.with_space(
+            POINTS.space.__replace__(
+                crs=4326,
+            )
+        ),
+        crs=4326,
+    ),
+    gm.GeometryArray[gm.Point],
+)
 assert_type(gm.require(POINTS), gm.GeometryArray[gm.Point])
 assert_type(gm.require(POINT), gm.Point)
 assert_type(gm.require([POINT, None]), gm.GeometryArray[gm.Point | None])
@@ -1176,7 +1365,7 @@ assert_type(POINTS.minimum_bounding_circle().is_empty, npt.NDArray[np.bool_])
 assert_type(POLY.minimum_bounding_circle(), gm.Circle)
 assert_type(POLY.maximum_inscribed_circle(), gm.Circle)
 assert_type(POLY.minimum_bounding_circle().center, gm.Point)
-assert_type(POLY.minimum_bounding_circle().to_polygon(), gm.Polygon | gm.Point)
+assert_type(POLY.minimum_bounding_circle().to_geometry(), gm.Polygon | gm.Point)
 assert_type(POINTS.minimum_bounding_circle(), gm.CircleArray[gm.Circle])
 assert_type(POINTS.minimum_bounding_circle().center, gm.GeometryArray[gm.Point])
 assert_type(POINTS.minimum_bounding_circle()[0], gm.Circle)
@@ -1194,11 +1383,11 @@ assert_type(
 assert_type(next(iter(POINTS.minimum_bounding_circle())), gm.Circle)
 assert_type(next(reversed(NULLABLE_POINTS.minimum_bounding_circle())), gm.Circle | None)
 assert_type(
-    POINTS.minimum_bounding_circle().to_polygon(),
+    POINTS.minimum_bounding_circle().to_geometry(),
     gm.GeometryArray[gm.Polygon | gm.Point],
 )
 assert_type(
-    NULLABLE_POINTS.minimum_bounding_circle().to_polygon(),
+    NULLABLE_POINTS.minimum_bounding_circle().to_geometry(),
     gm.GeometryArray[gm.Polygon | gm.Point | None],
 )
 assert_type(POLYS.maximum_inscribed_circle(), gm.CircleArray[gm.Circle])
@@ -1224,6 +1413,8 @@ assert_type(
     npt.NDArray[np.float64],
 )
 assert_type(POLY.minimum_clearance_line(), gm.LineString)
+assert_type(POLY.minimum_clearance(metric='cartesian'), float)
+assert_type(POLY.minimum_clearance_line(metric='cartesian'), gm.LineString)
 assert_type(POLY.snap_to_grid(0.5), gm.Polygon)
 assert_type(POLY.snap_to_grid(grid_size=0.5), gm.Polygon)
 assert_type(POLY.snap_to_grid(0.5, repair=True), gm.Polygon | gm.MultiPolygon)
@@ -1347,6 +1538,26 @@ if TYPE_CHECKING:
     reveal_type(gm.from_polyline(['_seK_ibE']))
     reveal_type(gm.from_polyline(['_seK_ibE', None]))
     reveal_type(gm.from_polyline(pandas_series))
+    polyline_space = gm.Space(crs=4326, model='chart')
+    assert_type(
+        gm.from_polyline(
+            '_seK_ibE', space=polyline_space, crs=None, epoch=None, model=None
+        ),
+        gm.Point | gm.LineString,
+    )
+    planar_geojson_point: sht.GeoJsonGeometry = {
+        'type': 'Point',
+        'coordinates': [1.0, 2.0],
+    }
+    assert_type(
+        gm.from_geojson(
+            planar_geojson_point,
+            space=gm.Space(crs=4326),
+            crs=None,
+            epoch=None,
+        ),
+        gm.Geometry,
+    )
     polars_text_column: pl.Series = pl.Series('wkt', ['POINT (1 2)', None])
     arrow_binary_column: pa.Array = pa.array([wkb_scalar_bytes, None])
     arrow_text_column: pa.ChunkedArray = pa.chunked_array([
@@ -1470,6 +1681,16 @@ if TYPE_CHECKING:
     polars_series = POINTS.to_polars()
     assert_type(polars_series, pl.Series)
     assert_type(gm.from_polars(polars_series), gm.GeometryArray[gm.Geometry | None])
+    assert_type(POINTS.to_polars(srids={4326: 'EPSG:4326'}), pl.Series)
+    assert_type(
+        gm.from_polars(polars_series, srids={4326: 'EPSG:4326'}),
+        gm.GeometryArray[gm.Geometry | None],
+    )
+    spherical_space = gm.Space(crs=4326, model='spherical')
+    assert_type(
+        gm.from_polars(polars_series, space=spherical_space),
+        gm.GeometryArray[gm.Geometry | None],
+    )
 
     geopandas_series = POINTS.to_geopandas()
     assert_type(geopandas_series, gpd.GeoSeries)
@@ -1495,8 +1716,18 @@ if TYPE_CHECKING:
         nullable_points.with_coordinates(z=None),
         gm.GeometryArray[gm.Point | None],
     )
-    assert_type(POINT.with_crs(4326), gm.Point)
-    assert_type(POINTS.with_epoch(2020.0), gm.GeometryArray[gm.Point])
+    assert_type(
+        POINT.with_space(
+            POINT.space.__replace__(
+                crs=4326,
+            )
+        ),
+        gm.Point,
+    )
+    assert_type(
+        POINTS.with_space(POINTS.space.__replace__(epoch=2020.0)),
+        gm.GeometryArray[gm.Point],
+    )
     assert_type(POINTS[np.int64(0)], gm.Point)
     assert_type(gm.contains(POLY, x=np.float32(1.0), y=np.int64(1)), bool)
     assert_type(
@@ -1739,11 +1970,15 @@ if TYPE_CHECKING:
     )
     assert_type(
         POINTS.voronoi(),
-        gm.ListArray[gm.GeometryArray[gm.Polygon]],
+        gm.ListArray[gm.GeometryArray[gm.Polygon | gm.MultiPolygon]],
+    )
+    assert_type(
+        POINTS.voronoi(tolerance=0.5),
+        gm.ListArray[gm.GeometryArray[gm.Polygon | gm.MultiPolygon]],
     )
     assert_type(
         NULLABLE_POINTS.voronoi(),
-        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon | gm.MultiPolygon] | None],
     )
     assert_type(
         POINTS.voronoi(output='edges'),
@@ -1751,6 +1986,10 @@ if TYPE_CHECKING:
     )
     assert_type(
         NULLABLE_POINTS.voronoi(output='edges'),
+        gm.ListArray[gm.GeometryArray[gm.LineString] | None],
+    )
+    assert_type(
+        NULLABLE_POINTS.voronoi(output='edges', tolerance=None),
         gm.ListArray[gm.GeometryArray[gm.LineString] | None],
     )
     assert_type(
@@ -1807,6 +2046,7 @@ if TYPE_CHECKING:
     assert_type(LINE.segmentize(None, fraction=0.5), gm.LineString)
     assert_type(LINE.segmentize(1.0, path='geodesic'), gm.LineString)
     assert_type(LINE.segmentize(1.0, path='rhumb', unit=None), gm.LineString)
+    assert_type(LINE.segmentize(1.0, path='rhumb', unit='meters'), gm.LineString)
     assert_type(LINE.segmentize(fraction=0.5, path='geodesic'), gm.LineString)
     assert_type(LINES.segmentize(1.0, path='rhumb'), gm.GeometryArray[gm.LineString])
     assert_type(
@@ -1832,11 +2072,11 @@ if TYPE_CHECKING:
         gm.Point,
     )
     assert_type(
-        gm.box(170.0, -10.0, -170.0, 10.0, crs=4326),
+        gm.box(170.0, -10.0, -170.0, 10.0, space=gm.Space(crs=4326)),
         gm.Polygon | gm.MultiPolygon,
     )
     assert_type(
-        gm.boxes([170.0], [-10.0], [-170.0], [10.0], crs=4326),
+        gm.boxes([170.0], [-10.0], [-170.0], [10.0], space=gm.Space(crs=4326)),
         gm.GeometryArray[gm.Polygon | gm.MultiPolygon],
     )
     arrow_array: sht.SupportsArrowArray = _ArrowArray()
@@ -1847,14 +2087,59 @@ if TYPE_CHECKING:
     assert_type(
         gm.from_arrow(arrow_stream), gm.GeometryArray[gm.Geometry | None] | gm.Features
     )
+    assert_type(
+        gm.from_arrow(arrow_stream, interior='smaller'),
+        gm.GeometryArray[gm.Geometry | None] | gm.Features,
+    )
+    native_stream_as_object: object = _ArrowStream()
+    assert_type(
+        gm.from_arrow(native_stream_as_object, interior='left'),
+        gm.GeometryArray[gm.Geometry | None] | gm.Features,
+    )
+    geographic_end = gm.Point(1.0, 0.0, space=GEOGRAPHIC_POINT.space)
     assert_type(gm.bearing(POINT, gm.Point(2, 2), path='rhumb'), float)
+    assert_type(gm.bearing(POINT, gm.Point(2, 2), metric='cartesian'), float)
+    assert_type(
+        gm.bearing(
+            GEOGRAPHIC_POINT,
+            geographic_end,
+            path='rhumb',
+            metric=gm.Sphere(),
+        ),
+        float,
+    )
     assert_type(
         gm.bearing(POINTS, POINT, path=navigation_path), npt.NDArray[np.float64]
     )
     assert_type(POINT.destination(90.0, 1_000.0, path='rhumb', unit=None), gm.Point)
+    assert_type(POINT.destination(90.0, 1_000.0, metric='cartesian'), gm.Point)
+    assert_type(
+        GEOGRAPHIC_POINT.destination(
+            90.0,
+            1_000.0,
+            path='rhumb',
+            unit='meters',
+            metric=gm.Sphere(),
+        ),
+        gm.Point,
+    )
     assert_type(
         POINTS.destination(90.0, 1_000.0, path=navigation_path),
         gm.GeometryArray[gm.Point],
+    )
+    assert_type(
+        POINTS.destination(90.0, 1_000.0, metric='cartesian'),
+        gm.GeometryArray[gm.Point],
+    )
+    assert_type(
+        GEOGRAPHIC_POINTS.destination(
+            90.0,
+            1_000.0,
+            path='rhumb',
+            unit='meters',
+            metric=gm.Sphere(),
+        ),
+        gm.GeometryArray[gm.Point | None],
     )
     assert_type(POINT.destination([90.0], 1_000.0), gm.GeometryArray[gm.Point])
     assert_type(POINT.destination(90.0, [1_000.0]), gm.GeometryArray[gm.Point])
@@ -1872,8 +2157,28 @@ if TYPE_CHECKING:
     assert_type(POINT.destination(scalar_float32, 1_000.0), gm.Point)
     assert_type(POINT.destination(scalar_int, 1_000.0), gm.Point)
     assert_type(gm.distance(POINT, POINT, path='rhumb'), float)
+    assert_type(
+        gm.distance(
+            GEOGRAPHIC_POINT,
+            geographic_end,
+            path='rhumb',
+            unit='meters',
+        ),
+        float,
+    )
     reveal_type(gm.distance(POINT, POINT, path='geodesic'))
     assert_type(gm.distance(POINTS, POINT, path='rhumb'), npt.NDArray[np.float64])
+    assert_type(gm.distance(POINT, POINT, metric=gm.Sphere(1.0)), float)
+    assert_type(
+        gm.distance(POINTS, POINT, metric=gm.Sphere(1.0)),
+        npt.NDArray[np.float64],
+    )
+    assert_type(gm.distance(POINT, POINT, path='rhumb', metric=gm.Sphere(1.0)), float)
+    assert_type(gm.dwithin(POINT, POINT, 1.0, metric=gm.Sphere(1.0)), bool)
+    assert_type(
+        gm.dwithin(POINTS, POINT, 1.0, metric=gm.Sphere(1.0)),
+        npt.NDArray[np.bool_],
+    )
     assert_type(
         gm.point_between(
             POINT,
@@ -1882,6 +2187,28 @@ if TYPE_CHECKING:
             normalized=True,
             path='rhumb',
             unit=None,
+        ),
+        gm.Point,
+    )
+    assert_type(
+        gm.point_between(
+            POINT,
+            gm.Point(2, 2),
+            0.5,
+            normalized=True,
+            metric='cartesian',
+        ),
+        gm.Point,
+    )
+    assert_type(
+        gm.point_between(
+            GEOGRAPHIC_POINT,
+            geographic_end,
+            0.5,
+            normalized=True,
+            path='rhumb',
+            unit='meters',
+            metric=gm.Sphere(),
         ),
         gm.Point,
     )
@@ -2112,6 +2439,15 @@ assert_type(
     gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
 )
 assert_type(
+    INDEX.query(
+        POINTS,
+        predicate='dwithin',
+        distance=1.0,
+        metric=gm.Sphere(radius=1_000_000),
+    ),
+    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+)
+assert_type(
     INDEX.candidates(POINTS),
     gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
@@ -2120,12 +2456,20 @@ assert_type(
     gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
 )
 assert_type(
+    INDEX.candidates(POINTS, distance=1.0, metric='cartesian'),
+    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+)
+assert_type(
     INDEX.nearest(POINTS),
     gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.nearest(NULLABLE_POINTS),
     gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+)
+assert_type(
+    INDEX.nearest(POINTS, metric=gm.Sphere()),
+    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.nearest(POINTS, return_distance=True),
@@ -2464,7 +2808,7 @@ assert_type(
 assert_type(LINE.line_interpolate(0.5), gm.Point)
 assert_type(LINE.line_interpolate(at=0.5), gm.Point)
 assert_type(
-    LINE.line_interpolate(0.5, normalized=True, unit='planar'),
+    LINE.line_interpolate(0.5, normalized=True, metric='cartesian'),
     gm.Point,
 )
 assert_type(LINES.line_interpolate(at=0.5), gm.GeometryArray[gm.Point])
@@ -2537,7 +2881,7 @@ assert_type(
 assert_type(MEASURED_LINE.line_locate(POINT), float)
 assert_type(LINE.line_substring(0.25, 0.75), gm.LineString | gm.Point)
 assert_type(
-    LINE.line_substring(0.25, 0.75, normalized=True, unit='planar'),
+    LINE.line_substring(0.25, 0.75, normalized=True, metric='cartesian'),
     gm.LineString | gm.Point,
 )
 assert_type(MEASURED_LINE.line_substring(5.0, 10.0), gm.LineString | gm.Point)
@@ -2545,24 +2889,32 @@ assert_type(LINES.line_interpolate(0.5), gm.GeometryArray[gm.Point])
 assert_type(LINES.line_interpolate(count=3), gm.ListArray[gm.GeometryArray[gm.Point]])
 assert_type(LINES.line_interpolate(count=[3]), gm.ListArray[gm.GeometryArray[gm.Point]])
 assert_type(
-    LINES.line_interpolate(count=[3], unit='planar'),
+    LINES.line_interpolate(count=[3], metric='cartesian'),
     gm.ListArray[gm.GeometryArray[gm.Point]],
 )
 assert_type(POINT.sample_points(3, seed=7), gm.GeometryArray[gm.Point])
 assert_type(POINT.sample_points(3), gm.GeometryArray[gm.Point])
 assert_type(
-    POINT.sample_points(3, seed=np.random.default_rng(7), unit='planar'),
+    POINT.sample_points(3, seed=np.random.default_rng(7), metric='cartesian'),
+    gm.GeometryArray[gm.Point],
+)
+assert_type(
+    POINT.sample_points(3, seed=7, metric=gm.Sphere(radius=1_000_000)),
     gm.GeometryArray[gm.Point],
 )
 assert_type(
     POINTS.sample_points([2, 3], seed=[11, 12]),
     gm.ListArray[gm.GeometryArray[gm.Point]],
 )
+assert_type(
+    POINTS.sample_points([2, 3], seed=[11, 12], metric='cartesian'),
+    gm.Groups[gm.GeometryArray[gm.Point]],
+)
 assert_type(GEOGRAPHIC_LINES.line_locate(GEOGRAPHIC_POINT), npt.NDArray[np.float64])
 assert_type(LINES.line_locate(POINT), npt.NDArray[np.float64])
 assert_type(LINES2.line_locate(point=NULLABLE_POINTS), npt.NDArray[np.float64])
 assert_type(
-    GEOGRAPHIC_LINES.line_locate(GEOGRAPHIC_POINT, normalized=True, unit='planar'),
+    GEOGRAPHIC_LINES.line_locate(GEOGRAPHIC_POINT, normalized=True, metric='cartesian'),
     npt.NDArray[np.float64],
 )
 assert_type(
@@ -2574,7 +2926,7 @@ assert_type(
 assert_type(gm.GeometryArray([LINE]).validate(), list[gm.ValidationReport])
 assert_type(NULLABLE_LINES.validate(), list[gm.ValidationReport | None])
 assert_type(
-    LINES.line_locate(POINT, normalized=NORMALIZED, unit='planar'),
+    LINES.line_locate(POINT, normalized=NORMALIZED, metric='cartesian'),
     npt.NDArray[np.float64],
 )
 assert_type(
@@ -2828,12 +3180,12 @@ assert_type(gm.symmetric_difference_all(NULLABLE_POINTS), gm.Point | gm.MultiPoi
 assert_type(gm.Features([POLY]).to_geojson(), str)
 assert_type(gm.Feature(POLY).to_geojson(), str)
 assert_type(gm.Features([POLY]).__geo_interface__, sht.GeoJsonFeatureCollection)
-assert_type(POINT.voronoi(), gm.GeometryArray[gm.Polygon])
+assert_type(POINT.voronoi(), gm.GeometryArray[gm.Polygon | gm.MultiPolygon])
 assert_type(
     POINT.voronoi(output='edges'),
     gm.GeometryArray[gm.LineString],
 )
-assert_type(POINTS.voronoi(), gm.ListArray[gm.GeometryArray[gm.Polygon]])
+assert_type(POINTS.voronoi(), gm.ListArray[gm.GeometryArray[gm.Polygon | gm.MultiPolygon]])
 assert_type(
     POINTS.voronoi(output='edges'),
     gm.ListArray[gm.GeometryArray[gm.LineString]],
@@ -2916,13 +3268,13 @@ assert_type(gm.distance(POINTS, POLY), npt.NDArray[np.float64])
 assert_type(gm.area(POLY), float)
 assert_type(gm.area(POINTS), npt.NDArray[np.float64])
 assert_type(gm.area([POLY]), npt.NDArray[np.float64])
-assert_type(gm.area(POLY, unit='planar'), float)
-assert_type(gm.area(POINTS, unit='planar'), npt.NDArray[np.float64])
+assert_type(gm.area(POLY, metric='cartesian'), float)
+assert_type(gm.area(POINTS, metric='cartesian'), npt.NDArray[np.float64])
 assert_type(gm.length(LINE), float)
 assert_type(gm.length(POINTS), npt.NDArray[np.float64])
 assert_type(gm.length([LINE]), npt.NDArray[np.float64])
-assert_type(gm.length(LINE, unit='planar'), float)
-assert_type(gm.length(POINTS, unit='planar'), npt.NDArray[np.float64])
+assert_type(gm.length(LINE, metric='cartesian'), float)
+assert_type(gm.length(POINTS, metric='cartesian'), npt.NDArray[np.float64])
 assert_type(gm.from_wkt('POINT (0 0)'), gm.Geometry)
 assert_type(gm.from_wkt(['POINT (0 0)']), gm.GeometryArray[gm.Geometry])
 _WKB = POINT.to_wkb()
@@ -3013,11 +3365,12 @@ if TYPE_CHECKING:
     def _check_voronoi_output_union(output: sht.VoronoiOutput) -> None:
         assert_type(
             POINT.voronoi(output=output),
-            gm.GeometryArray[gm.Polygon] | gm.GeometryArray[gm.LineString],
+            gm.GeometryArray[gm.Polygon | gm.MultiPolygon]
+            | gm.GeometryArray[gm.LineString],
         )
         assert_type(
             POINTS.voronoi(output=output),
-            gm.ListArray[gm.GeometryArray[gm.Polygon]]
+            gm.ListArray[gm.GeometryArray[gm.Polygon | gm.MultiPolygon]]
             | gm.ListArray[gm.GeometryArray[gm.LineString]],
         )
         reveal_type(POINT.voronoi(output=output))

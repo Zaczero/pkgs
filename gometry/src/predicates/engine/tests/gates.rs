@@ -306,7 +306,7 @@ fn geographic_crossing_rows_fail_open_the_bounds_gate() {
         [(0, Some(ShapeRow::Shape(&crossing)))].into_iter(),
         true,
         None,
-        TopologyDomain::Geographic(degrees()),
+        |_| Ok(TopologyDomain::Chart(degrees())),
         &cache,
     )
     .expect("fixture admits");
@@ -318,7 +318,7 @@ fn geographic_crossing_rows_fail_open_the_bounds_gate() {
         [(0, Some(ShapeRow::Shape(&crossing)))].into_iter(),
         false,
         None,
-        TopologyDomain::Geographic(degrees()),
+        |_| Ok(TopologyDomain::Chart(degrees())),
         &cache,
     )
     .expect("fixture admits");
@@ -343,7 +343,13 @@ fn prepared_intersects_rectangle_queries_respect_holes() {
         .unwrap(),
     )
     .unwrap();
-    let scalar = PreparedPlan::new(Shape::Polygon(Polygon::new(outer.shell, vec![hole])));
+    let scalar = PreparedPlan::new(Shape::Polygon(Polygon::new(
+        outer
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .clone(),
+        vec![hole],
+    )));
     let cache = crate::geometry::FrameDependentCaches::default();
     let inside_hole = rectangle(4.0, 4.0, 6.0, 6.0);
     let inside_shell = rectangle(1.0, 1.0, 2.0, 2.0);
@@ -357,7 +363,7 @@ fn prepared_intersects_rectangle_queries_respect_holes() {
         .into_iter(),
         true,
         None,
-        TopologyDomain::Geographic(degrees()),
+        |_| Ok(TopologyDomain::Chart(degrees())),
         &cache,
     )
     .expect("rectangle queries admit");
@@ -369,6 +375,10 @@ fn prepared_intersects_rectangle_queries_respect_holes() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn geographic_crossing_packed_rows_fail_open_the_bounds_gate() {
+    use crate::geometry::storage::areal::PolygonRegionRow;
+    use crate::geometry::storage::areal::RingSides;
+    use crate::geometry::types::SurfaceSide;
+
     let query = PreparedPlan::new(rectangle(172.0, 42.0, 178.0, 48.0));
     let coords = CoordSeq::try_from_points(&[
         Point::new_raw_xy(170.0, 40.0),
@@ -386,6 +396,11 @@ fn geographic_crossing_packed_rows_fail_open_the_bounds_gate() {
         &coords,
         &ring_offsets,
         0..1,
+        PolygonRegionRow::Surface(
+            RingSides::Stored(&[
+                SurfaceSide::Left,
+            ]),
+        ),
     ));
     let cache = crate::geometry::FrameDependentCaches::default();
     let actual = scalar_vs_shapes(
@@ -394,7 +409,7 @@ fn geographic_crossing_packed_rows_fail_open_the_bounds_gate() {
         [(0, Some(row))].into_iter(),
         true,
         None,
-        TopologyDomain::Geographic(degrees()),
+        |_| Ok(TopologyDomain::Chart(degrees())),
         &cache,
     )
     .expect("fixture admits");
@@ -413,7 +428,7 @@ fn geographic_invalid_latitude_is_not_a_bounds_false() {
         [(0, Some(ShapeRow::Shape(&invalid)))].into_iter(),
         true,
         None,
-        TopologyDomain::Geographic(degrees()),
+        |_| Ok(TopologyDomain::Chart(degrees())),
         &cache,
     )
     .unwrap_err();

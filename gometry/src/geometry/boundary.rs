@@ -6,6 +6,7 @@ use crate::geographic::GeographicInputs;
 use crate::geometry::ordinates::SourceArcContext;
 use crate::geometry::overlay::{ExactSourceInventory, overlay_view_error};
 use crate::geometry::publication::{GeometryOutput, geographic_drawing_pending_row};
+use crate::geometry::space::Space;
 use crate::geometry::topology::overlay::{
     exact_geographic_boundary, exact_geographic_boundary_pending_row,
 };
@@ -55,15 +56,24 @@ pub(crate) fn boundary_with_metric<M: crate::geometry::ChartMetric>(
                 ))
             }
         },
+        other @ (Shape::Extended(_) | Shape::Empty(crate::geometry::extended_kind!(), _)) => {
+            Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "boundary",
+                GeometryKind::of(other),
+            ))
+        },
     }
 }
 
 pub(crate) fn boundary_array_with_metric<M: crate::geometry::ChartMetric>(
     data: &PreparedPlan,
     context: &SourceArcContext<'_, '_, M>,
-    output_frame: &crate::Frame,
+    output_frame: &Space,
     logical_row: usize,
 ) -> Result<GeometryOutput> {
+    if matches!(context.domain(), TopologyDomain::Spherical(_)) {
+        return boundary_with_metric(data, context).map(GeometryOutput::Shape);
+    }
     if !context.domain().is_geographic() {
         return boundary_with_metric(data, context).map(GeometryOutput::Shape);
     }
@@ -93,7 +103,10 @@ fn polygonal_boundary<M: crate::geometry::ChartMetric>(
     data: &PreparedPlan,
     context: &SourceArcContext<'_, '_, M>,
 ) -> Result<Shape> {
-    if let Some(topology) = boundary_topology(data.shape(), context, crate::Frame::None)? {
+    if matches!(context.domain(), TopologyDomain::Spherical(_)) {
+        return crate::geometry::spherical_boundary(data.shape(), context);
+    }
+    if let Some(topology) = boundary_topology(data.shape(), context, Space::default())? {
         return exact_geographic_boundary(&topology, data.shape().axes(), context.metric_access());
     }
     literal_or_partition_boundary(data, context)
@@ -102,9 +115,9 @@ fn polygonal_boundary<M: crate::geometry::ChartMetric>(
 fn boundary_topology<M: crate::geometry::ChartMetric>(
     shape: &Shape,
     context: &SourceArcContext<'_, '_, M>,
-    output_frame: crate::Frame,
+    output_frame: Space,
 ) -> Result<Option<crate::geometry::ExactGeographicTopology>> {
-    let TopologyDomain::Geographic(frame) = context.domain() else {
+    let TopologyDomain::Chart(frame) = context.domain() else {
         return Ok(None);
     };
     let inputs = GeographicInputs::try_from_shapes(frame, std::iter::once(shape))
@@ -140,10 +153,10 @@ fn exact_partition_boundary<M: crate::geometry::ChartMetric>(
         .expect("the boundary owner receives polygonal input");
     let mut budget = ExpansionBudget::new("boundary", "exact partition");
     let mut partition = inventory.partition(&mut budget)?;
-    if let TopologyDomain::Geographic(frame) = context.domain() {
+    if let TopologyDomain::Chart(frame) = context.domain() {
         partition.set_geographic_frame(frame);
     }
-    inventory.occupied_boundary_shape(&partition, shape.axes(), context)
+    inventory.occupied_boundary_shape(&partition, shape.axes(), context, &mut budget)
 }
 
 fn literal_polygon_boundary(shape: &Shape) -> Shape {
@@ -164,7 +177,8 @@ fn literal_polygon_boundary(shape: &Shape) -> Shape {
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
         | Shape::GeometryCollection(_)
-        | Shape::Empty(..) => {
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => {
             unreachable!("literal area boundary requires a polygonal shape")
         },
     }

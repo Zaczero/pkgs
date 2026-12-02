@@ -6,7 +6,7 @@ import math
 import random
 from fractions import Fraction
 from itertools import combinations
-from typing import cast
+from typing import Literal, cast
 
 import gometry as gm
 import pytest
@@ -255,30 +255,33 @@ def test_max_area_caps_triangle_areas(sliver: gm.Polygon) -> None:
 
 
 def test_geographic_constrained_chart_is_shared_by_scalar_and_array() -> None:
+    space = gm.Space(crs=4326, model='chart')
     seam_hole = gm.Polygon(
         [(170, -10), (-170, -10), (-170, 10), (170, 10)],
-        holes=[[(175, -2), (-175, -2), (-175, 2), (175, 2)]],
-        crs=4326,
+        holes=[[(175, 2), (-175, 2), (-175, -2), (175, -2)]],
+        space=space,
     )
     assert seam_hole.is_valid
     scalar = seam_hole.triangulate(method='constrained')
     array = gm.GeometryArray([seam_hole]).triangulate(method='constrained')[0]
-    assert len(scalar) == 8
-    assert len(array) == 8
+    assert array == scalar
+    assert gm.equals(gm.union_all(scalar), seam_hole)
+    assert not gm.covers(seam_hole, gm.Point(180, 0, space=space))
+    assert gm.covers(seam_hole, gm.Point(180, 5, space=space))
 
     seam_trapezoid = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 8)],
-        crs=4326,
+        [(170, 0), (-170, 0), (-170, 10), (170, 8)], space=space
     )
-    assert len(seam_trapezoid.triangulate(method='constrained', max_area=1000)) == 2
-    assert (
-        len(
-            gm.GeometryArray([seam_trapezoid]).triangulate(
-                method='constrained', max_area=1000
-            )[0]
-        )
-        == 2
+    # Put the target above the entire region's physical area. Independent of
+    # the number of seam patches, no area-driven split is warranted.
+    target = seam_trapezoid.area * 2
+    baseline = seam_trapezoid.triangulate(method='constrained')
+    refined = seam_trapezoid.triangulate(method='constrained', max_area=target)
+    packed = gm.GeometryArray([seam_trapezoid]).triangulate(
+        method='constrained', max_area=target
     )
+    assert refined == baseline == packed[0]
+    assert gm.equals(gm.union_all(refined), seam_trapezoid)
 
 
 def test_geographic_constrained_cdt_keeps_zero_turn_world_band() -> None:
@@ -292,7 +295,7 @@ def test_geographic_constrained_cdt_keeps_zero_turn_world_band() -> None:
         (120.0, 10.0),
         (0.0, 10.0),
     ]
-    polygon = gm.Polygon(ring, crs=4326)
+    polygon = gm.Polygon(ring, space=gm.Space(crs=4326))
     scalar = polygon.triangulate(method='constrained')
     packed = gm.GeometryArray([polygon]).triangulate(method='constrained')[0]
 
@@ -307,15 +310,21 @@ def test_geographic_constrained_cdt_keeps_zero_turn_world_band() -> None:
 
 
 def test_geographic_constrained_cdt_polar_cap_uses_receipted_storage() -> None:
+    space = gm.Space(crs=4326, model='chart')
     cap = gm.Polygon(
-        [(0.0, -80.0), (90.0, -80.0), (180.0, -80.0), (-90.0, -80.0)],
-        crs=4326,
+        [(0.0, -80.0), (-90.0, -80.0), (180.0, -80.0), (90.0, -80.0)],
+        space=space,
     )
+    assert gm.covers(cap, gm.Point(0, -90, space=space))
+    assert not gm.covers(cap, gm.Point(0, 0, space=space))
     scalar = cap.triangulate(method='constrained')
-    groups = gm.GeometryArray([cap, None], crs=4326).triangulate(method='constrained')
+    groups = gm.GeometryArray([cap, None], space=space).triangulate(
+        method='constrained'
+    )
     grouped = groups[0]
 
-    assert len(scalar) == len(grouped) == 5
+    assert grouped is not None
+    assert len(scalar) == len(grouped) > 1
     assert groups[1] is None
     assert groups.is_missing.tolist() == [False, True]
     assert [triangle.to_wkb() for triangle in scalar] == [
@@ -350,9 +359,8 @@ def test_max_area_named_triangle_keeps_limit_across_ring_rotations(
 @pytest.mark.parametrize(
     ('kwargs', 'pattern'),
     [
-        ({'min_angle': 0}, 'min_angle must be a positive finite number'),
         ({'min_angle': -5}, 'min_angle must be a positive finite number'),
-        ({'min_angle': 31}, 'min_angle must be at most 30 degrees'),
+        ({'min_angle': 181}, 'min_angle must be at most 180 degrees'),
         ({'min_angle': float('nan')}, 'min_angle must be finite'),
         ({'max_area': 0}, 'max_area must be a positive finite number'),
         ({'max_area': -1}, 'max_area must be a positive finite number'),
@@ -412,17 +420,171 @@ def test_scalar_and_array_surfaces_match(sliver: gm.Polygon) -> None:
     assert [t.to_wkt() for t in scalar] == [t.to_wkt() for t in array]
 
 
-def test_rounded_source_midpoint_is_an_unrepresentable_output() -> None:
+def test_unrepresentable_optional_split_keeps_the_complete_mesh() -> None:
     next_x = math.nextafter(1.0, math.inf)
     polygon = gm.Polygon([(1.0, 0.0), (next_x, 1.0), (1.0, 0.5)])
-    before = polygon.to_wkt()
+    before = list(polygon.exterior.coords)
+    result = polygon.triangulate(method='constrained', max_area=1.0e-20)
+    assert len(result) > 0
+    assert gm.equals(gm.union_all(result), polygon)
+    assert all(triangle.area > 0 for triangle in result)
+    assert list(polygon.exterior.coords) == before
 
-    with pytest.raises(OverflowError) as raised:
-        polygon.triangulate(method='constrained', max_area=1.0e-20)
 
-    assert raised.value.code == 'output_unrepresentable'
-    assert raised.value.operation == 'triangulate'
-    assert polygon.to_wkt() == before
+@pytest.mark.parametrize('longitude_span', [2.0, 360.0, 720.0])
+def test_planar_geographic_refinement_uses_physical_area_without_wrapping(
+    longitude_span: float,
+) -> None:
+    space = gm.Space(crs='+proj=longlat +R=1 +type=crs', model='planar')
+    source = gm.Polygon([(0, 0), (longitude_span, 0), (0, 2)], space=space)
+    baseline = source.triangulate(method='constrained')
+    already_met = source.triangulate(method='constrained', max_area=1.0)
+    # Integrating cos(latitude) over this literal triangle gives the
+    # longitude/latitude extent ratio times 2*sin(1 degree)^2 square metres.
+    # A literal 360-degree side remains distinct from Chart's zero alias.
+    expected_area = longitude_span * math.sin(math.radians(1.0)) ** 2
+    assert source.area == pytest.approx(expected_area, rel=1e-8)
+    assert len(already_met) == len(baseline)
+
+    target = expected_area * (2.0 / 3.0)
+    refined = source.triangulate(method='constrained', max_area=target)
+    groups = gm.GeometryArray([None, source], space=space).triangulate(
+        method='constrained',
+        max_area=target,
+    )
+    assert groups[0] is None
+    grouped = groups[1]
+    assert grouped is not None
+    assert grouped == refined
+    assert len(refined) > len(baseline)
+    assert all(triangle.space == space for triangle in refined)
+    assert all(triangle.area <= target for triangle in refined)
+    assert gm.equals(gm.union_all(refined), source)
+    assert math.fsum(triangle.area for triangle in refined) == pytest.approx(
+        expected_area, rel=1e-8
+    )
+
+
+def test_region_metric_selection_changes_quality_without_changing_space() -> None:
+    space = gm.Space(crs=4326, model='planar')
+    source = gm.Polygon([(0, 0), (2, 0), (0, 2)], space=space)
+    small_sphere = gm.Sphere(1.0)
+    large_sphere = gm.Sphere(10.0)
+    baseline = source.triangulate(method='constrained', metric=small_sphere)
+    already_met = source.triangulate(
+        method='constrained', metric=small_sphere, max_area=0.01
+    )
+    refined = source.triangulate(
+        method='constrained', metric=large_sphere, max_area=0.01
+    )
+    cartesian = source.triangulate(
+        method='constrained', metric='cartesian', max_area=1.0
+    )
+    assert len(already_met) == len(baseline)
+    assert len(refined) > len(baseline)
+    assert len(cartesian) > len(baseline)
+    assert all(gm.area(triangle, metric=large_sphere) <= 0.01 for triangle in refined)
+    assert all(gm.area(triangle, metric='cartesian') <= 1.0 for triangle in cartesian)
+    for triangles in (already_met, refined, cartesian):
+        assert all(triangle.space == space for triangle in triangles)
+        assert gm.equals(gm.union_all(triangles), source)
+    groups = gm.GeometryArray([None, source], space=space).triangulate(
+        method='constrained',
+        metric=large_sphere,
+        max_area=0.01,
+    )
+    assert groups[0] is None
+    assert groups[1] == refined
+
+
+def test_small_region_quality_uses_wide_selected_sphere_area() -> None:
+    space = gm.Space(crs=4326, model='planar')
+    source = gm.Polygon([(0, 0), (1e-160, 0), (0, 1e-160)], space=space)
+    metric = gm.Sphere(1e160)
+    target = 0.0001
+
+    triangles = source.triangulate(method='constrained', metric=metric, max_area=target)
+
+    assert len(triangles) > 1
+    assert all(gm.area(triangle, metric=metric) <= target for triangle in triangles)
+    assert gm.equals(gm.union_all(triangles), source)
+    expected = 0.5 * math.radians(1.0) ** 2
+    assert math.fsum(
+        gm.area(triangle, metric=metric) for triangle in triangles
+    ) == pytest.approx(expected, rel=1e-8)
+
+
+def test_zero_rounded_physical_face_does_not_block_other_area_work() -> None:
+    space = gm.Space(crs='+proj=longlat +R=1 +type=crs', model='planar')
+    tiny = gm.Polygon([(0, 0), (1e-170, 0), (0, 1e-170)], space=space)
+    large = gm.Polygon([(10, 10), (11, 10), (10, 11)], space=space)
+    source = gm.MultiPolygon([tiny, large], space=space)
+    target = 0.0001
+    assert tiny.area == 0.0
+    assert large.area > target
+
+    triangles = source.triangulate(method='constrained', max_area=target)
+
+    assert len(triangles) > 2
+    assert all(triangle.area <= target for triangle in triangles)
+    assert gm.equals(gm.union_all(triangles), source)
+
+
+@pytest.mark.parametrize('method', ['earcut', 'constrained'])
+def test_spherical_region_mesh_preserves_holes_and_nullable_rows(
+    method: Literal['earcut', 'constrained'],
+) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.Polygon(
+        [(-30, -15), (30, -15), (30, 15), (-30, 15)],
+        holes=[[(-5, -5), (-5, 5), (5, 5), (5, -5)]],
+        space=space,
+    )
+    inside_hole = gm.Point(0, 0, space=space)
+    inside_annulus = gm.Point(15, 0, space=space)
+    assert source.is_valid
+    assert not gm.covers(source, inside_hole)
+    assert gm.covers(source, inside_annulus)
+    scalar = source.triangulate(method=method)
+    groups = gm.GeometryArray([None, source], space=space).triangulate(method=method)
+    assert len(scalar) > 0
+    assert groups[0] is None
+    grouped = groups[1]
+    assert grouped is not None
+    for result in (scalar, grouped):
+        union = gm.union_all(result)
+        assert gm.equals(union, source)
+        assert not gm.covers(union, inside_hole)
+        assert gm.covers(union, inside_annulus)
+        assert all(triangle.space == space for triangle in result)
+        for left, right in combinations(result, 2):
+            assert gm.relate_pattern(left, right, 'F********')
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_full_earcut_is_a_complete_model_preserving_subdivision(
+    model: Literal['chart', 'spherical'],
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    source = gm.Polygon.full(space=space)
+    result = source.triangulate(method='earcut')
+    assert len(result) > 0
+    assert all(triangle.space == space for triangle in result)
+    assert gm.equals(gm.union_all(result), source)
+
+
+def test_spherical_full_area_work_survives_an_impossible_angle() -> None:
+    radius = 6_371_000.0
+    space = gm.Space(crs=f'+proj=longlat +R={radius:g} +type=crs', model='spherical')
+    source = gm.Polygon.full(space=space)
+    baseline = source.triangulate(method='constrained')
+    target = radius * radius
+    refined = source.triangulate(method='constrained', min_angle=180.0, max_area=target)
+    assert max(triangle.area for triangle in refined) < max(
+        triangle.area for triangle in baseline
+    )
+    assert max(triangle.area for triangle in refined) <= target
+    assert gm.equals(gm.union_all(refined), source)
 
 
 @pytest.mark.parametrize(
@@ -604,7 +766,7 @@ def test_reported_polygon_refines_with_exact_source_chains(
     )
 
 
-def test_refined_acute_source_corner_uses_nearest_binary64_boundary_nodes() -> None:
+def test_refinement_improves_mesh_away_from_an_unattainable_source_corner() -> None:
     ring = [
         (83.61, 61.84),
         (74.31, 79.69),
@@ -625,14 +787,32 @@ def test_refined_acute_source_corner_uses_nearest_binary64_boundary_nodes() -> N
     polygon = gm.Polygon(ring)
     assert polygon.is_valid
 
-    triangles = polygon.triangulate(method='constrained', min_angle=20.0)
+    corner = ring[4]
+    target = 20.0
+    a = math.dist(ring[3], corner)
+    b = math.dist(ring[5], corner)
+    c = math.dist(ring[3], ring[5])
+    source_angle = math.degrees(math.acos((a * a + b * b - c * c) / (2 * a * b)))
+    assert source_angle < target
+
+    baseline = polygon.triangulate(method='constrained')
+    triangles = polygon.triangulate(method='constrained', min_angle=target)
 
     _assert_mesh_properties(
         triangles,
         polygon,
         ring,
-        min_angle=20.0,
         require_rounded_boundary=True,
+    )
+    assert any(corner in _triangle_coords(triangle) for triangle in triangles)
+    assert min(
+        min(_interior_angles_deg(triangle))
+        for triangle in triangles
+        if corner not in _triangle_coords(triangle)
+    ) > min(
+        min(_interior_angles_deg(triangle))
+        for triangle in baseline
+        if corner not in _triangle_coords(triangle)
     )
 
 

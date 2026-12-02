@@ -21,10 +21,16 @@ const PROJ_ARCHIVE_SIZE: usize = 6_048_023;
 #[cfg(not(feature = "nobuild"))]
 const PROJ_ARCHIVE_FNV1A64: u64 = 0xCB0ADD31BCB48CC1;
 #[cfg(not(feature = "nobuild"))]
-const PROJ_SOURCE_OVERRIDES: [(&str, &str); 3] = [
+const PROJ_SOURCE_OVERRIDES: &[(&str, &str)] = &[
     ("aea.cpp", "src/projections/aea.cpp"),
     ("merc.cpp", "src/projections/merc.cpp"),
     ("gometry_proj_context.cpp", "src/gometry_proj_context.cpp"),
+    ("gometry_proj_grid.h", "src/gometry_proj_grid.h"),
+    ("gometry_proj_grid.cpp", "src/gometry_proj_grid.cpp"),
+    (
+        "gometry_proj_grid_support.hpp",
+        "src/gometry_proj_grid_support.hpp",
+    ),
 ];
 
 #[cfg(feature = "nobuild")]
@@ -46,7 +52,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cargo:rerun-if-changed={}",
         workspace_root.join("patches/proj/apply.rs").display()
     );
-    for &(source, _) in &PROJ_SOURCE_OVERRIDES {
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace_root.join("patches/proj/grid.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace_root.join("patches/proj/grid_abi.in").display()
+    );
+    for name in [
+        "gometry_proj_pipeline.inc",
+        "gometry_proj_prefix.inc",
+        "gometry_proj_gridshift.inc",
+        "gometry_proj_hgridshift.inc",
+        "gometry_proj_vgridshift.inc",
+        "gometry_proj_xyzgridshift.inc",
+        "gometry_proj_deformation.inc",
+    ] {
+        println!("cargo:rerun-if-changed={}", patch_dir.join(name).display());
+    }
+    for &(source, _) in PROJ_SOURCE_OVERRIDES {
         println!(
             "cargo:rerun-if-changed={}",
             patch_dir.join(source).display()
@@ -253,7 +278,7 @@ fn build_from_source(
     let tar = GzDecoder::new(tar_gz);
     let mut archive = Archive::new(tar);
     archive.unpack(&source_root)?;
-    for &(source, destination) in &PROJ_SOURCE_OVERRIDES {
+    for &(source, destination) in PROJ_SOURCE_OVERRIDES {
         let patch_path = patch_dir.join(source);
         if !patch_path.is_file() {
             return Err(format!(
@@ -268,7 +293,8 @@ fn build_from_source(
     let source_list = source_dir.join("src/lib_proj.cmake");
     let source_list_contents = fs::read_to_string(&source_list)?;
     let source_list_marker = "  ctx.cpp\n";
-    let source_list_replacement = "  ctx.cpp\n  gometry_proj_context.cpp\n";
+    let source_list_replacement =
+        "  ctx.cpp\n  gometry_proj_context.cpp\n  gometry_proj_grid.cpp\n";
     if source_list_contents.matches(source_list_marker).count() != 1 {
         return Err(format!(
             "bundled PROJ {MINIMUM_PROJ_VERSION} source list has an unexpected ctx.cpp entry"

@@ -1,3 +1,4 @@
+use super::super::CertifiedDegreeWindows;
 use super::super::h3_lattice::{
     CertifiedLongitudeDegrees, certified_matching_seam_pairs, certified_seam_delta,
 };

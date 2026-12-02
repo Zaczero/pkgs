@@ -1,4 +1,244 @@
 use super::*;
+use crate::crs::geodesic::{chart_shape_area, planar_geographic_shape_area};
+use crate::geometry::storage;
+use crate::geometry::types::{SurfaceRing, SurfaceSide};
+
+#[rstest::rstest]
+#[case::unit_sphere(1.0, 0.0, 12.566_370_614_359_172)]
+#[case::radius_seven_sphere(7.0, 0.0, 615.752_160_103_599_5)]
+#[case::oblate(2.0, 0.01, 49.930_716_270_382_94)]
+#[case::prolate(2.0, -0.01, 50.600_918_873_264_25)]
+fn coordinate_free_full_area_uses_the_metric_surface(
+    #[case] semi_major: f64,
+    #[case] flattening: f64,
+    #[case] expected: f64,
+) {
+    let full = Shape::Polygon(Polygon::full());
+    assert!(full.bounds().is_none());
+    let grad = AngularFactor::try_new("grad", std::f64::consts::PI / 200.0).unwrap();
+    let radian = AngularFactor::try_new("radian", 1.0).unwrap();
+    for frame in [
+        GeographicFrame::crs84(),
+        GeographicFrame::try_new(grad, grad, 0.0).unwrap(),
+        GeographicFrame::try_new(radian, radian, 0.0).unwrap(),
+        oriented_degree_frame(false, true),
+        oriented_degree_frame(true, false),
+    ] {
+        let metric = metric_with_semimajor_and_frame(semi_major, flattening, frame);
+        let borrowed = crate::crs::geodesic::EllipsoidMetric::for_geodesic_at_frame(
+            &metric.geodesic,
+            0,
+            frame,
+        );
+        for actual in [
+            chart_shape_area(&metric, &full, frame).unwrap(),
+            chart_shape_area(&borrowed, &full, frame).unwrap(),
+        ] {
+            // Independent 90-digit closed-form spheroid areas, evaluated at
+            // these represented inputs. Allow binary64 elementary-function
+            // and product rounding, without a chart-integration error budget.
+            approx::assert_relative_eq!(
+                actual,
+                expected,
+                epsilon = 0.0,
+                max_relative = 8.0 * f64::EPSILON,
+            );
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::two_sheets(0.0, 720.0, 0.0, std::f64::consts::TAU)]
+#[case::long_westward(170.0, -170.0, 0.0, 17.0 * std::f64::consts::PI / 18.0)]
+#[case::slanted_sides(0.0, 720.0, 90.0, std::f64::consts::TAU)]
+#[case::opposite_extreme_endpoints(-f64::MAX, f64::MAX, 0.0, f64::MAX.to_radians())]
+#[case::many_sheets(
+    0.0,
+    360.0 * 2.0_f64.powi(900),
+    0.0,
+    std::f64::consts::PI * 2.0_f64.powi(900)
+)]
+#[case::many_sheets_slanted(
+    0.0,
+    360.0 * 2.0_f64.powi(900),
+    45.0 * 2.0_f64.powi(900),
+    std::f64::consts::PI * 2.0_f64.powi(900)
+)]
+fn planar_physical_area_integrates_original_sheets(
+    #[case] start: f64,
+    #[case] end: f64,
+    #[case] shear: f64,
+    #[case] unit_area: f64,
+) {
+    let frame = GeographicFrame::crs84();
+    let metric = metric_with_semimajor_and_frame(7.0, 0.0, frame);
+    let source = Shape::Polygon(polygon(
+        &[
+            (start, 0.0),
+            (end, 0.0),
+            (end + shear, 30.0),
+            (start + shear, 30.0),
+        ],
+        &[],
+    ));
+    // Horizontal sections have constant source width. On a radius-7 sphere,
+    // integrating cos(latitude) from 0 to 30 degrees gives half that width.
+    let expected = 49.0 * unit_area;
+    for source in [source.clone(), source.reverse().unwrap()] {
+        let actual = planar_geographic_shape_area(&metric, &source, frame).unwrap();
+        approx::assert_relative_eq!(
+            actual,
+            expected,
+            epsilon = 0.0,
+            max_relative = 32.0 * f64::EPSILON,
+        );
+    }
+}
+
+#[test]
+fn planar_physical_area_subtracts_holes_in_the_source_domain() {
+    let frame = GeographicFrame::crs84();
+    let metric = metric_with_semimajor_and_frame(1.0, 0.0, frame);
+    let source = Shape::Polygon(polygon(
+        &[(0.0, -30.0), (720.0, -30.0), (720.0, 30.0), (0.0, 30.0)],
+        &[&[(180.0, -15.0), (540.0, -15.0), (540.0, 15.0), (180.0, 15.0)]],
+    ));
+    // The shell covers two sheets. The hole removes one sheet between ±15°,
+    // where sin(15°) = (sqrt(6) - sqrt(2)) / 4.
+    let expected = std::f64::consts::PI * (4.0 - (6.0_f64.sqrt() - 2.0_f64.sqrt()));
+    let actual = planar_geographic_shape_area(&metric, &source, frame).unwrap();
+    approx::assert_relative_eq!(
+        actual,
+        expected,
+        epsilon = 0.0,
+        max_relative = 32.0 * f64::EPSILON,
+    );
+}
+
+#[test]
+fn physical_area_does_not_assign_chart_edges_to_a_planar_source() {
+    let frame = GeographicFrame::crs84();
+    let metric = metric_with_semimajor_and_frame(1.0, 0.0, frame);
+    let literal = polygon(
+        &[(170.0, 0.0), (-170.0, 0.0), (-170.0, 30.0), (170.0, 30.0)],
+        &[],
+    );
+    let chart = literal.clone().into_directed_surface();
+    let reinterpreted = Shape::Polygon(chart.clone());
+    let planar = planar_geographic_shape_area(&metric, &reinterpreted, frame).unwrap();
+    approx::assert_relative_eq!(
+        planar,
+        340.0_f64.to_radians() * 0.5,
+        epsilon = 0.0,
+        max_relative = 32.0 * f64::EPSILON,
+    );
+    for (polygon, longitude_degrees) in [(literal, 340.0_f64), (chart, 20.0_f64)] {
+        let actual = chart_polygon_area(&metric, &polygon, frame).unwrap();
+        let expected = longitude_degrees.to_radians() * 0.5;
+        approx::assert_relative_eq!(
+            actual,
+            expected,
+            epsilon = 0.0,
+            max_relative = 32.0 * f64::EPSILON,
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::scalar(false, false)]
+#[case::packed_nullable(true, false)]
+#[case::reinterpreted_scalar(false, true)]
+#[case::reinterpreted_packed_nullable(true, true)]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython and PROJ FFI")]
+fn physical_area_dispatch_retains_planar_source_multiplicity(
+    #[case] packed: bool,
+    #[case] reinterpreted: bool,
+) {
+    use pyo3::prelude::*;
+
+    let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
+    crate::test_support::initialize_python();
+    Python::attach(|py| {
+        let space =
+            crate::Space::new_planar(Some("+proj=longlat +a=7 +b=7 +type=crs".into()), None)
+                .unwrap();
+        let (source, expected) = if reinterpreted {
+            let source = polygon(
+                &[(170.0, 0.0), (-170.0, 0.0), (-170.0, 30.0), (170.0, 30.0)],
+                &[],
+            );
+            let source = Polygon::surface(
+                SurfaceRing::new(source.shell().unwrap().clone(), SurfaceSide::Right),
+                Vec::new(),
+            );
+            (Shape::Polygon(source), 49.0 * 340.0_f64.to_radians() * 0.5)
+        } else {
+            let source = polygon(&[(0.0, 0.0), (720.0, 0.0), (720.0, 30.0), (0.0, 30.0)], &[]);
+            (Shape::Polygon(source), 49.0 * std::f64::consts::TAU)
+        };
+        let value = if packed {
+            let array =
+                crate::array::PyGeometryArray::from_shapes(vec![source.clone(), source], space)
+                    .unwrap()
+                    .with_missing_mask(Some(
+                        storage::ValidityMask::from_vec(2, vec![false, true]).unwrap(),
+                    ))
+                    .unwrap();
+            assert!(matches!(
+                array.storage(),
+                storage::GeometryArrayStorage::Packed(_)
+            ));
+            Bound::new(py, array).unwrap().into_any()
+        } else {
+            Bound::new(py, crate::PyGeometry::with_frame(source, space))
+                .unwrap()
+                .into_any()
+        };
+        let result =
+            crate::measures::area(py, &value, Some(crate::DistanceUnit::Meters), None).unwrap();
+        let actual = if packed {
+            let values = result.bind(py).extract::<Vec<f64>>().unwrap();
+            assert_eq!(values.len(), 2);
+            assert!(values[1].is_nan());
+            values[0]
+        } else {
+            result.bind(py).extract::<f64>().unwrap()
+        };
+        approx::assert_relative_eq!(
+            actual,
+            expected,
+            epsilon = 0.0,
+            max_relative = 32.0 * f64::EPSILON,
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython and PROJ FFI")]
+fn packed_cartesian_area_does_not_bypass_spherical_admission() {
+    use pyo3::prelude::*;
+
+    use crate::crs::frame::Frame;
+    use crate::geometry::space::GeometryModel;
+
+    let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
+    crate::test_support::initialize_python();
+    Python::attach(|py| {
+        let space =
+            crate::Space::restored(Frame::Crs("OGC:CRS84".into()), GeometryModel::Spherical);
+        let polygon = Shape::Polygon(
+            polygon(&[(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)], &[]).into_directed_surface(),
+        );
+        let array = crate::array::PyGeometryArray::from_shapes(vec![polygon], space).unwrap();
+        assert!(matches!(
+            array.storage(),
+            storage::GeometryArrayStorage::Packed(_)
+        ));
+        let value = Bound::new(py, array).unwrap().into_any();
+        let metric = "cartesian".into_pyobject(py).unwrap().into_any();
+        crate::measures::area(py, &value, None, Some(&metric)).unwrap_err();
+    });
+}
 
 #[test]
 fn chart_and_rectangular_cell_areas_match_high_precision_literals() {
@@ -115,7 +355,12 @@ fn chart_polar_area_maps_native_poles_to_physical_hemispheres(
 
     let native_latitude = -physical_latitude.to_radians();
     let points = longitudes.map(|longitude| (-longitude * 10.0 / 9.0, native_latitude));
-    let polygon = polygon(&points, &[]);
+    let side = if physical_latitude > 0.0 {
+        SurfaceSide::Left
+    } else {
+        SurfaceSide::Right
+    };
+    let polygon = Polygon::surface(SurfaceRing::new(ring(&points), side), Vec::new());
     let area = chart_polygon_area(&metric, &polygon, frame).unwrap();
     // Integrate a four-ULP absolute harmonic-evaluation allowance over the cap's
     // angular rectangle. a² / (1-f)² bounds the ellipsoid surface scale; a
@@ -285,19 +530,23 @@ fn chart_area_uses_weighted_metric_sign_for_invalid_stored_walks() {
     );
     assert_eq!(chart_polygon_area(&metric, &cancelled, frame).unwrap(), 0.0);
 }
-#[test]
-fn chart_area_retraced_signed_zero_publishes_positive_zero() {
+#[rstest::rstest]
+#[case::ordinary(4.0)]
+#[case::half_period(180.0)]
+#[case::two_periods(720.0)]
+#[case::many_periods(360.0 * 2.0_f64.powi(900))]
+fn planar_physical_area_retraces_publish_positive_zero(#[case] width: f64) {
     let metric = metric();
     let retraced = polygon(
         &[
             (-0.0, 0.0),
-            (4.0, 0.0),
-            (4.0, 4.0),
+            (width, 0.0),
+            (width, 4.0),
             (0.0, 4.0),
             (0.0, 0.0),
             (0.0, 4.0),
-            (4.0, 4.0),
-            (4.0, 0.0),
+            (width, 4.0),
+            (width, 0.0),
             (0.0, 0.0),
         ],
         &[],
@@ -348,9 +597,15 @@ fn chart_area_uses_typed_topology_poles_and_rejects_ambiguous_turns() {
             (180.0, 80.0),
         ],
         &[],
-    );
+    )
+    .into_directed_surface();
     assert_eq!(
-        ring_bounded_pole(&north_cap.shell, frame),
+        ring_bounded_pole(
+            north_cap
+                .shell()
+                .expect("fixture polygon has a stored shell"),
+            frame
+        ),
         Some(crate::geographic::ChartPole::North)
     );
     let north_cap_area = chart_polygon_area(&metric, &north_cap, frame).unwrap();
@@ -404,7 +659,7 @@ fn chart_area_preserves_a_world_band() {
     clippy::excessive_precision,
     reason = "Independent Decimal integral pins the full-turn cap"
 )]
-fn chart_area_preserves_a_full_turn_circle_cap() {
+fn planar_physical_area_preserves_a_full_turn_rectangle() {
     let metric = metric();
     let frame = metric.frame;
     let circle_cap = polygon(
@@ -423,9 +678,12 @@ fn chart_area_preserves_a_full_turn_circle_cap() {
 fn chart_area_preserves_a_south_polar_cap() {
     let metric = metric();
     let frame = metric.frame;
-    let south_cap = polygon(
-        &[(0.0, -80.0), (90.0, -80.0), (180.0, -80.0), (270.0, -80.0)],
-        &[],
+    let south_cap = Polygon::surface(
+        SurfaceRing::new(
+            ring(&[(0.0, -80.0), (90.0, -80.0), (180.0, -80.0), (270.0, -80.0)]),
+            SurfaceSide::Right,
+        ),
+        Vec::new(),
     );
     let expected_south_cap = 3_908_572_761_836.572;
     let actual = chart_polygon_area(&metric, &south_cap, frame).unwrap();
@@ -440,21 +698,10 @@ fn chart_area_preserves_a_south_polar_cap() {
     clippy::excessive_precision,
     reason = "Independent Decimal integral pins the multi-turn source walk"
 )]
-fn chart_area_preserves_a_multi_turn_walk() {
+fn planar_physical_area_counts_two_source_sheets() {
     let metric = metric();
     let frame = metric.frame;
-    let multi_turn = polygon(
-        &[
-            (0.0, 1.0),
-            (120.0, 1.0),
-            (240.0, 1.0),
-            (360.0, 1.0),
-            (480.0, 1.0),
-            (600.0, 1.0),
-            (0.0, 1.0),
-        ],
-        &[],
-    );
+    let multi_turn = polygon(&[(0.0, 1.0), (720.0, 1.0), (720.0, 90.0), (0.0, 90.0)], &[]);
     let expected_multi_turn = 501_203_527_720_426.234_056_243_624_791_2;
     let actual = chart_polygon_area(&metric, &multi_turn, frame).unwrap();
     assert!(
@@ -477,7 +724,7 @@ fn chart_area_uses_the_summary_pole_when_first_vertex_is_on_the_equator() {
         Some(crate::geographic::ChartPole::South)
     );
 
-    let polygon = Polygon::new(ring, Vec::new());
+    let polygon = Polygon::surface(SurfaceRing::new(ring, SurfaceSide::Right), Vec::new());
     let actual = chart_polygon_area(&metric, &polygon, frame).unwrap();
     let expected = 54_138_230_010_739.305;
     assert!(
@@ -493,13 +740,10 @@ fn chart_cap_closure_uses_the_native_summary_pole_under_axis_reversal() {
         let frame = oriented_degree_frame(longitude_east, latitude_north);
         let metric = metric_with_flattening_and_frame(1.0 / 298.257_223_563, frame);
         for latitude in [80.0, -80.0] {
-            let cap = polygon(
-                &[(0.0, latitude), (120.0, latitude), (-120.0, latitude)],
-                &[],
-            );
+            let ring = ring(&[(0.0, latitude), (120.0, latitude), (-120.0, latitude)]);
             let summary = crate::geographic::RingSummary::try_new(
                 frame,
-                &crate::geographic::GeographicRing::from_ring(&cap.shell),
+                &crate::geographic::GeographicRing::from_ring(&ring),
             )
             .unwrap();
             assert_eq!(
@@ -510,6 +754,16 @@ fn chart_cap_closure_uses_the_native_summary_pole_under_axis_reversal() {
                     crate::geographic::ChartPole::South
                 })
             );
+            let side = if latitude
+                * frame.latitude_orientation_sign()
+                * frame.longitude_orientation_sign()
+                > 0.0
+            {
+                SurfaceSide::Left
+            } else {
+                SurfaceSide::Right
+            };
+            let cap = Polygon::surface(SurfaceRing::new(ring, side), Vec::new());
             let actual = chart_polygon_area(&metric, &cap, frame).unwrap();
             let expected = 3_908_572_761_836.572;
             assert!(
@@ -521,9 +775,12 @@ fn chart_cap_closure_uses_the_native_summary_pole_under_axis_reversal() {
 
     let frame = oriented_degree_frame(true, false);
     let metric = metric_with_flattening_and_frame(1.0 / 298.257_223_563, frame);
-    let equatorial_start = polygon(
-        &[(0.0, 0.0), (90.0, 80.0), (180.0, 80.0), (270.0, 80.0)],
-        &[],
+    let equatorial_start = Polygon::surface(
+        SurfaceRing::new(
+            ring(&[(0.0, 0.0), (90.0, 80.0), (180.0, 80.0), (270.0, 80.0)]),
+            SurfaceSide::Right,
+        ),
+        Vec::new(),
     );
     let actual = chart_polygon_area(&metric, &equatorial_start, frame).unwrap();
     let expected = 54_138_230_010_739.305;

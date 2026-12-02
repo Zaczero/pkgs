@@ -1,6 +1,6 @@
-use super::adapters::{
-    geometry_point, input_len, point_operand, reject_rhumb_unit, require_geographic_model, row_zero,
-};
+use std::sync::{Arc, OnceLock};
+
+use super::adapters::{geometry_point, input_len, metric_state, point_operand, row_zero};
 use super::kernels::{
     destination_point, destination_point_on_geodesic, destination_point_planar,
     rhumb_destination_point,
@@ -12,11 +12,35 @@ use super::rows::{
 use super::{
     Bound, CoordSeq, CoordSeqBuilder, CoordinateAxes, CoordinateInput, DistanceUnit, GeometryInput,
     InvalidGeometryError, LogicalRowIndex, MetricOp, NavigationPath, Point, PointRows, Py, PyAny,
-    PyErr, PyGeometry, PyGeometryArray, PyResult, Python, Shape, ValidityMask,
+    PyErr, PyGeometry, PyGeometryArray, PyResult, Python, Shape, Space, ValidityMask,
     broadcast_coordinate_group, classify_input, classify_required, coordinate_sequence_len_hint,
-    crs, expected_geometry_or_array, parameter_input_with_expected, resolve_metric,
+    crs, expected_geometry_or_array, parameter_input_with_expected,
 };
 use crate::IntoPyObject as _;
+
+fn destination_model(
+    space: &Space,
+    unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    operation: MetricOp,
+    rhumb: bool,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
+) -> PyResult<crs::MetricModel> {
+    let model = crate::broadcast::resolve_selected_metric_at(
+        space,
+        selection,
+        unit,
+        operation,
+        Some(metric_state(state)?),
+    )?;
+    if rhumb && matches!(model, crs::MetricModel::Planar { .. }) {
+        return Err(crate::geometry::GeometryErrorKind::message(
+            "rhumb destination requires a geographic measuring surface",
+        )
+        .into());
+    }
+    Ok(model)
+}
 
 fn rhumb_destination_scalar_coords(
     metric: &crs::GeodesicMetric,
@@ -27,15 +51,8 @@ fn rhumb_destination_scalar_coords(
 ) -> PyResult<CoordSeq> {
     let mut builder = CoordSeqBuilder::with_capacity(axes, bearings.len());
     for row in destination_rows(bearings, distances, bearings.len()) {
-        let shape = rhumb_destination_point(
-            &metric.crs,
-            metric.frame,
-            point,
-            row.bearing,
-            row.distance,
-            &metric.state,
-        )
-        .map_err(|err| crate::note_array_row(err, row.logical.get()))?;
+        let shape = rhumb_destination_point(metric, point, row.bearing, row.distance)
+            .map_err(|err| crate::note_array_row(err, row.logical.get()))?;
         builder.push(point_from_point_nav_shape(&shape));
     }
     Ok(builder.finish()?)
@@ -53,10 +70,17 @@ fn empty_destinations(py: Python<'_>, geometry: &PyGeometry, len: usize) -> PyRe
     )
 }
 
-fn point_rhumb_destination(geometry: &PyGeometry, bearing: f64, distance: f64) -> PyResult<Shape> {
+fn point_rhumb_destination(
+    geometry: &PyGeometry,
+    bearing: f64,
+    distance: f64,
+    unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
+) -> PyResult<Shape> {
     const OP: MetricOp = MetricOp::RhumbDestination;
     let from = point_operand(geometry, OP)?;
-    let model = require_geographic_model(geometry.crs_str(), OP)?;
+    let model = destination_model(&geometry.frame, unit, selection, OP, true, state)?;
     let Some(from) = from else {
         return Ok(Shape::empty_point());
     };
@@ -72,9 +96,18 @@ fn point_destination(
     bearing: f64,
     distance: f64,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
 ) -> PyResult<Shape> {
     let from = point_operand(geometry, MetricOp::Destination)?;
-    let model = resolve_metric(geometry.crs_str(), unit, MetricOp::Destination)?;
+    let model = destination_model(
+        &geometry.frame,
+        unit,
+        selection,
+        MetricOp::Destination,
+        false,
+        state,
+    )?;
     let Some(from) = from else {
         return Ok(Shape::empty_point());
     };
@@ -232,14 +265,7 @@ impl PointUnaryGeometryKernel for RhumbDestinationKernel<'_> {
         row: DestinationRow,
         point: Point,
     ) -> PyResult<Shape> {
-        rhumb_destination_point(
-            &metric.crs,
-            metric.frame,
-            point,
-            row.bearing,
-            row.distance,
-            &metric.state,
-        )
+        rhumb_destination_point(metric, point, row.bearing, row.distance)
     }
 }
 
@@ -250,8 +276,9 @@ fn point_unary_geometry_eval<K: PointUnaryGeometryKernel>(
     point: Point,
 ) -> PyResult<Shape> {
     match model {
-        crs::MetricModel::Geodesic { .. } => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
+        crs::MetricModel::Geodesic { frame, .. } => {
+            crs::ensure_geographic_lonlat_in_frame(*frame, point.x, point.y)?;
+            let metric = crs::GeodesicMetric::from_selected_model(model)?;
             kernel.eval_geodesic(&metric, row, point)
         },
         crs::MetricModel::Planar { to_metre } => kernel.eval_planar(to_metre.get(), row, point),
@@ -290,27 +317,37 @@ fn point_unary_geometry_coords_dispatch<K: PointUnaryGeometryKernel>(
     missing: Option<&ValidityMask>,
 ) -> PyResult<CoordSeq> {
     match (model, missing) {
-        (crs::MetricModel::Geodesic { .. }, Some(mask)) => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
-            point_unary_geometry_coords::<true, _>(
-                kernel,
-                points,
-                len,
-                axes,
-                Some(mask),
-                |row, point| kernel.eval_geodesic(&metric, row, point),
-            )
-        },
-        (crs::MetricModel::Geodesic { .. }, None) => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
-            point_unary_geometry_coords::<false, _>(
-                kernel,
-                points,
-                len,
-                axes,
-                None,
-                |row, point| kernel.eval_geodesic(&metric, row, point),
-            )
+        (crs::MetricModel::Geodesic { frame, .. }, missing) => {
+            let mut metric = None;
+            let mut evaluate = |row, point: Point| {
+                if metric.is_none() {
+                    crs::ensure_geographic_lonlat_in_frame(*frame, point.x, point.y)?;
+                    metric = Some(crs::GeodesicMetric::from_selected_model(model)?);
+                }
+                kernel.eval_geodesic(
+                    metric.as_ref().expect("the point metric is resolved"),
+                    row,
+                    point,
+                )
+            };
+            match missing {
+                Some(mask) => point_unary_geometry_coords::<true, _>(
+                    kernel,
+                    points,
+                    len,
+                    axes,
+                    Some(mask),
+                    &mut evaluate,
+                ),
+                None => point_unary_geometry_coords::<false, _>(
+                    kernel,
+                    points,
+                    len,
+                    axes,
+                    None,
+                    &mut evaluate,
+                ),
+            }
         },
         (crs::MetricModel::Planar { to_metre }, Some(mask)) => {
             point_unary_geometry_coords::<true, _>(
@@ -364,8 +401,8 @@ fn destination_coords_dispatch<const HAS_MISSING: bool>(
     point_at: impl FnMut(usize) -> Point,
 ) -> PyResult<CoordSeq> {
     match model {
-        crs::MetricModel::Geodesic { .. } => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
+        crs::MetricModel::Geodesic { frame, .. } => {
+            let mut metric = None;
             destination_point_coords::<HAS_MISSING>(
                 kernel,
                 len,
@@ -373,6 +410,11 @@ fn destination_coords_dispatch<const HAS_MISSING: bool>(
                 missing,
                 point_at,
                 |point, row| {
+                    if metric.is_none() {
+                        crs::ensure_geographic_lonlat_in_frame(*frame, point.x, point.y)?;
+                        metric = Some(crs::GeodesicMetric::from_selected_model(model)?);
+                    }
+                    let metric = metric.as_ref().expect("the point metric is resolved");
                     destination_point_on_geodesic(
                         &metric.geodesic,
                         metric.frame,
@@ -401,6 +443,8 @@ fn destination_many_array(
     bearing: &CoordinateInput,
     distance: &CoordinateInput,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
 ) -> PyResult<Py<PyAny>> {
     let len = array.len();
     if len == 0 {
@@ -417,8 +461,15 @@ fn destination_many_array(
     {
         let missing = array.missing().cloned();
         if let Some(axes) = uniform_point_axes_dispatch(&points, len, missing.as_ref()) {
-            let model = resolve_metric(array.crs_str(), unit, MetricOp::Destination)
-                .map_err(|error| row_zero(error.into()))?;
+            let model = destination_model(
+                &array.frame,
+                unit,
+                selection,
+                MetricOp::Destination,
+                false,
+                state,
+            )
+            .map_err(row_zero)?;
             let missing_for_rows = missing.clone();
             let kernel = DestinationPointKernel {
                 bearing: &bearing.values,
@@ -471,8 +522,15 @@ fn destination_many_array(
                 let geometry = PyGeometry::with_frame(shape.clone(), frame.clone());
                 let parameters =
                     destination_row_at(bearings, distances, LogicalRowIndex::new(logical));
-                point_destination(&geometry, parameters.bearing, parameters.distance, unit)
-                    .map_err(|err| crate::note_array_row(err, logical))
+                point_destination(
+                    &geometry,
+                    parameters.bearing,
+                    parameters.distance,
+                    unit,
+                    selection,
+                    state,
+                )
+                .map_err(|err| crate::note_array_row(err, logical))
             })?);
         }
         Ok::<_, PyErr>(shapes)
@@ -491,6 +549,8 @@ fn destination_point_array(
     bearing: &Bound<'_, PyAny>,
     distance: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
 ) -> PyResult<Py<PyAny>> {
     use GeometryInput::{Many, One};
 
@@ -515,14 +575,22 @@ fn destination_point_array(
             let row = destination_rows(&bearing.values, &distance.values, 1)
                 .next()
                 .expect("scalar destination has one parameter row");
-            let shape = point_destination(geometry, row.bearing, row.distance, unit)?;
+            let shape =
+                point_destination(geometry, row.bearing, row.distance, unit, selection, state)?;
             Ok(geometry.typed_shape(shape).into_pyobject(py)?.unbind())
         },
         One(geometry) => {
             let point = point_operand(geometry, MetricOp::Destination)?;
             broadcast_destination_param(&mut bearing, len, "bearing")?;
             broadcast_destination_param(&mut distance, len, "distance")?;
-            let model = resolve_metric(geometry.crs_str(), unit, MetricOp::Destination)?;
+            let model = destination_model(
+                &geometry.frame,
+                unit,
+                selection,
+                MetricOp::Destination,
+                false,
+                state,
+            )?;
             let Some(point) = point else {
                 return empty_destinations(py, geometry, len);
             };
@@ -544,7 +612,7 @@ fn destination_point_array(
         Many(array) => {
             broadcast_destination_param(&mut bearing, len, "bearing")?;
             broadcast_destination_param(&mut distance, len, "distance")?;
-            destination_many_array(py, array, &bearing, &distance, unit)
+            destination_many_array(py, array, &bearing, &distance, unit, selection, state)
         },
     }
 }
@@ -557,7 +625,9 @@ pub(crate) fn destination_point_receiver(
     bearing: &Bound<'_, PyAny>,
     distance: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
+    let state = OnceLock::new();
     let (mut bearing, mut distance) = destination_parameters(py, bearing, distance, None)?;
     let len = broadcast_coordinate_group(
         [(&mut bearing, "bearing"), (&mut distance, "distance")],
@@ -568,11 +638,19 @@ pub(crate) fn destination_point_receiver(
         let row = destination_rows(&bearing.values, &distance.values, 1)
             .next()
             .expect("scalar destination has one parameter row");
-        let shape = point_destination(geometry, row.bearing, row.distance, unit)?;
+        let shape =
+            point_destination(geometry, row.bearing, row.distance, unit, selection, &state)?;
         return Ok(geometry.typed_shape(shape).into_pyobject(py)?.unbind());
     }
     let point = point_operand(geometry, MetricOp::Destination)?;
-    let model = resolve_metric(geometry.crs_str(), unit, MetricOp::Destination)?;
+    let model = destination_model(
+        &geometry.frame,
+        unit,
+        selection,
+        MetricOp::Destination,
+        false,
+        &state,
+    )?;
     let Some(point) = point else {
         return empty_destinations(py, geometry, len);
     };
@@ -598,7 +676,10 @@ pub(crate) fn rhumb_destination_point_receiver(
     geometry: &PyGeometry,
     bearing: &Bound<'_, PyAny>,
     distance: &Bound<'_, PyAny>,
+    unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
+    let state = OnceLock::new();
     let (mut bearing, mut distance) = destination_parameters(py, bearing, distance, None)?;
     let len = broadcast_coordinate_group(
         [(&mut bearing, "bearing"), (&mut distance, "distance")],
@@ -606,8 +687,14 @@ pub(crate) fn rhumb_destination_point_receiver(
     )?;
     validate_destination_distances(&distance.values)?;
     let point = point_operand(geometry, MetricOp::RhumbDestination)?;
-    let model = require_geographic_model(geometry.crs_str(), MetricOp::RhumbDestination)?;
-    let metric = crs::GeodesicMetric::from_model(&model)?;
+    let model = destination_model(
+        &geometry.frame,
+        unit,
+        selection,
+        MetricOp::RhumbDestination,
+        true,
+        &state,
+    )?;
     let Some(point) = point else {
         if len == 1 && bearing.scalar && distance.scalar {
             return Ok(geometry
@@ -617,18 +704,15 @@ pub(crate) fn rhumb_destination_point_receiver(
         }
         return empty_destinations(py, geometry, len);
     };
+    if let crs::MetricModel::Geodesic { frame, .. } = &model {
+        crs::ensure_geographic_lonlat_in_frame(*frame, point.x, point.y)?;
+    }
+    let metric = crs::GeodesicMetric::from_selected_model(&model)?;
     if len == 1 && bearing.scalar && distance.scalar {
         let row = destination_rows(&bearing.values, &distance.values, 1)
             .next()
             .expect("scalar destination has one parameter row");
-        let shape = rhumb_destination_point(
-            &metric.crs,
-            metric.frame,
-            point,
-            row.bearing,
-            row.distance,
-            &metric.state,
-        )?;
+        let shape = rhumb_destination_point(&metric, point, row.bearing, row.distance)?;
         return Ok(geometry.typed_shape(shape).into_pyobject(py)?.unbind());
     }
     let axes = CoordinateAxes::from_point(point);
@@ -646,7 +730,7 @@ pub(crate) fn rhumb_destination_point_receiver(
 fn point_unary_geometry(
     py: Python<'_>,
     geom: &Bound<'_, PyAny>,
-    setup: impl Fn(Option<&str>) -> PyResult<crs::MetricModel> + Copy + Send + Sync,
+    setup: impl Fn(&Space) -> PyResult<crs::MetricModel> + Copy + Send + Sync,
     point_op: impl PointUnaryGeometryKernel,
     fallback: impl Fn(&PyGeometry, DestinationRow) -> PyResult<Shape>
     + Copy
@@ -658,7 +742,7 @@ fn point_unary_geometry(
     match classify_input(geom) {
         Some(One(geometry)) => {
             if let Some(point) = geometry_point(geometry) {
-                let ctx = setup(geometry.crs_str())?;
+                let ctx = setup(&geometry.frame)?;
                 return Ok(geometry
                     .typed_shape(point_unary_geometry_eval(
                         point_op,
@@ -678,7 +762,7 @@ fn point_unary_geometry(
             if !array.is_compact_nullable()
                 && let Some(points) = array.storage().point_rows()
             {
-                let ctx = setup(array.crs_str()).map_err(row_zero)?;
+                let ctx = setup(&array.frame).map_err(row_zero)?;
                 if points.is_empty() {
                     return Ok(
                         PyGeometryArray::from_shapes(Vec::new(), array.frame.clone())?
@@ -763,7 +847,10 @@ fn point_unary_geometry(
 /// path : {'geodesic', 'rhumb'}, default 'geodesic'
 ///     Route model. Rhumb paths require a geographic CRS and use meters.
 #[doc = unit_parameter_doc!()]
-///     ``path='rhumb'`` uses meters and does not accept a unit override.
+///     Rhumb paths accept the default or an explicit metre unit.
+/// metric : {'cartesian'} or Sphere, optional
+///     Measuring surface. The default follows the CRS; Cartesian requires
+///     Planar Space and a Sphere requires a geographic CRS.
 ///
 /// Returns
 /// -------
@@ -789,12 +876,15 @@ pub(crate) fn destination(
     distance: &Bound<'_, PyAny>,
     path: NavigationPath,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
+    let state = OnceLock::new();
     match path {
-        NavigationPath::Geodesic => destination_point_array(py, point, bearing, distance, unit),
+        NavigationPath::Geodesic => {
+            destination_point_array(py, point, bearing, distance, unit, selection, &state)
+        },
         NavigationPath::Rhumb => {
-            reject_rhumb_unit(unit, MetricOp::Destination)?;
-            rhumb_destination_point_array(py, point, bearing, distance)
+            rhumb_destination_point_array(py, point, bearing, distance, unit, selection, &state)
         },
     }
 }
@@ -804,6 +894,9 @@ fn rhumb_destination_point_array(
     point: &Bound<'_, PyAny>,
     bearing: &Bound<'_, PyAny>,
     distance: &Bound<'_, PyAny>,
+    unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
 ) -> PyResult<Py<PyAny>> {
     let point_input = classify_required(point)?;
     let point_len = input_len(point_input);
@@ -825,11 +918,21 @@ fn rhumb_destination_point_array(
             unreachable!("point_len is None only for a scalar geometry")
         };
         let point = point_operand(geometry, MetricOp::RhumbDestination)?;
-        let model = require_geographic_model(geometry.crs_str(), MetricOp::RhumbDestination)?;
+        let model = destination_model(
+            &geometry.frame,
+            unit,
+            selection,
+            MetricOp::RhumbDestination,
+            true,
+            state,
+        )?;
         let Some(point) = point else {
             return empty_destinations(py, geometry, bearing.values.len());
         };
-        let metric = crs::GeodesicMetric::from_model(&model)?;
+        if let crs::MetricModel::Geodesic { frame, .. } = &model {
+            crs::ensure_geographic_lonlat_in_frame(*frame, point.x, point.y)?;
+        }
+        let metric = crs::GeodesicMetric::from_selected_model(&model)?;
         let axes = CoordinateAxes::from_point(point);
         let coords = py.detach(move || {
             rhumb_destination_scalar_coords(&metric, point, &bearing.values, &distance.values, axes)
@@ -847,11 +950,22 @@ fn rhumb_destination_point_array(
     point_unary_geometry(
         py,
         point,
-        |crs| require_geographic_model(crs, MetricOp::RhumbDestination),
+        move |space| {
+            destination_model(
+                space,
+                unit,
+                selection,
+                MetricOp::RhumbDestination,
+                true,
+                state,
+            )
+        },
         RhumbDestinationKernel {
             bearing: bearings,
             distance: distances,
         },
-        move |geometry, row| point_rhumb_destination(geometry, row.bearing, row.distance),
+        move |geometry, row| {
+            point_rhumb_destination(geometry, row.bearing, row.distance, unit, selection, state)
+        },
     )
 }

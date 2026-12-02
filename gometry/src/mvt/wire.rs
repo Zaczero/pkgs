@@ -95,6 +95,7 @@ fn positions(
         .checked_add(count.checked_mul(2).ok_or("command count overflow")?)
         .ok_or("command count overflow")?;
     let chunk = words.get(*at..end).ok_or("missing geometry coordinates")?;
+    output.reserve(count);
     for pair in chunk.as_chunks::<2>().0 {
         if nonzero && *pair == [0, 0] {
             return Err("zero-length line step");

@@ -162,6 +162,74 @@ pub(crate) fn axes(context: &ProjContext, object: &OwnedPj) -> Vec<AxisInfo> {
     axes
 }
 
+/// Count spatial axes through bound and compound CRS ownership.
+///
+/// Temporal components do not make a two-dimensional horizontal CRS
+/// height-bearing. A bound CRS exposes the coordinate system of its source.
+pub(crate) fn spatial_axis_count(
+    context: &ProjContext,
+    object: &OwnedPj,
+    normalized: &str,
+) -> crate::error::Result<usize> {
+    // SAFETY: The live object belongs to this thread-bound context.
+    let kind = unsafe { proj_sys::proj_get_type(object.as_ptr()) };
+    if kind == proj_sys::PJ_TYPE_PJ_TYPE_TEMPORAL_CRS {
+        return Ok(0);
+    }
+    if kind == proj_sys::PJ_TYPE_PJ_TYPE_BOUND_CRS {
+        // SAFETY: A non-null source is uniquely owned and adopted immediately.
+        let source = unsafe {
+            OwnedPj::try_from_owned(proj_sys::proj_get_source_crs(
+                context.as_ptr(),
+                object.as_ptr(),
+            ))
+        }
+        .ok_or_else(|| CrsError::crs_create(normalized, "bound CRS has no source CRS"))?;
+        return spatial_axis_count(context, &source, normalized);
+    }
+    if kind == proj_sys::PJ_TYPE_PJ_TYPE_COMPOUND_CRS {
+        let mut count = 0_usize;
+        let mut index = 0_i32;
+        loop {
+            // SAFETY: A compound CRS returns a uniquely owned child or null.
+            let child = unsafe {
+                OwnedPj::try_from_owned(proj_sys::proj_crs_get_sub_crs(
+                    context.as_ptr(),
+                    object.as_ptr(),
+                    index,
+                ))
+            };
+            let Some(child) = child else {
+                break;
+            };
+            count = count
+                .checked_add(spatial_axis_count(context, &child, normalized)?)
+                .ok_or(crate::error::ResourceError::SizeOverflow)?;
+            index = index
+                .checked_add(1)
+                .ok_or(crate::error::ResourceError::SizeOverflow)?;
+        }
+        if index == 0 {
+            return Err(CrsError::crs_create(
+                normalized,
+                "compound CRS does not expose its components",
+            ));
+        }
+        return Ok(count);
+    }
+    let axes = axes(context, object);
+    if axes.is_empty() {
+        return Err(CrsError::crs_create(
+            normalized,
+            "CRS does not expose its coordinate-system axes",
+        ));
+    }
+    Ok(axes
+        .iter()
+        .filter(|axis| !matches!(axis.direction.as_deref(), Some("future" | "past")))
+        .count())
+}
+
 pub(crate) struct CompoundAxisMetadata {
     pub axes: Vec<AxisInfo>,
     pub axis_order: Vec<&'static str>,

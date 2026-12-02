@@ -1,15 +1,16 @@
 use super::{
-    PoleClosure, certified_no_chart_events, chart_connection, chart_line, chart_polygon,
-    chart_ring, line_has_certified_no_chart_events, seam_event, split_polygon,
+    certified_no_chart_events, chart_connection, chart_line, chart_ring,
+    line_has_certified_no_chart_events, seam_event,
 };
 use crate::geographic::{
     AngularFactor, ChartPole, GeodeticPole, GeographicAxisOrientation, GeographicFrame,
     source_admission_counts,
 };
-use crate::geometry::antimeridian::segment_coords_with_metric;
+use crate::geometry::antimeridian::segment_coords_with_metric_from_coordinates;
 use crate::geometry::ordinates::{
     SourceArcRequest, source_arc_ordinates, take_source_arc_observations,
 };
+use crate::geometry::space::Space;
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 use crate::geometry::{
     ChartMetric as _, CoordSeq, CoordinateAxes, Coordinates as _, GeometryErrorKind, LineSeq,

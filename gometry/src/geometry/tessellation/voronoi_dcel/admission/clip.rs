@@ -1,37 +1,20 @@
 //! Clip normalization and rounded-boundary certification.
 
 use super::{
-    ClipBoundaryFailure, ClipCertificate, ClipCertificateEdge, ClipRingParity, ClipTrace,
+    Bounds, ClipBoundaryFailure, ClipCertificate, ClipCertificateEdge, ClipRingParity, ClipTrace,
     ControlFlow, CoordSeq, ExactCycleContact, ExactPairTouch, ExactSign, ExactSubdivision,
     MappedSourceEdge, NormalizedClip, NormalizedSourceRing, OpenClipRing, Ordering, Point,
-    PointKey, PointSelectionChart, Polygon, PolygonPointIndex, Result, Ring, SearchAccount,
-    Segment, SegmentParameter, Site, VertexId, VoronoiBoundary, XY, YStabbingIndex,
-    clip_source_trace_error, ensure_coordseq_vertex_capacity, exact, exact_cycle_error,
-    polygon_output_baseline, sort_unique_along, try_dedup_by, try_hash_map_with_capacity,
-    try_sort_by, validate_exact_contact_graph, validate_exact_rectangle, voronoi_error,
+    PointBatchTester, PointKey, Polygon, Result, Ring, SearchAccount, Segment, SegmentParameter,
+    Shape, Site, VertexId, VoronoiBoundary, XY, YStabbingIndex, clip_source_trace_error,
+    ensure_coordseq_vertex_capacity, exact, exact_cycle_error, polygon_output_baseline,
+    sort_unique_along, try_dedup_by, try_hash_map_with_capacity, try_sort_by,
+    validate_exact_contact_graph, validate_exact_rectangle, voronoi_error,
 };
-use crate::geographic::retained_exact::sites::retained_site_longitude;
-
-pub(in crate::geometry::tessellation::voronoi_dcel) fn exact_chart_point(
-    chart: Option<&PointSelectionChart>,
-    point: XY,
-) -> Result<exact::ExactPoint> {
-    let Some(chart) = chart else {
-        return Ok(exact::ExactPoint::from_xy(point));
-    };
-    let frame = chart.frame();
-    let longitude = chart.longitude_site(point.x)?;
-    Ok(exact::ExactPoint::from_dyadics(
-        retained_site_longitude(frame.longitude(), longitude)?,
-        exact::ExactDyadic::from_f64(point.y),
-    ))
-}
-
 #[expect(
     clippy::arithmetic_side_effects,
     reason = "Ring guarantees at least four closed coordinates, so subtracting its explicit closing point is safe"
 )]
-pub(super) fn open_ring(ring: &Ring, chart: Option<&PointSelectionChart>) -> Result<OpenClipRing> {
+pub(super) fn open_ring(ring: &Ring) -> Result<OpenClipRing> {
     let open = ring.len() - 1;
     let mut exact_points = Vec::new();
     let mut fixed = Vec::new();
@@ -41,7 +24,7 @@ pub(super) fn open_ring(ring: &Ring, chart: Option<&PointSelectionChart>) -> Res
     fixed.reserve(open);
     for point in ring.iter().take(open) {
         let point = point.xy();
-        let exact = exact_chart_point(chart, point)?;
+        let exact = exact::ExactPoint::from_xy(point);
         if let Some(previous) = exact_points.last()
             && exact.same_position(previous)?
         {
@@ -150,7 +133,6 @@ fn map_source_polygon_contacts(
     source_rings: &[Option<NormalizedSourceRing>],
     rings: &[Vec<exact::ExactPoint>],
     fixed: &[Vec<XY>],
-    chart: Option<&PointSelectionChart>,
 ) -> Result<(Vec<ExactCycleContact>, Vec<ExactPairTouch>)> {
     let mut contacts = Vec::with_capacity(source_contacts.len());
     let mut pair_touches = Vec::new();
@@ -189,7 +171,7 @@ fn map_source_polygon_contacts(
         };
         let ring_pair = [first.ring, second.ring];
         let segments = [first.segment, second.segment];
-        let point = exact_chart_point(chart, source.point)?;
+        let point = exact::ExactPoint::from_xy(source.point);
         contacts.push(ExactCycleContact {
             segments,
             point: point.clone(),
@@ -230,7 +212,7 @@ fn map_source_polygon_contacts(
     for touch in &mut pair_touches {
         for directions in &mut touch.directions {
             try_sort_by(directions, exact::ExactPoint::compare_lex)?;
-            try_dedup_by(directions, exact::ExactPoint::same_position)?;
+            try_dedup_by(directions, |later, earlier| later.same_position(earlier))?;
         }
     }
     try_sort_by(&mut contacts, |left, right| {
@@ -323,6 +305,7 @@ fn exact_source_parameter(parameter: &SegmentParameter) -> Result<exact::ExactRa
     }
 }
 
+#[cfg(test)]
 pub(in crate::geometry::tessellation::voronoi_dcel) fn exact_segment_parameter(
     start: &exact::ExactPoint,
     end: &exact::ExactPoint,
@@ -365,27 +348,17 @@ fn polygon_from_open_xy_rings(rings: &[Vec<XY>]) -> Result<Polygon> {
     Ok(Polygon::new(shell, holes))
 }
 
-#[cfg(test)]
-pub(in crate::geometry::tessellation::voronoi_dcel) fn normalize_clip<'a>(
+pub(in crate::geometry::tessellation::voronoi_dcel) fn normalize_clip(
     sites: &[Site],
-    boundary: VoronoiBoundary<'a>,
+    boundary: VoronoiBoundary<'_>,
     polygon_output: bool,
-) -> Result<NormalizedClip<'a>> {
-    normalize_clip_with_chart(sites, boundary, polygon_output, None)
-}
-
-pub(in crate::geometry::tessellation::voronoi_dcel) fn normalize_clip_with_chart<'a>(
-    sites: &[Site],
-    boundary: VoronoiBoundary<'a>,
-    polygon_output: bool,
-    chart: Option<&PointSelectionChart>,
-) -> Result<NormalizedClip<'a>> {
+) -> Result<NormalizedClip> {
     let mut rings = Vec::new();
     let mut fixed = Vec::new();
     let mut chart_fixed = Vec::new();
     let mut contacts = Vec::new();
     let mut polygon_baseline = None;
-    let source = match boundary {
+    let geometry = match boundary {
         VoronoiBoundary::Polygon(polygon) => {
             let mut polygon_contacts = Vec::new();
             if polygon
@@ -397,18 +370,11 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn normalize_clip_with_chart
             polygon_baseline = polygon_output
                 .then(|| polygon_output_baseline(polygon))
                 .transpose()?;
-            let clip_ring_count = polygon
-                .holes
-                .len()
-                .checked_add(1)
-                .ok_or(crate::error::ResourceError::SizeOverflow)?;
+            let clip_ring_count = polygon.rings().len();
             let mut clip_rings = Vec::with_capacity(clip_ring_count);
-            for (ring_index, ring) in std::iter::once(&polygon.shell)
-                .chain(polygon.holes.iter())
-                .enumerate()
-            {
+            for (ring_index, ring) in polygon.rings().enumerate() {
                 let (mut points, mut coordinates, mut chart_coordinates, mut source_edges) =
-                    open_ring(ring, chart)?;
+                    open_ring(ring)?;
                 let orientation = exact::incidence::cycle_orientation(&points)?;
                 let wanted = if ring_index == 0 {
                     ExactSign::Positive
@@ -471,18 +437,16 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn normalize_clip_with_chart
                 &source_ring_map,
                 &rings,
                 &fixed,
-                chart,
             )?;
             let mut open = Vec::with_capacity(rings.len());
             open.extend(rings.iter().map(Vec::as_slice));
             validate_exact_contact_graph(&open, 0, &pair_touches)?;
             contacts = source_cycle_contacts;
-            Some((polygon, polygon_from_open_xy_rings(&chart_fixed)?))
+            Some(Shape::Polygon(polygon_from_open_xy_rings(&chart_fixed)?))
         },
-        VoronoiBoundary::Envelope | VoronoiBoundary::Padded => {
+        VoronoiBoundary::Padded => {
             let rectangle = exact::frame::rectangular_boundary_for_exact(
                 sites.iter().map(|site| &site.exact_point),
-                matches!(boundary, VoronoiBoundary::Padded),
             )?;
             let mut corners = Vec::with_capacity(rectangle.len());
             for corner in &rectangle {
@@ -500,14 +464,12 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn normalize_clip_with_chart
             None
         },
     };
-    let (source, geometry) = source.map_or((None, None), |(source, geometry)| {
-        (Some(source), Some(geometry))
-    });
+    let component_ends = vec![rings.len()];
     Ok(NormalizedClip {
         rings,
         fixed,
         chart_fixed,
-        source,
+        component_ends,
         geometry,
         polygon_baseline,
         contacts,
@@ -525,6 +487,147 @@ fn compare_exact_sequences(
         }
     }
     Ok(left.len().cmp(&right.len()))
+}
+
+/// Admit an entire Cartesian clip region before building one combined network.
+/// Component normalization preserves original contacts; segment identities are
+/// rebased into the complete ring sequence rather than rebuilt from cell output.
+pub(in crate::geometry::tessellation::voronoi_dcel) fn normalize_planar_region(
+    sites: &[Site],
+    polygons: &[Polygon],
+    polygon_output: bool,
+) -> Result<NormalizedClip> {
+    let axes = polygons
+        .first()
+        .map_or(crate::geometry::CoordinateAxes::XY, Polygon::axes);
+    let source = Shape::narrow_polygons(axes, polygons.to_vec());
+    if source.validate()?.is_some() {
+        return Err(voronoi_error("Voronoi clip region is invalid"));
+    }
+    drop(source);
+    let mut result = NormalizedClip {
+        rings: Vec::new(),
+        fixed: Vec::new(),
+        chart_fixed: Vec::new(),
+        component_ends: Vec::with_capacity(polygons.len()),
+        geometry: None,
+        polygon_baseline: polygon_output.then_some(0),
+        contacts: Vec::new(),
+    };
+    let mut geometry = Vec::with_capacity(polygons.len());
+    let mut segment_offset = 0_usize;
+    for polygon in polygons {
+        let part = normalize_clip(sites, VoronoiBoundary::Polygon(polygon), polygon_output)?;
+        let next_segment_offset = part.rings.iter().try_fold(segment_offset, |offset, ring| {
+            offset
+                .checked_add(ring.len())
+                .ok_or(crate::error::ResourceError::SizeOverflow)
+        })?;
+        for mut contact in part.contacts {
+            for segment in &mut contact.segments {
+                *segment = segment
+                    .checked_add(segment_offset)
+                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
+            }
+            result.contacts.push(contact);
+        }
+        segment_offset = next_segment_offset;
+        if let Some(baseline) = result.polygon_baseline.as_mut() {
+            *baseline = baseline
+                .checked_add(
+                    part.polygon_baseline
+                        .expect("polygon output normalization records its baseline"),
+                )
+                .ok_or(crate::error::ResourceError::SizeOverflow)?;
+        }
+        result.rings.extend(part.rings);
+        result.fixed.extend(part.fixed);
+        result.chart_fixed.extend(part.chart_fixed);
+        result.component_ends.push(result.rings.len());
+        let Some(Shape::Polygon(polygon)) = part.geometry else {
+            return Err(clip_source_trace_error());
+        };
+        geometry.push(polygon);
+    }
+    register_component_contacts(&mut result)?;
+    result.geometry = Some(Shape::narrow_polygons(
+        crate::geometry::CoordinateAxes::XY,
+        geometry,
+    ));
+    Ok(result)
+}
+
+/// Retain source contacts between components, which per-polygon admission cannot
+/// observe. The scaffold consumes these events before its sole noding pass.
+fn register_component_contacts(clip: &mut NormalizedClip) -> Result<()> {
+    if clip.component_ends.len() < 2 {
+        return Ok(());
+    }
+    let segment_count = clip.rings.iter().try_fold(0_usize, |count, ring| {
+        count
+            .checked_add(ring.len())
+            .ok_or(crate::error::ResourceError::SizeOverflow)
+    })?;
+    let mut segments = Vec::with_capacity(segment_count);
+    let mut bounds = Vec::with_capacity(segment_count);
+    // This owner admits Planar clips only: chart_fixed and exact rings describe
+    // the same stored coordinates, so their binary64 boxes enclose every edge.
+    for (ring, (points, coordinates)) in clip.rings.iter().zip(&clip.chart_fixed).enumerate() {
+        let component = clip.component_ends.partition_point(|&end| end <= ring);
+        for ((start, end), (start_xy, end_xy)) in points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .zip(coordinates.iter().zip(coordinates.iter().cycle().skip(1)))
+        {
+            segments.push((component, start, end));
+            bounds.push(Bounds::new_raw(
+                start_xy.x.min(end_xy.x),
+                start_xy.y.min(end_xy.y),
+                start_xy.x.max(end_xy.x),
+                start_xy.y.max(end_xy.y),
+            ));
+        }
+    }
+    let contacts = &mut clip.contacts;
+    let completion = crate::geometry::for_each_overlapping_bounds_pair(&bounds, |left, right| {
+        let &(left_component, left_start, left_end) = segments
+            .get(left)
+            .expect("bounds and source segments align");
+        let &(right_component, right_start, right_end) = segments
+            .get(right)
+            .expect("bounds and source segments align");
+        if left_component == right_component {
+            return ControlFlow::Continue(());
+        }
+        let intersection = match exact::incidence::segment_intersection(
+            left_start,
+            left_end,
+            right_start,
+            right_end,
+        ) {
+            Ok(intersection) => intersection,
+            Err(error) => return ControlFlow::Break(error),
+        };
+        let mut record = |point| {
+            contacts.push(ExactCycleContact {
+                segments: [left, right],
+                point,
+            });
+        };
+        match intersection {
+            exact::SegmentIntersection::None => {},
+            exact::SegmentIntersection::Point(point) => record(point),
+            exact::SegmentIntersection::Overlap { start, end } => {
+                record(start);
+                record(end);
+            },
+        }
+        ControlFlow::Continue(())
+    })?;
+    match completion {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
 }
 
 fn point_on_segment_xy(point: XY, start: XY, end: XY) -> bool {
@@ -604,7 +707,7 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn rounded_segment_covered_b
     segment: Segment,
     clip_edges: &[ClipCertificateEdge],
     candidates: &[usize],
-    point_index: &PolygonPointIndex,
+    point_index: &PointBatchTester,
     y_index: &YStabbingIndex<usize>,
     events: &mut Vec<exact::ExactPoint>,
     parity: &mut ClipRingParity,
@@ -711,7 +814,7 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn rounded_segment_covered_b
 
 pub(in crate::geometry::tessellation::voronoi_dcel) fn clip_certificate_data<A: SearchAccount>(
     subdivision: &ExactSubdivision,
-    clip: &NormalizedClip<'_>,
+    clip: &NormalizedClip,
     trace: &ClipTrace,
     xy_of: impl Fn(VertexId) -> Result<XY>,
     account: &mut A,
@@ -785,10 +888,8 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn clip_certificate_data<A: 
         )?;
         output_rings.push(Ring::closed(output_points)?);
     }
-    let mut output_rings = output_rings.into_iter();
-    let shell = output_rings.next().ok_or_else(clip_source_trace_error)?;
     Ok(ClipCertificate {
         edges,
-        polygon: Polygon::new(shell, output_rings.collect()),
+        region: clip.region_from_rings(output_rings)?,
     })
 }

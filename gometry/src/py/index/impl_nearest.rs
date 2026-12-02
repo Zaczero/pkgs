@@ -1,12 +1,15 @@
 use super::live_handles::LiveHandles;
 use super::str_tree::{StaticStrTree, StrNode};
+use crate::dispatch::kernels::binary_distance;
 use crate::error::Result;
 use crate::geometry::PreparedPlan;
+use crate::geometry::space::ModelConstraint;
+use crate::geometry::storage::ShapeRow;
 use crate::py::index::{
-    AABB, BinaryHeap, DistanceUnit, Frontier, FrontierNode, NearestCandidate, NearestOptions,
-    NonNegative, PyGeometry, PySpatialIndex, QueryDomain, Shape, aabb_box_distance_2, crs,
-    index_envelopes, nearest_candidates_from_heap, pair_distance_geodesic, pair_distance_planar,
-    push_nearest_candidate, resolve_metric,
+    AABB, BinaryHeap, DistanceUnit, Frontier, FrontierNode, MetricSelection, NearestCandidate,
+    NearestOptions, NonNegative, PyGeometry, PySpatialIndex, QueryDomain, Shape,
+    aabb_box_distance_2, crs, index_bounds, index_envelopes, nearest_candidates_from_heap,
+    pair_distance_planar, push_nearest_candidate,
 };
 use crate::py::list_array::ListArray;
 
@@ -182,10 +185,12 @@ impl HeapLeafPolicy<'_> {
         B: Fn(&AABB<[f64; 2]>) -> f64,
     {
         self.leaf_frontier.clear();
-        // SAFETY: `node` was read from `tree`'s level-0 layer via its own roots/children.
-        let entries = unsafe { tree.leaf_entries(node) };
-        self.leaf_frontier.reserve(entries.len());
-        for entry in entries.iter().filter(|entry| live.contains(entry.idx)) {
+        self.leaf_frontier.reserve(tree.leaf_entries(node).len());
+        for entry in tree
+            .leaf_entries(node)
+            .iter()
+            .filter(|entry| live.contains(entry.idx))
+        {
             self.leaf_frontier.push(LeafFrontierEntry {
                 bound: bound(&entry.envelope),
                 idx: entry.idx,
@@ -206,31 +211,45 @@ impl HeapLeafPolicy<'_> {
 }
 
 impl PySpatialIndex {
+    /// Search one query with a population-bounded count.
+    ///
+    /// The count preserves query admission when a positive request was bounded
+    /// to zero by an empty index.
     pub(crate) fn nearest_one(
         &self,
         geometry: &PyGeometry,
-        k: usize,
+        count: super::BoundedNearestCount,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
         max_distance: Option<NonNegative>,
         options: NearestOptions,
     ) -> crate::error::BatchResult<Vec<NearestCandidate>> {
-        self.ensure_query_compatible(geometry, "spatial index nearest")?;
-        let metric = resolve_metric(
-            self.metric_crs_str(geometry.crs_str()),
+        self.ensure_query_compatible(&geometry.frame, "spatial index nearest")?;
+        geometry.reject_curves("spatial index nearest")?;
+        let metric_space = self.metadata.as_ref().unwrap_or(&geometry.frame);
+        let metric = crate::broadcast::resolve_selected_metric_at(
+            metric_space,
+            selection,
             unit,
             crate::dispatch::MetricOp::Nearest,
+            None,
         )?;
         let query_plan = geometry.prepared_plan();
         let mut frontier = BinaryHeap::new();
         let mut leaf_frontier = Vec::new();
         let mut visited = NearestVisited::default();
         let resolved = crs::ResolvedMetric::from_model(&metric)?;
-        let query_domain = if k > 0 {
+        let k = count.limit();
+        let query_domain = if count.requested_nonzero() {
             QueryDomain::for_query_frame(self, Some(&geometry.frame))?
         } else {
             QueryDomain::default()
         };
-        query_domain.admit_shape(query_plan.shape(), query_plan.bounds(), None)?;
+        query_domain.admit_row(
+            ShapeRow::Shape(query_plan.shape()),
+            count.requested_nonzero().then_some(&metric),
+            None,
+        )?;
         let mut query_cache = || geometry.frame_cache();
         Ok(match &resolved {
             crs::ResolvedMetric::Planar { to_metre } => self.planar_nearest_core_ties(
@@ -244,10 +263,10 @@ impl PySpatialIndex {
                 &mut visited,
             ),
             crs::ResolvedMetric::Geodesic(geodesic) => self.geodesic_nearest_core_ties(
-                &metric,
                 geodesic,
                 &query_plan,
                 &mut query_cache,
+                query_domain,
                 k,
                 max_distance,
                 options,
@@ -306,16 +325,19 @@ impl PySpatialIndex {
         leaf_frontier: &mut Vec<LeafFrontierEntry>,
         visited: &mut NearestVisited,
     ) -> Result<Vec<NearestCandidate>> {
-        let Some(query_bounds) = query.bounds().filter(|_| k > 0) else {
+        let domain = self.domain()?;
+        let Some(query_bounds) =
+            index_bounds(query.shape(), query.bounds(), domain)?.filter(|_| k > 0)
+        else {
             return Ok(Vec::new());
         };
         let exclude = exclusive.then_some(query.shape());
-        if self.metadata.is_none() {
+        let Some(frame) = self.metadata.as_ref() else {
             return Ok(Vec::new());
-        }
+        };
         // A part cover only tightens a lower bound: the query lies inside its
         // parts, so the nearest of them is no further than the whole box.
-        let domain = self.domain();
+        let domain = crate::geometry::topology_domain(frame)?;
         let cover = index_envelopes(query.shape(), query_bounds, domain)?;
         let query_envelopes = cover.entries();
         let mut rows = self.rows.operation();
@@ -328,7 +350,7 @@ impl PySpatialIndex {
                 * to_metre
         };
         let exact = |idx| {
-            let mut source = rows.resolve_live(idx)?;
+            let mut source = rows.resolve_exact(idx, "spatial index nearest")?;
             if let Some(exclude) = exclude
                 && source.row().with_shape(|other| *other == *exclude)?
             {
@@ -378,10 +400,10 @@ impl PySpatialIndex {
     )]
     pub(crate) fn geodesic_nearest_core_ties(
         &self,
-        metric: &crs::MetricModel,
         resolved: &crs::GeodesicMetric,
         query: &PreparedPlan,
         query_cache: &mut impl FnMut() -> std::sync::Arc<crate::geometry::FrameDependentCaches>,
+        query_domain: QueryDomain,
         k: usize,
         max_distance: Option<NonNegative>,
         options: NearestOptions,
@@ -390,10 +412,10 @@ impl PySpatialIndex {
         visited: &mut NearestVisited,
     ) -> Result<Vec<NearestCandidate>> {
         let candidates = self.geodesic_nearest_core(
-            metric,
             resolved,
             query,
             query_cache,
+            query_domain,
             k,
             max_distance,
             options.exclude_equal,
@@ -407,10 +429,10 @@ impl PySpatialIndex {
         }
         let kth = candidates.last().expect("len >= k >= 1").distance;
         self.geodesic_nearest_core(
-            metric,
             resolved,
             query,
             query_cache,
+            query_domain,
             usize::MAX,
             Some(NonNegative::try_new("max_distance", kth)?),
             options.exclude_equal,
@@ -426,10 +448,10 @@ impl PySpatialIndex {
     )]
     pub(crate) fn geodesic_nearest_core(
         &self,
-        metric: &crs::MetricModel,
         resolved: &crs::GeodesicMetric,
         query: &PreparedPlan,
         query_cache: &mut impl FnMut() -> std::sync::Arc<crate::geometry::FrameDependentCaches>,
+        query_domain: QueryDomain,
         k: usize,
         max_distance: Option<NonNegative>,
         exclusive: bool,
@@ -437,16 +459,32 @@ impl PySpatialIndex {
         leaf_frontier: &mut Vec<LeafFrontierEntry>,
         visited: &mut NearestVisited,
     ) -> Result<Vec<NearestCandidate>> {
-        let Some(query_bounds) = query.bounds().filter(|_| k > 0) else {
+        let query_topology = query_domain.topology(self)?;
+        let Some(query_bounds) =
+            index_bounds(query.shape(), query.bounds(), query_topology)?.filter(|_| k > 0)
+        else {
             return Ok(Vec::new());
         };
         let exclude = exclusive.then_some(query.shape());
-        if let Some(pruner) = self.geodesic_index_pruner(metric, resolved, query, query_bounds)? {
+        if let Some(pruner) =
+            self.geodesic_index_pruner(resolved, query, query_bounds, query_topology)?
+        {
             let query_cache_owner = query_cache();
             let mut rows = self.rows.operation();
+            let query_constraint = std::cell::OnceCell::new();
             let bound = |envelope: &AABB<[f64; 2]>| pruner.lower_bound(envelope);
             let exact = |idx| {
-                let mut source = rows.resolve_live(idx)?;
+                let mut source = rows.resolve_exact(idx, "spatial index nearest")?;
+                let domain = query_domain.pair_domain(
+                    self,
+                    || {
+                        (
+                            source.row().model_constraint(),
+                            *query_constraint.get_or_init(|| ModelConstraint::of(query.shape())),
+                        )
+                    },
+                    "spatial index nearest",
+                )?;
                 if let Some(exclude) = exclude
                     && source.row().with_shape(|other| *other == *exclude)?
                 {
@@ -454,12 +492,16 @@ impl PySpatialIndex {
                 }
                 let data = source.prepared()?;
                 let candidate_cache = source.frame_cache();
-                Ok(Some(pair_distance_geodesic(
-                    resolved,
+                Ok(Some(binary_distance(
                     &data,
-                    &candidate_cache,
                     query,
-                    &query_cache_owner,
+                    &crate::dispatch::GeodesicBinaryRow {
+                        metric: resolved,
+                        domain,
+                        left_cache: &candidate_cache,
+                        right_cache: &query_cache_owner,
+                        selected_search: None,
+                    },
                 )?))
             };
             if k == 1 {
@@ -492,6 +534,7 @@ impl PySpatialIndex {
                 query_cache,
                 resolved,
                 query,
+                query_domain,
             );
         }
         let state = HeapNearest::new(k, self.__len__());
@@ -503,6 +546,7 @@ impl PySpatialIndex {
             query_cache,
             resolved,
             query,
+            query_domain,
         )
     }
 
@@ -515,12 +559,24 @@ impl PySpatialIndex {
         query_cache: &mut impl FnMut() -> std::sync::Arc<crate::geometry::FrameDependentCaches>,
         resolved: &crs::GeodesicMetric,
         query: &PreparedPlan,
+        query_domain: QueryDomain,
     ) -> Result<Vec<NearestCandidate>> {
         self.reset_nearest_visited(visited);
         let query_cache_owner = query_cache();
         let mut rows = self.rows.operation();
+        let query_constraint = std::cell::OnceCell::new();
         let mut exact = |idx| {
-            let mut source = rows.resolve_live(idx)?;
+            let mut source = rows.resolve_exact(idx, "spatial index nearest")?;
+            let domain = query_domain.pair_domain(
+                self,
+                || {
+                    (
+                        source.row().model_constraint(),
+                        *query_constraint.get_or_init(|| ModelConstraint::of(query.shape())),
+                    )
+                },
+                "spatial index nearest",
+            )?;
             if let Some(exclude) = exclude
                 && source.row().with_shape(|other| *other == *exclude)?
             {
@@ -528,12 +584,16 @@ impl PySpatialIndex {
             }
             let data = source.prepared()?;
             let candidate_cache = source.frame_cache();
-            Ok(Some(pair_distance_geodesic(
-                resolved,
+            Ok(Some(binary_distance(
                 &data,
-                &candidate_cache,
                 query,
-                &query_cache_owner,
+                &crate::dispatch::GeodesicBinaryRow {
+                    metric: resolved,
+                    domain,
+                    left_cache: &candidate_cache,
+                    right_cache: &query_cache_owner,
+                    selected_search: None,
+                },
             )?))
         };
         for entry in self.live_entries() {
@@ -614,9 +674,7 @@ impl PySpatialIndex {
             }
             match node.node {
                 Frontier::Bulk(level, index) => {
-                    // SAFETY: `Frontier::Bulk` entries are seeded only from `self.bulk.roots()`
-                    // and each node's admitted `children` range at `level - 1`.
-                    let bulk_node = unsafe { self.bulk.node(level, index) };
+                    let bulk_node = self.bulk.node(level, index);
                     if level == 0 {
                         leaf_policy.visit_leaf(
                             &self.bulk,
@@ -629,11 +687,8 @@ impl PySpatialIndex {
                     } else {
                         let child_level = level.wrapping_sub(1);
                         for child in bulk_node.children.clone() {
-                            // SAFETY: `child` came from `bulk_node.children` at `level > 0`,
-                            // so `(child_level, child)` is in bounds of `self.bulk`.
-                            let child_node = unsafe { self.bulk.node(child_level, child) };
                             frontier.push(FrontierNode {
-                                bound: bound(&child_node.envelope),
+                                bound: bound(&self.bulk.node(child_level, child).envelope),
                                 node: Frontier::Bulk(child_level, child),
                             });
                         }
@@ -641,9 +696,7 @@ impl PySpatialIndex {
                 },
                 Frontier::Run(run, level, index) => {
                     let tree = self.overflow.run(run);
-                    // SAFETY: `Frontier::Run` entries are seeded only from `tree.roots()`
-                    // and each node's admitted `children` range at `level - 1`.
-                    let run_node = unsafe { tree.node(level, index) };
+                    let run_node = tree.node(level, index);
                     if level == 0 {
                         leaf_policy.visit_leaf(
                             tree,
@@ -656,9 +709,7 @@ impl PySpatialIndex {
                     } else {
                         let child_level = level.wrapping_sub(1);
                         for child in run_node.children.clone() {
-                            // SAFETY: `child` came from `run_node.children` at `level > 0`,
-                            // so `(child_level, child)` is in bounds of `tree`.
-                            let child_node = unsafe { tree.node(child_level, child) };
+                            let child_node = tree.node(child_level, child);
                             frontier.push(FrontierNode {
                                 bound: bound(&child_node.envelope),
                                 node: Frontier::Run(run, child_level, child),
@@ -710,27 +761,34 @@ impl PySpatialIndex {
 }
 
 impl PySpatialIndex {
+    /// Search each present row with the same count and admission semantics.
     pub(crate) fn nearest_array(
         &self,
         array: &crate::PyGeometryArray,
-        k: usize,
+        count: super::BoundedNearestCount,
         max_distance: Option<NonNegative>,
         return_distance: bool,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
         options: NearestOptions,
     ) -> crate::error::BatchResult<(ListArray, Option<Vec<f64>>)> {
-        // One frame check and metric resolution for the whole array;
+        // One Space check and metric resolution for the whole array;
         // every storage's rows drive `nearest_core` on stack handles —
         // no per-row `PyGeometry` materialization anywhere.
         // Batch-local frontier heap reused across rows (clear+push;
         // free-threading: not a receiver cache / lock).
-        self.ensure_frame_compatible(array.crs_ref(), array.epoch(), "spatial index nearest")?;
-        let metric = resolve_metric(
-            self.metric_crs_str(array.crs_str()),
+        self.ensure_query_compatible(&array.frame, "spatial index nearest")?;
+        array.reject_curves("spatial index nearest")?;
+        let metric_space = self.metadata.as_ref().unwrap_or(&array.frame);
+        let metric = crate::broadcast::resolve_selected_metric_at(
+            metric_space,
+            selection,
             unit,
             crate::dispatch::MetricOp::Nearest,
+            None,
         )?;
 
+        let k = count.limit();
         let row_count = array.len();
         let row_capacity = k.min(self.__len__());
         let capacity = row_count.checked_mul(row_capacity).ok_or_else(|| {
@@ -744,7 +802,7 @@ impl PySpatialIndex {
         let mut leaf_frontier = Vec::new();
         let mut visited = NearestVisited::default();
         let resolved = crate::crs::ResolvedMetric::from_model(&metric)?;
-        let query_domain = if k > 0 {
+        let query_domain = if count.requested_nonzero() {
             QueryDomain::for_query_frame(self, Some(&array.frame))?
         } else {
             QueryDomain::default()
@@ -755,9 +813,9 @@ impl PySpatialIndex {
                 for logical_row in rows.rows_with_missing(|| ()) {
                     if let crate::array::ArrayRow::Present(row) = logical_row {
                         let row_index = row.logical();
-                        let _ = query_domain.admit_row(
+                        query_domain.admit_row(
                             row.row(),
-                            array.row_bounds_seed(row_index),
+                            count.requested_nonzero().then_some(&metric),
                             Some(row_index),
                         )?;
                         let query = rows.prepared(row)?;
@@ -787,18 +845,18 @@ impl PySpatialIndex {
                 for logical_row in rows.rows_with_missing(|| ()) {
                     if let crate::array::ArrayRow::Present(row) = logical_row {
                         let row_index = row.logical();
-                        let _ = query_domain.admit_row(
+                        query_domain.admit_row(
                             row.row(),
-                            array.row_bounds_seed(row_index),
+                            count.requested_nonzero().then_some(&metric),
                             Some(row_index),
                         )?;
                         let query = rows.prepared(row)?;
                         let mut query_cache = || rows.frame_cache(row_index);
                         let candidates = self.geodesic_nearest_core_ties(
-                            &metric,
                             geodesic,
                             &query,
                             &mut query_cache,
+                            query_domain,
                             k,
                             max_distance,
                             options,
@@ -835,7 +893,7 @@ mod tests {
     use crate::geometry::{PreparedPlan, ShapeData};
     use crate::pair_distance_planar;
     use crate::py::index::{
-        Frame, NearestCandidate, Point, PyGeometry, Shape, parse_max_distance, spatial_index,
+        NearestCandidate, Point, PyGeometry, Shape, Space, parse_max_distance, spatial_index,
     };
     use crate::test_support::allocation_count;
 
@@ -887,11 +945,11 @@ mod tests {
     fn overflow_run_nearest_frontier_matches_exhaustive_distances() {
         Python::initialize();
         Python::attach(|_py| {
-            let mut index = spatial_index(Vec::new()).expect("empty index");
+            let mut index = spatial_index(Vec::new(), None).expect("empty index");
             for handle in 0..128 {
                 let geometry = PyGeometry::with_frame(
                     ShapeData::new(Shape::Point(Point::new_raw_xy(handle as f64, 0.0))),
-                    Frame::None,
+                    Space::default(),
                 );
                 assert_eq!(index.insert_one(&geometry).expect("insert"), handle);
             }

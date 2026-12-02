@@ -391,11 +391,13 @@ def test_web_mercator_accepts_shapes_above_square_tile_edge(
     authority: str | None,
 ) -> None:
     points = gm.GeometryArray([
-        gm.Point(0.0, 86.0, crs=WGS84),
-        gm.Point(10.0, 89.99, crs=WGS84),
-        gm.Point(-10.0, -89.99, crs=WGS84),
+        gm.Point(0.0, 86.0, space=gm.Space(crs=WGS84)),
+        gm.Point(10.0, 89.99, space=gm.Space(crs=WGS84)),
+        gm.Point(-10.0, -89.99, space=gm.Space(crs=WGS84)),
     ])
-    transformed = points.to_crs(WEB_MERCATOR, authority=authority)
+    transformed = points.to_space(
+        gm.Space(crs=WEB_MERCATOR, model='planar'), authority=authority
+    )
     coordinates = np.asarray(transformed.coords, dtype=np.float64)
     expected_y = [
         WEB_MERCATOR_RADIUS * math.asinh(math.tan(math.radians(lat)))
@@ -488,18 +490,20 @@ def test_web_mercator_keeps_xy_order_and_does_not_clamp_cap() -> None:
 def test_z_m_preserved_scalar_geometry(
     source: str, target: str, x: float, y: float
 ) -> None:
-    pt = gm.Point(x, y, z=123.0, m=456.0, crs=source)
-    out = pt.to_crs(target)
+    pt = gm.Point(x, y, z=123.0, m=456.0, space=gm.Space(crs=source))
+    out = pt.to_space(gm.Space(crs=target, model='planar'))
     assert out.z == pytest.approx(123.0)
     assert out.m == pytest.approx(456.0)
-    back = out.to_crs(source)
+    back = out.to_space(gm.Space(crs=source, model='planar'))
     assert back.z == pytest.approx(123.0)
     assert back.m == pytest.approx(456.0)
 
 
 def test_z_m_preserved_geometry_array() -> None:
-    arr = gm.points([0.0, 10.0], [0.0, 10.0], z=[1.0, 2.0], m=[3.0, 4.0], crs=WGS84)
-    out = arr.to_crs(WEB_MERCATOR)
+    arr = gm.points(
+        [0.0, 10.0], [0.0, 10.0], z=[1.0, 2.0], m=[3.0, 4.0], space=gm.Space(crs=WGS84)
+    )
+    out = arr.to_space(gm.Space(crs=WEB_MERCATOR, model='planar'))
     coords = np.asarray(out.coords, dtype=np.float64)
     assert len(coords) == 2
     assert coords[0, 2:] == pytest.approx([1.0, 3.0])
@@ -539,9 +543,9 @@ def test_non_finite_array_input_errors(bad_value: float) -> None:
         )
 
 
-def test_empty_geometry_to_crs_typed_empty_with_target_crs() -> None:
+def test_empty_geometry_to_space_typed_empty_with_target_crs() -> None:
     empty = gm.from_wkt('POLYGON EMPTY', crs=WGS84)
-    out = empty.to_crs(WEB_MERCATOR)
+    out = empty.to_space(gm.Space(crs=WEB_MERCATOR, model='planar'))
     assert out.is_empty
     assert out.crs == gm.CRS(WEB_MERCATOR)
     assert out.to_wkt() == 'POLYGON EMPTY'

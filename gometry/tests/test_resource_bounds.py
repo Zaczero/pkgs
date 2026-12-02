@@ -41,9 +41,40 @@ def test_cell_array_neighbors_cross_the_old_ragged_collector_limit() -> None:
     assert len(neighbors.values) > 1_000_000
 
 
-def test_constrained_refinement_rejects_unbounded_or_nonterminating_requests() -> None:
+def test_constrained_refinement_accepts_zero_angle() -> None:
     polygon = gm.box(0.0, 0.0, 10.0, 10.0)
-    with pytest.raises(gm.GeometryError, match='30 degrees'):
-        polygon.triangulate(method='constrained', min_angle=31.0)
-    with pytest.raises(gm.ResourceLimitError, match='max_area'):
-        polygon.triangulate(method='constrained', max_area=1.0e-20)
+    result = polygon.triangulate(method='constrained', min_angle=0.0)
+    assert sum(triangle.area for triangle in result) == pytest.approx(polygon.area)
+
+
+@pytest.mark.parametrize('min_angle', [60.0001, 90.0, 180.0])
+def test_impossible_planar_angle_has_a_finite_frontier(min_angle: float) -> None:
+    polygon = gm.box(0.0, 0.0, 20.0, 2.0)
+    result = polygon.triangulate(method='constrained', min_angle=min_angle)
+    assert len(result) > 0
+    assert sum(triangle.area for triangle in result) == pytest.approx(polygon.area)
+    assert all(gm.covered_by(triangle, polygon) for triangle in result)
+    assert gm.equals(gm.union_all(result), polygon)
+
+
+def test_impossible_angle_does_not_starve_area_refinement() -> None:
+    polygon = gm.box(0.0, 0.0, 20.0, 20.0)
+    baseline = polygon.triangulate(method='constrained')
+    result = polygon.triangulate(method='constrained', min_angle=180.0, max_area=25.0)
+    assert len(result) > len(baseline)
+    assert max(triangle.area for triangle in result) <= 25.0
+    assert sum(triangle.area for triangle in result) == pytest.approx(polygon.area)
+    assert all(gm.covered_by(triangle, polygon) for triangle in result)
+    assert gm.equals(gm.union_all(result), polygon)
+
+
+def test_unattainable_area_target_keeps_useful_complete_output() -> None:
+    polygon = gm.box(0.0, 0.0, 20.0, 20.0)
+    baseline = polygon.triangulate(method='constrained')
+    result = polygon.triangulate(method='constrained', max_area=1.0e-20)
+    assert len(result) > len(baseline)
+    assert max(triangle.area for triangle in result) < max(
+        triangle.area for triangle in baseline
+    )
+    assert gm.equals(gm.union_all(result), polygon)
+    assert sum(triangle.area for triangle in result) == pytest.approx(polygon.area)

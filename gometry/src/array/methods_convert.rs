@@ -1,7 +1,8 @@
 use crate::array::{
     Arc, ComputedCaches, CoordSeq, F64Param, OriginSpec, PyGeometryArray, PyResult, Python, Result,
-    Shape, StorageLayout, geometry, validate_densify_fraction, validate_max_segment_length,
+    Shape, StorageLayout, validate_densify_fraction, validate_max_segment_length,
 };
+use crate::geometry::constructive::PlanarGrid;
 use crate::geometry::storage::kernels::{subdivide_line_columns, subdivide_polygon_columns};
 use crate::geometry::storage::packed_columns::{
     LineColumns, PackedColumns, PolygonColumns, quantize_selected_columns,
@@ -10,42 +11,6 @@ use crate::geometry::storage::{
     GeometryArrayStorage, PackedStorage, RowSelection, reverse_coord_windows,
 };
 use crate::geometry::{ExpansionBudget, ShapeCountQuery};
-
-#[derive(Clone, Copy)]
-pub(crate) struct GridSize {
-    pub x: f64,
-    pub y: f64,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct GridOrigin {
-    pub x: f64,
-    pub y: f64,
-}
-
-impl GridSize {
-    const fn tuple(self) -> (f64, f64) {
-        (self.x, self.y)
-    }
-}
-
-impl GridOrigin {
-    const fn tuple(self) -> (f64, f64) {
-        (self.x, self.y)
-    }
-}
-
-impl From<(f64, f64)> for GridSize {
-    fn from((x, y): (f64, f64)) -> Self {
-        Self { x, y }
-    }
-}
-
-impl From<(f64, f64)> for GridOrigin {
-    fn from((x, y): (f64, f64)) -> Self {
-        Self { x, y }
-    }
-}
 
 impl PyGeometryArray {
     /// Packed `segmentize` under the resolved placement.
@@ -261,30 +226,42 @@ impl PyGeometryArray {
                     coords,
                     ring_offsets,
                     polygon_offsets,
+                    regions,
                     row_map,
                 }) => {
-                    let (out_coords, out_rings, out_polygons, out_map) = if row_map.is_identity() {
-                        (
-                            reverse_coord_windows(coords, ring_offsets)?,
-                            ring_offsets.clone(),
-                            polygon_offsets.clone(),
-                            row_map.clone(),
-                        )
-                    } else {
-                        let (out_coords, out_rings, out_polygons) = PolygonColumns::from_parts(
-                            coords,
-                            ring_offsets,
-                            polygon_offsets,
-                            row_map.as_deref(),
-                        )
-                        .reverse_selected()?;
-                        (out_coords, out_rings, out_polygons, RowSelection::Identity)
-                    };
+                    let (out_coords, out_rings, out_polygons, out_regions, out_map) =
+                        if row_map.is_identity() {
+                            (
+                                reverse_coord_windows(coords, ring_offsets)?,
+                                ring_offsets.clone(),
+                                polygon_offsets.clone(),
+                                regions.reversed(),
+                                row_map.clone(),
+                            )
+                        } else {
+                            let (out_coords, out_rings, out_polygons, out_regions) =
+                                PolygonColumns::from_parts(
+                                    coords,
+                                    ring_offsets,
+                                    polygon_offsets,
+                                    regions,
+                                    row_map.as_deref(),
+                                )
+                                .reverse_selected()?;
+                            (
+                                out_coords,
+                                out_rings,
+                                out_polygons,
+                                out_regions,
+                                RowSelection::Identity,
+                            )
+                        };
                     Ok(Self::from_result_storage(
                         Arc::new(GeometryArrayStorage::Packed(PackedStorage::Polygons {
                             coords: Arc::new(out_coords),
                             ring_offsets: out_rings,
                             polygon_offsets: out_polygons,
+                            regions: out_regions,
                             row_map: out_map,
                         })),
                         self.frame.clone(),
@@ -322,12 +299,12 @@ impl PyGeometryArray {
         &self,
         py: Python<'_>,
         tolerance: &F64Param,
+        metric: &crate::crs::ResolvedMetric,
+        domain: crate::geometry::TopologyDomain,
     ) -> PyResult<Self> {
-        if let Some(identity) = self.packed_points_identity() {
-            return Ok(identity);
-        }
         self.map_shapes_shared_detached_indexed(py, move |shape, row| {
-            let cleaned = shape.remove_repeated_points(tolerance.get(row))?;
+            let cleaned =
+                shape.remove_repeated_points_proximity(tolerance.get(row), metric, domain)?;
             let mut counts = ShapeCountQuery::default();
             let cleaned_count = counts.coordinates(&cleaned)?;
             let source_count = counts.coordinates(shape)?;
@@ -335,50 +312,20 @@ impl PyGeometryArray {
         })
     }
 
+    /// Raw snapping of packed points keeps the existing row selection and fields.
     pub(crate) fn snap_to_grid_unary_packed(
         &self,
         py: Python<'_>,
-        size: impl Into<GridSize>,
-        origin: impl Into<GridOrigin>,
-        repair: bool,
+        grid: PlanarGrid,
     ) -> Option<PyResult<Self>> {
-        let size = size.into();
-        let origin = origin.into();
-        if repair {
-            let mut metric_scratch = crate::dispatch::MetricScratch::default();
-            let (domain, metric) = match crate::dispatch::MetricResolver::GeographicCarry
-                .resolve_topology_ctx(&self.frame, &mut metric_scratch)
-            {
-                Ok(context) => context,
-                Err(error) => return Some(Err(error.into())),
-            };
-            let metric_access = move || {
-                metric.geographic_chart_metric()?.ok_or_else(|| {
-                    crate::crs::CrsError::invalid(
-                        "geographic snap_to_grid repair requires the operation's CRS metric",
-                    )
-                })
-            };
-            return Some(self.map_shapes_detached(py, move |shape| {
-                shape.snap_to_grid_repaired(
-                    size.tuple(),
-                    origin.tuple(),
-                    domain,
-                    &crate::geometry::SourceArcContext::new(domain, Some(&metric_access)),
-                )
-            }));
-        }
-        let GeometryArrayStorage::Packed(packed) = self.storage() else {
+        // Lines and polygons can lose vertices or collapse entirely. The shape
+        // kernel owns that cleanup; this map only preserves point row layout.
+        let GeometryArrayStorage::Packed(packed @ PackedStorage::Points { .. }) = self.storage()
+        else {
             return None;
         };
-        let axes = packed.axes();
-        self.map_packed_points_detached(py, self.frame.clone(), axes, move |point| {
-            let (sx, sy) = size.tuple();
-            let (ox, oy) = origin.tuple();
-            point.with_xy(
-                geometry::stable_snap_ordinate(point.x, ox, sx),
-                geometry::stable_snap_ordinate(point.y, oy, sy),
-            )
+        self.map_packed_points_detached(py, self.frame.clone(), packed.axes(), move |point| {
+            grid.snap_point(point)
         })
         .transpose()
     }

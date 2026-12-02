@@ -35,7 +35,60 @@ pub(in crate::crs) struct Setup {
     dd: f64,
     rq: f64,
     a: f64,
-    lat_0: f64,
+    lat_0_degrees: f64,
+}
+
+impl Setup {
+    /// Resolved stable equal-area profile shared with directional admission.
+    pub(super) fn domain_profile(self) -> Option<super::bounds::azimuthal::Azimuthal> {
+        use super::bounds::azimuthal::{Aspect, Azimuthal, Guard};
+        let (aspect, sin_center, cos_center, scale) = match self.mode {
+            Mode::North => (Aspect::North, 1.0, 0.0, [self.a * self.rq; 2]),
+            Mode::South => (Aspect::South, -1.0, 0.0, [self.a * self.rq; 2]),
+            Mode::Equatorial => (Aspect::Equatorial, 0.0, 1.0, [
+                self.a * self.xmf,
+                self.a * self.ymf,
+            ]),
+            Mode::Oblique => (Aspect::Oblique, self.sin_b1, self.cos_b1, [
+                self.a * self.xmf,
+                self.a * self.ymf,
+            ]),
+        };
+        scale
+            .into_iter()
+            .all(|v| v.is_finite() && v > 0.0)
+            .then_some(Azimuthal {
+                latitude: self.auth.domain_latitude()?,
+                aspect,
+                sin_center,
+                cos_center,
+                scale,
+                guard: Guard::Point {
+                    latitude: self.lat_0_degrees.to_radians(),
+                },
+                center_latitude: self.lat_0_degrees.to_radians(),
+                snap: EPS10 / self.rq,
+                radial_floor: 0.0,
+            })
+    }
+
+    /// Geodetic latitude of this fixed kernel's direction-ambiguous antipode.
+    ///
+    /// Near-special-aspect setups that changed their effective center do not
+    /// supply a one-point domain descriptor.
+    #[expect(
+        clippy::float_cmp,
+        reason = "special aspects must retain their actual configured center"
+    )]
+    pub(super) fn excluded_latitude_degrees(self) -> Option<f64> {
+        match self.mode {
+            Mode::North if self.lat_0_degrees == 90.0 => Some(-90.0),
+            Mode::South if self.lat_0_degrees == -90.0 => Some(90.0),
+            Mode::Equatorial if self.lat_0_degrees == 0.0 => Some(0.0),
+            Mode::Oblique if self.sin_b1.abs() != 1.0 => Some(-self.lat_0_degrees),
+            Mode::North | Mode::South | Mode::Equatorial | Mode::Oblique => None,
+        }
+    }
 }
 fn set_lat_0(p: &mut LaeaParams, v: f64) -> bool {
     if v.is_finite() && v.abs() <= 90.0 {
@@ -53,6 +106,7 @@ const fn finalize(p: LaeaParams) -> Option<LaeaParams> {
     Some(p)
 }
 impl ProjectionKernel for Laea {
+    const PERIODIC_LONGITUDE: bool = true;
     type Setup = Setup;
     type MethodParams = LaeaParams;
     const SPECS: &'static [OperationSpec<LaeaParams>] = &[OperationSpec {
@@ -111,7 +165,7 @@ impl ProjectionKernel for Laea {
             dd,
             rq,
             a: el.a,
-            lat_0: phi0,
+            lat_0_degrees: p.lat_0,
         })
     }
     #[expect(
@@ -124,7 +178,7 @@ impl ProjectionKernel for Laea {
         // approach direction: the geographic antipode has no unique projected
         // coordinate. Reject that single point consistently in every aspect;
         // adjacent representable coordinates remain valid.
-        if phi == -s.lat_0 && l.abs() == std::f64::consts::PI {
+        if phi == -s.lat_0_degrees.to_radians() && l.abs() == std::f64::consts::PI {
             return Err(GeometryErrorKind::projection_domain(
                 "coordinate is outside the Lambert Azimuthal Equal Area domain",
             ));
@@ -189,7 +243,7 @@ impl ProjectionKernel for Laea {
                 yy *= s.dd;
                 let rho = xx.hypot(yy);
                 if rho < EPS10 {
-                    return Ok((0.0, s.lat_0));
+                    return Ok((0.0, s.lat_0_degrees.to_radians()));
                 }
                 let arg = 0.5 * rho / s.rq;
                 if arg > 1.0 {
@@ -214,14 +268,14 @@ impl ProjectionKernel for Laea {
                 yy = -yy;
                 let q = xx * xx + yy * yy;
                 if q == 0.0 {
-                    return Ok((0.0, s.lat_0));
+                    return Ok((0.0, s.lat_0_degrees.to_radians()));
                 }
                 1.0 - q / s.auth.qp
             },
             Mode::South => {
                 let q = xx * xx + yy * yy;
                 if q == 0.0 {
-                    return Ok((0.0, s.lat_0));
+                    return Ok((0.0, s.lat_0_degrees.to_radians()));
                 }
                 -(1.0 - q / s.auth.qp)
             },

@@ -271,7 +271,17 @@ mod tests {
             .unwrap(),
             Vec::new(),
         );
-        let holed = Polygon::new(shell.shell, vec![hole.shell]);
+        let holed = Polygon::new(
+            shell
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .clone(),
+            vec![
+                hole.shell()
+                    .expect("fixture polygon has a stored shell")
+                    .clone(),
+            ],
+        );
         let multipart = MultiPolygon::try_new(CoordinateAxes::XY, vec![
             MultiMember::Value(holed.clone()),
             MultiMember::Empty,

@@ -84,24 +84,42 @@ fn external_hole_boundary_is_not_polygon_support() {
 }
 #[test]
 fn geographic_collapsed_shell_keeps_curve_support_outside_an_areal_hole() {
-    let shell = polygon(&[[0.0, 0.0], [10.0, 0.0], [5.0, 0.0], [0.0, 0.0]]).shell;
-    let hole = rectangle(2.0, -1.0, 8.0, 1.0).shell;
+    let shell = polygon(&[[0.0, 0.0], [10.0, 0.0], [5.0, 0.0], [0.0, 0.0]])
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .clone();
+    let hole = rectangle(2.0, -1.0, 8.0, 1.0)
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .clone();
     let trimmed = Shape::Polygon(Polygon::new(shell, vec![hole]));
     let residual = line(&[[0.5, 0.0], [1.5, 0.0]]);
     assert!(graph_relate_shapes_geographic(&trimmed, &residual).is_intersects());
 }
 #[test]
 fn geographic_areal_hole_removes_collapsed_shell_curve_support() {
-    let shell = polygon(&[[0.0, 0.0], [10.0, 0.0], [5.0, 0.0], [0.0, 0.0]]).shell;
-    let hole = rectangle(2.0, -1.0, 8.0, 1.0).shell;
+    let shell = polygon(&[[0.0, 0.0], [10.0, 0.0], [5.0, 0.0], [0.0, 0.0]])
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .clone();
+    let hole = rectangle(2.0, -1.0, 8.0, 1.0)
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .clone();
     let trimmed = Shape::Polygon(Polygon::new(shell, vec![hole]));
     let inside_hole = line(&[[4.0, 0.0], [6.0, 0.0]]);
     assert!(graph_relate_shapes_geographic(&trimmed, &inside_hole).is_disjoint());
 }
 #[test]
 fn geographic_areal_hole_trims_collapsed_shell_point_support() {
-    let shell = polygon(&[[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]).shell;
-    let hole = rectangle(1.0, 1.0, 3.0, 3.0).shell;
+    let shell = polygon(&[[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]])
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .clone();
+    let hole = rectangle(1.0, 1.0, 3.0, 3.0)
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .clone();
     let trimmed = Shape::Polygon(Polygon::new(shell, vec![hole]));
     let point = Shape::Point(Point::new_raw_xy(1.0, 1.0));
     assert!(graph_relate_shapes_geographic(&trimmed, &point).is_disjoint());

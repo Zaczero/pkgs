@@ -1,10 +1,11 @@
 use crate::error::Result;
-use crate::geographic::chart::{point_set_centroid, point_set_surface};
+use crate::geographic::chart::point_set_surface;
 use crate::geographic::lonlat::geographic_admission_error;
 use crate::geographic::{
     ChartPole, GeographicError, GeographicFrame, GeographicSupportEnvelope, Latitude,
     ScalarGeographicView, SeamIdentity,
 };
+use crate::geometry::topology::overlay::repair_chart_regions;
 use crate::geometry::{
     Bounds, CoordSeq, Coordinates as _, ExactGeographicTopology, GeographicDerivedPointScan,
     GeometryErrorKind, Point, Polygon, PreparedPlan, RepairMethod, Shape, SourceArcContext,
@@ -13,8 +14,8 @@ use crate::geometry::{
 
 fn try_topology_split(shape: &Shape, domain: TopologyDomain) -> Result<Shape> {
     match domain {
-        TopologyDomain::Cartesian => shape.force_2d(),
-        TopologyDomain::Geographic(frame) => shape.force_2d()?.split_antimeridian_in_frame(frame),
+        TopologyDomain::Cartesian | TopologyDomain::Spherical(_) => shape.force_2d(),
+        TopologyDomain::Chart(frame) => shape.force_2d()?.split_antimeridian_in_frame(frame),
     }
 }
 
@@ -24,8 +25,8 @@ fn split_in_domain(
     context: &SourceArcContext<'_, '_>,
 ) -> Result<Shape> {
     match domain {
-        TopologyDomain::Cartesian => Ok(shape.clone()),
-        TopologyDomain::Geographic(frame) => {
+        TopologyDomain::Cartesian | TopologyDomain::Spherical(_) => Ok(shape.clone()),
+        TopologyDomain::Chart(frame) => {
             shape.split_antimeridian_in_frame_with_metric(frame, context.metric_access())
         },
     }
@@ -33,8 +34,8 @@ fn split_in_domain(
 
 fn needs_topology_split(shape: &Shape, domain: TopologyDomain) -> bool {
     match domain {
-        TopologyDomain::Cartesian => false,
-        TopologyDomain::Geographic(frame) => {
+        TopologyDomain::Cartesian | TopologyDomain::Spherical(_) => false,
+        TopologyDomain::Chart(frame) => {
             crate::geometry::crosses_antimeridian_in_frame(shape, frame)
         },
     }
@@ -45,12 +46,13 @@ fn validate_polygon_structure(
     name: &str,
     path: &str,
 ) -> Option<ValidationIssue> {
-    if let Some(issue) = crate::geometry::validate_ring(&polygon.shell, || {
-        (format!("{name} shell"), format!("{path}.shell"))
-    }) {
+    let shell = polygon.shell()?;
+    if let Some(issue) =
+        crate::geometry::validate_ring(shell, || (format!("{name} shell"), format!("{path}.shell")))
+    {
         return Some(issue);
     }
-    polygon.holes.iter().enumerate().find_map(|(index, hole)| {
+    polygon.holes().enumerate().find_map(|(index, hole)| {
         crate::geometry::validate_ring(hole, || {
             (format!("{name} hole"), format!("{path}.holes[{index}]"))
         })
@@ -84,7 +86,7 @@ pub(in crate::geometry) fn validate_structure(
             .iter()
             .enumerate()
             .find_map(|(index, member)| validate_structure(member, &format!("{path}[{index}]"))),
-        Shape::Empty(..) => None,
+        Shape::Empty(..) | crate::geometry::Shape::Extended(_) => None,
     }
 }
 
@@ -210,6 +212,10 @@ fn unwrap_contact_chart_inner(
                 |point| Ok(*point),
             )
             .map(Some),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind())
+                .into(),
+        ),
     }
 }
 
@@ -282,8 +288,10 @@ fn first_latitude_issue(shape: &Shape, frame: GeographicFrame) -> Result<Option<
                 Ok(())
             },
             Shape::Polygon(polygon) => {
-                consider(&polygon.shell, &format!("{path}.shell"), frame, best);
-                for (index, hole) in polygon.holes.iter().enumerate() {
+                if let Some(shell) = polygon.shell() {
+                    consider(shell, &format!("{path}.shell"), frame, best);
+                }
+                for (index, hole) in polygon.holes().enumerate() {
                     consider(hole, &format!("{path}.holes[{index}]"), frame, best);
                 }
                 Ok(())
@@ -291,13 +299,10 @@ fn first_latitude_issue(shape: &Shape, frame: GeographicFrame) -> Result<Option<
             Shape::MultiPolygon(polygons) => {
                 for (index, polygon) in polygons.iter().enumerate() {
                     let polygon_path = format!("{path}[{index}]");
-                    consider(
-                        &polygon.shell,
-                        &format!("{polygon_path}.shell"),
-                        frame,
-                        best,
-                    );
-                    for (hole_index, hole) in polygon.holes.iter().enumerate() {
+                    if let Some(shell) = polygon.shell() {
+                        consider(shell, &format!("{polygon_path}.shell"), frame, best);
+                    }
+                    for (hole_index, hole) in polygon.holes().enumerate() {
                         consider(
                             hole,
                             &format!("{polygon_path}.holes[{hole_index}]"),
@@ -315,6 +320,12 @@ fn first_latitude_issue(shape: &Shape, frame: GeographicFrame) -> Result<Option<
                 Ok(())
             },
             Shape::Empty(..) => Ok(()),
+            crate::geometry::Shape::Extended(extended) => {
+                Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ))
+            },
         }
     }
 
@@ -335,14 +346,7 @@ fn ring_coordinates<'a>(shape: &'a Shape, members: &[usize], ring: usize) -> Opt
         let Shape::Polygon(polygon) = shape else {
             return None;
         };
-        return if ring == 0 {
-            Some(polygon.shell.coords())
-        } else {
-            polygon
-                .holes
-                .get(ring.checked_sub(1)?)
-                .map(crate::geometry::Ring::coords)
-        };
+        return polygon.rings().nth(ring).map(crate::geometry::Ring::coords);
     };
     match shape {
         Shape::GeometryCollection(collection) => {
@@ -350,14 +354,7 @@ fn ring_coordinates<'a>(shape: &'a Shape, members: &[usize], ring: usize) -> Opt
         },
         Shape::MultiPolygon(polygons) if rest.is_empty() => {
             let polygon = polygons.get(member)?;
-            if ring == 0 {
-                Some(polygon.shell.coords())
-            } else {
-                polygon
-                    .holes
-                    .get(ring.checked_sub(1)?)
-                    .map(crate::geometry::Ring::coords)
-            }
+            polygon.rings().nth(ring).map(crate::geometry::Ring::coords)
         },
         Shape::Point(_)
         | Shape::MultiPoint(_)
@@ -365,7 +362,8 @@ fn ring_coordinates<'a>(shape: &'a Shape, members: &[usize], ring: usize) -> Opt
         | Shape::MultiLineString(_)
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
-        | Shape::Empty(..) => None,
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => None,
     }
 }
 
@@ -411,11 +409,13 @@ fn ambiguous_ring_witness(
     best.ok_or_else(|| GeometryErrorKind::Invalid("ambiguous source ring is empty".into()).into())
 }
 
-fn geographic_admission_validation_issue(
+/// Preserve native coordinate locations and model-specific ring diagnostics in
+/// the common geographic validity report.
+pub(in crate::geometry) fn geographic_admission_validation_issue(
     shape: &Shape,
     frame: GeographicFrame,
     diagnostic: &crate::geographic::GeographicViewError,
-) -> Result<Option<ValidationIssue>> {
+) -> Result<ValidationIssue> {
     let member_path = diagnostic
         .location
         .members
@@ -440,15 +440,12 @@ fn geographic_admission_validation_issue(
             path,
         ),
         GeographicError::LatitudeOutOfRange { .. } => {
-            return first_latitude_issue(shape, frame)?.map_or_else(
-                || {
-                    Err(GeometryErrorKind::Invalid(
-                        "geographic admission found no out-of-range latitude".into(),
-                    )
-                    .into())
-                },
-                |issue| Ok(Some(issue)),
-            );
+            return first_latitude_issue(shape, frame)?.ok_or_else(|| {
+                GeometryErrorKind::Invalid(
+                    "geographic admission found no out-of-range latitude".into(),
+                )
+                .into()
+            });
         },
         GeographicError::AmbiguousFullTurnRing { .. } => ValidationIssue::new(
             "ambiguous_full_turn_ring",
@@ -463,7 +460,7 @@ fn geographic_admission_validation_issue(
             return Err(geographic_admission_error(diagnostic));
         },
     };
-    Ok(Some(issue))
+    Ok(issue)
 }
 
 /// Validate stored geometry in its coordinate frame.
@@ -497,16 +494,9 @@ fn geographic_validation_view(
 ) -> Result<GeographicValidationView<'_>> {
     match ScalarGeographicView::try_new(frame, shape) {
         Ok(view) => Ok(GeographicValidationView::Admitted(view)),
-        Err(diagnostic) => geographic_admission_validation_issue(shape, frame, &diagnostic)?
-            .map_or_else(
-                || {
-                    Err(GeometryErrorKind::Invalid(
-                        "geographic admission failed without a validation issue".into(),
-                    )
-                    .into())
-                },
-                |issue| Ok(GeographicValidationView::Issue(issue)),
-            ),
+        Err(diagnostic) => Ok(GeographicValidationView::Issue(
+            geographic_admission_validation_issue(shape, frame, &diagnostic)?,
+        )),
     }
 }
 
@@ -570,7 +560,8 @@ pub(crate) fn validate_shape_in_frame(
 ) -> Result<Option<ValidationIssue>> {
     match domain {
         TopologyDomain::Cartesian => shape.validate(),
-        TopologyDomain::Geographic(frame) => validate_geographic_shape(shape, frame),
+        TopologyDomain::Chart(frame) => validate_geographic_shape(shape, frame),
+        TopologyDomain::Spherical(frame) => crate::geometry::spherical_validity(shape, frame),
     }
 }
 
@@ -584,7 +575,7 @@ pub(crate) fn validate_data_in_frame(
 ) -> Result<Option<ValidationIssue>> {
     match domain {
         TopologyDomain::Cartesian => Ok(data.validate_cached()?.cloned()),
-        TopologyDomain::Geographic(frame) => {
+        TopologyDomain::Chart(frame) => {
             if let Some(issue) = data.validate_structure_cached() {
                 return Ok(Some(issue.clone()));
             }
@@ -597,6 +588,9 @@ pub(crate) fn validate_data_in_frame(
             }
             let route = data.geographic_validity_route(view);
             validate_routed_data(data, view, route, "$")
+        },
+        TopologyDomain::Spherical(frame) => {
+            crate::geometry::spherical_validity(data.shape(), frame)
         },
     }
 }
@@ -618,19 +612,25 @@ fn simple_on_quotient_chart(data: &PreparedPlan, view: ScalarGeographicView<'_>)
                 .map(|points| points.is_empty())
         },
         Shape::Polygon(_) | Shape::MultiPolygon(_) => {
-            Ok(validate_data_in_frame(data, TopologyDomain::Geographic(view.frame()))?.is_none())
+            Ok(validate_data_in_frame(data, TopologyDomain::Chart(view.frame()))?.is_none())
         },
         Shape::Point(_)
         | Shape::MultiPoint(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => data.is_simple_cached(),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }
 
-/// Frame-aware simplicity. Exact-partition charts reuse the cached planar
+/// Space-aware simplicity. Exact-partition charts reuse the cached planar
 /// verdict; quotient charts use the frame-aware polygon validator.
 pub(crate) fn is_simple_data_in_frame(data: &PreparedPlan, domain: TopologyDomain) -> Result<bool> {
-    let TopologyDomain::Geographic(frame) = domain else {
+    if let TopologyDomain::Spherical(frame) = domain {
+        return crate::geometry::spherical_simple(data.shape(), frame);
+    }
+    let TopologyDomain::Chart(frame) = domain else {
         return data.is_simple_cached();
     };
     let view = admitted_geographic_view(data.shape(), frame)?;
@@ -640,10 +640,13 @@ pub(crate) fn is_simple_data_in_frame(data: &PreparedPlan, domain: TopologyDomai
     }
 }
 
-/// Frame-aware `is_ring`: closure compares the source endpoints in the frame's
+/// Space-aware `is_ring`: closure compares the source endpoints in the frame's
 /// vertex identity, and quotient-chart simplicity reads exact Q incidence.
 pub(crate) fn is_ring_data_in_frame(data: &PreparedPlan, domain: TopologyDomain) -> Result<bool> {
-    let TopologyDomain::Geographic(frame) = domain else {
+    if let TopologyDomain::Spherical(frame) = domain {
+        return crate::geometry::spherical_is_ring(data.shape(), frame);
+    }
+    let TopologyDomain::Chart(frame) = domain else {
         return data.shape().is_ring();
     };
     let view = admitted_geographic_view(data.shape(), frame)?;
@@ -658,14 +661,17 @@ pub(crate) fn is_ring_data_in_frame(data: &PreparedPlan, domain: TopologyDomain)
     }
 }
 
-/// Frame-aware self-intersection diagnostics, shared by scalar and grouped
+/// Space-aware self-intersection diagnostics, shared by scalar and grouped
 /// array output.
 #[cfg(test)]
 pub(crate) fn self_intersections_in_frame(
     shape: &Shape,
     domain: TopologyDomain,
 ) -> Result<Vec<Point>> {
-    let TopologyDomain::Geographic(frame) = domain else {
+    if let TopologyDomain::Spherical(frame) = domain {
+        return crate::geometry::spherical_self_intersections(shape, frame);
+    }
+    let TopologyDomain::Chart(frame) = domain else {
         return shape.self_intersections();
     };
     let view = admitted_geographic_view(shape, frame)?;
@@ -682,7 +688,10 @@ pub(crate) fn self_intersections_data_in_frame(
     data: &PreparedPlan,
     domain: TopologyDomain,
 ) -> Result<Vec<Point>> {
-    let TopologyDomain::Geographic(frame) = domain else {
+    if let TopologyDomain::Spherical(frame) = domain {
+        return crate::geometry::spherical_self_intersections(data.shape(), frame);
+    }
+    let TopologyDomain::Chart(frame) = domain else {
         return data.shape().self_intersections();
     };
     let view = admitted_geographic_view(data.shape(), frame)?;
@@ -700,11 +709,24 @@ fn repair_invalid_shape(
     method: RepairMethod,
     context: &SourceArcContext<'_, '_>,
 ) -> Result<Shape> {
+    if matches!(domain, TopologyDomain::Chart(_)) {
+        if let Shape::GeometryCollection(parts) = shape {
+            return Ok(Shape::GeometryCollection(parts.try_map_members(
+                |member| {
+                    repair_shape_in_frame(member, domain, method, context)
+                        .map(|repaired| repaired.unwrap_or_else(|| member.clone()))
+                },
+            )?));
+        }
+        if matches!(shape, Shape::Polygon(_) | Shape::MultiPolygon(_)) {
+            let repaired = repair_chart_regions(shape, method, context)?;
+            return validate_repaired_shape(repaired, domain);
+        }
+    }
     let repair = |shape: &Shape| match domain {
         TopologyDomain::Cartesian => shape.repair_with_context(method, false, context),
-        TopologyDomain::Geographic(_) => {
-            shape.repair_preserving_source_vertices(method, false, context)
-        },
+        TopologyDomain::Chart(_) => shape.repair_preserving_source_vertices(method, false, context),
+        TopologyDomain::Spherical(_) => crate::geometry::spherical_repair(shape, method, context),
     };
     let repaired = if needs_topology_split(shape, domain) {
         // Preserve source Z/M on ordinary seam crossings. Polar closure with
@@ -715,6 +737,10 @@ fn repair_invalid_shape(
     } else {
         repair(shape)
     }?;
+    validate_repaired_shape(repaired, domain)
+}
+
+fn validate_repaired_shape(repaired: Shape, domain: TopologyDomain) -> Result<Shape> {
     if let Some(issue) = validate_shape_in_frame(&repaired, domain)? {
         return Err(GeometryErrorKind::repair_failed(format!(
             "repair did not produce valid geometry: {}",
@@ -824,13 +850,10 @@ fn derived_point_unwrapped(
     strategy: DerivedPointStrategy,
     kernel: impl FnOnce(&Shape) -> Result<Shape>,
 ) -> Result<Shape> {
-    let encloses_pole = shape_encloses_pole_in_frame(shape, frame, ChartPole::North)
-        || shape_encloses_pole_in_frame(shape, frame, ChartPole::South);
+    let encloses_pole = shape_encloses_pole_in_frame(shape, frame, ChartPole::North)?
+        || shape_encloses_pole_in_frame(shape, frame, ChartPole::South)?;
     if matches!(strategy, DerivedPointStrategy::Interior) || encloses_pole {
-        return kernel(&try_topology_split(
-            shape,
-            TopologyDomain::Geographic(frame),
-        )?);
+        return kernel(&try_topology_split(shape, TopologyDomain::Chart(frame))?);
     }
     let unwrapped = unwrap_longitude(shape, frame)?;
     match kernel(&unwrapped)? {
@@ -842,6 +865,9 @@ fn derived_point_unwrapped(
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..)) => Ok(other),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }
 
@@ -879,13 +905,13 @@ pub(crate) fn unary_antimeridian_derived(
     strategy: DerivedPointStrategy,
     kernel: impl FnOnce(&Shape) -> Result<Shape>,
 ) -> Result<Shape> {
-    if let TopologyDomain::Geographic(frame) = domain
+    if let TopologyDomain::Chart(frame) = domain
         && matches!(strategy, DerivedPointStrategy::Interior)
         && let Some(point) = point_set_surface(shape, frame)?
     {
         return Ok(point);
     }
-    if let TopologyDomain::Geographic(frame) = domain
+    if let TopologyDomain::Chart(frame) = domain
         && matches!(strategy, DerivedPointStrategy::Centroid)
         && matches!(
             shape,
@@ -901,60 +927,13 @@ pub(crate) fn unary_antimeridian_derived(
         };
     }
     match domain {
-        TopologyDomain::Geographic(frame) if derived_point_needs_unwrap(shape, frame) => {
+        TopologyDomain::Chart(frame) if derived_point_needs_unwrap(shape, frame) => {
             derived_point_unwrapped(shape, frame, strategy, kernel)
         },
-        TopologyDomain::Cartesian | TopologyDomain::Geographic(_) => kernel(shape),
-    }
-}
-
-pub(crate) fn unary_antimeridian_centroid(shape: &Shape, domain: TopologyDomain) -> Result<Shape> {
-    let TopologyDomain::Geographic(frame) = domain else {
-        return shape.centroid();
-    };
-    if let Some(point) = point_set_centroid(shape, frame)? {
-        return Ok(point);
-    }
-    if !matches!(shape, Shape::Polygon(_) | Shape::MultiPolygon(_)) {
-        return unary_antimeridian_derived(
-            shape,
-            domain,
-            DerivedPointStrategy::Centroid,
-            Shape::centroid,
-        );
-    }
-    // Preserve the established crossing-first error order if the direct
-    // centroid cannot produce a result.
-    let Ok((centroid, bounds)) = shape.centroid_with_bounds() else {
-        return unary_antimeridian_derived(
-            shape,
-            domain,
-            DerivedPointStrategy::Centroid,
-            Shape::centroid,
-        );
-    };
-    if bounds.is_some_and(|bounds| frame.bounds_certify_ordinary_support(bounds)) {
-        return Ok(centroid);
-    }
-    if matches!(shape, Shape::MultiPolygon(_))
-        && crate::geometry::crosses_antimeridian_in_frame(shape, frame)
-    {
-        return unary_antimeridian_derived(
-            shape,
-            domain,
-            DerivedPointStrategy::Centroid,
-            Shape::centroid,
-        );
-    }
-    if derived_point_needs_unwrap(shape, frame) {
-        derived_point_unwrapped(
-            shape,
-            frame,
-            DerivedPointStrategy::Centroid,
-            Shape::centroid,
-        )
-    } else {
-        Ok(centroid)
+        TopologyDomain::Cartesian | TopologyDomain::Chart(_) => kernel(shape),
+        TopologyDomain::Spherical(_) => Err(GeometryErrorKind::message(
+            "Spherical derived points require their model-aware surface owner",
+        )),
     }
 }
 
@@ -969,14 +948,13 @@ pub(crate) fn geographic_crossing_bounds(shape: &Shape) -> Option<Bounds> {
 #[cfg(test)]
 mod validity_tests {
     use super::*;
-    use crate::error::ErrorKind;
     use crate::geographic::AngularFactor;
     use crate::geometry::test_support::{frame, ring};
 
     #[test]
     fn out_of_domain_latitude_is_a_validity_issue_but_not_a_repairable_input() {
         let frame = frame();
-        let domain = TopologyDomain::Geographic(frame);
+        let domain = TopologyDomain::Chart(frame);
         let shape = Shape::Polygon(Polygon::new(
             ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 100.0), (0.0, 0.0)]),
             Vec::new(),
@@ -1005,11 +983,9 @@ mod validity_tests {
             &SourceArcContext::new(domain, None),
         )
         .expect_err("geographic admission failures cannot be repaired");
-        assert!(matches!(
-            repair.kind(),
-            ErrorKind::Geometry(GeometryErrorKind::RepairFailed(_))
-        ));
-        assert!(crate::crs::ensure_geographic_domain_in_frame(frame, &shape).is_err());
+        let admission = crate::crs::ensure_geographic_domain_in_frame(frame, &shape)
+            .expect_err("latitude 100 is not an admitted Chart input");
+        assert_eq!(repair.to_string(), admission.to_string());
     }
 
     #[test]
@@ -1025,7 +1001,7 @@ mod validity_tests {
             Vec::new(),
         ));
         let plan = PreparedPlan::new(shape);
-        let domain = TopologyDomain::Geographic(frame());
+        let domain = TopologyDomain::Chart(frame());
 
         assert!(validate_data_in_frame(&plan, domain).unwrap().is_none());
         assert!(validate_data_in_frame(&plan, domain).unwrap().is_none());
@@ -1057,7 +1033,7 @@ mod validity_tests {
         );
         let owner = Shape::geometry_collection(vec![line]).unwrap();
         let shape = Shape::geometry_collection(vec![owner.clone(), owner]).unwrap();
-        let domain = TopologyDomain::Geographic(frame());
+        let domain = TopologyDomain::Chart(frame());
         let expected = self_intersections_in_frame(&shape, domain).unwrap();
         assert!(expected.iter().any(|point| point.x == 170.0));
         assert!(expected.iter().any(|point| point.x == -170.0));
@@ -1073,10 +1049,9 @@ mod validity_tests {
     #[test]
     fn prepared_validity_verdict_is_keyed_by_geographic_frame() {
         let plan = PreparedPlan::new(Shape::Point(Point::new_raw_xy(0.0, 95.0)));
-        let degrees = TopologyDomain::Geographic(frame());
+        let degrees = TopologyDomain::Chart(frame());
         let grads = AngularFactor::try_new("grads", std::f64::consts::TAU / 400.0).unwrap();
-        let grads =
-            TopologyDomain::Geographic(GeographicFrame::try_new(grads, grads, 0.0).unwrap());
+        let grads = TopologyDomain::Chart(GeographicFrame::try_new(grads, grads, 0.0).unwrap());
         for domain in [degrees, grads, degrees] {
             let issue = validate_data_in_frame(&plan, domain).unwrap();
             if domain == degrees {
@@ -1093,7 +1068,7 @@ mod validity_tests {
             ring(&[(0.0, 0.0), (10.0, 100.0), (0.0, 0.0), (0.0, 0.0)]),
             Vec::new(),
         ));
-        let issue = validate_shape_in_frame(&shape, TopologyDomain::Geographic(frame()))
+        let issue = validate_shape_in_frame(&shape, TopologyDomain::Chart(frame()))
             .unwrap()
             .expect("the stored ring is structurally collapsed");
         assert_eq!(issue.code, "ring_collapsed");

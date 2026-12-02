@@ -279,6 +279,12 @@ impl<'owner> ExactOwnerFold<'owner> {
             | Shape::LineString(_)
             | Shape::MultiLineString(_)
             | Shape::Empty(..) => GrowableCentroidSums::zero(),
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         };
         if let Some(key) = owner {
             self.owners.insert_new(&key, summary.clone());
@@ -345,7 +351,7 @@ impl<'owner> ExactOwnerFold<'owner> {
         polygon: &Polygon,
     ) -> CoreResult<GrowableCentroidSums> {
         let mut summary = GrowableCentroidSums::zero();
-        let rings = std::iter::once(&polygon.shell).chain(polygon.holes.iter());
+        let rings = polygon.rings();
         for (index, ring) in rings.enumerate() {
             #[cfg(test)]
             {

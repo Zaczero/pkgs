@@ -1,5 +1,6 @@
 use super::{area_density, area_density_bound, geographic_sample_segments};
 use crate::geographic::GeographicFrame;
+use crate::geographic::cube_basis::{CubeBasis, SignedAxis};
 use crate::geometry::tessellation::{
     GeographicSampleSegment, PreparedSampling, SampleRecipe, SampleSupport, sample_weighted,
 };
@@ -26,6 +27,158 @@ fn polygon(points: &[(f64, f64)]) -> Polygon {
         Ring::closed_coordseq(CoordSeq::try_from_vecs(xs, ys, None, None).unwrap()).unwrap(),
         Vec::new(),
     )
+}
+
+#[test]
+fn exact_sampling_support_does_not_depend_on_rounded_endpoint_area() {
+    use crate::geometry::ExactDyadic;
+
+    const BASIS: CubeBasis = CubeBasis::new(SignedAxis::X, SignedAxis::Y, SignedAxis::Z);
+    let half = ExactDyadic::from_f64(0.5);
+    let narrow = half
+        .clone()
+        .try_add(ExactDyadic::from_f64(f64::EPSILON / 16.0))
+        .unwrap();
+    let vertices = [
+        [
+            half.clone(),
+            ExactDyadic::from_f64(-0.5),
+            ExactDyadic::one(),
+        ],
+        [narrow, ExactDyadic::zero(), ExactDyadic::one()],
+        [half, ExactDyadic::from_f64(0.5), ExactDyadic::one()],
+    ];
+    let rounded = vertices.each_ref().map(|[u, v, w]| {
+        [
+            crate::geometry::round_ratio(u, w).unwrap(),
+            crate::geometry::round_ratio(v, w).unwrap(),
+            1.0,
+        ]
+        .map(ExactDyadic::from_f64)
+    });
+    assert!(
+        super::spherical_triangle_weight(&rounded, BASIS, &ExactDyadic::one())
+            .unwrap()
+            .is_zero(),
+        "rounded endpoints are collinear in this control",
+    );
+    let face = super::SphericalSamplingFace::new(BASIS, vertices, &ExactDyadic::one()).unwrap();
+    assert!(!face.weight.is_zero());
+    let SampleSupport::SphericalTriangle { axes, vertices } = &face.support else {
+        panic!("exact support remains a spherical triangle");
+    };
+    let (point, projected) = super::spherical_triangle_position(
+        vertices,
+        *axes,
+        [0.25, 0.5, 0.25],
+        GeographicFrame::crs84(),
+    )
+    .unwrap();
+    assert_eq!(projected[0], 0.5);
+    assert_eq!(projected[1], 0.0);
+    assert!(point.x.is_finite() && point.y.is_finite());
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri cannot execute native spherical construction and CRS metrics"
+)]
+fn spherical_sampling_keeps_exact_support_and_approximates_its_original_triangle() {
+    use crate::geometry::types::{SurfaceRing, SurfaceSide};
+    let metric = crate::crs::GeodesicMetric::from_model(
+        &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
+    )
+    .unwrap();
+    let source = Shape::Polygon(Polygon::surface(
+        SurfaceRing::new(
+            polygon(&[(0.0, 0.0), (10.0, 0.0), (0.0, 80.0), (0.0, 0.0)])
+                .shell()
+                .unwrap()
+                .clone(),
+            SurfaceSide::Left,
+        ),
+        Vec::new(),
+    ));
+    let prepared = super::sample_spherical_regions(&source, &metric, 32, 17, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.draws.len(), 32);
+    assert!(!prepared.support_elements.is_empty());
+    let (sin_east, cos_east) = 10.0_f64.to_radians().sin_cos();
+    let (sin_north, cos_north) = 80.0_f64.to_radians().sin_cos();
+    // Unit-direction half-plane residuals allow ordinary point/trigonometric
+    // evaluation error. They do not demand exact incidence after publication.
+    let tolerance = 32.0 * f64::EPSILON;
+    for draw in &prepared.draws {
+        let (sin_lon, cos_lon) = draw.point.x.to_radians().sin_cos();
+        let (sin_lat, cos_lat) = draw.point.y.to_radians().sin_cos();
+        let [x, y, z] = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
+        assert!(
+            y >= -tolerance,
+            "the zero meridian bounds the source triangle"
+        );
+        assert!(z >= -tolerance, "the equator bounds the source triangle");
+        let upper = sin_east * sin_north * x - cos_east * sin_north * y - sin_east * cos_north * z;
+        assert!(
+            upper >= -tolerance,
+            "the authored oblique side bounds the source triangle"
+        );
+        assert!(matches!(
+            draw.recipe,
+            SampleRecipe::SphericalTriangle { .. }
+        ));
+    }
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri cannot execute native spherical construction and CRS metrics"
+)]
+fn mixed_full_sampling_keeps_the_independent_partial_occurrence() {
+    use crate::geometry::ExactDyadic;
+    use crate::geometry::space::DirectedRegionAdmission;
+    let metric = crate::crs::GeodesicMetric::from_model(
+        &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
+    )
+    .unwrap();
+    let partial = Shape::Polygon(polygon(&[
+        (12.0, 23.0),
+        (14.0, 23.0),
+        (13.0, 25.0),
+        (12.0, 23.0),
+    ]));
+    let partial = DirectedRegionAdmission::default().admit(&partial).unwrap();
+    let source =
+        Shape::geometry_collection(vec![Shape::Polygon(Polygon::full()), partial]).unwrap();
+    let prepared = super::sample_spherical_regions(&source, &metric, 8, 29, 0)
+        .unwrap()
+        .unwrap();
+    // Full contributes a square of area four in each of the six cube charts.
+    // The independent triangle lies wholly in the positive-X chart. Compare
+    // its contribution in projected area, without requiring any particular
+    // homogeneous scaling or binary64 spelling of the seed rays.
+    let [a, b, c] = [(12.0, 23.0), (14.0, 23.0), (13.0, 25.0)].map(|(lon, lat)| {
+        let (sin_lon, cos_lon) = f64::to_radians(lon).sin_cos();
+        [sin_lon / cos_lon, f64::to_radians(lat).tan() / cos_lon]
+    });
+    let expected = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let twice_area: f64 = prepared
+        .support_elements
+        .iter()
+        .map(|support| {
+            let SampleSupport::SphericalTriangle { axes, vertices } = support else {
+                panic!("spherical area draws use triangle supports");
+            };
+            super::spherical_triangle_weight(vertices, *axes, &ExactDyadic::from_f64(1.0))
+                .unwrap()
+                .round()
+                .unwrap()
+        })
+        .sum();
+    assert!((twice_area - 48.0 - expected).abs() < 1e-12);
+    assert_eq!(prepared.draws.len(), 8);
 }
 
 #[test]
@@ -113,11 +266,10 @@ fn retained_line_midpoint_is_the_antimeridian() {
     )
     .unwrap()
     .unwrap();
-    let product =
-        PreparedSampling::from_draws(4, 1, TopologyDomain::Geographic(frame), support, draws);
+    let product = PreparedSampling::from_draws(4, 1, TopologyDomain::Chart(frame), support, draws);
     assert_eq!(product.logical_row, 4);
     assert_eq!(product.resolved_seed, 1);
-    assert_eq!(product.domain, TopologyDomain::Geographic(frame));
+    assert_eq!(product.domain, TopologyDomain::Chart(frame));
     let [draw] = product.draws.as_slice() else {
         panic!("one midpoint draw")
     };
@@ -286,7 +438,7 @@ fn periodic_alias_edges_sample_only_their_quotient_vertices(
 
     let source = line(&coordinates);
     let points = source
-        .sample_points_in_domain(32, 5, TopologyDomain::Geographic(frame))
+        .sample_points_in_domain(32, 5, TopologyDomain::Chart(frame))
         .unwrap();
     assert_eq!(points.len(), 32);
     assert!(
@@ -300,7 +452,7 @@ fn periodic_alias_edges_sample_only_their_quotient_vertices(
 #[test]
 fn zero_geographic_sample_count_skips_support_admission() {
     let invalid = line(&[(0.0, 100.0), (1.0, 101.0)]);
-    let domain = TopologyDomain::Geographic(GeographicFrame::crs84());
+    let domain = TopologyDomain::Chart(GeographicFrame::crs84());
 
     assert!(
         invalid
@@ -334,7 +486,7 @@ fn retained_line_weight_and_seeded_draw_use_the_twenty_degree_edge() {
 
     let resolved_seed = row_sample_seed(1, 0);
     let product = lines
-        .sample_point_receipts_in_domain(1, resolved_seed, 0, TopologyDomain::Geographic(frame))
+        .sample_point_receipts_in_domain(1, resolved_seed, 0, TopologyDomain::Chart(frame))
         .unwrap();
     assert_eq!(product.logical_row, 0);
     assert_eq!(product.resolved_seed, resolved_seed);
@@ -384,7 +536,7 @@ fn duplicate_crossing_polygons_keep_their_area_weight_multiplicity() {
         .unwrap(),
     );
     let sample = source
-        .sample_points_in_domain(1, 1, TopologyDomain::Geographic(frame))
+        .sample_points_in_domain(1, 1, TopologyDomain::Chart(frame))
         .unwrap();
 
     assert_eq!(sample.len(), 1);
@@ -408,7 +560,7 @@ fn raw_compatible_geographic_and_cartesian_samples_keep_the_base_bits() {
     for source in ordinary_geographic {
         let base = source.sample_points(5, 7).unwrap();
         let geographic = source
-            .sample_points_in_domain(5, 7, TopologyDomain::Geographic(frame))
+            .sample_points_in_domain(5, 7, TopologyDomain::Chart(frame))
             .unwrap();
         assert_eq!(xy_bits(&geographic), xy_bits(&base));
     }

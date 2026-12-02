@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use numpy::PyArrayDescrMethods as _;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::PyAnyMethods as _;
 use pyo3::types::{PyAny, PyTuple};
@@ -9,22 +8,23 @@ use pyo3::{
 };
 
 use crate::HeapSize;
+use crate::py::numpy::{ImmutableSliceOwner, frozen_i64_owner};
 use crate::broadcast::py_bool_or_not_implemented;
 use crate::collections::{HashMap, HashMapExt as _};
 use crate::geometry::storage::{
     RowSelection, RowSelectionRef, physical_row, row_selection_from_logical_rows,
 };
-use crate::geometry::{CoordSeq, CoordSeqBuilder, CoordinateAxes, LineSeq};
+use crate::geometry::{CoordSeq, CoordSeqBuilder, CoordinateAxes};
+use crate::grid::cell::GridCell;
+use crate::grid::h3_boundary::{edge_shape, vertex_xy};
 use crate::py::arrow_c;
 use crate::py::cells::grid_kind::membership_id;
 use crate::py::cells::h3::{
-    DirectedEdgeIndex, LatLng, PyH3Edge, PyH3Vertex, VertexIndex, collect_h3_index_ids,
+    CellIndex, DirectedEdgeIndex, PyH3Edge, PyH3Vertex, VertexIndex, collect_h3_index_ids,
     h3_edge_index, h3_vertex_index, validate_h3_index_ids,
 };
-use crate::py::cells::{GridKind, Point, PyCellArray, Shape, sort_value_counts};
-use crate::py::numpy::{
-    ImmutableSliceOwner, float64_array, frozen_i64_owner, object_array, requested_dtype,
-};
+use crate::py::cells::{GridKind, PyCellArray, sort_value_counts};
+use crate::py::numpy::float64_array;
 use crate::py::row::{RowContainer, RowGetItemContainer, RowIterState, array_getitem};
 
 fn hex_token(id: u64) -> String {
@@ -723,8 +723,13 @@ macro_rules! h3_index_array_common {
                 let py = slf.py();
                 let mut ids_dtype = None;
                 let mut native = true;
-                if let Some(dtype) = requested_dtype(py, dtype)? {
+                if let Some(dtype) = dtype
+                    && !dtype.is_none()
+                {
+                    use numpy::PyArrayDescrMethods as _;
+                    let dtype = crate::py::numpy::parse_numpy_dtype(dtype)?;
                     let kind = dtype.kind();
+                    let itemsize = dtype.itemsize();
                     if kind == b'O' {
                         if copy == Some(false) {
                             return Err(crate::GeometryError::new_err(
@@ -744,9 +749,9 @@ macro_rules! h3_index_array_common {
                             }
                             values
                         };
-                        return Ok(object_array(py, values));
+                        return crate::py::numpy::object_array(py, values);
                     }
-                    if kind != b'u' || dtype.itemsize() != size_of::<u64>() {
+                    if kind != b'u' || itemsize != size_of::<u64>() {
                         return Err(crate::GeometryError::new_err(
                             "dtype must be uint64, object, or None",
                         ));
@@ -889,21 +894,21 @@ impl PyH3VertexArray {
     /// Returns
     /// -------
     /// GeometryArray
-    ///     One ``Point`` (lon/lat, ``OGC:CRS84``) per vertex.
+    ///     One longitude/latitude Point in the H3 grid's Spherical Space per
+    ///     vertex.
     #[getter]
     fn point(&self, py: Python<'_>) -> PyResult<crate::PyGeometryArray> {
         Ok(py.detach(|| {
             let mut builder = CoordSeqBuilder::with_capacity(CoordinateAxes::XY, self.len());
             for id in self.logical_id_iter() {
                 let vertex = VertexIndex::try_from(id).expect("ids validated at construction");
-                let latlng = LatLng::from(vertex);
-                builder.push(crate::geometry::Point::new_raw_xy(
-                    latlng.lng(),
-                    latlng.lat(),
-                ));
+                builder.push(vertex_xy(vertex)?.point());
             }
             let coords = builder.finish()?;
-            crate::PyGeometryArray::packed_points(coords, crate::Frame::Crs(crate::wgs84_crs()))
+            crate::PyGeometryArray::packed_points(
+                coords,
+                <CellIndex as GridCell>::geometry_space()?,
+            )
         })?)
     }
 }
@@ -999,32 +1004,22 @@ impl PyH3EdgeArray {
     /// Returns
     /// -------
     /// GeometryArray
-    ///     One ``LineString`` (lon/lat, ``OGC:CRS84``) per edge.
+    ///     One longitude/latitude LineString in the H3 grid's Spherical Space
+    ///     per edge.
     #[getter]
     fn line(&self, py: Python<'_>) -> PyResult<crate::PyGeometryArray> {
         py.detach(|| {
             let mut shapes = Vec::with_capacity(self.len());
             for id in self.logical_id_iter() {
                 let edge = DirectedEdgeIndex::try_from(id).expect("ids validated at construction");
-                let boundary = edge.boundary();
-                let points: Vec<_> = boundary
-                    .iter()
-                    .map(|latlng| Point::new_raw_xy(latlng.lng(), latlng.lat()))
-                    .collect();
-                let shape =
-                    Shape::LineString(LineSeq::from_proven(CoordSeq::try_from_points(&points)?));
-                shapes.push(crate::geometry::publish_stored_computed_shape(
-                    &shape,
-                    crate::geographic::GeographicFrame::crs84(),
-                    "H3 edge",
-                )?);
+                shapes.push(edge_shape(edge)?);
             }
-            crate::PyGeometryArray::from_shapes(shapes, crate::Frame::Crs(crate::wgs84_crs()))
+            crate::PyGeometryArray::from_shapes(shapes, <CellIndex as GridCell>::geometry_space()?)
         })
         .map_err(PyErr::from)
     }
 
-    /// Length of every edge in meters (spherical, like `H3Cell.area`).
+    /// Length of every H3 edge in meters, as defined by H3.
     ///
     /// Returns
     /// -------

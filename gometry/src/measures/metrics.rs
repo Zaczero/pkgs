@@ -1,9 +1,10 @@
 use pyo3::prelude::*;
 
-use crate::dispatch::{MetricCtx, MetricOp, MetricResolver, kernels};
+use crate::dispatch::{MetricOp, kernels};
 use crate::geometry::publication::{
     GeometryOutput, finish_geographic_snap, geographic_drawing_pending_row,
 };
+use crate::py::metric::parse_metric;
 use crate::{DistanceUnit, PyGeometry, PyGeometryArray, finite_f64_required};
 
 pub(crate) fn bounds_array(py: Python<'_>, values: &PyGeometryArray) -> PyResult<Py<PyAny>> {
@@ -22,8 +23,8 @@ pub(crate) fn bounds_array(py: Python<'_>, values: &PyGeometryArray) -> PyResult
 /// For a ``GeometryCollection``, overlapping members count once, as the area
 /// of their union. Parts of a valid ``MultiPolygon`` cannot overlap.
 ///
-/// For geographic geometries, area is the ellipsoidal area of the region whose
-/// edges are straight in longitude/latitude.
+/// Geographic area follows the input Space's edges on the selected surface.
+/// The default geographic surface is the CRS ellipsoid.
 ///
 /// Parameters
 /// ----------
@@ -31,6 +32,9 @@ pub(crate) fn bounds_array(py: Python<'_>, values: &PyGeometryArray) -> PyResult
 ///     Input geometry, array, or iterable materialized as a row-preserving
 ///     array. Missing rows return ``nan``.
 #[doc = unit_parameter_doc!(area)]
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface. Cartesian requires a Planar Space; Sphere requires
+///     a geographic CRS. The default follows the CRS.
 ///
 /// Returns
 /// -------
@@ -52,19 +56,21 @@ pub(crate) fn bounds_array(py: Python<'_>, values: &PyGeometryArray) -> PyResult
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> gm.area(gm.box(0, 0, 2, 2), unit='planar')
+/// >>> gm.area(gm.box(0, 0, 2, 2), metric='cartesian')
 /// 4.0
 #[pyfunction]
-#[pyo3(signature = (geom, *, unit = None))]
+#[pyo3(signature = (geom, *, unit = None, metric = None))]
 pub(crate) fn area(
     py: Python<'_>,
     geom: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     measure_natural_or_override(
         py,
         geom,
         unit,
+        parse_metric(metric)?,
         crate::dispatch::Operation::Metric(MetricOp::Area),
         kernels::unary_area,
     )
@@ -99,14 +105,17 @@ fn measure_natural_or_override(
     py: Python<'_>,
     geom: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
     op: crate::dispatch::Operation,
     kernel: crate::dispatch::UnaryMeasureKernel,
 ) -> PyResult<Py<PyAny>> {
     if crate::broadcast::classify_input(geom).is_some() {
-        return crate::dispatch::dispatch_unary(py, geom, op, unit, None, kernel);
+        return crate::dispatch::dispatch_unary_with_metric(
+            py, geom, op, unit, selection, None, kernel,
+        );
     }
-    let array = PyGeometryArray::new(geom, None, None)?;
-    crate::dispatch::unary_array(py, &array, op, unit, None, kernel)
+    let array = PyGeometryArray::new(geom, None)?;
+    crate::dispatch::unary_array_with_metric(py, &array, op, unit, selection, None, kernel)
 }
 
 /// Compute length in CRS-natural units or with a ``unit`` override.
@@ -114,10 +123,10 @@ fn measure_natural_or_override(
 /// For a ``GeometryCollection``, length sums every member's length or
 /// perimeter, including overlapping members.
 ///
-/// For geographic geometries, length and perimeter are measured along edges
-/// straight in longitude/latitude on the CRS ellipsoid.
+/// Geographic length and perimeter follow the input Space's edges on the
+/// selected surface. The default geographic surface is the CRS ellipsoid.
 ///
-/// For geographic polygons, artificial cut edges along the antimeridian seam
+/// For chart polygons, artificial cut edges along the antimeridian seam
 /// cancel out of the perimeter when opposite sides of the cut meet across the
 /// seam (or when a single ring traces the same meridian in opposite directions
 /// at wrapped longitudes). Genuine overlapping edges away from the seam remain
@@ -129,6 +138,9 @@ fn measure_natural_or_override(
 ///     Input geometry, array, or iterable materialized as a row-preserving
 ///     array. Missing rows return ``nan``.
 #[doc = unit_parameter_doc!()]
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface. Cartesian requires a Planar Space; Sphere requires
+///     a geographic CRS. The default follows the CRS.
 ///
 /// Returns
 /// -------
@@ -150,19 +162,75 @@ fn measure_natural_or_override(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> gm.length(gm.LineString([(0, 0), (3, 4)]), unit='planar')
+/// >>> gm.length(gm.LineString([(0, 0), (3, 4)]), metric='cartesian')
 /// 5.0
 #[pyfunction]
-#[pyo3(signature = (geom, *, unit = None))]
+#[pyo3(signature = (geom, *, unit = None, metric = None))]
 pub(crate) fn length(
     py: Python<'_>,
     geom: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    use crate::geometry::space::{GeometryModel, ReinterpretationAdmission};
+    let selection = parse_metric(metric)?;
+    if unit.is_none()
+        && let crate::crs::MetricSelection::Sphere(requested_radius) = selection
+        && let Some(geometry) = crate::exact_geometry(geom)
+        && geometry.frame.model() == GeometryModel::Spherical
+        && geometry.crs_str().is_some_and(crate::crs::is_wgs84_lonlat)
+    {
+        let plan = geometry.prepared_plan();
+        if let crate::geometry::Shape::LineString(line) = plan.shape() {
+            let radius = if let Some(radius) = requested_radius {
+                radius.get()
+            } else {
+                static WGS84_AUTHALIC: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+                if let Some(&cached) = WGS84_AUTHALIC.get() {
+                    cached
+                } else {
+                    let resolved = py.detach(|| -> crate::error::Result<f64> {
+                        let state = crate::crs::runtime_state_snapshot()?;
+                        let model = crate::crs::metric_model_at(geometry.crs_str(), &state)?;
+                        let crate::crs::MetricModel::Geodesic { crs, .. } = model else {
+                            unreachable!("WGS84 lon/lat resolves to a geodesic metric");
+                        };
+                        Ok(crate::crs::SelectedSphere::Authalic
+                            .resolve(&crs, &state)?
+                            .get())
+                    })?;
+                    *WGS84_AUTHALIC.get_or_init(|| resolved)
+                }
+            };
+            #[cfg(test)]
+            {
+                use crate::test_support::binary_dispatch_counters::metric_context_acquisition;
+                metric_context_acquisition();
+            }
+            let domain = crate::geometry::topology_domain(&geometry.frame)?;
+            let crate::geometry::TopologyDomain::Spherical(frame) = domain else {
+                unreachable!("Spherical model resolves to Spherical topology domain");
+            };
+            let run = || -> crate::error::Result<f64> {
+                ReinterpretationAdmission::Spherical(frame).row(plan.shape().into())?;
+                if line.is_empty() {
+                    return Ok(0.0);
+                }
+                crate::crs::normal_sphere_line_length_columns(radius, line.xs(), line.ys(), frame)
+            };
+            let value = if line.len() <= 256 {
+                run()?
+            } else {
+                py.detach(run)?
+            };
+            return Ok(value.into_pyobject(py)?.unbind().into());
+        }
+    }
     measure_natural_or_override(
         py,
         geom,
         unit,
+        selection,
         crate::dispatch::Operation::Metric(MetricOp::Length),
         kernels::unary_length,
     )
@@ -201,7 +269,7 @@ pub(crate) fn length(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> gm.length_3d(gm.from_wkt('LINESTRING Z (0 0 0, 3 4 0)'), unit='planar')
+/// >>> gm.length_3d(gm.from_wkt('LINESTRING Z (0 0 0, 3 4 0)'))
 /// 5.0
 #[pyfunction]
 #[pyo3(signature = (geom, *, unit = None))]
@@ -214,6 +282,7 @@ pub(crate) fn length_3d(
         py,
         geom,
         unit,
+        crate::crs::MetricSelection::Default,
         crate::dispatch::Operation::Metric(MetricOp::Length3d),
         kernels::unary_length_3d,
     )
@@ -243,26 +312,6 @@ pub(crate) fn length_natural_array(
     )
 }
 
-fn snap_metric_resolver(
-    geometry: &Bound<'_, PyAny>,
-    geometry_array: Option<&PyGeometryArray>,
-) -> MetricResolver {
-    let has_ordinates = geometry_array.map_or_else(
-        || {
-            crate::exact_geometry(geometry).is_none_or(|geometry| {
-                let axes = geometry.shape.axes();
-                axes.has_z() || axes.has_m()
-            })
-        },
-        |array| array.has_z() || array.has_m(),
-    );
-    if has_ordinates {
-        MetricResolver::GeographicCarry
-    } else {
-        MetricResolver::None
-    }
-}
-
 fn snap_prepared(
     left: &crate::geometry::PreparedPlan,
     right: &crate::geometry::PreparedPlan,
@@ -270,24 +319,18 @@ fn snap_prepared(
     context: &crate::dispatch::MetricRowContext<'_>,
 ) -> crate::error::Result<crate::geometry::Shape> {
     let source = left.shape();
-    match context.metric {
-        MetricCtx::GeographicCarry { .. } => {
-            let metric_access = || {
-                context.metric.geographic_chart_metric()?.ok_or_else(|| {
-                    crate::crs::CrsError::invalid(
-                        "geographic snap source ordinates require the operation's CRS metric",
-                    )
-                })
-            };
-            let source_context =
-                crate::geometry::SourceArcContext::new(context.domain, Some(&metric_access));
-            source.snap_with_context(right.shape(), tolerance, &source_context)
-        },
-        MetricCtx::None => source.snap(right.shape(), tolerance),
-        MetricCtx::Antimeridian | MetricCtx::Metric { .. } => Err(crate::crs::CrsError::invalid(
-            "internal dispatch error: snap requires no metric or geographic carry",
-        )),
-    }
+    let selected = context.metric.require_resolved(MetricOp::Snap)?;
+    let metric_access = || {
+        context
+            .metric
+            .source_chart_metric(context.frame.crs_str())?
+            .ok_or_else(|| {
+                crate::crs::CrsError::invalid("geographic snap requires its source CRS metric")
+            })
+    };
+    let source_context =
+        crate::geometry::SourceArcContext::new(context.domain, Some(&metric_access));
+    source.snap_proximity(right.shape(), tolerance, selected, &source_context)
 }
 
 fn snap_output(
@@ -297,16 +340,31 @@ fn snap_output(
     context: &crate::dispatch::MetricRowContext<'_>,
 ) -> crate::error::Result<GeometryOutput> {
     let output = snap_prepared(left, right, tolerance, context)?;
+    if &output == left.shape()
+        || matches!(
+            &output,
+            crate::geometry::Shape::Point(_) | crate::geometry::Shape::MultiPoint(_)
+        )
+    {
+        // Retained records and selections of admitted reference points have no
+        // new curve drawing to admit. Point members remain independently
+        // attributed; aligned aliases keep their source-side spelling.
+        return Ok(GeometryOutput::Shape(output));
+    }
     match context.domain {
         crate::geometry::TopologyDomain::Cartesian => Ok(GeometryOutput::Shape(output)),
-        crate::geometry::TopologyDomain::Geographic(_) if context.lane.is_array() => {
+        crate::geometry::TopologyDomain::Chart(_)
+        | crate::geometry::TopologyDomain::Spherical(_)
+            if context.lane.is_array() =>
+        {
             Ok(GeometryOutput::Pending(geographic_drawing_pending_row(
                 output,
                 context.lane.row(),
                 "snap",
             )?))
         },
-        crate::geometry::TopologyDomain::Geographic(_) => Ok(GeometryOutput::Shape(
+        crate::geometry::TopologyDomain::Chart(_)
+        | crate::geometry::TopologyDomain::Spherical(_) => Ok(GeometryOutput::Shape(
             finish_geographic_snap(output, context.frame.clone())?,
         )),
     }
@@ -316,7 +374,8 @@ fn snap_output(
 ///
 /// Each source vertex snaps independently to its nearest reference vertex at
 /// or below ``tolerance``; if none is in range, it stays unchanged. An exact
-/// computed-distance tie goes to the reference vertex with the smaller X,
+/// model-position match takes precedence over physically coincident aliases.
+/// Otherwise a computed-distance tie goes to the reference vertex with the smaller X,
 /// then Y, using IEEE total order. Multiple source vertices may snap to the
 /// same reference vertex.
 ///
@@ -326,14 +385,17 @@ fn snap_output(
 /// inserted at its reference X/Y. Insertions follow segment order; equal
 /// projections are ordered by reference X/Y.
 ///
-/// Snapped source vertices retain
-/// their own Z/M. Inserted geographic vertices keep the reference X/Y and use
-/// the source edge's ellipsoidal arclength at the exact projection parameter;
-/// Cartesian vertices interpolate along the source segment.
+/// Snapped source vertices retain their own Z/M. Insertions interpolate fields
+/// at the original source parameter: affine fields on Planar edges and
+/// source-ellipsoid arclength fields on Chart and Spherical edges. Selecting a
+/// measuring sphere does not change that source-field ellipsoid. Reference Z/M
+/// never contributes. Geographic aliases retain the source-side longitude or
+/// pole spelling needed for their incident branches.
 ///
 /// Consecutive line
-/// coordinates with identical X/Y are emitted once,
-/// keeping the first. If that leaves only one coordinate, the snapped start
+/// redundant source positions are emitted once, keeping the first. Necessary
+/// Chart half-turn and pole-departure records survive. If only one coordinate
+/// remains, the snapped start
 /// and end are retained as two endpoints, which may share X/Y. Closed rings
 /// are reclosed.
 ///
@@ -348,9 +410,18 @@ fn snap_output(
 /// reference : Geometry, GeometryArray, or iterable of Geometry or None
 ///     Target geometry to snap onto.
 /// tolerance : float or sequence of float
-///     Maximum finite non-negative snap distance in coordinate space:
-///     geographic CRSs use native angular units, projected CRSs use native
-///     linear units, and CRS-free geometries use raw coordinate units.
+///     Maximum finite non-negative proximity in the selected metric's units.
+///     Geographic CRSs default to metres, including Planar values; projected
+///     CRSs use native linear units and CRS-free values use coordinate units.
+///     Zero uses exact model identity and incidence. Positive physical snapping
+///     can copy another longitude sheet into a Planar value; its edges remain
+///     literal Planar edges. This bounds vertex/projection proximity, not the
+///     deviation of the resulting curves.
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface, independently of the input curve model. Cartesian
+///     distance is available only for Planar values.
+/// unit : None or "meters", optional
+///     Override the tolerance's distance units.
 ///
 /// Returns
 /// -------
@@ -370,29 +441,42 @@ fn snap_output(
 /// >>> gm.snap(gm.Point(0.01, 0), gm.Point(0, 0), 0.1).to_wkt()
 /// 'POINT (0 0)'
 #[pyfunction]
+#[pyo3(signature = (geom, reference, tolerance, *, metric = None, unit = None))]
 pub(crate) fn snap(
     geom: &Bound<'_, PyAny>,
     reference: &Bound<'_, PyAny>,
     tolerance: &Bound<'_, PyAny>,
+    metric: Option<&Bound<'_, PyAny>>,
+    unit: Option<DistanceUnit>,
 ) -> PyResult<Py<PyAny>> {
+    let geom_normalized = crate::normalize_geometry_batch(geom.py(), geom)?;
+    let reference_normalized = crate::normalize_geometry_batch(reference.py(), reference)?;
+    let geom = &geom_normalized;
+    let reference = &reference_normalized;
     let geom_array = crate::broadcast::exact_geometry_array(geom);
     let ref_array = crate::broadcast::exact_geometry_array(reference);
-    let resolver = snap_metric_resolver(geom, geom_array);
+    let resolver = MetricOp::Snap
+        .resolver()
+        .with_unit(unit)
+        .with_metric(parse_metric(metric)?);
     let Some(len) = geom_array.or(ref_array).map(PyGeometryArray::len) else {
-        let tolerance = finite_f64_required("tolerance", tolerance)?;
+        let tolerance =
+            crate::NonNegative::try_new("tolerance", finite_f64_required("tolerance", tolerance)?)?
+                .get();
         return Python::attach(|py| {
             crate::dispatch::dispatch_binary_geometry(
                 py,
                 geom,
                 reference,
-                crate::dispatch::Operation::Snap.name(),
+                MetricOp::Snap.name(),
                 resolver,
-                true,
+                false,
                 move |left, right, context| snap_output(left, right, tolerance, context),
             )
         });
     };
     let tolerance = crate::F64Param::parse(tolerance, "tolerance", len)?;
+    tolerance.require_non_negative("tolerance")?;
     Python::attach(|py| {
         crate::dispatch::dispatch_binary_geometry(
             py,
@@ -400,7 +484,7 @@ pub(crate) fn snap(
             reference,
             "snap",
             resolver,
-            true,
+            false,
             move |left, right, context| {
                 snap_output(left, right, tolerance.get(context.lane.row()), context)
             },

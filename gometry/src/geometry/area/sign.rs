@@ -130,7 +130,9 @@ pub(super) fn rounded_translated_cycle_sign_columns(
     filter.finish()
 }
 
-pub(super) struct CycleSignFilter {
+/// Streaming certified nonzero area sign for a closed sequence of edges.
+/// A failed filter establishes no sign, including when the sum rounds to zero.
+pub(in crate::geometry) struct CycleSignFilter {
     origin: XY,
     previous: XY,
     edge_count: usize,
@@ -139,7 +141,8 @@ pub(super) struct CycleSignFilter {
 }
 
 impl CycleSignFilter {
-    pub(super) fn new(origin: XY, edge_count: usize) -> Option<Self> {
+    /// Start at the first vertex; the edge count must bound the number of pushes.
+    pub(in crate::geometry) fn new(origin: XY, edge_count: usize) -> Option<Self> {
         (edge_count <= 1 << 26 && origin.x.is_finite() && origin.y.is_finite()).then_some(Self {
             origin,
             previous: XY::new(0.0, 0.0),
@@ -149,7 +152,8 @@ impl CycleSignFilter {
         })
     }
 
-    pub(super) fn push(&mut self, destination: XY) {
+    /// Visit the next destination in order, including the return to the origin.
+    pub(in crate::geometry) fn push(&mut self, destination: XY) {
         let next = XY::new(destination.x - self.origin.x, destination.y - self.origin.y);
         let left = self.previous.x * next.y;
         let right = next.x * self.previous.y;
@@ -163,7 +167,8 @@ impl CycleSignFilter {
         self.product_magnitude = product_magnitude;
     }
 
-    pub(super) fn finish(self) -> Option<AreaSign> {
+    /// Return a certified nonzero sign, or `None` if exact work is needed.
+    pub(in crate::geometry) fn finish(self) -> Option<AreaSign> {
         if !(self.sum.is_finite() && self.product_magnitude.is_finite()) {
             return None;
         }

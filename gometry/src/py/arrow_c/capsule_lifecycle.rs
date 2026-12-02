@@ -159,8 +159,7 @@ pub(crate) fn geometry_to_schema_capsule(
     let frame = geometry.frame.clone();
     let node = py
         .detach(move || {
-            let description =
-                arrow_c::describe_shape(shape.shape(), frame.crs_str(), frame.epoch())?;
+            let description = arrow_c::describe_shape(shape.shape(), frame)?;
             description.materialize_schema()
         })
         .map_err(|error| error.into_py_err(py))?;
@@ -195,23 +194,20 @@ pub(crate) fn geometry_to_array_capsules(
     requested_schema: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     register_loaded_pyarrow_extension_types(py)?;
-    let omit_extension_metadata = if let Some(requested_schema) =
-        requested_schema.filter(|schema| !schema.is_none())
-    {
-        let schema =
-            arrow_c::describe_shape(geometry.shape.shape(), geometry.crs_str(), geometry.epoch())
+    let omit_extension_metadata =
+        if let Some(requested_schema) = requested_schema.filter(|schema| !schema.is_none()) {
+            let schema = arrow_c::describe_shape(geometry.shape.shape(), geometry.frame.clone())
                 .and_then(|description| description.materialize_schema())
                 .map_err(|error| error.into_py_err(py))?;
-        arrow::reject_requested_schema(Some(requested_schema), &schema)?
-    } else {
-        false
-    };
+            arrow::reject_requested_schema(Some(requested_schema), &schema)?
+        } else {
+            false
+        };
     let shapes = vec![geometry.shape.shape().clone()];
-    let crs = geometry.crs_str().map(str::to_owned);
-    let epoch = geometry.epoch();
+    let frame = geometry.frame.clone();
     let plan = py
         .detach(move || {
-            let plan = arrow_c::plan_shapes(&shapes, crs.as_deref(), epoch)?;
+            let plan = arrow_c::plan_shapes(&shapes, frame)?;
             arrow_c::prepare_export_plan(plan)
         })
         .map_err(|error| error.into_py_err(py))?;
@@ -273,23 +269,20 @@ pub(crate) fn geometry_to_stream_capsule(
     requested_schema: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     register_loaded_pyarrow_extension_types(py)?;
-    let omit_extension_metadata = if let Some(requested_schema) =
-        requested_schema.filter(|schema| !schema.is_none())
-    {
-        let schema =
-            arrow_c::describe_shape(geometry.shape.shape(), geometry.crs_str(), geometry.epoch())
+    let omit_extension_metadata =
+        if let Some(requested_schema) = requested_schema.filter(|schema| !schema.is_none()) {
+            let schema = arrow_c::describe_shape(geometry.shape.shape(), geometry.frame.clone())
                 .and_then(|description| description.materialize_schema())
                 .map_err(|error| error.into_py_err(py))?;
-        arrow::reject_requested_schema(Some(requested_schema), &schema)?
-    } else {
-        false
-    };
+            arrow::reject_requested_schema(Some(requested_schema), &schema)?
+        } else {
+            false
+        };
     let shapes = vec![geometry.shape.shape().clone()];
-    let crs = geometry.crs_str().map(str::to_owned);
-    let epoch = geometry.epoch();
+    let frame = geometry.frame.clone();
     let plan = py
         .detach(move || {
-            let plan = arrow_c::plan_shapes(&shapes, crs.as_deref(), epoch)?;
+            let plan = arrow_c::plan_shapes(&shapes, frame)?;
             arrow_c::prepare_export_plan(plan)
         })
         .map_err(|error| error.into_py_err(py))?;

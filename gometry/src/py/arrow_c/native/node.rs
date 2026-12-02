@@ -1,36 +1,57 @@
 use super::buffers::{OwnedBuffer, OwnedBufferSlots, snapshot_native_buffers};
 use super::layout::{ArrowFormat, NullCount};
-use super::{
-    AdmittedArrowSchema, Arc, CaptureLayout, ClassifiedGeometrySchema, GeometryEncoding,
-    NativeArrowClassification, NativeNode, PyResult, PyTypeError, WkbOffsetWidth, arc_from_str,
-    arc_from_vec, arrow, arrow_c, storage, union_many,
-};
+use super::*;
 
 impl NativeArrowClassification {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         encoding: GeometryEncoding,
         wkb_offset_width: WkbOffsetWidth,
         crs: Option<String>,
         epoch: Option<f64>,
+        model: GeometryModel,
+    ) -> Self {
+        Self::new_with_model_declaration(encoding, wkb_offset_width, crs, epoch, model, false)
+    }
+
+    pub(crate) const fn new_with_model_declaration(
+        encoding: GeometryEncoding,
+        wkb_offset_width: WkbOffsetWidth,
+        crs: Option<String>,
+        epoch: Option<f64>,
+        model: GeometryModel,
+        model_declared: bool,
     ) -> Self {
         Self {
             encoding,
             wkb_offset_width,
-            crs: crs.map(arrow_c::arc_from_string),
+            crs,
             epoch,
+            model,
+            model_declared,
         }
     }
 
-    pub(crate) fn from_schema(classified: &ClassifiedGeometrySchema) -> (Self, Option<usize>) {
+    /// Consume the classified schema, separating array selection from column metadata.
+    pub(crate) fn from_schema(classified: ClassifiedGeometrySchema) -> (Self, Option<usize>) {
         (
             Self {
                 encoding: classified.encoding,
                 wkb_offset_width: classified.wkb_offset_width,
-                crs: classified.crs.as_deref().map(arc_from_str),
+                crs: classified.crs,
                 epoch: classified.epoch,
+                model: classified.model,
+                model_declared: classified.model_declared,
             },
             classified.struct_child,
         )
+    }
+
+    /// The only metadata a captured batch needs for detached decoding.
+    pub(crate) const fn layout(&self) -> NativeArrowLayout {
+        NativeArrowLayout {
+            encoding: self.encoding,
+            wkb_offset_width: self.wkb_offset_width,
+        }
     }
 }
 
@@ -371,4 +392,37 @@ pub(super) fn merge_owned_row_missing(
         len,
     );
     Ok(union_many([ancestor.as_ref(), own.as_ref()]))
+}
+
+pub(super) fn owned_or_raw_row_valid(
+    array: &CaptureLayout,
+    buffers: &OwnedBufferSlots,
+    row: usize,
+) -> PyResult<bool> {
+    match array.null_count {
+        NullCount::Known(0) => Ok(true),
+        NullCount::Known(_) | NullCount::Unknown => {
+            let Some(OwnedBuffer::Bytes(bitmap)) = buffers.get(0) else {
+                if matches!(array.null_count, NullCount::Known(n) if n > 0) {
+                    return Err(PyTypeError::new_err(
+                        "Arrow validity bitmap is required when null_count > 0",
+                    ));
+                }
+                return Ok(true);
+            };
+            if bitmap.is_empty() {
+                return Ok(true);
+            }
+            let bit = array
+                .offset
+                .rem_euclid(8)
+                .checked_add(row)
+                .ok_or_else(|| PyTypeError::new_err("Arrow validity index overflows"))?;
+            let byte_index = bit / 8;
+            let byte = bitmap.get(byte_index).copied().ok_or_else(|| {
+                PyTypeError::new_err("Arrow validity bitmap is shorter than declared")
+            })?;
+            Ok((byte & (1 << (bit % 8))) != 0)
+        },
+    }
 }

@@ -1,5 +1,5 @@
 use crate::array::ArrayRow;
-use crate::geometry::publication::{GeometryOutput, PublicationRows, geographic_line_pending_row};
+use crate::geometry::publication::{GeometryOutput, PublicationRows};
 use crate::geometry::storage::ValidityMask;
 use crate::py::support::{
     CoordinateAxes, Point, PyGeometry, PyGeometryArray, PyResult, Python, Shape,
@@ -58,12 +58,29 @@ pub(crate) fn fixed_geometry_array_nearest_points_admitted(
     fixed: &PyGeometry,
     array: &PyGeometryArray,
     fixed_is_left: bool,
-    model: crate::crs::MetricModel,
-    domain: crate::geometry::TopologyDomain,
+    model: &crate::crs::MetricModel,
+    admission: &crate::dispatch::RelationshipAdmission<'_>,
 ) -> PyResult<(PyGeometryArray, PyGeometryArray)> {
+    let (left_space, right_space) = if fixed_is_left {
+        (&fixed.frame, &array.frame)
+    } else {
+        (&array.frame, &fixed.frame)
+    };
     let fixed_plan = fixed.prepared_plan();
     let array_owned = array.clone();
-    if let crate::crs::MetricModel::Geodesic { crs, state, .. } = model {
+    let publication_domain =
+        crate::geometry::topology_domain_at(&fixed.frame, admission.state.as_deref())?;
+    if let crate::crs::MetricModel::Geodesic {
+        crs,
+        state,
+        sphere: None,
+        ..
+    } = model
+        && let Some(domain) = admission.uniform_domain()
+        && matches!(domain, crate::geometry::TopologyDomain::Chart(_))
+    {
+        let crs = std::sync::Arc::clone(crs);
+        let state = std::sync::Arc::clone(state);
         let fixed_cache = fixed.frame_cache();
         let rows = py.detach(move || {
             let mut rows = array_owned.row_operation();
@@ -93,6 +110,7 @@ pub(crate) fn fixed_geometry_array_nearest_points_admitted(
                                     semi_major,
                                     flattening,
                                     metric,
+                                    None,
                                 )
                             } else {
                                 element.geodesic_nearest_points_cached(
@@ -103,6 +121,7 @@ pub(crate) fn fixed_geometry_array_nearest_points_admitted(
                                     semi_major,
                                     flattening,
                                     metric,
+                                    None,
                                 )
                             }
                             .map(|pair| (pair, common))
@@ -117,181 +136,130 @@ pub(crate) fn fixed_geometry_array_nearest_points_admitted(
         })?;
         let (left, right) = rows.map_err(rows_err)?;
         return Ok((
-            left.finish(array.frame.clone())?,
-            right.finish(array.frame.clone())?,
+            left.finish(left_space.clone())?,
+            right.finish(right_space.clone())?,
         ));
     }
-    let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
-    let source_frame = fixed.frame.clone();
+    let resolved = crate::crs::ResolvedMetric::from_model(model)?;
+    let fixed_cache = fixed.frame_cache();
     let pairs = py
         .detach(move || {
-            crate::broadcast::with_source_arc_context(
-                &resolved,
-                &source_frame,
-                domain,
-                |source_context| {
-                    let mut rows = array_owned.row_operation();
-                    let pairs = rows
-                        .rows_with_missing(|| (None::<(Point, Point)>, CoordinateAxes::XY))
-                        .map(|logical_row| {
-                            let ArrayRow::Present(row) = logical_row else {
-                                return Ok((None, CoordinateAxes::XY));
-                            };
-                            let element = rows.prepared(row)?;
-                            let common =
-                                crate::geometry::common_axes(fixed_plan.shape(), element.shape());
-                            let fixed_cache = crate::geometry::FrameDependentCaches::default();
-                            let element_cache = crate::geometry::FrameDependentCaches::default();
-                            if fixed_is_left {
+            let mut rows = array_owned.row_operation();
+            let literal_metric = match &resolved {
+                crate::crs::ResolvedMetric::Geodesic(metric) => Some(metric),
+                crate::crs::ResolvedMetric::Planar { .. } => None,
+            };
+            let mut literal_search = None;
+            let pairs = rows
+                .rows_with_missing(|| (None::<(Point, Point)>, CoordinateAxes::XY))
+                .map(|logical_row| {
+                    let ArrayRow::Present(row) = logical_row else {
+                        return Ok((None, CoordinateAxes::XY));
+                    };
+                    let row_index = row.logical();
+                    let fixed_row = crate::geometry::storage::ShapeRow::from(fixed_plan.shape());
+                    let (source_frame, domain) = if fixed_is_left {
+                        admission.interpretation(fixed_row, row.row(), "nearest_points")?
+                    } else {
+                        admission.interpretation(row.row(), fixed_row, "nearest_points")?
+                    };
+                    let element = rows.prepared(row)?;
+                    let common = crate::geometry::common_axes(fixed_plan.shape(), element.shape());
+                    let element_cache = rows.frame_cache(row_index);
+                    if let (
+                        Some(metric),
+                        crate::geometry::TopologyDomain::Cartesian,
+                        Shape::Point(point),
+                    ) = (literal_metric, domain, element.shape())
+                        && !matches!(fixed_plan.shape(), Shape::Point(_))
+                    {
+                        crate::crs::ensure_geographic_domain_in_frame(
+                            metric.frame,
+                            element.shape(),
+                        )?;
+                        if literal_search.is_none() {
+                            crate::crs::ensure_geographic_domain_in_frame(
+                                metric.frame,
+                                fixed_plan.shape(),
+                            )?;
+                            metric.ensure_measuring_surface()?;
+                            literal_search =
+                                Some(crate::geometry::LiteralPointSearch::<true>::new(
+                                    fixed_plan.shape(),
+                                    metric,
+                                )?);
+                        }
+                        let target = literal_search
+                            .as_mut()
+                            .expect("literal support was just prepared")
+                            .nearest_point(*point, common)?;
+                        return Ok((
+                            target.map(|target| {
+                                if fixed_is_left {
+                                    (target, *point)
+                                } else {
+                                    (*point, target)
+                                }
+                            }),
+                            common,
+                        ));
+                    }
+                    let fixed_plan_ref: &crate::geometry::PreparedPlan = &fixed_plan;
+                    let element_ref: &crate::geometry::PreparedPlan = &element;
+                    let fixed_cache_ref: &crate::geometry::FrameDependentCaches = &fixed_cache;
+                    let element_cache_ref: &crate::geometry::FrameDependentCaches = &element_cache;
+                    let (left, left_cache, right, right_cache) = if fixed_is_left {
+                        (
+                            fixed_plan_ref,
+                            fixed_cache_ref,
+                            element_ref,
+                            element_cache_ref,
+                        )
+                    } else {
+                        (
+                            element_ref,
+                            element_cache_ref,
+                            fixed_plan_ref,
+                            fixed_cache_ref,
+                        )
+                    };
+                    if common.has_z() || common.has_m() {
+                        crate::broadcast::with_source_arc_context(
+                            &resolved,
+                            source_frame,
+                            domain,
+                            |context| {
                                 metric_nearest_points_resolved(
                                     &resolved,
-                                    &fixed_plan,
-                                    &fixed_cache,
-                                    &element,
-                                    &element_cache,
-                                    (common.has_z() || common.has_m()).then_some(source_context),
+                                    left,
+                                    left_cache,
+                                    right,
+                                    right_cache,
+                                    domain,
+                                    Some(context),
                                 )
-                            } else {
-                                metric_nearest_points_resolved(
-                                    &resolved,
-                                    &element,
-                                    &element_cache,
-                                    &fixed_plan,
-                                    &fixed_cache,
-                                    (common.has_z() || common.has_m()).then_some(source_context),
-                                )
-                            }
-                            .map(|pair| (pair, common))
-                        });
-                    nearest_point_columns_masked(pairs, array_owned.missing(), domain)
-                },
-            )
+                            },
+                        )
+                    } else {
+                        metric_nearest_points_resolved(
+                            &resolved,
+                            left,
+                            left_cache,
+                            right,
+                            right_cache,
+                            domain,
+                            None,
+                        )
+                    }
+                    .map(|pair| (pair, common))
+                });
+            nearest_point_columns_masked(pairs, array_owned.missing(), publication_domain)
         })
         .map_err(crate::broadcast::rows_err)?;
     Ok((
-        pairs.0.finish(array.frame.clone())?,
-        pairs.1.finish(array.frame.clone())?,
+        pairs.0.finish(left_space.clone())?,
+        pairs.1.finish(right_space.clone())?,
     ))
-}
-
-/// One fixed geometry against every array element, emitting geodesic shortest
-/// lines. `fixed_is_left` preserves public endpoint order. Callers admit the
-/// geographic model first so each public entry keeps its own frame/metric
-/// order.
-pub(crate) fn fixed_geometry_array_shortest_line_geodesic(
-    py: Python<'_>,
-    fixed: &PyGeometry,
-    array: &PyGeometryArray,
-    fixed_is_left: bool,
-    crs: &str,
-    state: &crate::crs::RuntimeState,
-) -> PyResult<PyGeometryArray> {
-    let output_frame = if fixed_is_left {
-        fixed.frame.clone()
-    } else {
-        array.frame.clone()
-    };
-    let fixed_plan = fixed.prepared_plan();
-    let fixed_cache = fixed.frame_cache();
-    let array_owned = array.clone();
-    let rows = py.detach(move || {
-        let mut array_rows = array_owned.row_operation();
-        crate::crs::with_resolved_ellipsoid_metric_at(
-            crs,
-            &[fixed_plan.shape()],
-            state,
-            |crs, metric| {
-                let (semi_major, flattening) = metric.ellipsoid_parameters();
-                let frame = crate::geometry::ChartMetric::chart_frame(metric);
-                let metric_access = || Ok(metric);
-                let source_context = crate::geometry::SourceArcContext::new(
-                    crate::geometry::TopologyDomain::Geographic(frame),
-                    Some(&metric_access),
-                );
-                let present = (|| -> std::result::Result<
-                    PyGeometryArray,
-                    (usize, crate::error::Error),
-                > {
-
-                    let mut publication = PublicationRows::with_capacity(array_owned.len());
-                    for row in array_rows.rows_with_missing(Shape::empty_point) {
-                        let (logical, result) = match row {
-                            ArrayRow::Missing { logical, .. } => {
-                                (logical, publication.try_push_missing())
-                            },
-                            ArrayRow::Present(row) => {
-                                let logical = row.logical();
-                                let result = (|| {
-                                    let element = array_rows.prepared(row)?;
-                                    let element_cache = array_rows.frame_cache(logical);
-                                    let witness = if fixed_is_left {
-                                        fixed_plan.geodesic_nearest_line_cached(
-                                            &fixed_cache,
-                                            &element,
-                                            &element_cache,
-                                            crs,
-                                            semi_major,
-                                            flattening,
-                                            metric,
-                                        )?
-                                    } else {
-                                        element.geodesic_nearest_line_cached(
-                                            &element_cache,
-                                            &fixed_plan,
-                                            &fixed_cache,
-                                            crs,
-                                            semi_major,
-                                            flattening,
-                                            metric,
-                                        )?
-                                    };
-                                    let common = crate::geometry::common_axes(
-                                        fixed_plan.shape(),
-                                        element.shape(),
-                                    );
-                                    let source_capture =
-                                        crate::geometry::SourceArcCapture::for_output_axes(
-                                            common,
-                                            &source_context,
-                                        );
-                                    let line = match witness {
-                                        Some((start, end, step)) => {
-                                            crate::geometry::nearest_line_with_intent(
-                                                Some(&(start, end)),
-                                                common,
-                                                frame,
-                                                crate::geographic::ComputedEdgeIntent::retained_chart_witness(
-                                                    frame,
-                                                    [start.x, end.x],
-                                                    step,
-                                                )?,
-                                                &source_capture,
-                                            )?
-                                        },
-                                        None => crate::geometry::nearest_line(None, common)?,
-                                    };
-                                    let pending =
-                                        geographic_line_pending_row(
-                                            line,
-                                            logical,
-                                            "shortest_line",
-                                        )?;
-                                    publication.try_push(GeometryOutput::Pending(pending))
-                                })();
-                                (logical, result)
-                            },
-                        };
-                        result.map_err(|error| (logical, error))?;
-                    }
-                    publication
-                        .finish(output_frame)
-                        .map_err(|error| (array_owned.len().saturating_sub(1), error))
-                })();
-                Ok(present)
-            },
-        )
-    })?;
-    rows.map_err(rows_err)
 }
 
 /// The query point of a linear-referencing locate. POINT EMPTY becomes the

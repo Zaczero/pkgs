@@ -1,6 +1,7 @@
 //! Native geometry rows, packed coordinate storage, selectors, and validity.
 
 pub(crate) mod admission;
+pub(crate) mod areal;
 pub(crate) mod builder;
 pub(crate) mod columns;
 pub(crate) mod gather;
@@ -26,8 +27,8 @@ pub(crate) use types::{
     admitted_csr_window, contiguous_physical_range, csr_value_range, csr_value_window,
     line_logical_len, materialized_packed_lines_len, materialized_packed_polygons_len,
     packed_line_row, packed_lines_coord_len, packed_polygon_bounds, packed_polygon_vertex_window,
-    packed_polygon_view, packed_polygons_coord_len, packed_polygons_ring_len, physical_row,
-    point_logical_len, polygon_logical_len, row_map_is_identity, row_selection_from_logical_rows,
+    packed_polygons_coord_len, packed_polygons_ring_len, physical_row, point_logical_len,
+    polygon_logical_len, row_map_is_identity, row_selection_from_logical_rows,
 };
 #[cfg(test)]
 pub(crate) use types::{

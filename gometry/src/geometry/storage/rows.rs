@@ -13,6 +13,7 @@ use super::{
     point_logical_len, row_selection_from_logical_rows,
 };
 use crate::error::Result;
+use crate::geometry::space::{DirectedRegionAdmission, PlanarRegionAdmission};
 use crate::geometry::{
     CoordSeq, CoordinateAxes, CsrOffsetBuilder, GeometryErrorKind, GeometryKind, PolygonLevel,
     RingLevel, Shape, ShapeCountQuery,
@@ -41,6 +42,16 @@ pub(crate) enum LogicalRow<'a> {
         logical: usize,
         row: super::ShapeRow<'a>,
     },
+}
+
+impl<'a> LogicalRow<'a> {
+    /// The original logical position of a present row, with its geometry intact.
+    pub(crate) const fn present(self) -> Option<(usize, super::ShapeRow<'a>)> {
+        match self {
+            Self::Present { logical, row } => Some((logical, row)),
+            Self::Missing { .. } => None,
+        }
+    }
 }
 
 enum LogicalRowsState<'a> {
@@ -113,6 +124,88 @@ pub(crate) struct ArrayRows {
 }
 
 impl ArrayRows {
+    /// Transfer the canonical storage owner without materializing its rows.
+    pub(crate) fn into_storage(self) -> Arc<GeometryArrayStorage> {
+        self.storage
+    }
+
+    /// Give planar polygons directed-Left geographic selection without
+    /// materializing packed rows or expanding shared collection owners.
+    pub(crate) fn with_directed_regions(&self) -> Self {
+        let storage = match self.storage.as_ref() {
+            GeometryArrayStorage::Packed(PackedStorage::Polygons {
+                coords,
+                ring_offsets,
+                polygon_offsets,
+                regions: super::areal::PolygonRegions::Planar,
+                row_map,
+            }) => GeometryArrayStorage::Packed(PackedStorage::Polygons {
+                coords: Arc::clone(coords),
+                ring_offsets: ring_offsets.clone(),
+                polygon_offsets: polygon_offsets.clone(),
+                regions: super::areal::PolygonRegions::directed_input(),
+                row_map: row_map.clone(),
+            }),
+            GeometryArrayStorage::Mixed(shapes) => {
+                let Some(shapes) =
+                    DirectedRegionAdmission::default().admit_shapes(shapes, |logical| {
+                        self.missing
+                            .as_ref()
+                            .is_none_or(|mask| mask.is_valid(logical))
+                    })
+                else {
+                    return self.clone();
+                };
+                GeometryArrayStorage::Mixed(shapes)
+            },
+            GeometryArrayStorage::Packed(_) => return self.clone(),
+        };
+        Self {
+            storage: Arc::new(storage),
+            missing: self.missing.clone(),
+        }
+    }
+
+    /// Drop selected-side metadata after callers admit bounded Planar regions.
+    pub(crate) fn with_planar_regions(&self) -> Result<Self> {
+        let storage = match self.storage.as_ref() {
+            GeometryArrayStorage::Packed(PackedStorage::Polygons {
+                regions: super::areal::PolygonRegions::Planar,
+                ..
+            }) => return Ok(self.clone()),
+            GeometryArrayStorage::Packed(PackedStorage::Polygons {
+                coords,
+                ring_offsets,
+                polygon_offsets,
+                row_map,
+                ..
+            }) => GeometryArrayStorage::Packed(PackedStorage::Polygons {
+                coords: Arc::clone(coords),
+                ring_offsets: ring_offsets.clone(),
+                polygon_offsets: polygon_offsets.clone(),
+                regions: super::areal::PolygonRegions::Planar,
+                row_map: row_map.clone(),
+            }),
+            GeometryArrayStorage::Mixed(shapes) => {
+                let Some(shapes) =
+                    PlanarRegionAdmission::default().admit_shapes(shapes, |logical| {
+                        self.missing
+                            .as_ref()
+                            .is_none_or(|mask| mask.is_valid(logical))
+                    })?
+                else {
+                    return Ok(self.clone());
+                };
+                GeometryArrayStorage::Mixed(shapes)
+            },
+            GeometryArrayStorage::Packed(_) => return Ok(self.clone()),
+        };
+        Ok(Self {
+            storage: Arc::new(storage),
+            missing: self.missing.clone(),
+        })
+    }
+
     const fn dense(storage: Arc<GeometryArrayStorage>) -> Self {
         Self {
             storage,
@@ -351,6 +444,11 @@ impl ArrayRows {
         }
     }
 
+    /// Skip missing rows, retaining logical positions and present Empty/Full values.
+    pub(crate) fn present_rows(&self) -> impl Iterator<Item = (usize, super::ShapeRow<'_>)> {
+        self.logical_rows().filter_map(LogicalRow::present)
+    }
+
     /// Select logical source rows in output order, retaining missing rows.
     pub(crate) fn select<I>(&self, source_rows: I) -> Result<Self>
     where
@@ -567,11 +665,13 @@ impl ArrayRows {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => GeometryArrayStorage::Packed(PackedStorage::Polygons {
                 coords: Arc::clone(coords),
                 ring_offsets: ring_offsets.clone(),
                 polygon_offsets: polygon_offsets.clone(),
+                regions: regions.clone(),
                 row_map: row_selection_from_logical_rows(
                     row_map.as_deref(),
                     polygon_offsets.len() - 1,
@@ -684,12 +784,14 @@ impl ArrayRows {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => {
                 let selected = GeometryArrayStorage::Packed(PackedStorage::Polygons {
                     coords: Arc::clone(coords),
                     ring_offsets: ring_offsets.clone(),
                     polygon_offsets: polygon_offsets.clone(),
+                    regions: regions.clone(),
                     row_map: row_selection_from_logical_rows(
                         row_map.as_deref(),
                         polygon_offsets.len().saturating_sub(1),
@@ -778,6 +880,7 @@ impl ArrayRows {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => {
                 let map = row_map.as_deref();
@@ -799,6 +902,7 @@ impl ArrayRows {
                         polygon_offsets: logical_polygons
                             .finish(ring_offsets.len().saturating_sub(1))?
                             .cast_level::<PolygonLevel>(),
+                        regions: regions.scatter_present(mask),
                         row_map: RowSelection::Identity,
                     }));
                 }
@@ -810,20 +914,27 @@ impl ArrayRows {
                 let mut builder = PointColumnBuilder::with_capacity(coords.axes(), vertices);
                 let mut out_rings = CsrOffsetBuilder::with_capacity(ring_capacity);
                 let mut out_polygons = CsrOffsetBuilder::with_capacity(mask.len());
+                let mut out_regions =
+                    super::areal::PolygonRegionsBuilder::new(mask.len(), ring_capacity);
                 let mut present_row = 0;
                 let mut rings = 0_usize;
-                for (_, present_index) in mask.cursor() {
+                for (logical, present_index) in mask.cursor() {
                     if present_index.is_some() {
                         let row = PackedRow::polygon(
                             present_row,
                             coords,
                             ring_offsets,
                             polygon_offsets,
+                            regions,
                             map,
                         );
                         let row_rings = row
                             .polygon_rings()
                             .expect("present polygon row has a ring window");
+                        out_regions.push(
+                            regions.row(map.physical(present_row), row_rings.clone()),
+                            logical,
+                        );
                         for ring in row_rings.clone() {
                             let vertices = row
                                 .polygon_ring_window(ring)
@@ -835,15 +946,21 @@ impl ArrayRows {
                         }
                         rings = rings.wrapping_add(row_rings.len());
                         present_row = present_row.wrapping_add(1);
+                    } else {
+                        out_regions.push(super::areal::PolygonRegionRow::Empty, logical);
                     }
                     out_polygons.push_end(rings, i32::MAX as usize)?;
                 }
                 let coords = builder.finish()?;
                 let coord_len = coords.len();
+                let ring_offsets = out_rings.finish(coord_len)?.cast_level::<RingLevel>();
+                let polygon_offsets = out_polygons.finish(rings)?.cast_level::<PolygonLevel>();
+                let regions = out_regions.finish(coords.axes(), &ring_offsets, &polygon_offsets)?;
                 Ok(GeometryArrayStorage::Packed(PackedStorage::Polygons {
                     coords: Arc::new(coords),
-                    ring_offsets: out_rings.finish(coord_len)?.cast_level::<RingLevel>(),
-                    polygon_offsets: out_polygons.finish(rings)?.cast_level::<PolygonLevel>(),
+                    ring_offsets,
+                    polygon_offsets,
+                    regions,
                     row_map: RowSelection::Identity,
                 }))
             },
@@ -877,6 +994,7 @@ impl ArrayRows {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) if row_map.is_identity() => {
                 let polygons = polygon_offsets.as_slice();
@@ -887,9 +1005,11 @@ impl ArrayRows {
                         .is_some_and(|&end| end >= 0 && end as usize == coords.len())
                     && mask.iter().enumerate().all(|(row, missing)| {
                         !missing
-                            || RowSelectionRef::Identity
-                                .csr_window(polygons, row)
-                                .is_empty()
+                            || matches!(
+                                regions
+                                    .row(row, RowSelectionRef::Identity.csr_window(polygons, row)),
+                                super::areal::PolygonRegionRow::Empty,
+                            )
                     })
             },
             GeometryArrayStorage::Packed(

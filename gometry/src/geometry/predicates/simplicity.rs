@@ -223,7 +223,8 @@ pub(crate) fn collect_duplicate_points(shape: &Shape, visit: &mut impl FnMut(Poi
             | Shape::MultiLineString(_)
             | Shape::Polygon(_)
             | Shape::MultiPolygon(_)
-            | Shape::Empty(..) => {},
+            | Shape::Empty(..)
+            | crate::geometry::Shape::Extended(_) => {},
         }
     }
     // A lone point cannot coincide with itself; collections and multipoints

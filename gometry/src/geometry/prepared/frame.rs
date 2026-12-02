@@ -1,14 +1,19 @@
 use super::{
     Arc, ChartLineIndex, ChartParts, ExactGeographicTopology, GeographicMetricKey,
-    GeographicTopologyRoute, HeapSize, Mutex, OnceLock, ValidationIssue, canonical_f64_bits, fmt,
+    GeographicTopologyRoute, HeapSize, LineIndex, Mutex, OnceLock, ValidationIssue,
+    canonical_f64_bits, fmt,
 };
+use crate::geometry::topology::SphericalPointOperand;
 
 #[cfg(test)]
 std::thread_local! {
     static GEOGRAPHIC_ADMISSION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Sidecar for geodesic products keyed by ellipsoid and PROJ runtime generation.
+/// Geographic products for one interpreted row, keyed by metric and runtime.
+///
+/// The row-product owner supplies Space identity and is replaced on Space
+/// reassignment. Keys here distinguish products within that interpretation.
 #[derive(Default)]
 pub(crate) struct FrameDependentCaches {
     entry: Mutex<Option<(GeographicMetricKey, FrameDependentEntry)>>,
@@ -74,6 +79,8 @@ impl GeographicTopologyKey {
 
 #[derive(Default)]
 pub(super) struct GeographicTopologyProducts {
+    /// Original spherical cells for repeated predicates on this shape and frame.
+    pub(super) spherical: OnceLock<Arc<SphericalPointOperand>>,
     pub(super) route: OnceLock<GeographicTopologyRoute>,
     pub(super) exact: OnceLock<Arc<ExactGeographicTopology>>,
     pub(super) occurrence_exact: OnceLock<Arc<ExactGeographicTopology>>,
@@ -82,9 +89,17 @@ pub(super) struct GeographicTopologyProducts {
 
 #[derive(Default)]
 pub(super) struct FrameDependentEntry {
-    pub(super) line_index: Option<Arc<ChartLineIndex>>,
+    pub(super) line_index: Option<GeographicLineIndex>,
     pub(super) chart_parts: Option<Arc<ChartParts>>,
     pub(super) measured_chart_parts: Option<Arc<ChartParts>>,
+}
+
+/// One source-model-specific physical line index for this interpreted row.
+pub(super) enum GeographicLineIndex {
+    /// Periodic chart edges with their prepared search parts.
+    Chart(Arc<ChartLineIndex>),
+    /// Literal or spherical source edges with physical station prefixes.
+    Retained(Arc<LineIndex>),
 }
 
 impl FrameDependentCaches {
@@ -180,7 +195,10 @@ impl FrameDependentCaches {
         &self,
         key: &GeographicMetricKey,
     ) -> Option<Arc<ChartLineIndex>> {
-        self.get_product(key, |entry| entry.line_index.clone())
+        self.get_product(key, |entry| match &entry.line_index {
+            Some(GeographicLineIndex::Chart(index)) => Some(Arc::clone(index)),
+            Some(GeographicLineIndex::Retained(_)) | None => None,
+        })
     }
 
     pub(super) fn merge_line_index(
@@ -188,8 +206,36 @@ impl FrameDependentCaches {
         key: &GeographicMetricKey,
         index: &Arc<ChartLineIndex>,
     ) -> Option<Arc<ChartLineIndex>> {
-        self.merge(key.clone(), |entry| {
-            Arc::clone(entry.line_index.get_or_insert_with(|| Arc::clone(index)))
+        self.merge(key.clone(), |entry| match &entry.line_index {
+            Some(GeographicLineIndex::Chart(existing)) => Arc::clone(existing),
+            Some(GeographicLineIndex::Retained(_)) | None => {
+                entry.line_index = Some(GeographicLineIndex::Chart(Arc::clone(index)));
+                Arc::clone(index)
+            },
+        })
+    }
+
+    pub(super) fn cached_retained_line_index(
+        &self,
+        key: &GeographicMetricKey,
+    ) -> Option<Arc<LineIndex>> {
+        self.get_product(key, |entry| match &entry.line_index {
+            Some(GeographicLineIndex::Retained(index)) => Some(Arc::clone(index)),
+            Some(GeographicLineIndex::Chart(_)) | None => None,
+        })
+    }
+
+    pub(super) fn merge_retained_line_index(
+        &self,
+        key: &GeographicMetricKey,
+        index: &Arc<LineIndex>,
+    ) -> Option<Arc<LineIndex>> {
+        self.merge(key.clone(), |entry| match &entry.line_index {
+            Some(GeographicLineIndex::Retained(existing)) => Arc::clone(existing),
+            Some(GeographicLineIndex::Chart(_)) | None => {
+                entry.line_index = Some(GeographicLineIndex::Retained(Arc::clone(index)));
+                Arc::clone(index)
+            },
         })
     }
 
@@ -234,13 +280,19 @@ impl FrameDependentCaches {
 
 impl HeapSize for FrameDependentEntry {
     fn heap_bytes(&self) -> usize {
-        let shared_chart_parts = self
-            .line_index
-            .as_ref()
-            .zip(self.chart_parts.as_ref())
-            .is_some_and(|(index, parts)| Arc::ptr_eq(index.parts(), parts));
-        self.line_index
-            .heap_bytes()
+        let shared_chart_parts = match (&self.line_index, &self.chart_parts) {
+            (Some(GeographicLineIndex::Chart(index)), Some(parts)) => {
+                Arc::ptr_eq(index.parts(), parts)
+            },
+            (Some(GeographicLineIndex::Chart(_)), None)
+            | (Some(GeographicLineIndex::Retained(_)) | None, Some(_) | None) => false,
+        };
+        let line_bytes = match &self.line_index {
+            Some(GeographicLineIndex::Chart(index)) => index.heap_bytes(),
+            Some(GeographicLineIndex::Retained(index)) => index.heap_bytes(),
+            None => 0,
+        };
+        line_bytes
             .saturating_add(if shared_chart_parts {
                 0
             } else {
@@ -265,6 +317,7 @@ impl HeapSize for GeographicTopologyProducts {
             }
         });
         exact
+            .saturating_add(self.spherical.heap_bytes())
             .saturating_add(occurrences)
             .saturating_add(self.validity.heap_bytes())
     }

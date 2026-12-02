@@ -1,4 +1,7 @@
-use crate::geometry::derived::circle::inscribed_candidate_is_contained;
+use crate::geometry::constructive::metric_disk::DiskAccuracy;
+use crate::geometry::derived::circle::{
+    inscribed_candidate_is_contained, planar_inscribed_test_value,
+};
 
 fn directed_candidate_for(shape: &Shape, tolerance: f64, scale: f64) -> DirectedCandidate {
     let accuracy = Accuracy::new(Some(1.0), 1.0).unwrap();
@@ -11,7 +14,9 @@ fn directed_candidate_for(shape: &Shape, tolerance: f64, scale: f64) -> Directed
         .unwrap()
         .unwrap();
     let boundary = source.boundary_clone().unwrap();
-    run_directed(&source, &boundary, &mut context).unwrap()
+    run_directed(&source, &boundary, &mut context, None)
+        .unwrap()
+        .unwrap()
 }
 
 #[rstest::rstest]
@@ -24,11 +29,8 @@ fn public_inscribed_circle_work_does_not_follow_aspect_ratio(#[case] extent: f64
     let shape = polygon(&[(0.0, 0.0), (extent, 1.0), (2.0 * extent, 0.0), (0.0, 0.0)]);
     let _guard = limit_refinement_work(32);
     reset_exact_span_evaluations();
-    let circle = crate::geometry::CircleSolution::inscribed(&shape, None, 1.0).unwrap()
-        .to_polygon(
-            std::num::NonZeroU32::new(16).unwrap(),
-            &mut ExpansionBudget::new("maximum_inscribed_circle", "quadrant_segments"),
-        ).unwrap();
+    let (circle, context) = planar_inscribed_test_value(&shape, None);
+    let circle = circle.geometry(&context, DiskAccuracy::Circle).unwrap();
     assert!(matches!(circle, Shape::Polygon(_)));
     assert!(refinement_work() <= 32, "extent {extent}");
     assert!(exact_span_evaluations() <= 512, "extent {extent}");
@@ -55,12 +57,9 @@ fn shared_polygon_pole_search_is_bounded_on_thin_nonrectangular_support(#[case] 
     ] {
         let _guard = limit_refinement_work(32);
         reset_exact_span_evaluations();
-        let label = shape.polylabel(Some(0.001)).unwrap();
-        let circle = crate::geometry::CircleSolution::inscribed(&shape, Some(0.001), 1.0).unwrap()
-            .to_polygon(
-                std::num::NonZeroU32::new(16).unwrap(),
-                &mut ExpansionBudget::new("maximum_inscribed_circle", "quadrant_segments"),
-            ).unwrap();
+        let label = shape.polylabel_scaled(Some(0.001), 1.0).unwrap();
+        let (circle, context) = planar_inscribed_test_value(&shape, Some(0.001));
+        let circle = circle.geometry(&context, DiskAccuracy::Circle).unwrap();
         assert!(matches!(label, Shape::Point(_)));
         assert!(matches!(circle, Shape::Polygon(_)));
         assert!(exact_span_evaluations() <= 512, "extent {extent}");
@@ -269,28 +268,32 @@ fn retained_clearance_disk_rejects_candidate_enclosing_a_hole() {
     assert!(shape.covers(&valid).unwrap());
     assert!(
         inscribed_candidate_is_contained(
-                Point::new_raw_xy(2.0, 2.0),
-                &boundary
-                    .distance_squared(&ExactPoint::from_xy(XY::new(2.0, 2.0)))
-                    .unwrap(),
-                &valid,
-            )
-            .unwrap()
+            Point::new_raw_xy(2.0, 2.0),
+            &boundary
+                .distance_squared(&ExactPoint::from_xy(XY::new(2.0, 2.0)))
+                .unwrap(),
+            &valid,
+        )
+        .unwrap()
     );
     let hole_enclosing = polygon(&[
-        (12.0, 0.0), (0.0, 12.0), (-12.0, 0.0), (0.0, -12.0), (12.0, 0.0),
+        (12.0, 0.0),
+        (0.0, 12.0),
+        (-12.0, 0.0),
+        (0.0, -12.0),
+        (12.0, 0.0),
     ]);
     hole_enclosing.for_each_point(|point| assert!(shape.covers_point(point)));
     assert!(!shape.covers(&hole_enclosing).unwrap());
     assert!(
         !inscribed_candidate_is_contained(
-                Point::new_raw_xy(0.0, 0.0),
-                &boundary
-                    .distance_squared(&ExactPoint::from_xy(XY::new(0.0, 0.0)))
-                    .unwrap(),
-                &hole_enclosing,
-            )
-            .unwrap()
+            Point::new_raw_xy(0.0, 0.0),
+            &boundary
+                .distance_squared(&ExactPoint::from_xy(XY::new(0.0, 0.0)))
+                .unwrap(),
+            &hole_enclosing,
+        )
+        .unwrap()
     );
 }
 
@@ -308,7 +311,7 @@ fn boundary_target_cancels_shared_edges_of_filled_multipart_support() {
         .unwrap();
     let target = source.boundary_clone().unwrap();
     assert_eq!(target.spans.len(), 8);
-    let result = directed_inradius_scaled(&shape, 1e-9, 1.0)
+    let result = directed_inradius_scaled(&shape, Some(1e-9), 1.0)
         .unwrap()
         .unwrap();
     assert_eq!((result.center.x, result.center.y), (22.5, 22.5));
@@ -326,23 +329,59 @@ fn boundary_target_cancels_shared_edges_of_filled_multipart_support() {
 }
 
 #[test]
+fn inscribed_circle_uses_selected_degenerate_support() {
+    let source = crate::io::parse_wkt(
+        "MULTIPOLYGON (((0 0, 1 0, 2 0, 0 0)), ((100 0, 101 0, 102 0, 100 0)))",
+    )
+    .unwrap();
+    let disk = crate::geometry::CircleSolution::inscribed(&source, None, 1.0).unwrap();
+    let center = disk.center().unwrap();
+    assert_eq!(disk.radius(1.0).unwrap(), 0.0);
+    assert!(source.covers(&center).unwrap());
+
+    let cancelled =
+        crate::io::parse_wkt("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (0 0, 4 0, 4 4, 0 4, 0 0))")
+            .unwrap();
+    let disk = crate::geometry::CircleSolution::inscribed(&cancelled, None, 1.0).unwrap();
+    assert!(disk.center().unwrap().is_empty());
+    assert!(disk.radius(1.0).unwrap().is_nan());
+}
+
+#[test]
+fn automatic_inradius_accuracy_tracks_radius_not_component_separation() {
+    let shape = crate::io::parse_wkt(
+        "MULTIPOLYGON (((0 0,4 0,0 3,0 0)),\
+         ((1000000000 1000000000,1000000004 1000000000,\
+         1000000000 1000000003,1000000000 1000000000)))",
+    )
+    .unwrap();
+    let result = directed_inradius_scaled(&shape, None, 1.0)
+        .unwrap()
+        .unwrap();
+    let radius = downward_sqrt(&result.center_squared).unwrap();
+    // Each component is a 3-4-5 right triangle with exact inradius one.
+    assert!(radius <= 1.0);
+    assert!(radius >= 0.998);
+}
+
+#[test]
 fn boundary_clone_drops_incidence_without_changing_the_solved_disk() {
     let shape = polygon(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0), (0.0, 0.0)]);
     let source = PreparedSupport::from_shape_with_boundary(
-        &shape, &mut ExpansionBudget::new("test", "support"),
-    ).unwrap().unwrap();
+        &shape,
+        &mut ExpansionBudget::new("test", "support"),
+    )
+    .unwrap()
+    .unwrap();
     let boundary = source.boundary_clone().unwrap();
     assert!(
         boundary.boundary_spans.is_none() && boundary.boundary_points.is_none(),
         "boundary clone carries geometry only"
     );
-    let circle = crate::geometry::CircleSolution::inscribed(&shape, Some(1e-3), 1.0).unwrap();
-    assert_eq!(circle.radius(1.0).unwrap(), 2.0);
-    assert_eq!(circle.center().unwrap(), Shape::Point(Point::new_raw_xy(2.0, 2.0)));
-    let output = circle.to_polygon(
-        std::num::NonZeroU32::new(16).unwrap(),
-        &mut ExpansionBudget::new("maximum_inscribed_circle", "quadrant_segments"),
-    ).unwrap();
+    let (circle, context) = planar_inscribed_test_value(&shape, Some(1e-3));
+    assert_eq!(circle.radius(&context.metric), 2.0);
+    assert_eq!(circle.center(), Some(Point::new_raw_xy(2.0, 2.0)));
+    let output = circle.geometry(&context, DiskAccuracy::Circle).unwrap();
     assert!(shape.covers(&output).unwrap());
 }
 
@@ -356,10 +395,13 @@ fn directed_inradius_ignores_collapsed_support_inside_positive_area() {
         )
         .unwrap(),
     );
-    let shape =
-        Shape::geometry_collection(vec![outer.clone(), line, Shape::Point(Point::new_raw_xy(2.0, 2.0))])
-            .unwrap();
-    let result = directed_inradius_scaled(&shape, 1e-9, 1.0)
+    let shape = Shape::geometry_collection(vec![
+        outer.clone(),
+        line,
+        Shape::Point(Point::new_raw_xy(2.0, 2.0)),
+    ])
+    .unwrap();
+    let result = directed_inradius_scaled(&shape, Some(1e-9), 1.0)
         .unwrap()
         .unwrap();
     assert_eq!(downward_sqrt(&result.center_squared).unwrap(), 2.0);
@@ -374,7 +416,7 @@ fn directed_inradius_propagates_the_subdivision_budget() {
     let source = PreparedSupport::from_shape(&shape, &mut context.budget).unwrap();
     let target = source.boundary_clone().unwrap();
     context.budget.add(GENERATED_ITEM_LIMIT).unwrap();
-    let error = run_directed(&source, &target, &mut context).unwrap_err();
+    let error = run_directed(&source, &target, &mut context, None).unwrap_err();
     assert!(matches!(
         error.kind(),
         crate::error::ErrorKind::Geometry(

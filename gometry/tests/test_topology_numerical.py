@@ -67,11 +67,12 @@ def test_empty_linestring_parts_scalar_array_agree() -> None:
 
 
 def test_relate_antimeridian_seam_matches_contains() -> None:
+    space = gm.Space(crs=4326, model='chart')
     poly = gm.Polygon(
-        [(-170.0, 0.0), (170.0, 0.0), (170.0, 10.0), (-170.0, 10.0)],
-        crs=4326,
+        [(-170.0, 10.0), (170.0, 10.0), (170.0, 0.0), (-170.0, 0.0)],
+        space=space,
     )
-    pt = gm.Point(-180.0, 5.0, crs=4326)
+    pt = gm.Point(-180.0, 5.0, space=space)
     assert gm.contains(poly, pt) is True
     # Interior point-in-polygon DE-9IM must not collapse to the fabricated-seam
     # boundary pattern FF20F1FF2.
@@ -80,12 +81,54 @@ def test_relate_antimeridian_seam_matches_contains() -> None:
     assert gm.relate(pt, poly) == '0FFFFF212'
     pole_box = gm.Polygon(
         [(-10.0, 80.0), (10.0, 80.0), (0.0, 90.0), (-10.0, 80.0)],
-        crs=4326,
+        space=space,
     )
-    pole = gm.Point(0.0, 90.0, crs=4326)
+    pole = gm.Point(0.0, 90.0, space=space)
     rel = gm.relate(pole_box, pole)
     assert len(rel) == 9
     assert gm.covers(pole_box, pole) or gm.touches(pole_box, pole)
+
+
+def test_chart_full_relations_and_point_queries() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    full = gm.Polygon.full(space=space)
+    point = gm.Point(1, 1, space=space)
+    line = gm.LineString([(1, 1), (2, 1)], space=space)
+    island = gm.Polygon([(0, 0), (2, 0), (1, 0.1)], space=space)
+    opposite = gm.Polygon([(1, 0.1), (2, 0), (0, 0)], space=space)
+    union = gm.union(island, opposite)
+    empty = gm.Point(space=space)
+    mixed = gm.GeometryCollection([full, line, point], space=space)
+    for target in (full, union, mixed):
+        for other, forward, reverse in [
+            (point, '0F2FFFFFF', '0FFFFF2FF'),
+            (line, '102FFFFFF', '1FF0FF2FF'),
+            (island, '212FFFFFF', '2FF1FF2FF'),
+            (full, '2FFFFFFFF', '2FFFFFFFF'),
+            (empty, 'FF2FFFFFF', 'FFFFFF2FF'),
+        ]:
+            assert gm.relate(target, other) == forward
+            assert gm.relate(other, target) == reverse
+            assert gm.relate(gm.GeometryArray([target]), other) == [forward]
+            assert gm.relate(target, gm.GeometryArray([other])) == [forward]
+            assert gm.relate(gm.GeometryArray([target]), gm.GeometryArray([other])) == [
+                forward
+            ]
+            assert gm.intersects(target, other) is not other.is_empty
+            assert gm.covers(target, other) is not other.is_empty
+            assert gm.covered_by(other, target) is not other.is_empty
+            assert list(gm.covers(target, gm.GeometryArray([other]))) == [
+                not other.is_empty
+            ]
+    assert gm.contains(full, x=1, y=1)
+    assert gm.intersects(full, x=1, y=1)
+    assert list(gm.contains(full, x=[1, 2], y=[1, 1])) == [True, True]
+    for other in (point, line, full):
+        assert ids(gm.SpatialIndex([full]).query(other, predicate='intersects')) == [0]
+        assert ids(gm.SpatialIndex([other]).query(full, predicate='intersects')) == [0]
+    complement = gm.difference(full, island)
+    assert not gm.covers(complement, gm.Point(1, 0.05, space=space))
+    assert gm.covers(complement, point)
 
 
 def test_exact_aggregate_faces_reach_every_de9im_consumer() -> None:
@@ -109,20 +152,25 @@ def test_exact_aggregate_faces_reach_every_de9im_consumer() -> None:
 
 def test_geographic_aggregate_contacts_keep_pre_quotient_locations() -> None:
     adjacent = gm.GeometryCollection(
-        [gm.box(0.0, 0.0, 1.0, 1.0), gm.box(1.0, 0.0, 2.0, 1.0)],
-        crs=4326,
+        [
+            gm.box(0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=4326)),
+            gm.box(1.0, 0.0, 2.0, 1.0, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
     )
     pinch = gm.GeometryCollection(
         [
-            gm.Polygon([(0.0, 0.0), (-2.0, -1.0), (-2.0, 1.0)], crs=4326),
-            gm.Polygon([(0.0, 0.0), (2.0, 1.0), (2.0, -1.0)], crs=4326),
+            gm.Polygon(
+                [(0.0, 0.0), (-2.0, -1.0), (-2.0, 1.0)], space=gm.Space(crs=4326)
+            ),
+            gm.Polygon([(0.0, 0.0), (2.0, 1.0), (2.0, -1.0)], space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     for geometry, point, expected in [
-        (adjacent, gm.Point(1.0, 0.5, crs=4326), '0F2FF1FF2'),
-        (adjacent, gm.Point(1.0, 0.0, crs=4326), 'FF20F1FF2'),
-        (pinch, gm.Point(0.0, 0.0, crs=4326), 'FF20F1FF2'),
+        (adjacent, gm.Point(1.0, 0.5, space=gm.Space(crs=4326)), '0F2FF1FF2'),
+        (adjacent, gm.Point(1.0, 0.0, space=gm.Space(crs=4326)), 'FF20F1FF2'),
+        (pinch, gm.Point(0.0, 0.0, space=gm.Space(crs=4326)), 'FF20F1FF2'),
     ]:
         assert gm.relate(geometry, point) == expected
         assert gm.relate(geometry, point) == expected
@@ -132,8 +180,8 @@ def test_geographic_aggregate_contacts_keep_pre_quotient_locations() -> None:
 
 def test_voronoi_edge_lines_honors_clip() -> None:
     sites = gm.MultiPoint([(0.0, 0.0), (2.0, 0.0), (1.0, 2.0)])
-    pad = sites.voronoi(output='edges', clip='padded')
-    env = sites.voronoi(output='edges', clip='envelope')
+    pad = sites.voronoi(output='edges')
+    env = sites.voronoi(output='edges', clip=sites.envelope())
     poly = sites.voronoi(output='edges', clip=gm.box(0.5, 0.5, 1.5, 1.5))
     assert pad != env or pad.total_bounds != env.total_bounds
     # Polygon clip must keep edges inside the clip envelope (within float noise).
@@ -146,7 +194,7 @@ def test_voronoi_edge_lines_honors_clip() -> None:
 
 def test_catmull_rom_finite_from_finite_extreme() -> None:
     ls = gm.LineString([(1e308, 1e308), (1e308, 1e307), (1e307, 1e308)])
-    out = ls.smooth(iterations=4, method='catmull_rom')
+    out = ls.smooth(method='catmull_rom')
     for x, y in out.coords:
         assert math.isfinite(x) and math.isfinite(y)
 
@@ -264,25 +312,27 @@ def test_planar_segmentize_rejects_unrepresentable_output_distinct_from_budget_e
 
 
 def test_union_all_splits_antimeridian_like_binary() -> None:
-    """N-ary union_all must not keep the false-middle planar box of a
-    geographic antimeridian-crossing polygon; match binary overlay's split.
-    """
-    cross = gm.from_wkt('POLYGON ((170 -5, -170 -5, -170 5, 170 5, 170 -5))').with_crs(
-        4326
+    """N-ary overlay keeps the known seam region, not a matching wrong union."""
+    chart = gm.Space(crs=4326, model='chart')
+    cross = gm.Polygon(
+        [(170, -5), (-170, -5), (-170, 5), (170, 5)],
+        space=chart,
     )
-    other = gm.Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], crs=4326)
+    other = gm.Polygon(
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        space=chart,
+    )
     binary = gm.union(cross, other)
     nary = gm.union_all([cross, other])
     arr = gm.union_all(gm.GeometryArray([cross, other]))
-    # Binary is the oracle for the geographic gate: result is multi with
-    # split-normalized seam parts, not a single west>east planar box.
-    assert binary.geometry_type != 'Polygon' or binary.bounds[0] <= binary.bounds[2]
-    # N-ary must not return the unsplit false-middle band (minx=170, maxx=-170).
-    for result in (nary, arr, binary):
-        b = result.bounds
-        if result.geometry_type == 'Polygon':
-            assert not (b[0] > b[2]), f'false-middle planar box: {result.to_wkt()[:80]}'
-    # Areas of binary and n-ary must agree (same split topology).
+
+    for result in (binary, nary, arr):
+        assert gm.contains(result, gm.Point(175, 0, space=chart))
+        assert gm.contains(result, gm.Point(-175, 0, space=chart))
+        assert gm.contains(result, gm.Point(0.5, 0.5, space=chart))
+        assert not gm.contains(result, gm.Point(50, 0, space=chart))
+
+    # Binary and n-ary still compose the same admitted Chart operands.
     assert nary.area == pytest.approx(binary.area, rel=1e-9)
     assert arr.area == pytest.approx(binary.area, rel=1e-9)
 
@@ -291,7 +341,7 @@ def test_geo_hausdorff_identity_validates_latitude() -> None:
     """Equal geographic operands with out-of-domain lat must raise before the
     identity-zero shortcut.
     """
-    bad = gm.LineString([(0.0, 95.0), (1.0, 95.0)], crs=4326)
+    bad = gm.LineString([(0.0, 95.0), (1.0, 95.0)], space=gm.Space(crs=4326))
     with pytest.raises(gm.InvalidGeometryError) as ei:
         gm.hausdorff_distance(bad, bad)
     msg = str(ei.value).lower()
@@ -554,7 +604,7 @@ def test_b10_kind_kind_distance_matrix_1e200() -> None:
 def test_voronoi_edge_lines_clip_no_degenerate_rows() -> None:
     """B8 residual: clipped Voronoi edges must not emit zero-length rows."""
     pts = gm.MultiPoint([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)])
-    for clip in ('envelope', 'padded'):
+    for clip in (None, pts.envelope()):
         edges = pts.voronoi(output='edges', clip=clip)
         assert len(edges) > 0
         for edge in edges:
@@ -566,7 +616,7 @@ def test_voronoi_edge_lines_clip_no_degenerate_rows() -> None:
     assert len(edges) > 0
     assert all(edge.length > 0.0 for edge in edges)
     # Polygons: no consecutive duplicate ring vertices after envelope clip.
-    cells = pts.voronoi(output='polygons', clip='envelope')
+    cells = pts.voronoi(output='polygons', clip=pts.envelope())
     assert len(cells) == 5
     for cell in cells:
         coords = list(cell.exterior.coords)

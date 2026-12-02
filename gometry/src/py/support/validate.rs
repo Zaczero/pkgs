@@ -1,13 +1,10 @@
-use std::num::NonZeroU32;
-
 use pyo3::types::PyString;
 
 use crate::boundary::FloatInput;
 use crate::boundary::input::py_index_object;
-use crate::py::errors::integer_parameter_error;
 use crate::py::support::{
     Bound, DwithinDistance, GeometryError, GeometryErrorKind, NonNegative, Positive, PyAny,
-    PyAnyMethods as _, PyErr, PyResult, Python, non_negative_int,
+    PyAnyMethods as _, PyErr, PyResult, Python,
 };
 
 pub(crate) fn parse_precision(value: &Bound<'_, PyAny>) -> PyResult<i32> {
@@ -24,40 +21,11 @@ pub(crate) fn parse_precision(value: &Bound<'_, PyAny>) -> PyResult<i32> {
     }
 }
 
-pub(crate) fn validate_quadrant_segments(quadrant_segments: i64) -> PyResult<NonZeroU32> {
-    if quadrant_segments <= 0 {
-        return Err(integer_parameter_error(
-            "quadrant_segments must be at least 1",
-            "quadrant_segments",
-            quadrant_segments,
-        ));
-    }
-    let n = u32::try_from(quadrant_segments).map_err(|_| {
-        integer_parameter_error(
-            "quadrant_segments is too large",
-            "quadrant_segments",
-            quadrant_segments,
-        )
-    })?;
-    NonZeroU32::new(n).ok_or_else(|| {
-        integer_parameter_error(
-            "quadrant_segments must be at least 1",
-            "quadrant_segments",
-            quadrant_segments,
-        )
-    })
-}
-
 pub(crate) fn validate_buffer_miter_limit(miter_limit: f64) -> PyResult<Positive> {
     if !miter_limit.is_finite() {
         return Err(GeometryError::new_err("buffer miter_limit must be finite"));
     }
     Ok(Positive::try_new("miter_limit", miter_limit)?)
-}
-
-pub(crate) fn validate_nearest_k(k: i64) -> PyResult<usize> {
-    non_negative_int("nearest", "k", k)?;
-    usize::try_from(k).map_err(|_| GeometryError::new_err("nearest k is too large"))
 }
 
 pub(crate) fn parse_spatial_index_handle(value: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -69,10 +37,6 @@ pub(crate) fn parse_spatial_index_handle(value: &Bound<'_, PyAny>) -> PyResult<u
         ));
     }
     usize::try_from(handle).map_err(|_| GeometryError::new_err("spatial index handle is too large"))
-}
-
-pub(crate) fn validate_smooth_iterations(value: i64) -> PyResult<i32> {
-    check_i32_min("iterations", value, 0)
 }
 
 /// Check that `value` fits `[min, i32::MAX]`. `min` is 0 for non-negative or 1

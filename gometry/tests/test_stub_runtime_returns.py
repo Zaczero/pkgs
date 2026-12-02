@@ -34,7 +34,12 @@ _ARRAY = gm.GeometryArray([_POINT, _POINT2])
         (_POLY.centroid(), gm.Point),
         (_POLY.convex_hull(), gm.Polygon),
         (_LINE.envelope(), gm.Polygon),
-        (gm.Point(0.0, 0.0, crs=4326).to_crs(3857), gm.Point),
+        (
+            gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+                gm.Space(crs=3857, model='planar')
+            ),
+            gm.Point,
+        ),
         (gm.union_all([_POLY, gm.box(1.0, 1.0, 3.0, 3.0)]), gm.Geometry),
         (_ARRAY.buffer(1.0), gm.GeometryArray),
     ],
@@ -87,7 +92,7 @@ def test_static_narrowing_matches_runtime() -> None:
     assert type(points[0]) is gm.Point
     np.testing.assert_array_equal(index.query(point), np.array([0], dtype=np.int64))
     assert gm.contains(poly, point) is True
-    assert isinstance(gm.area(poly, unit='planar'), float)
+    assert isinstance(gm.area(poly, metric='cartesian'), float)
     assert isinstance(gm.from_wkb(point.to_wkb()), gm.Geometry)
     coordinates = point.coords.to_dict(index=True)
     assert isinstance(coordinates['index'][0], np.integer)

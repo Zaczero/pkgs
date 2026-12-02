@@ -1,19 +1,17 @@
 macro_rules! unit_parameter_doc {
     () => {
-        r"unit : {'planar', 'meters'}, default None
-    ``None`` (the default) follows the CRS: geographic operations use
-    ellipsoidal meters, projected operations use native linear units, and
-    CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-    coordinate space (angular units on geographic inputs). ``'meters'`` forces
-    meters and requires a CRS."
+        r"unit : {'meters'} or None, default None
+    ``None`` uses the selected metric's natural units. ``'meters'`` requests
+    meter output when the CRS and metric have compatible axes; Sphere metrics
+    already use meters. Use ``metric='cartesian'`` to select coordinate-plane
+    measurement."
     };
     (area) => {
-        r"unit : {'planar', 'meters'}, default None
-    ``None`` (the default) follows the CRS: geographic areas use ellipsoidal
-    square meters, projected areas use squared native linear units, and
-    CRS-free areas use squared raw coordinate units. ``'planar'`` uses
-    Cartesian coordinate space (squared angular units on geographic inputs).
-    ``'meters'`` forces square meters and requires a CRS."
+        r"unit : {'meters'} or None, default None
+    ``None`` uses the selected metric's natural units. ``'meters'`` requests
+    square-meter output when the CRS and metric have compatible axes; Sphere
+    metrics already use square meters. Use ``metric='cartesian'`` to select
+    coordinate-plane measurement."
     };
 }
 

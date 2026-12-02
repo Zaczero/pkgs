@@ -18,10 +18,9 @@ import pytest
 )
 def test_integer_parameter_numpy_scalars_and_zero_d_arrays_remain_scalar(value) -> None:
     lines = gm.GeometryArray([
-        gm.LineString([(0, 0), (1, 0), (2, 0)]),
-        gm.LineString([(0, 0), (1, 0), (2, 0)]),
+        gm.LineString([(0, 0), (1, 1), (2, 0)]),
+        gm.LineString([(0, 0), (1, 1), (2, 0)]),
     ])
-    assert [len(line.coords) for line in lines.smooth(iterations=value)] == [4, 4]
     assert [len(group) for group in lines.line_interpolate(count=value)] == [1, 1]
 
     boxes = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(0, 0, 1, 1)])
@@ -39,10 +38,6 @@ def test_integer_parameter_rank_one_numpy_arrays_are_rowwise() -> None:
             gm.LineString([(0, 0), (1, 0), (2, 0)]),
             gm.LineString([(0, 0), (1, 0), (2, 0)]),
         ])
-        iterations = np.array([0, 1], dtype=dtype)
-        smoothed = lines.smooth(iterations=iterations)
-        assert [len(line.coords) for line in smoothed] == [3, 4]
-
         counts = np.array([1, 2], dtype=dtype)
         interpolated = lines.line_interpolate(count=counts)
         assert [len(group) for group in interpolated] == [1, 2]
@@ -60,9 +55,7 @@ def test_integer_parameter_rejects_invalid_dtype_and_higher_rank_arrays() -> Non
     invalid = np.array([1.0, 1.0], dtype=np.float64)
     rank_two = np.array([[1], [1]], dtype=np.int64)
     with pytest.raises(TypeError, match='integer'):
-        lines.smooth(iterations=invalid)
-    with pytest.raises(TypeError, match='one-dimensional'):
-        lines.smooth(iterations=rank_two)
+        lines.line_interpolate(count=invalid)
     with pytest.raises(TypeError, match='one-dimensional'):
         lines.line_interpolate(count=rank_two)
 
@@ -72,8 +65,6 @@ def test_integer_parameter_bool_remains_rejected() -> None:
         gm.LineString([(0, 0), (1, 0)]),
         gm.LineString([(0, 0), (1, 0)]),
     ])
-    with pytest.raises(TypeError):
-        lines.smooth(iterations=True)
     with pytest.raises(TypeError):
         lines.line_interpolate(count=True)
 
@@ -90,14 +81,9 @@ def test_integer_parameter_generators_and_length_mismatches_use_exact_collection
         gm.LineString([(0, 0), (1, 0), (2, 0)]),
     ])
     assert [
-        len(line.coords) for line in lines.smooth(iterations=(v for v in [0, 1]))
-    ] == [3, 4]
-    assert [
         len(group) for group in lines.line_interpolate(count=(v for v in [1, 2]))
     ] == [1, 2]
 
-    with pytest.raises(gm.GeometryError, match='length-2'):
-        lines.smooth(iterations=np.array([1], dtype=np.int64))
     with pytest.raises(gm.GeometryError, match='length-2'):
         lines.line_interpolate(count=np.array([1], dtype=np.int64))
 

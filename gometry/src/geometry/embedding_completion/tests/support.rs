@@ -1,11 +1,7 @@
 use std::sync::Arc;
 
-use super::admission::{
-    AdmittedGraph, AdmittedLayout, admit_candidate, admit_known_graph, admit_logical_layout,
-};
-use super::binding::bind_literals;
-use super::contacts::{edges_have_only_vertex_contacts, point_edge_contacts_preserved};
-use super::layout::LogicalArealWalk;
+use super::binding::bind_final_literals;
+use super::contacts::{first_unrepresented_edge_contact, point_edge_contacts};
 use super::literals::{
     LiteralAddress, LiteralPoint, LiteralPolygon, LiteralRowLayout, LiteralSequence,
     ShapeLiteralLayout, ShapeStructure,
@@ -17,14 +13,14 @@ use crate::geometry::embedding_search::account::{EvaluationBudget, EvaluationOnl
 use crate::geometry::segment_index::sweep::{
     CrossPairProbeProgress, cross_pair_probe_progress, reset_cross_pair_probe_progress,
 };
+use crate::geometry::storage::areal::PolygonRegions;
 use crate::geometry::storage::{
     GeometryArrayStorage, PackedStorage, RowSelection, StorageLayout, ValidityMask,
 };
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 use crate::geometry::topology::ExactChartPoint;
 use crate::geometry::{
-    CoordSeq, CoordinateAxes, GeometryErrorKind, LineSeq, MOrdinate, Point, Polygon, Ring, Shape,
-    XY, ZOrdinate,
+    CoordSeq, CoordinateAxes, GeometryErrorKind, MOrdinate, Point, Shape, XY, ZOrdinate,
 };
 use crate::work::{Unmetered, Work};
 
@@ -115,7 +111,7 @@ fn isolated_contact_result<W: Work>(work: &mut W) -> Result<bool> {
         (200.0, 200.0),
         (201.0, 200.0),
     ]);
-    point_edge_contacts_preserved(&points, &points, &[0, 1], &[[2, 3], [4, 5]], work)
+    Ok(point_edge_contacts(&points.exact, &[0, 1], &[[2, 3], [4, 5]], work)?.is_empty())
 }
 
 fn edge_contact_result<W: Work>(
@@ -123,7 +119,7 @@ fn edge_contact_result<W: Work>(
     edges: &[[u32; 2]],
     work: &mut W,
 ) -> Result<bool> {
-    edges_have_only_vertex_contacts(&points(coordinates), edges, work)
+    Ok(first_unrepresented_edge_contact(&points(coordinates).exact, edges, work)?.is_none())
 }
 
 fn points(values: &[(f64, f64)]) -> ExactPoints {
@@ -158,7 +154,10 @@ fn exact_points(values: &[(ExactRational, ExactRational)]) -> ExactPoints {
 fn near_one_exact_chart_point() -> ExactChartPoint {
     use crate::geometry::numerics::product::exact_power_of_two;
     let x = ExactDyadic::from_f64(1.0)
-        .try_add_with_work(ExactDyadic::from_f64(exact_power_of_two(-256)), &mut Unmetered)
+        .try_add_with_work(
+            ExactDyadic::from_f64(exact_power_of_two(-256)),
+            &mut Unmetered,
+        )
         .expect("the test rational is representable");
     ExactChartPoint::from_rationals(ExactRational::from_dyadic(x), ExactRational::from_f64(0.0))
 }
@@ -177,80 +176,6 @@ impl ImageRows {
                 ExactRational::from_f64(record.x),
                 ExactRational::from_f64(record.y),
             ))
-    }
-}
-
-struct TestLiteralReceiver {
-    images: ImageRows,
-}
-
-struct EvaluationRecorder {
-    budget: EvaluationBudget,
-    successful_charges: usize,
-    refusals: usize,
-    charges_after_refusal: usize,
-    refused: bool,
-}
-
-impl EvaluationRecorder {
-    fn record(&mut self, result: Result<()>) -> Result<()> {
-        match result {
-            Ok(()) => {
-                self.successful_charges = self
-                    .successful_charges
-                    .checked_add(1)
-                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                Ok(())
-            },
-            Err(error) => {
-                self.refusals = self
-                    .refusals
-                    .checked_add(1)
-                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                self.refused = true;
-                Err(error)
-            },
-        }
-    }
-}
-
-impl Work for EvaluationRecorder {
-    type Error = crate::error::Error;
-
-    fn charge(&mut self, ticks: u64) -> Result<()> {
-        if self.refused {
-            self.charges_after_refusal = self
-                .charges_after_refusal
-                .checked_add(1)
-                .ok_or(crate::error::ResourceError::SizeOverflow)?;
-        }
-        let result = self.budget.charge(ticks);
-        self.record(result)
-    }
-
-    fn charge_product(&mut self, count: usize, ticks_per_item: usize) -> Result<()> {
-        if self.refused {
-            self.charges_after_refusal = self
-                .charges_after_refusal
-                .checked_add(1)
-                .ok_or(crate::error::ResourceError::SizeOverflow)?;
-        }
-        let result = self.budget.charge_product(count, ticks_per_item);
-        self.record(result)
-    }
-}
-
-impl LiteralReceiver<u32> for TestLiteralReceiver {
-    fn accepts_point<W: crate::work::Work>(
-        &mut self,
-        _address: super::literals::LiteralAddress,
-        image: u32,
-        record: Point,
-        expected_axes: CoordinateAxes,
-        stored_axes: CoordinateAxes,
-        _work: &mut W,
-    ) -> Result<bool> {
-        Ok(expected_axes == stored_axes && self.images.matches_point(image, record)?)
     }
 }
 
@@ -300,7 +225,9 @@ fn point_literal_row(
         value_row,
         layout: ShapeLiteralLayout {
             structure: Some(ShapeStructure::primitive(
-                crate::geometry::GeometryKind::Point, CoordinateAxes::XYZM, false,
+                crate::geometry::GeometryKind::Point,
+                CoordinateAxes::XYZM,
+                false,
             )),
             points: vec![LiteralPoint {
                 output: 0,
@@ -343,20 +270,7 @@ fn polygon_rows(points: &[Point]) -> Arc<GeometryArrayStorage> {
                 1,
             )
             .expect("valid polygon offsets"),
+        regions: PolygonRegions::Planar,
         row_map: RowSelection::Identity,
     }))
-}
-
-fn polygon_layout(graph: &AdmittedGraph, vertices: &[u32]) -> AdmittedLayout {
-    admit_logical_layout(
-        graph,
-        vec![LogicalArealWalk {
-            output: 0,
-            walk: 0,
-            vertices: vertices.to_vec(),
-        }],
-        None,
-        &mut Unmetered,
-    )
-    .unwrap()
 }

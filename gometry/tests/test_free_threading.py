@@ -26,8 +26,8 @@ def _shared_fixtures() -> dict[str, Any]:
     values = [poly, line, gm.Point(-1, -1), outside]
     idx = gm.SpatialIndex(values)
     arr = gm.GeometryArray(values)
-    wgs = gm.box(-1, -1, 1, 1, crs=4326)
-    wgs_point = gm.Point(0.1, 0.1, crs=4326)
+    wgs = gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326))
+    wgs_point = gm.Point(0.1, 0.1, space=gm.Space(crs=4326))
     covers_expected = gm.covers(wgs, wgs_point)
     merc = gm.CRS(3857)
     return {
@@ -50,7 +50,7 @@ def _shared_fixtures() -> dict[str, Any]:
         'poly_contains': gm.contains(poly, hole),
         'poly_intersects': gm.intersects(poly, line),
         'covers_expected': covers_expected,
-        'to_crs': wgs.to_crs(merc),
+        'to_space': wgs.to_space(gm.Space(crs=merc, model='planar')),
         'arr_areas': arr.area.tolist(),
         'arr_intersects': gm.intersects(arr, probe).tolist(),
     }
@@ -89,7 +89,7 @@ def _worker(
         assert gm.union(poly, line) == fixtures['union']
         assert gm.intersection(poly, line) == fixtures['intersection']
         assert gm.covers(wgs, wgs_point) == fixtures['covers_expected']
-        assert wgs.to_crs(merc) == fixtures['to_crs']
+        assert wgs.to_space(gm.Space(crs=merc, model='planar')) == fixtures['to_space']
         assert arr.area.tolist() == fixtures['arr_areas']
         assert gm.intersects(arr, probe).tolist() == fixtures['arr_intersects']
 
@@ -138,7 +138,7 @@ def test_geometry_is_sendable() -> None:
 
 
 def test_shared_coverage_iterator_drains_once_across_threads() -> None:
-    coverage = gm.h3_cover(gm.box(-3, -3, 3, 3, crs=4326), resolution=5)
+    coverage = gm.h3_cover(gm.box(-3, -3, 3, 3, space=gm.Space(crs=4326)), resolution=5)
     expected = [int(cell) for cell in coverage]
     shared = iter(coverage)
     barrier = threading.Barrier(_THREAD_COUNT + 1)
@@ -194,17 +194,17 @@ def test_shared_spatial_index_concurrent_queries_and_serialized_mutation() -> No
     geographic_values = gm.points(
         [-73.9857, -73.9, -74.2, -0.1],
         [40.7484, 40.7, 40.9, 51.5],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     geographic = gm.SpatialIndex(geographic_values)
-    geographic_probe = gm.Point(-73.98, 40.75, crs=4326)
+    geographic_probe = gm.Point(-73.98, 40.75, space=gm.Space(crs=4326))
     geographic_expected = geographic.query(
         geographic_probe,
         predicate='dwithin',
         distance=50_000.0,
     ).tolist()
 
-    mutable = gm.SpatialIndex([gm.Point(-120.0, 35.0, crs=4326)])
+    mutable = gm.SpatialIndex([gm.Point(-120.0, 35.0, space=gm.Space(crs=4326))])
     mutation_lock = threading.Lock()
     barrier = threading.Barrier(_THREAD_COUNT + 1)
     errors: list[str] = []
@@ -227,7 +227,7 @@ def test_shared_spatial_index_concurrent_queries_and_serialized_mutation() -> No
                 point = gm.Point(
                     -120.0 + thread_id * 0.1 + step * 0.001,
                     35.0 + thread_id * 0.1,
-                    crs=4326,
+                    space=gm.Space(crs=4326),
                 )
                 with mutation_lock:
                     handle = mutable.insert(point)

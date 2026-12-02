@@ -58,7 +58,7 @@ _DOCS = _ROOT / 'docs'
 #: External-stack examples are checked by their integration workflows rather
 #: than the gometry-only static corpus.
 _FOREIGN = re.compile(
-    r'^\s*(?:import|from)\s+(?:shapely|pyproj|h3|s2sphere|rtree|geopandas|pandas|pmtiles)\b',
+    r'^\s*(?:import|from)\s+(?:shapely|pyproj|h3|s2sphere|rtree|geopandas|pandas|pmtiles|gres)\b',
     re.MULTILINE,
 )
 

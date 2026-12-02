@@ -1,7 +1,7 @@
 //! Poder/Engsager exact transverse Mercator — the algorithm behind PROJ's
 //! `utm`/`etmerc` (ported from PROJ 9.8 `src/projections/tmerc.cpp`).
 
-use crate::crs::in_core::kernel::{DEG_TO_RAD, Ellipsoid, ProjectionKernel};
+use crate::crs::in_core::kernel::{Ellipsoid, ProjectionKernel};
 use crate::crs::in_core::params::{
     FrameSpec, MethodSpec, OperationSpec, Projected, ProjectionFrame, Requirement,
     admit_projection, epsg, param_field, set_finite, set_positive_finite,
@@ -18,6 +18,8 @@ const ETMERC_DOMAIN: f64 = 2.623_395_162_778;
 /// The Poder/Engsager series constants for one ellipsoid + scale.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PoderEngsager {
+    /// Constructor parameter retained for the paired-series remainder bound.
+    third_flattening: f64,
     /// Gaussian -> geodetic latitude series (KW p190-191 (61)-(62)).
     cgb: [f64; 6],
     /// Geodetic -> Gaussian latitude series (KW p186-187 (51)-(52)).
@@ -50,6 +52,182 @@ pub(in crate::crs) struct Setup {
     pub(super) inv_a_qn: f64,
 }
 
+impl Setup {
+    /// Retain this actual constructor's coefficients for shared directional bounds.
+    pub(super) const fn directional_terms(&self) -> super::TmercDirectionalTerms {
+        super::TmercDirectionalTerms {
+            forward: super::TmercCertificateTerms {
+                cbg: self.series.cbg,
+                gtu: self.series.gtu,
+                qn: self.a_qn,
+            },
+            cgb: self.series.cgb,
+            utg: self.series.utg,
+            origin: self.cn_origin,
+            third_flattening: self.series.third_flattening,
+        }
+    }
+
+    /// Bound longitude/latitude travel from a normalized inverse-map center.
+    ///
+    /// `easting` bounds absolute normalized easting over the whole source box;
+    /// `radius` covers its straight paths from the center in normalized N/E.
+    /// `latitude` is the center's actual inverse latitude, in radians. Returned
+    /// radii are radians. A box whose Gaussian or geodetic latitude enclosure
+    /// reaches a pole has no finite longitude enclosure here.
+    ///
+    /// The inverse complex series has derivative norm at most
+    /// `1 + sum(2j * |utg_j| * cosh(2j * easting))`. Inverse spherical TM
+    /// contracts that norm by `sech(eta) <= 1`. The final finite Gaussian-
+    /// latitude series has derivative at most `1 + sum(2j * |cgb_j|)`; its
+    /// displacement also bounds the unknown Gaussian latitude at the center.
+    /// This bounds the implemented series, without substituting an exact
+    /// ellipsoidal conformal map for its finite latitude polynomial.
+    pub(super) fn inverse_angular_radius(
+        &self,
+        easting: f64,
+        radius: f64,
+        latitude: f64,
+    ) -> Option<[f64; 2]> {
+        if easting > ETMERC_DOMAIN || !radius.is_finite() {
+            return None;
+        }
+        let mut complex_derivative = 1.0;
+        let mut latitude_derivative = 1.0;
+        let mut latitude_offset = 0.0;
+        for ((harmonic, &inverse), &gaussian) in
+            (1_u32..).zip(&self.series.utg).zip(&self.series.cgb)
+        {
+            let frequency = 2.0 * f64::from(harmonic);
+            complex_derivative += frequency * inverse.abs() * (frequency * easting).cosh();
+            latitude_derivative += frequency * gaussian.abs();
+            latitude_offset += gaussian.abs();
+        }
+        // Numerical nomination allowance for the fixed six-term recurrences
+        // and their elementary functions; it is not a topology merge radius.
+        let padding = 1.0 + 256.0 * f64::EPSILON;
+        let angular_radius = (radius * complex_derivative * padding).next_up();
+        let latitude_radius = (angular_radius * latitude_derivative * padding).next_up();
+        let gaussian_limit =
+            ((latitude.abs() + latitude_offset) * padding + angular_radius).next_up();
+        let latitude_limit = (latitude.abs() + latitude_radius).next_up();
+        if !gaussian_limit.is_finite()
+            || gaussian_limit >= std::f64::consts::FRAC_PI_2
+            || latitude_limit >= std::f64::consts::FRAC_PI_2
+        {
+            return None;
+        }
+        let longitude_radius = (angular_radius / gaussian_limit.cos() * padding).next_up();
+        longitude_radius
+            .is_finite()
+            .then_some([longitude_radius, latitude_radius])
+    }
+}
+
+/// A source-box neighborhood in the actual framed inverse's normalized plane.
+///
+/// The angular center is the same fixed inverse evaluated at the rounded source
+/// midpoint. `radius` includes that midpoint's displacement and normalization
+/// allowance; it is not a half-diagonal about an unrepresented exact center.
+pub(super) struct InverseNeighborhood {
+    pub(super) longitude: f64,
+    pub(super) latitude: f64,
+    pub(super) easting: f64,
+    pub(super) radius: f64,
+}
+
+impl Projected<Tmerc> {
+    /// Prepare one neighborhood shared by inverse range and domain consumers.
+    pub(super) fn inverse_neighborhood(
+        &self,
+        bounds: crate::geometry::Bounds,
+    ) -> Option<InverseNeighborhood> {
+        let center_x = bounds.minx().midpoint(bounds.maxx());
+        let center_y = bounds.miny().midpoint(bounds.maxy());
+        let (longitude, latitude) = self.inverse_xy(center_x, center_y).ok()?;
+        let x = |value| self.frame.axis_scale.unframe(value, self.frame.x_0) * self.setup.inv_a_qn;
+        let y = |value| {
+            self.frame.axis_scale.unframe(value, self.frame.y_0) * self.setup.inv_a_qn
+                + self.setup.cn_origin
+        };
+        let [minx, maxx, miny, maxy, cx, cy] = [
+            x(bounds.minx()),
+            x(bounds.maxx()),
+            y(bounds.miny()),
+            y(bounds.maxy()),
+            x(center_x),
+            y(center_y),
+        ];
+        if ![minx, maxx, miny, maxy, cx, cy]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return None;
+        }
+        let easting = minx.abs().max(maxx.abs());
+        let northing = miny.abs().max(maxy.abs());
+        let dx = (minx - cx).abs().max((maxx - cx).abs());
+        let dy = (miny - cy).abs().max((maxy - cy).abs());
+        let roundoff = 256.0 * f64::EPSILON * (1.0 + easting + northing);
+        Some(InverseNeighborhood {
+            longitude,
+            latitude,
+            easting: (easting + roundoff).next_up(),
+            radius: (dx.hypot(dy) + roundoff).next_up(),
+        })
+    }
+
+    /// A cut-free finite positive-orientation image of an entire source box.
+    ///
+    /// The actual inverse series must remain a perturbation of identity with
+    /// derivative norm below one, and the Gaussian-latitude correction must be
+    /// increasing. The existing angular neighborhood bounds then exclude poles
+    /// and longitude banks throughout the box. Failure is an unresolved coarse
+    /// box, not evidence that its selected support is outside the domain.
+    pub(super) fn regular_inverse_box(
+        &self,
+        bounds: crate::geometry::Bounds,
+    ) -> Option<crate::geometry::Bounds> {
+        let neighborhood = self.inverse_neighborhood(bounds)?;
+        if !self.setup.regular_inverse_series(neighborhood.easting) {
+            return None;
+        }
+        let [longitude_radius, latitude_radius] = self.setup.inverse_angular_radius(
+            neighborhood.easting,
+            neighborhood.radius,
+            neighborhood.latitude * super::kernel::DEG_TO_RAD,
+        )?;
+        let longitude_radius = (longitude_radius * super::kernel::RAD_TO_DEG).next_up();
+        let latitude_radius = (latitude_radius * super::kernel::RAD_TO_DEG).next_up();
+        let west = (neighborhood.longitude - longitude_radius).next_down();
+        let east = (neighborhood.longitude + longitude_radius).next_up();
+        let south = (neighborhood.latitude - latitude_radius).next_down();
+        let north = (neighborhood.latitude + latitude_radius).next_up();
+        (west > -180.0 && east < 180.0 && south > -90.0 && north < 90.0)
+            .then_some(crate::geometry::Bounds::new_raw(west, south, east, north))
+    }
+}
+
+impl Setup {
+    /// Nonvanishing complex inverse and increasing latitude on this native slab.
+    fn regular_inverse_series(&self, easting: f64) -> bool {
+        if !easting.is_finite() || easting > ETMERC_DOMAIN {
+            return false;
+        }
+        let mut complex_loss = 0.0;
+        let mut latitude_loss = 0.0;
+        for ((harmonic, &inverse), &gaussian) in
+            (1_u32..).zip(&self.series.utg).zip(&self.series.cgb)
+        {
+            let frequency = 2.0 * f64::from(harmonic);
+            complex_loss += frequency * inverse.abs() * (frequency * easting).cosh();
+            latitude_loss += frequency * gaussian.abs();
+        }
+        let padding = 1.0 + 256.0 * f64::EPSILON;
+        complex_loss * padding < 1.0 && latitude_loss * padding < 1.0
+    }
+}
+
 pub(super) fn tmerc_setup(ellipsoid: Ellipsoid, params: TmercParams) -> Setup {
     let series = poder_engsager(ellipsoid, params.k0);
     let cn_origin = origin_rectifying_latitude(&series, params.lat_0_deg);
@@ -69,7 +247,7 @@ pub(super) fn wgs84_utm_projected(zone: UtmZone) -> Projected<Tmerc> {
     });
     Projected {
         frame: ProjectionFrame {
-            lon_0_rad: zone.central_meridian * DEG_TO_RAD,
+            lon_0_deg: zone.central_meridian,
             x_0: 500_000.0,
             y_0: match zone.pole {
                 GeodeticPole::North => 0.0,
@@ -97,7 +275,10 @@ fn origin_rectifying_latitude(series: &PoderEngsager, lat_0_deg: f64) -> f64 {
     if lat_0_deg == 0.0 {
         return 0.0;
     }
-    let lat_0 = lat_0_deg.to_radians();
+    rectifying_origin(series, lat_0_deg.to_radians())
+}
+
+fn rectifying_origin(series: &PoderEngsager, lat_0: f64) -> f64 {
     let (sin_2, cos_2) = (2.0 * lat_0).sin_cos();
     let z = gatg(&series.cbg, lat_0, cos_2, sin_2);
     z + clens(&series.gtu, 2.0 * z)
@@ -180,6 +361,7 @@ pub(super) const fn poder_engsager(ellipsoid: Ellipsoid, k0: f64) -> PoderEngsag
     gtu[5] = np * (212_378_941.0 / 319_334_400.0);
 
     PoderEngsager {
+        third_flattening: n,
         cgb,
         cbg,
         utg,
@@ -188,15 +370,23 @@ pub(super) const fn poder_engsager(ellipsoid: Ellipsoid, k0: f64) -> PoderEngsag
     }
 }
 
-pub(super) const fn certificate_terms(
+/// Reuse the same constructor coefficients for captured-native directional laws.
+pub(super) fn directional_terms(
     ellipsoid: Ellipsoid,
     k0: f64,
-) -> super::TmercCertificateTerms {
+    latitude_origin: f64,
+) -> super::TmercDirectionalTerms {
     let series = poder_engsager(ellipsoid, k0);
-    super::TmercCertificateTerms {
-        cbg: series.cbg,
-        gtu: series.gtu,
-        qn: series.qn,
+    super::TmercDirectionalTerms {
+        forward: super::TmercCertificateTerms {
+            cbg: series.cbg,
+            gtu: series.gtu,
+            qn: series.qn,
+        },
+        cgb: series.cgb,
+        utg: series.utg,
+        origin: rectifying_origin(&series, latitude_origin),
+        third_flattening: ellipsoid.n,
     }
 }
 
@@ -345,6 +535,7 @@ fn clen_s(
 }
 
 impl ProjectionKernel for Tmerc {
+    const PERIODIC_LONGITUDE: bool = true;
     type Setup = Setup;
     type MethodParams = TmercParams;
 
@@ -403,7 +594,7 @@ mod tests {
     fn projected_fixture(lon_0: f64, lat_0: f64, k0: f64, x_0: f64, y_0: f64) -> Projected<Tmerc> {
         Projected {
             frame: ProjectionFrame {
-                lon_0_rad: lon_0 * DEG_TO_RAD,
+                lon_0_deg: lon_0,
                 x_0,
                 y_0,
                 ..ProjectionFrame::ZERO

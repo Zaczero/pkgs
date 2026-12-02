@@ -44,6 +44,7 @@ fn point_to_line_distance_and_nearest_witness_use_the_same_chart_edge() -> Resul
                 semi_major,
                 flattening,
                 metric,
+                None,
             )?
             .expect("nonempty point and line have nearest witnesses");
         let attained = metric.segment_length(nearest.0, nearest.1);
@@ -215,7 +216,7 @@ fn geodesic_shortest_line_reuses_warmed_operand_frame_products() -> Result<()> {
             right: &right_cache,
         }),
         &right,
-        crate::geometry::TopologyDomain::Geographic(geodesic.frame),
+        crate::geometry::TopologyDomain::Chart(geodesic.frame),
         &crate::geometry::SourceArcContext::cartesian(),
     )?;
 
@@ -242,7 +243,7 @@ fn geodesic_shortest_line_reuses_warmed_operand_frame_products() -> Result<()> {
 fn public_distance_measures_a_full_turn_line_as_its_parallel() {
     crate::test_support::initialize_python();
     Python::attach(|py| {
-        let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
+        let frame = Space::new_planar(Some(crs_arc_static("EPSG:4326")), None)
             .expect("CRS84 is a valid geographic frame");
         let point = crate::Typed(crate::PyGeometry::with_frame(
             Shape::Point(p(200.0, 50.0)),
@@ -257,11 +258,18 @@ fn public_distance_measures_a_full_turn_line_as_its_parallel() {
         .into_pyobject(py)
         .expect("linestring binds as its public typed geometry");
 
-        let distance = crate::distance(py, &point, &line, crate::NavigationPath::Geodesic, None)
-            .expect("public distance succeeds")
-            .bind(py)
-            .extract::<f64>()
-            .expect("distance is a scalar");
+        let distance = crate::distance(
+            py,
+            &point,
+            &line,
+            crate::NavigationPath::Geodesic,
+            None,
+            None,
+        )
+        .expect("public distance succeeds")
+        .bind(py)
+        .extract::<f64>()
+        .expect("distance is a scalar");
         let expected: f64 = Geodesic::wgs84().inverse(50.0, 200.0, 60.0, 200.0);
         let rounding_floor = 32.0 * (expected.next_up() - expected);
         assert!(
@@ -298,6 +306,7 @@ fn point_to_chart_edge_nearest_witness_interpolates_ordinates_by_arclength() -> 
                 semi_major,
                 flattening,
                 metric,
+                None,
             )?
             .expect("nonempty point and line have nearest witnesses");
         assert!((-45.0..=45.0).contains(&nearest.1.x));
@@ -325,6 +334,7 @@ fn point_to_chart_edge_nearest_witness_interpolates_ordinates_by_arclength() -> 
                 semi_major,
                 flattening,
                 metric,
+                None,
             )?
             .expect("the point lies on the chart edge");
         assert_eq!((touching_witness.0.x, touching_witness.0.y), (0.0, 80.0));
@@ -358,6 +368,7 @@ fn cached_point_pair_nearest_validates_both_geographic_operands() -> Result<()> 
                     semi_major,
                     flattening,
                     metric,
+                    None,
                 )
                 .expect_err("both point operands require geographic-domain admission");
             assert!(error.to_string().contains("invalid longitude/latitude"));

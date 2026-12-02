@@ -30,8 +30,8 @@ def _parallel_xy_budget(
 
 def _long_packed_lines() -> gm.GeometryArray:
     return gm.GeometryArray([
-        gm.LineString([(0, 0), (10, 0)], crs=3857),
-        gm.LineString([(0, 0), (0, 8)], crs=3857),
+        gm.LineString([(0, 0), (10, 0)], space=gm.Space(crs=3857)),
+        gm.LineString([(0, 0), (0, 8)], space=gm.Space(crs=3857)),
     ])
 
 
@@ -143,16 +143,17 @@ def test_packed_geographic_substring_matches_mixed_storage() -> None:
 def test_packed_geographic_locate_matches_mixed_storage() -> None:
     packed, mixed = geo_line_storage_twins()
     queries = gm.GeometryArray([
-        gm.Point(0.0, 5.0, crs=4326),
-        gm.Point(5.0, 0.0, crs=4326),
+        gm.Point(0.0, 5.0, space=gm.Space(crs=4326)),
+        gm.Point(5.0, 0.0, space=gm.Space(crs=4326)),
     ])
     assert list((packed).line_locate(queries)) == list((mixed).line_locate(queries))
 
 
 def test_packed_and_mixed_chart_lrs_match_fixed_sloped_edge_oracles() -> None:
-    line = gm.LineString([(0.0, 10.0), (120.0, 60.0)], crs=4326)
+    space = gm.Space(crs=4326, model='chart')
+    line = gm.LineString([(0.0, 10.0), (120.0, 60.0)], space=space)
     packed = gm.GeometryArray([line, line])
-    mixed = gm.from_wkt([line.to_wkt(), line.to_wkt()], crs=4326)
+    mixed = gm.from_wkt([line.to_wkt(), line.to_wkt()], space=space)
     distances = [3_002_430.3752147846, 9_007_291.125644354]
     expected = [
         (25.725961510550192, 20.719150629395913),
@@ -188,8 +189,8 @@ def test_packed_and_mixed_chart_lrs_match_fixed_sloped_edge_oracles() -> None:
                 abs=substring_budget_m,
             )
         queries = gm.GeometryArray(
-            [gm.Point(*coordinate, crs=4326) for coordinate in expected],
-            crs=4326,
+            [gm.Point(*coordinate, space=space) for coordinate in expected],
+            space=space,
         )
         for actual, expected_distance, budget in zip(
             lines.line_locate(queries), distances, station_budgets_m, strict=True
@@ -211,13 +212,20 @@ def test_packed_geographic_substring_exports_geoarrow_linestring() -> None:
 
 
 def test_geographic_chart_lrs_handles_packed_slices_gathers_and_missing_rows() -> None:
+    space = gm.Space(crs=4326, model='chart')
     rows = gm.GeometryArray([
-        gm.LineString([(0.0, 60.0), (10.0, 60.0)], crs=4326),
-        gm.LineString([(370.0, 20.0), (376.0, 20.0)], crs=4326),
+        gm.LineString([(0.0, 60.0), (10.0, 60.0)], space=space),
+        gm.LineString([(370.0, 20.0), (376.0, 20.0)], space=space),
         None,
-        gm.LineString([(179.0, 10.0), (-179.0, 10.0)], crs=4326),
+        gm.LineString([(179.0, 10.0), (-179.0, 10.0)], space=space),
     ])
-    assert rows.to_arrow().type.extension_name == 'geoarrow.multilinestring'
+    assert rows.space == space
+    # GeoArrow cannot preserve Chart edge intent. The native row views below
+    # must retain the declared Space rather than implicitly export as Planar.
+    with pytest.raises(
+        gm.GeometryError, match='GeoArrow cannot represent the chart curve model'
+    ):
+        rows.to_arrow()
 
     cases = [
         (
@@ -298,6 +306,7 @@ def test_geographic_chart_lrs_handles_packed_slices_gathers_and_missing_rows() -
     ) in cases:
         fractions = [0.5] * len(selected)
         points = selected.line_interpolate(fractions, normalized=True)
+        assert points.space == space
         for point, expected, budget in zip(
             points, expected_points, point_budgets, strict=True
         ):
@@ -311,6 +320,7 @@ def test_geographic_chart_lrs_handles_packed_slices_gathers_and_missing_rows() -
         substrings = selected.line_substring(
             [0.25] * len(selected), [0.75] * len(selected), normalized=True
         )
+        assert substrings.space == space
         for substring, expected, budgets in zip(
             substrings, expected_substrings, substring_budgets, strict=True
         ):

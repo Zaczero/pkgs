@@ -37,10 +37,12 @@ fn point_set_only_with_owners(shape: &Shape, owners: &mut SharedShapeOwners) -> 
         Shape::Point(_) | Shape::MultiPoint(_) | Shape::Empty(..) => true,
         Shape::LineString(line) => line.as_coords().is_empty(),
         Shape::MultiLineString(lines) => lines.iter().all(|line| line.as_coords().is_empty()),
-        Shape::Polygon(polygon) => polygon.rings().all(|ring| ring.coords().is_empty()),
-        Shape::MultiPolygon(polygons) => polygons
-            .iter()
-            .all(|polygon| polygon.rings().all(|ring| ring.coords().is_empty())),
+        Shape::Polygon(polygon) => {
+            !polygon.is_full() && polygon.rings().all(|ring| ring.coords().is_empty())
+        },
+        Shape::MultiPolygon(polygons) => polygons.iter().all(|polygon| {
+            !polygon.is_full() && polygon.rings().all(|ring| ring.coords().is_empty())
+        }),
         Shape::GeometryCollection(collection) => {
             if owners.first_collection(collection.as_slice(), collection.members_are_shared()) {
                 collection
@@ -50,6 +52,7 @@ fn point_set_only_with_owners(shape: &Shape, owners: &mut SharedShapeOwners) -> 
                 true
             }
         },
+        crate::geometry::Shape::Extended(_) => false,
     }
 }
 
@@ -71,15 +74,16 @@ impl Shape {
             | Self::MultiLineString(_)
             | Self::Polygon(_)
             | Self::MultiPolygon(_)
-            | Self::Empty(..) => false,
+            | Self::Empty(..)
+            | Self::Extended(_) => false,
         }
     }
 
-    pub const fn geometry_type(&self) -> &'static str {
+    pub fn geometry_type(&self) -> &'static str {
         GeometryKind::of(self).geometry_type()
     }
 
-    pub const fn topological_dimension(&self) -> Dimension {
+    pub fn topological_dimension(&self) -> Dimension {
         match self {
             Self::GeometryCollection(geometries) => geometries.topological_dimension(),
             Self::Point(_)
@@ -88,6 +92,7 @@ impl Shape {
             | Self::MultiLineString(_)
             | Self::Polygon(_)
             | Self::MultiPolygon(_)
+            | Self::Extended(_)
             | Self::Empty(..) => GeometryKind::of(self).topological_dimension(),
         }
     }
@@ -110,9 +115,18 @@ impl Shape {
                 | GeometryKind::MultiLineString
                 | GeometryKind::Polygon
                 | GeometryKind::MultiPolygon
-                | GeometryKind::GeometryCollection,
+                | GeometryKind::GeometryCollection
+                | crate::geometry::GeometryKind::CircularString
+                | crate::geometry::GeometryKind::CompoundCurve
+                | crate::geometry::GeometryKind::CurvePolygon
+                | crate::geometry::GeometryKind::MultiCurve
+                | crate::geometry::GeometryKind::MultiSurface
+                | crate::geometry::GeometryKind::PolyhedralSurface
+                | crate::geometry::GeometryKind::Tin
+                | crate::geometry::GeometryKind::Triangle,
                 _,
-            ) => Err(GeometryErrorKind::PointRequired { operation }.into()),
+            )
+            | Self::Extended(_) => Err(GeometryErrorKind::PointRequired { operation }.into()),
         }
     }
 
@@ -132,9 +146,18 @@ impl Shape {
                 | GeometryKind::MultiLineString
                 | GeometryKind::Polygon
                 | GeometryKind::MultiPolygon
-                | GeometryKind::GeometryCollection,
+                | GeometryKind::GeometryCollection
+                | crate::geometry::GeometryKind::CircularString
+                | crate::geometry::GeometryKind::CompoundCurve
+                | crate::geometry::GeometryKind::CurvePolygon
+                | crate::geometry::GeometryKind::MultiCurve
+                | crate::geometry::GeometryKind::MultiSurface
+                | crate::geometry::GeometryKind::PolyhedralSurface
+                | crate::geometry::GeometryKind::Tin
+                | crate::geometry::GeometryKind::Triangle,
                 _,
-            ) => None,
+            )
+            | Self::Extended(_) => None,
         }
     }
 
@@ -383,7 +406,8 @@ impl Shape {
             | Self::MultiLineString(_)
             | Self::Polygon(_)
             | Self::MultiPolygon(_)
-            | Self::Empty(..) => {},
+            | Self::Empty(..)
+            | Self::Extended(_) => {},
         }
         ControlFlow::Continue(())
     }
@@ -456,6 +480,18 @@ impl Shape {
                 }
             },
             Self::Empty(..) => {},
+            Self::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    for point in coords {
+                        visit(point)?;
+                    }
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    for member in members {
+                        member.try_for_each_point_inner(visit)?;
+                    }
+                },
+            },
         }
         ControlFlow::Continue(())
     }

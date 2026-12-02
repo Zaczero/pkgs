@@ -123,7 +123,7 @@ fn unsplit_source_length_keeps_the_full_verification_error_path() {
     impl Route for Underplanned {
         type Solution = ();
 
-        fn solve(&self, _segment: Segment, _target: Target<'_>) -> Result<(f64, Self::Solution)> {
+        fn solve(&self, _segment: Segment, _target: Target) -> Result<(f64, Self::Solution)> {
             Ok((2.0, ()))
         }
 

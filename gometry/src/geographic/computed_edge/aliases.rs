@@ -33,7 +33,7 @@ fn vertex_has_preserved_record(
     point_count: usize,
     closed_ring: bool,
     point: Point,
-    edge_intents: &[ComputedEdgeIntent<'_>],
+    edge_intents: &[ComputedEdgeIntent],
     vertex_intent: &impl Fn(usize, Point) -> ComputedVertexIntent,
 ) -> bool {
     if vertex_intent(index, point) == ComputedVertexIntent::Preserved {
@@ -63,7 +63,7 @@ fn preserved_longitude_in_range<P: Coordinates + ?Sized>(
     start: usize,
     end: usize,
     closed_ring: bool,
-    edge_intents: &[ComputedEdgeIntent<'_>],
+    edge_intents: &[ComputedEdgeIntent],
     vertex_intent: &impl Fn(usize, Point) -> ComputedVertexIntent,
     operation: &'static str,
     preserved_longitude: &mut Option<f64>,

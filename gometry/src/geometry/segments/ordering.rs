@@ -138,11 +138,12 @@ pub(in crate::geometry) fn try_sort_by_with_work<T, W: Work>(
     Ok(())
 }
 
-/// `Vec::dedup_by` with a fallible sameness test of `(later, earlier)`; the
-/// first error ends it.
+/// `Vec::dedup_by` with a fallible test of `(later, earlier)`. The callback may
+/// merge into `earlier`; the first error suppresses all remaining callbacks.
+/// On error the vector may already contain completed merges.
 pub(in crate::geometry) fn try_dedup_by<T>(
     items: &mut Vec<T>,
-    mut same: impl FnMut(&T, &T) -> Result<bool>,
+    mut same: impl FnMut(&mut T, &mut T) -> Result<bool>,
 ) -> Result<()> {
     let mut failure = None;
     items.dedup_by(|later, earlier| {

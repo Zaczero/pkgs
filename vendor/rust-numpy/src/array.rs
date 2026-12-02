@@ -272,9 +272,30 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
     where
         ID: IntoDimension<Dim = D>,
     {
-        let array = unsafe {
-            Self::try_new_from_descr(py, dims, strides, data_ptr, npyffi::NPY_ARRAY_WRITEABLE)?
-        };
+        unsafe {
+            Self::try_new_with_data_flags(
+                py,
+                dims,
+                strides,
+                data_ptr,
+                container,
+                npyffi::NPY_ARRAY_WRITEABLE,
+            )
+        }
+    }
+
+    unsafe fn try_new_with_data_flags<'py, ID>(
+        py: Python<'py>,
+        dims: ID,
+        strides: *const npy_intp,
+        data_ptr: *const T,
+        container: Bound<'py, PyAny>,
+        flags: c_int,
+    ) -> PyResult<Bound<'py, Self>>
+    where
+        ID: IntoDimension<Dim = D>,
+    {
+        let array = unsafe { Self::try_new_from_descr(py, dims, strides, data_ptr, flags)? };
 
         // NumPy steals the container reference on both success and failure.
         let result = unsafe {
@@ -306,6 +327,17 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
     ) -> PyResult<Bound<'py, Self>> {
         let container = Bound::new(py, container)?.into_any();
         unsafe { Self::try_new_with_data(py, dims, strides, data_ptr, container) }
+    }
+
+    pub(crate) unsafe fn try_from_raw_parts_readonly<'py>(
+        py: Python<'py>,
+        dims: D,
+        strides: *const npy_intp,
+        data_ptr: *const T,
+        container: PySliceContainer,
+    ) -> PyResult<Bound<'py, Self>> {
+        let container = Bound::new(py, container)?.into_any();
+        unsafe { Self::try_new_with_data_flags(py, dims, strides, data_ptr, container, 0) }
     }
 
     /// Creates a NumPy array backed by `array` and ties its ownership to the Python object `container`.
@@ -374,6 +406,29 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
         unsafe { Self::try_new_with_data(py, dims, strides.as_ptr(), data_ptr, container) }
     }
 
+    /// Fallible, read-only version of [`borrow_from_array`][Self::borrow_from_array].
+    ///
+    /// Constructs the NumPy array without `NPY_ARRAY_WRITEABLE` set so callers do
+    /// not need a post-construction `try_readwrite()?.make_nonwriteable()` round-trip.
+    ///
+    /// # Safety
+    ///
+    /// The same lifetime and reallocation requirements as [`borrow_from_array`][Self::borrow_from_array] apply.
+    pub unsafe fn try_borrow_from_array_readonly<'py, S>(
+        array: &ArrayBase<S, D>,
+        container: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, Self>>
+    where
+        S: Data<Elem = T>,
+    {
+        let (strides, dims) = (array.npy_strides(), array.raw_dim());
+        let data_ptr = array.as_ptr();
+
+        let py = container.py();
+
+        unsafe { Self::try_new_with_data_flags(py, dims, strides.as_ptr(), data_ptr, container, 0) }
+    }
+
     /// Construct a new NumPy array filled with zeros.
     ///
     /// If `is_fortran` is true, then it has Fortran/column-major order,
@@ -426,6 +481,28 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
         }
     }
 
+    /// Fallible, read-only version of [`zeros`][Self::zeros].
+    ///
+    /// Clears `NPY_ARRAY_WRITEABLE` on the freshly allocated array before
+    /// returning it, avoiding a dynamic borrow-table round-trip.
+    pub fn try_zeros_readonly<ID>(
+        py: Python<'_>,
+        dims: ID,
+        is_fortran: bool,
+    ) -> PyResult<Bound<'_, Self>>
+    where
+        ID: IntoDimension<Dim = D>,
+    {
+        let array = Self::try_zeros(py, dims, is_fortran)?;
+        // SAFETY: `array` was just allocated with refcount 1 and has never been
+        // exposed to Python or the Rust borrow table, so clearing WRITEABLE is exclusive.
+        unsafe {
+            (*npyffi::_PyArray_GET_ITEM_DATA(array.as_array_ptr())).flags &=
+                !npyffi::NPY_ARRAY_WRITEABLE;
+        }
+        Ok(array)
+    }
+
     /// Constructs a NumPy from an [`ndarray::Array`]
     ///
     /// This method uses the internal [`Vec`] of the [`ndarray::Array`] as the base object of the NumPy array.
@@ -456,6 +533,27 @@ impl<T: Element, D: Dimension> PyArray<T, D> {
         let data_ptr = arr.as_mut_ptr();
         unsafe {
             Self::try_from_raw_parts(
+                py,
+                dims,
+                strides.as_ptr(),
+                data_ptr,
+                PySliceContainer::from(arr),
+            )
+        }
+    }
+
+    /// Fallible, read-only version of [`from_owned_array`][Self::from_owned_array].
+    ///
+    /// Takes ownership without copying and constructs the NumPy array without
+    /// `NPY_ARRAY_WRITEABLE` set. On failure, releases the Rust allocation.
+    pub fn try_from_owned_array_readonly(
+        py: Python<'_>,
+        mut arr: Array<T, D>,
+    ) -> PyResult<Bound<'_, Self>> {
+        let (strides, dims) = (arr.npy_strides(), arr.raw_dim());
+        let data_ptr = arr.as_mut_ptr();
+        unsafe {
+            Self::try_from_raw_parts_readonly(
                 py,
                 dims,
                 strides.as_ptr(),
@@ -532,6 +630,27 @@ impl<D: Dimension> PyArray<Py<PyAny>, D> {
         let data_ptr = arr.as_mut_ptr().cast::<Py<PyAny>>().cast_const();
         unsafe {
             Self::from_raw_parts(
+                py,
+                dims,
+                strides.as_ptr(),
+                data_ptr,
+                PySliceContainer::from(arr),
+            )
+        }
+    }
+
+    /// Fallible, read-only version of [`from_owned_object_array`][Self::from_owned_object_array].
+    ///
+    /// Takes ownership without copying and constructs the NumPy object array
+    /// without `NPY_ARRAY_WRITEABLE` set. On failure, releases the Rust allocation.
+    pub fn try_from_owned_object_array_readonly<T>(
+        py: Python<'_>,
+        mut arr: Array<Py<T>, D>,
+    ) -> PyResult<Bound<'_, Self>> {
+        let (strides, dims) = (arr.npy_strides(), arr.raw_dim());
+        let data_ptr = arr.as_mut_ptr().cast::<Py<PyAny>>().cast_const();
+        unsafe {
+            Self::try_from_raw_parts_readonly(
                 py,
                 dims,
                 strides.as_ptr(),

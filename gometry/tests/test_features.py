@@ -90,10 +90,10 @@ def test_feature_helpers_preserve_properties_round_trip() -> None:
     bare = gm.Features([point, box], properties={}).__geo_interface__
     assert [f['properties'] for f in bare['features']] == [{}, {}]
     assert all('id' not in f for f in bare['features'])
-    projected = gm.Point(1_000_000, 1_000_000, crs=3857)
-    with pytest.raises(gm.CRSError, match=r'to_crs\(4326\)'):
+    projected = gm.Point(1_000_000, 1_000_000, space=gm.Space(crs=3857))
+    with pytest.raises(gm.GeometryError):
         gm.Feature(projected).to_geojson()
-    with pytest.raises(gm.CRSError, match=r'to_crs\(4326\)'):
+    with pytest.raises(gm.GeometryError):
         gm.Features([projected]).to_geojson()
     measured = gm.Point(1, 2, m=3)
     encoders = (
@@ -162,7 +162,7 @@ def test_feature_helpers_preserve_properties_round_trip() -> None:
 
 def test_feature_null_geometry_mapping_matches_text_missing_rows() -> None:
     fc = gm.Features(
-        gm.GeometryArray([gm.Point(1, 2, crs=4326), None]),
+        gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326)), None]),
         properties=[{'name': 'point'}, {'name': 'missing'}],
         ids=['a', 'b'],
     ).__geo_interface__
@@ -634,9 +634,9 @@ def test_features_replace_shares_omitted_fields_and_copies_changed_properties() 
 
 def test_features_geo_interface_preserves_rows_and_round_trips_metadata() -> None:
     geometries = gm.GeometryArray([
-        gm.Point(1, 2, crs=4326),
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
         None,
-        gm.Point(3, 4, crs=4326),
+        gm.Point(3, 4, space=gm.Space(crs=4326)),
     ])
     source_properties = [{'score': 7}, None, {'name': 'last'}]
     features = gm.Features(geometries, source_properties, ['alpha', None, 23])

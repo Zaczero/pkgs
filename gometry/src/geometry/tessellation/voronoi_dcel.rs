@@ -2,12 +2,11 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 
 use crate::collections::try_hash_map_with_capacity;
 use crate::error::Result;
-use crate::geographic::PointSelectionChart;
 use crate::geometry::area::{RingWinding, open_xy_cycle_winding};
 use crate::geometry::arrangement::{IndexedTopology, IndexedTopologyScratch};
 use crate::geometry::embedding_search::account::{EvaluationBudget, SearchAccount};
@@ -20,26 +19,21 @@ use crate::geometry::embedding_search::{ClassAssignment, GlobalCheck, Problem};
 use crate::geometry::graph::{RayAxis, RayPoints, visit_component_faces};
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::overlay::{
-    NodeId, OverlayNodeReceipt, OverlaySourceEdgeUse,
-    binary_cartesian_difference_without_partition_budget,
-    binary_cartesian_intersection_with_edge_roles, emitted_pair_preserves_incidence,
+    NodeId, binary_cartesian_difference_without_partition_budget, emitted_pair_preserves_incidence,
     segments_within_chebyshev,
 };
 use crate::geometry::segment_index::YStabbingIndex;
 use crate::geometry::segments::ordering::{try_dedup_by, try_sort_by};
 use crate::geometry::tessellation::{
-    CertifiedDelaunay, CertifiedPrimalEdge, DelaunayComplex, EMPTY, Site, VoronoiAssignmentReceipt,
-    VoronoiCellReceipt, VoronoiDartReceipt, VoronoiDiagramReceipt, VoronoiDirectedEdgeUse,
-    VoronoiEdgeOrigin, VoronoiEdgeReceipt, VoronoiFrameSide, VoronoiProducer, VoronoiRingEdgeRole,
-    VoronoiSeparatorReceipt, VoronoiSiteReceipt, VoronoiSourceSiteDecision,
-    VoronoiSourceSiteReceipt, VoronoiVertexOrigin, VoronoiVertexReceipt, delaunay_complex, exact,
+    CertifiedDelaunay, CertifiedPrimalEdge, DelaunayComplex, Site, VoronoiCellReceipt,
+    VoronoiDiagramReceipt, VoronoiRingEdgeRole, VoronoiSiteReceipt, delaunay_complex, exact,
 };
 use crate::geometry::types::ensure_coordseq_vertex_capacity;
 use crate::geometry::{
-    Bounds, CoordSeq, CsrOffsetColumn, ExpansionBudget, GeometryErrorKind, Point, PointKey,
-    Polygon, PolygonPointIndex, Ring, Segment, SegmentParameter, Shape, Strictness,
-    VoronoiBoundary, XY, coverage_is_valid, for_each_candidate_pair,
-    for_each_overlapping_bounds_cross_pair, polygon_is_valid, single_chain,
+    Bounds, CoordSeq, CsrOffsetColumn, ExpansionBudget, GeometryErrorKind, Point, PointBatchTester,
+    PointKey, Polygon, Ring, Segment, SegmentParameter, Shape, Strictness, VoronoiBoundary, XY,
+    coverage_is_valid, for_each_candidate_pair, for_each_overlapping_bounds_cross_pair,
+    polygon_is_valid, single_chain,
 };
 #[cfg(test)]
 use crate::geometry::{
@@ -86,15 +80,6 @@ impl FrameSide {
         }
     }
 
-    const fn previous(self) -> Self {
-        match self {
-            Self::Bottom => Self::Left,
-            Self::Right => Self::Bottom,
-            Self::Top => Self::Right,
-            Self::Left => Self::Top,
-        }
-    }
-
     const fn start(self, rectangle: &[exact::ExactPoint; 4]) -> &exact::ExactPoint {
         let [bottom_left, bottom_right, top_right, top_left] = rectangle;
         match self {
@@ -108,73 +93,25 @@ impl FrameSide {
     const fn end(self, rectangle: &[exact::ExactPoint; 4]) -> &exact::ExactPoint {
         self.next().start(rectangle)
     }
-
-    const fn start_xy(self, rectangle: &[XY; 4]) -> XY {
-        let [bottom_left, bottom_right, top_right, top_left] = rectangle;
-        match self {
-            Self::Bottom => *bottom_left,
-            Self::Right => *bottom_right,
-            Self::Top => *top_right,
-            Self::Left => *top_left,
-        }
-    }
-
-    const fn end_xy(self, rectangle: &[XY; 4]) -> XY {
-        self.next().start_xy(rectangle)
-    }
-
-    const fn endpoints_xy(self, rectangle: &[XY; 4]) -> [XY; 2] {
-        [self.start_xy(rectangle), self.end_xy(rectangle)]
-    }
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "the loop walks the four closed FrameSide variants and returns before exceeding that finite cycle"
-    )]
-    fn steps_counterclockwise_to(self, end: Self) -> usize {
-        let mut side = self;
-        let mut steps = 0;
-        while side != end {
-            side = side.next();
-            steps += 1;
-        }
-        steps
-    }
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "the loop walks the four closed FrameSide variants and returns before exceeding that finite cycle"
-    )]
-    fn steps_clockwise_to(self, end: Self) -> usize {
-        let mut side = self;
-        let mut steps = 0;
-        while side != end {
-            side = side.previous();
-            steps += 1;
-        }
-        steps
-    }
 }
 
 mod admission;
 mod assembly;
 mod clip;
-mod collinear;
-mod dual;
 mod embedding;
 mod receipt;
 mod scaffold;
 mod subdivision;
 use admission::{
     BoxIndex, admit_embedded_clip, clip_certificate_data, clip_source_trace_error,
-    exact_chart_point, exact_cycle_error, exact_segment_parameter, normalize_clip_with_chart,
-    rounded_segment_covered_by_clip, validate_assembled_exact_cycles, validate_owner_cycle_facts,
+    exact_cycle_error, normalize_clip, normalize_planar_region, rounded_segment_covered_by_clip,
+    validate_assembled_exact_cycles, validate_owner_cycle_facts,
 };
 #[cfg(test)]
 use admission::{
-    admit_box_ordinals, first_owner_cycle_failure, for_each_assembled_pair, for_each_touch_fan,
-    normalize_clip, rounded_box, validate_exact_cycle_nesting, validate_exact_cycles,
-    validate_exact_rectangle,
+    admit_box_ordinals, exact_segment_parameter, first_owner_cycle_failure,
+    for_each_assembled_pair, for_each_touch_fan, rounded_box, validate_exact_cycle_nesting,
+    validate_exact_cycles, validate_exact_rectangle,
 };
 #[cfg(test)]
 use assembly::assemble_separator_group;
@@ -182,43 +119,25 @@ use assembly::{ExactCellPart, ExactEdgeChain, ExactSimpleRing, assemble_cells, a
 #[cfg(test)]
 use clip::in_rectangle;
 use clip::{
-    axis_aligned_rectangle, between, clip_hull_ray_to_rectangle, clip_rectangle,
-    clip_segment_to_rectangle, exact_bisector_frame_intersections, orient_separator,
-    sort_unique_along,
-};
-#[cfg(test)]
-use collinear::build_collinear_edges;
-pub(super) use collinear::{build_collinear_edges_with_chart, build_collinear_polygons_with_chart};
-use dual::dual_build_product;
-#[cfg(test)]
-use dual::{
-    certify_convex_cell, dual_build, dual_build_rings, dual_embed, dual_vertex_point,
-    reverse_tagged,
+    clip_hull_ray_to_rectangle, clip_rectangle, clip_segment_to_rectangle,
+    exact_bisector_frame_intersections, orient_separator, sort_unique_along,
 };
 #[cfg(test)]
 use embedding::fans::rounded_fan_angle_cmp;
-use embedding::fans::stored_xy_cycle_matches_orientation;
 #[cfg(test)]
 use embedding::graph::VoronoiConflict;
 #[cfg(test)]
 use embedding::graph::nearest_site;
-use embedding::graph::{certified_site_adjacency, nearest_site_walk};
+use embedding::graph::{certified_site_adjacency, nearest_site_walk, site_adjacency};
 use embedding::publish::embed;
-use receipt::{
-    collinear_polygon_receipt, embedded_exact_ring, exact_diagram_receipt, receipt_frame_side,
-    receipt_ring_uses, site_receipts,
-};
-pub(super) use receipt::{
-    empty_polygon_outputs, lone_site_empty_edges, lone_site_empty_polygon_outputs,
-    lone_site_polygon_outputs,
-};
+use receipt::{embedded_exact_ring, exact_diagram_receipt, receipt_ring_uses};
 use scaffold::{
-    build_scaffold, emit_clipped_separators, fixed_coordinates, lex_position,
+    build_scaffold, emit_clipped_separators, emit_collinear_separators,
     node_scaffold_and_separators,
 };
 use subdivision::{
     ExactSubdivision, ExactVertex, build_exact_subdivision, graft_components, selected_cell_label,
-    uf_union, walk_label,
+    walk_label,
 };
 #[cfg(test)]
 use subdivision::{RegionLabel, crossed_label, validate_exact_subdivision};
@@ -288,20 +207,50 @@ struct ClippedSeparator {
     events: Vec<exact::ExactPoint>,
 }
 
-struct NormalizedClip<'a> {
+struct NormalizedClip {
     rings: Vec<Vec<exact::ExactPoint>>,
     fixed: Vec<Vec<XY>>,
     chart_fixed: Vec<Vec<XY>>,
-    source: Option<&'a Polygon>,
-    geometry: Option<Polygon>,
+    /// Exclusive ring end of each component; every component starts with its shell.
+    component_ends: Vec<usize>,
+    /// The admitted source region, absent for a generated frame.
+    geometry: Option<Shape>,
     polygon_baseline: Option<usize>,
     contacts: Vec<ExactCycleContact>,
 }
 
-impl NormalizedClip<'_> {
-    /// Extent of the outer fixed ring as `[minx, maxx, miny, maxy]`. The
+impl NormalizedClip {
+    /// Rebuild a region from rings in the normalized component order.
+    fn region_from_rings(&self, rings: Vec<Ring>) -> Result<Shape> {
+        if rings.len() != self.rings.len() {
+            return Err(clip_source_trace_error());
+        }
+        let mut rings = rings.into_iter();
+        let mut previous = 0;
+        let mut polygons = Vec::with_capacity(self.component_ends.len());
+        for &end in &self.component_ends {
+            let count = end
+                .checked_sub(previous)
+                .filter(|&count| count != 0)
+                .ok_or_else(clip_source_trace_error)?;
+            let shell = rings.next().ok_or_else(clip_source_trace_error)?;
+            let holes = rings.by_ref().take(count.wrapping_sub(1)).collect();
+            polygons.push(Polygon::new(shell, holes));
+            previous = end;
+        }
+        if previous != self.rings.len() || rings.next().is_some() {
+            return Err(clip_source_trace_error());
+        }
+        Ok(Shape::narrow_polygons(
+            crate::geometry::CoordinateAxes::XY,
+            polygons,
+        ))
+    }
+
+    /// Extent of all fixed rings as `[minx, maxx, miny, maxy]`. The
     /// boundary-tiling certificate and its regressions index the sides in that
     /// order.
+    #[cfg(test)]
     fn frame_bounds(&self) -> [f64; 4] {
         let mut bounds = [
             f64::INFINITY,
@@ -309,11 +258,7 @@ impl NormalizedClip<'_> {
             f64::INFINITY,
             f64::NEG_INFINITY,
         ];
-        for point in self
-            .fixed
-            .first()
-            .expect("normalized clips have an outer ring")
-        {
+        for point in self.fixed.iter().flatten() {
             bounds[0] = bounds[0].min(point.x);
             bounds[1] = bounds[1].max(point.x);
             bounds[2] = bounds[2].min(point.y);
@@ -444,17 +389,25 @@ struct ClipHostFailure {
     boundary: ClipBoundaryFailure,
 }
 
+/// Query scratch for an admitted valid polygon region. Component interiors are
+/// disjoint, so odd total ring parity is their union, including an island inside
+/// another component's hole. Shell roles identify the boundary for repair feedback.
 struct ClipRingParity {
     generation: usize,
-    generations: Vec<usize>,
-    inside: Vec<bool>,
-    shell_inside: bool,
-    holes_inside: usize,
+    rings: Vec<ClipRingState>,
+    inside_count: usize,
+}
+
+/// Per-ring query state; shell identity belongs to the normalized component.
+struct ClipRingState {
+    generation: usize,
+    inside: bool,
+    shell: bool,
 }
 
 struct ClipCertificate {
     edges: Vec<ClipCertificateEdge>,
-    polygon: Polygon,
+    region: Shape,
 }
 
 #[cfg(test)]
@@ -535,7 +488,6 @@ pub(super) struct EmbeddedPolygon {
     pub(super) polygon: Polygon,
     pub(super) owner: Option<u32>,
     pub(super) edge_roles: Vec<Vec<VoronoiRingEdgeRole>>,
-    pub(super) producer_vertices: Vec<Vec<OverlayNodeReceipt>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -566,42 +518,20 @@ impl VoronoiProduct {
     }
 }
 
-/// Voronoi edges before any line geometry exists. Exact and collinear lanes
-/// emit one packed XY column; the dual lane certifies cancellation on raw
-/// segments and packs only when a caller asks for a column or rows.
+/// Voronoi edges as one packed XY column, or no requested edge product.
 #[derive(Clone)]
 enum EmbeddedEdgeData {
     Packed {
         coords: CoordSeq,
         offsets: CsrOffsetColumn,
     },
-    Segments(Vec<[XY; 2]>),
+    Empty,
 }
 
 #[derive(Clone)]
 pub(super) struct EmbeddedEdges {
     data: EmbeddedEdgeData,
     receipt: std::sync::Arc<VoronoiDiagramReceipt>,
-}
-
-pub(super) fn empty_packed_edges() -> Result<EmbeddedEdges> {
-    empty_edges_with_receipt(std::sync::Arc::new(site_receipts(
-        VoronoiProducer::Empty,
-        &[],
-    )?))
-}
-
-fn empty_edges_with_receipt(
-    receipt: std::sync::Arc<VoronoiDiagramReceipt>,
-) -> Result<EmbeddedEdges> {
-    let ends = vec![0];
-    Ok(EmbeddedEdges {
-        data: EmbeddedEdgeData::Packed {
-            coords: CoordSeq::try_from_vecs(Vec::new(), Vec::new(), None, None)?,
-            offsets: CsrOffsetColumn::try_new(ends, 0)?,
-        },
-        receipt,
-    })
 }
 
 fn pack_separator_chains(
@@ -635,33 +565,9 @@ fn pack_separator_chains(
 }
 
 impl EmbeddedEdges {
-    /// Canonical form: each dual segment runs from its lexicographically
-    /// smaller endpoint, and the list is ordered by both endpoints. Packed
-    /// chains keep their construction order.
-    fn canonical(self) -> Self {
-        let Self { data, receipt } = self;
-        let data = match data {
-            EmbeddedEdgeData::Packed { coords, offsets } => {
-                EmbeddedEdgeData::Packed { coords, offsets }
-            },
-            EmbeddedEdgeData::Segments(mut segments) => {
-                for segment in &mut segments {
-                    if lex_xy(segment[0], segment[1]).is_gt() {
-                        segment.swap(0, 1);
-                    }
-                }
-                segments.sort_unstable_by(|left, right| {
-                    lex_xy(left[0], right[0]).then(lex_xy(left[1], right[1]))
-                });
-                EmbeddedEdgeData::Segments(segments)
-            },
-        };
-        Self { data, receipt }
-    }
-
     #[cfg(test)]
     pub(super) fn into_line_seqs(self) -> Result<Vec<LineSeq>> {
-        match self.canonical().data {
+        match self.data {
             EmbeddedEdgeData::Packed { coords, offsets } => {
                 let ends = offsets.as_slice();
                 ends.array_windows::<2>()
@@ -676,17 +582,7 @@ impl EmbeddedEdges {
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()
             },
-            EmbeddedEdgeData::Segments(segments) => segments
-                .into_iter()
-                .map(|[a, b]| {
-                    LineSeq::try_new(CoordSeq::try_from_vecs(
-                        vec![a.x, b.x],
-                        vec![a.y, b.y],
-                        None,
-                        None,
-                    )?)
-                })
-                .collect::<std::result::Result<Vec<_>, _>>(),
+            EmbeddedEdgeData::Empty => Ok(Vec::new()),
         }
     }
 
@@ -705,49 +601,19 @@ impl EmbeddedEdges {
         CsrOffsetColumn,
         std::sync::Arc<VoronoiDiagramReceipt>,
     )> {
-        let Self { data, receipt } = self.canonical();
+        let Self { data, receipt } = self;
         match data {
             EmbeddedEdgeData::Packed { coords, offsets } => Ok((coords, offsets, receipt)),
-            EmbeddedEdgeData::Segments(segments) => {
-                let vertices = segments
-                    .len()
-                    .checked_mul(2)
-                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                ensure_coordseq_vertex_capacity(vertices)?;
-                let offset_count = segments
-                    .len()
-                    .checked_add(1)
-                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
-                let mut xs = Vec::new();
-                let mut ys = Vec::new();
-                let mut ends = Vec::new();
-                xs.reserve(vertices);
-                ys.reserve(vertices);
-                ends.reserve(offset_count);
-                for [a, b] in &segments {
-                    xs.extend([a.x, b.x]);
-                    ys.extend([a.y, b.y]);
-                }
-                ends.extend((0..vertices).step_by(2).chain(std::iter::once(vertices)));
-                Ok((
-                    CoordSeq::try_from_vecs(xs, ys, None, None)?,
-                    CsrOffsetColumn::try_new(ends, vertices)?,
-                    receipt,
-                ))
-            },
+            EmbeddedEdgeData::Empty => Ok((
+                CoordSeq::try_from_vecs(Vec::new(), Vec::new(), None, None)?,
+                CsrOffsetColumn::try_new(vec![0], 0)?,
+                receipt,
+            )),
         }
     }
 }
 
 impl EmbeddedVoronoi {
-    #[cfg(test)]
-    pub(super) fn into_polygons(self) -> Vec<Polygon> {
-        self.polygons
-            .into_iter()
-            .map(|output| output.polygon)
-            .collect()
-    }
-
     pub(super) fn into_polygon_outputs(
         self,
     ) -> (Vec<EmbeddedPolygon>, std::sync::Arc<VoronoiDiagramReceipt>) {
@@ -1002,7 +868,7 @@ impl RayPoints for VoronoiOwnerPoints<'_, '_> {
 /// are transparent to its shell and hole relationships.
 struct VoronoiEmbedding<'a> {
     subdivision: &'a ExactSubdivision,
-    clip: &'a NormalizedClip<'a>,
+    clip: &'a NormalizedClip,
     clip_trace: &'a ClipTrace,
     sites: &'a [Site],
     parts: &'a [ExactCellPart],
@@ -1074,59 +940,30 @@ fn polygon_output_count(
 }
 
 fn polygon_output_baseline(polygon: &Polygon) -> Result<usize> {
-    polygon_output_count(
-        polygon.shell.len(),
-        polygon.holes.iter().map(|hole| hole.len()),
-    )
+    let Some(shell) = polygon.shell() else {
+        return Ok(1);
+    };
+    polygon_output_count(shell.len(), polygon.holes().map(|hole| hole.len()))
 }
 
-#[cfg(test)]
-pub(super) fn build(
+/// Build a complete Planar diagram against one optional multipart restriction.
+/// All components and collinear separators share construction and publication.
+pub(super) fn build_planar_region_product(
     sites: &[Site],
-    boundary: VoronoiBoundary<'_>,
+    clip: Option<&[Polygon]>,
     budget: &mut ExpansionBudget,
-    combinatorial_dual: bool,
-    mesh: &CertifiedDelaunay,
-) -> Result<EmbeddedVoronoi> {
-    build_product(
-        sites,
-        boundary,
-        budget,
-        combinatorial_dual,
-        mesh,
-        VoronoiProduct::Both,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn build_product(
-    sites: &[Site],
-    boundary: VoronoiBoundary<'_>,
-    budget: &mut ExpansionBudget,
-    combinatorial_dual: bool,
     mesh: &CertifiedDelaunay,
     product: VoronoiProduct,
 ) -> Result<EmbeddedVoronoi> {
-    build_product_with_chart(
-        sites,
-        boundary,
-        budget,
-        combinatorial_dual,
-        mesh,
-        product,
-        None,
-    )
+    admit_site_ids(sites)?;
+    let clip = match clip {
+        Some(polygons) => normalize_planar_region(sites, polygons, product.includes_polygons())?,
+        None => normalize_clip(sites, VoronoiBoundary::Padded, product.includes_polygons())?,
+    };
+    build_normalized_product(sites, &clip, budget, mesh, product)
 }
 
-pub(super) fn build_product_with_chart(
-    sites: &[Site],
-    boundary: VoronoiBoundary<'_>,
-    budget: &mut ExpansionBudget,
-    combinatorial_dual: bool,
-    mesh: &CertifiedDelaunay,
-    product: VoronoiProduct,
-    chart: Option<&PointSelectionChart>,
-) -> Result<EmbeddedVoronoi> {
+fn admit_site_ids(sites: &[Site]) -> Result<()> {
     if let Some(last) = sites.len().checked_sub(1) {
         u32::try_from(last).map_err(|_| crate::error::ResourceError::SizeOverflow)?;
     }
@@ -1137,36 +974,33 @@ pub(super) fn build_product_with_chart(
     {
         return Err(voronoi_error("Voronoi sites are not canonically indexed"));
     }
-    let mut normal_or_zero = true;
-    for site in sites {
-        let xy = site.rounded_xy()?;
-        normal_or_zero &= (xy.x == 0.0 || xy.x.is_normal()) && (xy.y == 0.0 || xy.y.is_normal());
-    }
-    if combinatorial_dual
-        && sites.len() >= 3
-        && normal_or_zero
-        && matches!(
-            boundary,
-            VoronoiBoundary::Envelope | VoronoiBoundary::Padded
+    Ok(())
+}
+
+/// Common source scaffold, cell selection and sole binary64 publication.
+fn build_normalized_product(
+    sites: &[Site],
+    clip: &NormalizedClip,
+    budget: &mut ExpansionBudget,
+    mesh: &CertifiedDelaunay,
+    product: VoronoiProduct,
+) -> Result<EmbeddedVoronoi> {
+    let rect = clip_rectangle(clip)?;
+    let scaffold = build_scaffold(&rect, clip)?;
+    let (adjacency, separators) = if let Some(order) = mesh.collinear_order() {
+        (
+            site_adjacency(order.array_windows::<2>().copied(), sites.len())?,
+            emit_collinear_separators(sites, order, &rect)?,
         )
-    {
-        return dual_build_product(sites, boundary, budget, mesh, product, chart);
-    }
-    let clip = normalize_clip_with_chart(sites, boundary, product.includes_polygons(), chart)?;
-    if mesh.collinear_order().is_some() {
-        return Err(voronoi_error(
-            "collinear sites require the exact one-dimensional lane",
-        ));
-    }
-    let complex = delaunay_complex(mesh, sites)?;
-    let primal_edges = mesh.primal_edges();
-    let adjacency = certified_site_adjacency(&primal_edges, sites.len())?;
-    let rect = clip_rectangle(&clip)?;
-    let scaffold = build_scaffold(&rect, &clip)?;
-    let separators = emit_clipped_separators(sites, &primal_edges, &complex, &rect)?;
-    drop((complex, primal_edges));
-    let atoms =
-        node_scaffold_and_separators(scaffold, separators, sites, &adjacency, &clip, &rect)?;
+    } else {
+        let complex = delaunay_complex(mesh, sites)?;
+        let primal_edges = mesh.primal_edges();
+        (
+            certified_site_adjacency(&primal_edges, sites.len())?,
+            emit_clipped_separators(sites, &primal_edges, &complex, &rect)?,
+        )
+    };
+    let atoms = node_scaffold_and_separators(scaffold, separators, sites, &adjacency, clip, &rect)?;
     let mut subdivision = build_exact_subdivision(atoms)?;
     graft_components(&mut subdivision, sites, &adjacency)?;
     drop(adjacency);
@@ -1176,164 +1010,11 @@ pub(super) fn build_product_with_chart(
     } else {
         Vec::new()
     };
-    embed(
-        &subdivision,
-        &parts,
-        &chains,
-        &clip,
-        sites,
-        product,
-        budget,
-        VoronoiProducer::Exact,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn build_edges(
-    sites: &[Site],
-    boundary: VoronoiBoundary<'_>,
-    budget: &mut ExpansionBudget,
-    combinatorial_dual: bool,
-    mesh: &CertifiedDelaunay,
-) -> Result<EmbeddedEdges> {
-    build_edges_with_chart(sites, boundary, budget, combinatorial_dual, mesh, None)
-}
-
-pub(super) fn build_edges_with_chart(
-    sites: &[Site],
-    boundary: VoronoiBoundary<'_>,
-    budget: &mut ExpansionBudget,
-    combinatorial_dual: bool,
-    mesh: &CertifiedDelaunay,
-    chart: Option<&PointSelectionChart>,
-) -> Result<EmbeddedEdges> {
-    Ok(build_product_with_chart(
-        sites,
-        boundary,
-        budget,
-        combinatorial_dual,
-        mesh,
-        VoronoiProduct::Edges,
-        chart,
-    )?
-    .into_edges())
+    embed(&subdivision, &parts, &chains, clip, sites, product, budget)
 }
 
 #[cfg(test)]
 mod tests;
-
-// =====================================================================
-// The certified combinatorial dual.
-//
-// The Voronoi DCEL is the dual graph of the ALREADY-CERTIFIED Delaunay
-// complex. The cell of site `p` is the radial walk of the faces incident to
-// `p`, mapped through `DelaunayComplex::component_of_face` to one exact
-// circumcenter each. That walk is pure half-edge combinatorics: it evaluates
-// NO geometric predicate. Exact geometry is then needed only for
-//   (a) capping the two unbounded rays of a hull cell on the private frame,
-//   (b) clipping each cell to the clip rectangle, and
-//   (c) the rounding certificate.
-// Everything `emit_clipped_separators` / `node_scaffold_and_separators` /
-// `graft_components` / `assemble_cells` does is replaced by (a) and (b).
-//
-// Rectangle clips (`Envelope` / `Padded`) use the direct half-edge lane. The
-// general polygon lane retains the exact clipped-DCEL construction below: the
-// certified complex fixes the unclipped abstract dual, but clipping can delete
-// every separator around an isolated clip ring, whose owning site must still
-// be established geometrically.
-// =====================================================================
-
-/// A dual ring vertex. `Center(c)` names the one exact center stored by the
-/// ring collection; generated vertices own only frame, ray, or clip points.
-#[cfg_attr(test, derive(Clone))]
-enum DualVertex {
-    Center(usize),
-    Generated(Box<exact::ExactPoint>),
-}
-
-/// Preserve both full-width endpoint IDs and orientation; two `u32` IDs plus
-/// a direction bit cannot be packed losslessly into one `u64`.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct DirectedDualEdge {
-    low: u32,
-    high: u32,
-    endpoints: [u32; 2],
-    from: u32,
-    to: u32,
-    forward: bool,
-    owner: u32,
-    origin: VoronoiEdgeOrigin,
-    clip_segment: Option<u32>,
-    dart: u32,
-}
-
-struct DualClipUse {
-    segment: u32,
-}
-
-#[derive(Clone, Copy)]
-struct DualEdgeDraft {
-    endpoints: [u32; 2],
-    coordinates: [XY; 2],
-    first: DirectedDualEdge,
-    second: Option<DirectedDualEdge>,
-}
-
-/// The edge leaving a dual ring vertex. Consecutive Voronoi vertices around a
-/// site lie on the bisector of the site and one neighbour, so a clip crossing
-/// on such an edge is a bisector meeting an axis-aligned line: a certified
-/// one-dimensional rounding. Frame and clip sides are axis-aligned, and their
-/// crossings with another axis-aligned line are exact doubles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EdgeTag {
-    Bisector(SiteId),
-    Frame(FrameSide),
-}
-
-struct Tagged {
-    vertex: DualVertex,
-    leaving: EdgeTag,
-}
-
-#[cfg_attr(test, derive(Clone))]
-struct DualRings {
-    rings: Vec<Vec<DualVertex>>,
-    centers: Vec<exact::ExactPoint>,
-    center_sites: Vec<[u32; 3]>,
-    owners: Vec<SiteId>,
-    edge_tags: Vec<Vec<EdgeTag>>,
-}
-
-/// The radial walk. `triangles[e]` is the origin of half-edge `e`; the walk
-/// `incoming -> halfedges[next(incoming)]` rotates around the shared endpoint.
-/// Starting from a hull half-edge when one exists makes an unbounded cell's
-/// walk begin and end on the hull. Faces for all sites share one flat backing
-/// allocation; the offsets are the only per-site state.
-#[cfg(test)]
-mod convex_cell_certificate;
-
-struct IncidentFaces {
-    offsets: Vec<usize>,
-    faces: Vec<usize>,
-    /// Parallel to `faces`: the site across the edge from each face to the
-    /// next one around the site (for the last face of a hull cell, the far
-    /// end of the outgoing hull edge).
-    neighbors: Vec<SiteId>,
-    boundaries: Vec<Option<(usize, usize)>>,
-}
-
-struct IncidentFaceRow<'a> {
-    faces: &'a [usize],
-    neighbors: &'a [SiteId],
-    boundary: Option<(usize, usize)>,
-}
-
-/// Where one site's walk writes its faces and neighbours.
-struct IncidenceOutput<'a> {
-    faces: &'a mut [usize],
-    neighbors: &'a mut [SiteId],
-    flat: &'a dyn Fn(usize) -> usize,
-}
 
 fn lex_xy(left: XY, right: XY) -> Ordering {
     left.x.total_cmp(&right.x).then(left.y.total_cmp(&right.y))

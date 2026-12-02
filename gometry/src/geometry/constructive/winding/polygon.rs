@@ -1,5 +1,9 @@
-use super::loops::{LoopColumns, collection_loops, erosion_loops, expansion_loops};
-use super::*;
+//! Convex native shortcuts and direct selected-support test entry points.
+
+use super::{
+    CoordSeq, ExpansionBudget, Polygon, Result, Ring, Shape, WalkJoinRule, WalkPlan, close_xy_loop,
+    line_is_simple, raw_offset_loop, ring_winding, shell_is_convex, strict_cycle,
+};
 
 /// Convex hole-free polygonal buffer — constructive fast path for both
 /// expansion and certified erosion.
@@ -11,10 +15,10 @@ use super::*;
 /// even for a box).
 ///
 /// **Erosion** (`distance < 0`): build the raw inward-offset loop (CW shell
-/// walk, same machinery as [`erosion_loops`]) and **accept only when the
+/// walk) and **accept only when the
 /// result is simple and correctly oriented** (Clockwise — the monotone
 /// eroded shell). Self-intersection or inversion rejects (`None`) and the
-/// caller falls through to [`winding_erosion_budgeted`] unchanged. That certificate
+/// caller falls through to the selected-support construction. That admission
 /// is the only gate: it never rewrites concave/styled-erosion semantics
 /// (bevel corner allowances, deep notches, …). Distance zero stays on the
 /// winding valid-region path. XY output, like every buffer.
@@ -22,21 +26,28 @@ pub(crate) fn convex_buffer_budgeted(
     polygon: &Polygon,
     distance: f64,
     rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
+    tolerance: Option<f64>,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<Shape>> {
-    if distance == 0.0 || !polygon.holes.is_empty() {
+    if polygon.is_full() {
+        return Ok(Some(Shape::Polygon(polygon.clone())));
+    }
+    if distance == 0.0 || polygon.holes().next().is_some() {
         return Ok(None);
     }
-    if !shell_is_convex(polygon.shell.coords()) {
+    let shell = polygon
+        .shell()
+        .expect("a non-Full polygon stores its shell");
+    if !shell_is_convex(shell.coords()) {
         return Ok(None);
     }
     if distance > 0.0 {
-        let Some(strict) = strict_cycle(polygon.shell.coords(), false) else {
+        let Some(strict) = strict_cycle(shell.coords(), false) else {
             return Ok(None);
         };
-        let Some((mut xs, mut ys)) =
-            raw_offset_loop(&strict, distance, rule, quadrant_segments, budget)?
+        let Some((mut xs, mut ys)) = budget.with_reserved(1, |budget| {
+            raw_offset_loop(&strict, distance, rule, tolerance, budget)
+        })?
         else {
             return Ok(None);
         };
@@ -48,26 +59,40 @@ pub(crate) fn convex_buffer_budgeted(
         ))));
     }
     // Negative distance: inward offset + validity certificate.
-    convex_erosion_certified(polygon, -distance, rule, quadrant_segments, budget)
+    convex_erosion_certified(polygon, -distance, rule, tolerance, budget)
 }
 
 /// Inward raw offset of a convex hole-free shell, accepted only when simple
-/// and CW (the exact monotone eroded result). `None` → winding erosion.
+/// and CW. Other candidates use the selected-support construction.
 fn convex_erosion_certified(
     polygon: &Polygon,
     distance: f64,
     rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
+    tolerance: Option<f64>,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<Shape>> {
-    // CW shell walk so the right-side offset goes inward (mirrors erosion_loops).
-    let Some(strict) = strict_cycle(polygon.shell.coords(), true) else {
-        return Ok(None);
-    };
-    let Some((xs, ys)) = raw_offset_loop(&strict, distance, rule, quadrant_segments, budget)?
+    // A CW shell puts its inward offset on the right.
+    let Some(strict) = polygon
+        .shell()
+        .and_then(|shell| strict_cycle(shell.coords(), true))
     else {
         return Ok(None);
     };
+    let Some(plan) = WalkPlan::new(&strict, true, distance, rule)? else {
+        return Ok(None);
+    };
+    let proposal = budget.with_reserved(1, |budget| {
+        super::super::walk::propose_emission(
+            |sink| plan.emit_into(tolerance, sink),
+            false,
+            budget.proposal_capacity(0),
+            true,
+        )
+    })?;
+    let Some((columns, ())) = proposal else {
+        return Ok(None);
+    };
+    let (xs, ys, _) = columns.into_columns();
     Ok(simple_erosion_polygon(&xs, &ys, budget)?.map(Shape::Polygon))
 }
 
@@ -76,7 +101,7 @@ fn convex_erosion_certified(
 /// The raw offset is a CW open walk. Reverse into a closed CCW ring in one
 /// allocation (arrangement shell convention), then accept only when the
 /// result is CCW and simple — inversion (was CCW open → CW after reverse)
-/// and self-intersection reject to [`winding_erosion_budgeted`].
+/// and self-intersection reject to the selected-support construction.
 fn simple_erosion_polygon(
     xs: &[f64],
     ys: &[f64],
@@ -85,10 +110,9 @@ fn simple_erosion_polygon(
     if xs.len() < 3 {
         return Ok(None);
     }
-    // This is the direct output owner: the raw walk remains open for the
-    // winding engine, while the certified erosion result appends its closure.
+    // Rejected inward candidates do not spend the caller's publication credit.
     let capacity = xs.len().wrapping_add(1);
-    budget.add(1)?;
+    budget.check_additional(capacity)?;
     let mut ring_xs = Vec::with_capacity(capacity);
     let mut ring_ys = Vec::with_capacity(capacity);
     // Reverse the CW offset into CCW presentation while closing.
@@ -107,236 +131,20 @@ fn simple_erosion_polygon(
     if !line_is_simple(&ring)? {
         return Ok(None);
     }
+    budget.add(capacity)?;
     Ok(Some(Polygon::new(Ring::try_from_closed(ring)?, Vec::new())))
 }
 
-/// General positive round-join polygonal buffer — the own winding-number
-/// engine, composed from ONE primitive ([`winding_region`]) applied twice:
-///
-/// 1. every hole shrinks in its own arrangement (`winding <= -1` of its raw
-///    offset loop — partial and full inversion cancel exactly, so a vanished
-///    hole contributes nothing and a pinched hole yields its surviving lobes),
-///    and
-/// 2. the final arrangement of shell offset loops plus the CLEAN shrunk hole
-///    rings keeps `winding >= 1` — overlapping parts merge, and a part
-///    expanding into another part's shrunk hole fills it through plain winding
-///    algebra.
-///
-/// `None` means the winding route has no usable loop; non-finite emitted
-/// coordinates are returned as typed errors instead.
-pub(in crate::geometry) fn winding_buffer_budgeted(
-    polygons: &[Polygon],
-    distance: f64,
-    rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
-    budget: &mut ExpansionBudget,
-) -> Result<Option<Shape>> {
-    let mut loops: Vec<LoopColumns> = Vec::new();
-    for polygon in polygons {
-        if expansion_loops(
-            &mut loops,
-            polygon,
-            distance,
-            rule,
-            quadrant_segments,
-            budget,
-        )?
-        .is_none()
-        {
-            return Ok(None);
-        }
-    }
-    let parts = winding_region(&loops, |winding| winding >= 1)?;
-    if parts.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(polygon_parts_to_shape(parts)))
-}
-
-/// Erosion (negative buffer) of polygonal input — first normalize the complete
-/// occupied polygon union, then run the mirrored winding construction: every
-/// ring's walk orientation flips (shells CW, holes CCW), so the right-side
-/// offset goes INWARD for shells and grows holes; the eroded region is
-/// `winding <= -1`. Normalizing before offsetting is what makes a shared edge
-/// one source boundary rather than two independently eroded components.
-/// The inverting side here is the SHELL (over-erosion pinches and vanishes), so
-/// shells take the per-loop cleaning that holes take under expansion. Fully
-/// eroded input legitimately yields the empty polygon.
-pub(in crate::geometry) fn winding_erosion_budgeted(
-    polygons: &[Polygon],
-    distance: f64,
-    rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
-    budget: &mut ExpansionBudget,
-) -> Result<Option<Shape>> {
-    let normalized = normalize_polygon_union(polygons.iter())?;
-    erosion_normalized_budgeted(normalized, distance, rule, quadrant_segments, budget)
-}
-
-/// Normalize the selected areal operands in one exact linear arrangement.
-///
-/// A stored polygon first goes through the same unmoved winding admission as
-/// `buffer(0)`: shell winding is negative after the erosion orientation flip,
-/// holes are positive, and only the selected `<= -1` region survives. This
-/// preserves self-crossing ring semantics. All canonicalized source rings are
-/// then selected by polygon group in one arrangement, so overlapping
-/// components cannot cancel and a shared edge is one boundary before erosion.
-fn normalize_polygon_union<'a>(
-    polygons: impl ExactSizeIterator<Item = &'a Polygon>,
-) -> Result<Vec<Polygon>> {
-    if polygons.len() == 0 {
-        return Ok(Vec::new());
-    }
-    let mut loops = Vec::with_capacity(polygons.len());
-    let mut groups = Vec::with_capacity(polygons.len());
-    for polygon in polygons {
-        let start = loops.len();
-        let Some(shell) = strict_cycle(polygon.shell.coords(), true) else {
-            continue;
-        };
-        loops.push(cycle_columns(&shell));
-        for hole in polygon.holes.iter() {
-            let Some(hole) = strict_cycle(hole.coords(), false) else {
-                continue;
-            };
-            loops.push(cycle_columns(&hole));
-        }
-        let end = loops.len();
-        groups.push(start..end);
-    }
-    if loops.is_empty() {
-        return Ok(Vec::new());
-    }
-    let inventory = ExactSourceInventory::from_raw_loops(&loops)?;
-    let mut partition_budget = ExpansionBudget::new("winding_region", "exact partition");
-    let partition = inventory.partition(&mut partition_budget)?;
-    inventory.winding_group_union_polygons(&partition, &groups)
-}
-
-fn cycle_columns(points: &[Point]) -> LoopColumns {
-    let mut xs = Vec::with_capacity(points.len());
-    let mut ys = Vec::with_capacity(points.len());
-    for point in points {
-        xs.push(point.x);
-        ys.push(point.y);
-    }
-    (xs, ys)
-}
-
-/// Erode an already-normalized polygon union. The input owns the normalized
-/// boundaries so distance zero can return the exact occupied support without
-/// rebuilding an unmoved offset arrangement.
-fn erosion_normalized_budgeted(
-    polygons: Vec<Polygon>,
-    distance: f64,
-    rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
-    budget: &mut ExpansionBudget,
-) -> Result<Option<Shape>> {
-    if polygons.is_empty() {
-        return Ok(Some(Shape::empty_polygon()));
-    }
-    if distance == 0.0 {
-        return Ok(Some(polygon_parts_to_shape(polygons)));
-    }
-    let mut loops: Vec<LoopColumns> = Vec::new();
-    for polygon in &polygons {
-        if erosion_loops(
-            &mut loops,
-            polygon,
-            distance,
-            rule,
-            quadrant_segments,
-            budget,
-        )?
-        .is_none()
-        {
-            return Ok(None);
-        }
-    }
-    let parts = winding_region(&loops, |winding| winding <= -1)?;
-    Ok(Some(polygon_parts_to_shape(parts)))
-}
-
-/// Borrow every polygonal member of a collection without turning lineal or
-/// puntal members into erosion operands. An explicit stack keeps the
-/// collection traversal independent of nesting depth while preserving input
-/// order for budget and error determinism.
-fn collection_polygon_operands(parts: &[Shape]) -> Vec<&Polygon> {
-    let mut stack = Vec::with_capacity(parts.len());
-    stack.extend(parts.iter().rev());
-    let mut polygons = Vec::new();
-    while let Some(part) = stack.pop() {
-        match part {
-            Shape::Polygon(polygon) => polygons.push(polygon),
-            Shape::MultiPolygon(more) => {
-                polygons.reserve(more.len());
-                polygons.extend(more.iter());
-            },
-            Shape::GeometryCollection(inner) => {
-                stack.reserve(inner.len());
-                stack.extend(inner.iter().rev());
-            },
-            Shape::Point(_)
-            | Shape::MultiPoint(_)
-            | Shape::LineString(_)
-            | Shape::MultiLineString(_)
-            | Shape::Empty(..) => {},
-        }
-    }
-    polygons
-}
-
-pub(in crate::geometry) fn winding_collection_budgeted(
-    parts: &[Shape],
-    distance: f64,
-    cap_style: BufferCapStyle,
-    rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
-    budget: &mut ExpansionBudget,
-) -> Result<Option<Shape>> {
-    if distance <= 0.0 {
-        let polygons = collection_polygon_operands(parts);
-        let normalized = normalize_polygon_union(polygons.iter().copied())?;
-        return erosion_normalized_budgeted(normalized, -distance, rule, quadrant_segments, budget);
-    }
-    let mut loops: Vec<LoopColumns> = Vec::new();
-    if collection_loops(
-        &mut loops,
-        parts,
-        distance,
-        cap_style,
-        rule,
-        quadrant_segments,
-        budget,
-    )?
-    .is_none()
-    {
-        return Ok(None);
-    }
-    if loops.is_empty() {
-        return Ok(Some(Shape::empty_polygon()));
-    }
-    let pieces = winding_region(&loops, |winding| winding >= 1)?;
-    if pieces.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(polygon_parts_to_shape(pieces)))
-}
-
-// Direct constructive tests characterize these algorithms without an FFI
-// operation boundary. Keep that focused surface test-only: production always
-// threads the caller's shared budget, while these bounded fixtures retain the
-// concise historical helpers.
+// Test helpers reach the same production owners with an independent row account.
 #[cfg(test)]
 pub(crate) fn convex_buffer(
     polygon: &Polygon,
     distance: f64,
     rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
+    tolerance: Option<f64>,
 ) -> Option<Shape> {
-    let mut budget = ExpansionBudget::new("constructive test", "quadrant_segments");
-    convex_buffer_budgeted(polygon, distance, rule, quadrant_segments, &mut budget)
+    let mut budget = ExpansionBudget::new("constructive test", "tolerance");
+    convex_buffer_budgeted(polygon, distance, rule, tolerance, &mut budget)
         .expect("bounded constructive test must not exhaust generated-work budget")
 }
 
@@ -345,11 +153,9 @@ pub(crate) fn winding_buffer(
     polygons: &[Polygon],
     distance: f64,
     rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
-) -> Option<Shape> {
-    let mut budget = ExpansionBudget::new("constructive test", "quadrant_segments");
-    winding_buffer_budgeted(polygons, distance, rule, quadrant_segments, &mut budget)
-        .expect("bounded constructive test must not exhaust generated-work budget")
+    tolerance: Option<f64>,
+) -> Shape {
+    polygon_source_buffer(polygons, distance, rule, tolerance)
 }
 
 #[cfg(test)]
@@ -357,9 +163,31 @@ pub(crate) fn winding_erosion(
     polygons: &[Polygon],
     distance: f64,
     rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
-) -> Option<Shape> {
-    let mut budget = ExpansionBudget::new("constructive test", "quadrant_segments");
-    winding_erosion_budgeted(polygons, distance, rule, quadrant_segments, &mut budget)
-        .expect("bounded constructive test must not exhaust generated-work budget")
+    tolerance: Option<f64>,
+) -> Shape {
+    polygon_source_buffer(polygons, -distance, rule, tolerance)
+}
+
+#[cfg(test)]
+fn polygon_source_buffer(
+    polygons: &[Polygon],
+    distance: f64,
+    rule: WalkJoinRule,
+    tolerance: Option<f64>,
+) -> Shape {
+    use crate::geometry::BufferCapStyle;
+
+    let original =
+        Shape::geometry_collection(polygons.iter().cloned().map(Shape::Polygon).collect())
+            .expect("original polygon members form a collection");
+    let mut budget = ExpansionBudget::new("constructive test", "tolerance");
+    super::super::buffer::planar::buffer(
+        &original,
+        distance,
+        BufferCapStyle::Round,
+        rule,
+        tolerance,
+        &mut budget,
+    )
+    .expect("bounded selected-support construction")
 }

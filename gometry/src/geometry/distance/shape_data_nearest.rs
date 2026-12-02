@@ -1,8 +1,7 @@
 use crate::crs::PointEdgeScratch;
-use crate::geographic::ChartStep;
 use crate::geometry::distance::{
-    Result, cached_chart_nearest_points, cached_chart_nearest_points_with_intent,
-    nearest_probe_to_parts, parts_boundary_witness, quick_area_overlap, squared_space_safe,
+    Result, cached_chart_nearest_points, nearest_probe_to_parts, parts_boundary_witness,
+    quick_area_overlap, squared_space_safe,
 };
 use crate::geometry::facet_bvh::NearestSourceProjection;
 use crate::geometry::ordinates::{RootMetricState, resolve_source_root};
@@ -110,6 +109,7 @@ impl PreparedPlan {
         semi_major: f64,
         flattening: f64,
         metric: &M,
+        source: Option<&SourceArcContext<'_, '_>>,
     ) -> Result<Option<(Point, Point)>>
     where
         M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
@@ -128,45 +128,8 @@ impl PreparedPlan {
             semi_major,
             flattening,
             metric,
+            source,
         )
-    }
-
-    /// Geodesic shortest-line witness together with the longitude step
-    /// selected while the source/chart witness is still available.
-    pub(crate) fn geodesic_nearest_line_cached<M>(
-        &self,
-        self_cache: &FrameDependentCaches,
-        other: &Self,
-        other_cache: &FrameDependentCaches,
-        crs: &str,
-        semi_major: f64,
-        flattening: f64,
-        metric: &M,
-    ) -> Result<Option<(Point, Point, ChartStep)>>
-    where
-        M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
-    {
-        if let (Shape::Point(left), Shape::Point(right)) = (self.shape(), other.shape()) {
-            metric.ensure_shape(self.shape())?;
-            metric.ensure_shape(other.shape())?;
-            let direction = metric
-                .chart_frame()
-                .longitude()
-                .shortest_alias_step(left.x, right.x)
-                .map_err(|error| crate::crs::CrsError::invalid(error.to_string()))?;
-            return Ok(Some((*left, *right, ChartStep::Shortest(direction))));
-        }
-        Ok(cached_chart_nearest_points_with_intent(
-            self,
-            self_cache,
-            other,
-            other_cache,
-            crs,
-            semi_major,
-            flattening,
-            metric,
-        )?
-        .map(|minimum| (minimum.first, minimum.second, minimum.intent)))
     }
 }
 
@@ -176,7 +139,7 @@ fn resolve_nearest_source_projection(
     axes: CoordinateAxes,
     source_context: &SourceArcContext<'_, '_, crate::crs::GeodesicMetric>,
 ) -> Result<Point> {
-    let TopologyDomain::Geographic(source_frame) = source_context.domain() else {
+    let TopologyDomain::Chart(source_frame) = source_context.domain() else {
         return Ok(point);
     };
     let source = [source_projection.start, source_projection.end];

@@ -182,16 +182,42 @@ fn polygonize_keeps_collinear_source_nodes_and_zero_ordinates() {
                 | Shape::MultiPolygon(_)
                 | Shape::GeometryCollection(_)
                 | Shape::Empty(..) => None,
+                Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
             })
             .expect("one source ring produces one polygon");
-        assert_eq!(polygon.shell.coords().xs(), &[0.0, 1.0, 2.0, 2.0, 0.0, 0.0]);
-        assert_eq!(polygon.shell.coords().ys(), &[0.0, 0.0, 0.0, 2.0, 2.0, 0.0]);
-        assert_eq!(polygon.shell.coords().zs(), Some(&[0.0; 6][..]));
         assert_eq!(
-            polygon.shell.coords().ms(),
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .xs(),
+            &[0.0, 1.0, 2.0, 2.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .ys(),
+            &[0.0, 0.0, 0.0, 2.0, 2.0, 0.0]
+        );
+        assert_eq!(
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .zs(),
+            Some(&[0.0; 6][..])
+        );
+        assert_eq!(
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .ms(),
             Some(&[10.0, 15.0, 20.0, 30.0, 40.0, 10.0][..])
         );
-        assert!(polygon.holes.is_empty());
+        assert!(polygon.holes().next().is_none());
     }
 }
 

@@ -190,7 +190,7 @@ def test_vw_opposite_sign_extremes_uses_scaled_original_operands() -> None:
 
 
 def test_noncollinear_tiny_catmull_rom_keeps_its_nonzero_knots() -> None:
-    """The half-segment sample enters `lerp_knot` with a nonzero 1e-20 span."""
+    """A tiny noncollinear spline retains its half-segment sample."""
     scale = 1e-40
     coords = [
         (0.0, 0.0),
@@ -204,12 +204,11 @@ def test_noncollinear_tiny_catmull_rom_keeps_its_nonzero_knots() -> None:
     # Non-collinearity makes this a true Catmull-Rom corner, not its linear
     # fallback.  The stored-double reference is the first half sample's known
     # 0.5 / 1.25 scale; a relative comparison accounts for final f64 rounding.
-    out = list(gm.LineString(coords).smooth(iterations=1, method='catmull_rom').coords)
-    assert len(out) == 7
+    out = list(gm.LineString(coords).smooth(method='catmull_rom').coords)
     expected = (float(_stored(scale) / 2), float(_stored(scale) * Fraction(5, 4)))
-    assert out[1][0] == pytest.approx(expected[0], rel=1e-14)
-    assert out[1][1] == pytest.approx(expected[1], rel=1e-14)
-    assert out[1] != coords[0]
+    assert out[2][0] == pytest.approx(expected[0], rel=1e-14)
+    assert out[2][1] == pytest.approx(expected[1], rel=1e-14)
+    assert out[2] != coords[0]
 
 
 @pytest.mark.parametrize(
@@ -242,48 +241,26 @@ def test_segmentize_bounds_each_row_on_every_storage_lane(
 
 
 def _arc_heavy_line() -> gm.Geometry:
-    return gm.LineString([(float(index), float(index & 1)) for index in range(1000)])
+    return gm.LineString([(float(index), float(index & 1)) for index in range(32)])
 
 
-def test_round_walk_counts_match_the_public_arc_heavy_buffer_and_offset() -> None:
-    """Alternating turns enter the WalkPlan arc/join emitter, not the cap-only case."""
+def test_round_walk_tolerance_refines_buffer_and_raw_offset_boundaries() -> None:
+    """Alternating turns exercise round joins as well as endpoint caps."""
     line = _arc_heavy_line()
-    # Every alternating interior turn reaches a round join.  These counts are
-    # the deterministic public outputs of the same 1000 x q=512 workload used
-    # for the mechanism measurement: an open offset, and the closed stroke.
-    assert (
-        len(line.offset_curve(1.0, join_style='round', quadrant_segments=512).coords)
-        == 256_488
+    coarse_offset = line.offset_curve(
+        1.0, join_style='round', tolerance=0.05, mode='raw'
     )
-    buffered = line.buffer(1.0, join_style='round', quadrant_segments=512)
-    assert len(buffered.exterior.coords) == 515_023
-
-
-def test_rounded_stroke_cap_rejects_before_materializing_its_arc_walk() -> None:
-    """Two round caps enter the same raw-stroke count/output traversal."""
-    line = gm.LineString([(0.0, 0.0), (1.0, 0.0)])
-    # q=8M has no joins; the two pi caps alone already exceed the limit in the
-    # open shared walk, so it rejects before any 32M-coordinate allocation.
-    with pytest.raises(gm.ResourceLimitError) as error:
-        line.buffer(1.0, join_style='round', quadrant_segments=8_000_000)
-    assert (error.value.code, error.value.operation, error.value.parameter) == (
-        'output_limit',
-        'buffer',
-        'quadrant_segments',
+    fine_offset = line.offset_curve(
+        1.0, join_style='round', tolerance=0.0001, mode='raw'
     )
-    assert error.value.produced > error.value.limit
+    assert len(fine_offset.coords) > len(coarse_offset.coords)
 
-
-def test_point_buffer_counts_its_closing_coordinate_before_circle_allocation() -> None:
-    """The exact 16M open circle still exceeds the realized closed polygon limit."""
-    with pytest.raises(gm.ResourceLimitError) as error:
-        gm.Point(0.0, 0.0).buffer(1.0, quadrant_segments=4_000_000)
-    assert (error.value.code, error.value.operation, error.value.parameter) == (
-        'output_limit',
-        'buffer',
-        'quadrant_segments',
-    )
-    assert error.value.produced > error.value.limit
+    coarse_buffer = line.buffer(1.0, join_style='round', tolerance=0.05)
+    fine_buffer = line.buffer(1.0, join_style='round', tolerance=0.0001)
+    assert coarse_buffer.is_valid
+    assert fine_buffer.is_valid
+    assert len(fine_buffer.exterior.coords) > len(coarse_buffer.exterior.coords)
+    assert fine_buffer.area > coarse_buffer.area
 
 
 def test_deep_single_member_collection_buffer_reaches_the_real_member_once() -> None:

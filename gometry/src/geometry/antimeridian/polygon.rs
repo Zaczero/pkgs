@@ -1,4 +1,4 @@
-use crate::collections::FastHashMap;
+use crate::collections::{HashMap, HashMapExt as _};
 use crate::error::Result;
 use crate::geographic::{
     ChartConnection, ChartPole, GeodeticPole, GeographicFrame, GeographicRing, GeographicViewError,
@@ -6,8 +6,8 @@ use crate::geographic::{
 };
 use crate::geometry::antimeridian::publication::SplitCapture;
 use crate::geometry::antimeridian::{
-    SeamRing, collect_points, ring_follows_seam, segment_coords_with_metric,
-    segment_coords_with_occurrences, split_ring_at_seam_with_metric,
+    SeamRing, collect_points, ring_follows_seam, segment_coords_with_metric_from_coordinates,
+    segment_coords_with_occurrences_from_coordinates, split_ring_at_seam_with_coordinates,
 };
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 use crate::geometry::{
@@ -30,7 +30,7 @@ use chart_events::{
 };
 pub(super) use chart_events::{chart_latitude, chart_point};
 #[cfg(test)]
-use chart_shape::{chart_line, chart_polygon, chart_ring};
+use chart_shape::{chart_line, chart_ring};
 use chart_shape::{chart_shape, map_xy_with_shared_owners};
 use split::{polygon_parts_shape, split_polygon, split_polygon_member};
 
@@ -48,7 +48,7 @@ enum PoleOrdinatePolicy {
 
 #[derive(Default)]
 struct ShapeTransformMemo {
-    owners: Option<FastHashMap<ShapeOwnerKey, (Shape, Option<ShapeLineage>)>>,
+    owners: Option<HashMap<ShapeOwnerKey, (Shape, Option<ShapeLineage>)>>,
     pole_ordinates: PoleOrdinatePolicy,
 }
 
@@ -65,7 +65,7 @@ impl ShapeTransformMemo {
     ) {
         if let Some(owner) = owner {
             self.owners
-                .get_or_insert_with(FastHashMap::default)
+                .get_or_insert_with(HashMap::new)
                 .insert(owner, (shape, lineage));
         }
     }
@@ -100,6 +100,7 @@ impl Shape {
         split_geographic_view(view, metric_access)
     }
 
+    #[cfg(test)]
     pub(crate) fn split_antimeridian_captured_in_crs84(
         &self,
     ) -> Result<super::publication::SplitDrawing> {
@@ -116,6 +117,7 @@ impl Shape {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn split_antimeridian_captured_in_frame_with_metric<M: ChartMetric>(
         &self,
         frame: GeographicFrame,
@@ -133,7 +135,7 @@ impl Shape {
     ) -> Result<super::publication::SplitDrawing> {
         let view =
             ScalarGeographicView::try_new(frame, self).map_err(|error| split_view_error(&error))?;
-        let mut capture = SplitCapture::enabled(frame);
+        let mut capture = SplitCapture::enabled(view)?;
         let (shape, _) = split_geographic_view_with_capture(
             view,
             metric_access,
@@ -220,6 +222,10 @@ impl Shape {
             | Self::MultiLineString(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => self.split_antimeridian(),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            )),
         }
     }
 }
@@ -241,8 +247,8 @@ fn split_line_member<M: ChartMetric>(
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
 ) -> Result<Option<Vec<SplitLinePart>>> {
     if let Some(source_lineage) = source_lineage {
-        let pieces = segment_coords_with_occurrences(
-            &collect_points(line),
+        let pieces = segment_coords_with_occurrences_from_coordinates(
+            line.as_coords(),
             GeographicFrame::crs84(),
             metric_access,
         )?;
@@ -263,8 +269,8 @@ fn split_line_member<M: ChartMetric>(
             .collect::<Result<Vec<_>>>()
             .map(Some)
     } else {
-        let pieces = segment_coords_with_metric(
-            &collect_points(line),
+        let pieces = segment_coords_with_metric_from_coordinates(
+            line.as_coords(),
             GeographicFrame::crs84(),
             metric_access,
         )?;
@@ -554,6 +560,12 @@ fn split_shape_with_lineage<M: ChartMetric>(
             memo.insert(owner, shape.clone(), lineage.clone());
             Ok((shape, lineage))
         },
+        (crate::geometry::Shape::Extended(extended), _) => {
+            Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "antimeridian splitting",
+                extended.kind(),
+            ))
+        },
     }
 }
 
@@ -607,12 +619,12 @@ pub(crate) fn split_geographic_view<M: ChartMetric>(
     .map(|(shape, _)| shape)
 }
 
+#[cfg(test)]
 fn split_geographic_view_captured<M: ChartMetric>(
     view: ScalarGeographicView<'_>,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
 ) -> Result<super::publication::SplitDrawing> {
-    let frame = view.frame();
-    let mut capture = SplitCapture::enabled(frame);
+    let mut capture = SplitCapture::enabled(view)?;
     let (shape, _) = split_geographic_view_with_capture(
         view,
         metric_access,

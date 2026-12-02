@@ -1,5 +1,27 @@
 use super::{GeometryKind, MultiLineString, MultiMember, MultiPoint, MultiPolygon, Shape};
 
+/// A typed empty has one top-level part if its kind represents a single
+/// geometry, even when that geometry has no vertices, sections or rings.
+const fn empty_has_single_part(kind: GeometryKind) -> bool {
+    match kind {
+        GeometryKind::Point
+        | GeometryKind::LineString
+        | GeometryKind::Polygon
+        | GeometryKind::CircularString
+        | GeometryKind::CompoundCurve
+        | GeometryKind::CurvePolygon
+        | GeometryKind::Triangle => true,
+        GeometryKind::MultiPoint
+        | GeometryKind::MultiLineString
+        | GeometryKind::MultiPolygon
+        | GeometryKind::GeometryCollection
+        | GeometryKind::MultiCurve
+        | GeometryKind::MultiSurface
+        | GeometryKind::PolyhedralSurface
+        | GeometryKind::Tin => false,
+    }
+}
+
 impl Shape {
     pub fn parts(&self) -> ShapePartsIter<'_> {
         match self {
@@ -18,21 +40,24 @@ impl Shape {
             Self::GeometryCollection(geometries) => {
                 ShapePartsIter::GeometryCollection(geometries.iter())
             },
-            Self::Empty(
-                GeometryKind::Point | GeometryKind::LineString | GeometryKind::Polygon,
-                _,
-            ) => ShapePartsIter::Single(Some(self)),
-            Self::Empty(..) => ShapePartsIter::Empty,
+            Self::Empty(kind, _) => {
+                if empty_has_single_part(*kind) {
+                    ShapePartsIter::Single(Some(self))
+                } else {
+                    ShapePartsIter::Empty
+                }
+            },
+            Self::Extended(extended) => extended
+                .multipart_members()
+                .map_or(ShapePartsIter::Single(Some(self)), |members| {
+                    ShapePartsIter::GeometryCollection(members.iter())
+                }),
         }
     }
 
     /// Number of top-level parts, without materializing them — `1` for a single
     /// geometry, the member count for a multi/collection. The `O(1)`
     /// counterpart to `parts().count()`.
-    #[expect(
-        clippy::match_same_arms,
-        reason = "the arms bind different member types; they cannot share a pattern"
-    )]
     pub fn part_count(&self) -> usize {
         match self {
             Self::Point(_) | Self::LineString(_) | Self::Polygon(_) => 1,
@@ -40,11 +65,8 @@ impl Shape {
             Self::MultiLineString(lines) => lines.member_count(),
             Self::MultiPolygon(polygons) => polygons.member_count(),
             Self::GeometryCollection(geometries) => geometries.len(),
-            Self::Empty(
-                GeometryKind::Point | GeometryKind::LineString | GeometryKind::Polygon,
-                _,
-            ) => 1,
-            Self::Empty(..) => 0,
+            Self::Empty(kind, _) => usize::from(empty_has_single_part(*kind)),
+            Self::Extended(extended) => extended.multipart_members().map_or(1, <[Self]>::len),
         }
     }
 
@@ -85,19 +107,30 @@ impl Shape {
                 },
             }),
             Self::GeometryCollection(geometries) => geometries.get(index).cloned(),
-            Self::Empty(
-                GeometryKind::Point | GeometryKind::LineString | GeometryKind::Polygon,
-                _,
-            ) => (index == 0).then(|| self.clone()),
-            Self::Empty(..) => None,
+            Self::Empty(kind, _) => {
+                (index == 0 && empty_has_single_part(*kind)).then(|| self.clone())
+            },
+            Self::Extended(extended) => extended.multipart_members().map_or_else(
+                || (index == 0).then(|| self.clone()),
+                |members| members.get(index).cloned(),
+            ),
         }
     }
 
     /// Exterior ring of a `Polygon` as a closed `LineString`. `None` for any
-    /// other geometry kind (callers gate on `Shape::Polygon`).
+    /// other geometry kind (callers gate on `Shape::Polygon`). Coordinate-free
+    /// Full has an empty exterior coordinate sequence.
     pub fn exterior(&self) -> Option<Self> {
         match self {
-            Self::Polygon(polygon) => Some(Self::LineString(polygon.shell.as_line())),
+            Self::Polygon(polygon) => Some(polygon.shell().map_or_else(
+                || {
+                    Self::typed_empty(
+                        GeometryKind::LineString,
+                        crate::geometry::CoordinateAxes::XY,
+                    )
+                },
+                |shell| Self::LineString(shell.as_line()),
+            )),
             // `POLYGON EMPTY` has an empty shell; the shell carries the empty
             // polygon's declared axes.
             Self::Empty(GeometryKind::Polygon, axes) => {
@@ -115,9 +148,18 @@ impl Shape {
                 | GeometryKind::LineString
                 | GeometryKind::MultiLineString
                 | GeometryKind::MultiPolygon
-                | GeometryKind::GeometryCollection,
+                | GeometryKind::GeometryCollection
+                | crate::geometry::GeometryKind::CircularString
+                | crate::geometry::GeometryKind::CompoundCurve
+                | crate::geometry::GeometryKind::CurvePolygon
+                | crate::geometry::GeometryKind::MultiCurve
+                | crate::geometry::GeometryKind::MultiSurface
+                | crate::geometry::GeometryKind::PolyhedralSurface
+                | crate::geometry::GeometryKind::Tin
+                | crate::geometry::GeometryKind::Triangle,
                 _,
-            ) => None,
+            )
+            | Self::Extended(_) => None,
         }
     }
 
@@ -126,8 +168,7 @@ impl Shape {
     pub fn interiors(&self) -> Vec<Self> {
         match self {
             Self::Polygon(polygon) => polygon
-                .holes
-                .iter()
+                .holes()
                 .map(|hole| Self::LineString(hole.as_line()))
                 .collect(),
             Self::Point(_)
@@ -137,6 +178,19 @@ impl Shape {
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => Vec::new(),
+            Self::Extended(extended) => match extended.as_ref() {
+                crate::geometry::ExtendedShape::CurvePolygon(rings) => rings
+                    .as_slice()
+                    .get(1..)
+                    .map_or_else(Vec::new, <[Self]>::to_vec),
+                crate::geometry::ExtendedShape::CircularString(_)
+                | crate::geometry::ExtendedShape::CompoundCurve(_)
+                | crate::geometry::ExtendedShape::MultiCurve(_)
+                | crate::geometry::ExtendedShape::MultiSurface(_)
+                | crate::geometry::ExtendedShape::PolyhedralSurface(_)
+                | crate::geometry::ExtendedShape::Tin(_)
+                | crate::geometry::ExtendedShape::Triangle(_) => Vec::new(),
+            },
         }
     }
 }

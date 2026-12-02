@@ -59,6 +59,15 @@ pub(crate) enum PreparedLineLocate<'a> {
         to_metre: f64,
     },
     PlanarMeasure(&'a MeasuredLineIndex),
+    LiteralDistance {
+        index: LineIndex,
+        metric: &'a GeodesicMetric,
+        normalized: bool,
+    },
+    LiteralMeasure {
+        index: &'a MeasuredLineIndex,
+        metric: &'a GeodesicMetric,
+    },
     GeographicDistance {
         index: std::sync::Arc<ChartLineIndex>,
         metric: &'a GeodesicMetric,
@@ -68,13 +77,25 @@ pub(crate) enum PreparedLineLocate<'a> {
         index: &'a MeasuredLineIndex,
         parts: std::sync::Arc<ChartParts>,
         metric: &'a GeodesicMetric,
+        source_metric: Option<GeodesicMetric>,
+    },
+    Spherical {
+        index: LineIndex,
+        metric: &'a GeodesicMetric,
+        frame: crate::geographic::GeographicFrame,
+        basis_m: bool,
+        normalized: bool,
+        source_metric: Option<GeodesicMetric>,
     },
 }
 
 impl PreparedLineLocate<'_> {
     pub(crate) fn locate(&self, query: Point) -> Result<f64> {
-        if let Self::GeographicDistance { metric, .. } | Self::GeographicMeasure { metric, .. } =
-            self
+        if let Self::GeographicDistance { metric, .. }
+        | Self::GeographicMeasure { metric, .. }
+        | Self::LiteralDistance { metric, .. }
+        | Self::LiteralMeasure { metric, .. }
+        | Self::Spherical { metric, .. } = self
             && !query.x.is_nan()
         {
             crate::crs::ensure_geographic_lonlat_in_frame(metric.frame, query.x, query.y)?;
@@ -99,6 +120,12 @@ impl PreparedLineLocate<'_> {
                 Ok(resolved)
             }),
             Self::PlanarMeasure(index) => index.locate(query, &PlanarMetric),
+            Self::LiteralDistance {
+                index,
+                metric,
+                normalized,
+            } => index.locate_literal(query, metric, *normalized),
+            Self::LiteralMeasure { index, metric } => index.literal_locate(query, metric),
             Self::GeographicDistance {
                 index,
                 metric,
@@ -108,13 +135,39 @@ impl PreparedLineLocate<'_> {
                 index,
                 parts,
                 metric,
-            } => index.chart_locate(query, parts.as_ref(), *metric),
+                source_metric,
+            } => index.chart_locate(
+                query,
+                parts.as_ref(),
+                *metric,
+                source_metric.as_ref().unwrap_or(metric),
+            ),
+            Self::Spherical {
+                index,
+                metric,
+                frame,
+                basis_m,
+                normalized,
+                source_metric,
+            } => {
+                if *basis_m {
+                    index.locate_spherical_measure(
+                        query,
+                        *frame,
+                        *metric,
+                        source_metric.as_ref().unwrap_or(metric),
+                    )
+                } else {
+                    index.locate_spherical_point(query, *normalized, *frame, *metric)
+                }
+            },
         }
     }
 }
 
 pub(crate) fn prepare_line_locate<'a>(
     metric: &'a ResolvedMetric,
+    domain: crate::geometry::TopologyDomain,
     line: &'a PreparedPlan,
     cache: &FrameDependentCaches,
     query: Point,
@@ -132,7 +185,58 @@ pub(crate) fn prepare_line_locate<'a>(
             normalized,
             to_metre: to_metre.get(),
         },
+        ResolvedMetric::Geodesic(metric)
+            if matches!(domain, crate::geometry::TopologyDomain::Cartesian) =>
+        {
+            crate::crs::ensure_geographic_domain_in_frame(metric.frame, line.shape())?;
+            if !query.x.is_nan() {
+                crate::crs::ensure_geographic_lonlat_in_frame(metric.frame, query.x, query.y)?;
+            }
+            if basis_m {
+                PreparedLineLocate::LiteralMeasure {
+                    index: line.measured_line_index()?,
+                    metric,
+                }
+            } else {
+                PreparedLineLocate::LiteralDistance {
+                    index: LineIndex::build_retained(
+                        line.shape(),
+                        &crate::geometry::LiteralSegmentMetric {
+                            metric,
+                            frame: metric.frame,
+                        },
+                    )?,
+                    metric,
+                    normalized,
+                }
+            }
+        },
         ResolvedMetric::Geodesic(metric) => {
+            if let crate::geometry::TopologyDomain::Spherical(frame) = domain {
+                crate::crs::ensure_geographic_domain_in_frame(frame, line.shape())?;
+                if !query.x.is_nan() {
+                    crate::crs::ensure_geographic_lonlat_in_frame(frame, query.x, query.y)?;
+                }
+                if basis_m {
+                    line.measured_line_index()?;
+                }
+                let placement = crate::geometry::SphericalSegmentMetric { metric, frame };
+                let index = LineIndex::build_retained(line.shape(), &placement)?;
+                let prepared = PreparedLineLocate::Spherical {
+                    index,
+                    metric,
+                    frame,
+                    basis_m,
+                    normalized,
+                    source_metric: if basis_m {
+                        metric.source_ordinate_metric()?
+                    } else {
+                        None
+                    },
+                };
+                let located = prepared.locate_admitted(query)?;
+                return Ok((prepared, located));
+            }
             let admission = GeographicPrepared::try_new(line, cache, metric.frame)?;
             if !query.x.is_nan() {
                 crate::crs::ensure_geographic_lonlat_in_frame(metric.frame, query.x, query.y)?;
@@ -143,6 +247,7 @@ pub(crate) fn prepare_line_locate<'a>(
                     index,
                     parts,
                     metric,
+                    source_metric: metric.source_ordinate_metric()?,
                 }
             } else {
                 PreparedLineLocate::GeographicDistance {
@@ -159,6 +264,7 @@ pub(crate) fn prepare_line_locate<'a>(
 
 pub(crate) fn line_interpolate_shape_m(
     metric: &ResolvedMetric,
+    domain: crate::geometry::TopologyDomain,
     line: &PreparedPlan,
     cache: &crate::geometry::FrameDependentCaches,
     m: f64,
@@ -166,15 +272,36 @@ pub(crate) fn line_interpolate_shape_m(
     match metric {
         ResolvedMetric::Planar { .. } => line.line_interpolate_point_m_with(m, &PlanarMetric),
         ResolvedMetric::Geodesic(metric) => {
+            if matches!(domain, crate::geometry::TopologyDomain::Cartesian) {
+                crate::crs::ensure_geographic_domain_in_frame(metric.frame, line.shape())?;
+                return line.line_interpolate_point_m_with(
+                    m,
+                    &crate::geometry::LiteralSegmentMetric {
+                        metric,
+                        frame: metric.frame,
+                    },
+                );
+            }
+            if let crate::geometry::TopologyDomain::Spherical(frame) = domain {
+                crate::crs::ensure_geographic_domain_in_frame(frame, line.shape())?;
+                return line.line_interpolate_point_m_with(
+                    m,
+                    &crate::geometry::SphericalSegmentMetric { metric, frame },
+                );
+            }
             let admission = GeographicPrepared::try_new(line, cache, metric.frame)?;
             let (parts, index) = measured_line_context(line, cache, metric, admission)?;
-            Ok(Shape::Point(index.chart_interpolate(m, &parts, metric)?))
+            Ok(index.chart_interpolate(m, &parts, metric)?.map_or_else(
+                || Shape::typed_empty(crate::geometry::GeometryKind::Point, line.shape().axes()),
+                Shape::Point,
+            ))
         },
     }
 }
 
 pub(crate) fn line_substring_shape_m(
     metric: &ResolvedMetric,
+    domain: crate::geometry::TopologyDomain,
     line: &PreparedPlan,
     cache: &crate::geometry::FrameDependentCaches,
     range: crate::geometry::MeasureRange,
@@ -182,6 +309,20 @@ pub(crate) fn line_substring_shape_m(
     match metric {
         ResolvedMetric::Planar { .. } => line.line_substring_m_with(range, &PlanarMetric),
         ResolvedMetric::Geodesic(metric) => {
+            if matches!(domain, crate::geometry::TopologyDomain::Cartesian) {
+                crate::crs::ensure_geographic_domain_in_frame(metric.frame, line.shape())?;
+                return line.line_substring_m_with(range, &crate::geometry::LiteralSegmentMetric {
+                    metric,
+                    frame: metric.frame,
+                });
+            }
+            if let crate::geometry::TopologyDomain::Spherical(frame) = domain {
+                crate::crs::ensure_geographic_domain_in_frame(frame, line.shape())?;
+                return line.line_substring_m_with(
+                    range,
+                    &crate::geometry::SphericalSegmentMetric { metric, frame },
+                );
+            }
             let admission = GeographicPrepared::try_new(line, cache, metric.frame)?;
             let (parts, index) = measured_line_context(line, cache, metric, admission)?;
             index.chart_substring(range, &parts, metric)
@@ -299,16 +440,18 @@ pub(crate) fn line_interpolate_points_coordseq(
 /// handle, many samples.
 pub(crate) fn line_interpolate_points_shape(
     metric: &ResolvedMetric,
+    domain: crate::geometry::TopologyDomain,
     shape: &PreparedPlan,
     frame_cache: &crate::geometry::FrameDependentCaches,
     plan: &InterpolatePlan,
 ) -> Result<Vec<Shape>, crate::error::Error> {
-    let mut shapes = Vec::with_capacity(plan.sample_count());
+    let mut shapes = Vec::new();
     if plan.sample_count() == 0 {
         return Ok(shapes);
     }
     match metric {
         ResolvedMetric::Planar { to_metre } => {
+            shapes.reserve_exact(plan.sample_count());
             let index = match shape.line_index() {
                 Ok(index) => index,
                 Err(error) => {
@@ -343,6 +486,33 @@ pub(crate) fn line_interpolate_points_shape(
             }
         },
         ResolvedMetric::Geodesic(metric) => {
+            match domain {
+                crate::geometry::TopologyDomain::Cartesian => {
+                    let placement = crate::geometry::LiteralSegmentMetric {
+                        metric,
+                        frame: metric.frame,
+                    };
+                    return retained_interpolation_samples(
+                        shape,
+                        frame_cache,
+                        metric,
+                        &placement,
+                        plan,
+                    );
+                },
+                crate::geometry::TopologyDomain::Spherical(frame) => {
+                    let placement = crate::geometry::SphericalSegmentMetric { metric, frame };
+                    return retained_interpolation_samples(
+                        shape,
+                        frame_cache,
+                        metric,
+                        &placement,
+                        plan,
+                    );
+                },
+                crate::geometry::TopologyDomain::Chart(_) => {},
+            }
+            shapes.reserve_exact(plan.sample_count());
             let admission = GeographicPrepared::try_new(shape, frame_cache, metric.frame);
             let index = match admission
                 .and_then(|admission| chart_line_index(shape, frame_cache, metric, admission))
@@ -383,9 +553,57 @@ pub(crate) fn line_interpolate_points_shape(
     Ok(shapes)
 }
 
+fn retained_interpolation_samples(
+    shape: &PreparedPlan,
+    frame_cache: &crate::geometry::FrameDependentCaches,
+    metric: &GeodesicMetric,
+    placement: &impl crate::geometry::RetainedSegmentMetric,
+    plan: &InterpolatePlan,
+) -> Result<Vec<Shape>> {
+    let mut shapes = Vec::with_capacity(plan.sample_count());
+    crate::crs::ensure_geographic_domain_in_frame(metric.frame, shape.shape())?;
+    let index = match shape.retained_line_index(
+        frame_cache,
+        &metric.crs,
+        metric.geodesic.a,
+        metric.geodesic.f,
+        metric.state.generation,
+        placement,
+    ) {
+        Ok(index) => index,
+        Err(error) => {
+            shapes.push(crate::broadcast::degrade_linref_point(Err(error))?);
+            shapes.resize(plan.sample_count(), Shape::empty_point());
+            return Ok(shapes);
+        },
+    };
+    let mut push = |distance, normalized| {
+        shapes.push(crate::broadcast::degrade_linref_point(
+            index
+                .interpolate_retained(distance, normalized, placement)
+                .map(Shape::Point),
+        )?);
+        Ok::<_, crate::error::Error>(())
+    };
+    match plan {
+        InterpolatePlan::Count(count) => {
+            for sample in 0..*count {
+                push(InterpolatePlan::count_fraction(sample, *count), true)?;
+            }
+        },
+        InterpolatePlan::Distances(distances, mode) => {
+            for &distance in distances {
+                push(distance, mode.is_normalized())?;
+            }
+        },
+    }
+    Ok(shapes)
+}
+
 /// The `line_interpolate_point` row kernel using the operation's resolved metric.
 pub(crate) fn line_interpolate_shape(
     metric: &ResolvedMetric,
+    domain: crate::geometry::TopologyDomain,
     line: &PreparedPlan,
     frame_cache: &crate::geometry::FrameDependentCaches,
     distance: f64,
@@ -396,12 +614,45 @@ pub(crate) fn line_interpolate_shape(
             line.line_interpolate_point_scaled(distance, normalized, to_metre.get())?
         },
         ResolvedMetric::Geodesic(metric) => {
-            let admission = GeographicPrepared::try_new(line, frame_cache, metric.frame)?;
             let distance = crate::Finite::try_new("distance", distance)?.get();
-            Shape::Point(
-                chart_line_index(line, frame_cache, metric, admission)?
-                    .interpolate_route_position(distance, normalized, metric)?,
-            )
+            match domain {
+                crate::geometry::TopologyDomain::Cartesian => {
+                    crate::crs::ensure_geographic_domain_in_frame(metric.frame, line.shape())?;
+                    let placement = crate::geometry::LiteralSegmentMetric {
+                        metric,
+                        frame: metric.frame,
+                    };
+                    let index = line.retained_line_index(
+                        frame_cache,
+                        &metric.crs,
+                        metric.geodesic.a,
+                        metric.geodesic.f,
+                        metric.state.generation,
+                        &placement,
+                    )?;
+                    Shape::Point(index.interpolate_retained(distance, normalized, &placement)?)
+                },
+                crate::geometry::TopologyDomain::Spherical(frame) => {
+                    crate::crs::ensure_geographic_domain_in_frame(frame, line.shape())?;
+                    let placement = crate::geometry::SphericalSegmentMetric { metric, frame };
+                    let index = line.retained_line_index(
+                        frame_cache,
+                        &metric.crs,
+                        metric.geodesic.a,
+                        metric.geodesic.f,
+                        metric.state.generation,
+                        &placement,
+                    )?;
+                    Shape::Point(index.interpolate_retained(distance, normalized, &placement)?)
+                },
+                crate::geometry::TopologyDomain::Chart(_) => {
+                    let admission = GeographicPrepared::try_new(line, frame_cache, metric.frame)?;
+                    Shape::Point(
+                        chart_line_index(line, frame_cache, metric, admission)?
+                            .interpolate_route_position(distance, normalized, metric)?,
+                    )
+                },
+            }
         },
     })
 }
@@ -409,6 +660,7 @@ pub(crate) fn line_interpolate_shape(
 /// The `line_substring` row kernel (see [`line_interpolate_shape`]).
 pub(crate) fn line_substring_shape(
     metric: &ResolvedMetric,
+    domain: crate::geometry::TopologyDomain,
     line: &PreparedPlan,
     frame_cache: &crate::geometry::FrameDependentCaches,
     range: crate::geometry::MeasureRange,
@@ -418,10 +670,41 @@ pub(crate) fn line_substring_shape(
         ResolvedMetric::Planar { to_metre } => {
             line.line_substring_scaled(range, normalized, to_metre.get())?
         },
-        ResolvedMetric::Geodesic(metric) => {
-            let admission = GeographicPrepared::try_new(line, frame_cache, metric.frame)?;
-            chart_line_index(line, frame_cache, metric, admission)?
-                .substring(range, normalized, metric)?
+        ResolvedMetric::Geodesic(metric) => match domain {
+            crate::geometry::TopologyDomain::Cartesian => {
+                crate::crs::ensure_geographic_domain_in_frame(metric.frame, line.shape())?;
+                let placement = crate::geometry::LiteralSegmentMetric {
+                    metric,
+                    frame: metric.frame,
+                };
+                line.retained_line_index(
+                    frame_cache,
+                    &metric.crs,
+                    metric.geodesic.a,
+                    metric.geodesic.f,
+                    metric.state.generation,
+                    &placement,
+                )?
+                .substring_retained(range, normalized, &placement)?
+            },
+            crate::geometry::TopologyDomain::Spherical(frame) => {
+                crate::crs::ensure_geographic_domain_in_frame(frame, line.shape())?;
+                let placement = crate::geometry::SphericalSegmentMetric { metric, frame };
+                line.retained_line_index(
+                    frame_cache,
+                    &metric.crs,
+                    metric.geodesic.a,
+                    metric.geodesic.f,
+                    metric.state.generation,
+                    &placement,
+                )?
+                .substring_retained(range, normalized, &placement)?
+            },
+            crate::geometry::TopologyDomain::Chart(_) => {
+                let admission = GeographicPrepared::try_new(line, frame_cache, metric.frame)?;
+                chart_line_index(line, frame_cache, metric, admission)?
+                    .substring(range, normalized, metric)?
+            },
         },
     })
 }
@@ -566,7 +849,14 @@ mod tests {
             let plan = InterpolatePlan::Count(5);
             linear_reference_counters::reset();
             let metric = ResolvedMetric::from_model(model).unwrap();
-            let many = line_interpolate_points_shape(&metric, &line, &cache, &plan).unwrap();
+            let domain = match &metric {
+                ResolvedMetric::Planar { .. } => crate::geometry::TopologyDomain::Cartesian,
+                ResolvedMetric::Geodesic(metric) => {
+                    crate::geometry::TopologyDomain::Chart(metric.frame)
+                },
+            };
+            let many =
+                line_interpolate_points_shape(&metric, domain, &line, &cache, &plan).unwrap();
             let counts = linear_reference_counters::snapshot();
             assert_eq!(counts.resolved_metrics, 1);
             if matches!(&metric, ResolvedMetric::Geodesic(_)) {

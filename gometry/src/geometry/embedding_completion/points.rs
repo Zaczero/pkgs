@@ -1,13 +1,10 @@
 use std::cmp::Ordering;
 
-#[cfg(test)]
-use crate::error::ResourceError;
-use crate::error::Result;
+use crate::error::{ResourceError, Result};
+use crate::geometry::exact_point::exact_orientation_with_work;
 use crate::geometry::graph::{RayAxis, RayPoints, RayPointsWithWork};
 use crate::geometry::numerics::product::ExactSign;
-use crate::geometry::topology::{
-    ExactChartPoint, vector_cross_with_work, vector_difference_with_work,
-};
+use crate::geometry::topology::ExactChartPoint;
 use crate::geometry::{GeometryErrorKind, XY};
 use crate::work::{Unmetered, Work};
 
@@ -17,40 +14,57 @@ use crate::work::{Unmetered, Work};
 /// relative neighbor offset. A finite-domain `i64` offset is never the original
 /// sheet, and the global reference X is never rounded through `f64`.
 #[cfg_attr(test, derive(Clone))]
-pub(in crate::geometry) struct ExactPoints {
-    pub(in crate::geometry) exact: Vec<ExactChartPoint>,
+pub(in crate::geometry) struct ExactPoints<P = Vec<ExactChartPoint>> {
+    pub(in crate::geometry) exact: P,
     pub(in crate::geometry) rounded: Vec<XY>,
 }
 
 impl ExactPoints {
-    #[cfg(test)]
+    /// Pair exact chart positions with finite nearest binary64 search hints.
+    ///
+    /// Proof-only lifts may first be translated into a bounded chart. Hints
+    /// accelerate contact traversal; the exact positions remain authoritative.
     pub(in crate::geometry) fn from_exact(
         exact: Vec<ExactChartPoint>,
         work: &mut impl Work,
     ) -> Result<Self> {
-        work.charge_into_error(
-            u64::try_from(exact.len()).map_err(|_| ResourceError::SizeOverflow)?,
-        )?;
-        let mut rounded = Vec::with_capacity(exact.len());
-        for point in &exact {
-            work.charge_into_error(1)?;
-            let rounded_point = XY::new(
-                point.x.round_with_work(work)?,
-                point.y.round_with_work(work)?,
-            );
-            if !rounded_point.x.is_finite() || !rounded_point.y.is_finite() {
-                return Err(GeometryErrorKind::Invalid(
-                    "known graph point is outside the finite coordinate domain".into(),
-                )
-                .into());
-            }
-            rounded.push(rounded_point);
-        }
+        let rounded = round_sites(&exact, work)?;
         Ok(Self { exact, rounded })
     }
 }
 
-impl RayPoints for ExactPoints {
+impl<'a> ExactPoints<&'a [ExactChartPoint]> {
+    /// Prepare exact-contact hints without cloning a caller's point bank.
+    pub(in crate::geometry) fn borrow_exact(
+        exact: &'a [ExactChartPoint],
+        work: &mut impl Work,
+    ) -> Result<Self> {
+        let rounded = round_sites(exact, work)?;
+        Ok(Self { exact, rounded })
+    }
+}
+
+fn round_sites(exact: &[ExactChartPoint], work: &mut impl Work) -> Result<Vec<XY>> {
+    work.charge_into_error(u64::try_from(exact.len()).map_err(|_| ResourceError::SizeOverflow)?)?;
+    let mut rounded = Vec::with_capacity(exact.len());
+    for point in exact {
+        work.charge_into_error(1)?;
+        let rounded_point = XY::new(
+            point.x.round_with_work(work)?,
+            point.y.round_with_work(work)?,
+        );
+        if !rounded_point.x.is_finite() || !rounded_point.y.is_finite() {
+            return Err(GeometryErrorKind::Invalid(
+                "known graph point is outside the finite coordinate domain".into(),
+            )
+            .into());
+        }
+        rounded.push(rounded_point);
+    }
+    Ok(rounded)
+}
+
+impl<P: AsRef<[ExactChartPoint]>> RayPoints for ExactPoints<P> {
     fn rounded(&self, index: u32) -> XY {
         self.rounded
             .get(index as usize)
@@ -67,7 +81,7 @@ impl RayPoints for ExactPoints {
     }
 }
 
-impl RayPointsWithWork for ExactPoints {
+impl<P: AsRef<[ExactChartPoint]>> RayPointsWithWork for ExactPoints<P> {
     fn compare_axis_with_work<W: Work>(
         &self,
         left: u32,
@@ -75,14 +89,29 @@ impl RayPointsWithWork for ExactPoints {
         axis: RayAxis,
         work: &mut W,
     ) -> Result<Ordering> {
-        let left = self
-            .exact
-            .get(left as usize)
-            .ok_or_else(|| GeometryErrorKind::Invalid("known graph point ID is unknown".into()))?;
-        let right = self
-            .exact
-            .get(right as usize)
-            .ok_or_else(|| GeometryErrorKind::Invalid("known graph point ID is unknown".into()))?;
+        if left == right {
+            return Ok(Ordering::Equal);
+        }
+        if let (Some(&l), Some(&r)) = (
+            self.rounded.get(left as usize),
+            self.rounded.get(right as usize),
+        ) {
+            let (lv, rv) = (axis.of(l), axis.of(r));
+            if lv < rv {
+                return Ok(Ordering::Less);
+            }
+            if lv > rv {
+                return Ok(Ordering::Greater);
+            }
+        }
+        let left =
+            self.exact.as_ref().get(left as usize).ok_or_else(|| {
+                GeometryErrorKind::Invalid("known graph point ID is unknown".into())
+            })?;
+        let right =
+            self.exact.as_ref().get(right as usize).ok_or_else(|| {
+                GeometryErrorKind::Invalid("known graph point ID is unknown".into())
+            })?;
         match axis {
             RayAxis::X => left.x.try_cmp_with_work(&right.x, work),
             RayAxis::Y => left.y.try_cmp_with_work(&right.y, work),
@@ -96,20 +125,18 @@ impl RayPointsWithWork for ExactPoints {
         c: u32,
         work: &mut W,
     ) -> Result<ExactSign> {
-        let a = self
-            .exact
-            .get(a as usize)
-            .ok_or_else(|| GeometryErrorKind::Invalid("known graph point ID is unknown".into()))?;
-        let b = self
-            .exact
-            .get(b as usize)
-            .ok_or_else(|| GeometryErrorKind::Invalid("known graph point ID is unknown".into()))?;
-        let c = self
-            .exact
-            .get(c as usize)
-            .ok_or_else(|| GeometryErrorKind::Invalid("known graph point ID is unknown".into()))?;
-        let direction = vector_difference_with_work(a, b, work)?;
-        let offset = vector_difference_with_work(a, c, work)?;
-        vector_cross_with_work(&direction, &offset, work).map(|cross| cross.sign())
+        let a =
+            self.exact.as_ref().get(a as usize).ok_or_else(|| {
+                GeometryErrorKind::Invalid("known graph point ID is unknown".into())
+            })?;
+        let b =
+            self.exact.as_ref().get(b as usize).ok_or_else(|| {
+                GeometryErrorKind::Invalid("known graph point ID is unknown".into())
+            })?;
+        let c =
+            self.exact.as_ref().get(c as usize).ok_or_else(|| {
+                GeometryErrorKind::Invalid("known graph point ID is unknown".into())
+            })?;
+        exact_orientation_with_work(a, b, c, work)
     }
 }

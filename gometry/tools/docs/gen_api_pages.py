@@ -28,6 +28,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from api_structure import (
+    CURVE_LEAVES,
     GEOMETRY_LEAVES,
     PAGES,
     Page,
@@ -92,7 +93,7 @@ _OWN_CLASS_OPTIONS = (
 def _options(name: str) -> str:
     if not inspect.isclass(getattr(gm, name)):
         return _FUNCTION_OPTIONS
-    if name in GEOMETRY_LEAVES:
+    if name in GEOMETRY_LEAVES or name in CURVE_LEAVES:
         return _OWN_CLASS_OPTIONS
     return _CLASS_OPTIONS
 

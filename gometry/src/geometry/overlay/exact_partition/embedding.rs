@@ -1,100 +1,44 @@
-//! Certified binary64 coordinates for exact-partition output.
+//! Native planar coordinate access and conservative Chebyshev proximity.
 //!
-//! One node-coordinate table is checked for live-node identity, prescribed
-//! chord incidence, cyclic order, and optional global-face correspondence.
-//! Emissions carry the topology labels that those checks need; selection stays
-//! in the exact partition.
-//!
-//! Every emitted item, including an isolated point as `[n, n]`, is checked
-//! for identity and pairwise incidence. Pure linework has no areal faces and
-//! skips fan and global-face checks. A face-bearing emission checks fan order
-//! at each node incident to an areal chord, including every emitted chord at
-//! that node. Fans with at most two departures have a unique cyclic order and
-//! satisfy F vacuously. Global-face correspondence covers every component and
-//! isolated point in the emission.
-//!
-//! This replaces snap-rounding, which changes already-certified nearest outputs;
-//! collapsing sub-ULP features, which can erase holes and shells; and an
-//! all-eight-neighbours prototype, which handled only two-node conflict classes.
+//! Constructive output binds one encoded drawing before selection. Source-node
+//! representatives index its published coordinates. Nearest-only emission
+//! certificates remain test references for the separate source-incidence rule.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::cmp::Ordering;
-use std::mem;
-use std::ops::ControlFlow;
+#[cfg(test)]
+use std::{cmp::Ordering, mem, ops::ControlFlow};
 
+#[cfg(test)]
 use super::rays::EmittedPoints;
 use super::{ExactPartition, NodeId};
+#[cfg(test)]
 use crate::collections::try_hash_map_with_capacity;
+#[cfg(test)]
 use crate::error::ResourceError;
-use crate::geographic::{GeographicFrame, Latitude, SeamIdentity};
-use crate::geometry::arrangement::compare_departures;
-use crate::geometry::embedding_search::account::SearchAccount;
-use crate::geometry::embedding_search::proximity::{
-    ProximityChord, ProximityClasses, build_proximity_classes as build_search_proximity_classes,
-    exact_chord_radius, possible_swept_bounds, proximity_limit,
-};
-use crate::geometry::embedding_search::search::Search;
-use crate::geometry::embedding_search::{ClassAssignment, GlobalCheck, Problem, SearchAssignment};
-use crate::geometry::graph::{RayAxis as Axis, visit_component_faces};
+use crate::geographic::GeographicFrame;
+#[cfg(test)]
+use crate::geometry::Result;
+#[cfg(test)]
+use crate::geometry::arrangement::{IndexedTopology, compare_departures};
+#[cfg(test)]
+use crate::geometry::embedding_search::proximity::proximity_limit;
+#[cfg(test)]
+use crate::geometry::graph::visit_component_faces;
 #[cfg(test)]
 use crate::geometry::graph::{prefix_contact_offsets, shoot_left};
+#[cfg(test)]
 use crate::geometry::overlay::exact_partition::emission::emitted_pair_preserves_incidence;
-use crate::geometry::tessellation::exact::ExactDyadic;
+#[cfg(test)]
 use crate::geometry::{
-    Bounds, Contact, GeometryErrorKind, PointKey, Result, Segment, XY, for_each_candidate_pair,
-    for_each_overlapping_bounds_cross_pair, segment_contact_exact, single_chain,
+    Bounds, ExpansionBudget, GeometryErrorKind, PointKey, for_each_candidate_pair, single_chain,
 };
-use crate::work::Work;
+use crate::geometry::{Contact, Segment, XY, segment_contact_exact};
 
 /// The coordinate domain of a partition's output embedding.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::geometry) enum EmbeddingDomain {
     Plane,
-    Rectangle(Bounds),
     Geographic(GeographicFrame),
-}
-
-impl EmbeddingDomain {
-    pub(in crate::geometry) fn admits(self, nearest: XY, candidate: XY) -> bool {
-        if !candidate.x.is_finite() || !candidate.y.is_finite() {
-            return false;
-        }
-        match self {
-            Self::Plane => true,
-            Self::Rectangle(bounds) => bounds.contains_point(candidate),
-            Self::Geographic(frame) => {
-                let longitude_axis = frame.longitude();
-                let half_period = longitude_axis.half_period();
-                if candidate.x < -half_period || candidate.x > half_period {
-                    return false;
-                }
-                let Ok(latitude) = Latitude::try_new(frame, candidate.y) else {
-                    return false;
-                };
-                let Ok(longitude) = longitude_axis.canonicalize(candidate.x) else {
-                    return false;
-                };
-                if longitude.identity(longitude_axis) == SeamIdentity::Seam {
-                    let Ok(nearest_longitude) = longitude_axis.canonicalize(nearest.x) else {
-                        return false;
-                    };
-                    if nearest_longitude.identity(longitude_axis) != SeamIdentity::Seam {
-                        return false;
-                    }
-                }
-                if latitude.identity(frame) == SeamIdentity::Pole {
-                    let Ok(nearest_latitude) = Latitude::try_new(frame, nearest.y) else {
-                        return false;
-                    };
-                    if nearest_latitude.identity(frame) != SeamIdentity::Pole {
-                        return false;
-                    }
-                }
-                true
-            },
-        }
-    }
 }
 
 #[expect(
@@ -187,22 +131,38 @@ pub(in crate::geometry) fn segments_within_chebyshev(
 }
 
 /// The coordinates used to check an emission. Nearest borrows the immutable
-/// arena table; an accepted search assignment owns a patched copy.
+/// arena table; retained routes use its nearest site images.
 #[derive(Debug)]
 pub(super) struct Embedding<'p> {
     table: Cow<'p, [XY]>,
+    pub(super) retained: Option<Box<super::retained::RetainedDrawing>>,
 }
 
 impl<'p> Embedding<'p> {
-    pub(super) fn nearest(partition: &'p ExactPartition<'_>) -> Self {
+    /// Bind the source-node image table to its one encoded working drawing.
+    pub(super) fn from_retained(
+        partition: &'p ExactPartition<'_>,
+        drawing: super::retained::RetainedDrawing,
+    ) -> Self {
         Self {
             table: Cow::Borrowed(&partition.points.rounded),
+            retained: Some(Box::new(drawing)),
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn nearest(partition: &'p ExactPartition<'_>) -> Self {
+        Self {
+            table: Cow::Borrowed(&partition.points.rounded),
+            retained: None,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) const fn from_owned(table: Vec<XY>) -> Self {
         Self {
             table: Cow::Owned(table),
+            retained: None,
         }
     }
 
@@ -212,6 +172,7 @@ impl<'p> Embedding<'p> {
         self.table.as_ref()
     }
 
+    #[cfg(test)]
     pub(super) fn xy(&self, node: NodeId) -> XY {
         Self::xy_at(self.coordinates(), node)
     }
@@ -224,10 +185,30 @@ impl<'p> Embedding<'p> {
         coordinates[node.0 as usize]
     }
 
+    /// Resolve endpoints belonging to this embedding into their segment.
     pub(super) const fn segment_at(coordinates: &[XY], [start, end]: [NodeId; 2]) -> Segment {
         Segment {
             start: Self::xy_at(coordinates, start),
             end: Self::xy_at(coordinates, end),
+        }
+    }
+
+    /// Materialize one selection in this drawing's actual working incidence.
+    #[cfg(test)]
+    pub(super) fn node_parts(
+        &self,
+        partition: &ExactPartition<'_>,
+        plan: &super::emission::BoundaryPlan,
+        topology: &IndexedTopology,
+        edges: &[u32],
+        emission: &Emission,
+    ) -> Result<super::emission::NodeParts> {
+        if let Some(retained) = &self.retained {
+            retained
+                .output(partition, plan, topology, edges, emission)?
+                .parts()
+        } else {
+            plan.build_node_parts(partition, topology, emission)
         }
     }
 }
@@ -237,13 +218,18 @@ impl<'p> Embedding<'p> {
 /// labels for every chord and point.
 pub(super) struct Emission {
     pub(super) items: Vec<[NodeId; 2]>,
+    #[cfg(test)]
     pub(super) chords: usize,
+    #[cfg(test)]
     pub(super) areal_chords: usize,
+    #[cfg(test)]
     pub(super) fan_spans: Vec<[u32; 2]>,
+    #[cfg(test)]
     pub(super) faces: Option<Vec<[u32; 2]>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(super) enum Witness {
     Collision(NodeId, NodeId),
     Contact {
@@ -260,6 +246,7 @@ pub(super) enum Witness {
     },
 }
 
+#[cfg(test)]
 impl Witness {
     fn into_error(self) -> crate::error::Error {
         match self {
@@ -279,15 +266,18 @@ impl Witness {
     }
 }
 
+#[cfg(test)]
 pub(super) trait Sink {
     fn report(&mut self, witness: Witness) -> ControlFlow<()>;
 }
 
 #[derive(Default)]
+#[cfg(test)]
 pub(super) struct FirstFailure {
     witness: Option<Witness>,
 }
 
+#[cfg(test)]
 impl FirstFailure {
     const fn witness(&self) -> Witness {
         self.witness
@@ -300,6 +290,7 @@ impl FirstFailure {
     }
 }
 
+#[cfg(test)]
 impl Sink for FirstFailure {
     fn report(&mut self, witness: Witness) -> ControlFlow<()> {
         debug_assert!(self.witness.is_none());
@@ -308,176 +299,7 @@ impl Sink for FirstFailure {
     }
 }
 
-struct Collect<'p, 'source, 'e, 'emission> {
-    partition: &'p ExactPartition<'source>,
-    emissions: &'e [&'emission Emission],
-    movable_cache: Vec<Option<bool>>,
-    seed_seen: Vec<bool>,
-    seeds: Vec<NodeId>,
-    has_unmovable_witness: bool,
-    error: Option<crate::error::Error>,
-}
-
-impl<'p, 'source, 'e, 'emission> Collect<'p, 'source, 'e, 'emission> {
-    fn new(partition: &'p ExactPartition<'source>, emissions: &'e [&'emission Emission]) -> Self {
-        let node_count = partition.node_count();
-        Self {
-            partition,
-            emissions,
-            movable_cache: vec![None; node_count],
-            seed_seen: vec![false; node_count],
-            seeds: Vec::new(),
-            has_unmovable_witness: false,
-            error: None,
-        }
-    }
-
-    fn into_seed_state(self) -> Result<(Vec<NodeId>, Vec<Option<bool>>, bool)> {
-        let Self {
-            movable_cache,
-            seeds,
-            has_unmovable_witness,
-            error,
-            ..
-        } = self;
-        error.map_or(Ok((seeds, movable_cache, has_unmovable_witness)), Err)
-    }
-}
-
-impl Sink for Collect<'_, '_, '_, '_> {
-    fn report(&mut self, witness: Witness) -> ControlFlow<()> {
-        if self.error.is_some() {
-            return ControlFlow::Break(());
-        }
-        let mut has_movable_node = false;
-        match for_each_witness_node(witness, self.emissions, |node| {
-            if movable_node(self.partition, node, &mut self.movable_cache)? {
-                has_movable_node = true;
-                let seen = self
-                    .seed_seen
-                    .get_mut(node.0 as usize)
-                    .expect("witness node belongs to the partition");
-                if !mem::replace(seen, true) {
-                    self.seeds.push(node);
-                }
-            }
-            Ok(())
-        }) {
-            Ok(()) => {
-                if !has_movable_node {
-                    self.has_unmovable_witness = true;
-                }
-                ControlFlow::Continue(())
-            },
-            Err(error) => {
-                self.error = Some(error);
-                ControlFlow::Break(())
-            },
-        }
-    }
-}
-
-fn visit_item_nodes(
-    emissions: &[&Emission],
-    emission: usize,
-    item: usize,
-    visit: &mut impl FnMut(NodeId) -> Result<()>,
-) -> Result<()> {
-    let [start, end] = emissions
-        .get(emission)
-        .expect("witness emission comes from certify")
-        .items
-        .get(item)
-        .copied()
-        .expect("witness item comes from certify");
-    visit(start)?;
-    visit(end)
-}
-
-fn for_each_witness_node(
-    witness: Witness,
-    emissions: &[&Emission],
-    mut visit: impl FnMut(NodeId) -> Result<()>,
-) -> Result<()> {
-    match witness {
-        Witness::Collision(first, second) => {
-            visit(first)?;
-            visit(second)?;
-        },
-        Witness::Contact {
-            left_emission,
-            left,
-            right_emission,
-            right,
-        } => {
-            visit_item_nodes(emissions, left_emission, left, &mut visit)?;
-            visit_item_nodes(emissions, right_emission, right, &mut visit)?;
-        },
-        Witness::Fan(node) => {
-            visit(node)?;
-            for emission in emissions {
-                for &[start, end] in emission
-                    .items
-                    .get(..emission.chords)
-                    .expect("areal chord prefix is within its emission")
-                {
-                    if start == node {
-                        visit(end)?;
-                    } else if end == node {
-                        visit(start)?;
-                    }
-                }
-            }
-        },
-        Witness::Face {
-            emission,
-            root,
-            hit,
-        } => {
-            visit(root)?;
-            let output = emissions
-                .get(emission)
-                .expect("witness emission comes from certify");
-            for &[start, end] in &output.items {
-                if start == root || end == root {
-                    visit(start)?;
-                    visit(end)?;
-                }
-            }
-            if let Some(hit) = hit {
-                visit_item_nodes(emissions, emission, hit, &mut visit)?;
-            }
-        },
-    }
-    Ok(())
-}
-
-fn movable_node(
-    partition: &ExactPartition<'_>,
-    node: NodeId,
-    cache: &mut [Option<bool>],
-) -> Result<bool> {
-    if let Some(movable) = cache.get(node.0 as usize).copied().flatten() {
-        return Ok(movable);
-    }
-    let movable = exact_movable_node(partition, node)?;
-    *cache
-        .get_mut(node.0 as usize)
-        .expect("node ID belongs to the partition") = Some(movable);
-    Ok(movable)
-}
-
-fn exact_movable_node(partition: &ExactPartition<'_>, node: NodeId) -> Result<bool> {
-    if partition.is_stored(node) {
-        return Ok(false);
-    }
-    let nearest = partition.nearest_xy(node);
-    Ok(
-        partition.compare_axis_to(node, Axis::X, nearest.x)? != Ordering::Equal
-            || partition.compare_axis_to(node, Axis::Y, nearest.y)? != Ordering::Equal,
-    )
-}
-
+#[cfg(test)]
 fn unique_emission_items(emissions: &[&Emission]) -> Result<Vec<(usize, usize)>> {
     let capacity = emissions.iter().try_fold(0_usize, |count, emission| {
         count
@@ -502,470 +324,12 @@ fn unique_emission_items(emissions: &[&Emission]) -> Result<Vec<(usize, usize)>>
     Ok(items)
 }
 
-fn squared_displacement_with_work(
-    partition: &ExactPartition<'_>,
-    node: NodeId,
-    candidate: XY,
-    work: &mut impl Work,
-) -> Result<ExactDyadic> {
-    let point = partition.exact(node)?;
-    let [x, y, weight] = point.as_ref();
-    let x = ExactDyadic::from_f64(candidate.x)
-        .try_product_with_work(weight, work)?
-        .try_subtract_ref_with_work(x, work)?;
-    let y = ExactDyadic::from_f64(candidate.y)
-        .try_product_with_work(weight, work)?
-        .try_subtract_ref_with_work(y, work)?;
-    let xx = x.try_product_with_work(&x, work)?;
-    let yy = y.try_product_with_work(&y, work)?;
-    ExactDyadic::try_add_refs_with_work(&xx, &yy, work)
-}
-
-#[derive(Clone, Copy)]
-struct PlanarChord {
-    nodes: [NodeId; 2],
-    nearest: Segment,
-    sweep_bounds: Bounds,
-}
-
-#[derive(Clone)]
-pub(super) struct PlanarClassState {
-    pairs_by_rank: Vec<Vec<usize>>,
-    fans_by_rank: Vec<Vec<usize>>,
-}
-
-struct PlanarProximity {
-    pairs: Vec<(usize, usize)>,
-    class_states: Vec<PlanarClassState>,
-}
-
-pub(super) struct PlanarProblem<'p, 's, 'e> {
-    partition: &'p ExactPartition<'s>,
-    emissions: Vec<&'e Emission>,
-    chords: Vec<PlanarChord>,
-    item_chords: Vec<Vec<usize>>,
-    live_nodes: Vec<NodeId>,
-    classes: Vec<Vec<NodeId>>,
-    node_location: Vec<Option<(usize, usize)>>,
-    fan_rows: Vec<FanRow>,
-    proximity: RefCell<Option<PlanarProximity>>,
-    radius_cache: RefCell<Vec<Option<f64>>>,
-    movable_cache: RefCell<Vec<Option<bool>>>,
-    initial_evaluations: u64,
-}
-
-fn proximity_chord(partition: &ExactPartition<'_>, chord: &PlanarChord) -> ProximityChord {
-    ProximityChord {
-        nodes: chord.nodes.map(|node| node.0),
-        nearest: chord.nearest,
-        can_move: chord.nodes.map(|node| !partition.is_stored(node)),
-    }
-}
-
-fn exact_planar_chord_radius(
-    partition: &ExactPartition<'_>,
-    chord_index: usize,
-    chord: &PlanarChord,
-    radius_cache: &mut [Option<f64>],
-    movable_cache: &mut [Option<bool>],
-) -> Result<f64> {
-    exact_chord_radius(
-        proximity_chord(partition, chord),
-        radius_cache,
-        chord_index,
-        movable_cache,
-        &mut |node| exact_movable_node(partition, NodeId(node)),
-    )
-}
-
-impl<'p, 's, 'e> PlanarProblem<'p, 's, 'e> {
-    pub(super) fn new(
-        partition: &'p ExactPartition<'s>,
-        emissions: &[&'e Emission],
-        seeds: &[NodeId],
-        movable_cache: Vec<Option<bool>>,
-    ) -> Result<Self> {
-        Self::new_with_proximity(
-            partition,
-            emissions,
-            seeds,
-            movable_cache,
-            |search_chords, incident_chords, seed_nodes, movable_cache| {
-                build_search_proximity_classes(
-                    partition.node_count(),
-                    search_chords,
-                    incident_chords,
-                    seed_nodes,
-                    movable_cache,
-                    |node| exact_movable_node(partition, NodeId(node)),
-                    |left, right| partition.compare_nodes(NodeId(left), NodeId(right)),
-                    segments_within_chebyshev,
-                )
-            },
-        )
-    }
-
-    fn new_with_proximity(
-        partition: &'p ExactPartition<'s>,
-        emissions: &[&'e Emission],
-        seeds: &[NodeId],
-        mut movable_cache: Vec<Option<bool>>,
-        build_proximity: impl FnOnce(
-            &[ProximityChord],
-            &[Vec<usize>],
-            &[u32],
-            &mut [Option<bool>],
-        ) -> Result<ProximityClasses>,
-    ) -> Result<Self> {
-        let item_refs = unique_emission_items(emissions)?;
-        let mut item_chords: Vec<Vec<usize>> = emissions
-            .iter()
-            .map(|emission| vec![usize::MAX; emission.items.len()])
-            .collect();
-        let mut live_nodes = Vec::new();
-        let mut live = vec![false; partition.node_count()];
-        let mut chords = Vec::with_capacity(item_refs.len());
-        let mut chord_by_nodes =
-            crate::collections::try_hash_map_with_capacity::<[u32; 2], usize>(item_refs.len())?;
-        for (emission_index, item_index) in item_refs {
-            let emission = emissions
-                .get(emission_index)
-                .expect("emission item reference belongs to its slice");
-            let [start, end] = *emission
-                .items
-                .get(item_index)
-                .expect("emission item reference belongs to its plan");
-            for node in [start, end] {
-                let was_live = live
-                    .get_mut(node.0 as usize)
-                    .expect("emitted node belongs to the partition");
-                if !mem::replace(was_live, true) {
-                    live_nodes.push(node);
-                }
-            }
-            let nodes = [start, end];
-            let nearest = Embedding::segment_at(Embedding::nearest(partition).coordinates(), nodes);
-            let can_move = nodes.map(|node| !partition.is_stored(node));
-            let sweep_bounds = possible_swept_bounds(ProximityChord {
-                nodes: nodes.map(|node| node.0),
-                nearest,
-                can_move,
-            });
-            let chord_index = chords.len();
-            chords.push(PlanarChord {
-                nodes,
-                nearest,
-                sweep_bounds,
-            });
-            *item_chords
-                .get_mut(emission_index)
-                .and_then(|items| items.get_mut(item_index))
-                .expect("item-to-chord table aligns with emitted items") = chord_index;
-            chord_by_nodes
-                .entry([start.0.min(end.0), start.0.max(end.0)])
-                .or_insert(chord_index);
-        }
-        drop(live);
-        for (emission_index, emission) in emissions.iter().enumerate() {
-            for (item_index, nodes) in emission.items.iter().enumerate() {
-                let mapping = item_chords
-                    .get_mut(emission_index)
-                    .and_then(|items| items.get_mut(item_index))
-                    .expect("item-to-chord table aligns with emitted items");
-                if *mapping == usize::MAX {
-                    let [start, end] = *nodes;
-                    *mapping = *chord_by_nodes
-                        .get(&[start.0.min(end.0), start.0.max(end.0)])
-                        .expect("deduplicated item has a canonical emitted chord");
-                }
-            }
-        }
-        drop(chord_by_nodes);
-        live_nodes.sort_unstable_by_key(|node| node.0);
-        if movable_cache.len() < partition.node_count() {
-            movable_cache.resize(partition.node_count(), None);
-        }
-        let mut incident_chords = Vec::new();
-        incident_chords.resize_with(partition.node_count(), Vec::new);
-        for (chord_index, chord) in chords.iter().enumerate() {
-            let [start, end] = chord.nodes;
-            incident_chords
-                .get_mut(start.0 as usize)
-                .expect("emitted node belongs to the partition")
-                .push(chord_index);
-            if end != start {
-                incident_chords
-                    .get_mut(end.0 as usize)
-                    .expect("emitted node belongs to the partition")
-                    .push(chord_index);
-            }
-        }
-        let search_chords: Vec<_> = chords
-            .iter()
-            .map(|chord| proximity_chord(partition, chord))
-            .collect();
-        let seed_nodes: Vec<_> = seeds.iter().map(|node| node.0).collect();
-        let proximity = build_proximity(
-            &search_chords,
-            &incident_chords,
-            &seed_nodes,
-            &mut movable_cache,
-        )?;
-        drop((search_chords, incident_chords, seed_nodes));
-        let classes = proximity
-            .classes
-            .into_iter()
-            .map(|class| class.into_iter().map(NodeId).collect())
-            .collect();
-        let node_location = proximity.node_location;
-        let emissions = emissions.to_vec();
-        let fan_rows = collect_fan_rows(partition, &emissions);
-        Ok(Self {
-            partition,
-            emissions,
-            chords,
-            item_chords,
-            live_nodes,
-            classes,
-            node_location,
-            fan_rows,
-            proximity: RefCell::new(None),
-            radius_cache: RefCell::new(proximity.radii),
-            movable_cache: RefCell::new(movable_cache),
-            initial_evaluations: proximity.initial_evaluations,
-        })
-    }
-
-    fn check_local_pairs(
-        &self,
-        class_state: &PlanarClassState,
-        class: usize,
-        rank: usize,
-        assigned: &[Option<XY>],
-        account: &mut impl SearchAccount,
-    ) -> Result<bool> {
-        let proximity = self.proximity.borrow();
-        let proximity_pairs = &proximity
-            .as_ref()
-            .expect("proximity state was prepared before class search")
-            .pairs;
-        for &pair_index in class_state
-            .pairs_by_rank
-            .get(rank)
-            .expect("rank belongs to its class")
-        {
-            account.charge_evaluations(1)?;
-            let &(left, right) = proximity_pairs
-                .get(pair_index)
-                .expect("class pair index belongs to the problem");
-            let left_chord = *self
-                .chords
-                .get(left)
-                .expect("proximity pair names a chord in this problem");
-            let right_chord = *self
-                .chords
-                .get(right)
-                .expect("proximity pair names a chord in this problem");
-            let [left_start, left_end] = left_chord.nodes;
-            let [right_start, right_end] = right_chord.nodes;
-            if !emitted_pair_preserves_incidence(
-                [
-                    (left_start, self.local_xy(left_start, class, assigned)),
-                    (left_end, self.local_xy(left_end, class, assigned)),
-                ],
-                [
-                    (right_start, self.local_xy(right_start, class, assigned)),
-                    (right_end, self.local_xy(right_end, class, assigned)),
-                ],
-            ) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn check_local_fans(
-        &self,
-        class_state: &PlanarClassState,
-        class: usize,
-        rank: usize,
-        assigned: &[Option<XY>],
-        account: &mut impl SearchAccount,
-    ) -> Result<bool> {
-        // Prune local fan inversions before G composes the candidate face table.
-        for &row_index in class_state
-            .fans_by_rank
-            .get(rank)
-            .expect("rank belongs to its class")
-        {
-            account.charge_evaluations(1)?;
-            let row = self
-                .fan_rows
-                .get(row_index)
-                .expect("class fan index belongs to the problem");
-            let emission = self
-                .emissions
-                .get(row.emission)
-                .expect("fan row belongs to an emission");
-            let items = emission
-                .items
-                .get(..emission.chords)
-                .expect("emission chord prefix is within its items");
-            if !fan_ok(row.origin, items, &row.departures, |node| {
-                self.local_xy(node, class, assigned)
-            }) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    pub(super) fn check_local_without_fans<A: SearchAccount>(
-        &self,
-        class_state: &PlanarClassState,
-        class: usize,
-        _variables: &[NodeId],
-        rank: usize,
-        assigned: &[Option<XY>],
-        account: &mut A,
-    ) -> Result<bool> {
-        self.check_local_pairs(class_state, class, rank, assigned, account)
-    }
-
-    fn chord_has_member(&self, chord: &PlanarChord) -> bool {
-        chord.nodes.into_iter().any(|node| {
-            self.node_location
-                .get(node.0 as usize)
-                .copied()
-                .flatten()
-                .is_some()
-        })
-    }
-
-    fn prepare_proximity<A: SearchAccount>(&self, account: &mut A) -> Result<()> {
-        if self.proximity.borrow().is_some() {
-            return Ok(());
-        }
-        account.charge_evaluations(
-            u64::try_from(self.chords.len().div_ceil(16))
-                .map_err(|_| ResourceError::SizeOverflow)?,
-        )?;
-        let mut left_indices = Vec::new();
-        let mut left_bounds = Vec::new();
-        let all_bounds: Vec<_> = self.chords.iter().map(|chord| chord.sweep_bounds).collect();
-        for (index, chord) in self.chords.iter().enumerate() {
-            if self.chord_has_member(chord) {
-                left_indices.push(index);
-                left_bounds.push(chord.sweep_bounds);
-            }
-        }
-        let mut proximity_pairs = Vec::new();
-        let mut radius_cache = self.radius_cache.borrow_mut();
-        let mut movable_cache = self.movable_cache.borrow_mut();
-        let mut callback_error = None;
-        let flow =
-            for_each_overlapping_bounds_cross_pair(&left_bounds, &all_bounds, |left, right| {
-                let left_index = *left_indices
-                    .get(left)
-                    .expect("cross-pair left index belongs to the retained chord rows");
-                if left_index == right {
-                    return ControlFlow::Continue(());
-                }
-                let left_chord = self
-                    .chords
-                    .get(left_index)
-                    .expect("cross-pair left index belongs to the planar chord table");
-                let right_chord = self
-                    .chords
-                    .get(right)
-                    .expect("cross-pair right index belongs to the planar chord table");
-                let left_radius = match exact_planar_chord_radius(
-                    self.partition,
-                    left_index,
-                    left_chord,
-                    &mut radius_cache,
-                    &mut movable_cache,
-                ) {
-                    Ok(radius) => radius,
-                    Err(error) => {
-                        callback_error = Some(error);
-                        return ControlFlow::Break(());
-                    },
-                };
-                let right_radius = match exact_planar_chord_radius(
-                    self.partition,
-                    right,
-                    right_chord,
-                    &mut radius_cache,
-                    &mut movable_cache,
-                ) {
-                    Ok(radius) => radius,
-                    Err(error) => {
-                        callback_error = Some(error);
-                        return ControlFlow::Break(());
-                    },
-                };
-                if segments_within_chebyshev(
-                    left_chord.nearest,
-                    right_chord.nearest,
-                    proximity_limit(left_radius, right_radius),
-                ) {
-                    proximity_pairs.push((left_index.min(right), left_index.max(right)));
-                }
-                ControlFlow::Continue(())
-            })?;
-        if let Some(error) = callback_error {
-            return Err(error);
-        }
-        debug_assert!(flow.is_continue());
-        proximity_pairs.sort_unstable();
-        proximity_pairs.dedup();
-        let class_states = build_class_states(
-            &self.classes,
-            &self.node_location,
-            &self.chords,
-            &proximity_pairs,
-            &self.emissions,
-            &self.fan_rows,
-        );
-        *self.proximity.borrow_mut() = Some(PlanarProximity {
-            pairs: proximity_pairs,
-            class_states,
-        });
-        Ok(())
-    }
-
-    fn local_xy(&self, node: NodeId, class: usize, assigned: &[Option<XY>]) -> XY {
-        match self.node_location.get(node.0 as usize).copied().flatten() {
-            Some((owner, rank)) if owner == class => assigned
-                .get(rank)
-                .copied()
-                .flatten()
-                .expect("ready local predicates have every class endpoint assigned"),
-            _ => self.partition.nearest_xy(node),
-        }
-    }
-
-    fn mark_blame_for_chord(&self, chord_index: usize, blamed: &mut [bool]) {
-        let chord = self
-            .chords
-            .get(chord_index)
-            .expect("face witness names a chord in this problem");
-        for node in chord.nodes {
-            if let Some((class, _)) = self.node_location.get(node.0 as usize).copied().flatten() {
-                *blamed
-                    .get_mut(class)
-                    .expect("class ID belongs to the problem") = true;
-            }
-        }
-    }
-}
-
+#[cfg(test)]
 struct Injectivity {
     owners: crate::collections::HashMap<PointKey, NodeId>,
 }
 
+#[cfg(test)]
 impl Injectivity {
     fn new(capacity: usize) -> Result<Self> {
         Ok(Self {
@@ -982,10 +346,7 @@ impl Injectivity {
 }
 
 /// Certify one shared coordinate table against every emission.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "emission item, segment, span, face, and node IDs are built from the same partition and aligned emission"
-)]
+#[cfg(test)]
 pub(super) fn certify<S: Sink>(
     partition: &ExactPartition<'_>,
     embedding: &Embedding<'_>,
@@ -1112,6 +473,7 @@ pub(super) fn certify<S: Sink>(
     Ok(ControlFlow::Continue(()))
 }
 
+#[cfg(test)]
 pub(super) fn rounding_moves(partition: &ExactPartition<'_>, items: &[[NodeId; 2]]) -> bool {
     let moved = items
         .iter()
@@ -1126,34 +488,17 @@ pub(super) fn rounding_moves(partition: &ExactPartition<'_>, items: &[[NodeId; 2
     moved
 }
 
+#[cfg(test)]
 impl ExactPartition<'_> {
-    /// Return one nearest-coordinate table only after every emission passes its
-    /// complete certificate.
+    /// Keep a passing nearest drawing; otherwise route shared original atoms
+    /// on the same encoded sites before publishing any output.
     pub(super) fn embed<'p>(
         &'p self,
         emissions: &[&Emission],
         operation: &'static str,
+        budget: &mut ExpansionBudget,
     ) -> Result<Embedding<'p>> {
-        self.embed_with_search(emissions, |seeds, movable_cache| {
-            let problem = PlanarProblem::new(self, emissions, seeds, movable_cache)?;
-            let constructed = problem.classes.iter().try_fold(0_usize, |count, class| {
-                count
-                    .checked_add(class.len())
-                    .ok_or(ResourceError::SizeOverflow)
-            })?;
-            Search::new(problem, operation, constructed)?.run()
-        })
-    }
-
-    fn embed_with_search<'p, F>(
-        &'p self,
-        emissions: &[&Emission],
-        solve: F,
-    ) -> Result<Embedding<'p>>
-    where
-        F: FnOnce(&[NodeId], Vec<Option<bool>>) -> Result<SearchAssignment<NodeId, XY, ()>>,
-    {
-        let embedding = Embedding::nearest(self);
+        let mut embedding = Embedding::nearest(self);
         let mut needs_certificate = false;
         for emission in emissions {
             needs_certificate |= rounding_moves(self, &emission.items);
@@ -1181,39 +526,22 @@ impl ExactPartition<'_> {
             )?
             .is_break()
             {
-                let first_witness = first_failure.witness();
-                let mut collect = Collect::new(self, emissions);
-                let _collection_flow =
-                    certify(self, &embedding, emissions, &segment_views, &mut collect)?;
-                let (mut seeds, movable_cache, has_unmovable_witness) =
-                    collect.into_seed_state()?;
                 drop(segment_views);
                 drop(segments);
-                if has_unmovable_witness {
-                    return Err(first_witness.into_error());
-                }
-                seeds.sort_unstable_by_key(|node| node.0);
-                if seeds.is_empty() {
-                    return Err(first_witness.into_error());
-                }
-                let assignment = solve(&seeds, movable_cache)?;
-                let mut coordinates = embedding.coordinates().to_vec();
-                for class in assignment.classes {
-                    for (node, candidate) in class.variables.into_iter().zip(class.values) {
-                        *coordinates
-                            .get_mut(node.0 as usize)
-                            .expect("search assignment belongs to the partition") = candidate;
-                    }
-                }
-                return Ok(Embedding::from_owned(coordinates));
+                embedding.retained = Some(Box::new(super::retained::RetainedDrawing::build(
+                    self, operation, budget,
+                )?));
             }
         }
         Ok(embedding)
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "each selected span ID comes from this ExactPartition's span domain"
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::indexing_slicing,
+            reason = "each selected span ID comes from this ExactPartition's span domain"
+        )
     )]
     pub(super) fn span_emission(&self, spans: impl IntoIterator<Item = u32>) -> Emission {
         let mut items = Vec::new();
@@ -1221,12 +549,17 @@ impl ExactPartition<'_> {
             let span = self.spans[span_id as usize];
             items.push([span.start, span.end]);
         }
+        #[cfg(test)]
         let chords = items.len();
         Emission {
             items,
+            #[cfg(test)]
             chords,
+            #[cfg(test)]
             areal_chords: 0,
+            #[cfg(test)]
             fan_spans: Vec::new(),
+            #[cfg(test)]
             faces: None,
         }
     }
@@ -1273,18 +606,14 @@ pub(super) fn check_emitted_fans(
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg(test)]
 struct FanDeparture {
     span: u32,
     item: usize,
     at_start: bool,
 }
 
-struct FanRow {
-    emission: usize,
-    origin: NodeId,
-    departures: Vec<FanDeparture>,
-}
-
+#[cfg(test)]
 fn for_each_fan_row(
     partition: &ExactPartition<'_>,
     items: &[[NodeId; 2]],
@@ -1388,6 +717,7 @@ fn for_each_fan_row(
     ControlFlow::Continue(())
 }
 
+#[cfg(test)]
 fn fan_ok(
     origin: NodeId,
     items: &[[NodeId; 2]],
@@ -1431,390 +761,7 @@ fn fan_ok(
     descents == 1
 }
 
-fn collect_fan_rows(partition: &ExactPartition<'_>, emissions: &[&Emission]) -> Vec<FanRow> {
-    let mut rows = Vec::new();
-    for (emission_index, emission) in emissions.iter().enumerate() {
-        if emission.faces.is_none() {
-            continue;
-        }
-        let items = emission
-            .items
-            .get(..emission.chords)
-            .expect("emission chord prefix is within its items");
-        let flow = for_each_fan_row(
-            partition,
-            items,
-            &emission.fan_spans,
-            emission.areal_chords,
-            partition.node_count(),
-            |origin, departures| {
-                rows.push(FanRow {
-                    emission: emission_index,
-                    origin,
-                    departures: departures.to_vec(),
-                });
-                ControlFlow::Continue(())
-            },
-        );
-        debug_assert!(flow.is_continue());
-    }
-    rows
-}
-
-fn include_class_rank(
-    node: NodeId,
-    node_location: &[Option<(usize, usize)>],
-    owner: &mut Option<usize>,
-    ready_rank: &mut usize,
-) {
-    if let Some((class, rank)) = node_location.get(node.0 as usize).copied().flatten() {
-        debug_assert!(owner.is_none_or(|prior| prior == class));
-        *owner = Some(class);
-        *ready_rank = (*ready_rank).max(rank);
-    }
-}
-
-fn build_class_states(
-    classes: &[Vec<NodeId>],
-    node_location: &[Option<(usize, usize)>],
-    chords: &[PlanarChord],
-    proximity_pairs: &[(usize, usize)],
-    emissions: &[&Emission],
-    fan_rows: &[FanRow],
-) -> Vec<PlanarClassState> {
-    let mut states: Vec<_> = classes
-        .iter()
-        .map(|members| {
-            let mut pairs_by_rank = Vec::new();
-            pairs_by_rank.resize_with(members.len(), Vec::new);
-            let mut fans_by_rank = Vec::new();
-            fans_by_rank.resize_with(members.len(), Vec::new);
-            PlanarClassState {
-                pairs_by_rank,
-                fans_by_rank,
-            }
-        })
-        .collect();
-    for (pair_index, &(left_index, right_index)) in proximity_pairs.iter().enumerate() {
-        let left = chords
-            .get(left_index)
-            .expect("proximity pair names a chord in this problem");
-        let right = chords
-            .get(right_index)
-            .expect("proximity pair names a chord in this problem");
-        let mut owner = None;
-        let mut ready_rank = 0;
-        for node in left.nodes.into_iter().chain(right.nodes) {
-            include_class_rank(node, node_location, &mut owner, &mut ready_rank);
-        }
-        if let Some(class) = owner {
-            states
-                .get_mut(class)
-                .expect("pair owner belongs to the class table")
-                .pairs_by_rank
-                .get_mut(ready_rank)
-                .expect("pair readiness rank belongs to its class")
-                .push(pair_index);
-        }
-    }
-    for (row_index, row) in fan_rows.iter().enumerate() {
-        let emission = emissions
-            .get(row.emission)
-            .expect("fan row belongs to an emission");
-        let items = emission
-            .items
-            .get(..emission.chords)
-            .expect("emission chord prefix is within its items");
-        let mut owner = None;
-        let mut ready_rank = 0;
-        include_class_rank(row.origin, node_location, &mut owner, &mut ready_rank);
-        for departure in &row.departures {
-            let [start, end] = *items
-                .get(departure.item)
-                .expect("fan departure belongs to its emission");
-            include_class_rank(start, node_location, &mut owner, &mut ready_rank);
-            include_class_rank(end, node_location, &mut owner, &mut ready_rank);
-        }
-        if let Some(class) = owner {
-            states
-                .get_mut(class)
-                .expect("fan owner belongs to the class table")
-                .fans_by_rank
-                .get_mut(ready_rank)
-                .expect("fan readiness rank belongs to its class")
-                .push(row_index);
-        }
-    }
-    states
-}
-
-impl Problem for PlanarProblem<'_, '_, '_> {
-    type Node = NodeId;
-    type Candidate = XY;
-    type Key = PointKey;
-    type ClassState = PlanarClassState;
-    type Output = ();
-
-    fn classes(&self) -> &[Vec<Self::Node>] {
-        &self.classes
-    }
-
-    fn fixed_keys<W: Work>(
-        &self,
-        class: usize,
-        _variables: &[Self::Node],
-        work: &mut W,
-    ) -> Result<Vec<Self::Key>> {
-        work.charge_product_into_error(self.live_nodes.len(), 1)?;
-        let mut keys = Vec::with_capacity(self.live_nodes.len());
-        for &node in &self.live_nodes {
-            work.charge_into_error(1)?;
-            if self
-                .node_location
-                .get(node.0 as usize)
-                .copied()
-                .flatten()
-                .is_none_or(|(owner, _)| owner != class)
-            {
-                work.charge_into_error(1)?;
-                keys.push(PointKey::new(self.partition.nearest_xy(node)));
-            }
-        }
-        Ok(keys)
-    }
-
-    fn compare_nodes<W: Work>(
-        &self,
-        left: Self::Node,
-        right: Self::Node,
-        _work: &mut W,
-    ) -> Result<Ordering> {
-        self.partition.compare_nodes(left, right)
-    }
-
-    fn fill_candidates<W: Work>(
-        &self,
-        node: Self::Node,
-        candidates: &mut Vec<Self::Candidate>,
-        work: &mut W,
-    ) -> Result<()> {
-        let nearest = self.partition.nearest_xy(node);
-        work.charge_into_error(2)?;
-        let x_exact = self.partition.compare_axis_to(node, Axis::X, nearest.x)? == Ordering::Equal;
-        let y_exact = self.partition.compare_axis_to(node, Axis::Y, nearest.y)? == Ordering::Equal;
-        let x_values = [
-            if x_exact {
-                nearest.x
-            } else {
-                nearest.x.next_down()
-            },
-            nearest.x,
-            if x_exact {
-                nearest.x
-            } else {
-                nearest.x.next_up()
-            },
-        ];
-        let y_values = [
-            if y_exact {
-                nearest.y
-            } else {
-                nearest.y.next_down()
-            },
-            nearest.y,
-            if y_exact {
-                nearest.y
-            } else {
-                nearest.y.next_up()
-            },
-        ];
-        let x_count: usize = if x_exact { 1 } else { 3 };
-        let y_count: usize = if y_exact { 1 } else { 3 };
-        let candidate_count = x_count
-            .checked_mul(y_count)
-            .expect("candidate axis counts are each one or three");
-        work.charge_product_into_error(candidate_count, 1)?;
-        candidates.reserve(candidate_count);
-        for &x in x_values
-            .get(..x_count)
-            .expect("candidate axis count is one or three")
-        {
-            for &y in y_values
-                .get(..y_count)
-                .expect("candidate axis count is one or three")
-            {
-                let candidate = XY::new(x, y);
-                if self.partition.embedding_domain.admits(nearest, candidate) {
-                    candidates.push(candidate);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn compare_candidates<W: Work>(
-        &self,
-        node: Self::Node,
-        left: Self::Candidate,
-        right: Self::Candidate,
-        work: &mut W,
-    ) -> Result<Ordering> {
-        let order = squared_displacement_with_work(self.partition, node, left, work)?
-            .cmp_with_work(
-                &squared_displacement_with_work(self.partition, node, right, work)?,
-                work,
-            )?;
-        Ok(order
-            .then_with(|| left.x.total_cmp(&right.x))
-            .then_with(|| left.y.total_cmp(&right.y)))
-    }
-
-    fn candidate_key(&self, candidate: Self::Candidate) -> Self::Key {
-        PointKey::new(candidate)
-    }
-
-    fn prepare_class<A: SearchAccount>(
-        &self,
-        class: usize,
-        _variables: &[Self::Node],
-        account: &mut A,
-    ) -> Result<Self::ClassState> {
-        self.prepare_proximity(account)?;
-        let prepared = self.proximity.borrow();
-        Ok(prepared
-            .as_ref()
-            .expect("proximity state was prepared before class search")
-            .class_states
-            .get(class)
-            .expect("class state belongs to the problem")
-            .clone())
-    }
-
-    fn check_local<A: SearchAccount>(
-        &self,
-        class_state: &Self::ClassState,
-        class: usize,
-        _variables: &[Self::Node],
-        rank: usize,
-        assigned: &[Option<Self::Candidate>],
-        account: &mut A,
-    ) -> Result<bool> {
-        if !self.check_local_pairs(class_state, class, rank, assigned, account)? {
-            return Ok(false);
-        }
-        self.check_local_fans(class_state, class, rank, assigned, account)
-    }
-
-    fn check_global<A: SearchAccount>(
-        &mut self,
-        assignments: &[ClassAssignment<'_, Self::Node, Self::Candidate>],
-        account: &mut A,
-    ) -> Result<GlobalCheck<Self::Output>> {
-        if self
-            .emissions
-            .iter()
-            .all(|emission| emission.faces.is_none())
-        {
-            return Ok(GlobalCheck::Pass(()));
-        }
-        let mut coordinates = Embedding::nearest(self.partition).coordinates().to_vec();
-        for assignment in assignments {
-            for (&node, &candidate) in assignment.variables.iter().zip(assignment.values) {
-                *coordinates
-                    .get_mut(node.0 as usize)
-                    .expect("assignment node belongs to the partition") = candidate;
-            }
-        }
-        let embedding = Embedding::from_owned(coordinates);
-        for (emission_index, emission) in self.emissions.iter().enumerate() {
-            let Some(faces) = &emission.faces else {
-                continue;
-            };
-            account.charge_evaluations(
-                u64::try_from(emission.items.len().div_ceil(16))
-                    .map_err(|_| ResourceError::SizeOverflow)?,
-            )?;
-            let mut sink = FirstFailure::default();
-            if visit_faces(
-                self.partition,
-                &embedding,
-                &emission.items,
-                faces,
-                emission_index,
-                &mut sink,
-            )?
-            .is_break()
-            {
-                let Witness::Face { root, hit, .. } = sink
-                    .witness
-                    .expect("a rejected face certificate records its witness")
-                else {
-                    unreachable!("global face checking emits only face witnesses");
-                };
-                let mut anchors = vec![false; self.chords.len()];
-                let item_chords = self
-                    .item_chords
-                    .get(emission_index)
-                    .expect("emission item map belongs to the planar problem");
-                for (item_index, nodes) in emission.items.iter().enumerate() {
-                    if nodes.contains(&root) {
-                        let chord = *item_chords
-                            .get(item_index)
-                            .expect("emission item belongs to its canonical chord row");
-                        *anchors
-                            .get_mut(chord)
-                            .expect("canonical chord belongs to the anchor table") = true;
-                    }
-                }
-                if let Some(hit) = hit {
-                    let chord = *item_chords
-                        .get(hit)
-                        .expect("face hit belongs to its emission item row");
-                    *anchors
-                        .get_mut(chord)
-                        .expect("canonical chord belongs to the anchor table") = true;
-                }
-                let mut blamed = vec![false; self.classes.len()];
-                for (chord, &is_anchor) in anchors.iter().enumerate() {
-                    if is_anchor {
-                        self.mark_blame_for_chord(chord, &mut blamed);
-                    }
-                }
-                let proximity = self.proximity.borrow();
-                let proximity_pairs = &proximity
-                    .as_ref()
-                    .expect("proximity state was prepared before global search")
-                    .pairs;
-                for &(left, right) in proximity_pairs {
-                    if *anchors
-                        .get(left)
-                        .expect("proximity pair names a chord in this problem")
-                    {
-                        self.mark_blame_for_chord(right, &mut blamed);
-                    }
-                    if *anchors
-                        .get(right)
-                        .expect("proximity pair names a chord in this problem")
-                    {
-                        self.mark_blame_for_chord(left, &mut blamed);
-                    }
-                }
-                let classes = blamed
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(class, blamed)| blamed.then_some(class))
-                    .collect();
-                return Ok(GlobalCheck::Reject(classes));
-            }
-        }
-        Ok(GlobalCheck::Pass(()))
-    }
-
-    fn initial_evaluations(&self) -> u64 {
-        self.initial_evaluations
-    }
-}
-
+#[cfg(test)]
 fn visit_fans<S: Sink>(
     partition: &ExactPartition<'_>,
     embedding: &Embedding<'_>,
@@ -1845,6 +792,7 @@ fn visit_fans<S: Sink>(
     )
 }
 
+#[cfg(test)]
 fn visit_faces<S: Sink>(
     partition: &ExactPartition<'_>,
     embedding: &Embedding<'_>,

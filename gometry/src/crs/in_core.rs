@@ -1,12 +1,16 @@
-//! In-core projection formulas — WGS84 Web Mercator (EPSG:3857) and UTM — used
-//! by the transform fast paths that avoid a PROJ pipeline. Pure closed-form
-//! math (no PROJ FFI, no caches), kept isolated from the transform plumbing.
+//! Fixed in-core projection kernels selected from admitted CRS operations.
+//!
+//! Kernel parameters and framed execution remain here. Adaptive operation and
+//! grid selection stay with the PROJ execution owner.
 
 mod admission;
 mod aea;
+pub(in crate::crs) mod bounds;
+mod domains;
 mod kernel;
 mod laea;
 mod lcc;
+mod ordinates;
 mod params;
 mod stere;
 mod sterea;
@@ -15,9 +19,18 @@ mod webmerc;
 
 pub(crate) use admission::try_in_core_transform_with_state;
 pub(in crate::crs) use admission::{CachedInCoreDescriptor, DatumKey, datum_key};
+pub(crate) use domains::{FixedPlaneDomain, FixedPlaneMap};
+pub(crate) use ordinates::FixedMercatorOrdinates;
+pub(in crate::crs) use ordinates::{
+    MercatorScalarStep, MercatorScalarUnit, MercatorScalarWrapper, NativeMercatorMath,
+};
 use params::Projected;
 pub(in crate::crs) use params::{ParamUnit, parse_param_value};
 use webmerc::WGS84_WEB_MERCATOR;
+pub(in crate::crs) use webmerc::{
+    raw_forward_longitude_cell as raw_web_mercator_longitude_cell,
+    raw_source_bounds as raw_web_mercator_source_bounds,
+};
 
 use crate::crs::in_core::kernel::{DEG_TO_RAD, Ellipsoid, ProjectionKernel, RAD_TO_DEG};
 use crate::crs::local::UtmZone as LocalUtmZone;
@@ -32,25 +45,35 @@ pub(crate) struct TmercCertificateTerms {
     pub(crate) qn: f64,
 }
 
+/// Both finite Poder/Engsager series and their resolved rectifying origin.
+///
+/// These are constructor facts for directional bounds, not another coordinate
+/// executor. `forward.qn` scales the complex series into the actual kernel's
+/// output units; `origin` remains a rectifying angle. Captured-native adapters
+/// use unit-semimajor coordinates, while fixed kernels use their stored metre
+/// scale. The actual native stage separately establishes its algorithm.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PolarCertificateTerms {
-    pub(crate) a: f64,
-    pub(crate) e: f64,
-    pub(crate) akm1: f64,
-    pub(crate) pole: GeodeticPole,
+pub(crate) struct TmercDirectionalTerms {
+    /// Geodetic/Gaussian and complex forward series with the kernel output scale.
+    pub(crate) forward: TmercCertificateTerms,
+    /// Gaussian-to-geodetic latitude correction.
+    pub(crate) cgb: [f64; 6],
+    /// Projected-to-spherical transverse-Mercator complex correction.
+    pub(crate) utg: [f64; 6],
+    /// Rectifying latitude of the configured origin, in radians.
+    pub(crate) origin: f64,
+    /// Constructor n=f/(2-f), used by the paired-series remainder allowance.
+    pub(crate) third_flattening: f64,
 }
 
-pub(crate) const fn tmerc_certificate_terms(a: f64, f: f64, k0: f64) -> TmercCertificateTerms {
-    tmerc::certificate_terms(Ellipsoid::from_a_f(a, f), k0)
-}
-
-pub(crate) fn polar_certificate_terms(
+/// Constructor coefficients in unit-semimajor coordinates and radian latitude.
+pub(crate) fn tmerc_directional_terms(
     a: f64,
     f: f64,
-    latitude_of_origin_degrees: f64,
     k0: f64,
-) -> Option<PolarCertificateTerms> {
-    stere::certificate_terms(Ellipsoid::from_a_f(a, f), latitude_of_origin_degrees, k0)
+    latitude_origin: f64,
+) -> TmercDirectionalTerms {
+    tmerc::directional_terms(Ellipsoid::from_a_f(a, f), k0, latitude_origin)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +118,124 @@ impl InCoreStep {
 }
 
 impl InCoreTransform {
+    /// Whole-box image of the actual raw Mercator family.
+    ///
+    /// These kernels are separable and monotone on the admitted rectangle:
+    /// forward latitude is strictly between the excluded poles; inverse latitude
+    /// is defined throughout the finite plane. Endpoint execution supplies the
+    /// same kernel's rounded range, expanded for publication arithmetic.
+    pub(super) fn raw_mercator_box(
+        &self,
+        source: crate::geometry::Bounds,
+    ) -> Option<crate::geometry::Bounds> {
+        let mut x = [source.minx(), source.maxx()];
+        let mut y = [source.miny(), source.maxy()];
+        if !x.iter().chain(&y).all(|value| value.is_finite()) {
+            return None;
+        }
+        match self {
+            Self::RawWebMercatorForward if y[0] > -90.0 && y[1] < 90.0 => {
+                webmerc::raw_forward_batch_indexed(&mut x, &mut y).ok()?;
+            },
+            Self::RawWebMercatorInverse => {
+                webmerc::raw_inverse_batch_indexed(&mut x, &mut y).ok()?;
+            },
+            Self::RawWebMercatorForward | Self::One(_) | Self::Two { .. } => return None,
+        }
+        Some(crate::geometry::Bounds::new_raw(
+            x[0].next_down(),
+            y[0].next_down(),
+            x[1].next_up(),
+            y[1].next_up(),
+        ))
+    }
+
+    /// Actual fixed WGS84 degree/Greenwich-to-Web-Mercator executor.
+    pub(super) const fn is_raw_web_mercator_forward(&self) -> bool {
+        matches!(self, Self::RawWebMercatorForward)
+    }
+
+    /// Singular source pole of an actually selected cut-free polar map.
+    ///
+    /// This describes the fixed forward kernel, not a newly selected
+    /// geographic middle. Its positive scale and normalized axes preserve
+    /// physical orientation on the sphere with this one point removed.
+    pub(super) const fn planar_map_excluded_pole(&self) -> Option<GeodeticPole> {
+        match self {
+            Self::One(InCoreStep::Forward(ProjSetup::PolarStereo(projected))) => {
+                Some(match projected.setup.pole {
+                    GeodeticPole::North => GeodeticPole::South,
+                    GeodeticPole::South => GeodeticPole::North,
+                })
+            },
+            Self::RawWebMercatorForward
+            | Self::RawWebMercatorInverse
+            | Self::One(_)
+            | Self::Two { .. } => None,
+        }
+    }
+
+    /// Excluded geodetic point of the actually selected one-puncture LAEA map.
+    ///
+    /// This reads the fixed forward setup. Composed and adaptive operations do
+    /// not inherit this domain merely from their endpoint CRS descriptions.
+    pub(super) fn planar_map_excluded_point(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::One(InCoreStep::Forward(ProjSetup::Laea(projected))) => {
+                let latitude = projected.setup.excluded_latitude_degrees()?;
+                let mut longitude = projected.frame.lon_0_deg % 360.0 + 180.0;
+                if longitude >= 180.0 {
+                    longitude -= 360.0;
+                }
+                Some((longitude, latitude))
+            },
+            Self::RawWebMercatorForward
+            | Self::RawWebMercatorInverse
+            | Self::One(_)
+            | Self::Two { .. } => None,
+        }
+    }
+
+    /// Missing target pole and finite source origin of a selected polar inverse.
+    ///
+    /// The fixed map is regular from the finite plane onto the sphere with the
+    /// opposite pole removed. The origin maps to the other, represented pole.
+    pub(super) fn polar_inverse_reference(&self) -> Option<(GeodeticPole, [f64; 2])> {
+        match self {
+            Self::One(InCoreStep::Inverse(ProjSetup::PolarStereo(projected))) => {
+                let origin = [
+                    projected.frame.x_0 * projected.frame.axis_scale.inverse(),
+                    projected.frame.y_0 * projected.frame.axis_scale.inverse(),
+                ];
+                origin.into_iter().all(f64::is_finite).then_some((
+                    match projected.setup.pole {
+                        GeodeticPole::North => GeodeticPole::South,
+                        GeodeticPole::South => GeodeticPole::North,
+                    },
+                    origin,
+                ))
+            },
+            Self::RawWebMercatorForward
+            | Self::RawWebMercatorInverse
+            | Self::One(_)
+            | Self::Two { .. } => None,
+        }
+    }
+
+    /// Native source-X travel for a quarter turn of an actual Mercator inverse.
+    ///
+    /// This conditions literal Cartesian travel without selecting another
+    /// operation or inferring a map from endpoint CRS labels.
+    pub(super) fn mercator_inverse_longitude_step(self) -> Option<f64> {
+        let projected = match self {
+            Self::One(InCoreStep::Inverse(ProjSetup::WebMercator(projected))) => projected,
+            Self::RawWebMercatorInverse => WGS84_WEB_MERCATOR,
+            Self::RawWebMercatorForward | Self::One(_) | Self::Two { .. } => return None,
+        };
+        let step = projected.setup.longitude_quarter_turn() * projected.frame.axis_scale.inverse();
+        (step.is_finite() && step > 0.0).then_some(step)
+    }
+
     pub(super) const fn lon_lat_to_web_mercator() -> Self {
         Self::RawWebMercatorForward
     }
@@ -233,11 +374,14 @@ fn projected_batch_indexed<K: ProjectionKernel, const FORWARD: bool>(
     x: &mut [f64],
     y: &mut [f64],
 ) -> std::result::Result<(), TransformFailure> {
+    let lon_0_rad = projected.frame.longitude_origin_radians();
     for (index, (x, y)) in std::iter::zip(x, y).enumerate() {
         (*x, *y) = if FORWARD {
             validate_geographic_coordinate(*x, *y)
                 .map_err(|error| TransformFailure::at(error, index))?;
-            let lam_rel = *x * DEG_TO_RAD - projected.frame.lon_0_rad;
+            let lam_rel = projected
+                .frame
+                .relative_longitude_radians(*x, K::PERIODIC_LONGITUDE);
             let (out_x, out_y) = K::forward_unframed(&projected.setup, lam_rel, *y * DEG_TO_RAD)
                 .map_err(|error| TransformFailure::at(error, index))?;
             (
@@ -254,7 +398,7 @@ fn projected_batch_indexed<K: ProjectionKernel, const FORWARD: bool>(
             )
             .map_err(|error| TransformFailure::at(error, index))?;
             (
-                adjlon(projected.frame.lon_0_rad + lam_rel) * RAD_TO_DEG,
+                adjlon(lon_0_rad + lam_rel) * RAD_TO_DEG,
                 lat_rad * RAD_TO_DEG,
             )
         };
@@ -364,6 +508,9 @@ fn utm_central_meridian(zone: LocalUtmZone) -> f64 {
     f64::from(zone.get()) * 6.0 - 183.0
 }
 
+/// Radian bank overshoot retained by the fixed inverse's longitude reduction.
+const LONGITUDE_OVERSHOOT: f64 = 1e-12;
+
 /// `PROJ`'s `adjlon` (`adjlon.cpp` verbatim): normalize a longitude
 /// (radians) into `±π`, passthrough — with `PROJ`'s slight overshoot
 /// tolerance against spurious sign switching at the date line — for
@@ -373,7 +520,7 @@ fn utm_central_meridian(zone: LocalUtmZone) -> f64 {
 /// central meridian (Δλ ≈ ±357°) reads as a far-out-of-domain input instead
 /// of the true ±3° offset.
 pub(super) fn adjlon(mut lon: f64) -> f64 {
-    if lon.abs() < std::f64::consts::PI + 1e-12 {
+    if lon.abs() < std::f64::consts::PI + LONGITUDE_OVERSHOOT {
         return lon;
     }
     lon += std::f64::consts::PI;
@@ -413,6 +560,7 @@ mod tests {
         type MethodParams = ();
 
         const SPECS: &'static [OperationSpec<Self::MethodParams>] = &[];
+        const PERIODIC_LONGITUDE: bool = false;
 
         fn setup(_ellipsoid: Ellipsoid, _params: ()) -> Result<()> {
             Ok(())

@@ -4,6 +4,8 @@ use super::{
     admitted_csr_window, column_window, line_logical_len, physical_row, point_logical_len,
     row_bounds,
 };
+use crate::geometry::storage::areal::{PolygonRegionRow, PolygonRegions};
+use crate::geometry::types::SurfaceRing;
 
 /// Expand selected line-row construction into hot per-row callers. The row
 /// selector and CSR offsets are admitted, so the fast path stores their range
@@ -21,6 +23,8 @@ macro_rules! packed_line_row {
         }
     }};
 }
+
+pub(crate) use packed_line_row;
 
 /// Expand admitted ring endpoint reads in the hot consumers instead of
 /// rebuilding a range through a helper call. Callers handle zero-ring rows.
@@ -41,6 +45,7 @@ macro_rules! packed_polygon_vertex_window {
         __vertices_start..__vertices_end
     }};
 }
+pub(crate) use packed_polygon_vertex_window;
 
 /// Expand planar bounds where polygon storage and row selection are known,
 /// avoiding the extra `PackedRow` bounds/window accessors in the row loop.
@@ -63,6 +68,7 @@ macro_rules! packed_polygon_bounds {
         }
     }};
 }
+pub(crate) use packed_polygon_bounds;
 
 /// Expand a packed polygon's shell and holes at their row consumer so
 /// validation does not cross the `PackedRow::to_polygon` helper boundary.
@@ -115,6 +121,7 @@ pub(crate) enum PackedRow<'a> {
         logical: usize,
         coords: &'a CoordSeq,
         ring_offsets: &'a CsrOffsetColumn<RingLevel>,
+        region: PolygonRegionRow<'a>,
         rings_start: usize,
         rings_end: usize,
     },
@@ -155,10 +162,13 @@ impl<'a> PackedRow<'a> {
         coords: &'a CoordSeq,
         ring_offsets: &'a CsrOffsetColumn<RingLevel>,
         polygon_offsets: &CsrOffsetColumn<PolygonLevel>,
+        regions: &'a PolygonRegions,
         row_map: RowSelectionRef<'_>,
     ) -> Self {
-        let rings = row_map.csr_window(polygon_offsets.as_slice(), logical);
-        Self::polygon_window(logical, coords, ring_offsets, rings)
+        let physical = row_map.physical(logical);
+        let rings = RowSelectionRef::Identity.csr_window(polygon_offsets.as_slice(), physical);
+        let region = regions.row(physical, rings.clone());
+        Self::polygon_window(logical, coords, ring_offsets, rings, region)
     }
 
     #[inline]
@@ -167,11 +177,13 @@ impl<'a> PackedRow<'a> {
         coords: &'a CoordSeq,
         ring_offsets: &'a CsrOffsetColumn<RingLevel>,
         rings: std::ops::Range<usize>,
+        region: PolygonRegionRow<'a>,
     ) -> Self {
         Self::Polygons {
             logical,
             coords,
             ring_offsets,
+            region,
             rings_start: rings.start,
             rings_end: rings.end,
         }
@@ -192,12 +204,14 @@ impl<'a> PackedRow<'a> {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             } => Self::polygon(
                 logical,
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map.as_deref(),
             ),
         }
@@ -306,6 +320,30 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    /// Coordinate windows of this polygon's admitted rings, in stored order.
+    pub(crate) fn polygon_ring_windows(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = std::ops::Range<usize>> + '_> {
+        let Self::Polygons {
+            ring_offsets,
+            rings_start,
+            rings_end,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let offsets = ring_offsets
+            .as_slice()
+            .get(*rings_start..=*rings_end)
+            .expect("an admitted polygon row includes its closing ring offset");
+        Some(
+            offsets
+                .array_windows::<2>()
+                .map(|&[first, last]| first as usize..last as usize),
+        )
+    }
+
     #[inline]
     pub(crate) fn polygon_ring_window(&self, ring: usize) -> Option<std::ops::Range<usize>> {
         match self {
@@ -346,8 +384,9 @@ impl<'a> PackedRow<'a> {
             Self::Polygons {
                 rings_start,
                 rings_end,
+                region,
                 ..
-            } => rings_start == rings_end,
+            } => !matches!(region, PolygonRegionRow::Full) && rings_start == rings_end,
         }
     }
 
@@ -389,12 +428,47 @@ impl<'a> PackedRow<'a> {
             ring_offsets,
             rings_start,
             rings_end,
+            region,
             ..
         } = self
         else {
             unreachable!("polygon materialization requires packed polygon storage")
         };
-        packed_polygon_view!(coords, ring_offsets.as_slice(), rings_start..rings_end,)
+        match region {
+            PolygonRegionRow::Full => Ok(Some(Polygon::full())),
+            PolygonRegionRow::Empty => Ok(None),
+            PolygonRegionRow::Planar => {
+                packed_polygon_view!(coords, ring_offsets.as_slice(), rings_start..rings_end,)
+            },
+            PolygonRegionRow::Surface(sides) => {
+                debug_assert_eq!(sides.len(), rings_end.wrapping_sub(rings_start));
+                let mut rings = (rings_start..rings_end).map(|ring| {
+                    let vertices = admitted_csr_window!(ring_offsets.as_slice(), ring);
+                    crate::geometry::Ring::try_from_closed(
+                        coords.view(CoordWindow::from_range(vertices, coords.len())),
+                    )
+                });
+                let mut sides = sides.iter();
+                let side = sides.next().expect("surface row has a shell");
+                let shell = SurfaceRing::new(
+                    rings.next().expect("surface row has a shell window")?,
+                    *side,
+                );
+                let holes = rings
+                    .zip(sides)
+                    .map(|(ring, &side)| ring.map(|ring| SurfaceRing::new(ring, side)))
+                    .collect::<crate::error::Result<Vec<_>>>()?;
+                Ok(Some(Polygon::surface(shell, holes)))
+            },
+        }
+    }
+
+    /// Retained interpretation for a polygon row, including coordinate-free Full.
+    pub(crate) const fn polygon_region(self) -> Option<PolygonRegionRow<'a>> {
+        match self {
+            Self::Polygons { region, .. } => Some(region),
+            Self::Points { .. } | Self::Lines { .. } => None,
+        }
     }
 
     pub(crate) fn to_shape(self) -> crate::error::Result<Shape> {
@@ -481,6 +555,15 @@ enum LineRowSource<'a> {
 }
 
 impl GeometryArrayStorage {
+    /// First curve or surface in the stored rows, including typed empties and
+    /// collection members. Packed storage holds only simple features.
+    pub(crate) fn extended_kind(&self) -> Option<GeometryKind> {
+        match self {
+            Self::Mixed(shapes) => shapes.iter().find_map(Shape::extended_kind),
+            Self::Packed(_) => None,
+        }
+    }
+
     pub(crate) fn point_rows(&self) -> Option<PointRows<'_>> {
         match self {
             Self::Mixed(shapes) => shapes
@@ -576,8 +659,3 @@ impl LineRows<'_> {
         }
     }
 }
-
-pub(crate) use packed_line_row;
-pub(crate) use packed_polygon_bounds;
-pub(crate) use packed_polygon_vertex_window;
-pub(crate) use packed_polygon_view;

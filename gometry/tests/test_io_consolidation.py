@@ -364,19 +364,19 @@ def test_g4_wkt_empty_members_are_preserved() -> None:
 
 
 # ---------------------------------------------------------------------------
-# G5 — include_srid docs already describe CRSError (null if prose accurate)
+# G5 — automatic SRID selection reports unencodable CRS values
 # ---------------------------------------------------------------------------
 
 
-def test_g5_include_srid_docs_and_runtime_raise() -> None:
+def test_g5_auto_srid_docs_and_runtime_raise() -> None:
     doc = gm.Point.to_wkb.__doc__ or ''
     assert 'CRSError' in doc
-    assert 'include_srid' in doc
+    assert "srid='auto'" in doc
     assert 'no EPSG' in doc or 'EPSG-authority' in doc or 'EPSG' in doc
     with pytest.raises(gm.CRSError):
-        gm.Point(1, 2).to_wkb(include_srid=True)
+        gm.Point(1, 2).to_wkb(srid='auto')
     with pytest.raises(gm.CRSError):
-        gm.Point(1, 2, crs='ESRI:102003').to_wkb(include_srid=True)
+        gm.Point(1, 2, space=gm.Space(crs='ESRI:102003')).to_wkb(srid='auto')
 
 
 # ---------------------------------------------------------------------------

@@ -56,8 +56,7 @@ def test_geometry_array_native_and_mapping_mixed() -> None:
 def test_geometry_array_mapping_with_crs_kwarg() -> None:
     """Positive: explicit array crs= tags Mapping rows with no embedded crs."""
     arr = gm.GeometryArray(
-        [{'type': 'Point', 'coordinates': [1, 2]}],
-        crs=4326,
+        [{'type': 'Point', 'coordinates': [1, 2]}], space=gm.Space(crs=4326)
     )
     assert arr.crs == gm.CRS('EPSG:4326')
     assert arr[0].to_wkt() == 'POINT (1 2)'
@@ -68,6 +67,7 @@ def test_geometry_array_mapping_with_crs_kwarg() -> None:
 # ---------------------------------------------------------------------------
 
 _LEGACY_3857 = {'type': 'name', 'properties': {'name': 'EPSG:3857'}}
+_LEGACY_7912 = {'type': 'name', 'properties': {'name': 'EPSG:7912'}}
 _LEGACY_4258 = {'type': 'name', 'properties': {'name': 'EPSG:4258'}}
 _LEGACY_4326 = {'type': 'name', 'properties': {'name': 'EPSG:4326'}}
 _LEGACY_CRS84 = {'type': 'name', 'properties': {'name': 'OGC:CRS84'}}
@@ -211,6 +211,14 @@ class _Geo3857:
     }
 
 
+class _Geo7912:
+    __geo_interface__: ClassVar[dict[str, object]] = {
+        'type': 'Point',
+        'coordinates': [1, 2, 3],
+        'crs': _LEGACY_7912,
+    }
+
+
 class _Geo4326:
     __geo_interface__: ClassVar[dict[str, object]] = {
         'type': 'Point',
@@ -259,7 +267,7 @@ def _assert_geojson_parse_error(exc: BaseException) -> None:
 def test_geometry_array_crs_conflict_is_parse_error(foreign: object) -> None:
     """Embedded 3857 vs explicit crs=4326 → ParseError(format=GeoJSON)."""
     with pytest.raises(gm.ParseError) as exc_info:
-        gm.GeometryArray([foreign], crs=4326)
+        gm.GeometryArray([foreign], space=gm.Space(crs=4326))
     _assert_geojson_parse_error(exc_info.value)
 
 
@@ -305,7 +313,7 @@ def test_geometry_array_accepts_matching_and_plain(
     expected_crs: str,
 ) -> None:
     """Accept matching / CRS84 semantic match / absent under crs=4326."""
-    arr = gm.GeometryArray([foreign], crs=4326)
+    arr = gm.GeometryArray([foreign], space=gm.Space(crs=4326))
     assert arr.crs == gm.CRS(expected_crs)
     assert arr[0].to_wkt() == 'POINT (1 2)'
 
@@ -506,17 +514,17 @@ def test_require_frontend_parity_text_and_bytes() -> None:
         assert g.to_wkt() == 'POINT (1 2)'
 
 
-def test_geometry_array_epoch_with_adopted_embedded_crs() -> None:
-    """Foreign 3857 + epoch= first adopts CRS then attaches epoch."""
-    arr = gm.GeometryArray([_Geo3857()], epoch=2020.0)
-    assert arr.crs == gm.CRS('EPSG:3857')
+def test_geometry_array_accepts_foreign_rows_with_a_complete_space() -> None:
+    """Foreign geometry is checked against one complete construction Space."""
+    arr = gm.GeometryArray([_Geo7912()], space=gm.Space(crs=7912, epoch=2020.0))
+    assert arr.crs == gm.CRS('EPSG:7912')
     assert arr.epoch == 2020.0
 
 
 def test_mixed_native_and_foreign_same_embedded_crs() -> None:
     """Mixed native EPSG:3857 + foreign embedded 3857 under adopt."""
     arr = gm.GeometryArray([
-        gm.Point(0, 0, crs=3857),
+        gm.Point(0, 0, space=gm.Space(crs=3857)),
         _legacy_mapping('EPSG:3857'),
     ])
     assert arr.crs == gm.CRS('EPSG:3857')
@@ -558,7 +566,7 @@ def test_feature_valued_geo_interface_crs() -> None:
     assert g.crs == gm.CRS('EPSG:4326')
     assert g.to_wkt() == 'POINT (1 2)'
 
-    arr = gm.GeometryArray([FeatureMatch()], crs=4326)
+    arr = gm.GeometryArray([FeatureMatch()], space=gm.Space(crs=4326))
     assert arr.crs == gm.CRS('EPSG:4326')
 
     with pytest.raises(gm.ParseError) as exc_info:
@@ -634,9 +642,11 @@ def test_from_geojson_fixed_document_semantics() -> None:
 def test_native_frame_mismatch_still_crs_mismatch_error() -> None:
     """Native / already-decoded mismatches remain CRSMismatchError."""
     with pytest.raises(gm.CRSMismatchError):
-        gm.GeometryArray([gm.Point(1, 2, crs=3857)], crs=4326)
+        gm.GeometryArray(
+            [gm.Point(1, 2, space=gm.Space(crs=3857))], space=gm.Space(crs=4326)
+        )
     with pytest.raises(gm.CRSMismatchError):
-        gm.require(gm.Point(1, 2, crs=3857), crs=4326)
+        gm.require(gm.Point(1, 2, space=gm.Space(crs=3857)), crs=4326)
 
 
 # ---------------------------------------------------------------------------

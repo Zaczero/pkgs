@@ -57,10 +57,14 @@ def test_discarded_voronoi_centers_do_not_reject_representable_clip(
             'POLYGON ((3 3,7 3,7 7,3 7,3 3),(4.5 4.5,4.5 5.5,5.5 5.5,5.5 4.5,4.5 4.5))'
         )
     cells = _cells(source, clip, frontend)
+    assert len(cells) == len(source)
     _assert_partition(cells, clip)
     if excluded_by == 'outside':
-        assert len(cells) == 1
+        # All points in this clip are nearest to the first site.
         assert gm.equals(cells[0], clip)
+        for cell in cells[1:]:
+            assert isinstance(cell, gm.Polygon)
+            assert cell.is_empty
 
 
 def _near_vertices(cells: gm.GeometryArray) -> set[tuple[float, float]]:

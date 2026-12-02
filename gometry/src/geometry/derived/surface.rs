@@ -1,3 +1,8 @@
+//! Model-aware representative dispatch and coordinate-plane surface kernels.
+//!
+//! Spherical curves use their selected native cells. Coordinate-plane and Chart
+//! inputs retain their own scanline and antimeridian representative policies.
+
 use super::centroid::{centroid_line_columns, lineal_centroid, point_centroid};
 use crate::error::Result;
 use crate::geometry::{
@@ -5,6 +10,26 @@ use crate::geometry::{
     column_mean2, held_axis_interpolate, line_length_columns, point_on_segment,
     ring_classify_point, ring_classify_point_columns, same_point, simd_argmin_f64,
 };
+
+/// Select a representative with the admitted curve and membership model.
+pub(crate) fn point_on_surface_in_domain(
+    shape: &Shape,
+    domain: crate::geometry::TopologyDomain,
+) -> Result<Shape> {
+    match domain {
+        crate::geometry::TopologyDomain::Spherical(frame) => {
+            crate::geometry::spherical_point_on_surface(shape, frame)
+        },
+        crate::geometry::TopologyDomain::Cartesian | crate::geometry::TopologyDomain::Chart(_) => {
+            crate::geometry::unary_antimeridian_derived(
+                shape,
+                domain,
+                crate::geometry::DerivedPointStrategy::Interior,
+                Shape::point_on_surface,
+            )
+        },
+    }
+}
 
 /// Collect horizontal-bisector chord crossings for one ring's coordinate
 /// columns.
@@ -49,11 +74,13 @@ where
 }
 
 fn polygon_covers_point(polygon: &Polygon, point: Point) -> bool {
-    ring_classify_point(polygon.shell.coords(), point) != RingClass::Exterior
-        && polygon
-            .holes
-            .iter()
-            .all(|hole| ring_classify_point(hole.coords(), point) != RingClass::Interior)
+    polygon.is_full()
+        || (polygon
+            .shell()
+            .is_some_and(|shell| ring_classify_point(shell.coords(), point) != RingClass::Exterior)
+            && polygon
+                .holes()
+                .all(|hole| ring_classify_point(hole.coords(), point) != RingClass::Interior))
 }
 
 fn ring_classify_columns(xs: &[f64], ys: &[f64], start: i32, end: i32, point: Point) -> RingClass {
@@ -198,11 +225,19 @@ fn polygon_boundary_point(polygon: &Polygon) -> Option<Point> {
 pub(crate) fn polygonal_surface_point<'a>(
     polygons: impl Iterator<Item = &'a Polygon> + Clone,
 ) -> Option<Point> {
-    let mut polygon_bounds = polygons.clone().filter_map(Polygon::bounds);
-    let mut bounds = polygon_bounds.next()?;
-    for polygon_bounds in polygon_bounds {
-        bounds.include_bounds(polygon_bounds);
+    let mut bounds: Option<Bounds> = None;
+    for polygon in polygons.clone() {
+        if polygon.is_full() {
+            return Some(Point::new_raw_xy(0.0, 0.0));
+        }
+        if let Some(polygon_bounds) = polygon.bounds() {
+            match &mut bounds {
+                Some(bounds) => bounds.include_bounds(polygon_bounds),
+                None => bounds = Some(polygon_bounds),
+            }
+        }
     }
+    let bounds = bounds?;
     let mid = f64::midpoint(bounds.miny(), bounds.maxy());
     let mut crossings: Vec<f64> = Vec::new();
     // Columnar chord scan: read each ring's coordinate windows directly —
@@ -394,7 +429,8 @@ pub(crate) fn point_set_surface_point_at(shape: &Shape, center: Point) -> Option
         | Shape::MultiLineString(_)
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
-        | Shape::Empty(..) => None,
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => None,
     }
 }
 
@@ -494,6 +530,24 @@ mod tests {
         Point::new_raw_xy(x, y)
     }
 
+    #[test]
+    fn full_surface_has_a_covered_representative_without_boundary_coordinates() {
+        let full = Shape::Polygon(Polygon::full());
+        let collection = Shape::geometry_collection(vec![full.clone()]).unwrap();
+        for source in [&full, &collection] {
+            let point = source.point_on_surface().unwrap();
+            assert!(matches!(point, Shape::Point(_)));
+            assert!(!point.is_empty());
+        }
+    }
+
+    #[test]
+    fn full_centroid_uses_the_conventional_zero_direction_without_raw_bounds() {
+        let full = Shape::Polygon(Polygon::full());
+        assert_eq!(full.centroid().unwrap(), Shape::Point(xy(0.0, 0.0)));
+        assert!(full.bounds().is_none());
+    }
+
     fn closed_ring(points: &[(f64, f64)]) -> Ring {
         Ring::closed(points.iter().copied().map(|(x, y)| xy(x, y)).collect()).expect("test ring")
     }
@@ -528,6 +582,7 @@ mod tests {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..)) => panic!("expected a point, got {other:?}"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         }
     }
 
@@ -612,10 +667,12 @@ mod tests {
     }
 
     fn exact_polygon_covers(polygon: &Polygon, point: Point) -> bool {
-        exact_ring_location(&polygon.shell, point) != RingClass::Exterior
+        exact_ring_location(
+            polygon.shell().expect("fixture polygon has a stored shell"),
+            point,
+        ) != RingClass::Exterior
             && polygon
-                .holes
-                .iter()
+                .holes()
                 .all(|hole| exact_ring_location(hole, point) != RingClass::Interior)
     }
 
@@ -633,6 +690,7 @@ mod tests {
             | Shape::LineString(_)
             | Shape::MultiLineString(_)
             | Shape::Empty(..) => false,
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         }
     }
 
@@ -886,6 +944,7 @@ mod tests {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..)) => panic!("expected a point, got {other:?}"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         };
         assert!(
             [
@@ -970,8 +1029,16 @@ mod tests {
         let Shape::Polygon(source) = source else {
             unreachable!("test triangle is polygonal");
         };
-        let xs = source.shell.coords().xs();
-        let ys = source.shell.coords().ys();
+        let xs = source
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords()
+            .xs();
+        let ys = source
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords()
+            .ys();
         let ring_offsets = [0, 4];
         let bounds = Bounds::new_raw(1.0, 0.0, 1.0 + unit, 3.0);
         let point = point_on_surface_polygon_row_columns(
@@ -990,6 +1057,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn packed_nullable_reversed_duplicate_gather_keeps_exact_polygon_membership() {
         use crate::geometry::numerics::product::exact_power_of_two;
+        use crate::geometry::space::Space;
         use crate::geometry::storage::{GeometryArrayStorage, PackedStorage, ValidityMask};
 
         crate::test_support::initialize_python();
@@ -1013,7 +1081,7 @@ mod tests {
                 box_polygon(20.0, 20.0, 22.0, 22.0),
                 translated.clone(),
             ],
-            crate::Frame::None,
+            Space::default(),
         )
         .expect("test polygons pack")
         .with_missing_mask(Some(

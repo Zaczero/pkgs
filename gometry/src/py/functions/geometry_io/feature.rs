@@ -1,11 +1,8 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
-use crate::crs::CrsError;
-use crate::crs::frame::WGS84_LONLAT;
-use crate::dispatch::MetricScratch;
-use crate::py::errors;
-use crate::py::support::{feature_type, geojson_domain_metric};
+use crate::geometry::space::Space;
+use crate::py::support::feature_type;
 use crate::{
     GeometryError, InvalidGeometryError, PyTypeError, Shape, exact_geometry, exact_geometry_array,
     geometry_type_err, mapping_as_dict, require_geojson_crs,
@@ -61,8 +58,9 @@ fn set_feature_id(feature: &Bound<'_, PyDict>, value: Option<&Bound<'_, PyAny>>)
     feature.set_item(pyo3::intern!(feature.py(), "id"), value)
 }
 
-fn require_geojson_shape(shape: &Shape, crs: Option<&str>) -> PyResult<()> {
-    require_geojson_crs(crs)?;
+fn require_geojson_shape(shape: &Shape, space: &Space) -> PyResult<()> {
+    require_geojson_crs(space.crs_str())?;
+    crate::io::geojson_domain_for_shape(shape, space)?;
     if shape.has_m() {
         return Err(InvalidGeometryError::new_err(crate::io::GEOJSON_M_ERROR));
     }
@@ -95,25 +93,16 @@ fn geometry_from_json_text(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
 
 fn serialize_feature_shapes(
     py: Python<'_>,
-    shapes: Vec<Option<(Shape, Option<String>)>>,
+    shapes: Vec<Option<(Shape, Space)>>,
 ) -> PyResult<Vec<Option<String>>> {
-    // `to_feature_collection_impl` admits only WGS84-family geometries, and
-    // GeoJSON serializes those coordinates in CRS84 regardless of their label.
-    let mut metric_scratch = MetricScratch::default();
-    let (domain, metric) = geojson_domain_metric(Some(WGS84_LONLAT), &mut metric_scratch)?;
-    let metric_access = move || {
-        metric.geographic_chart_metric()?.ok_or_else(|| {
-            CrsError::invalid("GeoJSON source ordinates require the RFC 7946 CRS84 metric")
-        })
-    };
     py.detach(
         move || -> std::result::Result<_, (usize, crate::error::Error)> {
             let mut output = Vec::with_capacity(shapes.len());
             for (logical, shape) in shapes.into_iter().enumerate() {
                 output.push(
                     shape
-                        .map(|(shape, _crs)| {
-                            crate::io::to_geojson_string_with_metric(&shape, domain, &metric_access)
+                        .map(|(shape, space)| {
+                            crate::io::to_geojson_string_for_space(&shape, &space)
                         })
                         .transpose()
                         .map_err(|error| (logical, error))?,
@@ -129,15 +118,7 @@ fn serialize_array_feature_shapes(
     py: Python<'_>,
     array: crate::PyGeometryArray,
 ) -> PyResult<Vec<Option<String>>> {
-    let mut metric_scratch = MetricScratch::default();
-    let (domain, metric) = geojson_domain_metric(array.crs_str(), &mut metric_scratch)?;
-    let metric_access = move || {
-        metric.geographic_chart_metric()?.ok_or_else(|| {
-            CrsError::invalid(
-                "geographic GeoJSON source ordinates require the feature array CRS metric",
-            )
-        })
-    };
+    let domain = array.geojson_output_domain()?;
     py.detach(move || {
         let mut output = Vec::with_capacity(array.len());
         for row in array.row_operation().rows_with_missing(|| ()) {
@@ -147,13 +128,7 @@ fn serialize_array_feature_shapes(
                     let logical = row.logical();
                     Some(
                         row.row()
-                            .try_with_shape(|shape| {
-                                crate::io::to_geojson_string_with_metric(
-                                    shape,
-                                    domain,
-                                    &metric_access,
-                                )
-                            })
+                            .try_with_shape(|shape| crate::io::to_geojson_string(shape, domain))
                             .map_err(|error| (logical, error))?,
                     )
                 },
@@ -223,7 +198,7 @@ fn materialize_feature<'py>(
 
 enum FeatureGeometryRows {
     Array(crate::PyGeometryArray),
-    Shapes(Vec<Option<(Shape, Option<String>)>>),
+    Shapes(Vec<Option<(Shape, Space)>>),
 }
 
 /// Build a GeoJSON Feature mapping from a geometry and side data.
@@ -239,10 +214,6 @@ enum FeatureGeometryRows {
 ///     Feature properties. The mapping is copied and all keys must be strings.
 /// id : str or finite number, optional
 ///     Feature identifier.
-/// drop_epoch : bool, default False
-///     GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
-///     ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
-///     ``True`` to acknowledge and explicitly lose the epoch metadata.
 ///
 /// Returns
 /// -------
@@ -254,8 +225,7 @@ enum FeatureGeometryRows {
 /// TypeError
 ///     If ``geom`` is not a Geometry or ``None``.
 /// GeometryError
-///     If properties are not a string-keyed mapping, the id is invalid, or
-///     coordinate epoch metadata is present without ``drop_epoch=True``.
+///     If properties are not a string-keyed mapping or the id is invalid.
 /// InvalidGeometryError
 ///     If the geometry has an M ordinate or coordinates outside the WGS84
 ///     longitude/latitude domain. GeoJSON Feature mappings have no
@@ -265,9 +235,9 @@ enum FeatureGeometryRows {
 ///
 /// Notes
 /// -----
-/// Coordinate epoch metadata is not representable in GeoJSON Feature mappings.
-/// It is rejected unless ``drop_epoch=True``; that option explicitly
-/// acknowledges and loses the epoch metadata.
+/// Coordinate epoch metadata is not represented in GeoJSON Feature mappings.
+/// The geometry's coordinates and CRS are serialized according to the format;
+/// the complete Space remains on the source value.
 ///
 /// Examples
 /// --------
@@ -280,13 +250,12 @@ enum FeatureGeometryRows {
     reason = "private helper backing Feature.__geo_interface__ and Feature.to_geojson"
 )]
 #[pyfunction]
-#[pyo3(signature = (geom, *, properties = None, id = None, drop_epoch = false))]
+#[pyo3(signature = (geom, *, properties = None, id = None))]
 pub(crate) fn _to_feature(
     py: Python<'_>,
     geom: Option<&Bound<'_, PyAny>>,
     properties: Option<&Bound<'_, PyAny>>,
     id: Option<&Bound<'_, PyAny>>,
-    drop_epoch: bool,
 ) -> PyResult<Py<PyDict>> {
     let feature_values = match geom.filter(|value| !value.is_none()) {
         Some(value) if value.is_instance(feature_type(py)?)? => {
@@ -315,26 +284,11 @@ pub(crate) fn _to_feature(
             Some(exact_geometry(value).ok_or_else(|| geometry_type_err("expected Geometry"))?)
         },
     };
-    let crs = geometry
-        .as_ref()
-        .and_then(|geometry| geometry.crs_str())
-        .map(str::to_owned);
     let geometry = if let Some(geometry) = geometry {
-        errors::require_epoch_drop(geometry.epoch(), drop_epoch, "to_feature")?;
-        require_geojson_shape(geometry.shape.shape(), geometry.crs_str())?;
+        require_geojson_shape(geometry.shape.shape(), &geometry.frame)?;
         let shape = geometry.shape.shape().clone();
-        let mut metric_scratch = MetricScratch::default();
-        let (domain, metric) = geojson_domain_metric(crs.as_deref(), &mut metric_scratch)?;
-        let metric_access = move || {
-            metric.geographic_chart_metric()?.ok_or_else(|| {
-                CrsError::invalid(
-                    "geographic GeoJSON source ordinates require the feature CRS metric",
-                )
-            })
-        };
-        Some(py.detach(move || {
-            crate::io::to_geojson_string_with_metric(&shape, domain, &metric_access)
-        })?)
+        let space = geometry.frame.clone();
+        Some(py.detach(move || crate::io::to_geojson_string_for_space(&shape, &space))?)
     } else {
         None
     };
@@ -363,10 +317,6 @@ pub(crate) fn _to_feature(
 ///     mapping or explicit ``None`` per row. Omit for independent empty mappings.
 /// ids : iterable of str, finite number, or None, optional
 ///     One optional feature identifier per geometry.
-/// drop_epoch : bool, default False
-///     GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
-///     ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
-///     ``True`` to acknowledge and explicitly lose the epoch metadata.
 ///
 /// Returns
 /// -------
@@ -379,8 +329,7 @@ pub(crate) fn _to_feature(
 ///     If a geometry row is not a Geometry or ``None``, or if properties or ids
 ///     are supplied when values is a Features record.
 /// GeometryError
-///     If properties or ids are invalid or are not aligned with geometries, or
-///     coordinate epoch metadata is present without ``drop_epoch=True``.
+///     If properties or ids are invalid or are not aligned with geometries.
 /// InvalidGeometryError
 ///     If a geometry has an M ordinate or coordinates outside the WGS84
 ///     longitude/latitude domain. GeoJSON Feature mappings cannot represent M;
@@ -399,13 +348,12 @@ pub(crate) fn _to_feature(
     reason = "private helper backing Features.__geo_interface__ and Features.to_geojson"
 )]
 #[pyfunction]
-#[pyo3(signature = (values, *, properties = None, ids = None, drop_epoch = false))]
+#[pyo3(signature = (values, *, properties = None, ids = None))]
 pub(crate) fn _to_feature_collection(
     py: Python<'_>,
     values: &Bound<'_, PyAny>,
     properties: Option<&Bound<'_, PyAny>>,
     ids: Option<&Bound<'_, PyAny>>,
-    drop_epoch: bool,
 ) -> PyResult<Py<PyDict>> {
     if values.is_instance(crate::features_type(py)?)? {
         if properties.is_some() || ids.is_some() {
@@ -423,10 +371,9 @@ pub(crate) fn _to_feature_collection(
             &feature_geometries,
             Some(&feature_properties),
             Some(&feature_ids),
-            drop_epoch,
         );
     }
-    to_feature_collection_impl(py, values, properties, ids, drop_epoch)
+    to_feature_collection_impl(py, values, properties, ids)
 }
 
 fn to_feature_collection_impl(
@@ -434,7 +381,6 @@ fn to_feature_collection_impl(
     values: &Bound<'_, PyAny>,
     properties: Option<&Bound<'_, PyAny>>,
     ids: Option<&Bound<'_, PyAny>>,
-    drop_epoch: bool,
 ) -> PyResult<Py<PyDict>> {
     // F1: copy a broadcast mapping ONCE via the keystone, then shallow-copy
     // that retained dict per feature (identity isolation). Never re-enumerate
@@ -444,8 +390,8 @@ fn to_feature_collection_impl(
         _ => None,
     };
     let (geometry_rows, row_count) = if let Some(array) = exact_geometry_array(values) {
-        errors::require_epoch_drop(array.epoch(), drop_epoch, "to_feature_collection")?;
         require_geojson_crs(array.crs_str())?;
+        array.geojson_output_domain()?;
         if array.has_m() {
             return Err(InvalidGeometryError::new_err(crate::io::GEOJSON_M_ERROR));
         }
@@ -462,8 +408,7 @@ fn to_feature_collection_impl(
             }
             let geometry =
                 exact_geometry(geometry).ok_or_else(|| geometry_type_err("expected Geometry"))?;
-            errors::require_epoch_drop(geometry.epoch(), drop_epoch, "to_feature_collection")?;
-            require_geojson_shape(geometry.shape.shape(), geometry.crs_str())?;
+            require_geojson_shape(geometry.shape.shape(), &geometry.frame)?;
         }
         let mut shapes = Vec::with_capacity(geometry_rows.len());
         for geometry in geometry_rows {
@@ -472,10 +417,7 @@ fn to_feature_collection_impl(
             } else {
                 let geometry = exact_geometry(&geometry)
                     .expect("geometry rows were validated before detached serialization");
-                Some((
-                    geometry.shape.shape().clone(),
-                    geometry.crs_str().map(str::to_owned),
-                ))
+                Some((geometry.shape.shape().clone(), geometry.frame.clone()))
             };
             shapes.push(row);
         }

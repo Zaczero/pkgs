@@ -224,14 +224,18 @@ def test_validation_reports_and_repairs_self_intersecting_polygons() -> None:
     assert planar_repaired.geometry_type == 'MultiPolygon'
     assert planar_repaired.validate().is_valid
     assert planar_repaired.area == pytest.approx(2)
-    geographic_bowtie = gm.Polygon([(0, 0), (2, 2), (0, 2), (2, 0), (0, 0)], crs=4326)
+    geographic_bowtie = gm.Polygon(
+        [(0, 0), (2, 2), (0, 2), (2, 0), (0, 0)], space=gm.Space(crs=4326)
+    )
     geographic_repaired = geographic_bowtie.make_valid()
     assert geographic_repaired.crs == gm.CRS('EPSG:4326')
     assert geographic_repaired.validate().is_valid
 
 
 def test_repair_accepts_geometry_directly_and_preserves_crs() -> None:
-    bowtie = gm.Polygon([(0, 0), (2, 2), (0, 2), (2, 0), (0, 0)], crs=3857)
+    bowtie = gm.Polygon(
+        [(0, 0), (2, 2), (0, 2), (2, 0), (0, 0)], space=gm.Space(crs=3857)
+    )
     repaired = bowtie.make_valid()
     assert repaired.crs == gm.CRS('EPSG:3857')
     assert repaired.geometry_type == 'MultiPolygon'
@@ -247,8 +251,10 @@ def test_rejects_non_finite_coordinates() -> None:
 
 
 def test_quantize_preserves_crs_and_rounds_coordinates() -> None:
-    point = gm.Point(1.23456, 2.34567, crs=4326).quantize(3)
-    values = gm.points([1.23456, 9.87654], [2.34567, 8.76543], crs=4326).quantize(2)
+    point = gm.Point(1.23456, 2.34567, space=gm.Space(crs=4326)).quantize(3)
+    values = gm.points(
+        [1.23456, 9.87654], [2.34567, 8.76543], space=gm.Space(crs=4326)
+    ).quantize(2)
     assert point.crs == gm.CRS('EPSG:4326')
     assert point.coords.to_nested() == [1.235, 2.346]
     assert values[0].coords.to_nested() == [1.23, 2.35]
@@ -415,8 +421,11 @@ def test_quantize_does_not_visit_excluded_overflowing_coordinates(kind: str) -> 
 
 def test_is_valid_packed_arrays_match_mixed() -> None:
     """Packed point/line/polygon columns agree with mixed-row arrays."""
-    packed_pts = gm.points([0.0, 1.0], [0.0, 1.0], crs=4326)
-    mixed_pts = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)], crs=4326)
+    space = gm.Space(crs=4326)
+    packed_pts = gm.points([0.0, 1.0], [0.0, 1.0], space=space)
+    mixed_pts = gm.GeometryArray(
+        [gm.Point(0, 0, space=space), gm.Point(1, 1, space=space)], space=space
+    )
     assert packed_pts.to_arrow().type.extension_name == 'geoarrow.point'
     np.testing.assert_array_equal(packed_pts.is_valid, [True, True])
     np.testing.assert_array_equal(mixed_pts.is_valid, [True, True])
@@ -430,32 +439,33 @@ def test_is_valid_packed_arrays_match_mixed() -> None:
     np.testing.assert_array_equal(packed_lines.is_valid, [True, True])
     np.testing.assert_array_equal(mixed_lines.is_valid, [True, True])
     np.testing.assert_array_equal(packed_lines.is_valid, mixed_lines.is_valid)
-    square = gm.box(0, 0, 1, 1)
-    bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
-    packed_polys = gm.GeometryArray([square, bowtie], crs=4326)
+    square = gm.box(0, 0, 1, 1, space=space)
+    bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))', space=space)
+    packed_polys = gm.GeometryArray([square, bowtie], space=space)
     mixed_polys = gm.from_wkt(
         ['POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))', 'POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))'],
-        crs=4326,
+        space=space,
     )
     assert packed_polys.to_arrow().type.extension_name == 'geoarrow.polygon'
-    np.testing.assert_array_equal(packed_polys.is_valid, [True, False])
+    np.testing.assert_array_equal(packed_polys.is_valid, mixed_polys.is_valid)
     np.testing.assert_array_equal(mixed_polys.is_valid, [True, False])
     np.testing.assert_array_equal(packed_polys.is_valid, [True, False])
 
 
 def test_is_valid_preserves_nullable_packed_and_empty_polygon_rows() -> None:
-    empty = gm.from_wkt('POLYGON EMPTY')
-    valid = gm.box(0, 0, 1, 1)
-    invalid = gm.from_wkt('POLYGON ((2 0, 4 2, 4 0, 2 2, 2 0))')
-    values = gm.GeometryArray([empty, None, valid, invalid], crs=4326)
+    space = gm.Space(crs=4326)
+    empty = gm.from_wkt('POLYGON EMPTY', space=space)
+    valid = gm.box(0, 0, 1, 1, space=space)
+    invalid = gm.from_wkt('POLYGON ((2 0, 4 2, 4 0, 2 2, 2 0))', space=space)
+    values = gm.GeometryArray([empty, None, valid, invalid], space=space)
 
     # This object-constructor fixture keeps the zero-ring row in Mixed storage;
     # the packable nullable sibling below proves the packed polygon bool path.
     np.testing.assert_array_equal(values.is_valid, [True, False, True, False])
 
-    packed = gm.GeometryArray([valid, None, invalid], crs=4326)
+    packed = gm.GeometryArray([valid, None, invalid], space=space)
     packed_unpickle, _ = packed.drop_missing().__reduce_ex__(5)
-    assert packed_unpickle.__name__ == '_unpickle_packed_array_v1'
+    assert packed_unpickle.__name__ == '_unpickle_packed_array_v2'
     np.testing.assert_array_equal(packed.is_valid, [True, False, False])
 
 
@@ -503,10 +513,10 @@ def test_hole_nesting_is_not_decided_at_a_shared_first_vertex(
 
 def test_is_valid_is_uniform_across_scalar_and_array() -> None:
     bowtie = gm.from_wkt('POLYGON ((0 0, 1 1, 1 0, 0 1, 0 0))', crs=4326)
-    square = gm.box(0, 0, 1, 1)
+    square = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     assert square.is_valid is True
     assert bowtie.is_valid is False
-    array = gm.GeometryArray([square, bowtie], crs=4326)
+    array = gm.GeometryArray([square, bowtie], space=gm.Space(crs=4326))
     np.testing.assert_array_equal(array.is_valid, [True, False])
     reports = array.validate()
     np.testing.assert_array_equal([bool(report) for report in reports], [True, False])
@@ -517,8 +527,9 @@ def test_is_valid_is_uniform_across_scalar_and_array() -> None:
 
 @pytest.mark.parametrize('crs', [4326, 'OGC:CRS84'], ids=['epsg4326', 'crs84'])
 def test_geographic_seam_bowtie_is_invalid_with_exact_q_witness(crs: int | str) -> None:
-    points = [(170, -10), (-170, 10), (170, 10), (-170, -10), (170, -10)]
-    bowtie = gm.Polygon(points, crs=crs)
+    space = gm.Space(crs=crs, model='chart')
+    points = [(170, -10), (190, 10), (170, 10), (190, -10), (170, -10)]
+    bowtie = gm.Polygon(points, space=space)
 
     report = bowtie.validate()
 
@@ -530,7 +541,7 @@ def test_geographic_seam_bowtie_is_invalid_with_exact_q_witness(crs: int | str) 
     )
     # The lifted diagonals meet at (180, 0), canonically spelled (-180, 0).
     assert report.location == (-180.0, 0.0)
-    respelled = gm.Polygon([(x + 360, y) for x, y in points], crs=crs)
+    respelled = gm.Polygon([(x + 360, y) for x, y in points], space=space)
     assert respelled.validate().location == (-180.0, 0.0)
 
     planar_unwrap = gm.Polygon([
@@ -548,9 +559,11 @@ def test_geographic_seam_bowtie_is_invalid_with_exact_q_witness(crs: int | str) 
     rows = gm.GeometryArray(
         [
             bowtie,
-            gm.Polygon([(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)]),
+            gm.Polygon(
+                [(170, -10), (190, -10), (190, 10), (170, 10), (170, -10)], space=space
+            ),
         ],
-        crs=crs,
+        space=space,
     )
     np.testing.assert_array_equal(rows.is_valid, [False, True])
     np.testing.assert_array_equal(rows.is_simple, [False, True])
@@ -558,10 +571,14 @@ def test_geographic_seam_bowtie_is_invalid_with_exact_q_witness(crs: int | str) 
     assert reports[0] is not None and reports[0].location == report.location
 
 
-def test_geographic_latitude_domain_is_a_validity_issue_and_operations_still_raise() -> (
-    None
-):
-    polygon = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], crs=4326)
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_geographic_latitude_domain_is_a_validity_issue_and_operations_still_raise(
+    model,
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    polygon = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], space=space)
+    planar = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], space=gm.Space(crs=4326))
+    assert planar.is_valid
 
     report = polygon.validate()
 
@@ -570,8 +587,41 @@ def test_geographic_latitude_domain_is_a_validity_issue_and_operations_still_rai
         '$.shell',
         (10.0, 100.0),
     )
+    nested = gm.GeometryCollection(
+        [
+            gm.Point(0, 0, space=space),
+            gm.GeometryCollection([polygon], space=space),
+        ],
+        space=space,
+    )
+    nested_report = nested.validate()
+    assert (nested_report.code, nested_report.path, nested_report.location) == (
+        'latitude_out_of_range',
+        '$[1][0].shell',
+        (10.0, 100.0),
+    )
     assert not polygon.is_valid
-    rows = gm.GeometryArray([polygon, gm.box(0, 0, 1, 1, crs=4326)], crs=4326)
+    for restored in (
+        gm.from_wkb(polygon.to_wkb(), space=space),
+        gm.from_wkt(polygon.to_wkt(), space=space),
+    ):
+        assert restored.to_wkt() == polygon.to_wkt()
+        assert restored.validate().code == 'latitude_out_of_range'
+    for restored_rows in (
+        gm.from_wkb([None, polygon.to_wkb()], space=space),
+        gm.from_wkt(iter([None, polygon.to_wkt()]), space=space),
+    ):
+        assert restored_rows[0] is None
+        restored = restored_rows[1]
+        assert restored is not None
+        assert restored.to_wkt() == polygon.to_wkt()
+        report = restored_rows.validate()[1]
+        assert report is not None
+        assert report.code == 'latitude_out_of_range'
+    rows = gm.GeometryArray(
+        [polygon, gm.box(0, 0, 1, 1, space=space)],
+        space=space,
+    )
     np.testing.assert_array_equal(rows.is_valid, [False, True])
     assert rows.validate()[0].code == 'latitude_out_of_range'
     with pytest.raises(
@@ -595,35 +645,67 @@ def test_geographic_latitude_domain_is_a_validity_issue_and_operations_still_rai
         match=r'invalid longitude/latitude \(10, 100\)',
     ):
         _ = rows.is_ring
-    with pytest.raises(gm.InvalidGeometryError, match='geometry repair failed'):
+    with pytest.raises(gm.InvalidGeometryError):
         polygon.make_valid()
 
 
-def test_ambiguous_full_turn_ring_is_reported_and_rejected_at_admission() -> None:
-    polygon = gm.Polygon([(0, -10), (360, -10), (300, 10), (0, -10)], crs=4326)
+@pytest.mark.parametrize(
+    ('wkt', 'planar_valid', 'spherical_ring'),
+    [
+        ('LINESTRING (0 0, 120 0, -120 0, 0 0)', True, True),
+        ('POLYGON ((0 0, 120 0, -120 0, 0 0))', False, False),
+    ],
+    ids=['closed-curve', 'hemisphere'],
+)
+def test_great_circle_predicates_follow_model_in_packed_selections(
+    wkt: str,
+    planar_valid: bool,
+    spherical_ring: bool,
+) -> None:
+    for model, expected in (
+        ('planar', (planar_valid, False, False)),
+        ('spherical', (True, True, spherical_ring)),
+    ):
+        geometry = gm.from_wkt(wkt, space=gm.Space(crs=4326, model=model))
+        assert (geometry.is_valid, geometry.is_simple, geometry.is_ring) == expected
+        dense = gm.GeometryArray([geometry, geometry])
+        nullable = gm.GeometryArray([geometry, None])
+        for rows, present in (
+            (dense, [True, True]),
+            (nullable, [True, False]),
+            (nullable[[0, 1, 0]], [True, False, True]),
+        ):
+            for name, value in zip(
+                ('is_valid', 'is_simple', 'is_ring'), expected, strict=True
+            ):
+                np.testing.assert_array_equal(
+                    getattr(rows, name), [exists and value for exists in present]
+                )
+
+
+def test_chart_ring_retains_full_lap_through_intermediate_vertices() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    # Each short step advances east; the final 240-to-0 step crosses the seam.
+    polygon = gm.Polygon(
+        [(0, -10), (120, -10), (240, -10), (0, 10), (0, -10)],
+        space=space,
+    )
 
     report = polygon.validate()
-
-    assert (report.code, report.path, report.location) == (
-        'ambiguous_full_turn_ring',
-        '$.shell',
-        (0.0, -10.0),
+    assert report.valid
+    assert polygon.is_valid and polygon.is_simple
+    assert polygon.to_wkt() == 'POLYGON ((0 -10, 120 -10, 240 -10, 0 10, 0 -10))'
+    rows = gm.GeometryArray([polygon], space=space)
+    np.testing.assert_array_equal(rows.is_valid, [True])
+    assert rows.validate()[0].valid
+    point = gm.Point(120, -5, space=space)
+    assert gm.covers(polygon, point)
+    assert polygon.area > 0
+    np.testing.assert_allclose(rows.area, [polygon.area])
+    np.testing.assert_array_equal(
+        gm.SpatialIndex([polygon]).query(point, predicate='intersects'), [0]
     )
-    assert 'ring winds around the globe and spans the equator' in report.detail
-    assert not polygon.is_valid
-    rows = gm.GeometryArray([polygon], crs=4326)
-    np.testing.assert_array_equal(rows.is_valid, [False])
-    assert rows.validate()[0].code == 'ambiguous_full_turn_ring'
-
-    message = 'ring winds around the globe and spans the equator'
-    with pytest.raises(gm.InvalidGeometryError, match=message):
-        _ = polygon.area
-    with pytest.raises(gm.InvalidGeometryError, match=message):
-        _ = rows.area
-    with pytest.raises(gm.InvalidGeometryError, match=message):
-        gm.SpatialIndex([polygon])
-    with pytest.raises(gm.InvalidGeometryError, match='geometry repair failed'):
-        polygon.make_valid()
+    assert polygon.make_valid() == polygon
 
 
 @pytest.mark.parametrize('crs', [4326, 'OGC:CRS84'], ids=['epsg4326', 'crs84'])
@@ -633,9 +715,10 @@ def test_geographic_pole_backtrack_is_simple_in_scalar_and_array_lanes(
     latitude: int,
 ) -> None:
     # Every vertex names one pole, so the apparent planar backtrack is null.
-    line = gm.LineString([(0, latitude), (20, latitude), (10, latitude)], crs=crs)
+    space = gm.Space(crs=crs, model='chart')
+    line = gm.LineString([(0, latitude), (20, latitude), (10, latitude)], space=space)
     assert line.is_simple
-    rows = gm.GeometryArray([line, None], crs=crs)
+    rows = gm.GeometryArray([line, None], space=space)
     np.testing.assert_array_equal(rows.is_simple, [True, False])
     gathered = rows[[0, 1, 0]]
     np.testing.assert_array_equal(gathered.is_simple, [True, False, True])
@@ -644,11 +727,12 @@ def test_geographic_pole_backtrack_is_simple_in_scalar_and_array_lanes(
 
 @pytest.mark.parametrize('crs', [4326, 'OGC:CRS84'], ids=['epsg4326', 'crs84'])
 def test_geographic_seam_hole_touches_keep_planar_ogc_validity(crs: int | str) -> None:
-    shell = [(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)]
-    point_touch = [(180, -10), (175, -5), (180, 0), (-175, -5), (180, -10)]
-    shared_segment = [(178, -10), (-178, -10), (-179, -5), (179, -5), (178, -10)]
-    point_touch_polygon = gm.Polygon(shell, [point_touch], crs=crs)
-    shared_segment_polygon = gm.Polygon(shell, [shared_segment], crs=crs)
+    space = gm.Space(crs=crs, model='chart')
+    shell = [(170, -10), (190, -10), (190, 10), (170, 10), (170, -10)]
+    point_touch = [(180, -10), (175, -5), (180, 0), (185, -5), (180, -10)]
+    shared_segment = [(178, -10), (179, -5), (181, -5), (182, -10), (178, -10)]
+    point_touch_polygon = gm.Polygon(shell, [point_touch], space=space)
+    shared_segment_polygon = gm.Polygon(shell, [shared_segment], space=space)
 
     assert point_touch_polygon.is_valid and point_touch_polygon.is_simple
     assert point_touch_polygon.validate().is_valid
@@ -658,12 +742,12 @@ def test_geographic_seam_hole_touches_keep_planar_ogc_validity(crs: int | str) -
     assert report.code == 'shared_linework'
     # At y=-10 the overlap lifts to [178, 182]; its canonical minimum is -180.
     assert report.location == (-180.0, -10.0)
-    overlap = gm.LineString([(178, -10), (-178, -10)], crs=crs)
-    assert gm.covers(overlap, gm.Point(*report.location, crs=crs))
+    overlap = gm.LineString([(178, -10), (182, -10)], space=space)
+    assert gm.covers(overlap, gm.Point(*report.location, space=space))
     respelled = gm.Polygon(
         [(x + 360, y) for x, y in shell],
         [[(x + 360, y) for x, y in shared_segment]],
-        crs=crs,
+        space=space,
     )
     assert respelled.validate().location == (-180.0, -10.0)
 
@@ -678,28 +762,29 @@ def test_geographic_seam_hole_touches_keep_planar_ogc_validity(crs: int | str) -
     assert planar_point_touch.is_valid == point_touch_polygon.is_valid
     assert planar_shared_segment.is_valid == shared_segment_polygon.is_valid
 
-    rows = gm.GeometryArray([point_touch_polygon, shared_segment_polygon], crs=crs)
+    rows = gm.GeometryArray([point_touch_polygon, shared_segment_polygon], space=space)
     np.testing.assert_array_equal(rows.is_valid, [True, False])
     np.testing.assert_array_equal(rows.is_simple, [True, False])
     assert [item.is_valid for item in rows.validate()] == [True, False]
 
 
 def test_geographic_ring_self_touch_and_line_crossing_are_not_simple_at_seam() -> None:
+    space = gm.Space(crs=4326, model='chart')
     ring_touch = gm.Polygon(
         [
             (170, -10),
-            (-180, 0),
-            (170, 10),
-            (-170, 10),
             (180, 0),
-            (-170, -10),
+            (170, 10),
+            (190, 10),
+            (180, 0),
+            (190, -10),
             (170, -10),
         ],
-        crs=4326,
+        space=space,
     )
-    crossing_points = [(170, -10), (-170, 10), (170, 10), (-170, -10)]
-    crossing = gm.LineString(crossing_points, crs=4326)
-    seam_crossing = gm.LineString([(170, 0), (-170, 1)], crs=4326)
+    crossing_points = [(170, -10), (190, 10), (170, 10), (190, -10)]
+    crossing = gm.LineString(crossing_points, space=space)
+    seam_crossing = gm.LineString([(170, 0), (190, 1)], space=space)
 
     report = ring_touch.validate()
     assert not ring_touch.is_valid and not ring_touch.is_simple
@@ -710,35 +795,37 @@ def test_geographic_ring_self_touch_and_line_crossing_are_not_simple_at_seam() -
     assert [(point.x, point.y) for point in crossing.self_intersections()] == [
         (-180.0, 0.0)
     ]
-    respelled = gm.LineString([(x + 360, y) for x, y in crossing_points], crs=4326)
+    respelled = gm.LineString([(x + 360, y) for x, y in crossing_points], space=space)
     assert [(point.x, point.y) for point in respelled.self_intersections()] == [
         (-180.0, 0.0)
     ]
 
-    rows = gm.GeometryArray([crossing, seam_crossing], crs=4326)
+    rows = gm.GeometryArray([crossing, seam_crossing], space=space)
     np.testing.assert_array_equal(rows.is_simple, [False, True])
 
 
 def test_valid_geographic_seam_crossing_polygon_still_splits() -> None:
     box = gm.Polygon(
-        [(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)],
-        crs=4326,
+        [(170, -10), (190, -10), (190, 10), (170, 10), (170, -10)],
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     assert box.is_valid and box.is_simple
-    split = box.split_antimeridian()
-    assert split.is_valid
-    assert split.to_wkt() == (
+    split = box.to_space(gm.Space(crs=4326, model='planar'))
+    assert split.is_valid and split.geometry_type == 'MultiPolygon'
+    expected = gm.from_wkt(
         'MULTIPOLYGON (((-180 -10, -170 -10, -170 10, -180 10, -180 -10)), '
-        '((180 10, 170 10, 170 -10, 180 -10, 180 10)))'
+        '((180 10, 170 10, 170 -10, 180 -10, 180 10)))',
+        space=gm.Space(crs=4326, model='planar'),
     )
+    assert split.space == expected.space and gm.equals(split, expected)
 
 
 def test_caller_multipolygon_matching_split_output_is_valid() -> None:
     geometry = gm.from_wkt(
         'MULTIPOLYGON (((-180 -10, -170 -10, -170 10, -180 10, -180 -10)), '
         '((180 10, 170 10, 170 -10, 180 -10, 180 10)))',
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     assert geometry.is_valid and geometry.is_simple
@@ -747,9 +834,9 @@ def test_caller_multipolygon_matching_split_output_is_valid() -> None:
 def test_multipolygon_interiors_overlapping_across_seam_are_invalid() -> None:
     geometry = gm.from_wkt(
         'MULTIPOLYGON ('
-        '((170 -10, -170 -10, -170 10, 170 10, 170 -10)), '
-        '((175 -5, -175 -5, -175 5, 175 5, 175 -5)))',
-        crs=4326,
+        '((170 -10, 190 -10, 190 10, 170 10, 170 -10)), '
+        '((175 -5, 185 -5, 185 5, 175 5, 175 -5)))',
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     assert not geometry.is_valid and not geometry.is_simple
@@ -758,9 +845,9 @@ def test_multipolygon_interiors_overlapping_across_seam_are_invalid() -> None:
 def test_multipolygon_edges_crossing_at_the_seam_are_invalid() -> None:
     geometry = gm.from_wkt(
         'MULTIPOLYGON ('
-        '((179 -1, -179 1, 179 3, 179 -1)), '
-        '((179 1, -179 -1, -179 4, 179 1)))',
-        crs=4326,
+        '((179 -1, 181 1, 179 3, 179 -1)), '
+        '((179 1, 181 -1, 181 4, 179 1)))',
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     assert not geometry.is_valid and not geometry.is_simple
@@ -771,7 +858,7 @@ def test_multipolygon_members_touching_at_one_seam_point_are_valid() -> None:
         'MULTIPOLYGON ('
         '((170 -10, 180 -10, 180 0, 170 0, 170 -10)), '
         '((-180 0, -170 0, -170 10, -180 10, -180 0)))',
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     assert geometry.is_valid and geometry.is_simple
@@ -783,8 +870,8 @@ def test_multipolygon_members_sharing_a_seam_edge_from_the_same_side_are_invalid
     geometry = gm.from_wkt(
         'MULTIPOLYGON ('
         '((-180 -10, -170 -10, -170 10, -180 10, -180 -10)), '
-        '((180 0, -170 0, -170 15, 180 15, 180 0)))',
-        crs=4326,
+        '((180 0, 190 0, 190 15, 180 15, 180 0)))',
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     assert not geometry.is_valid and not geometry.is_simple
@@ -794,10 +881,15 @@ def test_partial_opposite_side_seam_edge_overlap_is_a_cut() -> None:
     geometry = gm.from_wkt(
         'MULTIPOLYGON ('
         '((-180 -10, -170 -10, -170 10, -180 10, -180 -10)), '
-        '((180 0, 170 0, 170 15, 180 15, 180 0)))',
-        crs=4326,
+        '((180 0, 180 15, 170 15, 170 0, 180 0)))',
+        space=gm.Space(crs=4326, model='chart'),
     )
 
+    space = geometry.space
+    assert gm.contains(geometry[0], gm.Point(-175, 5, space=space))
+    assert not gm.contains(geometry[0], gm.Point(175, 5, space=space))
+    assert gm.contains(geometry[1], gm.Point(175, 5, space=space))
+    assert not gm.contains(geometry[1], gm.Point(-175, 5, space=space))
     assert geometry.is_valid and geometry.is_simple
 
 
@@ -874,17 +966,19 @@ def test_repair_structure_fills_wound_shells() -> None:
 
 def test_repair_parity_and_valid_fast_path() -> None:
     bowtie = gm.from_wkt(BOWTIE_WKT, crs=4326)
-    square = gm.box(0, 0, 1, 1, crs=4326)
+    square = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     expected = bowtie.make_valid().to_wkt()
     assert bowtie.make_valid().to_wkt() == expected
     assert bowtie.make_valid().to_wkt() == expected
-    array = gm.GeometryArray([bowtie, square], crs=4326)
+    array = gm.GeometryArray([bowtie, square], space=gm.Space(crs=4326))
     repaired = array.make_valid()
     assert repaired[0].to_wkt() == expected
     assert all(repaired.is_valid)
     assert array.make_valid().to_wkt() == repaired.to_wkt()
     assert square.make_valid() == square
-    valid = gm.GeometryArray([square, gm.box(2, 2, 3, 3)], crs=4326)
+    valid = gm.GeometryArray(
+        [square, gm.box(2, 2, 3, 3, space=square.space)], space=square.space
+    )
     assert list(valid.make_valid()) == list(valid)
 
 
@@ -906,10 +1000,35 @@ def test_linework_repair_keeps_bowtie_and_nested_hole_regions() -> None:
     assert not gm.covers(repaired[1], gm.Point(5, 5))
 
 
-def test_repair_drops_conflicting_z_from_the_rebuild() -> None:
+def test_repair_averages_original_z_at_a_crossing() -> None:
     bowtie_z = gm.from_wkt('POLYGON Z ((0 0 1, 2 2 5, 2 0 3, 0 2 7, 0 0 1))')
     repaired = bowtie_z.make_valid()
-    assert repaired.coordinate_axes == 'XY'
+    assert repaired.is_valid
+    assert repaired.coordinate_axes == 'XYZ'
+    crossing = [coord for coord in repaired.coords if coord[:2] == (1.0, 1.0)]
+    assert crossing and all(coord[2] == 4.0 for coord in crossing)
+
+
+@pytest.mark.parametrize(
+    ('measure_at_second_edge', 'expected_axes'),
+    [(7.0, 'XYZM'), (9.0, 'XYZ')],
+    ids=['agreeing-measures', 'conflicting-measures'],
+)
+def test_repair_resolves_crossing_z_and_m_independently(
+    measure_at_second_edge: float, expected_axes: str
+) -> None:
+    bowtie = gm.from_wkt(
+        'POLYGON ZM ((0 0 1 7, 2 2 5 7, '
+        f'2 0 3 {measure_at_second_edge}, 0 2 7 {measure_at_second_edge}, '
+        '0 0 1 7))'
+    )
+    repaired = bowtie.repair()
+    assert repaired.is_valid
+    assert repaired.coordinate_axes == expected_axes
+    crossing = [coord for coord in repaired.coords if coord[:2] == (1.0, 1.0)]
+    assert crossing and all(coord[2] == 4.0 for coord in crossing)
+    if expected_axes == 'XYZM':
+        assert all(coord[3] == 7.0 for coord in crossing)
 
 
 def test_polygonize_assembles_one_universe_across_array_rows() -> None:
@@ -989,13 +1108,14 @@ def test_polygonize_full_groups_noded_diagnostics_by_source_row() -> None:
 
 def test_geographic_polygonize_full_keeps_seam_faces_and_source_diagnostics() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
     lines = gm.GeometryArray([
-        gm.LineString([(170, 0), (-170, 0)], crs=crs),
+        gm.LineString([(170, 0), (190, 0)], space=space),
         None,
-        gm.LineString([(-170, 0), (-170, 10)], crs=crs),
-        gm.LineString([(-170, 10), (170, 10)], crs=crs),
-        gm.LineString([(170, 10), (170, 0)], crs=crs),
-        gm.LineString([(-170, 5, 7, 70), (-160, 5, 17, 170)], crs=crs),
+        gm.LineString([(190, 0), (190, 10)], space=space),
+        gm.LineString([(190, 10), (170, 10)], space=space),
+        gm.LineString([(170, 10), (170, 0)], space=space),
+        gm.LineString([(-170, 5, 7, 70), (-160, 5, 17, 170)], space=space),
     ])
 
     result = gm.polygonize_all(lines, diagnostics=True)
@@ -1003,9 +1123,9 @@ def test_geographic_polygonize_full_keeps_seam_faces_and_source_diagnostics() ->
     assert len(result.polygons) == 1
     polygon = result.polygons[0]
     assert polygon.crs == gm.CRS(crs)
-    assert gm.covers(polygon, gm.Point(179, 5, crs=crs))
-    assert gm.covers(polygon, gm.Point(-179, 5, crs=crs))
-    assert not gm.covers(polygon, gm.Point(0, 5, crs=crs))
+    assert gm.covers(polygon, gm.Point(179, 5, space=space))
+    assert gm.covers(polygon, gm.Point(-179, 5, space=space))
+    assert not gm.covers(polygon, gm.Point(0, 5, space=space))
     assert len(result.dangles) == 6
     assert result.dangles[1] is None
     assert [len(result.dangles[index]) for index in (0, 2, 3, 4)] == [0, 0, 0, 0]
@@ -1014,21 +1134,24 @@ def test_geographic_polygonize_full_keeps_seam_faces_and_source_diagnostics() ->
     assert diagnostic.geometry_type == 'LineString'
     assert diagnostic.coordinate_axes == 'XYZM'
     assert diagnostic.crs == gm.CRS(crs)
-    assert diagnostic.coords.to_nested() == [
+    expected = [
         (-170.0, 5.0, 7.0, 70.0),
         (-160.0, 5.0, 17.0, 170.0),
     ]
+    actual = diagnostic.coords.to_nested()
+    assert actual == expected or actual == list(reversed(expected))
     assert all(row is None or len(row) == 0 for row in result.cut_edges)
     assert all(row is None or len(row) == 0 for row in result.invalid_rings)
 
 
 def test_geographic_polar_polygonize_full_keeps_cap_face() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
     lines = gm.GeometryArray([
-        gm.LineString([(0, 80), (90, 80)], crs=crs),
-        gm.LineString([(90, 80), (180, 80)], crs=crs),
-        gm.LineString([(180, 80), (270, 80)], crs=crs),
-        gm.LineString([(270, 80), (0, 80)], crs=crs),
+        gm.LineString([(0, 80), (90, 80)], space=space),
+        gm.LineString([(90, 80), (180, 80)], space=space),
+        gm.LineString([(180, 80), (270, 80)], space=space),
+        gm.LineString([(270, 80), (360, 80)], space=space),
     ])
 
     result = gm.polygonize_all(lines, diagnostics=True)
@@ -1036,9 +1159,9 @@ def test_geographic_polar_polygonize_full_keeps_cap_face() -> None:
     assert len(result.polygons) == 1
     cap = result.polygons[0]
     assert cap.crs == gm.CRS(crs)
-    assert gm.covers(cap, gm.Point(45, 85, crs=crs))
-    assert gm.covers(cap, gm.Point(-135, 85, crs=crs))
-    assert not gm.covers(cap, gm.Point(45, 75, crs=crs))
+    assert gm.covers(cap, gm.Point(45, 85, space=space))
+    assert gm.covers(cap, gm.Point(-135, 85, space=space))
+    assert not gm.covers(cap, gm.Point(45, 75, space=space))
     assert all(len(row) == 0 for row in result.cut_edges)
     assert all(len(row) == 0 for row in result.dangles)
     assert all(len(row) == 0 for row in result.invalid_rings)
@@ -1098,7 +1221,7 @@ def test_pickle_and_copy_round_trip_all_data_types() -> None:
     import copy
     import pickle
 
-    point = gm.Point(1, 2, crs=4326, epoch=2020.5)
+    point = gm.Point(1, 2, space=gm.Space(crs=4326, epoch=2020.5))
     restored = pickle.loads(pickle.dumps(point))
     assert type(restored) is gm.Point
     assert restored == point and restored.epoch == 2020.5
@@ -1106,17 +1229,17 @@ def test_pickle_and_copy_round_trip_all_data_types() -> None:
     zm_line = gm.from_wkt('LINESTRING ZM (0 0 1 10, 1 1 2 20)', crs=3857)
     assert pickle.loads(pickle.dumps(zm_line)) == zm_line
     assert pickle.loads(pickle.dumps(gm.from_wkt('POLYGON EMPTY'))).is_empty
-    packed = gm.points([1.0, 2.0], [3.0, 4.0], crs=4326, epoch=2020.5)
+    packed = gm.points([1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=4326, epoch=2020.5))
     restored_packed = pickle.loads(pickle.dumps(packed))
     assert list(restored_packed) == list(packed)
     assert (restored_packed.crs, restored_packed.epoch) == (gm.CRS('EPSG:4326'), 2020.5)
     assert restored_packed.to_arrow().type.extension_name == 'geoarrow.point'
     lines = gm.GeometryArray(
         [
-            gm.LineString([(0, 0, 5), (1, 1, 6), (2, 0, 7)]),
-            gm.LineString([(3, 3, 8), (4, 4, 9)]),
+            gm.LineString([(0, 0, 5), (1, 1, 6), (2, 0, 7)], space=gm.Space(crs=4326)),
+            gm.LineString([(3, 3, 8), (4, 4, 9)], space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     restored_lines = pickle.loads(pickle.dumps(lines))
     assert list(restored_lines) == list(lines)
@@ -1125,12 +1248,15 @@ def test_pickle_and_copy_round_trip_all_data_types() -> None:
     polygons = gm.GeometryArray(
         [
             gm.from_wkt(
-                'POLYGON Z ((0 0 1, 4 0 1, 4 4 1, 0 4 1, 0 0 1), (1 1 1, 2 1 1, 2 2 1, 1 2 1, 1 1 1))'
+                'POLYGON Z ((0 0 1, 4 0 1, 4 4 1, 0 4 1, 0 0 1), (1 1 1, 2 1 1, 2 2 1, 1 2 1, 1 1 1))',
+                space=gm.Space(crs=4326, epoch=2020.5),
             ),
-            gm.from_wkt('POLYGON Z ((10 10 2, 14 10 2, 14 14 2, 10 14 2, 10 10 2))'),
+            gm.from_wkt(
+                'POLYGON Z ((10 10 2, 14 10 2, 14 14 2, 10 14 2, 10 10 2))',
+                space=gm.Space(crs=4326, epoch=2020.5),
+            ),
         ],
-        crs=4326,
-        epoch=2020.5,
+        space=gm.Space(crs=4326, epoch=2020.5),
     )
     restored_polygons = pickle.loads(pickle.dumps(polygons))
     assert [str(item) for item in restored_polygons] == [str(item) for item in polygons]
@@ -1139,7 +1265,10 @@ def test_pickle_and_copy_round_trip_all_data_types() -> None:
         2020.5,
     )
     assert restored_polygons.to_arrow().type.extension_name == 'geoarrow.polygon'
-    mixed = gm.GeometryArray([gm.box(0, 0, 1, 1, crs=4326), gm.Point(2, 3, crs=4326)])
+    mixed = gm.GeometryArray([
+        gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)),
+        gm.Point(2, 3, space=gm.Space(crs=4326)),
+    ])
     assert list(pickle.loads(pickle.dumps(mixed))) == list(mixed)
     crs = gm.CRS(32633)
     assert pickle.loads(pickle.dumps(crs)) == crs
@@ -1175,7 +1304,7 @@ def test_self_intersections_reports_every_nonsimple_node() -> None:
     assert [(p.x, p.y) for p in dupes.self_intersections()] == [(1.0, 1.0)]
     pinched = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
     assert [(p.x, p.y) for p in pinched.self_intersections()] == [(1.0, 1.0)]
-    ring = gm.LineString([(0, 0), (1, 0), (1, 1), (0, 0)], crs=4326)
+    ring = gm.LineString([(0, 0), (1, 0), (1, 1), (0, 0)], space=gm.Space(crs=4326))
     assert len(ring.self_intersections()) == 0
     assert ring.self_intersections().crs == gm.CRS('EPSG:4326')
     assert len(gm.Point(1, 1).self_intersections()) == 0

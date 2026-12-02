@@ -1,18 +1,33 @@
 use h3o::CoordIJ;
 use pyo3::prelude::*;
 
-use crate::grid::cell::{GridCell, HierarchicalCell as _};
+use crate::grid::cell::{GridCell as _, HierarchicalCell as _};
 use crate::py::cells::cell_ops::{
     cell_boundary, cell_center, cell_contains, cell_descendant_count, cell_hash, cell_intersects,
     cell_neighbors_array, cell_parent, cell_reduce, cell_richcmp,
 };
+use crate::py::cells::coverage_ops::parse_max_cells;
 use crate::py::cells::h3::{
     CellIndex, LocalIJ, PyH3Cell, PyH3Edge, PyH3EdgeArray, PyH3VertexArray, h3_cell_index,
-    parse_h3_grid_k, parse_h3_resolution,
+    parse_h3_resolution, traversal,
 };
 use crate::py::cells::{GridKind, PyCellArray, construct_h3_cell};
 use crate::py::errors::GeometryError;
 use crate::{Typed, py_i64_required};
+
+#[expect(
+    clippy::used_underscore_items,
+    reason = "pickle stores this Python-visible rebuild name as part of its payload contract"
+)]
+/// Rebuild a pickled H3Cell from its 64-bit index.
+#[pyfunction]
+pub(super) fn _unpickle_h3_cell_v1(
+    #[pyo3(from_py_with = crate::strict_u64)] id: u64,
+) -> PyResult<PyH3Cell> {
+    Ok(PyH3Cell {
+        cell: super::validate_h3_index_id::<CellIndex>(id)?,
+    })
+}
 
 #[pymethods]
 impl PyH3Cell {
@@ -291,6 +306,7 @@ impl PyH3Cell {
     }
 
     /// Return cells within k grid steps (filled disk).
+    /// A radius beyond the graph's reach returns every cell at this resolution.
     ///
     /// Parameters
     /// ----------
@@ -306,9 +322,7 @@ impl PyH3Cell {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If ``k`` or ``max_cells`` is negative or out of range.
-    /// ResourceLimitError
-    ///     If the result exceeds ``max_cells``.
+    ///     If ``k`` is negative or the result exceeds ``max_cells``.
     ///
     /// Examples
     /// --------
@@ -324,12 +338,9 @@ impl PyH3Cell {
     fn grid_disk(
         &self,
         k: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = crate::strict_optional_i64)] max_cells: Option<i64>,
+        #[pyo3(from_py_with = parse_max_cells)] max_cells: Option<usize>,
     ) -> PyResult<PyCellArray> {
-        let k = parse_h3_grid_k(k)?;
-        let max_cells = super::super::coverage_ops::parse_max_cells(max_cells)?;
-        let ids: Vec<u64> = try_h3_grid_disk_cells_with_budget(self.cell, k, max_cells)
-            .map_err(super::super::coverage_ops::cover_budget_err)?
+        let ids: Vec<u64> = traversal::disk(self.cell, k, max_cells)?
             .into_iter()
             .map(u64::from)
             .collect();
@@ -337,6 +348,7 @@ impl PyH3Cell {
     }
 
     /// Return cells exactly ``k`` grid steps away (hollow ring).
+    /// A radius beyond the graph's reach returns an empty array.
     ///
     /// Parameters
     /// ----------
@@ -352,9 +364,7 @@ impl PyH3Cell {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If ``k`` or ``max_cells`` is negative or out of range.
-    /// ResourceLimitError
-    ///     If the result exceeds ``max_cells``.
+    ///     If ``k`` is negative or the result exceeds ``max_cells``.
     ///
     /// Examples
     /// --------
@@ -370,12 +380,9 @@ impl PyH3Cell {
     fn grid_ring(
         &self,
         k: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = crate::strict_optional_i64)] max_cells: Option<i64>,
+        #[pyo3(from_py_with = parse_max_cells)] max_cells: Option<usize>,
     ) -> PyResult<PyCellArray> {
-        let k = parse_h3_grid_k(k)?;
-        let max_cells = super::super::coverage_ops::parse_max_cells(max_cells)?;
-        let ids: Vec<u64> = try_h3_grid_ring_cells_with_budget(self.cell, k, max_cells)
-            .map_err(super::super::coverage_ops::cover_budget_err)?
+        let ids: Vec<u64> = traversal::ring(self.cell, k, max_cells)?
             .into_iter()
             .map(u64::from)
             .collect();
@@ -552,6 +559,9 @@ impl PyH3Cell {
 
     /// Grid-step distance to another cell.
     ///
+    /// All base-cell pairs and pairs at most two hops apart are supported.
+    /// Other pairs require a successful local-coordinate traversal.
+    ///
     /// Parameters
     /// ----------
     /// other : H3Cell, int, or str
@@ -564,7 +574,7 @@ impl PyH3Cell {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If the cells cannot be connected (different resolutions or too far apart).
+    ///     If the cells have different resolutions or local traversal is unavailable.
     /// ParseError
     ///     If ``other`` is not a valid H3 cell.
     ///
@@ -581,12 +591,17 @@ impl PyH3Cell {
         reason = "PyO3 requires borrowed receivers for these immutable H3 cell methods"
     )]
     fn grid_distance(&self, other: &Bound<'_, PyAny>) -> PyResult<i32> {
-        self.cell
-            .grid_distance(h3_cell_index(other)?)
-            .map_err(|error| GeometryError::new_err(error.to_string()))
+        let py = other.py();
+        let other = h3_cell_index(other)?;
+        let cell = self.cell;
+        py.detach(|| traversal::distance(cell, other))
+            .map_err(traversal::local_error)
     }
 
-    /// Grid path of cells to another cell.
+    /// Shortest edge-adjacent path, including both endpoint cells.
+    ///
+    /// All base-cell pairs and pairs at most two hops apart are supported.
+    /// Other pairs require a successful local-coordinate traversal.
     ///
     /// Parameters
     /// ----------
@@ -602,9 +617,8 @@ impl PyH3Cell {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If the cells cannot be connected or ``max_cells`` is invalid.
-    /// ResourceLimitError
-    ///     If the path exceeds ``max_cells``.
+    ///     If resolutions differ, local traversal is unavailable, or the result
+    ///     exceeds ``max_cells``.
     /// ParseError
     ///     If ``other`` is not a valid H3 cell.
     ///
@@ -624,33 +638,17 @@ impl PyH3Cell {
     fn grid_path(
         &self,
         other: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = crate::strict_optional_i64)] max_cells: Option<i64>,
+        #[pyo3(from_py_with = parse_max_cells)] max_cells: Option<usize>,
     ) -> PyResult<PyCellArray> {
-        let max_cells = super::super::coverage_ops::parse_max_cells(max_cells)?;
+        let py = other.py();
         let other = h3_cell_index(other)?;
-        if let Some(limit) = max_cells {
-            let distance = self
-                .cell
-                .grid_distance(other)
-                .map_err(|error| GeometryError::new_err(error.to_string()))?;
-            let path_len = usize::try_from(distance)
-                .ok()
-                .and_then(|distance| distance.checked_add(1))
-                .unwrap_or(usize::MAX);
-            crate::grid::ensure_cover_budget(path_len, Some(limit))
-                .map_err(super::super::coverage_ops::cover_budget_err)?;
-        }
-        let cells = self
-            .cell
-            .grid_path_cells(other)
-            .map_err(|error| GeometryError::new_err(error.to_string()))?;
-        let mut ids = Vec::new();
-        for cell in cells {
-            let cell = cell.map_err(|error| GeometryError::new_err(error.to_string()))?;
-            crate::grid::ensure_cover_budget(ids.len().saturating_add(1), max_cells)
-                .map_err(super::super::coverage_ops::cover_budget_err)?;
-            ids.push(u64::from(cell));
-        }
+        let cell = self.cell;
+        let ids = py
+            .detach(|| traversal::path(cell, other, max_cells))
+            .map_err(PyErr::from)?
+            .into_iter()
+            .map(u64::from)
+            .collect();
         Ok(PyCellArray::from_ids(GridKind::H3Cell, ids))
     }
 }
@@ -709,27 +707,6 @@ True
     }
 }
 
-fn try_h3_grid_disk_cells_with_budget(
-    cell: CellIndex,
-    k: u32,
-    max_cells: Option<usize>,
-) -> Result<Vec<CellIndex>, crate::grid::CoverBudgetExceeded> {
-    let mut cells = Vec::new();
-    for value in cell.grid_disk_fast(k) {
-        let Some(value) = value else {
-            cells.clear();
-            for value in cell.grid_disk_safe(k) {
-                crate::grid::ensure_cover_budget(cells.len().saturating_add(1), max_cells)?;
-                cells.push(value);
-            }
-            return Ok(cells);
-        };
-        crate::grid::ensure_cover_budget(cells.len().saturating_add(1), max_cells)?;
-        cells.push(value);
-    }
-    Ok(cells)
-}
-
 /// The six (five at a pentagon) immediate neighbors: the `k = 1` ring, which
 /// fits any budget and so needs none of the ring machinery's limits.
 pub(super) fn h3_immediate_neighbors(cell: CellIndex) -> Vec<CellIndex> {
@@ -758,29 +735,6 @@ pub(super) fn h3_immediate_neighbors(cell: CellIndex) -> Vec<CellIndex> {
         cells.push(value);
     }
     cells
-}
-
-fn try_h3_grid_ring_cells_with_budget(
-    cell: CellIndex,
-    k: u32,
-    max_cells: Option<usize>,
-) -> Result<Vec<CellIndex>, crate::grid::CoverBudgetExceeded> {
-    let mut cells = Vec::new();
-    for value in cell.grid_ring_fast(k) {
-        let Some(value) = value else {
-            cells.clear();
-            for (value, distance) in cell.grid_disk_distances_safe(k) {
-                if distance == k {
-                    crate::grid::ensure_cover_budget(cells.len().saturating_add(1), max_cells)?;
-                    cells.push(value);
-                }
-            }
-            return Ok(cells);
-        };
-        crate::grid::ensure_cover_budget(cells.len().saturating_add(1), max_cells)?;
-        cells.push(value);
-    }
-    Ok(cells)
 }
 
 #[cfg(test)]

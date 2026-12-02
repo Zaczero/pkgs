@@ -176,7 +176,7 @@ def test_repr_html_escapes_retained_crs_text_without_changing_repr_or_svg() -> N
     projjson = gm.CRS(3857).to_projjson(as_dict=True)
     projjson['name'] = name
     projjson.pop('id')
-    point = gm.Point(0, 0, crs=projjson)
+    point = gm.Point(0, 0, space=gm.Space(crs=projjson))
 
     repr_before = repr(point)
     svg_before = point._repr_svg_()
@@ -194,7 +194,9 @@ def test_repr_html_escapes_retained_crs_text_without_changing_repr_or_svg() -> N
     assert '<circle cx="' in html
 
 
-@pytest.mark.parametrize('point', [gm.Point(1, 2), gm.Point(1, 2, crs=4326)])
+@pytest.mark.parametrize(
+    'point', [gm.Point(1, 2), gm.Point(1, 2, space=gm.Space(crs=4326))]
+)
 def test_repr_html_escapes_visible_scalar_header(point) -> None:
     text = repr(point)
     html = point._repr_html_()
@@ -231,19 +233,22 @@ def test_docstrings_are_populated():
 
 def test_repr_shows_wkt_and_frame() -> None:
     assert repr(gm.Point(1, 2)) == '<POINT (1 2)>'
-    assert repr(gm.Point(1, 2, crs=4326)) == '<POINT (1 2) EPSG:4326>'
+    assert repr(gm.Point(1, 2, space=gm.Space(crs=4326))) == '<POINT (1 2) EPSG:4326>'
     assert (
-        repr(gm.Point(1, 2, crs=4326, epoch=2020.5))
+        repr(gm.Point(1, 2, space=gm.Space(crs=4326, epoch=2020.5)))
         == '<POINT (1 2) EPSG:4326 @2020.5>'
     )
     long = gm.LineString([(i, i % 7) for i in range(60)])
     assert repr(long).endswith('...>') and len(repr(long)) < 140
-    points = gm.GeometryArray([gm.Point(1, 2, crs=4326), gm.Point(3, 4, crs=4326)])
+    points = gm.GeometryArray([
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
+        gm.Point(3, 4, space=gm.Space(crs=4326)),
+    ])
     assert repr(points) == '<GeometryArray[Point] len=2 EPSG:4326>'
     missing = gm.GeometryArray([
-        gm.Point(1, 2, crs=4326),
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
         None,
-        gm.Point(3, 4, crs=4326),
+        gm.Point(3, 4, space=gm.Space(crs=4326)),
     ])
     assert repr(missing) == '<GeometryArray[Point] len=3 missing=1 EPSG:4326>'
     mixed = gm.GeometryArray([gm.Point(1, 2), gm.box(0, 0, 1, 1)])
@@ -252,7 +257,7 @@ def test_repr_shows_wkt_and_frame() -> None:
 
 def test_groups_repr_uses_public_row_reprs_not_rust_debug() -> None:
     """Geometry/cell Groups preview each row via Python __repr__, never Debug."""
-    cell_groups = gm.h3_cover(gm.points([-0.1], [51.5], crs=4326), 7)
+    cell_groups = gm.h3_cover(gm.points([-0.1], [51.5], space=gm.Space(crs=4326)), 7)
     cell_text = repr(cell_groups)
     assert '{' not in cell_text
     assert 'PyCellArray' not in cell_text

@@ -3,20 +3,23 @@ use std::cell::Cell;
 
 use super::exact_partition::ordinates::ResolvedNodePoints;
 use crate::error::Result;
+use crate::geographic::retained_exact::edges::retained_source_parameter;
+use crate::geographic::{CircularInterval, Latitude, LongitudeWindows};
 use crate::geometry::ordinates::{
-    NodeOrdinates, RootMetricState, SourceArcContext, resolve_source_root,
+    NodeOrdinates, OriginalValueId, OriginalValueSite, RootMetricState, SourceArcContext,
+    SourceArcCurve, SourceArcRequest, SourceValue, resolve_original_values, resolve_source_root,
+    source_arc_measure_estimate,
 };
 use crate::geometry::overlay::{
     ExactLineEmission, ExactSourceInventory, NodeId, OverlayOp, Strictness, merge_chains,
-    merge_chains_with_origins, overlay_all,
+    merge_geographic_chains, overlay_all,
 };
-use crate::geometry::segments::projection::segment_projection;
+use crate::geometry::space::Space;
 use crate::geometry::topology::overlay::{QProducer, exact_geographic_linework_from_shapes};
 use crate::geometry::{
-    Bounds, CoordSeq, CoordinateAxes, GeometryErrorKind, GeometryKind, HashMap, HashSet, LineSeq,
-    Lineal, Point, PointKey, Segment, Shape, TopologyDomain, carry_ordinates,
-    for_each_overlapping_bounds_cross_pair_with_work, point_on_segment,
-    undirected_segment_edge_key,
+    Bounds, CoordSeq, CoordinateAxes, Coordinates as _, GeometryErrorKind, GeometryKind, HashMap,
+    HashSet, LineSeq, Lineal, Point, PointKey, Segment, Shape, TopologyDomain, carry_ordinates,
+    for_each_overlapping_bounds_cross_pair_with_work, undirected_segment_edge_key,
 };
 
 #[cfg(test)]
@@ -108,7 +111,7 @@ impl Shape {
         Self::union_all_topo(geometries, TopologyDomain::Cartesian, strictness)
     }
 
-    /// Frame-aware union. Geographic inputs use their frame-aware overlay
+    /// Space-aware union. Geographic inputs use their frame-aware overlay
     /// route; Cartesian inputs use the exact partition except for binary
     /// puntal unions, which can be resolved directly.
     pub(crate) fn union_all_topo<S: std::borrow::Borrow<Self>>(
@@ -125,7 +128,7 @@ impl Shape {
         overlay_all(geometries, domain, OverlayOp::Union, strictness)
     }
 
-    /// Frame-aware n-ary intersection. Geographic inputs use their frame-aware
+    /// Space-aware n-ary intersection. Geographic inputs use their frame-aware
     /// overlay route; Cartesian inputs use the exact partition except for
     /// binary puntal and line/polygon combinations, which can be resolved
     /// directly.
@@ -144,7 +147,7 @@ impl Shape {
         overlay_all(geometries, domain, OverlayOp::Intersection, strictness)
     }
 
-    /// Frame-aware n-ary symmetric difference. Geographic inputs use their
+    /// Space-aware n-ary symmetric difference. Geographic inputs use their
     /// frame-aware overlay route; binary Cartesian puntal combinations can be
     /// resolved directly.
     #[cfg(test)]
@@ -177,15 +180,18 @@ impl Shape {
         strictness: Strictness,
         context: &SourceArcContext<'_, '_, M>,
     ) -> Result<Self> {
-        self.node_with_publication_frame(strictness, context, crate::Frame::None)
+        self.node_with_publication_frame(strictness, context, Space::default())
     }
 
     pub(crate) fn node_with_publication_frame<M: crate::geometry::ChartMetric>(
         &self,
         strictness: Strictness,
         context: &SourceArcContext<'_, '_, M>,
-        publication_frame: crate::Frame,
+        publication_frame: Space,
     ) -> Result<Self> {
+        if matches!(context.domain(), TopologyDomain::Spherical(_)) {
+            return crate::geometry::spherical_node(self, context);
+        }
         if context.domain().is_geographic() {
             return exact_geographic_linework_from_shapes(
                 &[self],
@@ -199,7 +205,13 @@ impl Shape {
         let inventory = ExactSourceInventory::from_shapes(&[self])?;
         let mut budget = crate::geometry::ExpansionBudget::new("node", "exact partition");
         let partition = inventory.partition(&mut budget)?;
-        inventory.node_shape(&partition, self.axes(), strictness.is_strict(), context)
+        inventory.node_shape(
+            &partition,
+            self.axes(),
+            strictness.is_strict(),
+            context,
+            &mut budget,
+        )
     }
 
     pub fn line_merge(&self) -> Result<Self> {
@@ -215,7 +227,7 @@ impl Shape {
         directed: bool,
     ) -> Result<Self> {
         let lineal = self.lineal().ok_or(GeometryErrorKind::LinealRequired)?;
-        if let TopologyDomain::Geographic(frame) = context.domain() {
+        if let TopologyDomain::Chart(frame) = context.domain() {
             return match lineal {
                 Lineal::MultiLineString(lines) => {
                     line_merge_geographic(self, lines, frame, context, directed)
@@ -270,10 +282,10 @@ impl Shape {
         let inventory = ExactSourceInventory::from_shapes(&[self, other])?;
         let mut budget = crate::geometry::ExpansionBudget::new("shared_paths", "exact partition");
         let mut partition = inventory.partition(&mut budget)?;
-        if let TopologyDomain::Geographic(frame) = context.domain() {
+        if let TopologyDomain::Chart(frame) = context.domain() {
             partition.set_geographic_frame(frame);
         }
-        let emission = inventory.line_emission(&partition, "shared_paths")?;
+        let emission = inventory.line_emission(&partition, "shared_paths", &mut budget)?;
         let declared_axes = self.axes().union(other.axes());
         let (same_segments, same_directions, opposite_segments, opposite_directions) =
             shared_path_segments_from_exact(&emission)?;
@@ -317,27 +329,33 @@ fn line_merge_geographic(
     context: &SourceArcContext<'_, '_>,
     directed: bool,
 ) -> Result<Shape> {
-    if directed {
-        return super::line_merge::directed_geographic_line_merge(input, lines, frame, context);
+    for line in lines {
+        crate::crs::ensure_geographic_coordseq_in_frame(frame, line)?;
     }
-    if !input.has_z() && !input.has_m() {
-        let chains = merge_chains(lines)?;
-        return Ok(if chains.is_empty() {
-            Shape::typed_empty(GeometryKind::MultiLineString, input.axes())
-        } else {
-            Shape::narrow_lines(
-                lines.axes(),
-                chains.into_iter().map(LineSeq::from_proven).collect(),
-            )
-        });
-    }
-
-    let (chains, origins) = merge_chains_with_origins(lines)?;
+    let (chains, origins) = merge_geographic_chains(lines, frame, directed)?;
     if chains.is_empty() {
         return Ok(Shape::typed_empty(
             GeometryKind::MultiLineString,
             input.axes(),
         ));
+    }
+    let mut budget =
+        crate::geometry::ExpansionBudget::for_input("line_merge", "retained chart edges");
+    if directed || (!input.has_z() && !input.has_m()) {
+        let output = chains
+            .into_iter()
+            .zip(origins)
+            .map(|(chain, origins)| {
+                super::line_merge::publish_geographic_merge_chain(
+                    chain,
+                    &origins,
+                    frame,
+                    context,
+                    &mut budget,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Shape::narrow_lines(input.axes(), output));
     }
     if chains.len() != origins.len()
         || chains
@@ -363,7 +381,8 @@ fn line_merge_geographic(
             .checked_add(chain.len())
             .ok_or(crate::error::ResourceError::SizeOverflow)
     })?;
-    let mut output_node_of = HashMap::<PointKey, usize>::with_hasher(hash_state);
+    let mut output_node_of =
+        HashMap::<crate::geographic::QuotientVertex, usize>::with_hasher(hash_state);
     output_node_of.reserve(output_occurrences);
     let mut nodes = Vec::with_capacity(output_occurrences);
     let mut chain_nodes = Vec::with_capacity(chains.len());
@@ -383,8 +402,8 @@ fn line_merge_geographic(
                 .into());
             }
             let origin = source_line.point_at(vertex_index);
-            let key = PointKey::new(origin);
-            if PointKey::new(point) != key {
+            let key = frame.quotient_vertex(origin.x, origin.y);
+            if PointKey::new(point) != PointKey::new(origin) {
                 return Err(GeometryErrorKind::Invalid(
                     "line-merge output coordinate differs from its source occurrence".into(),
                 )
@@ -396,6 +415,7 @@ fn line_merge_geographic(
                     let index = nodes.len();
                     nodes.push(LineMergeNode {
                         point: origin,
+                        values: Vec::new(),
                         ordinates: NodeOrdinates::default(),
                     });
                     entry.insert(index);
@@ -408,24 +428,27 @@ fn line_merge_geographic(
     }
 
     let mut source_segments = Vec::with_capacity(source_segment_count);
-    for line in lines {
-        for point in line {
-            let Some(&node_index) = output_node_of.get(&PointKey::new(point)) else {
+    for (line_index, line) in lines.iter().enumerate() {
+        for (vertex, point) in line.iter_coords().enumerate() {
+            let Some(&node_index) = output_node_of.get(&frame.quotient_vertex(point.x, point.y))
+            else {
                 continue;
             };
             let node = nodes
                 .get_mut(node_index)
                 .expect("source endpoint incidence belongs to its output node table");
-            if input.axes().has_z() {
-                node.ordinates.z.observe(point.z());
-            }
-            if input.axes().has_m() {
-                node.ordinates.m.observe(point.m());
-            }
+            node.values
+                .push(SourceValue::vertex(line_index, vertex, point));
         }
+    }
+
+    let mut source_edge = 0_usize;
+    for (line_index, line) in lines.iter().enumerate() {
         for vertex in 0..line.len().saturating_sub(1) {
             let start = line.point_at(vertex);
             let end = line.point_at(vertex.wrapping_add(1));
+            let id = source_edge;
+            source_edge = source_edge.wrapping_add(1);
             if PointKey::new(start) == PointKey::new(end) {
                 continue;
             }
@@ -439,7 +462,9 @@ fn line_merge_geographic(
             );
             if axes.has_z() || axes.has_m() {
                 source_segments.push(LineMergeSource {
-                    points: [start, end],
+                    line: line_index,
+                    vertex,
+                    source: id,
                     metric_state: RootMetricState::default(),
                 });
             }
@@ -450,11 +475,17 @@ fn line_merge_geographic(
     resolve_line_merge_source_incidence(
         &mut nodes,
         &mut source_segments,
+        lines.as_slice(),
         input.axes(),
         frame,
         context,
     )?;
     drop(source_segments);
+    for node in &mut nodes {
+        let (z, m) = resolve_original_values(&mut node.values, input.axes(), |_| None)?;
+        node.ordinates.z.observe(z.0);
+        node.ordinates.m.observe(m.0);
+    }
     let mut axes = input.axes();
     for node in &nodes {
         axes = CoordinateAxes::new(
@@ -464,7 +495,7 @@ fn line_merge_geographic(
     }
 
     let mut output = Vec::with_capacity(chains.len());
-    for (chain, node_ids) in chains.into_iter().zip(chain_nodes) {
+    for ((chain, node_ids), origins) in chains.into_iter().zip(chain_nodes).zip(origins) {
         let mut points = Vec::with_capacity(chain.len());
         for (point, node_id) in chain.iter().zip(node_ids) {
             let ordinates = nodes
@@ -484,53 +515,103 @@ fn line_merge_geographic(
                 ),
             ));
         }
-        output.push(LineSeq::from_proven(CoordSeq::try_from_points(&points)?));
+        output.push(super::line_merge::publish_geographic_merge_chain(
+            CoordSeq::try_from_points(&points)?,
+            &origins,
+            frame,
+            context,
+            &mut budget,
+        )?);
     }
     Ok(Shape::narrow_lines(axes, output))
 }
 
 struct LineMergeNode {
     point: Point,
+    values: Vec<SourceValue>,
     ordinates: NodeOrdinates,
 }
 
 struct LineMergeSource {
-    points: [Point; 2],
+    line: usize,
+    vertex: usize,
+    source: usize,
     metric_state: RootMetricState,
+}
+
+impl LineMergeSource {
+    fn points(&self, lines: &[LineSeq]) -> [Point; 2] {
+        let line = lines
+            .get(self.line)
+            .expect("source edge retains its original line");
+        [
+            line.point_at(self.vertex),
+            line.point_at(self.vertex.wrapping_add(1)),
+        ]
+    }
 }
 
 fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
     nodes: &mut [LineMergeNode],
     sources: &mut [LineMergeSource],
+    lines: &[LineSeq],
     input_axes: CoordinateAxes,
     frame: crate::geographic::GeographicFrame,
     context: &SourceArcContext<'_, '_, M>,
 ) -> Result<()> {
-    // Only retained merge nodes query source interiors; unrelated crossings are not merge incidences.
+    // Only retained merge nodes query source interiors. Use canonical longitude
+    // windows to nominate site/edge pairs without intersecting unrelated edges.
+    let axis = frame.longitude();
+    let latitude = |y| Latitude::from_admitted(frame, y).get();
     let node_bounds = nodes
         .iter()
-        .map(|node| Bounds::new_raw(node.point.x, node.point.y, node.point.x, node.point.y))
-        .collect::<Vec<_>>();
-    let source_bounds = sources
-        .iter()
-        .map(|source| {
-            let [start, end] = source.points;
-            Bounds::new_raw(
-                start.x.min(end.x),
-                start.y.min(end.y),
-                start.x.max(end.x),
-                start.y.max(end.y),
-            )
+        .map(|node| {
+            let x = axis
+                .canonicalize(node.point.x)
+                .map_err(|error| GeometryErrorKind::Invalid(error.to_string().into()))?
+                .get();
+            let y = latitude(node.point.y);
+            Ok(Bounds::new_raw(x, y, x, y))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
+    let mut connections = Vec::with_capacity(sources.len());
+    let mut source_bounds = Vec::with_capacity(sources.len());
+    let mut span_sources = Vec::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
+        let [start, end] = source.points(lines);
+        let connection = axis
+            .chart_connection(start.x, end.x)
+            .map_err(|error| GeometryErrorKind::Invalid(error.to_string().into()))?;
+        connections.push(connection.retained());
+        let south = latitude(start.y).min(latitude(end.y));
+        let north = latitude(start.y).max(latitude(end.y));
+        let mut add = |[west, east]: [f64; 2]| {
+            source_bounds.push(Bounds::new_raw(west, south, east, north));
+            span_sources.push(index);
+        };
+        // A pole cannot be a strict interior point of a nonconstant edge:
+        // latitude is affine. Endpoint values already use quotient identity.
+        match CircularInterval::from_chart_connection(connection).windows(axis) {
+            Some(LongitudeWindows::One(window)) => add(window),
+            Some(LongitudeWindows::Two(first, second)) => {
+                add(first);
+                add(second);
+            },
+            _ => unreachable!("one Chart source connection describes one circular arc"),
+        }
+    }
     let mut work = crate::work::Unmetered;
-    let _flow: std::ops::ControlFlow<()> = for_each_overlapping_bounds_cross_pair_with_work(
+    let std::ops::ControlFlow::Continue(()) = for_each_overlapping_bounds_cross_pair_with_work(
         &node_bounds,
         &source_bounds,
         &mut work,
-        |node_index, source_index, work| {
+        |node_index, span_index, work| {
             #[cfg(test)]
             record_line_merge_source_candidate();
+
+            let &source_index = span_sources
+                .get(span_index)
+                .expect("each Chart bounds window retains its source edge");
 
             let node = nodes
                 .get_mut(node_index)
@@ -538,19 +619,21 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
             let source = sources
                 .get_mut(source_index)
                 .expect("candidate source belongs to line-merge source edges");
-            let [start, end] = source.points;
-            let key = PointKey::new(node.point);
-            if key == PointKey::new(start) || key == PointKey::new(end) {
-                return Ok(std::ops::ControlFlow::<()>::Continue(()));
+            let [start, end] = source.points(lines);
+            let key = frame.quotient_vertex(node.point.x, node.point.y);
+            if key == frame.quotient_vertex(start.x, start.y)
+                || key == frame.quotient_vertex(end.x, end.y)
+            {
+                return Ok(std::ops::ControlFlow::<!>::Continue(()));
             }
-
-            let segment = Segment {
-                start: start.into(),
-                end: end.into(),
+            let &longitude = connections
+                .get(source_index)
+                .expect("each source edge retains its admitted Chart connection");
+            let Some(parameter) =
+                retained_source_parameter(frame, longitude, [start.y, end.y], node.point)?
+            else {
+                return Ok(std::ops::ControlFlow::<!>::Continue(()));
             };
-            if !point_on_segment(node.point, segment.start, segment.end) {
-                return Ok(std::ops::ControlFlow::<()>::Continue(()));
-            }
 
             let axes = CoordinateAxes::new(
                 crate::geometry::HasZ(
@@ -561,31 +644,63 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
                 ),
             );
             if !axes.has_z() && !axes.has_m() {
-                return Ok(std::ops::ControlFlow::<()>::Continue(()));
+                return Ok(std::ops::ControlFlow::<!>::Continue(()));
             }
 
-            let parameter = segment_projection(node.point, segment)?.exact_fraction()?;
-            let longitude = frame
-                .longitude()
-                .chart_connection(start.x, end.x)
-                .map(crate::geographic::ChartConnection::retained)
-                .map_err(|error| GeometryErrorKind::Invalid(error.to_string().into()))?;
+            let source_points = [start, end];
             let mut fraction = None;
             let mut metric_state = source.metric_state;
-            let ordinates = resolve_source_root(
-                frame,
-                &source.points,
-                longitude,
-                &parameter,
-                axes,
-                context.metric_access(),
-                &mut metric_state,
+            let z_axes = CoordinateAxes::new(
+                crate::geometry::HasZ(axes.has_z()),
+                crate::geometry::HasM(false),
+            );
+            let ordinates = if z_axes.has_z() {
+                resolve_source_root(
+                    frame,
+                    &source_points,
+                    longitude,
+                    &parameter,
+                    z_axes,
+                    context.metric_access(),
+                    &mut metric_state,
+                    &mut fraction,
+                    work,
+                )?
+            } else {
+                NodeOrdinates::default()
+            };
+            source.metric_state = metric_state;
+            let request = SourceArcRequest::evaluated(&source_points, axes, &parameter, || {
+                Ok(SourceArcCurve::Chart { frame, longitude })
+            })?;
+            let measure = source_arc_measure_estimate(
+                &request,
+                || {
+                    context.metric_access().map_or_else(
+                        || {
+                            Err(crate::crs::CrsError::invalid(
+                                "geographic source-ordinate carry requires a CRS metric authority; no source CRS was supplied",
+                            ))
+                        },
+                        |access| access(),
+                    )
+                },
+                &mut source.metric_state,
                 &mut fraction,
+                0.0,
                 work,
             )?;
-            source.metric_state = metric_state;
-            node.ordinates.merge(ordinates);
-            Ok(std::ops::ControlFlow::<()>::Continue(()))
+            node.values.push(SourceValue {
+                id: OriginalValueId {
+                    record: source.line,
+                    site: OriginalValueSite::Interior {
+                        source: source.source,
+                    },
+                },
+                z: ordinates.z_value(),
+                m: measure,
+            });
+            Ok(std::ops::ControlFlow::<!>::Continue(()))
         },
     )?;
     Ok(())

@@ -216,9 +216,16 @@ fn replacement_from_matrix(
 
     let numpy = numpy_module(py)?;
     let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", numpy.getattr("float64")?)?;
-    let array = numpy.getattr("asarray")?.call((value,), Some(&kwargs))?;
-    let shape = array.getattr("shape")?.extract::<Vec<usize>>()?;
+    kwargs.set_item(
+        pyo3::intern!(py, "dtype"),
+        numpy.getattr(pyo3::intern!(py, "float64"))?,
+    )?;
+    let array = numpy
+        .getattr(pyo3::intern!(py, "asarray"))?
+        .call((value,), Some(&kwargs))?;
+    let shape = array
+        .getattr(pyo3::intern!(py, "shape"))?
+        .extract::<Vec<usize>>()?;
     let [rows, width] = shape.as_slice() else {
         return Err(InvalidGeometryError::new_err(
             "coordinates must be a two-dimensional matrix",

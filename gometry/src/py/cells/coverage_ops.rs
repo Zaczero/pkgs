@@ -6,21 +6,23 @@ use crate::geographic::{
     GeographicDiagnostic, GeographicFrame, GeographicViewError, ScalarGeographicView,
     lonlat as geographic,
 };
-use crate::geometry::storage::ValidityMask;
-use crate::geometry::{CoordSeq, Shape, TopologyDomain};
-use crate::grid::affine_source::normalize_grid_source;
+use crate::geometry::space::GeometryModel;
+use crate::geometry::storage::{
+    ArrayRows, GeometryArrayStorage, LogicalRow, StorageLayout, ValidityMask,
+};
+use crate::geometry::{Shape, SpaceShapeTransform, TopologyDomain};
 use crate::grid::cell::{HierarchicalCell, RectGridCell};
 use crate::grid::coverer::{self, RectCoverRule};
-use crate::grid::{CoverBudgetExceeded, CoverError};
-use crate::py::cells::{CellArrayError, CellRule, coverage_to_polygon};
+use crate::grid::source_query::GridSourceOwner;
+use crate::grid::{CoverBudgetExceeded, CoverError, normalize_grid_source};
+use crate::py::cells::CellRule;
 use crate::py::errors;
-use crate::py::errors::{InvalidGeometryError, integer_parameter_error};
-use crate::{Frame, GeometryTransformFrame, PyGeometry, PyGeometryArray, Typed, crs, crs_arc};
+use crate::py::errors::{GeometryError, InvalidGeometryError, integer_parameter_error};
+use crate::{PyGeometry, PyGeometryArray, Space, crs, crs_arc};
 
-/// Cell ids in the order required by dissolve membership searches.
+/// Canonical `Ord` order and uniqueness for geometric cell-set operations.
 ///
-/// This is deliberately separate from cell-set normalization: dissolve needs
-/// `Ord` order and strict uniqueness, while hierarchical set operations use
+/// This is deliberately separate from hierarchical normalization, which uses
 /// each grid's descendant range-key order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SortedCells<C>(Vec<C>);
@@ -53,105 +55,6 @@ impl<C: Ord> SortedCells<C> {
     }
 }
 
-pub(crate) trait GridDissolver {
-    type Cell: Copy + Ord;
-
-    fn fast_path_cells(
-        cells: &SortedCells<Self::Cell>,
-    ) -> Result<Option<SortedCells<Self::Cell>>, CellArrayError>;
-    /// Cheap neighbor ids for adjacency pre-scan (no edge geometry).
-    fn adjacency_neighbors(cell: Self::Cell) -> impl Iterator<Item = Self::Cell>;
-    /// Exterior edge segments only (`neighbor` not in the prepared set).
-    fn exterior_edge_segments(
-        cell: Self::Cell,
-        is_member: &dyn Fn(Self::Cell) -> bool,
-    ) -> Result<Vec<CoordSeq>, CellArrayError>;
-    fn crosses_seam(segment: &CoordSeq) -> bool;
-    fn fallback_shape(cell: Self::Cell) -> Result<Shape, CellArrayError>;
-}
-
-pub(crate) fn dissolve_grid_cells<D>(cells: SortedCells<D::Cell>) -> Result<Typed, CellArrayError>
-where
-    D: GridDissolver,
-{
-    let fallback_cells = if let Some(prepared) = D::fast_path_cells(&cells)? {
-        // Pre-scan adjacency without materializing edge geometry. Zero shared
-        // edges → MultiPolygon of per-cell polygons (no polygonize).
-        let any_adjacent = prepared.as_slice().iter().any(|&cell| {
-            D::adjacency_neighbors(cell)
-                .any(|neighbor| prepared.as_slice().binary_search(&neighbor).is_ok())
-        });
-        if !any_adjacent {
-            // No shared edges: assemble a MultiPolygon of the per-cell
-            // polygons directly — never pay union/polygonize.
-            let shapes = prepared.as_slice().iter().copied().map(D::fallback_shape);
-            return multipolygon_from_cell_shapes(shapes);
-        }
-        let Some(capacity) = prepared.as_slice().len().checked_mul(2) else {
-            return Err(CellArrayError::from(ResourceError::SizeOverflowContext(
-                "coverage outline size overflows usize",
-            )));
-        };
-        let is_member = |neighbor: D::Cell| prepared.as_slice().binary_search(&neighbor).is_ok();
-        let mut outline = Vec::with_capacity(capacity);
-        let mut crosses_seam = false;
-        'scan: for &cell in prepared.as_slice() {
-            for segment in D::exterior_edge_segments(cell, &is_member)? {
-                if D::crosses_seam(&segment) {
-                    crosses_seam = true;
-                    break 'scan;
-                }
-                outline.push(segment);
-            }
-        }
-        if !crosses_seam && let Some(typed) = super::grid_outline::polygonize_outline(outline)? {
-            return Ok(typed);
-        }
-        prepared
-    } else {
-        cells
-    };
-    let shapes = fallback_cells
-        .as_slice()
-        .iter()
-        .copied()
-        .map(D::fallback_shape)
-        .collect::<Result<Vec<_>, CellArrayError>>()?;
-    coverage_to_polygon(&shapes)
-}
-
-/// Assemble one MultiPolygon (or single Polygon) from already-disjoint cell
-/// shapes — used when the dissolve pre-scan finds zero shared edges.
-pub(crate) fn multipolygon_from_cell_shapes(
-    shapes: impl ExactSizeIterator<Item = Result<Shape, CellArrayError>>,
-) -> Result<Typed, CellArrayError> {
-    let mut polygons = Vec::with_capacity(shapes.len());
-    for shape in shapes {
-        match shape? {
-            Shape::Polygon(polygon) => polygons.push(polygon),
-            Shape::MultiPolygon(parts) => {
-                polygons.reserve(parts.len());
-                polygons.extend(parts);
-            },
-            // A cell boundary split at the antimeridian is polygonal; nothing
-            // else reaches here, and an empty result is the error below.
-            Shape::Point(_)
-            | Shape::MultiPoint(_)
-            | Shape::LineString(_)
-            | Shape::MultiLineString(_)
-            | Shape::GeometryCollection(_)
-            | Shape::Empty(..) => {},
-        }
-    }
-    if polygons.is_empty() {
-        return Err(CellArrayError::Geometry(
-            "a coverage needs at least one cell to dissolve into a polygon".to_owned(),
-        ));
-    }
-    let shape = Shape::narrow_polygons(crate::geometry::CoordinateAxes::XY, polygons);
-    Ok(PyGeometry::typed_wgs84(shape))
-}
-
 pub(crate) trait RectCoverSpec {
     type Cell: RectGridCell + HierarchicalCell;
 
@@ -168,7 +71,7 @@ pub(crate) enum GridCoverError {
     Row { row: usize, error: Box<Self> },
     Budget(CoverBudgetExceeded),
     Empty(&'static str),
-    Type(Option<&'static str>),
+    Type,
     TileLatitude(f64),
     Geographic(Box<GeographicDiagnostic>),
     H3Capacity,
@@ -222,9 +125,7 @@ fn grid_cover_error_py(error: GridCoverError) -> PyErr {
         },
         GridCoverError::Budget(error) => cover_budget_err(error),
         GridCoverError::Empty(label) => empty_coverage_err(label),
-        GridCoverError::Type(got) => {
-            errors::geometry_type_err_with("expected Point geometry", "Point", got)
-        },
+        GridCoverError::Type => errors::geometry_type_err("expected Point geometry"),
         GridCoverError::TileLatitude(lat) => InvalidGeometryError::new_err(format!(
             "latitude {lat} is outside the square Web Mercator tile grid ±85.05112878 degrees"
         )),
@@ -233,9 +134,9 @@ fn grid_cover_error_py(error: GridCoverError) -> PyErr {
             drop(diagnostic);
             error.into()
         },
-        GridCoverError::H3Capacity => pyo3::exceptions::PyOverflowError::new_err(
-            "H3 coverage traversal exceeded its representable capacity",
-        ),
+        GridCoverError::H3Capacity => {
+            GeometryError::new_err("H3 coverage traversal exceeded its representable capacity")
+        },
     }
 }
 
@@ -252,24 +153,23 @@ impl GridCoverError {
 ///
 /// CRS-free coordinates are already admitted WGS84 lon/lat and therefore have
 /// no invented frame or transform plan. Tagged coordinates use the complete
-/// source [`Frame`] to build one plan to EPSG:4326; the plan retains the
-/// runtime snapshot and source epoch for the whole scalar or array operation.
+/// source [`Space`] to build one shape transform to OGC:CRS84, retaining the
+/// source model and runtime snapshot. Planar coordinates keep their literal
+/// longitude spellings; Chart and Spherical coordinates use their canonical
+/// geographic aliases before grid classification.
 pub(crate) struct GridSourceAdmission {
-    transformer: Option<crs::TransformPlan>,
+    transformer: Option<SpaceShapeTransform>,
 }
 
 impl GridSourceAdmission {
-    pub(crate) fn new(frame: &Frame) -> crate::error::Result<Self> {
+    pub(crate) fn new(frame: &Space) -> crate::error::Result<Self> {
         let Some(_) = frame.crs_ref() else {
             return Ok(Self { transformer: None });
         };
-        let resolved = GeometryTransformFrame::new(
-            frame,
-            crs_arc("EPSG:4326"),
-            None,
-            crs::TransformOptions::default(),
-        )?;
-        let transformer = crs::TransformPlan::from_geometry_frame(resolved)?;
+        let target_frame = crate::Frame::new(Some(crs_arc("OGC:CRS84")), None)?;
+        let target = Space::new(target_frame, frame.model())?;
+        let transformer =
+            SpaceShapeTransform::new(frame, target, crs::TransformOptions::default(), None, false)?;
         Ok(Self {
             transformer: Some(transformer),
         })
@@ -287,31 +187,83 @@ impl GridSourceAdmission {
         }
     }
 
-    fn transform_shapes(
-        transformer: &crs::TransformPlan,
-        source_rows: &[(usize, Shape)],
-    ) -> Result<Vec<Shape>, GridCoverError> {
-        let mut shapes = Vec::with_capacity(source_rows.len());
-        shapes.extend(source_rows.iter().map(|(_, shape)| shape));
-        transformer
-            .transform_shapes_with_computed_edges_indexed(&shapes)
-            .map_err(|failure| {
-                let row = failure
-                    .coordinate
-                    .and_then(|rank| source_rows.get(rank).map(|(logical, _)| *logical));
-                let error = failure.error;
-                match row {
-                    Some(row) => GridCoverError::NativeRow { row, error },
-                    None => GridCoverError::Native(error),
-                }
-            })
+    /// Whether this array can need selected-continuum budget witnesses.
+    ///
+    /// Admitted point columns, exact identities and CRS-free input retain their
+    /// existing batch admission. This uses only retained storage/plan metadata.
+    pub(crate) fn needs_continuum_witnesses(&self, array: &PyGeometryArray) -> bool {
+        array.storage().uniform_kind() != Some(crate::geometry::GeometryKind::Point)
+            && self
+                .transformer
+                .as_ref()
+                .is_some_and(|transformer| !transformer.exactly_representable_identity())
     }
 
-    fn normalize_shape(shape: &Shape) -> Result<Shape, GridCoverError> {
-        crate::validate_lonlat_shape(shape)?;
-        let normalized = normalize_grid_source(shape);
-        ScalarGeographicView::try_new(GeographicFrame::crs84(), &normalized)?;
+    fn transform_shapes(
+        transformer: &SpaceShapeTransform,
+        source_rows: &[(usize, Shape)],
+    ) -> Result<Vec<Shape>, GridCoverError> {
+        let shapes = source_rows.iter().map(|(_, shape)| shape.clone()).collect();
+        let rows = ArrayRows::admit(
+            std::sync::Arc::new(GeometryArrayStorage::Mixed(shapes)),
+            None,
+            StorageLayout::LogicalRows,
+        )?;
+        let transformed = transformer
+            .transform_rows(&rows)
+            .map_err(|failure| match failure {
+                crate::error::BatchError::Batch(error) => GridCoverError::Native(error),
+                crate::error::BatchError::Row { row, error } => GridCoverError::NativeRow {
+                    row: source_rows
+                        .get(row)
+                        .map(|(logical, _)| *logical)
+                        .expect("shape transform row belongs to the admitted source rows"),
+                    error,
+                },
+            })?;
+        transformed
+            .logical_rows()
+            .map(|row| match row {
+                LogicalRow::Present { logical, row } => {
+                    row.with_shape(Clone::clone)
+                        .map_err(|error| GridCoverError::NativeRow {
+                            row: source_rows
+                                .get(logical)
+                                .map(|(source, _)| *source)
+                                .expect("transformed row belongs to the admitted source rows"),
+                            error,
+                        })
+                },
+                LogicalRow::Missing { .. } => {
+                    unreachable!("the staged transform source has no missing rows")
+                },
+            })
+            .collect()
+    }
+
+    fn normalize_shape_for_model(
+        shape: &Shape,
+        model: GeometryModel,
+    ) -> Result<Shape, GridCoverError> {
+        let normalized = if model == GeometryModel::Planar {
+            shape.clone()
+        } else {
+            normalize_grid_source(shape)
+        };
+        crate::geographic::admit_coordinates(GeographicFrame::crs84(), &normalized)?;
+        if model == GeometryModel::Chart {
+            ScalarGeographicView::try_new(GeographicFrame::crs84(), &normalized)?;
+        }
         Ok(normalized)
+    }
+
+    pub(crate) fn geometry_in_wgs84(
+        shape: Shape,
+        source_space: &Space,
+    ) -> Result<PyGeometry, GridCoverError> {
+        let frame = crate::Frame::new(Some(crs_arc("OGC:CRS84")), None)?;
+        let space = Space::new(frame, source_space.model())?;
+        Ok(PyGeometry::with_frame(shape, space))
     }
 
     pub(crate) fn admit_geometry(
@@ -319,23 +271,113 @@ impl GridSourceAdmission {
         geometry: &PyGeometry,
     ) -> Result<PyGeometry, GridCoverError> {
         let shape = if let Some(transformer) = &self.transformer {
-            transformer.transform_shape_with_computed_edges(geometry.shape.shape())?
+            transformer.transform(geometry.shape.shape())?
         } else {
             geometry.shape.shape().clone()
         };
-        Ok(PyGeometry::wgs84(Self::normalize_shape(&shape)?))
+        let normalized = Self::normalize_shape_for_model(&shape, geometry.frame.model())?;
+        Self::geometry_in_wgs84(normalized, &geometry.frame)
     }
 
+    /// Admit one row, allowing exact selected points to prove an overlap budget.
+    ///
+    /// Cell identities are deduplicated within the row. The caller supplies the
+    /// remaining operation-wide allowance; no allocation uses that upper bound.
+    /// A policy restart discards this provisional set. Insufficient evidence
+    /// continues the same held Source preparation and never publishes a prefix.
+    pub(crate) fn admit_geometry_with_witnesses(
+        &self,
+        geometry: &PyGeometry,
+        remaining: Option<usize>,
+        containing_cell: &impl Fn(crate::Point) -> Result<u64, GridCoverError>,
+    ) -> Result<PyGeometry, GridCoverError> {
+        use std::ops::ControlFlow;
+
+        let model = geometry.frame.model();
+        // This proof uses only written original endpoints. If even their
+        // occurrence count fits, a witness pass cannot establish exhaustion.
+        let witness_budget = remaining.filter(|&remaining| {
+            self.transformer.is_some()
+                && !crate::geometry::ShapeCountQuery::default()
+                    .coordinates_at_most(geometry.shape.shape(), remaining)
+        });
+        let shape = if let (Some(transformer), Some(remaining)) =
+            (&self.transformer, witness_budget)
+        {
+            match transformer.transform_with_geometry_witnesses(geometry.shape.shape(), || {
+                let mut cells = std::collections::BTreeSet::new();
+                move |point| {
+                    let cell = Self::normalize_shape_for_model(&Shape::Point(point), model)
+                        .and_then(|shape| match shape {
+                            Shape::Point(point) => containing_cell(point),
+                            Shape::MultiPoint(_)
+                            | Shape::LineString(_)
+                            | Shape::MultiLineString(_)
+                            | Shape::Polygon(_)
+                            | Shape::MultiPolygon(_)
+                            | Shape::GeometryCollection(_)
+                            | Shape::Empty(..) => {
+                                unreachable!("point normalization preserves its kind")
+                            },
+                            crate::geometry::Shape::Extended(extended) => {
+                                Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                                    "this operation",
+                                    extended.kind(),
+                                )
+                                .into())
+                            },
+                        });
+                    match cell {
+                        Err(error) => ControlFlow::Break(error),
+                        Ok(cell) => {
+                            cells.insert(cell);
+                            if cells.len() > remaining {
+                                ControlFlow::Break(GridCoverError::Budget(
+                                    CoverBudgetExceeded::new(remaining),
+                                ))
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        },
+                    }
+                }
+            })? {
+                ControlFlow::Break(error) => return Err(error),
+                ControlFlow::Continue(shape) => shape,
+            }
+        } else if let Some(transformer) = &self.transformer {
+            transformer.transform(geometry.shape.shape())?
+        } else {
+            geometry.shape.shape().clone()
+        };
+        let normalized = Self::normalize_shape_for_model(&shape, model)?;
+        Self::geometry_in_wgs84(normalized, &geometry.frame)
+    }
+
+    /// Stage shapes in logical row order. Covers supply their operation name
+    /// and require simple features; bounding-cell queries use true bounds instead.
     pub(crate) fn admit_array_shapes(
         self,
         array: &PyGeometryArray,
+        cover_operation: Option<&str>,
     ) -> Result<Vec<Result<Option<Shape>, GridCoverError>>, GridCoverError> {
         let present_count = array
             .missing()
             .map_or_else(|| array.len(), ValidityMask::present_count);
         let mut source_rows = Vec::with_capacity(present_count);
+        let mut rejected = None;
         for row in array.row_operation().present_rows() {
             let logical = row.logical();
+            if let Some(operation) = cover_operation
+                && let Err(error) = crate::geometry::GeometryErrorKind::reject_curves(
+                    row.row().extended_kind(),
+                    operation,
+                )
+            {
+                // Admit the valid prefix; its cover can fail before this row.
+                rejected = Some((logical, error));
+                break;
+            }
             let shape =
                 row.row()
                     .with_shape(Clone::clone)
@@ -347,7 +389,16 @@ impl GridSourceAdmission {
         }
         let mut output = Vec::with_capacity(array.len());
         output.resize_with(array.len(), || Ok(None));
-        let mut transformed = if let Some(transformer) = &self.transformer {
+        if let Some((row, error)) = rejected {
+            *output
+                .get_mut(row)
+                .expect("source logical row fits admission output") =
+                Err(GridCoverError::NativeRow { row, error });
+        }
+        let model = array.frame.model();
+        let mut transformed = if let Some(transformer) = &self.transformer
+            && !source_rows.is_empty()
+        {
             match Self::transform_shapes(transformer, &source_rows) {
                 Ok(transformed) => Some(transformed.into_iter()),
                 Err(GridCoverError::NativeRow { row, error }) => {
@@ -363,7 +414,7 @@ impl GridSourceAdmission {
                         *output
                             .get_mut(*logical)
                             .expect("source logical row fits admission output") =
-                            Self::normalize_shape(&shape)
+                            Self::normalize_shape_for_model(&shape, model)
                                 .map(Some)
                                 .map_err(|error| error.at_row(*logical));
                     }
@@ -384,9 +435,10 @@ impl GridSourceAdmission {
             });
             *output
                 .get_mut(logical)
-                .expect("source logical row fits admission output") = Self::normalize_shape(&shape)
-                .map(Some)
-                .map_err(|error| error.at_row(logical));
+                .expect("source logical row fits admission output") =
+                Self::normalize_shape_for_model(&shape, model)
+                    .map(Some)
+                    .map_err(|error| error.at_row(logical));
         }
         Ok(output)
     }
@@ -396,7 +448,7 @@ impl GridSourceAdmission {
         array: &PyGeometryArray,
     ) -> Result<Shape, GridCoverError> {
         let mut parts = Vec::new();
-        for shape in self.admit_array_shapes(array)? {
+        for shape in self.admit_array_shapes(array, None)? {
             if let Some(shape) = shape?
                 && !shape.is_empty()
             {
@@ -416,35 +468,30 @@ impl GridSourceAdmission {
     pub(crate) fn admit_point_columns(
         array: &PyGeometryArray,
     ) -> Result<(Vec<f64>, Vec<f64>), GridCoverError> {
-        let points = array.storage().point_rows().ok_or_else(|| {
-            let got = array.row_operation().present_rows().find_map(|row| {
-                row.row()
-                    .with_shape(|shape| {
-                        let kind = shape.geometry_type();
-                        (kind != "Point").then_some(kind)
-                    })
-                    .ok()
-                    .flatten()
-            });
-            GridCoverError::Type(got)
-        })?;
+        array.storage().point_rows().ok_or(GridCoverError::Type)?;
         let admission = Self::new_for_array(array)?;
         let present_count = array
             .missing()
             .map_or_else(|| array.len(), ValidityMask::present_count);
         let mut xs = Vec::with_capacity(present_count);
         let mut ys = Vec::with_capacity(present_count);
-        if admission.transformer.is_none() {
-            for logical in 0..array.len() {
-                if array.is_row_missing(logical) {
-                    continue;
-                }
-                let row = if array.is_compact_nullable() {
-                    xs.len()
-                } else {
-                    logical
-                };
-                let point = points.get(row);
+        let transformed = admission
+            .transformer
+            .as_ref()
+            .map(|transformer| transformer.transform_rows(array.row_owner()))
+            .transpose()
+            .map_err(|failure| match failure {
+                crate::error::BatchError::Batch(error) => GridCoverError::Native(error),
+                crate::error::BatchError::Row { row, error } => {
+                    GridCoverError::NativeRow { row, error }
+                },
+            })?;
+        // The point-array kernel retains source height, gathers, missing rows and
+        // target admission. Only the completed geographic XY leaves this owner.
+        let rows = transformed.as_ref().unwrap_or_else(|| array.row_owner());
+        for row in rows.logical_rows() {
+            if let LogicalRow::Present { logical, row } = row {
+                let point = row.point().ok_or(GridCoverError::Type)?;
                 geographic::validate_lonlat_xy(point.x, point.y).map_err(|error| {
                     GridCoverError::NativeRow {
                         row: logical,
@@ -454,53 +501,6 @@ impl GridSourceAdmission {
                 xs.push(point.x);
                 ys.push(point.y);
             }
-            return Ok((xs, ys));
-        }
-        for logical in 0..array.len() {
-            if array.is_row_missing(logical) {
-                continue;
-            }
-            let row = if array.is_compact_nullable() {
-                xs.len()
-            } else {
-                logical
-            };
-            let point = points.get(row);
-            xs.push(point.x);
-            ys.push(point.y);
-        }
-
-        if let Some(transformer) = &admission.transformer {
-            transformer
-                .transform_coordinates_indexed(&mut xs, &mut ys, crate::Zt::None)
-                .map_err(|failure| {
-                    let row = failure.coordinate.and_then(|rank| {
-                        array.missing().map_or_else(
-                            || (rank < array.len()).then_some(rank),
-                            |mask| {
-                                mask.cursor().find_map(|(logical, present)| {
-                                    (present == Some(rank)).then_some(logical)
-                                })
-                            },
-                        )
-                    });
-                    let error = failure.error;
-                    match row {
-                        Some(row) => GridCoverError::NativeRow { row, error },
-                        None => GridCoverError::Native(error),
-                    }
-                })?;
-        }
-        let mut coordinates = xs.iter().zip(&ys);
-        for logical in 0..array.len() {
-            if array.is_row_missing(logical) {
-                continue;
-            }
-            let (&x, &y) = coordinates.next().expect("one coordinate per present row");
-            geographic::validate_lonlat_xy(x, y).map_err(|error| GridCoverError::NativeRow {
-                row: logical,
-                error,
-            })?;
         }
         Ok((xs, ys))
     }
@@ -511,8 +511,12 @@ impl Drop for GridSourceAdmission {
         // Internal grid operations own this reprojection. Consume its
         // execution diagnostic when the admission operation ends, including
         // native errors and early returns; it is never a public warning.
-        if let Some(transformer) = &self.transformer {
-            drop(transformer.execution().take_diagnostic());
+        if let Some(execution) = self
+            .transformer
+            .as_ref()
+            .and_then(SpaceShapeTransform::execution)
+        {
+            drop(execution.take_diagnostic());
         }
     }
 }
@@ -527,8 +531,9 @@ pub(crate) fn collect_cover_ids(values: impl IntoIterator<Item = u64>) -> Vec<u6
     values.into_iter().collect()
 }
 
-/// Build canonical cell ids from an admitted membership source and its working
-/// shape. Callers own source admission so tile-specific gates run before this.
+/// Build canonical cell ids from one admitted selected source. The working
+/// shape is consumed only by bbox-window construction; callers own source and
+/// tile-domain admission before this operation.
 pub(crate) fn build_rect_coverage_ids<S>(
     membership: &PyGeometry,
     cover_shape: &Shape,
@@ -539,42 +544,70 @@ pub(crate) fn build_rect_coverage_ids<S>(
 where
     S: RectCoverSpec,
 {
+    let domain = crate::geometry::topology_domain(&membership.frame)?;
     if cell_rule == CellRule::Bbox {
-        let windows = envelope_windows(cover_shape);
+        let windows = if let TopologyDomain::Spherical(frame) = domain {
+            spherical_envelope_windows(membership.shape.as_ref(), frame)?
+        } else {
+            envelope_windows(cover_shape)
+        };
         let covered = coverer::cover_windows(&windows, S::roots(), depth, max_cells)?;
         return Ok(SortedCells::from_sorted(collect_cover_ids(
             covered.into_iter().map(|cell| S::id(&cell)),
         ))
         .into_vec());
     }
-    let authority = membership.shape.as_ref();
-    let authority_plan = membership.prepared_plan();
-    let authority_cache = membership.frame_cache();
-    let TopologyDomain::Geographic(frame) = crate::geometry::topology_domain(&membership.frame)?
-    else {
-        unreachable!("normalized coverage geometry has a geographic frame")
-    };
+    let owner = GridSourceOwner::build(membership.shape.as_ref(), domain)?;
+    let mut query = owner.query()?;
     let rule = match cell_rule {
         CellRule::Overlap => RectCoverRule::Overlap,
         CellRule::Within => RectCoverRule::Within,
         CellRule::Center => RectCoverRule::Center,
         CellRule::Bbox => unreachable!("bbox covers its envelope windows under overlap"),
     };
-    let covered = coverer::cover(
-        authority,
-        cover_shape,
-        &authority_plan,
-        &authority_cache,
-        frame,
-        rule,
-        S::roots(),
-        depth,
-        max_cells,
-    )?;
+    if rule == RectCoverRule::Within && !query.has_area() {
+        return Ok(Vec::new());
+    }
+    let covered = coverer::cover(&mut query, rule, S::roots(), depth, max_cells)?;
     Ok(SortedCells::from_sorted(collect_cover_ids(
         covered.into_iter().map(|cell| S::id(&cell)),
     ))
     .into_vec())
+}
+
+/// Bounds each spherical source component using its selected normal-arc support.
+///
+/// Seam-crossing longitude intervals become two ordered CRS84 windows; Full
+/// and pole-enclosing support retain their full-longitude bounds.
+pub(crate) fn spherical_envelope_windows(
+    source: &Shape,
+    frame: GeographicFrame,
+) -> Result<Vec<crate::geometry::Bounds>, GridCoverError> {
+    let mut windows = Vec::new();
+    let half_period = frame.longitude().half_period();
+    source.try_for_each_first_component(&mut |component| {
+        if let Some(bounds) = crate::geometry::spherical_shape_bounds(&component.to_shape(), frame)?
+        {
+            if bounds.minx() > bounds.maxx() {
+                windows.push(crate::geometry::Bounds::new_raw(
+                    bounds.minx(),
+                    bounds.miny(),
+                    half_period,
+                    bounds.maxy(),
+                ));
+                windows.push(crate::geometry::Bounds::new_raw(
+                    -half_period,
+                    bounds.miny(),
+                    bounds.maxx(),
+                    bounds.maxy(),
+                ));
+            } else {
+                windows.push(bounds);
+            }
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(windows)
 }
 
 /// Shared error and source-normalization helpers for grid factories.
@@ -582,38 +615,40 @@ pub(crate) fn empty_coverage_err(label: &str) -> PyErr {
     InvalidGeometryError::new_err(format!("{label} coverage requires a non-empty geometry"))
 }
 
-/// Convert a covering cell-budget overflow into the Python `ResourceLimitError`
+/// Convert a covering cell-budget overflow into the Python `GeometryError`
 /// (the shared boundary mapping for every grid's `cover(...)` factory).
 pub(crate) fn cover_budget_err(err: CoverBudgetExceeded) -> PyErr {
-    errors::resource_limit_error(err.to_string(), "output_limit", "max_cells", err.limit)
+    integer_parameter_error(err.to_string(), "max_cells", err.limit as i64)
 }
 
-/// Parse the shared cover-factory `max_cells` parameter.
+/// Admit a positive integer-index output bound, or `None` for unlimited output.
 ///
-/// - omitted default is applied by the pyfunction signature (`GRID_MAX_CELLS`)
-/// - `None` (Python `None`) → unlimited
-/// - positive int → that budget
-/// - `<= 0` → typed value error naming `max_cells`
-pub(crate) fn parse_max_cells(max_cells: Option<i64>) -> PyResult<Option<usize>> {
-    match max_cells {
-        None => Ok(None),
-        Some(n) if n <= 0 => Err(integer_parameter_error(
-            format!("max_cells must be greater than zero, got {n}"),
-            "max_cells",
-            n,
-        )),
-        Some(n) => usize::try_from(n)
-            .map(Some)
-            .map_err(|_| integer_parameter_error("max_cells is too large", "max_cells", n)),
+/// A bound beyond representable output is nonbinding, not a requested allocation.
+/// Compare at Python precision before narrowing; integer-provider errors propagate.
+/// Pyfunction signatures own the omitted default.
+pub(crate) fn parse_max_cells(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    let integer = crate::py_index_object("max_cells", value)?;
+    if integer.le(0)? {
+        let error = errors::parameter_error("max_cells must be greater than zero", "max_cells");
+        drop(error.value(value.py()).setattr("value", &integer));
+        return Err(error);
+    }
+    if integer.gt(usize::MAX)? {
+        Ok(None)
+    } else {
+        integer.extract().map(Some)
     }
 }
 
-pub(crate) fn cover_working_shape(frame: &Frame, lonlat: &Shape) -> Result<Shape, GridCoverError> {
+pub(crate) fn cover_working_shape(frame: &Space, lonlat: &Shape) -> Result<Shape, GridCoverError> {
     let domain = crate::geometry::topology_domain(frame)?;
     // Cell membership observes XY only; this temporary working image never
     // publishes source ordinates.
     let lonlat = lonlat.force_2d()?;
-    if let TopologyDomain::Geographic(frame) = domain
+    if let TopologyDomain::Chart(frame) = domain
         && crate::geometry::crosses_antimeridian_in_frame(&lonlat, frame)
     {
         Ok(lonlat.split_antimeridian_in_frame(frame)?)
@@ -622,8 +657,10 @@ pub(crate) fn cover_working_shape(frame: &Frame, lonlat: &Shape) -> Result<Shape
     }
 }
 
-/// Derive the historical planar cover lanes' split working shape from an
-/// already admitted WGS84 membership geometry.
+/// Derive the XY working image used for Chart bounds and tile-domain admission.
+///
+/// Non-bbox membership classification uses the admitted source's model-specific
+/// query instead of this temporary shape.
 pub(crate) fn coverage_factory_shapes(
     geometry: &PyGeometry,
     label: &'static str,
@@ -641,9 +678,13 @@ pub(crate) fn coverage_factory_shapes(
 
 /// The lon/lat windows `cell_rule='bbox'` covers: the envelope of every
 /// atomic component of the admitted working shape, split in two where it
-/// wraps the antimeridian. One merged envelope would flood the ground between
-/// distant parts, and the band behind a seam split, with unrelated cells.
+/// wraps the antimeridian. A Full member contributes the complete world
+/// window. One merged envelope would flood the ground between distant parts,
+/// and the band behind a seam split, with unrelated cells.
 pub(crate) fn envelope_windows(cover_shape: &Shape) -> Vec<crate::geometry::Bounds> {
+    if cover_shape.has_full_polygon() {
+        return vec![crate::geometry::Bounds::new_raw(-180.0, -90.0, 180.0, 90.0)];
+    }
     let mut windows = Vec::new();
     cover_shape
         .try_for_each_first_component(&mut |component| {
@@ -681,13 +722,14 @@ fn bounds_query_shape(bounds: crate::geometry::Bounds) -> crate::error::Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::{GridCoverError, GridSourceAdmission, SortedCells};
-    use crate::Frame;
+    use super::{GeometryModel, GridCoverError, GridSourceAdmission, SortedCells};
     use crate::crs::frame;
     use crate::error::ErrorKind;
     use crate::geographic::{GeographicFrame, ScalarGeographicView};
+    use crate::geometry::space::Space;
     use crate::geometry::{CoordSeq, GeometryErrorKind, LineSeq, Point, Shape};
     use crate::grid::CoverError;
+    use crate::{PyGeometry, PyGeometryArray, crs_arc};
 
     #[test]
     fn envelope_windows_preserve_distinct_occurrences_and_reduce_shared_owners() {
@@ -757,14 +799,14 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn invalid_lonlat_is_native_geometry() {
+    fn invalid_lonlat_is_reported_by_geographic_admission() {
         let geometry = crate::PyGeometry::wgs84(Shape::Point(Point::new_raw_xy(0.0, 95.0)));
         let admission = GridSourceAdmission::new(&geometry.frame).unwrap();
         let error = admission
             .admit_geometry(&geometry)
             .expect_err("out of domain");
         let GridCoverError::Native(error) = error else {
-            panic!("expected native lonlat error, got {error:?}");
+            panic!("expected native coordinate admission error, got {error:?}");
         };
         assert!(matches!(
             error.kind(),
@@ -780,20 +822,94 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn source_error_prefix_uses_the_paired_transform_publisher() {
+    fn spherical_source_space_reaches_grid_classification() {
+        let space = Space::new(
+            crate::Frame::new(Some(crs_arc("EPSG:4326")), None).unwrap(),
+            GeometryModel::Spherical,
+        )
+        .unwrap();
+        let geometry =
+            PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(10.0, 20.0)), space.clone());
+        let admitted = GridSourceAdmission::new(&geometry.frame)
+            .unwrap()
+            .admit_geometry(&geometry)
+            .unwrap();
+        assert_eq!(admitted.frame.model(), GeometryModel::Spherical);
+        assert_eq!(admitted.frame.crs_str(), Some("OGC:CRS84"));
+        assert_eq!(admitted.shape.shape(), geometry.shape.shape());
+
+        let array =
+            PyGeometryArray::from_shapes(vec![geometry.shape.shape().clone()], space).unwrap();
+        let rows = GridSourceAdmission::new_for_array(&array)
+            .unwrap()
+            .admit_array_shapes(&array, None)
+            .unwrap();
+        let Some(Shape::Point(point)) = rows[0].as_ref().unwrap() else {
+            panic!("the admitted point row remains present");
+        };
+        assert_eq!((point.x, point.y), (10.0, 20.0));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn point_column_admission_uses_physical_height_and_reports_missing_height_by_row() {
+        let space = Space::planar(crate::Frame::Crs(frame::crs_arc_static("EPSG:4978")));
+        // WGS84 geocentric coordinates of longitude0, geodetic latitude45,
+        // height0. Suppressing source Z would instead yield latitude0.
+        let point = Point::new_raw_axes(
+            4_517_590.878_848_932,
+            0.0,
+            crate::geometry::ZOrdinate(Some(4_487_348.408_865_919)),
+            crate::geometry::MOrdinate(None),
+        );
+        let array = PyGeometryArray::from_shapes(vec![Shape::Point(point)], space.clone()).unwrap();
+        let (x, y) = GridSourceAdmission::admit_point_columns(&array).unwrap();
+        assert_eq!(x, [0.0]);
+        // This covers rounded metre inputs and binary64 geocentric inversion.
+        assert!((y[0] - 45.0).abs() < 1.0e-10);
+
+        let missing = PyGeometryArray::from_shapes(
+            vec![Shape::Point(Point::new_raw_xy(point.x, point.y))],
+            space,
+        )
+        .unwrap();
+        let failure = GridSourceAdmission::admit_point_columns(&missing).unwrap_err();
+        let GridCoverError::NativeRow { row, error } = failure else {
+            panic!("missing physical height must retain its logical row: {failure:?}");
+        };
+        assert_eq!(row, 0);
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::Crs(crate::crs::CrsError::Transform { from, .. })
+                    if from.as_ref() == "EPSG:4978"
+            ) && error.to_string().contains("present physical Z"),
+            "point-column admission retains the ordinary physical-height failure: {error:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::unwrapped_segment(&[0.0, 360.0])]
+    #[case::written_waypoints(&[0.0, 90.0, 180.0, 270.0, 360.0])]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn source_error_prefix_keeps_the_literal_planar_bank(#[case] longitude: &[f64]) {
         let line = |points: &[Point]| {
             Shape::LineString(LineSeq::try_new(CoordSeq::try_from_points(points).unwrap()).unwrap())
         };
+        let points = longitude
+            .iter()
+            .map(|&x| Point::new_raw_xy(x, 0.0))
+            .collect::<Vec<_>>();
         let array = crate::PyGeometryArray::from_shapes(
             vec![
-                line(&[Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(360.0, 0.0)]),
+                line(&points),
                 line(&[Point::new_raw_xy(0.0, 91.0), Point::new_raw_xy(10.0, 91.0)]),
             ],
-            Frame::Crs(frame::crs_arc_static("EPSG:4267")),
+            Space::planar(frame::Frame::Crs(frame::crs_arc_static("EPSG:4267"))),
         )
         .unwrap();
         let admission = GridSourceAdmission::new_for_array(&array).unwrap();
-        let rows = admission.admit_array_shapes(&array).unwrap();
+        let rows = admission.admit_array_shapes(&array, None).unwrap();
 
         let Some(prefix) = rows[0].as_ref().unwrap() else {
             panic!("the valid prefix row is present");
@@ -801,15 +917,10 @@ mod tests {
         let Shape::LineString(prefix) = prefix else {
             panic!("the valid prefix retains its line type");
         };
-        assert_eq!(prefix.len(), 5);
-        // PROJ maps both endpoints to 0°; the source pair retains the turn.
-        assert_eq!(prefix.iter().collect::<Vec<_>>(), [
-            Point::new_raw_xy(0.0, 0.0),
-            Point::new_raw_xy(90.0, 0.0),
-            Point::new_raw_xy(-180.0, 0.0),
-            Point::new_raw_xy(-90.0, 0.0),
-            Point::new_raw_xy(0.0, 0.0),
-        ]);
+        // This heightless equator lies outside the regional correction grids.
+        // The geographic Planar result keeps literal longitude, including
+        // separately written waypoints, when a later row fails admission.
+        assert_eq!(prefix.iter().collect::<Vec<_>>(), points);
         assert!(matches!(
             rows[1].as_ref(),
             Err(GridCoverError::NativeRow { row: 1, .. })
@@ -823,20 +934,21 @@ mod tests {
         crate::crs::clear_cache();
         let geometry = crate::PyGeometry::with_frame(
             Shape::Point(Point::new_raw_xy(-104.0, 40.0)),
-            Frame::Crs(frame::crs_arc_static("EPSG:4267")),
+            Space::planar(frame::Frame::Crs(frame::crs_arc_static("EPSG:4267"))),
         );
         let admission = GridSourceAdmission::new(&geometry.frame).unwrap();
         let execution = admission
             .transformer
             .as_ref()
             .expect("tagged source has a transform")
-            .execution();
+            .execution()
+            .expect("a nonidentity datum transform retains execution diagnostics");
 
         admission
             .transformer
             .as_ref()
             .expect("tagged source has a transform")
-            .transform_shape(geometry.shape.shape())
+            .transform(geometry.shape.shape())
             .unwrap();
         assert!(execution.diagnostic().is_some());
 

@@ -1,4 +1,41 @@
 use crate::work::Unmetered;
+
+#[test]
+fn fractional_part_preserves_reduced_identity_and_negative_wraparound() {
+    let ratio = |numerator, denominator| {
+        ExactRational::new(
+            ExactDyadic::from_i64(numerator),
+            ExactDyadic::from_i64(denominator),
+        )
+        .unwrap()
+    };
+    for (numerator, denominator, expected_numerator, expected_denominator) in [
+        (11, 3, 2, 3),
+        (-11, 3, 1, 3),
+        (-7, 3, 2, 3),
+        (-5, 2, 1, 2),
+        (5, 2, 1, 2),
+        (-15, 3, 0, 1),
+    ] {
+        let expected = ratio(expected_numerator, expected_denominator);
+        let actual = ratio(numerator, denominator).fractional().unwrap();
+        assert_eq!(actual, expected);
+        let set = std::collections::HashSet::from([expected]);
+        assert!(set.contains(&actual));
+    }
+
+    let almost_zero = ExactRational::from_f64(f64::from_bits(1));
+    let negative = almost_zero.clone().neg();
+    assert_eq!(almost_zero.fractional().unwrap(), almost_zero);
+    assert_eq!(
+        negative.fractional().unwrap(),
+        ExactRational::one().try_subtract(&almost_zero).unwrap(),
+    );
+    let huge = ExactRational::from_f64(2.0_f64.powi(180));
+    let fraction = ratio(2, 3);
+    assert_eq!(huge.try_add(&fraction).unwrap().fractional().unwrap(), fraction);
+}
+
 #[test]
 fn rational_integrality_accounts_for_both_dyadic_exponents() {
     assert!(ExactRational::zero().is_integer());
@@ -16,6 +53,49 @@ fn rational_integrality_accounts_for_both_dyadic_exponents() {
     assert!(fraction(-1.0, 0.25).is_integer());
     assert!(!fraction(1.0, 2.0).is_integer());
     assert!(!fraction(1.0, 1.5).is_integer());
+}
+
+#[test]
+fn dyadic_native_counts_do_not_round_fractions_or_wrap_large_integers() {
+    assert_eq!(ExactDyadic::zero().to_usize(), Some(0));
+    assert_eq!(
+        ExactDyadic::try_from_u128(false, 3, 4).unwrap().to_usize(),
+        Some(48)
+    );
+    let maximum = u128::try_from(usize::MAX).unwrap();
+    assert_eq!(
+        ExactDyadic::try_from_u128(false, maximum, 0)
+            .unwrap()
+            .to_usize(),
+        Some(usize::MAX),
+    );
+    assert_eq!(
+        ExactDyadic::try_from_u128(false, maximum.checked_add(1).unwrap(), 0)
+            .unwrap()
+            .to_usize(),
+        None,
+    );
+    assert_eq!(
+        ExactDyadic::try_from_u128(false, 3, i64::from(usize::BITS.wrapping_sub(1)))
+            .unwrap()
+            .to_usize(),
+        None,
+    );
+    assert_eq!(ExactDyadic::from_f64(-1.0).to_usize(), None);
+    assert_eq!(ExactDyadic::from_f64(0.5).to_usize(), None);
+}
+
+#[test]
+fn cross3_retains_handedness_below_binary64_range() {
+    let tiny = f64::from_bits(1);
+    let x = [tiny, 0.0, 0.0].map(ExactDyadic::from_f64);
+    let y = [0.0, tiny, 0.0].map(ExactDyadic::from_f64);
+    let [a, b, forward] = ExactDyadic::cross3(&x, &y).unwrap();
+    let [_, _, reverse] = ExactDyadic::cross3(&y, &x).unwrap();
+    assert!(a.is_zero() && b.is_zero());
+    assert_eq!(forward.sign(), ExactSign::Positive);
+    assert_eq!(reverse.sign(), ExactSign::Negative);
+    assert!(forward.try_add(reverse).unwrap().is_zero());
 }
 
 #[test]
@@ -1042,6 +1122,20 @@ fn single_limb_fast_paths_match_the_general_kernels() {
 }
 
 #[test]
+fn normal_dyadic_rounding_agrees_with_exact_midpoint_search() {
+    for limbs in [vec![(1<<53)+1],vec![(1<<53)+3],vec![(1<<54)+3],vec![u64::MAX],vec![1,1<<63],vec![1,0,(1<<53)+1],vec![u64::MAX;3]] {
+        for negative in [false,true] {
+            let value=ExactDyadic::from_parts(negative,limbs.clone(),-100);
+            let denominator=ExactDyadic::from_parts(negative,vec![1],12);
+            let exact=round_ratio_binary(&value,&denominator).unwrap();
+            assert_eq!(round_ratio(&value,&denominator).unwrap().to_bits(),exact.to_bits());
+            let standalone=value.round_normal_scaled(-12).unwrap();
+            assert_eq!(standalone.abs().to_bits(),exact.abs().to_bits());
+        }
+    }
+}
+
+#[test]
 fn filtered_ratio_order_matches_the_exact_products() {
     use crate::geometry::numerics::product::exact_power_of_two;
     type Ratio = (ExactDyadic, ExactDyadic);
@@ -1050,15 +1144,15 @@ fn filtered_ratio_order_matches_the_exact_products() {
     let near_one = value(1.0).add(tail(-100));
     let under_two = value(2.0).subtract(tail(-60));
     let cases: [(Ratio, Ratio, bool); 12] = [
-        ((value(1.0), value(3.0)), (value(2.0), value(6.0)), false),
-        ((value(-1.0), value(3.0)), (value(1.0), value(-3.0)), false),
+        ((value(1.0), value(3.0)), (value(2.0), value(6.0)), true),
+        ((value(-1.0), value(3.0)), (value(1.0), value(-3.0)), true),
         (
             (value(1.0), value(1.0)),
             (value(1.0_f64.next_up()), value(1.0)),
-            false,
+            true,
         ),
         ((near_one, value(1.0)), (value(1.0), value(1.0)), false),
-        ((under_two, value(1.0)), (value(1.0), value(0.5)), false),
+        ((under_two, value(1.0)), (value(1.0), value(0.5)), true),
         ((value(1.0), value(3.0)), (value(1.0), value(2.0)), true),
         (
             (value(exact_power_of_two(1000)), value(1.0)),

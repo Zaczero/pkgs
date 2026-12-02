@@ -1,5 +1,6 @@
 use pyo3::types::PyAny;
 
+use crate::geometry::space::Space;
 use crate::py::numpy::false_bool_array;
 use crate::{
     Bound, DefaultedF64Input, Predicate, Py, PyResult, Python, broadcast2, finite_f64_required,
@@ -145,7 +146,7 @@ pub(crate) fn equals(
 /// >>> import gometry as gm
 /// >>> gm.equals_identical(gm.Point(1, 2), gm.Point(1, 2))
 /// True
-/// >>> gm.equals_identical(gm.Point(1, 2), gm.Point(1, 2, crs=4326))
+/// >>> gm.equals_identical(gm.Point(1, 2), gm.Point(1, 2, space=gm.Space(crs=4326)))
 /// False
 #[pyfunction]
 pub(crate) fn equals_identical(
@@ -157,10 +158,10 @@ pub(crate) fn equals_identical(
 
     let left = crate::normalize_geometry_batch(py, left)?;
     let right = crate::normalize_geometry_batch(py, right)?;
-    let left_frame = identity_frame(&left);
-    let right_frame = identity_frame(&right);
-    if let (Some(left_frame), Some(right_frame)) = (left_frame, right_frame)
-        && left_frame != right_frame
+    let left_space = identity_space(&left);
+    let right_space = identity_space(&right);
+    if let (Some(left_space), Some(right_space)) = (left_space, right_space)
+        && left_space != right_space
     {
         // Value semantics: differing frames compare unequal (scalar `==`
         // parity) — but operand SHAPES still follow binary-op rules.
@@ -182,17 +183,15 @@ pub(crate) fn equals_identical(
     })
 }
 
-/// The value frame (CRS + epoch) of a geometry-typed operand; `None` when the
+/// The complete Space of a geometry-typed operand; `None` when the
 /// operand is not a geometry (the broadcast machinery raises its standard
 /// TypeError downstream).
-fn identity_frame<'a>(
-    value: &'a Bound<'_, PyAny>,
-) -> Option<(Option<&'a crate::Crs>, Option<f64>)> {
+fn identity_space<'a>(value: &'a Bound<'_, PyAny>) -> Option<&'a Space> {
     if let Some(geometry) = crate::broadcast::exact_geometry(value) {
-        return Some((geometry.crs_ref(), geometry.epoch()));
+        return Some(&geometry.frame);
     }
     if let Some(array) = crate::broadcast::exact_geometry_array(value) {
-        return Some((array.crs_ref(), array.epoch()));
+        return Some(&array.frame);
     }
     None
 }

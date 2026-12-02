@@ -3,10 +3,35 @@ use crate::geometry::predicates::*;
 use crate::geometry::*;
 
 #[test]
+fn full_multipolygon_member_overlaps_every_other_valid_surface_member() {
+    let Shape::Polygon(finite) =
+        crate::io::parse_wkt("POLYGON((10 10,20 10,10 20,10 10))").unwrap()
+    else {
+        unreachable!();
+    };
+    let finite = finite.into_directed_surface();
+    assert!(
+        super::membership::multi_polygon_members_issue(&[Polygon::full()], "$")
+            .unwrap()
+            .is_none()
+    );
+    for members in [
+        vec![Polygon::full(), finite.clone()],
+        vec![finite, Polygon::full()],
+        vec![Polygon::full(), Polygon::full()],
+    ] {
+        let issue = super::membership::multi_polygon_members_issue(&members, "$")
+            .unwrap()
+            .expect("Full overlaps the other valid polygon");
+        assert_eq!(issue.code, "polygon_overlap");
+    }
+}
+
+#[test]
 fn geographic_line_closedness_uses_quotient_vertex_identity() {
     let point = Point::new_raw_xy;
     let line = |points: &[Point]| CoordSeq::try_from_points(points).unwrap();
-    let crs84 = TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84());
+    let crs84 = TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
 
     assert!(line_is_closed_in_domain(
         &line(&[point(0.0, 10.0), point(360.0, 10.0)]),
@@ -569,14 +594,22 @@ mod convex_tests {
 
     #[test]
     fn geographic_repair_keeps_collinear_source_vertices_on_selected_edges() {
-        let bowtie = crate::io::parse_wkt("POLYGON ((0 0,0.5 0.5,2 2,0 2,2 0,0 0))").unwrap();
+        let Shape::Polygon(bowtie) =
+            crate::io::parse_wkt("POLYGON ((0 0,0.5 0.5,2 2,0 2,2 0,0 0))").unwrap()
+        else {
+            panic!("fixture is a polygon");
+        };
+        let bowtie = Shape::Polygon(bowtie.into_directed_surface());
+        let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
+        let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+        let access = || Ok(&metric);
         let repaired = crate::geometry::repair_shape_in_frame(
             &bowtie,
-            TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+            TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
             RepairMethod::Linework,
             &crate::geometry::SourceArcContext::new(
-                TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
-                None,
+                TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
+                Some(&access),
             ),
         )
         .unwrap()

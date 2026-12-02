@@ -2,6 +2,7 @@ use super::{
     ExactDyadic, GeodeticPole, GeometryErrorKind, PositiveBound, Result, upper_add, upper_div_u64,
     upper_mul,
 };
+use crate::work::Work;
 
 pub(crate) const MAX_AUTHALIC_HARMONICS: usize = 9;
 
@@ -28,6 +29,152 @@ pub(crate) struct GeographicAreaDensity {
 }
 
 impl GeographicAreaDensity {
+    /// Local physical-area scale per unit normal-sphere area.
+    ///
+    /// `z` is the sine of admitted physical latitude. The odd authalic
+    /// harmonics are differentiated through a Chebyshev recurrence, including
+    /// at the poles, and the squared axis remains wide until multiplication.
+    pub(crate) fn normal_local_area_scale(
+        self,
+        z: f64,
+        work: &mut impl Work,
+    ) -> Result<ExactDyadic> {
+        debug_assert!(matches!(self.reference_pole, GeodeticPole::North));
+        let mut previous = 0.0;
+        let mut current = 1.0;
+        let mut sum = 0.0;
+        let mut terms = self.harmonics.iter().take(self.count);
+        let mut selected = terms.next();
+        for order in 0..self.count.saturating_mul(2).saturating_sub(1) {
+            if order % 2 == 0 {
+                let harmonic = selected.expect("one coefficient per odd harmonic");
+                sum += harmonic.coefficient * harmonic.order * current;
+                selected = terms.next();
+            }
+            let next = 2.0 * z * current - previous;
+            previous = current;
+            current = next;
+        }
+        ExactDyadic::from_f64(self.semi_major)
+            .try_product_with_work(&ExactDyadic::from_f64(self.semi_major), work)?
+            .try_product_with_work(&ExactDyadic::from_f64(0.5 * sum), work)
+    }
+
+    /// Squared authalic radius represented by this north-pole series.
+    ///
+    /// This density is constructed with zero colatitude at the north pole.
+    /// Using the same series as the correction below cancels the global
+    /// boundary-potential singularity without subtracting rounded totals.
+    /// The ordinary finite scale stays consistent with the correction
+    /// potential. Outside that range, retain a wide product so a subsequent
+    /// region integral can produce a representable area.
+    pub(crate) fn normal_authalic_radius_squared(
+        self,
+        work: &mut impl Work,
+    ) -> Result<ExactDyadic> {
+        let sum: f64 = self
+            .harmonics
+            .iter()
+            .take(self.count)
+            .map(|harmonic| harmonic.coefficient)
+            .sum();
+        let rounded = (self.semi_major * self.semi_major * 0.5) * sum;
+        if rounded.is_normal() {
+            return Ok(ExactDyadic::from_f64(rounded));
+        }
+        ExactDyadic::from_f64(self.semi_major)
+            .try_product_with_work(&ExactDyadic::from_f64(self.semi_major), work)?
+            .try_product_with_work(&ExactDyadic::from_f64(0.5 * sum), work)
+    }
+
+    /// Difference from the authalic sphere's polar-gauge boundary potential.
+    ///
+    /// This density is constructed at zero colatitude at the north pole.
+    /// The result is finite at either pole. Dividing the Chebyshev recurrence
+    /// before evaluation avoids subtracting two singular potentials.
+    pub(crate) fn normal_authalic_correction_potential(self, z: f64) -> f64 {
+        let mut previous = 0.0;
+        let mut current = 0.0;
+        let mut sum = 0.0;
+        let mut harmonic = self.harmonics.iter().take(self.count);
+        let mut selected = harmonic.next();
+        for order in 1..=self.count.saturating_mul(2).saturating_sub(1) {
+            if order % 2 == 1 {
+                let term = selected.expect("one authalic coefficient per odd order");
+                sum += term.coefficient * current;
+                selected = harmonic.next();
+            }
+            let endpoint = if order % 2 == 1 { 2.0 } else { 0.0 };
+            let next = 2.0 * z * current - previous + endpoint;
+            previous = current;
+            current = next;
+        }
+        (self.semi_major * self.semi_major * 0.5) * sum
+    }
+
+    /// Whether the retained series has no nonspherical correction term.
+    pub(crate) const fn has_normal_authalic_correction(self) -> bool {
+        self.count > 1
+    }
+
+    /// Polar-regular authalic boundary potential divided by `1 - z²`.
+    ///
+    /// This density is constructed at colatitude zero with the north reference
+    /// pole. `north` chooses the regular pole; the integration path must avoid
+    /// the opposite pole. Chebyshev divided differences retain the limiting
+    /// value at the regular pole.
+    pub(crate) fn normal_boundary_potential(self, z: f64, north: bool) -> f64 {
+        let z = if north { z } else { -z };
+        let mut previous = 0.0;
+        let mut current = 1.0;
+        let mut sum = 0.0;
+        let mut harmonic = self.harmonics.iter().take(self.count);
+        let mut selected = harmonic.next();
+        for order in 1..=self.count.saturating_mul(2).saturating_sub(1) {
+            if order % 2 == 1 {
+                let term = selected.expect("one authalic coefficient per odd order");
+                sum += term.coefficient * current;
+                selected = harmonic.next();
+            }
+            let next = 2.0 + 2.0 * z * current - previous;
+            previous = current;
+            current = next;
+        }
+        let signed = if north { sum } else { -sum };
+        (self.semi_major * self.semi_major * 0.5) * signed / (1.0 + z)
+    }
+
+    /// Mean of the authalic primitive along an affine latitude run, relative
+    /// to its value at `reference` (colatitude in radians). The caller owns
+    /// the pole gauge and the common positive physical area scale.
+    pub(in crate::geometry) fn chart_affine_potential(
+        &self,
+        reference: f64,
+        midpoint_offset: f64,
+        half_span: f64,
+    ) -> f64 {
+        debug_assert!(matches!(self.reference_pole, GeodeticPole::North));
+        self.harmonics
+            .iter()
+            .take(self.count)
+            .map(|harmonic| {
+                let offset = harmonic.order * midpoint_offset;
+                let origin = harmonic.order * reference;
+                let span = harmonic.order * half_span;
+                // cos(mid) * sinc(span) - cos(origin), without subtracting
+                // nearly equal values for thin bands and small polar regions.
+                let difference = -2.0 * (origin + offset * 0.5).sin() * (offset * 0.5).sin();
+                let sinc_loss = if span.abs() < 0.01 {
+                    let square = span * span;
+                    square * (1.0 / 6.0 + square * (-1.0 / 120.0 + square / 5040.0))
+                } else {
+                    1.0 - span.sin() / span
+                };
+                harmonic.coefficient * (difference - (origin + offset).cos() * sinc_loss)
+            })
+            .sum()
+    }
+
     pub(crate) fn new(
         coefficients: [f64; MAX_AUTHALIC_HARMONICS],
         count: usize,

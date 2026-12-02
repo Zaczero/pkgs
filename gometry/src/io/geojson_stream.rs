@@ -1742,7 +1742,7 @@ impl<'de> Visitor<'de> for MultiPolygonSeed<'_, '_, '_, '_, '_> {
             match item {
                 None => members.push(MultiMember::Empty),
                 Some(polygon) => {
-                    let polygon_axes = polygon.shell.coords().axes();
+                    let polygon_axes = polygon.axes();
                     if *axes.get_or_insert(polygon_axes) != polygon_axes {
                         return Err(self.state.fail(
                             IoError::geojson(geojson_mixed_axes_message())

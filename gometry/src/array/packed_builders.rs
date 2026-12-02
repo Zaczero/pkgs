@@ -7,6 +7,8 @@ use crate::geometry::storage::{
 };
 
 impl PyGeometryArray {
+    /// Detach selected coordinates, validity and derived products in the source Space.
+    /// Geometry arrays and Features share this owner for logical-row materialization.
     pub(crate) fn materialize_rows(&self) -> crate::error::Result<Self> {
         let storage = materialized_storage(self.storage())?;
         let missing = self.missing().and_then(|mask| {
@@ -43,12 +45,7 @@ impl PyGeometryArray {
         source_rows: impl ExactSizeIterator<Item = usize> + Clone,
     ) -> crate::error::Result<Self> {
         let rows = self.rows.select(source_rows.clone())?;
-        Ok(Self::from_selected_rows(
-            self,
-            rows,
-            self.frame.clone(),
-            source_rows,
-        ))
+        Ok(Self::from_selected_rows(self, rows, source_rows))
     }
 
     /// Gather a contiguous logical range without allocating an index vector.
@@ -57,11 +54,6 @@ impl PyGeometryArray {
         source_rows: std::ops::Range<usize>,
     ) -> crate::error::Result<Self> {
         let rows = self.rows.select_range(source_rows.clone())?;
-        Ok(Self::from_selected_rows(
-            self,
-            rows,
-            self.frame.clone(),
-            source_rows,
-        ))
+        Ok(Self::from_selected_rows(self, rows, source_rows))
     }
 }

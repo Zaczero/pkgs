@@ -1,22 +1,18 @@
 use super::refine::fan_size;
 use super::{
-    BinaryHeap, CellClass, CellId, CoverContext, CoverError, CoverRule, CoverStats, Coverer,
+    BinaryHeap, CellClass, CellClassifier, CellId, CoverError, CoverRule, CoverStats, Coverer,
     Reverse, cover_total, ensure_cover_budget, stage_children_at,
 };
 
-/// One classified S2 candidate.  The membership facts are carried with the
-/// candidate so visibility never has to ask the source tester a second time.
+/// One classified S2 candidate. A boundary candidate carries its center
+/// membership so center-rule visibility never asks the source query again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CandidateCertificate {
     pub(super) id: CellId,
     pub(super) class: CellClass,
-    pub(super) membership: Option<PointMembership>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PointMembership {
-    pub(super) vertices: [bool; 4],
-    pub(super) center: bool,
+    /// `None` when the class already settles visibility or the center was not
+    /// queried; otherwise the selected source's center membership.
+    pub(super) center_covered: Option<bool>,
 }
 
 /// Certificates for every child in one parent-local fan. The successful
@@ -121,7 +117,7 @@ pub(super) fn admit_visible_candidate(
 
 /// Keep only children that will emit ≥1 terminal under this coverer.
 pub(super) fn retain_productive(
-    ctx: &CoverContext<'_>,
+    ctx: &mut impl CellClassifier,
     staged: &mut Vec<Candidate>,
     coverer: Coverer,
     stats: &mut CoverStats,
@@ -163,7 +159,7 @@ pub(super) fn retain_productive(
 /// The returned state is deliberately a finite certificate batch, not a
 /// global cell-result memo. Nested successful children carry their own batch.
 pub(super) fn productive_state(
-    ctx: &CoverContext<'_>,
+    ctx: &mut impl CellClassifier,
     root: CandidateCertificate,
     coverer: Coverer,
     stats: &mut CoverStats,
@@ -223,10 +219,7 @@ pub(super) fn is_visible(rule: CoverRule, candidate: CandidateCertificate) -> bo
         CoverRule::Overlap => true,
         CoverRule::Within => candidate.class == CellClass::Interior,
         CoverRule::Center => {
-            candidate.class == CellClass::Interior
-                || candidate
-                    .membership
-                    .is_some_and(|membership| membership.center)
+            candidate.class == CellClass::Interior || candidate.center_covered == Some(true)
         },
     }
 }

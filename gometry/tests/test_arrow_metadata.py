@@ -37,7 +37,7 @@ def test_arrow_round_trip_preserves_native_geographic_coordinates(
     crs: object, coordinates: tuple[float, float]
 ) -> None:
     """Arrow frame metadata must not reinterpret native angular ordinates."""
-    source = gm.points([coordinates[0]], [coordinates[1]], crs=crs)
+    source = gm.points([coordinates[0]], [coordinates[1]], space=gm.Space(crs=crs))
     restored = arrow_geometries(source.to_arrow())
 
     assert restored.to_wkt() == source.to_wkt()
@@ -46,7 +46,7 @@ def test_arrow_round_trip_preserves_native_geographic_coordinates(
 
 
 def test_geoarrow_extension_types_and_arrays_pickle_round_trip() -> None:
-    values = gm.points([1.0, 2.0], [3.0, 4.0], crs=4326, epoch=2020.0)
+    values = gm.points([1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=4326, epoch=2020.0))
     arrow = values.to_arrow()
     restored_type = pickle.loads(pickle.dumps(arrow.type))
     restored_array = pickle.loads(pickle.dumps(arrow))
@@ -72,7 +72,7 @@ def test_geoarrow_extension_types_and_arrays_pickle_round_trip() -> None:
             b'{"epoch": "2020"}', 'epoch must be a number', id='wrong-epoch-type'
         ),
         pytest.param(b'[]', 'expected a JSON object', id='non-object-root'),
-        # spherical on POINT is accepted (vacuous edges); use linestring shape below
+        # spherical is a supported curve model, including for point-only columns
         pytest.param(b'{"edges":"bogus"}', 'unknown edges value', id='unknown-edges'),
         pytest.param(
             b'{"crs_type":"bogus"}', 'unknown crs_type', id='unknown-crs-type'
@@ -131,7 +131,7 @@ def test_from_arrow_rejects_private_crs_definition_that_conflicts_with_projjson(
 
 
 def test_from_arrow_keeps_standard_only_geoarrow_crs_fallback() -> None:
-    source = gm.points([1.0], [2.0], crs=4326)
+    source = gm.points([1.0], [2.0], space=gm.Space(crs=4326))
     source_crs = source.crs
     assert source_crs is not None
     arrow = source.to_arrow()
@@ -154,8 +154,8 @@ def test_from_arrow_keeps_standard_only_geoarrow_crs_fallback() -> None:
     assert restored.crs.definition != source_crs.definition
 
 
-def test_geoarrow_spherical_edges_rejected_on_linestring_accepted_on_point() -> None:
-    """Edge semantics are vacuous on points; spherical remains rejected for lines."""
+def test_geoarrow_spherical_edges_preserve_space_for_points_and_lines() -> None:
+    """A spherical edge declaration remains in Space even for point columns."""
     point_storage = pa.StructArray.from_arrays(
         [pa.array([0.0]), pa.array([0.0])], names=['x', 'y']
     )
@@ -164,11 +164,13 @@ def test_geoarrow_spherical_edges_rejected_on_linestring_accepted_on_point() -> 
         point_storage.type,
         metadata={
             b'ARROW:extension:name': b'geoarrow.point',
-            b'ARROW:extension:metadata': b'{"edges":"spherical"}',
+            b'ARROW:extension:metadata': b'{"crs":"OGC:CRS84","edges":"spherical"}',
         },
     )
     point_table = pa.Table.from_arrays([point_storage], schema=pa.schema([point_field]))
-    assert arrow_geometries(point_table).to_wkt() == ['POINT (0 0)']
+    points = arrow_geometries(point_table)
+    assert points.to_wkt() == ['POINT (0 0)']
+    assert points.space.model == 'spherical'
 
     # linestring: list of point structs
     coord = pa.struct([('x', pa.float64()), ('y', pa.float64())])
@@ -181,15 +183,35 @@ def test_geoarrow_spherical_edges_rejected_on_linestring_accepted_on_point() -> 
         line_storage.type,
         metadata={
             b'ARROW:extension:name': b'geoarrow.linestring',
-            b'ARROW:extension:metadata': b'{"edges":"spherical"}',
+            b'ARROW:extension:metadata': b'{"crs":"OGC:CRS84","edges":"spherical"}',
         },
     )
     line_table = pa.Table.from_arrays([line_storage], schema=pa.schema([line_field]))
-    with pytest.raises(
-        gm.ParseError, match=r'edges "spherical" are unsupported'
-    ) as excinfo:
-        arrow_geometries(line_table)
-    assert excinfo.value.format == 'geoarrow'
+    lines = arrow_geometries(line_table)
+    assert lines.space.model == 'spherical'
+    encoded = lines.to_arrow()
+    metadata = _json.loads(encoded.type.__arrow_ext_serialize__())
+    assert metadata['edges'] == 'spherical'
+    assert arrow_geometries(encoded).space == lines.space
+
+
+def test_geoarrow_type_and_field_edge_models_must_agree() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.GeometryArray(
+        [gm.LineString([(0, 0), (1, 1)], space=space)], space=space
+    ).to_arrow()
+    field = pa.field(
+        'geometry',
+        source.type,
+        metadata={
+            b'ARROW:extension:name': b'geoarrow.linestring',
+            b'ARROW:extension:metadata': b'{"crs":"OGC:CRS84","edges":"planar"}',
+        },
+    )
+    table = pa.Table.from_arrays([source], schema=pa.schema([field]))
+
+    with pytest.raises(gm.ParseError, match='conflicting GeoArrow extension metadata'):
+        arrow_geometries(table)
 
 
 def test_reserved_extension_name_must_be_utf8_on_all_arrow_frontends() -> None:
@@ -214,10 +236,20 @@ def test_python_arrow_metadata_frame_matches_rust_boundary_rules() -> None:
 
     # Python adapter now delegates to the native GeoArrow metadata parser —
     # accept/reject and messages match the from_arrow boundary.
-    assert gometry_arrow._metadata_frame(b'{"crs":"EPSG:4326"}') == ('EPSG:4326', None)
+    assert gometry_arrow._metadata_frame(b'{"crs":"EPSG:4326"}') == (
+        'EPSG:4326',
+        None,
+        'planar',
+    )
     assert gometry_arrow._metadata_frame(b'{"crs":"EPSG:4326","epoch":-0.0}') == (
         'EPSG:4326',
         0.0,
+        'planar',
+    )
+    assert gometry_arrow._metadata_frame(b'{"edges":"spherical"}') == (
+        None,
+        None,
+        'spherical',
     )
     with pytest.raises(ValueError, match='crs must be a string or object'):
         gometry_arrow._metadata_frame(b'{"crs":123}')
@@ -226,7 +258,7 @@ def test_python_arrow_metadata_frame_matches_rust_boundary_rules() -> None:
         gometry_arrow._metadata_frame(b'{"crs":"EPSG:4326","epoch":Infinity}')
     with pytest.raises(
         gm.ParseError,
-        match=r'^invalid GeoArrow extension metadata: a coordinate epoch requires a CRS; attach one with crs= \(or with_crs\(\.\.\.\)\) before tagging an epoch$',
+        match=r'^invalid GeoArrow extension metadata: a coordinate epoch requires a CRS in the complete Space$',
     ) as exc:
         gometry_arrow._metadata_frame(b'{"epoch":2020.0}')
     assert exc.value.format == 'geoarrow'
@@ -237,8 +269,13 @@ def test_python_arrow_metadata_frame_matches_rust_boundary_rules() -> None:
         gometry_arrow._metadata_frame(b'{"crs":"EPSG:2180","epoch":2020.0}')
     with pytest.raises(ValueError, match='JSON object'):
         gometry_arrow._metadata_frame(b'[]')
-    with pytest.raises(ValueError, match=r'edges "spherical".*unsupported'):
-        gometry_arrow._metadata_frame(b'{"edges":"spherical"}')
+    with pytest.raises(
+        ValueError, match=r'edges "vincenty".*not a supported Space model'
+    ):
+        gometry_arrow._metadata_frame(b'{"edges":"vincenty"}')
+    with pytest.raises(gm.ParseError, match='require a geographic CRS') as exc:
+        gometry_arrow._metadata_frame(b'{"crs":"EPSG:3857","edges":"spherical"}')
+    assert exc.value.format == 'geoarrow'
     with pytest.raises(ValueError, match='unknown crs_type'):
         gometry_arrow._metadata_frame(b'{"crs_type":"bogus"}')
     with pytest.raises(ValueError, match='unknown crs_type'):
@@ -278,7 +315,7 @@ class _ArrowCArrayOnly:
 
 def _conflicted_point_table() -> Any:
     """ExtensionType CRS=4326 + empty field extension metadata (semantic conflict)."""
-    arr = gm.points([1.0], [2.0], crs=4326).to_arrow()
+    arr = gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
     field = pa.field(
         'geometry',
         arr.type,
@@ -320,6 +357,22 @@ def _arrow_frontends(table: Any) -> list[tuple[str, object]]:
         ('arrow-c-array-attr', _ArrowCArrayOnly(batch)),
         ('arrow-c-array-freevar', _pure_array_freevar(batch)),
     ]
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_arrow_column_keeps_its_space_across_decoded_batches(c_stream: bool) -> None:
+    space = gm.Space(crs=4326, epoch=2021.5, model='spherical')
+    first = gm.points([1.0], [2.0], space=space).to_arrow(encoding='wkb')
+    second = gm.points([3.0], [4.0], space=space).to_arrow(encoding='wkb')
+    column = pa.chunked_array([first, second])
+    if c_stream:
+        table = pa.table({'geometry': column})
+        restored = arrow_geometries(_ArrowCStreamOnly(table))
+    else:
+        restored = arrow_geometries(column)
+
+    assert restored.space == space
+    assert restored.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
 
 
 def test_from_arrow_rejects_extension_type_vs_field_metadata_conflict_pyarrow_paths() -> (
@@ -375,7 +428,7 @@ def test_from_arrow_rejects_extension_type_vs_field_metadata_conflict_pyarrow_pa
     assert pure_stream.to_wkt() == ['POINT (1 2)']
 
     # Capsule of the bare ExtensionArray still has only ExtensionType (no field).
-    bare = gm.points([1.0], [2.0], crs=4326).to_arrow()
+    bare = gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
     assert arrow_geometries(bare).crs.to_epsg() == 4326
     assert arrow_geometries(_ArrowCArrayOnly(bare)).crs.to_epsg() == 4326
     assert arrow_geometries(_pure_array_freevar(bare)).crs.to_epsg() == 4326
@@ -388,7 +441,7 @@ def test_from_arrow_honest_capsule_ignores_unrelated_conflicted_globals() -> Non
     *references* an unrelated dual-source-conflicted BAD table — that object is
     never exported and must not invent a ParseError.
     """
-    good = gm.points([1.0], [2.0], crs=4326).to_arrow()
+    good = gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
     bad = _conflicted_point_table()
 
     class HonestArrayProvider:
@@ -447,7 +500,7 @@ def test_from_arrow_geoarrow_wkb_over_point_storage_same_verdict_all_frontends()
 def test_from_arrow_extension_only_and_field_only_crs_agree_across_frontends() -> None:
     """D07 positive: single-source CRS is preserved (no over-rejection)."""
     # ExtensionType-only (field metadata absent).
-    arr = gm.points([1.0], [2.0], crs=4326).to_arrow()
+    arr = gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
     table = pa.table({'geometry': arr})
     assert arrow_geometries(table).crs.to_epsg() == 4326
     assert arrow_geometries(arr).crs.to_epsg() == 4326
@@ -496,7 +549,7 @@ def test_from_arrow_extension_only_and_field_only_crs_agree_across_frontends() -
 
 def test_from_arrow_accepts_operationally_equivalent_extension_crs_labels() -> None:
     """Frame agreement is semantic even when producers choose axis aliases."""
-    values = gm.points([1.0], [2.0], crs=4326)
+    values = gm.points([1.0], [2.0], space=gm.Space(crs=4326))
     arrow = values.to_arrow()
     field = pa.field(
         'geometry',
@@ -517,7 +570,9 @@ def test_from_arrow_accepts_operationally_equivalent_extension_crs_labels() -> N
 
 def test_from_arrow_plain_stream_preserves_crs() -> None:
     """D07 positive: plain crs=4326 through pure stream keeps EPSG:4326."""
-    table = pa.table({'geometry': gm.points([1.0], [2.0], crs=4326).to_arrow()})
+    table = pa.table({
+        'geometry': gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
+    })
     assert arrow_geometries(_pure_stream_freevar(table)).crs.to_epsg() == 4326
     assert arrow_geometries(_ArrowCStreamOnly(table)).crs.to_epsg() == 4326
     reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
@@ -526,7 +581,7 @@ def test_from_arrow_plain_stream_preserves_crs() -> None:
 
 def test_from_arrow_empty_and_zero_batch_preserve_crs_epoch() -> None:
     """D07 positive: empty/zero-chunk framed readers keep CRS+epoch (no over-rejection)."""
-    arr = gm.points([1.0], [2.0], crs=4326, epoch=2020.0).to_arrow()
+    arr = gm.points([1.0], [2.0], space=gm.Space(crs=4326, epoch=2020.0)).to_arrow()
     table = pa.table({'geometry': arr})
     full = arrow_geometries(table)
     assert full.crs.to_epsg() == 4326
@@ -556,7 +611,7 @@ def test_python_arrow_extension_type_rejects_epoch_without_crs() -> None:
 
     with pytest.raises(
         ValueError,
-        match=r'^invalid GeoArrow extension metadata: a coordinate epoch requires a CRS; attach one with crs= \(or with_crs\(\.\.\.\)\) before tagging an epoch$',
+        match=r'^invalid GeoArrow extension metadata: a coordinate epoch requires a CRS in the complete Space$',
     ):
         gometry_arrow._extension_type(cast('Any', pa), 'geoarrow.point', None, 2020.0)
     with pytest.raises(ValueError, match='epoch must be finite'):

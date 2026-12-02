@@ -16,6 +16,7 @@
 //! `RandomState` SipHash of the index cost about a tenth of a scalar predicate
 //! call. H3 `CellIndex` stays on `ahash`: it is a foreign `NonZero` wrapper.
 
+use std::cmp::Ordering;
 use std::convert::Infallible;
 use std::hash::{BuildHasher as _, BuildHasherDefault, Hash, Hasher};
 use std::ops::ControlFlow;
@@ -24,8 +25,91 @@ use std::sync::{LazyLock, OnceLock};
 use crate::work::Work;
 
 pub(crate) mod csr;
+pub(crate) mod directed_components;
+pub(crate) mod minimum_components;
 
 pub(crate) use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+/// Traverse the supplied sequence in source order or the exact reverse order.
+/// Both paths borrow or move the original items without rebuilding the sequence.
+pub(crate) fn iter_in_direction<I: DoubleEndedIterator>(
+    mut items: I,
+    forward: bool,
+) -> impl Iterator<Item = I::Item> {
+    std::iter::from_fn(move || {
+        if forward {
+            items.next()
+        } else {
+            items.next_back()
+        }
+    })
+}
+
+/// Locate the first false entry in a slice partitioned by a fallible predicate.
+///
+/// Probe the floor midpoint of the remaining interval and return the first
+/// predicate error immediately. The predicate owns any charge for its probe.
+pub(crate) fn try_partition_point<T>(
+    mut items: &[T],
+    mut before_boundary: impl FnMut(&T) -> crate::error::Result<bool>,
+) -> crate::error::Result<usize> {
+    let mut start = 0_usize;
+    while !items.is_empty() {
+        let (left, pivot_and_right) = items.split_at(items.len() / 2);
+        let (pivot, right) = pivot_and_right
+            .split_first()
+            .expect("the midpoint is in a nonempty slice");
+        if before_boundary(pivot)? {
+            // The discarded prefix and pivot are part of the original slice.
+            start = start.strict_add(left.len()).strict_add(1);
+            items = right;
+        } else {
+            items = left;
+        }
+    }
+    Ok(start)
+}
+
+/// Locate an equal element in a sorted slice using a fallible comparator.
+/// The comparator orders each floor-midpoint probe relative to the lookup key.
+/// The first match or error ends the search, even when several entries compare equal.
+pub(crate) fn try_binary_search_by<T, F>(
+    items: &[T],
+    compare: F,
+) -> crate::error::Result<Option<usize>>
+where
+    F: FnMut(&T) -> crate::error::Result<Ordering>,
+{
+    Ok(try_binary_location_by(items, compare)?.ok())
+}
+
+/// Like slice binary search, return the matching index or the insertion boundary.
+/// Comparator errors are separate from absence and stop the search immediately.
+pub(crate) fn try_binary_location_by<T, F>(
+    mut items: &[T],
+    mut compare: F,
+) -> crate::error::Result<Result<usize, usize>>
+where
+    F: FnMut(&T) -> crate::error::Result<Ordering>,
+{
+    let mut start = 0_usize;
+    while !items.is_empty() {
+        let (left, pivot_and_right) = items.split_at(items.len() / 2);
+        let (pivot, right) = pivot_and_right
+            .split_first()
+            .expect("the midpoint is in a nonempty slice");
+        match compare(pivot)? {
+            Ordering::Less => {
+                // The discarded prefix and pivot still belong to the input slice.
+                start = start.wrapping_add(left.len()).wrapping_add(1);
+                items = right;
+            },
+            Ordering::Greater => items = left,
+            Ordering::Equal => return Ok(Ok(start.wrapping_add(left.len()))),
+        }
+    }
+    Ok(Err(start))
+}
 
 /// Hasher for a dense integer key the crate produced itself.
 ///
@@ -533,5 +617,96 @@ mod capacity_tests {
 
         let mismatched = try_cast_vec_in_place::<u8, u16>(vec![1, 2, 3, 4]);
         assert_eq!(mismatched, Err(vec![1, 2, 3, 4]));
+    }
+}
+
+#[cfg(test)]
+mod partition_tests {
+    use super::{try_binary_location_by, try_binary_search_by, try_partition_point};
+    use crate::error::{ErrorKind, ResourceError};
+
+    #[test]
+    fn fallible_equal_search_stops_at_the_match_or_first_error() {
+        let rows = [1, 3, 5, 7, 9];
+        for (key, expected) in [
+            (1, Some(0)),
+            (5, Some(2)),
+            (9, Some(4)),
+            (0, None),
+            (4, None),
+            (10, None),
+        ] {
+            assert_eq!(
+                try_binary_search_by(&rows, |row| Ok(row.cmp(&key))).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            try_binary_search_by::<i32, _>(&[], |_| unreachable!()).unwrap(),
+            None
+        );
+        let repeated_keys = [(1, 'a'), (3, 'b'), (3, 'c'), (3, 'd'), (4, 'e')];
+        assert_eq!(
+            try_binary_search_by(&repeated_keys, |(key, _)| Ok(key.cmp(&3))).unwrap(),
+            Some(2),
+            "the first equal midpoint owns the match, not the first duplicate"
+        );
+        let mut probes = Vec::new();
+        let error = try_binary_search_by(&rows, |&row| {
+            probes.push(row);
+            if row == 9 {
+                Err(ResourceError::SizeOverflow.into())
+            } else {
+                Ok(row.cmp(&7))
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::Resource(ResourceError::SizeOverflow)
+        ));
+        assert_eq!(probes, [5, 9]);
+    }
+
+    #[test]
+    fn absent_binary_locations_keep_the_insertion_boundary() {
+        let rows = [1, 3, 5, 7];
+        for (key, expected) in [(0, Err(0)), (4, Err(2)), (7, Ok(3)), (8, Err(4))] {
+            assert_eq!(
+                try_binary_location_by(&rows, |row| Ok(row.cmp(&key))).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn fallible_partition_preserves_boundary_and_first_failed_probe() {
+        let rows = [1, 3, 3, 8];
+        for (limit, boundary) in [(1, 0), (3, 1), (4, 3), (9, 4)] {
+            assert_eq!(
+                try_partition_point(&rows, |&row| Ok(row < limit)).unwrap(),
+                boundary
+            );
+        }
+        assert_eq!(
+            try_partition_point::<i32>(&[], |_| unreachable!()).unwrap(),
+            0
+        );
+
+        let mut probes = Vec::new();
+        let error = try_partition_point(&[1, 2, 3, 4, 5], |&row| {
+            probes.push(row);
+            if row == 4 {
+                Err(ResourceError::SizeOverflow.into())
+            } else {
+                Ok(row < 5)
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::Resource(ResourceError::SizeOverflow)
+        ));
+        assert_eq!(probes, [3, 5, 4]);
     }
 }

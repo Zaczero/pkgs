@@ -5,7 +5,7 @@ import pytest
 from gometry._types import CapStyle, JoinStyle
 
 shapely = pytest.importorskip(
-    'shapely', reason='shapely==2.1.2 oracle wheel is unavailable for this interpreter'
+    'shapely', reason='Shapely oracle wheel is unavailable for this interpreter'
 )
 
 
@@ -128,7 +128,8 @@ def test_buffer_matches_geos_oracle(
             distance,
             cap_style=cap_style,
             join_style=join_style,
-            quadrant_segments=quadrant_segments,
+            tolerance=abs(distance)
+            * (1.0 - math.cos(math.pi / (4.0 * quadrant_segments))),
         )
         geos_join_style = 'mi' + 'tre' if join_style == 'miter' else join_style
         geos_kwargs = {
@@ -170,6 +171,27 @@ def _sided_sine_line(length: int) -> list[tuple[float, float]]:
         )
         for i in range(length)
     ]
+
+
+def _assert_round_footprint(actual, source, distance: float, tolerance: float, **style):
+    """Compare filled support within the independent reference's chord error."""
+    quadrants = 128
+    expected = shapely.buffer(source, distance, quad_segs=quadrants, **style)
+    assert not expected.is_empty and actual.is_valid
+    # GEOS rounds each turn's chord count to the nearest nominal count.
+    # A retained chord therefore spans no more than two nominal steps.
+    reference_sagitta = 2 * abs(distance) * math.sin(math.pi / (4 * quadrants)) ** 2
+    limit = tolerance + reference_sagitta
+    inner = shapely.buffer(expected, -limit, quad_segs=quadrants)
+    outer = shapely.buffer(
+        expected, limit / math.cos(math.pi / (2 * quadrants)), quad_segs=quadrants
+    )
+    assert actual.covers(inner), (
+        'missing rounded footprint inside the positional target'
+    )
+    assert outer.covers(actual), (
+        'rounded footprint extends outside the positional target'
+    )
 
 
 def _sided_buffer_fixtures():
@@ -252,7 +274,8 @@ def _exact_sided_ring_reference(
     offset = line.offset_curve(
         signed_distance,
         join_style=join_style,
-        quadrant_segments=8,
+        tolerance=abs(signed_distance) * (1.0 - math.cos(math.pi / (4.0 * 8))),
+        mode='raw',
         miter_limit=5.0,
     )
     assert offset.geometry_type == 'LineString'
@@ -288,15 +311,30 @@ def test_sided_buffer_matches_shapely(
     gometry_input = gm.from_wkt(wkt)
     shapely_input = shapely.from_wkt(wkt)
 
+    distance = 2.0
+    tolerance = distance * (1.0 - math.cos(math.pi / 32.0))
     gometry_result = gometry_input.buffer(
-        2.0,
+        distance,
         side=side,
         join_style=join_style,
-        quadrant_segments=8,
+        tolerance=tolerance,
         miter_limit=5.0,
     )
     geos_join_style = 'mitre' if join_style == 'miter' else join_style
-    geos_distance = 2.0 if side == 'left' else -2.0
+    geos_distance = distance if side == 'left' else -distance
+    gometry_geos = shapely.from_wkt(gometry_result.to_wkt())
+    assert gometry_result.is_valid and shapely.is_valid(gometry_geos)
+    if join_style == 'round' and name in ('zigzag', 'closed-ring'):
+        _assert_round_footprint(
+            gometry_geos,
+            shapely_input,
+            geos_distance,
+            tolerance,
+            single_sided=True,
+            cap_style='flat',
+            join_style='round',
+        )
+        return
     geos_result = shapely.buffer(
         shapely_input,
         geos_distance,
@@ -306,14 +344,12 @@ def test_sided_buffer_matches_shapely(
         mitre_limit=5.0,
         quad_segs=8,
     )
-    gometry_geos = shapely.from_wkt(gometry_result.to_wkt())
     relative_area = abs(gometry_result.area - geos_result.area) / geos_result.area
     hausdorff = shapely.hausdorff_distance(
         gometry_geos,
         geos_result,
         densify=0.25,
     )
-    assert gometry_result.is_valid and shapely.is_valid(gometry_geos)
     if relative_area <= 2e-4 and hausdorff <= 0.03:
         return
     reason = _GEOS_SIDED_BUFFER_EXCEPTIONS.get(name)
@@ -362,13 +398,21 @@ def test_sided_buffer_honors_round_resolution_and_miter_limit(
     round_line = gm.LineString(round_coords)
     round_reference = LineString(round_coords)
     signed_distance = 2.0 if side == 'left' else -2.0
+    radius = abs(signed_distance)
+    arc_angle = math.pi / 2.0
+    straight_strip_area = 8.0
+    ideal_area = straight_strip_area + arc_angle * radius**2 / 2.0
+    roundoff = 32.0 * math.ulp(ideal_area)
+    coordinate_roundoff = 32.0 * math.ulp(4.0)
     round_results = []
     for quadrant_segments in (1, 8):
+        geos_target = radius * (1.0 - math.cos(math.pi / (4.0 * quadrant_segments)))
+        gometry_target = geos_target
         result = round_line.buffer(
             2.0,
             side=side,
             join_style='round',
-            quadrant_segments=quadrant_segments,
+            tolerance=gometry_target,
         )
         geos = shapely.buffer(
             round_reference,
@@ -379,8 +423,19 @@ def test_sided_buffer_honors_round_resolution_and_miter_limit(
             quad_segs=quadrant_segments,
         )
         output = shapely.from_wkt(result.to_wkt())
-        assert abs(result.area - geos.area) / geos.area <= 2e-4
-        assert shapely.hausdorff_distance(output, geos, densify=0.25) <= 0.03
+        assert result.is_valid
+        # These two length-2 strips meet one quarter-circle. Each output's
+        # deficit from its ideal area is bounded by its own annular sector;
+        # equal requested quality does not require identical subdivisions.
+        gometry_loss = arc_angle * (radius**2 - (radius - gometry_target) ** 2) / 2.0
+        geos_loss = arc_angle * (radius**2 - (radius - geos_target) ** 2) / 2.0
+        assert ideal_area - gometry_loss - roundoff <= result.area
+        assert result.area <= ideal_area + roundoff
+        assert abs(result.area - geos.area) <= gometry_loss + geos_loss + roundoff
+        assert (
+            shapely.hausdorff_distance(output, geos, densify=0.25)
+            <= gometry_target + geos_target + coordinate_roundoff
+        )
         round_results.append(output)
     assert round_results[0].symmetric_difference(round_results[1]).area > 1e-4
 
@@ -433,7 +488,7 @@ def test_sided_buffer_array_matches_scalar(side: str, join_style: str) -> None:
         2.0,
         side=side,
         join_style=join_style,
-        quadrant_segments=4,
+        tolerance=2.0 * (1.0 - math.cos(math.pi / (4.0 * 4))),
         miter_limit=5.0,
     )
     for index, line in enumerate(lines):
@@ -441,7 +496,7 @@ def test_sided_buffer_array_matches_scalar(side: str, join_style: str) -> None:
             2.0,
             side=side,
             join_style=join_style,
-            quadrant_segments=4,
+            tolerance=2.0 * (1.0 - math.cos(math.pi / (4.0 * 4))),
             miter_limit=5.0,
         )
         assert gm.equals(result[index], expected)
@@ -481,7 +536,10 @@ def test_buffer_high_resolution_no_panic_on_extreme_coordinates() -> None:
     ):
         geometry = gm.from_wkt(wkt)
         for quadrant_segments in (8, 64):
-            result = geometry.buffer(1.0, quadrant_segments=quadrant_segments)
+            result = geometry.buffer(
+                1.0,
+                tolerance=1.0 * (1.0 - math.cos(math.pi / (4.0 * quadrant_segments))),
+            )
             assert result is not None
 
 
@@ -490,7 +548,6 @@ def test_buffer_high_resolution_no_panic_on_extreme_coordinates() -> None:
 # construction error is therefore the only expected locus residual.
 BUFFER_LOCUS_TOLERANCE = 1e-9
 BUFFER_GENERATED_VERTEX_TOLERANCE = BUFFER_LOCUS_TOLERANCE
-BUFFER_AREA_RELATIVE_TOLERANCE = 1e-4
 
 
 def _exterior_vertices(geometry: gm.Geometry) -> list[tuple[float, float]]:
@@ -553,7 +610,9 @@ def test_round_buffer_boundary_vertices_follow_the_source_locus(
     """Round buffer vertices stay at the requested distance from the source."""
     geometry = gm.from_wkt(wkt)
     source = shapely.from_wkt(wkt)
-    result = geometry.buffer(distance, quadrant_segments=8)
+    radius = abs(distance)
+    tolerance = 2.0 * radius * math.sin(math.pi / 64.0) ** 2
+    result = geometry.buffer(distance, tolerance=tolerance)
     vertices = _exterior_vertices(result)
     assert vertices, f'{name} produced no exterior vertices'
     locus = source if source.geom_type == 'LineString' else source.boundary
@@ -568,17 +627,22 @@ def test_round_buffer_boundary_vertices_follow_the_source_locus(
         f'{name}: a boundary vertex left the distance locus'
     )
 
-    reference = shapely.buffer(
-        source,
-        distance,
-        quad_segs=8,
-        cap_style='round',
-        join_style='round',
-    )
-    assert result.area == pytest.approx(
-        reference.area,
-        rel=BUFFER_AREA_RELATIVE_TOLERANCE,
-    )
+    # Compare whole support, including holes, with offsets on either side of
+    # the positional target. Reserve chord error for the reference as well:
+    # its round joins can span up to two nominal angular steps per chord.
+    quadrants = 128
+    chord_cos = math.cos(math.pi / (2.0 * quadrants))
+    lower = distance - tolerance
+    upper = distance + tolerance
+    if distance > 0.0:
+        upper /= chord_cos
+    else:
+        lower /= chord_cos
+    actual = shapely.from_wkt(result.to_wkt())
+    inner, outer = shapely.buffer(source, [lower, upper], quad_segs=quadrants)
+    assert actual.is_valid
+    assert actual.covers(inner), f'{name}: missing support inside the positional target'
+    assert outer.covers(actual), f'{name}: support outside the positional target'
 
 
 @pytest.mark.parametrize(
@@ -630,7 +694,7 @@ def test_retraced_buffers_match_geos_for_each_cap_and_join_style(
     join_style: JoinStyle,
 ) -> None:
     distance = 0.25
-    quadrant_segments = 8
+    tolerance = distance * (1.0 - math.cos(math.pi / 32.0))
     actual = shapely.from_wkt(
         gm
         .from_wkt(wkt)
@@ -638,64 +702,69 @@ def test_retraced_buffers_match_geos_for_each_cap_and_join_style(
             distance,
             cap_style=cap_style,
             join_style=join_style,
-            quadrant_segments=quadrant_segments,
+            tolerance=tolerance,
         )
         .to_wkt()
     )
+    source = shapely.from_wkt(wkt)
     geos_join_style = 'mitre' if join_style == 'miter' else join_style
-    expected = shapely.buffer(
-        shapely.from_wkt(wkt),
-        distance,
-        quad_segs=quadrant_segments,
-        cap_style=cap_style,
-        join_style=geos_join_style,
-    )
-
     assert shapely.is_valid(actual), name
-    assert actual.area == pytest.approx(expected.area, rel=1e-7, abs=1e-9), name
-    assert shapely.symmetric_difference(actual, expected).area <= 1e-8, name
+    if 'round' in (cap_style, join_style):
+        _assert_round_footprint(
+            actual,
+            source,
+            distance,
+            tolerance,
+            cap_style=cap_style,
+            join_style=geos_join_style,
+        )
+    else:
+        expected = shapely.buffer(
+            source,
+            distance,
+            cap_style=cap_style,
+            join_style=geos_join_style,
+        )
+        assert actual.area == pytest.approx(expected.area, rel=1e-7, abs=1e-9), name
+        assert shapely.symmetric_difference(actual, expected).area <= 1e-8, name
 
 
 @pytest.mark.parametrize('cap_style', ['round', 'flat', 'square'])
 @pytest.mark.parametrize('join_style', ['round', 'bevel', 'miter'])
-def test_collection_retrace_matches_componentwise_geos(
+def test_collection_retrace_retains_both_member_buffers(
     cap_style: CapStyle,
     join_style: JoinStyle,
 ) -> None:
     distance = 0.25
-    quadrant_segments = 8
-    line_wkt = 'LINESTRING (0 0, 0 1, 0 0, 1 0)'
-    point_wkt = 'POINT (3 3)'
-    collection = gm.from_wkt(f'GEOMETRYCOLLECTION ({line_wkt}, {point_wkt})')
+    tolerance = 2.0 * distance * math.sin(math.pi / 64.0) ** 2
+    line = gm.from_wkt('LINESTRING (0 0, 0 1, 0 0, 1 0)')
+    point = gm.Point(3.0, 3.0)
+    collection = gm.GeometryCollection([line, point])
     actual = shapely.from_wkt(
         collection.buffer(
             distance,
             cap_style=cap_style,
             join_style=join_style,
-            quadrant_segments=quadrant_segments,
+            tolerance=tolerance,
         ).to_wkt()
     )
 
-    geos_join_style = 'mitre' if join_style == 'miter' else join_style
-    line_buffer = shapely.buffer(
-        shapely.from_wkt(line_wkt),
-        distance,
-        quad_segs=quadrant_segments,
-        cap_style=cap_style,
-        join_style=geos_join_style,
+    line_buffer = shapely.from_wkt(
+        line.buffer(
+            distance, cap_style=cap_style, join_style=join_style, tolerance=tolerance
+        ).to_wkt()
     )
-    # cap_style describes line ends in Gometry; point members remain round.
-    point_buffer = shapely.buffer(
-        shapely.from_wkt(point_wkt),
-        distance,
-        quad_segs=quadrant_segments,
-        cap_style='round',
-    )
-    expected = shapely.union_all([line_buffer, point_buffer])
-
-    assert shapely.is_valid(actual)
-    assert actual.area == pytest.approx(expected.area, rel=1e-7, abs=1e-9)
-    assert shapely.symmetric_difference(actual, expected).area <= 1e-8
+    center = shapely.Point(3.0, 3.0)
+    assert actual.is_valid
+    members = list(shapely.get_parts(actual))
+    assert len(members) == 2
+    (disk,) = [member for member in members if member.contains(center)]
+    (strip,) = [member for member in members if not member.contains(center)]
+    assert strip.equals(line_buffer)
+    assert disk.boundary.distance(center) >= distance - tolerance
+    assert max(
+        math.hypot(x - center.x, y - center.y) for x, y in disk.exterior.coords
+    ) == pytest.approx(distance, rel=0.0, abs=1e-12)
 
 
 @pytest.mark.parametrize('cap_style', ['round', 'flat', 'square'])
@@ -705,30 +774,34 @@ def test_closed_collinear_retrace_uses_joins_without_end_caps(
     join_style: JoinStyle,
 ) -> None:
     distance = 0.25
-    quadrant_segments = 8
+    tolerance = 2.0 * distance * math.sin(math.pi / 64.0) ** 2
     closed = gm.from_wkt('LINESTRING (0 0, 0 1, 0 0)')
     actual = shapely.from_wkt(
         closed.buffer(
             distance,
             cap_style=cap_style,
             join_style=join_style,
-            quadrant_segments=quadrant_segments,
+            tolerance=tolerance,
         ).to_wkt()
     )
 
-    # GEOS treats this repeated closure as a cap; the line-end contract makes
-    # its two 180-degree joins the only style-bearing points instead.
-    join_cap = 'round' if join_style == 'round' else 'flat'
-    expected = shapely.buffer(
-        shapely.from_wkt('LINESTRING (0 0, 0 1)'),
-        distance,
-        quad_segs=quadrant_segments,
-        cap_style=join_cap,
-        join_style='round',
-    )
+    # A closed retrace has two reversals and no line ends. The bevel and
+    # clipped miter contribute no support beyond the straight strip.
+    strip = shapely.box(-distance, 0.0, distance, 1.0)
+    assert actual.is_valid
+    if join_style != 'round':
+        assert actual.equals(strip)
+        return
 
-    assert actual.area == pytest.approx(expected.area, rel=1e-7, abs=1e-9)
-    assert shapely.symmetric_difference(actual, expected).area <= 1e-8
+    assert actual.covers(strip)
+    inner_radius = distance - tolerance
+    for center in (shapely.Point(0.0, 0.0), shapely.Point(0.0, 1.0)):
+        assert actual.contains(center)
+        assert actual.boundary.distance(center) >= inner_radius
+    carrier = shapely.LineString([(0.0, 0.0), (0.0, 1.0)])
+    assert max(
+        carrier.distance(shapely.Point(x, y)) for x, y in actual.exterior.coords
+    ) == pytest.approx(distance, rel=0.0, abs=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -741,26 +814,24 @@ def test_closed_collinear_retrace_uses_joins_without_end_caps(
 @pytest.mark.parametrize('cap_style', ['round', 'flat', 'square'])
 def test_point_buffers_ignore_cap_style(wkt: str, cap_style: CapStyle) -> None:
     distance = 0.25
-    quadrant_segments = 8
-    actual = shapely.from_wkt(
-        gm
-        .from_wkt(wkt)
-        .buffer(
-            distance,
-            cap_style=cap_style,
-            quadrant_segments=quadrant_segments,
-        )
-        .to_wkt()
-    )
-    expected = shapely.buffer(
-        shapely.from_wkt(wkt),
-        distance,
-        quad_segs=quadrant_segments,
-        cap_style='round',
-    )
+    tolerance = 2.0 * distance * math.sin(math.pi / 64.0) ** 2
+    source = gm.from_wkt(wkt)
+    actual = source.buffer(distance, cap_style=cap_style, tolerance=tolerance)
+    round_cap = source.buffer(distance, cap_style='round', tolerance=tolerance)
+    assert actual.is_valid
+    assert gm.equals(actual, round_cap)
 
-    assert actual.area == pytest.approx(expected.area, rel=1e-7, abs=1e-9)
-    assert shapely.symmetric_difference(actual, expected).area <= 1e-8
+    # These fixtures have disjoint disks. Compare the boundary's nearest and
+    # farthest radii against each authored center, including chord interiors.
+    centers = list(shapely.get_parts(shapely.from_wkt(wkt)))
+    disks = list(shapely.get_parts(shapely.from_wkt(actual.to_wkt())))
+    assert len(disks) == len(centers)
+    for center in centers:
+        (disk,) = [part for part in disks if part.contains(center)]
+        assert disk.boundary.distance(center) >= distance - tolerance
+        assert max(
+            math.hypot(x - center.x, y - center.y) for x, y in disk.exterior.coords
+        ) == pytest.approx(distance, rel=0.0, abs=1e-12)
 
 
 @pytest.mark.parametrize('miter_limit', [1.0, 5.0, 10.0])
@@ -778,7 +849,8 @@ def test_reversal_miter_clips_to_the_offset_chord(
             cap_style='flat',
             join_style='miter',
             miter_limit=miter_limit,
-            quadrant_segments=quadrant_segments,
+            tolerance=abs(distance)
+            * (1.0 - math.cos(math.pi / (4.0 * quadrant_segments))),
         )
         .to_wkt()
     )
@@ -814,7 +886,7 @@ def test_interior_reversal_witness_follows_join_style(
         0.25,
         cap_style=cap_style,
         join_style=join_style,
-        quadrant_segments=8,
+        tolerance=0.25 * (1.0 - math.cos(math.pi / (4.0 * 8))),
     )
 
     assert gm.covers(result, gm.Point(0, 1.125)) is expected
@@ -823,7 +895,9 @@ def test_interior_reversal_witness_follows_join_style(
 def test_round_join_at_open_reversal_lies_on_the_distance_locus() -> None:
     wkt = 'LINESTRING (0 0, 0 1, 0 0, 1 0)'
     source = shapely.from_wkt(wkt)
-    result = gm.from_wkt(wkt).buffer(0.25, quadrant_segments=8)
+    result = gm.from_wkt(wkt).buffer(
+        0.25, tolerance=0.25 * (1.0 - math.cos(math.pi / (4.0 * 8)))
+    )
     boundary = shapely.from_wkt(result.to_wkt())
     vertices = _exterior_vertices(result)
 

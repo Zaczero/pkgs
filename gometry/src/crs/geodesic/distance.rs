@@ -2,11 +2,44 @@ use geographiclib_rs::Geodesic;
 
 use crate::crs::RuntimeState;
 use crate::crs::geodesic::{
-    EllipsoidMetric, GeodesicCalculation, Result, finite, with_ellipsoid_metric_at,
-    with_geodesic_at,
+    EllipsoidMetric, GeodesicCalculation, Result, finite, with_geodesic_at,
 };
 use crate::geographic::GeographicFrame;
 use crate::geometry::{Coordinates, GeodesicMetric as _, Point, Shape};
+
+/// Measure admitted points on the selected geodesic's measuring surface.
+fn admitted_point_distance(
+    metric: &EllipsoidMetric<'_>,
+    radius: Option<crate::crs::SphereRadius>,
+    frame: GeographicFrame,
+    left: Point,
+    right: Point,
+) -> Result<f64> {
+    if let Some(radius) = radius {
+        return crate::geometry::round_nonnegative_distance(
+            crate::crs::spherical_point_distance_wide(frame, radius, left, right)?,
+        );
+    }
+    finite(
+        metric.segment_length(left, right),
+        GeodesicCalculation::Distance,
+    )
+}
+
+// Zero selects coordinate identity rather than a rounded distance.
+fn admitted_point_dwithin(
+    metric: &EllipsoidMetric<'_>,
+    radius: Option<crate::crs::SphereRadius>,
+    frame: GeographicFrame,
+    left: Point,
+    right: Point,
+    distance: f64,
+) -> Result<bool> {
+    if distance == 0.0 {
+        return Ok(frame.quotient_vertex(left.x, left.y) == frame.quotient_vertex(right.x, right.y));
+    }
+    Ok(admitted_point_distance(metric, radius, frame, left, right)? <= distance)
+}
 
 /// Element-wise geodesic distances between packed lon/lat columns (array ×
 /// array point pairs). Domain validation runs over both columns; the caller
@@ -26,17 +59,59 @@ pub(crate) fn geodesic_point_pair_distances(
         .min(left_ys.len())
         .min(right_xs.len())
         .min(right_ys.len());
-    let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, 0, frame);
+    if output_len != 0 {
+        super::metric_model::ensure_measuring_geodesic(geodesic)?;
+    }
+    let radius = crate::crs::SphereRadius::from_geodesic(geodesic);
     let mut values = Vec::with_capacity(output_len);
-    for ((&lx, &ly), (&rx, &ry)) in std::iter::zip(
-        std::iter::zip(left_xs, left_ys),
-        std::iter::zip(right_xs, right_ys),
-    ) {
-        let value = finite(
-            metric.segment_length(Point::new_raw_xy(lx, ly), Point::new_raw_xy(rx, ry)),
-            GeodesicCalculation::Distance,
-        )?;
-        values.push(value);
+    if let Some(radius) = radius {
+        let angles = super::edge_distance::SphericalPointAngles::new(frame);
+        let r = radius.get();
+        for ((&lx, &ly), (&rx, &ry)) in std::iter::zip(
+            std::iter::zip(left_xs, left_ys),
+            std::iter::zip(right_xs, right_ys),
+        ) {
+            if let Some((angle, scale)) = angles.measure([lx, rx], [ly, ry])
+                && scale.to_bits() == 1.0_f64.to_bits()
+            {
+                let d = angle * r;
+                if d.is_normal() || angle == 0.0 {
+                    values.push(d);
+                    continue;
+                }
+            }
+            values.push(crate::geometry::round_nonnegative_distance(
+                crate::crs::spherical_point_distance_wide(
+                    frame,
+                    radius,
+                    Point::new_raw_xy(lx, ly),
+                    Point::new_raw_xy(rx, ry),
+                )?,
+            )?);
+        }
+    } else if frame == GeographicFrame::crs84() {
+        for ((&lx, &ly), (&rx, &ry)) in std::iter::zip(
+            std::iter::zip(left_xs, left_ys),
+            std::iter::zip(right_xs, right_ys),
+        ) {
+            let value = finite(
+                super::ellipsoid_metric::inverse_distance(geodesic, lx, ly, rx, ry),
+                GeodesicCalculation::Distance,
+            )?;
+            values.push(value);
+        }
+    } else {
+        let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, 0, frame);
+        for ((&lx, &ly), (&rx, &ry)) in std::iter::zip(
+            std::iter::zip(left_xs, left_ys),
+            std::iter::zip(right_xs, right_ys),
+        ) {
+            let value = finite(
+                metric.segment_length(Point::new_raw_xy(lx, ly), Point::new_raw_xy(rx, ry)),
+                GeodesicCalculation::Distance,
+            )?;
+            values.push(value);
+        }
     }
     Ok(values)
 }
@@ -52,10 +127,14 @@ pub(crate) fn geodesic_point_pair_distance(
 ) -> Result<f64> {
     crate::crs::ensure_geographic_lonlat_in_frame(frame, left.x, left.y)?;
     crate::crs::ensure_geographic_lonlat_in_frame(frame, right.x, right.y)?;
+    super::metric_model::ensure_measuring_geodesic(geodesic)?;
     let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, runtime_generation, frame);
-    finite(
-        metric.segment_length(left, right),
-        GeodesicCalculation::Distance,
+    admitted_point_distance(
+        &metric,
+        crate::crs::SphereRadius::from_geodesic(geodesic),
+        frame,
+        left,
+        right,
     )
 }
 
@@ -78,18 +157,24 @@ pub(crate) fn geodesic_point_pair_dwithin(
         .min(left_ys.len())
         .min(right_xs.len())
         .min(right_ys.len());
+    if output_len != 0 {
+        super::metric_model::ensure_measuring_geodesic(geodesic)?;
+    }
     if distance.is_infinite() && distance.is_sign_positive() {
         return Ok(vec![true; output_len]);
     }
     let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, 0, frame);
+    let radius = crate::crs::SphereRadius::from_geodesic(geodesic);
     let mut values = Vec::with_capacity(output_len);
     for ((&lx, &ly), (&rx, &ry)) in std::iter::zip(
         std::iter::zip(left_xs, left_ys),
         std::iter::zip(right_xs, right_ys),
     ) {
-        values.push(
-            metric.segment_length(Point::new_raw_xy(lx, ly), Point::new_raw_xy(rx, ry)) <= distance,
-        );
+        let left = Point::new_raw_xy(lx, ly);
+        let right = Point::new_raw_xy(rx, ry);
+        values.push(admitted_point_dwithin(
+            &metric, radius, frame, left, right, distance,
+        )?);
     }
     Ok(values)
 }
@@ -106,11 +191,56 @@ pub(crate) fn geodesic_point_pair_dwithin_one(
 ) -> Result<bool> {
     crate::crs::ensure_geographic_lonlat_in_frame(frame, left.x, left.y)?;
     crate::crs::ensure_geographic_lonlat_in_frame(frame, right.x, right.y)?;
+    super::metric_model::ensure_measuring_geodesic(geodesic)?;
     let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, runtime_generation, frame);
     if distance.is_infinite() && distance.is_sign_positive() {
         return Ok(true);
     }
-    Ok(metric.segment_length(left, right) <= distance)
+    admitted_point_dwithin(
+        &metric,
+        crate::crs::SphereRadius::from_geodesic(geodesic),
+        frame,
+        left,
+        right,
+        distance,
+    )
+}
+
+/// Admit and classify point columns against one geographic target.
+pub(crate) fn geodesic_points_dwithin(
+    crs: &str,
+    xs: &[f64],
+    ys: &[f64],
+    target: Point,
+    distance: f64,
+    frame: GeographicFrame,
+    state: &RuntimeState,
+) -> Result<Vec<bool>> {
+    crate::crs::ensure_geographic_lonlat_in_frame(frame, target.x, target.y)?;
+    crate::crs::ensure_geographic_columns_in_frame(frame, xs, ys)?;
+    let output_len = xs.len().min(ys.len());
+    with_geodesic_at(crs, state, |geodesic| {
+        if output_len != 0 {
+            super::metric_model::ensure_measuring_geodesic(geodesic)?;
+        }
+        if distance.is_infinite() && distance.is_sign_positive() {
+            return Ok(vec![true; output_len]);
+        }
+        let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, state.generation, frame);
+        let radius = crate::crs::SphereRadius::from_geodesic(geodesic);
+        let mut values = Vec::with_capacity(output_len);
+        for (&x, &y) in std::iter::zip(xs, ys) {
+            values.push(admitted_point_dwithin(
+                &metric,
+                radius,
+                frame,
+                Point::new_raw_xy(x, y),
+                target,
+                distance,
+            )?);
+        }
+        Ok(values)
+    })
 }
 
 pub(crate) fn geodesic_point_distances(
@@ -125,85 +255,114 @@ pub(crate) fn geodesic_point_distances(
     crate::crs::ensure_geographic_columns_in_frame(frame, xs, ys)?;
     let output_len = xs.len().min(ys.len());
     with_geodesic_at(crs, state, |geodesic| {
-        let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, state.generation, frame);
+        if output_len != 0 {
+            super::metric_model::ensure_measuring_geodesic(geodesic)?;
+        }
+        let radius = crate::crs::SphereRadius::from_geodesic(geodesic);
         let mut values = Vec::with_capacity(output_len);
-        for (&x, &y) in std::iter::zip(xs, ys) {
-            let value = finite(
-                metric.segment_length(Point::new_raw_xy(x, y), target),
-                GeodesicCalculation::Distance,
-            )?;
-            values.push(value);
+        if let Some(radius) = radius {
+            let angles = super::edge_distance::SphericalPointAngles::new(frame);
+            let r = radius.get();
+            for (&x, &y) in std::iter::zip(xs, ys) {
+                if let Some((angle, scale)) = angles.measure([x, target.x], [y, target.y])
+                    && scale.to_bits() == 1.0_f64.to_bits()
+                {
+                    let d = angle * r;
+                    if d.is_normal() || angle == 0.0 {
+                        values.push(d);
+                        continue;
+                    }
+                }
+                values.push(crate::geometry::round_nonnegative_distance(
+                    crate::crs::spherical_point_distance_wide(
+                        frame,
+                        radius,
+                        Point::new_raw_xy(x, y),
+                        target,
+                    )?,
+                )?);
+            }
+        } else if frame == GeographicFrame::crs84() {
+            for (&x, &y) in std::iter::zip(xs, ys) {
+                let value = finite(
+                    super::ellipsoid_metric::inverse_distance(geodesic, x, y, target.x, target.y),
+                    GeodesicCalculation::Distance,
+                )?;
+                values.push(value);
+            }
+        } else {
+            let metric = EllipsoidMetric::for_geodesic_at_frame(geodesic, state.generation, frame);
+            for (&x, &y) in std::iter::zip(xs, ys) {
+                let value = finite(
+                    metric.segment_length(Point::new_raw_xy(x, y), target),
+                    GeodesicCalculation::Distance,
+                )?;
+                values.push(value);
+            }
         }
         Ok(values)
     })
 }
 
-/// Geographic Hausdorff distance (meters) between chart-edge supports.
-pub(crate) fn geodesic_hausdorff_at(
-    crs: &str,
-    a: &Shape,
-    b: &Shape,
-    state: &RuntimeState,
-) -> Result<f64> {
-    with_ellipsoid_metric_at(crs, &[a, b], state, |metric| {
-        finite(
-            a.chart_hausdorff_distance(b, metric)?,
-            GeodesicCalculation::HausdorffDistance,
-        )
-    })
-}
-
-/// Discrete geodesic Fréchet distance (meters) on `crs`'s ellipsoid.
+/// Discrete Fréchet distance on an admitted selected measuring surface.
 ///
-/// The geodesic sibling of `Shape::frechet_distance`. The coupling DP mirrors
-/// the planar discrete-Fréchet kernel exactly but couples on true Karney
-/// distances, with band pruning around a greedy coupling upper bound.
-pub(crate) fn geodesic_frechet_at_with_scratch(
-    crs: &str,
+/// The source shapes own their curve model and densification. Point-pair
+/// distances in the coupling use the selected surface, with sphere scaling
+/// retained wide until each distance is rounded.
+pub(crate) fn selected_geodesic_frechet_with_scratch(
+    metric: &crate::crs::GeodesicMetric,
     a: &Shape,
     b: &Shape,
-    state: &RuntimeState,
     scratch: &mut crate::geometry::FrechetDpScratch,
 ) -> Result<f64> {
-    // Public metric dispatch handles empty shapes before selecting this arm,
-    // so the geodesic and planar public lanes share the infinity sentinel.
-    // Direct callers here still pass through `single_linework`'s checks.
+    crate::crs::ensure_geographic_domain_in_frame(metric.frame, a)?;
+    crate::crs::ensure_geographic_domain_in_frame(metric.frame, b)?;
     let left = a.single_linework()?;
     let right = b.single_linework()?;
-    with_ellipsoid_metric_at(crs, &[a, b], state, |metric| {
-        let distance = if left.coord_count() <= right.coord_count() {
-            geodesic_frechet_dp_with_scratch(metric, left, right, scratch)
-        } else {
-            geodesic_frechet_dp_with_scratch(metric, right, left, scratch)
-        };
-        finite(distance, GeodesicCalculation::FrechetDistance)
-    })
+    metric.ensure_measuring_surface()?;
+    if crate::geometry::same_xy_coordinates(left, right) {
+        return Ok(0.0);
+    }
+    let adapter = EllipsoidMetric::for_geodesic_at_frame(
+        &metric.geodesic,
+        metric.state.generation,
+        metric.frame,
+    );
+    let radius = metric.spherical_radius();
+    let allowance = adapter
+        .geodesic_numerical_policy()
+        .evaluation_allowance(2.0);
+    let distance = |a, b| admitted_point_distance(&adapter, radius, metric.frame, a, b);
+    if left.coord_count() <= right.coord_count() {
+        frechet_dp_with_distance(left, right, scratch, allowance, distance)
+    } else {
+        frechet_dp_with_distance(right, left, scratch, allowance, distance)
+    }
 }
 
-/// Greedy diagonal-walk upper bound on the discrete geodesic Fréchet
-/// bottleneck. `O(L + W)`, tight when the curves run close — exactly when the
-/// band pays off.
+/// Greedy diagonal-walk upper bound on the discrete Fréchet bottleneck.
+///
+/// The walk is linear in the two input sizes and tight when the curves are
+/// close, where bounding the DP band saves the most work.
 #[expect(
     clippy::arithmetic_side_effects,
     reason = "the DP calls this only for nonempty admitted rows and each index advances only while below its row length"
 )]
-pub(crate) fn geodesic_frechet_greedy_ub<S: Coordinates + ?Sized, L: Coordinates + ?Sized>(
-    metric: &EllipsoidMetric<'_>,
+fn frechet_greedy_with<S: Coordinates + ?Sized, L: Coordinates + ?Sized, E>(
     short: &S,
     long: &L,
-) -> f64 {
+    mut distance: impl FnMut(Point, Point) -> std::result::Result<f64, E>,
+) -> std::result::Result<f64, E> {
     let (width, length) = (short.coord_count(), long.coord_count());
-    let distance =
-        |i: usize, j: usize| metric.segment_length(long.nth_coord(i), short.nth_coord(j));
     let (mut i, mut j) = (0_usize, 0_usize);
-    let mut bottleneck = distance(0, 0);
+    let mut bottleneck = distance(long.nth_coord(0), short.nth_coord(0))?;
     while i + 1 < length || j + 1 < width {
         let (down, right) = (i + 1 < length, j + 1 < width);
         (i, j) = if down && right {
             let (diag, dn, dr) = (
-                distance(i + 1, j + 1),
-                distance(i + 1, j),
-                distance(i, j + 1),
+                distance(long.nth_coord(i + 1), short.nth_coord(j + 1))?,
+                distance(long.nth_coord(i + 1), short.nth_coord(j))?,
+                distance(long.nth_coord(i), short.nth_coord(j + 1))?,
             );
             if diag <= dn && diag <= dr {
                 (i + 1, j + 1)
@@ -217,15 +376,15 @@ pub(crate) fn geodesic_frechet_greedy_ub<S: Coordinates + ?Sized, L: Coordinates
         } else {
             (i, j + 1)
         };
-        bottleneck = bottleneck.max(distance(i, j));
+        bottleneck = bottleneck.max(distance(long.nth_coord(i), short.nth_coord(j))?);
     }
-    bottleneck
+    Ok(bottleneck)
 }
 
 /// The discrete-Fréchet coupling DP with `short` as the rolling-row dimension,
 /// over geodesic edge distances (no squaring — the geodesic metric is already
 /// the distance). Mirrors [`frechet_dp_columns`] in the geometry layer: band
-/// pruning around [`geodesic_frechet_greedy_ub`], within the backend's
+/// pruning around [`frechet_greedy_with`], within the backend's
 /// evaluation allowance of the full table.
 #[cfg(test)]
 pub(crate) fn geodesic_frechet_dp<S: Coordinates + ?Sized, L: Coordinates + ?Sized>(
@@ -237,6 +396,22 @@ pub(crate) fn geodesic_frechet_dp<S: Coordinates + ?Sized, L: Coordinates + ?Siz
     geodesic_frechet_dp_with_scratch(metric, short, long, &mut scratch)
 }
 
+#[cfg(test)]
+pub(crate) fn geodesic_frechet_dp_with_scratch<S: Coordinates + ?Sized, L: Coordinates + ?Sized>(
+    metric: &EllipsoidMetric<'_>,
+    short: &S,
+    long: &L,
+    scratch: &mut crate::geometry::FrechetDpScratch,
+) -> f64 {
+    let allowance = metric.geodesic_numerical_policy().evaluation_allowance(2.0);
+    match frechet_dp_with_distance(short, long, scratch, allowance, |a, b| {
+        Ok::<_, std::convert::Infallible>(metric.segment_length(a, b))
+    }) {
+        Ok(value) => value,
+        Err(never) => match never {},
+    }
+}
+
 #[expect(
     clippy::indexing_slicing,
     reason = "rolling rows are sized to width and each cell access is bounded by the live Fréchet predecessor band"
@@ -245,22 +420,21 @@ pub(crate) fn geodesic_frechet_dp<S: Coordinates + ?Sized, L: Coordinates + ?Siz
     clippy::arithmetic_side_effects,
     reason = "width is nonzero after the early return and recurrence indices remain within the admitted rows"
 )]
-pub(crate) fn geodesic_frechet_dp_with_scratch<S: Coordinates + ?Sized, L: Coordinates + ?Sized>(
-    metric: &EllipsoidMetric<'_>,
+fn frechet_dp_with_distance<S: Coordinates + ?Sized, L: Coordinates + ?Sized, E>(
     short: &S,
     long: &L,
     scratch: &mut crate::geometry::FrechetDpScratch,
-) -> f64 {
+    allowance: f64,
+    mut distance: impl FnMut(Point, Point) -> std::result::Result<f64, E>,
+) -> std::result::Result<f64, E> {
     const INF: f64 = f64::INFINITY;
     let width = short.coord_count();
     if width == 0 || long.coord_count() == 0 {
-        return INF;
+        return Ok(INF);
     }
-    let distance = |p: Point, q: Point| metric.segment_length(p, q);
     // Greedy and DP evaluate the same pairs independently. Transcendental
     // roundoff must not prune the coupling that supplied the upper bound.
-    let allowance = metric.geodesic_numerical_policy().evaluation_allowance(2.0);
-    let ub = (geodesic_frechet_greedy_ub(metric, short, long) + allowance).next_up();
+    let ub = (frechet_greedy_with(short, long, &mut distance)? + allowance).next_up();
     let (previous, current) = scratch.geodesic_buffers(width);
     previous[..width].fill(INF);
     current[..width].fill(INF);
@@ -269,7 +443,7 @@ pub(crate) fn geodesic_frechet_dp_with_scratch<S: Coordinates + ?Sized, L: Coord
     let mut running = 0.0_f64;
     let (mut prev_lo, mut prev_hi) = (0_usize, 0_usize);
     for (index, short_point) in short.iter_coords().enumerate() {
-        running = running.max(distance(first_long, short_point));
+        running = running.max(distance(first_long, short_point)?);
         if running <= ub {
             previous[index] = running;
             prev_hi = index;
@@ -295,7 +469,7 @@ pub(crate) fn geodesic_frechet_dp_with_scratch<S: Coordinates + ?Sized, L: Coord
             };
             let reach = prev_j.min(prev_j1).min(left);
             let value = if reach.is_finite() {
-                distance(long_point, short.nth_coord(index)).max(reach)
+                distance(long_point, short.nth_coord(index))?.max(reach)
             } else {
                 INF
             };
@@ -327,5 +501,5 @@ pub(crate) fn geodesic_frechet_dp_with_scratch<S: Coordinates + ?Sized, L: Coord
         width - 1,
         "the coupling reaches its final endpoint"
     );
-    previous[width - 1]
+    Ok(previous[width - 1])
 }

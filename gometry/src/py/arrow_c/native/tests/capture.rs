@@ -123,30 +123,18 @@ fn admit_releases_array_shell_per_batch_with_owned_schema() {
             release: Some(count_moved_array_release),
             private_data: ptr::null_mut(),
         };
-        let classification = NativeArrowClassification {
+        let layout = NativeArrowLayout {
             encoding: GeometryEncoding::Point,
             wkb_offset_width: WkbOffsetWidth::Int32,
-            crs: None,
-            epoch: None,
         };
         let n1 = unsafe {
-            native_arrow_batch_from_raw_array(
-                &raw mut first_array,
-                &admitted,
-                classification.clone(),
-                None,
-            )
+            native_arrow_batch_from_raw_array(&raw mut first_array, &admitted, layout, None)
         }
         .unwrap();
         assert!(first_array.release.is_none());
         drop(n1);
         let n2 = unsafe {
-            native_arrow_batch_from_raw_array(
-                &raw mut second_array,
-                &admitted,
-                classification,
-                None,
-            )
+            native_arrow_batch_from_raw_array(&raw mut second_array, &admitted, layout, None)
         }
         .unwrap();
         assert!(second_array.release.is_none());

@@ -1,7 +1,7 @@
 use super::output::{OutputColumns, materialize};
 use super::{
-    CoordSeq, ExpansionBudget, GENERATED_ITEM_LIMIT, GeometryErrorKind, NonZeroUsize, Result,
-    Segment, line_segments,
+    CoordSeq, ExpansionBudget, GENERATED_ITEM_LIMIT, GeometryErrorKind, Result, Segment,
+    line_segments,
 };
 
 pub(super) fn segmentize_steps(length: f64, max_segment_length: f64) -> usize {
@@ -24,7 +24,7 @@ pub(super) trait Route {
     type Solution: Copy;
 
     /// Returns a reusable solution and the same route length as `measure`.
-    fn solve(&self, segment: Segment, target: Target<'_>) -> Result<(f64, Self::Solution)>;
+    fn solve(&self, segment: Segment, target: Target) -> Result<(f64, Self::Solution)>;
 
     fn splittable(&self, _segment: Segment, length: f64) -> bool {
         length > 0.0
@@ -57,10 +57,9 @@ pub(super) trait Route {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Target<'a> {
+pub(super) enum Target {
     MaxLength(f64),
     Fraction(usize),
-    Pieces(&'a [NonZeroUsize]),
 }
 
 pub(super) struct Plan<S> {
@@ -74,38 +73,9 @@ pub(super) struct Plan<S> {
 pub(super) fn plan<R: Route>(
     route: &R,
     points: &CoordSeq,
-    target: Target<'_>,
+    target: Target,
     retry: usize,
 ) -> Result<Plan<R::Solution>> {
-    if let Target::Pieces(requested) = target {
-        let edge_count = points.len().saturating_sub(1);
-        if requested.len() != edge_count {
-            return Err(GeometryErrorKind::message(
-                "chart-edge piece counts do not match the coordinate sequence",
-            ));
-        }
-        let mut steps = Vec::with_capacity(edge_count);
-        let mut solutions = Vec::new();
-        let mut generated = 0_usize;
-        for (segment, &requested_pieces) in line_segments(points).zip(requested) {
-            let pieces = requested_pieces.get();
-            if pieces > 1 {
-                // Only failed source edges need a ChartEdge solution. Safe
-                // edges carry their certified count of one through the plan.
-                let (_, solution) = route.solve(segment, target)?;
-                solutions.push(solution);
-                generated = generated.saturating_add(pieces.wrapping_sub(1));
-            }
-            steps.push(pieces);
-        }
-        return Ok(Plan {
-            steps,
-            solutions,
-            generated,
-            source_exceeds_max_length: false,
-        });
-    }
-
     let mut steps = Vec::with_capacity(points.len().saturating_sub(1));
     let mut solutions = Vec::new();
     let mut generated = 0_usize;
@@ -118,7 +88,6 @@ pub(super) fn plan<R: Route>(
             Target::MaxLength(max_length) => route.pieces(segment, length, max_length)?,
             Target::Fraction(fraction_pieces) if splittable => fraction_pieces,
             Target::Fraction(_) => 1,
-            Target::Pieces(_) => unreachable!("piece-count targets were planned above"),
         };
         if retry > 0 && splittable {
             pieces = pieces
@@ -151,11 +120,11 @@ const MAX_REPRESENTABILITY_RETRIES: usize = 1;
 pub(super) fn subdivide<R: Route>(
     route: &mut R,
     points: &CoordSeq,
-    target: Target<'_>,
+    target: Target,
     budget: &mut ExpansionBudget,
 ) -> Result<CoordSeq> {
     match target {
-        Target::Fraction(_) | Target::Pieces(_) => {
+        Target::Fraction(_) => {
             let plan = plan(route, points, target, 0)?;
             budget.check_additional(plan.generated)?;
             let (output, generated) = materialize(route, points, &plan, budget)?;

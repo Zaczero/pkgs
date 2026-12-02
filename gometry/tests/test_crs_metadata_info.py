@@ -265,15 +265,15 @@ def _assert_crs_namespace_database_catalog_and_crs_info() -> None:
     assert geographic_cf['geographic_crs_name'] == 'WGS 84'
     assert cast('str', geographic_cf['crs_wkt']).startswith('GEOGCRS["WGS 84"')
     assert gm.CRS(geographic_cf).definition == geographic_cf['crs_wkt']
-    assert gm.Point(21.0, 52.0, crs=geographic_cf).crs == gm.CRS(
+    assert gm.Point(21.0, 52.0, space=gm.Space(crs=geographic_cf)).crs == gm.CRS(
         cast('str', geographic_cf['crs_wkt'])
     )
     geographic_cf_without_wkt = dict(geographic_cf)
     del geographic_cf_without_wkt['crs_wkt']
     assert gm.CRS(geographic_cf_without_wkt).to_authority() == ('OGC', 'CRS84')
-    assert gm.Point(21.0, 52.0, crs=geographic_cf_without_wkt).crs == gm.CRS(
-        'OGC:CRS84'
-    )
+    assert gm.Point(
+        21.0, 52.0, space=gm.Space(crs=geographic_cf_without_wkt)
+    ).crs == gm.CRS('OGC:CRS84')
     assert geographic['axes'] == [
         {
             'name': 'Geodetic latitude',
@@ -358,20 +358,28 @@ def _assert_crs_namespace_database_catalog_and_crs_info() -> None:
     assert gm.CRS(utm_cf_without_wkt).to_epsg() == 32634
     assert gm.CRS(utm_cf_without_wkt).definition.startswith('+proj=tmerc ')
     assert (
-        gm.Point(500000.0, 5750000.0, crs=utm_cf_without_wkt).crs.definition
+        gm.Point(
+            500000.0, 5750000.0, space=gm.Space(crs=utm_cf_without_wkt)
+        ).crs.definition
         == gm.CRS(utm_cf_without_wkt).definition
     )
     assert (
-        gm.Point(500000.0, 5750000.0).with_crs(utm_cf_without_wkt).crs.definition
+        gm
+        .Point(500000.0, 5750000.0)
+        .with_space(gm.Space(crs=utm_cf_without_wkt))
+        .crs.definition
         == gm.CRS(utm_cf_without_wkt).definition
     )
     assert gm.crs_transform(
         utm_cf_without_wkt, 4326, 500000.0, 5750000.0
     ) == pytest.approx(gm.crs_transform(32634, 4326, 500000.0, 5750000.0))
-    assert gm.Point(500000.0, 5750000.0, crs=utm_cf_without_wkt).to_crs(
-        4326
-    ).coords.to_nested() == pytest.approx(
-        gm.Point(500000.0, 5750000.0, crs=32634).to_crs(4326).coords.to_nested()
+    assert gm.Point(
+        500000.0, 5750000.0, space=gm.Space(crs=utm_cf_without_wkt)
+    ).to_space(gm.Space(crs=4326, model='planar')).coords.to_nested() == pytest.approx(
+        gm
+        .Point(500000.0, 5750000.0, space=gm.Space(crs=32634))
+        .to_space(gm.Space(crs=4326, model='planar'))
+        .coords.to_nested()
     )
     laea_cf = cast('dict[str, object]', gm.CRS(3035).to_cf())
     assert laea_cf['grid_mapping_name'] == 'lambert_azimuthal_equal_area'
@@ -628,13 +636,20 @@ def _assert_crs_namespace_input_objects_and_serialization() -> None:
     assert gm.CRS(CrsHolderObject()).definition == 'EPSG:4326'
     assert gm.CRS(SrsHolderObject()).definition == 'EPSG:4326'
     assert gm.CRS(NestedCrsHolderObject()).definition == 'EPSG:4326'
-    assert gm.Point(-1.0, 50.0, crs=('EPSG', '4326')).crs == gm.CRS('EPSG:4326')
-    assert gm.Point(-1.0, 50.0, crs=WktCrsObject()).crs == gm.CRS(wkt)
-    assert gm.Point(-1.0, 50.0, crs=cast('Any', CrsHolderObject())).crs == gm.CRS(
+    assert gm.Point(-1.0, 50.0, space=gm.Space(crs=('EPSG', '4326'))).crs == gm.CRS(
         'EPSG:4326'
     )
+    assert gm.Point(-1.0, 50.0, space=gm.Space(crs=WktCrsObject())).crs == gm.CRS(wkt)
+    assert gm.Point(
+        -1.0, 50.0, space=gm.Space(crs=cast('Any', CrsHolderObject()))
+    ).crs == gm.CRS('EPSG:4326')
     assert gm.crs_transform(WktCrsObject(), 3857, -1.0, 50.0) == pytest.approx(
-        tuple(gm.Point(-1.0, 50.0, crs=4326).to_crs(3857).coords.to_nested())
+        tuple(
+            gm
+            .Point(-1.0, 50.0, space=gm.Space(crs=4326))
+            .to_space(gm.Space(crs=3857, model='planar'))
+            .coords.to_nested()
+        )
     )
     with pytest.raises(ValueError, match='CRS authority tuple'):
         gm.CRS(('EPSG',))
@@ -687,11 +702,19 @@ def _assert_crs_namespace_input_objects_and_serialization() -> None:
     assert json.loads(gm.CRS(projjson).definition) == projjson
     assert gm.CRS(projjson).info['code'] == '4326'
     assert gm.CRS(projjson) != 4326
-    assert json.loads(gm.Point(-1.0, 50.0, crs=projjson).crs.definition) == projjson
+    assert (
+        json.loads(gm.Point(-1.0, 50.0, space=gm.Space(crs=projjson)).crs.definition)
+        == projjson
+    )
     assert json.loads(gm.CRS(projjson).to_projjson()) == projjson
     dict_transform = gm.crs_transform(projjson, 3857, -1.0, 50.0)
     assert dict_transform == pytest.approx(
-        tuple(gm.Point(-1.0, 50.0, crs=4326).to_crs(3857).coords.to_nested())
+        tuple(
+            gm
+            .Point(-1.0, 50.0, space=gm.Space(crs=4326))
+            .to_space(gm.Space(crs=3857, model='planar'))
+            .coords.to_nested()
+        )
     )
     pretty_projjson = gm.CRS(4326).to_projjson(pretty=True, indentation_width=4)
     assert pretty_projjson.startswith('{\n    "$schema"')
@@ -1130,7 +1153,7 @@ def test_crs_receiver_info_invalidates_on_configure_only() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = _copy_proj_db_with_4326_name(tmp, 'STALE_CONFIGURE_ONLY')
         crs = gm.CRS(4326)
-        geom_crs = gm.Point(1.0, 2.0, crs=4326).crs
+        geom_crs = gm.Point(1.0, 2.0, space=gm.Space(crs=4326)).crs
         assert crs.info['name'] == 'WGS 84'
         try:
             gm.crs_configure(search_paths=str(path))

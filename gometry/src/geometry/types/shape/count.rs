@@ -1,5 +1,6 @@
 use super::ownership::ShapeOwnerKind;
 use super::{CoordSeq, FastHashMap, PhantomData, Polygon, Shape, ShapeOwnerKey};
+use crate::geometry::types::PolygonRegion;
 
 #[derive(Clone, Copy, Debug)]
 struct ShapeCountSummary {
@@ -113,16 +114,12 @@ impl<'source> ShapeCountQuery<'source> {
                 lines.values.is_shared(),
                 |_, values| values.iter().any(|line| line.len() > 1),
             ),
-            Shape::Polygon(polygon) => self.polygon_has_segments(polygon),
+            Shape::Polygon(polygon) => Self::polygon_has_segments(polygon),
             Shape::MultiPolygon(polygons) => self.shared_slice_has_segments(
                 ShapeOwnerKind::MultiPolygonValues,
                 polygons.values.as_slice(),
                 polygons.values.is_shared(),
-                |query, values| {
-                    values
-                        .iter()
-                        .any(|polygon| query.polygon_has_segments(polygon))
-                },
+                |_, values| values.iter().any(Self::polygon_has_segments),
             ),
             Shape::GeometryCollection(collection) => self.shared_slice_has_segments(
                 ShapeOwnerKind::Collection,
@@ -130,6 +127,12 @@ impl<'source> ShapeCountQuery<'source> {
                 collection.members_are_shared(),
                 |query, members| members.iter().any(|member| query.has_segments(member)),
             ),
+            crate::geometry::Shape::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => coords.len() > 1,
+                crate::geometry::ExtendedParts::Members(members) => {
+                    members.iter().any(|member| self.has_segments(member))
+                },
+            },
         }
     }
 
@@ -176,14 +179,10 @@ impl<'source> ShapeCountQuery<'source> {
         contains_segments
     }
 
-    fn polygon_has_segments(&mut self, polygon: &'source Polygon) -> bool {
-        polygon.shell.len() > 1
-            || self.shared_slice_has_segments(
-                ShapeOwnerKind::PolygonHoles,
-                polygon.holes.as_slice(),
-                polygon.holes.is_shared(),
-                |_, holes| holes.iter().any(|hole| hole.len() > 1),
-            )
+    const fn polygon_has_segments(polygon: &Polygon) -> bool {
+        // Every stored Ring is closed and has at least four coordinates.
+        // This is stored-segment presence, not selected support or emptiness.
+        !polygon.is_full()
     }
 
     fn shape_summary(&mut self, shape: &'source Shape) -> ShapeCountSummary {
@@ -235,24 +234,62 @@ impl<'source> ShapeCountQuery<'source> {
                 },
             ),
             Shape::Empty(..) => ShapeCountSummary::default(),
+            crate::geometry::Shape::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    ShapeCountSummary::sequence(coords, true)
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    members
+                        .iter()
+                        .fold(ShapeCountSummary::default(), |mut total, member| {
+                            total.add_assign(&self.shape_summary(member));
+                            total
+                        })
+                },
+            },
         }
     }
 
     fn polygon_summary(&mut self, polygon: &'source Polygon) -> ShapeCountSummary {
-        let shell = ShapeCountSummary::sequence(polygon.shell.coords(), true);
-        let holes = self.shared_slice_summary(
-            ShapeOwnerKind::PolygonHoles,
-            polygon.holes.as_slice(),
-            polygon.holes.is_shared(),
-            |_query, holes| {
-                holes
-                    .iter()
-                    .fold(ShapeCountSummary::default(), |mut total, hole| {
-                        total.add_assign(&ShapeCountSummary::sequence(hole.coords(), true));
-                        total
-                    })
-            },
-        );
+        let (shell, holes) = match &polygon.region {
+            PolygonRegion::Planar { shell, holes } => (
+                shell,
+                self.shared_slice_summary(
+                    ShapeOwnerKind::PolygonHoles,
+                    holes.as_slice(),
+                    holes.is_shared(),
+                    |_query, holes| {
+                        holes
+                            .iter()
+                            .fold(ShapeCountSummary::default(), |mut total, hole| {
+                                total.add_assign(&ShapeCountSummary::sequence(hole.coords(), true));
+                                total
+                            })
+                    },
+                ),
+            ),
+            PolygonRegion::Surface { shell, holes } => (
+                &shell.ring,
+                self.shared_slice_summary(
+                    ShapeOwnerKind::PolygonHoles,
+                    holes.as_slice(),
+                    holes.is_shared(),
+                    |_query, holes| {
+                        holes
+                            .iter()
+                            .fold(ShapeCountSummary::default(), |mut total, hole| {
+                                total.add_assign(&ShapeCountSummary::sequence(
+                                    hole.ring.coords(),
+                                    true,
+                                ));
+                                total
+                            })
+                    },
+                ),
+            ),
+            PolygonRegion::Full => return ShapeCountSummary::default(),
+        };
+        let shell = ShapeCountSummary::sequence(shell.coords(), true);
         let mut total = shell;
         total.add_assign(&holes);
         total

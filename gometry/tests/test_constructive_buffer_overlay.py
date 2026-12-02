@@ -3,7 +3,8 @@ orientation, normalize, clip, polygonize, summaries, and Z interpolation.
 """
 
 import math
-from typing import cast
+from itertools import pairwise
+from typing import Literal, cast
 
 import gometry as gm
 import numpy as np
@@ -17,40 +18,47 @@ shapely = pytest.importorskip(
 
 
 def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
-    left = gm.box(0, 0, 2, 2, crs=3857)
-    right = gm.box(1, 1, 3, 3, crs=3857)
-    line = gm.LineString([(0, 0), (1, 0.01), (2, 0)], crs=3857)
-    multiline = gm.MultiLineString([[(0, 0), (1, 0)], [(2, 0), (1, 0)]], crs=3857)
-    buffered = gm.Point(0, 0, crs=3857).buffer(1)
+    left = gm.box(0, 0, 2, 2, space=gm.Space(crs=3857))
+    right = gm.box(1, 1, 3, 3, space=gm.Space(crs=3857))
+    line = gm.LineString([(0, 0), (1, 0.01), (2, 0)], space=gm.Space(crs=3857))
+    multiline = gm.MultiLineString(
+        [[(0, 0), (1, 0)], [(2, 0), (1, 0)]], space=gm.Space(crs=3857)
+    )
+    buffered = gm.Point(0, 0, space=gm.Space(crs=3857)).buffer(1)
     flat_line_buffer = gm.LineString([(0, 0), (2, 0)]).buffer(1, cap_style='flat')
     square_line_buffer = gm.LineString([(0, 0), (2, 0)]).buffer(1, cap_style='square')
     bevel_corner_buffer = gm.LineString([(0, 0), (2, 0), (2, 2)]).buffer(
-        0.5, join_style='bevel', quadrant_segments=4
+        0.5, join_style='bevel', tolerance=0.5 * (1.0 - math.cos(math.pi / (4.0 * 4)))
     )
     miter_corner_buffer = gm.LineString([(0, 0), (2, 0), (2, 2)]).buffer(
-        0.5, join_style='miter', quadrant_segments=4
+        0.5, join_style='miter', tolerance=0.5 * (1.0 - math.cos(math.pi / (4.0 * 4)))
     )
     offset_curve = gm.LineString(
-        [(0, 0), (2, 0), (2, 2)], z=[0, 2, 4], crs=3857
+        [(0, 0), (2, 0), (2, 2)], z=[0, 2, 4], space=gm.Space(crs=3857)
     ).offset_curve(1)
     reverse_offset_curve = gm.LineString(
-        [(0, 0), (2, 0), (2, 2)], crs=3857
+        [(0, 0), (2, 0), (2, 2)], space=gm.Space(crs=3857)
     ).offset_curve(-1, join_style='miter')
-    round_offset_curve = gm.LineString([(0, 0), (2, 0), (2, 2)], crs=3857).offset_curve(
-        -1, quadrant_segments=2
+    round_offset_curve = gm.LineString(
+        [(0, 0), (2, 0), (2, 2)], space=gm.Space(crs=3857)
+    ).offset_curve(
+        -1, tolerance=abs(-1) * (1.0 - math.cos(math.pi / (4.0 * 2))), mode='raw'
     )
     simplified = line.simplify(0.1, method='dp')
     snapped = gm.snap(
         gm.LineString(
-            [(0, 0), (0.9, 0.1), (2, 0)], z=[0, 2, 4], m=[10, 12, 14], crs=3857
+            [(0, 0), (0.9, 0.1), (2, 0)],
+            z=[0, 2, 4],
+            m=[10, 12, 14],
+            space=gm.Space(crs=3857),
         ),
-        gm.Point(1, 0, crs=3857),
+        gm.Point(1, 0, space=gm.Space(crs=3857)),
         0.25,
     )
     huge_snap = gm.snap(gm.LineString([(0, 0), (2e200, 0)]), gm.Point(1e200, 0), 6e199)
     shared = gm.shared_paths(
-        gm.LineString([(0, 0), (1, 0), (2, 0)], crs=3857),
-        gm.LineString([(1, 0), (0, 0), (2, 0)], crs=3857),
+        gm.LineString([(0, 0), (1, 0), (2, 0)], space=gm.Space(crs=3857)),
+        gm.LineString([(1, 0), (0, 0), (2, 0)], space=gm.Space(crs=3857)),
     )
     merged = multiline.line_merge()
     intersection = gm.intersection(left, right)
@@ -63,7 +71,9 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     assert buffered.crs == gm.CRS('EPSG:3857')
     assert buffered.area == pytest.approx(math.pi, rel=0.04)
     assert buffered_top_level.area == pytest.approx(buffered.area)
-    geographic_buffer = cast('gm.Geometry', gm.Point(0, 0, crs=4326).buffer(100.0))
+    geographic_buffer = cast(
+        'gm.Geometry', gm.Point(0, 0, space=gm.Space(crs=4326)).buffer(100.0)
+    )
     assert geographic_buffer.geometry_type in ('Polygon', 'MultiPolygon')
     assert flat_line_buffer.area == pytest.approx(4)
     assert square_line_buffer.area == pytest.approx(8)
@@ -74,18 +84,30 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
         cast('gm.Geometry', reverse_offset_curve).to_wkt()
         == 'LINESTRING (0 -1, 3 -1, 3 2)'
     )
-    assert (
-        cast('gm.Geometry', round_offset_curve).to_wkt()
-        == 'LINESTRING (0 -1, 2 -1, 2.7071067811865475 -0.7071067811865476, 3 0, 3 2)'
-    )
+    round_coordinates = list(round_offset_curve.coords)
+    assert round_coordinates[0] == (0.0, -1.0)
+    assert round_coordinates[-1] == (3.0, 2.0)
+    arc_sites = [(x, y) for x, y in round_coordinates if x >= 2.0 and y <= 0.0]
+    assert len(arc_sites) >= 3
+    coordinate_roundoff = 8.0 * math.ulp(2.0)
+    for x, y in arc_sites:
+        assert math.hypot(x - 2.0, y) == pytest.approx(
+            1.0, abs=coordinate_roundoff, rel=0
+        )
+    target = 1.0 - math.cos(math.pi / 8.0)
+    for (ax, ay), (bx, by) in pairwise(arc_sites):
+        midpoint_radius = math.hypot((ax + bx) * 0.5 - 2.0, (ay + by) * 0.5)
+        assert midpoint_radius >= 1.0 - target - coordinate_roundoff
     assert (
         gm.LineString([(0, 0), (2, 0)]).offset_curve(1).to_wkt()
         == 'LINESTRING (0 1, 2 1)'
     )
-    assert gm.LineString([(0, 0), (2, 0)], crs=3857).offset_curve(1).crs == gm.CRS(
-        'EPSG:3857'
-    )
-    geographic_offset = gm.LineString([(0, 0), (2, 0)], crs=4326).offset_curve(1)
+    assert gm.LineString([(0, 0), (2, 0)], space=gm.Space(crs=3857)).offset_curve(
+        1
+    ).crs == gm.CRS('EPSG:3857')
+    geographic_offset = gm.LineString(
+        [(0, 0), (2, 0)], space=gm.Space(crs=4326)
+    ).offset_curve(1)
     assert geographic_offset.crs == gm.CRS('EPSG:4326')
     assert geographic_offset.geometry_type == 'LineString'
     assert simplified.to_wkt() == 'LINESTRING (0 0, 2 0)'
@@ -104,8 +126,14 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     assert all_union.area == 7
     assert diff.area == 3
     assert xor.area == 6
-    overlay_left = gm.GeometryArray([left, gm.box(10, 10, 12, 12, crs=3857)])
-    overlay_right = gm.GeometryArray([right, gm.box(11, 11, 13, 13, crs=3857)])
+    overlay_left = gm.GeometryArray([
+        left,
+        gm.box(10, 10, 12, 12, space=gm.Space(crs=3857)),
+    ])
+    overlay_right = gm.GeometryArray([
+        right,
+        gm.box(11, 11, 13, 13, space=gm.Space(crs=3857)),
+    ])
     overlay_intersections = cast(
         'gm.GeometryArray', gm.intersection(overlay_left, overlay_right)
     )
@@ -145,39 +173,46 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     with pytest.raises(
         gm.CRSMismatchError, match='intersection requires matching CRS metadata'
     ):
-        gm.intersection(left, gm.box(1, 1, 3, 3, crs=4326))
+        gm.intersection(left, gm.box(1, 1, 3, 3, space=gm.Space(crs=4326)))
     with pytest.raises(
         gm.CRSMismatchError, match='union requires matching CRS metadata'
     ):
         gm.union(
             overlay_left,
             gm.GeometryArray([
-                gm.box(1, 1, 3, 3, crs=4326),
-                gm.box(11, 11, 13, 13, crs=4326),
+                gm.box(1, 1, 3, 3, space=gm.Space(crs=4326)),
+                gm.box(11, 11, 13, 13, space=gm.Space(crs=4326)),
             ]),
         )
     with pytest.raises(
-        gm.CRSMismatchError, match='GeometryArray requires one shared CRS'
+        gm.CRSMismatchError, match='GeometryArray requires matching CRS metadata'
     ):
-        gm.union_all([left, gm.box(1, 1, 3, 3, crs=4326)])
+        gm.union_all([left, gm.box(1, 1, 3, 3, space=gm.Space(crs=4326))])
     with pytest.raises(
-        gm.CRSMismatchError, match='GeometryArray requires one shared CRS'
+        gm.CRSMismatchError, match='GeometryArray requires matching CRS metadata'
     ):
         gm.union_all([gm.box(0, 0, 1, 1), left])
-    assert gm.union_all([gm.box(0, 0, 1, 1, crs=3857), left]).crs == gm.CRS('EPSG:3857')
+    assert gm.union_all([
+        gm.box(0, 0, 1, 1, space=gm.Space(crs=3857)),
+        left,
+    ]).crs == gm.CRS('EPSG:3857')
     simplified_array = cast(
         'gm.GeometryArray', gm.GeometryArray([line]).simplify(0.1, method='dp')
     )
     assert simplified_array[0].to_wkt() == 'LINESTRING (0 0, 2 0)'
     snapped_array = cast(
         'gm.GeometryArray',
-        gm.snap(gm.GeometryArray([line]), gm.Point(1, 0, crs=3857), 0.1),
+        gm.snap(
+            gm.GeometryArray([line]), gm.Point(1, 0, space=gm.Space(crs=3857)), 0.1
+        ),
     )
     assert snapped_array[0].to_wkt() == 'LINESTRING (0 0, 1 0, 2 0)'
 
     assert huge_snap.coords.to_nested() == [(0.0, 0.0), (1e200, 0.0), (2e200, 0.0)]
     assert (
-        cast('gm.Geometry', gm.snap(line, gm.Point(1, 0, crs=3857), 0.1)).to_wkt()
+        cast(
+            'gm.Geometry', gm.snap(line, gm.Point(1, 0, space=gm.Space(crs=3857)), 0.1)
+        ).to_wkt()
         == 'LINESTRING (0 0, 1 0, 2 0)'
     )
     pairwise_snapped = cast(
@@ -195,7 +230,10 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
         'gm.GeometryArray',
         gm.snap(
             line,
-            gm.GeometryArray([gm.Point(1, 0, crs=3857), gm.Point(2, 0, crs=3857)]),
+            gm.GeometryArray([
+                gm.Point(1, 0, space=gm.Space(crs=3857)),
+                gm.Point(2, 0, space=gm.Space(crs=3857)),
+            ]),
             0.1,
         ),
     )
@@ -212,7 +250,7 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     with pytest.raises(
         gm.CRSMismatchError, match='snap requires matching CRS metadata'
     ):
-        gm.snap(line, gm.Point(1, 0, crs=4326), 0.1)
+        gm.snap(line, gm.Point(1, 0, space=gm.Space(crs=4326)), 0.1)
     shared_array = cast(
         'gm.GeometryArray',
         gm.shared_paths(
@@ -250,12 +288,14 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     with pytest.raises(
         gm.CRSMismatchError, match='shared_paths requires matching CRS metadata'
     ):
-        gm.shared_paths(line, gm.LineString([(0, 0), (1, 0)], crs=4326))
+        gm.shared_paths(line, gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326)))
     buffered_array = cast(
         'gm.GeometryArray', gm.GeometryArray([gm.Point(0, 0)]).buffer(1)
     )
     assert buffered_array[0].area == pytest.approx(buffered.area)
-    geographic_array_buffer = gm.GeometryArray([gm.Point(0, 0, crs=4326)]).buffer(100.0)
+    geographic_array_buffer = gm.GeometryArray([
+        gm.Point(0, 0, space=gm.Space(crs=4326))
+    ]).buffer(100.0)
     assert geographic_array_buffer[0].geometry_type in ('Polygon', 'MultiPolygon')
     styled_array = cast(
         'gm.GeometryArray',
@@ -268,7 +308,7 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     )
     assert offset_array[0].to_wkt() == 'LINESTRING (0 1, 2 1)'
     geographic_offset_array = gm.GeometryArray([
-        gm.LineString([(0, 0), (2, 0)], crs=4326)
+        gm.LineString([(0, 0), (2, 0)], space=gm.Space(crs=4326))
     ]).offset_curve(1)
     assert geographic_offset_array.crs == gm.CRS('EPSG:4326')
     assert geographic_offset_array[0].geometry_type == 'LineString'
@@ -279,7 +319,7 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     assert offset_array_from_function[0].to_wkt() == offset_array[0].to_wkt()
     merged_array = cast('gm.GeometryArray', gm.GeometryArray([multiline]).line_merge())
     assert merged_array[0].to_wkt() == merged.to_wkt()
-    point_union = gm.union(gm.Point(0, 0, crs=3857), right)
+    point_union = gm.union(gm.Point(0, 0, space=gm.Space(crs=3857)), right)
     assert point_union.geometry_type == 'GeometryCollection'
     assert point_union.crs == gm.CRS('EPSG:3857')
     with pytest.raises(TypeError, match='LineString or MultiLineString'):
@@ -288,8 +328,8 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
         gm.Point(0, 0).buffer(1, cap_style='bad')
     with pytest.raises(ValueError, match='unknown buffer join_style'):
         gm.Point(0, 0).buffer(1, join_style='bad')
-    with pytest.raises(ValueError, match='quadrant_segments'):
-        gm.Point(0, 0).buffer(1, quadrant_segments=0)
+    with pytest.raises(ValueError, match='tolerance'):
+        gm.Point(0, 0).buffer(1, tolerance=-1)
     with pytest.raises(TypeError, match='LineString or MultiLineString'):
         gm.Point(0, 0).offset_curve(1)
     with pytest.raises(ValueError, match='distance must be finite'):
@@ -297,11 +337,10 @@ def test_planar_buffer_simplify_and_polygon_overlay_are_rust_backed() -> None:
     with pytest.raises(TypeError, match='LineString or MultiLineString'):
         gm.shared_paths(left, line)
     with pytest.raises(ValueError, match='non-negative finite'):
-        gm.snap(line, gm.Point(1, 0, crs=3857), -1)
-    overflow_offset = gm.LineString([(1.5e308, 0.0), (1.5e308, 1.0)]).offset_curve(
-        -1.5e308
-    )
-    assert overflow_offset.is_empty
+        gm.snap(line, gm.Point(1, 0, space=gm.Space(crs=3857)), -1)
+    # The right offset is a nonempty segment at x=3e308, outside binary64.
+    with pytest.raises(gm.InvalidGeometryError, match='non-finite'):
+        gm.LineString([(1.5e308, 0.0), (1.5e308, 1.0)]).offset_curve(-1.5e308)
 
 
 def test_multipart_buffer_normalizes_areal_union_before_erosion() -> None:
@@ -344,14 +383,22 @@ def test_array_disjoint_overlay_handles_mixed_ordinate_axes() -> None:
     z_line = gm.LineString([(0, 0), (1, 0)], z=[1, 2])
     xy_line = gm.LineString([(10, 0), (11, 0)])
 
-    forward = cast('gm.GeometryArray', gm.union(gm.GeometryArray([z_line]), xy_line))
-    reverse = cast('gm.GeometryArray', gm.union(xy_line, gm.GeometryArray([z_line])))
-
-    assert forward[0].coordinate_axes == 'XY'
-    assert reverse[0].coordinate_axes == 'XY'
-    assert sorted(forward[0].coords.to_nested()) == sorted(
-        reverse[0].coords.to_nested()
-    )
+    expected = gm.GeometryCollection([z_line, xy_line])
+    for left, right in ((z_line, xy_line), (xy_line, z_line)):
+        packed = gm.GeometryArray([left, None])
+        for result in (
+            gm.union(left, right),
+            gm.union_all([left, right]),
+            gm.union(packed, right)[0],
+            gm.union(right, packed)[0],
+        ):
+            assert isinstance(result, gm.GeometryCollection)
+            assert gm.equals(result, expected)
+            assert result.coordinate_axes == 'XYZ'
+            assert {part.coordinate_axes: tuple(part.coords) for part in result} == {
+                'XYZ': ((0, 0, 1), (1, 0, 2)),
+                'XY': ((10, 0), (11, 0)),
+            }
 
 
 # A polygon whose envelope misses the line, one whose envelope overlaps it
@@ -399,6 +446,16 @@ def test_buffer_rejects_nonfinite_derived_coordinates_without_empty_fallback() -
     with pytest.raises(gm.InvalidGeometryError, match='non-finite'):
         gm.GeometryArray([polygon]).buffer(1e308)
     assert polygon.buffer(0).to_wkt() == polygon.to_wkt()
+
+    # This expansion has a finite boundary although the source edge delta overflows.
+    expanded = polygon.buffer(1e300)
+    assert not expanded.is_empty
+    assert all(np.isfinite(value) for point in expanded.coords for value in point[:2])
+    assert gm.covers(expanded, polygon)
+
+    # The corresponding negative distance collapses the areal interior.
+    assert polygon.buffer(-1e308).is_empty
+    assert gm.GeometryArray([polygon]).buffer(-1e308)[0].is_empty
 
     line = gm.LineString([(1e308, 0.0), (1e308, 1.0)])
     with pytest.raises(gm.InvalidGeometryError, match='non-finite'):
@@ -464,7 +521,11 @@ def test_buffer_accepts_tiny_mixed_scale_and_oriented_edges() -> None:
     for coordinates, radius in cases:
         line = gm.LineString(coordinates)
         for cap_style in ('round', 'flat', 'square'):
-            result = line.buffer(radius, cap_style=cap_style, quadrant_segments=4)
+            result = line.buffer(
+                radius,
+                cap_style=cap_style,
+                tolerance=abs(radius) * (1.0 - math.cos(math.pi / (4.0 * 4))),
+            )
             assert not result.is_empty
             assert all(
                 np.isfinite(value) for point in result.coords for value in point[:2]
@@ -476,7 +537,11 @@ def test_buffer_accepts_tiny_mixed_scale_and_oriented_edges() -> None:
         (1.5e308, 0.0),
     ])
     for join_style in ('round', 'bevel', 'miter'):
-        result = joined.buffer(1e299, join_style=join_style, quadrant_segments=4)
+        result = joined.buffer(
+            1e299,
+            join_style=join_style,
+            tolerance=1e299 * (1.0 - math.cos(math.pi / (4.0 * 4))),
+        )
         assert not result.is_empty
         assert all(np.isfinite(value) for point in result.coords for value in point[:2])
 
@@ -507,8 +572,10 @@ def test_snap_dedups_only_identical_projected_positions() -> None:
     # Two reference points 5e-13 apart on the unit segment both lie exactly on
     # it; even at tolerance 0 they insert as distinct vertices rather than
     # collapsing under a fixed parametric epsilon.
-    line = gm.LineString([(0, 0), (1, 0)], crs=3857)
-    reference = gm.MultiPoint([(0.5, 0), (0.5000000000005, 0)], crs=3857)
+    line = gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=3857))
+    reference = gm.MultiPoint(
+        [(0.5, 0), (0.5000000000005, 0)], space=gm.Space(crs=3857)
+    )
     snapped = cast('gm.Geometry', gm.snap(line, reference, 0.0))
     assert snapped.num_coordinates == 4
     coords = np.asarray(snapped.coords, dtype=np.float64)
@@ -652,14 +719,11 @@ def test_intersection_all_and_symmetric_difference_all_reductions() -> None:
     assert inter.area == pytest.approx(oracle_intersection)
     xor = gm.symmetric_difference_all(boxes)
     assert xor.area == pytest.approx(oracle_symdiff)
-    assert (
-        gm.symmetric_difference_all([
-            gm.box(0, 0, 2, 2),
-            gm.box(0, 0, 2, 2),
-            gm.box(1, 1, 3, 3),
-        ]).to_wkt()
-        == 'POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))'
-    )
+    repeated = gm.box(0, 0, 2, 2)
+    survivor = gm.box(1, 1, 3, 3)
+    for operands in ([repeated, repeated, survivor], [survivor, repeated, repeated]):
+        remaining = gm.symmetric_difference_all(operands)
+        assert remaining.geometry_type == 'Polygon' and gm.equals(remaining, survivor)
     assert gm.intersection_all([gm.box(0, 0, 1, 1)]).area == 1
     assert (
         gm.intersection_all([
@@ -680,20 +744,27 @@ def test_intersection_all_and_symmetric_difference_all_reductions() -> None:
         gm.symmetric_difference_all([])
     with pytest.raises(gm.CRSMismatchError):
         gm.intersection_all([
-            gm.box(0, 0, 4, 4, crs=3857),
-            gm.box(1, 1, 5, 5, crs=4326),
+            gm.box(0, 0, 4, 4, space=gm.Space(crs=3857)),
+            gm.box(1, 1, 5, 5, space=gm.Space(crs=4326)),
         ])
     with pytest.raises(gm.CRSMismatchError):
-        gm.intersection_all([gm.box(0, 0, 4, 4, crs=3857), gm.box(1, 1, 5, 5)])
+        gm.intersection_all([
+            gm.box(0, 0, 4, 4, space=gm.Space(crs=3857)),
+            gm.box(1, 1, 5, 5),
+        ])
     assert gm.intersection_all([
-        gm.box(0, 0, 4, 4, crs=3857),
-        gm.box(1, 1, 5, 5, crs=3857),
+        gm.box(0, 0, 4, 4, space=gm.Space(crs=3857)),
+        gm.box(1, 1, 5, 5, space=gm.Space(crs=3857)),
     ]).crs == gm.CRS('EPSG:3857')
 
 
 def test_cleanup_and_segmentize_are_rust_backed() -> None:
-    line = gm.LineString([(0, 0), (0, 0), (3, 0)], z=[0, 0, 6], m=[1, 1, 4], crs=4326)
-    polygon = gm.Polygon([(0, 0), (2, 0), (2, 0), (2, 2), (0, 0)], crs=4326)
+    line = gm.LineString(
+        [(0, 0), (0, 0), (3, 0)], z=[0, 0, 6], m=[1, 1, 4], space=gm.Space(crs=4326)
+    )
+    polygon = gm.Polygon(
+        [(0, 0), (2, 0), (2, 0), (2, 2), (0, 0)], space=gm.Space(crs=4326)
+    )
     array = gm.GeometryArray([line, polygon])
     cleaned = line.remove_repeated_points()
     cleaned_array = cast('gm.GeometryArray', array.remove_repeated_points())
@@ -705,7 +776,7 @@ def test_cleanup_and_segmentize_are_rust_backed() -> None:
     # `line` is EPSG:4326, where `segmentize` measures along the ellipsoid;
     # this assertion is about Z/M carry through the subdivision, so it asks for
     # coordinate-space subdivision explicitly.
-    segmented = line.remove_repeated_points().segmentize(1.0, unit='planar')
+    segmented = line.remove_repeated_points().segmentize(1.0, metric='cartesian')
     segmented_array = cast(
         'gm.GeometryArray',
         gm.GeometryArray([gm.LineString([(0, 0), (2, 0)])]).segmentize(0.5),
@@ -728,7 +799,7 @@ def test_cleanup_and_segmentize_are_rust_backed() -> None:
 
 
 def test_densify_is_rust_backed() -> None:
-    line = gm.LineString([(0, 0), (3, 0)], z=[0, 6], m=[1, 4], crs=4326)
+    line = gm.LineString([(0, 0), (3, 0)], z=[0, 6], m=[1, 4], space=gm.Space(crs=4326))
     densified = line.segmentize(fraction=0.5)
     densified_array = cast(
         'gm.GeometryArray',
@@ -744,11 +815,17 @@ def test_densify_is_rust_backed() -> None:
 
 def test_convex_buffer_fast_path_matches_the_general_engine() -> None:
     square = gm.box(0, 0, 1, 1)
-    buffered = square.buffer(0.5, quadrant_segments=2)
+    radius = 0.5
+    target = radius * (1.0 - math.cos(math.pi / 8.0))
+    buffered = square.buffer(radius, tolerance=target)
     assert buffered.is_valid
     assert gm.covers(buffered, square)
-    corners = 0.5 * 8 * 0.5**2 * math.sin(math.pi / 4)
-    assert buffered.area == pytest.approx(1 + 4 * 0.5 + corners, rel=1e-12)
+    # The four strips have exact area 4*r. The four rounded corners form
+    # one circle, whose chords stay between radii r-target and r.
+    ideal_area = 1.0 + 4.0 * radius + math.pi * radius**2
+    lower_area = 1.0 + 4.0 * radius + math.pi * (radius - target) ** 2
+    roundoff = 32.0 * math.ulp(ideal_area)
+    assert lower_area - roundoff <= buffered.area <= ideal_area + roundoff
     notched = gm.Polygon([
         (0, 0),
         (0.45, 0),
@@ -808,6 +885,103 @@ def test_snap_to_grid_repair_guarantees_validity() -> None:
     assert all(g.is_valid for g in batch)
 
 
+@pytest.mark.parametrize('method', ['linework', 'structure'])
+def test_chart_repair_publishes_compact_regions_and_original_fields(
+    method: Literal['linework', 'structure'],
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    source = gm.from_wkt(
+        'POLYGON ZM ((0 0 12 5, 2 2 12 5, 0 2 12 5, 2 0 12 5, 0 0 12 5))', space=space
+    )
+    south = gm.Polygon([(0, 0), (2, 0), (1, 1)], space=space)
+    north = gm.Polygon([(0, 2), (1, 1), (2, 2)], space=space)
+    rows = gm.GeometryArray([None, source]).repair(method=method)
+    assert rows[0] is None
+    for result in (source.repair(method=method), rows[1]):
+        assert result.space == space and result.is_valid
+        assert result.area == pytest.approx(south.area + north.area)
+        assert gm.covers(result, gm.Point(1, 0.25, space=space))
+        assert not gm.covers(result, gm.Point(0.1, 1, space=space))
+        assert (1, 1, 12, 5) in result.coords
+        assert result.has_z and result.has_m
+
+
+@pytest.mark.parametrize('method', ['linework', 'structure'])
+def test_chart_repair_keeps_a_valid_large_shell_when_the_hole_is_invalid(
+    method: Literal['linework', 'structure'],
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    shell = [(6, 6), (6, 8), (8, 8), (8, 6)]
+    invalid_hole = [(0, 0), (2, 2), (0, 2), (2, 0)]
+    source = gm.Polygon(shell, [invalid_hole], space=space)
+    assert not source.is_valid
+    large_shell = gm.Polygon(shell, space=space)
+    south = gm.Polygon([(0, 0), (2, 0), (1, 1)], space=space)
+    north = gm.Polygon([(0, 2), (1, 1), (2, 2)], space=space)
+    repaired = source.repair(method=method)
+    assert repaired.is_valid
+    assert repaired.area == pytest.approx(large_shell.area - south.area - north.area)
+    assert gm.covers(repaired, gm.Point(20, 15, space=space))
+    assert not gm.covers(repaired, gm.Point(1, 0.25, space=space))
+    assert not gm.covers(repaired, gm.Point(7, 7, space=space))
+
+
+def test_chart_repair_distinguishes_parity_and_nonzero_winding() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    ring = [(1, 1), (3, 1), (3, 3), (1, 3)]
+    source = gm.Polygon(ring * 2, space=space)
+    area = gm.Polygon(ring, space=space).area
+    assert not source.is_valid and area > 0
+    assert source.repair(method='linework').area == 0
+    assert source.repair(method='structure').area == pytest.approx(area)
+
+
+@pytest.mark.parametrize('method', ['linework', 'structure'])
+def test_chart_repair_seam_tie_is_invariant_to_reversal_and_subdivision(
+    method: Literal['linework', 'structure'],
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    west = [(180, -60), (180, 60), (10, 60), (10, -60)]
+    east = [(180, -60), (350, -60), (350, 60), (180, 60)]
+    split_east = [east[0], (265, -60), *east[1:]]
+    ring = west + east * 2
+    sources = [
+        gm.Polygon(coords, space=space)
+        for coords in (ring, ring[::-1], west + split_east * 2)
+    ]
+    probes = [gm.Point(x, 0, space=space) for x in (90, 270, 0)]
+    batch = gm.GeometryArray(sources).repair(method=method)
+    expected = None
+    for source, row in zip(sources, batch, strict=True):
+        assert not source.is_valid
+        for repaired in (source.repair(method=method), row):
+            assert repaired.is_valid
+            occupied = tuple(gm.covers(repaired, probe) for probe in probes)
+            if method == 'linework':
+                assert occupied == (True, False, False)
+            else:
+                assert occupied in ((True, False, True), (False, True, True))
+            if expected is None:
+                expected = occupied
+            assert occupied == expected
+
+
+@pytest.mark.parametrize('method', ['linework', 'structure'])
+def test_chart_repair_preserves_oblique_public_contacts(
+    method: Literal['linework', 'structure'],
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    ring = [(0, 0), (3, 1), (0, 2)] * 3
+    unnoded = gm.Polygon(ring, space=space).repair(method=method)
+    source = gm.MultiPolygon([ring, [(1, -1), (1, 1), (1, 3)]], space=space)
+    noded = source.repair(method=method)
+    for result in (unnoded, noded):
+        assert result.is_valid
+        assert gm.covers(result, gm.Point(0.25, 1, space=space))
+        assert not gm.covers(result, gm.Point(2.5, 1.9, space=space))
+    assert (1, 1 / 3) in noded.coords and (1, 5 / 3) in noded.coords
+
+
 def test_repair_strips_antennas_and_splits_pinches() -> None:
     spike = gm.from_wkt('POLYGON ((5 1, 2 2, 1 4, 5 1, 3 2, 5 1))')
     repaired = spike.make_valid()
@@ -842,18 +1016,18 @@ def test_repair_nodes_crossings_canonically() -> None:
 
 
 def test_minimum_clearance_line_realizes_the_clearance() -> None:
-    square = gm.box(0, 0, 3, 2, crs=3857)
+    square = gm.box(0, 0, 3, 2, space=gm.Space(crs=3857))
     line = square.minimum_clearance_line()
     assert isinstance(line, gm.LineString)
     assert line.crs == gm.CRS('EPSG:3857')
     assert line.length == pytest.approx(square.minimum_clearance())
-    geo = gm.box(13.0, 52.0, 13.1, 52.2, crs=4326)
+    geo = gm.box(13.0, 52.0, 13.1, 52.2, space=gm.Space(crs=4326))
     geo_line = geo.minimum_clearance_line()
     assert geo_line.crs == gm.CRS('EPSG:4326')
     geo_coords = np.asarray(geo_line.coords, dtype=np.float64)
     geo_witness_distance = gm.distance(
-        gm.Point(*geo_coords[0][:2], crs=4326),
-        gm.Point(*geo_coords[-1][:2], crs=4326),
+        gm.Point(*geo_coords[0][:2], space=gm.Space(crs=4326)),
+        gm.Point(*geo_coords[-1][:2], space=gm.Space(crs=4326)),
     )
     assert geo_witness_distance == pytest.approx(geo.minimum_clearance(), rel=0.001)
     assert geo_line.length >= geo_witness_distance - 1e-9
@@ -871,40 +1045,53 @@ def test_geographic_minimum_clearance_line_preserves_input_vertex_bits() -> None
         (13.223456789012343, 52.52345678901234),
         (13.123456789012344, 52.52345678901234),
     ]
-    poly = gm.Polygon(vertices, crs=4326)
+    space = gm.Space(crs=4326, model='planar')
+    poly = gm.Polygon(vertices, space=space)
     line = poly.minimum_clearance_line()
-    endpoints = [(coord[0], coord[1]) for coord in line.coords]
-    assert all(endpoint in vertices for endpoint in endpoints)
-    witness_distance = gm.distance(
-        gm.Point(*endpoints[0], crs=4326),
-        gm.Point(*endpoints[-1], crs=4326),
-    )
-    assert witness_distance == pytest.approx(poly.minimum_clearance(), rel=0.001)
-    assert line.length >= witness_distance - 1e-9
+    records = list(line.coords)
+    assert line.space == space
+    assert {records[0], records[-1]} == {vertices[2], vertices[3]}
+    # The shortest physical path bows north of the retained top edge. Its
+    # interior records are construction samples, not original feature sites.
+    assert max(y for _, y in records) > vertices[2][1]
+    # Independent WGS 84 inverse between the two eligible top vertices.
+    expected = 6787.407981931447
+    assert poly.minimum_clearance() == pytest.approx(expected, rel=0.0, abs=1e-6)
+    assert line.length == pytest.approx(expected, rel=0.0, abs=1e-6)
 
 
 def test_geographic_minimum_clearance_line_vertex_segment_matches_scalar() -> None:
+    space = gm.Space(crs=4326, model='planar')
     linework = gm.LineString(
-        [
-            (13.0, 52.0),
-            (13.3, 52.0),
-            (13.2, 52.0009),
-        ],
-        crs=4326,
+        [(13.0, 52.0), (13.3, 52.0), (13.2, 52.0009)],
+        z=[2, 8, 20],
+        m=[10, 40, 70],
+        space=space,
     )
     witness = linework.minimum_clearance_line()
-    endpoints = [(coord[0], coord[1]) for coord in witness.coords]
-    assert (13.2, 52.0009) in endpoints
-    witness_distance = gm.distance(
-        gm.Point(*endpoints[0], crs=4326),
-        gm.Point(*endpoints[-1], crs=4326),
-    )
-    assert witness_distance == pytest.approx(linework.minimum_clearance())
-    assert witness.length >= witness_distance - 1e-9
+    records = list(witness.coords)
+    site = (13.2, 52.0009, 20.0, 70.0)
+    assert site in (records[0], records[-1])
+    foot = records[-1] if records[0] == site else records[0]
+    # The meridian through the original site intersects the nonincident
+    # parallel inside its retained span, at the affine 2/3 field position.
+    assert foot == pytest.approx((13.2, 52.0, 6.0, 30.0), rel=0.0, abs=1e-10)
+    assert witness.space == space
+    expected = 100.14062565890816  # Independent WGS 84 meridian inverse.
+    assert linework.minimum_clearance() == pytest.approx(expected, rel=0.0, abs=1e-6)
+    assert witness.length == pytest.approx(expected, rel=0.0, abs=1e-6)
+
+    batch = gm.GeometryArray([linework, None])
+    distances = batch.minimum_clearance()
+    assert distances[0] == pytest.approx(expected, rel=0.0, abs=1e-6)
+    assert np.isnan(distances[1])
+    connectors = batch.minimum_clearance_line()
+    assert connectors[0].to_wkb() == witness.to_wkb()
+    assert connectors[1] is None
 
 
 def test_unique_points_dedups_in_first_occurrence_order() -> None:
-    line = gm.LineString([(0, 0), (1, 1), (0, 0), (2, 2)], crs=4326)
+    line = gm.LineString([(0, 0), (1, 1), (0, 0), (2, 2)], space=gm.Space(crs=4326))
     unique = line.unique_points()
     assert isinstance(unique, gm.MultiPoint)
     assert unique.to_wkt() == 'MULTIPOINT ((0 0), (1 1), (2 2))'
@@ -1015,14 +1202,14 @@ def test_unique_points_scalar_and_array_preserve_per_row_result_shapes() -> None
 
 def test_reverse_and_orient_polygons_are_rust_backed() -> None:
     line = gm.LineString(
-        [(0, 0), (1, 0), (2, 0)], z=[0, 2, 4], m=[10, 12, 14], crs=4326
+        [(0, 0), (1, 0), (2, 0)], z=[0, 2, 4], m=[10, 12, 14], space=gm.Space(crs=4326)
     )
     polygon = gm.Polygon(
         [(0, 0), (0, 1), (1, 1), (0, 0)],
         holes=[[(0.2, 0.2), (0.5, 0.2), (0.2, 0.5), (0.2, 0.2)]],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
-    collection = gm.GeometryCollection([line, polygon], crs=4326)
+    collection = gm.GeometryCollection([line, polygon], space=gm.Space(crs=4326))
     assert line.reverse().to_wkt() == 'LINESTRING ZM (2 0 4 14, 1 0 2 12, 0 0 0 10)'
     assert line.reverse().crs == gm.CRS('EPSG:4326')
     assert gm.Point(1, 2).reverse().to_wkt() == 'POINT (1 2)'
@@ -1044,13 +1231,17 @@ def test_reverse_and_orient_polygons_are_rust_backed() -> None:
 
 
 def test_normalize_is_rust_backed() -> None:
-    line = gm.LineString([(1, 0), (0, 0)], z=[2, 4], m=[3, 5], crs=4326)
+    line = gm.LineString([(1, 0), (0, 0)], z=[2, 4], m=[3, 5], space=gm.Space(crs=4326))
     polygon = gm.Polygon(
         [(0, 0), (1, 1), (0, 1), (0, 0)],
         holes=[[(0.2, 0.2), (0.2, 0.5), (0.5, 0.2), (0.2, 0.2)]],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
-    collection = gm.GeometryCollection([gm.Point(2, 2, crs=4326), line, polygon])
+    collection = gm.GeometryCollection([
+        gm.Point(2, 2, space=gm.Space(crs=4326)),
+        line,
+        polygon,
+    ])
     assert line.normalize().to_wkt() == 'LINESTRING ZM (0 0 4 5, 1 0 2 3)'
     assert line.normalize().crs == gm.CRS('EPSG:4326')
     assert (
@@ -1068,7 +1259,9 @@ def test_normalize_is_rust_backed() -> None:
     assert gm.GeometryArray([line]).normalize()[0].to_wkt() == line.normalize().to_wkt()
     assert gm.equals_exact(
         line.normalize(),
-        gm.LineString([(0, 0), (1, 0)], z=[4, 2], m=[5, 3], crs=4326).normalize(),
+        gm.LineString(
+            [(0, 0), (1, 0)], z=[4, 2], m=[5, 3], space=gm.Space(crs=4326)
+        ).normalize(),
     )
     np.testing.assert_array_equal(
         gm.equals_exact(
@@ -1079,12 +1272,12 @@ def test_normalize_is_rust_backed() -> None:
 
 
 def test_intersection_with_box_clips_scalar_array_and_preserves_line_axes() -> None:
-    polygon = gm.box(-1, -1, 3, 3, crs=3857)
+    polygon = gm.box(-1, -1, 3, 3, space=gm.Space(crs=3857))
     line = gm.LineString(
-        [(-2, 0), (0, 0), (2, 0)], z=[0, 2, 4], m=[10, 12, 14], crs=3857
+        [(-2, 0), (0, 0), (2, 0)], z=[0, 2, 4], m=[10, 12, 14], space=gm.Space(crs=3857)
     )
-    inside = gm.Point(0, 0, crs=3857)
-    outside = gm.Point(4, 4, crs=3857)
+    inside = gm.Point(0, 0, space=gm.Space(crs=3857))
+    outside = gm.Point(4, 4, space=gm.Space(crs=3857))
     clipped_polygon = gm.intersection(polygon, box_in_frame(polygon, (0, 0, 2, 2)))
     clipped_line = cast(
         'gm.Geometry', gm.intersection(line, box_in_frame(line, (-1, -1, 1, 1)))
@@ -1158,31 +1351,44 @@ def test_intersection_with_box_after_indexing_preserves_logical_rows(
 
 def test_intersection_with_box_preserves_geographic_frame_and_array_parity() -> None:
     rect = (-10.0, -10.0, 30.0, 50.0)
-    subject = gm.box(-20, -15, 40, 55, crs=4326)
+    subject = gm.box(-20, -15, 40, 55, space=gm.Space(crs=4326))
     rectangle = box_in_frame(subject, rect)
     clipped = gm.intersection(subject, rectangle)
     assert clipped.to_wkb() == rectangle.to_wkb()
     assert (clipped.crs, clipped.epoch) == (subject.crs, subject.epoch)
 
-    array = gm.GeometryArray([subject, gm.box(-100, -80, -90, -70, crs=4326)])
+    array = gm.GeometryArray([
+        subject,
+        gm.box(-100, -80, -90, -70, space=gm.Space(crs=4326)),
+    ])
     clipped_array = gm.intersection(array, box_in_frame(array, rect))
     assert [item.to_wkb() for item in clipped_array] == [
         gm.intersection(item, rectangle).to_wkb() for item in array
     ]
 
+    chart = gm.Space(crs=4326, model='chart')
     seam_subject = gm.Polygon(
         [(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)],
-        crs=4326,
+        space=chart,
     )
     seam_rect = (175.0, -5.0, -175.0, 5.0)
-    seam_box = gm.box(*seam_rect, crs=4326)
+    seam_box = gm.box(*seam_rect, space=chart)
     seam_result = gm.intersection(seam_subject, box_in_frame(seam_subject, seam_rect))
-    assert seam_result.bounds == seam_rect
+    assert seam_result.space == chart
     assert gm.equals(seam_result, seam_box)
+    assert gm.covers(seam_result, gm.Point(179, 0, space=chart))
+    assert gm.covers(seam_result, gm.Point(-179, 0, space=chart))
+    assert not gm.covers(seam_result, gm.Point(0, 0, space=chart))
+
+    planar = gm.Space(crs=4326, model='planar')
+    with pytest.raises(ValueError, match='box minx'):
+        gm.box(*seam_rect, space=planar)
+    literal = gm.box(-175, -5, 175, 5, space=planar)
+    assert gm.covers(literal, gm.Point(0, 0, space=planar))
+    assert not gm.covers(literal, gm.Point(179, 0, space=planar))
 
     contained = gm.Polygon(
-        [(1, 1), (2, 1), (2, 2), (1, 2), (1, 1)],
-        crs=4326,
+        [(1, 1), (2, 1), (2, 2), (1, 2), (1, 1)], space=gm.Space(crs=4326)
     )
     contained_bounds = (-10.0, -10.0, 10.0, 10.0)
     assert (
@@ -1313,7 +1519,8 @@ def test_intersection_with_box_line_array_preserves_axes_masks_selection_and_fra
         'LINESTRING (0 0.5, 1 0.5)',
     ]
 
-    framed_rows = gm.GeometryArray([rows[0]], crs=4326, epoch=2020.0)
+    frame = gm.Space(crs=4326, epoch=2020.0)
+    framed_rows = gm.GeometryArray([rows[0].with_space(frame)], space=frame)
     framed = gm.intersection(framed_rows, box_in_frame(framed_rows, (0, 0, 1, 1)))
     assert framed.crs == gm.CRS('EPSG:4326')
     assert framed.epoch == 2020.0
@@ -1322,7 +1529,8 @@ def test_intersection_with_box_line_array_preserves_axes_masks_selection_and_fra
 def test_intersection_with_box_packed_missing_and_gathered_rows_preserve_mask_and_frame() -> (
     None
 ):
-    all_missing = gm.GeometryArray([None, None], crs=4326, epoch=2020.0)
+    chart = gm.Space(crs=4326, epoch=2020.0, model='chart')
+    all_missing = gm.GeometryArray([None, None], space=chart)
     clipped_missing = gm.intersection(
         all_missing, box_in_frame(all_missing, (-1, -1, 1, 1))
     )
@@ -1336,29 +1544,20 @@ def test_intersection_with_box_packed_missing_and_gathered_rows_preserve_mask_an
     )
     assert crossing.is_missing.tolist() == [True, True]
 
-    mixed = gm.GeometryArray(
-        [
-            None,
-            gm.Point(0.5, 0.5, crs=4326),
-            None,
-        ],
-        crs=4326,
-        epoch=2020.0,
-    )
+    mixed = gm.GeometryArray([None, gm.Point(0.5, 0.5, space=chart), None], space=chart)
     clipped_mixed = gm.intersection(mixed, box_in_frame(mixed, (-1, -1, 1, 1)))
     assert clipped_mixed.is_missing.tolist() == [True, False, True]
-    assert clipped_mixed[1].to_wkt(drop_epoch=True) == 'POINT (0.5 0.5)'
+    assert clipped_mixed[1].to_wkt() == 'POINT (0.5 0.5)'
     assert clipped_mixed.crs == gm.CRS('EPSG:4326')
     assert clipped_mixed.epoch == 2020.0
 
     mixed_storage = gm.GeometryArray(
         [
-            gm.Point(0.5, 0.5, crs=4326),
-            gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
+            gm.Point(0.5, 0.5, space=chart),
+            gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=chart),
             None,
         ],
-        crs=4326,
-        epoch=2020.0,
+        space=chart,
     )
     gathered_rows = mixed_storage[[2, 2]]
     gathered_missing = gm.intersection(
@@ -1368,7 +1567,7 @@ def test_intersection_with_box_packed_missing_and_gathered_rows_preserve_mask_an
     assert gathered_missing.crs == gm.CRS('EPSG:4326')
     assert gathered_missing.epoch == 2020.0
 
-    empty_rows = gm.GeometryArray([], crs=4326, epoch=2020.0)
+    empty_rows = gm.GeometryArray([], space=gm.Space(crs=4326, epoch=2020.0))
     empty = gm.intersection(empty_rows, box_in_frame(empty_rows, (-1, -1, 1, 1)))
     assert len(empty) == 0
     assert empty.crs == gm.CRS('EPSG:4326')
@@ -1538,7 +1737,31 @@ def test_rectangle_clips_positive_collapsed_shell_support() -> None:
 
     clipped = gm.intersection(collapsed, box_in_frame(collapsed, (1, -1, 3, 1)))
 
-    assert clipped.to_wkt() == 'LINESTRING (1 0, 3 0)'
+    assert clipped.geometry_type == 'LineString'
+    assert gm.equals(clipped, gm.LineString([(1, 0), (3, 0)]))
+    # The closing edge retraces the shell. At x=2 it contributes Z=5,
+    # while the authored middle occurrence contributes Z=9: their mean is 7,
+    # not the 6 obtained by interpolating only the clipped endpoints.
+    for shell in (
+        '0 0 0 10, 2 0 9 10, 4 0 10 10, 0 0 0 10',
+        '0 0 0 10, 4 0 10 10, 2 0 9 10, 0 0 0 10',
+    ):
+        field_shell = gm.from_wkt(f'POLYGON ZM (({shell}))')
+        field_clip = gm.intersection(
+            field_shell, box_in_frame(field_shell, (1, -1, 3, 1))
+        )
+        assert field_clip.coordinate_axes == 'XYZM'
+        assert sorted(field_clip.coords) == [
+            (1, 0, 3.5, 10),
+            (2, 0, 7, 10),
+            (3, 0, 8.5, 10),
+        ]
+
+    # Conflicting M on the retraced edge drops M without losing the Z mean.
+    conflict = gm.from_wkt('POLYGON ZM ((0 0 0 10, 2 0 9 19, 4 0 10 20, 0 0 0 10))')
+    conflict_clip = gm.intersection(conflict, box_in_frame(conflict, (1, -1, 3, 1)))
+    assert conflict_clip.coordinate_axes == 'XYZ'
+    assert sorted(conflict_clip.coords) == [(1, 0, 3.5), (2, 0, 7), (3, 0, 8.5)]
 
 
 def test_shared_paths_tiny_collinear_segments_stay_same_direction() -> None:
@@ -1574,3 +1797,98 @@ def test_overlay_operators_provenance_shared_edge():
     a = gm.box(0, 0, 2, 2)
     b = gm.box(1, 1, 3, 3)
     assert gm.equals(a & b, gm.box(1, 1, 2, 2))
+
+
+def test_chart_intersection_selects_exact_support_before_seam_encoding() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    tiny = math.ulp(0.0)
+    slope = gm.LineString([(170, 0), (-160, tiny)], space=space)
+    other = gm.LineString([(170, 0), (-150, tiny)], space=space)
+    horizontal = gm.LineString([(170, 0), (-160, 0)], space=space)
+    vertical = gm.LineString([(180, 0), (180, tiny)], space=space)
+    wedge = gm.Polygon([(170, 0), (-150, tiny), (-160, tiny)], space=space)
+    two = gm.MultiLineString([slope, other], space=space)
+
+    def results(a: gm.Geometry, b: gm.Geometry):
+        for left, right in ((a, b), (b, a)):
+            yield gm.intersection(left, right)
+            yield gm.intersection_all([left, right])
+            rows = gm.intersection(gm.GeometryArray([left, None]), right)
+            assert rows[1] is None
+            yield rows[0]
+
+    for sign in (-1, 1):
+        seam = gm.Point(sign * 180, 0, space=space)
+        endpoint = gm.Point(170, 0, space=space)
+        probes = gm.MultiPoint([endpoint, seam], space=space)
+        assert not gm.intersects(slope, seam)
+        for result in results(slope, seam):
+            assert result.is_empty
+        for result in results(slope, probes):
+            assert isinstance(result, gm.Point) and gm.equals(result, endpoint)
+        for result in results(horizontal, seam):
+            assert isinstance(result, gm.Point) and gm.equals(result, seam)
+    for result in results(slope, vertical):
+        assert isinstance(result, gm.Point) and not result.is_empty
+    for result in results(two, vertical):
+        assert isinstance(result, gm.MultiPoint)
+        assert len({(x, y) for x, y in result.coords}) == 2
+    assert wedge.is_valid and gm.relate(wedge, vertical)[0] == '1'
+    for result in results(wedge, vertical):
+        assert isinstance(result, gm.LineString) and result.is_valid
+        assert len({(x, y) for x, y in result.coords}) == 2
+
+
+def test_chart_overlay_proves_fixed_longitude_capacity_separately_from_rounding_collision() -> (
+    None
+):
+    space = gm.Space(crs=4326, model='chart')
+    tiny = math.ulp(0.0)
+
+    def slopes(ends):
+        return gm.MultiLineString(
+            [[(170, 0), (longitude, tiny)] for longitude in ends], space=space
+        )
+
+    meridian = gm.LineString([(180, 0), (180, tiny)], space=space)
+    # Both neighbors of the nearest 0 are legal at these exact contacts.
+    three = slopes((-160, -150, -140))
+    four = slopes((-160, -150, -140, -130))
+    for left, right in ((three, meridian), (meridian, three)):
+        result = gm.intersection(left, right)
+        assert isinstance(result, gm.MultiPoint)
+        assert {y for _, y in result.coords} == {-tiny, 0.0, tiny}
+    # Pin the first site to an authored 0. The two other isolated sites
+    # can occupy opposite neighbors without moving that anchor.
+    anchored = gm.MultiLineString(
+        [[(170, 0), (180, 0)], [(170, 0), (-160, tiny)], [(170, 0), (-150, tiny)]],
+        space=space,
+    )
+    for left, right in ((anchored, meridian), (meridian, anchored)):
+        result = gm.intersection(left, right)
+        assert isinstance(result, gm.MultiPoint)
+        assert {y for _, y in result.coords} == {-tiny, 0.0, tiny}
+    # Four different exact latitudes compete for those same three slots.
+    for left, right in ((four, meridian), (meridian, four)):
+        with pytest.raises(
+            OverflowError, match='no assignment of adjacent floating-point'
+        ):
+            gm.intersection(left, right)
+
+
+def test_chart_nearest_and_intersection_exclude_nonincident_same_row_fields() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    tiny = math.ulp(0.0)
+    incident = gm.from_wkt('LINESTRING Z (170 0 10, -160 0 10)', space=space)
+    missed = gm.from_wkt(f'LINESTRING Z (170 0 30, -160 {tiny} 30)', space=space)
+    source = gm.GeometryCollection([incident, missed], space=space)
+    contact = gm.Point(180, 0, z=100, space=space)
+    assert not gm.intersects(missed, contact)
+    for left, right, expected in (
+        (source, contact, (10, 100)),
+        (contact, source, (100, 10)),
+    ):
+        first, second = gm.nearest_points(left, right)
+        assert (first.z, second.z) == expected
+        closest = gm.intersection(left, right)
+        assert isinstance(closest, gm.Point) and closest.z == 55

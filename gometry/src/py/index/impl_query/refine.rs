@@ -1,58 +1,12 @@
 use super::{
-    BatchResult, Bounds, DistanceUnit, DwithinDistance, IndexPredicate, Predicate,
+    BatchResult, DistanceUnit, DwithinDistance, IndexPredicate, MetricSelection, Predicate,
     PreparedIndexQuery, PreparedPlan, PyGeometry, PyGeometryArray, PySpatialIndex, QueryDomain,
-    ShapeRow, TopologyDomain, admitted_query, candidate_policy, crs, index_envelopes,
-    pair_dwithin_geodesic, pair_dwithin_planar, retain_row,
+    ShapeRow, TopologyDomain, admitted_query, candidate_policy, crs, index_bounds,
+    pair_dwithin_planar, retain_row,
 };
 use crate::CsrBuilder;
+use crate::geometry::space::ModelConstraint;
 use crate::py::list_array::ListArray;
-
-fn rect_covers_bounds(rect: Bounds, entry: Bounds) -> bool {
-    rect.minx() <= entry.minx()
-        && entry.maxx() <= rect.maxx()
-        && rect.miny() <= entry.miny()
-        && entry.maxy() <= rect.maxy()
-}
-
-fn rect_strictly_contains_bounds(rect: Bounds, entry: Bounds) -> bool {
-    rect.minx() < entry.minx()
-        && entry.maxx() < rect.maxx()
-        && rect.miny() < entry.miny()
-        && entry.maxy() < rect.maxy()
-}
-
-fn row_has_guaranteed_nonempty_support(row: ShapeRow<'_>) -> bool {
-    matches!(
-        row.kind(),
-        crate::geometry::GeometryKind::Point
-            | crate::geometry::GeometryKind::MultiPoint
-            | crate::geometry::GeometryKind::LineString
-            | crate::geometry::GeometryKind::MultiLineString
-    )
-}
-
-fn rect_entry_shortcut(
-    predicate: Predicate,
-    rect: Bounds,
-    entry: Bounds,
-    row: ShapeRow<'_>,
-) -> Option<bool> {
-    if !rect_covers_bounds(rect, entry) || !row_has_guaranteed_nonempty_support(row) {
-        return None;
-    }
-    match predicate {
-        Predicate::Intersects | Predicate::Covers => Some(true),
-        Predicate::Contains | Predicate::ContainsProperly => {
-            rect_strictly_contains_bounds(rect, entry).then_some(true)
-        },
-        Predicate::Touches => rect_strictly_contains_bounds(rect, entry).then_some(false),
-        Predicate::Crosses | Predicate::Overlaps | Predicate::Disjoint => Some(false),
-        Predicate::Within | Predicate::CoveredBy => {
-            (!rect_covers_bounds(entry, rect)).then_some(false)
-        },
-        Predicate::Equals => (entry != rect).then_some(false),
-    }
-}
 
 impl PySpatialIndex {
     pub(super) fn refine_prepared(
@@ -63,7 +17,6 @@ impl PySpatialIndex {
         plan: &PreparedIndexQuery,
     ) -> BatchResult<Vec<usize>> {
         let mut matches = candidates;
-        let domain = self.domain();
         let mut products = self.rows.operation();
         match plan {
             PreparedIndexQuery::Topological { predicate, .. } => {
@@ -72,7 +25,8 @@ impl PySpatialIndex {
                     query,
                     query_cache,
                     &spec,
-                    domain,
+                    plan.query_domain(),
+                    self,
                     &mut products,
                     &mut matches,
                     0,
@@ -85,7 +39,7 @@ impl PySpatialIndex {
                 match resolved {
                     crs::ResolvedMetric::Planar { to_metre } => {
                         retain_row(&mut matches, 0, |idx| {
-                            let mut source = products.resolve_live(idx)?;
+                            let mut source = products.resolve_exact(idx, "spatial index query")?;
                             let data = source.prepared()?;
                             pair_dwithin_planar(to_metre.get(), &data, query, distance)
                                 .map_err(Into::into)
@@ -94,16 +48,29 @@ impl PySpatialIndex {
                     crs::ResolvedMetric::Geodesic(metric) => {
                         let query_cache =
                             query_cache.expect("geographic refinement has a query cache");
+                        let query_constraint = std::cell::OnceCell::new();
                         retain_row(&mut matches, 0, |idx| {
-                            let mut source = products.resolve_live(idx)?;
+                            let mut source = products.resolve_exact(idx, "spatial index query")?;
+                            let domain = plan.query_domain().pair_domain(
+                                self,
+                                || {
+                                    (
+                                        source.row().model_constraint(),
+                                        *query_constraint
+                                            .get_or_init(|| ModelConstraint::of(query.shape())),
+                                    )
+                                },
+                                "spatial index query",
+                            )?;
                             let data = source.prepared()?;
                             let cache = source.frame_cache();
-                            pair_dwithin_geodesic(
+                            crate::broadcast::pair_dwithin_geodesic_in_domain(
                                 metric,
                                 &data,
                                 &cache,
                                 query,
                                 query_cache,
+                                domain,
                                 distance,
                             )
                             .map_err(Into::into)
@@ -126,16 +93,27 @@ impl PySpatialIndex {
         geometry: &PyGeometry,
         predicate: IndexPredicate,
         distance: Option<DwithinDistance>,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
     ) -> BatchResult<Vec<usize>> {
-        let plan =
-            PreparedIndexQuery::for_geometry(self, geometry, Some(predicate), distance, unit)?;
+        let plan = PreparedIndexQuery::for_geometry(
+            self,
+            geometry,
+            Some(predicate),
+            distance,
+            selection,
+            unit,
+        )?;
         if let IndexPredicate::Topological(predicate) = predicate
             && distance.is_none()
         {
             let query_plan = geometry.prepared_plan();
-            let query_cache = matches!(self.domain(), TopologyDomain::Geographic(_))
-                .then(|| geometry.frame_cache());
+            let needs_cache = matches!(self.domain()?, TopologyDomain::Chart(_))
+                || matches!(
+                    plan.query_domain().topology(self)?,
+                    TopologyDomain::Chart(_)
+                );
+            let query_cache = needs_cache.then(|| geometry.frame_cache());
             return self.topological_matches(
                 &query_plan,
                 query_cache.as_deref(),
@@ -218,158 +196,70 @@ impl PySpatialIndex {
         logical_row: Option<usize>,
         out: &mut Vec<usize>,
     ) -> BatchResult<()> {
-        let mut entry_scratch = Vec::new();
-        let mut bitmap_scratch = Vec::new();
-        self.topological_matches_append_with_scratch(
+        let mut products = self.rows.operation();
+        self.topological_matches_append_with_products(
             shape,
             query_cache,
             predicate,
             query_domain,
             logical_row,
+            self.rows.is_packed_points_only(),
+            &mut products,
             out,
-            &mut entry_scratch,
-            &mut bitmap_scratch,
         )
     }
 
-    pub(crate) fn topological_matches_append_with_scratch(
+    fn topological_matches_append_with_products(
         &self,
         shape: &PreparedPlan,
         query_cache: Option<&crate::geometry::FrameDependentCaches>,
         predicate: Predicate,
         query_domain: QueryDomain,
         logical_row: Option<usize>,
+        packed_points_only: bool,
+        products: &mut super::IndexRowOperation<'_>,
         out: &mut Vec<usize>,
-        entry_scratch: &mut Vec<(usize, Bounds)>,
-        bitmap_scratch: &mut Vec<u64>,
     ) -> BatchResult<()> {
         let row_start = out.len();
-        let Some(query_bounds) = shape.bounds() else {
+        let query_topology = query_domain.topology(self)?;
+        query_domain.admit_row(ShapeRow::Shape(shape.shape()), None, logical_row)?;
+        let Some(query_bounds) = index_bounds(shape.shape(), shape.bounds(), query_topology)?
+        else {
             return Ok(());
         };
-        query_domain.admit_shape(shape.shape(), Some(query_bounds), logical_row)?;
+        let spec = predicate.spec();
         if self.metadata.is_none() {
             return Ok(());
         }
-        let spec = predicate.spec();
-        let domain = self.domain();
-        if self.cover_counts.is_empty() {
-            let cover = index_envelopes(shape.shape(), query_bounds, domain)?;
-            let windows = cover.windows(candidate_policy(&spec));
-            if let [window] = windows {
-                let ordinary_geo = match domain {
-                    TopologyDomain::Cartesian => None,
-                    TopologyDomain::Geographic(frame)
-                        if frame.bounds_certify_ordinary_support(query_bounds) =>
-                    {
-                        Some(frame)
-                    },
-                    TopologyDomain::Geographic(_) => {
-                        // Fall through to full geographic cover/refinement when
-                        // the query itself approaches seams or poles.
-                        self.collect_cover_candidates_with_scratch(
-                            shape.shape(),
-                            query_bounds,
-                            candidate_policy(&spec),
-                            out,
-                            bitmap_scratch,
-                        )?;
-                        let mut products = self.rows.operation();
-                        retain_topological(
-                            shape,
-                            query_cache,
-                            &spec,
-                            domain,
-                            &mut products,
-                            out,
-                            row_start,
-                        )?;
-                        return Ok(());
-                    },
-                };
-                entry_scratch.clear();
-                self.collect_intersecting_entries(window, entry_scratch);
-                if entry_scratch.is_empty() {
-                    return Ok(());
-                }
-                let query_rect =
-                    crate::geometry::is_axis_aligned_rectangle(shape.shape(), query_bounds)
-                        .then_some(query_bounds);
-                let evaluator = crate::predicates::engine::FixedPredicate::new(&spec, shape, true);
-                let element_count = entry_scratch.len();
-                let mut products = self.rows.operation();
-                let mut query_prepared = None;
-                for &(idx, entry_bounds) in entry_scratch.iter() {
-                    let mut source = products.resolve_live(idx)?;
-                    let row = source.row();
-                    if let Some(frame) = ordinary_geo
-                        && !frame.bounds_certify_ordinary_support(entry_bounds)
-                    {
-                        if let Some(verdict) = evaluator.kind_gate(row) {
-                            if verdict {
-                                out.push(idx);
-                            }
-                            continue;
-                        }
-                        let query_cache = query_cache
-                            .expect("geographic topological refinement has a query cache");
-                        let query = admitted_query(&mut query_prepared, shape, query_cache, frame)?;
-                        let data = source.prepared()?;
-                        let cache = source.frame_cache();
-                        if evaluator.geographic(
-                            query,
-                            crate::geometry::GeographicPrepared::try_new(&data, &cache, frame)?,
-                            element_count,
-                        )? {
-                            out.push(idx);
-                        }
-                        continue;
-                    }
-                    if let Some(rect) = query_rect {
-                        if let Some(verdict) =
-                            rect_entry_shortcut(spec.predicate, rect, entry_bounds, row)
-                        {
-                            if verdict {
-                                out.push(idx);
-                            }
-                            continue;
-                        }
-                        if spec.predicate == Predicate::Intersects
-                            && let Some(intersects) =
-                                crate::geometry::rectangle_intersects_row(rect, row)
-                        {
-                            if intersects {
-                                out.push(idx);
-                            }
-                            continue;
-                        }
-                    }
-                    if evaluator
-                        .cartesian(row, Some(entry_bounds), element_count, || source.prepared())?
-                    {
-                        out.push(idx);
-                    }
-                }
-                if let Some(tail) = out.get_mut(row_start..) {
-                    tail.sort_unstable();
-                }
-                return Ok(());
-            }
-        }
-        self.collect_cover_candidates_with_scratch(
+        self.collect_cover_candidates(
             shape.shape(),
             query_bounds,
             candidate_policy(&spec),
+            query_topology,
             out,
-            bitmap_scratch,
         )?;
-        let mut products = self.rows.operation();
+        if out.len() == row_start {
+            return Ok(());
+        }
+        // Every entry in a packed-points-only Cartesian index is a single finite
+        // point whose STR-tree AABB is `[x, y]..[x, y]`. When the query is an
+        // axis-aligned filled rectangle and the predicate is `Intersects`, the
+        // cover test `envelope.intersects(query_bounds)` is already exact.
+        if packed_points_only
+            && predicate == Predicate::Intersects
+            && query_topology == TopologyDomain::Cartesian
+            && matches!(self.domain()?, TopologyDomain::Cartesian)
+            && crate::geometry::is_axis_aligned_rectangle(shape.shape(), query_bounds)
+        {
+            return Ok(());
+        }
         retain_topological(
             shape,
             query_cache,
             &spec,
-            domain,
-            &mut products,
+            query_domain,
+            self,
+            products,
             out,
             row_start,
         )?;
@@ -381,31 +271,58 @@ pub(super) fn retain_topological(
     query: &PreparedPlan,
     query_cache: Option<&crate::geometry::FrameDependentCaches>,
     spec: &super::PredicateSpec,
-    domain: TopologyDomain,
+    query_domain: QueryDomain,
+    index: &PySpatialIndex,
     products: &mut super::IndexRowOperation<'_>,
     matches: &mut Vec<usize>,
     row_start: usize,
 ) -> BatchResult<()> {
     let evaluator = crate::predicates::engine::FixedPredicate::new(spec, query, true);
     let element_count = matches.len().wrapping_sub(row_start);
+    let uniform_cartesian = match query_domain {
+        QueryDomain::Indexed => matches!(index.domain()?, TopologyDomain::Cartesian),
+        QueryDomain::External {
+            topology: TopologyDomain::Cartesian,
+            indexed_topology: TopologyDomain::Cartesian,
+        } => true,
+        QueryDomain::External { .. } => false,
+    };
+    if uniform_cartesian {
+        return retain_row(matches, row_start, |idx| {
+            let mut source = products.resolve_exact(idx, "spatial index query")?;
+            let row = source.row();
+            Ok(
+                evaluator.cartesian(row, source.existing_bounds(), element_count, || {
+                    source.prepared()
+                })?,
+            )
+        });
+    }
     let mut query_prepared = None;
+    let query_constraint = std::cell::OnceCell::new();
     retain_row(matches, row_start, |idx| {
-        let mut source = products.resolve_live(idx)?;
+        let mut source = products.resolve_exact(idx, "spatial index query")?;
         let row = source.row();
-        match domain {
-            TopologyDomain::Cartesian => {
-                Ok(evaluator.cartesian(row, None, element_count, || source.prepared())?)
+        let domain = query_domain.pair_domain(
+            index,
+            || {
+                (
+                    row.model_constraint(),
+                    *query_constraint.get_or_init(|| ModelConstraint::of(query.shape())),
+                )
             },
-            TopologyDomain::Geographic(frame) => {
+            "spatial index query",
+        )?;
+        match domain {
+            TopologyDomain::Cartesian => Ok(evaluator.cartesian(
+                row,
+                source.existing_bounds(),
+                element_count,
+                || source.prepared(),
+            )?),
+            TopologyDomain::Chart(frame) => {
                 if let Some(verdict) = evaluator.kind_gate(row) {
                     return Ok(verdict);
-                }
-                if let Some(verdict) =
-                    evaluator.geographic_ordinary_fast(frame, row, None, element_count, || {
-                        source.prepared()
-                    })
-                {
-                    return Ok(verdict?);
                 }
                 let query_cache =
                     query_cache.expect("geographic topological refinement has a query cache");
@@ -418,6 +335,13 @@ pub(super) fn retain_topological(
                     element_count,
                 )?)
             },
+            TopologyDomain::Spherical(frame) => {
+                if let Some(verdict) = evaluator.kind_gate(row) {
+                    return Ok(verdict);
+                }
+                let data = source.prepared()?;
+                Ok(evaluator.spherical(&data, frame)?)
+            },
         }
     })
 }
@@ -428,6 +352,7 @@ impl PySpatialIndex {
         array: &PyGeometryArray,
         predicate: IndexPredicate,
         distance: Option<DwithinDistance>,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
     ) -> BatchResult<ListArray> {
         if !array.is_compact_nullable()
@@ -439,41 +364,46 @@ impl PySpatialIndex {
                 array.missing(),
                 Some(predicate),
                 distance,
+                selection,
                 unit,
             )?;
             return Ok(ListArray::from_int64_csr(results.ids, results.offsets)?
                 .with_row_missing(array.missing().cloned()));
         }
-        let plan = PreparedIndexQuery::for_array(self, array, Some(predicate), distance, unit)?;
+        let plan =
+            PreparedIndexQuery::for_array(self, array, Some(predicate), distance, selection, unit)?;
         if let IndexPredicate::Topological(topological) = predicate
             && distance.is_none()
         {
             // One frame check for the whole array; rows feed the
             // shape-level core with no per-row wrapper. Matches append
             // straight into the CSR values column (one pass).
-            let domain = self.domain();
+            let needs_cache = matches!(self.domain()?, TopologyDomain::Chart(_))
+                || matches!(
+                    plan.query_domain().topology(self)?,
+                    TopologyDomain::Chart(_)
+                );
             let missing = array.missing().cloned();
+            let packed_points_only = self.rows.is_packed_points_only();
             let (ids, offsets) = {
                 let row_count = array.len();
                 let mut builder = CsrBuilder::<usize>::with_capacity(0, row_count);
-                let mut entry_scratch = Vec::new();
-                let mut bitmap_scratch = Vec::new();
                 let mut rows = array.row_operation();
+                let mut products = self.rows.operation();
                 for logical_row in rows.rows_with_missing(|| ()) {
                     if let crate::array::ArrayRow::Present(row) = logical_row {
                         let row_index = row.logical();
                         let shape = rows.prepared(row)?;
-                        let query_cache = matches!(domain, TopologyDomain::Geographic(_))
-                            .then(|| rows.frame_cache(row_index));
-                        self.topological_matches_append_with_scratch(
+                        let query_cache = needs_cache.then(|| rows.frame_cache(row_index));
+                        self.topological_matches_append_with_products(
                             &shape,
                             query_cache.as_deref(),
                             topological,
                             plan.query_domain(),
                             Some(row_index),
+                            packed_points_only,
+                            &mut products,
                             builder.values_mut(),
-                            &mut entry_scratch,
-                            &mut bitmap_scratch,
                         )?;
                     }
                     let end = builder.len();

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import pickle
 import struct
 
 import gometry as gm
@@ -94,7 +95,7 @@ def test_a3_mixed_axis_multilinestring_rejects_at_construction() -> None:
 
 def test_b1_to_feature_rejects_out_of_range_lonlat() -> None:
     with pytest.raises(gm.InvalidGeometryError, match=r'outside the WGS84 domain'):
-        gm.Feature(gm.Point(181, 91, crs=4326)).to_geojson()
+        gm.Feature(gm.Point(181, 91, space=gm.Space(crs=4326))).to_geojson()
 
 
 def test_crs_free_geojson_rejects_out_of_domain_scalar() -> None:
@@ -131,32 +132,25 @@ def test_crs_free_geojson_round_trip_declares_crs84() -> None:
     )
 
 
-def test_crs_free_geojson_uses_wgs84_antimeridian_rules() -> None:
+def test_crs_free_planar_geojson_preserves_stored_edges() -> None:
     crossing = gm.LineString([(170.0, 0.0), (-170.0, 0.0)])
     array = gm.GeometryArray([crossing])
-    assert json.loads(crossing.to_geojson())['type'] == 'MultiLineString'
-    assert json.loads(array.to_geojson()[0])['type'] == 'MultiLineString'
-    assert crossing.__geo_interface__['type'] == 'MultiLineString'
+    expected = {'type': 'LineString', 'coordinates': [[170.0, 0.0], [-170.0, 0.0]]}
+    assert json.loads(crossing.to_geojson()) == expected
+    assert json.loads(array.to_geojson()[0]) == expected
+    assert crossing.__geo_interface__ == expected
+    assert array.__geo_interface__['features'][0]['geometry'] == expected
     assert (
-        array.__geo_interface__['features'][0]['geometry']['type'] == 'MultiLineString'
+        gm.Feature(crossing).__geo_interface__['geometry'] == expected
     )
-    assert (
-        gm.Feature(crossing).__geo_interface__['geometry']['type'] == 'MultiLineString'
-    )
-    assert (
-        gm.Features([crossing]).__geo_interface__['features'][0]['geometry']['type']
-        == 'MultiLineString'
-    )
+    assert gm.Features([crossing]).__geo_interface__['features'][0]['geometry'] == expected
 
 
-def test_geojson_split_preserves_banks_across_nullable_gathered_routes() -> None:
+def test_geojson_preserves_planar_routes_across_nullable_gathered_rows() -> None:
     crossing = gm.LineString([(170.0, 10.0, 10.0), (-170.0, 10.0, 30.0)])
     expected = {
-        'type': 'MultiLineString',
-        'coordinates': [
-            [[170.0, 10.0, 10.0], [180.0, 10.0, 20.0]],
-            [[-180.0, 10.0, 20.0], [-170.0, 10.0, 30.0]],
-        ],
+        'type': 'LineString',
+        'coordinates': [[170.0, 10.0, 10.0], [-170.0, 10.0, 30.0]],
     }
 
     assert json.loads(crossing.to_geojson()) == expected
@@ -177,41 +171,29 @@ def test_geojson_split_preserves_banks_across_nullable_gathered_routes() -> None
     ] == expected_rows
 
 
-def test_geojson_width_summary_counts_coordinates_after_antimeridian_normalization() -> (
-    None
-):
+def test_geojson_width_summary_counts_stored_coordinates() -> None:
     source = [(-170.0, 10.0)] * 50 + [(170.0, 10.0)]
     geometry = gm.LineString(source)
 
-    assert geometry.to_geojson() == (
-        '{"type":"MultiLineString","coordinates":'
-        '[[[-170.0,10.0],[-180.0,10.0]],[[180.0,10.0],[170.0,10.0]]]}'
-    )
+    encoded = json.loads(geometry.to_geojson())
+    assert encoded['type'] == 'LineString'
+    assert len(encoded['coordinates']) == len(source)
 
 
-def test_b1_to_feature_splits_antimeridian_seam() -> None:
+def test_b1_to_feature_preserves_planar_antimeridian_coordinates() -> None:
     poly = gm.from_wkt(
         'POLYGON((170 0, -170 0, -170 10, 170 10, 170 0))',
         crs=4326,
     )
     feature = gm.Feature(poly).__geo_interface__
-    assert feature['geometry']['type'] == 'MultiPolygon'
-    # Seam-cut: both halves appear (same contract as to_geojson).
-    assert len(feature['geometry']['coordinates']) >= 2
+    assert feature['geometry']['type'] == 'Polygon'
+    assert len(feature['geometry']['coordinates']) == 1
 
 
-def test_b1_to_feature_requires_explicit_epoch_drop() -> None:
-    """Feature serialization requires explicit acknowledgement of epoch loss."""
-    point = gm.Point(0, 0, crs=4326, epoch=2020.0)
-    with pytest.raises(
-        gm.GeometryError,
-        match=r'cannot encode coordinate epoch metadata; '
-        r'pass drop_epoch=True to acknowledge the loss',
-    ):
-        gm.Feature(point).to_geojson()
-
-    feature_text = gm.Feature(point).to_geojson(drop_epoch=True)
-    feature = json.loads(feature_text)
+def test_b1_to_feature_omits_epoch_without_a_permission_flag() -> None:
+    """Feature serialization omits or gates coordinate epoch metadata."""
+    point = gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.0))
+    feature = json.loads(gm.Feature(point).to_geojson(drop_epoch=True))
     assert 'epoch' not in feature
     assert set(feature) >= {'type', 'geometry', 'properties'}
     decoded = gm.from_geojson(feature_text, as_features=True)
@@ -239,29 +221,28 @@ def test_to_geojson_and_geo_interface_reject_unrepresentable_states(
         _ = geometry.__geo_interface__
 
 
-def test_geo_interface_uses_to_geojson_geographic_preparation() -> None:
+def test_geojson_rejects_nonplanar_curve_models() -> None:
     crossing = gm.from_wkt(
         'LINESTRING (170 0, -170 0)',
-        crs=4326,
+        space=gm.Space(crs=4326, model='spherical'),
     )
-    assert json.loads(crossing.to_geojson()) == crossing.__geo_interface__
-    array_interface = gm.GeometryArray([crossing]).__geo_interface__
-    assert array_interface['features'][0]['geometry'] == json.loads(
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
         crossing.to_geojson()
-    )
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        _ = crossing.__geo_interface__
 
-    projected = gm.Point(1, 2, crs=3857)
+    projected = gm.Point(1, 2, space=gm.Space(crs=3857))
     with pytest.raises(gm.CRSError):
         projected.to_geojson()
     with pytest.raises(gm.CRSError):
         _ = projected.__geo_interface__
 
 
-def test_geojson_writers_resolve_metric_for_constant_z_polar_annulus() -> None:
+def test_geojson_writers_preserve_planar_polar_annulus_axes() -> None:
     longitudes = (0.0, 60.0, 120.0, 180.0, -120.0, -60.0)
     shell = [(longitude, 70.0, 5.0) for longitude in longitudes]
     hole = [(longitude, 80.0, 5.0) for longitude in longitudes]
-    annulus = gm.Polygon(shell, holes=[hole], crs=4326)
+    annulus = gm.Polygon(shell, holes=[hole], space=gm.Space(crs=4326))
     array = gm.GeometryArray([annulus])
     outputs = [
         annulus.to_geojson(),
@@ -351,8 +332,8 @@ def test_geoarrow_rejects_explicit_crs_null() -> None:
         gm.from_arrow(batch)
 
 
-def test_spherical_edges_accepted_on_point() -> None:
-    """Edge semantics are vacuous on points — spherical is accepted."""
+def test_spherical_edges_on_point_retain_declared_space() -> None:
+    """Point-only storage retains its declared model even though it has no edges."""
     pytest.importorskip('pyarrow')
     import pyarrow as pa
 
@@ -365,11 +346,61 @@ def test_spherical_edges_accepted_on_point() -> None:
         coords.type,
         metadata={
             b'ARROW:extension:name': b'geoarrow.point',
-            b'ARROW:extension:metadata': b'{"edges":"spherical"}',
+            b'ARROW:extension:metadata': b'{"crs":"OGC:CRS84","edges":"spherical"}',
         },
     )
     batch = pa.RecordBatch.from_arrays([coords], schema=pa.schema([field]))
-    assert gm.from_arrow(batch).geometries.to_wkt() == ['POINT (1 2)']
+    geometries = gm.from_arrow(batch).geometries
+    assert geometries.to_wkt() == ['POINT (1 2)']
+    assert geometries.space.model == 'spherical'
+
+
+def test_wkt_and_wkb_import_accept_a_complete_space() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    text = 'LINESTRING (1 2, 3 4)'
+    planar = gm.from_wkt(text)
+
+    from_text = gm.from_wkt(text, space=space)
+    from_binary = gm.from_wkb(planar.to_wkb(), space=space)
+    from_none_hints = gm.from_wkb(
+        planar.to_wkb(), space=space, crs=None, epoch=None, model=None
+    )
+    assert from_text.space == space
+    assert from_binary.space == space
+    assert from_none_hints.space == space
+    assert from_text == from_binary
+    assert list(from_text.coords) == [(1.0, 2.0), (3.0, 4.0)]
+    batch = gm.from_wkt([text, None], space=space)
+    assert batch.space == space
+    assert batch.is_missing.tolist() == [False, True]
+
+    with pytest.raises(TypeError, match='space cannot be combined'):
+        gm.from_wkt(text, space=space, model='spherical')
+
+
+def test_geojson_import_accepts_only_planar_complete_space() -> None:
+    text = '{"type":"Point","coordinates":[1,2]}'
+    space = gm.Space(crs=4326)
+    geometry = gm.from_geojson(text, space=space)
+    assert geometry.space == space
+    assert gm.from_geojson(text, space=space, crs=None, epoch=None).space == space
+
+    with pytest.raises(TypeError, match='GeoJSON coordinates use Planar edges'):
+        gm.from_geojson(text, space=gm.Space(crs=4326, model='spherical'))
+
+
+def test_polyline_import_retains_explicit_curve_model() -> None:
+    text = '_p~iF~ps|U_ulLnnqC_mqNvxq`@'
+    space = gm.Space(crs=4326, model='chart')
+    geometry = gm.from_polyline(text, space=space)
+    assert (
+        gm.from_polyline(text, space=space, crs=None, epoch=None, model=None).space
+        == space
+    )
+    planar = gm.from_polyline(text)
+
+    assert geometry.space == space
+    assert list(geometry.coords) == list(planar.coords)
 
 
 # ---------------------------------------------------------------------------
@@ -428,21 +459,33 @@ def test_dishonest_geometry_types_superset_rejected(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# D1 — include_srid=True without EPSG SRID raises
+# D1 — srid='auto' without EPSG SRID raises
 # ---------------------------------------------------------------------------
 
 
-def test_include_srid_crs_free_raises() -> None:
-    with pytest.raises(gm.CRSError, match=r'include_srid=True|CRS-free'):
-        gm.Point(1, 2).to_wkb(include_srid=True)
-    with pytest.raises(gm.CRSError, match=r'include_srid=True|CRS-free'):
-        gm.Point(1, 2).to_wkt(include_srid=True)
+def test_auto_srid_crs_free_raises() -> None:
+    with pytest.raises(gm.CRSError, match=r"srid='auto'|CRS-free"):
+        gm.Point(1, 2).to_wkb(srid='auto')
+    with pytest.raises(gm.CRSError, match=r"srid='auto'|CRS-free"):
+        gm.Point(1, 2).to_wkt(srid='auto')
 
 
-def test_include_srid_epsg_still_embeds() -> None:
-    wkb = gm.Point(1, 2, crs=4326).to_wkb(include_srid=True)
-    assert wkb[:4].hex() == '01010000' or True  # EWKB flag present
+def test_auto_srid_epsg_still_embeds() -> None:
+    wkb = gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')
+    assert int.from_bytes(wkb[1:5], 'little') & 0x2000_0000
     assert gm.from_wkb(wkb).crs == gm.CRS('EPSG:4326')
+
+
+def test_explicit_srid_labels_the_wire_without_crs_discovery() -> None:
+    point = gm.Point(1, 2)
+    payload = point.to_wkb(srid=999999)
+    assert payload[5:9] == (999999).to_bytes(4, 'little')
+    assert point.to_wkt(srid=0).startswith('SRID=0;')
+
+    with pytest.raises(TypeError, match='srid must be an integer'):
+        point.to_wkb(srid=True)
+    with pytest.raises(OverflowError, match='unsigned 32-bit range'):
+        point.to_wkt(srid=1 << 32)
 
 
 # ---------------------------------------------------------------------------
@@ -464,12 +507,91 @@ def test_hole_polygons_with_missing_stay_packed() -> None:
         ],
     }
     arr = gm.from_geojson(fc).geometries
-    # Packed polygon payload — not the mixed WKB path.
+    # Packed polygon payload with both CSR levels.
     callable_, args = arr.__reduce__()
-    assert callable_.__name__ == '_unpickle_packed_array_v1'
+    assert callable_.__name__ == '_unpickle_packed_array_v2'
     assert len(args[4]) == 2
     assert arr.to_wkt()[1] is None
     assert arr.is_missing.tolist() == [False, True, False]
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+@pytest.mark.parametrize('codec', ['wkb', 'wkt', 'geojson'])
+def test_coordinate_serializers_reject_full_without_reclassifying_the_value(
+    model: str, codec: str
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    full = gm.Polygon.full(space=space)
+    for value in (full, gm.GeometryArray([full]), gm.GeometryCollection([full])):
+        with pytest.raises(gm.GeometryError, match='coordinate-free Full') as error:
+            getattr(value, f'to_{codec}')()
+        assert not isinstance(error.value, gm.InvalidGeometryError)
+        assert not isinstance(error.value, gm.ParseError)
+    assert not full.is_empty
+    assert pickle.loads(pickle.dumps(full)) == full
+
+
+def test_geojson_feature_exports_reject_full_as_unencodable_not_invalid() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    full = gm.Polygon.full(space=space)
+    values = gm.GeometryArray([None, full], space=space)
+    for export in (
+        lambda: gm.to_feature(full),
+        lambda: gm.to_feature_collection(values),
+        lambda: values.__geo_interface__,
+    ):
+        with pytest.raises(gm.GeometryError, match='coordinate-free Full') as error:
+            export()
+        assert not isinstance(error.value, gm.InvalidGeometryError)
+
+
+def test_geojson_array_full_admission_respects_selection_and_missing_rows() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    full = gm.Polygon.full(space=space)
+    point = gm.Point(1, 2, space=space)
+    values = gm.GeometryArray([full, None, full], space=space)
+    nested = gm.GeometryArray([point, gm.GeometryCollection([full])], space=space)
+    for selected in (values[[2, 0]], nested):
+        with pytest.raises(gm.GeometryError, match='coordinate-free Full'):
+            selected.to_geojson()
+    hidden = values._with_missing([True, True, True])
+    with pytest.raises(gm.GeometryError, match='compatible geometry models') as error:
+        hidden.to_geojson()
+    assert not isinstance(error.value, gm.InvalidGeometryError)
+    lines = gm.GeometryArray([
+        gm.LineString([(0, 0), (1, 1)], space=space),
+        gm.LineString([(2, 2), (3, 3)], space=space),
+    ])
+    for ordinary in (gm.GeometryArray([point], space=space), lines[::-1]):
+        with pytest.raises(
+            gm.GeometryError, match='compatible geometry models'
+        ) as error:
+            ordinary.to_geojson()
+        assert not isinstance(error.value, gm.InvalidGeometryError)
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_full_remains_inspectable_without_a_coordinate_encoding(model: str) -> None:
+    full = gm.Polygon.full(space=gm.Space(crs=4326, model=model))
+    assert str(full) == 'POLYGON FULL'
+    assert format(full, '') == str(full)
+    assert format(full, '.3f') == str(full)
+    assert 'FULL' in repr(full)
+    assert model in repr(full)
+    assert 'FULL' in repr(gm.GeometryCollection([full]))
+    assert bool(full)
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+@pytest.mark.parametrize('encoding', ['auto', 'wkb'])
+def test_arrow_rejects_coordinate_free_full(model: str, encoding: str) -> None:
+    pytest.importorskip('pyarrow')
+    full = gm.Polygon.full(space=gm.Space(crs=4326, model=model))
+    for value in (full, gm.GeometryArray([full])):
+        with pytest.raises(gm.GeometryError, match='coordinate-free Full') as error:
+            value.to_arrow(encoding=encoding)
+        assert not isinstance(error.value, gm.InvalidGeometryError)
+        assert not isinstance(error.value, gm.ParseError)
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +600,7 @@ def test_hole_polygons_with_missing_stay_packed() -> None:
 
 
 def test_from_polyline_accepts_crs84() -> None:
-    encoded = gm.LineString([(1, 2), (3, 4)], crs=4326).to_polyline()
+    encoded = gm.LineString([(1, 2), (3, 4)], space=gm.Space(crs=4326)).to_polyline()
     decoded = gm.from_polyline(encoded, crs='OGC:CRS84')
     assert decoded.crs == gm.CRS('OGC:CRS84')
     assert decoded.to_wkt() == 'LINESTRING (1 2, 3 4)'

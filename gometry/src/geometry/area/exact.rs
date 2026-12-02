@@ -68,10 +68,6 @@ impl ExactRationalArea {
         self.add_fraction(numerator, denominator)
     }
 
-    pub(in crate::geometry) fn round_abs_half(&self) -> Result<f64> {
-        self.round_abs_half_scaled(1.0)
-    }
-
     pub(in crate::geometry) fn round_abs_half_scaled(&self, scale: f64) -> Result<f64> {
         let native = self.round_abs_half_unscaled()?;
         if !((native.is_infinite() && scale < 1.0)
@@ -113,10 +109,6 @@ impl ExactRationalArea {
             },
             Err(error) => Err(error),
         }
-    }
-
-    pub(in crate::geometry) const fn sign(&self) -> ExactSign {
-        self.numerator.sign()
     }
 }
 
@@ -218,8 +210,24 @@ impl ExactFactorialArea {
     }
 
     pub(in crate::geometry) fn scaled_round(&self, scale: &ExactDyadic) -> Result<f64> {
-        let numerator = self.numerator.try_product(scale)?;
-        match round_ratio(&numerator, &self.denominator) {
+        self.round_numerator(&self.numerator.try_product(scale)?)
+    }
+
+    /// Apply the physical scale and a wide additive offset before rounding.
+    pub(in crate::geometry) fn scaled_round_with_offset(
+        &self,
+        scale: &ExactDyadic,
+        offset: &ExactDyadic,
+    ) -> Result<f64> {
+        let numerator = self
+            .numerator
+            .try_product(scale)?
+            .try_add(offset.try_product(&self.denominator)?)?;
+        self.round_numerator(&numerator)
+    }
+
+    fn round_numerator(&self, numerator: &ExactDyadic) -> Result<f64> {
+        match round_ratio(numerator, &self.denominator) {
             Ok(value) => Ok(value),
             Err(error)
                 if matches!(
@@ -229,7 +237,7 @@ impl ExactFactorialArea {
                     )
                 ) =>
             {
-                Ok(if self.sign() == ExactSign::Negative {
+                Ok(if numerator.sign() == ExactSign::Negative {
                     f64::NEG_INFINITY
                 } else {
                     f64::INFINITY

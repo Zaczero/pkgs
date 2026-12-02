@@ -115,7 +115,7 @@ pub(super) fn geohash_cells(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
 /// >>> gm.geohash_bounding_cell(berlin).token
 /// 'u33'
 #[pyfunction]

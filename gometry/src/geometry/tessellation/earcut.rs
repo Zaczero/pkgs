@@ -87,15 +87,20 @@ pub(crate) fn earcut_polygon_with_ids(
     emit: &mut impl FnMut(EarcutTriangle) -> Result<()>,
 ) -> Result<()> {
     let mut next_occurrence = 0_usize;
+    let shell = polygon.shell().ok_or_else(|| {
+        GeometryErrorKind::triangulation(
+            "coordinate-free Full cannot be triangulated in one coordinate plane",
+        )
+    })?;
     let (mut ring, mut ring_ids) =
-        cleaned_earcut_ring_with_ids(&polygon.shell, false, 0, &mut next_occurrence)?;
+        cleaned_earcut_ring_with_ids(shell, false, 0, &mut next_occurrence)?;
     if ring.len() < 3 || open_point_cycle_winding(&ring).is_degenerate() {
         return Ok(());
     }
 
-    let mut holes = Vec::with_capacity(polygon.holes.len());
-    let mut hole_ids = Vec::with_capacity(polygon.holes.len());
-    for (hole_index, hole) in polygon.holes.iter().enumerate() {
+    let mut holes = Vec::with_capacity(polygon.holes().len());
+    let mut hole_ids = Vec::with_capacity(polygon.holes().len());
+    for (hole_index, hole) in polygon.holes().enumerate() {
         let (hole, ids) = cleaned_earcut_ring_with_ids(
             hole,
             true,

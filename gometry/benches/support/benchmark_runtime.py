@@ -725,6 +725,10 @@ def _stop_controlled_process(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
+class ControlledCaseTimeout(SystemExit):
+    """The controlled child exceeded its deadline and has been stopped."""
+
+
 def run_controlled_process(
     command: list[str],
     *,
@@ -940,9 +944,20 @@ def run_controlled_process(
         stdout = b''.join(stdout_lines).decode(errors='replace')
         stderr = bytes(stderr_bytes).decode(errors='replace')
         if returncode != 0:
+            # A traceback's final line leads with the rejection reason, then
+            # may print paths long enough to fill the entire stderr tail.
+            diagnostic = stderr.rstrip()
+            final_line = diagnostic.rpartition('\n')[2]
+            excerpt_size = 400
+            if len(final_line) > 2 * excerpt_size:
+                excerpt = f'{final_line[:excerpt_size]} … {final_line[-excerpt_size:]}'
+            elif len(final_line) > excerpt_size:
+                excerpt = final_line
+            else:
+                excerpt = diagnostic[-excerpt_size:]
             raise SystemExit(
                 f'{case}: controlled case failed with status {returncode}; '
-                f'stdout={stdout!r}; stderr={stderr[-400:]!r}'
+                f'stdout={stdout!r}; stderr={excerpt!r}'
             )
         if (
             ready is None
@@ -1026,7 +1041,9 @@ def run_controlled_process(
         }
     except subprocess.TimeoutExpired as error:
         _stop_controlled_process(process)
-        raise SystemExit(f'{case}: controlled case exceeded {timeout}s') from error
+        raise ControlledCaseTimeout(
+            f'{case}: controlled case exceeded {timeout}s'
+        ) from error
     except BaseException:
         if process.poll() is None:
             _stop_controlled_process(process)

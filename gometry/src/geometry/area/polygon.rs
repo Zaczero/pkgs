@@ -168,12 +168,19 @@ pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
                     visit_shape(shape, visit);
                 }
             },
+            // Points and lines have no area; curved rings are measured by
+            // `shape_area_scaled` before visiting.
             Shape::Point(_)
             | Shape::MultiPoint(_)
             | Shape::LineString(_)
             | Shape::MultiLineString(_)
-            | Shape::Empty(..) => {},
+            | Shape::Empty(..)
+            | Shape::Extended(_) => {},
         }
+    }
+    if shape.extended_kind().is_some() {
+        // Arc segments have no exact rational area; scale the binary64 planar area.
+        return Ok(shape.area() * scale * scale);
     }
     exact_scaled_area(|visit| visit_shape(shape, visit), scale)
 }
@@ -279,21 +286,33 @@ pub(super) fn fast_ring_area_columns(xs: &[f64], ys: &[f64], pairs: usize) -> Op
         return Some((0.0, 0.0));
     }
     let (&ox, &oy) = xs.first().zip(ys.first())?;
-    let x1s = xs.get(1..=pairs).expect("pairs fit the closed x column");
-    let y1s = ys.get(1..=pairs).expect("pairs fit the closed y column");
+    // The two edges incident on the origin contribute exactly zero. Fold the
+    // triangles between consecutive non-anchor vertices directly instead,
+    // carrying each shifted vertex across adjacent edges so each vertex is
+    // subtracted and abs'd once rather than twice.
+    let interior_x = xs.get(1..pairs)?;
+    let interior_y = ys.get(1..pairs)?;
     let mut cross = 0.0_f64;
     let mut product_scale = 0.0_f64;
-    let mut rx0 = 0.0_f64;
-    let mut ry0 = 0.0_f64;
-    for (&x1, &y1) in std::iter::zip(x1s, y1s) {
-        let rx1 = x1 - ox;
-        let ry1 = y1 - oy;
-        let p1 = rx0 * ry1;
-        let p2 = rx1 * ry0;
-        cross += p1 - p2;
-        product_scale += p1.abs() + p2.abs();
-        rx0 = rx1;
-        ry0 = ry1;
+    if let (Some((&first_x, rest_x)), Some((&first_y, rest_y))) =
+        (interior_x.split_first(), interior_y.split_first())
+    {
+        let mut x0 = first_x - ox;
+        let mut y0 = first_y - oy;
+        let mut ax0 = x0.abs();
+        let mut ay0 = y0.abs();
+        for (&raw_x1, &raw_y1) in rest_x.iter().zip(rest_y) {
+            let x1 = raw_x1 - ox;
+            let y1 = raw_y1 - oy;
+            let ax1 = x1.abs();
+            let ay1 = y1.abs();
+            cross += x0 * y1 - x1 * y0;
+            product_scale += ax0 * ay1 + ax1 * ay0;
+            x0 = x1;
+            y0 = y1;
+            ax0 = ax1;
+            ay0 = ay1;
+        }
     }
     // A non-finite term keeps the non-negative `product_scale` non-finite, so
     // one check after the loop leaves the loop free of branches.

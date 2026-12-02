@@ -1,6 +1,7 @@
+#[cfg(test)]
+use super::delaunay_halfedges;
 use super::{
-    ChartPointSite, EMPTY, GeographicFrame, Point, Result, Triangulation, XY, delaunay_halfedges,
-    exact, exact_delaunay, next_halfedge, prev_halfedge, retained_site_longitude,
+    EMPTY, Point, Result, Triangulation, XY, exact, exact_delaunay, next_halfedge, prev_halfedge,
 };
 
 #[derive(Clone, Debug)]
@@ -9,9 +10,6 @@ pub(in crate::geometry::tessellation) struct Site {
     pub(in crate::geometry::tessellation) point: Point,
     pub(in crate::geometry::tessellation) source_ordinal: usize,
     pub(in crate::geometry::tessellation) exact_point: exact::ExactPoint,
-    pub(in crate::geometry::tessellation) retained_chart_site: Option<ChartPointSite>,
-    pub(in crate::geometry::tessellation) quotient_aliases: Vec<usize>,
-    pub(in crate::geometry::tessellation) snapped_sources: Vec<usize>,
 }
 
 impl Site {
@@ -25,30 +23,7 @@ impl Site {
             point,
             source_ordinal,
             exact_point: exact::ExactPoint::from_xy(point.xy()),
-            retained_chart_site: None,
-            quotient_aliases: Vec::new(),
-            snapped_sources: Vec::new(),
         }
-    }
-
-    pub(in crate::geometry::tessellation) fn retained(
-        id: usize,
-        point: Point,
-        source_ordinal: usize,
-        frame: GeographicFrame,
-        chart_site: ChartPointSite,
-    ) -> Result<Self> {
-        let x = retained_site_longitude(frame.longitude(), chart_site.longitude())?;
-        let y = exact::ExactDyadic::from_f64(chart_site.source_y());
-        Ok(Self {
-            id,
-            point,
-            source_ordinal,
-            exact_point: exact::ExactPoint::from_dyadics(x, y),
-            retained_chart_site: Some(chart_site),
-            quotient_aliases: Vec::new(),
-            snapped_sources: Vec::new(),
-        })
     }
 
     pub(in crate::geometry::tessellation) fn rounded_xy(&self) -> Result<XY> {
@@ -106,7 +81,6 @@ impl CertifiedDelaunay {
         self.cocircular_halfedges[slot]
     }
 
-    #[cfg(test)]
     pub(in crate::geometry::tessellation) fn hull(&self) -> &[usize] {
         &self.topology.hull
     }
@@ -156,8 +130,8 @@ impl CertifiedDelaunay {
             .then_some(self.topology.hull.as_slice())
     }
 
-    /// The public layout: faces run clockwise, which is what every
-    /// triangulation consumer outside this module has always read.
+    /// Adapt the certified layout to the historical clockwise test oracle.
+    #[cfg(test)]
     pub(in crate::geometry::tessellation) fn into_topology(self) -> Result<Triangulation> {
         let Self {
             topology:

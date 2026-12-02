@@ -30,13 +30,6 @@ unary_shape_method!(
     doc_unique_points,
     kernels::unary_unique_points
 );
-unary_shape_method!(
-    split_antimeridian,
-    SplitAntimeridian,
-    doc_split_antimeridian,
-    kernels::unary_split_antimeridian
-);
-
 #[pymethods]
 impl PyGeometry {
     /// Consecutive vertex pairs from each line and polygon ring, in source order.
@@ -49,6 +42,7 @@ impl PyGeometry {
     /// -------
     /// GeometryArray[LineString]
     pub fn segments(&self, py: Python<'_>) -> PyResult<PyGeometryArray> {
+        self.reject_curves("segments")?;
         let segments = py.detach(|| self.shape.segments())?;
         if segments.is_empty() {
             return Ok(PyGeometryArray::packed_lines(
@@ -97,22 +91,26 @@ impl PyGeometry {
 
     #[doc = doc_polygonize!(scalar)]
     pub fn polygonize(&self, py: Python<'_>) -> PyResult<PyGeometryArray> {
+        self.reject_curves("polygonize")?;
         self.polygonize_impl(py)
             .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
     #[doc = doc_line_merge!(scalar)]
     #[pyo3(signature = (*, directed = false))]
     pub fn line_merge(&self, py: Python<'_>, directed: bool) -> PyResult<crate::Typed> {
+        self.reject_curves("line_merge")?;
         self.line_merge_impl(py, directed)
             .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
     #[doc = doc_extremes!(scalar)]
     pub fn extremes(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.reject_curves("extremes")?;
         self.extremes_impl(py)
             .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
     #[doc = doc_self_intersections!(scalar)]
     pub fn self_intersections(&self, py: Python<'_>) -> PyResult<PyGeometryArray> {
+        self.reject_curves("self_intersections")?;
         self.self_intersections_impl(py)
             .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
@@ -130,6 +128,7 @@ impl PyGeometryArray {
     /// -------
     /// ListArray[GeometryArray[LineString] | None]
     pub fn segments(&self, py: Python<'_>) -> PyResult<ListArray> {
+        self.reject_curves("segments")?;
         let builder = py.detach(|| -> PyResult<_> {
             let mut builder = crate::CsrBuilder::with_capacity(0, self.len());
             for row in self.row_operation().rows_with_missing(|| ()) {
@@ -199,22 +198,26 @@ impl PyGeometryArray {
 
     #[doc = doc_polygonize!(array)]
     pub fn polygonize(&self, py: Python<'_>) -> PyResult<ListArray> {
+        self.reject_curves("polygonize")?;
         self.polygonize_impl(py)
             .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_line_merge!(array)]
     #[pyo3(signature = (*, directed = false))]
     pub fn line_merge(&self, py: Python<'_>, directed: bool) -> PyResult<Self> {
+        self.reject_curves("line_merge")?;
         self.line_merge_impl(py, directed)
             .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_extremes!(array)]
     pub fn extremes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.reject_curves("extremes")?;
         self.extremes_impl(py)
             .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_self_intersections!(array)]
     pub fn self_intersections(&self, py: Python<'_>) -> PyResult<ListArray> {
+        self.reject_curves("self_intersections")?;
         self.self_intersections_impl(py)
             .map_err(|err| note_array_geometry_type_got(err, self))
     }

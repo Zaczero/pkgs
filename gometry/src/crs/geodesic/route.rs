@@ -1,16 +1,27 @@
-use geographiclib_rs::Geodesic;
+//! Canonical native geodesic routes and degree-angle normalization.
+
+use geographiclib_rs::{DirectGeodesic as _, Geodesic};
 
 use super::ellipsoid_metric::inverse_distance_azimuths;
 use crate::crs::CrsError;
 use crate::error::Result;
+use crate::geographic::GeodeticPole;
 use crate::geometry::Point;
 
+/// One selected native inverse route, expressed at the caller's starting point.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GeodesicRoute {
+    /// Distance in the geodesic model's radius units.
     pub(crate) length: f64,
+    /// Departure degrees clockwise from north in the starting longitude gauge.
     pub(crate) azimuth: f64,
 }
 
+/// Select a reversible native inverse route with canonical pole and antipodal ties.
+#[expect(
+    clippy::float_cmp,
+    reason = "pole and antipodal route ties are exact coordinate identities"
+)]
 pub(crate) fn checked_geodesic_route(
     geodesic: &Geodesic,
     start: Point,
@@ -18,57 +29,76 @@ pub(crate) fn checked_geodesic_route(
 ) -> Result<GeodesicRoute> {
     crate::crs::ensure_geographic_lonlat(start.x, start.y)?;
     crate::crs::ensure_geographic_lonlat(end.x, end.y)?;
-    let (length, azimuth, reverse_azimuth) =
-        inverse_distance_azimuths(geodesic, start.x, start.y, end.x, end.y);
-    ensure_unique_shortest(geodesic, start, end, length, azimuth, reverse_azimuth)?;
-    let (length, azimuth) =
-        spherical_meridional_route(geodesic, start, end).unwrap_or((length, azimuth));
-    Ok(GeodesicRoute { length, azimuth })
-}
-
-#[expect(
-    clippy::float_cmp,
-    reason = "a pole or antimeridian is one specific representable coordinate, and the question is whether a vertex IS that coordinate; a tolerance would admit vertices merely near it"
-)]
-fn ensure_unique_shortest(
-    geodesic: &Geodesic,
-    start: Point,
-    end: Point,
-    length: f64,
-    azimuth: f64,
-    reverse_azimuth: f64,
-) -> Result<()> {
-    if length == 0.0 {
-        return Ok(());
-    }
-    let opposite_poles = start.y.abs() == 90.0 && end.y.abs() == 90.0 && start.y != end.y;
-    let (delta_lon, delta_correction) = angle_difference(start.x, end.x);
-    let exact_half_turn = delta_lon.abs() == 180.0 && delta_correction == 0.0;
-    let opposite_latitudes = start.y == -end.y;
-    if !(length.is_finite() && azimuth.is_finite() && reverse_azimuth.is_finite()) {
+    let canonical = |point: Point| {
+        Point::new_raw_xy(
+            if GeodeticPole::at_degrees(point.y).is_some() {
+                0.0
+            } else {
+                remainder(point.x, 360.0)
+            },
+            point.y,
+        )
+    };
+    let a = canonical(start);
+    let b = canonical(end);
+    let reversed =
+        a.y.total_cmp(&b.y)
+            .then_with(|| a.x.total_cmp(&b.x))
+            .is_gt();
+    let (first, last) = if reversed { (b, a) } else { (a, b) };
+    let (mut length, mut departure, mut arrival) =
+        inverse_distance_azimuths(geodesic, first.x, first.y, last.x, last.y);
+    if !(length.is_finite() && departure.is_finite() && arrival.is_finite()) {
         return Err(CrsError::message(
             "geodesic segment construction produced a non-finite inverse",
         ));
     }
-    let ambiguous = opposite_poles
-        || (geodesic.f == 0.0 && exact_half_turn && opposite_latitudes)
-        || (geodesic.f > 0.0
-            && opposite_latitudes
-            && start.y.abs() < 90.0
-            && end.y.abs() < 90.0
-            && azimuths_show_distinct_branches(azimuth, reverse_azimuth))
-        || (geodesic.f < 0.0 && exact_half_turn && azimuth != 0.0 && azimuth.abs() != 180.0);
-    if ambiguous {
-        return Err(CrsError::message(
-            "geodesic segment endpoints have multiple shortest geodesics",
-        ));
+    if length == 0.0 {
+        return Ok(GeodesicRoute {
+            length,
+            azimuth: 0.0,
+        });
     }
-    Ok(())
-}
-
-fn azimuths_show_distinct_branches(first: f64, second: f64) -> bool {
-    let (difference, correction) = angle_difference(first, second);
-    difference != 0.0 || correction != 0.0
+    let (delta, correction) = angle_difference(first.x, last.x);
+    let antipodal = first.y == -last.y && delta.abs() == 180.0 && correction == 0.0;
+    let opposite_poles = matches!(GeodeticPole::at_degrees(first.y), Some(GeodeticPole::South))
+        && matches!(GeodeticPole::at_degrees(last.y), Some(GeodeticPole::North));
+    if opposite_poles {
+        // Both canonical poles use longitude zero. The north-going prime
+        // meridian therefore has zero azimuth at each end in those gauges.
+        // Direct's terminal pole may use another longitude; its azimuth alone
+        // cannot be transferred back to this canonical destination.
+        departure = 0.0;
+        arrival = 0.0;
+    } else if geodesic.f == 0.0 && antipodal {
+        // The canonical first point chooses the north-going meridian.
+        departure = 0.0;
+        let (_, _, final_azimuth): (f64, f64, f64) =
+            geodesic.direct(first.y, first.x, departure, length);
+        arrival = final_azimuth;
+    } else if let Some((meridian_length, meridian_azimuth)) =
+        spherical_meridional_route(geodesic, first, last)
+    {
+        length = meridian_length;
+        departure = meridian_azimuth;
+        arrival = 180.0 - meridian_azimuth;
+    } else if geodesic.f > 0.0
+        && first.y == -last.y
+        && first.y.abs() < 90.0
+        && arrival.to_radians().cos() < departure.to_radians().cos()
+    {
+        // The other tied oblate branch exchanges the endpoint azimuths.
+        std::mem::swap(&mut departure, &mut arrival);
+    }
+    let mut azimuth = if reversed { arrival + 180.0 } else { departure };
+    // At a pole, express the selected prime-meridian route in the caller's
+    // longitude gauge rather than changing the physical meridian.
+    if start.y == -90.0 {
+        azimuth -= remainder(start.x, 360.0);
+    } else if start.y == 90.0 {
+        azimuth += remainder(start.x, 360.0);
+    }
+    Ok(GeodesicRoute { length, azimuth })
 }
 
 fn spherical_meridional_route(geodesic: &Geodesic, start: Point, end: Point) -> Option<(f64, f64)> {
@@ -181,7 +211,7 @@ pub(crate) fn sincos_degrees(value: f64, correction: f64) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
-    use geographiclib_rs::{DirectGeodesic as _, Geodesic};
+    use geographiclib_rs::{DirectGeodesic as _, Geodesic, InverseGeodesic as _};
 
     use super::checked_geodesic_route;
     use crate::geometry::Point;
@@ -191,17 +221,71 @@ mod tests {
     #[case::geodesic_wgs84_f397cf7c(Geodesic::wgs84(), (0.0, 0.0), (180.0, 0.0))]
     #[case::geodesic_new_6_378_137_0_0_0(Geodesic::new(6_378_137.0, 0.0), (0.0, 10.0), (180.0, -10.0))]
     #[case::geodesic_new_6_378_137_0_0_01(Geodesic::new(6_378_137.0, -0.01), (0.0, 10.0), (180.0, -10.0))]
-    fn geodesic_route_rejects_nonunique_shortest_endpoints(
+    fn geodesic_route_selects_the_same_path_in_both_directions(
         #[case] geodesic: Geodesic,
         #[case] start: (f64, f64),
         #[case] end: (f64, f64),
     ) {
-        checked_geodesic_route(
-            &geodesic,
-            Point::new_raw_xy(start.0, start.1),
-            Point::new_raw_xy(end.0, end.1),
-        )
-        .unwrap_err();
+        let a = Point::new_raw_xy(start.0, start.1);
+        let b = Point::new_raw_xy(end.0, end.1);
+        let forward = checked_geodesic_route(&geodesic, a, b).unwrap();
+        let reverse = checked_geodesic_route(&geodesic, b, a).unwrap();
+        for fraction in [0.25, 0.5, 0.75] {
+            let (lat_a, lon_a): (f64, f64) =
+                geodesic.direct(a.y, a.x, forward.azimuth, forward.length * fraction);
+            let (lat_b, lon_b): (f64, f64) =
+                geodesic.direct(b.y, b.x, reverse.azimuth, reverse.length * (1.0 - fraction));
+            // Longitude is a gauge at the poles. Compare physical positions,
+            // including off-pole stations which distinguish tied branches.
+            let separation: f64 = geodesic.inverse(lat_a, lon_a, lat_b, lon_b);
+            assert!(separation < 1e-5, "station {fraction}: {separation}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::oblate(Geodesic::wgs84(), 90.0, -45.0)]
+    #[case::sphere(Geodesic::new(7.0, 0.0), -180.0, 540.0)]
+    #[case::prolate(Geodesic::new(6_378_137.0, -0.01), 370.0, -725.0)]
+    fn opposite_pole_navigation_keeps_the_prime_meridian_in_each_longitude_gauge(
+        #[case] geodesic: Geodesic,
+        #[case] north_longitude: f64,
+        #[case] south_longitude: f64,
+    ) {
+        // Navigation converts native spellings before calling degree-lane kernels.
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let north = frame
+            .to_geodesic_point(Point::new_raw_xy(north_longitude, 90.0))
+            .unwrap();
+        let south = frame
+            .to_geodesic_point(Point::new_raw_xy(south_longitude, -90.0))
+            .unwrap();
+        // Ten micrometres allows native inverse/direct roundoff while
+        // distinguishing another physical meridian at every interior station.
+        let position_tolerance = 1e-5;
+        for (start, end) in [(north, south), (south, north)] {
+            let route = checked_geodesic_route(&geodesic, start, end).unwrap();
+            let bearing =
+                super::super::bearing::geodesic_bearing(&geodesic, start.x, start.y, end.x, end.y)
+                    .unwrap();
+            for fraction in [0.25, 0.5, 0.75] {
+                let (latitude, longitude): (f64, f64) =
+                    geodesic.direct(start.y, start.x, bearing, route.length * fraction);
+                let separation: f64 = geodesic.inverse(latitude, longitude, latitude, 0.0);
+                assert!(
+                    separation < position_tolerance,
+                    "bearing from {start:?}, station {fraction}: {separation}"
+                );
+                let (longitude, latitude, _) = super::super::bearing::geodesic_point_between(
+                    &geodesic, start.x, start.y, end.x, end.y, fraction, true,
+                )
+                .unwrap();
+                let separation: f64 = geodesic.inverse(latitude, longitude, latitude, 0.0);
+                assert!(
+                    separation < position_tolerance,
+                    "interpolation from {start:?}, station {fraction}: {separation}"
+                );
+            }
+        }
     }
 
     #[rstest::rstest]
@@ -226,5 +310,25 @@ mod tests {
             middle_latitude.is_sign_negative(),
             latitude.is_sign_negative()
         );
+    }
+
+    #[test]
+    fn navigation_and_resampling_share_the_antipodal_route() {
+        let sphere = Geodesic::new(7.0, 0.0);
+        let start = Point::new_raw_xy(0.0, -30.0);
+        let end = Point::new_raw_xy(180.0, 30.0);
+        let route = checked_geodesic_route(&sphere, start, end).unwrap();
+        let bearing =
+            super::super::bearing::geodesic_bearing(&sphere, start.x, start.y, end.x, end.y)
+                .unwrap();
+        let (longitude, latitude, _) = super::super::bearing::geodesic_point_between(
+            &sphere, start.x, start.y, end.x, end.y, 0.5, true,
+        )
+        .unwrap();
+        let (route_latitude, route_longitude): (f64, f64) =
+            sphere.direct(start.y, start.x, route.azimuth, route.length / 2.0);
+        approx::assert_abs_diff_eq!(bearing, route.azimuth.rem_euclid(360.0), epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(longitude, route_longitude, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(latitude, route_latitude, epsilon = 1e-12);
     }
 }

@@ -63,41 +63,14 @@ pub(crate) fn is_simple_array(
     py: Python<'_>,
     values: &crate::PyGeometryArray,
 ) -> PyResult<Py<PyAny>> {
-    if let Some(result) = py.detach(|| try_is_simple_packed(values)) {
+    if let Some(result) =
+        py.detach(|| crate::dispatch::packed_bool_values(values, Operation::IsSimple))
+    {
         return result
             .map_err(PyErr::from)
             .and_then(|values| bool_array(py, values));
     }
     is_simple_array_row_fallback(py, values)
-}
-
-/// Dense + nullable packed is_simple only. Geographic admission failures and
-/// quotient charts fall through to the frame-aware lane.
-fn try_is_simple_packed(array: &crate::PyGeometryArray) -> Option<crate::error::Result<Vec<bool>>> {
-    let domain = match crate::geometry::topology_domain(&array.frame) {
-        Ok(domain) => domain,
-        Err(error) => return Some(Err(error)),
-    };
-    if let crate::geometry::TopologyDomain::Geographic(frame) = domain {
-        let columns = array.packed_columns()?;
-        if !columns.faithful_geographic_predicates(frame) {
-            for row in array.row_operation().present_rows() {
-                let route = match row.row().with_shape(|shape| {
-                    crate::geographic::ScalarGeographicView::try_new(frame, shape)
-                        .ok()
-                        .map(crate::geometry::classify_geographic_validity_chart)
-                }) {
-                    Ok(Some(route)) => route,
-                    Ok(None) => return None,
-                    Err(error) => return Some(Err(error)),
-                };
-                if route == crate::geometry::GeographicTopologyRoute::Quotient {
-                    return None;
-                }
-            }
-        }
-    }
-    array.is_simple_unary_packed()
 }
 
 fn is_simple_array_row_fallback(

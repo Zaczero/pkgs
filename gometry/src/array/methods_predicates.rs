@@ -2,13 +2,13 @@ use numpy::PyArrayDescrMethods as _;
 use pyo3::IntoPyObjectExt as _;
 
 use crate::array::{
-    ArrayRow, ArrowEncoding, Bound, F64Param, GeometryError, Py, PyAny, PyGeometry,
-    PyGeometryArray, PyResult, PyValueError, Python, SimplifyMethod, Typed, pymethods,
+    ArrayRow, ArrowEncoding, Bound, F64Param, GeometryError, Py, PyAny, PyAnyMethods as _,
+    PyGeometry, PyGeometryArray, PyResult, PyValueError, Python, SimplifyMethod, Typed, pymethods,
 };
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage};
 use crate::py::functions::polyline;
-use crate::py::numpy::{object_array, requested_dtype};
-use crate::py::{arrow, arrow_c, errors};
+use crate::py::numpy::{object_array, parse_numpy_dtype};
+use crate::py::{arrow, arrow_c};
 
 impl PyGeometryArray {
     pub(crate) fn materialized_objects(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
@@ -56,7 +56,7 @@ impl PyGeometryArray {
                 },
             }
         }
-        Ok(object_array(py, values))
+        object_array(py, values)
     }
 
     #[pyo3(signature = (dtype=None, copy=None))]
@@ -71,7 +71,10 @@ impl PyGeometryArray {
                 "gometry cannot return the requested array without copying",
             ));
         }
-        if requested_dtype(py, dtype)?.is_some_and(|dtype| dtype.kind() != b'O') {
+        if let Some(dtype) = dtype
+            && !dtype.is_none()
+            && parse_numpy_dtype(dtype)?.kind() != b'O'
+        {
             return Err(GeometryError::new_err("dtype must be object or None"));
         }
         self.to_numpy(py)
@@ -93,17 +96,6 @@ impl PyGeometryArray {
     /// -------
     /// object
     ///     A GeoArrow-compatible array.
-    ///
-    /// Raises
-    /// ------
-    /// ModuleNotFoundError
-    ///     If PyArrow is not installed.
-    /// GeometryError
-    ///     If ``encoding`` is invalid.
-    /// CRSError
-    ///     If CRS metadata cannot be serialized for Arrow export.
-    /// InvalidGeometryError
-    ///     If a geographic geometry has coordinates outside its CRS domain.
     ///
     /// See Also
     /// --------
@@ -149,9 +141,6 @@ impl PyGeometryArray {
     /// ----------
     /// precision : int, default 5
     ///     Decimal digits encoded per ordinate (``0`` to ``11``).
-    /// drop_epoch : bool, default False
-    ///     Permit losing coordinate-epoch metadata, which polyline cannot
-    ///     encode.
     ///
     /// Returns
     /// -------
@@ -168,8 +157,7 @@ impl PyGeometryArray {
     ///     If a row carries Z/M, or a coordinate is outside the
     ///     longitude/latitude domain. Flatten explicitly with ``force_2d()``.
     /// GeometryError
-    ///     If ``precision`` is out of range, or the array carries a coordinate
-    ///     epoch and ``drop_epoch`` is false.
+    ///     If ``precision`` is out of range.
     ///
     /// See Also
     /// --------
@@ -180,14 +168,12 @@ impl PyGeometryArray {
     /// >>> import gometry as gm
     /// >>> gm.GeometryArray([gm.LineString([(0, 0), (1, 1)])]).to_polyline()
     /// ['??_ibE_ibE']
-    #[pyo3(signature = (*, precision = 5, drop_epoch = false))]
+    #[pyo3(signature = (*, precision = 5))]
     pub fn to_polyline(
         &self,
         py: Python<'_>,
         #[pyo3(from_py_with = crate::strict_i32)] precision: i32,
-        drop_epoch: bool,
     ) -> PyResult<Py<PyAny>> {
-        errors::require_epoch_drop(self.epoch(), drop_epoch, "to_polyline")?;
         let factor = polyline::polyline_precision_factor(precision)?;
         let rows = py.detach(|| polyline::present_polylines_of(self, factor))?;
         self.masked_present_row_list(py, rows)
@@ -200,8 +186,12 @@ impl PyGeometryArray {
         tolerance: &F64Param,
         method: SimplifyMethod,
         preserve_topology: bool,
-        physical_frame: Option<crate::geographic::GeographicFrame>,
+        metric: &crate::crs::ResolvedMetric,
     ) -> Option<PyResult<Self>> {
+        let physical_frame = match metric {
+            crate::crs::ResolvedMetric::Geodesic(metric) => Some(metric.frame),
+            crate::crs::ResolvedMetric::Planar { .. } => None,
+        };
         if physical_frame.is_none()
             && let Some(identity) = self.packed_points_identity()
         {
@@ -221,8 +211,11 @@ impl PyGeometryArray {
             }) = self.storage()
         {
             let longitude_axis = match crate::geometry::topology_domain(&self.frame) {
-                Ok(crate::geometry::TopologyDomain::Geographic(frame)) => Some(frame.longitude()),
+                Ok(crate::geometry::TopologyDomain::Chart(frame)) => Some(frame.longitude()),
                 Ok(crate::geometry::TopologyDomain::Cartesian) => None,
+                // This column kernel measures affine chart segments. Leave
+                // normal great-circle edges to the source-model row route.
+                Ok(crate::geometry::TopologyDomain::Spherical(_)) => return None,
                 Err(error) => return Some(Err(error.into())),
             };
             // Propagate real PyResult errors from the packed kernels — never
@@ -246,7 +239,7 @@ impl PyGeometryArray {
                         tolerance,
                         method,
                         longitude_axis,
-                        physical_frame,
+                        metric,
                     ));
                 }
                 return None;
@@ -257,7 +250,7 @@ impl PyGeometryArray {
                 tolerance,
                 method,
                 longitude_axis,
-                physical_frame,
+                metric,
             ));
         }
         None

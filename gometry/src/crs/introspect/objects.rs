@@ -224,12 +224,16 @@ fn authority_object_info_with_definition(
     info
 }
 
+/// Copy an owned object's identity and reusable definition before releasing it.
+///
+/// An unnamed bound or derived child cannot be reconstructed from its display
+/// name; downstream coordinate admission uses its complete definition instead.
 pub(crate) fn owned_authority_object_info(
     context: &ProjContext,
     object: Option<OwnedPj>,
 ) -> Option<AuthorityObjectInfo> {
     let object = object?;
-    let info = authority_object_info(context, &object);
+    let info = authority_object_info_with_definition(context, &object);
     // Drop destroys the owned PJ after metadata copy.
     drop(object);
     Some(info)
@@ -431,6 +435,11 @@ pub(crate) fn datum_admits_geometry_epoch(datum: &DatumInfo) -> bool {
 }
 
 fn live_single_crs_admits_geometry_epoch(context: &ProjContext, crs: &OwnedPj) -> bool {
+    // SAFETY: the live CRS and its creating context remain owned on this thread.
+    if unsafe { proj_sys::proj_crs_has_point_motion_operation(context.as_ptr(), crs.as_ptr()) != 0 }
+    {
+        return true;
+    }
     // SAFETY: DOC-H. Typed SingleCRS; uniquely owned ensemble or null.
     let ensemble = unsafe { proj_sys::proj_crs_get_datum_ensemble(context.as_ptr(), crs.as_ptr()) };
     // SAFETY: `ensemble` is the pointer just returned on this thread's context;

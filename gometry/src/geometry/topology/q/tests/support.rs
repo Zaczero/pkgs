@@ -166,12 +166,10 @@ pub(super) fn compare_source_ray_order(
         .iter()
         .find(|node| {
             pole.is_some_and(|pole| node.pole == Some(pole))
-                || q.node_ports.get(node.ports.clone()).is_some_and(|ports| {
-                    ports.iter().any(|port| {
-                        q.ports
-                            .get(port.0 as usize)
-                            .is_some_and(|port| same_chart_location(&port.point, &origin))
-                    })
+                || q.node_port_ids(node.id).iter().any(|port| {
+                    q.ports
+                        .get(port.0 as usize)
+                        .is_some_and(|port| same_chart_location(&port.point, &origin))
                 })
         })
         .expect("the source rays share their origin node")

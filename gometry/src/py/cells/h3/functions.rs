@@ -1,9 +1,12 @@
 use crate::grid::spherical_arc::H3BoundingWindow;
 use crate::grid::spherical_arc::h3_boundary::h3_cell_contains_windows;
-use crate::py::cells::coverage_ops::{SortedCells, collect_cover_ids};
+use crate::py::cells::coverage_ops::{
+    GridCoverError, SortedCells, collect_cover_ids, parse_max_cells,
+};
+use crate::py::cells::engine::grid_overlap_cover_dispatch;
 use crate::py::cells::h3::register::build_coverage;
 use crate::py::cells::h3::{
-    CellIndex, LatLng, PyH3Cell, Resolution, h3_resolution, parse_h3_index,
+    CellIndex, LatLng, PyH3Cell, Resolution, h3_cell_array, h3_resolution, parse_h3_index,
 };
 use crate::py::cells::{
     Bound, CellArrayError, CellRule, GeometryError, GridKind, H3_MAX_RESOLUTION, Py, PyAny,
@@ -12,14 +15,47 @@ use crate::py::cells::{
 };
 use crate::py::errors::InvalidGeometryError;
 
-pub(super) fn parse_h3_grid_k(value: &Bound<'_, PyAny>) -> PyResult<u32> {
-    let k = crate::py_i64_required("H3 grid distance", value)?;
-    if k < 0 {
-        return Err(GeometryError::new_err(
-            "H3 grid distance must be non-negative",
-        ));
-    }
-    u32::try_from(k).map_err(|_| GeometryError::new_err("H3 grid distance is too large"))
+/// Return all twelve H3 pentagons at one resolution.
+///
+/// Parameters
+/// ----------
+/// resolution : int
+///     H3 resolution from 0 through 15.
+///
+/// Returns
+/// -------
+/// CellArray of H3Cell
+///
+/// Raises
+/// ------
+/// GeometryError
+///     If ``resolution`` is out of range.
+///
+/// Examples
+/// --------
+/// >>> import gometry as gm
+/// >>> len(gm.h3_pentagons(7))
+/// 12
+#[pyfunction]
+pub(super) fn h3_pentagons(resolution: &Bound<'_, PyAny>) -> PyResult<PyCellArray> {
+    let resolution = h3::parse_h3_resolution(resolution)?;
+    Ok(h3_cell_array(resolution.pentagons()))
+}
+
+/// Return the 122 resolution-zero H3 base cells.
+///
+/// Returns
+/// -------
+/// CellArray of H3Cell
+///
+/// Examples
+/// --------
+/// >>> import gometry as gm
+/// >>> len(gm.h3_base_cells())
+/// 122
+#[pyfunction]
+pub(super) fn h3_base_cells() -> PyCellArray {
+    h3_cell_array(CellIndex::base_cells())
 }
 
 /// Build H3 cells from points, coordinate rows, or parallel lon/lat columns.
@@ -132,7 +168,7 @@ pub(super) fn h3_cells(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
 /// >>> gm.h3_bounding_cell(berlin).resolution
 /// 2
 #[pyfunction]
@@ -310,7 +346,7 @@ pub(in crate::py::cells) fn h3_cell_index(cell: &Bound<'_, PyAny>) -> PyResult<C
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
+/// >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
 /// >>> cov = gm.h3_cover(p, resolution=7)
 /// >>> (len(cov), cov.token)
 /// (1, ['872830828ffffff'])
@@ -324,23 +360,37 @@ pub(super) fn h3_cover(
     geom: &Bound<'_, PyAny>,
     resolution: &Bound<'_, PyAny>,
     cell_rule: CellRule,
-    #[pyo3(from_py_with = crate::strict_optional_i64)] max_cells: Option<i64>,
+    #[pyo3(from_py_with = parse_max_cells)] max_cells: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
-    let max_cells = super::super::coverage_ops::parse_max_cells(max_cells)?;
     let resolution = h3::parse_h3_resolution(resolution)?;
-    grid_cover_dispatch(
-        py,
-        geom,
-        GridKind::H3Cell,
-        max_cells,
-        |geometry, effective_max_cells| {
-            let cells = build_coverage(geometry, resolution, cell_rule, effective_max_cells)?;
-            Ok(collect_cover_ids(
-                SortedCells::from_sorted(cells)
-                    .into_vec()
-                    .into_iter()
-                    .map(u64::from),
-            ))
-        },
-    )
+    let build = |geometry: &crate::PyGeometry, effective_max_cells| {
+        let cells = build_coverage(geometry, resolution, cell_rule, effective_max_cells)?;
+        Ok(collect_cover_ids(
+            SortedCells::from_sorted(cells)
+                .into_vec()
+                .into_iter()
+                .map(u64::from),
+        ))
+    };
+    if cell_rule == CellRule::Overlap {
+        grid_overlap_cover_dispatch(
+            py,
+            geom,
+            GridKind::H3Cell,
+            max_cells,
+            |point| {
+                let (longitude, latitude) = crate::grid::canonical_lonlat(point.x, point.y);
+                LatLng::new(latitude, longitude)
+                    .map(|point| u64::from(point.to_cell(resolution)))
+                    .map_err(|error| {
+                        GridCoverError::Native(crate::geometry::GeometryErrorKind::message(
+                            error.to_string(),
+                        ))
+                    })
+            },
+            build,
+        )
+    } else {
+        grid_cover_dispatch(py, geom, GridKind::H3Cell, max_cells, build)
+    }
 }

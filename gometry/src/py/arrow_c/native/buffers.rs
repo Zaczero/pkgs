@@ -1,15 +1,10 @@
-use zerocopy::FromBytes as _;
-use zerocopy::byteorder::little_endian::{I32 as LeI32, I64 as LeI64};
-
 use super::binary_view::{
     rebase_owned_binary_view_offsets, scan_binary_view_data_ranges_owned,
     validate_binary_view_prefixes,
 };
 use super::layout::{ArrowFormat, NullCount};
-use super::{
-    Arc, CaptureLayout, ForeignArrowBuffer, IndexMap, PyOverflowError, PyResult, PyTypeError,
-    arc_from_vec, arc_new, arrow, storage,
-};
+use super::node::owned_or_raw_row_valid;
+use super::*;
 
 /// Snapshot every schema-sized buffer once for this native node, then run
 /// content validation **only on the owned copies** (design-1: never
@@ -47,7 +42,7 @@ pub(super) enum OwnedBufferSlots {
     BinaryView {
         validity: OwnedBuffer,
         views: OwnedBuffer,
-        data: Arc<IndexMap<usize, OwnedBuffer>>,
+        data: Arc<HashMap<usize, OwnedBuffer>>,
         n_buffers: usize,
     },
 }
@@ -104,7 +99,7 @@ pub(super) fn snapshot_native_buffers(array: &mut CaptureLayout) -> PyResult<Own
         // Phase 3: each referenced payload retains only its selected envelope
         // (not the physical parent prefix), after the owned descriptors have
         // been rebased to that local origin.
-        let mut data = IndexMap::default();
+        let mut data = HashMap::default();
         data.reserve(ranges.len());
         for (&data_index, range) in &ranges {
             let len = range
@@ -204,9 +199,20 @@ pub(super) fn snapshot_one_buffer_range(
     let foreign = unsafe { ForeignArrowBuffer::new(source, len, array.shell) };
     // SAFETY: ForeignArrowBuffer::snapshot contract (same as construction).
     let bytes = unsafe { foreign.snapshot() };
+    #[cfg(test)]
+    crate::test_support::import_transfer(|counts| {
+        counts.arrow_snapshot = counts.arrow_snapshot.saturating_add(bytes.len());
+    });
     // Float64 values: decode LE f64 once at admission; drop the byte copy.
     if matches!(array.format, ArrowFormat::Float64) && index == 1 {
-        return owned_f64_from_le_bytes(&bytes).map(OwnedBuffer::F64);
+        let decoded = owned_f64_from_le_bytes(&bytes)?;
+        #[cfg(test)]
+        crate::test_support::import_transfer(|counts| {
+            counts.arrow_f64_decode = counts
+                .arrow_f64_decode
+                .saturating_add(decoded.len().saturating_mul(std::mem::size_of::<f64>()));
+        });
+        return Ok(OwnedBuffer::F64(decoded));
     }
     Ok(OwnedBuffer::Bytes(arc_from_vec(bytes)))
 }
@@ -239,68 +245,65 @@ fn snapshot_rebased_offsets(array: &CaptureLayout) -> PyResult<(OwnedBuffer, usi
     // it carries no payload and is unambiguous only at physical offset zero.
     // A sliced empty array still has a meaningful start slot and therefore
     // must provide it for validation.
-    let mut rebased = if array.length == 0
+    let raw = if array.length == 0
         && array.offset == 0
         // SAFETY: `CaptureLayout` pins the producer buffer table for this
         // admission snapshot.
         && unsafe { array.buffer_ptr(1) }.is_null()
     {
-        vec![0; width]
+        arc_from_vec(vec![0; width])
     } else {
         let OwnedBuffer::Bytes(raw) = snapshot_one_buffer_range(array, 1, start, len)? else {
             unreachable!("offset snapshots are byte buffers")
         };
-        Arc::unwrap_or_clone(raw)
+        raw
     };
-    let (first, last) = if width == 4 {
-        let offsets = <[LeI32]>::mut_from_bytes(&mut rebased)
-            .map_err(|_| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
-        let first_slot = offsets
-            .first()
+    let read = |index: usize| -> PyResult<i64> {
+        let at = index
+            .checked_mul(width)
+            .ok_or_else(|| PyTypeError::new_err("Arrow offset index overflows"))?;
+        let end = at
+            .checked_add(width)
+            .ok_or_else(|| PyTypeError::new_err("Arrow offset index overflows"))?;
+        let bytes = raw
+            .get(at..end)
             .ok_or_else(|| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
-        let first = usize::try_from(first_slot.get())
+        Ok(if width == 4 {
+            let bytes = bytes
+                .first_chunk::<4>()
+                .ok_or_else(|| PyTypeError::new_err("Arrow offset is truncated"))?;
+            i64::from(i32::from_le_bytes(*bytes))
+        } else {
+            let bytes = bytes
+                .first_chunk::<8>()
+                .ok_or_else(|| PyTypeError::new_err("Arrow offset width is invalid"))?;
+            i64::from_le_bytes(*bytes)
+        })
+    };
+    let first = usize::try_from(read(0)?)
+        .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
+    let mut rebased = raw.to_vec();
+    let mut last = first;
+    for (index, window) in rebased.chunks_exact_mut(width).enumerate() {
+        let value = usize::try_from(read(index)?)
             .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
-        let mut last = first;
-        for slot in offsets {
-            let value = usize::try_from(slot.get())
-                .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
-            if value < last {
-                return Err(arrow::geoarrow_parse_error("Arrow offsets must be ordered"));
-            }
-            let local = value
-                .checked_sub(first)
-                .ok_or_else(|| arrow::geoarrow_parse_error("Arrow offsets must be ordered"))?;
-            last = value;
+        if value < last {
+            return Err(arrow::geoarrow_parse_error("Arrow offsets must be ordered"));
+        }
+        let local = value
+            .checked_sub(first)
+            .ok_or_else(|| arrow::geoarrow_parse_error("Arrow offsets must be ordered"))?;
+        last = value;
+        if width == 4 {
             let local = i32::try_from(local)
                 .map_err(|_| arrow::geoarrow_parse_error("Arrow offset exceeds i32 range"))?;
-            slot.set(local);
-        }
-        (first, last)
-    } else {
-        let offsets = <[LeI64]>::mut_from_bytes(&mut rebased)
-            .map_err(|_| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
-        let first_slot = offsets
-            .first()
-            .ok_or_else(|| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
-        let first = usize::try_from(first_slot.get())
-            .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
-        let mut last = first;
-        for slot in offsets {
-            let value = usize::try_from(slot.get())
-                .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
-            if value < last {
-                return Err(arrow::geoarrow_parse_error("Arrow offsets must be ordered"));
-            }
-            let local = value
-                .checked_sub(first)
-                .ok_or_else(|| arrow::geoarrow_parse_error("Arrow offsets must be ordered"))?;
-            last = value;
+            window.copy_from_slice(&local.to_le_bytes());
+        } else {
             let local = i64::try_from(local)
                 .map_err(|_| arrow::geoarrow_parse_error("Arrow offset exceeds i64 range"))?;
-            slot.set(local);
+            window.copy_from_slice(&local.to_le_bytes());
         }
-        (first, last)
-    };
+    }
     Ok((OwnedBuffer::Bytes(arc_from_vec(rebased)), first, last))
 }
 
@@ -314,21 +317,12 @@ fn owned_f64_from_le_bytes(bytes: &[u8]) -> PyResult<Arc<Vec<f64>>> {
             "Arrow float64 values length is not a multiple of 8",
         ));
     }
-    let count = bytes.len() / 8;
-    let values = if cfg!(target_endian = "little") {
-        use zerocopy::IntoBytes as _;
-        let mut values = vec![0.0_f64; count];
-        values.as_mut_bytes().copy_from_slice(bytes);
-        values
-    } else {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        debug_assert!(rest.is_empty());
-        let mut values = Vec::with_capacity(count);
-        for chunk in chunks {
-            values.push(f64::from_le_bytes(*chunk));
-        }
-        values
-    };
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    debug_assert!(rest.is_empty());
+    let mut values = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        values.push(f64::from_le_bytes(*chunk));
+    }
     Ok(arc_from_vec(values))
 }
 
@@ -340,32 +334,12 @@ fn validate_owned_null_count(array: &CaptureLayout, buffers: &OwnedBufferSlots) 
     if expected == 0 {
         return Ok(());
     }
-    let Some(OwnedBuffer::Bytes(bitmap)) = buffers.get(0) else {
-        return Err(PyTypeError::new_err(
-            "Arrow validity bitmap is required when null_count > 0",
-        ));
-    };
-    let actual = if bitmap.is_empty() {
-        0
-    } else {
-        let bit_offset = array.offset % 8;
-        let end = bit_offset
-            .checked_add(array.length)
-            .ok_or_else(|| PyTypeError::new_err("Arrow validity index overflows"))?;
-        if end.div_ceil(8) > bitmap.len() {
-            return Err(PyTypeError::new_err(
-                "Arrow validity bitmap is shorter than declared",
-            ));
+    let mut actual = 0_usize;
+    for row in 0..array.length {
+        if !owned_or_raw_row_valid(array, buffers, row)? {
+            actual = actual.wrapping_add(1);
         }
-        let present = storage::ValidityMask::from_bitmap(
-            crate::geometry::SharedSlice::from_arc_vec(Arc::clone(bitmap)),
-            bit_offset,
-            array.length,
-        )
-        .as_ref()
-        .map_or(array.length, storage::ValidityMask::present_count);
-        array.length.wrapping_sub(present)
-    };
+    }
     if actual != expected {
         return Err(arrow::geoarrow_parse_error(format!(
             "Arrow null_count ({expected}) does not match validity bitmap ({actual} null rows)"

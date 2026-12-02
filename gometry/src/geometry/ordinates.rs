@@ -1,36 +1,42 @@
-//! Z/M carry for source-less operation output and exact source-bound geographic
-//! emission.
+//! Z/M carry for source-less operation output and source-bound geometric emission.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cell::Cell;
 
 use crate::collections::HashMap;
 use crate::error::Result;
-use crate::geographic::retained_exact::edges::retained_edge_from_lifted_binary64_pair;
 use crate::geographic::{ComputedSampleOrdinates, RetainedChartDisplacement};
+#[cfg(test)]
+use crate::geometry::TopologyDomain;
 use crate::geometry::segments::projection::{
     point_segment_distance_and_projection, segment_projection,
 };
+use crate::geometry::storage::ShapeRow;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::{
     ChartMetric, CoordinateAxes, GeometryErrorKind, HasM, HasZ, MOrdinate, ON_SEGMENT_EPSILON,
-    OverlayOp, Point, PointKey, RunIdentity, Segment, SegmentProjection, Shape, TopologyDomain,
-    VertexKey, XY, ZOrdinate, axis_pow2_scale, interpolate_optional_ordinate,
-    interpolate_subdivision_ordinate, overlay, point_distance, point_on_segment, same_point,
-    scaled_residual,
+    OverlayOp, Point, PointKey, Segment, SegmentProjection, Shape, XY, ZOrdinate, axis_pow2_scale,
+    interpolate_optional_ordinate, interpolate_subdivision_ordinate, overlay, point_distance,
+    point_on_segment, same_point, scaled_residual, sources,
 };
 use crate::work::{Unmetered, Work};
 
+mod grid_crossing;
+mod records;
+pub(in crate::geometry) use grid_crossing::GridCrossingKey;
 mod trace;
+pub(in crate::geometry) use records::{
+    OriginalValueId, OriginalValueSite, SourceValue, resolve_original_values,
+};
 pub(crate) use trace::{
-    RequestRowId, RequestRowInput, RootCatalog, RootEvaluationContext, RootEvaluationStates,
-    RootId, RootRange, RootRequest, RootSourceData, TraceRows, TraceRowsBuilder,
-    resolve_request_rows, resolve_source_root,
+    RequestProvenance, RequestRowId, RequestRowInput, RootCatalog, RootEvaluationContext,
+    RootEvaluationStates, RootId, RootRange, RootRequest, RootSourceData,
+    SourceParameterUncertainty, TraceRows, TraceRowsBuilder, resolve_request_rows,
+    resolve_source_root,
 };
 #[cfg(test)]
 pub(crate) use trace::{
-    reset_root_range_mapping_counts, root_range_mapping_counts, root_request_row_sorts,
-    root_request_table_builds,
+    reset_root_range_mapping_counts, root_range_mapping_counts, root_request_table_builds,
 };
 
 pub(crate) type SourceArcMetricAccess<'access, 'metric, M = crate::crs::GeodesicMetric> =
@@ -113,13 +119,6 @@ impl<'access, 'metric, M: ChartMetric> SourceArcCapture<'access, 'metric, M> {
     }
 }
 
-pub(crate) const fn source_arc_ordinates_eligible(
-    axes: CoordinateAxes,
-    domain: crate::geometry::TopologyDomain,
-) -> bool {
-    (axes.has_z() || axes.has_m()) && domain.is_geographic()
-}
-
 impl SourceArcContext<'static, 'static, crate::crs::GeodesicMetric> {
     pub(crate) const fn cartesian() -> Self {
         Self::new(crate::geometry::TopologyDomain::Cartesian, None)
@@ -141,6 +140,7 @@ pub(crate) struct RootWorkCounters {
     pub(crate) root_catalog_resolutions: usize,
     pub(crate) root_metric_edge_setups: usize,
     pub(crate) root_metric_length_setups: usize,
+    pub(crate) source_fraction_evaluations: usize,
 }
 
 #[cfg(test)]
@@ -158,6 +158,7 @@ pub(crate) enum RootWorkEvent {
     RootCatalogResolution,
     RootMetricEdgeSetup,
     RootMetricLengthSetup,
+    SourceFractionEvaluation,
 }
 
 #[cfg(test)]
@@ -176,6 +177,7 @@ thread_local! {
             root_catalog_resolutions: 0,
             root_metric_edge_setups: 0,
             root_metric_length_setups: 0,
+            source_fraction_evaluations: 0,
         }) };
 }
 
@@ -232,6 +234,10 @@ pub(crate) fn record_root_work(event: RootWorkEvent) {
                 current.root_metric_length_setups =
                     current.root_metric_length_setups.wrapping_add(1);
             },
+            RootWorkEvent::SourceFractionEvaluation => {
+                current.source_fraction_evaluations =
+                    current.source_fraction_evaluations.wrapping_add(1);
+            },
         }
         counters.set(current);
     });
@@ -240,8 +246,9 @@ pub(crate) fn record_root_work(event: RootWorkEvent) {
 /// Cartesian Z/M lookup for source-preserving operations without exact source
 /// parameters. Geographic producers retain and resolve their source occurrences.
 pub(super) struct OrdinateSource {
-    vertices: HashMap<VertexKey, Vec<Point>>,
-    segments: Vec<(Point, Point)>,
+    catalog: sources::SourceCatalog,
+    vertices: HashMap<PointKey, Vec<OriginalValueId>>,
+    source_edges: Vec<(usize, usize)>,
     /// Cartesian output from snapped overlay kernels can differ slightly from
     /// its exact source intersection.
     tolerance: f64,
@@ -252,41 +259,73 @@ const OVERLAY_SNAP_RELATIVE: f64 = 1.0 / (1_u64 << 28) as f64;
 
 impl OrdinateSource {
     fn new<S: Borrow<Shape>>(inputs: &[S]) -> Result<Self> {
-        // Shared XY owners bound dedup storage without expanding logical
-        // occurrences. Non-collection shapes use their exact count.
-        let capacity = inputs.iter().try_fold(0_usize, |total, input| {
-            let shape = Borrow::<Shape>::borrow(input);
-            shape
-                .point_set_capacity_hint(RunIdentity::XY)
-                .map(|count| total.wrapping_add(count))
+        let axes = inputs.iter().fold(CoordinateAxes::XY, |axes, input| {
+            axes.union(Borrow::<Shape>::borrow(input).axes())
         });
+        let catalog = sources::SourceCatalog::collect(
+            crate::geometry::TopologyDomain::Cartesian,
+            inputs
+                .iter()
+                .map(|input| ShapeRow::Shape(Borrow::<Shape>::borrow(input))),
+            axes,
+        )?;
+        let vertex_count = catalog
+            .paths
+            .iter()
+            .filter(|path| path.weight.is_some())
+            .map(sources::SourcePath::vertex_count)
+            .fold(0_usize, usize::saturating_add)
+            .saturating_add(
+                catalog
+                    .points
+                    .iter()
+                    .filter(|point| point.weight.is_some())
+                    .count(),
+            );
         let mut vertices = crate::collections::try_hash_map()?;
-        let mut segments = Vec::new();
-        if let Some(capacity) = capacity {
-            vertices.reserve(capacity);
-            segments.reserve(capacity);
+        vertices.reserve(vertex_count);
+        for path in &catalog.paths {
+            if path.weight.is_none() {
+                continue;
+            }
+            for vertex in 0..path.vertex_count() {
+                let point = path.coordinates.point_at(vertex);
+                vertices
+                    .entry(PointKey::new(point))
+                    .or_insert_with(Vec::new)
+                    .push(OriginalValueId {
+                        record: path.record,
+                        site: OriginalValueSite::Vertex(vertex),
+                    });
+            }
+        }
+        for point in &catalog.points {
+            if point.weight.is_some() {
+                vertices
+                    .entry(PointKey::new(point.point))
+                    .or_insert_with(Vec::new)
+                    .push(OriginalValueId {
+                        record: point.record,
+                        site: OriginalValueSite::Vertex(point.vertex),
+                    });
+            }
+        }
+        let mut source_edges = Vec::with_capacity(catalog.edge_count());
+        for (source, _, [start, end]) in catalog.source_edges() {
+            if start.z().is_some() || end.z().is_some() || start.m().is_some() || end.m().is_some()
+            {
+                let (path, _) = catalog
+                    .original_edge_path(source)
+                    .expect("source edge belongs to a captured path");
+                source_edges.push((source, path));
+            }
         }
         Ok(Self {
+            catalog,
             vertices,
-            segments,
+            source_edges,
             tolerance: ordinate_tolerance(inputs),
         })
-    }
-
-    fn add_vertex(&mut self, point: Point) {
-        add_vertex(
-            &mut self.vertices,
-            point,
-            crate::geometry::TopologyDomain::Cartesian,
-        );
-    }
-
-    fn add_source_edge(&mut self, start: Point, end: Point) {
-        self.add_vertex(start);
-        self.add_vertex(end);
-        if start.z().is_some() || start.m().is_some() || end.z().is_some() || end.m().is_some() {
-            self.segments.push(canonical_segment(start, end));
-        }
     }
 
     fn build_direct<S: Borrow<Shape>>(
@@ -299,72 +338,35 @@ impl OrdinateSource {
             )
             .into());
         }
-        let mut result = Self::new(inputs)?;
-        for input in inputs {
-            let shape = Borrow::<Shape>::borrow(input);
-            match shape {
-                Shape::Point(point) => result.add_vertex(*point),
-                Shape::MultiPoint(points) => {
-                    for point in points.points() {
-                        result.add_vertex(point);
-                    }
-                },
-                Shape::Empty(..)
-                | Shape::LineString(_)
-                | Shape::MultiLineString(_)
-                | Shape::Polygon(_)
-                | Shape::MultiPolygon(_)
-                | Shape::GeometryCollection(_) => {},
-            }
-            if !(shape.has_z() || shape.has_m()) {
-                continue;
-            }
-            shape.for_each_vertex_pair(|start, end| {
-                if same_point(start, end) {
-                    // A collapsed source edge still contributes both endpoint occurrences.
-                    result.add_vertex(start);
-                    result.add_vertex(end);
-                } else {
-                    result.add_source_edge(start, end);
-                }
-            });
-        }
-        Ok(result)
+        Self::new(inputs)
     }
 
-    /// Resolve each axis independently. A missing source value is not a zero,
-    /// and distinct bit patterns (including signed zero) are conflicting
-    /// values rather than an arbitrary first-source winner.
-    fn resolve(&self, point: Point) -> Result<(Option<f64>, Option<f64>)> {
-        let mut z = AxisValue::default();
-        let mut m = AxisValue::default();
-        let source_vertex = self.vertices.get(&VertexKey::new(
-            point,
-            crate::geometry::TopologyDomain::Cartesian,
-        ));
-        if let Some(candidates) = source_vertex {
-            for &candidate in candidates {
-                z.observe(candidate.z());
-                m.observe(candidate.m());
-            }
-        }
-        // An exact source occurrence owns its XY even when it is merely near
-        // another ordinate-carrying segment. Do not turn that near miss into
-        // a fabricated interpolation through a tolerance envelope.
-        if source_vertex.is_some()
-            && !self
-                .segments
-                .iter()
-                .any(|&(start, end)| point_on_segment(point.xy(), start.xy(), end.xy()))
-        {
-            return Ok((z.value(), m.value()));
-        }
-        if self.segments.is_empty()
-            || (matches!(z, AxisValue::Conflict) && matches!(m, AxisValue::Conflict))
-        {
-            return Ok((z.value(), m.value()));
-        }
-        for &(start, end) in &self.segments {
+    /// Resolve original records and source-edge projections once for this output site.
+    fn resolve(&self, point: Point, axes: CoordinateAxes) -> Result<(Option<f64>, Option<f64>)> {
+        let key = PointKey::new(point);
+        let mut values = self
+            .vertices
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(|&id| {
+                self.catalog
+                    .original_vertex_value(id)
+                    .expect("source vertex index belongs to the catalog")
+            })
+            .collect::<Vec<_>>();
+        let source_vertex = !values.is_empty();
+
+        let mut interior = Vec::new();
+        let mut incident = false;
+        for &(source, path) in &self.source_edges {
+            let source_path = self
+                .catalog
+                .paths
+                .get(path)
+                .expect("source edge path index belongs to the catalog");
+            let [start, end] = source_path.edge_points(source);
+            incident |= point_on_segment(point.xy(), start.xy(), end.xy());
             let pad = self.tolerance;
             let segment_pad = ON_SEGMENT_EPSILON * point_distance(start, end);
             let min_x = start.x.min(end.x) - segment_pad;
@@ -384,11 +386,25 @@ impl OrdinateSource {
                 && !same_point(start, point)
                 && !same_point(end, point)
             {
-                z.observe(source_z);
-                m.observe(source_m);
+                interior.push(SourceValue {
+                    id: OriginalValueId {
+                        record: source_path.record,
+                        site: OriginalValueSite::Interior { source },
+                    },
+                    z: source_z,
+                    m: source_m,
+                });
             }
         }
-        Ok((z.value(), m.value()))
+        // A stored record wins over a merely nearby segment, but exact
+        // incidence still lets other contributing edges supply samples.
+        if !source_vertex || incident {
+            values.extend(interior);
+        }
+        let (z, m) = resolve_original_values(&mut values, axes, |record| {
+            self.catalog.original_record_weight(record)
+        })?;
+        Ok((z.0, m.0))
     }
 }
 
@@ -422,14 +438,6 @@ impl AxisValue {
             Self::Unseen | Self::Conflict => None,
         }
     }
-
-    pub(in crate::geometry) const fn merge(&mut self, other: Self) {
-        match other {
-            Self::Unseen => {},
-            Self::Agreed(value) => self.observe(Some(value)),
-            Self::Conflict => *self = Self::Conflict,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -446,32 +454,45 @@ impl NodeOrdinates {
     pub(crate) const fn m_value(self) -> Option<f64> {
         self.m.value()
     }
-
-    pub(in crate::geometry) const fn merge(&mut self, other: Self) {
-        self.z.merge(other.z);
-        self.m.merge(other.m);
-    }
 }
 
-/// The original root's frame and retained branch stay separate from the lazy
-/// ellipsoid authority used to measure its chart edge.
+/// The original curve stays separate from the lazy source-ellipsoid authority.
+pub(in crate::geometry) enum SourceArcCurve {
+    Chart {
+        frame: crate::geographic::GeographicFrame,
+        longitude: RetainedChartDisplacement,
+    },
+    Spherical {
+        frame: crate::geographic::GeographicFrame,
+    },
+}
+
+/// An admitted attribute request on an original geographic source curve.
 pub(in crate::geometry) enum SourceArcRequest<'a> {
     NoOrdinates,
     Endpoint {
         point: Point,
         axes: CoordinateAxes,
     },
-    Interior {
+    Edge {
         source: &'a [Point; 2],
-        source_frame: crate::geographic::GeographicFrame,
-        longitude: RetainedChartDisplacement,
-        chart_parameter: &'a ExactRational,
+        curve: SourceArcCurve,
+        parameter: &'a ExactRational,
         axes: CoordinateAxes,
     },
 }
 
+/// Whether endpoint parameters identify original records or evaluated edges.
+#[derive(Clone, Copy)]
+enum SourceArcSelection {
+    LiteralEndpoints,
+    Evaluated,
+}
+
 /// Derived chart geometry for one original root. The owner supplies the keyed
 /// slot; exact-request fractions remain beside their `(root, parameter)` rows.
+/// Cached totals are physical metre lengths for ordinary nonmeridian requests;
+/// meridian carry instead evaluates the original dimensionless latitude profile.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RootMetricState {
     edge: Option<crate::crs::ChartEdge>,
@@ -490,10 +511,390 @@ impl RootMetricState {
     }
 }
 
+/// One exact source request's interpolation weight and its numerical anchor.
+///
+/// A small end-relative weight must not be stored as `1 - weight`: that can
+/// discard a source field that remains representable after interpolation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SourceFraction {
+    /// Rounded arclength fraction measured from the original start.
+    FromStart(f64),
+    /// Rounded arclength fraction measured from the original end.
+    FromEnd(f64),
+    /// Retain the original parameter and numerical mean-speed ratio when their
+    /// product has no useful binary64 scale. This preserves interpolation range,
+    /// not an exact-real arclength guarantee.
+    ExactParameter { ratio: f64, from_end: bool },
+}
+
+/// One evaluated source measure and its additional absolute M-unit allowance.
+///
+/// This excludes the adjacent-binary64 resolution interval applied by the
+/// recipient resolver. The allowance is practical rather than certified.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvaluatedSourceMeasure {
+    pub(crate) value: f64,
+    /// Additional M-unit error, or infinity when the evaluator cannot qualify
+    /// this candidate. An infinite allowance must not establish agreement.
+    pub(crate) absolute_allowance: f64,
+}
+
+impl EvaluatedSourceMeasure {
+    pub(crate) const fn exact(value: f64) -> Self {
+        Self {
+            value,
+            absolute_allowance: 0.0,
+        }
+    }
+
+    pub(crate) const fn unqualified(value: f64) -> Self {
+        Self {
+            value,
+            absolute_allowance: f64::INFINITY,
+        }
+    }
+}
+
+impl SourceFraction {
+    fn near_endpoint_parameter(
+        parameter: &ExactRational,
+        work: &mut impl Work,
+    ) -> Result<(f64, bool)> {
+        let rounded = parameter.round_with_work(work)?;
+        Ok(if rounded > 0.5 {
+            (
+                ExactRational::one()
+                    .try_subtract_with_work(parameter, work)?
+                    .round_with_work(work)?,
+                true,
+            )
+        } else {
+            (rounded, false)
+        })
+    }
+
+    fn parallel(parameter: &ExactRational, work: &mut impl Work) -> Result<Self> {
+        let (weight, from_end) = Self::near_endpoint_parameter(parameter, work)?;
+        let exact_weight = if from_end {
+            Cow::Owned(ExactRational::one().try_subtract_with_work(parameter, work)?)
+        } else {
+            Cow::Borrowed(parameter)
+        };
+        // A constructed fraction can carry information even when it rounds to
+        // an ordinary midpoint: opposite large fields can cancel there. Preserve
+        // that lineage until the source value, not its parameter, is narrowed.
+        Ok(
+            if weight < f64::MIN_POSITIVE
+                || !exact_weight.try_eq_with_work(&ExactRational::from_f64(weight), work)?
+            {
+                Self::ExactParameter {
+                    ratio: 1.0,
+                    from_end,
+                }
+            } else if from_end {
+                Self::FromEnd(weight)
+            } else {
+                Self::FromStart(weight)
+            },
+        )
+    }
+
+    #[expect(
+        clippy::float_cmp,
+        reason = "constant finite source fields retain their original signed-zero spelling"
+    )]
+    fn ordinate_values(
+        self,
+        start: Point,
+        end: Point,
+        axes: CoordinateAxes,
+        parameter: &ExactRational,
+        work: &mut impl Work,
+    ) -> Result<(ZOrdinate, MOrdinate)> {
+        match self {
+            Self::FromStart(weight) => {
+                Ok(source_ordinate_values_at_fraction(start, end, axes, weight))
+            },
+            Self::FromEnd(weight) => {
+                let interpolate = |start: Option<f64>, end: Option<f64>| match (start, end) {
+                    (Some(start), Some(end)) if start == end => Some(start),
+                    (start, end) => interpolate_optional_ordinate(end, start, weight),
+                };
+                Ok((
+                    ZOrdinate(if axes.has_z() {
+                        interpolate(start.z(), end.z())
+                    } else {
+                        None
+                    }),
+                    MOrdinate(if axes.has_m() {
+                        interpolate(start.m(), end.m())
+                    } else {
+                        None
+                    }),
+                ))
+            },
+            Self::ExactParameter { ratio, from_end } => {
+                let relative = if from_end {
+                    ExactRational::one().try_subtract_with_work(parameter, work)?
+                } else {
+                    parameter.try_clone_with_work(work)?
+                };
+                let weight =
+                    relative.try_product_with_work(&ExactRational::from_f64(ratio), work)?;
+                let mut interpolate =
+                    |start: Option<f64>, end: Option<f64>| -> Result<Option<f64>> {
+                        let (Some(start), Some(end)) = (start, end) else {
+                            return Ok(None);
+                        };
+                        // Constant fields retain their spelling and avoid losing
+                        // equal subnormals through separate convex products.
+                        if start == end {
+                            return Ok(Some(start));
+                        }
+                        let (start, end) = if from_end { (end, start) } else { (start, end) };
+                        let start = ExactRational::from_f64(start);
+                        let delta =
+                            ExactRational::from_f64(end).try_subtract_with_work(&start, work)?;
+                        let contribution = delta.try_product_with_work(&weight, work)?;
+                        Ok(Some(
+                            start
+                                .try_add_with_work(&contribution, work)?
+                                .round_with_work(work)?,
+                        ))
+                    };
+                let z = if axes.has_z() {
+                    interpolate(start.z(), end.z())?
+                } else {
+                    None
+                };
+                let m = if axes.has_m() {
+                    interpolate(start.m(), end.m())?
+                } else {
+                    None
+                };
+                Ok((ZOrdinate(z), MOrdinate(m)))
+            },
+        }
+    }
+}
+
+fn rational_distance(
+    left: &ExactRational,
+    right: &ExactRational,
+    work: &mut impl Work,
+) -> Result<ExactRational> {
+    if left.try_cmp_with_work(right, work)?.is_ge() {
+        left.try_subtract_with_work(right, work)
+    } else {
+        right.try_subtract_with_work(left, work)
+    }
+}
+
+fn admit_parameter_radius(parameter_radius: f64) -> Result<()> {
+    if parameter_radius.is_finite() && parameter_radius >= 0.0 {
+        Ok(())
+    } else {
+        Err(GeometryErrorKind::Invalid(
+            "source parameter uncertainty must be finite and non-negative".into(),
+        )
+        .into())
+    }
+}
+
+/// Evaluate one M field with a practical absolute allowance in M units.
+///
+/// `parameter_radius` is an absolute uncertainty in the original normalized
+/// source parameter, supplied by the operation that selected or projected it.
+/// Exact retained parameters use zero. An infinite returned allowance means
+/// the evaluator could not qualify the candidate and must not prove agreement.
+// Zero evaluator error and zero parameter radius select exact paths.
+fn measure_with_accuracy<W: Work>(
+    fraction: SourceFraction,
+    parameter: &ExactRational,
+    parameter_radius: f64,
+    start: Point,
+    end: Point,
+    mut estimate_ratio: impl FnMut(f64, bool, &mut W) -> Result<crate::geometry::MetricEstimate>,
+    work: &mut W,
+) -> Result<Option<EvaluatedSourceMeasure>> {
+    let Some(value) = fraction
+        .ordinate_values(start, end, CoordinateAxes::XYM, parameter, work)?
+        .1
+        .0
+    else {
+        return Ok(None);
+    };
+    let (rounded, from_end) = SourceFraction::near_endpoint_parameter(parameter, work)?;
+    let relative = if from_end {
+        ExactRational::one().try_subtract_with_work(parameter, work)?
+    } else {
+        parameter.try_clone_with_work(work)?
+    };
+    let estimate = estimate_ratio(rounded, from_end, work)?;
+    if !estimate.value.is_finite() || !estimate.absolute_error.is_finite() {
+        return Ok(Some(EvaluatedSourceMeasure {
+            value,
+            absolute_allowance: f64::INFINITY,
+        }));
+    }
+    let mut ratio_error = estimate.absolute_error;
+    if estimate.absolute_error != 0.0 {
+        for probe in [rounded.next_down().max(0.0), rounded.next_up().min(1.0)] {
+            let neighbor = estimate_ratio(probe, from_end, work)?;
+            if !neighbor.value.is_finite() || !neighbor.absolute_error.is_finite() {
+                return Ok(Some(EvaluatedSourceMeasure {
+                    value,
+                    absolute_allowance: f64::INFINITY,
+                }));
+            }
+            ratio_error = ratio_error.max(
+                (neighbor.value - estimate.value).abs()
+                    + neighbor.absolute_error
+                    + estimate.absolute_error,
+            );
+        }
+    }
+    if !ratio_error.is_finite() {
+        return Ok(Some(EvaluatedSourceMeasure {
+            value,
+            absolute_allowance: f64::INFINITY,
+        }));
+    }
+    let estimated_weight =
+        relative.try_product_with_work(&ExactRational::from_f64(estimate.value), work)?;
+    let actual_weight =
+        match fraction {
+            SourceFraction::FromStart(weight) if from_end => ExactRational::one()
+                .try_subtract_with_work(&ExactRational::from_f64(weight), work)?,
+            SourceFraction::FromEnd(weight) if !from_end => ExactRational::one()
+                .try_subtract_with_work(&ExactRational::from_f64(weight), work)?,
+            SourceFraction::FromStart(weight) | SourceFraction::FromEnd(weight) => {
+                ExactRational::from_f64(weight)
+            },
+            SourceFraction::ExactParameter {
+                ratio,
+                from_end: source_from_end,
+            } => {
+                let source_relative = if source_from_end == from_end {
+                    relative.try_clone_with_work(work)?
+                } else {
+                    ExactRational::one().try_subtract_with_work(&relative, work)?
+                };
+                let weight =
+                    source_relative.try_product_with_work(&ExactRational::from_f64(ratio), work)?;
+                if source_from_end == from_end {
+                    weight
+                } else {
+                    ExactRational::one().try_subtract_with_work(&weight, work)?
+                }
+            },
+        };
+    let mut fraction_error = rational_distance(&actual_weight, &estimated_weight, work)?
+        .try_add_with_work(
+            &relative.try_product_with_work(&ExactRational::from_f64(ratio_error), work)?,
+            work,
+        )?;
+    if parameter_radius > 0.0 {
+        let mut parameter_error = ExactRational::zero();
+        for probe in [
+            (rounded - parameter_radius).next_down().max(0.0),
+            (rounded + parameter_radius).next_up().min(1.0),
+        ] {
+            let boundary = estimate_ratio(probe, from_end, work)?;
+            if !boundary.value.is_finite() || !boundary.absolute_error.is_finite() {
+                return Ok(Some(EvaluatedSourceMeasure {
+                    value,
+                    absolute_allowance: f64::INFINITY,
+                }));
+            }
+            let boundary_parameter = ExactRational::from_f64(probe);
+            let boundary_weight = boundary_parameter
+                .try_product_with_work(&ExactRational::from_f64(boundary.value), work)?;
+            let distance = rational_distance(&boundary_weight, &estimated_weight, work)?
+                .try_add_with_work(
+                    &boundary_parameter.try_product_with_work(
+                        &ExactRational::from_f64(boundary.absolute_error),
+                        work,
+                    )?,
+                    work,
+                )?;
+            if distance.try_cmp_with_work(&parameter_error, work)?.is_gt() {
+                parameter_error = distance;
+            }
+        }
+        fraction_error = fraction_error.try_add_with_work(&parameter_error, work)?;
+    }
+    let (Some(start_m), Some(end_m)) = (start.m(), end.m()) else {
+        return Ok(None);
+    };
+    let (anchor, other) = if from_end {
+        (end_m, start_m)
+    } else {
+        (start_m, end_m)
+    };
+    let anchor = ExactRational::from_f64(anchor);
+    let other = ExactRational::from_f64(other);
+    let range = rational_distance(&anchor, &other, work)?;
+    let signed_delta = other.try_subtract_with_work(&anchor, work)?;
+    let exact_value = anchor.try_add_with_work(
+        &signed_delta.try_product_with_work(&actual_weight, work)?,
+        work,
+    )?;
+    let arithmetic_error = rational_distance(&exact_value, &ExactRational::from_f64(value), work)?;
+    let allowance = range
+        .try_product_with_work(&fraction_error, work)?
+        .try_add_with_work(&arithmetic_error, work)?;
+    let rounded_allowance = match allowance.round_with_work(work) {
+        Ok(result) if allowance.is_zero() => result,
+        Ok(result) => result.next_up(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                crate::error::ErrorKind::Geometry(GeometryErrorKind::ExactCoordinateOutOfRange)
+            ) =>
+        {
+            f64::INFINITY
+        },
+        Err(error) => return Err(error),
+    };
+    Ok(Some(EvaluatedSourceMeasure {
+        value,
+        absolute_allowance: rounded_allowance,
+    }))
+}
+
+/// Evaluate an affine source measure and its M-unit error allowance.
+///
+/// `parameter_radius` is uncertainty in the normalized source parameter;
+/// pass zero for an exact retained parameter. The result includes the actual
+/// rounding discrepancy of the returned ordinate, including cancellation.
+pub(in crate::geometry) fn affine_source_measure_estimate<W: Work>(
+    source: &[Point; 2],
+    parameter: &ExactRational,
+    parameter_radius: f64,
+    work: &mut W,
+) -> Result<Option<EvaluatedSourceMeasure>> {
+    admit_parameter_radius(parameter_radius)?;
+    let fraction = SourceFraction::parallel(parameter, work)?;
+    measure_with_accuracy(
+        fraction,
+        parameter,
+        parameter_radius,
+        source[0],
+        source[1],
+        |_value, _from_end, _work| {
+            Ok(crate::geometry::MetricEstimate {
+                value: 1.0,
+                absolute_error: 0.0,
+            })
+        },
+        work,
+    )
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SourceArcActivity {
-    pub(crate) projection_interpolations: usize,
     pub(crate) request_constructions: usize,
     pub(crate) root_resolutions: usize,
     pub(crate) root_request_tables: usize,
@@ -504,7 +905,6 @@ pub(crate) struct SourceArcActivity {
 thread_local! {
     static SOURCE_ARC_ACTIVITY: Cell<SourceArcActivity> =
         const { Cell::new(SourceArcActivity {
-            projection_interpolations: 0,
             request_constructions: 0,
             root_resolutions: 0,
             root_request_tables: 0,
@@ -524,13 +924,6 @@ fn update_source_arc_activity(update: impl FnOnce(&mut SourceArcActivity)) {
 #[cfg(test)]
 pub(crate) fn take_source_arc_activity() -> SourceArcActivity {
     SOURCE_ARC_ACTIVITY.with(|activity| activity.replace(SourceArcActivity::default()))
-}
-
-#[cfg(test)]
-pub(crate) fn record_source_arc_projection() {
-    update_source_arc_activity(|activity| {
-        activity.projection_interpolations = activity.projection_interpolations.wrapping_add(1);
-    });
 }
 
 #[cfg(test)]
@@ -590,6 +983,67 @@ impl<'a> SourceArcRequest<'a> {
         chart_parameter: &'a ExactRational,
         longitude: impl FnOnce() -> crate::error::Result<RetainedChartDisplacement>,
     ) -> crate::error::Result<Self> {
+        Self::with_curve(
+            source,
+            axes,
+            chart_parameter,
+            SourceArcSelection::LiteralEndpoints,
+            || {
+                Ok(SourceArcCurve::Chart {
+                    frame: source_frame,
+                    longitude: longitude()?,
+                })
+            },
+        )
+    }
+
+    /// Request attributes at an original angular parameter, before XY publication.
+    pub(in crate::geometry) fn spherical(
+        source_frame: crate::geographic::GeographicFrame,
+        source: &'a [Point; 2],
+        axes: CoordinateAxes,
+        parameter: &'a ExactRational,
+    ) -> crate::error::Result<Self> {
+        Self::with_curve(
+            source,
+            axes,
+            parameter,
+            SourceArcSelection::LiteralEndpoints,
+            || {
+                Ok(SourceArcCurve::Spherical {
+                    frame: source_frame,
+                })
+            },
+        )
+    }
+
+    /// Request an evaluated edge value, retaining the edge at either endpoint.
+    ///
+    /// This is for generated parameters, including projections that round or
+    /// clamp to zero or one. It does not turn such a candidate into an original
+    /// literal record. The caller owns parameter uncertainty and identity.
+    pub(in crate::geometry) fn evaluated(
+        source: &'a [Point; 2],
+        axes: CoordinateAxes,
+        parameter: &'a ExactRational,
+        curve: impl FnOnce() -> crate::error::Result<SourceArcCurve>,
+    ) -> crate::error::Result<Self> {
+        Self::with_curve(
+            source,
+            axes,
+            parameter,
+            SourceArcSelection::Evaluated,
+            curve,
+        )
+    }
+
+    fn with_curve(
+        source: &'a [Point; 2],
+        axes: CoordinateAxes,
+        parameter: &'a ExactRational,
+        selection: SourceArcSelection,
+        curve: impl FnOnce() -> crate::error::Result<SourceArcCurve>,
+    ) -> crate::error::Result<Self> {
         #[cfg(test)]
         record_root_work(RootWorkEvent::SourceArcRequest);
         #[cfg(test)]
@@ -599,19 +1053,19 @@ impl<'a> SourceArcRequest<'a> {
         }
         let zero = ExactRational::zero();
         let one = ExactRational::one();
-        if chart_parameter.try_cmp(&zero)?.is_lt() || chart_parameter.try_cmp(&one)?.is_gt() {
+        if parameter.try_cmp(&zero)?.is_lt() || parameter.try_cmp(&one)?.is_gt() {
             return Err(GeometryErrorKind::Invalid(
-                "source chart parameter is outside the retained edge".into(),
+                "source parameter is outside the retained edge".into(),
             )
             .into());
         }
-        if chart_parameter.is_zero() {
+        if matches!(selection, SourceArcSelection::LiteralEndpoints) && parameter.is_zero() {
             return Ok(Self::Endpoint {
                 point: source[0],
                 axes,
             });
         }
-        if chart_parameter.is_one() {
+        if matches!(selection, SourceArcSelection::LiteralEndpoints) && parameter.is_one() {
             return Ok(Self::Endpoint {
                 point: source[1],
                 axes,
@@ -624,26 +1078,26 @@ impl<'a> SourceArcRequest<'a> {
         if !eligible_axes.has_z() && !eligible_axes.has_m() {
             return Ok(Self::NoOrdinates);
         }
-        Ok(Self::Interior {
+        Ok(Self::Edge {
             source,
-            source_frame,
-            longitude: longitude()?,
-            chart_parameter,
+            curve: curve()?,
+            parameter,
             axes: eligible_axes,
         })
     }
 }
 
-/// Resolve one source vertex's available axes from partial/total chart-edge
-/// arclength. The caller owns a root-keyed state and an exact-request fraction
-/// slot. Eligible interior requests resolve metric authority before rounding or
-/// consulting a cached fraction, and use the same `Work` account for both
-/// rounding and chart-edge measurement.
+/// Evaluate available attributes at an original geographic curve parameter.
+///
+/// The caller owns the root-keyed chart state and exact-request fraction slot.
+/// Eligible edge requests resolve source metric authority before consulting
+/// a cached fraction. Curve interpretation comes from the request, independently
+/// of that metric authority.
 pub(crate) fn source_arc_ordinates<'m, M: ChartMetric + 'm>(
     request: &SourceArcRequest<'_>,
     metric: impl FnOnce() -> crate::error::Result<&'m M>,
     state: &mut RootMetricState,
-    fraction: &mut Option<f64>,
+    fraction: &mut Option<SourceFraction>,
     work: &mut impl Work,
 ) -> crate::error::Result<NodeOrdinates> {
     #[cfg(test)]
@@ -651,69 +1105,43 @@ pub(crate) fn source_arc_ordinates<'m, M: ChartMetric + 'm>(
     match request {
         SourceArcRequest::NoOrdinates => Ok(NodeOrdinates::default()),
         SourceArcRequest::Endpoint { point, axes } => Ok(node_ordinates_at(*point, *axes)),
-        SourceArcRequest::Interior {
+        SourceArcRequest::Edge {
             source,
-            source_frame,
-            longitude,
-            chart_parameter,
+            curve,
+            parameter: source_parameter,
             axes,
         } => {
             let metric = metric()?;
             let [start, end] = **source;
             let mut ordinates = NodeOrdinates::default();
-            if let Some(cached_fraction) = *fraction {
-                let (z, m) = source_ordinate_values_at_fraction(start, end, *axes, cached_fraction);
+            let value = source_arc_fraction(
+                metric,
+                source,
+                curve,
+                source_parameter,
+                state,
+                fraction,
+                work,
+            )?;
+            if let Some(value) = value {
+                let (z, m) = value.ordinate_values(start, end, *axes, source_parameter, work)?;
                 ordinates.z.observe(z.0);
                 ordinates.m.observe(m.0);
             } else {
-                let parameter = chart_parameter.round_with_work(work)?;
-                let edge = if let Some(edge) = state.edge {
-                    edge
-                } else {
-                    work.charge_into_error(1)?;
-                    let edge = crate::crs::ChartEdge::from_retained(
-                        start,
-                        end,
-                        *source_frame,
-                        *longitude,
-                    )?;
-                    state.edge = Some(edge);
-                    #[cfg(test)]
-                    record_root_work(RootWorkEvent::RootMetricEdgeSetup);
-                    edge
-                };
-                if edge.is_degenerate() {
-                    if axes.has_z() {
-                        ordinates.z.observe(start.z());
-                        ordinates.z.observe(end.z());
-                    }
-                    if axes.has_m() {
-                        ordinates.m.observe(start.m());
-                        ordinates.m.observe(end.m());
-                    }
-                } else {
-                    if parameter > 0.0 && parameter < 1.0 && state.total_length.is_none() {
-                        state.total_length = Some(metric.chart_edge_length_with_work(&edge, work)?);
-                        #[cfg(test)]
-                        record_root_work(RootWorkEvent::RootMetricLengthSetup);
-                    }
-                    let value = metric.chart_edge_arclength_fraction_with_work(
-                        &edge,
-                        parameter,
-                        state.total_length,
-                        work,
-                    )?;
-                    *fraction = Some(value);
-                    let (z, m) = source_ordinate_values_at_fraction(start, end, *axes, value);
-                    ordinates.z.observe(z.0);
-                    ordinates.m.observe(m.0);
+                if axes.has_z() {
+                    ordinates.z.observe(start.z());
+                    ordinates.z.observe(end.z());
+                }
+                if axes.has_m() {
+                    ordinates.m.observe(start.m());
+                    ordinates.m.observe(end.m());
                 }
             }
             #[cfg(test)]
             SOURCE_ARC_OBSERVATIONS.with(|observations| {
                 observations.borrow_mut().push(SourceArcObservation {
                     source: [start, end],
-                    parameter: chart_parameter
+                    parameter: source_parameter
                         .round()
                         .expect("source request parameters stay in the unit interval"),
                     z: ordinates.z.value(),
@@ -723,6 +1151,250 @@ pub(crate) fn source_arc_ordinates<'m, M: ChartMetric + 'm>(
             Ok(ordinates)
         },
     }
+}
+
+/// Evaluate an original source's M and additional numerical allowance.
+///
+/// `parameter_radius` is the source-parameter uncertainty supplied by the
+/// producer; zero means the retained parameter is exact. The existing
+/// `fraction` and `state` slots belong to this original request and root.
+/// A stationary physical arc has no interpolated M, except when its source
+/// field is constant; location-only coalescing retains endpoint records separately.
+/// Literal endpoint requests carry no edge, so a nonzero radius is unqualified.
+/// Generated endpoint projections must use [`SourceArcRequest::evaluated`].
+#[expect(
+    clippy::float_cmp,
+    reason = "zero uncertainty and equal stored measures select exact paths"
+)]
+pub(in crate::geometry) fn source_arc_measure_estimate<'m, M: ChartMetric + 'm, W: Work>(
+    request: &SourceArcRequest<'_>,
+    metric: impl FnOnce() -> Result<&'m M>,
+    state: &mut RootMetricState,
+    fraction: &mut Option<SourceFraction>,
+    parameter_radius: f64,
+    work: &mut W,
+) -> Result<Option<EvaluatedSourceMeasure>> {
+    admit_parameter_radius(parameter_radius)?;
+    let SourceArcRequest::Edge {
+        source,
+        curve,
+        parameter,
+        axes,
+    } = request
+    else {
+        return Ok(match request {
+            SourceArcRequest::Endpoint { point, axes } if axes.has_m() => {
+                point.m().map(|value| EvaluatedSourceMeasure {
+                    value,
+                    absolute_allowance: if parameter_radius == 0.0 {
+                        0.0
+                    } else {
+                        f64::INFINITY
+                    },
+                })
+            },
+            SourceArcRequest::NoOrdinates | SourceArcRequest::Endpoint { .. } => None,
+            SourceArcRequest::Edge { .. } => unreachable!("handled by the enclosing match"),
+        });
+    };
+    if !axes.has_m() {
+        return Ok(None);
+    }
+    let metric = metric()?;
+    let selected = source_arc_fraction(metric, source, curve, parameter, state, fraction, work)?;
+    let [start, end] = **source;
+    if let (Some(start_m), Some(end_m)) = (start.m(), end.m())
+        && start_m == end_m
+    {
+        return Ok(Some(EvaluatedSourceMeasure {
+            value: start_m,
+            absolute_allowance: 0.0,
+        }));
+    }
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    match curve {
+        SourceArcCurve::Chart { frame, longitude } => {
+            let edge = if let Some(edge) = state.edge {
+                edge
+            } else {
+                work.charge_into_error(1)?;
+                let edge = crate::crs::ChartEdge::from_retained(start, end, *frame, *longitude)?;
+                state.edge = Some(edge);
+                edge
+            };
+            measure_with_accuracy(
+                selected,
+                parameter,
+                parameter_radius,
+                start,
+                end,
+                |value, from_end, work| {
+                    if from_end {
+                        metric.chart_edge_arclength_ratio_estimate_with_work::<true, _>(
+                            &edge, value, work,
+                        )
+                    } else {
+                        metric.chart_edge_arclength_ratio_estimate_with_work::<false, _>(
+                            &edge, value, work,
+                        )
+                    }
+                },
+                work,
+            )
+        },
+        SourceArcCurve::Spherical { frame } => {
+            work.charge_into_error(1)?;
+            let Some(arc) =
+                crate::geographic::NormalArc::from_admitted_with_work(*frame, source, work)?
+            else {
+                return Ok(None);
+            };
+            measure_with_accuracy(
+                selected,
+                parameter,
+                parameter_radius,
+                start,
+                end,
+                |value, from_end, work| {
+                    metric.normal_arc_arclength_ratio_estimate(&arc, value, from_end, work)
+                },
+                work,
+            )
+        },
+    }
+}
+
+fn source_arc_fraction(
+    metric: &impl ChartMetric,
+    source: &[Point; 2],
+    curve: &SourceArcCurve,
+    parameter: &ExactRational,
+    state: &mut RootMetricState,
+    fraction: &mut Option<SourceFraction>,
+    work: &mut impl Work,
+) -> Result<Option<SourceFraction>> {
+    if let Some(selected) = *fraction {
+        return Ok(Some(selected));
+    }
+    #[cfg(test)]
+    record_root_work(RootWorkEvent::SourceFractionEvaluation);
+    let selected = match curve {
+        SourceArcCurve::Chart { frame, longitude } => {
+            chart_source_fraction(metric, *frame, source, *longitude, parameter, state, work)?
+        },
+        SourceArcCurve::Spherical { frame } => {
+            spherical_source_fraction(metric, *frame, source, parameter, work)?
+        },
+    };
+    *fraction = selected;
+    Ok(selected)
+}
+
+/// Convert a retained chart parameter to its source-surface length weight.
+///
+/// Only chart roots use the reusable edge and whole-length state. A constant
+/// path has no arclength parameter; its endpoint records remain separate.
+fn chart_source_fraction(
+    metric: &impl ChartMetric,
+    frame: crate::geographic::GeographicFrame,
+    source: &[Point; 2],
+    longitude: RetainedChartDisplacement,
+    source_parameter: &ExactRational,
+    state: &mut RootMetricState,
+    work: &mut impl Work,
+) -> crate::error::Result<Option<SourceFraction>> {
+    let edge = if let Some(edge) = state.edge {
+        edge
+    } else {
+        work.charge_into_error(1)?;
+        let [start, end] = *source;
+        let edge = crate::crs::ChartEdge::from_retained(start, end, frame, longitude)?;
+        state.edge = Some(edge);
+        #[cfg(test)]
+        record_root_work(RootWorkEvent::RootMetricEdgeSetup);
+        edge
+    };
+    if edge.is_degenerate() {
+        return Ok(None);
+    }
+    if edge.is_parallel() {
+        // Constant speed makes the normalized weight independent of physical
+        // length, ellipsoid scale and retained longitude turn count.
+        return SourceFraction::parallel(source_parameter, work).map(Some);
+    }
+    let (parameter, from_end) = SourceFraction::near_endpoint_parameter(source_parameter, work)?;
+    if parameter < f64::MIN_POSITIVE {
+        // Evaluate the limiting speed ratio without first rounding the source
+        // interval or multiplying it into a physical length. The exact tiny
+        // parameter remains available for attribute multiplication.
+        let ratio = if from_end {
+            metric.chart_edge_arclength_ratio_with_work::<true, _>(&edge, 0.0, work)?
+        } else {
+            metric.chart_edge_arclength_ratio_with_work::<false, _>(&edge, 0.0, work)?
+        };
+        return Ok(Some(SourceFraction::ExactParameter { ratio, from_end }));
+    }
+    if !edge.is_meridian() && parameter > 0.0 && parameter < 1.0 && state.total_length.is_none() {
+        state.total_length = Some(metric.chart_edge_length_with_work(&edge, work)?);
+        #[cfg(test)]
+        record_root_work(RootWorkEvent::RootMetricLengthSetup);
+    }
+    let weight = if from_end {
+        metric.chart_edge_arclength_fraction_with_work::<true, _>(
+            &edge,
+            parameter,
+            state.total_length,
+            work,
+        )?
+    } else {
+        metric.chart_edge_arclength_fraction_with_work::<false, _>(
+            &edge,
+            parameter,
+            state.total_length,
+            work,
+        )?
+    };
+    Ok(Some(if weight < f64::MIN_POSITIVE {
+        // A representable parameter can still have a subnormal length weight.
+        // Recover the ratio before that rounding reaches the source attributes.
+        let ratio = if from_end {
+            metric.chart_edge_arclength_ratio_with_work::<true, _>(&edge, parameter, work)?
+        } else {
+            metric.chart_edge_arclength_ratio_with_work::<false, _>(&edge, parameter, work)?
+        };
+        SourceFraction::ExactParameter { ratio, from_end }
+    } else if from_end {
+        SourceFraction::FromEnd(weight)
+    } else {
+        SourceFraction::FromStart(weight)
+    }))
+}
+
+/// Convert an original normal-arc parameter to its source-surface length weight.
+fn spherical_source_fraction(
+    metric: &impl ChartMetric,
+    frame: crate::geographic::GeographicFrame,
+    source: &[Point; 2],
+    parameter: &ExactRational,
+    work: &mut impl Work,
+) -> crate::error::Result<Option<SourceFraction>> {
+    work.charge_into_error(1)?;
+    let Some(arc) = crate::geographic::NormalArc::from_admitted_with_work(frame, source, work)?
+    else {
+        return Ok(None);
+    };
+    let (relative, from_end) = SourceFraction::near_endpoint_parameter(parameter, work)?;
+    let ratio = metric.normal_arc_arclength_ratio_with_work(&arc, relative, from_end, work)?;
+    let weight = relative * ratio;
+    Ok(Some(if weight < f64::MIN_POSITIVE {
+        SourceFraction::ExactParameter { ratio, from_end }
+    } else if from_end {
+        SourceFraction::FromEnd(weight)
+    } else {
+        SourceFraction::FromStart(weight)
+    }))
 }
 
 /// Carry ordinates at a publisher sample on one retained Native chart edge.
@@ -775,51 +1447,6 @@ pub(in crate::geometry) fn source_arc_ordinates_unmetered<'m, M: ChartMetric + '
     source_arc_ordinates(request, metric, &mut state, &mut fraction, &mut work)
 }
 
-/// Interpolate the producer's XY projection and resolve eligible geographic
-/// ordinates on the original directed source edge at its exact parameter.
-pub(crate) fn interpolate_source_projection<M: ChartMetric>(
-    context: &SourceArcContext<'_, '_, M>,
-    start: Point,
-    end: Point,
-    projection: &SegmentProjection,
-    root_state: &mut Option<RootMetricState>,
-) -> crate::error::Result<Point> {
-    #[cfg(test)]
-    record_source_arc_projection();
-
-    let point = projection.interpolate_point(start, end)?;
-    let axes = start.axes().union(end.axes());
-    if !axes.has_z() && !axes.has_m() {
-        return Ok(point);
-    }
-    let TopologyDomain::Geographic(frame) = context.domain() else {
-        return Ok(point);
-    };
-    let source = [start, end];
-    let parameter = projection.exact_fraction()?;
-    let longitude = retained_edge_from_lifted_binary64_pair(frame.longitude(), [start.x, end.x])?;
-    let mut fraction = None;
-    let mut work = Unmetered;
-    let state = root_state.get_or_insert_with(RootMetricState::default);
-    let ordinates = resolve_source_root(
-        frame,
-        &source,
-        longitude,
-        &parameter,
-        axes,
-        context.metric_access(),
-        state,
-        &mut fraction,
-        &mut work,
-    )?;
-    Point::new_axes(
-        point.x,
-        point.y,
-        ZOrdinate(ordinates.z.value()),
-        MOrdinate(ordinates.m.value()),
-    )
-}
-
 fn node_ordinates_at(point: Point, axes: CoordinateAxes) -> NodeOrdinates {
     let mut ordinates = NodeOrdinates::default();
     if axes.has_z() {
@@ -850,39 +1477,37 @@ pub(crate) fn source_ordinate_values_at_fraction(
     (ZOrdinate(z), MOrdinate(m))
 }
 
-fn add_vertex(
-    vertices: &mut HashMap<VertexKey, Vec<Point>>,
-    point: Point,
-    domain: crate::geometry::TopologyDomain,
-) {
-    let key = VertexKey::new(point, domain);
-    let values = vertices.entry(key).or_default();
-    values.push(point);
-}
-
-fn canonical_segment(start: Point, end: Point) -> (Point, Point) {
-    if PointKey::new(start) <= PointKey::new(end) {
-        (start, end)
-    } else {
-        (end, start)
-    }
-}
-
-/// Interpolate Z/M for `point` if it lies on the segment `start`..`end`,
-/// restoring Z/M relative to the segment length.
+/// Interpolate Z and estimate M accuracy at `point`'s source projection when it
+/// lies within the admitted segment neighborhood.
 pub(super) fn segment_ordinate_at(
     start: Point,
     end: Point,
     point: Point,
     tolerance: f64,
-) -> crate::error::Result<Option<(Option<f64>, Option<f64>)>> {
+) -> crate::error::Result<Option<(Option<f64>, Option<EvaluatedSourceMeasure>)>> {
+    fn projected_values(
+        projection: &SegmentProjection,
+        start: Point,
+        end: Point,
+    ) -> crate::error::Result<(Option<f64>, Option<EvaluatedSourceMeasure>)> {
+        let point = projection.interpolate_point(start, end)?;
+        // The projection policy is exact for these represented binary64
+        // coordinates: exact_fraction reconstructs its ratio from the inputs
+        // rather than wrapping the rounded display fraction.
+        let parameter = projection.exact_fraction()?;
+        let mut work = Unmetered;
+        let measure = affine_source_measure_estimate(&[start, end], &parameter, 0.0, &mut work)?;
+        Ok((point.z(), measure))
+    }
+
     let dx = end.x - start.x;
     let dy = end.y - start.y;
     // Plain ops: scalar `mul_add` is a libm call below x86-64-v3.
     let squared_length = dx * dx + dy * dy;
     if squared_length == 0.0 {
         if dx == 0.0 && dy == 0.0 {
-            return Ok(same_point(start, point).then_some((start.z(), start.m())));
+            return Ok(same_point(start, point)
+                .then_some((start.z(), start.m().map(EvaluatedSourceMeasure::exact))));
         }
         // A live reciprocal axis can have a zero squared length. Reuse the
         // segment owner's source distance before carrying Z/M.
@@ -896,8 +1521,7 @@ pub(super) fn segment_ordinate_at(
         if distance > allowed {
             return Ok(None);
         }
-        let lifted = projection.interpolate_point(start, end)?;
-        return Ok(Some((lifted.z(), lifted.m())));
+        return projected_values(&projection, start, end).map(Some);
     }
     // The perpendicular slack combines the per-segment relative epsilon
     // with the caller's ABSOLUTE engine-snap tolerance: short segments in
@@ -915,7 +1539,7 @@ pub(super) fn segment_ordinate_at(
         )
     } else {
         // The overlay engine returns ordinary finite XY vertices, but the
-        // source segment can span opposite-sign extremes.  Frame the ORIGINAL
+        // source segment can span opposite-sign extremes.  Space the ORIGINAL
         // operands before every subtraction: `(x * s) - (origin * s)`, never
         // `(x - origin) * s`, whose first subtraction is already infinite.
         let max_abs = start
@@ -935,7 +1559,8 @@ pub(super) fn segment_ordinate_at(
         (dx, dy, px, py, length, tolerance * scale)
     };
     if length == 0.0 || !length.is_finite() {
-        return Ok(same_point(start, point).then_some((start.z(), start.m())));
+        return Ok(same_point(start, point)
+            .then_some((start.z(), start.m().map(EvaluatedSourceMeasure::exact))));
     }
     let allowed = (ON_SEGMENT_EPSILON * length).max(tolerance);
     if (dx * py - dy * px).abs() / length > allowed {
@@ -951,8 +1576,7 @@ pub(super) fn segment_ordinate_at(
         start: start.xy(),
         end: end.xy(),
     })?;
-    let lifted = projection.interpolate_point(start, end)?;
-    Ok(Some((lifted.z(), lifted.m())))
+    projected_values(&projection, start, end).map(Some)
 }
 
 fn ordinate_tolerance<S: Borrow<Shape>>(inputs: &[S]) -> f64 {
@@ -1039,7 +1663,7 @@ fn carry_or_degrade(
             let point_count = crate::geometry::ShapeCountQuery::default().coordinates(output)?;
             let mut resolved = Vec::with_capacity(point_count);
             output.try_for_each_point(|point| {
-                resolved.push(source.resolve(point)?);
+                resolved.push(source.resolve(point, declared_axes)?);
                 Ok::<_, crate::error::Error>(())
             })?;
             let mut axes = declared_axes;
@@ -1078,6 +1702,12 @@ fn carry_or_degrade(
             debug_assert_eq!(index.get(), resolved.len());
             Ok(carried)
         },
+        crate::geometry::Shape::Extended(extended) => {
+            Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "ordinate replacement",
+                extended.kind(),
+            ))
+        },
     }
 }
 
@@ -1102,7 +1732,7 @@ mod tests {
 
     fn geographic_xy_context() -> SourceArcContext<'static, 'static> {
         SourceArcContext::new(
-            TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+            TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
             None,
         )
     }
@@ -1130,7 +1760,12 @@ mod tests {
         let _ = take_source_arc_activity();
         let source = xy_source_line();
         let reference = Shape::Point(Point::new_raw_xy(5.0, 1.0));
-        let result = source.snap_with_context(&reference, 1.0, &geographic_xy_context());
+        let result = source.snap_proximity(
+            &reference,
+            1.0,
+            &crate::crs::ResolvedMetric::COORDINATE,
+            &geographic_xy_context(),
+        );
         let activity = take_source_arc_activity();
 
         assert_eq!(activity, SourceArcActivity::default());
@@ -1179,6 +1814,205 @@ mod tests {
             .retained()
     }
 
+    fn from_start_fraction_bits(fraction: SourceFraction) -> u64 {
+        match fraction {
+            SourceFraction::FromStart(value) => value.to_bits(),
+            SourceFraction::FromEnd(_) | SourceFraction::ExactParameter { .. } => {
+                panic!("nonlinear source control retains a start-relative metric fraction")
+            },
+        }
+    }
+
+    #[test]
+    fn source_measure_allowance_tracks_fraction_error_and_measure_range() {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let geodesic = geographiclib_rs::Geodesic::wgs84();
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        for scale in [1.0, 1_000_000.0] {
+            let source = [
+                Point::new_axes(0.0, 0.0, ZOrdinate(None), MOrdinate(Some(-scale))).unwrap(),
+                Point::new_axes(10.0, 0.0, ZOrdinate(None), MOrdinate(Some(scale))).unwrap(),
+            ];
+            let parameter = ExactRational::from_f64(0.5);
+            let request =
+                SourceArcRequest::new(frame, &source, CoordinateAxes::XYM, &parameter, || {
+                    Ok(retained_source_longitude(frame, &source))
+                })
+                .unwrap();
+            let mut state = RootMetricState::default();
+            let mut fraction = Some(SourceFraction::FromStart(0.5_f64.next_up()));
+            let estimate = source_arc_measure_estimate(
+                &request,
+                || Ok(&metric),
+                &mut state,
+                &mut fraction,
+                0.0,
+                &mut Unmetered,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(estimate.absolute_allowance >= estimate.value.abs());
+            assert!(estimate.absolute_allowance < scale * 1e-12);
+
+            let expanded = source_arc_measure_estimate(
+                &request,
+                || Ok(&metric),
+                &mut state,
+                &mut fraction,
+                1e-8,
+                &mut Unmetered,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(expanded.absolute_allowance >= 2.0 * scale * 1e-8);
+        }
+    }
+
+    #[test]
+    fn affine_measure_allowance_preserves_cancellation_and_projection_radius() {
+        for scale in [1.0, 1_000_000.0, 1e300] {
+            let source = [
+                Point::new_axes(0.0, 0.0, ZOrdinate(None), MOrdinate(Some(-scale))).unwrap(),
+                Point::new_axes(1.0, 0.0, ZOrdinate(None), MOrdinate(Some(scale))).unwrap(),
+            ];
+            let parameter = ExactRational::from_f64(0.5_f64.next_up());
+            let estimate = affine_source_measure_estimate(
+                &source,
+                &parameter,
+                0.5_f64.next_up() - 0.5,
+                &mut Unmetered,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(estimate.absolute_allowance >= estimate.value.abs());
+            assert!(estimate.absolute_allowance < scale * 1e-12);
+        }
+    }
+
+    #[test]
+    fn evaluated_endpoint_retains_its_source_curve_and_parameter_uncertainty() {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let geodesic = geographiclib_rs::Geodesic::wgs84();
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        let source = [
+            Point::new_axes(0.0, 0.0, ZOrdinate(None), MOrdinate(Some(10.0))).unwrap(),
+            Point::new_axes(10.0, 0.0, ZOrdinate(None), MOrdinate(Some(30.0))).unwrap(),
+        ];
+        for (parameter, expected) in [(0.0, 10.0), (1.0, 30.0)] {
+            let parameter = ExactRational::from_f64(parameter);
+            let literal =
+                SourceArcRequest::new(frame, &source, CoordinateAxes::XYM, &parameter, || {
+                    panic!("literal endpoint does not resolve its edge")
+                })
+                .unwrap();
+            assert!(matches!(literal, SourceArcRequest::Endpoint { .. }));
+            for spherical in [false, true] {
+                let request =
+                    SourceArcRequest::evaluated(&source, CoordinateAxes::XYM, &parameter, || {
+                        Ok(if spherical {
+                            SourceArcCurve::Spherical { frame }
+                        } else {
+                            SourceArcCurve::Chart {
+                                frame,
+                                longitude: retained_source_longitude(frame, &source),
+                            }
+                        })
+                    })
+                    .unwrap();
+                assert!(matches!(request, SourceArcRequest::Edge { .. }));
+                let measure = source_arc_measure_estimate(
+                    &request,
+                    || Ok(&metric),
+                    &mut RootMetricState::default(),
+                    &mut None,
+                    0.01,
+                    &mut Unmetered,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(measure.value, expected);
+                assert!(measure.absolute_allowance.is_finite());
+                assert!(measure.absolute_allowance >= 0.2);
+                assert!(measure.absolute_allowance < 0.201);
+            }
+        }
+    }
+
+    #[test]
+    fn prolate_source_measure_allowance_covers_independent_reference() {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let geodesic = geographiclib_rs::Geodesic::new(1.0, -999.0);
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        let source = [
+            Point::new_axes(0.0, 0.0, ZOrdinate(None), MOrdinate(Some(0.0))).unwrap(),
+            Point::new_axes(0.9, 0.9, ZOrdinate(None), MOrdinate(Some(100.0))).unwrap(),
+        ];
+        let parameter = ExactRational::from_f64(0.375);
+        let request =
+            SourceArcRequest::new(frame, &source, CoordinateAxes::XYM, &parameter, || {
+                Ok(retained_source_longitude(frame, &source))
+            })
+            .unwrap();
+        let estimate = source_arc_measure_estimate(
+            &request,
+            || Ok(&metric),
+            &mut RootMetricState::default(),
+            &mut None,
+            0.0,
+            &mut Unmetered,
+        )
+        .unwrap()
+        .unwrap();
+        let reference = 98.788_940_030_381_11;
+        assert!((estimate.value - reference).abs() <= estimate.absolute_allowance + 1e-11);
+        assert!(estimate.absolute_allowance > 0.0);
+        assert!(estimate.absolute_allowance < 1e-6);
+    }
+
+    #[test]
+    fn spherical_measure_allowance_covers_high_precision_meridian() {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let geodesic = geographiclib_rs::Geodesic::wgs84();
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        let start = Point::new_axes(0.0, 0.0, ZOrdinate(None), MOrdinate(Some(-1e6))).unwrap();
+        let end = Point::new_axes(0.0, 0.9, ZOrdinate(None), MOrdinate(Some(1e6))).unwrap();
+        let mut values = Vec::new();
+        for (source, fraction) in [([start, end], 0.375), ([end, start], 0.625)] {
+            let parameter = ExactRational::from_f64(fraction);
+            let request =
+                SourceArcRequest::spherical(frame, &source, CoordinateAxes::XYM, &parameter)
+                    .unwrap();
+            values.push(
+                source_arc_measure_estimate(
+                    &request,
+                    || Ok(&metric),
+                    &mut RootMetricState::default(),
+                    &mut None,
+                    0.0,
+                    &mut Unmetered,
+                )
+                .unwrap()
+                .unwrap(),
+            );
+        }
+        // Independent 70-decimal meridian integral, rounded to binary64.
+        let reference = -250_000.532_279_704_58_f64;
+        let reference_resolution = reference.next_up() - reference;
+        for estimate in &values {
+            assert!(
+                (estimate.value - reference).abs()
+                    <= estimate.absolute_allowance + reference_resolution
+            );
+            assert!(estimate.absolute_allowance < 1e-6);
+        }
+        assert!(
+            (values[0].value - values[1].value).abs()
+                <= values[0].absolute_allowance
+                    + values[1].absolute_allowance
+                    + 2.0 * reference_resolution
+        );
+    }
+
     #[test]
     fn reciprocal_axis_segment_interpolates_live_ordinate() {
         let large = 1e162;
@@ -1187,10 +2021,13 @@ mod tests {
             Point::new_axes(large, 0.0, ZOrdinate(Some(2.0)), MOrdinate(Some(4.0))).unwrap();
         let end = Point::new_axes(large, tiny, ZOrdinate(Some(6.0)), MOrdinate(Some(8.0))).unwrap();
         let midpoint = Point::new_raw_xy(large, tiny / 2.0);
-        assert_eq!(
-            segment_ordinate_at(start, end, midpoint, 0.0).unwrap(),
-            Some((Some(4.0), Some(6.0)))
-        );
+        let (z, m) = segment_ordinate_at(start, end, midpoint, 0.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(z, Some(4.0));
+        let m = m.unwrap();
+        assert_eq!(m.value, 6.0);
+        assert_eq!(m.absolute_allowance, 0.0);
     }
 
     #[test]
@@ -1238,6 +2075,28 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn stationary_source_arc_does_not_invent_an_interior_field() {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
+        let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+        for (last_m, expected_m) in [(7.0, Some(7.0)), (20.0, None)] {
+            let source = [
+                Point::new_axes(12.0, 5.0, ZOrdinate(Some(10.0)), MOrdinate(Some(7.0))).unwrap(),
+                Point::new_axes(12.0, 5.0, ZOrdinate(Some(20.0)), MOrdinate(Some(last_m))).unwrap(),
+            ];
+            let parameter = ExactRational::from_f64(0.5);
+            let request =
+                SourceArcRequest::new(frame, &source, CoordinateAxes::XYZM, &parameter, || {
+                    Ok(retained_source_longitude(frame, &source))
+                })
+                .unwrap();
+            let result = source_arc_ordinates_unmetered(&request, || Ok(&metric)).unwrap();
+            assert_eq!((result.z_value(), result.m_value()), (None, expected_m));
+        }
     }
 
     #[test]
@@ -1460,9 +2319,366 @@ mod tests {
         assert!((sample.m.0.unwrap() - 329.584_990_503_013_7).abs() <= 4.0e-12);
     }
 
+    #[rstest::rstest]
+    #[case::tiny_meridian([0.0, f64::from_bits(1)], false, 1.0, 2.0_f64.powi(-400), false)]
+    #[case::meridian_end([0.0, 90.0], true, 1.0, 2.0_f64.powi(400), false)]
+    #[case::slant_start([60.0, 60.0], false, 1.085_233_399_983_146_2, 7.0, false)]
+    #[case::slant_end_mixed_units([60.0, 60.0 / 0.9], true, 0.857_952_334_208_819_6, 7.0, true)]
+    fn nonparallel_source_preserves_scaled_fields_below_the_parameter_range(
+        #[case] end_xy: [f64; 2],
+        #[case] near_end: bool,
+        #[case] expected_ratio: f64,
+        #[case] radius: f64,
+        #[case] mixed_units: bool,
+    ) {
+        let frame = if mixed_units {
+            let degree =
+                crate::geographic::AngularFactor::try_new("degree", std::f64::consts::PI / 180.0)
+                    .unwrap();
+            let grad =
+                crate::geographic::AngularFactor::try_new("grad", std::f64::consts::PI / 200.0)
+                    .unwrap();
+            crate::geographic::GeographicFrame::try_new(degree, grad, 17.5).unwrap()
+        } else {
+            crate::geographic::GeographicFrame::crs84()
+        };
+        let geodesic = geographiclib_rs::Geodesic::new(radius, 0.0);
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        let fields = (2.0_f64.powi(1000), -(2.0_f64.powi(900)));
+        for multiplier in [0.25, 1.0] {
+            for reverse in [false, true] {
+                let (first, last) = if near_end {
+                    (fields, (0.0, 0.0))
+                } else {
+                    ((0.0, 0.0), fields)
+                };
+                let mut source = [
+                    Point::new_axes(0.0, 0.0, ZOrdinate(Some(first.0)), MOrdinate(Some(first.1)))
+                        .unwrap(),
+                    Point::new_axes(
+                        end_xy[0],
+                        end_xy[1],
+                        ZOrdinate(Some(last.0)),
+                        MOrdinate(Some(last.1)),
+                    )
+                    .unwrap(),
+                ];
+                let relative = ExactRational::from_f64(f64::from_bits(1))
+                    .try_product(&ExactRational::from_f64(multiplier))
+                    .unwrap();
+                let mut parameter = if near_end {
+                    ExactRational::one().try_subtract(&relative).unwrap()
+                } else {
+                    relative
+                };
+                if reverse {
+                    source.reverse();
+                    parameter = ExactRational::one().try_subtract(&parameter).unwrap();
+                }
+                let request =
+                    SourceArcRequest::new(frame, &source, CoordinateAxes::XYZM, &parameter, || {
+                        Ok(retained_source_longitude(frame, &source))
+                    })
+                    .unwrap();
+                let mut root = RootMetricState::default();
+                let mut fraction = None;
+                for _ in 0..2 {
+                    let actual = source_arc_ordinates(
+                        &request,
+                        || Ok(&metric),
+                        &mut root,
+                        &mut fraction,
+                        &mut Unmetered,
+                    )
+                    .unwrap();
+                    for (value, expected) in [
+                        (
+                            actual.z_value().unwrap(),
+                            multiplier * 2.0_f64.powi(-74) * expected_ratio,
+                        ),
+                        (
+                            actual.m_value().unwrap(),
+                            -multiplier * 2.0_f64.powi(-174) * expected_ratio,
+                        ),
+                    ] {
+                        // The slant ratios follow independently from incomplete
+                        // elliptic E; meridians on a sphere have constant speed.
+                        // Allow the normalized integral, endpoint velocity and
+                        // final field rounding, without an absolute zero floor.
+                        assert!(
+                            (value - expected).abs() <= 16.0 * f64::EPSILON * expected.abs(),
+                            "{value:?} != {expected:?}; reverse={reverse}, multiplier={multiplier}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::small_spherical_meridian([0.0, f64::from_bits(1)], 2.0_f64.powi(-400), 0.0)]
+    #[case::large_spherical_meridian([0.0, f64::from_bits(1)], 2.0_f64.powi(400), 0.0)]
+    #[case::small_oblate_slant([f64::from_bits(1); 2], 2.0_f64.powi(-400), 0.02)]
+    #[case::large_oblate_slant([f64::from_bits(1); 2], 2.0_f64.powi(400), 0.02)]
+    #[case::short_oblate_meridian([0.0, 1e-12], 6_378_137.0, 0.02)]
+    fn source_fractions_use_the_original_angular_profile(
+        #[case] end_xy: [f64; 2],
+        #[case] radius: f64,
+        #[case] flattening: f64,
+    ) {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let geodesic = geographiclib_rs::Geodesic::new(radius, flattening);
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        let records = [
+            Point::new_axes(0.0, 0.0, ZOrdinate(Some(10.0)), MOrdinate(Some(100.0))).unwrap(),
+            Point::new_axes(
+                end_xy[0],
+                end_xy[1],
+                ZOrdinate(Some(110.0)),
+                MOrdinate(Some(500.0)),
+            )
+            .unwrap(),
+        ];
+        for reverse in [false, true] {
+            let mut source = records;
+            if reverse {
+                source.reverse();
+            }
+            let mut root = RootMetricState::default();
+            for fraction in [0.25, 0.5, 0.75] {
+                let parameter =
+                    ExactRational::from_f64(if reverse { 1.0 - fraction } else { fraction });
+                let request =
+                    SourceArcRequest::new(frame, &source, CoordinateAxes::XYZM, &parameter, || {
+                        Ok(retained_source_longitude(frame, &source))
+                    })
+                    .unwrap();
+                let value = source_arc_ordinates(
+                    &request,
+                    || Ok(&metric),
+                    &mut root,
+                    &mut None,
+                    &mut Unmetered,
+                )
+                .unwrap();
+                // Spherical meridians have constant speed. These oblate paths
+                // start at the equator, where their tiny speed variation is
+                // quadratic in latitude and below binary64 resolution. Neither
+                // vanishing metre length nor angle rounding changes the ratio.
+                approx::assert_relative_eq!(
+                    value.z_value().unwrap(),
+                    10.0 + 100.0 * fraction,
+                    max_relative = 8.0 * f64::EPSILON,
+                );
+                approx::assert_relative_eq!(
+                    value.m_value().unwrap(),
+                    100.0 + 400.0 * fraction,
+                    max_relative = 8.0 * f64::EPSILON,
+                );
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::near_start(false, 1.085_233_399_983_146_2)]
+    #[case::near_end(true, 0.857_952_334_208_819_6)]
+    fn ordinary_source_parameters_do_not_round_through_subnormal_metres(
+        #[case] near_end: bool,
+        #[case] expected_ratio: f64,
+    ) {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let geodesic = geographiclib_rs::Geodesic::new(2.0_f64.powi(-400), 0.0);
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        let fields = (2.0_f64.powi(1000), -(2.0_f64.powi(900)));
+        for reverse in [false, true] {
+            let (first, last) = if near_end {
+                (fields, (0.0, 0.0))
+            } else {
+                ((0.0, 0.0), fields)
+            };
+            let mut source = [
+                Point::new_axes(0.0, 0.0, ZOrdinate(Some(first.0)), MOrdinate(Some(first.1)))
+                    .unwrap(),
+                Point::new_axes(60.0, 60.0, ZOrdinate(Some(last.0)), MOrdinate(Some(last.1)))
+                    .unwrap(),
+            ];
+            let relative = ExactRational::from_f64(1e-200);
+            let mut parameter = if near_end {
+                ExactRational::one().try_subtract(&relative).unwrap()
+            } else {
+                relative
+            };
+            if reverse {
+                source.reverse();
+                parameter = ExactRational::one().try_subtract(&parameter).unwrap();
+            }
+            let request =
+                SourceArcRequest::new(frame, &source, CoordinateAxes::XYZM, &parameter, || {
+                    Ok(retained_source_longitude(frame, &source))
+                })
+                .unwrap();
+            let value = source_arc_ordinates(
+                &request,
+                || Ok(&metric),
+                &mut RootMetricState::default(),
+                &mut None,
+                &mut Unmetered,
+            )
+            .unwrap();
+            for (actual, expected) in [
+                (value.z_value().unwrap(), 1e-200 * fields.0 * expected_ratio),
+                (value.m_value().unwrap(), 1e-200 * fields.1 * expected_ratio),
+            ] {
+                // The parameter and resulting fields are normal, while the
+                // physical partial length is subnormal. The same elliptic-E
+                // endpoint ratios apply; section variation is negligible here.
+                assert!(
+                    (actual - expected).abs() <= 16.0 * f64::EPSILON * expected.abs(),
+                    "{actual:?} != {expected:?}; reverse={reverse}",
+                );
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::quarter(0.25, 0.243_240_236_370_536_65)]
+    #[case::half(0.5, 0.490_355_093_274_532_1)]
+    #[case::three_quarters(0.75, 0.743_118_452_759_407_9)]
+    fn oblate_meridian_source_fraction_matches_ellipse_arclength(
+        #[case] fraction: f64,
+        #[case] expected_fraction: f64,
+    ) {
+        let frame = crate::geographic::GeographicFrame::crs84();
+        let geodesic = geographiclib_rs::Geodesic::new(7.0, 0.02);
+        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+        for reverse in [false, true] {
+            let mut source = [
+                Point::new_axes(0.0, 0.0, ZOrdinate(Some(10.0)), MOrdinate(Some(100.0))).unwrap(),
+                Point::new_axes(0.0, 90.0, ZOrdinate(Some(110.0)), MOrdinate(Some(500.0))).unwrap(),
+            ];
+            let parameter = ExactRational::from_f64(if reverse {
+                source.reverse();
+                1.0 - fraction
+            } else {
+                fraction
+            });
+            let request =
+                SourceArcRequest::new(frame, &source, CoordinateAxes::XYZM, &parameter, || {
+                    Ok(retained_source_longitude(frame, &source))
+                })
+                .unwrap();
+            let value = source_arc_ordinates_unmetered(&request, || Ok(&metric)).unwrap();
+            // Independent incomplete-elliptic-E meridian parameterization:
+            // psi=atan2((1-f)*sin(phi), cos(phi)), f=1/50.
+            approx::assert_relative_eq!(
+                value.z_value().unwrap(),
+                10.0 + 100.0 * expected_fraction,
+                max_relative = 16.0 * f64::EPSILON,
+            );
+            approx::assert_relative_eq!(
+                value.m_value().unwrap(),
+                100.0 + 400.0 * expected_fraction,
+                max_relative = 16.0 * f64::EPSILON,
+            );
+            let estimate = source_arc_measure_estimate(
+                &request,
+                || Ok(&metric),
+                &mut RootMetricState::default(),
+                &mut None,
+                0.0,
+                &mut Unmetered,
+            )
+            .unwrap()
+            .unwrap();
+            let reference = 100.0 + 400.0 * expected_fraction;
+            assert!(
+                (estimate.value - reference).abs()
+                    <= estimate.absolute_allowance + (reference.next_up() - reference)
+            );
+            assert!(estimate.absolute_allowance < 1e-8);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::below_binary64_start(false, 2.0_f64.powi(-1000), 2.0_f64.powi(-100), 2.0_f64.powi(-100), -(2.0_f64.powi(-200)))]
+    #[case::below_binary64_end(true, 2.0_f64.powi(-1000), 2.0_f64.powi(-100), 2.0_f64.powi(-100), -(2.0_f64.powi(-200)))]
+    #[case::subnormal_start(false, f64::from_bits(1), 1.25, 1.25 * 2.0_f64.powi(-74), -1.25 * 2.0_f64.powi(-174))]
+    #[case::subnormal_end(true, f64::from_bits(1), 1.25, 1.25 * 2.0_f64.powi(-74), -1.25 * 2.0_f64.powi(-174))]
+    #[case::endpoint_spacing_start(false, 2.0_f64.powi(-55), 3.0, 3.0 * 2.0_f64.powi(945), -3.0 * 2.0_f64.powi(845))]
+    #[case::endpoint_spacing_end(true, 2.0_f64.powi(-55), 3.0, 3.0 * 2.0_f64.powi(945), -3.0 * 2.0_f64.powi(845))]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn parallel_source_preserves_scaled_fields_at_exact_endpoint_neighbourhoods(
+        #[case] from_end: bool,
+        #[case] quantum: f64,
+        #[case] multiplier: f64,
+        #[case] expected_z: f64,
+        #[case] expected_m: f64,
+    ) {
+        const CRS: &str = "+proj=longlat +a=7000000 +rf=150 +type=crs";
+        let runtime = crate::crs::runtime_state_snapshot().unwrap();
+        crate::crs::with_ellipsoid_metric_at(CRS, &[], &runtime, |metric| {
+            let frame = metric.chart_frame();
+            let fields = (2.0_f64.powi(1000), -(2.0_f64.powi(900)));
+            let (first, last) = if from_end {
+                (fields, (0.0, 0.0))
+            } else {
+                ((0.0, 0.0), fields)
+            };
+            let source = [
+                Point::new_axes(
+                    0.0,
+                    30.0,
+                    ZOrdinate(Some(first.0)),
+                    MOrdinate(Some(first.1)),
+                )?,
+                Point::new_axes(90.0, 30.0, ZOrdinate(Some(last.0)), MOrdinate(Some(last.1)))?,
+            ];
+            let distance = ExactRational::from_f64(quantum)
+                .try_product(&ExactRational::from_f64(multiplier))?;
+            let parameter = if from_end {
+                ExactRational::one().try_subtract(&distance)?
+            } else {
+                distance
+            };
+            let request =
+                SourceArcRequest::new(frame, &source, CoordinateAxes::XYZM, &parameter, || {
+                    Ok(retained_source_longitude(frame, &source))
+                })?;
+            assert!(matches!(request, SourceArcRequest::Edge { .. }));
+            let mut root = RootMetricState::default();
+            let mut fraction = None;
+            // Exercise first evaluation and the exact-request cache. A rounded
+            // fraction alone must not erase the original endpoint neighbourhood.
+            for _ in 0..2 {
+                let actual = source_arc_ordinates(
+                    &request,
+                    || Ok(metric),
+                    &mut root,
+                    &mut fraction,
+                    &mut Unmetered,
+                )?;
+                for (name, actual, expected) in [
+                    ("Z", actual.z.value().unwrap(), expected_z),
+                    ("M", actual.m.value().unwrap(), expected_m),
+                ] {
+                    // These affine answers follow from binary powers. Allow a
+                    // few binary64 arithmetic roundings, with no absolute floor
+                    // that could hide loss of a small representable field.
+                    assert!(
+                        (actual - expected).abs() <= 4.0 * f64::EPSILON * expected.abs(),
+                        "{name}: {actual:?} != {expected:?}",
+                    );
+                }
+            }
+            assert!(root.total_length.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn exact_interior_parameters_that_round_to_endpoints_skip_full_length() {
+    fn nonlinear_interior_parameters_that_round_to_endpoints_skip_full_length() {
         const CRS: &str = "+proj=longlat +a=7000000 +rf=150 +type=crs";
         let state = crate::crs::runtime_state_snapshot().unwrap();
         crate::crs::with_ellipsoid_metric_at(CRS, &[], &state, |metric| {
@@ -1500,7 +2716,21 @@ mod tests {
                 )?;
 
                 assert_eq!(metric_accesses, 1);
-                assert_eq!(fraction.map(f64::to_bits), Some(rounded.to_bits()));
+                let cached = fraction.expect("the exact request retains its endpoint anchor");
+                match cached {
+                    SourceFraction::FromStart(weight) => {
+                        assert_eq!(rounded, 0.0);
+                        assert_eq!(weight, 0.0);
+                    },
+                    SourceFraction::FromEnd(weight) => {
+                        assert_eq!(rounded, 1.0);
+                        assert_eq!(weight, 0.0);
+                    },
+                    SourceFraction::ExactParameter { ratio, from_end } => {
+                        assert!(ratio.is_finite() && ratio > 0.0);
+                        assert_eq!(from_end, matches!(rounded, 1.0));
+                    },
+                }
                 assert!(metric_state.edge.is_some());
                 assert!(metric_state.total_length.is_none());
                 assert_eq!(
@@ -1511,6 +2741,89 @@ mod tests {
                     ordinates.m.value().map(f64::to_bits),
                     endpoint.m().map(f64::to_bits)
                 );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::meridian_start(false, 0.0, -30.0, 70.0, -8.0, 32.0)]
+    #[case::meridian_end(true, 0.0, -30.0, 70.0, -8.0, 32.0)]
+    #[case::oblique_start(
+        false, 120.0, 10.0, 70.0, -9.888_347_481_417_318, 39.553_389_925_669_27
+    )]
+    #[case::oblique_end(
+        true, 120.0, 10.0, 70.0, -5.423_642_365_941_258, 21.694_569_463_765_03
+    )]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn nonlinear_source_retains_the_original_endpoint_neighbourhood(
+        #[case] from_end: bool,
+        #[case] end_longitude: f64,
+        #[case] start_latitude: f64,
+        #[case] end_latitude: f64,
+        #[case] expected_z: f64,
+        #[case] expected_m: f64,
+    ) {
+        const CRS: &str = "+proj=longlat +R=7000000 +type=crs";
+        let runtime = crate::crs::runtime_state_snapshot().unwrap();
+        crate::crs::with_ellipsoid_metric_at(CRS, &[], &runtime, |metric| {
+            let frame = metric.chart_frame();
+            let fields = (-(2.0_f64.powi(58)), 2.0_f64.powi(60));
+            let (first, last) = if from_end {
+                (fields, (0.0, 0.0))
+            } else {
+                ((0.0, 0.0), fields)
+            };
+            let source = [
+                Point::new_axes(
+                    0.0,
+                    start_latitude,
+                    ZOrdinate(Some(first.0)),
+                    MOrdinate(Some(first.1)),
+                )?,
+                Point::new_axes(
+                    end_longitude,
+                    end_latitude,
+                    ZOrdinate(Some(last.0)),
+                    MOrdinate(Some(last.1)),
+                )?,
+            ];
+            let distance = ExactRational::from_f64(2.0_f64.powi(-55));
+            let parameter = if from_end {
+                ExactRational::one().try_subtract(&distance)?
+            } else {
+                distance
+            };
+            let request =
+                SourceArcRequest::new(frame, &source, CoordinateAxes::XYZM, &parameter, || {
+                    Ok(retained_source_longitude(frame, &source))
+                })?;
+            let mut root = RootMetricState::default();
+            let mut fraction = None;
+            for _ in 0..2 {
+                let actual = source_arc_ordinates(
+                    &request,
+                    || Ok(metric),
+                    &mut root,
+                    &mut fraction,
+                    &mut Unmetered,
+                )?;
+                // The sphere's meridian speed is constant. For the oblique
+                // curve, 100-digit incomplete elliptic integrals give L and
+                // endpoint speed/L; the O(2^-55) relative tail correction is
+                // below this allowance for quadrature/conversion roundoff.
+                for (actual, expected) in [
+                    (actual.z.value().unwrap(), expected_z),
+                    (actual.m.value().unwrap(), expected_m),
+                ] {
+                    approx::assert_relative_eq!(
+                        actual,
+                        expected,
+                        epsilon = 0.0,
+                        max_relative = 32.0 * f64::EPSILON,
+                    );
+                }
             }
             Ok(())
         })
@@ -1689,7 +3002,7 @@ mod tests {
             assert!(rounding_work.ticks > 0);
             let edge = root.edge.expect("the first request retains its ChartEdge");
             let mut fraction_work = CountingWork::default();
-            let expected_fraction = metric.chart_edge_arclength_fraction_with_work(
+            let expected_fraction = metric.chart_edge_arclength_fraction_with_work::<false, _>(
                 &edge,
                 rounded_parameter,
                 Some(total_length),
@@ -1717,11 +3030,11 @@ mod tests {
                 },
             };
             assert_eq!(
-                first_fraction.map(f64::to_bits),
-                nearby_fraction.map(f64::to_bits)
+                first_fraction.map(from_start_fraction_bits),
+                nearby_fraction.map(from_start_fraction_bits)
             );
             assert_eq!(
-                nearby_fraction.map(f64::to_bits),
+                nearby_fraction.map(from_start_fraction_bits),
                 Some(expected_fraction.to_bits())
             );
             assert_eq!(
@@ -1896,7 +3209,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn exact_parameter_rounding_is_paid_before_chart_edge_mutation() {
+    fn exhausted_source_work_does_not_publish_a_fraction() {
         const CRS: &str = "+proj=longlat +a=7000000 +rf=150 +type=crs";
         let runtime = crate::crs::runtime_state_snapshot().unwrap();
         crate::crs::with_ellipsoid_metric_at(CRS, &[], &runtime, |metric| {
@@ -1925,7 +3238,6 @@ mod tests {
             )?;
             let mut root = RootMetricState::default();
             let mut fraction = None;
-            crate::crs::reset_quadrature_test_progress();
             let resolution = source_arc_ordinates(
                 &request,
                 || Ok(metric),
@@ -1955,14 +3267,16 @@ mod tests {
                     ));
                 },
             }
-            if root.edge.is_some() {
-                return Err(crate::crs::CrsError::invalid(
-                    "the source ChartEdge was installed before its Work debit",
-                ));
-            }
-            assert_eq!(crate::crs::quadrature_test_progress().seeds, 0);
-            assert!(root.total_length.is_none());
             assert!(fraction.is_none());
+            let recovered = source_arc_ordinates(
+                &request,
+                || Ok(metric),
+                &mut root,
+                &mut fraction,
+                &mut Unmetered,
+            )?;
+            assert!(matches!(recovered.z.value(), Some(z) if (7.0..47.0).contains(&z)));
+            assert!(matches!(recovered.m.value(), Some(m) if (101.0..701.0).contains(&m)));
             Ok(())
         })
         .unwrap();

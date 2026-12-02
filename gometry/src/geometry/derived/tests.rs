@@ -1,10 +1,8 @@
 use std::cmp::Ordering;
 
-use crate::geometry::derived::concave::point_xy_cmp;
-use crate::geometry::derived::native_concave_hull;
 use crate::geometry::{
     CoordSeq, Coordinates as _, LineSeq, MOrdinate, MultiPolygon, Point, Polygon, Ring, Shape,
-    ZOrdinate, empty_geometry,
+    ZOrdinate,
 };
 
 fn hull_vertices(points: &[Point]) -> Vec<Point> {
@@ -100,7 +98,7 @@ fn centroid_test_polygon(points: &[(f64, f64)]) -> Polygon {
 }
 
 #[test]
-fn polygon_centroid_returns_extrema_from_its_areal_pass() {
+fn multipolygon_centroid_combines_equal_area_members() {
     let first =
         centroid_test_polygon(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0), (0.0, 0.0)]);
     let second = centroid_test_polygon(&[
@@ -112,13 +110,11 @@ fn polygon_centroid_returns_extrema_from_its_areal_pass() {
     ]);
     let shape = Shape::MultiPolygon(MultiPolygon::from_dense(vec![first, second]).unwrap());
 
-    let (Shape::Point(centroid), bounds) = shape.centroid_with_bounds().expect("polygon centroid")
-    else {
+    let Shape::Point(centroid) = shape.centroid().expect("polygon centroid") else {
         panic!("the areal centroid is a point");
     };
     approx::assert_relative_eq!(centroid.x, 7.0, max_relative = 64.0 * f64::EPSILON);
     approx::assert_relative_eq!(centroid.y, 0.5, max_relative = 64.0 * f64::EPSILON);
-    assert_eq!(bounds, shape.bounds());
 }
 
 #[test]
@@ -142,7 +138,7 @@ fn packed_polygon_centroid_returns_extrema_from_its_areal_pass() {
 }
 
 #[test]
-fn degenerate_polygon_centroid_keeps_its_extrema_for_the_general_dimension_fallback() {
+fn degenerate_polygon_centroid_uses_the_lineal_fallback() {
     let shape = Shape::Polygon(centroid_test_polygon(&[
         (-8.0, 3.0),
         (4.0, 3.0),
@@ -150,13 +146,11 @@ fn degenerate_polygon_centroid_keeps_its_extrema_for_the_general_dimension_fallb
         (-8.0, 3.0),
     ]));
 
-    let (Shape::Point(centroid), bounds) = shape.centroid_with_bounds().expect("lineal fallback")
-    else {
+    let Shape::Point(centroid) = shape.centroid().expect("lineal fallback") else {
         panic!("the lineal centroid is a point");
     };
     approx::assert_relative_eq!(centroid.x, -2.0, max_relative = 64.0 * f64::EPSILON);
     approx::assert_relative_eq!(centroid.y, 3.0, max_relative = 64.0 * f64::EPSILON);
-    assert_eq!(bounds, shape.bounds());
 }
 
 #[test]
@@ -524,18 +518,15 @@ fn assert_covers_points(hull: &Shape, points: &[Point]) {
 }
 
 #[test]
-fn native_concave_hull_contract_invariants_and_reference_envelope() {
-    let mut points = hull_points();
-    points.sort_unstable_by(point_xy_cmp);
+fn source_conforming_concave_hull_contract_invariants_and_reference_envelope() {
+    let points = hull_points();
     let source = multipoint(&points);
     let convex = source.convex_hull().expect("convex hull").area();
-    let shape_from_indices = |indices: Vec<usize>| {
-        let hull: Vec<Point> = indices.into_iter().map(|index| points[index]).collect();
-        super::shape_from_open_hull(&hull, empty_geometry).unwrap()
-    };
-    let native = shape_from_indices(native_concave_hull(&points, 1.0, 0.0).unwrap());
-    let native_baseline = shape_from_indices(native_concave_hull(&points, 0.75, 0.0).unwrap());
-    let native_threshold = shape_from_indices(native_concave_hull(&points, 0.75, 5.0).unwrap());
+    let native = source
+        .concave_hull(1.0, 0.0)
+        .expect("whole-source concave hull");
+    let native_baseline = source.concave_hull(0.75, 0.0).expect("baseline hull");
+    let native_threshold = source.concave_hull(0.75, 5.0).expect("threshold hull");
 
     assert_covers_points(&native, &points);
     assert!(native.area() <= convex);

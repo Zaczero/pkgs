@@ -3,11 +3,14 @@
 #[case::predicate_overlaps(Predicate::Overlaps)]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn refinement_kind_gate_precedes_geographic_admission(#[case] predicate: Predicate) {
-    let frame = Frame::new(Some(frame::crs_arc_static("EPSG:4326")), None).unwrap();
-    let index = spatial_index(vec![PyGeometry::with_frame(
-        ShapeData::new(Shape::Point(Point::new_raw_xy(0.0, 0.0))),
-        frame.clone(),
-    )])
+    let frame = Space::new_planar(Some(frame::crs_arc_static("EPSG:4326")), None).unwrap();
+    let index = spatial_index(
+        vec![PyGeometry::with_frame(
+            ShapeData::new(Shape::Point(Point::new_raw_xy(0.0, 0.0))),
+            frame.clone(),
+        )],
+        None,
+    )
     .unwrap();
     let query = PyGeometry::with_frame(
         ShapeData::new(Shape::Point(Point::new_raw_xy(0.0, 91.0))),
@@ -31,8 +34,15 @@ fn refinement_kind_gate_precedes_geographic_admission(#[case] predicate: Predica
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn native_array_queries_retain_the_logical_error_row() {
-    let index = spatial_index(Vec::new()).unwrap();
-    let frame = Frame::new(Some(frame::crs_arc_static("EPSG:4326")), None).unwrap();
+    use crate::geometry::space::GeometryModel;
+    use crate::py::index::BoundedNearestCount;
+
+    let index = spatial_index(Vec::new(), None).unwrap();
+    let frame = Space::new(
+        frame::Frame::Crs("EPSG:4326".into()),
+        GeometryModel::Chart,
+    )
+    .unwrap();
     let present = PyGeometryArray::packed_points(
         CoordSeq::try_from_vecs(vec![7.0], vec![95.0], None, None).unwrap(),
         frame,
@@ -49,20 +59,22 @@ fn native_array_queries_retain_the_logical_error_row() {
             &queries,
             IndexPredicate::Topological(Predicate::Intersects),
             None,
+            crate::crs::MetricSelection::Default,
             None,
         )
         .err()
         .expect("invalid query latitude");
     let candidate_error = index
-        .candidate_array(&queries, None, None)
+        .candidate_array(&queries, None, crate::crs::MetricSelection::Default, None)
         .err()
         .expect("invalid candidate latitude");
     let nearest_error = index
         .nearest_array(
             &queries,
-            1,
+            BoundedNearestCount::Requested(1),
             None,
             false,
+            crate::crs::MetricSelection::Default,
             None,
             super::super::NearestOptions {
                 exclude_equal: false,

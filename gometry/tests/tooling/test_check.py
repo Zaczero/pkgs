@@ -28,6 +28,22 @@ def test_run_missing_executable_returns_a_failed_check(
     assert 'could not execute cargo' in capsys.readouterr().err
 
 
+def test_stub_generation_keeps_progress_off_prepare_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        quality_check,
+        '_runtime_command',
+        lambda _arguments: [sys.executable, '-c', "print('wrote stub')"],
+    )
+
+    assert quality_check.run(quality_check.GENERATE_STUBS, runtime_consumer=True)
+    output = capfd.readouterr()
+    assert output.out == ''
+    assert 'wrote stub' in output.err
+
+
 def test_strict_docs_build_does_not_inherit_markdown_exec_auto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -46,7 +62,7 @@ def test_strict_docs_build_does_not_inherit_markdown_exec_auto(
         ],
     )
 
-    assert quality_check.run(quality_check.DOCS_BUILD.command, require_runtime=True)
+    assert quality_check.run(quality_check.DOCS_BUILD.command, runtime_consumer=True)
 
 
 def test_doctest_pyright_uses_the_selected_interpreter(
@@ -144,9 +160,9 @@ def test_no_fix_keeps_source_checks_running_when_runtime_admission_fails(
         arguments: tuple[str, ...],
         *,
         environment: dict[str, str] | None = None,
-        require_runtime: bool = False,
+        runtime_consumer: bool = False,
     ) -> bool:
-        calls.append((arguments, require_runtime))
+        calls.append((arguments, runtime_consumer))
         return True
 
     monkeypatch.setattr(quality_check, 'run', run)
@@ -195,9 +211,9 @@ def test_contracts_only_selects_readonly_public_checks(
         command: tuple[str, ...],
         *,
         environment: dict[str, str] | None = None,
-        require_runtime: bool = False,
+        runtime_consumer: bool = False,
     ) -> bool:
-        calls.append((command, require_runtime))
+        calls.append((command, runtime_consumer))
         return True
 
     monkeypatch.setattr(quality_check, 'run', run)
@@ -263,7 +279,7 @@ def test_contracts_only_stale_runtime_fails_without_preparation(
         command: tuple[str, ...],
         *,
         environment: dict[str, str] | None = None,
-        require_runtime: bool = False,
+        runtime_consumer: bool = False,
     ) -> bool:
         calls.append(command)
         return True
@@ -308,9 +324,9 @@ def test_no_fix_preserves_the_selected_runtime_for_child_checks(
         arguments: tuple[str, ...],
         *,
         environment: dict[str, str] | None = None,
-        require_runtime: bool = False,
+        runtime_consumer: bool = False,
     ) -> bool:
-        calls.append((arguments, require_runtime, environment))
+        calls.append((arguments, runtime_consumer, environment))
         return True
 
     monkeypatch.setattr(quality_check, 'run', run)
@@ -350,10 +366,10 @@ def test_prepare_runs_preparation_sequence_without_checks(
         arguments: tuple[str, ...],
         *,
         environment: dict[str, str] | None = None,
-        require_runtime: bool = False,
+        runtime_consumer: bool = False,
     ) -> bool:
         events.append(('run', ' '.join(arguments)))
-        runtime_calls.append(require_runtime)
+        runtime_calls.append(runtime_consumer)
         return True
 
     def prepare(root: Path, *, scratch: Path) -> dict[str, str]:
@@ -410,10 +426,10 @@ def test_default_mode_runs_fixers_before_shared_runtime_preparation(
         arguments: tuple[str, ...],
         *,
         environment: dict[str, str] | None = None,
-        require_runtime: bool = False,
+        runtime_consumer: bool = False,
     ) -> bool:
         events.append(('run', ' '.join(arguments)))
-        runtime_calls.append(require_runtime)
+        runtime_calls.append(runtime_consumer)
         return True
 
     def prepare(root: Path, *, scratch: Path) -> dict[str, str]:
@@ -501,10 +517,10 @@ def test_site_checks_run_in_order_and_propagate_failures(
         arguments: tuple[str, ...],
         *,
         environment: dict[str, str] | None = None,
-        require_runtime: bool = False,
+        runtime_consumer: bool = False,
     ) -> bool:
         del environment
-        calls.append((arguments, require_runtime))
+        calls.append((arguments, runtime_consumer))
         if failed_step == 'build' and arguments == quality_check.DOCS_BUILD.command:
             return False
         return not (

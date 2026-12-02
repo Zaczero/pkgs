@@ -1,3 +1,9 @@
+//! RFC 7946 GeoJSON coordinate encoding and structural admission.
+//!
+//! The codec owns wire syntax, coordinate bounds, dimensions and ring winding.
+//! Public adapters admit the source Space first; this writer serializes only
+//! Planar edges and never densifies or cuts a different curve model.
+
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::ControlFlow;
@@ -5,9 +11,11 @@ use std::ops::ControlFlow;
 use serde_json::Value;
 
 use crate::crs::frame;
+use crate::geometry::space::{GeometryModel, Space};
+use crate::geometry::types::SurfaceSide;
 use crate::geometry::{
-    ChartMetric, CoordSeqBuilder, MOrdinate, MultiLineString, MultiMember, MultiPoint,
-    MultiPolygon, SharedShapeOwners, SourceArcMetricAccess, TopologyDomain, ZOrdinate,
+    CoordSeqBuilder, MOrdinate, MultiLineString, MultiMember, MultiPoint, MultiPolygon,
+    SharedShapeOwners, TopologyDomain, ZOrdinate,
 };
 use crate::io::{
     CheckedText, CoordSeq, CoordinateAxes, Coordinates, GEOJSON_POSITION_UPPER_BYTES,
@@ -72,65 +80,57 @@ impl GeoJsonSink for CheckedGeoJson {
     }
 }
 
-pub(crate) fn geojson_interface_error() -> String {
-    format!(
-        "__geo_interface__ cannot represent M or coordinate epoch; {GEOJSON_M_ERROR} \
-         Clear the coordinate epoch with with_epoch(None)."
-    )
-}
-
 /// Serialize a geometry to an RFC 7946 GeoJSON string.
 ///
-/// GeoJSON coordinates are WGS84 longitude/latitude by specification
-/// (RFC 7946 §4). When the domain is geographic,
-/// the writer enforces the standard's geographic rules: positions are
-/// validated against the lon/lat domain (§4), antimeridian-crossing parts are
-/// cut into seam-following multiparts (§3.1.9), and polygon rings are emitted
-/// with right-hand winding — exterior counterclockwise, holes clockwise
-/// (§3.1.6). Public CRS-free geometries explicitly assume WGS84 coordinates
-/// and select this geographic domain; callers with projected or other planar
-/// semantics must transform or choose another format.
-#[cfg(test)]
+/// Serialize Planar coordinate paths to an RFC 7946 GeoJSON string.
+///
+/// Coordinates are interpreted as WGS84 longitude/latitude and validated
+/// against the RFC domain. In-range antimeridian-crossing segments remain
+/// literal Planar edges; no seam cutting, densification, reprojection, or
+/// alternate curve interpretation is hidden in serialization. Polygon rings
+/// are oriented to the RFC's right-hand convention without changing their
+/// planar filled region.
 pub(crate) fn to_geojson_string(shape: &Shape, domain: TopologyDomain) -> Result<String> {
     to_geojson_string_with_limit(shape, domain, isize::MAX.unsigned_abs())
 }
 
-pub(crate) fn to_geojson_string_with_metric<M: ChartMetric>(
-    shape: &Shape,
-    domain: TopologyDomain,
-    metric_access: &SourceArcMetricAccess<'_, '_, M>,
-) -> Result<String> {
-    to_geojson_string_with_limit_and_metric(
-        shape,
-        domain,
-        isize::MAX.unsigned_abs(),
-        Some(metric_access),
-    )
+pub(crate) fn geojson_domain_for_space(space: &Space) -> Result<TopologyDomain> {
+    if space.model() != GeometryModel::Planar {
+        return Err(GeometryErrorKind::ModelMismatch {
+            operation: "GeoJSON export".into(),
+            left: space.model().name(),
+            right: "planar",
+        }
+        .into());
+    }
+    crate::geometry::topology_domain(space)
 }
 
-#[cfg(test)]
+/// Admit a shape's interpretation without inventing coordinates for Full.
+pub(crate) fn geojson_domain_for_shape(shape: &Shape, space: &Space) -> Result<TopologyDomain> {
+    if space.model() != GeometryModel::Planar && shape.has_full_polygon() {
+        return Err(GeometryErrorKind::UnsupportedFullEncoding { format: "GeoJSON" }.into());
+    }
+    geojson_domain_for_space(space)
+}
+
+pub(crate) fn to_geojson_string_for_space(shape: &Shape, space: &Space) -> Result<String> {
+    to_geojson_string(shape, geojson_domain_for_shape(shape, space)?)
+}
+
 fn to_geojson_string_with_limit(
     shape: &Shape,
     domain: TopologyDomain,
     limit: usize,
 ) -> Result<String> {
-    to_geojson_string_with_limit_and_metric::<crate::crs::GeodesicMetric>(
-        shape, domain, limit, None,
-    )
-}
-
-fn to_geojson_string_with_limit_and_metric<M: ChartMetric>(
-    shape: &Shape,
-    domain: TopologyDomain,
-    limit: usize,
-    metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
-) -> Result<String> {
     let limit = limit.min(isize::MAX.unsigned_abs());
     validate_geojson_value(shape)?;
-    crate::io::require_serializable_axes(shape)?;
-    if matches!(domain, TopologyDomain::Geographic(_)) {
-        validate_geojson_domain(shape)?;
+    if domain != TopologyDomain::Cartesian {
+        return Err(GeometryErrorKind::message(
+            "GeoJSON uses Planar edges; explicitly convert the geometry before export",
+        ));
     }
+    validate_geojson_domain(shape)?;
     // Reject an oversized collection before the geographic drawing expands
     // shared member occurrences into output geometry.
     if matches!(shape, Shape::GeometryCollection(_)) {
@@ -138,7 +138,7 @@ fn to_geojson_string_with_limit_and_metric<M: ChartMetric>(
             .geojson_lower_bound(limit)
             .require_within()?;
     }
-    let prepared = geojson_output_shape_for_write(shape, domain, metric_access)?;
+    let prepared = geojson_output_shape_for_write(shape)?;
     let summary = geojson_text_summary(&prepared);
     summary.geojson_lower_bound(limit).require_within()?;
     // Three zmij-formatted ordinates, delimiters and a preceding comma fit within 80 bytes.
@@ -172,6 +172,7 @@ fn to_geojson_string_with_limit_and_metric<M: ChartMetric>(
 }
 
 pub(crate) fn validate_geojson_value(shape: &Shape) -> Result<()> {
+    crate::io::require_coordinate_encoding(shape, "GeoJSON")?;
     if shape.has_m() {
         return Err(GeometryErrorKind::Invalid(GEOJSON_M_ERROR.into()).into());
     }
@@ -231,33 +232,19 @@ fn validate_geojson_structure(shape: &Shape, owners: &mut SharedShapeOwners) -> 
             Ok(())
         },
         Shape::Point(_) | Shape::LineString(_) | Shape::Polygon(_) => Ok(()),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("GeoJSON", extended.kind()),
+        ),
     }
 }
-fn geojson_output_shape_for_write<'s, M: ChartMetric>(
-    shape: &'s Shape,
-    domain: TopologyDomain,
-    metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
-) -> Result<Cow<'s, Shape>> {
-    match domain {
-        TopologyDomain::Cartesian => {
-            if matches!(
-                shape,
-                Shape::Polygon(_) | Shape::MultiPolygon(_) | Shape::GeometryCollection(_)
-            ) {
-                Ok(Cow::Owned(shape.orient_polygons(false)?))
-            } else {
-                Ok(Cow::Borrowed(shape))
-            }
-        },
-        TopologyDomain::Geographic(frame) => {
-            let drawing =
-                shape.split_antimeridian_captured_in_frame_with_metric(frame, metric_access)?;
-            let finished = drawing
-                .orient_geojson()?
-                .finish_scalar(crate::Frame::None)?;
-            let (shape, _) = finished.into_scalar()?;
-            Ok(Cow::Owned(shape))
-        },
+fn geojson_output_shape_for_write(shape: &Shape) -> Result<Cow<'_, Shape>> {
+    if matches!(
+        shape,
+        Shape::Polygon(_) | Shape::MultiPolygon(_) | Shape::GeometryCollection(_)
+    ) {
+        Ok(Cow::Owned(shape.orient_polygons(false)?))
+    } else {
+        Ok(Cow::Borrowed(shape))
     }
 }
 
@@ -272,11 +259,9 @@ fn geojson_domain_violation(x: f64, y: f64) -> Option<(&'static str, f64)> {
     }
 }
 
-/// Reject any position outside the WGS84 domain before serializing a
-/// geographic geometry (RFC 7946 §4). Out-of-range longitudes are an
-/// unwrapped-coordinate mistake, not an antimeridian crossing (those stay in
-/// `[-180, 180]` and are cut) — so the writer fails loudly rather than
-/// emitting non-conforming output.
+/// Reject any position outside the WGS84 domain before serialization (RFC 7946
+/// §4). In-range antimeridian-crossing paths are written as their stored Planar
+/// coordinates, not split into additional parts.
 fn validate_geojson_domain(shape: &Shape) -> Result<()> {
     let violation = match shape.try_for_each_first_xy_point_run(|point| {
         geojson_domain_violation(point.x, point.y)
@@ -288,8 +273,8 @@ fn validate_geojson_domain(shape: &Shape) -> Result<()> {
     if let Some((label, value)) = violation {
         return Err(GeometryErrorKind::message(format!(
             "GeoJSON {label} {value} is outside the WGS84 domain (longitude \
-             [-180, 180], latitude [-90, 90]); wrap or split \
-             antimeridian-crossing geometry before serializing"
+             [-180, 180], latitude [-90, 90]); normalize the out-of-range \
+             coordinate before serializing"
         )));
     }
     Ok(())
@@ -357,6 +342,9 @@ fn write_geojson_to_impl<S: GeoJsonSink>(out: &mut S, shape: &Shape) -> Result<(
             out.push_str(kind.geometry_type())?;
             out.push_str(r#"","coordinates":[]}"#)
         },
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("GeoJSON", extended.kind()),
+        ),
     }
 }
 
@@ -399,10 +387,19 @@ where
 
 fn write_geojson_polygon<S: GeoJsonSink>(out: &mut S, polygon: &Polygon) -> Result<()> {
     out.push('[')?;
-    write_geojson_positions(out, &polygon.shell)?;
-    for hole in polygon.holes.iter() {
-        out.push(',')?;
-        write_geojson_positions(out, hole)?;
+    for (index, ring) in polygon.rings().enumerate() {
+        if index > 0 {
+            out.push(',')?;
+        }
+        if polygon.ring_interior(index) == Some(SurfaceSide::Right) {
+            out.push('[')?;
+            for (index, point) in ring.coords().iter().rev().enumerate() {
+                out.position(point.x, point.y, point.z(), index > 0)?;
+            }
+            out.push(']')?;
+        } else {
+            write_geojson_positions(out, ring)?;
+        }
     }
     out.push(']')
 }
@@ -683,7 +680,7 @@ fn parse_geojson_multipolygon(value: &Value, path: &JsonPath<'_>) -> Result<Mult
             continue;
         }
         let polygon = parse_polygon(polygon, &polygon_path)?;
-        let polygon_axes = polygon.shell.coords().axes();
+        let polygon_axes = polygon.axes();
         if *axes.get_or_insert(polygon_axes) != polygon_axes {
             return Err(IoError::geojson(geojson_mixed_axes_message())
                 .with_parse_path(&polygon_path.render()));

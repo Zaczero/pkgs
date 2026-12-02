@@ -7,14 +7,15 @@ use crate::broadcast::{
     BulkElement, CollectRows as _, GeometryInput, classify_required, rows_err,
     validate_paired_arrays,
 };
-use crate::crs::frame::Frame;
 use crate::dispatch::MetricOp;
 use crate::dispatch::metric::{
     GeodesicBinaryRow, Lane, MetricCtx, MetricResolver, MetricRowContext, MetricScratch,
 };
 use crate::error::Result;
+use crate::geometry::operation_rows::paired_rows;
 use crate::geometry::publication::{GeometryOutput, PublicationRows};
-use crate::geometry::storage::{ShapeRow, ValidityMask, validity as missing};
+use crate::geometry::space::{ReinterpretationAdmission, RelationshipSpace, Space};
+use crate::geometry::storage::{LogicalRow, ShapeRow, ValidityMask, validity as missing};
 use crate::geometry::{
     FrameDependentCachePair, GeometryErrorKind, PreparedPlan, Shape, ShapeData, TopologyDomain,
 };
@@ -25,11 +26,21 @@ use crate::{PyGeometry, PyGeometryArray, Typed};
 struct FramedRows<R> {
     values: Vec<R>,
     missing: Option<ValidityMask>,
-    frame: Frame,
+    frame: Space,
+}
+
+fn require_cartesian_metric_domain(domain: TopologyDomain) -> Result<()> {
+    if matches!(domain, TopologyDomain::Cartesian) {
+        Ok(())
+    } else {
+        Err(GeometryErrorKind::message(
+            "Cartesian measurement requires a planar Space",
+        ))
+    }
 }
 
 impl<R> FramedRows<R> {
-    fn fixed_array(values: Vec<R>, array: &PyGeometryArray, frame: &Frame) -> Self {
+    fn fixed_array(values: Vec<R>, array: &PyGeometryArray, frame: &Space) -> Self {
         Self {
             values,
             missing: array.missing().cloned(),
@@ -41,7 +52,7 @@ impl<R> FramedRows<R> {
         values: Vec<R>,
         left: &PyGeometryArray,
         right: &PyGeometryArray,
-        frame: &Frame,
+        frame: &Space,
     ) -> Self {
         Self {
             values,
@@ -74,7 +85,7 @@ enum ArrayOperandSide {
 
 #[derive(Clone, Copy)]
 struct BinaryGeometryContext<'a> {
-    frame: &'a Frame,
+    frame: &'a Space,
     domain: TopologyDomain,
     metric: MetricCtx<'a>,
     split_geographic_inputs: bool,
@@ -87,8 +98,143 @@ struct BinaryGeometryContext<'a> {
 pub(crate) struct BinaryAdmission<'a> {
     pub(crate) left: GeometryInput<'a>,
     pub(crate) right: GeometryInput<'a>,
-    pub(crate) frame: Frame,
+    pub(crate) frame: Space,
     pub(crate) domain: TopologyDomain,
+}
+
+/// Relationship operands retain both interpretations rather than assigning a
+/// common curve model to a column. CRS products share one provider snapshot.
+pub(crate) struct RelationshipAdmission<'a> {
+    pub(crate) left: GeometryInput<'a>,
+    pub(crate) right: GeometryInput<'a>,
+    spaces: RelationshipSpace<'a>,
+    domains: [TopologyDomain; 2],
+    pub(crate) state: Option<Arc<crate::crs::RuntimeState>>,
+}
+
+impl<'a> RelationshipAdmission<'a> {
+    pub(crate) fn new(
+        left: GeometryInput<'a>,
+        right: GeometryInput<'a>,
+        operation: &str,
+    ) -> PyResult<Self> {
+        reject_curves(left, operation)?;
+        reject_curves(right, operation)?;
+        if let (GeometryInput::Many(left), GeometryInput::Many(right)) = (left, right) {
+            #[cfg(test)]
+            binary_dispatch_counters::paired_array_validation();
+            crate::broadcast::ensure_same_len(left.len(), right.len())?;
+        }
+        #[cfg(test)]
+        binary_dispatch_counters::frame_resolution();
+        let left_space = left.space();
+        let right_space = right.space();
+        let state = left_space
+            .crs_ref()
+            .or_else(|| right_space.crs_ref())
+            .map(|_| crate::crs::runtime_state_snapshot())
+            .transpose()?;
+        let spaces = RelationshipSpace::new(left_space, right_space, operation, state.as_deref())?;
+        let absent_column = |input| match input {
+            GeometryInput::One(_) => false,
+            GeometryInput::Many(array) => {
+                array.len() == 0
+                    || array
+                        .missing()
+                        .is_some_and(|mask| mask.present_count() == 0)
+            },
+        };
+        if absent_column(left) || absent_column(right) {
+            spaces.resolve(
+                || (left.model_constraint(), right.model_constraint()),
+                operation,
+            )?;
+        }
+        let left_domain = crate::geometry::topology_domain_at(left_space, state.as_deref())?;
+        let right_domain = if left_space.model() == right_space.model() {
+            left_domain
+        } else {
+            crate::geometry::topology_domain_at(right_space, state.as_deref())?
+        };
+        Ok(Self {
+            left,
+            right,
+            spaces,
+            domains: [left_domain, right_domain],
+            state,
+        })
+    }
+
+    /// Resolve only actual row pairs, before kind gates or geometric shortcuts.
+    /// The uniform-model path never classifies row contents.
+    pub(crate) fn interpretation(
+        &self,
+        left: ShapeRow<'_>,
+        right: ShapeRow<'_>,
+        operation: &str,
+    ) -> Result<(&'a Space, TopologyDomain)> {
+        let space = self.spaces.resolve(
+            || (left.model_constraint(), right.model_constraint()),
+            operation,
+        )?;
+        let domain = if space.model() == self.left.space().model() {
+            self.domains[0]
+        } else {
+            self.domains[1]
+        };
+        Ok((space, domain))
+    }
+
+    /// A model shared by every possible pair needs no row-kind admission.
+    pub(crate) fn uniform_domain(&self) -> Option<TopologyDomain> {
+        (self.left.space().model() == self.right.space().model()).then_some(self.domains[0])
+    }
+
+    /// Resolve the column constraints when there is no present pair.
+    pub(crate) fn absent_interpretation(
+        &self,
+        operation: &str,
+    ) -> Result<(&'a Space, TopologyDomain)> {
+        let space = self.spaces.resolve(
+            || (self.left.model_constraint(), self.right.model_constraint()),
+            operation,
+        )?;
+        let domain = if space.model() == self.left.space().model() {
+            self.domains[0]
+        } else {
+            self.domains[1]
+        };
+        Ok((space, domain))
+    }
+
+    /// Coordinate-domain admission excludes planar/geographic mixtures.
+    pub(crate) const fn is_geographic(&self) -> bool {
+        self.domains[0].is_geographic()
+    }
+}
+
+/// No binary operation is defined on curves and surfaces; `linearize` converts them.
+fn reject_curves(input: GeometryInput<'_>, operation: &str) -> PyResult<()> {
+    let kind = match input {
+        GeometryInput::One(geometry) => geometry.shape.extended_kind(),
+        GeometryInput::Many(array) => array.extended_kind(),
+    };
+    Ok(crate::geometry::GeometryErrorKind::reject_curves(
+        kind, operation,
+    )?)
+}
+
+/// Classify relationship operands once before row-local curve-model admission.
+pub(crate) fn admit_relationship<'a>(
+    left: &'a Bound<'_, PyAny>,
+    right: &'a Bound<'_, PyAny>,
+    operation: &str,
+) -> PyResult<RelationshipAdmission<'a>> {
+    RelationshipAdmission::new(
+        classify_required(left)?,
+        classify_required(right)?,
+        operation,
+    )
 }
 
 pub(crate) fn admit_binary<'a>(
@@ -101,32 +247,28 @@ pub(crate) fn admit_binary<'a>(
     admit_binary_inputs(left, right, op_name)
 }
 
-pub(crate) fn admit_binary_inputs<'a>(
+fn admit_binary_inputs<'a>(
     left: GeometryInput<'a>,
     right: GeometryInput<'a>,
     op_name: &str,
 ) -> PyResult<BinaryAdmission<'a>> {
+    reject_curves(left, op_name)?;
+    reject_curves(right, op_name)?;
     let (frame, domain) = match (left, right) {
         (GeometryInput::Many(left), GeometryInput::Many(right)) => {
             let frame = validate_paired_arrays(left, right, op_name)?;
             let domain = crate::geometry::topology_domain(&frame)?;
             (frame, domain)
         },
-        (GeometryInput::One(left), GeometryInput::One(right)) => binary_frame(
-            (left.crs_ref(), left.epoch()),
-            (right.crs_ref(), right.epoch()),
-            op_name,
-        )?,
-        (GeometryInput::One(left), GeometryInput::Many(right)) => binary_frame(
-            (left.crs_ref(), left.epoch()),
-            (right.crs_ref(), right.epoch()),
-            op_name,
-        )?,
-        (GeometryInput::Many(left), GeometryInput::One(right)) => binary_frame(
-            (left.crs_ref(), left.epoch()),
-            (right.crs_ref(), right.epoch()),
-            op_name,
-        )?,
+        (GeometryInput::One(left), GeometryInput::One(right)) => {
+            binary_frame(&left.frame, &right.frame, op_name)?
+        },
+        (GeometryInput::One(left), GeometryInput::Many(right)) => {
+            binary_frame(&left.frame, &right.frame, op_name)?
+        },
+        (GeometryInput::Many(left), GeometryInput::One(right)) => {
+            binary_frame(&left.frame, &right.frame, op_name)?
+        },
     };
     Ok(BinaryAdmission {
         left,
@@ -136,109 +278,10 @@ pub(crate) fn admit_binary_inputs<'a>(
     })
 }
 
-fn run_array_rows<R, K>(
-    py: Python<'_>,
-    array: &PyGeometryArray,
-    frame: &Frame,
-    domain: TopologyDomain,
-    metric: MetricCtx<'_>,
-    kernel: K,
-) -> Result<Vec<R>, (usize, crate::error::Error)>
-where
-    R: BulkElement,
-    K: for<'row, 'ctx> Fn(
-            usize,
-            ShapeRow<'row>,
-            &MetricRowContext<'ctx>,
-            &mut ArrayRowOperation<'row>,
-        ) -> Result<R>
-        + pyo3::marker::Ungil,
-{
-    let array = array.clone();
-    py.detach(move || {
-        let mut rows = array.row_operation();
-        rows.rows_with_missing(R::missing_value)
-            .map(|row| match row {
-                ArrayRow::Missing { value, .. } => Ok(value),
-                ArrayRow::Present(present) => {
-                    let row_index = present.logical();
-                    let shape_row = present.row();
-                    let ctx = MetricRowContext {
-                        frame,
-                        domain,
-                        metric,
-                        lane: Lane::Array(row_index),
-                        frame_caches: None,
-                    };
-                    kernel(row_index, shape_row, &ctx, &mut rows)
-                },
-            })
-            .collect_rows()
-    })
-}
-
-fn run_paired_rows<R, K>(
-    py: Python<'_>,
-    left: &PyGeometryArray,
-    right: &PyGeometryArray,
-    frame: &Frame,
-    domain: TopologyDomain,
-    metric: MetricCtx<'_>,
-    kernel: K,
-) -> Result<Vec<R>, (usize, crate::error::Error)>
-where
-    R: BulkElement,
-    K: for<'left, 'right, 'ctx> Fn(
-            usize,
-            ShapeRow<'left>,
-            ShapeRow<'right>,
-            &MetricRowContext<'ctx>,
-            &mut ArrayRowOperation<'left>,
-            &mut ArrayRowOperation<'right>,
-        ) -> Result<R>
-        + pyo3::marker::Ungil,
-{
-    let left_array = left.clone();
-    let right_array = right.clone();
-    py.detach(move || {
-        let mut left_rows = left_array.row_operation();
-        let mut right_rows = right_array.row_operation();
-        left_rows
-            .rows_with_missing(R::missing_value)
-            .zip(right_rows.rows_with_missing(R::missing_value))
-            .map(|(left, right)| match (left, right) {
-                (ArrayRow::Present(left), ArrayRow::Present(right)) => {
-                    let row_index = left.logical();
-                    let left_row = left.row();
-                    let right_row = right.row();
-                    let ctx = MetricRowContext {
-                        frame,
-                        domain,
-                        metric,
-                        lane: Lane::Array(row_index),
-                        frame_caches: None,
-                    };
-                    kernel(
-                        row_index,
-                        left_row,
-                        right_row,
-                        &ctx,
-                        &mut left_rows,
-                        &mut right_rows,
-                    )
-                },
-                (ArrayRow::Missing { value, .. }, _) | (_, ArrayRow::Missing { value, .. }) => {
-                    Ok(value)
-                },
-            })
-            .collect_rows()
-    })
-}
-
 fn run_array_shape_rows<R, K>(
     py: Python<'_>,
     array: &PyGeometryArray,
-    frame: &Frame,
+    frame: &Space,
     domain: TopologyDomain,
     metric: MetricCtx<'_>,
     kernel: K,
@@ -258,12 +301,13 @@ where
     let result = py.detach(move || {
         let mut rows = array.row_operation();
         let mut output = PublicationRows::with_capacity(array.len());
-        for row in rows.rows_with_missing(Shape::empty_point) {
+        for row in array.logical_rows() {
             let (logical, result) = match row {
-                ArrayRow::Missing { logical, .. } => (logical, output.try_push_missing()),
-                ArrayRow::Present(present) => {
-                    let row_index = present.logical();
-                    let shape_row = present.row();
+                LogicalRow::Missing { logical } => (logical, output.try_push_missing()),
+                LogicalRow::Present {
+                    logical: row_index,
+                    row: shape_row,
+                } => {
                     let ctx = MetricRowContext {
                         frame,
                         domain,
@@ -309,14 +353,11 @@ where
         let mut left_rows = left_array.row_operation();
         let mut right_rows = right_array.row_operation();
         let mut output = PublicationRows::with_capacity(left_array.len());
-        let left_iter = left_rows.rows_with_missing(Shape::empty_point);
-        let right_iter = right_rows.rows_with_missing(Shape::empty_point);
-        for (left, right) in left_iter.zip(right_iter) {
-            let (logical, result) = match (left, right) {
-                (ArrayRow::Present(left), ArrayRow::Present(right)) => {
-                    let row_index = left.logical();
-                    let left_row = left.row();
-                    let right_row = right.row();
+        for (row_index, pair) in
+            paired_rows(left_array.row_owner(), right_array.row_owner()).enumerate()
+        {
+            let result = match pair {
+                Some((left_row, right_row)) => {
                     let frame_cache_arcs = context.paired_array_frame_caches.then(|| {
                         (
                             left_rows.frame_cache(row_index),
@@ -337,7 +378,7 @@ where
                         lane: Lane::Array(row_index),
                         frame_caches: frame_cache_pair.as_ref(),
                     };
-                    let result = kernel(
+                    kernel(
                         row_index,
                         left_row,
                         right_row,
@@ -345,14 +386,11 @@ where
                         &mut left_rows,
                         &mut right_rows,
                     )
-                    .and_then(|output_row| output.try_push(output_row.into()));
-                    (row_index, result)
+                    .and_then(|output_row| output.try_push(output_row.into()))
                 },
-                (ArrayRow::Missing { logical, .. }, _) | (_, ArrayRow::Missing { logical, .. }) => {
-                    (logical, output.try_push_missing())
-                },
+                None => output.try_push_missing(),
             };
-            result.map_err(|error| (Some(logical), error))?;
+            result.map_err(|error| (Some(row_index), error))?;
         }
         output.finish(output_frame).map_err(|error| (None, error))
     });
@@ -371,8 +409,8 @@ fn run_binary_fixed_array_rows<R, K>(
     array: &PyGeometryArray,
     fixed: &PyGeometry,
     side: ArrayOperandSide,
-    frame: &Frame,
-    domain: TopologyDomain,
+    admission: &RelationshipAdmission<'_>,
+    operation: &str,
     metric: MetricCtx<'_>,
     kernel: K,
 ) -> Result<FramedRows<R>, (usize, crate::error::Error)>
@@ -380,9 +418,14 @@ where
     R: BulkElement,
     K: Fn(&PreparedPlan, &PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 {
-    let values =
-        run_binary_fixed_array_values(py, array, fixed, side, frame, domain, metric, kernel)?;
-    Ok(FramedRows::fixed_array(values, array, frame))
+    let values = run_binary_fixed_array_values(
+        py, array, fixed, side, admission, operation, metric, kernel,
+    )?;
+    Ok(FramedRows::fixed_array(
+        values,
+        array,
+        admission.left.space(),
+    ))
 }
 
 fn run_binary_fixed_array_values<R, K>(
@@ -390,8 +433,8 @@ fn run_binary_fixed_array_values<R, K>(
     array: &PyGeometryArray,
     fixed: &PyGeometry,
     side: ArrayOperandSide,
-    frame: &Frame,
-    domain: TopologyDomain,
+    admission: &RelationshipAdmission<'_>,
+    operation: &str,
     metric: MetricCtx<'_>,
     kernel: K,
 ) -> Result<Vec<R>, (usize, crate::error::Error)>
@@ -400,30 +443,45 @@ where
     K: Fn(&PreparedPlan, &PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 {
     let fixed_plan = fixed.prepared_plan();
-    // Keep prepared handles; dereferencing them to `&Shape` would drop cached
-    // geometry-derived engines before the row kernel runs.
-    run_array_rows(
-        py,
-        array,
-        frame,
-        domain,
-        metric,
-        move |row, array_row, ctx, products| {
-            let array_data = products.prepared_at(row, array_row)?;
-            match side {
-                ArrayOperandSide::Left => kernel(&array_data, &fixed_plan, ctx),
-                ArrayOperandSide::Right => kernel(&fixed_plan, &array_data, ctx),
-            }
-        },
-    )
+    let array = array.clone();
+    py.detach(move || {
+        let mut rows = array.row_operation();
+        rows.rows_with_missing(R::missing_value)
+            .map(|row| match row {
+                ArrayRow::Missing { value, .. } => Ok(value),
+                ArrayRow::Present(present) => {
+                    let row_index = present.logical();
+                    let shape_row = present.row();
+                    let fixed_row = ShapeRow::from(fixed_plan.shape());
+                    let (left, right) = match side {
+                        ArrayOperandSide::Left => (shape_row, fixed_row),
+                        ArrayOperandSide::Right => (fixed_row, shape_row),
+                    };
+                    let (frame, domain) = admission.interpretation(left, right, operation)?;
+                    let ctx = MetricRowContext {
+                        frame,
+                        domain,
+                        metric,
+                        lane: Lane::Array(row_index),
+                        frame_caches: None,
+                    };
+                    let data = rows.prepared_at(row_index, shape_row)?;
+                    match side {
+                        ArrayOperandSide::Left => kernel(&data, &fixed_plan, &ctx),
+                        ArrayOperandSide::Right => kernel(&fixed_plan, &data, &ctx),
+                    }
+                },
+            })
+            .collect_rows()
+    })
 }
 
 fn run_binary_array_array_rows<R, K>(
     py: Python<'_>,
     left: &PyGeometryArray,
     right: &PyGeometryArray,
-    frame: &Frame,
-    domain: TopologyDomain,
+    admission: &RelationshipAdmission<'_>,
+    operation: &str,
     metric: MetricCtx<'_>,
     kernel: K,
 ) -> Result<FramedRows<R>, (usize, crate::error::Error)>
@@ -431,16 +489,22 @@ where
     R: BulkElement,
     K: Fn(&PreparedPlan, &PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 {
-    let values = run_binary_array_array_values(py, left, right, frame, domain, metric, kernel)?;
-    Ok(FramedRows::paired_arrays(values, left, right, frame))
+    let values =
+        run_binary_array_array_values(py, left, right, admission, operation, metric, kernel)?;
+    Ok(FramedRows::paired_arrays(
+        values,
+        left,
+        right,
+        admission.left.space(),
+    ))
 }
 
 fn run_binary_array_array_values<R, K>(
     py: Python<'_>,
     left: &PyGeometryArray,
     right: &PyGeometryArray,
-    frame: &Frame,
-    domain: TopologyDomain,
+    admission: &RelationshipAdmission<'_>,
+    operation: &str,
     metric: MetricCtx<'_>,
     kernel: K,
 ) -> Result<Vec<R>, (usize, crate::error::Error)>
@@ -448,20 +512,38 @@ where
     R: BulkElement,
     K: Fn(&PreparedPlan, &PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 {
-    // Keep row plans intact so kernels retain their geometry-derived engines.
-    run_paired_rows(
-        py,
-        left,
-        right,
-        frame,
-        domain,
-        metric,
-        move |row, left_row, right_row, ctx, left_products, right_products| {
-            let left_data = left_products.prepared_at(row, left_row)?;
-            let right_data = right_products.prepared_at(row, right_row)?;
-            kernel(&left_data, &right_data, ctx)
-        },
-    )
+    let left = left.clone();
+    let right = right.clone();
+    py.detach(move || {
+        let mut left_rows = left.row_operation();
+        let mut right_rows = right.row_operation();
+        left_rows
+            .rows_with_missing(R::missing_value)
+            .zip(right_rows.rows_with_missing(R::missing_value))
+            .map(|(left, right)| match (left, right) {
+                (ArrayRow::Present(left), ArrayRow::Present(right)) => {
+                    let row_index = left.logical();
+                    let left_row = left.row();
+                    let right_row = right.row();
+                    let (frame, domain) =
+                        admission.interpretation(left_row, right_row, operation)?;
+                    let ctx = MetricRowContext {
+                        frame,
+                        domain,
+                        metric,
+                        lane: Lane::Array(row_index),
+                        frame_caches: None,
+                    };
+                    let left_data = left_rows.prepared_at(row_index, left_row)?;
+                    let right_data = right_rows.prepared_at(row_index, right_row)?;
+                    kernel(&left_data, &right_data, &ctx)
+                },
+                (ArrayRow::Missing { value, .. }, _) | (_, ArrayRow::Missing { value, .. }) => {
+                    Ok(value)
+                },
+            })
+            .collect_rows()
+    })
 }
 
 /// Binary scalar/array dispatch (four scalar×array shapes).
@@ -484,14 +566,15 @@ where
 {
     let left = crate::normalize_geometry_batch(py, left)?;
     let right = crate::normalize_geometry_batch(py, right)?;
-    let admission = admit_binary(&left, &right, op_name)?;
-    dispatch_binary_admitted(py, &admission, resolver, kernel)
+    let admission = admit_relationship(&left, &right, op_name)?;
+    dispatch_relationship(py, &admission, op_name, resolver, kernel)
 }
 
-pub(crate) fn dispatch_binary_admitted<R>(
+pub(crate) fn dispatch_relationship<R>(
     py: Python<'_>,
-    admission: &BinaryAdmission<'_>,
-    resolver: super::metric::MetricResolver,
+    admission: &RelationshipAdmission<'_>,
+    operation: &str,
+    resolver: MetricResolver,
     kernel: impl Fn(&PreparedPlan, &PreparedPlan, &MetricRowContext<'_>) -> Result<R>
     + pyo3::marker::Ungil,
 ) -> PyResult<Py<PyAny>>
@@ -503,24 +586,26 @@ where
         (One(left), One(right)) => {
             let mut scratch = MetricScratch::default();
             let result = {
-                let metric = resolver.resolve_ctx(&admission.frame, &mut scratch)?;
-                run_binary_scalar_scalar(
-                    py,
-                    left,
-                    right,
-                    &admission.frame,
-                    admission.domain,
-                    metric,
-                    kernel,
-                )
+                let metric = resolver.resolve_ctx_at(
+                    admission.left.space(),
+                    &mut scratch,
+                    admission.state.as_ref(),
+                )?;
+                let (frame, domain) = admission.interpretation(
+                    ShapeRow::from(left.shape.shape()),
+                    ShapeRow::from(right.shape.shape()),
+                    operation,
+                )?;
+                run_binary_scalar_scalar(py, left, right, frame, domain, metric, kernel)
             };
             drop(scratch);
             let value = result.map_err(PyErr::from)?;
-            R::into_py(value, py, &admission.frame)
+            R::into_py(value, py, admission.left.space())
         },
         (One(left), Many(right)) => dispatch_binary_array_admitted(
             py,
             admission,
+            operation,
             right,
             One(left),
             ArrayOperandSide::Right,
@@ -530,6 +615,7 @@ where
         (Many(left), One(right)) => dispatch_binary_array_admitted(
             py,
             admission,
+            operation,
             left,
             One(right),
             ArrayOperandSide::Left,
@@ -539,6 +625,7 @@ where
         (Many(left), Many(right)) => dispatch_binary_array_admitted(
             py,
             admission,
+            operation,
             left,
             Many(right),
             ArrayOperandSide::Left,
@@ -550,7 +637,8 @@ where
 
 fn dispatch_binary_array_admitted<R>(
     py: Python<'_>,
-    admission: &BinaryAdmission<'_>,
+    admission: &RelationshipAdmission<'_>,
+    operation: &str,
     array: &PyGeometryArray,
     other: GeometryInput<'_>,
     side: ArrayOperandSide,
@@ -562,40 +650,57 @@ where
     R: BulkElement,
 {
     let mut scratch = MetricScratch::default();
-    let metric = resolver.resolve_ctx(&admission.frame, &mut scratch)?;
+    let metric = resolver.resolve_ctx_at(
+        admission.left.space(),
+        &mut scratch,
+        admission.state.as_ref(),
+    )?;
 
     #[cfg(test)]
     binary_dispatch_counters::general_lane();
     let result = match other {
         GeometryInput::One(fixed) => run_binary_fixed_array_rows(
-            py,
-            array,
-            fixed,
-            side,
-            &admission.frame,
-            admission.domain,
-            metric,
-            kernel,
+            py, array, fixed, side, admission, operation, metric, kernel,
         ),
-        GeometryInput::Many(right) => run_binary_array_array_rows(
-            py,
-            array,
-            right,
-            &admission.frame,
-            admission.domain,
-            metric,
-            kernel,
-        ),
+        GeometryInput::Many(right) => {
+            run_binary_array_array_rows(py, array, right, admission, operation, metric, kernel)
+        },
     };
     drop(scratch);
     result.map_err(rows_err)?.into_py(py)
 }
 
+fn admit_geodesic_row(
+    frame: crate::geographic::GeographicFrame,
+    domain: TopologyDomain,
+    row: ShapeRow<'_>,
+) -> Result<()> {
+    if let TopologyDomain::Spherical(frame) = domain {
+        ReinterpretationAdmission::Spherical(frame).row(row)
+    } else {
+        crate::crs::ensure_geographic_row_in_frame(frame, row)
+    }
+}
+
+fn admit_geodesic_pair(
+    frame: crate::geographic::GeographicFrame,
+    domain: TopologyDomain,
+    left: ShapeRow<'_>,
+    right: ShapeRow<'_>,
+) -> Result<()> {
+    admit_geodesic_row(frame, domain, left)?;
+    admit_geodesic_row(frame, domain, right)?;
+    Ok(())
+}
+
 pub(crate) fn dispatch_typed_metric_binary<R>(
     py: Python<'_>,
-    admission: &BinaryAdmission<'_>,
+    admission: &RelationshipAdmission<'_>,
     op: MetricOp,
     resolver: super::metric::MetricResolver,
+    prepare_selected: bool,
+    empty: impl Fn() -> R + Copy + pyo3::marker::Ungil,
+    shortcut: Option<fn() -> R>,
     planar: impl Fn(f64, &PreparedPlan, &PreparedPlan) -> Result<R> + pyo3::marker::Ungil,
     geodesic: impl Fn(&PreparedPlan, &PreparedPlan, &GeodesicBinaryRow<'_>) -> Result<R>
     + pyo3::marker::Ungil,
@@ -606,42 +711,87 @@ where
     use GeometryInput::{Many, One};
     let left_input = admission.left;
     let right_input = admission.right;
-    let frame = &admission.frame;
+    let frame = left_input.space();
     let mut scratch = MetricScratch::default();
     let raw = {
-        let metric_ctx = match resolver.resolve_ctx(frame, &mut scratch) {
-            Ok(metric_ctx) => metric_ctx,
-            Err(error) => {
-                drop(scratch);
-                return Err(error.into());
-            },
-        };
-        let resolved = match metric_ctx.require_resolved(op) {
-            Ok(resolved) => resolved,
+        let metric_ctx =
+            match resolver.resolve_ctx_at(frame, &mut scratch, admission.state.as_ref()) {
+                Ok(metric_ctx) => metric_ctx,
+                Err(error) => {
+                    drop(scratch);
+                    return Err(error.into());
+                },
+            };
+        let model = match metric_ctx.require_model(op) {
+            Ok(model) => model,
             Err(error) => {
                 drop(scratch);
                 return Err(PyErr::from(error));
             },
         };
 
-        match (left_input, right_input, resolved) {
-            (One(left), One(right), crate::crs::ResolvedMetric::Planar { to_metre }) => {
+        match (left_input, right_input, model) {
+            (One(left), One(right), crate::crs::MetricModel::Planar { to_metre }) => {
+                let (_, domain) = admission.interpretation(
+                    left.shape.shape().into(),
+                    right.shape.shape().into(),
+                    op.name(),
+                )?;
+                require_cartesian_metric_domain(domain)?;
                 let left = left.prepared_plan();
                 let right = right.prepared_plan();
                 RawMetricBinary::Scalar(py.detach(|| planar(to_metre.get(), &left, &right)))
             },
-            (One(left), One(right), crate::crs::ResolvedMetric::Geodesic(metric)) => {
+            (
+                One(left),
+                One(right),
+                crate::crs::MetricModel::Geodesic {
+                    frame: geographic_frame,
+                    ..
+                },
+            ) => {
+                let (_, domain) = admission.interpretation(
+                    left.shape.shape().into(),
+                    right.shape.shape().into(),
+                    op.name(),
+                )?;
+                admit_geodesic_pair(
+                    *geographic_frame,
+                    domain,
+                    left.shape.shape().into(),
+                    right.shape.shape().into(),
+                )?;
+                if left.shape.shape().is_empty() || right.shape.shape().is_empty() {
+                    return empty().into_py(py, frame);
+                }
+                // A spherical polygon can have stored rings but no selected support.
+                if let Some(shortcut) = shortcut
+                    && !matches!(domain, TopologyDomain::Spherical(_))
+                {
+                    return shortcut().into_py(py, frame);
+                }
+                let crate::crs::ResolvedMetric::Geodesic(metric) =
+                    metric_ctx.require_resolved(op)?
+                else {
+                    unreachable!("geodesic model resolves to a geodesic metric");
+                };
                 let left_plan = left.prepared_plan();
                 let right_plan = right.prepared_plan();
-                let row = GeodesicBinaryRow {
-                    metric,
-                    left_cache: &left.frame_cache(),
-                    right_cache: &right.frame_cache(),
-                };
-                RawMetricBinary::Scalar(py.detach(|| geodesic(&left_plan, &right_plan, &row)))
+                let left_cache = left.frame_cache();
+                let right_cache = right.frame_cache();
+                RawMetricBinary::Scalar(py.detach(|| {
+                    let row = GeodesicBinaryRow {
+                        metric,
+                        domain,
+                        left_cache: &left_cache,
+                        right_cache: &right_cache,
+                        selected_search: None,
+                    };
+                    geodesic(&left_plan, &right_plan, &row)
+                }))
             },
-            (Many(array), One(fixed), crate::crs::ResolvedMetric::Planar { to_metre })
-            | (One(fixed), Many(array), crate::crs::ResolvedMetric::Planar { to_metre }) => {
+            (Many(array), One(fixed), crate::crs::MetricModel::Planar { to_metre })
+            | (One(fixed), Many(array), crate::crs::MetricModel::Planar { to_metre }) => {
                 let scalar_left = matches!(left_input, One(_));
                 let fixed = fixed.prepared_plan();
                 let output_missing = array.missing().cloned();
@@ -657,6 +807,15 @@ where
                                     }
                                     unreachable!();
                                 };
+                                let fixed_row = ShapeRow::from(fixed.shape());
+                                let (left, right) = if scalar_left {
+                                    (fixed_row, row.row())
+                                } else {
+                                    (row.row(), fixed_row)
+                                };
+                                let (_, domain) =
+                                    admission.interpretation(left, right, op.name())?;
+                                require_cartesian_metric_domain(domain)?;
                                 let data = rows.prepared(row)?;
                                 if scalar_left {
                                     planar(to_metre.get(), &fixed, &data)
@@ -669,8 +828,9 @@ where
                     output_missing,
                 )
             },
-            (Many(array), One(fixed), crate::crs::ResolvedMetric::Geodesic(metric))
-            | (One(fixed), Many(array), crate::crs::ResolvedMetric::Geodesic(metric)) => {
+            (Many(array), One(fixed), crate::crs::MetricModel::Geodesic { frame, .. })
+            | (One(fixed), Many(array), crate::crs::MetricModel::Geodesic { frame, .. }) => {
+                let geographic_frame = *frame;
                 let scalar_left = matches!(left_input, One(_));
                 let fixed_plan = fixed.prepared_plan();
                 let fixed_cache = fixed.frame_cache();
@@ -679,6 +839,190 @@ where
                 RawMetricBinary::Array(
                     py.detach(move || {
                         let mut rows = array.row_operation();
+                        let prepare_frame = match (
+                            prepare_selected,
+                            op,
+                            admission.uniform_domain(),
+                            fixed_plan.shape(),
+                            array.storage().point_rows(),
+                        ) {
+                            (
+                                true,
+                                MetricOp::Distance | MetricOp::Dwithin,
+                                Some(TopologyDomain::Spherical(frame)),
+                                Shape::Polygon(_) | Shape::MultiPolygon(_),
+                                Some(_),
+                            ) if !fixed_plan.shape().is_empty() => Some(frame),
+                            _ => None,
+                        };
+                        if let Some(frame) = prepare_frame
+                            && let Some(first) =
+                                rows.rows_with_missing(|| ()).find_map(|row| match row {
+                                    ArrayRow::Present(row) => Some(row),
+                                    ArrayRow::Missing { .. } => None,
+                                })
+                        {
+                            let fixed_row = ShapeRow::from(fixed_plan.shape());
+                            let (left, right) = if scalar_left {
+                                (fixed_row, first.row())
+                            } else {
+                                (first.row(), fixed_row)
+                            };
+                            admission
+                                .interpretation(left, right, op.name())
+                                .and_then(|_| {
+                                    admit_geodesic_pair(
+                                        geographic_frame,
+                                        TopologyDomain::Spherical(frame),
+                                        left,
+                                        right,
+                                    )
+                                })
+                                .map_err(|error| (first.logical(), error))?;
+                        }
+                        let first_present = prepare_frame.and_then(|_| {
+                            rows.rows_with_missing(|| ()).find_map(|row| match row {
+                                ArrayRow::Present(row) if !row.row().is_empty() => Some(row),
+                                ArrayRow::Present(_) | ArrayRow::Missing { .. } => None,
+                            })
+                        });
+                        let complex =
+                            if let (Some(frame), Some(first)) = (prepare_frame, first_present) {
+                                let fixed_row = ShapeRow::from(fixed_plan.shape());
+                                let (left, right) = if scalar_left {
+                                    (fixed_row, first.row())
+                                } else {
+                                    (first.row(), fixed_row)
+                                };
+                                admission
+                                    .interpretation(left, right, op.name())
+                                    .map_err(|error| (first.logical(), error))?;
+                                admit_geodesic_pair(
+                                    geographic_frame,
+                                    TopologyDomain::Spherical(frame),
+                                    left,
+                                    right,
+                                )
+                                .map_err(|error| (first.logical(), error))?;
+                                Some(
+                                    crate::geometry::SelectedSphericalComplex::build(
+                                        fixed_plan.shape(),
+                                        frame,
+                                    )
+                                    .map_err(|error| (first.logical(), error))?,
+                                )
+                            } else {
+                                None
+                            };
+                        let selected_search = complex
+                            .as_ref()
+                            .map(|complex| {
+                                let crate::crs::ResolvedMetric::Geodesic(metric) =
+                                    metric_ctx.require_resolved(op).map_err(|error| {
+                                        (
+                                            first_present
+                                                .expect("a selected complex has a present row")
+                                                .logical(),
+                                            error,
+                                        )
+                                    })?
+                                else {
+                                    unreachable!("geodesic model resolves to a geodesic metric");
+                                };
+                                metric.ensure_measuring_surface().map_err(|error| {
+                                    (
+                                        first_present
+                                            .expect("a selected complex has a present row")
+                                            .logical(),
+                                        error,
+                                    )
+                                })?;
+                                crate::geometry::SelectedNormalSearch::new(
+                                    complex.support_view(),
+                                    metric,
+                                )
+                                .map(std::cell::RefCell::new)
+                                .map_err(|error| {
+                                    (
+                                        first_present
+                                            .expect("a selected complex has a present row")
+                                            .logical(),
+                                        error,
+                                    )
+                                })
+                            })
+                            .transpose()?;
+                        let literal_first = if prepare_selected
+                            && shortcut.is_none()
+                            && matches!(op, MetricOp::Distance | MetricOp::Dwithin)
+                            && matches!(admission.uniform_domain(), Some(TopologyDomain::Cartesian))
+                            && !matches!(fixed_plan.shape(), Shape::Point(_))
+                            && !fixed_plan.shape().is_empty()
+                            && array.storage().point_rows().is_some()
+                        {
+                            rows.rows_with_missing(|| ()).find_map(|row| match row {
+                                ArrayRow::Present(row) if !row.row().is_empty() => Some(row),
+                                ArrayRow::Present(_) | ArrayRow::Missing { .. } => None,
+                            })
+                        } else {
+                            None
+                        };
+                        let literal_search = if let Some(first) = literal_first {
+                            let fixed_row = ShapeRow::from(fixed_plan.shape());
+                            let (left, right) = if scalar_left {
+                                (fixed_row, first.row())
+                            } else {
+                                (first.row(), fixed_row)
+                            };
+                            admission
+                                .interpretation(left, right, op.name())
+                                .and_then(|_| {
+                                    admit_geodesic_pair(
+                                        geographic_frame,
+                                        TopologyDomain::Cartesian,
+                                        left,
+                                        right,
+                                    )
+                                })
+                                .map_err(|error| (first.logical(), error))?;
+                            let crate::crs::ResolvedMetric::Geodesic(metric) = metric_ctx
+                                .require_resolved(op)
+                                .map_err(|error| (first.logical(), error))?
+                            else {
+                                unreachable!("geodesic model resolves to a geodesic metric");
+                            };
+                            metric
+                                .ensure_measuring_surface()
+                                .map_err(|error| (first.logical(), error))?;
+                            Some(std::cell::RefCell::new(
+                                crate::geometry::LiteralPointSearch::<false>::new(
+                                    fixed_plan.shape(),
+                                    metric,
+                                )
+                                .map_err(|error| (first.logical(), error))?,
+                            ))
+                        } else {
+                            None
+                        };
+                        let search_point = |point, limit| {
+                            selected_search.as_ref().map_or_else(
+                                || {
+                                    literal_search
+                                        .as_ref()
+                                        .expect("selected search is present")
+                                        .borrow_mut()
+                                        .search(point, limit)
+                                },
+                                |search| search.borrow_mut().search(point, limit),
+                            )
+                        };
+                        let selected_search = (selected_search.is_some()
+                            || literal_search.is_some())
+                        .then_some(&search_point as &dyn Fn(_, _) -> crate::error::Result<_>);
+                        // The fixed source can be large; admit it once per
+                        // effective domain instead of once per point row.
+                        let mut fixed_admitted =
+                            (literal_first.is_some(), false, first_present.is_some());
                         rows.rows_with_missing(R::missing_value)
                             .map(|logical_row| {
                                 let ArrayRow::Present(row) = logical_row else {
@@ -688,19 +1032,58 @@ where
                                     unreachable!();
                                 };
                                 let row_index = row.logical();
+                                let fixed_row = ShapeRow::from(fixed_plan.shape());
+                                let (left, right) = if scalar_left {
+                                    (fixed_row, row.row())
+                                } else {
+                                    (row.row(), fixed_row)
+                                };
+                                let (_, domain) =
+                                    admission.interpretation(left, right, op.name())?;
+                                let fixed_admitted = match domain {
+                                    TopologyDomain::Cartesian => &mut fixed_admitted.0,
+                                    TopologyDomain::Chart(_) => &mut fixed_admitted.1,
+                                    TopologyDomain::Spherical(_) => &mut fixed_admitted.2,
+                                };
+                                if scalar_left && !*fixed_admitted {
+                                    admit_geodesic_row(geographic_frame, domain, fixed_row)?;
+                                    *fixed_admitted = true;
+                                }
+                                admit_geodesic_row(geographic_frame, domain, row.row())?;
+                                if !scalar_left && !*fixed_admitted {
+                                    admit_geodesic_row(geographic_frame, domain, fixed_row)?;
+                                    *fixed_admitted = true;
+                                }
+                                if left.is_empty() || right.is_empty() {
+                                    return Ok(empty());
+                                }
+                                if let Some(shortcut) = shortcut
+                                    && !matches!(domain, TopologyDomain::Spherical(_))
+                                {
+                                    return Ok(shortcut());
+                                }
+                                let crate::crs::ResolvedMetric::Geodesic(metric) =
+                                    metric_ctx.require_resolved(op)?
+                                else {
+                                    unreachable!("geodesic model resolves to a geodesic metric");
+                                };
                                 let data = rows.prepared(row)?;
                                 let row_cache = rows.frame_cache(row_index);
                                 let row = if scalar_left {
                                     GeodesicBinaryRow {
                                         metric,
+                                        domain,
                                         left_cache: &fixed_cache,
                                         right_cache: &row_cache,
+                                        selected_search,
                                     }
                                 } else {
                                     GeodesicBinaryRow {
                                         metric,
+                                        domain,
                                         left_cache: &row_cache,
                                         right_cache: &fixed_cache,
+                                        selected_search,
                                     }
                                 };
                                 if scalar_left {
@@ -714,7 +1097,7 @@ where
                     output_missing,
                 )
             },
-            (Many(left), Many(right), crate::crs::ResolvedMetric::Planar { to_metre }) => {
+            (Many(left), Many(right), crate::crs::MetricModel::Planar { to_metre }) => {
                 let missing = missing::union_many([left.missing(), right.missing()]);
                 let left = left.clone();
                 let right = right.clone();
@@ -727,6 +1110,9 @@ where
                             .zip(right_rows.rows_with_missing(R::missing_value))
                             .map(|(left_row, right_row)| match (left_row, right_row) {
                                 (ArrayRow::Present(a), ArrayRow::Present(b)) => {
+                                    let (_, domain) =
+                                        admission.interpretation(a.row(), b.row(), op.name())?;
+                                    require_cartesian_metric_domain(domain)?;
                                     let a = left_rows.prepared(a)?;
                                     let b = right_rows.prepared(b)?;
                                     planar(to_metre.get(), &a, &b)
@@ -739,7 +1125,8 @@ where
                     missing,
                 )
             },
-            (Many(left), Many(right), crate::crs::ResolvedMetric::Geodesic(metric)) => {
+            (Many(left), Many(right), crate::crs::MetricModel::Geodesic { frame, .. }) => {
+                let geographic_frame = *frame;
                 let missing = missing::union_many([left.missing(), right.missing()]);
                 let left = left.clone();
                 let right = right.clone();
@@ -753,14 +1140,39 @@ where
                             .map(|(left_row, right_row)| match (left_row, right_row) {
                                 (ArrayRow::Present(a), ArrayRow::Present(b)) => {
                                     let row_index = a.logical();
+                                    let (_, domain) =
+                                        admission.interpretation(a.row(), b.row(), op.name())?;
+                                    admit_geodesic_pair(
+                                        geographic_frame,
+                                        domain,
+                                        a.row(),
+                                        b.row(),
+                                    )?;
+                                    if a.row().is_empty() || b.row().is_empty() {
+                                        return Ok(empty());
+                                    }
+                                    if let Some(shortcut) = shortcut
+                                        && !matches!(domain, TopologyDomain::Spherical(_))
+                                    {
+                                        return Ok(shortcut());
+                                    }
+                                    let crate::crs::ResolvedMetric::Geodesic(metric) =
+                                        metric_ctx.require_resolved(op)?
+                                    else {
+                                        unreachable!(
+                                            "geodesic model resolves to a geodesic metric"
+                                        );
+                                    };
                                     let a = left_rows.prepared(a)?;
                                     let b = right_rows.prepared(b)?;
                                     let left_cache = left_rows.frame_cache(row_index);
                                     let right_cache = right_rows.frame_cache(row_index);
                                     let row = GeodesicBinaryRow {
                                         metric,
+                                        domain,
                                         left_cache: &left_cache,
                                         right_cache: &right_cache,
+                                        selected_search: None,
                                     };
                                     geodesic(&a, &b, &row)
                                 },
@@ -792,14 +1204,10 @@ where
 
 /// Shared binary prologue: the ONE frame-compatibility + geographic
 /// resolution all five scalar/array shape handlers start from.
-fn binary_frame(
-    left: (Option<&crate::Crs>, Option<f64>),
-    right: (Option<&crate::Crs>, Option<f64>),
-    op_name: &str,
-) -> PyResult<(Frame, TopologyDomain)> {
+fn binary_frame(left: &Space, right: &Space, op_name: &str) -> PyResult<(Space, TopologyDomain)> {
     #[cfg(test)]
     binary_dispatch_counters::frame_resolution();
-    let frame = Frame::compatible_parts(left.0, left.1, right.0, right.1, op_name)?;
+    let frame = left.compatible(right, op_name)?;
     let domain = crate::geometry::topology_domain(&frame)?;
     Ok((frame, domain))
 }
@@ -808,7 +1216,7 @@ fn run_binary_scalar_scalar<R: pyo3::marker::Ungil>(
     py: Python<'_>,
     left: &PyGeometry,
     right: &PyGeometry,
-    frame: &Frame,
+    frame: &Space,
     domain: TopologyDomain,
     metric: MetricCtx<'_>,
     kernel: impl Fn(&PreparedPlan, &PreparedPlan, &MetricRowContext<'_>) -> Result<R>
@@ -841,14 +1249,18 @@ where
     R: BulkElement,
 {
     use GeometryInput::{Many, One};
-    let admission = admit_binary_inputs(
+    let admission = RelationshipAdmission::new(
         GeometryInput::Many(left),
         classify_required(right)?,
         op_name,
     )?;
     let mut scratch = MetricScratch::default();
     let result = {
-        let metric = resolver.resolve_ctx(&admission.frame, &mut scratch)?;
+        let metric = resolver.resolve_ctx_at(
+            admission.left.space(),
+            &mut scratch,
+            admission.state.as_ref(),
+        )?;
         #[cfg(test)]
         binary_dispatch_counters::general_lane();
         match admission.right {
@@ -857,20 +1269,14 @@ where
                 left,
                 right,
                 ArrayOperandSide::Left,
-                &admission.frame,
-                admission.domain,
+                &admission,
+                op_name,
                 metric,
                 kernel,
             ),
-            Many(right) => run_binary_array_array_values(
-                py,
-                left,
-                right,
-                &admission.frame,
-                admission.domain,
-                metric,
-                kernel,
-            ),
+            Many(right) => {
+                run_binary_array_array_values(py, left, right, &admission, op_name, metric, kernel)
+            },
         }
     };
     drop(scratch);
@@ -885,7 +1291,7 @@ fn split_operand_arc_for_topology(
     metric: MetricCtx<'_>,
 ) -> Result<Arc<PreparedPlan>> {
     let plan = geometry.prepared_plan();
-    if let TopologyDomain::Geographic(frame) = domain
+    if let TopologyDomain::Chart(frame) = domain
         && crate::geometry::crosses_antimeridian_in_frame(plan.shape(), frame)
     {
         let metric_access = || {
@@ -920,15 +1326,17 @@ where
         return kernel(left, right);
     }
     let (left_crosses, right_crosses) = match domain {
-        TopologyDomain::Cartesian => (false, false),
-        TopologyDomain::Geographic(frame) => (
+        // Spherical edges retain their normal-arc interpretation. The kernel
+        // owns their topology; a chart seam split would change those curves.
+        TopologyDomain::Cartesian | TopologyDomain::Spherical(_) => (false, false),
+        TopologyDomain::Chart(frame) => (
             crate::geometry::crosses_antimeridian_in_frame(left.shape(), frame),
             crate::geometry::crosses_antimeridian_in_frame(right.shape(), frame),
         ),
     };
     if left_crosses || right_crosses {
-        let TopologyDomain::Geographic(frame) = domain else {
-            unreachable!("Cartesian topology cannot cross the antimeridian")
+        let TopologyDomain::Chart(frame) = domain else {
+            unreachable!("only chart topology requests antimeridian splitting")
         };
         let left_split = if left_crosses {
             let metric_access = || {
@@ -1254,8 +1662,10 @@ where
 mod tests {
     use super::*;
     use crate::crs::RUNTIME_STATE_TEST_LOCK;
+    use crate::crs::frame::Frame;
     use crate::dispatch::kernels;
     use crate::geometry::Point;
+    use crate::geometry::space::GeometryModel;
     use crate::geometry::storage::{GeometryArrayStorage, PackedStorage};
     use crate::py::errors::CRSError;
     use crate::test_support::binary_dispatch_counters::Snapshot;
@@ -1264,12 +1674,13 @@ mod tests {
         MetricResolver::Metric {
             op: MetricOp::Distance,
             unit: None,
+            selection: crate::crs::MetricSelection::Default,
         }
     }
 
     fn point_array_pair<'py>(
         py: Python<'py>,
-        frame: &Frame,
+        frame: &Space,
     ) -> (Bound<'py, PyAny>, Bound<'py, PyAny>) {
         let left = PyGeometryArray::from_shapes(
             vec![Shape::Point(Point::new_raw_xy(0.0, 0.0))],
@@ -1295,7 +1706,7 @@ mod tests {
                 crate::io::parse_wkt("LINESTRING M (3 0 40, 4 0 50, 5 0 60)")
                     .expect("second measured line"),
             ],
-            Frame::None,
+            Space::default(),
         )
         .expect("homogeneous lines pack");
         PyGeometryArray::scatter_present_rows(
@@ -1327,7 +1738,7 @@ mod tests {
             let fixed = PyGeometry::with_frame(
                 crate::io::parse_wkt("LINESTRING M (10 0 70, 11 0 80, 12 0 90)")
                     .expect("fixed measured line"),
-                Frame::None,
+                Space::default(),
             );
             let array = nullable_measured_lines([false, true, false]);
             let left = Bound::new(py, fixed).unwrap().into_any();
@@ -1363,7 +1774,7 @@ mod tests {
             let fixed = PyGeometry::with_frame(
                 crate::io::parse_wkt("LINESTRING M (10 0 70, 11 0 80, 12 0 90)")
                     .expect("fixed measured line"),
-                Frame::None,
+                Space::default(),
             );
             let output = geometry_kernel_over_array(
                 py,
@@ -1409,11 +1820,60 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn relationship_rows_select_the_curve_model_without_reinterpreting_columns() {
+        let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
+        crate::test_support::initialize_python();
+        Python::attach(|py| {
+            let reference = Frame::Crs("EPSG:4326".into());
+            let spherical = Space::new(reference.clone(), GeometryModel::Spherical).unwrap();
+            let chart = Space::new(reference, GeometryModel::Chart).unwrap();
+            let curve = crate::io::parse_wkt("LINESTRING (0 0, 1 1)").unwrap();
+            let point = crate::io::parse_wkt("POINT (0 0)").unwrap();
+            let left = Bound::new(
+                py,
+                PyGeometryArray::from_shapes(vec![curve.clone(), point.clone()], spherical.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+            .into_any();
+            let right = Bound::new(
+                py,
+                PyGeometryArray::from_shapes(vec![point, curve], chart.clone()).unwrap(),
+            )
+            .unwrap()
+            .into_any();
+            let result = dispatch_binary(
+                py,
+                &left,
+                &right,
+                "relationship model",
+                MetricResolver::None,
+                |_, _, context| {
+                    assert_eq!(context.frame.model(), match context.domain {
+                        TopologyDomain::Cartesian => GeometryModel::Planar,
+                        TopologyDomain::Chart(_) => GeometryModel::Chart,
+                        TopologyDomain::Spherical(_) => GeometryModel::Spherical,
+                    },);
+                    Ok(matches!(context.domain, TopologyDomain::Spherical(_)))
+                },
+            )
+            .unwrap();
+            assert_eq!(result.bind(py).extract::<Vec<bool>>().unwrap(), [
+                true, false
+            ]);
+            assert_eq!(classify_required(&left).unwrap().space(), &spherical);
+            assert_eq!(classify_required(&right).unwrap().space(), &chart);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn binary_array_rows_preserve_values_and_admission_counts() {
         let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         crate::test_support::initialize_python();
         Python::attach(|py| {
-            let (left, right) = point_array_pair(py, &Frame::Crs("EPSG:3857".into()));
+            let (left, right) =
+                point_array_pair(py, &Space::planar(Frame::Crs("EPSG:3857".into())));
             binary_dispatch_counters::reset();
             let result = dispatch_binary(
                 py,
@@ -1439,7 +1899,7 @@ mod tests {
                 paired_array_validations: 1,
                 frame_resolutions: 1,
                 metric_context_acquisitions: 1,
-                runtime_state_snapshots: 2,
+                runtime_state_snapshots: 1,
                 general_lane_runs: 1,
                 #[cfg(debug_assertions)]
                 point_predicate_dispatches: 0,
@@ -1453,7 +1913,7 @@ mod tests {
         let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         crate::test_support::initialize_python();
         Python::attach(|py| {
-            let frame = Frame::Crs("EPSG:3857".into());
+            let frame = Space::planar(Frame::Crs("EPSG:3857".into()));
             let left_shape = crate::io::parse_wkt("POINT Z (0 0 0)").unwrap();
             let right_shape = crate::io::parse_wkt("POINT Z (0 0 3)").unwrap();
             let array = PyGeometryArray::from_shapes(vec![left_shape], frame.clone()).unwrap();
@@ -1485,7 +1945,7 @@ mod tests {
                 paired_array_validations: 0,
                 frame_resolutions: 1,
                 metric_context_acquisitions: 1,
-                runtime_state_snapshots: 2,
+                runtime_state_snapshots: 1,
                 general_lane_runs: 1,
                 #[cfg(debug_assertions)]
                 point_predicate_dispatches: 0,
@@ -1499,7 +1959,8 @@ mod tests {
         let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         crate::test_support::initialize_python();
         Python::attach(|py| {
-            let (left, right) = point_array_pair(py, &Frame::Crs("EPSG:3857".into()));
+            let (left, right) =
+                point_array_pair(py, &Space::planar(Frame::Crs("EPSG:3857".into())));
             binary_dispatch_counters::reset();
             let error = dispatch_binary::<bool>(
                 py,
@@ -1520,7 +1981,7 @@ mod tests {
             assert_eq!(counters.paired_array_validations, 1);
             assert_eq!(counters.frame_resolutions, 1);
             assert_eq!(counters.metric_context_acquisitions, 1);
-            assert_eq!(counters.runtime_state_snapshots, 2);
+            assert_eq!(counters.runtime_state_snapshots, 1);
             assert_eq!(counters.general_lane_runs, 1);
         });
     }
@@ -1531,10 +1992,17 @@ mod tests {
         let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         crate::test_support::initialize_python();
         Python::attach(|py| {
-            let (left, right) = point_array_pair(py, &Frame::Crs("EPSG:3857".into()));
+            let (left, right) =
+                point_array_pair(py, &Space::planar(Frame::Crs("EPSG:3857".into())));
             binary_dispatch_counters::reset();
-            let result = crate::dispatch::dispatch_distance(py, &left, &right, None)
-                .expect("specialized metric array lane");
+            let result = crate::dispatch::dispatch_distance(
+                py,
+                &left,
+                &right,
+                None,
+                crate::crs::MetricSelection::Default,
+            )
+            .expect("specialized metric array lane");
             assert_eq!(
                 result
                     .bind(py)
@@ -1547,7 +2015,7 @@ mod tests {
             assert_eq!(counters.paired_array_validations, 1);
             assert_eq!(counters.frame_resolutions, 1);
             assert_eq!(counters.metric_context_acquisitions, 1);
-            assert_eq!(counters.runtime_state_snapshots, 2);
+            assert_eq!(counters.runtime_state_snapshots, 1);
             assert_eq!(counters.general_lane_runs, 0);
         });
     }
@@ -1557,7 +2025,7 @@ mod tests {
     fn metric_resolution_error_precedes_binary_kernel() {
         Python::initialize();
         Python::attach(|py| {
-            let frame = Frame::Crs("EPSG:4326".into());
+            let frame = Space::planar(Frame::Crs("EPSG:4326".into()));
             let array = PyGeometryArray::from_shapes(
                 vec![Shape::Point(Point::new_raw_xy(0.0, 0.0))],
                 frame.clone(),

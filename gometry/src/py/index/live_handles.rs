@@ -85,10 +85,11 @@ impl LiveHandles {
         self.len == 0
     }
 
-    /// True when every handle in `0..end` is live (no skipped empties or
-    /// removals within the bulk tree's handle span).
-    pub(super) const fn contains_all_up_to(&self, end: usize) -> bool {
-        matches!(&self.ranges, LiveRanges::Contiguous(range) if range.start == 0 && range.end >= end)
+    /// True when every handle in `0..initial_len` is currently live (no
+    /// deletions and no original missing rows within the initial bulk range).
+    #[inline]
+    pub(super) const fn is_all_live_in(&self, initial_len: usize) -> bool {
+        matches!(&self.ranges, LiveRanges::Contiguous(range) if range.start == 0 && range.end >= initial_len)
     }
 
     pub(super) fn contains(&self, handle: usize) -> bool {

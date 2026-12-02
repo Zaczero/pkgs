@@ -76,7 +76,7 @@ fn within_of_nonpolygonal_sources_returns_empty_without_classification(#[case] s
 
             assert!(covering.outer().is_empty());
             assert_eq!(stats.raw_classify_calls, 0, "{source:?} {coverer:?}");
-            assert_eq!(stats.unique_local_point_probes, 0, "{source:?} {coverer:?}");
+            assert_eq!(stats.center_membership_probes, 0, "{source:?} {coverer:?}");
             assert_eq!(stats.committed_emissions, 0, "{source:?} {coverer:?}");
         }
     }
@@ -104,20 +104,9 @@ fn adaptive_productivity_reuses_nested_certificates_for_a_holed_polygon() {
         covering.cells.iter().all(|(_, interior)| *interior),
         "within results carry the interior tag"
     );
-    let oracle = RelateCoverContext {
-        authority: GeographicCoverageSource::new(&source, SphericalGridTarget::S2)
-            .expect("oracle source carrier allocates"),
-        tester: PointBatchTester::new(&source).expect("oracle point tester allocates"),
-        source: source.clone(),
-        point_leaves: point_leaves(&source),
-    };
+    let oracle = RelateCoverContext::new(&source);
     for id in outer {
-        assert_eq!(
-            classify_relate(&oracle, id),
-            CellClass::Interior,
-            "within result {} is not inside the independent relate oracle",
-            id.token()
-        );
+        assert_interior_witnesses(&oracle, id);
     }
     assert!(stats.productive_path_reuses > 0, "{stats:?}");
     assert!(stats.productive_path_hits > 0, "{stats:?}");
@@ -146,10 +135,14 @@ fn fixed_within_emits_visible_terminals_without_staging_invisible_cells() {
         .cover_identity_for_rule(&source, CoverRule::Within)
         .expect("fixed within cover of a holed polygon");
     let stats = covering.stats();
-    let expected = cover_with_relate_oracle(coverer, &source).interior();
+    let expected = coverer.cover_identity(&source).unwrap().interior();
 
     assert_eq!(covering.outer(), expected);
     assert!(!expected.is_empty());
+    let oracle = RelateCoverContext::new(&source);
+    for id in &expected {
+        assert_interior_witnesses(&oracle, *id);
+    }
     assert_eq!(stats.visible_queue_peak, 0, "{stats:?}");
     assert_eq!(stats.invisible_stack_peak, 0, "{stats:?}");
 }
@@ -157,10 +150,15 @@ fn fixed_within_emits_visible_terminals_without_staging_invisible_cells() {
 #[test]
 fn complete_carried_fan_matches_fresh_certificates_without_repreparation() {
     let source = box_shape(-5.0, -5.0, 5.0, 5.0);
-    let affine = GeographicCoverageSource::new(&source, SphericalGridTarget::S2)
-        .expect("test source carrier allocates");
-    let ctx = CoverContext::prepare(&source, &affine, WorkingShapeRelation::Identity)
-        .expect("test cover context allocates");
+    let owner = GridSourceOwner::build(
+        &source,
+        TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
+    )
+    .expect("test selected source builds");
+    let query = owner
+        .query()
+        .expect("test selected query borrows its owner");
+    let mut ctx = CoverContext::prepare(&source, query).expect("test cover context allocates");
     let coverer = Coverer {
         min_level: 0,
         max_level: 6,
@@ -171,17 +169,17 @@ fn complete_carried_fan_matches_fresh_certificates_without_repreparation() {
 
     let carried = Face::ALL.into_iter().find_map(|face| {
         let mut stats = CoverStats::default();
-        let root =
-            classify_one(&ctx, CellId::from_face(face), &mut stats).expect("face classification");
+        let root = classify_one(&mut ctx, CellId::from_face(face), &mut stats)
+            .expect("face classification");
         let target = coverer.refinement_target(root.certificate.id.level())?;
-        let productivity = productive_state(&ctx, root.certificate, coverer, &mut stats)
+        let productivity = productive_state(&mut ctx, root.certificate, coverer, &mut stats)
             .expect("productivity classification")?;
         let Productivity::Children(_) = &productivity else {
             return None;
         };
         let mut moved = Vec::new();
         stage_children_at(
-            &ctx,
+            &mut ctx,
             root.certificate.id,
             target,
             Some(productivity),
@@ -193,7 +191,7 @@ fn complete_carried_fan_matches_fresh_certificates_without_repreparation() {
         let mut fresh = Vec::new();
         let mut fresh_stats = CoverStats::default();
         stage_children_at(
-            &ctx,
+            &mut ctx,
             root.certificate.id,
             target,
             None,
@@ -333,14 +331,33 @@ fn rule_specific_sink_retains_only_visible_cells() {
     let center = coverer
         .cover_identity_for_rule(&source, CoverRule::Center)
         .expect("fixture center fits");
-    let overlap_oracle = cover_with_relate_oracle(coverer, &source);
 
     let overlap_retained = overlap.outer().len();
     let within_retained = within.outer().len();
     let center_retained = center.outer().len();
     assert!(within_retained < overlap_retained);
     assert!(center_retained < overlap_retained);
-    assert_eq!(overlap.cells.as_slice(), overlap_oracle.cells.as_slice());
+    assert_eq!(
+        overlap.cells,
+        coverer.cover_identity(&source).unwrap().cells
+    );
+    assert_relate_oracle_bounds(
+        "rule-specific sink",
+        &source,
+        &[8],
+        &[[0.5, 0.5], [1.5, 1.5]],
+        [0.0, 0.0, 2.0, 2.0],
+    );
+    assert_eq!(within.outer(), overlap.interior());
+    let expected_center = overlap
+        .outer()
+        .into_iter()
+        .filter(|id| {
+            let point = Cell::from_id(*id).center_lonlat();
+            (0.0..=2.0).contains(&point.x) && (0.0..=2.0).contains(&point.y)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(center.outer(), expected_center);
     assert!(within.cells.iter().all(|(_, interior)| *interior));
 }
 

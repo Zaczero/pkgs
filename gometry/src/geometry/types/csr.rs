@@ -1,3 +1,5 @@
+//! Admission and borrowed windows for packed geometry offsets.
+
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -5,9 +7,26 @@ use crate::collections::csr;
 use crate::error::Result;
 use crate::geometry::types::{GeometryErrorKind, Shape, SharedSlice};
 
-/// The seven geometry kinds, as a `Copy` discriminant of [`Shape`]. Used to
-/// pick the typed Python subclass for a returned geometry without cloning the
-/// shape.
+/// Pattern matching every PostGIS curve and surface [`GeometryKind`]. A macro keeps match
+/// arms exhaustive under `wildcard_enum_match_arm` without restating eight variants at each
+/// site; it expands to a parenthesized or-pattern and performs no control flow.
+macro_rules! extended_kind {
+    () => {
+        ($crate::geometry::GeometryKind::CircularString
+            | $crate::geometry::GeometryKind::CompoundCurve
+            | $crate::geometry::GeometryKind::CurvePolygon
+            | $crate::geometry::GeometryKind::MultiCurve
+            | $crate::geometry::GeometryKind::MultiSurface
+            | $crate::geometry::GeometryKind::PolyhedralSurface
+            | $crate::geometry::GeometryKind::Tin
+            | $crate::geometry::GeometryKind::Triangle)
+    };
+}
+pub(crate) use extended_kind;
+
+/// The geometry kinds, as a `Copy` discriminant of [`Shape`]: the seven simple-feature
+/// kinds and the PostGIS curve and surface kinds held by [`Shape::Extended`]. Used to
+/// pick the typed Python subclass for a returned geometry without cloning the shape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum GeometryKind {
     Point,
@@ -17,10 +36,18 @@ pub enum GeometryKind {
     Polygon,
     MultiPolygon,
     GeometryCollection,
+    CircularString,
+    CompoundCurve,
+    CurvePolygon,
+    MultiCurve,
+    MultiSurface,
+    PolyhedralSurface,
+    Tin,
+    Triangle,
 }
 
 impl GeometryKind {
-    pub const fn of(shape: &Shape) -> Self {
+    pub fn of(shape: &Shape) -> Self {
         match shape {
             Shape::Point(_) | Shape::Empty(Self::Point, _) => Self::Point,
             Shape::MultiPoint(_) | Shape::Empty(Self::MultiPoint, _) => Self::MultiPoint,
@@ -33,6 +60,8 @@ impl GeometryKind {
             Shape::GeometryCollection(_) | Shape::Empty(Self::GeometryCollection, _) => {
                 Self::GeometryCollection
             },
+            Shape::Extended(extended) => extended.kind(),
+            Shape::Empty(kind, _) => *kind,
         }
     }
 
@@ -45,6 +74,35 @@ impl GeometryKind {
             Self::Polygon => "Polygon",
             Self::MultiPolygon => "MultiPolygon",
             Self::GeometryCollection => "GeometryCollection",
+            Self::CircularString => "CircularString",
+            Self::CompoundCurve => "CompoundCurve",
+            Self::CurvePolygon => "CurvePolygon",
+            Self::MultiCurve => "MultiCurve",
+            Self::MultiSurface => "MultiSurface",
+            Self::PolyhedralSurface => "PolyhedralSurface",
+            Self::Tin => "TIN",
+            Self::Triangle => "Triangle",
+        }
+    }
+
+    /// Whether this kind is a PostGIS curve or surface held by [`Shape::Extended`].
+    pub const fn is_extended(self) -> bool {
+        match self {
+            Self::Point
+            | Self::MultiPoint
+            | Self::LineString
+            | Self::MultiLineString
+            | Self::Polygon
+            | Self::MultiPolygon
+            | Self::GeometryCollection => false,
+            Self::CircularString
+            | Self::CompoundCurve
+            | Self::CurvePolygon
+            | Self::MultiCurve
+            | Self::MultiSurface
+            | Self::PolyhedralSurface
+            | Self::Tin
+            | Self::Triangle => true,
         }
     }
 
@@ -53,8 +111,18 @@ impl GeometryKind {
             Self::Point | Self::MultiPoint | Self::GeometryCollection => {
                 crate::geometry::Dimension::Point
             },
-            Self::LineString | Self::MultiLineString => crate::geometry::Dimension::Curve,
-            Self::Polygon | Self::MultiPolygon => crate::geometry::Dimension::Surface,
+            Self::LineString
+            | Self::MultiLineString
+            | Self::CircularString
+            | Self::CompoundCurve
+            | Self::MultiCurve => crate::geometry::Dimension::Curve,
+            Self::Polygon
+            | Self::MultiPolygon
+            | Self::CurvePolygon
+            | Self::MultiSurface
+            | Self::PolyhedralSurface
+            | Self::Tin
+            | Self::Triangle => crate::geometry::Dimension::Surface,
         }
     }
 }
@@ -98,15 +166,27 @@ impl CsrOffsetBuilder {
         self.builder.push_end(vertex_index)
     }
 
-    /// Append ends from a source window whose rebased final end was admitted.
-    pub(crate) fn extend_rebased<Level>(&mut self, window: RebasedCsrWindow<'_, Level>) {
-        let source_start = window.window.source_start;
-        let output_base = window.output_base;
-        let ends = window.window.closing_offsets().iter().map(|&raw_end| {
-            let relative = (raw_end as usize).wrapping_sub(source_start);
-            output_base.wrapping_add(relative) as i32
-        });
-        self.builder.extend_admitted_i32_ends(ends);
+    /// Admit a source window against this builder and its destination payload.
+    /// A mismatch or capacity error leaves the builder unchanged. The returned
+    /// borrow keeps the admitted join current until the append is consumed.
+    pub(crate) fn prepare_append<'dest, 'src, Level>(
+        &'dest mut self,
+        window: CsrOffsetWindow<'src, Level>,
+        payload_len: usize,
+    ) -> Result<PreparedCsrAppend<'dest, 'src, Level>> {
+        let output_base = self.builder.last_end() as usize;
+        if output_base != payload_len {
+            return Err(GeometryErrorKind::MalformedCsrOffsets.into());
+        }
+        let output_end = output_base
+            .checked_add(window.source_end.wrapping_sub(window.source_start))
+            .ok_or(GeometryErrorKind::OffsetCapacityExceeded)?;
+        i32::try_from(output_end).map_err(|_| GeometryErrorKind::OffsetCapacityExceeded)?;
+        Ok(PreparedCsrAppend {
+            destination: self,
+            window,
+            output_base,
+        })
     }
 
     pub(crate) const fn row_count(&self) -> usize {
@@ -173,14 +253,13 @@ impl<Level> CsrOffsetColumn<Level> {
         let Some(boundaries) = self.as_slice().get(rows.start..=rows.end) else {
             return Err(GeometryErrorKind::MalformedCsrOffsets.into());
         };
-        let Some(&source_start) = boundaries.first() else {
+        let Some((&source_start, closing_offsets)) = boundaries.split_first() else {
             return Err(GeometryErrorKind::MalformedCsrOffsets.into());
         };
-        let Some(&source_end) = boundaries.last() else {
-            return Err(GeometryErrorKind::MalformedCsrOffsets.into());
-        };
+        let source_end = closing_offsets.last().copied().unwrap_or(source_start);
         Ok(CsrOffsetWindow {
-            owner: self,
+            closing_offsets,
+            _level: PhantomData,
             row_start: rows.start,
             row_end: rows.end,
             source_start: source_start as usize,
@@ -239,9 +318,11 @@ impl<Level> CsrOffsetColumn<Level> {
     }
 }
 
+/// A contiguous physical row selection holding the admitted closing offsets.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CsrOffsetWindow<'a, Level> {
-    owner: &'a CsrOffsetColumn<Level>,
+    closing_offsets: &'a [i32],
+    _level: PhantomData<Level>,
     row_start: usize,
     row_end: usize,
     source_start: usize,
@@ -249,8 +330,13 @@ pub(crate) struct CsrOffsetWindow<'a, Level> {
 }
 
 impl<'a, Level> CsrOffsetWindow<'a, Level> {
+    /// Physical rows in the source owner, independent of destination rebasing.
+    pub(crate) const fn rows(self) -> Range<usize> {
+        self.row_start..self.row_end
+    }
+
     pub(crate) const fn row_count(self) -> usize {
-        self.row_end.wrapping_sub(self.row_start)
+        self.closing_offsets.len()
     }
 
     /// Values addressed by this level's parent CSR column.
@@ -258,43 +344,42 @@ impl<'a, Level> CsrOffsetWindow<'a, Level> {
         self.source_start..self.source_end
     }
 
-    /// Admit the destination's final offset before any parallel payload is
-    /// appended. Every intermediate rebased end is then representable too.
-    pub(crate) fn rebase(self, output_base: usize) -> Result<RebasedCsrWindow<'a, Level>> {
-        let output_end = output_base
-            .checked_add(self.source_end.wrapping_sub(self.source_start))
-            .ok_or(GeometryErrorKind::OffsetCapacityExceeded)?;
-        i32::try_from(output_end).map_err(|_| GeometryErrorKind::OffsetCapacityExceeded)?;
-        Ok(RebasedCsrWindow {
-            window: self,
-            output_base,
+    /// Lengths of the admitted rows, in physical order, including zero-length rows.
+    pub(crate) fn row_lengths(&self) -> impl ExactSizeIterator<Item = usize> + 'a {
+        let mut start = self.source_start;
+        self.closing_offsets.iter().map(move |&end| {
+            let end = end as usize;
+            let len = end.wrapping_sub(start);
+            start = end;
+            len
         })
-    }
-
-    fn closing_offsets(self) -> &'a [i32] {
-        if self.row_start == self.row_end {
-            return &[];
-        }
-        self.owner
-            .as_slice()
-            .get(self.row_start.wrapping_add(1)..=self.row_end)
-            .expect("CSR row window belongs to its admitted offset owner")
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RebasedCsrWindow<'a, Level> {
-    window: CsrOffsetWindow<'a, Level>,
+/// A checked source/destination join, holding the destination exclusively
+/// until the borrowed source ends have been appended or the join is abandoned.
+pub(crate) struct PreparedCsrAppend<'dest, 'src, Level> {
+    destination: &'dest mut CsrOffsetBuilder,
+    window: CsrOffsetWindow<'src, Level>,
     output_base: usize,
 }
 
-impl<Level> RebasedCsrWindow<'_, Level> {
-    pub(crate) const fn row_count(self) -> usize {
-        self.window.row_count()
+impl<Level> PreparedCsrAppend<'_, '_, Level> {
+    /// Reserve offset space for the admitted append without changing its ends.
+    pub(crate) fn reserve(&mut self) {
+        self.destination
+            .reserve_rows(self.window.closing_offsets.len());
     }
 
-    pub(crate) const fn values(self) -> Range<usize> {
-        self.window.values()
+    /// Append all closing offsets, translated to the admitted destination base.
+    pub(crate) fn append(self) {
+        let source_start = self.window.source_start;
+        let output_base = self.output_base;
+        let ends = self.window.closing_offsets.iter().map(|&raw_end| {
+            let relative = (raw_end as usize).wrapping_sub(source_start);
+            output_base.wrapping_add(relative) as i32
+        });
+        self.destination.builder.extend_admitted_i32_ends(ends);
     }
 }
 
@@ -426,10 +511,30 @@ mod tests {
 
         let mut output = CsrOffsetBuilder::new();
         output.push_end(7, 12).expect("existing coordinate base");
-        output.extend_rebased(ring_window.rebase(7).expect("rebased ring"));
+        output
+            .prepare_append(ring_window, 7)
+            .expect("rebased ring")
+            .append();
         assert_eq!(output.finish(12).expect("finished offsets").as_slice(), &[
             0, 7, 12
         ]);
+    }
+
+    #[test]
+    fn typed_csr_window_preserves_repeated_offsets_and_empty_selection() {
+        let offsets = CsrOffsetColumn::<()>::try_new(vec![0, 3, 3, 7], 7).unwrap();
+        let rows = offsets.window(1..3).unwrap();
+        assert_eq!(rows.values(), 3..7);
+        assert_eq!(rows.row_count(), 2);
+        assert!(rows.row_lengths().eq([0, 4]));
+
+        let no_rows = offsets.window(3..3).unwrap();
+        assert_eq!(no_rows.values(), 7..7);
+        assert_eq!(no_rows.row_lengths().len(), 0);
+        let mut output = CsrOffsetBuilder::new();
+        output.prepare_append(no_rows, 0).unwrap().append();
+        output.prepare_append(rows, 0).unwrap().append();
+        assert_eq!(output.finish(4).unwrap().as_slice(), &[0, 0, 4]);
     }
 
     #[test]
@@ -449,9 +554,25 @@ mod tests {
         ));
 
         let window = offsets.window(0..1).expect("valid row");
-        let error = window
-            .rebase(i32::MAX as usize)
-            .expect_err("destination end exceeds i32");
+        let mut output = CsrOffsetBuilder::new();
+        output.push_end(7, 7).unwrap();
+        let error = output
+            .prepare_append(window, 0)
+            .err()
+            .expect("unrelated destination base");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::Geometry(GeometryErrorKind::MalformedCsrOffsets)
+        ));
+        assert_eq!(output.finish(7).unwrap().as_slice(), &[0, 7]);
+
+        let mut output = CsrOffsetBuilder::new();
+        let base = i32::MAX as usize;
+        output.push_end(base, base).unwrap();
+        let error = output
+            .prepare_append(window, base)
+            .err()
+            .expect("destination end exceeds i32");
         assert!(matches!(
             error.kind(),
             ErrorKind::Geometry(GeometryErrorKind::OffsetCapacityExceeded)

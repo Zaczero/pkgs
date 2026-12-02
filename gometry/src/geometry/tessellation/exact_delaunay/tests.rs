@@ -11,6 +11,82 @@ use crate::geometry::tessellation::test_support::points;
 use crate::geometry::{Point, XY};
 
 #[test]
+fn explicit_surface_incidence_keeps_parallel_curves_distinct() {
+    // Two Chart lunes can share their physical pole and lower endpoint without
+    // sharing either incident curve. Their canonical producer supplies no twin.
+    let mut mesh = Mesh::from_surface_columns(vec![0, 1, 2, 0, 1, 3], vec![EMPTY; 6], 4).unwrap();
+    let mut curves = vec![1, 2, 3, 4, 5, 6];
+    mesh.split_face_carrying(FaceId::from_index(0), 4, &mut curves, [10, 11, 12]);
+    let first = HalfedgeId::in_face(FaceId::from_index(0), FaceSide::First);
+    let other = HalfedgeId::in_face(FaceId::from_index(1), FaceSide::First);
+    assert_eq!(mesh.edge_vertices(first), mesh.edge_vertices(other));
+    assert_eq!(mesh.twin(first), EMPTY);
+    assert_eq!(mesh.twin(other), EMPTY);
+    assert_eq!(Mesh::side_value(&curves, first), 1);
+    assert_eq!(Mesh::side_value(&curves, other), 4);
+    let mut uses = [0_u8; 3];
+    for edge in mesh.edge_ids() {
+        let twin = mesh.twin(edge);
+        if twin != EMPTY {
+            let twin = HalfedgeId::from_index(twin);
+            assert_eq!(mesh.twin(twin), edge.index());
+            let (a, b) = mesh.edge_vertices(edge);
+            let (corner, center) = if a == 4 { (b, a) } else { (a, b) };
+            assert_eq!(center, 4);
+            let (count, expected) = uses.iter_mut().zip([10, 11, 12]).nth(corner).unwrap();
+            assert_eq!(Mesh::side_value(&curves, edge), expected);
+            assert_eq!(Mesh::side_value(&curves, twin), expected);
+            *count = count.wrapping_add(1);
+        }
+    }
+    assert_eq!(uses, [2; 3]);
+}
+
+#[test]
+fn shared_surface_split_preserves_an_explicit_parallel_curve() {
+    let mut mesh = Mesh::from_surface_columns(
+        vec![0, 1, 2, 1, 0, 3, 0, 1, 4],
+        vec![3, EMPTY, EMPTY, 0, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY],
+        5,
+    )
+    .unwrap();
+    let mut curves = vec![7, 10, 11, 7, 12, 13, 99, 14, 15];
+    let children = mesh.split_surface_edge_carrying(HalfedgeId::from_index(0), 5, &mut curves, 0);
+    for (children, apex) in children.into_iter().zip([2, 3]) {
+        for face in children.expect("both sides of the shared curve have children") {
+            let triangle = mesh.triangle(face);
+            assert!(triangle.contains(&5));
+            assert!(triangle.contains(&apex));
+        }
+    }
+    let mut split_uses = 0;
+    let mut parallel_uses = 0;
+    for edge in mesh.edge_ids() {
+        match Mesh::side_value(&curves, edge) {
+            7 => {
+                split_uses += 1;
+                let (a, b) = mesh.edge_vertices(edge);
+                assert!(a == 5 || b == 5);
+            },
+            99 => {
+                parallel_uses += 1;
+                assert_eq!(mesh.edge_vertices(edge), (0, 1));
+                assert_eq!(mesh.twin(edge), EMPTY);
+            },
+            _ => {},
+        }
+        if mesh.twin(edge) != EMPTY {
+            let twin = HalfedgeId::from_index(mesh.twin(edge));
+            assert_eq!(mesh.twin(twin), edge.index());
+            let (a, b) = mesh.edge_vertices(edge);
+            assert_eq!(mesh.edge_vertices(twin), (b, a));
+        }
+    }
+    assert_eq!(split_uses, 4);
+    assert_eq!(parallel_uses, 1);
+}
+
+#[test]
 fn symbolic_lift_ties_are_alternating_and_geometric_zeros_remain_zeros() {
     let [a, b, c, d] = [
         XY::new(0.0, 0.0),

@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping  # ruff: ignore[typing-only-standard-library-import] - required by annotations
+from typing import TYPE_CHECKING, Any, Literal, overload
 
-from gometry._lib import (
-    CRSError,
-    Geometry,
-    GeometryArray,
-    GeometryError,
-    from_wkb,
-)
+from gometry._lib import Geometry, GeometryArray, Space, from_wkb
 from gometry._optional import missing_optional_dependency
 from gometry._types import (  # ruff: ignore[typing-only-first-party-import] - required by annotations
     CrsInput,
@@ -38,10 +33,13 @@ def to_polars(
     values: GeometryArray[Geometry | None],
     *,
     name: str = 'geometry',
-    drop_crs: bool = False,
-    drop_epoch: bool = False,
+    srids: Mapping[int, CrsInput] | None = None,
 ) -> pl.Series:
     """Encode a ``GeometryArray`` as a polars binary (EWKB) Series.
+
+    Encodable EPSG and PostGIS wire-alias identifiers are embedded; other CRSs,
+    coordinate epochs and curve models are not stored. Supply a complete Space
+    to ``from_polars`` to restore omitted interpretation.
 
     Parameters
     ----------
@@ -49,17 +47,10 @@ def to_polars(
         Geometries to encode.
     name : str, default 'geometry'
         Series name.
-    drop_crs : bool, default False
-        Allow encoding without CRS metadata when the CRS cannot be embedded as
-        an EWKB SRID. EPSG codes and the PostGIS wire aliases ``OGC:CRS84`` /
-        ``OGC:CRS84h`` are always embedded when present (identity loss for the
-        OGC spellings is documented under EWKB). Other CRSs require this
-        acknowledgement because a Polars Series has no metadata channel for
-        their full definition. Use ``to_wkb()`` for deliberately plain WKB.
-    drop_epoch : bool, default False
-        Allow encoding an epoch-bearing array even though WKB/EWKB cannot
-        represent coordinate epoch metadata. When false, epoch-bearing arrays
-        raise instead of silently losing frame semantics.
+    srids : Mapping[int, CRS-like], optional
+        Validate any emitted nonzero SRID in this destination namespace.
+        A supplied mapping is exclusive; a missing identifier or CRS mismatch
+        fails rather than falling back to EPSG or dropping the identifier.
 
     Returns
     -------
@@ -71,41 +62,59 @@ def to_polars(
     ModuleNotFoundError
         If polars is not installed.
     GeometryError
-        If CRS or coordinate epoch metadata would be lost without the
-        corresponding acknowledgement.
+        If a selected region has no WKB representation.
+    CRSError
+        If ``srids`` does not resolve the emitted SRID or cannot be checked
+        against a CRS-free array.
+    CRSMismatchError
+        If the mapped destination CRS differs from the array CRS.
+    TypeError
+        If ``srids`` is not a mapping from integer identifiers to CRS values.
+    ValueError
+        If ``srids`` contains the unspecified identifier zero.
+    OverflowError
+        If an ``srids`` key is outside the unsigned 32-bit wire range.
     """
     pl = _polars()
-    if values.epoch is not None and not drop_epoch:
-        raise GeometryError(
-            'to_polars cannot encode coordinate epoch metadata in WKB/EWKB; '
-            'pass drop_epoch=True to acknowledge the loss'
-        )
-    # Let the native WKB writer decide encodability (EPSG codes + the exact
-    # PostGIS wire aliases OGC:CRS84→4326 / OGC:CRS84h→4979). Do not duplicate
-    # an authority=='EPSG' gate here — that blocked CRS84 despite a valid EWKB
-    # alias. When the writer can embed an SRID it always does (same as prior
-    # EPSG behaviour, even with drop_crs=True); drop_crs only acknowledges
-    # loss for CRS values the writer cannot encode.
-    if values.crs is None:
-        storage = values.to_wkb(include_srid=False, drop_epoch=drop_epoch)
-    else:
-        try:
-            storage = values.to_wkb(include_srid=True, drop_epoch=drop_epoch)
-        except CRSError as exc:
-            if not drop_crs:
-                raise GeometryError(
-                    'to_polars cannot encode this CRS in WKB/EWKB; '
-                    'pass drop_crs=True to acknowledge the loss'
-                ) from exc
-            storage = values.to_wkb(include_srid=False, drop_epoch=drop_epoch)
+    storage = values.to_wkb(srid=values._wire_srid(), srids=srids)
     return pl.Series(name, storage, dtype=pl.Binary)
+
+
+@overload
+def from_polars(
+    series: pl.Series,
+    *,
+    crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry | None]: ...
+
+
+@overload
+def from_polars(
+    series: pl.Series,
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry | None]: ...
 
 
 def from_polars(
     series: pl.Series,
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: Space | None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]:
     """Decode a WKB/EWKB polars Series into a ``GeometryArray``.
 
@@ -116,9 +125,21 @@ def from_polars(
     crs : str, int, or CRS input, optional
         Restore CRS metadata when the binary values do not embed an EPSG SRID.
         If EWKB does carry an SRID, this value must agree with it.
+    srids : Mapping[int, CRS-like], optional
+        Resolve nonzero EWKB SRIDs through this source-local namespace. A
+        supplied mapping disables EPSG fallback.
     epoch : numeric scalar or 0-D numeric array, optional
         Restore coordinate epoch metadata. The CRS must admit geometry epochs
         under gometry's frame policy.
+    model : {"planar", "chart", "spherical"}, optional
+        Curve model for the decoded coordinates. Omission uses a declared
+        model, an applicable ``convention``, or Planar.
+    space : Space, optional
+        Complete interpretation. It cannot be combined with separate non-None
+        ``crs``, ``epoch``, or ``model`` values.
+    convention : {"left", "smaller", "postgis_geography"}, optional
+        Interpret geographic WKB polygon rings using the selected source
+        convention.
 
     Returns
     -------
@@ -134,13 +155,34 @@ def from_polars(
     ParseError
         If any WKB/EWKB payload is malformed.
     CRSError
-        If crs is not a valid CRS identifier or disagrees with an embedded
-        EWKB SRID, or if the CRS is absent or does not admit coordinate epochs.
+        If the CRS or source SRID cannot be resolved, metadata conflicts, or the
+        CRS does not admit coordinate epochs.
     GeometryError
-        If epoch is not a finite decimal year.
+        If the epoch or geometry is invalid, or the selected ring convention
+        cannot represent the shape.
     """
     _polars()
-    result = from_wkb(series, crs=crs, epoch=epoch)
+    if space is None:
+        result = from_wkb(
+            series,
+            crs=crs,
+            srids=srids,
+            epoch=epoch,
+            model=model,
+            space=None,
+            convention=convention,
+        )
+    else:
+        if crs is not None or epoch is not None or model is not None:
+            raise TypeError(
+                'space cannot be combined with non-None crs, epoch, or model arguments'
+            )
+        result = from_wkb(
+            series,
+            srids=srids,
+            space=space,
+            convention=convention,
+        )
     if not isinstance(result, GeometryArray):
         raise TypeError('expected a Polars binary Series, got scalar WKB')
     return result

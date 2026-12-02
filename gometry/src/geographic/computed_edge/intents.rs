@@ -3,22 +3,15 @@ use super::{
     ChartStep, Coordinates, EdgeDirection, GeographicFrame, GeometryErrorKind, MOrdinate, Point,
     Result, RetainedChartDisplacement, RetainedComputedSample, RetainedLongitudeClass, ZOrdinate,
     interpolate_subdivision_ordinate, retained_computed_samples_connection,
-    retained_edge_from_chart_witness, retained_edge_from_lifted_binary64_pair,
-    retained_exact_interval_class, retained_exact_publisher_sample,
-    retained_exact_split_piece_count, retained_native_interval_class,
+    retained_edge_from_lifted_binary64_pair, retained_native_interval_class,
     retained_native_publisher_sample, retained_native_split_piece_count,
 };
 use crate::geographic::PeriodicAxis;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ComputedLongitudeRelation<'a> {
-    Native(RetainedChartDisplacement),
-    ExactLifted {
-        endpoints: [&'a crate::geometry::ExactRational; 2],
-    },
-}
+pub(crate) struct ComputedLongitudeRelation(pub(crate) RetainedChartDisplacement);
 
-impl ComputedLongitudeRelation<'_> {
+impl ComputedLongitudeRelation {
     pub(crate) fn from_chart_connection(
         frame: GeographicFrame,
         endpoints: [f64; 2],
@@ -27,19 +20,7 @@ impl ComputedLongitudeRelation<'_> {
             .longitude()
             .chart_connection(endpoints[0], endpoints[1])
             .map_err(map_geographic_error)?;
-        Ok(Self::Native(connection.retained()))
-    }
-
-    pub(crate) fn from_chart_witness(
-        frame: GeographicFrame,
-        endpoints: [f64; 2],
-        witness: ChartStep,
-    ) -> Result<Self> {
-        Ok(Self::Native(retained_edge_from_chart_witness(
-            frame.longitude(),
-            endpoints,
-            witness,
-        )?))
+        Ok(Self(connection.retained()))
     }
 
     pub(super) fn class(
@@ -48,12 +29,7 @@ impl ComputedLongitudeRelation<'_> {
         from: f64,
         to: f64,
     ) -> Result<RetainedLongitudeClass> {
-        match self {
-            Self::Native(edge) => retained_native_interval_class(edge, axis, from, to),
-            Self::ExactLifted { endpoints } => {
-                retained_exact_interval_class(endpoints, axis, from, to)
-            },
-        }
+        retained_native_interval_class(self.0, axis, from, to)
     }
 
     pub(super) fn sample(
@@ -61,19 +37,11 @@ impl ComputedLongitudeRelation<'_> {
         axis: PeriodicAxis,
         parameter: f64,
     ) -> Result<RetainedComputedSample> {
-        match self {
-            Self::Native(edge) => retained_native_publisher_sample(axis, edge, parameter),
-            Self::ExactLifted { endpoints } => {
-                retained_exact_publisher_sample(axis, endpoints, parameter)
-            },
-        }
+        retained_native_publisher_sample(axis, self.0, parameter)
     }
 
     pub(super) fn split_piece_count(self, axis: PeriodicAxis) -> Result<usize> {
-        match self {
-            Self::Native(edge) => retained_native_split_piece_count(edge, axis),
-            Self::ExactLifted { endpoints } => retained_exact_split_piece_count(endpoints, axis),
-        }
+        retained_native_split_piece_count(self.0, axis)
     }
 
     #[expect(
@@ -93,11 +61,8 @@ impl ComputedLongitudeRelation<'_> {
             .chart_connection(start, end)
             .map_err(map_geographic_error)?
             .retained();
-        if from == 0.0
-            && to == 1.0
-            && let Self::Native(expected) = self
-        {
-            return Ok(expected == actual);
+        if from == 0.0 && to == 1.0 {
+            return Ok(self.0 == actual);
         }
         let start_sample = self.sample(frame.longitude(), from)?;
         let end_sample = self.sample(frame.longitude(), to)?;
@@ -127,11 +92,11 @@ impl CertifiedMinorEdge {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ComputedEdgeIntent<'a> {
+pub(crate) enum ComputedEdgeIntent {
     /// A source-provenance edge whose written coordinates must be replayed.
     Preserved { zero_longitude: bool },
     /// An exact producer relation retained through canonical publication.
-    Retained(ComputedLongitudeRelation<'a>),
+    Retained(ComputedLongitudeRelation),
     /// A local projected segment certified to sweep less than half a period.
     CertifiedMinor(CertifiedMinorEdge),
 }
@@ -151,17 +116,13 @@ pub(super) fn certified_minor_relation(
     ))
 }
 
-impl<'a> ComputedEdgeIntent<'a> {
+impl ComputedEdgeIntent {
     pub(crate) const fn preserved(zero_longitude: bool) -> Self {
         Self::Preserved { zero_longitude }
     }
 
     pub(crate) const fn retained_native(edge: RetainedChartDisplacement) -> Self {
-        Self::Retained(ComputedLongitudeRelation::Native(edge))
-    }
-
-    pub(crate) const fn exact_lifted(endpoints: [&'a crate::geometry::ExactRational; 2]) -> Self {
-        Self::Retained(ComputedLongitudeRelation::ExactLifted { endpoints })
+        Self::Retained(ComputedLongitudeRelation(edge))
     }
 
     pub(crate) fn retained_binary64_pair(axis: PeriodicAxis, endpoints: [f64; 2]) -> Result<Self> {
@@ -176,16 +137,6 @@ impl<'a> ComputedEdgeIntent<'a> {
     ) -> Result<Self> {
         Ok(Self::Retained(
             ComputedLongitudeRelation::from_chart_connection(frame, endpoints)?,
-        ))
-    }
-
-    pub(crate) fn retained_chart_witness(
-        frame: GeographicFrame,
-        endpoints: [f64; 2],
-        witness: ChartStep,
-    ) -> Result<Self> {
-        Ok(Self::Retained(
-            ComputedLongitudeRelation::from_chart_witness(frame, endpoints, witness)?,
         ))
     }
 
@@ -231,10 +182,10 @@ pub(crate) struct ComputedSampleOrdinates {
     pub(crate) m: MOrdinate,
 }
 
-pub(super) fn collect_edge_intents<'intent, P: Coordinates + ?Sized>(
+pub(super) fn collect_edge_intents<P: Coordinates + ?Sized>(
     points: &P,
-    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent<'intent>>,
-) -> Result<Vec<ComputedEdgeIntent<'intent>>> {
+    intent: impl Fn(usize, Point, Point) -> Result<ComputedEdgeIntent>,
+) -> Result<Vec<ComputedEdgeIntent>> {
     let edge_count = points.coord_count().saturating_sub(1);
     let mut intents = Vec::with_capacity(edge_count);
     for index in 0..edge_count {
@@ -250,7 +201,7 @@ pub(super) fn collect_edge_intents<'intent, P: Coordinates + ?Sized>(
 pub(super) fn sample_xy_ordinates(
     _edge_index: usize,
     endpoints: &[Point; 2],
-    _relation: &ComputedLongitudeRelation<'_>,
+    _relation: &ComputedLongitudeRelation,
     parameter: f64,
     _retained: &RetainedComputedSample,
 ) -> Result<ComputedSampleOrdinates> {

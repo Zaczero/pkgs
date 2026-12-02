@@ -120,7 +120,7 @@ fn retained_delaunay_publication_keeps_canonical_faces_and_reciprocal_uses() {
         CoordSeq::try_from_points(&source_points).unwrap(),
     );
     let publication = shape
-        .delaunay_mesh_publication_in_domain(TopologyDomain::Geographic(GeographicFrame::crs84()))
+        .delaunay_mesh_publication_in_domain(TopologyDomain::Chart(GeographicFrame::crs84()))
         .unwrap();
 
     assert_eq!(publication.producer, super::MeshProducer::Delaunay);

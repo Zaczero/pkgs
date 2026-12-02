@@ -299,6 +299,32 @@ impl IndexedTopology {
         Ok(slots)
     }
 
+    /// Rotation row for a node in this topology's original vertex namespace.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "builders emit one CSR start per admitted vertex and a terminal slot sentinel"
+    )]
+    pub(crate) fn node_slots(&self, node: usize) -> std::ops::Range<usize> {
+        self.starts[node] as usize..self.starts[node.wrapping_add(1)] as usize
+    }
+
+    /// Nodes with empty outgoing rows, in original vertex order.
+    pub(crate) fn isolated_nodes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.starts
+            .array_windows::<2>()
+            .enumerate()
+            .filter_map(|(node, [start, end])| (start == end).then_some(node))
+    }
+
+    /// Local face on the opposite side of an admitted directed slot.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "finalization pairs reciprocal slots and assigns each slot one local face"
+    )]
+    pub(crate) fn opposite_face(&self, slot: usize) -> u32 {
+        self.face_of[self.twins[slot] as usize]
+    }
+
     #[expect(
         clippy::indexing_slicing,
         reason = "slot, target, and reciprocal twin IDs belong to this admitted CSR topology"
@@ -306,8 +332,7 @@ impl IndexedTopology {
     pub(crate) fn successor_slot(&self, slot: u32) -> u32 {
         let slot = slot as usize;
         let target = self.targets[slot] as usize;
-        let start = self.starts[target] as usize;
-        let end = self.starts[target + 1] as usize;
+        let std::ops::Range { start, end } = self.node_slots(target);
         let reverse = self.twins[slot] as usize;
         if reverse == start {
             end.wrapping_sub(1) as u32
@@ -323,8 +348,7 @@ impl IndexedTopology {
     pub(crate) fn predecessor_slot(&self, slot: u32) -> u32 {
         let slot = slot as usize;
         let origin = self.owners[slot] as usize;
-        let start = self.starts[origin] as usize;
-        let end = self.starts[origin + 1] as usize;
+        let std::ops::Range { start, end } = self.node_slots(origin);
         let next = if slot + 1 == end { start } else { slot + 1 };
         self.twins[next]
     }
@@ -371,9 +395,9 @@ impl IndexedTopology {
         debug_assert!(scratch.first_slot.capacity() >= slots / 2);
         work.charge_into_error(u64::try_from(vertices).map_err(|_| ResourceError::SizeOverflow)?)?;
         self.owners.clear();
-        for vertex in 0..vertices {
+        for (vertex, &[start, end]) in self.starts.array_windows::<2>().enumerate() {
             work.charge_into_error(1)?;
-            let row = self.starts[vertex] as usize..self.starts[vertex.wrapping_add(1)] as usize;
+            let row = start as usize..end as usize;
             debug_assert!(row.end <= slots);
             self.owners
                 .extend(std::iter::repeat_n(vertex as u32, row.len()));
@@ -418,8 +442,7 @@ impl IndexedTopology {
             scratch.component_stack.push(seed as u32);
             while let Some(vertex) = scratch.component_stack.pop() {
                 work.charge_into_error(1)?;
-                let row = self.starts[vertex as usize] as usize
-                    ..self.starts[vertex as usize + 1] as usize;
+                let row = self.node_slots(vertex as usize);
                 for &neighbor in &self.targets[row] {
                     work.charge_into_error(1)?;
                     let neighbor = neighbor as usize;
@@ -439,9 +462,9 @@ impl IndexedTopology {
             work.charge_into_error(1)?;
             let row = start as usize..end as usize;
             let mut previous = end.wrapping_sub(1);
-            for slot in row {
+            for (slot, &twin) in row.clone().zip(&self.twins[row]) {
                 work.charge_into_error(1)?;
-                scratch.successor[self.twins[slot] as usize] = previous;
+                scratch.successor[twin as usize] = previous;
                 previous = slot as u32;
             }
         }
@@ -474,6 +497,20 @@ impl IndexedTopology {
             self.face_starts.push(self.face_slots.len() as u32);
         }
         Ok(component_count)
+    }
+}
+
+impl crate::HeapSize for IndexedTopology {
+    fn heap_bytes(&self) -> usize {
+        self.starts
+            .heap_bytes()
+            .saturating_add(self.targets.heap_bytes())
+            .saturating_add(self.owners.heap_bytes())
+            .saturating_add(self.twins.heap_bytes())
+            .saturating_add(self.component_of.heap_bytes())
+            .saturating_add(self.face_of.heap_bytes())
+            .saturating_add(self.face_starts.heap_bytes())
+            .saturating_add(self.face_slots.heap_bytes())
     }
 }
 

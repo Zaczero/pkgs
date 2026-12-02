@@ -36,6 +36,9 @@ pub(crate) fn geodesic_point_columns_dwithin_shape_values(
     frame: GeographicFrame,
     state: &crs::RuntimeState,
 ) -> crate::error::Result<Vec<bool>> {
+    if let crate::geometry::Shape::Point(target) = shape.shape() {
+        return crs::geodesic_points_dwithin(crs, xs, ys, *target, distance, frame, state);
+    }
     crs::with_resolved_ellipsoid_metric_at(crs, &[shape.shape()], state, |crs, metric| {
         let (semi_major, flattening) = metric.ellipsoid_parameters();
         shape.geodesic_dwithin_points(
@@ -298,11 +301,12 @@ mod lonlat_points_tests {
     use super::{GeometryArrayStorage, LonLatPointRows, LonLatPointsError, lonlat_points};
     use crate::array::PyGeometryArray;
     use crate::crs::frame::{Frame, crs_arc_static};
+    use crate::geometry::space::Space;
     use crate::geometry::storage::ValidityMask;
     use crate::geometry::{CoordSeq, Point, Shape};
     use crate::io::parse_wkt;
 
-    fn packed_xy(xs: Vec<f64>, ys: Vec<f64>, frame: Frame) -> PyGeometryArray {
+    fn packed_xy(xs: Vec<f64>, ys: Vec<f64>, frame: Space) -> PyGeometryArray {
         PyGeometryArray::packed_points(CoordSeq::try_from_vecs(xs, ys, None, None).unwrap(), frame)
             .unwrap()
     }
@@ -326,7 +330,7 @@ mod lonlat_points_tests {
 
     #[test]
     fn dense_lonlat_borrows_source() {
-        let array = packed_xy(vec![1.0, 2.0], vec![3.0, 4.0], Frame::None);
+        let array = packed_xy(vec![1.0, 2.0], vec![3.0, 4.0], Space::default());
         let points = lonlat_points(&array).expect("in-domain packed points");
         assert!(matches!(points, LonLatPointRows::Source(_)));
         assert_eq!(points.len(), 2);
@@ -340,7 +344,7 @@ mod lonlat_points_tests {
 
     #[test]
     fn missing_row_is_not_validated_and_keeps_logical_index() {
-        let present = packed_xy(vec![1.0], vec![2.0], Frame::None);
+        let present = packed_xy(vec![1.0], vec![2.0], Space::default());
         let mask = ValidityMask::from_vec(3, vec![true, false, true]).expect("mask");
         let array = PyGeometryArray::scatter_present_rows(&present, mask).unwrap();
         let points = lonlat_points(&array).expect("present row is in domain");
@@ -360,7 +364,7 @@ mod lonlat_points_tests {
         let present = packed_xy(
             vec![960_464.566_564_364_4],
             vec![6_002_020.553_970_727],
-            Frame::Crs(crs_arc_static("EPSG:3857")),
+            Space::planar(Frame::Crs(crs_arc_static("EPSG:3857"))),
         );
         let mask = ValidityMask::from_vec(3, vec![true, false, true]).expect("mask");
         let array = PyGeometryArray::scatter_present_rows(&present, mask).unwrap();
@@ -385,7 +389,7 @@ mod lonlat_points_tests {
         let present = packed_xy(
             vec![500_000.0, 1e300],
             vec![0.0, 1e300],
-            Frame::Crs(crs_arc_static("EPSG:32660")),
+            Space::planar(Frame::Crs(crs_arc_static("EPSG:32660"))),
         );
         let array = PyGeometryArray::scatter_present_rows(
             &present,
@@ -406,7 +410,7 @@ mod lonlat_points_tests {
                 Shape::Point(Point::new_raw_xy(30.0, 40.0)),
                 Shape::Point(Point::new_raw_xy(1e300, 1e300)),
             ],
-            Frame::Crs(crs_arc_static("EPSG:32660")),
+            Space::planar(Frame::Crs(crs_arc_static("EPSG:32660"))),
         )
         .unwrap()
         .with_missing_mask(Some(
@@ -425,7 +429,7 @@ mod lonlat_points_tests {
         let array = packed_xy(
             vec![1.0],
             vec![2.0],
-            Frame::Crs(crs_arc_static(unavailable)),
+            Space::planar(Frame::Crs(crs_arc_static(unavailable))),
         );
 
         assert!(matches!(
@@ -436,7 +440,7 @@ mod lonlat_points_tests {
 
     #[test]
     fn domain_error_carries_logical_row() {
-        let array = packed_xy(vec![0.0, 200.0], vec![0.0, 0.0], Frame::None);
+        let array = packed_xy(vec![0.0, 200.0], vec![0.0, 0.0], Space::default());
         match lonlat_points(&array) {
             Err(LonLatPointsError::Row(row, error)) => {
                 assert_eq!(row, 1);
@@ -452,7 +456,7 @@ mod lonlat_points_tests {
 
     #[test]
     fn compact_missing_domain_error_uses_logical_index() {
-        let present = packed_xy(vec![0.0, 200.0], vec![0.0, 0.0], Frame::None);
+        let present = packed_xy(vec![0.0, 200.0], vec![0.0, 0.0], Space::default());
         let mask = ValidityMask::from_vec(4, vec![true, false, true, false]).expect("mask");
         let array = PyGeometryArray::scatter_present_rows(&present, mask).unwrap();
         match lonlat_points(&array) {
@@ -470,7 +474,7 @@ mod lonlat_points_tests {
         let array = packed_xy(
             Vec::new(),
             Vec::new(),
-            Frame::Crs(crs_arc_static("EPSG:3857")),
+            Space::planar(Frame::Crs(crs_arc_static("EPSG:3857"))),
         );
         let points = lonlat_points(&array).expect("empty projected array skips transform");
         assert!(matches!(points, LonLatPointRows::Source(_)));
@@ -480,14 +484,14 @@ mod lonlat_points_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn compact_projected_all_missing_skips_transform() {
-        // Same unavailable label Frame tests already store without a PROJ
+        // Same unavailable label Space tests already store without a PROJ
         // query. TransformPlan::new to EPSG:4326 fails; EPSG:3857 would
         // succeed even on empty buffers, so Ok+len would not prove a skip.
         let unavailable = "urn:example:unavailable";
         let present = packed_xy(
             Vec::new(),
             Vec::new(),
-            Frame::Crs(crs_arc_static(unavailable)),
+            Space::planar(Frame::Crs(crs_arc_static(unavailable))),
         );
         let mask = ValidityMask::from_vec(2, vec![true, true]).expect("mask");
         let array = PyGeometryArray::scatter_present_rows(&present, mask).unwrap();
@@ -504,7 +508,7 @@ mod lonlat_points_tests {
     #[test]
     fn non_point_array_is_type_error() {
         let line = parse_wkt("LINESTRING (0 0, 1 1)").expect("line parses");
-        let array = PyGeometryArray::from_shapes(vec![line], Frame::None).unwrap();
+        let array = PyGeometryArray::from_shapes(vec![line], Space::default()).unwrap();
         assert!(matches!(
             lonlat_points(&array),
             Err(LonLatPointsError::Type)

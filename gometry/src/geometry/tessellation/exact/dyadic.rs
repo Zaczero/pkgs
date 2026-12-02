@@ -39,6 +39,15 @@ pub(crate) enum CompactLimbs {
     Heap(Vec<u64>),
 }
 
+impl crate::HeapSize for ExactDyadic {
+    fn heap_bytes(&self) -> usize {
+        match &self.limbs {
+            CompactLimbs::Inline { .. } => 0,
+            CompactLimbs::Heap(words) => words.heap_bytes(),
+        }
+    }
+}
+
 impl Clone for CompactLimbs {
     fn clone(&self) -> Self {
         match self {
@@ -478,6 +487,27 @@ impl ExactDyadic {
         }
     }
 
+    /// Recover a nonnegative native count only for an exactly represented integer.
+    ///
+    /// Fractional, negative and out-of-range values return `None`; no rounding
+    /// or floating-point intermediary participates in count admission.
+    pub(crate) fn to_usize(&self) -> Option<usize> {
+        if self.is_zero() {
+            return Some(0);
+        }
+        if self.negative {
+            return None;
+        }
+        // Normalization leaves a nonzero odd magnitude: a negative exponent
+        // therefore denotes a genuine fractional value.
+        let shift = u32::try_from(self.exponent).ok()?;
+        let value = usize::try_from(self.small_magnitude()?).ok()?;
+        if shift > value.leading_zeros() {
+            return None;
+        }
+        value.checked_shl(shift)
+    }
+
     /// Recover a binary64 only when the scaled dyadic is exactly representable.
     pub(crate) fn to_f64_exact_scaled(&self, scale: i64) -> Option<f64> {
         let magnitude = match self.limbs.as_slice() {
@@ -503,6 +533,33 @@ impl ExactDyadic {
             magnitude << u32::try_from(exponent.wrapping_add(1074)).ok()?
         };
         Some(f64::from_bits(sign | bits))
+    }
+
+    /// Round a scaled, normalized odd magnitude in the interior normal binades.
+    /// A bit below the halfway bit exists iff it is nonzero: the stored
+    /// integer is odd. Only the two highest words need to be read.
+    pub(super) fn round_normal_scaled(&self, scale: i64) -> Option<f64> {
+        let (&high, rest) = self.limbs.split_last()?;
+        let high_bits = high.bit_width();
+        let width = i64::try_from(rest.len())
+            .ok()?
+            .checked_mul(64)?
+            .checked_add(i64::from(high_bits))?;
+        let top = self
+            .exponent
+            .checked_add(scale)?
+            .checked_add(width.wrapping_sub(1))?;
+        if !(-1022..1023).contains(&top) {
+            return None;
+        }
+        let window = (u128::from(high) << 64) | u128::from(rest.last().copied().unwrap_or(0));
+        let leading = (window >> high_bits) as u64;
+        let significand = leading >> 11;
+        let round_up = leading & (1 << 10) != 0 && (width > 54 || significand & 1 != 0);
+        let encoded = ((u64::try_from(top.wrapping_add(1023)).ok()? << 52)
+            | (significand & ((1 << 52) - 1)))
+            .wrapping_add(u64::from(round_up));
+        Some(f64::from_bits(encoded | (u64::from(self.negative) << 63)))
     }
 
     pub(crate) fn try_trim(&mut self) -> Result<()> {
@@ -566,6 +623,13 @@ impl ExactDyadic {
 
     pub(crate) const fn is_zero(&self) -> bool {
         self.limbs.is_empty()
+    }
+
+    /// Whether the represented value is an odd integer.
+    pub(crate) const fn is_odd_integer(&self) -> bool {
+        // Nonzero normalized coefficients are odd; the exponent supplies every
+        // factor of two, or a fractional denominator when it is negative.
+        !self.is_zero() && self.exponent == 0
     }
 
     pub(crate) fn is_one(&self) -> bool {
@@ -790,7 +854,11 @@ impl ExactDyadic {
 
     /// The magnitude when it fits in the two inline limbs.
     pub(crate) fn small_magnitude(&self) -> Option<u128> {
-        match *self.limbs.as_slice() {
+        Self::small_words(self.limbs.as_slice())
+    }
+
+    fn small_words(words: &[u64]) -> Option<u128> {
+        match *words {
             [low] => Some(u128::from(low)),
             [low, high] => Some(u128::from(low) | (u128::from(high) << 64)),
             _ => None,
@@ -967,6 +1035,7 @@ impl ExactDyadic {
         )
     }
 
+    #[inline]
     fn cmp_magnitude_at_with_work<W: Work>(
         &self,
         other: &Self,
@@ -987,6 +1056,26 @@ impl ExactDyadic {
         let left_exponent = i128::from(self.exponent);
         if left_exponent == other_exponent {
             return Self::compare_unsigned_with_work(&self.limbs, &other.limbs, work);
+        }
+        // Fast register-only path for 1-limb and 2-limb operands (covers nearly
+        // all binary64 dyadics and 1-limb ratios without constructing `Aligned`).
+        if let ([a], [b]) = (self.limbs.as_slice(), other.limbs.as_slice()) {
+            let la = a.leading_zeros();
+            let lb = b.leading_zeros();
+            let left_top = left_exponent.wrapping_add(i128::from(64_u32.wrapping_sub(la)));
+            let right_top = other_exponent.wrapping_add(i128::from(64_u32.wrapping_sub(lb)));
+            return Ok(left_top
+                .cmp(&right_top)
+                .then_with(|| (a << la).cmp(&(b << lb))));
+        }
+        if let (Some(a), Some(b)) = (self.small_magnitude(), other.small_magnitude()) {
+            let la = a.leading_zeros();
+            let lb = b.leading_zeros();
+            let left_top = left_exponent.wrapping_add(i128::from(128_u32.wrapping_sub(la)));
+            let right_top = other_exponent.wrapping_add(i128::from(128_u32.wrapping_sub(lb)));
+            return Ok(left_top
+                .cmp(&right_top)
+                .then_with(|| (a << la).cmp(&(b << lb))));
         }
         let top_bit = |limbs: &CompactLimbs, exponent: i128| {
             let high = limbs.last().expect("nonzero dyadic has a highest limb");
@@ -1048,6 +1137,16 @@ impl ExactDyadic {
             out.push(carry as u64);
         }
         Ok(())
+    }
+
+    /// Exact right-handed cross product of three-dimensional directions.
+    /// The result is not normalized; its magnitude stays in the input scale.
+    pub(crate) fn cross3([ax, ay, az]: &[Self; 3], [bx, by, bz]: &[Self; 3]) -> Result<[Self; 3]> {
+        Ok([
+            ay.try_product(bz)?.try_subtract(az.try_product(by)?)?,
+            az.try_product(bx)?.try_subtract(ax.try_product(bz)?)?,
+            ax.try_product(by)?.try_subtract(ay.try_product(bx)?)?,
+        ])
     }
 
     pub(crate) fn try_product(&self, other: &Self) -> Result<Self> {
@@ -1302,6 +1401,52 @@ impl ExactDyadic {
         Ok((quotient, u))
     }
 
+    /// Floor or ceiling of the quotient by a positive power of two.
+    /// Returns `None` when the divisor does not have that form.
+    pub(crate) fn directed_power_of_two_quotient(
+        &self,
+        divisor: &Self,
+        upward: bool,
+    ) -> Result<Option<Self>> {
+        if divisor.negative || divisor.limbs.as_slice() != [1] {
+            return Ok(None);
+        }
+        if self.is_zero() {
+            return Ok(Some(Self::zero()));
+        }
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "the difference of two i64 exponents always fits in i128"
+        )]
+        let exponent = i128::from(self.exponent) - i128::from(divisor.exponent);
+        if exponent >= 0 {
+            let mut result = self.clone();
+            result.exponent = i64::try_from(exponent).map_err(|_| ResourceError::SizeOverflow)?;
+            return Ok(Some(result));
+        }
+        let dropped = exponent.unsigned_abs();
+        // A canonical nonzero significand is odd, so discarding any low bit
+        // gives a nonzero remainder, even if all limbs are discarded.
+        let words = match usize::try_from(dropped / 64) {
+            Ok(index) => self.limbs.as_slice().get(index..).unwrap_or_default(),
+            Err(_) => &[],
+        };
+        let bits = (dropped % 64) as u32;
+        let mut value = if bits == 0 {
+            Self::try_from_unsigned_limbs(words.to_vec())?
+        } else {
+            let shifted = words.iter().enumerate().map(|(index, &low)| {
+                let high = words.get(index.wrapping_add(1)).copied().unwrap_or(0);
+                (low >> bits) | (high << 64_u32.wrapping_sub(bits))
+            });
+            Self::try_from_unsigned_limbs(shifted.collect())?
+        };
+        if upward != self.negative {
+            value = value.try_add(Self::one())?;
+        }
+        Ok(Some(if self.negative { value.neg() } else { value }))
+    }
+
     /// Nearest integer quotient of two exact dyadics, with halfway cases toward zero.
     pub(crate) fn nearest_integer_quotient_ties_to_zero(&self, divisor: &Self) -> Result<Self> {
         self.nearest_integer_quotient_ties_to_zero_with_work(divisor, &mut Unmetered)
@@ -1312,17 +1457,82 @@ impl ExactDyadic {
         divisor: &Self,
         work: &mut W,
     ) -> Result<Self> {
+        self.nearest_integer_quotient_with_work(divisor, false, work)
+    }
+
+    /// Nearest integer quotient with ties away, charging alignment and division.
+    pub(crate) fn nearest_integer_quotient_ties_away_with_work<W: Work>(
+        &self,
+        divisor: &Self,
+        work: &mut W,
+    ) -> Result<Self> {
+        self.nearest_integer_quotient_with_work(divisor, true, work)
+    }
+
+    fn nearest_integer_quotient_with_work<W: Work>(
+        &self,
+        divisor: &Self,
+        ties_away: bool,
+        work: &mut W,
+    ) -> Result<Self> {
         if divisor.is_zero() {
             return Err(GeometryErrorKind::ExactRatioZeroDenominator.into());
         }
         if self.is_zero() {
             return Ok(Self::zero());
         }
+        // Fast path 1: power-of-two divisor (`limbs == [1]`). Dividing by 2^k
+        // shifts the binary point with zero division and zero heap allocations.
+        if divisor.limbs.as_slice() == [1]
+            && let Some(mag) = self.small_magnitude()
+        {
+            work.charge_into_error(1)?;
+            let net_exp = i128::from(self.exponent).wrapping_sub(i128::from(divisor.exponent));
+            if net_exp >= 0 {
+                let mut result = self.try_clone_with_work(work)?;
+                result.negative = self.negative != divisor.negative;
+                result.exponent =
+                    i64::try_from(net_exp).map_err(|_| ResourceError::SizeOverflow)?;
+                return Ok(result);
+            }
+            let drop_bits = net_exp.unsigned_abs();
+            let q = if drop_bits >= 128 {
+                0_u128
+            } else {
+                let shift = drop_bits as u32;
+                let floor = mag >> shift;
+                let half_bit = (mag >> (shift.wrapping_sub(1))) & 1;
+                let low_mask = (1_u128 << shift.wrapping_sub(1)).wrapping_sub(1);
+                let above_half = half_bit != 0 && ((mag & low_mask) != 0 || ties_away);
+                floor.wrapping_add(u128::from(above_half))
+            };
+            return Self::try_from_u128(self.negative != divisor.negative, q, 0);
+        }
         let exponent = self.exponent.min(divisor.exponent);
         let numerator_shift = usize::try_from(self.exponent.abs_diff(exponent))
             .map_err(|_| ResourceError::SizeOverflow)?;
         let divisor_shift = usize::try_from(divisor.exponent.abs_diff(exponent))
             .map_err(|_| ResourceError::SizeOverflow)?;
+        // Fast path 2: both operands are single-limb and fit in `u128` after
+        // exponent alignment (no `Vec<u64>` allocations or Algorithm D).
+        if let ([a], [b]) = (self.limbs.as_slice(), divisor.limbs.as_slice())
+            && numerator_shift < 64
+            && divisor_shift < 64
+        {
+            work.charge_into_error(1)?;
+            let n = u128::from(*a) << numerator_shift;
+            let d = u128::from(*b) << divisor_shift;
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "d is nonzero because divisor is nonzero"
+            )]
+            let (mut q, r) = (n / d, n % d);
+            let cmp_half = r.cmp(&d.wrapping_sub(r));
+            if cmp_half.is_gt() || (ties_away && cmp_half.is_eq()) {
+                q = q.wrapping_add(1);
+            }
+            return Self::try_from_u128(self.negative != divisor.negative, q, 0);
+        }
         let numerator = Aligned::new(self.limbs.as_slice(), numerator_shift);
         let denominator = Aligned::new(divisor.limbs.as_slice(), divisor_shift);
         let numerator_words = numerator.trimmed_words_with_work(work)?;
@@ -1334,7 +1544,8 @@ impl ExactDyadic {
             limbs: CompactLimbs::from_vec_with_work(remainder, work)?,
             exponent,
         };
-        if remainder.cmp_magnitude_scaled_with_work(divisor, -1, work)? == Ordering::Greater {
+        let half = remainder.cmp_magnitude_scaled_with_work(divisor, -1, work)?;
+        if half.is_gt() || (ties_away && half.is_eq()) {
             let mut carry = true;
             for limb in &mut quotient {
                 work.charge_into_error(1)?;
@@ -1389,25 +1600,30 @@ impl ExactDyadic {
             return Ok(other.try_clone_with_work(work)?.abs());
         }
         let exponent = self.exponent.min(other.exponent);
-        if let (Some(mut left), Some(mut right)) = (self.small_magnitude(), other.small_magnitude())
-        {
-            // Binary GCD: both magnitudes are odd, so no common power of two
-            // needs restoring.
-            loop {
-                work.charge_into_error(1)?;
-                if left > right {
-                    std::mem::swap(&mut left, &mut right);
-                }
-                right = right.wrapping_sub(left);
-                if right == 0 {
-                    return Ok(Self::from_odd_u128(false, left, exponent));
-                }
-                right >>= right.trailing_zeros();
-            }
+        if let ([left], [right]) = (self.limbs.as_slice(), other.limbs.as_slice()) {
+            let g = Self::odd_gcd_u64_with_work(*left, *right, work)?;
+            return Ok(Self {
+                negative: false,
+                limbs: CompactLimbs::single(g),
+                exponent,
+            });
+        }
+        if let (Some(left), Some(right)) = (self.small_magnitude(), other.small_magnitude()) {
+            return Self::odd_gcd_small(left, right, exponent, work);
         }
         let mut left = Self::try_clone_words_with_work(&self.limbs, work)?;
         let mut right = Self::try_clone_words_with_work(&other.limbs, work)?;
         while !right.is_empty() {
+            if let (Some(a), Some(b)) = (Self::small_words(&left), Self::small_words(&right)) {
+                // Euclidean steps preserve the original odd GCD, even if a
+                // remainder itself is even. Finish without staging limb vectors.
+                return Self::odd_gcd_small(
+                    a >> a.trailing_zeros(),
+                    b >> b.trailing_zeros(),
+                    exponent,
+                    work,
+                );
+            }
             let (_, remainder) = Self::div_rem_unsigned_with_work(&left, &right, work)?;
             work.charge_into_error(1)?;
             left = right;
@@ -1418,6 +1634,55 @@ impl ExactDyadic {
             limbs: CompactLimbs::from_vec_with_work(left, work)?,
             exponent,
         })
+    }
+
+    /// Binary GCD of two positive odd 64-bit magnitudes.
+    pub(crate) fn odd_gcd_u64_with_work<W: Work>(
+        mut left: u64,
+        mut right: u64,
+        work: &mut W,
+    ) -> Result<u64> {
+        debug_assert_eq!(left & right & 1, 1);
+        loop {
+            work.charge_into_error(1)?;
+            if left > right {
+                std::mem::swap(&mut left, &mut right);
+            }
+            right = right.wrapping_sub(left);
+            if right == 0 {
+                return Ok(left);
+            }
+            right >>= right.trailing_zeros();
+        }
+    }
+
+    /// Binary GCD of two positive odd inline magnitudes at the common exponent.
+    fn odd_gcd_small<W: Work>(
+        mut left: u128,
+        mut right: u128,
+        exponent: i64,
+        work: &mut W,
+    ) -> Result<Self> {
+        debug_assert_eq!(left & right & 1, 1);
+        loop {
+            work.charge_into_error(1)?;
+            if left > right {
+                std::mem::swap(&mut left, &mut right);
+            }
+            right = right.wrapping_sub(left);
+            if right == 0 {
+                return Ok(Self::from_odd_u128(false, left, exponent));
+            }
+            right >>= right.trailing_zeros();
+            if left <= u128::from(u64::MAX) && right <= u128::from(u64::MAX) {
+                let g = Self::odd_gcd_u64_with_work(left as u64, right as u64, work)?;
+                return Ok(Self {
+                    negative: false,
+                    limbs: CompactLimbs::single(g),
+                    exponent,
+                });
+            }
+        }
     }
 
     /// Divide two exact dyadics when the quotient is itself dyadic.
@@ -1457,6 +1722,22 @@ impl ExactDyadic {
             .exponent
             .checked_sub(divisor.exponent)
             .ok_or(ResourceError::SizeOverflow)?;
+        if let ([dividend], [magnitude]) = (self.limbs.as_slice(), divisor.limbs.as_slice()) {
+            work.charge_into_error(1)?;
+            if dividend % magnitude != 0 {
+                return Err(crate::geometry::GeometryErrorKind::Invalid(
+                    "exact dyadic quotient has a remainder".into(),
+                )
+                .into());
+            }
+            let quotient = dividend / magnitude;
+            // Both dividend and divisor are odd, so an exact quotient is odd.
+            return Ok(Self {
+                negative: self.negative != divisor.negative,
+                limbs: CompactLimbs::single(quotient),
+                exponent,
+            });
+        }
         if let (Some(dividend), Some(magnitude)) =
             (self.small_magnitude(), divisor.small_magnitude())
         {
@@ -1511,7 +1792,7 @@ impl ExactDyadic {
         }
     }
 
-    #[cfg(test)]
+    /// Compare absolute values without charging a work budget.
     pub(crate) fn cmp_magnitude(&self, other: &Self) -> Ordering {
         self.cmp_magnitude_with_work(other, &mut Unmetered)
             .expect("unmetered dyadic comparison cannot fail")

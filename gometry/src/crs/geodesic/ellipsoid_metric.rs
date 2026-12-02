@@ -5,19 +5,27 @@ use super::chart_edge::authalic::AuthalicSeries;
 use crate::crs::geodesic::InverseGeodesic as _;
 use crate::geographic::GeographicFrame;
 use crate::geometry::{
-    ChartBox, ChartEdgeDifferential, ChartEdgeDifferentialBounds, ChartMetric,
-    ChartPointDistanceSample, GeodesicMetric, GeodesicNumericalPolicy, Point, PointEdgeQuery,
-    PointEdgeQueryResult,
+    ChartBox, ChartMetric, ChartPointDistanceSample, GeodesicMetric, GeodesicNumericalPolicy,
+    Point, PointEdgeQuery, PointEdgeQueryResult, SourceCurveDifferential,
+    SourceCurveDifferentialBounds,
 };
 use crate::work::Work;
 
-#[expect(
-    clippy::float_cmp,
-    reason = "distinct strictly non-polar latitudes cannot map to the same geodetic quotient vertex"
-)]
+#[inline]
 fn same_geodetic_position(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> bool {
-    if lat1.abs() < 90.0 && lat2.abs() < 90.0 && lat1 != lat2 {
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact latitude inequality rules out identical geodetic positions in one instruction"
+    )]
+    if lat1 != lat2 {
         return false;
+    }
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact coordinate equality and ±90° pole identity short-circuit quotient lookup"
+    )]
+    if lon1 == lon2 || lat1.abs() == 90.0 {
+        return true;
     }
     let frame = GeographicFrame::crs84();
     frame.quotient_vertex(lon1, lat1) == frame.quotient_vertex(lon2, lat2)
@@ -35,17 +43,6 @@ pub(crate) fn inverse_distance(
     } else {
         geodesic.inverse(lat1, lon1, lat2, lon2)
     }
-}
-
-pub(crate) fn inverse_azimuths(
-    geodesic: &Geodesic,
-    lon1: f64,
-    lat1: f64,
-    lon2: f64,
-    lat2: f64,
-) -> (f64, f64) {
-    let (forward, reverse, _): (f64, f64, f64) = geodesic.inverse(lat1, lon1, lat2, lon2);
-    (forward, reverse)
 }
 
 pub(crate) fn inverse_distance_azimuths(
@@ -171,6 +168,11 @@ impl<'a> EllipsoidMetric<'a> {
         (self.geodesic.a, self.geodesic.f)
     }
 
+    /// Admit this ellipsoid when selected for physical measurement.
+    pub(crate) fn ensure_measuring_surface(&self) -> crate::error::Result<()> {
+        super::metric_model::ensure_measuring_geodesic(self.geodesic)
+    }
+
     pub(crate) const fn frame(&self) -> GeographicFrame {
         self.frame
     }
@@ -268,6 +270,70 @@ impl ChartMetric for EllipsoidMetric<'_> {
         self.frame
     }
 
+    fn chart_surface_area(&self) -> f64 {
+        self.geodesic.area()
+    }
+
+    fn literal_path_length(
+        &self,
+        path: crate::geographic::PlanarGeographicPath<'_>,
+    ) -> crate::error::Result<crate::geometry::ExactDyadic> {
+        super::literal_length::measure(path, self.geodesic)
+    }
+
+    fn literal_path_tangent_at(
+        &self,
+        path: crate::geographic::PlanarGeographicPath<'_>,
+        parameter: &crate::geometry::ExactRational,
+    ) -> crate::error::Result<Option<[f64; 2]>> {
+        super::literal_length::tangent_at(path, parameter, self.geodesic)
+    }
+
+    fn normal_sphere_radius(&self) -> Option<crate::crs::SphereRadius> {
+        crate::crs::SphereRadius::from_geodesic(self.geodesic)
+    }
+
+    fn normal_arc_length(
+        &self,
+        arc: &crate::geographic::NormalArc,
+    ) -> crate::error::Result<crate::geometry::ExactDyadic> {
+        super::normal_length::measure(arc, self.geodesic)
+    }
+
+    fn normal_arc_differential(
+        &self,
+        arc: &crate::geographic::NormalArc,
+        parameter: f64,
+    ) -> crate::error::Result<SourceCurveDifferential> {
+        super::normal_length::normal_arc_differential(arc, self.geodesic, parameter)
+    }
+
+    fn normal_arc_arclength_ratio_with_work<W: Work>(
+        &self,
+        arc: &crate::geographic::NormalArc,
+        parameter: f64,
+        from_end: bool,
+        work: &mut W,
+    ) -> crate::error::Result<f64> {
+        super::normal_length::fraction_ratio_with_work(
+            arc,
+            self.geodesic,
+            parameter,
+            from_end,
+            work,
+        )
+    }
+
+    fn normal_arc_arclength_ratio_estimate<W: Work>(
+        &self,
+        arc: &crate::geographic::NormalArc,
+        parameter: f64,
+        from_end: bool,
+        work: &mut W,
+    ) -> crate::error::Result<crate::geometry::MetricEstimate> {
+        super::normal_length::fraction_ratio_estimate(arc, self.geodesic, parameter, from_end, work)
+    }
+
     fn chart_edge(&self, start: Point, end: Point) -> crate::error::Result<ChartEdge> {
         ChartEdge::new(start, end, self.frame)
     }
@@ -288,6 +354,7 @@ impl ChartMetric for EllipsoidMetric<'_> {
         edge.arclength(parameter, self.geodesic)
     }
 
+    #[cfg(test)]
     fn chart_edge_arclength_fraction(
         &self,
         edge: &ChartEdge,
@@ -297,14 +364,32 @@ impl ChartMetric for EllipsoidMetric<'_> {
         edge.arclength_fraction(parameter, total_length, self.geodesic)
     }
 
-    fn chart_edge_arclength_fraction_with_work<W: Work>(
+    fn chart_edge_arclength_fraction_with_work<const FROM_END: bool, W: Work>(
         &self,
         edge: &ChartEdge,
         parameter: f64,
         total_length: Option<f64>,
         work: &mut W,
     ) -> crate::error::Result<f64> {
-        edge.arclength_fraction_with_work(parameter, total_length, self.geodesic, work)
+        edge.arclength_fraction_with_work::<FROM_END>(parameter, total_length, self.geodesic, work)
+    }
+
+    fn chart_edge_arclength_ratio_with_work<const FROM_END: bool, W: Work>(
+        &self,
+        edge: &ChartEdge,
+        parameter: f64,
+        work: &mut W,
+    ) -> crate::error::Result<f64> {
+        edge.arclength_ratio::<FROM_END>(parameter, self.geodesic, work)
+    }
+
+    fn chart_edge_arclength_ratio_estimate_with_work<const FROM_END: bool, W: Work>(
+        &self,
+        edge: &ChartEdge,
+        parameter: f64,
+        work: &mut W,
+    ) -> crate::error::Result<crate::geometry::MetricEstimate> {
+        edge.arclength_ratio_estimate::<FROM_END>(parameter, self.geodesic, work)
     }
 
     fn chart_edge_locate_t(
@@ -336,11 +421,11 @@ impl ChartMetric for EllipsoidMetric<'_> {
         edge.witness(start, end, parameter, length, self)
     }
 
-    fn chart_edge_differential(&self, edge: &ChartEdge, parameter: f64) -> ChartEdgeDifferential {
+    fn chart_edge_differential(&self, edge: &ChartEdge, parameter: f64) -> SourceCurveDifferential {
         super::chart_edge::derivatives::chart_edge_differential(edge, self.geodesic, parameter)
     }
 
-    fn chart_edge_differential_bounds(&self, edge: &ChartEdge) -> ChartEdgeDifferentialBounds {
+    fn chart_edge_differential_bounds(&self, edge: &ChartEdge) -> SourceCurveDifferentialBounds {
         super::chart_edge::derivatives::chart_edge_differential_bounds(edge, self.geodesic)
     }
 
@@ -374,6 +459,23 @@ impl ChartMetric for EllipsoidMetric<'_> {
         edge.pole_distance_upper_bound(self.geodesic, self.frame, source_interval, target)
     }
 
+    fn chart_parallel_target_variation_upper(
+        &self,
+        edge: &ChartEdge,
+        interval: [f64; 2],
+        target: Point,
+    ) -> Option<f64> {
+        edge.parallel_target_variation_upper(interval, target, self.geodesic)
+    }
+
+    fn chart_parallel_target_differential_bounds(
+        &self,
+        edge: &ChartEdge,
+        target: Point,
+    ) -> Option<SourceCurveDifferentialBounds> {
+        edge.parallel_target_differential_bounds(target, self.geodesic)
+    }
+
     fn point_edge_query(
         &self,
         point: Point,
@@ -388,6 +490,23 @@ impl ChartMetric for EllipsoidMetric<'_> {
             point,
             edge,
             envelope_lower,
+            query,
+            self.policy,
+            scratch,
+        )
+    }
+
+    fn point_normal_arc_query(
+        &self,
+        point: Point,
+        curve: &super::edge_distance::NormalDistanceCurve,
+        query: PointEdgeQuery,
+        scratch: &mut Self::PointEdgeScratch,
+    ) -> crate::error::Result<PointEdgeQueryResult> {
+        super::edge_distance::point_normal_arc_query(
+            self.geodesic,
+            point,
+            curve,
             query,
             self.policy,
             scratch,

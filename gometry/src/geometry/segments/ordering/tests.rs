@@ -1,5 +1,5 @@
 use self::support::RemainingWork;
-use super::{compare_along_segment, try_sort_by, try_sort_by_with_work};
+use super::{compare_along_segment, try_dedup_by, try_sort_by, try_sort_by_with_work};
 use crate::error::ErrorKind;
 use crate::geometry::{GeometryErrorKind, Segment, XY};
 
@@ -63,6 +63,30 @@ fn fallible_sort_is_stable_and_matches_the_standard_sort() {
         (2, 'P'),
         (2, 'R'),
     ]);
+}
+
+#[test]
+fn fallible_dedup_can_merge_and_stops_comparisons_on_error() {
+    let mut values = vec![(1, 4), (1, 8), (2, 6), (3, 5)];
+    let mut compared = Vec::new();
+    let error = try_dedup_by(&mut values, |later, earlier| {
+        compared.push(later.0);
+        if later.0 == 2 {
+            return Err(crate::error::ResourceError::SizeOverflow.into());
+        }
+        if later.0 == earlier.0 {
+            earlier.1 = earlier.1.max(later.1);
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .expect_err("the second comparison fails");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Resource(crate::error::ResourceError::SizeOverflow)
+    ));
+    assert_eq!(compared, [1, 2]);
+    assert_eq!(values, [(1, 8), (2, 6), (3, 5)]);
 }
 
 #[test]

@@ -2,10 +2,9 @@ use super::*;
 
 #[pyo3::pymethods]
 impl PyCellArray {
-    /// Cell areas in square meters, using each grid's area model.
+    /// Cell areas in square meters on the WGS 84 ellipsoid.
     ///
-    /// H3 and S2 use an authalic-sphere model. Geohash and tile use the WGS 84
-    /// ellipsoidal area of their lon/lat rectangle.
+    /// Uses the same model-aware cell boundaries as ``polygon``.
     ///
     /// Returns
     /// -------
@@ -21,23 +20,27 @@ impl PyCellArray {
     #[getter]
     pub(crate) fn area(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let cells = self.clone();
-        let values = py.detach(move || {
+        let values = py.detach(move || -> crate::error::BatchResult<Vec<f64>> {
             dispatch_cell_grid!(&cells, G, {
+                let metric = cell_ops::CellAreaMetric::new::<G>()
+                    .map_err(crate::error::BatchError::Batch)?;
                 let mut values = Vec::with_capacity(cells.len());
                 for row in 0..cells.len() {
                     values.push(if cells.is_row_missing(row) {
                         f64::NAN
                     } else {
-                        G::from_validated_id(cells.id_at(row)).area_m2()
+                        metric
+                            .area(G::from_validated_id(cells.id_at(row)))
+                            .map_err(|error| crate::error::BatchError::Row { row, error })?
                     });
                 }
-                values
+                Ok(values)
             })
-        });
+        })?;
         float64_array(py, values)
     }
 
-    /// Center points of every cell, as a packed WGS84 point array.
+    /// Center points of every cell in the grid's complete WGS84 Space.
     ///
     /// Computes each center from its cell id and allocates a packed point
     /// coordinate column.
@@ -45,7 +48,7 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// GeometryArray
-    ///     Dense cells yield one ``Point`` (lon/lat, ``OGC:CRS84``) per row.
+    ///     Dense cells yield one longitude/latitude ``Point`` per row.
     ///     Missing rows in a nullable ``CellArray`` remain ``None``.
     ///
     /// Examples
@@ -69,10 +72,7 @@ impl PyCellArray {
                     ys.push(point.y);
                 }
                 let coords = CoordSeq::try_from_vecs(xs, ys, None, None)?;
-                let result = crate::PyGeometryArray::packed_points(
-                    coords,
-                    crate::Frame::Crs(crate::wgs84_crs()),
-                )?;
+                let result = crate::PyGeometryArray::packed_points(coords, G::geometry_space()?)?;
                 match missing {
                     None => Ok(result),
                     Some(mask) => crate::PyGeometryArray::scatter_present_rows(&result, mask),
@@ -99,10 +99,7 @@ impl PyCellArray {
                     Vec::with_capacity(present_count),
                     GridCell::boundary_shape,
                 )?;
-                let result = crate::PyGeometryArray::from_shapes(
-                    shapes,
-                    crate::Frame::Crs(crate::wgs84_crs()),
-                )?;
+                let result = crate::PyGeometryArray::from_shapes(shapes, G::geometry_space()?)?;
                 match missing {
                     None => Ok(result),
                     Some(mask) => crate::PyGeometryArray::scatter_present_rows(&result, mask),
@@ -112,11 +109,10 @@ impl PyCellArray {
         .map_err(PyErr::from)
     }
 
-    /// Dissolve this cell set into one WGS 84 longitude/latitude outline.
-    /// Missing rows are skipped; this is a set operation over present cells.
-    /// A seam-crossing outline preserves support on both sides of ±180° rather
-    /// than filling through the map's middle; the seam cut is not part of
-    /// the represented cell boundary.
+    /// Dissolve this cell set into one WGS 84 outline in the grid's boundary
+    /// model. Missing rows are skipped; this is a set operation over present
+    /// cells. H3/S2 retain spherical arcs across ±180°. Chart-grid output keeps
+    /// both seam sides without treating its cut edge as a cell boundary.
     ///
     /// Returns
     /// -------

@@ -51,7 +51,7 @@ def test_array_serialization_width_errors_keep_logical_rows() -> None:
 
 
 def test_ingress_epoch_from_wkt_wkb_and_geojson() -> None:
-    point = gm.Point(1, 2, crs=4326)
+    point = gm.Point(1, 2, space=gm.Space(crs=4326))
     wkt = gm.from_wkt('POINT (1 2)', crs=4326, epoch=2020.0)
     wkb = gm.from_wkb(point.to_wkb(), crs=4326, epoch=2020.0)
     geojson = gm.from_geojson(
@@ -77,7 +77,7 @@ def test_from_arrow_applies_crs_and_rejects_embedded_conflict() -> None:
     bare = gm.points([1.0, 2.0], [3.0, 4.0])
     recovered = gm.from_arrow(bare.to_arrow(), crs=4326)
     assert recovered.crs == gm.CRS('EPSG:4326')
-    tagged = gm.points([1.0], [2.0], crs=3857).to_arrow()
+    tagged = gm.points([1.0], [2.0], space=gm.Space(crs=3857)).to_arrow()
     with pytest.raises(gm.CRSMismatchError, match='conflicts with the embedded'):
         gm.from_arrow(tagged, crs=4326)
 
@@ -86,7 +86,7 @@ def test_from_wkb_crs_is_a_fallback_not_an_override() -> None:
     plain = gm.Point(1, 2).to_wkb()
     assert gm.from_wkb(plain, crs=4326).crs == gm.CRS('EPSG:4326')
     assert gm.from_wkb(plain).crs is None
-    ewkb = gm.Point(1, 2, crs=4326).to_wkb(include_srid=True)
+    ewkb = gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')
     assert gm.from_wkb(ewkb, crs=4326).crs == gm.CRS('EPSG:4326')
     assert gm.from_wkb(ewkb).crs == gm.CRS('EPSG:4326')
     with pytest.raises(ValueError, match='conflicts with the embedded EWKB SRID'):
@@ -115,7 +115,7 @@ def test_batch_wkt_wkb_plain_rows_share_explicit_frame() -> None:
     assert isinstance(from_wkt, gm.GeometryArray)
     assert from_wkt.crs == gm.CRS('EPSG:4326')
     assert from_wkt.epoch == 2020.0
-    assert from_wkt.to_wkt(drop_epoch=True) == wkts
+    assert from_wkt.to_wkt() == wkts
     assert [row.crs for row in from_wkt] == [gm.CRS('EPSG:4326')] * 2
     assert [row.epoch for row in from_wkt] == [2020.0, 2020.0]
     wkbs = [gm.Point(1, 2).to_wkb(), gm.Point(3, 4).to_wkb()]
@@ -123,7 +123,7 @@ def test_batch_wkt_wkb_plain_rows_share_explicit_frame() -> None:
     assert isinstance(from_wkb, gm.GeometryArray)
     assert from_wkb.crs == gm.CRS('EPSG:4326')
     assert from_wkb.epoch == 2020.0
-    assert from_wkb.to_wkt(drop_epoch=True) == wkts
+    assert from_wkb.to_wkt() == wkts
     assert [row.crs for row in from_wkb] == [gm.CRS('EPSG:4326')] * 2
     assert [row.epoch for row in from_wkb] == [2020.0, 2020.0]
 
@@ -134,16 +134,16 @@ def test_batch_wkt_wkb_embedded_srid_still_reconciles_and_conflicts() -> None:
     assert isinstance(ewkt_array, gm.GeometryArray)
     assert ewkt_array.crs == gm.CRS('EPSG:4326')
     assert ewkt_array.epoch == 2020.0
-    assert ewkt_array.to_wkt(drop_epoch=True) == ['POINT (1 2)', 'POINT (3 4)']
+    assert ewkt_array.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
     ewkbs = [
-        gm.Point(1, 2, crs=4326).to_wkb(include_srid=True),
-        gm.Point(3, 4, crs=4326).to_wkb(include_srid=True),
+        gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto'),
+        gm.Point(3, 4, space=gm.Space(crs=4326)).to_wkb(srid='auto'),
     ]
     ewkb_array = gm.from_wkb(ewkbs, crs=4326, epoch=2020.0)
     assert isinstance(ewkb_array, gm.GeometryArray)
     assert ewkb_array.crs == gm.CRS('EPSG:4326')
     assert ewkb_array.epoch == 2020.0
-    assert ewkb_array.to_wkt(drop_epoch=True) == ['POINT (1 2)', 'POINT (3 4)']
+    assert ewkb_array.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
     with pytest.raises(
         gm.CRSMismatchError, match='conflicts with the embedded EWKT SRID'
     ) as ewkt_error:
@@ -155,7 +155,7 @@ def test_batch_wkt_wkb_embedded_srid_still_reconciles_and_conflicts() -> None:
         gm.from_wkb(
             [
                 gm.Point(0, 0).to_wkb(),
-                gm.Point(1, 2, crs=3857).to_wkb(include_srid=True),
+                gm.Point(1, 2, space=gm.Space(crs=3857)).to_wkb(srid='auto'),
             ],
             crs=4326,
         )
@@ -164,8 +164,8 @@ def test_batch_wkt_wkb_embedded_srid_still_reconciles_and_conflicts() -> None:
         gm.from_wkt(['SRID=4326;POINT (0 0)', 'SRID=3857;POINT (1 2)'])
     with pytest.raises(gm.CRSMismatchError, match='requires one shared CRS'):
         gm.from_wkb([
-            gm.Point(0, 0, crs=4326).to_wkb(include_srid=True),
-            gm.Point(1, 2, crs=3857).to_wkb(include_srid=True),
+            gm.Point(0, 0, space=gm.Space(crs=4326)).to_wkb(srid='auto'),
+            gm.Point(1, 2, space=gm.Space(crs=3857)).to_wkb(srid='auto'),
         ])
 
 
@@ -420,25 +420,30 @@ def test_m04_geojson_ring_closure_compares_active_ordinates() -> None:
 
 
 def test_to_geojson_requires_a_wgs84_frame() -> None:
-    projected = gm.Point(500000.0, 4649776.0, crs=32633)
+    projected = gm.Point(500000.0, 4649776.0, space=gm.Space(crs=32633))
     with pytest.raises(ValueError, match='RFC 7946'):
         projected.to_geojson()
     with pytest.raises(ValueError, match='RFC 7946'):
         gm.GeometryArray([projected]).to_geojson()
-    assert json.loads(projected.to_crs(4326).to_geojson())['type'] == 'Point'
+    assert (
+        json.loads(projected.to_space(gm.Space(crs=4326, model='planar')).to_geojson())[
+            'type'
+        ]
+        == 'Point'
+    )
     assert json.loads(gm.Point(1, 2).to_geojson())['type'] == 'Point'
 
 
 def test_ewkt_roundtrip_preserves_crs() -> None:
-    point = gm.Point(1, 2, crs=4326)
-    ewkt = point.to_wkt(include_srid=True)
+    point = gm.Point(1, 2, space=gm.Space(crs=4326))
+    ewkt = point.to_wkt(srid='auto')
     assert ewkt.startswith('SRID=4326;')
     recovered = gm.from_wkt(ewkt)
     assert recovered.crs == gm.CRS('EPSG:4326')
     assert gm.equals_exact(recovered, point)
     # PostGIS wire alias: CRS84 encodes as SRID 4326 (identity loss on bare decode).
-    crs84 = gm.Point(0, 0, crs='OGC:CRS84')
-    ewkt84 = crs84.to_wkt(include_srid=True)
+    crs84 = gm.Point(0, 0, space=gm.Space(crs='OGC:CRS84'))
+    ewkt84 = crs84.to_wkt(srid='auto')
     assert ewkt84.startswith('SRID=4326;')
     assert gm.from_wkt(ewkt84).crs == gm.CRS('EPSG:4326')
     restored = gm.from_wkt(ewkt84, crs='OGC:CRS84')
@@ -448,7 +453,7 @@ def test_ewkt_roundtrip_preserves_crs() -> None:
 
 def test_wkt_wkb_and_geojson_roundtrip() -> None:
     polygon = gm.from_wkt('POLYGON ((0 0, 2 0, 2 1, 0 0))', crs=4326)
-    wkb = polygon.to_wkb(include_srid=True)
+    wkb = polygon.to_wkb(srid='auto')
     recovered = gm.from_wkb(wkb)
     assert recovered.crs == gm.CRS('EPSG:4326')
     assert recovered.to_wkt() == 'POLYGON ((0 0, 2 0, 2 1, 0 0))'
@@ -544,8 +549,8 @@ def test_geojson_antimeridian_xyz_roundtrips_all_writer_paths() -> None:
     probe = gm.LineString(
         [(144.0, -40.0), (-144.0, 60.0)],
         z=[20.0, 120.0],
-        crs='OGC:CRS84',
-    ).split_antimeridian()
+        space=gm.Space(crs='OGC:CRS84', model='chart'),
+    ).to_space(gm.Space(crs='OGC:CRS84', model='planar'))
     probe_seam_zs = [
         coordinate[2]
         for part in probe.parts
@@ -563,8 +568,8 @@ def test_geojson_antimeridian_xyz_roundtrips_all_writer_paths() -> None:
         f'135 -80 {coowned_z}), '
         f'(144 -50 500, 144 -40 20, -144 60 120, '
         f'-144 -50 500, 144 -50 500))',
-        crs='OGC:CRS84',
-    )
+        space=gm.Space(crs='OGC:CRS84', model='chart'),
+    ).to_space(gm.Space(crs='OGC:CRS84', model='planar'))
 
     array_text = gm.GeometryArray([source]).to_geojson()
     array_roundtrip = gm.from_geojson(array_text)
@@ -598,12 +603,7 @@ def test_geojson_antimeridian_xyz_roundtrips_all_writer_paths() -> None:
 
 
 def test_force_2d_prepares_geometry_for_each_coordinate_writer() -> None:
-    line = gm.LineString(
-        [(0, 0), (1, 1)],
-        z=[5, 6],
-        m=[7, 8],
-        crs=4326,
-    )
+    line = gm.LineString([(0, 0), (1, 1)], z=[5, 6], m=[7, 8], space=gm.Space(crs=4326))
     flat = line.force_2d()
     assert flat.to_wkt() == 'LINESTRING (0 0, 1 1)'
     assert gm.from_wkb(flat.to_wkb()).coordinate_axes == 'XY'
@@ -633,7 +633,7 @@ def test_force_2d_prepares_geometry_for_each_coordinate_writer() -> None:
 
 
 def test_removed_ordinate_selection_keywords_are_rejected() -> None:
-    line = gm.LineString([(0, 0), (1, 1)], crs=4326)
+    line = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
     rows = gm.GeometryArray([line])
     for geometry in (line, rows):
         with pytest.raises(TypeError):
@@ -643,25 +643,27 @@ def test_removed_ordinate_selection_keywords_are_rejected() -> None:
 
 
 @pytest.mark.parametrize(
-    ('geometry', 'unsupported_metadata'),
+    'geometry',
     [
-        pytest.param(gm.Point(1, 2, m=3), 'M', id='scalar-m'),
-        pytest.param(gm.GeometryArray([gm.Point(1, 2, m=3)]), 'M', id='array-m'),
-        pytest.param(
-            gm.Point(1, 2, crs=4326, epoch=2020.0), 'epoch', id='scalar-epoch'
-        ),
-        pytest.param(
-            gm.GeometryArray([gm.Point(1, 2, crs=4326)], epoch=2020.0),
-            'epoch',
-            id='array-epoch',
-        ),
+        pytest.param(gm.Point(1, 2, m=3), id='scalar'),
+        pytest.param(gm.GeometryArray([gm.Point(1, 2, m=3)]), id='array'),
     ],
 )
-def test_geo_interface_rejects_m_and_epoch(
-    geometry: Any, unsupported_metadata: str
-) -> None:
-    with pytest.raises(TypeError, match=rf'cannot represent .*{unsupported_metadata}'):
+def test_geo_interface_rejects_m(geometry: Any) -> None:
+    with pytest.raises(TypeError, match=r'cannot represent M'):
         _ = geometry.__geo_interface__
+
+
+def test_geo_interface_omits_unrepresentable_epoch_metadata() -> None:
+    space = gm.Space(crs=4326, epoch=2020.0)
+    point = gm.Point(1, 2, space=space)
+    points = gm.GeometryArray([point], space=space)
+
+    assert point.__geo_interface__ == {'type': 'Point', 'coordinates': [1.0, 2.0]}
+    feature_collection = points.__geo_interface__
+    assert feature_collection['features'][0]['geometry'] == point.__geo_interface__
+    assert 'crs' not in feature_collection
+    assert 'epoch' not in feature_collection
 
 
 def test_geojson_feature_and_feature_collection_inputs() -> None:
@@ -1009,7 +1011,7 @@ def test_geometry_array_and_geometry_item_coercion_accept_wkb_and_geo_interface(
     from_wkb = gm.from_wkb(wkbs)
     assert isinstance(from_wkb, gm.GeometryArray)
     assert array.to_wkt() == from_wkb.to_wkt()
-    framed = gm.GeometryArray(wkbs, crs=4326, epoch=2020.0)
+    framed = gm.GeometryArray(wkbs, space=gm.Space(crs=4326, epoch=2020.0))
     assert framed.crs == gm.CRS('EPSG:4326')
     assert framed.epoch == 2020.0
     assert [row.crs for row in framed] == [gm.CRS('EPSG:4326')] * 2
@@ -1063,18 +1065,18 @@ def test_geometry_array_and_geometry_item_coercion_accept_wkb_and_geo_interface(
     hetero_index = gm.SpatialIndex([GeoInterfaceObject(1, 2), gm.Point(3, 4)])
     np.testing.assert_array_equal(hetero_index.query(gm.Point(1, 2)), [0])
     ewkbs = [
-        gm.Point(1, 2, crs=4326).to_wkb(include_srid=True),
-        gm.Point(3, 4, crs=4326).to_wkb(include_srid=True),
+        gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto'),
+        gm.Point(3, 4, space=gm.Space(crs=4326)).to_wkb(srid='auto'),
     ]
     reconciled = gm.GeometryArray(ewkbs)
     expected = gm.from_wkb(ewkbs)
     assert isinstance(expected, gm.GeometryArray)
     assert reconciled.crs == expected.crs == gm.CRS('EPSG:4326')
     assert reconciled.to_wkt() == expected.to_wkt()
-    with pytest.raises(gm.CRSMismatchError, match='requires one shared CRS'):
+    with pytest.raises(gm.CRSMismatchError):
         gm.GeometryArray([
             ewkbs[0],
-            gm.Point(3, 4, crs=3857).to_wkb(include_srid=True),
+            gm.Point(3, 4, space=gm.Space(crs=3857)).to_wkb(srid='auto'),
         ])
 
 
@@ -1085,10 +1087,10 @@ def test_geometry_array_accepts_direct_geojson_mapping_rows() -> None:
         None,
     ]
 
-    array = gm.GeometryArray(rows, crs=4326, epoch=2020.0)
+    array = gm.GeometryArray(rows, space=gm.Space(crs=4326, epoch=2020.0))
     assert isinstance(array[0], gm.Point)
     assert isinstance(array[1], gm.LineString)
-    assert array.to_wkt(drop_epoch=True) == [
+    assert array.to_wkt() == [
         'POINT (1 2)',
         'LINESTRING (0 0, 1 1)',
         None,
@@ -1202,7 +1204,7 @@ def test_from_geojson_text_fast_path_errors_match_python_path() -> None:
         )
     with pytest.raises(
         gm.CRSError,
-        match=r'^a coordinate epoch requires a CRS; attach one with crs= \(or with_crs\(\.\.\.\)\) before tagging an epoch$',
+        match=r'^a coordinate epoch requires a CRS in the complete Space$',
     ):
         gm.from_geojson(missing_geometry, crs=None, epoch=2020.0, as_features=True)
     with pytest.raises(gm.CRSError, match='WGS84'):
@@ -1254,8 +1256,65 @@ def test_require_parses_wkt_wkb_and_geojson() -> None:
     assert 'GeoJSON' not in str(malformed_ewkt.value)
 
 
+def test_require_checks_complete_space_without_relabelling_native_values() -> None:
+    space = gm.Space(crs=4326, model='spherical', epoch=2020.0)
+    point = gm.Point(1, 2, space=space)
+    array = gm.GeometryArray([point, None], space=space)
+    for value in (point, array, array[:0], array[1:]):
+        assert gm.require(value, space=space).space == space
+        assert gm.require(value, model='spherical', epoch=2020.0).space == space
+        with pytest.raises(gm.GeometryError):
+            gm.require(value, model='chart')
+        with pytest.raises(gm.GeometryError):
+            gm.require(value, epoch=2021.0)
+    assert gm.require(array.parts, space=space).space == space
+    with pytest.raises(gm.GeometryError):
+        gm.require(array.parts, model='chart')
+    with pytest.raises(TypeError):
+        gm.require(point, space=space, model='spherical')
+    with pytest.raises(gm.CRSMismatchError):
+        gm.require(gm.Point(1, 2), space=space)
+    with pytest.raises(gm.CRSMismatchError):
+        gm.require(point, space=gm.Space(crs=3857))
+
+
+def test_require_admits_raw_wkt_and_wkb_with_explicit_space() -> None:
+    space = gm.Space(crs=4326, model='chart', epoch=2020.0)
+    for value in ('POINT (1 2)', gm.Point(1, 2).to_wkb()):
+        assert gm.require(value, space=space).space == space
+    result = gm.require(['POINT (1 2)', None], space=space)
+    assert result.space == space
+    assert result.to_wkt() == ['POINT (1 2)', None]
+    assert gm.require([None], space=space).space == space
+    assert gm.require('POINT (1 2)', crs=4326, model='chart', epoch=2020).space == space
+    with pytest.raises(gm.GeometryError):
+        gm.require({'type': 'Point', 'coordinates': [1, 2]}, space=space)
+    polygon = 'POLYGON ((0 0, 0 10, 10 10, 10 0, 0 0))'
+    expected = gm.from_wkt(polygon, space=space)
+    assert gm.equals_identical(gm.require(polygon, space=space), expected)
+    assert gm.equals_identical(
+        gm.require(gm.from_wkt(polygon).to_wkb(), space=space), expected
+    )
+    planar = gm.Space(crs=4326, epoch=2020.0)
+    assert (
+        gm.require({'type': 'Point', 'coordinates': [1, 2]}, space=planar).space
+        == planar
+    )
+
+
+def test_require_checks_declared_crs_on_empty_parts() -> None:
+    space = gm.Space(crs=4326)
+    parts = gm.from_wkt('GEOMETRYCOLLECTION EMPTY', space=space).parts
+    assert gm.require(parts, crs=4326).space == space
+    assert gm.require(parts, space=space).space == space
+    with pytest.raises(gm.CRSMismatchError):
+        gm.require(parts, crs=3857)
+    with pytest.raises(gm.CRSMismatchError):
+        gm.require(parts, space=gm.Space(crs=3857))
+
+
 def test_require_validates_arrays_and_general_iterables_atomically() -> None:
-    points = gm.points([0, 1], [2, 3])
+    points = gm.points([0, 1], [2, 3]).with_space(gm.Space(crs=4326))
     required = gm.require(points, crs=4326, axes='XY')
     assert isinstance(required, gm.GeometryArray)
     assert required.crs == gm.CRS('EPSG:4326')
@@ -1379,15 +1438,21 @@ def test_validate_boundary_helper_parses_and_enforces_storage_contracts() -> Non
     with pytest.raises(ValueError, match='expected CRS "EPSG:3857"'):
         gm.require(point, crs=3857)
     with pytest.raises(ValueError, match='expected axes'):
-        gm.require(gm.Point(1, 2, z=3, crs=4326), crs=4326, axes='XY')
+        gm.require(gm.Point(1, 2, z=3, space=gm.Space(crs=4326)), crs=4326, axes='XY')
     with pytest.raises(ValueError, match='self-intersection'):
         gm.require(gm.Polygon([(0, 0), (1, 1), (1, 0), (0, 1)]), axes='XY')
 
 
 def test_v1_api_convenience_and_ewkb_helpers() -> None:
-    point = gm.Point(21.0, 52.0, crs=4326)
-    values = gm.GeometryArray([point, gm.Point(22.0, 52.0, crs=4326)])
-    assigned = gm.GeometryArray([gm.Point(1, 2), gm.Point(3, 4)], crs=4326)
+    point = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
+    values = gm.GeometryArray([point, gm.Point(22.0, 52.0, space=gm.Space(crs=4326))])
+    assigned = gm.GeometryArray(
+        [
+            gm.Point(1, 2, space=gm.Space(crs=4326)),
+            gm.Point(3, 4, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
+    )
     assert point.to_wkt() == 'POINT (21 52)'
     assert point.coordinate_axes == 'XY'
     assert not point.has_z
@@ -1478,37 +1543,56 @@ def test_v1_api_convenience_and_ewkb_helpers() -> None:
         gm.dwithin(gm.points([0, 3], [0, 4]), gm.Point(0, 0), -1)
     assert point.area == 0.0
     np.testing.assert_allclose(values.area, [0.0, 0.0])
-    assert gm.LineString([(21.0, 52.0), (22.0, 52.0)], crs=4326).length > 0.0
-    assert gm.distance(point, gm.Point(22.0, 52.0, crs=4326)) == pytest.approx(
-        68677.47478989759
+    assert (
+        gm.LineString([(21.0, 52.0), (22.0, 52.0)], space=gm.Space(crs=4326)).length
+        > 0.0
     )
-    assert gm.distance(point, gm.Point(22.0, 52.0, crs=4326)) > 60000
+    assert gm.distance(
+        point, gm.Point(22.0, 52.0, space=gm.Space(crs=4326))
+    ) == pytest.approx(68677.47478989759)
+    assert gm.distance(point, gm.Point(22.0, 52.0, space=gm.Space(crs=4326))) > 60000
     np.testing.assert_array_equal(gm.dwithin(values, point, 100000.0), [True, True])
     np.testing.assert_array_equal(gm.dwithin(values, point, 1.0), [True, False])
     with pytest.raises(
         gm.CRSMismatchError, match='distance requires matching CRS metadata'
     ):
-        gm.distance(gm.Point(0, 0, crs=3857), gm.Point(0, 0, crs=32634))
+        gm.distance(
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
+            gm.Point(0, 0, space=gm.Space(crs=32634)),
+        )
     with pytest.raises(
         gm.CRSMismatchError, match='dwithin requires matching CRS metadata'
     ):
-        gm.dwithin(gm.Point(0, 0, crs=3857), gm.Point(0, 0, crs=32634), 1.0)
-    assert gm.distance(point.with_crs(None), gm.Point(22.0, 52.0)) == 1.0
+        gm.dwithin(
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
+            gm.Point(0, 0, space=gm.Space(crs=32634)),
+            1.0,
+        )
+    assert (
+        gm.distance(
+            point.with_space(point.space.__replace__(crs=None, epoch=None)),
+            gm.Point(22.0, 52.0),
+        )
+        == 1.0
+    )
     assert gm.require(point, crs=4326, axes='XY').to_wkt() == point.to_wkt()
     with pytest.raises(ValueError, match='unknown axes'):
         gm.require(point, axes=cast('Any', '2D'))
-    assert gm.from_wkb(point.to_wkb(include_srid=True)).crs == gm.CRS('EPSG:4326')
-    assert gm.from_wkb(point.to_wkb(include_srid=True)).to_wkt() == point.to_wkt()
+    assert gm.from_wkb(point.to_wkb(srid='auto')).crs == gm.CRS('EPSG:4326')
+    assert gm.from_wkb(point.to_wkb(srid='auto')).to_wkt() == point.to_wkt()
     assert assigned.crs == gm.CRS('EPSG:4326')
     assert assigned[0].crs == gm.CRS('EPSG:4326')
     assert (
         gm.require(assigned, crs=4326).to_arrow().type.extension_name
         == 'geoarrow.point'
     )
-    with pytest.raises(gm.CRSMismatchError, match='requires one shared CRS'):
-        gm.GeometryArray([gm.Point(1, 2, crs=4326), gm.Point(1, 2, crs=3857)])
-    with pytest.raises(gm.CRSMismatchError, match='requires one shared CRS'):
-        gm.GeometryArray([gm.Point(1, 2, crs=4326), gm.Point(1, 2)])
+    with pytest.raises(gm.CRSMismatchError):
+        gm.GeometryArray([
+            gm.Point(1, 2, space=gm.Space(crs=4326)),
+            gm.Point(1, 2, space=gm.Space(crs=3857)),
+        ])
+    with pytest.raises(gm.CRSMismatchError):
+        gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326)), gm.Point(1, 2)])
     with pytest.raises(gm.CRSMismatchError, match='expected CRS'):
         gm.require(point, crs=3857)
     with pytest.raises(ValueError, match='expected axes'):
@@ -1542,24 +1626,39 @@ def test_empty_geometry_collection_wkt_roundtrips() -> None:
 
 
 def test_multi_geometries_and_collections_roundtrip_through_public_io() -> None:
-    multipoint = gm.MultiPoint([(0, 0), (2, 2)], crs=4326)
-    multiline = gm.MultiLineString([[(0, 0), (1, 1)], [(2, 2), (3, 2)]], crs=4326)
-    multipolygon = gm.MultiPolygon(
-        [gm.box(0, 0, 1, 1), [[(2, 2), (4, 2), (4, 4), (2, 4)]]], crs=4326
+    multipoint = gm.MultiPoint([(0, 0), (2, 2)], space=gm.Space(crs=4326))
+    multiline = gm.MultiLineString(
+        [[(0, 0), (1, 1)], [(2, 2), (3, 2)]], space=gm.Space(crs=4326)
     )
-    collection = gm.GeometryCollection([multipoint, multiline, multipolygon], crs=4326)
+    multipolygon = gm.MultiPolygon(
+        [
+            gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)),
+            [[(2, 2), (4, 2), (4, 4), (2, 4)]],
+        ],
+        space=gm.Space(crs=4326),
+    )
+    collection = gm.GeometryCollection(
+        [multipoint, multiline, multipolygon], space=gm.Space(crs=4326)
+    )
     assert multipoint.geometry_type == 'MultiPoint'
     assert multiline.geometry_type == 'MultiLineString'
     assert multipolygon.geometry_type == 'MultiPolygon'
     assert collection.geometry_type == 'GeometryCollection'
     assert multipolygon.bounds == (0.0, 0.0, 4.0, 4.0)
-    assert multipolygon.with_crs(None).area == 5
-    assert multiline.with_crs(None).length == pytest.approx(math.sqrt(2) + 1)
+    assert (
+        multipolygon.with_space(
+            multipolygon.space.__replace__(crs=None, epoch=None)
+        ).area
+        == 5
+    )
+    assert multiline.with_space(
+        multiline.space.__replace__(crs=None, epoch=None)
+    ).length == pytest.approx(math.sqrt(2) + 1)
     assert multipolygon.area > 0
     assert multiline.length > 0
-    assert gm.contains(multipoint, gm.Point(2, 2, crs=4326))
-    assert gm.contains(multipolygon, gm.Point(3, 3, crs=4326))
-    assert gm.intersects(collection, gm.Point(3, 3, crs=4326))
+    assert gm.contains(multipoint, gm.Point(2, 2, space=gm.Space(crs=4326)))
+    assert gm.contains(multipolygon, gm.Point(3, 3, space=gm.Space(crs=4326)))
+    assert gm.intersects(collection, gm.Point(3, 3, space=gm.Space(crs=4326)))
     assert [part.geometry_type for part in collection.parts] == [
         'MultiPoint',
         'MultiLineString',
@@ -1573,9 +1672,7 @@ def test_multi_geometries_and_collections_roundtrip_through_public_io() -> None:
     for geometry in (multipoint, multiline, multipolygon, collection):
         assert gm.from_wkt(geometry.to_wkt()).to_wkt() == geometry.to_wkt()
         assert gm.from_wkb(geometry.to_wkb()).to_wkt() == geometry.to_wkt()
-        assert gm.from_wkb(geometry.to_wkb(include_srid=True)).crs == gm.CRS(
-            'EPSG:4326'
-        )
+        assert gm.from_wkb(geometry.to_wkb(srid='auto')).crs == gm.CRS('EPSG:4326')
         assert (
             gm.from_geojson(geometry.to_geojson(), crs=4326).to_wkt()
             == geometry.to_wkt()
@@ -1613,19 +1710,6 @@ def test_wkb_parser_is_strict_and_accepts_big_endian_input() -> None:
         'invalid WKB: nested WKB SRID 3857 conflicts with enclosing SRID 4326 '
         'at GEOMETRYCOLLECTION member 1'
     )
-    with pytest.raises(
-        ValueError, match='unsupported WKB geometry type CircularString'
-    ):
-        gm.from_wkb(struct.pack('<BI', 1, 8))
-    with pytest.raises(
-        ValueError, match='unsupported WKB geometry type TIN \\(16; raw 1016\\)'
-    ):
-        gm.from_wkb(struct.pack('<BI', 1, 1016))
-    with pytest.raises(
-        ValueError,
-        match='unsupported WKB geometry type Triangle \\(17; raw 2147483665\\)',
-    ):
-        gm.from_wkb(struct.pack('<BI', 1, 2147483665))
     with pytest.raises(gm.ParseError) as unknown_type:
         gm.from_wkb(struct.pack('<BI', 1, 99))
     assert str(unknown_type.value) == ('invalid WKB: unsupported WKB geometry type 99')
@@ -1658,47 +1742,32 @@ def test_wkt_parser_rejects_prefix_collisions_and_trailing_text() -> None:
     for value in ('POINTLESS (1 2)', 'POINT (1 2) trailing', 'POINT ZBAD (1 2 3)'):
         with pytest.raises(gm.ParseError, match='invalid WKT'):
             gm.from_wkt(value)
-    for value, name in (
-        ('CIRCULARSTRING (0 0, 1 1, 2 0)', 'CircularString'),
-        ('COMPOUNDCURVE ((0 0, 1 1))', 'CompoundCurve'),
-        ('CURVEPOLYGON ((0 0, 1 0, 0 1, 0 0))', 'CurvePolygon'),
-        ('CURVEDPOLYGON ((0 0, 1 0, 0 1, 0 0))', 'CurvePolygon'),
-        ('MULTICURVE ((0 0, 1 1))', 'MultiCurve'),
-        ('MULTISURFACE (((0 0, 1 0, 0 1, 0 0)))', 'MultiSurface'),
-        ('TRIANGLE ((0 0, 1 0, 0 1, 0 0))', 'Triangle'),
-        ('TIN (((0 0, 1 0, 0 1, 0 0)))', 'TIN'),
-        ('POLYHEDRALSURFACE (((0 0, 1 0, 0 1, 0 0)))', 'PolyhedralSurface'),
-    ):
-        with pytest.raises(ValueError, match=f'unsupported WKT geometry type {name}'):
-            gm.from_wkt(value)
 
 
-def test_serializer_precision_kwarg_rounds_output() -> None:
+def test_quantize_then_serialize_rounds_coordinates() -> None:
     assert (
-        gm.Point(1.234, 2.345, crs=4326).to_wkt(include_srid=True, precision=1)
+        gm.Point(1.234, 2.345, space=gm.Space(crs=4326)).quantize(1).to_wkt(srid='auto')
         == 'SRID=4326;POINT (1.2 2.3)'
     )
 
 
-def test_serializer_precision_kwarg_matches_quantize() -> None:
-    geom = gm.LineString([(1.23456, 2.34567), (7.65432, 8.76543)], crs=4326)
-    array = gm.GeometryArray([geom, gm.Point(3.14159, 2.71828, crs=4326)])  # ruff: ignore[math-constant] - Deliberately rounded input for quantization.
+def test_quantize_results_serialize_identically_for_scalar_and_array() -> None:
+    geom = gm.LineString(
+        [(1.23456, 2.34567), (7.65432, 8.76543)], space=gm.Space(crs=4326)
+    )
+    array = gm.GeometryArray([
+        geom,
+        gm.Point(3.14159, 2.71828, space=gm.Space(crs=4326)),  # ruff: ignore[math-constant] — decimal values exercise serialization rounding
+    ])
     for precision in (-2, -1, 0, 1, 2, 5, 22, 10**100):
-        assert geom.to_wkt(precision=precision) == geom.quantize(precision).to_wkt()
-        assert geom.to_wkb(precision=precision) == geom.quantize(precision).to_wkb()
-        assert array.to_wkt(precision=precision) == array.quantize(precision).to_wkt()
-        assert array.to_wkb(precision=precision) == array.quantize(precision).to_wkb()
-
-
-def test_serializer_precision_kwarg_rejects_overflow() -> None:
-    with pytest.raises(gm.GeometryError, match='finite coordinate range'):
-        gm.Point(1.7976931348623157e308, 0).to_wkt(precision=-308)
-    with pytest.raises(gm.GeometryError, match='finite coordinate range'):
-        gm.Point(1.7976931348623157e308, 0).to_wkb(precision=-308)
+        quantized = geom.quantize(precision)
+        quantized_array = array.quantize(precision)
+        assert quantized.to_wkt() == quantized_array.to_wkt()[0]
+        assert quantized.to_wkb() == quantized_array.to_wkb()[0]
 
 
 def test_serializer_methods_agree_across_scalar_and_array() -> None:
-    geom = gm.LineString([(0, 0, 1), (3, 4, 5)], crs=4326)
+    geom = gm.LineString([(0, 0, 1), (3, 4, 5)], space=gm.Space(crs=4326))
     array = gm.GeometryArray([geom])
     assert geom.to_wkt() == 'LINESTRING Z (0 0 1, 3 4 5)'
     assert array.to_wkt() == [geom.to_wkt()]
@@ -1725,7 +1794,7 @@ def test_polyline_codec_round_trips_google_vectors() -> None:
     assert line.geometry_type == 'LineString'
     assert line.to_polyline() == canonical
     assert line.to_polyline() == canonical
-    route = gm.LineString([(-120.2, 38.5), (-120.95, 40.7)], crs=4326)
+    route = gm.LineString([(-120.2, 38.5), (-120.95, 40.7)], space=gm.Space(crs=4326))
     assert gm.equals(
         gm.from_polyline(route.to_polyline(precision=6), precision=6), route
     )
@@ -1747,24 +1816,18 @@ def test_polyline_codec_round_trips_google_vectors() -> None:
     assert masked.epoch == 2020.0
     assert masked[0].epoch == 2020.0
     framed_route = gm.LineString(
-        [(-120.2, 38.5), (-120.95, 40.7)], crs=4326, epoch=2020.0
+        [(-120.2, 38.5), (-120.95, 40.7)], space=gm.Space(crs=4326, epoch=2020.0)
     )
-    with pytest.raises(gm.GeometryError, match='cannot encode coordinate epoch'):
-        framed_route.to_polyline()
-    restored_route = gm.from_polyline(
-        framed_route.to_polyline(drop_epoch=True), epoch=2020.0
-    )
+    restored_route = gm.from_polyline(framed_route.to_polyline(), epoch=2020.0)
     assert restored_route.crs == gm.CRS('OGC:CRS84')
     assert restored_route.epoch == 2020.0
     assert gm.equals(restored_route, framed_route)
-    bare_route = gm.from_polyline(framed_route.to_polyline(drop_epoch=True), crs=None)
+    bare_route = gm.from_polyline(framed_route.to_polyline(), crs=None)
     assert bare_route.crs is None
     with pytest.raises(gm.CRSError, match='WGS84'):
-        gm.from_polyline(framed_route.to_polyline(drop_epoch=True), crs=3857)
-    with pytest.raises(gm.GeometryError, match='cannot encode coordinate epoch'):
-        gm.GeometryArray([framed_route]).to_polyline()
-    assert gm.GeometryArray([framed_route]).to_polyline(drop_epoch=True) == [
-        framed_route.to_polyline(drop_epoch=True)
+        gm.from_polyline(framed_route.to_polyline(), crs=3857)
+    assert gm.GeometryArray([framed_route]).to_polyline() == [
+        framed_route.to_polyline()
     ]
     assert gm.from_wkt('LINESTRING EMPTY').to_polyline() == ''
     assert gm.from_polyline('').is_empty
@@ -1777,7 +1840,7 @@ def test_polyline_codec_round_trips_google_vectors() -> None:
         'LINESTRING (0 0, 1 1)'
     )
     with pytest.raises(gm.CRSError, match=r'requires WGS84|EPSG:4326'):
-        gm.LineString([(0, 0), (1, 1)], crs=3857).to_polyline()
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=3857)).to_polyline()
     assert gm.Point(0, 0).to_polyline() == '??'
     with pytest.raises(gm.GeometryTypeError, match='requires a LineString or Point'):
         gm.box(0, 0, 1, 1).to_polyline()
@@ -1801,6 +1864,6 @@ def test_polyline_codec_round_trips_google_vectors() -> None:
         with pytest.raises(gm.ParseError, match=r'overflows|domain'):
             gm.from_polyline(hostile, precision=0)
     with pytest.raises(gm.InvalidGeometryError, match='outside the longitude/latitude'):
-        gm.LineString([(181, 0), (0, 0)], crs=4326).to_polyline()
+        gm.LineString([(181, 0), (0, 0)], space=gm.Space(crs=4326)).to_polyline()
     with pytest.raises(gm.InvalidGeometryError, match='outside the longitude/latitude'):
-        gm.LineString([(0, 91), (1, 91)], crs=4326).to_polyline()
+        gm.LineString([(0, 91), (1, 91)], space=gm.Space(crs=4326)).to_polyline()

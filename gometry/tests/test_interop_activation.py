@@ -63,7 +63,7 @@ def test_arrow_c_feature_table_import_does_not_require_pyarrow() -> None:
         rank = np.array([3, 5], dtype=np.int16)
         table = Table.from_arrays(
             [
-                Array.from_arrow(gm.points([1, 2], [3, 4], crs=4326)),
+                Array.from_arrow(gm.points([1, 2], [3, 4], space=gm.Space(crs=4326))),
                 Array.from_numpy(np.array([0, 17], dtype=np.uint64)),
                 Array.from_numpy(rank),
                 Array.from_numpy(np.array([1, 2], dtype=np.int64)).cast(
@@ -83,7 +83,7 @@ def test_arrow_c_feature_table_import_does_not_require_pyarrow() -> None:
         assert 'America/New_York' in observed.type
         assert Array.from_arrow(observed).cast(DataType.int64()).to_pylist() == [1]
         assert features.geometries.to_wkt() == ['POINT (1 3)', 'POINT (2 4)']
-        """
+"""
     )
 
 
@@ -176,9 +176,9 @@ def test_pandas_and_polars_converters_are_inert_and_pyarrow_independent() -> Non
         import gometry as gm
 
         values = gm.GeometryArray([
-            gm.Point(0, 0, crs=4326),
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
             None,
-            gm.Point(1, 1, crs=4326),
+            gm.Point(1, 1, space=gm.Space(crs=4326)),
         ])
         pandas_series = values.to_pandas(name='geometry')
         pandas_back = gm.from_pandas(pandas_series)
@@ -195,7 +195,7 @@ def test_pandas_and_polars_converters_are_inert_and_pyarrow_independent() -> Non
         assert not hasattr(pl.Series, 'geo')
         assert not hasattr(pl.Expr, 'geo')
         assert pd.api.types.pandas_dtype('gometry.geometry') == pandas_series.dtype
-        """
+"""
     )
 
 
@@ -276,7 +276,7 @@ def test_optional_dependency_rewrite_is_narrow() -> None:
         pytest.param(
             'lonboard',
             'viz',
-            'gm.explore(gm.points([0.0], [1.0], crs=4326))',
+            'gm.explore(gm.points([0.0], [1.0], space=gm.Space(crs=4326)))',
             id='explore',
         ),
     ],

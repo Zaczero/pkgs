@@ -51,9 +51,15 @@ def test_pluscode_encodes_canonical_vectors() -> None:
         assert gm.pluscode_encode(lon, lat, length=length) == expected, expected
     assert gm.pluscode_encode(180.0, 0.0) == gm.pluscode_encode(-180.0, 0.0)
     # Point / array inputs are CRS-aware; bare pairs are lon, lat.
-    assert gm.pluscode_encode(gm.Point(8.628, 47.366, crs=4326)) == '8FVC9J8H+C6'
+    assert (
+        gm.pluscode_encode(gm.Point(8.628, 47.366, space=gm.Space(crs=4326)))
+        == '8FVC9J8H+C6'
+    )
     assert gm.pluscode_encode(
-        gm.GeometryArray([gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=4326)])
+        gm.GeometryArray([
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(1, 1, space=gm.Space(crs=4326)),
+        ])
     ) == ['6FG22222+22', '6FH32222+22']
     # Validation: even short lengths only, 2..=15; invalid lengths are
     # rejected instead of clamped.
@@ -94,13 +100,17 @@ def test_pluscode_rejects_out_of_range_bare_coordinates() -> None:
     with pytest.raises(gm.InvalidGeometryError):
         gm.pluscode_encode(0.0, float('inf'))
     with pytest.raises(gm.InvalidGeometryError):
-        gm.pluscode_encode(gm.Point(181.0, 91.0, crs=4326))
+        gm.pluscode_encode(gm.Point(181.0, 91.0, space=gm.Space(crs=4326)))
     match_point = r'invalid longitude/latitude \(0, 95\)'
     with pytest.raises(gm.InvalidGeometryError, match=match_point):
-        gm.pluscode_encode(gm.Point(0.0, 95.0, crs=4326))
+        gm.pluscode_encode(gm.Point(0.0, 95.0, space=gm.Space(crs=4326)))
     with pytest.raises(gm.InvalidGeometryError, match=match_point):
-        gm.pluscode_encode(gm.GeometryArray([gm.Point(0.0, 95.0, crs=4326)]))
-    projected = gm.Point(8.628, 47.366, crs=4326).to_crs(3857)
+        gm.pluscode_encode(
+            gm.GeometryArray([gm.Point(0.0, 95.0, space=gm.Space(crs=4326))])
+        )
+    projected = gm.Point(8.628, 47.366, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=3857, model='planar')
+    )
     assert gm.pluscode_encode(projected) == '8FVC9J8H+C6'
     # In-domain still encodes.
     assert isinstance(gm.pluscode_encode(-179.0, 20.0), str)
@@ -177,14 +187,22 @@ def test_pluscode_shortening_obeys_the_six_digit_limit() -> None:
 
 def test_pluscode_reference_accepts_crs_aware_points() -> None:
     code = '9C3W9QCJ+2VX'
-    point = gm.Point(-1.217765625, 51.3701125, crs=4326)
+    point = gm.Point(-1.217765625, 51.3701125, space=gm.Space(crs=4326))
     expected_full = '9C3W9QCJ+2VX'
     expected_short = 'CJ+2VX'
 
     assert gm.pluscode_shorten(code, point) == expected_short
-    assert gm.pluscode_shorten(code, point.to_crs(3857)) == expected_short
+    assert (
+        gm.pluscode_shorten(code, point.to_space(gm.Space(crs=3857, model='planar')))
+        == expected_short
+    )
     assert gm.pluscode_recover(expected_short, point) == expected_full
-    assert gm.pluscode_recover(expected_short, point.to_crs(3857)) == expected_full
+    assert (
+        gm.pluscode_recover(
+            expected_short, point.to_space(gm.Space(crs=3857, model='planar'))
+        )
+        == expected_full
+    )
 
     assert gm.pluscode_recover(
         ['CJ+2VX', '9QCJ+2VX'],
@@ -242,9 +260,9 @@ def test_osm_shortlink_round_trips() -> None:
     )
     assert len(gm.osm_shortlink_encode(0.0, 0.0, zoom=22)) == 10
     # Point inputs and gates.
-    assert gm.osm_shortlink_encode(gm.Point(13.365, 52.5077, crs=4326)) == (
-        gm.osm_shortlink_encode(13.365, 52.5077)
-    )
+    assert gm.osm_shortlink_encode(
+        gm.Point(13.365, 52.5077, space=gm.Space(crs=4326))
+    ) == (gm.osm_shortlink_encode(13.365, 52.5077))
     codes = [
         gm.osm_shortlink_encode(13.365, 52.5077, zoom=17),
         gm.osm_shortlink_encode(-73.99, 40.73, zoom=8),
@@ -287,7 +305,9 @@ def test_osm_shortlink_normalizes_admitted_pole_neighborhoods() -> None:
             hemisphere * 89.999_999,
             hemisphere * 89.99,
         ):
-            code = gm.osm_shortlink_encode(gm.Point(10.0, latitude, crs=4326))
+            code = gm.osm_shortlink_encode(
+                gm.Point(10.0, latitude, space=gm.Space(crs=4326))
+            )
             assert math.copysign(1.0, gm.osm_shortlink_location(code)[1]) == hemisphere
     north = gm.osm_shortlink_encode(0.0, 90.0)
     south = gm.osm_shortlink_encode(0.0, -90.0)
@@ -298,9 +318,12 @@ def test_osm_shortlink_normalizes_admitted_pole_neighborhoods() -> None:
         north,
         north,
     ]
-    pole = gm.Point(0.0, 90.0, crs=4326)
+    pole = gm.Point(0.0, 90.0, space=gm.Space(crs=4326))
     assert gm.osm_shortlink_encode(pole) == north
-    assert gm.osm_shortlink_encode(pole.to_crs(3995)) == north
+    assert (
+        gm.osm_shortlink_encode(pole.to_space(gm.Space(crs=3995, model='planar')))
+        == north
+    )
 
 
 def test_geocode_encoders_broadcast_coordinate_lanes_and_propagate_missing() -> None:
@@ -314,7 +337,7 @@ def test_geocode_encoders_broadcast_coordinate_lanes_and_propagate_missing() -> 
         for lon, lat in zip(lons, lats, strict=True)
     ]
 
-    points = gm.GeometryArray([gm.Point(8.628, 47.366, crs=4326), None])
+    points = gm.GeometryArray([gm.Point(8.628, 47.366, space=gm.Space(crs=4326)), None])
     assert gm.pluscode_encode(points) == ['8FVC9J8H+C6', None]
     assert gm.osm_shortlink_encode(points) == [
         gm.osm_shortlink_encode(points[0]),
@@ -322,7 +345,9 @@ def test_geocode_encoders_broadcast_coordinate_lanes_and_propagate_missing() -> 
     ]
 
     projected = gm.GeometryArray([
-        gm.Point(8.628, 47.366, crs=4326).to_crs(3857),
+        gm.Point(8.628, 47.366, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        ),
         None,
     ])
     assert gm.pluscode_encode(projected) == ['8FVC9J8H+C6', None]
@@ -331,13 +356,13 @@ def test_geocode_encoders_broadcast_coordinate_lanes_and_propagate_missing() -> 
     assert all(isinstance(polygon, gm.Polygon) for polygon in polygons)
 
     with pytest.raises(gm.GeometryTypeError, match='Point'):
-        gm.pluscode_encode(gm.box(0, 0, 1, 1, crs=4326))
+        gm.pluscode_encode(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)))
     with pytest.raises(gm.GeometryTypeError, match='Point'):
-        gm.osm_shortlink_encode(gm.box(0, 0, 1, 1, crs=4326))
+        gm.osm_shortlink_encode(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)))
 
 
 def test_geocode_decoders_preserve_nullable_code_rows() -> None:
-    point = gm.Point(2.0, 48.0, crs=4326)
+    point = gm.Point(2.0, 48.0, space=gm.Space(crs=4326))
     full_code = gm.pluscode_encode(point)
     polygons = gm.pluscode_polygon([full_code, None])
     assert polygons.to_wkt() == [gm.pluscode_polygon(full_code).to_wkt(), None]
@@ -372,9 +397,9 @@ def test_projected_nullable_geocode_failure_keeps_gathered_logical_row(
 ) -> None:
     source = gm.GeometryArray([
         None,
-        gm.Point(500_000.0, 0.0, crs=32660),
+        gm.Point(500000.0, 0.0, space=gm.Space(crs=32660)),
         None,
-        gm.Point(1e300, 1e300, crs=32660),
+        gm.Point(1e300, 1e300, space=gm.Space(crs=32660)),
     ])
     selected = source[[1, 0, 3, 2]]
 
@@ -396,9 +421,9 @@ def test_projected_gathered_geocode_failure_keeps_logical_row(
     encoder: Callable[..., object],
 ) -> None:
     source = gm.GeometryArray([
-        gm.Point(1e300, 1e300, crs=32660),
-        gm.Point(500_000.0, 0.0, crs=32660),
-        gm.Point(500_000.0, 0.0, crs=32660),
+        gm.Point(1e300, 1e300, space=gm.Space(crs=32660)),
+        gm.Point(500000.0, 0.0, space=gm.Space(crs=32660)),
+        gm.Point(500000.0, 0.0, space=gm.Space(crs=32660)),
     ])
     selected = source[[1, 2, 0]]
 

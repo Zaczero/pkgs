@@ -1,8 +1,15 @@
+//! Literal-to-output bindings and structural readback for published geometry.
+//!
+//! A Full polygon has a polygon row but no ring rows or coordinate images.
+//! These maps describe stored records; selected-support decisions belong to
+//! the producing topology.
+
 use super::{ResourceError, Result, Work};
-use crate::geometry::output::CertifiedShapeOrder;
 use crate::geometry::segments::ordering::try_sort_by_with_work;
 use crate::geometry::storage::ShapeRow;
-use crate::geometry::{CoordinateAxes, GeometryErrorKind, Point, Shape};
+use crate::geometry::storage::areal::PolygonRegionRow;
+use crate::geometry::types::{PolygonRegion, SurfaceSide};
+use crate::geometry::{CoordinateAxes, GeometryErrorKind, GeometryKind, Shape};
 
 mod flat;
 mod structures;
@@ -17,6 +24,7 @@ pub(in crate::geometry) struct LiteralPoint<I> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(in crate::geometry) struct LiteralSequence<I> {
     pub(in crate::geometry) output: u32,
     pub(in crate::geometry) axes: CoordinateAxes,
@@ -24,13 +32,40 @@ pub(in crate::geometry) struct LiteralSequence<I> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(in crate::geometry) struct LiteralPolygon<I> {
     pub(in crate::geometry) output: u32,
     pub(in crate::geometry) axes: CoordinateAxes,
-    pub(in crate::geometry) shell: LiteralSequence<I>,
+    /// Absent only for coordinate-free Full; its hole rows are also empty.
+    pub(in crate::geometry) shell: Option<LiteralSequence<I>>,
     pub(in crate::geometry) holes: Vec<LiteralSequence<I>>,
 }
 
+#[cfg(test)]
+impl<I> LiteralPolygon<I> {
+    fn validate_ring_rows(&self) -> Result<()> {
+        if self.shell.is_none() && (self.axes != CoordinateAxes::XY || !self.holes.is_empty()) {
+            return Err(GeometryErrorKind::Invalid(
+                "coordinate-free polygon literal maps require XY axes and no ring rows".into(),
+            )
+            .into());
+        }
+        if self
+            .shell
+            .as_ref()
+            .is_some_and(|shell| shell.output != self.output)
+            || self.holes.iter().any(|hole| hole.output != self.output)
+        {
+            return Err(GeometryErrorKind::Invalid(
+                "polygon ring rows lost their logical output identity".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(in crate::geometry) struct ShapeLiteralLayout<I> {
     pub(in crate::geometry) structure: Option<ShapeStructure>,
     pub(in crate::geometry) points: Vec<LiteralPoint<I>>,
@@ -49,27 +84,108 @@ pub(in crate::geometry) struct ShapeStructure {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ShapeMembers {
     Primitive,
-    Multipart { count: usize, empty: Vec<usize> },
+    #[cfg(test)]
+    Multipart {
+        count: usize,
+        empty: Vec<usize>,
+    },
+    SurfacePolygon(SurfaceStructure),
+    #[cfg(test)]
+    SurfacePolygons {
+        count: usize,
+        empty: Vec<usize>,
+        polygons: Vec<Option<SurfaceStructure>>,
+    },
+    #[cfg(test)]
     Collection(Vec<ShapeStructure>),
 }
 
+/// Finite selected-region metadata that coordinate image records cannot express.
+///
+/// Full is already distinguished by nonempty headers and zero-ring literal maps.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SurfaceStructure(std::borrow::Cow<'static, [SurfaceSide]>);
+
+impl SurfaceStructure {
+    /// Retain a single selected side without allocating a side column.
+    const fn single(side: SurfaceSide) -> Self {
+        Self(std::borrow::Cow::Borrowed(match side {
+            SurfaceSide::Left => &[SurfaceSide::Left],
+            SurfaceSide::Right => &[SurfaceSide::Right],
+        }))
+    }
+
+    const fn required(polygon: &crate::geometry::Polygon) -> bool {
+        matches!(polygon.region, PolygonRegion::Surface { .. })
+    }
+
+    fn capture(polygon: &crate::geometry::Polygon) -> Option<Self> {
+        match &polygon.region {
+            PolygonRegion::Planar { .. } | PolygonRegion::Full => None,
+            PolygonRegion::Surface { shell, holes } if holes.is_empty() => {
+                Some(Self::single(shell.interior))
+            },
+            PolygonRegion::Surface { shell, holes } => Some(Self(
+                std::iter::once(shell.interior)
+                    .chain(holes.iter().map(|hole| hole.interior))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )),
+        }
+    }
+
+    fn matches_polygon(&self, polygon: &crate::geometry::Polygon) -> bool {
+        match &polygon.region {
+            PolygonRegion::Surface { shell, holes } => self
+                .0
+                .iter()
+                .copied()
+                .eq(std::iter::once(shell.interior).chain(holes.iter().map(|hole| hole.interior))),
+            PolygonRegion::Planar { .. } | PolygonRegion::Full => false,
+        }
+    }
+
+    fn matches_packed(&self, region: Option<PolygonRegionRow<'_>>) -> bool {
+        match region {
+            Some(PolygonRegionRow::Surface(actual)) => self.0.iter().eq(actual.iter()),
+            None
+            | Some(PolygonRegionRow::Empty | PolygonRegionRow::Planar | PolygonRegionRow::Full) => {
+                false
+            },
+        }
+    }
+}
+
+fn primitive_region_matches(row: ShapeRow<'_>) -> bool {
+    match row {
+        ShapeRow::Handle(handle) => primitive_region_matches(ShapeRow::Shape(handle.shape())),
+        ShapeRow::Shape(Shape::Polygon(polygon)) => !SurfaceStructure::required(polygon),
+        ShapeRow::Packed(packed) => {
+            !matches!(packed.polygon_region(), Some(PolygonRegionRow::Surface(_)))
+        },
+        ShapeRow::Point(_) | ShapeRow::Shape(_) => true,
+    }
+}
+
+#[cfg(test)]
 impl ShapeMembers {
-    fn multipart(
+    fn member_positions(
         members: impl ExactSizeIterator<Item = crate::geometry::MultiMember<usize>>,
-    ) -> Self {
-        Self::Multipart {
-            count: members.len(),
-            empty: members
+    ) -> (usize, Vec<usize>) {
+        (
+            members.len(),
+            members
                 .enumerate()
                 .filter_map(|(index, member)| {
                     matches!(member, crate::geometry::MultiMember::Empty).then_some(index)
                 })
                 .collect(),
-        }
+        )
     }
 }
 
 impl ShapeStructure {
+    #[cfg(test)]
     pub(in crate::geometry) fn capture(shape: &Shape) -> Self {
         let row = ShapeRow::Shape(shape);
         let mut header = Self::primitive(row.kind(), row.axes(), row.is_empty());
@@ -79,15 +195,32 @@ impl ShapeStructure {
                     ShapeMembers::Collection(parts.iter().map(Self::capture).collect());
             },
             Shape::MultiPoint(parts) => {
-                header.members = ShapeMembers::multipart(parts.members());
+                let (count, empty) = ShapeMembers::member_positions(parts.members());
+                header.members = ShapeMembers::Multipart { count, empty };
             },
             Shape::MultiLineString(parts) => {
-                header.members = ShapeMembers::multipart(parts.members());
+                let (count, empty) = ShapeMembers::member_positions(parts.members());
+                header.members = ShapeMembers::Multipart { count, empty };
             },
             Shape::MultiPolygon(parts) => {
-                header.members = ShapeMembers::multipart(parts.members());
+                let (count, empty) = ShapeMembers::member_positions(parts.members());
+                header.members = if parts.iter().any(SurfaceStructure::required) {
+                    ShapeMembers::SurfacePolygons {
+                        count,
+                        empty,
+                        polygons: parts.iter().map(SurfaceStructure::capture).collect(),
+                    }
+                } else {
+                    ShapeMembers::Multipart { count, empty }
+                };
             },
-            Shape::Point(_) | Shape::LineString(_) | Shape::Polygon(_) | Shape::Empty(..) => {},
+            Shape::Polygon(polygon) => {
+                if let Some(surface) = SurfaceStructure::capture(polygon) {
+                    header.members = ShapeMembers::SurfacePolygon(surface);
+                }
+            },
+            Shape::Point(_) | Shape::LineString(_) | Shape::Empty(..) => {},
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         }
         header
     }
@@ -105,47 +238,17 @@ impl ShapeStructure {
         }
     }
 
-    fn matches(&self, row: ShapeRow<'_>) -> bool {
-        if !matches_shape_header(self.kind, self.axes, self.empty, row) {
-            return false;
+    /// Capture a single-ring polygon's producer-selected region without rebuilding it.
+    pub(in crate::geometry) fn polygon_ring(
+        axes: CoordinateAxes,
+        empty: bool,
+        side: Option<SurfaceSide>,
+    ) -> Self {
+        let mut structure = Self::primitive(GeometryKind::Polygon, axes, empty);
+        if let Some(side) = side {
+            structure.members = ShapeMembers::SurfacePolygon(SurfaceStructure::single(side));
         }
-        let shape = match row {
-            ShapeRow::Handle(handle) => handle.shape(),
-            ShapeRow::Shape(shape) => shape,
-            ShapeRow::Point(_) | ShapeRow::Packed(_) => {
-                return matches!(self.members, ShapeMembers::Primitive);
-            },
-        };
-        match shape {
-            Shape::GeometryCollection(parts) => match &self.members {
-                ShapeMembers::Collection(expected) => {
-                    expected.len() == parts.len()
-                        && expected
-                            .iter()
-                            .zip(parts.iter())
-                            .all(|(expected, actual)| expected.matches(ShapeRow::Shape(actual)))
-                },
-                ShapeMembers::Primitive | ShapeMembers::Multipart { .. } => false,
-            },
-            Shape::MultiPoint(parts) => self.matches_members(parts.members()),
-            Shape::MultiLineString(parts) => self.matches_members(parts.members()),
-            Shape::MultiPolygon(parts) => self.matches_members(parts.members()),
-            Shape::Point(_) | Shape::LineString(_) | Shape::Polygon(_) | Shape::Empty(..) => {
-                matches!(self.members, ShapeMembers::Primitive)
-            },
-        }
-    }
-
-    fn matches_members(
-        &self,
-        members: impl ExactSizeIterator<Item = crate::geometry::MultiMember<usize>>,
-    ) -> bool {
-        match &self.members {
-            ShapeMembers::Multipart { count, empty } => {
-                matches_multipart_members(*count, empty.iter().copied(), members)
-            },
-            ShapeMembers::Primitive | ShapeMembers::Collection(_) => false,
-        }
+        structure
     }
 }
 
@@ -178,35 +281,7 @@ pub(in crate::geometry) struct LiteralAddress {
     pub(in crate::geometry) output: u32,
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::geometry) struct LiteralRowAddress {
-    pub(super) operation: u32,
-    pub(super) logical_row: usize,
-    pub(super) group_row: Option<usize>,
-    pub(super) value_row: Option<usize>,
-}
-
-impl LiteralRowAddress {
-    pub(in crate::geometry) const fn scalar() -> Self {
-        Self {
-            operation: 0,
-            logical_row: 0,
-            group_row: None,
-            value_row: None,
-        }
-    }
-
-    const fn output(self, output: u32) -> LiteralAddress {
-        LiteralAddress {
-            operation: self.operation,
-            logical_row: self.logical_row,
-            group_row: self.group_row,
-            value_row: self.value_row,
-            output,
-        }
-    }
-}
-
+#[cfg(test)]
 pub(in crate::geometry) struct LiteralRowLayout<I> {
     pub(in crate::geometry) operation: u32,
     pub(in crate::geometry) logical_row: usize,
@@ -215,66 +290,15 @@ pub(in crate::geometry) struct LiteralRowLayout<I> {
     pub(in crate::geometry) layout: ShapeLiteralLayout<I>,
 }
 
+#[cfg(test)]
 impl<I> ShapeLiteralLayout<I> {
     pub(in crate::geometry) fn with_structure(mut self, shape: &Shape) -> Self {
         self.structure = Some(ShapeStructure::capture(shape));
         self
     }
-
-    fn validate_structure(&self, row: ShapeRow<'_>) -> Result<()> {
-        if !self
-            .structure
-            .as_ref()
-            .is_some_and(|expected| expected.matches(row))
-        {
-            return Err(GeometryErrorKind::Invalid(
-                "final geometry kind, axes, empty state, or member structure changed".into(),
-            )
-            .into());
-        }
-        Ok(())
-    }
-    pub(in crate::geometry) fn in_output_order(
-        self,
-        order: &CertifiedShapeOrder,
-        work: &mut impl Work,
-    ) -> Result<Self> {
-        Ok(Self {
-            structure: self.structure,
-            points: reorder_rows(self.points, &order.points, work)?,
-            lines: reorder_rows(self.lines, &order.lines, work)?,
-            polygons: reorder_rows(self.polygons, &order.polygons, work)?,
-        })
-    }
 }
 
-pub(in crate::geometry) fn reorder_rows<T>(
-    rows: Vec<T>,
-    order: &[usize],
-    work: &mut impl Work,
-) -> Result<Vec<T>> {
-    if rows.len() != order.len() {
-        return Err(
-            GeometryErrorKind::Invalid("literal output order omits a physical row".into()).into(),
-        );
-    }
-    work.charge_into_error(u64::try_from(rows.len()).map_err(|_| ResourceError::SizeOverflow)?)?;
-    let mut rows = rows.into_iter().map(Some).collect::<Vec<_>>();
-    work.charge_into_error(u64::try_from(order.len()).map_err(|_| ResourceError::SizeOverflow)?)?;
-    let mut output = Vec::with_capacity(order.len());
-    for &index in order {
-        work.charge_into_error(1)?;
-        let row = rows.get_mut(index).ok_or_else(|| {
-            GeometryErrorKind::Invalid("literal output order references an unknown row".into())
-        })?;
-        output.push(row.take().ok_or_else(|| {
-            GeometryErrorKind::Invalid("literal output order repeats a row".into())
-        })?);
-    }
-    Ok(output)
-}
-
-fn validate_dense_output_ids(
+pub(super) fn validate_dense_output_ids(
     values: impl ExactSizeIterator<Item = u32>,
     count: usize,
     work: &mut impl Work,
@@ -320,281 +344,6 @@ fn validate_unordered_output_ids(ids: &mut [u32], work: &mut impl Work) -> Resul
     {
         return Err(GeometryErrorKind::Invalid(
             "literal logical output IDs are missing or repeated".into(),
-        )
-        .into());
-    }
-    Ok(())
-}
-
-pub(super) fn validate_shape_layout<I>(
-    layout: &ShapeLiteralLayout<I>,
-    work: &mut impl Work,
-) -> Result<()> {
-    validate_dense_output_ids(
-        layout.points.iter().map(|row| row.output),
-        layout.points.len(),
-        work,
-    )?;
-    validate_dense_output_ids(
-        layout.lines.iter().map(|row| row.output),
-        layout.lines.len(),
-        work,
-    )?;
-    validate_dense_output_ids(
-        layout.polygons.iter().map(|row| row.output),
-        layout.polygons.len(),
-        work,
-    )?;
-    for polygon in &layout.polygons {
-        work.charge_into_error(1)?;
-        if polygon.shell.output != polygon.output
-            || polygon
-                .holes
-                .iter()
-                .any(|hole| hole.output != polygon.output)
-        {
-            return Err(GeometryErrorKind::Invalid(
-                "polygon ring rows lost their logical output identity".into(),
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
-pub(in crate::geometry) fn visit_shape_literals<I: Copy, W: Work>(
-    shape: &Shape,
-    layout: &ShapeLiteralLayout<I>,
-    row_address: LiteralRowAddress,
-    work: &mut W,
-    visit: &mut impl FnMut(
-        LiteralAddress,
-        I,
-        Point,
-        CoordinateAxes,
-        CoordinateAxes,
-        &mut W,
-    ) -> Result<()>,
-) -> Result<()> {
-    fn visit_sequence<I: Copy, W: Work>(
-        sequence: &crate::geometry::CoordSeq,
-        locations: &LiteralSequence<I>,
-        row_address: LiteralRowAddress,
-        work: &mut W,
-        visit: &mut impl FnMut(
-            LiteralAddress,
-            I,
-            Point,
-            CoordinateAxes,
-            CoordinateAxes,
-            &mut W,
-        ) -> Result<()>,
-    ) -> Result<()> {
-        if sequence.len() != locations.images.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "sealed coordinate sequence differs from its physical literal map".into(),
-            )
-            .into());
-        }
-        let axes = sequence.axes();
-        if axes != locations.axes {
-            return Err(GeometryErrorKind::Invalid(
-                "sealed sequence axes differ from its logical output policy".into(),
-            )
-            .into());
-        }
-        for (&image, point) in locations.images.iter().zip(sequence.points()) {
-            work.charge_into_error(1)?;
-            visit(
-                row_address.output(locations.output),
-                image,
-                point,
-                locations.axes,
-                axes,
-                work,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn visit_polygon<I: Copy, W: Work>(
-        polygon: &crate::geometry::Polygon,
-        locations: &LiteralPolygon<I>,
-        row_address: LiteralRowAddress,
-        work: &mut W,
-        visit: &mut impl FnMut(
-            LiteralAddress,
-            I,
-            Point,
-            CoordinateAxes,
-            CoordinateAxes,
-            &mut W,
-        ) -> Result<()>,
-    ) -> Result<()> {
-        visit_sequence(
-            polygon.shell.coords(),
-            &locations.shell,
-            row_address,
-            work,
-            visit,
-        )?;
-        if polygon.holes.len() != locations.holes.len()
-            || locations.shell.axes != locations.axes
-            || locations
-                .holes
-                .iter()
-                .any(|hole| hole.axes != locations.axes)
-        {
-            return Err(GeometryErrorKind::Invalid(
-                "sealed polygon holes differ from their physical literal map".into(),
-            )
-            .into());
-        }
-        for (ring, locations) in polygon.holes.iter().zip(&locations.holes) {
-            visit_sequence(ring.coords(), locations, row_address, work, visit)?;
-        }
-        Ok(())
-    }
-
-    fn visit_shape<I: Copy, W: Work>(
-        shape: &Shape,
-        layout: &ShapeLiteralLayout<I>,
-        row_address: LiteralRowAddress,
-        point_row: &mut usize,
-        line_row: &mut usize,
-        polygon_row: &mut usize,
-        work: &mut W,
-        visit: &mut impl FnMut(
-            LiteralAddress,
-            I,
-            Point,
-            CoordinateAxes,
-            CoordinateAxes,
-            &mut W,
-        ) -> Result<()>,
-    ) -> Result<()> {
-        match shape {
-            Shape::Point(point) => {
-                let location = layout.points.get(*point_row).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("sealed point has no physical literal row".into())
-                })?;
-                *point_row = point_row
-                    .checked_add(1)
-                    .ok_or(ResourceError::SizeOverflow)?;
-                work.charge_into_error(1)?;
-                visit(
-                    row_address.output(location.output),
-                    location.image,
-                    *point,
-                    location.axes,
-                    CoordinateAxes::from_point(*point),
-                    work,
-                )
-            },
-            Shape::MultiPoint(points) => {
-                let end = point_row
-                    .checked_add(points.len())
-                    .ok_or(ResourceError::SizeOverflow)?;
-                let locations = layout.points.get(*point_row..end).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "sealed multipoint has incomplete physical literal rows".into(),
-                    )
-                })?;
-                *point_row = end;
-                for (location, point) in locations.iter().zip(points.points()) {
-                    work.charge_into_error(1)?;
-                    visit(
-                        row_address.output(location.output),
-                        location.image,
-                        point,
-                        location.axes,
-                        points.axes(),
-                        work,
-                    )?;
-                }
-                Ok(())
-            },
-            Shape::LineString(line) => {
-                let locations = layout.lines.get(*line_row).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("sealed line has no physical literal row".into())
-                })?;
-                *line_row = line_row.checked_add(1).ok_or(ResourceError::SizeOverflow)?;
-                visit_sequence(line.as_coords(), locations, row_address, work, visit)
-            },
-            Shape::MultiLineString(lines) => {
-                for line in lines.as_slice() {
-                    let locations = layout.lines.get(*line_row).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "sealed multiline has incomplete physical literal rows".into(),
-                        )
-                    })?;
-                    *line_row = line_row.checked_add(1).ok_or(ResourceError::SizeOverflow)?;
-                    visit_sequence(line.as_coords(), locations, row_address, work, visit)?;
-                }
-                Ok(())
-            },
-            Shape::Polygon(polygon) => {
-                let locations = layout.polygons.get(*polygon_row).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("sealed polygon has no physical literal row".into())
-                })?;
-                *polygon_row = polygon_row
-                    .checked_add(1)
-                    .ok_or(ResourceError::SizeOverflow)?;
-                visit_polygon(polygon, locations, row_address, work, visit)
-            },
-            Shape::MultiPolygon(polygons) => {
-                for polygon in polygons.as_slice() {
-                    let locations = layout.polygons.get(*polygon_row).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "sealed multipolygon has incomplete physical literal rows".into(),
-                        )
-                    })?;
-                    *polygon_row = polygon_row
-                        .checked_add(1)
-                        .ok_or(ResourceError::SizeOverflow)?;
-                    visit_polygon(polygon, locations, row_address, work, visit)?;
-                }
-                Ok(())
-            },
-            Shape::GeometryCollection(collection) => {
-                for part in collection {
-                    visit_shape(
-                        part,
-                        layout,
-                        row_address,
-                        point_row,
-                        line_row,
-                        polygon_row,
-                        work,
-                        visit,
-                    )?;
-                }
-                Ok(())
-            },
-            Shape::Empty(..) => Ok(()),
-        }
-    }
-
-    layout.validate_structure(ShapeRow::Shape(shape))?;
-    let mut point_row = 0_usize;
-    let mut line_row = 0_usize;
-    let mut polygon_row = 0_usize;
-    visit_shape(
-        shape,
-        layout,
-        row_address,
-        &mut point_row,
-        &mut line_row,
-        &mut polygon_row,
-        work,
-        visit,
-    )?;
-    if point_row != layout.points.len()
-        || line_row != layout.lines.len()
-        || polygon_row != layout.polygons.len()
-    {
-        return Err(GeometryErrorKind::Invalid(
-            "sealed output left physical literal rows unused".into(),
         )
         .into());
     }

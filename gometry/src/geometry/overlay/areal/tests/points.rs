@@ -64,7 +64,9 @@ fn scalar_point_intersection_reconciles_ordinates_in_both_orders() {
     );
     for (left, right) in [(&conflicting, &z_line), (&z_line, &conflicting)] {
         let result = point_intersection(left, right, Strictness::Lenient);
-        assert_eq!(result.coordinate_axes(), "XYM", "{result:?}");
+        assert_eq!(result.coordinate_axes(), "XYZM", "{result:?}");
+        let point = result.points_vec().unwrap()[0];
+        assert_eq!((point.z(), point.m()), (Some(55.0), Some(9.0)));
     }
 
     let z_polygon = z_square(0.0, 0.0, 4.0, 4.0, 10.0);
@@ -129,23 +131,37 @@ fn copied_point_intersection_requires_exact_segment_incidence() {
         ]
         .into(),
     );
-    let mixed_lenient = overlay_all(
-        &[&mixed, &z_polygon],
-        crate::geometry::TopologyDomain::Cartesian,
-        OverlayOp::Intersection,
-        Strictness::Lenient,
-    )
-    .unwrap();
-    assert_eq!(mixed_lenient.coordinate_axes(), "XY", "{mixed_lenient:?}");
-    assert_eq!(
-        mixed_lenient
-            .points_vec()
-            .unwrap()
-            .into_iter()
-            .map(|point| (point.x, point.y, point.z()))
-            .collect::<Vec<_>>(),
-        vec![(1e-10, 2.0, None), (2.0, 0.0, None)]
-    );
+    for (left, right) in [(&mixed, &z_polygon), (&z_polygon, &mixed)] {
+        for route in 0..3 {
+            let mixed_lenient = match route {
+                0 => OverlayOp::Intersection.apply(left, right, Strictness::Lenient),
+                1 => overlay_all(
+                    &[left, right],
+                    crate::geometry::TopologyDomain::Cartesian,
+                    OverlayOp::Intersection,
+                    Strictness::Lenient,
+                ),
+                _ => super::super::nary::overlay_all_without_bounds_certificates(
+                    &[left, right],
+                    crate::geometry::TopologyDomain::Cartesian,
+                    OverlayOp::Intersection,
+                    Strictness::Lenient,
+                ),
+            }
+            .unwrap();
+            assert_eq!(mixed_lenient.coordinate_axes(), "XYZ", "{mixed_lenient:?}");
+            let Shape::GeometryCollection(parts) = mixed_lenient else {
+                panic!("independent point axes require a collection");
+            };
+            assert_eq!(parts.len(), 2);
+            assert!(parts.iter().any(|part| matches!(
+                part, Shape::Point(p) if (p.x, p.y, p.z(), p.m()) == (1e-10, 2.0, None, None)
+            )));
+            assert!(parts.iter().any(|part| matches!(
+                part, Shape::Point(p) if (p.x, p.y, p.z(), p.m()) == (2.0, 0.0, Some(12.0), None)
+            )));
+        }
+    }
     let mixed_strict = overlay_all(
         &[&mixed, &z_polygon],
         crate::geometry::TopologyDomain::Cartesian,
@@ -233,7 +249,8 @@ fn multipart_point_intersection_reconciles_ordinates() {
     );
     let xy_line = line(&[(0.0, 0.0), (2.0, 0.0)]);
     let lenient = point_intersection(&z_points, &xy_line, Strictness::Lenient);
-    assert_eq!(lenient.coordinate_axes(), "XY");
+    assert_eq!(lenient.coordinate_axes(), "XYZ");
+    assert_eq!(lenient.points_vec().unwrap()[0].z(), Some(10.5));
 
     let points = Shape::MultiPoint(vec![Point::new(2.0, 0.0).unwrap()].into());
     let z_polygon = z_square(0.0, 0.0, 4.0, 4.0, 10.0);
@@ -264,20 +281,9 @@ fn multipart_point_intersection_reconciles_ordinates() {
         .unwrap(),
     );
     let repeated_point = Shape::MultiPoint(vec![Point::new(0.0, 0.0).unwrap()].into());
-    let repeated_error = overlay_all(
-        &[&repeated_point, &repeated_line],
-        crate::geometry::TopologyDomain::Cartesian,
-        OverlayOp::Intersection,
-        Strictness::Strict,
-    )
-    .unwrap_err();
-    assert!(repeated_error.to_string().contains("cannot represent Z/M"));
-    let repeated_result = overlay_all(
-        &[&repeated_point, &repeated_line],
-        crate::geometry::TopologyDomain::Cartesian,
-        OverlayOp::Intersection,
-        Strictness::Lenient,
-    )
-    .unwrap();
-    assert_eq!(repeated_result.coordinate_axes(), "XY");
+    for strictness in [Strictness::Strict, Strictness::Lenient] {
+        let repeated_result = point_intersection(&repeated_point, &repeated_line, strictness);
+        assert_eq!(repeated_result.coordinate_axes(), "XYZ");
+        assert_eq!(repeated_result.points_vec().unwrap()[0].z(), Some(50.0));
+    }
 }

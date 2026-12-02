@@ -4,6 +4,7 @@ import copy
 import itertools
 import math
 import pickle
+from typing import Literal
 
 import gometry as gm
 import numpy as np
@@ -53,7 +54,7 @@ def test_located_decode_uses_explicit_custom_or_xyz_frame() -> None:
     source = gm.MVTLayer(gm.Features([gm.Point(2048, 2048)], ids=[0]))
     tile = gm.to_mvt({'center': source})
     local = gm.from_mvt(tile, layer='center')
-    frame = gm.TileBounds((0, 0, 10, 10), crs=None)
+    frame = gm.TileBounds((0, 0, 10, 10))
     custom = local.to_features(frame=frame)
     assert custom.geometries.to_wkt() == ['POINT (5 5)']
     assert custom.geometries.crs is None
@@ -63,11 +64,16 @@ def test_located_decode_uses_explicit_custom_or_xyz_frame() -> None:
     assert isinstance(located, gm.Features)
     assert located.geometries[0].x == 0 and located.geometries[0].y == 0
     assert located.geometries.crs == gm.CRS(3857)
-    geographic = gm.from_mvt(tile, layer='center', tile=world, crs=4326)
+    geographic = gm.from_mvt(
+        tile,
+        layer='center',
+        tile=world,
+        target_space=gm.Space(crs=4326, model='planar'),
+    )
     assert geographic.geometries.crs == gm.CRS(4326)
     assert geographic.geometries[0].x == 0 and geographic.geometries[0].y == 0
     with pytest.raises(gm.CRSError):
-        local.to_features(frame=frame, crs=4326)
+        local.to_features(frame=frame, target_space=gm.Space(crs=4326, model='planar'))
 
 
 def test_one_shot_encoding_matches_explicit_preparation() -> None:
@@ -76,7 +82,7 @@ def test_one_shot_encoding_matches_explicit_preparation() -> None:
         properties=[{'name': 'point'}, {'name': 'line'}],
         ids=[0, 3],
     )
-    frame = gm.TileBounds((0, 0, 8, 8), crs=None)
+    frame = gm.TileBounds((0, 0, 8, 8))
     prepared = gm.mvt_prepare(features, frame=frame, extent=8, buffer=1)
     direct = gm.to_mvt(features, layer='items', frame=frame, extent=8, buffer=1)
     explicit = gm.to_mvt({'items': prepared})
@@ -110,24 +116,92 @@ def test_local_layer_is_immutable_and_replaceable() -> None:
 
 
 def test_tile_frame_validates_and_preserves_its_coordinate_frame() -> None:
-    frame = gm.TileBounds((1, 2, 5, 8), crs=4326, epoch=2020.5)
+    space = gm.Space(crs=4326, epoch=2020.5, model='planar')
+    frame = gm.TileBounds((1, 2, 5, 8), space=space)
     assert frame.bounds == (1, 2, 5, 8)
-    assert frame.crs == gm.CRS(4326)
-    assert frame.epoch == 2020.5
-    assert frame.__replace__(bounds=(0, 0, 1, 1)).crs == frame.crs
+    assert frame.space is space
+    assert frame.__replace__(bounds=(0, 0, 1, 1)).space is space
+    assert frame.__replace__(space=None).space == gm.Space()
     assert copy.copy(frame) is frame
     with pytest.raises(AttributeError):
         del frame._bounds
     with pytest.raises(ValueError, match='four coordinates'):
-        gm.TileBounds(itertools.count(), crs=None)
+        gm.TileBounds(itertools.count())
     with pytest.raises(ValueError, match='positive width'):
-        gm.TileBounds((1, 2, 1, 4), crs=None)
-    with pytest.raises(gm.CRSError):
-        gm.TileBounds((0, 0, 1, 1), crs=None, epoch=2020.5)
+        gm.TileBounds((1, 2, 1, 4))
+    assert gm.TileBounds((0, 0, 1, 1)).space == gm.Space()
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_tile_and_preparation_frames_require_planar_space(
+    model: Literal['chart', 'spherical'],
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    with pytest.raises(ValueError, match='planar'):
+        gm.TileFrame((0, 0, 1, 1), space=space)
+    with pytest.raises(ValueError, match='planar'):
+        gm.MVTSource(gm.Features([]), target_space=space)
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_located_decode_preserves_frame_and_converts_complete_target_space(
+    model: Literal['chart', 'spherical'],
+) -> None:
+    local = gm.MVTLayer(
+        gm.Features([gm.Point(25, 75)], properties=[{'name': 'located'}], ids=[7]),
+        extent=100,
+    )
+    space = gm.Space(crs=4326, model='planar', epoch=2020.5)
+    frame = gm.TileFrame((-10, 40, 10, 60), space=space)
+    placed = local.to_features(frame=frame)
+    assert placed.geometries.space == space
+    target = gm.Space(crs=4326, model=model, epoch=None)
+    converted = local.to_features(frame=frame, target_space=target)
+    decoded = gm.from_mvt(
+        gm.to_mvt({'places': local}),
+        layer='places',
+        frame=frame,
+        target_space=target,
+    )
+    assert converted.geometries.space == target
+    assert decoded.geometries.space == target
+    assert decoded.ids == (7,)
+    assert decoded[0].properties == {'name': 'located'}
+    assert decoded.geometries[0].x == -5
+    assert decoded.geometries[0].y == 45
+
+
+def test_located_spherical_conversion_does_not_relabel_projected_edges() -> None:
+    local = gm.MVTLayer(gm.Features([gm.LineString([(0, 256), (256, 0)])]), extent=256)
+    frame = gm.TileFrame((0, 40, 8, 60), space=gm.Space(crs=4326, model='planar'))
+    target = gm.Space(crs=4326, model='spherical')
+    coarse = local.to_features(
+        frame=frame, target_space=target, tolerance=1_000_000, unit='meters'
+    )
+    converted = gm.from_mvt(
+        gm.to_mvt({'lines': local}),
+        layer='lines',
+        frame=frame,
+        target_space=target,
+        tolerance=1,
+        unit='meters',
+    )
+    assert converted.geometries.space == target
+    # Two spherical endpoints alone would replace the source's straight
+    # longitude/latitude trace with a different great-circle curve.
+    assert converted.geometries[0].num_coordinates > 2
+    assert (
+        converted.geometries[0].num_coordinates > coarse.geometries[0].num_coordinates
+    )
+
+
+def test_raw_decode_requires_location_for_target_space() -> None:
+    with pytest.raises(TypeError):
+        gm.from_mvt(INDEPENDENT_TILE, target_space=gm.Space(crs=4326, model='chart'))
 
 
 def test_query_regions_include_grid_halo_and_split_world_wrap() -> None:
-    frame = gm.TileBounds((0, 0, 9, 9), crs=None)
+    frame = gm.TileBounds((0, 0, 9, 9))
     assert gm.mvt_query_regions(frame=frame, extent=9, buffer=0)[0].bounds == (
         -1,
         -1,
@@ -140,7 +214,7 @@ def test_query_regions_include_grid_halo_and_split_world_wrap() -> None:
     assert len(regions) == 2
     assert regions[0].bounds[0] == -world
     assert regions[1].bounds[2] == world
-    assert all(region.crs == gm.CRS(3857) for region in regions)
+    assert all(region.space == gm.Space(crs=3857, model='planar') for region in regions)
     assert regions[0].bounds[3] > world
     whole = gm.mvt_query_regions(tile=tile, extent=16, buffer=1 << 100)
     assert len(whole) == 1
@@ -236,7 +310,7 @@ def test_integer_values_and_ids_keep_full_wire_range() -> None:
 def test_prepare_routes_hole_near_diagonal_onto_integer_grid() -> None:
     geometry = gm.from_wkt('POLYGON ((0 9,9 9,9 6,0 9),(3 8.5,4.6 7.49,6 8.5,3 8.5))')
     rows = gm.Features([geometry], properties=[{'name': 'building'}], ids=[7])
-    frame = gm.TileBounds((0, 0, 9, 9), crs=None)
+    frame = gm.TileBounds((0, 0, 9, 9))
     result = gm.mvt_prepare(rows, frame=frame, extent=9, buffer=0)
     assert result.features.ids == (7,)
     assert result.features[0].properties == {'name': 'building'}
@@ -253,11 +327,9 @@ def test_adjacent_frames_keep_a_shared_line_boundary_anchor() -> None:
         [gm.LineString([(12, 13.6), (20, 11.2)])],
         properties=[{'name': 'road'}],
     )
-    west = gm.mvt_prepare(
-        rows, frame=gm.TileBounds((0, 0, 16, 16), crs=None), extent=16, buffer=2
-    )
+    west = gm.mvt_prepare(rows, frame=gm.TileBounds((0, 0, 16, 16)), extent=16, buffer=2)
     east = gm.mvt_prepare(
-        rows, frame=gm.TileBounds((16, 0, 32, 16), crs=None), extent=16, buffer=2
+        rows, frame=gm.TileBounds((16, 0, 32, 16)), extent=16, buffer=2
     )
     west_edge = gm.LineString([(16, -2), (16, 18)])
     east_edge = gm.LineString([(0, -2), (0, 18)])

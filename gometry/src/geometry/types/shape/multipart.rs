@@ -274,14 +274,6 @@ macro_rules! impl_multipart {
                 })
             }
 
-            pub(crate) fn with_axes(&self, axes: CoordinateAxes) -> Self {
-                Self {
-                    axes,
-                    values: self.values.clone(),
-                    members: self.members.clone(),
-                }
-            }
-
             pub(crate) fn heap_bytes_saturating(&self) -> usize {
                 self.values
                     .heap_bytes_with(HeapSize::heap_bytes)
@@ -460,17 +452,6 @@ impl MultiPoint {
             coords,
             members: self.members.clone(),
         })
-    }
-
-    pub(crate) fn with_axes(&self, axes: CoordinateAxes) -> Self {
-        Self {
-            coords: if self.coords.is_empty() {
-                CoordSeq::empty(axes)
-            } else {
-                self.coords.clone()
-            },
-            members: self.members.clone(),
-        }
     }
 
     pub(crate) fn with_coords(&self, coords: CoordSeq) -> Self {

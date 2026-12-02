@@ -58,6 +58,7 @@ impl PyCrs {
     }
 
     /// HTML preview for notebooks: a compact table of `info` fields.
+    // IPython's HTML display protocol requires the `_repr_html_` method name.
     fn _repr_html_(&self, py: Python<'_>) -> PyResult<String> {
         let info = self.cached_info(py)?;
         let mut rows: Vec<(&str, String)> = Vec::new();

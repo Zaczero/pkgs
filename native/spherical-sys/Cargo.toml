@@ -1,0 +1,19 @@
+[package]
+name = "gometry-spherical-sys"
+version = "0.1.0"
+edition.workspace = true
+links = "gometry_spherical"
+publish.workspace = true
+license = "Apache-2.0 OR MIT"
+description = "Private static spherical construction boundary for gometry"
+repository = "https://github.com/Zaczero/pkgs"
+
+[build-dependencies]
+cmake.workspace = true
+cmake-flags.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+
+[lints]
+workspace = true

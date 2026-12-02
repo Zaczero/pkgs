@@ -240,7 +240,7 @@ def with_vertices(geom: Any) -> list[Any]:
     """
     import gometry as gm
 
-    return [geom, gm.MultiPoint(geom.coords, crs=getattr(geom, 'crs', None))]
+    return [geom, gm.MultiPoint(geom.coords, space=getattr(geom, 'space', None))]
 
 
 def curve_through(
@@ -264,8 +264,8 @@ def curve_through(
     )
     ordered = array.sort_by_spatial_key(curve=curve, level=level, bounds=bounds)
     xy = [(row.centroid().x, row.centroid().y) for row in ordered]
-    crs = getattr(array, 'crs', None)
-    return [gm.LineString(xy, crs=crs), gm.MultiPoint(xy, crs=crs)]
+    space = getattr(array, 'space', None)
+    return [gm.LineString(xy, space=space), gm.MultiPoint(xy, space=space)]
 
 
 def cell_polys(cells: Any) -> list[Any]:
@@ -282,11 +282,11 @@ def antimeridian_before_after(
     after: Any,
     *,
     before_caption: str = 'input crossing ±180°',
-    after_caption: str = 'split_antimeridian()',
+    after_caption: str = 'to_space(planar)',
     before_alt: str | None = None,
     after_alt: str | None = None,
 ) -> str:
-    """Before/after for ``split_antimeridian`` inside the lon/lat world frame.
+    """Before/after conversion to a planar longitude/latitude frame.
 
     The frame's left and right edges sit on the ±180° antimeridian, so a
     geometry split there reads as pieces hugging opposite edges of the world.
@@ -295,7 +295,7 @@ def antimeridian_before_after(
 
     world = gm.LineString(
         [(-180, -90), (180, -90), (180, 90), (-180, 90), (-180, -90)],
-        crs=getattr(before, 'crs', None),
+        space=getattr(before, 'space', None),
     )
     return panels(
         [

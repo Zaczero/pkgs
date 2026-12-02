@@ -221,10 +221,13 @@ def test_epoch_inputs_convert_numeric_protocols_and_numpy_values() -> None:
         (_FloatEpoch(), 2025.5),
         (_IndexEpoch(), 2026.0),
     )
-    point = gm.Point(10.0, 50.0, crs=4326)
+    point = gm.Point(10.0, 50.0, space=gm.Space(crs=4326))
     for value, expected in inputs:
-        assert point.with_epoch(value).epoch == expected
-        assert gm.Point(10.0, 50.0, crs=4326, epoch=value).epoch == expected
+        assert point.with_space(point.space.__replace__(epoch=value)).epoch == expected
+        assert (
+            gm.Point(10.0, 50.0, space=gm.Space(crs=4326, epoch=value)).epoch
+            == expected
+        )
 
 
 @pytest.mark.parametrize(
@@ -233,12 +236,12 @@ def test_epoch_inputs_convert_numeric_protocols_and_numpy_values() -> None:
 )
 def test_epoch_rejects_calendar_values(epoch: date | datetime) -> None:
     with pytest.raises(TypeError, match='epoch must be a finite float'):
-        gm.Point(10.0, 50.0, crs=4326, epoch=epoch)
+        gm.Point(10.0, 50.0, space=gm.Space(crs=4326, epoch=epoch))
 
 
 def _reject_epoch(crs: object) -> None:
     with pytest.raises(gm.CRSError) as caught:
-        gm.Point(10.0, 50.0, crs=crs, epoch=_GEOMETRY_EPOCH)
+        gm.Point(10.0, 50.0, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
     assert type(caught.value) is gm.CRSError
 
 
@@ -267,7 +270,7 @@ def test_public_frame_reference_epoch_retains_finite_years(
     assert datum['kind'] == kind
     assert datum['frame_reference_epoch'] == expected
     assert 'admits_geometry_epoch' not in gm.CRS(crs).info
-    point = gm.Point(10.0, 50.0, crs=crs, epoch=_GEOMETRY_EPOCH)
+    point = gm.Point(10.0, 50.0, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
     assert point.epoch == _GEOMETRY_EPOCH
     assert point.epoch != datum['frame_reference_epoch']
 
@@ -276,7 +279,7 @@ def test_unnamed_dynamic_geographic_plus_static_vertical_compound_admits_epoch()
     None
 ):
     crs = f'COMPOUNDCRS["xyzzy-comp-dyn-h",{_DYN_GEO},{_STAT_VERT}]'
-    point = gm.Point(10.0, 50.0, crs=crs, epoch=_GEOMETRY_EPOCH)
+    point = gm.Point(10.0, 50.0, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
     assert point.epoch == _GEOMETRY_EPOCH
 
 
@@ -284,12 +287,84 @@ def test_unnamed_static_geographic_plus_dynamic_vertical_compound_admits_epoch()
     None
 ):
     crs = f'COMPOUNDCRS["xyzzy-comp-dyn-v",{_STAT_GEO},{_DYN_VERT}]'
-    point = gm.Point(10.0, 50.0, crs=crs, epoch=_GEOMETRY_EPOCH)
+    point = gm.Point(10.0, 50.0, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
     assert point.epoch == _GEOMETRY_EPOCH
 
 
 def test_unnamed_static_compound_rejects_epoch() -> None:
     _reject_epoch(f'COMPOUNDCRS["xyzzy-comp-stat",{_STAT_GEO},{_STAT_VERT}]')
+
+
+def test_registered_point_motion_admits_epoch_in_direct_and_nested_crs() -> None:
+    motion_3d = gm.CRS(8254)
+    motion_2d = gm.CRS(8255)
+    assert motion_3d.info['has_point_motion_operation']
+    assert motion_2d.info['has_point_motion_operation']
+    compound = f'COMPOUNDCRS["motion-plus-height",{motion_2d.to_wkt()},{_STAT_VERT}]'
+    bound = _bound_crs(
+        motion_2d.to_projjson(as_dict=True),
+        _geographic('xyzzy-stat-hub', _static_geodetic('Xyzzy Static Hub')),
+    )
+    for crs in (motion_3d, compound, bound):
+        point = gm.Point(-100, 60, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
+        assert point.epoch == _GEOMETRY_EPOCH
+
+
+def test_target_epoch_binds_normalized_dynamic_transform_without_time_column() -> None:
+    longitude, latitude, height = gm.crs_transform(
+        7843,
+        7912,
+        151.20769881887009,
+        -33.862302943228784,
+        0.0010133162140846252,
+        area_of_interest=(151.2077, -33.8623, 151.2077, -33.8623),
+        target_epoch=2026,
+        allow_ballpark=False,
+        only_best=True,
+    )
+    assert longitude == pytest.approx(151.2077, abs=1e-9)
+    assert latitude == pytest.approx(-33.8623, abs=1e-9)
+    assert height == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize('epoch', [0.0, -1.0])
+def test_nonpositive_target_epoch_is_not_treated_as_absent(epoch: float) -> None:
+    options = {
+        'area_of_interest': (151.2077, -33.8623, 151.2077, -33.8623),
+        'allow_ballpark': False,
+        'only_best': True,
+    }
+    coordinates = (151.2077, -33.8623, 0.0)
+    bound = gm.crs_transform(7843, 7912, *coordinates, target_epoch=epoch, **options)
+    explicit = gm.crs_transform(7843, 7912, *coordinates, t=epoch, **options)
+    reference = gm.crs_transform(7843, 7912, *coordinates, t=2026.0, **options)
+    np.testing.assert_allclose(bound, explicit, rtol=0, atol=1e-7)
+    assert not np.allclose(explicit, reference, rtol=0, atol=1e-6)
+
+
+def test_dynamic_time_requirement_follows_selected_operation() -> None:
+    # With no area restriction, this pair has both a time-dependent NAD83
+    # operation in North America and a time-independent global alternative.
+    source = gm.CRS(7912)
+    selected = source.operation(
+        4326, at=(-100.0, 40.0, 0.0, 2020.0), allow_ballpark=False
+    )
+    assert selected['requires_coordinate_epoch']
+    with pytest.raises(gm.GeometryError, match='coordinate epoch'):
+        gm.crs_transform(7912, 4326, -100.0, 40.0, 0.0, allow_ballpark=False)
+
+    explicit = gm.crs_transform(
+        7912, 4326, -100.0, 40.0, 0.0, t=2020.0, allow_ballpark=False
+    )
+    assert all(np.isfinite(explicit))
+    unbound = gm.crs_transform(7912, 4326, 151.2, -33.86, 0.0, allow_ballpark=False)
+    assert all(np.isfinite(unbound))
+    for xs, ys in (
+        ([-100.0, 151.2], [40.0, -33.86]),
+        ([151.2, -100.0], [-33.86, 40.0]),
+    ):
+        with pytest.raises(gm.GeometryError, match='coordinate epoch'):
+            gm.crs_transform(7912, 4326, xs, ys, 0.0, allow_ballpark=False)
 
 
 def test_bound_unnamed_dynamic_source_admits_epoch() -> None:
@@ -299,7 +374,7 @@ def test_bound_unnamed_dynamic_source_admits_epoch() -> None:
         ),
         _geographic('xyzzy-stat-hub', _static_geodetic('Xyzzy Static Hub')),
     )
-    point = gm.Point(10.0, 50.0, crs=crs, epoch=_GEOMETRY_EPOCH)
+    point = gm.Point(10.0, 50.0, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
     assert point.epoch == _GEOMETRY_EPOCH
 
 
@@ -316,7 +391,7 @@ def test_bound_static_source_dynamic_hub_rejects_epoch() -> None:
 
 def test_bound_wgs84_towgs84_admits_epoch() -> None:
     crs = '+proj=longlat +datum=WGS84 +towgs84=0,0,0 +type=crs'
-    point = gm.Point(10.0, 50.0, crs=crs, epoch=_GEOMETRY_EPOCH)
+    point = gm.Point(10.0, 50.0, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
     assert point.epoch == _GEOMETRY_EPOCH
 
 
@@ -330,21 +405,23 @@ def test_etrs89_ensemble_rejects_epoch() -> None:
 
 def test_epoch_admission_includes_wgs84_derived_crs_and_explicit_targets() -> None:
     for crs in (4326, 3857, 9000):
-        point = gm.Point(10.0, 50.0, crs=crs, epoch=_GEOMETRY_EPOCH)
+        point = gm.Point(10.0, 50.0, space=gm.Space(crs=crs, epoch=_GEOMETRY_EPOCH))
         assert point.epoch == _GEOMETRY_EPOCH
 
-    source = gm.Point(10.0, 50.0, crs=4326, epoch=2020.0)
+    source = gm.Point(10.0, 50.0, space=gm.Space(crs=4326, epoch=2020.0))
     for target in (4326, 3857, 9000):
-        transformed = source.to_crs(target, epoch=2025.5)
+        transformed = source.to_space(gm.Space(crs=target, epoch=2020.0))
         assert transformed.crs == gm.CRS(f'EPSG:{target}')
-        assert transformed.epoch == 2025.5
+        assert transformed.epoch == 2020.0
+        with pytest.raises(gm.TransformError, match='point motion'):
+            source.to_space(gm.Space(crs=target, epoch=2025.5))
 
     _reject_epoch(2180)
 
 
 def test_from_wkb_epoch_after_ewkb_crs() -> None:
     """R16: ``from_wkb`` discovers the EWKB CRS before validating epoch."""
-    w = gm.Point(1, 2, crs=4326).to_wkb(include_srid=True)
+    w = gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')
 
     from_wkb = gm.from_wkb([w], epoch=2020.0)
     assert from_wkb.crs is not None
@@ -352,7 +429,7 @@ def test_from_wkb_epoch_after_ewkb_crs() -> None:
     assert from_wkb.epoch == 2020.0
     assert [str(value) for value in from_wkb] == ['POINT (1 2)']
 
-    static = gm.Point(1, 2, crs=2180).to_wkb(include_srid=True)
+    static = gm.Point(1, 2, space=gm.Space(crs=2180)).to_wkb(srid='auto')
     with pytest.raises(
         ValueError,
         match=r'^a coordinate epoch is not admitted for CRS EPSG:2180; remove epoch= or transform to a CRS that admits coordinate epochs first$',
@@ -360,7 +437,10 @@ def test_from_wkb_epoch_after_ewkb_crs() -> None:
         gm.from_wkb([static], epoch=2020.0)
 
     # Pickle round-trip still works with CRS+epoch on the array frame.
-    framed = gm.GeometryArray([gm.Point(1, 2, crs=4326)], epoch=2020.0)
+    epoch_space = gm.Space(crs=4326, epoch=2020.0)
+    with pytest.raises(gm.CRSMismatchError, match='coordinate epoch'):
+        gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))], space=epoch_space)
+    framed = gm.GeometryArray([gm.Point(1, 2, space=epoch_space)], space=epoch_space)
     restored = pickle.loads(pickle.dumps(framed))
     assert restored.crs == framed.crs
     assert restored.epoch == 2020.0
@@ -370,6 +450,6 @@ def test_from_wkb_epoch_after_ewkb_crs() -> None:
     plain = gm.Point(1, 2).to_wkb()  # no SRID
     with pytest.raises(
         gm.CRSError,
-        match=r'^a coordinate epoch requires a CRS; attach one with crs= \(or with_crs\(\.\.\.\)\) before tagging an epoch$',
+        match=r'^a coordinate epoch requires a CRS in the complete Space$',
     ):
         gm.from_wkb([plain], epoch=2020.0)

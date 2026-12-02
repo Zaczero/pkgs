@@ -542,6 +542,8 @@ impl PreparedPlan {
                 DwithinOutcome::Outside
             } else if prepared.point_covers(point)? {
                 DwithinOutcome::Within
+            } else if distance <= 0.0 {
+                DwithinOutcome::Outside
             } else {
                 point_chart_dwithin(point, &parts, metric, distance, point_edge, stack)?
             };

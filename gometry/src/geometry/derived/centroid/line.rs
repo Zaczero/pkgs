@@ -662,5 +662,8 @@ pub(crate) fn lineal_centroid(shape: &Shape) -> CoreResult<Option<(f64, f64)>> {
                 Ok(None)
             }
         },
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }

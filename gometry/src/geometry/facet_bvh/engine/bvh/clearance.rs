@@ -90,9 +90,6 @@ impl ClearanceFacetBvh {
                             }
                         }
                         let key = point_segment_exact_distance_key(probe.xy(), segment);
-                        if key.is_exact_zero()? {
-                            continue;
-                        }
                         let replace = match best.as_ref() {
                             None => true,
                             Some((best_ordinal, best_key)) => {

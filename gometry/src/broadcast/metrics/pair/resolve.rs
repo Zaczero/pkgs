@@ -1,23 +1,11 @@
 use std::sync::OnceLock;
 
 use super::{
-    DistanceUnit, Frame, GeographicFrame, MetricOp, PreparedPlan, PyGeometry, PyResult, Shape,
-    SourceArcContext, TopologyDomain, crs, validate_lonlat_shape,
+    DistanceUnit, GeographicFrame, MetricOp, PreparedPlan, PyGeometry, PyResult, Shape,
+    SourceArcContext, Space, TopologyDomain, crs, validate_lonlat_shape,
 };
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters;
-
-/// Monomorphized planar/geodesic dispatch for [`crs::MetricModel`] kernels.
-pub(super) fn dispatch_metric_model<R>(
-    model: &crs::MetricModel,
-    planar: impl FnOnce(f64) -> crate::error::Result<R>,
-    geodesic: impl FnOnce(&str, GeographicFrame, &crs::RuntimeState) -> crate::error::Result<R>,
-) -> crate::error::Result<R> {
-    match model {
-        crs::MetricModel::Planar { to_metre } => planar(to_metre.get()),
-        crs::MetricModel::Geodesic { crs, frame, state } => geodesic(crs, *frame, state),
-    }
-}
 
 /// Monomorphized planar/geodesic dispatch for pre-resolved batch metrics.
 pub(super) fn dispatch_resolved_metric<R>(
@@ -31,21 +19,24 @@ pub(super) fn dispatch_resolved_metric<R>(
     }
 }
 
-/// Provide the admitted source ellipsoid only if a planar witness requests
-/// eligible interior ordinates.
+/// Lend lazy source-ellipsoid access without changing the admitted source model.
+///
+/// Geographic attribute evaluation can need that ellipsoid even when the
+/// operation measures in coordinate units; Cartesian source samples stay affine.
 pub(crate) fn with_source_arc_context<T>(
     metric: &crs::ResolvedMetric,
-    frame: &Frame,
+    frame: &Space,
     domain: TopologyDomain,
     publish: impl FnOnce(&SourceArcContext<'_, '_, crs::GeodesicMetric>) -> T,
 ) -> T {
-    match (metric, domain) {
-        (crs::ResolvedMetric::Geodesic(metric), TopologyDomain::Geographic(_)) => {
-            let metric_access = || Ok(metric);
-            let source_context = SourceArcContext::new(domain, Some(&metric_access));
-            publish(&source_context)
+    if !domain.is_geographic() {
+        return publish(&SourceArcContext::cartesian());
+    }
+    match metric {
+        crs::ResolvedMetric::Geodesic(metric) => {
+            metric.with_original_source_context(domain, publish)
         },
-        (crs::ResolvedMetric::Planar { .. }, TopologyDomain::Geographic(_)) => {
+        crs::ResolvedMetric::Planar { .. } => {
             let metric = OnceLock::new();
             let metric_access = || {
                 metric.get_or_try_init(|| {
@@ -56,7 +47,6 @@ pub(crate) fn with_source_arc_context<T>(
             let source_context = SourceArcContext::new(domain, Some(&metric_access));
             publish(&source_context)
         },
-        (_, TopologyDomain::Cartesian) => publish(&SourceArcContext::cartesian()),
     }
 }
 
@@ -82,25 +72,15 @@ pub(crate) fn ensure_geodesic_shape(
     crs::ensure_geographic_domain_in_frame(frame, shape)
 }
 
-pub(crate) fn ensure_hausdorff_geodesic_shape(
-    frame: GeographicFrame,
-    shape: &Shape,
-) -> crate::error::Result<()> {
-    crs::ensure_geographic_domain_in_frame(frame, shape)?;
-    crate::geometry::ensure_geographic_hausdorff_linework(shape)
-}
-
-/// Resolve the [`crs::MetricModel`] a CRS-aware metric should use, honoring the
-/// caller's `unit` escape hatch over the geometry's CRS:
+/// Resolve the [`crs::MetricModel`] a CRS-aware metric should use:
 ///
-/// * `unit='planar'` → [`crs::MetricModel::COORDINATE`] (raw coordinate units),
 /// * `unit='meters'` → the CRS metric, or a hard error on a CRS-free geometry
 ///   (no meter scale exists — telling the caller, not silently degrading),
 /// * `unit=None` (default) → the CRS-natural model (geodesic meters /
 ///   projected native linear units / CRS-free raw coordinate units).
 ///
-/// This is the single seam every metric op shares (the spatial index included),
-/// so `unit` semantics cannot drift between operations.
+/// The internal Planar variant is retained while remaining callers migrate to
+/// the separate Cartesian metric selection; it is not a public unit token.
 pub(crate) fn resolve_metric(
     crs: Option<&str>,
     unit: Option<DistanceUnit>,
@@ -120,6 +100,79 @@ pub(crate) fn resolve_metric_at(
     resolve_metric_with_state(crs, unit, operation, Some(state))
 }
 
+/// Resolve a measuring surface and output unit against one complete Space.
+///
+/// Sphere changes the metric only; the retained source frame remains the
+/// authority for coordinate interpretation and source-ordinate carry.
+pub(crate) fn resolve_selected_metric_at(
+    space: &Space,
+    selection: crs::MetricSelection,
+    unit: Option<DistanceUnit>,
+    operation: MetricOp,
+    state: Option<&crs::RuntimeState>,
+) -> crate::error::Result<crs::MetricModel> {
+    use crate::geometry::space::GeometryModel;
+
+    match selection {
+        crs::MetricSelection::Default => {
+            resolve_metric_with_state(space.crs_str(), unit, operation, state)
+        },
+        crs::MetricSelection::Cartesian => {
+            if space.model() != GeometryModel::Planar {
+                return Err(crate::geometry::GeometryErrorKind::message(
+                    "metric='cartesian' requires a planar Space",
+                ));
+            }
+            match unit {
+                None => Ok(crs::MetricModel::COORDINATE),
+                Some(DistanceUnit::Meters) => {
+                    let crs = space.crs_str().ok_or_else(|| {
+                        crate::geometry::GeometryErrorKind::message(
+                            "unit='meters' requires a CRS with compatible linear units",
+                        )
+                    })?;
+                    let model = match state {
+                        Some(state) => crs::metric_model_meters_at(crs, state)?,
+                        None => crs::metric_model_meters(crs)?,
+                    };
+                    match model {
+                        model @ crs::MetricModel::Planar { .. } => Ok(model),
+                        crs::MetricModel::Geodesic { .. } => {
+                            Err(crate::geometry::GeometryErrorKind::message(
+                                "Cartesian angular coordinates cannot be converted to metres",
+                            ))
+                        },
+                    }
+                },
+            }
+        },
+        crs::MetricSelection::Sphere(requested_radius) => {
+            if space.crs_str().is_none() {
+                return Err(crate::geometry::GeometryErrorKind::message(
+                    "Sphere measurement requires a geographic CRS",
+                ));
+            }
+            let snapshot = if state.is_none() {
+                Some(crs::runtime_state_snapshot()?)
+            } else {
+                None
+            };
+            let state =
+                state.unwrap_or_else(|| snapshot.as_deref().expect("snapshot was acquired"));
+            let mut model = crs::metric_model_at(space.crs_str(), state)?;
+            let crs::MetricModel::Geodesic { sphere, .. } = &mut model else {
+                return Err(crate::geometry::GeometryErrorKind::message(
+                    "Sphere measurement requires a geographic CRS",
+                ));
+            };
+            *sphere = Some(
+                requested_radius.map_or(crs::SelectedSphere::Authalic, crs::SelectedSphere::Radius),
+            );
+            Ok(model)
+        },
+    }
+}
+
 fn resolve_metric_with_state(
     crs: Option<&str>,
     unit: Option<DistanceUnit>,
@@ -130,11 +183,10 @@ fn resolve_metric_with_state(
     binary_dispatch_counters::metric_context_acquisition();
     let operation = operation.name();
     match unit {
-        Some(DistanceUnit::Planar) => Ok(crs::MetricModel::COORDINATE),
         Some(DistanceUnit::Meters) if crs.is_none() => {
             Err(crate::geometry::GeometryErrorKind::message(format!(
                 "{operation} unit='meters' requires a CRS; CRS-free geometries have no meter scale — \
-             use unit='planar' for raw coordinate units, or set a CRS"
+             omit unit for raw coordinate units, or set a CRS"
             )))
         },
         Some(DistanceUnit::Meters) => {
@@ -144,6 +196,7 @@ fn resolve_metric_with_state(
                 None => crs::metric_model_meters(crs)?,
             })
         },
+        None if crs.is_none() => Ok(crs::MetricModel::COORDINATE),
         None => Ok(match state {
             Some(state) => crs::metric_model_at(crs, state)?,
             None => crs::metric_model(crs)?,
@@ -155,30 +208,30 @@ fn resolve_metric_with_state(
 ///
 /// The unit policy is identical: omitted reports native linear units for a
 /// projected CRS and raw coordinate units without a CRS; `unit='meters'`
-/// scales by the axis factor, and `unit='planar'` uses coordinate units. The
-/// one divergence is what a geographic CRS means. 2D measures it
-/// geodesically; 3D cannot, because a Euclidean norm over degrees and metre
-/// heights is not dimensionally meaningful — so `ensure_3d_metric` rejects an
-/// angular horizontal under *every* unit, including `unit='planar'`. (2D
-/// `unit='planar'` stays sane there because degrees × degrees is at least
-/// homogeneous.)
+/// scales by the axis factor. A geographic CRS is ineligible for this
+/// Euclidean 3D measurement because its horizontal angular coordinates and
+/// metre heights do not share a linear unit.
 pub(crate) fn resolve_metric_3d(
     crs: Option<&str>,
     unit: Option<DistanceUnit>,
     operation: MetricOp,
+    state: Option<&crs::RuntimeState>,
 ) -> crate::error::Result<crs::MetricModel> {
     #[cfg(test)]
     binary_dispatch_counters::metric_context_acquisition();
     let operation = operation.name();
     // Validate 3D eligibility first, so an ineligible CRS reports the
     // dimensional problem rather than a unit one, whatever `unit=` says.
-    let to_metre = crs::ensure_3d_metric(crs)?;
+    let to_metre = match state {
+        Some(state) => crs::ensure_3d_metric_at(crs, state)?,
+        None => crs::ensure_3d_metric(crs)?,
+    };
     match unit {
-        None | Some(DistanceUnit::Planar) => Ok(crs::MetricModel::COORDINATE),
+        None => Ok(crs::MetricModel::COORDINATE),
         Some(DistanceUnit::Meters) if crs.is_none() => {
             Err(crate::geometry::GeometryErrorKind::message(format!(
                 "{operation} unit='meters' requires a CRS; CRS-free geometries have no meter scale — \
-             use unit='planar' for raw coordinate units, or set a CRS"
+             omit unit for raw coordinate units, or set a CRS"
             )))
         },
         Some(DistanceUnit::Meters) => Ok(crs::MetricModel::Planar { to_metre }),

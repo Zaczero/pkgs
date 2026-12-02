@@ -16,6 +16,7 @@ pub(crate) struct RingPointIndex {
 }
 
 impl RingPointIndex {
+    #[cfg(test)]
     pub(super) fn build(ring: &Ring) -> Result<Self> {
         let coords = ring.coords();
         Self::build_with_kind(coords, ring_kind_columns(coords.xs(), coords.ys()))

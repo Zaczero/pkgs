@@ -121,6 +121,11 @@ pub(crate) struct TransformOutputPlan {
 }
 
 impl TransformOutputPlan {
+    /// Whether the admitted batch contains a vertex with a Z ordinate.
+    pub(crate) const fn has_z(&self) -> bool {
+        !self.xyz.xs.is_empty()
+    }
+
     pub(crate) fn try_new(shapes: &[&Shape]) -> Result<Self> {
         let mut counts = OutputCounts::default();
         for shape in shapes {
@@ -387,6 +392,12 @@ fn rebuild_shape_columns(shape: &Shape, cursor: &mut TransformCursor) -> Result<
             geometries.try_map_members(|geometry| rebuild_shape_columns(geometry, cursor))?,
         ),
         Shape::Empty(..) => shape.clone(),
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            ));
+        },
     })
 }
 
@@ -517,6 +528,7 @@ mod lane_tests {
                 | Shape::MultiPolygon(_)
                 | Shape::GeometryCollection(_)
                 | Shape::Empty(..) => unreachable!(),
+                Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
             })
             .collect::<Vec<_>>();
         assert_eq!(coordinates, [

@@ -1,12 +1,13 @@
+//! Node coordinates and source-ordered span views of an admitted partition.
+
 use super::{
     Cow, ExactChainView, ExactChainViews, ExactDyadic, ExactPartition, ExactRational,
-    ExactSourceInventory, GeometryErrorKind, KeptNodes, NodeId, Ordering, PointKey, ResourceError,
-    Result, Segment, SegmentSource, XY, embedding, parameter_along, walk_exact_chain,
+    ExactSourceInventory, ExactSpan, GeometryErrorKind, KeptNodes, NodeId, Ordering, PointKey,
+    ResourceError, Result, Segment, SegmentSource, XY, embedding, walk_exact_chain,
 };
 #[cfg(test)]
 use super::{SOURCE_SPAN_VIEW_ORDERED, SOURCE_SPAN_VIEW_SORTS};
 use crate::geometry::graph::{RayAxis as Axis, RayPoints as _};
-use crate::geometry::numerics::product::ExactSign;
 
 impl ExactPartition<'_> {
     pub(in crate::geometry) const fn node_count(&self) -> usize {
@@ -38,6 +39,10 @@ impl ExactPartition<'_> {
         self.points.is_stored(node.0)
     }
 
+    pub(super) fn is_exact_xy(&self, node: NodeId) -> bool {
+        self.points.is_exact_xy(node.0)
+    }
+
     pub(super) fn stored_key(&self, node: usize) -> Option<PointKey> {
         self.points.stored_key(node as u32)
     }
@@ -48,21 +53,21 @@ impl ExactPartition<'_> {
         self.points.exact(node.0)
     }
 
-    pub(in crate::geometry) fn parameter_on_source_segment(
-        &self,
-        segment: Segment,
-        node: NodeId,
-    ) -> Result<ExactRational> {
-        let point = self.exact(node)?;
-        let [numerator, denominator] = parameter_along(segment, &point)?;
-        ExactRational::new(numerator, denominator)
-    }
-
     pub(super) fn exact_owned(&self, node: NodeId) -> Result<[ExactDyadic; 3]> {
         match self.exact(node)? {
             Cow::Owned(point) => Ok(point),
             Cow::Borrowed(point) => Ok(point.clone()),
         }
+    }
+
+    /// Divide the native homogeneous coordinates exactly, in X then Y order.
+    /// Stored-node coordinates move into the result; cached crossings are cloned.
+    pub(super) fn rational_xy(&self, node: NodeId) -> Result<[ExactRational; 2]> {
+        let [x, y, scale] = self.exact_owned(node)?;
+        Ok([
+            ExactRational::new(x, scale.clone())?,
+            ExactRational::new(y, scale)?,
+        ])
     }
 
     pub(super) fn compare_axis(&self, left: NodeId, right: NodeId, axis: Axis) -> Result<Ordering> {
@@ -71,10 +76,6 @@ impl ExactPartition<'_> {
 
     pub(super) fn compare_axis_to(&self, node: NodeId, axis: Axis, value: f64) -> Result<Ordering> {
         self.points.compare_axis_to(node.0, axis, value)
-    }
-
-    pub(super) fn orientation(&self, a: NodeId, b: NodeId, c: NodeId) -> Result<ExactSign> {
-        self.points.orientation(a.0, b.0, c.0)
     }
 
     pub(super) fn source_span_view_is_ordered(
@@ -105,7 +106,7 @@ impl ExactPartition<'_> {
         {
             return Ok(false);
         }
-        for [left, right] in view.array_windows::<2>() {
+        for [left, right] in view.array_windows() {
             if exit(*left)? != entry(*right)? {
                 return Ok(false);
             }
@@ -357,6 +358,15 @@ impl ExactPartition<'_> {
         })
     }
 
+    /// Geometry of a canonical span issued by this partition.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "native span ordinals address this partition's admitted span roster"
+    )]
+    pub(in crate::geometry) const fn span_at(&self, span: usize) -> &ExactSpan {
+        &self.spans.as_slice()[span]
+    }
+
     pub(in crate::geometry) fn owners(&self, span: usize) -> &[SegmentSource] {
         self.provenance.owners(span)
     }
@@ -375,8 +385,8 @@ impl ExactSourceInventory {
     pub(in crate::geometry) fn source_ring_segment_ranges(
         &self,
     ) -> Result<Vec<std::ops::Range<usize>>> {
-        let mut ranges = Vec::with_capacity(self.ring_count);
-        ranges.resize_with(self.ring_count, || None);
+        let mut ranges = Vec::with_capacity(self.ring_count());
+        ranges.resize_with(self.ring_count(), || None);
         for (ordinal, ring) in self.source_rings.iter().copied().enumerate() {
             let Some(ring) = ring else {
                 continue;

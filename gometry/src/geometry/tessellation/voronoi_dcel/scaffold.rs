@@ -9,9 +9,10 @@ use super::{
     ExactSign, FrameSide, IndexedTopology, NodedAtoms, NodedVertex, NormalizedClip, Ordering,
     OwnerTransition, PointKey, PrimitiveOwner, Result, ScaffoldPrimitive, Site, SiteAdjacency,
     SiteId, Transition, VertexId, XY, clip_hull_ray_to_rectangle, clip_segment_to_rectangle, exact,
-    nearest_site_walk, noded_vertex, orient_separator, site_at, site_by_id, sort_unique_along,
-    voronoi_error,
+    exact_bisector_frame_intersections, nearest_site_walk, noded_vertex, orient_separator, site_at,
+    site_by_id, sort_unique_along, voronoi_error,
 };
+use crate::collections::try_binary_search_by;
 use crate::geometry::segments::ordering::{try_dedup_by, try_sort_by};
 
 pub(super) fn coincident_frame_owner(
@@ -45,7 +46,7 @@ pub(super) fn coincident_frame_owner(
 
 pub(super) fn build_scaffold(
     rect: &[exact::ExactPoint; 4],
-    clip: &NormalizedClip<'_>,
+    clip: &NormalizedClip,
 ) -> Result<Vec<ScaffoldPrimitive>> {
     let (outer_ring, remaining_rings) = clip.rings.split_first().map_or(
         (None, clip.rings.as_slice()),
@@ -244,6 +245,43 @@ pub(super) fn emit_clipped_separators(
     Ok(separators)
 }
 
+/// Adjacent collinear sites delimit complete parallel bisectors. Clip them to
+/// the shared frame before the same scaffold noder labels the complete diagram.
+pub(super) fn emit_collinear_separators(
+    sites: &[Site],
+    order: &[usize],
+    rect: &[exact::ExactPoint; 4],
+) -> Result<Vec<ClippedSeparator>> {
+    let mut separators = Vec::with_capacity(order.len().saturating_sub(1));
+    for &[left, right] in order.array_windows::<2>() {
+        let pair = [
+            &site_at(sites, left).exact_point,
+            &site_at(sites, right).exact_point,
+        ];
+        let [left_point, right_point] = pair;
+        let line = exact::ExactLine::perpendicular_bisector_points(left_point, right_point)?;
+        let mut hits: Vec<_> = exact_bisector_frame_intersections(pair, &line, rect)?
+            .into_iter()
+            .map(|(_, point)| point)
+            .collect();
+        try_sort_by(&mut hits, exact::ExactPoint::compare_lex)?;
+        try_dedup_by(&mut hits, |later, earlier| later.same_position(earlier))?;
+        let [first, .., last] = hits.as_slice() else {
+            continue;
+        };
+        let ids = [SiteId(left as u32), SiteId(right as u32)];
+        let (start, end) = orient_separator(first.clone(), last.clone(), ids, sites)?;
+        let events = vec![start.clone(), end.clone()];
+        separators.push(ClippedSeparator {
+            pair: ids,
+            start,
+            end,
+            events,
+        });
+    }
+    Ok(separators)
+}
+
 pub(super) fn merge_owner(
     left: OwnerTransition,
     right: OwnerTransition,
@@ -260,7 +298,7 @@ pub(super) fn merge_owner(
 pub(super) fn fixed_coordinates(
     points: &[exact::ExactPoint],
     sites: &[Site],
-    clip: &NormalizedClip<'_>,
+    clip: &NormalizedClip,
 ) -> Result<Vec<Option<XY>>> {
     let mut fixed = Vec::with_capacity(points.len());
     fixed.resize(points.len(), None);
@@ -296,25 +334,11 @@ fn set_fixed_coordinate(fixed: &mut [Option<XY>], index: usize, candidate: XY) -
 }
 
 /// The index of `point` in lexicographically sorted distinct `points`.
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "binary search maintains low <= middle < high <= points.len(), so the midpoint lookup and lower-bound advance stay inside this sorted source column"
-)]
 pub(super) fn lex_position(
     points: &[exact::ExactPoint],
     point: &exact::ExactPoint,
 ) -> Result<Option<usize>> {
-    let (mut low, mut high) = (0, points.len());
-    while low < high {
-        let middle = low.midpoint(high);
-        match points[middle].compare_lex(point)? {
-            Ordering::Less => low = middle + 1,
-            Ordering::Greater => high = middle,
-            Ordering::Equal => return Ok(Some(middle)),
-        }
-    }
-    Ok(None)
+    try_binary_search_by(points, |candidate| candidate.compare_lex(point))
 }
 
 pub(super) fn emit_atom_windows(
@@ -401,7 +425,7 @@ pub(super) fn node_scaffold_and_separators(
     mut separators: Vec<ClippedSeparator>,
     sites: &[Site],
     adjacency: &SiteAdjacency,
-    clip: &NormalizedClip<'_>,
+    clip: &NormalizedClip,
     rect: &[exact::ExactPoint; 4],
 ) -> Result<NodedAtoms> {
     #[derive(Clone)]
@@ -473,7 +497,9 @@ pub(super) fn node_scaffold_and_separators(
         event_points.extend([seed.start.clone(), seed.end.clone()]);
     }
     try_sort_by(&mut event_points, exact::ExactPoint::compare_lex)?;
-    try_dedup_by(&mut event_points, exact::ExactPoint::same_position)?;
+    try_dedup_by(&mut event_points, |later, earlier| {
+        later.same_position(earlier)
+    })?;
     IndexedTopology::admit_counts(event_points.len(), 0)?;
     let fixed = fixed_coordinates(&event_points, sites, clip)?;
     let vertex_id = |point: &exact::ExactPoint| -> Result<VertexId> {

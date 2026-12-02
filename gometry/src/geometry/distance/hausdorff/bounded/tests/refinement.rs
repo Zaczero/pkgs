@@ -153,11 +153,11 @@ fn directed_adjacent_box_refinement_work_scales_with_boundary_spans(#[case] coun
         let accuracy = Accuracy::new(Some(1.0), 1.0).unwrap();
         let mut context =
             SearchContext::new_directed(&accuracy, Rational::one(), Rational::from_f64(tolerance));
-        let result = run_directed(&source, &boundary, &mut context);
+        let result = run_directed(&source, &boundary, &mut context, None);
         let work = refinement_work();
         (result, work)
     };
-    let result = result.unwrap();
+    let result = result.unwrap().unwrap();
     let radius = downward_sqrt(&result.center_squared).unwrap();
     assert_eq!(radius, 0.5);
     assert!(
@@ -654,7 +654,6 @@ fn identical_cancelled_polygon_support_is_undefined() {
 }
 
 #[rstest::rstest]
-#[case::error_0_0(0.0)]
 #[case::negative_error_1_0(-1.0)]
 #[case::f64_infinity(f64::INFINITY)]
 #[case::f64_nan(f64::NAN)]
@@ -662,4 +661,10 @@ fn invalid_accuracy_is_rejected_before_identity(#[case] error: f64) {
     let point = Shape::Point(Point::new_raw_xy(3.0, 4.0));
 
     distance(&point, &point, Some(error), 1.0).unwrap_err();
+}
+
+#[test]
+fn zero_accuracy_accepts_an_identical_point() {
+    let point = Shape::Point(Point::new_raw_xy(3.0, 4.0));
+    assert_eq!(distance(&point, &point, Some(0.0), 1.0).unwrap(), 0.0);
 }

@@ -233,7 +233,11 @@ fn admit_in_core_descriptor(crs: &str, state: &RuntimeState) -> Result<Option<In
 }
 
 fn admit_base_crs(info: &CrsInfo) -> bool {
-    if info.is_compound()
+    // These kernels transport XY and leave Z unchanged. A third declared axis
+    // can require its own unit or vertical transformation even when XY is a
+    // same-datum projection, so the complete operation stays with PROJ.
+    if info.axes.len() != 2
+        || info.is_compound()
         || info.is_vertical()
         || info.is_geocentric()
         || info.is_engineering()

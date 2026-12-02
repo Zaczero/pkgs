@@ -3,7 +3,13 @@ from collections import Counter
 from itertools import pairwise
 
 import gometry as gm
+import numpy as np
 import pytest
+
+
+def _assert_boundary_path(actual: gm.Geometry, wkt: str) -> None:
+    expected = gm.from_wkt(wkt, space=actual.space)
+    assert gm.equals(actual, expected)
 
 
 def _dense_geographic_rectangle(
@@ -22,7 +28,7 @@ def _dense_geographic_rectangle(
         *((x0, y1 - (y1 - y0) * index / steps) for index in range(steps)),
     ]
     points.append(points[0])
-    return gm.Polygon(points, crs=crs)
+    return gm.Polygon(points, space=gm.Space(crs=crs, model='chart'))
 
 
 def test_boundary_of_invalid_polygonal_support_uses_occupied_cells() -> None:
@@ -71,7 +77,7 @@ def test_boundary_of_invalid_polygonal_support_uses_occupied_cells() -> None:
     for name, wkt, expected in cases:
         shape = gm.from_wkt(wkt)
         assert not shape.is_valid, name
-        assert shape.boundary().to_wkt() == expected, name
+        _assert_boundary_path(shape.boundary(), expected)
 
 
 def test_boundary_of_regular_polygon_keeps_its_hole_cycle() -> None:
@@ -84,21 +90,21 @@ def test_boundary_of_regular_polygon_keeps_its_hole_cycle() -> None:
 
 
 def test_boundary_of_ordinary_geographic_area_preserves_crs_and_ring() -> None:
-    polygon = gm.box(-2, -1, 2, 1, crs=4326)
+    polygon = gm.box(-2, -1, 2, 1, space=gm.Space(crs=4326, model='chart'))
 
     boundary = polygon.boundary()
     assert boundary.crs == polygon.crs
-    assert boundary.to_wkt() == 'LINESTRING (-2 -1, 2 -1, 2 1, -2 1, -2 -1)'
+    _assert_boundary_path(boundary, 'LINESTRING (-2 -1, 2 -1, 2 1, -2 1, -2 -1)')
 
 
 def test_packed_geographic_array_boundary_preserves_open_chart_rings_and_gathers() -> (
     None
 ):
     polygons = [
-        gm.box(-2, -1, 2, 1, crs=4326),
-        gm.box(10, 20, 12, 22, crs=4326),
+        gm.box(-2, -1, 2, 1, space=gm.Space(crs=4326, model='chart')),
+        gm.box(10, 20, 12, 22, space=gm.Space(crs=4326, model='chart')),
     ]
-    rows = gm.GeometryArray(polygons, crs=4326)
+    rows = gm.GeometryArray(polygons, space=gm.Space(crs=4326, model='chart'))
     expected = [
         'LINESTRING (-2 -1, 2 -1, 2 1, -2 1, -2 -1)',
         'LINESTRING (10 20, 12 20, 12 22, 10 22, 10 20)',
@@ -106,61 +112,77 @@ def test_packed_geographic_array_boundary_preserves_open_chart_rings_and_gathers
 
     boundaries = rows.boundary()
     assert boundaries.crs == rows.crs
-    assert [shape.to_wkt() for shape in boundaries] == expected
+    for shape, path in zip(boundaries, expected, strict=True):
+        _assert_boundary_path(shape, path)
 
     gathered = rows[[1, 0]].boundary()
-    assert [shape.to_wkt() for shape in gathered] == expected[::-1]
+    for shape, path in zip(gathered, expected[::-1], strict=True):
+        _assert_boundary_path(shape, path)
 
 
 def test_packed_geographic_array_boundary_routes_seam_rows_through_quotient() -> None:
-    ordinary = gm.box(-2, -1, 2, 1, crs=4326)
+    ordinary = gm.box(-2, -1, 2, 1, space=gm.Space(crs=4326, model='chart'))
     seam = gm.Polygon(
         [(179, 0), (181, 0), (181, 2), (179, 2), (179, 0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
 
-    boundaries = gm.GeometryArray([ordinary, seam], crs=4326).boundary()
+    boundaries = gm.GeometryArray(
+        [ordinary, seam], space=gm.Space(crs=4326, model='chart')
+    ).boundary()
 
-    assert boundaries[0].to_wkt() == 'LINESTRING (-2 -1, 2 -1, 2 1, -2 1, -2 -1)'
-    assert boundaries[1].to_wkt() == (
-        'LINESTRING (179 2, 179 0, -180 0, -179 0, -179 2, -180 2, 179 2)'
+    _assert_boundary_path(boundaries[0], 'LINESTRING (-2 -1, 2 -1, 2 1, -2 1, -2 -1)')
+    _assert_boundary_path(
+        boundaries[1],
+        ('LINESTRING (179 2, 179 0, -180 0, -179 0, -179 2, -180 2, 179 2)'),
     )
 
 
-def test_packed_geographic_array_boundary_refines_invalid_support() -> None:
-    ordinary = gm.box(0, 0, 4, 4, crs=4326)
+def test_packed_geographic_array_boundary_rejects_non_single_sheet_spur() -> None:
+    ordinary = gm.box(0, 0, 4, 4, space=gm.Space(crs=4326, model='chart'))
     spur = gm.Polygon(
         [(0, 0), (4, 0), (4, 4), (0, 4), (0, 0), (-1, 0), (0, 0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     assert not spur.is_valid
 
-    boundaries = gm.GeometryArray([ordinary, spur], crs=4326).boundary()
-
-    assert boundaries[0].to_wkt() == 'LINESTRING (0 0, 4 0, 4 4, 0 4, 0 0)'
-    assert boundaries[1].to_wkt() == 'LINESTRING (0 0, 4 0, 4 4, 0 4, 0 0)'
+    rows = gm.GeometryArray([ordinary, spur], space=gm.Space(crs=4326, model='chart'))
+    _assert_boundary_path(
+        rows[:1].boundary()[0], 'LINESTRING (0 0, 4 0, 4 4, 0 4, 0 0)'
+    )
+    with pytest.raises(gm.InvalidGeometryError, match='single-sheet'):
+        rows.boundary()
 
 
 def test_packed_geographic_array_boundary_keeps_invalid_coordinate_error() -> None:
-    ordinary = gm.box(-2, -1, 2, 1, crs=4326)
+    ordinary = gm.box(-2, -1, 2, 1, space=gm.Space(crs=4326, model='chart'))
     invalid = gm.Polygon(
         [(0, 89), (1, 89), (1, 91), (0, 91), (0, 89)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     with pytest.raises(gm.InvalidGeometryError, match='invalid longitude/latitude'):
-        gm.GeometryArray([ordinary, invalid], crs=4326).boundary()
+        gm.GeometryArray(
+            [ordinary, invalid], space=gm.Space(crs=4326, model='chart')
+        ).boundary()
 
 
 def test_packed_geographic_boundary_rechecks_admission_after_frame_retag() -> None:
     ordinary = _dense_geographic_rectangle(-2, -1, 2, 1, crs=4807)
     seam = _dense_geographic_rectangle(179, 0, 181, 2, crs=4807)
-    rows = gm.GeometryArray([ordinary] * 64 + [seam], crs=4807)
+    rows = gm.GeometryArray(
+        [ordinary] * 64 + [seam], space=gm.Space(crs=4807, model='chart')
+    )
 
     warm = rows.boundary()
     assert '-180' not in warm[64].to_wkt()
 
-    retagged = rows.with_crs(4326, overwrite=True)
+    retagged = rows.with_space(
+        rows.space.__replace__(
+            crs=4326,
+        ),
+        overwrite=True,
+    )
     boundary = retagged.boundary()
     assert '-180' in boundary[64].to_wkt()
     assert '-180' not in boundary[0].to_wkt()
@@ -170,11 +192,10 @@ def test_packed_geographic_boundary_rechecks_admission_after_frame_retag() -> No
 
 def test_packed_geographic_gather_uses_cached_products_for_physical_row_64() -> None:
     ordinary = _dense_geographic_rectangle(-2, -1, 2, 1, crs=4326)
-    spur = gm.Polygon(
-        [(0, 0), (4, 0), (4, 4), (0, 4), (0, 0), (-1, 0), (0, 0)],
-        crs=4326,
+    distant = _dense_geographic_rectangle(10, 10, 14, 14, crs=4326)
+    rows = gm.GeometryArray(
+        [ordinary] * 64 + [distant], space=gm.Space(crs=4326, model='chart')
     )
-    rows = gm.GeometryArray([ordinary] * 64 + [spur], crs=4326)
 
     prefix = rows[:64]
     prefix_boundary = prefix.boundary()
@@ -250,7 +271,7 @@ def test_array_boundary_rejects_the_literal_shell_path_for_invalid_multipolygons
     boundaries = rows.boundary()
 
     assert boundaries[0].to_wkt() == 'LINESTRING (-2 0, 0 0, 0 2, -2 2, -2 0)'
-    assert boundaries[1].to_wkt() == 'LINESTRING (0 0, 4 0, 4 2, 0 2, 0 0)'
+    _assert_boundary_path(boundaries[1], 'LINESTRING (0 0, 4 0, 4 2, 0 2, 0 0)')
 
 
 def test_boundary_preserves_source_zm_on_area_and_residual_cells() -> None:
@@ -347,7 +368,7 @@ SEAM_BOUNDARY_CASES = [
 def test_q_boundary_keeps_seam_members_without_artificial_cut_edges(
     wkt: str, expected_edges: list[tuple[tuple[int, int], tuple[int, int]]]
 ) -> None:
-    shape = gm.from_wkt(wkt, crs=4326)
+    shape = gm.from_wkt(wkt, crs=4326, model='chart')
     boundary = shape.boundary()
     expected = Counter(_edge(left, right) for left, right in expected_edges)
 
@@ -358,7 +379,7 @@ def test_q_boundary_keeps_seam_members_without_artificial_cut_edges(
 def test_q_boundary_retains_a_single_sided_true_seam_edge() -> None:
     polygon = gm.Polygon(
         [(170, 40), (180, 40), (180, 50), (170, 50)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     expected = Counter(
         _edge(left, right)
@@ -379,7 +400,7 @@ def test_q_boundary_retains_a_single_sided_true_seam_edge() -> None:
 def test_q_boundary_keeps_0_to_360_edge_cells_without_meridian_pairs() -> None:
     polygon = gm.Polygon(
         [(190, 10), (200, 10), (200, 20), (190, 20)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     expected = Counter(
         _edge(left, right)
@@ -400,6 +421,7 @@ def test_q_boundary_unions_longitude_translated_multipolygon_members() -> None:
         '((0 0,10 0,10 10,0 10,0 0)),'
         '((360 0,370 0,370 10,360 10,360 0)))',
         crs=4326,
+        model='chart',
     )
     expected = Counter(
         _edge(left, right)
@@ -417,9 +439,11 @@ def test_q_boundary_unions_longitude_translated_multipolygon_members() -> None:
 def test_geographic_boundary_array_preserves_q_results_through_gathers_and_nulls() -> (
     None
 ):
-    first = gm.from_wkt(THREE_BOX_WKT, crs=4326)
-    second = gm.from_wkt(PENTAGON_WKT, crs=4326)
-    gathered = gm.GeometryArray([first, None, second], crs=4326)[[2, 1, 0]].boundary()
+    first = gm.from_wkt(THREE_BOX_WKT, crs=4326, model='chart')
+    second = gm.from_wkt(PENTAGON_WKT, crs=4326, model='chart')
+    gathered = gm.GeometryArray(
+        [first, None, second], space=gm.Space(crs=4326, model='chart')
+    )[[2, 1, 0]].boundary()
 
     assert gathered.is_missing.tolist() == [False, True, False]
     assert gathered[1] is None
@@ -447,7 +471,7 @@ def test_geographic_boundary_repairs_nearest_rings_for_scalar_and_gathered_rows(
         ]
         return gm.Polygon(
             [(100.0 + x * unit, 80.0 + y * unit) for x, y in [*vertices, vertices[0]]],
-            crs=4326,
+            space=gm.Space(crs=4326, model='chart'),
         )
 
     source = gm.GeometryCollection([
@@ -475,7 +499,9 @@ def test_geographic_boundary_repairs_nearest_rings_for_scalar_and_gathered_rows(
     )
 
     scalar = source.boundary()
-    gathered = gm.GeometryArray([None, source], crs=4326)[[1, 0]].boundary()
+    gathered = gm.GeometryArray(
+        [None, source], space=gm.Space(crs=4326, model='chart')
+    )[[1, 0]].boundary()
 
     assert scalar.crs == gm.CRS('EPSG:4326')
     assert _line_edges(scalar) == expected
@@ -488,32 +514,34 @@ def test_geographic_boundary_repairs_nearest_rings_for_scalar_and_gathered_rows(
 def test_q_boundary_polar_ring_does_not_add_a_cut_or_pole_edge() -> None:
     cap = gm.Polygon(
         [(-179, 80), (-120, 80), (-60, 80), (0, 80), (60, 80), (120, 80), (179, 80)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    expected = Counter(
-        _edge(left, right)
-        for left, right in [
-            ((-60, 80), (0, 80)),
-            ((0, 80), (60, 80)),
-            ((60, 80), (120, 80)),
-            ((120, 80), (179, 80)),
-            ((179, 80), (-180, 80)),
-            ((-180, 80), (-179, 80)),
-            ((-179, 80), (-120, 80)),
-            ((-120, 80), (-60, 80)),
-        ]
+    boundary = cap.boundary()
+    expected = gm.LineString(
+        [
+            (-179, 80),
+            (-120, 80),
+            (-60, 80),
+            (0, 80),
+            (60, 80),
+            (120, 80),
+            (179, 80),
+            (-179, 80),
+        ],
+        space=cap.space,
     )
-
-    assert _line_edges(cap.boundary()) == expected
+    assert gm.equals(boundary, expected)
+    assert all(y == 80 for _, y in np.asarray(boundary.coords))
 
 
 def test_seam_only_polygon_boundary_preserves_odd_endpoint_aliases() -> None:
     shape = gm.from_wkt(
         'POLYGON ((-180 -85,180 -85,180 85,-180 85,-180 -85))',
         crs=4326,
+        model='chart',
     )
 
-    assert shape.boundary().to_wkt() == 'MULTIPOINT ((180 -85), (-180 85))'
+    assert shape.boundary().to_wkt() == 'MULTIPOINT ((-180 -85), (-180 85))'
 
 
 def test_q_boundary_interpolates_source_zm_at_emitted_seam_vertices() -> None:
@@ -522,12 +550,23 @@ def test_q_boundary_interpolates_source_zm_at_emitted_seam_vertices() -> None:
         '(170 20 0 100,190 20 20 200,190 40 40 400,'
         '170 40 60 600,170 20 0 100))',
         crs=4326,
+        model='chart',
     )
 
-    assert polygon.boundary().to_wkt() == (
-        'LINESTRING ZM (170 40 60 600, 170 20 0 100, -180 20 10 150, '
-        '-170 20 20 200, -170 40 40 400, -180 40 50 500, 170 40 60 600)'
+    boundary = polygon.boundary()
+    assert boundary.coordinate_axes == 'XYZM'
+    _assert_boundary_path(
+        boundary,
+        'LINESTRING (170 40, 170 20, -180 20, -170 20, -170 40, -180 40, 170 40)',
     )
+    assert {tuple(row) for row in np.asarray(boundary.coords)} == {
+        (170, 20, 0, 100),
+        (-180, 20, 10, 150),
+        (-170, 20, 20, 200),
+        (-170, 40, 40, 400),
+        (-180, 40, 50, 500),
+        (170, 40, 60, 600),
+    }
 
 
 @pytest.mark.parametrize(
@@ -541,5 +580,5 @@ def test_q_boundary_interpolates_source_zm_at_emitted_seam_vertices() -> None:
 def test_geographic_line_boundary_uses_quotient_endpoint_identity(
     wkt: str,
 ) -> None:
-    line = gm.from_wkt(wkt, crs=4326)
+    line = gm.from_wkt(wkt, crs=4326, model='chart')
     assert line.boundary().to_wkt() == 'MULTIPOINT EMPTY'

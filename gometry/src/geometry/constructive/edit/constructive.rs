@@ -1,7 +1,4 @@
-use super::{
-    ExpansionBudget, GeometryKind, MultiPoint, MultiPolygon, NonNegative, Polygon, Result,
-    SegmentPlacement, Shape, remove_repeated_points, remove_repeated_ring_points, split,
-};
+use super::{ExpansionBudget, Result, SegmentPlacement, Shape, split};
 
 impl Shape {
     /// Split the geometry into parts of at most `max_vertices` coordinates
@@ -21,6 +18,9 @@ impl Shape {
         )
     }
 
+    /// Partition admitted source support under its retained curve model.
+    /// The context keeps original-source field interpretation independent of
+    /// computational cut coordinates. Failed construction publishes no parts.
     pub(crate) fn subdivide_with_context(
         &self,
         max_vertices: usize,
@@ -42,77 +42,13 @@ impl Shape {
 }
 
 impl Shape {
+    #[cfg(test)]
     pub fn remove_repeated_points(&self, tolerance: f64) -> Result<Self> {
-        let tolerance = NonNegative::try_new("tolerance", tolerance)?.get();
-        let remove_repeated_polygon = |polygon: &Polygon| -> Result<Option<Polygon>> {
-            polygon.map_rings_collapsing(|ring| remove_repeated_ring_points(ring, tolerance))
-        };
-        Ok(match self {
-            Self::Point(point) => Self::Point(*point),
-            Self::MultiPoint(points) => {
-                if ![
-                    Some(points.xs()),
-                    Some(points.ys()),
-                    points.zs(),
-                    points.ms(),
-                ]
-                .into_iter()
-                .flatten()
-                .all(crate::geometry::column_all_finite)
-                {
-                    return Err(crate::geometry::GeometryErrorKind::NonFiniteCoordinate.into());
-                }
-                let cleaned = remove_repeated_points(points, tolerance)?;
-                let mut cleaned = cleaned.iter();
-                let members = points
-                    .members()
-                    .filter_map(|member| match member {
-                        crate::geometry::MultiMember::Empty => {
-                            Some(crate::geometry::MultiMember::Empty)
-                        },
-                        crate::geometry::MultiMember::Value(_) => {
-                            cleaned.next().map(crate::geometry::MultiMember::Value)
-                        },
-                    })
-                    .collect::<Vec<_>>();
-                if members.is_empty() {
-                    Self::typed_empty(GeometryKind::MultiPoint, points.axes())
-                } else {
-                    Self::MultiPoint(MultiPoint::try_new(points.axes(), members)?)
-                }
-            },
-            Self::LineString(points) => Self::LineString(points.remove_repeated_points(tolerance)?),
-            Self::MultiLineString(lines) => Self::MultiLineString(
-                lines
-                    .try_map_values(lines.axes(), |line| line.remove_repeated_points(tolerance))?,
-            ),
-            Self::Polygon(polygon) => remove_repeated_polygon(polygon)?.map_or_else(
-                || Self::typed_empty(GeometryKind::Polygon, polygon.axes()),
-                Self::Polygon,
-            ),
-            Self::MultiPolygon(polygons) => {
-                let members = polygons
-                    .members_with_values()
-                    .map(|member| match member {
-                        crate::geometry::MultiMember::Empty => {
-                            Ok(crate::geometry::MultiMember::Empty)
-                        },
-                        crate::geometry::MultiMember::Value(polygon) => {
-                            Ok(remove_repeated_polygon(polygon)?.map_or(
-                                crate::geometry::MultiMember::Empty,
-                                crate::geometry::MultiMember::Value,
-                            ))
-                        },
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Self::MultiPolygon(MultiPolygon::try_new(polygons.axes(), members)?)
-            },
-            Self::GeometryCollection(geometries) => Self::GeometryCollection(
-                geometries
-                    .try_map_members(|geometry| geometry.remove_repeated_points(tolerance))?,
-            ),
-            Self::Empty(..) => self.clone(),
-        })
+        self.remove_repeated_points_proximity(
+            tolerance,
+            &crate::crs::ResolvedMetric::COORDINATE,
+            crate::geometry::TopologyDomain::Cartesian,
+        )
     }
 
     /// Densify every segment chain by `fraction` (see `densify_points`) —
@@ -156,6 +92,12 @@ impl Shape {
                     geometry.densified_budgeted_with_placement(fraction, placement, budget)
                 })?)
             },
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 
@@ -198,6 +140,12 @@ impl Shape {
                 })?)
             },
             Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 }

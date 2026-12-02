@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use super::PackedRow;
 use crate::error::Result;
+use crate::geometry::space::ModelConstraint;
+use crate::geometry::types::StoredRings;
 use crate::geometry::{
     Bounds, CoordSeq, CoordinateAxes, Coordinates, GeometryKind, Point, PreparedPlan, Shape,
     ShapeCountQuery,
@@ -13,36 +15,31 @@ pub(crate) struct CoordRow<'a> {
 }
 
 impl<'a> CoordRow<'a> {
-    #[inline]
-    pub(crate) fn new(coords: &'a CoordSeq, window: std::ops::Range<usize>) -> Self {
-        assert!(
-            window.start <= window.end && window.end <= coords.len(),
-            "coord row window must lie within its coordinate sequence"
-        );
+    pub(crate) const fn new(coords: &'a CoordSeq, window: std::ops::Range<usize>) -> Self {
         Self { coords, window }
     }
 
+    /// Borrow the aligned XY columns restricted to this row.
     #[inline]
-    fn columns(&self) -> (&'a [f64], &'a [f64]) {
-        let range = self.window.clone();
-        // SAFETY: `CoordRow::new` proved `window.start <= window.end <= coords.len()`,
-        // and `coords.xs()` / `coords.ys()` both have length `coords.len()`.
-        unsafe {
-            (
-                self.coords.xs().get_unchecked(range.clone()),
-                self.coords.ys().get_unchecked(range),
-            )
-        }
+    pub(in crate::geometry) fn columns(&self) -> (&'a [f64], &'a [f64]) {
+        (
+            self.coords
+                .xs()
+                .get(self.window.clone())
+                .expect("admitted row x window"),
+            self.coords
+                .ys()
+                .get(self.window.clone())
+                .expect("admitted row y window"),
+        )
     }
 }
 
 impl Coordinates for CoordRow<'_> {
-    #[inline]
     fn coord_count(&self) -> usize {
         self.window.len()
     }
 
-    #[inline]
     fn nth_coord(&self, index: usize) -> Point {
         self.coords.point_at(
             self.window
@@ -52,46 +49,36 @@ impl Coordinates for CoordRow<'_> {
         )
     }
 
-    #[inline]
     fn xy_columns(&self) -> Option<(&[f64], &[f64])> {
         Some(self.columns())
     }
 
-    #[inline]
     fn z_column(&self) -> Option<&[f64]> {
         self.coords.zs().map(|values| {
-            // SAFETY: `CoordRow::new` proved `window.start <= window.end <= coords.len()`,
-            // and active `zs` has length `coords.len()`.
-            unsafe { values.get_unchecked(self.window.clone()) }
+            values
+                .get(self.window.clone())
+                .expect("admitted row z window")
         })
     }
 
-    #[inline]
     fn m_column(&self) -> Option<&[f64]> {
         self.coords.ms().map(|values| {
-            // SAFETY: `CoordRow::new` proved `window.start <= window.end <= coords.len()`,
-            // and active `ms` has length `coords.len()`.
-            unsafe { values.get_unchecked(self.window.clone()) }
+            values
+                .get(self.window.clone())
+                .expect("admitted row m window")
         })
     }
 }
 
 pub(crate) enum PolygonRings<'a> {
-    Shape(
-        std::iter::Chain<
-            std::iter::Once<&'a crate::geometry::Ring>,
-            std::slice::Iter<'a, crate::geometry::Ring>,
-        >,
-    ),
-    Packed {
-        row: PackedRow<'a>,
-        next: usize,
-    },
+    Shape(StoredRings<'a>),
+    Packed { row: PackedRow<'a>, next: usize },
 }
 
 impl<'a> Iterator for PolygonRings<'a> {
     type Item = CoordRow<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Shape(rings) => rings
@@ -128,7 +115,6 @@ impl<'a> From<&'a Shape> for ShapeRow<'a> {
 }
 
 impl<'a> ShapeRow<'a> {
-    #[inline]
     pub(crate) fn from_packed(row: PackedRow<'a>) -> Self {
         row.point_value().map_or(Self::Packed(row), Self::Point)
     }
@@ -143,7 +129,43 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
-    #[inline]
+    /// First extended kind in this row, including collection members and typed empties.
+    /// Packed rows can only hold simple features.
+    pub(crate) fn extended_kind(self) -> Option<GeometryKind> {
+        match self {
+            Self::Handle(handle) => handle.shape().extended_kind(),
+            Self::Shape(shape) => shape.extended_kind(),
+            Self::Point(_) | Self::Packed(_) => None,
+        }
+    }
+
+    /// Declared dimension without materializing a packed row or walking a collection.
+    pub(crate) fn topological_dimension(self) -> crate::geometry::Dimension {
+        match self {
+            Self::Handle(handle) => handle.shape().topological_dimension(),
+            Self::Shape(shape) => shape.topological_dimension(),
+            Self::Point(_) => crate::geometry::Dimension::Point,
+            Self::Packed(row) => row.kind().topological_dimension(),
+        }
+    }
+
+    /// Curve-model constraint of this selected row, without preparing topology
+    /// or materializing packed coordinate storage.
+    pub(crate) fn model_constraint(self) -> ModelConstraint {
+        match self {
+            Self::Handle(handle) => ModelConstraint::of(handle.shape()),
+            Self::Shape(shape) => ModelConstraint::of(shape),
+            Self::Point(_) => ModelConstraint::Points,
+            Self::Packed(row) => {
+                if row.kind() == GeometryKind::Point {
+                    ModelConstraint::Points
+                } else {
+                    ModelConstraint::Declared
+                }
+            },
+        }
+    }
+
     pub(crate) fn axes(self) -> CoordinateAxes {
         match self {
             Self::Handle(handle) => handle.shape().axes(),
@@ -153,7 +175,25 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
-    #[inline]
+    /// Meter axis discovery for large stored collection or polygon rows.
+    pub(crate) fn axes_with_work<W: crate::work::Work>(
+        self,
+        work: &mut W,
+    ) -> crate::work::WorkResult<W, CoordinateAxes> {
+        match self {
+            Self::Handle(handle) => handle.shape().axes_with_work(work),
+            Self::Shape(shape) => shape.axes_with_work(work),
+            Self::Point(point) => {
+                work.charge(1)?;
+                Ok(CoordinateAxes::from_point(point))
+            },
+            Self::Packed(row) => {
+                work.charge(1)?;
+                Ok(row.axes())
+            },
+        }
+    }
+
     pub(crate) fn point(self) -> Option<Point> {
         match self {
             Self::Point(point) => Some(point),
@@ -167,7 +207,8 @@ impl<'a> ShapeRow<'a> {
                 | Shape::Polygon(_)
                 | Shape::MultiPolygon(_)
                 | Shape::GeometryCollection(_)
-                | Shape::Empty(..),
+                | Shape::Empty(..)
+                | Shape::Extended(_),
             ) => None,
         }
     }
@@ -181,7 +222,6 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
-    #[inline]
     pub(crate) fn is_empty(self) -> bool {
         match self {
             Self::Handle(handle) => handle.shape().is_empty(),
@@ -191,7 +231,6 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
-    #[inline]
     pub(crate) fn has_area_parts(self) -> bool {
         match self {
             Self::Handle(plan) => plan.shape().has_area_parts(),
@@ -201,12 +240,34 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
-    #[inline]
     pub(crate) fn line_columns(self) -> Option<(&'a [f64], &'a [f64])> {
         self.line_coords().map(|coords| coords.columns())
     }
 
-    #[inline]
+    /// Closed intersection with an admitted Cartesian rectangle for a single
+    /// line occurrence. A segment envelope alone cannot certify corner contact.
+    pub(crate) fn line_intersects_rectangle(self, rect: Bounds) -> Option<bool> {
+        use crate::geometry::segments::contact::{RectContact, segment_vs_rect};
+        use crate::geometry::{Segment, XY};
+        let (xs, ys) = self.line_columns()?;
+        Some(
+            xs.array_windows::<2>()
+                .zip(ys.array_windows::<2>())
+                .any(|(&[ax, bx], &[ay, by])| {
+                    !matches!(
+                        segment_vs_rect(
+                            Segment {
+                                start: XY::new(ax, ay),
+                                end: XY::new(bx, by)
+                            },
+                            rect
+                        ),
+                        RectContact::None
+                    )
+                }),
+        )
+    }
+
     pub(crate) fn line_coords(self) -> Option<CoordRow<'a>> {
         match self {
             Self::Handle(plan) => Self::Shape(plan.shape()).line_coords(),
@@ -229,7 +290,8 @@ impl<'a> ShapeRow<'a> {
                 | Shape::Polygon(_)
                 | Shape::MultiPolygon(_)
                 | Shape::GeometryCollection(_)
-                | Shape::Empty(..),
+                | Shape::Empty(..)
+                | Shape::Extended(_),
             ) => None,
         }
     }
@@ -238,9 +300,7 @@ impl<'a> ShapeRow<'a> {
     pub(crate) fn polygon_rings(self) -> Option<PolygonRings<'a>> {
         match self {
             Self::Handle(plan) => Self::Shape(plan.shape()).polygon_rings(),
-            Self::Shape(Shape::Polygon(polygon)) => Some(PolygonRings::Shape(
-                std::iter::once(&polygon.shell).chain(polygon.holes.iter()),
-            )),
+            Self::Shape(Shape::Polygon(polygon)) => Some(PolygonRings::Shape(polygon.rings())),
             Self::Packed(row @ PackedRow::Polygons { rings_start, .. }) => {
                 Some(PolygonRings::Packed {
                     row,
@@ -256,7 +316,8 @@ impl<'a> ShapeRow<'a> {
                 | Shape::MultiLineString(_)
                 | Shape::MultiPolygon(_)
                 | Shape::GeometryCollection(_)
-                | Shape::Empty(..),
+                | Shape::Empty(..)
+                | Shape::Extended(_),
             ) => None,
         }
     }
@@ -413,7 +474,6 @@ impl<'a> ShapeRow<'a> {
             .and_then(|result| result)
     }
 
-    #[inline]
     pub(crate) fn quick_bounds(self) -> Option<Bounds> {
         match self {
             Self::Handle(handle) => handle.bounds(),

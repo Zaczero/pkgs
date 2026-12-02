@@ -81,7 +81,7 @@ fn retained_producer_branches_keep_long_half_and_multiple_turn_intent() {
 }
 
 #[test]
-fn retained_source_connection_preserves_relative_lift_and_public_half_turn_policy() {
+fn retained_source_connection_preserves_relative_lift_and_half_turn_direction() {
     let frame = degrees();
     let axis = frame.longitude();
     let connection = axis.chart_connection(530.0, 190.0).unwrap();
@@ -96,14 +96,14 @@ fn retained_source_connection_preserves_relative_lift_and_public_half_turn_polic
     .unwrap();
     assert_eq!(edge.chart_position(0.5).unwrap().x, 180.0);
     assert_eq!(edge.chart_position(1.0).unwrap().x, 190.0);
-    drop(
-        ChartEdge::new(
-            Point::new_raw_xy(0.0, 10.0),
-            Point::new_raw_xy(180.0, 20.0),
-            frame,
-        )
-        .unwrap_err(),
-    );
+    let half_turn = ChartEdge::new(
+        Point::new_raw_xy(0.0, 10.0),
+        Point::new_raw_xy(180.0, 20.0),
+        frame,
+    )
+    .unwrap();
+    assert_eq!(half_turn.chart_position(0.5).unwrap().x, 90.0);
+    assert_eq!(half_turn.chart_position(0.5).unwrap().y, 15.0);
 }
 
 #[rstest::rstest]
@@ -187,12 +187,12 @@ fn source_sheet_publication_uses_rust_admitted_frame_periods_and_branches(
         let admitted = axis.chart_connection(source_start, source_end).unwrap();
         let edge = ChartEdge::new(start, end, frame).unwrap();
         assert_eq!(
-            edge.retained_longitude().endpoints(),
+            edge.retained_displacement().endpoints(),
             &[admitted.start, admitted.end],
             "{name}, turns={turns}: admitted canonical endpoints"
         );
         assert_eq!(
-            edge.retained_longitude().periods(),
+            edge.retained_displacement().periods(),
             i64::from(admitted.source_lift),
             "{name}, turns={turns}: admitted relative lift"
         );
@@ -408,8 +408,13 @@ fn source_sheet_publication_keeps_readable_circles_and_rejects_collapsed_interva
 
     let circle_start = Point::new_raw_xy(10.0, 0.0);
     let circle_end = Point::new_raw_xy(370.0, 0.0);
-    let circle = ChartEdge::new(circle_start, circle_end, degrees()).unwrap();
-    assert_eq!(circle.retained_longitude().periods(), 1);
+    let frame = degrees();
+    let retained = frame
+        .longitude()
+        .retained_native_endpoints(circle_start.x, circle_end.x, 1)
+        .unwrap();
+    let circle = ChartEdge::from_retained(circle_start, circle_end, frame, retained).unwrap();
+    assert_eq!(circle.retained_displacement().periods(), 1);
     assert_eq!(
         circle
             .source_interval_initial_piece_count(0.0, 1.0)
@@ -417,48 +422,69 @@ fn source_sheet_publication_keeps_readable_circles_and_rejects_collapsed_interva
         2
     );
     assert!(
-        circle
+        !circle
             .source_interval_reads_correctly(0.0, 1.0, circle_start, circle_end)
-            .unwrap()
+            .unwrap(),
+        "two raw aliases do not read back the native root's full turn"
     );
-    let mut authentic_circle = Vec::new();
-    circle
-        .publish_source_interval(
-            circle_start,
-            circle_end,
-            0.0,
-            1.0,
-            |parameter| circle.chart_position(parameter),
-            |parameter, point, refined| {
-                authentic_circle.push((parameter, point.x, refined));
-                Ok(())
-            },
-            "line_substring",
-        )
-        .unwrap();
-    assert_eq!(authentic_circle, [(0.0, 10.0, false), (1.0, 370.0, false)]);
     let negative_circle_end = Point::new_raw_xy(-350.0, 0.0);
-    let negative_circle = ChartEdge::new(circle_start, negative_circle_end, degrees()).unwrap();
-    assert_eq!(negative_circle.retained_longitude().periods(), -1);
-    let mut authentic_negative_circle = Vec::new();
-    negative_circle
-        .publish_source_interval(
+    for end in [circle_end, negative_circle_end] {
+        let raw_alias = ChartEdge::new(circle_start, end, frame).unwrap();
+        assert_eq!(raw_alias.retained_displacement().periods(), 0);
+        assert!(
+            raw_alias
+                .source_interval_reads_correctly(0.0, 1.0, circle_start, end)
+                .unwrap(),
+            "raw endpoint aliases represent the zero step"
+        );
+    }
+    let negative_circle = ChartEdge::from_retained(
+        circle_start,
+        negative_circle_end,
+        frame,
+        frame
+            .longitude()
+            .retained_native_endpoints(circle_start.x, negative_circle_end.x, -1)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(negative_circle.retained_displacement().periods(), -1);
+    for (edge, end) in [
+        (&circle, circle_end),
+        (&negative_circle, negative_circle_end),
+    ] {
+        let mut published = Vec::new();
+        edge.publish_source_interval(
             circle_start,
-            negative_circle_end,
+            end,
             0.0,
             1.0,
-            |parameter| negative_circle.chart_position(parameter),
+            |parameter| edge.chart_position(parameter),
             |parameter, point, refined| {
-                authentic_negative_circle.push((parameter, point.x, refined));
+                published.push((parameter, point, refined));
                 Ok(())
             },
             "line_substring",
         )
         .unwrap();
-    assert_eq!(authentic_negative_circle, [
-        (0.0, 10.0, false),
-        (1.0, -350.0, false)
-    ]);
+        assert_eq!(published.first(), Some(&(0.0, circle_start, false)));
+        assert_eq!(published.last(), Some(&(1.0, end, false)));
+        assert!(
+            published.len() > 2,
+            "a full turn needs readable interior records"
+        );
+        for [(from, start, _), (to, finish, refined)] in published.array_windows::<2>() {
+            assert!(from < to);
+            assert!(
+                edge.source_interval_reads_correctly(*from, *to, *start, *finish)
+                    .unwrap()
+            );
+            assert_eq!(
+                *refined,
+                !crate::geometry::same_topological_coordinate(*to, 1.0)
+            );
+        }
+    }
     assert_eq!(
         circle
             .source_interval_initial_piece_count(0.25, 1.0)
@@ -567,7 +593,7 @@ fn source_sheet_publication_keeps_readable_circles_and_rejects_collapsed_interva
     let large_edge = ChartEdge::new(large_start, large_end, degrees()).unwrap();
     let large_site = retained_source_sheet_site(
         large_start.x,
-        large_edge.retained_longitude(),
+        large_edge.retained_displacement(),
         degrees().longitude(),
         0.1,
     )
@@ -594,14 +620,14 @@ fn source_sheet_publication_keeps_readable_circles_and_rejects_collapsed_interva
     let huge = ChartEdge::new(huge_start, huge_end, degrees()).unwrap();
     let source_sheet = retained_source_sheet_site(
         huge_start.x,
-        huge.retained_longitude(),
+        huge.retained_displacement(),
         degrees().longitude(),
         0.5,
     )
     .unwrap();
     assert_eq!(source_sheet.to_bits(), huge_start.x.to_bits());
     let _ = retained_source_interval_initial_piece_count(
-        huge.retained_longitude(),
+        huge.retained_displacement(),
         degrees().longitude(),
         0.0,
         0.5,

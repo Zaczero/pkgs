@@ -90,5 +90,6 @@ pub(crate) fn dimension(shape: &Shape) -> Option<Dimension> {
         Shape::Polygon(_) => Some(Dimension::Surface),
         Shape::MultiPolygon(polygons) => (!polygons.is_empty()).then_some(Dimension::Surface),
         Shape::GeometryCollection(parts) => parts.iter().filter_map(dimension).max(),
+        crate::geometry::Shape::Extended(extended) => Some(extended.kind().topological_dimension()),
     }
 }

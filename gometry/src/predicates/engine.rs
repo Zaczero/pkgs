@@ -55,6 +55,11 @@ pub(crate) enum PreparedTopologyPair<'a> {
         left: GeographicPrepared<'a>,
         right: GeographicPrepared<'a>,
     },
+    Spherical {
+        left: &'a PreparedPlan,
+        right: &'a PreparedPlan,
+        frame: crate::geographic::GeographicFrame,
+    },
 }
 
 impl<'a> PreparedTopologyPair<'a> {
@@ -67,9 +72,10 @@ impl<'a> PreparedTopologyPair<'a> {
     ) -> crate::error::Result<Self> {
         match domain {
             TopologyDomain::Cartesian => Ok(Self::Cartesian { left, right }),
-            TopologyDomain::Geographic(frame) => {
+            TopologyDomain::Chart(frame) => {
                 Self::try_geographic(left, left_cache, right, right_cache, frame)
             },
+            TopologyDomain::Spherical(frame) => Ok(Self::Spherical { left, right, frame }),
         }
     }
 
@@ -111,6 +117,9 @@ impl<'a> PreparedTopologyPair<'a> {
             Self::Cartesian { left, right } => graph_relate_data(left, right),
             Self::Geographic { left, right } => {
                 crate::geometry::graph_relate_data_geographic(left, right)
+            },
+            Self::Spherical { left, right, frame } => {
+                crate::geometry::spherical_relate(left.shape(), right.shape(), frame)
             },
         }
     }

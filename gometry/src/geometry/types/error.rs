@@ -3,8 +3,63 @@ use thiserror::Error;
 use crate::error::Error as CrateError;
 use crate::geometry::CoordinateAxes;
 
+/// Logical output position, never a compact row index or a rendered Python key.
+#[derive(Clone, Copy, Debug)]
+pub enum PrecisionAddress {
+    Scalar,
+    Row(usize),
+    Group(usize),
+}
+
+impl core::fmt::Display for PrecisionAddress {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Scalar => Ok(()),
+            Self::Row(row) => write!(f, " at array row {row}"),
+            Self::Group(group) => write!(f, " at dissolve group {group}"),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum GeometryErrorKind {
+    /// The requested grid cannot represent a mandatory coordinate or native incidence.
+    #[error(
+        "{operation}: requested precision lattice is incompatible with the source geometry{address}"
+    )]
+    PrecisionIncompatible {
+        operation: &'static str,
+        address: PrecisionAddress,
+    },
+    /// Operand interpretations disagree after coordinate-frame admission.
+    #[error(
+        "{operation} requires compatible geometry models; got {left} and {right}; use with_space(...) or to_space(...) to align them"
+    )]
+    ModelMismatch {
+        operation: Box<str>,
+        left: &'static str,
+        right: &'static str,
+    },
+    /// Opposite physical endpoints do not determine one minor great-circle arc.
+    #[error("spherical edges between antipodal endpoints require an explicit waypoint")]
+    AntipodalSphericalEdge,
+    /// The whole physical surface cannot acquire a coordinate-plane interpretation.
+    #[error("coordinate-free Full requires a chart or spherical Space, not Planar")]
+    FullRequiresGeographicSpace,
+    /// A selected surface side has no matching bounded coordinate-plane ring.
+    #[error(
+        "the selected polygon region cannot be represented by a bounded Planar ring; use to_space(...) for shape-preserving conversion"
+    )]
+    SelectedExteriorRequiresGeographicSpace,
+    /// A collapsed geographic trace cannot be represented by Planar winding fill.
+    #[error(
+        "the selected polygon support cannot be represented by a bounded Planar ring; use to_space(...) for shape-preserving conversion"
+    )]
+    SelectedRingSupportRequiresGeographicSpace,
+    /// Coordinate-free Full has no representation in the requested coordinate
+    /// format. An owning serialization retains the value without inventing cuts.
+    #[error("{format} cannot encode coordinate-free Full; use an owning serialization")]
+    UnsupportedFullEncoding { format: &'static str },
     #[error("coordinates must be finite")]
     NonFiniteCoordinate,
     #[error("coordinate lanes must have the same length, got x={0} and {1}")]
@@ -38,7 +93,9 @@ pub enum GeometryErrorKind {
     Projection(Box<str>),
     #[error("projection failed: {0}")]
     ProjectionDomain(Box<str>),
-    #[error("polygon rings require at least three coordinates, got {0}")]
+    #[error(
+        "polygon rings require at least three coordinates, or four including the closing coordinate; got {0}"
+    )]
     RingTooShort(usize),
     #[error("rectangle bounds must be finite and ordered min <= max")]
     InvalidRectangle,
@@ -92,11 +149,8 @@ pub enum GeometryErrorKind {
     PointSplitterRequired,
     #[error("a Polygon or MultiPolygon is required")]
     PolygonRequired,
-    #[error(
-        "snap_to_grid grid_size is too fine for the coordinate magnitude (the snapped coordinate \
-         overflowed)"
-    )]
-    SnapGridTooFine,
+    #[error("the nearest grid slot rounds outside the finite binary64 coordinate range")]
+    UnrepresentableGridCoordinate,
     #[error("split_antimeridian failed: {0}")]
     AntimeridianSplitFailed(Box<str>),
     #[error(
@@ -146,6 +200,8 @@ pub enum GeometryErrorKind {
         constructed: usize,
         evaluations: u64,
     },
+    #[error("{operation} did not finish geographic grid reconstruction within {limit} work ticks")]
+    GeographicGridWorkLimit { operation: &'static str, limit: u64 },
     #[error("Frechet distance requires a LineString or single-line MultiLineString")]
     FrechetLineStringRequired,
     #[error("{0} cannot represent Z/M; remove the unsupported ordinates explicitly first")]
@@ -179,11 +235,97 @@ pub enum GeometryErrorKind {
     /// Python boundary reports this as `ParseError(format="pickle")`.
     #[error("{0}")]
     PicklePayload(Box<str>),
+    /// A simple-feature operation received a PostGIS curve or surface value. The caller
+    /// chooses the discretization by calling `linearize()` first.
+    #[error("{operation} does not support {kind}; call linearize() first")]
+    CurveOrSurfaceUnsupported {
+        operation: Box<str>,
+        kind: &'static str,
+    },
+    /// A curve measured with a geodesic metric. Its arcs are drawn in the coordinate plane,
+    /// so only a coordinate-unit measure or a linearization is defined.
+    #[error(
+        "{operation} does not support {kind} with a geodesic metric; measure in coordinate units with {call}, or call linearize() first",
+        call = cartesian_call(.operation)
+    )]
+    CurveGeodesicUnsupported {
+        operation: Box<str>,
+        kind: &'static str,
+    },
+    /// A linear map that is not a similarity, applied to circular arcs. Only rotation,
+    /// reflection, translation and uniform scaling map a circle to a circle.
+    #[error(
+        "{operation} would turn the circular arcs of a {kind} into ellipses; only rotation, reflection, translation and uniform scaling keep them circular; call linearize() first"
+    )]
+    ArcDistortion {
+        operation: Box<str>,
+        kind: &'static str,
+    },
     #[error("{0}")]
     Invalid(Box<str>),
 }
 
+/// The Python call that measures `operation` in coordinate units. `length` and `area` are
+/// properties, so their metric is selected through the module functions.
+fn cartesian_call(operation: &str) -> String {
+    match operation {
+        "length" | "area" => format!("gm.{operation}(geom, metric='cartesian')"),
+        _ => format!("{operation}(metric='cartesian')"),
+    }
+}
+
 impl GeometryErrorKind {
+    /// Reject a curve or surface kind at an operation boundary.
+    /// A curve or surface given a spherical or chart interpretation.
+    pub(crate) fn planar_only(kind: crate::geometry::GeometryKind) -> CrateError {
+        Self::message(format!(
+            "{} requires a planar Space; curves and surfaces are defined on the coordinate plane",
+            kind.geometry_type()
+        ))
+    }
+
+    /// Reject a value holding a curve or surface kind, as found by `Shape::extended_kind`,
+    /// at an operation defined only on simple features.
+    pub(crate) fn reject_curves(
+        kind: Option<crate::geometry::GeometryKind>,
+        operation: &str,
+    ) -> Result<(), CrateError> {
+        kind.map_or(Ok(()), |kind| Err(Self::curve_or_surface(operation, kind)))
+    }
+
+    pub(crate) fn curve_geodesic(
+        operation: impl Into<Box<str>>,
+        kind: crate::geometry::GeometryKind,
+    ) -> CrateError {
+        Self::CurveGeodesicUnsupported {
+            operation: operation.into(),
+            kind: kind.geometry_type(),
+        }
+        .into()
+    }
+
+    pub(crate) fn arc_distortion(
+        operation: impl Into<Box<str>>,
+        kind: crate::geometry::GeometryKind,
+    ) -> CrateError {
+        Self::ArcDistortion {
+            operation: operation.into(),
+            kind: kind.geometry_type(),
+        }
+        .into()
+    }
+
+    pub(crate) fn curve_or_surface(
+        operation: impl Into<Box<str>>,
+        kind: crate::geometry::GeometryKind,
+    ) -> CrateError {
+        Self::CurveOrSurfaceUnsupported {
+            operation: operation.into(),
+            kind: kind.geometry_type(),
+        }
+        .into()
+    }
+
     #[expect(
         clippy::impl_trait_in_params,
         reason = "the factory accepts any message conversion; a named generic is not part of its error API"
@@ -283,6 +425,11 @@ impl GeometryErrorKind {
     )]
     pub fn message(message: impl Into<Box<str>>) -> CrateError {
         Self::Invalid(message.into()).into()
+    }
+
+    /// Decode an owned native diagnostic, reusing valid UTF-8 and replacing malformed bytes.
+    pub(crate) fn native_message(message: Vec<u8>) -> CrateError {
+        Self::message(String::from_utf8_lossy_owned(message))
     }
 
     pub fn unrepresentable_output(operation: &'static str) -> CrateError {

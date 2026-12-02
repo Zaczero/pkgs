@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import gometry as gm
 import numpy as np
@@ -59,16 +59,18 @@ def _assert_identity_row_error(
 
 
 @pytest.mark.parametrize('force_over', [False, True], ids=['in-core', 'proj'])
-def test_mixed_to_crs_arbitrates_xy_and_xyz_failures_by_logical_row(
+def test_mixed_to_space_arbitrates_xy_and_xyz_failures_by_logical_row(
     force_over: bool,
 ) -> None:
     values = gm.GeometryArray([
-        gm.Point(-90.0, 0.0, z=1.0, crs=4326),
-        gm.Point(-90.0, 0.0, crs=4326),
+        gm.Point(-90.0, 0.0, z=1.0, space=gm.Space(crs=4326)),
+        gm.Point(-90.0, 0.0, space=gm.Space(crs=4326)),
     ])
 
     error = _assert_row_error(
-        lambda: values.to_crs(32660, force_over=force_over),
+        lambda: values.to_space(
+            gm.Space(crs=32660, model='planar'), force_over=force_over
+        ),
         0,
     )
     if force_over:
@@ -86,15 +88,13 @@ def test_mixed_to_crs_arbitrates_xy_and_xyz_failures_by_logical_row(
     ],
 )
 @pytest.mark.parametrize('force_over', [False, True], ids=['in-core', 'proj'])
-def test_packed_point_to_crs_reports_displayed_selection_row(
+def test_packed_point_to_space_reports_displayed_selection_row(
     selected: str,
     row: int,
     force_over: bool,
 ) -> None:
     source = gm.points(
-        [0.0, 1.0, -90.0, -90.0],
-        [0.0, 0.0, 0.0, 0.0],
-        crs=4326,
+        [0.0, 1.0, -90.0, -90.0], [0.0, 0.0, 0.0, 0.0], space=gm.Space(crs=4326)
     )
     values = {
         'slice': source[1:4],
@@ -103,43 +103,53 @@ def test_packed_point_to_crs_reports_displayed_selection_row(
         'duplicate': source[[2, 2, 0]],
     }[selected]
 
-    _assert_row_error(lambda: values.to_crs(32660, force_over=force_over), row)
+    _assert_row_error(
+        lambda: values.to_space(
+            gm.Space(crs=32660, model='planar'), force_over=force_over
+        ),
+        row,
+    )
 
 
 @pytest.mark.parametrize('force_over', [False, True], ids=['in-core', 'proj'])
 @pytest.mark.parametrize('kind', ['lines', 'polygons'])
-def test_packed_line_and_polygon_to_crs_reports_displayed_row(
+def test_packed_line_and_polygon_to_space_reports_displayed_row(
     force_over: bool,
     kind: str,
 ) -> None:
     if kind == 'lines':
         source = gm.GeometryArray([
-            gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
-            gm.LineString([(0.0, 0.0), (-90.0, 0.0)], crs=4326),
-            gm.LineString([(2.0, 2.0), (3.0, 3.0)], crs=4326),
+            gm.LineString([(177.0, 0.0), (178.0, 1.0)], space=gm.Space(crs=4326)),
+            gm.LineString([(177.0, 0.0), (87.0, 0.0)], space=gm.Space(crs=4326)),
+            gm.LineString([(177.0, 2.0), (178.0, 3.0)], space=gm.Space(crs=4326)),
         ])
     else:
         source = gm.GeometryArray([
-            gm.box(0.0, 0.0, 1.0, 1.0, crs=4326),
+            gm.box(177.0, 0.0, 178.0, 1.0, space=gm.Space(crs=4326)),
             gm.Polygon(
-                [(-90.0, 0.0), (-89.0, 0.0), (-89.0, 1.0), (-90.0, 0.0)],
-                crs=4326,
+                [(87.0, 0.0), (88.0, 0.0), (88.0, 1.0), (87.0, 0.0)],
+                space=gm.Space(crs=4326),
             ),
-            gm.box(2.0, 2.0, 3.0, 3.0, crs=4326),
+            gm.box(177.0, 2.0, 178.0, 3.0, space=gm.Space(crs=4326)),
         ])
 
     selected = source[[2, 1, 0]]
-    _assert_row_error(lambda: selected.to_crs(32660, force_over=force_over), 1)
+    _assert_row_error(
+        lambda: selected.to_space(
+            gm.Space(crs=32660, model='planar'), force_over=force_over
+        ),
+        1,
+    )
 
 
 @pytest.mark.parametrize('force_over', [False, True], ids=['in-core', 'proj'])
-def test_compact_nullable_packed_point_to_crs_reports_gathered_logical_row(
+def test_compact_nullable_packed_point_to_space_reports_gathered_logical_row(
     force_over: bool,
 ) -> None:
     source = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(-90.0, 0.0, crs=4326),
+        gm.Point(-90.0, 0.0, space=gm.Space(crs=4326)),
     ])
     selected = source[[1, 2, 0]]
 
@@ -148,16 +158,21 @@ def test_compact_nullable_packed_point_to_crs_reports_gathered_logical_row(
     assert selected.to_arrow().type.extension_name == 'geoarrow.point'
     assert len(selected.coords.x) == 2
 
-    _assert_row_error(lambda: selected.to_crs(32660, force_over=force_over), 1)
+    _assert_row_error(
+        lambda: selected.to_space(
+            gm.Space(crs=32660, model='planar'), force_over=force_over
+        ),
+        1,
+    )
 
 
 @pytest.mark.parametrize('force_over', [False, True], ids=['in-core', 'proj'])
-def test_masked_mixed_to_crs_reports_gathered_logical_row(force_over: bool) -> None:
+def test_masked_mixed_to_space_reports_gathered_logical_row(force_over: bool) -> None:
     """Mixed WKB storage keeps row-aligned missingness outside packed lanes."""
     source = gm.GeometryArray([
         None,
-        gm.Point(-90.0, 0.0, crs=4326),
-        gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
+        gm.Point(-90.0, 0.0, space=gm.Space(crs=4326)),
+        gm.LineString([(177.0, 0.0), (178.0, 1.0)], space=gm.Space(crs=4326)),
     ])
     selected = source[[2, 0, 1]]
 
@@ -166,30 +181,38 @@ def test_masked_mixed_to_crs_reports_gathered_logical_row(force_over: bool) -> N
     assert selected.to_arrow().type.extension_name == 'geoarrow.wkb'
     assert selected.geometry_type == ['LineString', None, 'Point']
 
-    _assert_row_error(lambda: selected.to_crs(32660, force_over=force_over), 2)
+    _assert_row_error(
+        lambda: selected.to_space(
+            gm.Space(crs=32660, model='planar'), force_over=force_over
+        ),
+        2,
+    )
 
 
 @pytest.mark.parametrize('force_over', [False, True], ids=['in-core', 'proj'])
 def test_multiple_bad_rows_report_first_logical_row(
     force_over: bool,
 ) -> None:
-    values = gm.points(
-        [-90.0, -90.0, 0.0],
-        [0.0, 0.0, 0.0],
-        crs=4326,
-    )
+    values = gm.points([-90.0, -90.0, 0.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326))
 
-    _assert_row_error(lambda: values.to_crs(32660, force_over=force_over), 0)
+    _assert_row_error(
+        lambda: values.to_space(
+            gm.Space(crs=32660, model='planar'), force_over=force_over
+        ),
+        0,
+    )
 
 
 def test_array_setup_error_and_scalar_transform_error_have_no_row_note() -> None:
-    values = gm.points([0.0], [0.0], crs=4326)
+    values = gm.points([0.0], [0.0], space=gm.Space(crs=4326))
     with pytest.raises(gm.CRSError) as setup:
-        values.to_crs('EPSG:999999')
+        values.to_space(gm.Space(crs='EPSG:999999', model='planar'))
     assert not hasattr(setup.value, '__notes__')
 
     with pytest.raises(gm.TransformError) as scalar:
-        gm.Point(-90.0, 0.0, crs=4326).to_crs(32660)
+        gm.Point(-90.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=32660, model='planar')
+        )
     assert not hasattr(scalar.value, '__notes__')
 
 
@@ -237,7 +260,9 @@ def test_default_proj_transform_admits_latitude_in_the_selected_source_frame(
         gm.TransformError,
         match=r'latitude .* outside the geographic coordinate domain',
     ):
-        gm.Point(0.0, latitude, crs=source).to_crs(target, authority='EPSG')
+        gm.Point(0.0, latitude, space=gm.Space(crs=source)).to_space(
+            gm.Space(crs=target, model='planar'), authority='EPSG'
+        )
 
     numeric = gm.crs_transform(
         source,
@@ -246,8 +271,8 @@ def test_default_proj_transform_admits_latitude_in_the_selected_source_frame(
         sign * pole_neighbor,
         authority='EPSG',
     )
-    geometry = gm.Point(0.0, sign * pole_neighbor, crs=source).to_crs(
-        target,
+    geometry = gm.Point(0.0, sign * pole_neighbor, space=gm.Space(crs=source)).to_space(
+        gm.Space(crs=target, model='planar'),
         authority='EPSG',
     )
     assert all(math.isfinite(value) for value in numeric)
@@ -291,12 +316,14 @@ def test_force_over_source_latitude_keeps_backend_domain_error() -> None:
 
 def test_proj_source_failure_keeps_xy_xyz_first_logical_row() -> None:
     values = gm.GeometryArray([
-        gm.Point(0.0, 91.0, z=3.0, crs=4326),
-        gm.Point(0.0, 91.0, crs=4326),
+        gm.Point(0.0, 91.0, z=3.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 91.0, space=gm.Space(crs=4326)),
     ])
 
     error = _assert_row_error(
-        lambda: values.to_crs(WGS84_RADIANS, authority='EPSG'),
+        lambda: values.to_space(
+            gm.Space(crs=WGS84_RADIANS, model='planar'), authority='EPSG'
+        ),
         0,
     )
     assert 'latitude 9.1e1 is outside the geographic coordinate domain' in str(error)
@@ -306,33 +333,44 @@ def test_proj_source_failure_keeps_xy_xyz_first_logical_row() -> None:
 def test_packed_proj_source_failure_reports_selected_logical_row(kind: str) -> None:
     if kind == 'lines':
         source = gm.GeometryArray([
-            gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
-            gm.LineString([(0.0, 0.0), (1.0, 91.0)], crs=4326),
-            gm.LineString([(2.0, 2.0), (3.0, 3.0)], crs=4326),
+            gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326)),
+            gm.LineString([(0.0, 0.0), (1.0, 91.0)], space=gm.Space(crs=4326)),
+            gm.LineString([(2.0, 2.0), (3.0, 3.0)], space=gm.Space(crs=4326)),
         ])
         assert (
-            source.with_crs(None).to_arrow().type.extension_name
+            source
+            .with_space(source.space.__replace__(crs=None, epoch=None))
+            .to_arrow()
+            .type.extension_name
             == 'geoarrow.linestring'
         )
     else:
         source = gm.GeometryArray([
-            gm.box(0.0, 0.0, 1.0, 1.0, crs=4326),
+            gm.box(0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=4326)),
             gm.Polygon(
                 [(0.0, 0.0), (1.0, 0.0), (1.0, 91.0), (0.0, 0.0)],
-                crs=4326,
+                space=gm.Space(crs=4326),
             ),
-            gm.box(2.0, 2.0, 3.0, 3.0, crs=4326),
+            gm.box(2.0, 2.0, 3.0, 3.0, space=gm.Space(crs=4326)),
         ])
         assert (
-            source.with_crs(None).to_arrow().type.extension_name == 'geoarrow.polygon'
+            source
+            .with_space(source.space.__replace__(crs=None, epoch=None))
+            .to_arrow()
+            .type.extension_name
+            == 'geoarrow.polygon'
         )
 
     selected = source[[2, 1, 1, 0]]
     _assert_row_error(
-        lambda: selected.to_crs(WGS84_RADIANS, authority='EPSG'),
+        lambda: selected.to_space(
+            gm.Space(crs=WGS84_RADIANS, model='planar'), authority='EPSG'
+        ),
         1,
     )
-    assert source[[2, 0]].to_crs(WGS84_RADIANS, authority='EPSG').geometry_type == [
+    assert source[[2, 0]].to_space(
+        gm.Space(crs=WGS84_RADIANS, model='planar'), authority='EPSG'
+    ).geometry_type == [
         'LineString' if kind == 'lines' else 'Polygon',
         'LineString' if kind == 'lines' else 'Polygon',
     ]
@@ -341,111 +379,184 @@ def test_packed_proj_source_failure_reports_selected_logical_row(kind: str) -> N
 def test_nullable_mixed_proj_source_failure_uses_gathered_logical_row() -> None:
     source = gm.GeometryArray([
         None,
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.LineString([(0.0, 0.0), (1.0, 91.0)], crs=4326),
-        gm.Point(1.0, 1.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.LineString([(0.0, 0.0), (1.0, 91.0)], space=gm.Space(crs=4326)),
+        gm.Point(1.0, 1.0, space=gm.Space(crs=4326)),
     ])
     selected = source[[3, 0, 2, 2, 1]]
-    assert selected.with_crs(None).to_arrow().type.extension_name == 'geoarrow.wkb'
+    assert (
+        selected
+        .with_space(selected.space.__replace__(crs=None, epoch=None))
+        .to_arrow()
+        .type.extension_name
+        == 'geoarrow.wkb'
+    )
 
     _assert_row_error(
-        lambda: selected.to_crs(WGS84_RADIANS, authority='EPSG'),
+        lambda: selected.to_space(
+            gm.Space(crs=WGS84_RADIANS, model='planar'), authority='EPSG'
+        ),
         2,
     )
-    assert selected[[0, 1, 4]].to_crs(
-        WGS84_RADIANS,
+    assert selected[[0, 1, 4]].to_space(
+        gm.Space(crs=WGS84_RADIANS, model='planar'),
         authority='EPSG',
     ).geometry_type == ['Point', None, 'Point']
 
-    all_missing = gm.GeometryArray([None, None], crs=4326).to_crs(
-        WGS84_RADIANS,
+    all_missing = gm.GeometryArray([None, None], space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=WGS84_RADIANS, model='planar'),
         authority='EPSG',
     )
     assert list(all_missing) == [None, None]
-    empty = gm.LineString([], crs=4326).to_crs(WGS84_RADIANS, authority='EPSG')
+    empty = gm.LineString([], space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=WGS84_RADIANS, model='planar'), authority='EPSG'
+    )
     assert empty.is_empty
 
 
-def test_scalar_identity_to_crs_admits_source_and_retags_target_frame() -> None:
+def test_space_transforms_retag_typed_empty_rows_without_resolving_a_crs_pair() -> None:
+    source_space = gm.Space()
+    target_space = gm.Space(crs=3857, model='planar')
+    empty = gm.LineString([], space=source_space)
+    rows = gm.GeometryArray([empty, None], space=source_space)
+
+    scalar = empty.to_space(target_space)
+    transformed = rows.to_space(target_space)
+    vertices = rows.to_space_vertices(target_space)
+
+    assert scalar.space == target_space
+    for result in (transformed, vertices):
+        assert result.space == target_space
+        assert result.geometry_type == ['LineString', None]
+        assert result.is_missing.tolist() == [False, True]
+        assert result[0].is_empty
+
+    full_space = gm.Space(crs=4326, model='spherical')
+    full_rows = gm.GeometryArray(
+        [gm.Polygon.full(space=full_space), None],
+        space=full_space,
+    )
+    for operation in ('to_space', 'to_space_vertices'):
+        with pytest.raises(gm.CRSError):
+            getattr(full_rows, operation)(source_space)
+
+
+def test_scalar_identity_to_space_admits_source_and_retags_target_frame() -> None:
     with pytest.raises(
         gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 91\)'
     ):
-        gm.Point(0.0, 91.0, crs=4326).to_crs('OGC:CRS84')
-    source = gm.Point(12.0, 34.0, crs=4326)
-    transformed = source.to_crs('OGC:CRS84')
+        gm.Point(0.0, 91.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs='OGC:CRS84', model='planar')
+        )
+    source = gm.Point(12.0, 34.0, space=gm.Space(crs=4326))
+    transformed = source.to_space(gm.Space(crs='OGC:CRS84', model='planar'))
     assert str(transformed.crs) == 'OGC:CRS84'
     assert (transformed.x, transformed.y) == (source.x, source.y)
 
 
-def test_packed_identity_to_crs_admits_selected_rows() -> None:
-    packed = gm.points([0.0, 1.0], [0.0, 91.0], crs=4326)
-    selected_valid = packed[[0]].to_crs('OGC:CRS84')
+def test_packed_identity_to_space_admits_selected_rows() -> None:
+    packed = gm.points([0.0, 1.0], [0.0, 91.0], space=gm.Space(crs=4326))
+    selected_valid = packed[[0]].to_space(gm.Space(crs='OGC:CRS84', model='planar'))
     assert str(selected_valid.crs) == 'OGC:CRS84'
     assert selected_valid.geometry_type == ['Point']
-    _assert_identity_row_error(lambda: packed.to_crs('OGC:CRS84'), 1)
-    _assert_identity_row_error(lambda: packed[[1, 0]].to_crs('OGC:CRS84'), 0)
+    _assert_identity_row_error(
+        lambda: packed.to_space(gm.Space(crs='OGC:CRS84', model='planar')), 1
+    )
+    _assert_identity_row_error(
+        lambda: packed[[1, 0]].to_space(gm.Space(crs='OGC:CRS84', model='planar')), 0
+    )
 
 
 @pytest.mark.parametrize('kind', ['lines', 'polygons'])
-def test_packed_identity_to_crs_validates_selected_csr_rows(kind: str) -> None:
+def test_packed_identity_to_space_validates_selected_csr_rows(kind: str) -> None:
     if kind == 'lines':
         source = gm.GeometryArray([
-            gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
-            gm.LineString([(0.0, 0.0), (1.0, 91.0)], crs=4326),
-            gm.LineString([(2.0, 2.0), (3.0, 3.0)], crs=4326),
+            gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326)),
+            gm.LineString([(0.0, 0.0), (1.0, 91.0)], space=gm.Space(crs=4326)),
+            gm.LineString([(2.0, 2.0), (3.0, 3.0)], space=gm.Space(crs=4326)),
         ])
         assert (
-            source.with_crs(None).to_arrow().type.extension_name
+            source
+            .with_space(source.space.__replace__(crs=None, epoch=None))
+            .to_arrow()
+            .type.extension_name
             == 'geoarrow.linestring'
         )
     else:
         source = gm.GeometryArray([
-            gm.Polygon([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)], crs=4326),
-            gm.Polygon([(0.0, 0.0), (1.0, 0.0), (0.0, 91.0), (0.0, 0.0)], crs=4326),
-            gm.Polygon([(2.0, 2.0), (3.0, 2.0), (2.0, 3.0), (2.0, 2.0)], crs=4326),
+            gm.Polygon(
+                [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)],
+                space=gm.Space(crs=4326),
+            ),
+            gm.Polygon(
+                [(0.0, 0.0), (1.0, 0.0), (0.0, 91.0), (0.0, 0.0)],
+                space=gm.Space(crs=4326),
+            ),
+            gm.Polygon(
+                [(2.0, 2.0), (3.0, 2.0), (2.0, 3.0), (2.0, 2.0)],
+                space=gm.Space(crs=4326),
+            ),
         ])
         assert (
-            source.with_crs(None).to_arrow().type.extension_name == 'geoarrow.polygon'
+            source
+            .with_space(source.space.__replace__(crs=None, epoch=None))
+            .to_arrow()
+            .type.extension_name
+            == 'geoarrow.polygon'
         )
-    _assert_identity_row_error(lambda: source[[2, 1, 0]].to_crs('OGC:CRS84'), 1)
+    _assert_identity_row_error(
+        lambda: source[[2, 1, 0]].to_space(gm.Space(crs='OGC:CRS84', model='planar')), 1
+    )
 
 
-def test_mixed_identity_to_crs_admits_present_rows_and_empty_payloads() -> None:
+def test_mixed_identity_to_space_admits_present_rows_and_empty_payloads() -> None:
     mixed = gm.GeometryArray([
-        gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
-        gm.Point(0.0, 91.0, crs=4326),
+        gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326)),
+        gm.Point(0.0, 91.0, space=gm.Space(crs=4326)),
     ])
-    _assert_identity_row_error(lambda: mixed.to_crs('OGC:CRS84'), 1)
+    _assert_identity_row_error(
+        lambda: mixed.to_space(gm.Space(crs='OGC:CRS84', model='planar')), 1
+    )
 
     nullable_mixed = gm.GeometryArray([
         None,
-        gm.Point(0.0, 91.0, crs=4326),
-        gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
+        gm.Point(0.0, 91.0, space=gm.Space(crs=4326)),
+        gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326)),
     ])
-    _assert_identity_row_error(lambda: nullable_mixed.to_crs('OGC:CRS84'), 1)
+    _assert_identity_row_error(
+        lambda: nullable_mixed.to_space(gm.Space(crs='OGC:CRS84', model='planar')), 1
+    )
     selected = nullable_mixed[[2, 0, 1]]
-    _assert_identity_row_error(lambda: selected.to_crs('OGC:CRS84'), 2)
-    assert selected[[0]].to_crs('OGC:CRS84').geometry_type == ['LineString']
+    _assert_identity_row_error(
+        lambda: selected.to_space(gm.Space(crs='OGC:CRS84', model='planar')), 2
+    )
+    assert selected[[0]].to_space(
+        gm.Space(crs='OGC:CRS84', model='planar')
+    ).geometry_type == ['LineString']
 
-    all_missing = gm.GeometryArray([None, None], crs=4326).to_crs('OGC:CRS84')
+    all_missing = gm.GeometryArray([None, None], space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs='OGC:CRS84', model='planar')
+    )
     assert str(all_missing.crs) == 'OGC:CRS84'
     assert list(all_missing) == [None, None]
-    empty = gm.GeometryArray([], crs=4326).to_crs('OGC:CRS84')
+    empty = gm.GeometryArray([], space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs='OGC:CRS84', model='planar')
+    )
     assert str(empty.crs) == 'OGC:CRS84'
     assert len(empty) == 0
     empty_geometry = gm.GeometryArray(
-        [gm.LineString([], crs=4326)],
-    ).to_crs('OGC:CRS84')
+        [gm.LineString([], space=gm.Space(crs=4326))],
+    ).to_space(gm.Space(crs='OGC:CRS84', model='planar'))
     assert empty_geometry.geometry_type == ['LineString']
     assert empty_geometry.is_empty.tolist() == [True]
 
 
-def test_identity_to_crs_preserves_coordinate_bytes_and_epoch() -> None:
+def test_identity_to_space_preserves_coordinate_bytes_and_epoch() -> None:
     source = gm.from_wkt(
         'LINESTRING ZM (180 -0 3 4, 540 0 5 6)',
         crs=4326,
     )
-    transformed = source.to_crs('OGC:CRS84')
+    transformed = source.to_space(gm.Space(crs='OGC:CRS84', model='planar'))
     assert str(transformed.crs) == 'OGC:CRS84'
     assert transformed.to_wkb() == source.to_wkb()
     assert transformed.to_wkt() == source.to_wkt()
@@ -460,17 +571,55 @@ def test_identity_to_crs_preserves_coordinate_bytes_and_epoch() -> None:
         'AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],'
         'AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]'
     )
-    epoch_source = gm.Point(180.0, -0.0, crs=dynamic).with_epoch(2010.0)
+    epoch_source = gm.Point(180.0, -0.0, space=gm.Space(crs=dynamic)).with_space(
+        gm.Point(180.0, -0.0, space=gm.Space(crs=dynamic)).space.__replace__(
+            epoch=2010.0
+        )
+    )
     gm.crs_clear_cache()
-    equal_epoch = epoch_source.to_crs(epoch_source.crs)
+    equal_epoch = epoch_source.to_space(
+        gm.Space(crs=epoch_source.crs, epoch=2010.0, model='planar')
+    )
     assert equal_epoch.epoch == 2010.0
-    assert equal_epoch.to_wkb(drop_epoch=True) == epoch_source.to_wkb(drop_epoch=True)
+    assert equal_epoch.to_wkb() == epoch_source.to_wkb()
     assert gm.crs_cache_info()['last_transform_engine'] is None
 
     gm.crs_clear_cache()
-    unequal_epoch = epoch_source.to_crs(dynamic, epoch=2020.0)
-    assert unequal_epoch.epoch == 2020.0
+    with pytest.raises(
+        gm.TransformError, match='does not provide the requested point motion'
+    ):
+        epoch_source.to_space(gm.Space(crs=dynamic, model='planar', epoch=2020.0))
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
+    assert epoch_source.epoch == 2010.0
+    assert epoch_source.to_wkb() == equal_epoch.to_wkb()
+
+
+@pytest.mark.parametrize('reverse', [False, True], ids=['westward', 'eastward'])
+def test_projected_line_to_chart_preserves_long_traversal_and_endpoint_fields(
+    reverse: bool,
+) -> None:
+    first = (20_000_000.0, 0.0, 11.0, 101.0)
+    last = (-20_000_000.0, 0.0, 29.0, 307.0)
+    if reverse:
+        first, last = last, first
+    source = gm.from_wkt(
+        f'LINESTRING ZM ({first[0]} {first[1]} {first[2]} {first[3]}, '
+        f'{last[0]} {last[1]} {last[2]} {last[3]})',
+        crs=3857,
+    )
+    target = gm.Space(crs=4326, model='chart')
+    coordinates = np.asarray(source.to_space(target).coords, dtype=np.float64)
+
+    assert coordinates.shape[1] == 4
+    assert coordinates[0, 0] == pytest.approx(first[0] / 6_378_137.0 * 180.0 / math.pi)
+    assert coordinates[-1, 0] == pytest.approx(last[0] / 6_378_137.0 * 180.0 / math.pi)
+    np.testing.assert_array_equal(coordinates[0, 2:], first[2:])
+    np.testing.assert_array_equal(coordinates[-1, 2:], last[2:])
+    # The represented source passes Greenwich, not the short path across the seam.
+    steps = np.diff(coordinates[:, 0])
+    assert np.all(steps >= 0 if reverse else steps <= 0)
+    # Each short Chart edge must follow that same traversal.
+    assert np.all(np.abs(steps) <= 180.0)
 
 
 def test_numeric_geographic_transform_publishes_but_raw_paths_do_not() -> None:
@@ -485,8 +634,8 @@ def test_numeric_geographic_transform_publishes_but_raw_paths_do_not() -> None:
     )
     assert transformed == (-180.0, 0.0)
     assert math.copysign(1.0, transformed[1]) < 0.0
-    geometry = gm.Point(east_half_period, -0.0, crs=3857).to_crs(
-        4326,
+    geometry = gm.Point(east_half_period, -0.0, space=gm.Space(crs=3857)).to_space(
+        gm.Space(crs=4326, model='planar'),
         authority='EPSG',
     )
     assert (geometry.x, geometry.y) == transformed
@@ -495,8 +644,8 @@ def test_numeric_geographic_transform_publishes_but_raw_paths_do_not() -> None:
     native = gm.crs_transform(4326, WGS84_RADIANS, 180.0, -0.0, authority='EPSG')
     assert native == (-math.pi, 0.0)
     assert math.copysign(1.0, native[1]) < 0.0
-    native_geometry = gm.Point(180.0, -0.0, crs=4326).to_crs(
-        WGS84_RADIANS,
+    native_geometry = gm.Point(180.0, -0.0, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=WGS84_RADIANS, model='planar'),
         authority='EPSG',
     )
     assert (native_geometry.x, native_geometry.y) == native
@@ -527,43 +676,37 @@ def test_numeric_geographic_transform_publishes_but_raw_paths_do_not() -> None:
         pytest.param(400.0, 90.0, id='west-axis-reversed-circle'),
     ],
 )
-def test_geographic_source_circle_is_published_from_paired_target_endpoints(
+def test_authored_chart_circle_uses_both_target_seam_banks(
     source_x: float,
     step: float,
 ) -> None:
-    other_x = 400.0 - source_x
+    chart = gm.Space(crs=WGS84_SOUTH_WEST_GRADS, model='chart')
+    target = gm.Space(crs=4326)
+    native_step = 100.0 if source_x == 0.0 else -100.0
     source = gm.LineString(
-        [(source_x, 0.0), (other_x, 0.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
+        [(source_x + native_step * i, 0.0) for i in range(5)], space=chart
     )
-    transformed = source.to_crs(4326, authority='EPSG')
-    coordinates = np.asarray(transformed.coords, dtype=np.float64)
+    transformed = source.to_space(target, authority='EPSG')
 
-    start = gm.Point(
-        source_x,
-        0.0,
-        crs=WGS84_SOUTH_WEST_GRADS,
-    ).to_crs(4326, authority='EPSG')
-    end = gm.Point(
-        other_x,
-        0.0,
-        crs=WGS84_SOUTH_WEST_GRADS,
-    ).to_crs(4326, authority='EPSG')
+    assert transformed.geometry_type == 'MultiLineString'
+    first, last = transformed.parts
+    for part, endpoints, middle in (
+        (first, (0.0, 2 * step), step),
+        (last, (-2 * step, 0.0), -step),
+    ):
+        coordinates = np.asarray(part.coords, dtype=np.float64)
+        np.testing.assert_allclose(
+            coordinates[[0, -1], 0], endpoints, rtol=0, atol=1e-12
+        )
+        np.testing.assert_allclose(coordinates[:, 1], 0, rtol=0, atol=1e-12)
+        assert np.any(np.isclose(coordinates[:, 0], middle, rtol=0, atol=1e-12))
+        assert np.all(np.diff(coordinates[:, 0]) * step > 0)
 
-    def canonical(longitude: float) -> float:
-        return (longitude + 180.0) % 360.0 - 180.0
-
-    expected_longitudes = [canonical(start.x + step * index) for index in range(5)]
-
-    assert coordinates.shape == (5, 2)
-    assert coordinates[:, 0].tolist() == pytest.approx(expected_longitudes, abs=1e-12)
-    assert coordinates[0].tolist() == pytest.approx(
-        [canonical(start.x), start.y], abs=1e-12
-    )
-    assert coordinates[-1].tolist() == pytest.approx(
-        [canonical(end.x), end.y],
-        abs=1e-12,
-    )
+    # A bare period-sized alias authors no intermediate traversal.
+    alias = gm.LineString([(source_x, 0.0), (400.0 - source_x, 0.0)], space=chart)
+    point = alias.to_space(target, authority='EPSG')
+    assert point.geometry_type == 'Point'
+    assert (point.x, point.y) == (0.0, 0.0)
 
 
 @pytest.mark.parametrize(
@@ -577,163 +720,234 @@ def test_west_axis_300_grad_transform_uses_paired_source_connection(
     array_route: bool,
 ) -> None:
     source = gm.LineString(
-        [(0.0, 0.0), (300.0, 0.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
+        [(0.0, 0.0), (300.0, 0.0)], space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS)
     )
     if array_route:
-        transformed = gm.GeometryArray([source]).to_crs(4326, authority='EPSG')[0]
+        transformed = gm.GeometryArray([source]).to_space(
+            gm.Space(crs=4326, model='planar'), authority='EPSG'
+        )[0]
     else:
-        transformed = source.to_crs(4326, authority='EPSG')
+        transformed = source.to_space(
+            gm.Space(crs=4326, model='planar'), authority='EPSG'
+        )
 
-    coordinates = np.asarray(transformed.coords, dtype=np.float64)
+    # A geographic CRS does not wrap the Planar model's written connection.
+    np.testing.assert_allclose(
+        transformed.coords, [(0.0, 0.0), (-270.0, 0.0)], rtol=0, atol=1e-12
+    )
+    chart = gm.LineString(
+        [(0.0, 0.0), (300.0, 0.0)],
+        space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS, model='chart'),
+    )
+    target = gm.Space(crs=4326, model='planar')
+    chart_result = (
+        gm.GeometryArray([chart]).to_space(target, authority='EPSG')[0]
+        if array_route
+        else chart.to_space(target, authority='EPSG')
+    )
+    coordinates = np.asarray(chart_result.coords, dtype=np.float64)
+    np.testing.assert_allclose(
+        coordinates[[0, -1]], [(0, 0), (90, 0)], rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(coordinates[:, 1], 0, rtol=0, atol=1e-12)
+    assert np.all(np.diff(coordinates[:, 0]) > 0)
 
-    # 300 west-axis grads are -270°; the canonical target endpoint is +90°.
-    assert coordinates.shape == (2, 2)
-    assert coordinates[:, 0].tolist() == pytest.approx([0.0, 90.0], abs=1e-12)
-    assert coordinates[:, 1].tolist() == pytest.approx([0.0, 0.0], abs=1e-12)
+
+def _authored_chart_circuit() -> gm.LineString:
+    return gm.LineString(
+        [(lon, 0.0) for lon in (0.0, 100.0, 200.0, 300.0, 400.0)],
+        space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS, model='chart'),
+    )
+
+
+def _assert_westward_equator_circuit(geometry: gm.Geometry) -> None:
+    first, last = geometry.parts
+    for part, endpoints in ((first, [0, -180]), (last, [180, 0])):
+        coordinates = np.asarray(part.coords, dtype=np.float64)
+        np.testing.assert_allclose(
+            coordinates[[0, -1], 0], endpoints, rtol=0, atol=1e-12
+        )
+        np.testing.assert_allclose(coordinates[:, 1], 0, rtol=0, atol=1e-12)
+        assert np.all(np.diff(coordinates[:, 0]) < 0)
 
 
 def test_geographic_source_connector_is_shared_by_shape_and_array_routes() -> None:
-    circle = gm.LineString(
-        [(0.0, 0.0), (400.0, 0.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
-    )
-    line = circle.to_crs(4326, authority='EPSG')
-    assert np.asarray(line.coords, dtype=np.float64).shape == (5, 2)
+    circle = _authored_chart_circuit()
+    line = circle.to_space(gm.Space(crs=4326, model='planar'), authority='EPSG')
+    _assert_westward_equator_circuit(line)
 
-    other = gm.LineString(
-        [(10.0, 1.0), (11.0, 2.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
-    )
+    other = gm.LineString([(10.0, 1.0), (11.0, 2.0)], space=circle.space)
     dense = gm.GeometryArray([circle, other])
-    assert dense.to_arrow().type.extension_name == 'geoarrow.multilinestring'
-    dense_output = dense.to_crs(4326, authority='EPSG')
+    dense_output = dense.to_space(gm.Space(crs=4326, model='planar'), authority='EPSG')
+    assert dense_output.geometry_type == ['MultiLineString', 'LineString']
     assert dense_output[0].to_wkb() == line.to_wkb()
-    assert dense_output[1].to_wkb() == other.to_crs(4326, authority='EPSG').to_wkb()
-    selected_dense = dense[[1, 0, 0]].to_crs(4326, authority='EPSG')
+    assert (
+        dense_output[1].to_wkb()
+        == other.to_space(gm.Space(crs=4326, model='planar'), authority='EPSG').to_wkb()
+    )
+    selected_dense = dense[[1, 0, 0]].to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
     assert selected_dense[0].to_wkb() == dense_output[1].to_wkb()
     assert selected_dense[1].to_wkb() == line.to_wkb()
     assert selected_dense[2].to_wkb() == line.to_wkb()
 
     nullable_lines = gm.GeometryArray([circle, None, other])
-    assert nullable_lines.to_arrow().type.extension_name == 'geoarrow.multilinestring'
-    nullable_lines_output = nullable_lines.to_crs(4326, authority='EPSG')
+    nullable_lines_output = nullable_lines.to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
     assert nullable_lines_output[0].to_wkb() == line.to_wkb()
     assert nullable_lines_output[1] is None
     assert nullable_lines_output[2].to_wkb() == dense_output[1].to_wkb()
 
-    point = gm.Point(25.0, 4.0, crs=WGS84_SOUTH_WEST_GRADS)
+    point = gm.Point(25.0, 4.0, space=circle.space)
     nullable = gm.GeometryArray([circle, None, point])
-    assert nullable.to_arrow().type.extension_name == 'geoarrow.wkb'
-    nullable_output = nullable.to_crs(4326, authority='EPSG')
-    point_output = point.to_crs(4326, authority='EPSG')
+    nullable_output = nullable.to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
+    assert nullable_output.to_arrow().type.extension_name == 'geoarrow.wkb'
+    point_output = point.to_space(gm.Space(crs=4326, model='planar'), authority='EPSG')
     assert nullable_output[0].to_wkb() == line.to_wkb()
     assert nullable_output[1] is None
     assert nullable_output[2].to_wkb() == point_output.to_wkb()
 
-    selected = nullable[[2, 1, 0, 0]].to_crs(4326, authority='EPSG')
+    selected = nullable[[2, 1, 0, 0]].to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
     assert selected[0].to_wkb() == point_output.to_wkb()
     assert selected[1] is None
     assert selected[2].to_wkb() == line.to_wkb()
     assert selected[3].to_wkb() == line.to_wkb()
 
     collection = gm.GeometryCollection([circle, point])
-    collection_output = collection.to_crs(4326, authority='EPSG')
+    collection_output = collection.to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
     expected_collection = gm.GeometryCollection([line, point_output])
     assert collection_output.to_wkb() == expected_collection.to_wkb()
 
 
 def test_selected_packed_lines_publish_the_paired_source_circle() -> None:
-    circle = gm.LineString(
-        [(0.0, 0.0), (400.0, 0.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
-    )
-    other = gm.LineString(
-        [(10.0, 1.0), (11.0, 2.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
-    )
+    circle = _authored_chart_circuit()
+    other = gm.LineString([(10.0, 1.0), (11.0, 2.0)], space=circle.space)
     source = gm.GeometryArray([circle, other])
-    assert source.to_arrow().type.extension_name == 'geoarrow.multilinestring'
 
-    transformed = source[[1, 0, 0]].to_crs(4326, authority='EPSG')
+    transformed = source[[1, 0, 0]].to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
 
-    expected_longitudes = [0.0, -90.0, -180.0, 90.0, 0.0]
+    assert transformed.geometry_type == [
+        'LineString',
+        'MultiLineString',
+        'MultiLineString',
+    ]
     for row in (1, 2):
-        coordinates = np.asarray(transformed[row].coords, dtype=np.float64)
-        assert coordinates.shape == (5, 2)
-        assert coordinates[:, 0].tolist() == pytest.approx(
-            expected_longitudes,
-            abs=1e-12,
-        )
-        assert coordinates[:, 1].tolist() == pytest.approx([0.0] * 5, abs=1e-12)
+        _assert_westward_equator_circuit(transformed[row])
 
 
 def test_selected_nullable_mixed_lines_publish_the_paired_source_circle() -> None:
-    circle = gm.LineString(
-        [(0.0, 0.0), (400.0, 0.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
-    )
-    point = gm.Point(25.0, 4.0, crs=WGS84_SOUTH_WEST_GRADS)
+    circle = _authored_chart_circuit()
+    point = gm.Point(25.0, 4.0, space=circle.space)
     source = gm.GeometryArray([circle, None, point])
-    assert source.to_arrow().type.extension_name == 'geoarrow.wkb'
 
-    transformed = source[[2, 1, 0, 0]].to_crs(4326, authority='EPSG')
+    transformed = source[[2, 1, 0, 0]].to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
 
     assert transformed.is_missing.tolist() == [False, True, False, False]
     assert transformed[1] is None
-    expected_longitudes = [0.0, -90.0, -180.0, 90.0, 0.0]
+    assert transformed.to_arrow().type.extension_name == 'geoarrow.wkb'
+    np.testing.assert_allclose(
+        transformed[0].coords, [[-22.5, -3.6]], rtol=0, atol=1e-12
+    )
     for row in (2, 3):
-        coordinates = np.asarray(transformed[row].coords, dtype=np.float64)
-        assert coordinates.shape == (5, 2)
-        assert coordinates[:, 0].tolist() == pytest.approx(
-            expected_longitudes,
-            abs=1e-12,
+        _assert_westward_equator_circuit(transformed[row])
+
+
+def test_chart_seam_zm_uses_original_ellipsoid_arclength() -> None:
+    wkt = 'LINESTRING ZM (190 0 10 100, 210 40 110 300)'
+    target = gm.Space(crs=TARGET_SPHERE_DEGREES, model='planar')
+    source = gm.from_wkt(wkt, space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS, model='chart'))
+    first, last = source.to_space(target, allow_ballpark=True).parts
+    np.testing.assert_allclose(first.coords[0], [-171, 0, 10, 100], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        last.coords[-1], [171, -36, 110, 300], rtol=0, atol=1e-12
+    )
+
+    # Simpson integration of the original WGS84 chart speed for the
+    # 18° longitude and 36° latitude changes gives the half-clock fraction.
+    fraction = 0.5042341747729651
+    for record, bank in ((first.coords[-1], -180), (last.coords[0], 180)):
+        np.testing.assert_allclose(
+            record,
+            [bank, -18, 10 + 100 * fraction, 100 + 200 * fraction],
+            rtol=0,
+            atol=1e-8,
         )
-        assert coordinates[:, 1].tolist() == pytest.approx([0.0] * 5, abs=1e-12)
 
-
-def test_generated_zm_uses_the_actual_target_ellipsoid_chart_arclength() -> None:
-    source = gm.from_wkt(
-        'LINESTRING ZM (0 0 10 100, 400 40 110 300)',
-        crs=WGS84_SOUTH_WEST_GRADS,
+    planar = gm.from_wkt(wkt, space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS))
+    np.testing.assert_allclose(
+        planar.to_space(target, allow_ballpark=True).coords,
+        [[-171, 0, 10, 100], [-189, -36, 110, 300]],
+        rtol=0,
+        atol=1e-12,
     )
-    coordinates = np.asarray(
-        source.to_crs(TARGET_SPHERE_DEGREES, allow_ballpark=True).coords,
-        dtype=np.float64,
-    )
-
-    assert coordinates.shape == (5, 4)
-    assert coordinates[:, 1].tolist() == pytest.approx([0.0, -9.0, -18.0, -27.0, -36.0])
-    assert coordinates[0, 2:].tolist() == [10.0, 100.0]
-    assert coordinates[-1, 2:].tolist() == [110.0, 300.0]
-    # Independent 32,768-panel Simpson integration of the target sphere's chart
-    # speed for longitude 0 -> -360 degrees and latitude 0 -> -36 degrees gives
-    # t=1/4 an arclength fraction of 0.26595951956295166.
-    assert coordinates[1, 2] == pytest.approx(36.59595195629517, abs=1e-8)
-    assert coordinates[1, 3] == pytest.approx(153.19190391259033, abs=1e-8)
-    assert abs(coordinates[1, 2] - 36.58641197356604) > 0.005
 
 
 def test_selected_packed_polygon_transform_pairs_each_source_ring() -> None:
-    circle = gm.Polygon(
-        [(0.0, 0.0), (400.0, 0.0), (400.0, 10.0), (0.0, 10.0), (0.0, 0.0)],
-        holes=[[(10.0, 2.0), (20.0, 2.0), (20.0, 5.0), (10.0, 5.0), (10.0, 2.0)]],
-        crs=WGS84_SOUTH_WEST_GRADS,
+    band = gm.Polygon(
+        [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (200.0, 0.0),
+            (300.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 10.0),
+            (300.0, 10.0),
+            (200.0, 10.0),
+            (100.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 0.0),
+        ],
+        holes=[[(10.0, 2.0), (10.0, 5.0), (20.0, 5.0), (20.0, 2.0), (10.0, 2.0)]],
+        space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS, model='chart'),
     )
-    other = gm.box(10.0, 10.0, 20.0, 20.0, crs=WGS84_SOUTH_WEST_GRADS)
-    source = gm.GeometryArray([circle, other])
-    assert source.to_arrow().type.extension_name == 'geoarrow.polygon'
-    expected_circle = circle.to_crs(4326, authority='EPSG')
-    expected_other = other.to_crs(4326, authority='EPSG')
+    other = gm.box(
+        10.0,
+        10.0,
+        20.0,
+        20.0,
+        space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS, model='chart'),
+    )
+    source = gm.GeometryArray([band, other])
+    with pytest.raises(
+        gm.GeometryError, match='GeoArrow cannot represent the chart curve model'
+    ):
+        source.to_arrow()
+    target = gm.Space(crs=4326, model='planar')
+    expected_band = band.to_space(target, authority='EPSG')
+    expected_other = other.to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
 
-    transformed = source[[1, 0, 0]].to_crs(4326, authority='EPSG')
+    transformed = source[[1, 0, 0]].to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
 
     assert transformed[0].to_wkb() == expected_other.to_wkb()
-    assert transformed[1].to_wkb() == expected_circle.to_wkb()
-    assert transformed[2].to_wkb() == expected_circle.to_wkb()
-    # Each full-turn shell edge is four published edges; the hole remains five coordinates.
-    assert np.asarray(transformed[1].coords, dtype=np.float64).shape == (16, 2)
-    assert np.asarray(transformed[2].coords, dtype=np.float64).shape == (16, 2)
+    assert transformed[1].to_wkb() == expected_band.to_wkb()
+    assert transformed[2].to_wkb() == expected_band.to_wkb()
+    assert transformed.to_arrow().type.extension_name == 'geoarrow.polygon'
+    for x, y, covered in (
+        (-14.0, -3.0, False),
+        (-20.0, -3.0, True),
+        (-175.0, -3.0, True),
+        (175.0, -3.0, True),
+        (175.0, 1.0, False),
+    ):
+        assert gm.covers(transformed[1], gm.Point(x, y, space=target)) is covered
+    assert transformed[1].num_coordinates == expected_band.num_coordinates
+    assert transformed[2].num_coordinates == expected_band.num_coordinates
 
 
 @pytest.mark.parametrize(
@@ -875,12 +1089,39 @@ def test_proj_noop_phase_uses_coalesced_original_prime_meridians() -> None:
 
 def test_successful_homogeneous_packed_transform_stays_one_batch_invocation() -> None:
     gm.crs_clear_cache()
-    values = gm.points([0.0, 1.0], [0.0, 1.0], crs=4326)
+    values = gm.points([0.0, 1.0], [0.0, 1.0], space=gm.Space(crs=4326))
 
-    transformed = values.to_crs(3857)
+    transformed = values.to_space(gm.Space(crs=3857, model='planar'))
 
     assert transformed.geometry_type == ['Point', 'Point']
     assert gm.crs_cache_info()['transform_invocations'] == 1
+
+
+@pytest.mark.parametrize(
+    ('source_model', 'target_crs', 'target_model'),
+    [
+        ('chart', 3857, 'planar'),
+        ('spherical', 3857, 'planar'),
+        ('chart', 'OGC:CRS84', 'chart'),
+        ('spherical', 'OGC:CRS84', 'spherical'),
+    ],
+)
+def test_to_space_resolves_the_edge_model_for_its_target_frame(
+    source_model: Literal['chart', 'spherical'],
+    target_crs: int | str,
+    target_model: Literal['planar', 'chart', 'spherical'],
+) -> None:
+    source_space = gm.Space(crs=4326, model=source_model)
+    source = gm.LineString([(10, 20), (11, 21)], space=source_space)
+
+    target_space = gm.Space(crs=target_crs, model=target_model)
+    scalar = source.to_space(target_space)
+    array = gm.GeometryArray([source, None], space=source_space).to_space(target_space)
+
+    assert scalar.space == target_space
+    assert array.space == target_space
+    assert gm.equals(scalar, array[0])
+    assert array[1] is None
 
 
 def test_successful_mixed_xyz_and_xy_transform_preserves_known_values_and_engine() -> (
@@ -888,11 +1129,11 @@ def test_successful_mixed_xyz_and_xy_transform_preserves_known_values_and_engine
 ):
     gm.crs_clear_cache()
     values = gm.GeometryArray([
-        gm.Point(1.0, 2.0, z=7.0, crs=4326),
-        gm.Point(-3.0, 4.0, crs=4326),
+        gm.Point(1.0, 2.0, z=7.0, space=gm.Space(crs=4326)),
+        gm.Point(-3.0, 4.0, space=gm.Space(crs=4326)),
     ])
 
-    transformed = values.to_crs(3857)
+    transformed = values.to_space(gm.Space(crs=3857, model='planar'))
 
     assert transformed[0].x == pytest.approx(111319.49079327357)
     assert transformed[0].y == pytest.approx(222684.20850554405)

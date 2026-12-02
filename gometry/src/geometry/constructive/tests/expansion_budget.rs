@@ -56,7 +56,7 @@ mod expansion_budget_threading_tests {
     #[test]
     fn buffer_and_offset_collection_children_use_the_callers_budget() {
         let style = Positive::try_new("miter_limit", 5.0).unwrap();
-        let mut buffer_budget = exhausted("buffer", "quadrant_segments");
+        let mut buffer_budget = exhausted("buffer", "tolerance");
         let buffer = Shape::geometry_collection(vec![Shape::Point(Point::new(0.0, 0.0).unwrap())])
             .expect("test collection is valid");
         buffer
@@ -64,33 +64,67 @@ mod expansion_budget_threading_tests {
                 1.0,
                 BufferCapStyle::Round,
                 BufferJoinStyle::Round,
-                NonZeroU32::new(1).unwrap(),
+                None,
                 style,
                 &mut buffer_budget,
             )
             .unwrap_err();
 
-        let mut offset_budget = exhausted("offset_curve", "quadrant_segments");
+        let mut offset_budget = exhausted("offset_curve", "tolerance");
         Shape::geometry_collection(vec![bent_line()])
             .expect("test collection is valid")
             .offset_curve_budgeted(
                 1.0,
                 BufferJoinStyle::Round,
-                NonZeroU32::new(1).unwrap(),
+                None,
                 style,
+                crate::geometry::OffsetMode::Raw,
                 &mut offset_budget,
             )
             .unwrap_err();
     }
 
     #[test]
-    fn smooth_children_and_triangle_emission_use_the_callers_budget() {
-        let mut smooth_budget = exhausted("smooth", "iterations");
+    fn zero_buffer_normalization_cannot_reset_the_callers_budget() {
+        // Unequal lobes keep a nonzero winding while requiring a new crossing.
+        let source = crate::io::parse_wkt("POLYGON ((0 0, 4 4, 0 4, 3 0, 0 0))").unwrap();
+        let mut budget = exhausted("buffer", "tolerance");
+        let error = source
+            .buffer_with_style_budgeted(
+                0.0,
+                BufferCapStyle::Round,
+                BufferJoinStyle::Round,
+                None,
+                Positive::try_new("miter_limit", 5.0).unwrap(),
+                &mut budget,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            crate::error::ErrorKind::Geometry(
+                crate::geometry::GeometryErrorKind::GeneratedOutputTooLarge {
+                    operation: "buffer",
+                    parameter: "tolerance",
+                    ..
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn smooth_sheds_refinement_when_the_callers_budget_is_exhausted() {
+        let mut smooth_budget = exhausted("smooth", "tolerance");
         Shape::geometry_collection(vec![bent_line()])
             .expect("test collection is valid")
-            .smooth_budgeted(1, SmoothMethod::CatmullRom, true, &mut smooth_budget)
-            .unwrap_err();
+            .smooth_budgeted(
+                Some(0.01),
+                SmoothMethod::CatmullRom,
+                true,
+                &mut smooth_budget,
+            )
+            .expect("control vertices remain a complete best-effort result");
 
+        // Triangle publication is mandatory rather than optional refinement.
         let mut triangle_budget = exhausted("triangulate", "method");
         Shape::multi_point(
             crate::geometry::CoordinateAxes::XY,
@@ -152,26 +186,49 @@ mod expansion_budget_threading_tests {
         let collection = Shape::geometry_collection(vec![square_polygon(0.0), square_polygon(5.0)])
             .expect("test collection is valid");
         let style = Positive::try_new("miter_limit", 5.0).unwrap();
-        let mut budget = ExpansionBudget::new("buffer", "quadrant_segments");
-        budget.add(GENERATED_ITEM_LIMIT - 5).unwrap();
-        let error = collection
-            .buffer_with_style_budgeted(
+        let erode = |budget: &mut ExpansionBudget| {
+            collection.buffer_with_style_budgeted(
                 -0.5,
                 BufferCapStyle::Round,
                 BufferJoinStyle::Round,
-                NonZeroU32::new(1).unwrap(),
+                None,
                 style,
-                &mut budget,
+                budget,
             )
-            .unwrap_err();
+        };
+        let mut budget = ExpansionBudget::new("buffer", "tolerance");
+        let result = erode(&mut budget).unwrap();
+        let Shape::MultiPolygon(parts) = result else {
+            panic!("both disjoint eroded squares remain");
+        };
+        assert_eq!(parts.len(), 2);
+        let written: usize = parts
+            .iter()
+            .map(|polygon| polygon.shell().unwrap().coords().len())
+            .sum();
+        assert_eq!(budget.used(), written);
+
+        let mut exact = ExpansionBudget::new("buffer", "tolerance");
+        exact.add(GENERATED_ITEM_LIMIT - written).unwrap();
+        assert!(!erode(&mut exact).unwrap().is_empty());
+        assert_eq!(exact.used(), GENERATED_ITEM_LIMIT);
+
+        let mut short = ExpansionBudget::new("buffer", "tolerance");
+        let spent = GENERATED_ITEM_LIMIT - written + 1;
+        short.add(spent).unwrap();
+        let error = erode(&mut short).unwrap_err();
         assert!(matches!(
             error.kind(),
             crate::error::ErrorKind::Geometry(GeometryErrorKind::GeneratedOutputTooLarge {
                 operation: "buffer",
-                parameter: "quadrant_segments",
+                parameter: "tolerance",
                 ..
             })
         ));
-        assert_eq!(budget.used(), GENERATED_ITEM_LIMIT - 1);
+        assert_eq!(
+            short.used(),
+            spent,
+            "a rejected whole result spends no publication records"
+        );
     }
 }

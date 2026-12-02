@@ -670,6 +670,30 @@ def test_typed_numpy_ids_remain_columnar_through_selection_and_pickle() -> None:
         gm.Features([None], ids=np.array([np.nan]))
 
 
+@pytest.mark.parametrize(
+    'identifier', [np.datetime64('2020-01-01', 'ns'), np.timedelta64(2, 'ns')]
+)
+def test_temporal_feature_ids_are_not_epoch_integers(identifier: object) -> None:
+    with pytest.raises(TypeError, match='feature ids'):
+        gm.Feature(None, id=identifier)
+    with pytest.raises(TypeError, match='feature ids'):
+        gm.Features([None], ids=np.array([identifier]))
+
+
+def test_masked_feature_columns_do_not_expose_hidden_payloads() -> None:
+    source = np.ma.array(
+        np.array([2**64 - 1, 121], dtype=np.uint64), mask=[False, True]
+    )
+    rows = gm.Features.from_columns(
+        [None, None], columns={'parcel': source}, ids=source
+    )
+    source.mask = False
+    assert rows.ids == (2**64 - 1, None)
+    assert tuple(rows.column('parcel')) == (2**64 - 1, None)
+    assert rows[1].id is None
+    assert rows[1].properties['parcel'] is None
+
+
 def test_arrow_ids_preserve_type_nulls_and_snapshot_ownership() -> None:
     pa = pytest.importorskip('pyarrow')
     values = np.array([0, 5], dtype=np.uint64)
@@ -729,8 +753,8 @@ def test_property_and_iterator_cycles_are_collectable(storage: str) -> None:
         rows = gm.Features([gm.Point(1, 2)], properties={key: 'value'})
         if storage == 'batches':
             rows = gm.mvt_prepare(
-                gm.MVTSource([rows, rows], crs=None),
-                frame=gm.TileBounds((0, 0, 4, 4), crs=None),
+                gm.MVTSource([rows, rows], target_space=gm.Space()),
+                frame=gm.TileBounds((0, 0, 4, 4)),
             ).features
     iterator = iter(rows)
     key.owner = iterator

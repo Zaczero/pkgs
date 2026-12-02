@@ -58,6 +58,7 @@ pub(crate) enum MetricOp {
     Area,
     Bearing,
     Buffer,
+    Centroid,
     ConcaveHull,
     CrossTrackDistance,
     Destination,
@@ -83,6 +84,7 @@ pub(crate) enum MetricOp {
     PointBetween,
     PointBetweenRhumb,
     Polylabel,
+    RemoveRepeatedPoints,
     RhumbBearing,
     RhumbDestination,
     RhumbDistance,
@@ -90,7 +92,10 @@ pub(crate) enum MetricOp {
     Segmentize,
     ShortestLine,
     Simplify,
+    Snap,
     SpatialIndexDistanceQuery,
+    Split,
+    Triangulate,
 }
 
 impl MetricOp {
@@ -99,6 +104,7 @@ impl MetricOp {
             Self::Area => "area",
             Self::Bearing => "bearing",
             Self::Buffer => "buffer",
+            Self::Centroid => "centroid",
             Self::ConcaveHull => "concave_hull",
             Self::CrossTrackDistance => "cross_track_distance",
             Self::Destination => "destination",
@@ -124,6 +130,7 @@ impl MetricOp {
             Self::PointBetween => "point_between",
             Self::PointBetweenRhumb => "point_between(path='rhumb')",
             Self::Polylabel => "polylabel",
+            Self::RemoveRepeatedPoints => "remove_repeated_points",
             Self::RhumbBearing => "bearing(path='rhumb')",
             Self::RhumbDestination => "destination(path='rhumb')",
             Self::RhumbDistance => "distance(path='rhumb')",
@@ -131,7 +138,10 @@ impl MetricOp {
             Self::Segmentize => "segmentize",
             Self::ShortestLine => "shortest_line",
             Self::Simplify => "simplify",
+            Self::Snap => "snap",
             Self::SpatialIndexDistanceQuery => "spatial index distance query",
+            Self::Split => "split",
+            Self::Triangulate => "triangulate",
         }
     }
 
@@ -148,6 +158,7 @@ impl MetricOp {
             _ => MetricResolver::Metric {
                 op: self,
                 unit: None,
+                selection: crate::crs::MetricSelection::Default,
             },
         }
     }
@@ -158,11 +169,10 @@ define_operation! {
     Boundary => { name: "boundary", resolver: MetricResolver::GeographicCarry },
     Bounds => { name: "bounds", resolver: MetricResolver::None },
     BuildArea => { name: "build_area", resolver: MetricResolver::GeographicCarry },
-    Centroid => { name: "centroid", resolver: MetricResolver::None },
     ConvexHull => { name: "convex_hull", resolver: MetricResolver::GeographicCarry },
     CrossesAntimeridian => { name: "crosses_antimeridian", resolver: MetricResolver::Antimeridian },
     Difference => { name: "difference", resolver: MetricResolver::GeographicCarry },
-    Envelope => { name: "envelope", resolver: MetricResolver::None },
+    Envelope => { name: "envelope", resolver: MetricResolver::GeographicCarry },
     Force2d => { name: "force_2d", resolver: MetricResolver::None },
     Force3d => { name: "force_3d", resolver: MetricResolver::None },
     Intersection => { name: "intersection", resolver: MetricResolver::GeographicCarry },
@@ -173,22 +183,20 @@ define_operation! {
     IsRing => { name: "is_ring", resolver: MetricResolver::None },
     IsSimple => { name: "is_simple", resolver: MetricResolver::None },
     IsValid => { name: "is_valid", resolver: MetricResolver::None },
+    Linearize => { name: "linearize", resolver: MetricResolver::None },
     MinimumRotatedRectangle => { name: "minimum_rotated_rectangle", resolver: MetricResolver::GeographicCarry },
     Node => { name: "node", resolver: MetricResolver::GeographicCarry },
     Normalize => { name: "normalize", resolver: MetricResolver::None },
     OrientPolygons => { name: "orient_polygons", resolver: MetricResolver::None },
     PointOnSurface => { name: "point_on_surface", resolver: MetricResolver::None },
     Quantize => { name: "quantize", resolver: MetricResolver::None },
-    RemoveRepeatedPoints => { name: "remove_repeated_points", resolver: MetricResolver::None },
     Repair => { name: "repair", resolver: MetricResolver::GeographicCarry },
     Reverse => { name: "reverse", resolver: MetricResolver::None },
     Rotate => { name: "rotate", resolver: MetricResolver::None },
     Scale => { name: "scale", resolver: MetricResolver::None },
     Skew => { name: "skew", resolver: MetricResolver::None },
-    Snap => { name: "snap", resolver: MetricResolver::GeographicCarry },
     Smooth => { name: "smooth", resolver: MetricResolver::GeographicCarry },
     SnapToGrid => { name: "snap_to_grid", resolver: MetricResolver::None },
-    SplitAntimeridian => { name: "split_antimeridian", resolver: MetricResolver::GeographicCarry },
     SwapXy => { name: "swap_xy", resolver: MetricResolver::None },
     SymmetricDifference => { name: "symmetric_difference", resolver: MetricResolver::GeographicCarry },
     Translate => { name: "translate", resolver: MetricResolver::None },
@@ -197,6 +205,31 @@ define_operation! {
 }
 
 impl Operation {
+    /// Whether the operation is defined on curves and surfaces. Every other operation
+    /// rejects them at admission and names `linearize` as the remedy.
+    pub(crate) const fn admits_curves(self) -> bool {
+        matches!(
+            self,
+            Self::Bounds
+                | Self::Envelope
+                | Self::IsEmpty
+                | Self::IsClosed
+                | Self::Linearize
+                | Self::Metric(MetricOp::Area | MetricOp::Length | MetricOp::Centroid)
+                | Self::IsCcw
+                | Self::Reverse
+                | Self::SwapXy
+                | Self::Force2d
+                | Self::Force3d
+                | Self::Quantize
+                | Self::Translate
+                | Self::Rotate
+                | Self::Scale
+                | Self::Skew
+                | Self::AffineTransform
+        )
+    }
+
     /// Call-site ``unit=`` for CRS-aware ops (merged into [`MetricResolver`]).
     pub(crate) const fn resolver_with_unit(self, unit: Option<DistanceUnit>) -> MetricResolver {
         self.resolver().with_unit(unit)

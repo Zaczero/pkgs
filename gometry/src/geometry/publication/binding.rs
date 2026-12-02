@@ -1,19 +1,22 @@
-#[cfg(test)]
-use super::receipt::ProducerImageId;
-use super::receipt::PublicationLiteral;
+//! Immutable producer-record lookup for final-storage readback.
+//!
+//! Complete occurrence addresses and image IDs retain distinct records.
+//! Readback admits only unchanged active ordinates and coordinate layouts.
+
+use super::receipt::{ProducerImageId, ProducerLiteral};
 use crate::error::Result;
 use crate::geometry::embedding_completion::literals::LiteralAddress;
 use crate::geometry::embedding_completion::storage::LiteralReceiver;
 use crate::geometry::{CoordinateAxes, GeometryErrorKind, Point};
 use crate::work::Work;
 
-pub(super) struct CheckedLiteralSnapshot<I> {
-    records: Vec<PublicationLiteral<I>>,
+pub(super) struct CheckedLiteralSnapshot {
+    records: Vec<ProducerLiteral>,
 }
 
-impl<I: Copy + Ord> CheckedLiteralSnapshot<I> {
-    pub(super) fn new(mut records: Vec<PublicationLiteral<I>>) -> Result<Self> {
-        let key = |literal: &PublicationLiteral<I>| (literal.address, literal.image);
+impl CheckedLiteralSnapshot {
+    pub(super) fn new(mut records: Vec<ProducerLiteral>) -> Result<Self> {
+        let key = |literal: &ProducerLiteral| (literal.address, literal.image);
         if records
             .array_windows::<2>()
             .any(|[left, right]| key(left) > key(right))
@@ -31,13 +34,18 @@ impl<I: Copy + Ord> CheckedLiteralSnapshot<I> {
         records.dedup_by(|current, previous| key(current) == key(previous));
         Ok(Self { records })
     }
+
+    /// Transfer the verified snapshot without copying its records.
+    pub(super) fn into_records(self) -> Vec<ProducerLiteral> {
+        self.records
+    }
 }
 
-impl<I: Copy + Ord> LiteralReceiver<I> for CheckedLiteralSnapshot<I> {
+impl LiteralReceiver<ProducerImageId> for CheckedLiteralSnapshot {
     fn accepts_point<W: Work>(
         &mut self,
         address: LiteralAddress,
-        image: I,
+        image: ProducerImageId,
         record: Point,
         expected_axes: CoordinateAxes,
         stored_axes: CoordinateAxes,
@@ -61,9 +69,7 @@ impl<I: Copy + Ord> LiteralReceiver<I> for CheckedLiteralSnapshot<I> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::receipt::{CheckedPublicationLiteral, PublicationImage};
     use super::*;
-    use crate::geometry::topology::{EmissionPortId, QSourceImage};
     use crate::geometry::{MOrdinate, ZOrdinate};
     use crate::work::Unmetered;
 
@@ -83,12 +89,8 @@ mod tests {
         }
     }
 
-    fn literal(
-        address: LiteralAddress,
-        image: PublicationImage,
-        record: Point,
-    ) -> CheckedPublicationLiteral {
-        CheckedPublicationLiteral {
+    fn literal(address: LiteralAddress, image: ProducerImageId, record: Point) -> ProducerLiteral {
+        ProducerLiteral {
             address,
             image,
             record,
@@ -98,29 +100,21 @@ mod tests {
     #[test]
     fn snapshot_sorts_and_resolves_complete_keys() {
         let base = address(0, 0, None, None, 0);
-        let large_image = PublicationImage::ProducerDrawn(ProducerImageId::new(usize::MAX));
+        let large_image = ProducerImageId::new(usize::MAX);
         let base_point = Point::new_raw_xy(1.0, -0.0);
         let logical_point = Point::new_raw_xy(2.0, 3.0);
         let group_point = Point::new_raw_xy(4.0, 5.0);
         let value_point = Point::new_raw_xy(6.0, 7.0);
         let output_point = Point::new_raw_xy(8.0, 9.0);
         let operation_point = Point::new_raw_xy(10.0, 11.0);
-        let native_point = Point::new_raw_xy(12.0, 13.0);
-        let source_point = Point::new_raw_xy(14.0, 15.0);
+        let image_one_point = Point::new_raw_xy(12.0, 13.0);
+        let image_two_point = Point::new_raw_xy(14.0, 15.0);
 
         let mut snapshot = CheckedLiteralSnapshot::new(vec![
             literal(address(5, 0, None, None, 0), large_image, operation_point),
-            literal(
-                base,
-                PublicationImage::SourceOnly(QSourceImage::PublicationSample(0)),
-                source_point,
-            ),
+            literal(base, ProducerImageId::new(2), image_two_point),
             literal(address(0, 0, None, None, 4), large_image, output_point),
-            literal(
-                base,
-                PublicationImage::Native(EmissionPortId(0)),
-                native_point,
-            ),
+            literal(base, ProducerImageId::new(1), image_one_point),
             literal(address(0, 0, None, Some(3), 0), large_image, value_point),
             literal(base, large_image, base_point),
             literal(address(0, 1, None, None, 0), large_image, logical_point),
@@ -154,16 +148,8 @@ mod tests {
             (address(0, 0, None, Some(3), 0), large_image, value_point),
             (address(0, 0, None, None, 4), large_image, output_point),
             (address(5, 0, None, None, 0), large_image, operation_point),
-            (
-                base,
-                PublicationImage::Native(EmissionPortId(0)),
-                native_point,
-            ),
-            (
-                base,
-                PublicationImage::SourceOnly(QSourceImage::PublicationSample(0)),
-                source_point,
-            ),
+            (base, ProducerImageId::new(1), image_one_point),
+            (base, ProducerImageId::new(2), image_two_point),
             (base, large_image, base_point),
         ] {
             assert!(
@@ -183,7 +169,7 @@ mod tests {
             !LiteralReceiver::accepts_point(
                 &mut snapshot,
                 base,
-                PublicationImage::ProducerDrawn(ProducerImageId::new(17)),
+                ProducerImageId::new(17),
                 base_point,
                 CoordinateAxes::XY,
                 CoordinateAxes::XY,
@@ -210,7 +196,7 @@ mod tests {
     #[test]
     fn snapshot_rejects_conflicting_duplicate_records_and_active_m() {
         let address = address(0, 3, Some(1), Some(2), 4);
-        let image = PublicationImage::ProducerDrawn(ProducerImageId::new(0));
+        let image = ProducerImageId::new(0);
         let original = Point::new_raw_axes(1.0, 2.0, ZOrdinate(Some(3.0)), MOrdinate(Some(4.0)));
         let changed_m = Point::new_raw_axes(1.0, 2.0, ZOrdinate(Some(3.0)), MOrdinate(Some(5.0)));
 

@@ -158,6 +158,7 @@ def has_hidden_component(relative: str) -> bool:
 def _source_input_records(
     root: Path,
 ) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]]]:
+    """Return disjoint package-only and native digest records."""
     fixed = [
         ('gometry/build.rs', root / 'build.rs'),
     ]
@@ -170,14 +171,15 @@ def _source_input_records(
         native_files,
         skip_hidden=True,
     )
-    for _, relative, source_root in source_root_entries(root):
+    for kind, relative, source_root in source_root_entries(root):
         _collect_source_files(
             source_root,
             relative,
             native_files,
             skip_hidden=True,
+            cargo_root=kind == 'cargo',
         )
-    return [*fixed, *source_files, *native_files], native_files
+    return [*fixed, *source_files], native_files
 
 
 def source_root_entries(root: Path) -> list[tuple[str, str, Path]]:
@@ -227,6 +229,7 @@ def _collect_source_files(
     files: list[tuple[str, Path]],
     *,
     skip_hidden: bool = False,
+    cargo_root: bool = False,
 ) -> None:
     try:
         entries = sorted(root.iterdir(), key=lambda path: path.name)
@@ -241,6 +244,10 @@ def _collect_source_files(
         if skip_hidden and has_hidden_component(logical):
             continue
         if path.is_dir():
+            # Match Cargo's source listing at the package boundary; nested
+            # directories with this name still contribute source records.
+            if cargo_root and path.name == 'target':
+                continue
             _collect_source_files(
                 path,
                 logical,
@@ -251,26 +258,30 @@ def _collect_source_files(
             files.append((logical, path))
 
 
-def _digest_source_files(files: Sequence[tuple[str, Path]]) -> str:
-    digest = hashlib.sha256()
-    for logical, path in sorted(files, key=operator.itemgetter(0)):
+def source_input_digests(root: Path = ROOT) -> dict[str, str]:
+    """Match the source and native digests emitted by ``gometry/build.rs``."""
+    package_files, native_files = _source_input_records(root)
+    files = chain(
+        ((logical, path, False) for logical, path in package_files),
+        ((logical, path, True) for logical, path in native_files),
+    )
+    source_digest = hashlib.sha256()
+    native_digest = hashlib.sha256()
+    # Each native record contributes the same bytes to both hashes, in v1
+    # logical-path order. Do not reopen it for the second hash.
+    for logical, path, is_native in sorted(files, key=operator.itemgetter(0)):
         try:
             payload = path.read_bytes()
         except OSError as error:
             raise AssertionError(f'cannot read build input {path}: {error}') from error
-        digest.update(logical.encode('utf-8'))
-        digest.update(b'\0')
-        digest.update(payload)
-        digest.update(b'\0')
-    return digest.hexdigest()
-
-
-def source_input_digests(root: Path = ROOT) -> dict[str, str]:
-    """Match the source and native digests emitted by ``gometry/build.rs``."""
-    files, native_files = _source_input_records(root)
+        name = logical.encode('utf-8')
+        for part in (name, b'\0', payload, b'\0'):
+            source_digest.update(part)
+            if is_native:
+                native_digest.update(part)
     return {
-        'source_inputs_sha256': _digest_source_files(files),
-        'native_source_inputs_sha256': _digest_source_files(native_files),
+        'source_inputs_sha256': source_digest.hexdigest(),
+        'native_source_inputs_sha256': native_digest.hexdigest(),
     }
 
 

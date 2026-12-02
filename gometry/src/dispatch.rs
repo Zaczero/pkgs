@@ -14,7 +14,8 @@ mod packed;
 mod unary;
 
 pub(crate) use binary::{
-    admit_binary, admit_binary_inputs, dispatch_binary_array_left, dispatch_binary_geometry,
+    BinaryAdmission, RelationshipAdmission, admit_binary, admit_relationship,
+    dispatch_binary_array_left, dispatch_binary_geometry,
     dispatch_binary_geometry_admitted_with_resolver, dispatch_typed_metric_binary,
 };
 pub(crate) use binary_fast::{
@@ -23,13 +24,16 @@ pub(crate) use binary_fast::{
 };
 pub(crate) use linref::{line_interpolate_points_scalar, line_locate_input};
 pub(crate) use metric::{
-    Lane, LinearReferenceRow, MetricCtx, MetricResolver, MetricRowContext, MetricScratch,
-    UnaryMeasureKernel,
+    GeodesicBinaryRow, Lane, LinearReferenceRow, MetricCtx, MetricResolver, MetricRowContext,
+    MetricScratch, UnaryMeasureKernel,
 };
 pub(crate) use operation::{MetricOp, Operation};
-pub(crate) use packed::{PackedLinearReference, PackedUnary};
+pub(crate) use packed::{PackedLinearReference, PackedUnary, packed_bool_values};
 pub(crate) use unary::{
-    dispatch_unary, unary_array, unary_array_linref_shapes, unary_array_linref_with_model,
-    unary_array_shapes, unary_array_shapes_budgeted, unary_scalar, unary_scalar_linref_column,
-    unary_scalar_linref_shape, unary_scalar_shape,
+    dispatch_unary_with_metric, unary_array, unary_array_linref_shapes,
+    unary_array_linref_with_model, unary_array_linref_with_source_model, unary_array_shapes,
+    unary_array_shapes_budgeted, unary_array_shapes_with_metric, unary_array_with_metric,
+    unary_circle_array, unary_circle_scalar, unary_scalar, unary_scalar_linref_column,
+    unary_scalar_linref_shape, unary_scalar_shape, unary_scalar_shape_with_metric,
+    unary_scalar_with_metric,
 };

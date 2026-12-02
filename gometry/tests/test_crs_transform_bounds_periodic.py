@@ -494,9 +494,7 @@ def test_native_radian_and_grad_frames_are_not_double_converted() -> None:
     )
 
 
-def test_in_core_prime_meridian_covers_scalar_shape_coordinate_and_bounds_lanes() -> (
-    None
-):
+def test_prime_meridian_covers_scalar_shape_coordinate_and_bounds_lanes() -> None:
     prime_meridian = 0.00000000005
     source = NEAR_GREENWICH_WGS84
     expected_scalar = gm.crs_transform(
@@ -532,14 +530,26 @@ def test_in_core_prime_meridian_covers_scalar_shape_coordinate_and_bounds_lanes(
     )
 
     gm.crs_clear_cache()
-    shape = gm.LineString([(10.0, 50.0), (11.0, 51.0)], crs=source).to_crs(3857)
+    line = gm.LineString([(10.0, 50.0), (11.0, 51.0)], space=gm.Space(crs=source))
+    target = gm.Space(crs=3857)
+    vertices = line.to_space_vertices(target).coords.to_nested()
     assert all(
         actual == pytest.approx(expected, abs=1e-6)
-        for actual, expected in zip(
-            shape.coords.to_nested(), expected_pairs, strict=True
-        )
+        for actual, expected in zip(vertices, expected_pairs, strict=True)
     )
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
+
+    shape = line.to_space(target)
+    assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
+    points = shape.coords.to_nested()
+    assert [points[0], points[-1]] == vertices
+    assert len(points) > 2
+    # Both angular coordinates increase by one degree on the authored line.
+    # Recover latitude from the independent linear Mercator longitude law.
+    for x, y in points[1:-1]:
+        assert vertices[0][0] < x < vertices[-1][0]
+        latitude = 40.0 + math.degrees(x / WEB_RADIUS) - prime_meridian
+        assert y == pytest.approx(_web_y(latitude), rel=0, abs=1e-6)
 
     bounds = gm.crs_transform_bounds(
         source,
@@ -590,14 +600,28 @@ def test_in_core_prime_meridian_covers_scalar_shape_coordinate_and_bounds_lanes(
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
 
     gm.crs_clear_cache()
-    reverse_shape = gm.LineString(expected_pairs, crs=3857).to_crs(source)
+    reverse_line = gm.LineString(expected_pairs, space=target)
+    reverse_target = gm.Space(crs=source)
+    reverse_vertices = reverse_line.to_space_vertices(reverse_target).coords.to_nested()
     assert all(
         actual == pytest.approx(expected, abs=1e-12)
         for actual, expected in zip(
-            reverse_shape.coords.to_nested(), ((10.0, 50.0), (11.0, 51.0)), strict=True
+            reverse_vertices, ((10.0, 50.0), (11.0, 51.0)), strict=True
         )
     )
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
+
+    reverse_shape = reverse_line.to_space(reverse_target)
+    assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
+    points = reverse_shape.coords.to_nested()
+    assert [points[0], points[-1]] == reverse_vertices
+    assert len(points) > 2
+    start_y, end_y = _web_y(50.0), _web_y(51.0)
+    for longitude, latitude in points[1:-1]:
+        assert 10.0 < longitude < 11.0
+        assert _web_y(latitude) == pytest.approx(
+            start_y + (longitude - 10.0) * (end_y - start_y), rel=0, abs=1e-6
+        )
 
     gm.crs_clear_cache()
     reverse_bounds = gm.crs_transform_bounds(

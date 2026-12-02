@@ -1,8 +1,9 @@
-use pyo3::IntoPyObjectExt as _;
 use pyo3::exceptions::PyTypeError;
+use pyo3::{IntoPyObjectExt as _, PyErr};
 
 use crate::boundary::FloatInput;
 use crate::geographic::lonlat as geographic;
+use crate::geometry::space::GeometryModel;
 use crate::grid::CoverBudgetExceeded;
 use crate::grid::coverer::RectCell;
 use crate::py::cells::coverage_ops::{
@@ -12,7 +13,9 @@ use crate::py::cells::input::geometry_iterable_array;
 use crate::py::cells::{Bound, GridKind, Point, Py, PyAny, PyCellArray, PyResult, Python, Shape};
 use crate::py::errors::{GeometryError, InvalidGeometryError};
 use crate::py::list_array::ListArray;
-use crate::{PyGeometry, Typed, exact_geometry, exact_geometry_array, expected_geometry_or_array};
+use crate::{
+    Bounds, PyGeometry, Typed, exact_geometry, exact_geometry_array, expected_geometry_or_array,
+};
 
 /// Resolve a bounding-cell query into validated lon/lat bounds: a Geometry
 /// or `GeometryArray` (grid input policy — non-WGS84 frames reproject), or a
@@ -32,16 +35,55 @@ pub(super) struct BoundingQueryRegion {
     pub(super) crosses_antimeridian: bool,
 }
 
-pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<BoundingQueryRegion> {
-    use crate::geometry::Bounds;
-    if let Some(geometry) = exact_geometry(value) {
-        let admitted = admit_grid_geometry(geometry)?;
-        let shape = admitted.shape.as_ref();
-        let bounds = if shape.crosses_antimeridian() {
+fn grid_source_bounds(
+    shape: &crate::geometry::Shape,
+    model: GeometryModel,
+) -> PyResult<Option<crate::geometry::Bounds>> {
+    match model {
+        GeometryModel::Spherical => crate::geometry::spherical_shape_bounds(
+            shape,
+            crate::geographic::GeographicFrame::crs84(),
+        )
+        .map_err(PyErr::from),
+        GeometryModel::Chart => Ok(if shape.crosses_antimeridian() {
             crate::geometry::geographic_crossing_bounds(shape)
         } else {
             shape.bounds()
-        };
+        }),
+        GeometryModel::Planar
+            if shape.topological_dimension() == crate::geometry::Dimension::Point =>
+        {
+            Ok(crate::geometry::geographic_crossing_bounds(shape))
+        },
+        GeometryModel::Planar => Ok(shape.bounds()),
+    }
+}
+
+fn grid_bounds_cross_the_seam(
+    shape: &crate::geometry::Shape,
+    model: GeometryModel,
+    bounds: crate::geometry::Bounds,
+) -> bool {
+    match model {
+        GeometryModel::Spherical => bounds.minx() > bounds.maxx(),
+        GeometryModel::Chart => shape.crosses_antimeridian(),
+        GeometryModel::Planar
+            if shape.topological_dimension() == crate::geometry::Dimension::Point =>
+        {
+            bounds.minx() > bounds.maxx()
+        },
+        GeometryModel::Planar => false,
+    }
+}
+
+pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<BoundingQueryRegion> {
+    if let Some(geometry) = exact_geometry(value) {
+        let admitted = admit_grid_geometry(geometry)?;
+        let shape = admitted.shape.as_ref();
+        let model = admitted.frame.model();
+        let bounds = grid_source_bounds(shape, model)?;
+        let crosses_antimeridian =
+            bounds.is_some_and(|bounds| grid_bounds_cross_the_seam(shape, model, bounds));
         return bounds.map_or_else(
             || {
                 Err(InvalidGeometryError::new_err(
@@ -51,13 +93,14 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
             |bounds| {
                 Ok(BoundingQueryRegion {
                     bounds,
-                    crosses_antimeridian: shape.crosses_antimeridian(),
+                    crosses_antimeridian,
                 })
             },
         );
     }
     if let Some(array) = exact_geometry_array(value) {
         let array = array.clone();
+        let model = array.frame.model();
         let result = value.py().detach(move || {
             let admission = match GridSourceAdmission::new_for_array(&array) {
                 Ok(admission) => admission,
@@ -66,11 +109,9 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
             admission.admit_bounding_collection(&array)
         });
         let shape = result?;
-        let bounds = if shape.crosses_antimeridian() {
-            crate::geometry::geographic_crossing_bounds(&shape)
-        } else {
-            shape.bounds()
-        };
+        let bounds = grid_source_bounds(&shape, model)?;
+        let crosses_antimeridian =
+            bounds.is_some_and(|bounds| grid_bounds_cross_the_seam(&shape, model, bounds));
         return bounds.map_or_else(
             || {
                 Err(InvalidGeometryError::new_err(
@@ -80,7 +121,7 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
             |bounds| {
                 Ok(BoundingQueryRegion {
                     bounds,
-                    crosses_antimeridian: shape.crosses_antimeridian(),
+                    crosses_antimeridian,
                 })
             },
         );
@@ -125,7 +166,7 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
 /// Scalar/array coverage dispatch shared by all four grid families.
 ///
 /// A scalar returns a flat cell array. An array returns one ragged cell row per
-/// input geometry; missing source rows remain missing ListArray rows.
+/// input geometry; missing source rows remain missing Groups rows.
 pub(crate) fn grid_cover_dispatch<'py>(
     py: Python<'py>,
     geom: &Bound<'py, PyAny>,
@@ -135,15 +176,65 @@ pub(crate) fn grid_cover_dispatch<'py>(
     + Send
     + pyo3::marker::Ungil,
 ) -> PyResult<Py<PyAny>> {
+    grid_cover_dispatch_inner(
+        py,
+        geom,
+        kind,
+        max_cells,
+        None::<fn(Point) -> Result<u64, GridCoverError>>,
+        build,
+    )
+}
+
+/// Overlap covers may fail from distinct containing cells of attained geometry.
+///
+/// This is an error-only proof before whole-image admission, not a partial cover.
+/// Other rules enter the ordinary dispatcher without this capability.
+pub(in crate::py::cells) fn grid_overlap_cover_dispatch<'py>(
+    py: Python<'py>,
+    geom: &Bound<'py, PyAny>,
+    kind: GridKind,
+    max_cells: Option<usize>,
+    containing_cell: impl Fn(Point) -> Result<u64, GridCoverError> + Send + pyo3::marker::Ungil,
+    build: impl Fn(&PyGeometry, Option<usize>) -> Result<Vec<u64>, GridCoverError>
+    + Send
+    + pyo3::marker::Ungil,
+) -> PyResult<Py<PyAny>> {
+    grid_cover_dispatch_inner(py, geom, kind, max_cells, Some(containing_cell), build)
+}
+
+fn grid_cover_dispatch_inner<'py>(
+    py: Python<'py>,
+    geom: &Bound<'py, PyAny>,
+    kind: GridKind,
+    max_cells: Option<usize>,
+    containing_cell: Option<
+        impl Fn(Point) -> Result<u64, GridCoverError> + Send + pyo3::marker::Ungil,
+    >,
+    build: impl Fn(&PyGeometry, Option<usize>) -> Result<Vec<u64>, GridCoverError>
+    + Send
+    + pyo3::marker::Ungil,
+) -> PyResult<Py<PyAny>> {
+    let operation = match kind {
+        GridKind::H3Cell => "h3_cover",
+        GridKind::S2Cell => "s2_cover",
+        GridKind::Tile => "tile_cover",
+        GridKind::GeohashCell => "geohash_cover",
+    };
     if let Some(geometry) = exact_geometry(geom) {
         let geometry = geometry.clone();
         let result = py.detach(move || {
+            geometry.reject_curves(operation)?;
             let admission = match GridSourceAdmission::new(&geometry.frame) {
                 Ok(admission) => admission,
                 Err(error) => return Err(GridCoverError::Native(error)),
             };
-            admission
-                .admit_geometry(&geometry)
+            let admitted = if let Some(containing_cell) = &containing_cell {
+                admission.admit_geometry_with_witnesses(&geometry, max_cells, containing_cell)
+            } else {
+                admission.admit_geometry(&geometry)
+            };
+            admitted
                 .and_then(|admitted| build(&admitted, max_cells))
                 .map(|coverage| PyCellArray::from_ids(kind, coverage))
         });
@@ -162,14 +253,56 @@ pub(crate) fn grid_cover_dispatch<'py>(
             Ok(admission) => admission,
             Err(error) => return Err(GridCoverError::Native(error)),
         };
-        let result = admission.admit_array_shapes(&array).and_then(|shapes| {
-            let admitted = shapes.into_iter().map(|shape| match shape {
-                Err(error) => Err(error),
-                Ok(None) => Ok(None),
-                Ok(Some(shape)) => Ok(Some(PyGeometry::wgs84(shape))),
+        let result = if let Some(containing_cell) = &containing_cell
+            && max_cells.is_some()
+            && admission.needs_continuum_witnesses(&array)
+        {
+            // Continuum admission and coverage advance together so a proved
+            // failure precedes later source errors. Point columns and maps
+            // needing no witnesses retain batch execution/prefix recovery.
+            let rows = array.logical_rows().map(|row| match row {
+                crate::geometry::storage::LogicalRow::Missing { .. } => Ok(None),
+                crate::geometry::storage::LogicalRow::Present { logical, row } => {
+                    crate::geometry::GeometryErrorKind::reject_curves(
+                        row.extended_kind(),
+                        operation,
+                    )
+                    .and_then(|()| row.with_shape(Clone::clone))
+                    .map(|shape| Some(PyGeometry::with_frame(shape, array.frame.clone())))
+                    .map_err(|error| GridCoverError::NativeRow {
+                        row: logical,
+                        error,
+                    })
+                },
             });
-            cover_array_rows(admitted, max_cells, build)
-        })?;
+            cover_array_rows_with_admission(
+                rows,
+                max_cells,
+                |geometry, remaining| {
+                    admission.admit_geometry_with_witnesses(&geometry, remaining, containing_cell)
+                },
+                build,
+            )
+        } else {
+            admission
+                .admit_array_shapes(&array, Some(operation))
+                .and_then(|shapes| {
+                    let admitted =
+                        shapes
+                            .into_iter()
+                            .enumerate()
+                            .map(|(logical, shape)| match shape {
+                                Err(error) => Err(error),
+                                Ok(None) => Ok(None),
+                                Ok(Some(shape)) => {
+                                    GridSourceAdmission::geometry_in_wgs84(shape, &array.frame)
+                                        .map(Some)
+                                        .map_err(|error| error.at_row(logical))
+                                },
+                            });
+                    cover_array_rows(admitted, max_cells, build)
+                })
+        }?;
         let (ids, offsets) = result.finish();
         ListArray::from_cell_flat(kind, ids, offsets, missing).map_err(GridCoverError::from)
     });
@@ -181,19 +314,29 @@ fn cover_array_rows(
     max_cells: Option<usize>,
     build: impl Fn(&PyGeometry, Option<usize>) -> Result<Vec<u64>, GridCoverError>,
 ) -> Result<crate::CsrBuilder<u64>, GridCoverError> {
+    cover_array_rows_with_admission(admitted, max_cells, |geometry, _| Ok(geometry), build)
+}
+
+fn cover_array_rows_with_admission(
+    rows: impl ExactSizeIterator<Item = Result<Option<PyGeometry>, GridCoverError>>,
+    max_cells: Option<usize>,
+    admit: impl Fn(PyGeometry, Option<usize>) -> Result<PyGeometry, GridCoverError>,
+    build: impl Fn(&PyGeometry, Option<usize>) -> Result<Vec<u64>, GridCoverError>,
+) -> Result<crate::CsrBuilder<u64>, GridCoverError> {
     let mut produced = 0_usize;
-    let mut out = crate::CsrBuilder::with_capacity(0, admitted.len());
-    for (logical, geometry) in admitted.enumerate() {
+    let mut out = crate::CsrBuilder::with_capacity(0, rows.len());
+    for (logical, geometry) in rows.enumerate() {
         let ids = match geometry? {
             None => Vec::new(),
             Some(geometry) => {
+                let remaining = remaining_cover_budget(produced, max_cells)?;
+                let geometry = admit(geometry, remaining).map_err(|error| error.at_row(logical))?;
                 // Scalar factories reject empty sources, but an array retains
                 // row alignment. Both this row and a missing row have an empty
-                // CSR window; ListArray validity distinguishes their meanings.
+                // CSR window; Groups validity distinguishes their meanings.
                 if geometry.shape.is_empty() {
                     Vec::new()
                 } else {
-                    let remaining = remaining_cover_budget(produced, max_cells)?;
                     if remaining == Some(0) {
                         return Err(GridCoverError::Budget(CoverBudgetExceeded::new(
                             max_cells.expect("finite budget"),
@@ -233,13 +376,9 @@ fn remaining_cover_budget(
         .transpose()
 }
 
-pub(super) fn lonlat_point_geometry(point: Point) -> PyGeometry {
-    PyGeometry::wgs84(Shape::Point(point))
-}
-
-/// Dissolve a coverage's per-cell boundary polygons into one outline geometry
-/// (shared cell edges removed), tagged OGC:CRS84. Single-part results collapse
-/// to a plain `Polygon` (the buffer output-seam convention).
+/// Dissolve a rectangular-grid coverage into one Chart-space outline
+/// (shared cell edges removed). Single-part results collapse to a plain
+/// `Polygon`.
 pub(super) fn coverage_to_polygon(shapes: &[Shape]) -> Result<Typed, super::CellArrayError> {
     if shapes.is_empty() {
         return Err(super::CellArrayError::Geometry(
@@ -259,9 +398,16 @@ pub(super) fn coverage_to_polygon(shapes: &[Shape]) -> Result<Typed, super::Cell
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..)) => shape,
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            )
+            .into());
+        },
     };
-    Ok(super::grid_outline::publish_grid_outline(
-        &shape,
+    Ok(super::grid_outline::publish_chart_grid_union(
+        shape,
         "grid coverage",
     )?)
 }
@@ -273,8 +419,8 @@ pub(super) fn coverage_to_polygon(shapes: &[Shape]) -> Result<Typed, super::Cell
 /// same-depth adjacency can't cancel) or a degenerate outline. `cells` is
 /// sorted by `C`'s `Ord` (every coverage constructor sorts), so membership is a
 /// binary search. The antimeridian and geohash pole rows are emitted as
-/// boundary edges (`edge_neighbors` returns `None` there), so the planar
-/// polygonize splits the outline at ±180 / closes the lat=±90 edge without a
+/// boundary edges (`edge_neighbors` returns `None` there), so the Chart
+/// polygonizer splits the outline at ±180 / closes the lat=±90 edge without a
 /// special case.
 pub(super) fn rect_dissolve<C: RectCell>(
     cells: &SortedCells<C>,
@@ -313,7 +459,7 @@ pub(super) fn rect_dissolve<C: RectCell>(
             }
         }
     }
-    Ok(super::grid_outline::polygonize_outline(outline)?)
+    Ok(super::grid_outline::polygonize_chart_outline(outline)?)
 }
 
 /// Dissolve present geohash or tile cells from `CellArray.to_polygon`.
@@ -350,11 +496,11 @@ pub(super) fn rect_cells_to_polygon<C: RectCell>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crs::frame;
+    use crate::geometry::space::Space;
 
     #[test]
     fn grouped_cover_budget_is_cumulative_and_overflow_safe() {
-        let limit = usize::try_from(crate::grid::GRID_MAX_CELLS).unwrap();
+        let limit = crate::grid::GRID_MAX_CELLS;
         assert_eq!(
             checked_cover_batch_len(limit - 1, 1, Some(limit)).expect("at budget"),
             limit
@@ -398,30 +544,32 @@ mod tests {
     }
 
     #[test]
-    fn later_row_domain_after_successful_row_is_native() {
+    fn later_row_domain_after_successful_row_retains_geographic_diagnostic() {
         let array = crate::PyGeometryArray::packed_points(
             crate::geometry::CoordSeq::try_from_vecs(vec![13.4, 0.0], vec![52.5, 95.0], None, None)
                 .unwrap(),
-            frame::Frame::None,
+            Space::default(),
         )
         .unwrap();
         let admission = GridSourceAdmission::new(&array.frame).unwrap();
         let rows = admission
-            .admit_array_shapes(&array)
+            .admit_array_shapes(&array, None)
             .expect("batch admission returns indexed row errors");
         let error = rows[1].as_ref().expect_err("row 1 invalid latitude");
         let GridCoverError::Row { row, error } = error else {
             panic!("expected row-native lonlat error, got {error:?}");
         };
         assert_eq!(*row, 1);
-        let GridCoverError::Native(inner) = error.as_ref() else {
-            panic!("expected native lonlat error, got {error:?}");
+        let GridCoverError::Geographic(diagnostic) = error.as_ref() else {
+            panic!("expected geographic lonlat error, got {error:?}");
         };
-        let message = inner.to_string();
-        assert!(
-            message.contains("invalid longitude/latitude (0, 95)"),
-            "{message}"
-        );
+        assert_eq!(diagnostic.location.coordinate, 0);
+        assert_eq!(diagnostic.native.x, 0.0);
+        assert_eq!(diagnostic.native.y, 95.0);
+        assert!(matches!(
+            diagnostic.source,
+            crate::geographic::GeographicError::LatitudeOutOfRange { value: 95.0 }
+        ));
     }
 
     #[test]

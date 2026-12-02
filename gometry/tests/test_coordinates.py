@@ -304,9 +304,9 @@ def test_coordinate_extraction_parts_and_rings_helpers() -> None:
     polygon = gm.Polygon(
         [(0, 0), (4, 0), (4, 4), (0, 4)],
         holes=[[(1, 1), (3, 1), (3, 3), (1, 3)]],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
-    values = gm.GeometryArray([gm.Point(9, 9, crs=4326), polygon])
+    values = gm.GeometryArray([gm.Point(9, 9, space=gm.Space(crs=4326)), polygon])
     coordinates = list(values.coords.select('XY'))
     indexes = values.coords.row_index
     rings = polygon.boundary().parts
@@ -430,7 +430,7 @@ def test_coordinate_columns_are_readonly_ndarrays() -> None:
     assert np.isnan(nullable_z[0])
     assert nullable_z[1] == 9.0
     # Absent Z/M are NaN-filled float64 ndarrays of view length, never None.
-    bare = gm.Point(1, 2, crs=4326).coords
+    bare = gm.Point(1, 2, space=gm.Space(crs=4326)).coords
     assert bare.z.dtype == np.float64 and bare.m.dtype == np.float64
     assert bare.z.flags.writeable is False and bare.m.flags.writeable is False
     assert np.isnan(bare.z).all() and np.isnan(bare.m).all()
@@ -1366,7 +1366,7 @@ def test_array_accepts_shapely_via_geo_interface() -> None:
 
 
 def test_coords_z_m_always_readonly_float64_nan_when_absent() -> None:
-    coords = gm.Point(1, 2, crs=4326).coords
+    coords = gm.Point(1, 2, space=gm.Space(crs=4326)).coords
     for col in (coords.z, coords.m):
         assert isinstance(col, np.ndarray)
         assert col.dtype == np.float64

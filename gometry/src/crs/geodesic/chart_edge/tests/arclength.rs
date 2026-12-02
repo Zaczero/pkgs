@@ -210,6 +210,31 @@ fn chart_station_short_meridian_returns_a_measured_parameter() {
     approx::assert_abs_diff_eq!(fraction, 0.5, epsilon = allowance);
 }
 
+#[rstest::rstest]
+#[case::small_axis(1.0e-280)]
+#[case::unit_axis(1.0)]
+#[case::large_axis(1.0e300)]
+fn thin_oblate_parallel_retains_its_positive_minor_axis(#[case] semi_major: f64) {
+    let axis_ratio = 2.0_f64.powi(-53);
+    let geodesic = Geodesic::new(semi_major, 1.0 - axis_ratio);
+    let parallel = ChartEdge::new(
+        Point::new_raw_xy(0.0, 89.999_999),
+        Point::new_raw_xy(1.0, 89.999_999),
+        degrees(),
+    )
+    .unwrap();
+    // Here beta² tan²(latitude) < epsilon: the parallel's physical radius
+    // rounds to the semi-major axis. The allowance covers the short sequence
+    // of binary64 radius and angular-scale operations.
+    let expected = semi_major * ONE_DEGREE;
+    approx::assert_relative_eq!(
+        parallel.length(&geodesic).unwrap(),
+        expected,
+        epsilon = 0.0,
+        max_relative = 8.0 * f64::EPSILON,
+    );
+}
+
 #[test]
 fn chart_edge_parallel_inversion_is_exact_and_seam_positions_follow_the_lifted_chart() {
     let geodesic = wgs84();
@@ -254,7 +279,6 @@ fn chart_edge_parallel_inversion_is_exact_and_seam_positions_follow_the_lifted_c
     let axis = degrees().longitude();
     for (start, middle, end) in [(170.0, 180.0, -170.0), (530.0, 540.0, 190.0)] {
         for (from, to) in [(start, middle), (middle, end)] {
-            assert!(axis.full_turn_delta(from, to).is_none());
             assert_eq!(
                 axis.shortest_alias_step(from, to).unwrap().delta(axis),
                 10.0
@@ -355,13 +379,40 @@ fn gauss_legendre_admission_is_bounded_to_one_degree_and_near_pole_ratio() {
         degrees(),
     )
     .unwrap();
-    assert!(edge.admits_gl4(edge.latitude_delta * edge.latitude_unit));
-    assert!(ONE_DEGREE > edge.latitude_delta * edge.latitude_unit);
+    assert!(edge.latitude.admits_gl4(
+        edge.longitude_delta,
+        edge.latitude.delta() * edge.latitude.signed_unit(),
+        1.0,
+    ));
+    assert!(ONE_DEGREE > edge.latitude.delta() * edge.latitude.signed_unit());
     let polar = ChartEdge::new(
         Point::new_raw_xy(0.0, 89.99),
         Point::new_raw_xy(0.9, 89.991),
         degrees(),
     )
     .unwrap();
-    assert!(!polar.admits_gl4(polar.latitude_delta * polar.latitude_unit));
+    assert!(!polar.latitude.admits_gl4(
+        polar.longitude_delta,
+        polar.latitude.delta() * polar.latitude.signed_unit(),
+        1.0,
+    ));
+}
+
+#[test]
+fn short_prolate_edge_resolves_rapid_speed_change() {
+    let geodesic = Geodesic::new(1.0, -999.0);
+    let edge = ChartEdge::new(
+        Point::new_raw_xy(0.0, 0.0),
+        Point::new_raw_xy(0.9, 0.9),
+        degrees(),
+    )
+    .unwrap();
+    assert!(
+        !edge
+            .latitude
+            .admits_gl4(edge.longitude_delta, edge.latitude.radians_rate(), 1000.0)
+    );
+    let fraction = edge.arclength_fraction(0.375, None, &geodesic).unwrap();
+    // Independent adaptive integration of the normal-section speed.
+    approx::assert_abs_diff_eq!(fraction, 0.987_889_400_303_811_1, epsilon = 1e-11);
 }

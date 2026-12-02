@@ -1,80 +1,33 @@
+//! Indexed Cartesian snapping and coordinate-lattice cleanup.
+//!
+//! Metric-aware edits enter `geometry::proximity`; its resolved coordinate-plane
+//! lane reuses this reference index. Grid cleanup owns same-kind collapse
+//! without changing the stored geographic region selection.
+
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
 use crate::NonNegative;
+#[cfg(test)]
+use crate::geometry::Polygon;
 use crate::geometry::constructive::Result;
 use crate::geometry::segments::ordering::try_sort_by;
 use crate::geometry::segments::projection::point_segment_distance_and_projection;
 use crate::geometry::{
-    Bounds, BulkRTree, ChartMetric, CoordSeq, CoordinateAxes, Coordinates, GeometryErrorKind,
-    GeometryKind, LineSeq, MultiLineString, MultiMember, MultiPolygon, Point, Polygon,
-    RepairMethod, Ring, RootMetricState, RunIdentity, Segment, SegmentProjection, Shape,
-    SourceArcContext, TopologyDomain, XY, bounds_distance_squared, dedup_consecutive_points,
-    interpolate_source_projection, point_distance, points_dwithin, push_distinct_xy_position,
-    repair_shape_in_frame, same_point, same_topological_coordinate, source_arc_ordinates_eligible,
-    validate_shape_in_frame,
+    Bounds, BulkRTree, CoordSeq, Coordinates, GeometryKind, LineSeq, MultiLineString, MultiMember,
+    MultiPolygon, Point, RunIdentity, Segment, SegmentProjection, Shape, XY,
+    bounds_distance_squared, dedup_consecutive_points, point_distance, points_dwithin,
+    push_distinct_xy_position, same_point,
 };
+
+mod cleanup;
+pub(in crate::geometry) mod quantization;
+
+use quantization::preimage::PlanarGrid;
 
 const SNAP_INDEX_MIN_POINTS: usize = 32;
 
 type SnapTree = BulkRTree<[f64; 2]>;
-
-/// Interpolation mode for one snap operation. Its state lives only for one
-/// source segment, so linear XY work carries no root-metric state.
-trait SnapProjectionInterpolation {
-    type State: Default;
-
-    fn interpolate(
-        &mut self,
-        start: Point,
-        end: Point,
-        projection: &SegmentProjection,
-        state: &mut Self::State,
-    ) -> crate::error::Result<Point>;
-}
-
-#[derive(Clone, Copy, Default)]
-struct LinearSnapInterpolation;
-
-impl SnapProjectionInterpolation for LinearSnapInterpolation {
-    type State = ();
-
-    fn interpolate(
-        &mut self,
-        start: Point,
-        end: Point,
-        projection: &SegmentProjection,
-        _state: &mut Self::State,
-    ) -> crate::error::Result<Point> {
-        projection.interpolate_point(start, end)
-    }
-}
-
-struct SourceArcSnapInterpolation<'context, 'access, 'metric, M: ChartMetric> {
-    context: &'context SourceArcContext<'access, 'metric, M>,
-}
-
-impl<'context, 'access, 'metric, M: ChartMetric>
-    SourceArcSnapInterpolation<'context, 'access, 'metric, M>
-{
-    const fn new(context: &'context SourceArcContext<'access, 'metric, M>) -> Self {
-        Self { context }
-    }
-}
-
-impl<M: ChartMetric> SnapProjectionInterpolation for SourceArcSnapInterpolation<'_, '_, '_, M> {
-    type State = Option<RootMetricState>;
-
-    fn interpolate(
-        &mut self,
-        start: Point,
-        end: Point,
-        projection: &SegmentProjection,
-        state: &mut Self::State,
-    ) -> crate::error::Result<Point> {
-        interpolate_source_projection(self.context, start, end, projection, state)
-    }
-}
 
 enum SnapReferenceStorage {
     Linear(Vec<XY>),
@@ -182,18 +135,7 @@ impl SnapReference {
     /// segment but of neither endpoint, placed at its projection (XY from
     /// the reference), with only references at an identical projected position
     /// deduplicated.
-    #[cfg(test)]
     fn insertions(&self, start: Point, end: Point) -> crate::error::Result<Vec<Point>> {
-        let mut interpolation = LinearSnapInterpolation;
-        self.insertions_with(start, end, &mut interpolation)
-    }
-
-    fn insertions_with<I: SnapProjectionInterpolation>(
-        &self,
-        start: Point,
-        end: Point,
-        interpolate: &mut I,
-    ) -> crate::error::Result<Vec<Point>> {
         if same_point(start, end) {
             return Ok(Vec::new());
         }
@@ -263,23 +205,15 @@ impl SnapReference {
         // reference points (e.g. 0.5 and 0.5000000000005) even at tolerance 0.
         #[expect(clippy::float_cmp, reason = "exact projected-position identity")]
         candidates.dedup_by(|right, left| right.1.x == left.1.x && right.1.y == left.1.y);
-        let mut state = I::State::default();
         let mut output = Vec::with_capacity(candidates.len());
         for (projection, reference) in candidates {
-            let mut point = interpolate.interpolate(start, end, &projection, &mut state)?;
+            let mut point = projection.interpolate_point(start, end)?;
             point.x = reference.x;
             point.y = reference.y;
             output.push(point);
         }
         Ok(output)
     }
-}
-
-fn source_context_for_axes<'context, 'access, 'metric, M: ChartMetric>(
-    context: Option<&'context SourceArcContext<'access, 'metric, M>>,
-    axes: CoordinateAxes,
-) -> Option<&'context SourceArcContext<'access, 'metric, M>> {
-    context.filter(|context| source_arc_ordinates_eligible(axes, context.domain()))
 }
 
 fn compare_xy(left: XY, right: XY) -> std::cmp::Ordering {
@@ -320,28 +254,6 @@ pub(crate) fn snap_line_to_reference<C: Coordinates + ?Sized>(
     points: &C,
     reference: &SnapReference,
 ) -> crate::error::Result<Vec<Point>> {
-    snap_line_to_reference_with(points, reference, LinearSnapInterpolation)
-}
-
-pub(crate) fn snap_line_to_reference_with_context<C: Coordinates + ?Sized, M: ChartMetric>(
-    points: &C,
-    reference: &SnapReference,
-    context: &SourceArcContext<'_, '_, M>,
-) -> crate::error::Result<Vec<Point>> {
-    if !points
-        .first_coord()
-        .is_some_and(|point| source_arc_ordinates_eligible(point.axes(), context.domain()))
-    {
-        return snap_line_to_reference(points, reference);
-    }
-    snap_line_to_reference_with(points, reference, SourceArcSnapInterpolation::new(context))
-}
-
-fn snap_line_to_reference_with<C: Coordinates + ?Sized, I: SnapProjectionInterpolation>(
-    points: &C,
-    reference: &SnapReference,
-    mut interpolation: I,
-) -> crate::error::Result<Vec<Point>> {
     if points.coord_count() < 2 {
         return Ok(snap_points_to_reference(points, reference));
     }
@@ -350,7 +262,7 @@ fn snap_line_to_reference_with<C: Coordinates + ?Sized, I: SnapProjectionInterpo
     push_distinct_xy_position(&mut result, reference.snap_point(points.nth_coord(0)));
 
     for [start, end] in points.segment_pairs() {
-        for point in reference.insertions_with(start, end, &mut interpolation)? {
+        for point in reference.insertions(start, end)? {
             push_distinct_xy_position(&mut result, point);
         }
         push_distinct_xy_position(&mut result, reference.snap_point(end));
@@ -369,30 +281,8 @@ pub(crate) fn snap_ring_to_reference<C: Coordinates + ?Sized>(
     points: &C,
     reference: &SnapReference,
 ) -> crate::error::Result<Vec<Point>> {
-    snap_ring_to_reference_with(points, reference, LinearSnapInterpolation)
-}
-
-pub(crate) fn snap_ring_to_reference_with_context<C: Coordinates + ?Sized, M: ChartMetric>(
-    points: &C,
-    reference: &SnapReference,
-    context: &SourceArcContext<'_, '_, M>,
-) -> crate::error::Result<Vec<Point>> {
-    if !points
-        .first_coord()
-        .is_some_and(|point| source_arc_ordinates_eligible(point.axes(), context.domain()))
-    {
-        return snap_ring_to_reference(points, reference);
-    }
-    snap_ring_to_reference_with(points, reference, SourceArcSnapInterpolation::new(context))
-}
-
-fn snap_ring_to_reference_with<C: Coordinates + ?Sized, I: SnapProjectionInterpolation>(
-    points: &C,
-    reference: &SnapReference,
-    interpolation: I,
-) -> crate::error::Result<Vec<Point>> {
     let len = points.coord_count();
-    let mut result = snap_line_to_reference_with(points, reference, interpolation)?;
+    let mut result = snap_line_to_reference(points, reference)?;
     if result.len() > 1
         && len > 1
         && same_point(points.nth_coord(0), points.nth_coord(len.wrapping_sub(1)))
@@ -401,133 +291,16 @@ fn snap_ring_to_reference_with<C: Coordinates + ?Sized, I: SnapProjectionInterpo
             .first()
             .expect("a multi-coordinate snapped ring has a first point");
         if let Some(last) = result.last_mut() {
-            *last = first;
+            *last = last.with_xy_raw(first.x, first.y);
         }
     }
     Ok(result)
 }
 
-/// Consecutive-duplicate removal against the LAST KEPT vertex (the GEOS
-/// rule): a vertex survives when it is farther than `tolerance` from the
-/// previously retained one. Columnar: the keep scan reads only the XY
-/// columns; survivors gather every present lane by index, so Z/M ride
-/// along untouched — and an input with nothing to drop is returned as a
-/// zero-copy share.
-pub(crate) fn remove_repeated_points(points: &CoordSeq, tolerance: f64) -> Result<CoordSeq> {
-    let (xs, ys) = (points.xs(), points.ys());
-    if xs.is_empty() {
-        return Ok(points.clone());
-    }
-    let mut keep: Vec<usize> = Vec::with_capacity(xs.len());
-    keep.push(0);
-    let (mut anchor_x, mut anchor_y) = (
-        *xs.first().expect("nonempty coordinate column"),
-        *ys.first().expect("nonempty coordinate column"),
-    );
-    // Honest distance compare: squared false-zero must not collapse distinct
-    // subnormals under a zero (or tiny) tolerance.
-    for (index, (&x, &y)) in xs.iter().zip(ys).enumerate().skip(1) {
-        let anchor = XY::new(anchor_x, anchor_y);
-        let candidate = XY::new(x, y);
-        if !points_dwithin(anchor, candidate, tolerance) {
-            keep.push(index);
-            (anchor_x, anchor_y) = (x, y);
-        }
-    }
-    if keep.len() == xs.len() {
-        return Ok(points.clone());
-    }
-    points.select(keep.iter().copied())
-}
-
-/// Repeated-point removal on a closed ring: the closing vertex always stays,
-/// and a kept vertex within `tolerance` of it gives way, so the ring stays
-/// closed. `None` when fewer than four coordinates survive.
-pub(crate) fn remove_repeated_ring_points(
-    points: &CoordSeq,
-    tolerance: f64,
-) -> Result<Option<CoordSeq>> {
-    let (xs, ys) = (points.xs(), points.ys());
-    let Some(closing) = xs.len().checked_sub(1) else {
-        return Ok(None);
-    };
-    let mut keep: Vec<usize> = Vec::with_capacity(xs.len());
-    keep.push(0);
-    let (mut anchor_x, mut anchor_y) = (
-        *xs.first().expect("nonempty ring X column"),
-        *ys.first().expect("nonempty ring Y column"),
-    );
-    for (index, (&x, &y)) in xs.iter().zip(ys).enumerate().take(closing).skip(1) {
-        if !points_dwithin(XY::new(anchor_x, anchor_y), XY::new(x, y), tolerance) {
-            keep.push(index);
-            (anchor_x, anchor_y) = (x, y);
-        }
-    }
-    let close = XY::new(
-        *xs.last().expect("nonempty ring X column"),
-        *ys.last().expect("nonempty ring Y column"),
-    );
-    while keep.len() > 1
-        && keep.last().is_some_and(|&last| {
-            points_dwithin(
-                XY::new(
-                    *xs.get(last)
-                        .expect("kept ring index belongs to its X column"),
-                    *ys.get(last)
-                        .expect("kept ring index belongs to its Y column"),
-                ),
-                close,
-                tolerance,
-            )
-        })
-    {
-        keep.pop();
-    }
-    keep.push(closing);
-    if keep.len() < Ring::MIN_VERTICES_CLOSED {
-        return Ok(None);
-    }
-    if keep.len() == xs.len() {
-        return Ok(Some(points.clone()));
-    }
-    points.select(keep.iter().copied()).map(Some)
-}
-
-pub(crate) fn remove_repeated_line_points(points: &CoordSeq, tolerance: f64) -> Result<CoordSeq> {
-    let cleaned = remove_repeated_points(points, tolerance)?;
-    if points.len() >= 2 && cleaned.len() == 1 {
-        return points.select([0, points.len().wrapping_sub(1)].into_iter());
-    }
-    Ok(cleaned)
-}
-
 impl Shape {
+    /// Indexed literal-coordinate snap primitive. The proximity owner resolves
+    /// units and admits the coordinate-plane lane before selecting this path.
     pub fn snap(&self, reference: &Self, tolerance: f64) -> Result<Self> {
-        self.snap_impl::<crate::crs::GeodesicMetric>(
-            reference,
-            tolerance,
-            None::<&SourceArcContext<'static, 'static>>,
-        )
-    }
-
-    pub(crate) fn snap_with_context<M: ChartMetric>(
-        &self,
-        reference: &Self,
-        tolerance: f64,
-        context: &SourceArcContext<'_, '_, M>,
-    ) -> Result<Self> {
-        if source_context_for_axes(Some(context), self.axes()).is_none() {
-            return self.snap(reference, tolerance);
-        }
-        self.snap_impl(reference, tolerance, Some(context))
-    }
-
-    fn snap_impl<M: ChartMetric>(
-        &self,
-        reference: &Self,
-        tolerance: f64,
-        context: Option<&SourceArcContext<'_, '_, M>>,
-    ) -> Result<Self> {
         let tolerance = NonNegative::try_new("tolerance", tolerance)?.get();
         let reference_bounds = reference.bounds();
         // Boxes farther apart than the tolerance snap to the identity: no
@@ -554,7 +327,7 @@ impl Shape {
         }
         let engine = SnapReference::build(&reference_points, tolerance);
         drop(reference_points);
-        self.snap_using_reference(reference_bounds, &engine, context)
+        self.snap_using_reference(reference_bounds, &engine)
     }
 
     fn outside_snap_range(&self, reference_bounds: Option<Bounds>, tolerance: f64) -> bool {
@@ -565,11 +338,10 @@ impl Shape {
             })
     }
 
-    fn snap_using_reference<M: ChartMetric>(
+    fn snap_using_reference(
         &self,
         reference_bounds: Option<Bounds>,
         engine: &SnapReference,
-        context: Option<&SourceArcContext<'_, '_, M>>,
     ) -> Result<Self> {
         Ok(match self {
             Self::Point(point) => Self::Point(engine.snap_point(*point)),
@@ -577,40 +349,26 @@ impl Shape {
                 Self::MultiPoint(points.map_values(|point| engine.snap_point(point))?)
             },
             Self::LineString(points) => {
-                let context = source_context_for_axes(context, points.axes());
-                let points = match context {
-                    Some(context) => snap_line_to_reference_with_context(points, engine, context)?,
-                    None => snap_line_to_reference(points, engine)?,
-                };
+                let points = snap_line_to_reference(points, engine)?;
                 Self::LineString(LineSeq::try_new(CoordSeq::try_from_points(&points)?)?)
             },
             Self::MultiLineString(lines) => {
-                let context = source_context_for_axes(context, lines.axes());
                 Self::MultiLineString(lines.try_map_values(lines.axes(), |line| {
-                    let points = match context {
-                        Some(context) => {
-                            snap_line_to_reference_with_context(line, engine, context)?
-                        },
-                        None => snap_line_to_reference(line, engine)?,
-                    };
+                    let points = snap_line_to_reference(line, engine)?;
                     LineSeq::try_new(CoordSeq::try_from_points(&points)?)
                 })?)
             },
-            Self::Polygon(polygon) => {
-                let context = source_context_for_axes(context, polygon.axes());
-                polygon.snap_to_reference(engine, context)?.map_or_else(
-                    || Self::typed_empty(GeometryKind::Polygon, polygon.axes()),
-                    Self::Polygon,
-                )
-            },
+            Self::Polygon(polygon) => polygon.snap_to_reference(engine)?.map_or_else(
+                || Self::typed_empty(GeometryKind::Polygon, polygon.axes()),
+                Self::Polygon,
+            ),
             Self::MultiPolygon(polygons) => {
-                let context = source_context_for_axes(context, polygons.axes());
                 let members = polygons
                     .members_with_values()
                     .map(|member| match member {
                         MultiMember::Empty => Ok(MultiMember::Empty),
                         MultiMember::Value(polygon) => Ok(polygon
-                            .snap_to_reference(engine, context)?
+                            .snap_to_reference(engine)?
                             .map_or(MultiMember::Empty, MultiMember::Value)),
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -621,11 +379,17 @@ impl Shape {
                     if geometry.outside_snap_range(reference_bounds, engine.tolerance) {
                         Ok(geometry.clone())
                     } else {
-                        geometry.snap_using_reference(reference_bounds, engine, context)
+                        geometry.snap_using_reference(reference_bounds, engine)
                     }
                 })?)
             },
             Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 
@@ -634,195 +398,24 @@ impl Shape {
     /// parts (the `PostGIS` ``ST_SnapToGrid`` shape — output may be
     /// non-simple). Z/M ride on surviving vertices. `quantize` is the
     /// decimal-rounding, vertex-preserving sibling.
-    pub fn snap_to_grid(
-        &self,
-        size: (f64, f64),
-        origin: (f64, f64),
-    ) -> Result<Self, crate::error::Error> {
-        // The quotient overflows when the grid is finer than the
-        // coordinate's ULP (or the origin offset overflows) — snapping is
-        // then meaningless, and silently emitting infinity would break the
-        // finite-coordinate invariant.
-        self.snapped_to_grid(size, origin)?.collapse_snapped()
-    }
-
-    /// The single columnar recursion behind every coordinate-rewriting
-    /// transform ([`affine`](Self::affine),
-    /// [`snapped_to_grid`](Self::snapped_to_grid),
-    /// [`swap_xy`](Self::swap_xy)): apply `point_fn` to a bare point and
-    /// `seq_fn` to every coordinate sequence (multipoint, line, every
-    /// ring), recursing into collections; `Empty` passes through. Both
-    /// callbacks are fallible and share one error type — for an infallible
-    /// transform pass [`Infallible`] closures (`Ok(...)`), whose `?`/`Ok`
-    /// wrapping collapses away in codegen.
-    pub(crate) fn try_map_coordseqs<E>(
-        &self,
-        seq_fn: impl Fn(&CoordSeq) -> Result<CoordSeq, E> + Copy,
-        point_fn: impl Fn(&Point) -> Result<Point, E> + Copy,
-    ) -> Result<Self, E>
-    where
-        E: From<crate::error::Error>,
-    {
-        Ok(match self {
-            Self::Point(point) => Self::Point(point_fn(point)?),
-            Self::MultiPoint(points) => Self::MultiPoint(points.with_coords(seq_fn(points)?)),
-            Self::LineString(points) => {
-                Self::LineString(LineSeq::try_new(seq_fn(points)?).map_err(E::from)?)
-            },
-            Self::MultiLineString(lines) => {
-                let mut members = Vec::with_capacity(lines.member_count());
-                for member in lines.members_with_values() {
-                    let member = match member {
-                        MultiMember::Empty => MultiMember::Empty,
-                        MultiMember::Value(line) => {
-                            MultiMember::Value(LineSeq::try_new(seq_fn(line)?).map_err(E::from)?)
-                        },
-                    };
-                    members.push(member);
-                }
-                let axes = members
-                    .iter()
-                    .find_map(|member| match member {
-                        MultiMember::Value(line) => Some(line.axes()),
-                        MultiMember::Empty => None,
-                    })
-                    .unwrap_or_else(|| lines.axes());
-                Self::MultiLineString(MultiLineString::try_new(axes, members).map_err(E::from)?)
-            },
-            Self::Polygon(polygon) => Self::Polygon(polygon.try_map_ring_seqs(seq_fn)?),
-            Self::MultiPolygon(polygons) => {
-                let mut members = Vec::with_capacity(polygons.member_count());
-                for member in polygons.members_with_values() {
-                    let member = match member {
-                        MultiMember::Empty => MultiMember::Empty,
-                        MultiMember::Value(polygon) => {
-                            MultiMember::Value(polygon.try_map_ring_seqs(seq_fn)?)
-                        },
-                    };
-                    members.push(member);
-                }
-                let axes = members
-                    .iter()
-                    .find_map(|member| match member {
-                        MultiMember::Value(polygon) => Some(polygon.axes()),
-                        MultiMember::Empty => None,
-                    })
-                    .unwrap_or_else(|| polygons.axes());
-                Self::MultiPolygon(MultiPolygon::try_new(axes, members).map_err(E::from)?)
-            },
-            Self::GeometryCollection(geometries) => Self::GeometryCollection(
-                geometries
-                    .try_map_members(|geometry| geometry.try_map_coordseqs(seq_fn, point_fn))?,
-            ),
-            Self::Empty(..) => self.clone(),
-        })
+    pub(crate) fn snap_to_grid(&self, grid: PlanarGrid) -> Result<Self> {
+        self.snapped_to_grid(grid)?.collapse_snapped()
     }
 
     /// The grid snap WITHOUT the trailing duplicate-collapse — routes every
     /// coordinate sequence through the SIMD [`CoordSeq::try_snap_to_grid`]
     /// column kernel (the closure-based `map_xy_with` it replaced was scalar).
-    fn snapped_to_grid(
-        &self,
-        size: (f64, f64),
-        origin: (f64, f64),
-    ) -> Result<Self, crate::error::Error> {
-        let snap = |value: f64, origin: f64, size: f64| -> Result<f64, crate::error::Error> {
-            // Same stable form as `snap_column_simd` / `stable_snap_ordinate`.
-            let classic = ((value - origin) / size).round() * size + origin;
-            let snapped = if classic.is_finite() {
-                classic
-            } else if size != 0.0 && size.is_finite() {
-                let v_over = value / size;
-                let o_over = origin / size;
-                if v_over.is_finite() && o_over.is_finite() {
-                    let k = (v_over - o_over).round();
-                    let result = size * (o_over + k);
-                    if result.is_finite() { result } else { classic }
-                } else {
-                    classic
-                }
-            } else {
-                classic
-            };
-            if snapped.is_finite() {
-                if same_topological_coordinate(value, snapped) {
-                    Ok(value)
-                } else {
-                    Ok(snapped)
-                }
-            } else {
-                Err(GeometryErrorKind::SnapGridTooFine.into())
-            }
-        };
+    fn snapped_to_grid(&self, grid: PlanarGrid) -> Result<Self> {
         self.try_map_coordseqs(
-            |seq| seq.try_snap_to_grid(size, origin),
-            |point| {
-                point.with_xy(
-                    snap(point.x, origin.0, size.0)?,
-                    snap(point.y, origin.1, size.1)?,
-                )
-            },
+            |seq| seq.try_snap_to_grid(grid),
+            |point| grid.snap_point(*point),
         )
-    }
-
-    /// [`snap_to_grid`](Self::snap_to_grid) with a validity guarantee:
-    /// snap, linework-repair, and re-snap until the result is both
-    /// grid-aligned and valid. Snap rounding converges (each pass only moves
-    /// vertices onto grid nodes); a small iteration cap turns pathological
-    /// non-convergence into an honest error rather than a hang. Repair may
-    /// need to invent vertices (noding intersections), so Z/M-carrying
-    pub(crate) fn snap_to_grid_repaired(
-        &self,
-        size: (f64, f64),
-        origin: (f64, f64),
-        domain: TopologyDomain,
-        context: &SourceArcContext<'_, '_>,
-    ) -> Result<Self, crate::error::Error> {
-        const MAX_PASSES: usize = 8;
-        let mut shape = self.snap_to_grid(size, origin)?;
-        for _ in 0..MAX_PASSES {
-            if validate_shape_in_frame(&shape, domain)?.is_none() {
-                return Ok(shape);
-            }
-            shape = repair_shape_in_frame(&shape, domain, RepairMethod::Linework, context)?
-                .expect("invalid geometry produces a repaired shape")
-                .snap_to_grid(size, origin)?;
-        }
-        Err(GeometryErrorKind::repair_failed(
-            "snap_to_grid(repair=True) did not converge onto a valid grid-aligned result",
-        ))
     }
 
     /// Post-snap structural cleanup: strip consecutive duplicate vertices,
     /// drop collapsed parts, and degrade below-minimum linework/rings to
     /// the representable empty.
     fn collapse_snapped(self) -> Result<Self> {
-        fn dedup_line<C: Coordinates + ?Sized>(points: &C) -> Vec<Point> {
-            let mut vertices = Vec::with_capacity(points.coord_count());
-            vertices.extend(points.iter_coords());
-            dedup_consecutive_points(&mut vertices);
-            vertices
-        }
-        fn dedup_ring(ring: &Ring) -> Result<Option<Ring>> {
-            let mut vertices = dedup_line(ring);
-            // Re-close: the closure duplicate just got deduped away.
-            if let Some(first) = vertices.first().copied()
-                && (!same_point(first, *vertices.last().expect("non-empty")) || vertices.len() == 1)
-            {
-                vertices.push(first);
-            }
-            // A ring needs three distinct vertices plus the closure.
-            Ok(Ring::from_closed(CoordSeq::try_from_points(&vertices)?))
-        }
-        fn dedup_holes(polygon: &Polygon) -> Result<Vec<Ring>> {
-            let mut holes = Vec::with_capacity(polygon.holes.len());
-            for hole in polygon.holes.iter() {
-                if let Some(hole) = dedup_ring(hole)? {
-                    holes.push(hole);
-                }
-            }
-            Ok(holes)
-        }
         Ok(match self {
             Self::LineString(points) => {
                 let vertices = dedup_line(&points);
@@ -852,21 +445,18 @@ impl Shape {
                 }
                 Self::MultiLineString(MultiLineString::try_new(lines.axes(), members)?)
             },
-            Self::Polygon(polygon) => match dedup_ring(&polygon.shell)? {
-                Some(shell) => Self::Polygon(Polygon::new(shell, dedup_holes(&polygon)?)),
-                None => Self::typed_empty(GeometryKind::Polygon, polygon.axes()),
-            },
+            Self::Polygon(polygon) => polygon.map_rings_collapsing(dedup_ring)?.map_or_else(
+                || Self::typed_empty(GeometryKind::Polygon, polygon.axes()),
+                Self::Polygon,
+            ),
             Self::MultiPolygon(polygons) => {
                 let mut members = Vec::with_capacity(polygons.member_count());
                 for member in polygons.members_with_values() {
                     let member = match member {
                         MultiMember::Empty => MultiMember::Empty,
-                        MultiMember::Value(polygon) => match dedup_ring(&polygon.shell)? {
-                            Some(shell) => {
-                                MultiMember::Value(Polygon::new(shell, dedup_holes(polygon)?))
-                            },
-                            None => MultiMember::Empty,
-                        },
+                        MultiMember::Value(polygon) => polygon
+                            .map_rings_collapsing(dedup_ring)?
+                            .map_or(MultiMember::Empty, MultiMember::Value),
                     };
                     members.push(member);
                 }
@@ -879,32 +469,118 @@ impl Shape {
                 });
             },
             Self::Point(_) | Self::MultiPoint(_) | Self::Empty(..) => self,
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
+}
+
+fn dedup_line<C: Coordinates + ?Sized>(points: &C) -> Vec<Point> {
+    let mut vertices = Vec::with_capacity(points.coord_count());
+    vertices.extend(points.iter_coords());
+    dedup_consecutive_points(&mut vertices);
+    vertices
+}
+fn dedup_ring(ring: &CoordSeq) -> Result<Option<CoordSeq>> {
+    let mut vertices = dedup_line(ring);
+    // Re-close: the closure duplicate just got deduped away.
+    if let Some(first) = vertices.first().copied()
+        && (!same_point(first, *vertices.last().expect("non-empty")) || vertices.len() == 1)
+    {
+        vertices.push(first);
+    }
+    // A ring needs three distinct vertices plus the closure.
+    CoordSeq::try_from_points(&vertices).map(Some)
 }
 
 #[cfg(test)]
 mod snap_reference_tests {
     use super::*;
     use crate::geometry::ordinates::{SourceArcActivity, take_source_arc_activity};
-    use crate::geometry::{MOrdinate, ZOrdinate};
+    use crate::geometry::{MOrdinate, Ring, SourceArcContext, TopologyDomain, ZOrdinate};
+
+    #[test]
+    fn grid_cleanup_retains_geographic_selection_after_hole_collapse() {
+        use crate::geometry::types::{SurfaceRing, SurfaceSide};
+
+        let ring = |points: &[(f64, f64)]| {
+            Ring::closed(
+                points
+                    .iter()
+                    .map(|&(x, y)| Point::new_raw_xy(x, y))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let polygon = Polygon::surface(
+            SurfaceRing::new(
+                ring(&[(0.2, 0.2), (8.2, 0.2), (8.2, 8.2), (0.2, 8.2)]),
+                SurfaceSide::Right,
+            ),
+            vec![
+                SurfaceRing::new(
+                    ring(&[(1.1, 1.1), (1.2, 1.1), (1.2, 1.2)]),
+                    SurfaceSide::Right,
+                ),
+                SurfaceRing::new(
+                    ring(&[(4.1, 4.1), (6.1, 4.1), (6.1, 6.1)]),
+                    SurfaceSide::Left,
+                ),
+            ],
+        );
+        let snapped = Shape::Polygon(polygon)
+            .snap_to_grid(PlanarGrid::new((1.0, 1.0), (0.0, 0.0)))
+            .unwrap();
+        let Shape::Polygon(polygon) = snapped else {
+            panic!("one noncollapsed geographic polygon survives");
+        };
+        assert_eq!(polygon.rings().len(), 2);
+        assert_eq!(polygon.ring_interior(0), Some(SurfaceSide::Right));
+        assert_eq!(polygon.ring_interior(1), Some(SurfaceSide::Left));
+        assert_eq!(
+            polygon.holes().next().unwrap().coords().point_at(0),
+            Point::new_raw_xy(4.0, 4.0),
+        );
+        let full = Shape::Polygon(Polygon::full());
+        assert_eq!(
+            full.snap_to_grid(PlanarGrid::new((1.0, 1.0), (0.0, 0.0)))
+                .unwrap(),
+            full,
+        );
+    }
 
     #[test]
     fn xy_line_context_skips_source_arc_resolution() {
         let _ = take_source_arc_activity();
         let points = vec![Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(10.0, 0.0)];
-        let reference = SnapReference::build(&[XY::new(5.0, 1.0)], 1.0);
+        let reference = Shape::Point(Point::new_raw_xy(5.0, 1.0));
         let context: SourceArcContext<'static, 'static> = SourceArcContext::new(
-            TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+            TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
             None,
         );
-        let result = snap_line_to_reference_with_context(&points, &reference, &context);
+        let source = Shape::LineString(
+            LineSeq::try_new(CoordSeq::try_from_points(&points).unwrap()).unwrap(),
+        );
+        let result = source.snap_proximity(
+            &reference,
+            1.0,
+            &crate::crs::ResolvedMetric::COORDINATE,
+            &context,
+        );
         let activity = take_source_arc_activity();
 
         assert_eq!(activity, SourceArcActivity::default());
-        let snapped = result.expect("XY snap does not need a geographic metric");
+        let Shape::LineString(snapped) =
+            result.expect("XY snap field carry needs no source metric")
+        else {
+            panic!("snapped source remains lineal")
+        };
         assert_eq!(snapped.len(), 3);
-        assert_eq!(snapped[1].xy(), XY::new(5.0, 1.0));
+        assert_eq!(snapped.point_at(1).xy(), XY::new(5.0, 1.0));
     }
 
     #[test]

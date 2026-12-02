@@ -5,6 +5,7 @@ use super::vectors::strict_minor_longitude_delta;
 use super::{
     Ball, Bound, HALF_PI_HI, HALF_PI_LO, Midpoint as _, PI_HI, PI_LO, QUARTER_PI_HI, QUARTER_PI_LO,
 };
+use crate::geographic::angular_eval::{REDUCED_TRIG_ERROR, reduced_sin_cos, small_radian_sin_cos};
 
 fn apply_quadrant(sin: Ball, cos: Ball, quadrant: i64) -> Option<(Ball, Ball)> {
     match quadrant.rem_euclid(4) {
@@ -24,56 +25,219 @@ pub(super) fn sin_cos(input: Bound) -> Option<(Ball, Ball)> {
     let (sin, cos) = sin_cos_small(reduced)?;
     apply_quadrant(sin, cos, quadrant)
 }
-/// The inverse-bracket verifier may need a stricter enclosure than the B3
-/// scalar fast filter's fixed 128-epsilon radius.  It keeps the same certified
-/// reduction and quadrant proof, then uses only the outward degree-27/28
-/// evaluator.  This is a bounded proof refinement, never a libm fallback.
+/// The inverse-bracket verifier needs a tight enclosure (within ~1-2 ulps for
+/// point arguments) without libm.  It keeps the same certified reduction and
+/// quadrant proof, then evaluates endpoints in 106-bit double-double Taylor
+/// arithmetic on `[-pi/2, pi/2]` and combines them via exact monotonicity.
 pub(super) fn sin_cos_for_inverse(input: Bound) -> Option<(Ball, Ball)> {
     let (reduced, quadrant) = reduce_quadrant(input)?;
-    let (sin, cos) = sin_cos_fallback(reduced)?;
+    let (sin, cos) = sin_cos_dd_enclosed(reduced)?;
     apply_quadrant(sin, cos, quadrant)
 }
-/// Degree-13/14 fast polynomial over the certified `[-pi/4, pi/4]` range.
-/// The error radius follows the frozen bound: input enclosure + the derived
-/// 128 ulps.  There is intentionally no libm call in this path.
-fn sin_cos_small(input: Bound) -> Option<(Ball, Ball)> {
-    if input.width() > 1.0 / 1_048_576.0 || input.lo < -QUARTER_PI_LO || input.hi > QUARTER_PI_HI {
-        return sin_cos_fallback(input);
+
+#[inline]
+fn dd_add(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> (f64, f64) {
+    use crate::geometry::numerics::product::two_sum;
+    let (s, e) = two_sum(a_hi, b_hi);
+    let (t, f) = two_sum(a_lo, b_lo);
+    let (s, e) = two_sum(s, e + t);
+    two_sum(s, e + f)
+}
+
+#[inline]
+fn dd_mul(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> (f64, f64) {
+    use crate::geometry::numerics::product::{two_product, two_sum};
+    let (p, e) = two_product(a_hi, b_hi);
+    let e = a_hi.mul_add(b_lo, a_lo.mul_add(b_hi, e));
+    two_sum(p, e)
+}
+
+#[inline]
+fn dd_recip_int(n: f64) -> (f64, f64) {
+    use crate::geometry::numerics::product::two_product;
+    let hi = 1.0 / n;
+    let (p_hi, p_lo) = two_product(hi, n);
+    let lo = ((1.0 - p_hi) - p_lo) / n;
+    (hi, lo)
+}
+
+/// 106-bit double-double `(sin(x), cos(x))` for `|x| <= 0.8`.
+///
+/// The leading terms through `x^7` / `x^8` are evaluated in double-double;
+/// the remaining alternating tail (`<= 0.8^9 / 9! < 4e-7`) is evaluated in
+/// binary64, giving total absolute error `< 1e-20` (far below `f64::EPSILON`).
+fn dd_sin_cos_reduced(x: f64) -> ((f64, f64), (f64, f64)) {
+    use crate::geometry::numerics::product::two_product;
+    let (z_hi, z_lo) = two_product(x, x);
+    let z = z_hi;
+
+    // Sine tail: 1/9! - z/11! + z^2/13! - z^3/15! + z^4/17!
+    let s_tail = z.mul_add(
+        z.mul_add(
+            z.mul_add(
+                z.mul_add(1.0 / 355_687_428_096_000.0, -1.0 / 1_307_674_368_000.0),
+                1.0 / 6_227_020_800.0,
+            ),
+            -1.0 / 39_916_800.0,
+        ),
+        1.0 / 362_880.0,
+    );
+    let (c7_hi, c7_lo) = dd_recip_int(-5_040.0);
+    let (c5_hi, c5_lo) = dd_recip_int(120.0);
+    let (c3_hi, c3_lo) = dd_recip_int(-6.0);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, s_tail, 0.0);
+    let (acc_hi, acc_lo) = dd_add(c7_hi, c7_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_add(c5_hi, c5_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_add(c3_hi, c3_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_add(1.0, 0.0, acc_hi, acc_lo);
+    let sin_dd = dd_mul(x, 0.0, acc_hi, acc_lo);
+
+    // Cosine tail: -1/10! + z/12! - z^2/14! + z^3/16! - z^4/18!
+    let c_tail = z.mul_add(
+        z.mul_add(
+            z.mul_add(
+                z.mul_add(-1.0 / 6_402_373_705_728_000.0, 1.0 / 20_922_789_888_000.0),
+                -1.0 / 87_178_291_200.0,
+            ),
+            1.0 / 479_001_600.0,
+        ),
+        -1.0 / 3_628_800.0,
+    );
+    let (c8_hi, c8_lo) = dd_recip_int(40_320.0);
+    let (c6_hi, c6_lo) = dd_recip_int(-720.0);
+    let (c4_hi, c4_lo) = dd_recip_int(24.0);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, c_tail, 0.0);
+    let (acc_hi, acc_lo) = dd_add(c8_hi, c8_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_add(c6_hi, c6_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_add(c4_hi, c4_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_add(-0.5, 0.0, acc_hi, acc_lo);
+    let (acc_hi, acc_lo) = dd_mul(z_hi, z_lo, acc_hi, acc_lo);
+    let cos_dd = dd_add(1.0, 0.0, acc_hi, acc_lo);
+
+    (sin_dd, cos_dd)
+}
+
+/// 106-bit double-double `(sin(x), cos(x))` for `|x| <= pi/2 + eps`, error `< 1e-19`.
+fn dd_sin_cos_half_pi(x: f64) -> ((f64, f64), (f64, f64)) {
+    const FRAC_PI_2_HI: f64 = std::f64::consts::FRAC_PI_2;
+    const FRAC_PI_2_LO: f64 = 6.123_233_995_736_766e-17;
+    if x.abs() <= std::f64::consts::FRAC_PI_4 + 1.0e-5 {
+        return dd_sin_cos_reduced(x);
     }
-    let x = input.lo.certified_midpoint(input.hi)?;
-    let input_radius = outward_half_width(input)?;
-    if x.abs() > QUARTER_PI_HI || !x.is_finite() {
+    if x > 0.0 {
+        // x = pi/2 + (r_hi + r_lo), |r| <= 0.79
+        let (r_hi, r_lo) = dd_add(x, 0.0, -FRAC_PI_2_HI, -FRAC_PI_2_LO);
+        let ((sr_hi, sr_lo), (cr_hi, cr_lo)) = dd_sin_cos_reduced(r_hi);
+        // sin(pi/2 + r) = cos(r) = cos(r_hi) - r_lo * sin(r_hi)
+        // cos(pi/2 + r) = -sin(r) = -sin(r_hi) - r_lo * cos(r_hi)
+        let sin_x = dd_add(cr_hi, cr_lo, -r_lo * sr_hi, 0.0);
+        let cos_x = dd_add(-sr_hi, -sr_lo, -r_lo * cr_hi, 0.0);
+        (sin_x, cos_x)
+    } else {
+        // x = -pi/2 + (r_hi + r_lo), |r| <= 0.79
+        let (r_hi, r_lo) = dd_add(x, 0.0, FRAC_PI_2_HI, FRAC_PI_2_LO);
+        let ((sr_hi, sr_lo), (cr_hi, cr_lo)) = dd_sin_cos_reduced(r_hi);
+        // sin(-pi/2 + r) = -cos(r) = -cos(r_hi) + r_lo * sin(r_hi)
+        // cos(-pi/2 + r) = sin(r) = sin(r_hi) + r_lo * cos(r_hi)
+        let sin_x = dd_add(-cr_hi, -cr_lo, r_lo * sr_hi, 0.0);
+        let cos_x = dd_add(sr_hi, sr_lo, r_lo * cr_hi, 0.0);
+        (sin_x, cos_x)
+    }
+}
+
+/// Tight outward enclosure of `(sin, cos)` on `[-pi/2, pi/2]` using double-double
+/// scalar endpoints and exact monotonicity.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact point interval skips redundant second endpoint evaluation"
+)]
+fn sin_cos_dd_enclosed(input: Bound) -> Option<(Ball, Ball)> {
+    // Generous margin (> 100x above the < 1e-19 double-double error, yet < 0.05 ulp at 1.0).
+    const DD_ABS_ERR: f64 = 1e-17;
+    if input.lo < -HALF_PI_LO || input.hi > HALF_PI_HI {
         return None;
     }
-    let z = x * x;
-    let sin = x * horner(
-        z,
-        [
-            -1.0 / 6.0,
-            1.0 / 120.0,
-            -1.0 / 5040.0,
-            1.0 / 362_880.0,
-            -1.0 / 39_916_800.0,
-            1.0 / 6_227_020_800.0,
-            -1.0 / 1_307_674_368_000.0,
-        ],
-        1.0,
-    );
-    let cos = horner(
-        z,
-        [
-            -1.0 / 2.0,
-            1.0 / 24.0,
-            -1.0 / 720.0,
-            1.0 / 40_320.0,
-            -1.0 / 3_628_800.0,
-            1.0 / 479_001_600.0,
-            -1.0 / 87_178_291_200.0,
-        ],
-        1.0,
-    );
-    let radius = upward_sum([input_radius, 128.0 * f64::EPSILON])?;
-    Some((Ball::new(sin, radius)?, Ball::new(cos, radius)?))
+    let enclose_dd = |(hi, lo): (f64, f64)| -> Option<(f64, f64)> {
+        let min_v = down(hi + (lo - DD_ABS_ERR))?.max(-1.0);
+        let max_v = up(hi + (lo + DD_ABS_ERR))?.min(1.0);
+        Some((min_v, max_v))
+    };
+    if input.lo == input.hi {
+        let (sin_dd, cos_dd) = dd_sin_cos_half_pi(input.lo);
+        let (s_lo, s_hi) = enclose_dd(sin_dd)?;
+        let (c_lo, c_hi) = enclose_dd(cos_dd)?;
+        return Some((
+            Ball::from_bound(Bound::new(s_lo, s_hi)?)?,
+            Ball::from_bound(Bound::new(c_lo, c_hi)?)?,
+        ));
+    }
+    let (sin_lo_dd, cos_lo_dd) = dd_sin_cos_half_pi(input.lo);
+    let (sin_hi_dd, cos_hi_dd) = dd_sin_cos_half_pi(input.hi);
+    let (s_min, _) = enclose_dd(sin_lo_dd)?;
+    let (_, s_max) = enclose_dd(sin_hi_dd)?;
+    let (c_lo_min, c_lo_max) = enclose_dd(cos_lo_dd)?;
+    let (c_hi_min, c_hi_max) = enclose_dd(cos_hi_dd)?;
+    let c_min = c_lo_min.min(c_hi_min);
+    let c_max = if input.contains_zero() {
+        1.0
+    } else {
+        c_lo_max.max(c_hi_max)
+    };
+    Some((
+        Ball::from_bound(Bound::new(s_min, s_max)?)?,
+        Ball::from_bound(Bound::new(c_min, c_max)?)?,
+    ))
+}
+/// Certified sine/cosine on `[-pi/2, pi/2]` without libm.
+///
+/// Tiny intervals in `[-pi/4, pi/4]` evaluate once at their midpoint; wider
+/// intervals in `[-pi/2, pi/2]` use the exact monotonicity of sine (strictly
+/// increasing) and cosine (increasing on `[-pi/2, 0]`, decreasing on `[0, pi/2]`)
+/// with outward endpoint enclosures from `small_radian_sin_cos`, avoiding the
+/// degree-27 interval Horner fallback while producing tighter enclosures.
+fn sin_cos_small(input: Bound) -> Option<(Ball, Ball)> {
+    // Error allowance for `small_radian_sin_cos` on `|x| <= pi/2`: at most
+    // one quadrant subtraction (2 ulps of residual error) plus REDUCED_TRIG_ERROR.
+    const SMALL_RADIAN_ERROR: f64 = 256.0 * f64::EPSILON;
+
+    if input.width() <= 1.0 / 1_048_576.0 && input.lo >= -QUARTER_PI_LO && input.hi <= QUARTER_PI_HI
+    {
+        let x = input.lo.certified_midpoint(input.hi)?;
+        let input_radius = outward_half_width(input)?;
+        if x.abs() > QUARTER_PI_HI || !x.is_finite() {
+            return None;
+        }
+        let [sin, cos] = reduced_sin_cos(x);
+        let radius = upward_sum([input_radius, REDUCED_TRIG_ERROR])?;
+        return Some((Ball::new(sin, radius)?, Ball::new(cos, radius)?));
+    }
+    if input.lo < -HALF_PI_LO || input.hi > HALF_PI_HI {
+        return sin_cos_fallback(input);
+    }
+    let [sin_lo, cos_lo] = small_radian_sin_cos(input.lo);
+    let [sin_hi, cos_hi] = small_radian_sin_cos(input.hi);
+
+    // Sine is strictly increasing on [-pi/2, pi/2].
+    let sin_min = down(sin_lo - SMALL_RADIAN_ERROR)?.max(-1.0);
+    let sin_max = up(sin_hi + SMALL_RADIAN_ERROR)?.min(1.0);
+    let sin_bound = Bound::new(sin_min, sin_max)?;
+
+    // Cosine increases on [-pi/2, 0] and decreases on [0, pi/2].
+    let cos_min = down(cos_lo.min(cos_hi) - SMALL_RADIAN_ERROR)?.max(-1.0);
+    let cos_max = if input.contains_zero() {
+        1.0
+    } else {
+        up(cos_lo.max(cos_hi) + SMALL_RADIAN_ERROR)?.min(1.0)
+    };
+    let cos_bound = Bound::new(cos_min, cos_max)?;
+
+    Some((Ball::from_bound(sin_bound)?, Ball::from_bound(cos_bound)?))
 }
 // Binary64 brackets of the large factorial denominators.  Writing the decimal
 // integers directly would quietly round them before division; the explicit
@@ -255,16 +419,7 @@ fn signed_ball(value: Ball, sign: i8) -> Option<Ball> {
         _ => None,
     }
 }
-fn horner<const N: usize>(x: f64, coefficients: [f64; N], constant: f64) -> f64 {
-    let mut reversed = coefficients.into_iter().rev();
-    let mut value = reversed
-        .next()
-        .expect("fixed nonempty polynomial coefficient table");
-    for coefficient in reversed {
-        value = coefficient + x * value;
-    }
-    constant + x * value
-}
+
 pub(super) fn finite_minmax(values: [f64; 4]) -> Option<(f64, f64)> {
     let mut iter = values.into_iter();
     let first = iter.next()?;

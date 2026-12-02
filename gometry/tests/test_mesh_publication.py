@@ -2,42 +2,25 @@
 
 from __future__ import annotations
 
-import math
-
 import gometry as gm
+import pytest
 
 
-def _wgs84_chart_fraction(
-    start: tuple[float, float, float, float],
-    end: tuple[float, float, float, float],
-    parameter: float,
-) -> float:
-    """Independent ellipsoid-metric integral along the retained chart edge."""
-    semimajor = 6_378_137.0
-    flattening = 1 / 298.257_223_563
-    eccentricity_squared = flattening * (2 - flattening)
-    longitude_delta = math.radians(end[0] - start[0])
-    latitude_delta = math.radians(end[1] - start[1])
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+@pytest.mark.parametrize('method', ['earcut', 'constrained'])
+def test_full_region_mesh_covers_the_surface(model: str, method: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    full = gm.Polygon.full(space=space)
+    scalar = full.triangulate(method=method)
+    grouped = gm.GeometryArray([full, None]).triangulate(method=method)
 
-    def speed(t: float) -> float:
-        latitude = math.radians(start[1] + (end[1] - start[1]) * t)
-        denominator = 1 - eccentricity_squared * math.sin(latitude) ** 2
-        meridional_radius = semimajor * (1 - eccentricity_squared) / denominator**1.5
-        prime_vertical_radius = semimajor / math.sqrt(denominator)
-        return math.hypot(
-            meridional_radius * latitude_delta,
-            prime_vertical_radius * math.cos(latitude) * longitude_delta,
+    assert grouped[1] is None
+    for mesh in (scalar, grouped[0]):
+        assert len(mesh) > 0
+        assert gm.equals(gm.union_all(mesh), full)
+        assert sum(gm.area(face) for face in mesh) == pytest.approx(
+            gm.area(full), rel=1e-11
         )
-
-    def length(end_parameter: float) -> float:
-        intervals = 4096
-        step = end_parameter / intervals
-        weighted = speed(0.0) + speed(end_parameter)
-        weighted += 4 * sum(speed(index * step) for index in range(1, intervals, 2))
-        weighted += 2 * sum(speed(index * step) for index in range(2, intervals, 2))
-        return weighted * step / 3
-
-    return length(parameter) / length(1.0)
 
 
 def test_geographic_earcut_receipt_paths_keep_selected_records() -> None:
@@ -70,8 +53,8 @@ def test_geographic_earcut_receipt_paths_keep_selected_records() -> None:
 
 
 def test_geographic_earcut_groups_keep_mixed_axes_and_missing_rows() -> None:
-    xy = gm.Polygon([(0, 0), (4, 0), (0, 3)], crs=4326)
-    xyz = gm.Polygon([(10, 0, 1), (14, 0, 2), (10, 3, 3)], crs=4326)
+    xy = gm.Polygon([(0, 0), (4, 0), (0, 3)], space=gm.Space(crs=4326))
+    xyz = gm.Polygon([(10, 0, 1), (14, 0, 2), (10, 3, 3)], space=gm.Space(crs=4326))
 
     groups = gm.GeometryArray([xy, None, xyz]).triangulate(method='earcut')
 
@@ -82,7 +65,7 @@ def test_geographic_earcut_groups_keep_mixed_axes_and_missing_rows() -> None:
     assert groups[2][0].coordinate_axes == 'XYZ'
 
 
-def test_mixed_axis_delaunay_keeps_retained_generated_roots() -> None:
+def test_mixed_axis_delaunay_keeps_planar_source_records() -> None:
     records = [
         (-170.0, -10.0, 1.0, 101.0),
         (-60.0, 30.0, 2.0, 102.0),
@@ -95,31 +78,28 @@ def test_mixed_axis_delaunay_keeps_retained_generated_roots() -> None:
         '(60 -20 3 103),(170 40 4 104),(0 5 5 105))',
         crs=4326,
     )
-    xy_row = gm.MultiPoint([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], crs=4326)
+    xy_row = gm.MultiPoint(
+        [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], space=gm.Space(crs=4326)
+    )
     grouped = gm.GeometryArray([source, xy_row]).triangulate(method='delaunay')
-    triangles = grouped[0]
+    expected_faces = {
+        frozenset(records[index] for index in face)
+        for face in ((0, 4, 1), (0, 2, 4), (1, 4, 3), (4, 2, 3))
+    }
 
-    source_xy = {(record[0], record[1]) for record in records}
-    start, end = records[1], records[3]
-    fraction = _wgs84_chart_fraction(start, end, 0.5)
-    observed = set()
-    assert len(triangles) == 3
-    for triangle in triangles:
-        for longitude, latitude, z, m in triangle.exterior.coords:
-            if (longitude, latitude) in source_xy:
-                continue
-            assert (longitude, latitude) == (55.0, 35.0)
-            assert math.isclose(
-                z,
-                start[2] + (end[2] - start[2]) * fraction,
-                rel_tol=0.0,
-                abs_tol=1e-10,
-            )
-            assert math.isclose(
-                m,
-                start[3] + (end[3] - start[3]) * fraction,
-                rel_tol=0.0,
-                abs_tol=1e-10,
-            )
-            observed.add((abs(longitude), latitude))
-    assert observed == {(55.0, 35.0)}
+    assert source.space == gm.Space(crs=4326, model='planar')
+    for triangles in (source.triangulate(method='delaunay'), grouped[0]):
+        assert triangles.space == source.space
+        assert len(triangles) == len(expected_faces)
+        assert all(triangle.coordinate_axes == 'XYZM' for triangle in triangles)
+        assert {
+            frozenset(tuple(record) for record in triangle.exterior.coords[:3])
+            for triangle in triangles
+        } == expected_faces
+    assert len(grouped[1]) == 1
+    assert grouped[1][0].coordinate_axes == 'XY'
+    assert set(map(tuple, grouped[1][0].exterior.coords[:3])) == {
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (0.0, 1.0),
+    }

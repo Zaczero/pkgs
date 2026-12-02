@@ -211,5 +211,5 @@ fn difference_assigns_contained_polygon_as_hole() {
     let Shape::Polygon(polygon) = result else {
         panic!("expected holed polygon");
     };
-    assert_eq!(polygon.holes.len(), 1);
+    assert_eq!(polygon.holes().len(), 1);
 }

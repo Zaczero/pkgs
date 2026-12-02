@@ -26,13 +26,12 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::geometry::Shape;
-use crate::grid::affine_source::{
-    GeographicCoverageSource, RectClass as AffineRectClass, SphericalGridTarget,
-    WorkingShapeRelation,
-};
 pub(crate) use crate::grid::coverer::CellClass;
 use crate::grid::s2::cellid::{CellId, Face};
 use crate::grid::s2::projection::MAX_LEVEL;
+#[cfg(test)]
+use crate::grid::source_query::GridSourceOwner;
+use crate::grid::source_query::GridSourceQuery;
 use crate::grid::{CoverBudgetExceeded, CoverError, ensure_cover_budget};
 
 fn cover_total(counts: &[usize]) -> usize {
@@ -47,16 +46,15 @@ fn cover_total(counts: &[usize]) -> usize {
 const S2_LEVEL_COUNT: usize = MAX_LEVEL as usize + 1;
 mod candidate;
 mod classify;
+mod rectangle;
 mod refine;
 mod stats;
 
 use candidate::{
-    Candidate, CandidateCertificate, PointMembership, Productivity, admit_visible_candidate,
-    debug_assert_budget, is_visible, productive_state, retain_productive,
+    Candidate, CandidateCertificate, Productivity, admit_visible_candidate, debug_assert_budget,
+    is_visible, productive_state, retain_productive,
 };
-#[cfg(test)]
-use classify::classify;
-use classify::{CoverContext, classify_one, stage_children_at};
+use classify::{CellClassifier, CoverContext, SphericalContext, classify_one, stage_children_at};
 pub(crate) use stats::CoverStats;
 
 /// Level budget for a covering. `min_level <= max_level`; emitted levels
@@ -135,7 +133,7 @@ impl Coverer {
         self.target_cells
     }
 
-    /// Cover `source` (canonical lon/lat, non-empty) exactly.
+    /// Cover one admitted Planar or Chart source through its selected query.
     ///
     /// Forced descent to `min_level` is **budget-aware and depth-first**.
     /// Fixed-level `max_cells` charges only cells visible under `rule`
@@ -150,38 +148,50 @@ impl Coverer {
     /// (optional coarsening, never below `min_level`).
     ///
     /// `max_cells = None` is unlimited (factory `max_cells=None`).
-    #[cfg(test)]
-    pub(crate) fn cover(
+    pub(crate) fn cover_selected(
         &self,
-        working: &Shape,
-        affine: &GeographicCoverageSource,
-        relation: WorkingShapeRelation,
-    ) -> Result<Covering, CoverError> {
-        self.cover_for_rule(working, affine, relation, CoverRule::Overlap)
-    }
-
-    pub(crate) fn cover_for_rule(
-        &self,
-        working: &Shape,
-        affine: &GeographicCoverageSource,
-        relation: WorkingShapeRelation,
+        source: &Shape,
+        query: GridSourceQuery<'_>,
         rule: CoverRule,
     ) -> Result<Covering, CoverError> {
-        debug_assert_eq!(affine.target(), SphericalGridTarget::S2);
-        if rule == CoverRule::Within && !affine.has_polygon() {
+        if rule == CoverRule::Within && !query.has_area() {
             return Ok(Covering {
                 cells: Vec::new(),
                 #[cfg(test)]
                 stats: CoverStats::default(),
             });
         }
-        let ctx = CoverContext::prepare(working, affine, relation)?;
-        self.cover_prepared(&ctx, rule)
+        let mut ctx = CoverContext::prepare(source, query)?;
+        self.cover_prepared(&mut ctx, rule)
+    }
+
+    /// Cover canonical normal curves and selected spherical support.
+    ///
+    /// The admitted source owner stays outside the classifier for the complete
+    /// traversal, so native queries can borrow its rays without self-reference.
+    pub(crate) fn cover_spherical(
+        &self,
+        source: &Shape,
+        frame: crate::geographic::GeographicFrame,
+        rule: CoverRule,
+    ) -> Result<Covering, CoverError> {
+        let complex = crate::geometry::SelectedSphericalComplex::build(source, frame)?;
+        if rule == CoverRule::Within
+            && !(0..complex.face_count()).any(|face| complex.face_selected(face as u32))
+        {
+            return Ok(Covering {
+                cells: Vec::new(),
+                #[cfg(test)]
+                stats: CoverStats::default(),
+            });
+        }
+        let mut ctx = SphericalContext::new(&complex, frame)?;
+        self.cover_prepared(&mut ctx, rule)
     }
 
     fn cover_prepared(
         &self,
-        ctx: &CoverContext<'_>,
+        ctx: &mut impl CellClassifier,
         rule: CoverRule,
     ) -> Result<Covering, CoverError> {
         let mut stats = CoverStats::default();
@@ -265,9 +275,7 @@ impl Coverer {
 
     #[cfg(test)]
     fn cover_identity(&self, source: &Shape) -> Result<Covering, CoverError> {
-        let affine = GeographicCoverageSource::new(source, SphericalGridTarget::S2)
-            .expect("test source carrier allocates");
-        self.cover(source, &affine, WorkingShapeRelation::Identity)
+        self.cover_identity_for_rule(source, CoverRule::Overlap)
     }
 
     #[cfg(test)]
@@ -276,9 +284,11 @@ impl Coverer {
         source: &Shape,
         rule: CoverRule,
     ) -> Result<Covering, CoverError> {
-        let affine = GeographicCoverageSource::new(source, SphericalGridTarget::S2)
-            .expect("test source carrier allocates");
-        self.cover_for_rule(source, &affine, WorkingShapeRelation::Identity, rule)
+        let domain =
+            crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
+        let owner = GridSourceOwner::build(source, domain)?;
+        let query = owner.query()?;
+        self.cover_selected(source, query, rule)
     }
 }
 

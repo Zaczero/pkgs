@@ -15,14 +15,19 @@ fn geographic_chart_difference_keeps_latitude_roots_on_both_annulus_boundaries()
         OverlayOp::Difference,
     )
     .unwrap();
+    let inventory = ExactSourceInventory::from_shapes_xy(&[&shell, &hole]).unwrap();
     let [part] = parts.as_slice() else {
         panic!("a chart annulus has one band");
     };
-    assert!(part.polygon.holes.is_empty());
+    assert!(part.polygon.holes().next().is_none());
     let shape = Shape::Polygon(part.polygon.clone());
     approx::assert_relative_eq!(shape.area(), 3600.0, max_relative = 64.0 * f64::EPSILON);
     for (latitude, operand) in [(70.0_f64, 0), (80.0_f64, 1)] {
-        let coordinates = part.polygon.shell.coords();
+        let coordinates = part
+            .polygon
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords();
         let index = coordinates
             .iter_coords()
             .position(|point| {
@@ -39,7 +44,7 @@ fn geographic_chart_difference_keeps_latitude_roots_on_both_annulus_boundaries()
         assert!(
             sources
                 .iter()
-                .all(|source| source.location.operand == operand)
+                .all(|source| inventory.source_operands()[source.source_id as usize] == operand)
         );
     }
 }
@@ -70,6 +75,7 @@ fn polygonal_union_as_one_operand_matches_separate_operands() {
                 axes,
                 true,
                 &crate::geometry::SourceArcContext::cartesian(),
+                &mut budget,
             )
             .unwrap()
     };

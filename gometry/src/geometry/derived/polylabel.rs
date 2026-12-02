@@ -1,45 +1,34 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::num::NonZeroU32;
 
 use crate::error::Result;
 #[cfg(test)]
-use crate::geometry::tessellation::exact::compare_ratios;
+use crate::geometry::CoordSeq;
 #[cfg(test)]
-use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational as Rational};
+use crate::geometry::tessellation::exact::ExactRational as Rational;
 use crate::geometry::{
-    AxisFrame, BVH_MIN_INDEXED_SEGMENTS, Bounds, CoordSeq, CoordSeqBuilder, Coordinates as _,
+    AxisFrame, BVH_MIN_INDEXED_SEGMENTS, Bounds, CoordSeqBuilder, Coordinates as _,
     ExpansionBudget, FacetBvh, Orientation, Point, Polygon, PreparedLinework, PreparedSupport,
-    Ring, Segment, Shape, orientation, predicates,
+    Ring, Segment, Shape, orientation,
 };
 
 mod incidence;
-mod inscribed;
 mod search;
 
 use self::incidence::{
-    candidate_center_is_strictly_inside, framed_metric_segment_distance, has_interior,
-    label_carrier_enclosure, representative_point,
+    framed_metric_segment_distance, has_interior, label_carrier_enclosure, representative_point,
 };
-#[cfg(test)]
-pub(in crate::geometry::derived::polylabel) use self::incidence::{
-    exact_boundary_radius, exact_boundary_squared, segment_enters_candidate,
-    source_boundary_enters_candidate, source_hole_is_enclosed, source_vertex_outside_candidate,
-};
-pub(crate) use self::inscribed::build_inscribed_circle_budgeted;
 use self::search::polylabel_search;
 
-pub(crate) fn polylabel_point(shape: &Shape, tolerance: Option<f64>) -> Result<Point> {
+pub(crate) fn polylabel_point(shape: &Shape, tolerance: Option<f64>) -> Result<Option<Point>> {
     let Some(bounds) = shape.bounds() else {
-        return Ok(Point::new_raw_xy(0.0, 0.0));
+        return Ok(None);
     };
     if !has_interior(shape) {
-        return Ok(degenerate_polygon_center(bounds));
+        let mut budget = ExpansionBudget::new("polylabel", "tolerance");
+        return PreparedSupport::from_shape(shape, &mut budget)?.selected_point();
     }
     let tolerance = tolerance.unwrap_or_else(|| scale_aware_default_tolerance(shape));
-    if tolerance.is_infinite() {
-        return representative_point(shape, bounds);
-    }
     let center = degenerate_polygon_center(bounds);
     let hx = bounds.maxx() / 2.0 - bounds.minx() / 2.0;
     let hy = bounds.maxy() / 2.0 - bounds.miny() / 2.0;
@@ -59,7 +48,7 @@ pub(crate) fn polylabel_point(shape: &Shape, tolerance: Option<f64>) -> Result<P
         bounds.minx().abs().max(bounds.maxx().abs()).max(hx.abs()),
         bounds.miny().abs().max(bounds.maxy().abs()).max(hy.abs()),
     ) else {
-        return Ok(center);
+        return Ok(Some(center));
     };
     let normalized = shape.try_map_coordseqs(
         |seq| {
@@ -77,12 +66,13 @@ pub(crate) fn polylabel_point(shape: &Shape, tolerance: Option<f64>) -> Result<P
     )?;
     let normalized_bounds = normalized.bounds().expect("nonempty framed polygon");
     let point = polylabel_search(&normalized, normalized_bounds, Some(frame), tolerance)?;
-    let world = frame.unframe_xy(point.xy());
-    Ok(Point::new_raw_xy(world.x, world.y))
+    Ok(point.map(|point| {
+        let world = frame.unframe_xy(point.xy());
+        Point::new_raw_xy(world.x, world.y)
+    }))
 }
 
-/// The omitted search tolerance used by both polylabel and the certified
-/// maximum-inscribed-circle owner. The frame is only used to form stable
+/// The omitted search tolerance used by polylabel. The frame forms stable
 /// extent differences; the returned value is in the caller's Euclidean units.
 pub(crate) fn scale_aware_default_tolerance(shape: &Shape) -> f64 {
     let Some(bounds) = shape.bounds() else {

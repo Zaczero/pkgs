@@ -453,7 +453,7 @@ def test_local_square_centroid(scale_label: str, s: float) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Archetype 5 — overlapping squares
+# Overlay at stored-coordinate scale
 # ---------------------------------------------------------------------------
 
 
@@ -504,6 +504,53 @@ def test_overlay_inclusion(scale_label: str, s: float) -> None:
         fail('A/covers_intersection', scale_label, 'A does not cover intersection')
     if not gm.covers(b, i_ab):
         fail('B/covers_intersection', scale_label, 'B does not cover intersection')
+
+
+# ---------------------------------------------------------------------------
+def test_overlay_selects_encoded_operand_contact_after_a_face_erases() -> None:
+    base = 4_503_599_627_370_496.0
+    triangle = gm.Polygon([
+        (base, 0.0),
+        (base + 1.0, 3.0),
+        (base + 1.0, 4.0),
+        (base, 0.0),
+    ])
+    rectangle = gm.Polygon([
+        (base - 1.0, 0.0),
+        (base + 1.0, 0.0),
+        (base + 1.0, 1.0),
+        (base - 1.0, 1.0),
+        (base - 1.0, 0.0),
+    ])
+    # Both raw crossings on y=1 encode to (base,1). The triangle's
+    # cancelled lower spur adds no support; its surviving upper face and the
+    # rectangle retain this common closure point.
+    expected = gm.Point(base, 1.0)
+    assert gm.intersection(triangle, rectangle) == expected
+    assert gm.intersection(rectangle, triangle) == expected
+    results = gm.intersection(
+        gm.GeometryArray([triangle, rectangle]),
+        gm.GeometryArray([rectangle, triangle]),
+    )
+    assert len(results) == 2
+    for result in results:
+        assert result == expected
+
+
+def test_point_overlay_uses_the_encoded_self_crossing_operand() -> None:
+    base = 4_503_599_627_370_496.0
+    polygon = gm.Polygon([
+        (base, 0.0),
+        (base + 1.0, 3.0),
+        (base, 3.0),
+        (base + 1.0, 0.0),
+        (base, 0.0),
+    ])
+    # The proper crossing (base+1/2, 3/2) encodes to the stored query point.
+    # Closed support of both surviving lobes includes that common vertex.
+    point = gm.Point(base, 1.5)
+    assert gm.intersection(polygon, point) == point
+    assert gm.intersection(point, polygon) == point
 
 
 # ---------------------------------------------------------------------------

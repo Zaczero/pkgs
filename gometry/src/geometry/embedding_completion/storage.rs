@@ -1,19 +1,12 @@
 use std::sync::Arc;
 
+use super::literals::{FlatLiteralLayout, LiteralAddress};
 #[cfg(test)]
-use super::literals::LiteralRowLayout;
-use super::literals::{FlatLiteralLayout, LiteralAddress, ShapeLiteralLayout};
+use super::literals::{LiteralRowLayout, ShapeLiteralLayout};
 use super::{ResourceError, Result, Work};
 use crate::geometry::publication::StorageTarget;
 use crate::geometry::storage::{ArrayRows, GeometryArrayStorage, StorageLayout, ValidityMask};
 use crate::geometry::{CoordinateAxes, GeometryErrorKind, Point, Shape};
-
-#[derive(Clone)]
-pub(in crate::geometry) struct CheckedLiteralRecord<I> {
-    pub(in crate::geometry) address: LiteralAddress,
-    pub(in crate::geometry) image: I,
-    pub(in crate::geometry) record: Point,
-}
 
 /// Owns the actual finalized sink and its independent logical-use map.
 pub(in crate::geometry) struct FrozenLiteralBuffers<I> {
@@ -23,14 +16,9 @@ pub(in crate::geometry) struct FrozenLiteralBuffers<I> {
 /// Created only by the actual-buffer binder; it moves the same sink onward.
 pub(in crate::geometry) struct SealedOutput<I> {
     pub(super) buffers: FrozenLiteralBuffers<I>,
-    pub(super) checked: Vec<CheckedLiteralRecord<I>>,
 }
 
 pub(super) enum FrozenStorage<I> {
-    Scalar {
-        shape: Shape,
-        layout: ShapeLiteralLayout<I>,
-    },
     FlatScalar {
         shape: Shape,
         layout: Box<FlatLiteralLayout<I>>,
@@ -76,10 +64,18 @@ pub(in crate::geometry) trait LiteralReceiver<I> {
 }
 
 impl<I> FrozenLiteralBuffers<I> {
-    pub(in crate::geometry) const fn shapes(shape: Shape, layout: ShapeLiteralLayout<I>) -> Self {
-        Self {
-            storage: FrozenStorage::Scalar { shape, layout },
-        }
+    #[cfg(test)]
+    pub(in crate::geometry) fn shapes(shape: Shape, layout: ShapeLiteralLayout<I>) -> Self {
+        let mut flat = FlatLiteralLayout::with_capacity(1);
+        flat.push_layout(LiteralRowLayout {
+            operation: 0,
+            logical_row: 0,
+            group_row: None,
+            value_row: None,
+            layout,
+        })
+        .expect("test scalar layout has a valid structure");
+        Self::flat_shape(shape, flat)
     }
 
     pub(in crate::geometry) fn flat_shape(shape: Shape, layout: FlatLiteralLayout<I>) -> Self {
@@ -198,10 +194,8 @@ impl<I> FrozenLiteralBuffers<I> {
     pub(in crate::geometry) fn admit_target(self, target: StorageTarget) -> Result<Self> {
         let matches = matches!(
             (&self.storage, target),
-            (
-                FrozenStorage::Scalar { .. } | FrozenStorage::FlatScalar { .. },
-                StorageTarget::Scalar
-            ) | (FrozenStorage::Rows { .. }, StorageTarget::Array)
+            (FrozenStorage::FlatScalar { .. }, StorageTarget::Scalar)
+                | (FrozenStorage::Rows { .. }, StorageTarget::Array)
                 | (FrozenStorage::Groups { .. }, StorageTarget::Groups)
         );
         if !matches {
@@ -236,45 +230,16 @@ pub(in crate::geometry) fn admit_flat_rows<I, W: Work>(
 }
 
 impl<I> SealedOutput<I> {
-    pub(in crate::geometry) const fn shape_layout(&self) -> Option<&ShapeLiteralLayout<I>> {
-        match &self.buffers.storage {
-            FrozenStorage::Scalar { layout, .. } => Some(layout),
-            FrozenStorage::FlatScalar { .. }
-            | FrozenStorage::Rows { .. }
-            | FrozenStorage::Groups { .. } => None,
-        }
-    }
-
     pub(in crate::geometry) fn into_publication_parts(
         self,
-    ) -> (
-        LiteralStorage,
-        Option<ShapeLiteralLayout<I>>,
-        Vec<CheckedLiteralRecord<I>>,
-    ) {
+    ) -> (LiteralStorage, Option<Box<FlatLiteralLayout<I>>>) {
         let (storage, layout) = match self.buffers.storage {
-            FrozenStorage::Scalar { shape, layout } => {
+            FrozenStorage::FlatScalar { shape, layout } => {
                 (LiteralStorage::Scalar(shape), Some(layout))
             },
-            FrozenStorage::FlatScalar { shape, .. } => (LiteralStorage::Scalar(shape), None),
             FrozenStorage::Rows { rows, .. } => (LiteralStorage::Rows(rows), None),
             FrozenStorage::Groups { groups, .. } => (LiteralStorage::Groups(groups), None),
         };
-        (storage, layout, self.checked)
-    }
-
-    #[cfg(test)]
-    pub(in crate::geometry) fn into_shape(self) -> Result<Shape> {
-        match self.buffers.storage {
-            FrozenStorage::Scalar { shape, .. } | FrozenStorage::FlatScalar { shape, .. } => {
-                Ok(shape)
-            },
-            FrozenStorage::Rows { .. } | FrozenStorage::Groups { .. } => {
-                Err(GeometryErrorKind::Invalid(
-                    "non-scalar sealed geometry cannot be adopted as a scalar shape".into(),
-                )
-                .into())
-            },
-        }
+        (storage, layout)
     }
 }

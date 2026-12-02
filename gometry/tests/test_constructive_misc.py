@@ -11,6 +11,19 @@ import numpy as np
 import pytest
 
 
+@pytest.mark.parametrize('method', ['convex_hull', 'concave_hull'])
+def test_chart_hulls_require_explicit_conversion(method: str) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    points = gm.MultiPoint(
+        [(0, 0), (1, 0), (0, 1)], space=gm.Space(crs=4326)
+    ).with_space(space)
+    for geometry in (points, gm.GeometryArray([points, None])):
+        with pytest.raises(gm.GeometryError) as error:
+            getattr(geometry, method)()
+        assert error.value.code == 'model_mismatch'
+        assert error.value.operation == method
+
+
 def test_ecosystem_parity_ops() -> None:
     assert gm.Point(1, 2).with_coordinates(z=5.0).to_wkt() == 'POINT Z (1 2 5)'
     assert gm.Point(1, 2).with_coordinates(m=3.0).to_wkt() == 'POINT M (1 2 3)'
@@ -44,7 +57,7 @@ def test_ecosystem_parity_ops() -> None:
     assert line.geometry_type == 'LineString'
     assert line.length == pytest.approx(2.0)
     assert gm.equals(gm.shortest_line(gm.box(0, 0, 1, 1), gm.box(3, 0, 4, 1)), line)
-    mic = gm.box(0, 0, 4, 2).maximum_inscribed_circle(tolerance=0.01).to_polygon()
+    mic = gm.box(0, 0, 4, 2).maximum_inscribed_circle(tolerance=0.01).to_geometry()
     assert mic.geometry_type == 'Polygon'
     assert gm.box(0, 0, 4, 2).maximum_inscribed_circle(
         tolerance=0.01
@@ -65,7 +78,7 @@ def test_polylabel_family_on_empty_polygonal_input() -> None:
         empty = gm.from_wkt(wkt)
         assert empty.polylabel().to_wkt() == 'POINT EMPTY', wkt
         assert (
-            empty.maximum_inscribed_circle().to_polygon().to_wkt() == 'POLYGON EMPTY'
+            empty.maximum_inscribed_circle().to_geometry().to_wkt() == 'POLYGON EMPTY'
         ), wkt
         assert math.isnan(empty.maximum_inscribed_circle().radius), wkt
 
@@ -104,7 +117,7 @@ def test_minimum_bounding_circle_polygon_contains_support_points() -> None:
         (math.cos(2.111), math.sin(2.111)),
         (math.cos(4.205), math.sin(4.205)),
     ])
-    circle = points.minimum_bounding_circle().to_polygon()
+    circle = points.minimum_bounding_circle().to_geometry()
     assert all(gm.covers(circle, point) for point in points.parts)
 
 
@@ -133,7 +146,7 @@ def test_simplify_vw_area_criterion_and_topology_preservation() -> None:
     safe = tricky.simplify(3.0, method='vw')
     assert safe.is_valid and (not safe.is_empty)
     assert set(safe.coords) <= set(tricky.coords)
-    array = gm.GeometryArray([line], crs=4326)
+    array = gm.GeometryArray([line.with_space(gm.Space(crs=4326))])
     by_array = array.simplify(1.0, method='vw')
     by_free = cast('gm.GeometryArray', array.simplify(1.0, method='vw'))
     assert gm.equals(by_array[0], by_free[0])
@@ -195,29 +208,25 @@ def test_topology_preserving_simplify_does_not_collapse_retraced_line(
     assert len({coordinate[:2] for coordinate in coordinates}) == 2
 
 
-def test_point_alias_hull_uses_the_common_chart_without_changing_line_circles() -> None:
-    hull = gm.MultiPoint([(0.0, 10.0), (360.0, 30.0)], crs=4326).convex_hull()
-    assert list(hull.coords) == [(0.0, 10.0), (0.0, 30.0)]
+def test_planar_hull_keeps_longitude_aliases_as_literal_coordinates() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    hull = gm.MultiPoint(
+        [(0.0, 10.0), (360.0, 30.0)],
+        space=planar,
+    ).convex_hull()
+    assert list(hull.coords) == [(0.0, 10.0), (360.0, 30.0)]
 
-    source_path = gm.LineString([(0.0, 10.0), (360.0, 30.0)], crs=4326)
+    source_path = gm.LineString(
+        [(0.0, 10.0), (90.0, 15.0), (180.0, 20.0), (270.0, 25.0), (360.0, 30.0)],
+        space=planar,
+    )
     line_hull = source_path.convex_hull()
-    assert list(line_hull.coords) == [
-        (0.0, 10.0),
-        (90.0, 15.0),
-        (-180.0, 20.0),
-        (-90.0, 25.0),
-        (0.0, 30.0),
-    ]
-    assert math.isfinite(line_hull.length)
-    assert line_hull.length == pytest.approx(source_path.length, rel=2e-12)
+    assert list(line_hull.coords) == [(0.0, 10.0), (360.0, 30.0)]
 
     line_rectangle = source_path.minimum_rotated_rectangle()
     assert list(line_rectangle.coords) == [
         (0.0, 10.0),
-        (90.0, 15.0),
-        (-180.0, 20.0),
-        (-90.0, 25.0),
-        (0.0, 30.0),
+        (360.0, 30.0),
     ]
     assert line_rectangle.length == pytest.approx(source_path.length, rel=2e-12)
 
@@ -231,14 +240,15 @@ def test_geographic_simplify_keeps_new_edges_on_the_input_side_of_the_seam(
     method: str,
     preserve_topology: bool,
 ) -> None:
-    wide = gm.box(-170, -60, 170, 60, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    wide = gm.box(-170, -60, 170, 60, space=chart)
     simplified = wide.simplify(
         1.0,
         method=method,
         preserve_topology=preserve_topology,
     )
-    assert gm.contains(simplified, gm.Point(0, 0, crs=4326))
-    assert not gm.contains(simplified, gm.Point(179, 0, crs=4326))
+    assert gm.contains(simplified, gm.Point(0, 0, space=chart))
+    assert not gm.contains(simplified, gm.Point(179, 0, space=chart))
     assert simplified.bounds == (-170.0, -60.0, 170.0, 60.0)
     assert (
         gm
@@ -253,7 +263,8 @@ def test_geographic_simplify_keeps_new_edges_on_the_input_side_of_the_seam(
     )
 
     line = gm.LineString(
-        [(longitude, 10) for longitude in range(-170, 171, 10)], crs=4326
+        [(longitude, 10) for longitude in range(-170, 171, 10)],
+        space=chart,
     )
     simplified_line = line.simplify(
         1000.0,
@@ -280,7 +291,7 @@ def test_geographic_simplify_keeps_new_edges_on_the_input_side_of_the_seam(
 
     grad_source = gm.LineString(
         [(longitude, 0) for longitude in range(-190, 191, 10)],
-        crs=4807,
+        space=gm.Space(crs=4807, model='chart'),
     )
     grad_line = grad_source.simplify(
         1000.0,
@@ -303,13 +314,19 @@ def test_geographic_simplify_keeps_new_edges_on_the_input_side_of_the_seam(
         == grad_line.to_wkb()
     )
 
-    aliased_line = gm.LineString([(500, 0), (575, 0), (650, 0)], crs=4326)
+    aliased_line = gm.LineString([(500, 0), (575, 0), (650, 0)], space=chart)
     aliased_simplified = aliased_line.simplify(
         1000.0,
         method=method,
         preserve_topology=preserve_topology,
     )
-    assert list(aliased_simplified.coords) == list(aliased_line.coords)
+    aliased_coordinates = list(aliased_simplified.coords)
+    assert aliased_coordinates[0] == (500.0, 0.0)
+    assert aliased_coordinates[-1] == (650.0, 0.0)
+    assert all(
+        abs(right[0] - left[0]) <= 180.0
+        for left, right in itertools.pairwise(aliased_coordinates)
+    )
     assert (
         gm
         .GeometryArray([aliased_line])
@@ -322,15 +339,15 @@ def test_geographic_simplify_keeps_new_edges_on_the_input_side_of_the_seam(
         == aliased_simplified.to_wkb()
     )
 
-    world_band_source = gm.box(-180, -85, 180, 85, crs=4326)
+    world_band_source = gm.box(-180, -85, 180, 85, space=chart)
     world_band = world_band_source.simplify(
         1.0,
         method=method,
         preserve_topology=preserve_topology,
     )
-    assert gm.contains(world_band, gm.Point(0, 0, crs=4326))
-    assert gm.contains(world_band, gm.Point(179, 0, crs=4326))
-    assert not gm.contains(world_band, gm.Point(0, 86, crs=4326))
+    assert gm.contains(world_band, gm.Point(0, 0, space=chart))
+    assert gm.contains(world_band, gm.Point(179, 0, space=chart))
+    assert not gm.contains(world_band, gm.Point(0, 86, space=chart))
     assert (
         gm
         .GeometryArray([world_band_source])
@@ -345,10 +362,9 @@ def test_geographic_simplify_keeps_new_edges_on_the_input_side_of_the_seam(
 
     for crs in (None, 3857):
         cartesian = gm.LineString(
-            [(0, 0), (1, 0.1), (2, 0), (3, 0.1), (4, 0)],
-            crs=crs,
+            [(0, 0), (1, 0.1), (2, 0), (3, 0.1), (4, 0)], space=gm.Space(crs=crs)
         )
-        expected = gm.LineString([(0, 0), (4, 0)], crs=crs)
+        expected = gm.LineString([(0, 0), (4, 0)], space=gm.Space(crs=crs))
         simplified = cartesian.simplify(
             1.0,
             method=method,
@@ -370,17 +386,17 @@ def test_geographic_simplify_keeps_new_edges_on_the_input_side_of_the_seam(
 
 def test_simplify_vw_packed_lines_matches_per_row() -> None:
     """Packed Lines take the columnar VW lane when topology is off."""
+    space = gm.Space(crs=4326)
     lines = gm.GeometryArray(
         [
-            gm.LineString([(0, 0), (1, 0.1), (2, 0), (3, 0.1), (4, 0)]),
-            gm.LineString([(0, 0), (2, 0.2), (4, 0)]),
+            gm.LineString([(0, 0), (1, 0.1), (2, 0), (3, 0.1), (4, 0)], space=space),
+            gm.LineString([(0, 0), (2, 0.2), (4, 0)], space=space),
         ],
-        crs=4326,
     )
     packed = lines.simplify(1.0, method='vw', preserve_topology=False)
     scalar = gm.GeometryArray(
         [geom.simplify(1.0, method='vw', preserve_topology=False) for geom in lines],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     assert packed.to_wkt() == scalar.to_wkt()
     assert packed.to_arrow().type.extension_name == 'geoarrow.linestring'
@@ -432,6 +448,8 @@ def test_buffer_side_builds_one_sided_strips() -> None:
     line = gm.LineString([(0, 0), (2, 0)])
     left = line.buffer(1.0, side='left')
     right = line.buffer(1.0, side='right')
+    assert gm.equals(left, line.reverse().buffer(1.0, side='right'))
+    assert gm.equals(right, line.reverse().buffer(1.0, side='left'))
     assert left.bounds == (0.0, 0.0, 2.0, 1.0)
     assert right.bounds == (0.0, -1.0, 2.0, 0.0)
     assert abs(left.area - 2.0) < 1e-12
@@ -442,10 +460,17 @@ def test_buffer_side_builds_one_sided_strips() -> None:
     strip = bend.buffer(0.3, side='left')
     assert strip.geometry_type == 'Polygon'
     assert strip.is_valid
-    array = gm.GeometryArray([line], crs=32634)
-    assert gm.equals(array.buffer(1.0, side='left')[0], left.with_crs(32634))
+    array = gm.GeometryArray([line.with_space(gm.Space(crs=32634))])
+    assert gm.equals(
+        array.buffer(1.0, side='left')[0],
+        left.with_space(
+            left.space.__replace__(
+                crs=32634,
+            )
+        ),
+    )
     assert gm.equals(cast('gm.Geometry', line.buffer(1.0, side='right')), right)
-    geodesic = gm.LineString([(13.0, 52.0), (13.01, 52.0)], crs=4326)
+    geodesic = gm.LineString([(13.0, 52.0), (13.01, 52.0)], space=gm.Space(crs=4326))
     sided = geodesic.buffer(100.0, side='left')
     assert sided.geometry_type == 'Polygon'
     assert 60000 < sided.area < 80000
@@ -455,10 +480,11 @@ def test_buffer_side_builds_one_sided_strips() -> None:
     assert 0.566 < swept.area <= zigzag.length * 0.2
     square = gm.LineString([(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)])
     assert abs(square.buffer(0.2, side='left').area - 0.64) < 1e-06
-    round_corner = 8 * 0.2**2 * math.sin(math.pi / 16.0) / 2
-    assert square.buffer(0.2, side='right').area == pytest.approx(
-        0.8 + 3 * round_corner
-    )
+    target = 0.2 * (1.0 - math.cos(math.pi / 32.0))
+    rounded_area = square.buffer(0.2, side='right').area
+    # Three quarter-circle joins survive the flat coincident closure ends.
+    assert 0.8 + 3 * math.pi * (0.2 - target) ** 2 / 4 <= rounded_area
+    assert rounded_area <= 0.8 + 3 * math.pi * 0.2**2 / 4
     assert abs(square.buffer(0.2, side='right', join_style='miter').area - 0.92) < 1e-12
     spike = gm.LineString([(0, 0), (2, 0), (0.001, 1e-06), (2, 2e-06)])
     for side in ('left', 'right'):
@@ -471,6 +497,98 @@ def test_buffer_side_builds_one_sided_strips() -> None:
         gm.box(0, 0, 1, 1).buffer(1.0, side='left')
     with pytest.raises(gm.GeometryError, match='non-negative'):
         line.buffer(-1.0, side='right')
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart'])
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('metric', [None, gm.Sphere(6_371_000.0)])
+def test_geographic_sided_buffer_rejects_negative_distance(model, side, metric):
+    space = gm.Space(crs=4326, model=model)
+    line = gm.LineString([(13.0, 52.0), (13.01, 52.0)], space=space)
+
+    assert not line.buffer(100.0, side=side, metric=metric).is_empty
+    with pytest.raises(gm.GeometryError, match='non-negative'):
+        line.buffer(-100.0, side=side, metric=metric)
+
+    rows = gm.GeometryArray([None, line, line], space=space)[[2, 0, 1]]
+    with pytest.raises(gm.GeometryError, match='non-negative'):
+        rows.buffer([100.0, 100.0, -100.0], side=side, metric=metric)
+
+
+@pytest.mark.parametrize(
+    ('x', 'y'),
+    [(math.nan, 1.0), (math.inf, 1.0), (1.0, -math.inf)],
+    ids=['nan-x', 'infinite-x', 'infinite-y'],
+)
+def test_offset_and_sided_buffer_do_not_reconnect_nonfinite_records(x, y):
+    coordinates = np.array([(0.0, 0.0), (x, y), (2.0, 0.0)])
+    source = gm.LineString(coordinates)
+
+    np.testing.assert_array_equal(
+        np.asarray(source.offset_curve(0).coords), coordinates
+    )
+    with pytest.raises(gm.InvalidGeometryError):
+        source.offset_curve(1, mode='raw')
+    with pytest.raises(gm.InvalidGeometryError):
+        source.offset_curve(1, mode='clean')
+    with pytest.raises(gm.InvalidGeometryError):
+        source.buffer(1, side='left')
+    with pytest.raises(gm.InvalidGeometryError):
+        source.buffer(1, side='right')
+    np.testing.assert_array_equal(np.asarray(source.coords), coordinates)
+
+
+def test_clean_offset_uses_whole_collection_visibility_and_preserves_members():
+    lower = gm.LineString([(0, 0), (4, 0)])
+    upper = gm.LineString([(0, 0.5), (4, 0.5)])
+    source = gm.GeometryCollection([lower, gm.GeometryCollection([upper])])
+    raw = source.offset_curve(1, mode='raw', join_style='miter', tolerance=0.01)
+    clean = source.offset_curve(1, join_style='miter', tolerance=0.01)
+
+    assert gm.equals(raw[0], gm.LineString([(0, 1), (4, 1)]))
+    assert clean[0].is_empty
+    assert isinstance(clean[1], gm.GeometryCollection)
+    assert gm.equals(clean[1][0], gm.LineString([(0, 1.5), (4, 1.5)]))
+    independent = gm.GeometryArray([lower, upper, None]).offset_curve(
+        1, join_style='miter', tolerance=0.01
+    )
+    assert gm.equals(independent[0], raw[0])
+    assert gm.equals(independent[1], clean[1][0])
+    assert independent[2] is None
+
+
+@pytest.mark.parametrize('reverse', [False, True], ids=['forward', 'reverse'])
+def test_raw_offset_dimensional_collapse_carries_real_corner_records(
+    reverse: bool,
+) -> None:
+    source = gm.LineString(
+        [(0, 0), (2, 0), (2, 2)],
+        z=[2, 5, 14],
+        m=[11, 11, 11],
+    )
+    if reverse:
+        source = source.reverse()
+    result = source.offset_curve(
+        -2 if reverse else 2, mode='raw', join_style='miter', tolerance=100
+    )
+
+    assert isinstance(result, gm.Point)
+    assert tuple(result.coords[0]) == (0.0, 2.0, 7.0, 11.0)
+
+
+def test_areal_erosion_expands_holes_and_discards_line_only_collapse():
+    source = gm.Polygon(
+        [(-4, -4), (4, -4), (4, 4), (-4, 4)],
+        holes=[[(-1, -1), (1, -1), (1, 1), (-1, 1)]],
+    )
+    eroded = source.buffer(-1, tolerance=0.001)
+
+    assert gm.covers(eroded, gm.Point(2.5, 0))
+    assert not gm.covers(eroded, gm.Point(1.5, 0))
+    assert not gm.covers(eroded, gm.Point(0, 0))
+    collapsed = gm.box(0, 0, 4, 2).buffer(-1, tolerance=0.001)
+    assert isinstance(collapsed, gm.Polygon)
+    assert collapsed.is_empty
 
 
 def _circle_center_radius(circle):
@@ -487,39 +605,39 @@ def _circle_center_radius(circle):
 
 
 def test_minimum_bounding_circle_is_smallest_enclosing() -> None:
-    circle = gm.box(0, 0, 2, 2).minimum_bounding_circle().to_polygon()
+    circle = gm.box(0, 0, 2, 2).minimum_bounding_circle().to_geometry()
     assert circle.geometry_type == 'Polygon'
     cx, cy, radius = _circle_center_radius(circle)
     assert (round(cx, 9), round(cy, 9)) == (1.0, 1.0)
     assert gm.box(0, 0, 2, 2).minimum_bounding_circle().radius == pytest.approx(
         math.sqrt(2)
     )
-    assert radius == pytest.approx(math.sqrt(2) / math.cos(math.pi / 64.0))
+    assert math.sqrt(2) <= radius <= math.sqrt(2) * 1.005
     points = gm.MultiPoint([(0, 0), (5, 1), (2, 4), (1, 1), (3, 3)])
     cx, cy, radius = _circle_center_radius(
-        points.minimum_bounding_circle().to_polygon()
+        points.minimum_bounding_circle().to_geometry()
     )
     for x, y in [(0, 0), (5, 1), (2, 4), (1, 1), (3, 3)]:
         assert math.hypot(x - cx, y - cy) <= radius * (1 + 1e-09)
     assert (
-        gm.Point(3, 4).minimum_bounding_circle().to_polygon().to_wkt() == 'POINT (3 4)'
+        gm.Point(3, 4).minimum_bounding_circle().to_geometry().to_wkt() == 'POINT (3 4)'
     )
     assert (
         gm
         .from_wkt('MULTIPOINT ((1 1), (1 1))')
         .minimum_bounding_circle()
-        .to_polygon()
+        .to_geometry()
         .to_wkt()
         == 'POINT (1 1)'
     )
     assert (
-        gm.LineString([]).minimum_bounding_circle().to_polygon().to_wkt()
+        gm.LineString([]).minimum_bounding_circle().to_geometry().to_wkt()
         == 'POLYGON EMPTY'
     )
     _, _, r_col = _circle_center_radius(
-        gm.LineString([(0, 0), (1, 0), (4, 0)]).minimum_bounding_circle().to_polygon()
+        gm.LineString([(0, 0), (1, 0), (4, 0)]).minimum_bounding_circle().to_geometry()
     )
-    assert r_col == pytest.approx(2.0 / math.cos(math.pi / 64.0))
+    assert 2.0 <= r_col <= 2.0 * 1.005
     assert gm.LineString([
         (0, 0),
         (1, 0),
@@ -527,63 +645,54 @@ def test_minimum_bounding_circle_is_smallest_enclosing() -> None:
     ]).minimum_bounding_circle().radius == pytest.approx(2.0)
     assert math.isnan(gm.LineString([]).minimum_bounding_circle().radius)
     shapely = pytest.importorskip('shapely')
-    array = gm.GeometryArray([points], crs=3857)
-    assert array.minimum_bounding_circle().to_polygon().crs == gm.CRS('EPSG:3857')
-    assert array.minimum_bounding_circle().to_polygon()[0].geometry_type == 'Polygon'
+    array = gm.GeometryArray([points.with_space(gm.Space(crs=3857))])
+    assert array.minimum_bounding_circle().to_geometry().crs == gm.CRS('EPSG:3857')
+    assert array.minimum_bounding_circle().to_geometry()[0].geometry_type == 'Polygon'
     np.testing.assert_allclose(
         array.minimum_bounding_circle().radius,
         [points.minimum_bounding_circle().radius],
     )
-    free = cast('gm.Geometry', points.minimum_bounding_circle().to_polygon())
+    free = cast('gm.Geometry', points.minimum_bounding_circle().to_geometry())
     assert free.area == pytest.approx(
         shapely.minimum_bounding_circle(shapely.from_wkt(points.to_wkt())).area,
         rel=0.02,
     )
     lifted = gm.Point(0, 0, z=1)
-    assert lifted.minimum_bounding_circle().to_polygon().to_wkt() == 'POINT Z (0 0 1)'
+    assert lifted.minimum_bounding_circle().to_geometry().to_wkt() == 'POINT Z (0 0 1)'
     _, _, r_huge = _circle_center_radius(
         gm
         .MultiPoint([(1e155, 0), (0, 1e155), (-1e155, 0)])
         .minimum_bounding_circle()
-        .to_polygon()
+        .to_geometry()
     )
-    assert r_huge == pytest.approx(1e155 / math.cos(math.pi / 64.0), rel=1e-10)
+    assert 1e155 <= r_huge <= 1e155 * 1.005
 
 
-def test_minimum_bounding_radius_is_crs_aware_with_planar_escape() -> None:
-    # The bounding circle is an approximate bounding primitive, usable at
-    # city-to-continental extent: a 1° span builds a local-projection circle
-    # (it does NOT go through buffer/offset's scale-error fit check).
-    points = gm.MultiPoint([(0, 0), (0, 1)], crs=4326)
-    radius = points.minimum_bounding_circle().radius
-    assert radius == pytest.approx(
-        gm.distance(gm.Point(0, 0, crs=4326), gm.Point(0, 1, crs=4326)) / 2.0
-    )
-    assert points.minimum_bounding_circle(unit='planar').radius == pytest.approx(0.5)
-    np.testing.assert_allclose(
-        gm.GeometryArray([points]).minimum_bounding_circle().radius,
-        [radius],
-    )
-    circle = points.minimum_bounding_circle().to_polygon()
-    assert circle.crs == gm.CRS('EPSG:4326')
-    assert circle.geometry_type == 'Polygon'
-    assert points.minimum_bounding_circle(
-        unit='planar'
-    ).to_polygon().bounds == pytest.approx((
-        -0.5,
-        0.0,
-        0.5,
-        1.0,
-    ))
+def test_physical_minimum_bounding_circle_uses_an_independent_endpoint_oracle() -> None:
+    from pyproj import Geod
 
-    edge = gm.LineString([(0.0, 0.0), (0.0, 1.0)], crs=4326)
-    edge_local = edge.to_crs(edge.estimate_local_crs())
-    edge_radius = edge.minimum_bounding_circle().radius
-    assert edge_radius == pytest.approx(
-        edge_local.minimum_bounding_circle(unit='planar').radius,
-        rel=1e-12,
-    )
-    assert abs(edge_radius - radius) > 1.0
+    space = gm.Space(crs=4326, model='planar')
+    points = gm.MultiPoint([(0.0, 0.0), (0.0, 1.0)], space=space)
+    meridian = gm.LineString([(0.0, 0.0), (0.0, 1.0)], space=space)
+    geod = Geod(ellps='WGS84')
+    expected_diameter = geod.inv(0.0, 0.0, 0.0, 1.0)[2]
+
+    tolerance = 0.01
+    circle = points.minimum_bounding_circle(tolerance=tolerance)
+    line_circle = meridian.minimum_bounding_circle(tolerance=tolerance)
+    center = circle.center
+
+    for radius in (circle.radius, line_circle.radius):
+        assert radius == pytest.approx(expected_diameter / 2.0, rel=0.0, abs=tolerance)
+    distances = []
+    for latitude in (0.0, 1.0):
+        distance = geod.inv(center.x, center.y, 0.0, latitude)[2]
+        distances.append(distance)
+        assert distance <= circle.radius + 1e-7  # Binary64 inverse roundoff.
+    assert max(distances) == pytest.approx(circle.radius, rel=0.0, abs=tolerance)
+
+    cartesian = points.minimum_bounding_circle(metric='cartesian')
+    assert cartesian.radius == pytest.approx(0.5)
 
 
 def test_minimum_bounding_radius_does_not_accept_relative_containment_slack() -> None:
@@ -593,10 +702,12 @@ def test_minimum_bounding_radius_does_not_accept_relative_containment_slack() ->
 
     # The exact triangle circumcenter has y =
     # ((1 + delta)**2 - 1) / (2 * (1 + delta)), so its circumradius is
-    # sqrt(1 + y**2), which rounds to 1.0 in binary64. A relative containment
-    # tolerance of 1e-12 instead accepts the third point inside the diameter
-    # and reports its distance from the diameter midpoint, 1 + delta.
-    assert points.minimum_bounding_circle().radius == 1.0
+    # sqrt(1 + y**2), which rounds to 1.0. Outward publication can use its
+    # next binary64 neighbour. A relative containment tolerance of 1e-12
+    # instead keeps the diameter midpoint and reports radius 1 + delta.
+    circle = points.minimum_bounding_circle()
+    assert circle.center.y > 0.0
+    assert 1.0 <= circle.radius <= math.nextafter(1.0, math.inf)
 
 
 def test_minimum_bounding_radius_preserves_subnormal_extrema_scale() -> None:
@@ -616,10 +727,10 @@ def test_geographic_concave_hull_preserves_selected_input_vertices_exactly() -> 
         [
             (13.123456789012344, 52.123456789012344),
             (13.123456789012344, 52.123456789012344),
-            (13.223456789012343, 52.123456789012344),
+            (13.223456789012342, 52.123456789012344),
             (13.123456789012344, 52.22345678901234),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     hull = line.concave_hull(length_threshold=100000.0)
     input_vertices = {
@@ -637,6 +748,7 @@ def test_geographic_concave_hull_preserves_selected_input_vertices_exactly() -> 
 def test_geographic_concave_hull_preserves_selected_zm_provenance(
     as_array: bool,
 ) -> None:
+    space = gm.Space(crs=4326)
     outer = [
         (13.123456789012344, 52.123456789012344, 10.0, 1.0),
         (13.223456789012343, 52.123456789012344, 20.0, 2.0),
@@ -644,11 +756,11 @@ def test_geographic_concave_hull_preserves_selected_zm_provenance(
         (13.123456789012344, 52.22345678901234, 40.0, 4.0),
     ]
     source = gm.GeometryCollection(
-        [gm.Point(x, y, z=z, m=m) for x, y, z, m in outer]
-        + [gm.Point(13.173456789012344, 52.17345678901234)],
-        crs=4326,
+        [gm.Point(x, y, z=z, m=m, space=space) for x, y, z, m in outer]
+        + [gm.Point(13.173456789012343, 52.17345678901234, space=space)],
+        space=space,
     )
-    value = gm.GeometryArray([source], crs=4326) if as_array else source
+    value = gm.GeometryArray([source], space=space) if as_array else source
     hull = value.concave_hull(length_threshold=100000.0)
     if as_array:
         hull = hull[0]
@@ -660,26 +772,63 @@ def test_geographic_concave_hull_preserves_selected_zm_provenance(
 
 
 @pytest.mark.parametrize('vertex_count', [2, 3], ids=['two-selected', 'three-selected'])
-def test_geographic_concave_hull_rejects_mixed_selected_axes(vertex_count: int) -> None:
+def test_geographic_concave_hull_drops_missing_source_ordinates(
+    vertex_count: int,
+) -> None:
+    space = gm.Space(crs=4326)
     points = (
-        [gm.Point(13.0, 52.0, z=10.0), gm.Point(13.1, 52.1)]
+        [gm.Point(13.0, 52.0, z=10.0, space=space), gm.Point(13.1, 52.1, space=space)]
         if vertex_count == 2
         else [
-            gm.Point(13.0, 52.0, z=10.0),
-            gm.Point(13.1, 52.0),
-            gm.Point(13.0, 52.1),
+            gm.Point(13.0, 52.0, z=10.0, space=space),
+            gm.Point(13.1, 52.0, space=space),
+            gm.Point(13.0, 52.1, space=space),
         ]
     )
-    source = gm.GeometryCollection(points, crs=4326)
-    with pytest.raises(gm.InvalidGeometryError):
-        source.concave_hull(length_threshold=100000.0)
+    source = gm.GeometryCollection(points, space=space)
+    hull = source.concave_hull(length_threshold=100000.0)
+    assert hull.coordinate_axes == 'XY'
 
 
 def test_geographic_concave_hull_empty_preserves_polygon_type() -> None:
-    empty = gm.GeometryCollection([], crs=4326)
+    empty = gm.GeometryCollection([], space=gm.Space(crs=4326))
     hull = empty.concave_hull()
     assert hull.to_wkt() == 'POLYGON EMPTY'
     assert hull.crs == gm.CRS('EPSG:4326')
+
+
+def test_concave_hull_covers_line_and_filled_source_in_gathered_rows() -> None:
+    line = gm.from_wkt('LINESTRING (0 0, 2 0, 2 2, 0 2, 0 0, 1 0.2)')
+    polygon = gm.from_wkt(
+        'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0), (0.2 0.8, 0.4 1, 0.2 1.2, 0.2 0.8))'
+    )
+    rows = gm.GeometryArray([line, None, polygon])
+
+    hulls = rows[[2, 0, 1]].concave_hull(
+        metric='cartesian',
+        allow_holes=False,
+    )
+
+    assert hulls[0].geometry_type == 'Polygon'
+    assert gm.covers(hulls[0], polygon)
+    assert hulls[1].geometry_type == 'Polygon'
+    assert gm.covers(hulls[1], line)
+    assert hulls[2] is None
+    permitted = polygon.concave_hull(metric='cartesian', allow_holes=True)
+    assert permitted.geometry_type == 'Polygon'
+    assert gm.covers(permitted, polygon)
+
+
+def test_cartesian_concave_hull_keeps_planar_geographic_coordinates_literal() -> None:
+    source = gm.MultiPoint(
+        [(0.0, 91.0), (1.0, 91.0), (0.5, 92.0)],
+        space=gm.Space(crs=4326, model='planar'),
+    )
+
+    hull = source.concave_hull(metric='cartesian')
+
+    assert hull.geometry_type == 'Polygon'
+    assert gm.covers(hull, source)
 
 
 def test_envelope_and_mrr_empty_are_typed() -> None:
@@ -696,7 +845,7 @@ def test_envelope_and_mrr_empty_are_typed() -> None:
     assert arr.envelope()[1].geometry_type == 'Polygon'
     assert arr.minimum_rotated_rectangle()[0].to_wkt() == 'POLYGON EMPTY'
     empty_point_rows = gm.GeometryArray(
-        [gm.from_wkt('POINT EMPTY', crs=4326)], crs=4326
+        [gm.from_wkt('POINT EMPTY', crs=4326)], space=gm.Space(crs=4326)
     )
     assert empty_point_rows.minimum_rotated_rectangle()[0].to_wkt() == 'POLYGON EMPTY'
     empty_rows = gm.GeometryArray(
@@ -705,7 +854,7 @@ def test_envelope_and_mrr_empty_are_typed() -> None:
             None,
             gm.from_wkt('LINESTRING EMPTY', crs=4326),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     gathered = empty_rows[[2, 1, 0]].minimum_rotated_rectangle()
     assert gathered[0].to_wkt() == 'POLYGON EMPTY'
@@ -714,20 +863,25 @@ def test_envelope_and_mrr_empty_are_typed() -> None:
 
 
 def test_geographic_point_envelope_canonicalizes_packed_and_mixed_rows() -> None:
-    point = gm.Point(450.0, 3.0, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    point = gm.Point(450.0, 3.0, space=chart)
     assert point.envelope().to_wkt() == 'POINT (90 3)'
-    dense = gm.points([450.0, -270.0], [3.0, 3.0], crs=4326)
+    dense = gm.points([450.0, -270.0], [3.0, 3.0], space=chart)
     assert [shape.to_wkt() for shape in dense.envelope()] == [
         'POINT (90 3)',
         'POINT (90 3)',
     ]
-    packed = gm.GeometryArray([point, None, point], crs=4326)
+    packed = gm.GeometryArray([point, None, point], space=chart)
     for selected in (packed, packed[[2, 1, 0]], packed[:2]):
         result = selected.envelope()
         assert result[0].to_wkt() == 'POINT (90 3)'
         assert result[1] is None
     mixed = gm.GeometryArray(
-        [point, gm.LineString([(450.0, 3.0), (450.0, 4.0)])], crs=4326
+        [
+            point,
+            gm.LineString([(450.0, 3.0), (450.0, 4.0)], space=chart),
+        ],
+        space=chart,
     )
     assert [shape.to_wkt() for shape in mixed.envelope()] == [
         'POINT (90 3)',
@@ -736,7 +890,10 @@ def test_geographic_point_envelope_canonicalizes_packed_and_mixed_rows() -> None
 
 
 def test_geographic_envelope_preserves_its_authentic_longitude_endpoints() -> None:
-    source = gm.LineString([(0.1, 1.0), (0.2, 2.0)], crs=4326)
+    source = gm.LineString(
+        [(0.1, 1.0), (0.2, 2.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     expected = [
         [0.1, 1.0],
         [0.2, 1.0],
@@ -751,7 +908,10 @@ def test_geographic_envelope_preserves_its_authentic_longitude_endpoints() -> No
 
 
 def test_wrapped_geographic_envelope_uses_the_canonical_seam_vertex() -> None:
-    source = gm.LineString([(170.0, -10.0), (-170.0, 10.0)], crs=4326)
+    source = gm.LineString(
+        [(170.0, -10.0), (-170.0, 10.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     np.testing.assert_array_equal(
         np.asarray(source.envelope().coords, dtype=np.float64),
         [
@@ -767,7 +927,10 @@ def test_wrapped_geographic_envelope_uses_the_canonical_seam_vertex() -> None:
 
 
 def test_full_longitude_envelope_uses_canonical_quarter_turn_vertices() -> None:
-    source = gm.LineString([(0.0, -10.0), (360.0, 10.0)], crs=4326)
+    source = gm.LineString(
+        [(0.0, -10.0), (90.0, -5.0), (180.0, 0.0), (270.0, 5.0), (360.0, 10.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     expected = [
         [-180.0, -10.0],
         [-90.0, -10.0],
@@ -807,7 +970,16 @@ def test_simplify_collapse_drops_degenerate_rings_not_invalid() -> None:
 
 
 def test_subdivide_bounds_complexity_and_covers_input() -> None:
-    ring = gm.Point(0, 0, crs=4326).buffer(10, quadrant_segments=64)
+    ring = gm.Polygon(
+        [
+            (
+                1e-4 * math.cos(index * math.tau / 256),
+                1e-4 * math.sin(index * math.tau / 256),
+            )
+            for index in range(256)
+        ],
+        space=gm.Space(crs=4326),
+    )
     parts = ring.subdivide(max_vertices=64)
     assert len(parts) > 1
     assert all(len(cast('gm.Polygon', part).exterior.coords) <= 64 for part in parts)
@@ -815,14 +987,16 @@ def test_subdivide_bounds_complexity_and_covers_input() -> None:
     union = gm.union_all(parts)
     assert abs(union.area - ring.area) <= 1e-06 * ring.area
     assert len(gm.box(0, 0, 1, 1).subdivide()) == 1
-    array = gm.GeometryArray([ring, gm.box(0, 0, 1, 1, crs=4326)])
+    array = gm.GeometryArray([ring, gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))])
     # Array subdivide is per-row Groups: one group of parts per input geometry.
     groups = array.subdivide(max_vertices=64)
     assert isinstance(groups, gm.ListArray) and len(groups) == 2
     assert len(groups[0]) == len(parts)
     assert len(groups[1]) == 1
     assert len(ring.subdivide(max_vertices=64)) == len(parts)
-    dense = gm.Point(0, 0).buffer(10, quadrant_segments=128)
+    dense = gm.Point(0, 0).buffer(
+        10, tolerance=10 * (1.0 - math.cos(math.pi / (4.0 * 128)))
+    )
     tight = dense.subdivide(max_vertices=16)
     assert max(len(part.coords) for part in tight) <= 16
     assert abs(sum(part.area for part in tight) - dense.area) <= 1e-06 * dense.area
@@ -837,7 +1011,9 @@ def test_subdivide_bounds_complexity_and_covers_input() -> None:
 
 
 def test_subdivide_parts_preserves_coordinate_epoch() -> None:
-    polygon = gm.box(0, 0, 10, 10, crs=3857).with_epoch(2020.0)
+    polygon = gm.box(0, 0, 10, 10, space=gm.Space(crs=3857)).with_space(
+        gm.box(0, 0, 10, 10, space=gm.Space(crs=3857)).space.__replace__(epoch=2020.0)
+    )
     parts = polygon.subdivide(max_vertices=8)
     assert parts.epoch == 2020.0
     assert all(part.epoch == 2020.0 for part in parts)
@@ -875,10 +1051,17 @@ def test_subdivide_disconnected_parent_can_have_an_empty_seam() -> None:
         '((10 0,11 0,12 0,12 1,12 2,11 2,10 2,10 1,10 0)))'
     )
     children = parent.subdivide(max_vertices=8)
-    assert len(children) == 2
-    left, right = children
-    assert gm.intersection(left, right).is_empty
-    assert gm.relate(left, right).startswith('F')
+    left_box, right_box = gm.box(0, 0, 2, 2), gm.box(10, 0, 12, 2)
+    left = [child for child in children if gm.covers(left_box, child)]
+    right = [child for child in children if gm.covers(right_box, child)]
+    assert left and right and len(left) + len(right) == len(children)
+    assert all(len(child.coords) <= 8 for child in children)
+    left_union, right_union = gm.union_all(left), gm.union_all(right)
+    assert gm.intersection(left_union, right_union).is_empty
+    assert gm.relate(left_union, right_union).startswith('F')
+    assert gm.equals(left_union, left_box)
+    assert gm.equals(right_union, right_box)
+    assert sum(child.area for child in children) == pytest.approx(parent.area)
     union = gm.union_all(children)
     assert union.is_valid
     assert isinstance(union, gm.MultiPolygon)
@@ -901,7 +1084,9 @@ def test_dissolve_unions_per_group_in_first_occurrence_order() -> None:
     assert geometries[0].geometry_type == 'Polygon'
     assert abs(geometries[0].area - 2.5) < 1e-09
     assert gm.equals(geometries[1], gm.box(5, 5, 6, 6))
-    tagged = gm.GeometryArray([gm.box(0, 0, 1, 1, crs=4326)], crs=4326)
+    tagged = gm.GeometryArray(
+        [gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))], space=gm.Space(crs=4326)
+    )
     assert tagged.dissolve(by=[0])[0].crs == gm.CRS('EPSG:4326')
     _, keyed_groups = array.dissolve(by=[(2, 1), 0, (2, 1), 0])
     assert keyed_groups == [(2, 1), 0]
@@ -962,10 +1147,9 @@ def test_dissolve_nullable_rows_skip_keys_without_hashing_them() -> None:
     geometries, groups = array.dissolve(by=[first_key, BrokenHash(), first_key, 'last'])
     assert groups[0] is first_key
     assert groups[1] == 'last'
-    assert geometries.to_wkt() == [
-        'POLYGON ((0 0, 2 0, 2 1, 0 1, 0 0))',
-        'POLYGON ((4 0, 5 0, 5 1, 4 1, 4 0))',
-    ]
+    assert len(geometries) == len(groups) == 2
+    assert gm.equals(geometries[0], gm.box(0, 0, 2, 1))
+    assert gm.equals(geometries[1], gm.box(4, 0, 5, 1))
 
 
 def test_dissolve_all_missing_rows_produces_no_groups() -> None:
@@ -979,10 +1163,10 @@ def test_swap_xy_exchanges_axes_and_keeps_zm() -> None:
     assert gm.Point(52.0, 21.0).swap_xy().to_wkt() == 'POINT (21 52)'
     swapped = gm.LineString([(1, 2), (3, 4)], z=[9, 8], m=[1, 2]).swap_xy()
     assert swapped.to_wkt() == 'LINESTRING ZM (2 1 9 1, 4 3 8 2)'
-    array = gm.points([1.0, 2.0], [3.0, 4.0], crs=3857).swap_xy()
+    array = gm.points([1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=3857)).swap_xy()
     assert array.crs == gm.CRS('EPSG:3857')
     assert (array[0].x, array[0].y) == (3.0, 1.0)
-    assert gm.equals(array.swap_xy()[1], gm.Point(2.0, 4.0, crs=3857))
+    assert gm.equals(array.swap_xy()[1], gm.Point(2.0, 4.0, space=gm.Space(crs=3857)))
     assert gm.box(0, 1, 2, 3).swap_xy().bounds == (1.0, 0.0, 3.0, 2.0)
     assert gm.from_wkt('POINT EMPTY').swap_xy().is_empty
 
@@ -1014,9 +1198,11 @@ def test_snap_to_grid_snaps_dedups_and_collapses() -> None:
     assert snapped_box.is_valid
     assert snapped_box.area == 2.0
     assert gm.equals(gm.Point(0.2, 0.1).snap_to_grid(1), gm.Point(0, 0))
-    array = gm.GeometryArray([gm.Point(0.2, 0.1, crs=4326)]).snap_to_grid(1)
+    array = gm.GeometryArray([
+        gm.Point(0.2, 0.1, space=gm.Space(crs=4326))
+    ]).snap_to_grid(1)
     assert array.crs == gm.CRS('EPSG:4326')
-    assert gm.equals(array[0], gm.Point(0, 0, crs=4326))
+    assert gm.equals(array[0], gm.Point(0, 0, space=gm.Space(crs=4326)))
     with pytest.raises(gm.GeometryError, match='positive finite'):
         gm.Point(0, 0).snap_to_grid(0)
     with pytest.raises(gm.GeometryError, match='positive finite'):
@@ -1029,10 +1215,8 @@ def test_snap_to_grid_snaps_dedups_and_collapses() -> None:
         gm.Point(0, 0).snap_to_grid(1, origin=(float('nan'), 0.0))
     with pytest.raises(TypeError, match='origin must be a finite'):
         gm.Point(0, 0).snap_to_grid(1, origin=cast('Any', 7))
-    with pytest.raises(gm.GeometryError, match='too fine'):
-        gm.Point(1e308, 0).snap_to_grid(1e-308)
-    with pytest.raises(gm.GeometryError, match='too fine'):
-        gm.Point(1e308, 0).snap_to_grid(1, origin=(-1e308, 0))
+    assert gm.Point(1e308, 0).snap_to_grid(1e-308).x == 1e308
+    assert gm.Point(1e308, 0).snap_to_grid(1, origin=(-1e308, 0)).x == 1e308
 
 
 def test_snap_to_grid_grid_size_keyword_is_shared_by_scalar_and_array() -> None:
@@ -1051,8 +1235,227 @@ def test_snap_to_grid_grid_size_keyword_is_shared_by_scalar_and_array() -> None:
         points.snap_to_grid(size=1)
 
 
+@pytest.mark.parametrize('repair', [False, True])
+def test_snap_to_grid_shifted_ties_preserve_nullable_point_fields(
+    repair: bool,
+) -> None:
+    point = gm.Point(1.25, -2.5, z=7.0, m=9.0)
+    packed = gm.GeometryArray([point])
+    points = gm.GeometryArray([None, point])
+
+    snapped = point.snap_to_grid(iter((1.0, 2.0)), origin=(0.75, -1.5), repair=repair)
+    packed_result = packed.snap_to_grid((1.0, 2.0), origin=(0.75, -1.5), repair=repair)
+    results = points.snap_to_grid(iter((1.0, 2.0)), origin=(0.75, -1.5), repair=repair)
+
+    assert snapped.coords.to_nested() == [1.75, -3.5, 7.0, 9.0]
+    assert packed_result[0].coords.to_nested() == snapped.coords.to_nested()
+    assert results[0] is None
+    assert results[1].coords.to_nested() == snapped.coords.to_nested()
+
+
+@pytest.mark.parametrize('argument', ['grid_size', 'origin'])
+def test_snap_to_grid_preserves_an_iterable_provider_error(argument: str) -> None:
+    failure = TypeError('grid pair producer failed after the first ordinate')
+
+    def pair():
+        yield 1.0
+        raise failure
+
+    point = gm.Point(0, 0)
+    for value in (point, gm.GeometryArray([None, point])):
+        kwargs: dict[str, Any] = {'grid_size': 1.0, argument: pair()}
+        with pytest.raises(TypeError) as captured:
+            value.snap_to_grid(**kwargs)
+        assert captured.value is failure
+
+
+@pytest.mark.parametrize('repair', [False, True])
+def test_snap_to_grid_recovers_a_finite_site_after_affine_overflow(
+    repair: bool,
+) -> None:
+    x = float.fromhex('0x1.fffffffffffffp+1023')
+    spacing = float.fromhex('0x1.ffffffffffffcp+1022')
+    origin = float.fromhex('-0x1.ffffffffffff6p+1022')
+    # Both x - origin and the unscaled 3 * spacing overflow, but the exact
+    # lattice site origin + 3 * spacing is x itself.
+    point = gm.Point(x, 0)
+    assert point.snap_to_grid((spacing, 1), origin=(origin, 0), repair=repair).x == x
+    points = gm.GeometryArray([None, point]).snap_to_grid(
+        (spacing, 1), origin=(origin, 0), repair=repair
+    )
+    assert points[0] is None
+    assert points[1].x == x
+
+
+@pytest.mark.parametrize('repair', [False, True])
+def test_snap_to_grid_reports_the_same_grid_error_for_packed_points(
+    repair: bool,
+) -> None:
+    maximum = float.fromhex('0x1.fffffffffffffp+1023')
+    point = gm.Point(maximum, 0)
+    for geometry in (point, gm.GeometryArray([None, point])):
+        with pytest.raises(gm.GeometryError, match='nearest grid slot') as error:
+            geometry.snap_to_grid(
+                (maximum, 1), origin=(maximum * 0.5, 0), repair=repair
+            )
+        assert error.type is gm.GeometryError
+
+
+def test_snap_to_grid_cleans_packed_lines_and_preserves_missing_rows() -> None:
+    collapsed = gm.LineString([(0.1, 0.1), (0.2, 0.2)])
+    surviving = gm.LineString([(0.1, 0.1), (0.2, 0.2), (1.2, 1.2)])
+    lines = gm.GeometryArray([collapsed, None, surviving]).snap_to_grid(1)
+    assert lines[0].is_empty
+    assert lines[1] is None
+    assert lines[2].coords.to_nested() == [(0.0, 0.0), (1.0, 1.0)]
+
+
+def test_snap_to_grid_drops_a_collapsed_packed_polygon() -> None:
+    polygons = gm.GeometryArray([gm.box(0.1, 0.1, 0.4, 0.4), gm.box(2, 2, 3, 3)])
+    snapped = polygons.snap_to_grid(1)
+    assert snapped[0].is_empty
+    assert snapped[1].bounds == (2.0, 2.0, 3.0, 3.0)
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+@pytest.mark.parametrize('collinear', [False, True])
+@pytest.mark.parametrize('reversed_storage', [False, True])
+def test_repaired_grid_collapse_preserves_complementary_backgrounds(
+    model: Any, collinear: bool, reversed_storage: bool
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    ring = (
+        [(0, 0), (2, 0), (1, 0.1)]
+        if collinear
+        else [(0.1, 0.1), (0.2, 0.1), (0.2, 0.2)]
+    )
+    island = gm.Polygon(ring, space=space)
+    complement = gm.Polygon(ring[::-1], space=space)
+    surface = island.area + complement.area
+    assert island.is_valid and complement.is_valid
+    assert 0 < island.area < complement.area
+    if reversed_storage:
+        island, complement = island.reverse(), complement.reverse()
+    vanished = island.snap_to_grid(1, repair=True)
+    full = complement.snap_to_grid(1, repair=True)
+    assert isinstance(vanished, gm.Polygon) and vanished.is_empty
+    assert isinstance(full, gm.Polygon) and full.is_valid and not full.is_empty
+    assert full.space == space and full.area == pytest.approx(surface)
+    assert full.coords.to_nested() == []
+    assert full.snap_to_grid(1, repair=True).area == full.area
+    if collinear:
+        raw = island.snap_to_grid(1)
+        assert not raw.is_empty and not raw.is_valid
+
+
+def test_repaired_grid_uses_the_automatic_exterior_for_a_spherical_tie() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    ring = [(45, 0), (45, 60), (225, 60), (225, 0), (225, -60), (45, -60), (45, 0)]
+    occupied = gm.Polygon(ring, space=space)
+    background = gm.Polygon(ring[::-1], space=space)
+    assert gm.equals(occupied, gm.LineString(ring, space=space).build_area())
+    assert occupied.snap_to_grid((720, 180), repair=True).is_empty
+    full = background.reverse().snap_to_grid((720, 180), repair=True)
+    assert full.is_valid and full.area == pytest.approx(occupied.area + background.area)
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_repaired_grid_drops_polygon_remnants_but_keeps_original_line_fields(
+    model: Any,
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    collapsed = gm.Polygon([(0, 0), (1, 0), (2, 0)], space=space)
+    line = gm.LineString([(0, 2), (2, 2)], z=[7, 11], m=[4, 8], space=space)
+    geometry = gm.GeometryCollection([collapsed, line], space=space)
+    array = gm.GeometryArray([None, geometry]).snap_to_grid(1, repair=True)
+    assert array[0] is None
+    assert array[1].is_valid and array[1].space == space
+    assert isinstance(array[1], gm.GeometryCollection)
+    parts = list(array[1])
+    assert len(parts) == 1
+    assert parts[0].coords.to_nested() == [(0.0, 2.0, 7.0, 4.0), (2.0, 2.0, 11.0, 8.0)]
+    if model == 'spherical':
+        assert isinstance(collapsed.repair(), gm.LineString)
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_repaired_grid_keeps_surviving_exclusion_after_large_shell_collapses(
+    model: Any,
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    shell = [(0.1, 0.1), (0.1, 0.2), (0.2, 0.2)]
+    hole = [(2, 2), (2, 3), (3, 3), (3, 2)]
+    polygon = gm.Polygon(shell, [hole], space=space)
+    assert polygon.is_valid
+    result = polygon.snap_to_grid(1, repair=True)
+    assert gm.equals(result, gm.Polygon(hole, space=space))
+    assert result.is_valid
+
+
+def test_repaired_grid_does_not_infer_background_from_a_reconstructed_ring() -> None:
+    ring = [(0, 0), (1, 0), (0, 1), (1, -2), (0, 0)]
+    space = gm.Space(crs=4326, model='spherical')
+    bowtie = gm.Polygon(ring, space=space)
+    rounded = bowtie.snap_to_grid(1)
+    assert not rounded.is_valid
+    repaired = rounded.repair()
+    assert repaired.is_valid and isinstance(repaired, gm.MultiPolygon)
+    # One valid lobe is bounded by an off-grid crossing near (0, 0).
+    # Re-quantization erases that new ring, which has no original side binding.
+    assert any(part.snap_to_grid(1).is_empty for part in repaired)
+    with pytest.raises(
+        gm.InvalidGeometryError, match='could not establish a valid grid-aligned result'
+    ):
+        bowtie.snap_to_grid(1, repair=True)
+
+    # A planar repair does not need a geographic background to drop the lobe.
+    planar = gm.Polygon(ring).snap_to_grid(1, repair=True)
+    assert planar.is_valid and planar.area == pytest.approx(0.5)
+
+
+def test_repaired_grid_publishes_chart_regions_with_selected_sides() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    bowtie = gm.Polygon([(0, 0), (2, 2), (0, 2), (2, 0)], space=space)
+    assert not bowtie.snap_to_grid(1).is_valid
+    result = bowtie.snap_to_grid(1, repair=True)
+    south = gm.Polygon([(0, 0), (2, 0), (1, 1)], space=space)
+    north = gm.Polygon([(0, 2), (1, 1), (2, 2)], space=space)
+    assert result.space == space and result.is_valid
+    assert result.area == pytest.approx(south.area + north.area)
+    assert gm.covers(result, gm.Point(1, 0.25, space=space))
+    assert not gm.covers(result, gm.Point(0.1, 1, space=space))
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_repaired_grid_keeps_a_valid_shell_and_uncollapsed_hole(model: Any) -> None:
+    space = gm.Space(crs=4326, model=model)
+    shell = [(0, 0), (8, 0), (8, 8), (0, 8)]
+    kept = [(2, 2), (2, 4), (4, 4), (4, 2)]
+    collapsed = [(6.1, 6.1), (6.1, 6.2), (6.2, 6.2)]
+    expected = gm.Polygon(shell, [kept], space=space)
+    ordinary = expected.snap_to_grid(1, repair=True)
+    assert (
+        ordinary.is_valid and ordinary.coords.to_nested() == expected.coords.to_nested()
+    )
+    polygon = gm.Polygon(shell, [kept, collapsed], space=space)
+    assert polygon.is_valid
+    result = polygon.snap_to_grid(1, repair=True)
+    assert result.is_valid and result.coords.to_nested() == expected.coords.to_nested()
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_repaired_grid_does_not_hide_out_of_domain_latitude_in_a_collapse(
+    model: Any,
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    line = gm.LineString([(0, 80), (0.2, 81)], space=space)
+    assert line.snap_to_grid((1, 100)).is_empty
+    with pytest.raises(gm.GeometryError, match='latitude'):
+        line.snap_to_grid((1, 100), repair=True)
+
+
 def test_sample_points_is_deterministic_and_area_weighted() -> None:
-    box = gm.box(0, 0, 1, 1, crs=3857)
+    box = gm.box(0, 0, 1, 1, space=gm.Space(crs=3857))
     first = box.sample_points(100, seed=7)
     again = box.sample_points(100, seed=7)
     assert first.crs == gm.CRS('EPSG:3857')
@@ -1122,7 +1525,8 @@ def test_sample_points_is_deterministic_and_area_weighted() -> None:
 def test_sample_points_geographic_lines_use_retained_support_and_keep_row_seeds() -> (
     None
 ):
-    line = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    line = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], space=chart)
     samples = line.sample_points(8, seed=1)
     coordinates = [(point.x, point.y) for point in samples]
 
@@ -1131,14 +1535,14 @@ def test_sample_points_geographic_lines_use_retained_support_and_keep_row_seeds(
     assert coordinates[0] == pytest.approx((-171.12871538270292, 0.0), abs=1.0e-12)
     assert (
         len(
-            gm.LineString([(0.0, 100.0), (1.0, 101.0)], crs=4326).sample_points(
+            gm.LineString([(0.0, 100.0), (1.0, 101.0)], space=chart).sample_points(
                 0, seed=1
             )
         )
         == 0
     )
 
-    rows = gm.GeometryArray([line, line], crs=4326)
+    rows = gm.GeometryArray([line, line], space=chart)
     groups = rows.sample_points(5, seed=7)
     assert [(point.x, point.y) for point in groups[0]] == [
         (point.x, point.y) for point in line.sample_points(5, seed=7)
@@ -1156,7 +1560,7 @@ def test_sample_points_geographic_lines_use_retained_support_and_keep_row_seeds(
     assert [(point.x, point.y) for point in gathered_groups[0]] != [
         (point.x, point.y) for point in gathered_groups[2]
     ]
-    nullable = gm.GeometryArray([line, None, line], crs=4326)
+    nullable = gm.GeometryArray([line, None, line], space=chart)
     nullable_groups = nullable.sample_points([2, 1, 3], seed=[11, 99, 12])
     assert [None if group is None else len(group) for group in nullable_groups] == [
         2,
@@ -1170,7 +1574,11 @@ def test_sample_points_geographic_lines_use_retained_support_and_keep_row_seeds(
 
 
 def test_sample_points_geographic_segment_weights_use_retained_lengths() -> None:
-    mixed = gm.from_wkt('MULTILINESTRING ((170 0, -170 0), (0 0, 100 0))', crs=4326)
+    mixed = gm.from_wkt(
+        'MULTILINESTRING ((170 0, -170 0), (0 0, 100 0))',
+        crs=4326,
+        model='chart',
+    )
 
     point = mixed.sample_points(1, seed=0)[0]
 
@@ -1181,25 +1589,44 @@ def test_sample_points_geographic_segment_weights_use_retained_lengths() -> None
     assert (point.x, point.y) == pytest.approx((70.12121095215252, 0.0), abs=1.0e-12)
 
 
-def test_sample_points_geographic_circle_and_period_alias_support() -> None:
-    circle = gm.LineString([(0.0, 0.0), (360.0, 0.0)], crs=4326)
+def test_sample_points_geographic_period_aliases_have_zero_extent() -> None:
+    circle = gm.LineString(
+        [(0.0, 0.0), (360.0, 0.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     circle_points = circle.sample_points(16, seed=3)
     assert len(circle_points) == 16
-    assert all(0.0 <= point.x <= 360.0 and point.y == 0.0 for point in circle_points)
+    assert all(point.x in {0.0, 360.0} and point.y == 0.0 for point in circle_points)
 
     for coordinates, aliases in (
         ([(-180.0, 0.0), (180.0, 0.0)], {-180.0, 180.0}),
         ([(0.0, 0.0), (720.0, 0.0)], {0.0, 720.0}),
     ):
-        line = gm.LineString(coordinates, crs=4326)
+        line = gm.LineString(coordinates, space=gm.Space(crs=4326, model='chart'))
         points = line.sample_points(16, seed=3)
         assert all(point.x in aliases and point.y == 0.0 for point in points)
 
 
+def test_spherical_box_tolerance_accepts_only_meter_units() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    for construct in (gm.box, gm.boxes):
+        with pytest.raises(ValueError, match="unit must be 'meters' or None"):
+            construct(0, 0, 2, 1, space=space, tolerance=1000.0, unit='planar')
+
+    explicit = gm.box(0, 0, 2, 1, space=space, tolerance=1000.0, unit='meters')
+    implicit = gm.box(0, 0, 2, 1, space=space, tolerance=1000.0)
+    assert gm.equals(explicit, implicit)
+
+
 def test_sample_points_geographic_area_keeps_overlap_multiplicity() -> None:
-    crossing = gm.Polygon([(170, 0), (-170, 0), (-170, 10), (170, 10)], crs=4326)
-    ordinary = gm.box(0, 0, 20, 10, crs=4326)
-    overlapping_members = gm.MultiPolygon([crossing, crossing, ordinary], crs=4326)
+    crossing = gm.Polygon(
+        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
+    ordinary = gm.box(0, 0, 20, 10, space=gm.Space(crs=4326, model='chart'))
+    overlapping_members = gm.MultiPolygon(
+        [crossing, crossing, ordinary], space=gm.Space(crs=4326, model='chart')
+    )
 
     point = overlapping_members.sample_points(1, seed=0)[0]
 
@@ -1214,13 +1641,28 @@ def test_sample_points_geographic_area_keeps_overlap_multiplicity() -> None:
 def test_sample_points_geographic_areas_use_split_seam_and_pole_support() -> None:
     shell = [(160, -20), (-160, -20), (-160, 20), (160, 20)]
     hole = [(170, -5), (180, -5), (-170, -5), (-170, 5), (180, 5), (170, 5)]
-    donut = gm.Polygon(shell, holes=[hole], crs=4326)
-    hole_geometry = gm.Polygon(hole, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    donut = gm.Polygon(shell, holes=[list(reversed(hole))], space=chart)
+    hole_geometry = gm.Polygon(hole, space=chart)
     donut_points = donut.sample_points(64, seed=9)
     assert all(gm.within(point, donut) for point in donut_points)
     assert not any(gm.within(point, hole_geometry) for point in donut_points)
 
-    band = gm.Polygon([(0, -30), (360, -30), (360, 30), (0, 30)], crs=4326)
+    band = gm.Polygon(
+        [
+            (-180, -30),
+            (-90, -30),
+            (0, -30),
+            (90, -30),
+            (180, -30),
+            (180, 30),
+            (90, 30),
+            (0, 30),
+            (-90, 30),
+            (-180, 30),
+        ],
+        space=chart,
+    )
     band_points = band.sample_points(32, seed=12)
     assert all(
         -180.0 <= point.x <= 180.0 and -30.0 <= point.y <= 30.0 for point in band_points
@@ -1230,22 +1672,34 @@ def test_sample_points_geographic_areas_use_split_seam_and_pole_support() -> Non
     def latitude_ring(latitude: int) -> list[tuple[int, int]]:
         return [(longitude, latitude) for longitude in (0, 60, 120, 180, 240, 300)]
 
-    annulus = gm.Polygon(latitude_ring(70), holes=[latitude_ring(80)], crs=4326)
+    annulus = gm.Polygon(
+        latitude_ring(70),
+        holes=[list(reversed(latitude_ring(80)))],
+        space=chart,
+    )
     annulus_points = annulus.sample_points(32, seed=13)
     assert all(gm.within(point, annulus) for point in annulus_points)
 
 
 def test_sample_points_raw_compatible_geographic_support_keeps_base_bits() -> None:
     geographic = (
-        gm.LineString([(190.0, 10.0), (200.0, 20.0)], crs=4326),
-        gm.Polygon([(190, 10), (200, 10), (200, 20), (190, 20)], crs=4326),
+        gm.LineString(
+            [(190.0, 10.0), (200.0, 20.0)],
+            space=gm.Space(crs=4326, model='planar'),
+        ),
+        gm.Polygon(
+            [(190, 10), (200, 10), (200, 20), (190, 20)],
+            space=gm.Space(crs=4326, model='planar'),
+        ),
     )
     planar = (
         gm.LineString([(190.0, 10.0), (200.0, 20.0)]),
         gm.Polygon([(190, 10), (200, 10), (200, 20), (190, 20)]),
     )
     for geographic_shape, planar_shape in zip(geographic, planar, strict=True):
-        geographic_samples = geographic_shape.sample_points(7, seed=19, unit='planar')
+        geographic_samples = geographic_shape.sample_points(
+            7, seed=19, metric='cartesian'
+        )
         planar_samples = planar_shape.sample_points(7, seed=19)
         assert [(point.x.hex(), point.y.hex()) for point in geographic_samples] == [
             (point.x.hex(), point.y.hex()) for point in planar_samples
@@ -1267,7 +1721,7 @@ def test_sample_points_error_gates() -> None:
     assert [len(group) for group in rows.sample_points(3, seed=1)] == [3, 0]
 
 
-def test_vertex_inventing_ops_have_fixed_2d_results() -> None:
+def test_generated_points_and_linework_keep_their_ordinate_contracts() -> None:
     box_z = gm.from_wkt('POLYGON Z ((0 0 9, 1 0 9, 1 1 9, 0 1 9, 0 0 9))')
     assert all(
         point.coordinate_axes == 'XY' for point in box_z.sample_points(3, seed=1)
@@ -1289,8 +1743,12 @@ def test_vertex_inventing_ops_have_fixed_2d_results() -> None:
     assert polygons[0].coordinate_axes == 'XYZ'
     assert dangles[0] and all(d.coordinate_axes == 'XYZ' for d in dangles[0])
     bowtie_z = gm.from_wkt('POLYGON Z ((0 0 1, 2 2 5, 2 0 3, 0 2 7, 0 0 1))')
-    assert bowtie_z.make_valid().coordinate_axes == 'XY'
-    assert bowtie_z.make_valid().force_2d().coordinate_axes == 'XY'
+    repaired = bowtie_z.make_valid()
+    assert repaired.is_valid
+    assert repaired.coordinate_axes == 'XYZ'
+    crossing = [coord for coord in repaired.coords if coord[:2] == (1.0, 1.0)]
+    assert crossing and all(coord[2] == 4.0 for coord in crossing)
+    assert repaired.force_2d().coordinate_axes == 'XY'
 
 
 def test_normalize_is_the_smallest_presentation() -> None:
@@ -1362,9 +1820,10 @@ def test_simplify_delta_guard_catches_hole_escape() -> None:
 
 
 def test_build_area_and_node_surfaces_agree() -> None:
+    space = gm.Space(crs=3857)
     square_edges = gm.MultiLineString(
         [[(0, 0), (1, 0)], [(1, 0), (1, 1)], [(1, 1), (0, 1)], [(0, 1), (0, 0)]],
-        crs=3857,
+        space=space,
     )
     built = square_edges.build_area()
     top_level = square_edges.build_area()
@@ -1376,10 +1835,10 @@ def test_build_area_and_node_surfaces_agree() -> None:
     assert array_built.to_wkt() == built.to_wkt()
     hole_edges = gm.GeometryCollection(
         [
-            gm.LineString([(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)]),
-            gm.LineString([(1, 1), (1, 3), (3, 3), (3, 1), (1, 1)]),
+            gm.LineString([(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)], space=space),
+            gm.LineString([(1, 1), (1, 3), (3, 3), (3, 1), (1, 1)], space=space),
         ],
-        crs=3857,
+        space=space,
     )
     with_hole = cast('gm.Polygon', hole_edges.build_area())
     assert with_hole.geometry_type == 'Polygon'
@@ -1388,7 +1847,9 @@ def test_build_area_and_node_surfaces_agree() -> None:
     open_line = gm.LineString([(0, 0), (1, 0)])
     assert open_line.build_area().is_empty
     assert open_line.build_area().geometry_type == 'Polygon'
-    crossing = gm.MultiLineString([[(0, 0), (2, 0)], [(1, -1), (1, 1)]], crs=3857)
+    crossing = gm.MultiLineString(
+        [[(0, 0), (2, 0)], [(1, -1), (1, 1)]], space=gm.Space(crs=3857)
+    )
     noded = crossing.node()
     top_noded = crossing.node()
     array_noded = gm.GeometryArray([crossing]).node()[0]
@@ -1517,22 +1978,16 @@ def test_build_area_keeps_homogeneous_and_empty_output_shapes() -> None:
     assert array_empty.is_empty
 
 
-def test_w4b_smooth_catmull_and_chaikin_bit_stable_and_budget() -> None:
-    """W4B-topology: Catmull-Rom knot prep + SoA emission stay bit-stable;
-    budget still rejects pathological iterations before allocation.
-    """
+def test_smooth_catmull_and_chaikin_are_deterministic() -> None:
     line = gm.LineString([(float(i), (i % 7) * 0.1) for i in range(32)])
     for method in ('chaikin', 'catmull_rom'):
-        for iterations in (1, 2, 3):
-            a = line.smooth(iterations=iterations, method=method)
-            b = line.smooth(iterations=iterations, method=method)
-            assert a.to_wkt() == b.to_wkt(), (method, iterations)
-            assert a.num_coordinates > line.num_coordinates
+        for tolerance in (0.1, 0.01, 0.001):
+            a = line.smooth(tolerance=tolerance, method=method)
+            b = line.smooth(tolerance=tolerance, method=method)
+            assert a.to_wkt() == b.to_wkt(), (method, tolerance)
+            assert not a.is_empty
     # Closed polygon ring path.
     poly = gm.box(0, 0, 10, 10)
-    smoothed = poly.smooth(iterations=2, method='chaikin')
+    smoothed = poly.smooth(method='chaikin')
     assert smoothed.geometry_type == 'Polygon'
     assert smoothed.is_valid
-    # Budget gate still rejects blow-ups.
-    with pytest.raises(gm.ResourceLimitError, match='iterations'):
-        line.smooth(iterations=40, method='catmull_rom')

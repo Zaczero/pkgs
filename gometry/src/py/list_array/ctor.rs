@@ -7,7 +7,9 @@ use pyo3::Python;
 use crate::CsrBuilder;
 use crate::error::{ResourceError, Result};
 use crate::geometry::publication::FinishedGeometry;
+use crate::geometry::space::Space;
 use crate::geometry::storage::ValidityMask;
+use crate::geometry::types::SurfaceSide;
 use crate::geometry::{GeometryErrorKind, TopologyDomain};
 use crate::py::list_array::{
     Arc, GridKind, ListArray, ListArrayValues, PyCellArray, PyGeometryArray, PyResult, Shape,
@@ -60,20 +62,6 @@ impl ListArray {
         Self::from_int64_values_csr(Self::cast_usize_vec(ids)?, offsets)
     }
 
-    /// Adopt a CSR batch produced directly by a crate-owned [`CsrBuilder`]
-    /// whose offsets are guaranteed monotonic, zero-origin, and matched to
-    /// `ids.len()`.
-    pub(crate) fn from_int64_csr_trusted(ids: Vec<usize>, offsets: Vec<i64>) -> Result<Self> {
-        debug_assert!(validate_csr_offsets(&offsets, ids.len()).is_ok());
-        let row_count = offsets.len().wrapping_sub(1);
-        Ok(Self {
-            values: ListArrayValues::Int64(SharedSlice::from_vec(Self::cast_usize_vec(ids)?)),
-            offsets: SharedSlice::from_vec(offsets),
-            rows: 0..row_count,
-            missing: None,
-        })
-    }
-
     // Row ids are bounded by `isize::MAX` (the Vec length bound), so they
     // always fit in i64; the in-place cast reuses that allocation on 64-bit
     // targets. The fallback arm only fires on an allocation-layout mismatch.
@@ -103,7 +91,7 @@ impl ListArray {
     /// Adopt a packed line column whose rows are already grouped by input
     /// provenance: `group_offsets` counts LineString rows in `coords`/`line_offsets`.
     pub(crate) fn from_packed_line_groups(
-        frame: crate::Frame,
+        frame: Space,
         coords: crate::geometry::CoordSeq,
         line_offsets: crate::geometry::CsrOffsetColumn,
         group_offsets: Vec<i64>,
@@ -115,7 +103,7 @@ impl ListArray {
 
     /// Adopt a checked geometry CSR builder after its detached row walk.
     pub(crate) fn from_geometry_builder(
-        frame: crate::Frame,
+        frame: Space,
         builder: CsrBuilder<Shape>,
         missing: Option<ValidityMask>,
     ) -> Result<Self> {
@@ -126,7 +114,7 @@ impl ListArray {
 
     pub(crate) fn polygonize_full_parts(
         full: crate::geometry::PolygonizeFull,
-        frame: &crate::Frame,
+        frame: &Space,
         missing: Option<&ValidityMask>,
     ) -> Result<(PyGeometryArray, Self, Self, Self)> {
         fn diagnostic_csr(
@@ -173,16 +161,22 @@ impl ListArray {
     /// Adopt a point CSR builder and one ring-end stream, materializing the
     /// packed triangle geometry column only after all row output completes.
     pub(crate) fn from_point_builder(
-        frame: crate::Frame,
+        frame: Space,
         builder: CsrBuilder<crate::Point>,
         ring_ends: &[usize],
+        surface_sides: Vec<SurfaceSide>,
         missing: Option<ValidityMask>,
     ) -> Result<Self> {
         let (vertices, offsets) = builder.finish();
         let values = if vertices.is_empty() {
             PyGeometryArray::from_shapes(Vec::new(), frame)?
         } else {
-            PyGeometryArray::packed_triangles_with_ring_ends(&vertices, ring_ends, frame)?
+            PyGeometryArray::packed_triangles_with_ring_ends(
+                &vertices,
+                ring_ends,
+                surface_sides,
+                frame,
+            )?
         };
         Ok(Self::from_geometry_csr(values, offsets)?.with_row_missing(missing))
     }
@@ -245,8 +239,9 @@ mod self_intersection_csr_tests {
 
     use super::{ListArray, ListArrayValues, self_intersection_csr};
     use crate::array::PyGeometryArray;
-    use crate::crs::frame::{Frame, crs_arc_static};
+    use crate::crs::frame::crs_arc_static;
     use crate::geometry::Shape;
+    use crate::geometry::space::Space;
     use crate::geometry::storage::ValidityMask;
     use crate::io::parse_wkt;
 
@@ -259,7 +254,7 @@ mod self_intersection_csr_tests {
             invalid_rings: vec![Vec::new(), Vec::new(), Vec::new()],
         };
         let (polygons, cuts, dangles, invalid) =
-            ListArray::polygonize_full_parts(full, &Frame::None, None).unwrap();
+            ListArray::polygonize_full_parts(full, &Space::default(), None).unwrap();
         assert_eq!(polygons.len(), 0);
         assert_eq!(cuts.offsets.as_slice(), &[0, 0, 1, 1]);
         assert_eq!(dangles.offsets.as_slice(), &[0, 0, 0, 0]);
@@ -278,7 +273,7 @@ mod self_intersection_csr_tests {
     fn crossing_line_keeps_the_intersection_point() {
         let array = PyGeometryArray::from_shapes(
             vec![line("LINESTRING (0 0, 2 0, 1 1, 1 -1)")],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let (shapes, offsets) = self_intersection_csr(&array, domain(&array))
@@ -299,7 +294,7 @@ mod self_intersection_csr_tests {
                 line("LINESTRING (0 0, 1 0)"),
                 line("LINESTRING EMPTY"),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
         .with_missing_mask(ValidityMask::from_vec(3, vec![false, true, false]))
@@ -319,7 +314,7 @@ mod self_intersection_csr_tests {
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn groups_reuse_the_input_frame() {
         crate::test_support::initialize_python();
-        let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None).expect("frame");
+        let frame = Space::new_planar(Some(crs_arc_static("EPSG:4326")), None).expect("frame");
         let array =
             PyGeometryArray::from_shapes(vec![line("LINESTRING (0 0, 1 0)")], frame.clone())
                 .unwrap();

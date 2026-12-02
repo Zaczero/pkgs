@@ -31,10 +31,10 @@ fn linestring_view_is_zero_copy() {
 fn polygon_view_flattens_shell_then_holes() {
     let shell = Ring::closed(vec![pt(0.0, 0.0), pt(4.0, 0.0), pt(4.0, 4.0), pt(0.0, 4.0)]).unwrap();
     let hole = Ring::closed(vec![pt(1.0, 1.0), pt(2.0, 1.0), pt(2.0, 2.0), pt(1.0, 2.0)]).unwrap();
-    let view = CoordinateView::from_shape(Arc::new(ShapeData::new(Shape::Polygon(Polygon {
+    let view = CoordinateView::from_shape(Arc::new(ShapeData::new(Shape::Polygon(Polygon::new(
         shell,
-        holes: SharedSlice::from_vec(vec![hole]),
-    }))));
+        vec![hole],
+    )))));
     assert!(view.single_seq().is_none());
     let points = view.collect_points();
     assert_eq!(points.len(), view.len());
@@ -50,7 +50,32 @@ fn polygon_view_flattens_shell_then_holes() {
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn coordinate_free_full_has_no_records_and_does_not_end_collection_traversal() {
+    let full = Shape::Polygon(Polygon::full());
+    assert!(!full.is_empty());
+    let view = CoordinateView::from_shape(Arc::new(ShapeData::new(full.clone())));
+    assert_eq!(view.len(), 0);
+    assert!(view.single_seq().is_none());
+    assert!(view.point_at(0).is_none());
+    assert!(view.collect_points().is_empty());
+
+    let shape = Shape::geometry_collection(vec![
+        Shape::Point(pt(2.0, 3.0)),
+        full,
+        Shape::Point(pt(5.0, 7.0)),
+    ])
+    .unwrap();
+    let view = CoordinateView::from_shape(Arc::new(ShapeData::new(shape)));
+    assert_eq!(view.len(), 2);
+    assert_eq!(view.collect_points(), vec![pt(2.0, 3.0), pt(5.0, 7.0)]);
+    assert_eq!(view.point_at(1), Some(pt(5.0, 7.0)));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn packed_polygon_view_walks_csr_rows_and_rings_in_order() {
+    use crate::geometry::storage::areal::PolygonRegions;
+
     let coords = CoordSeq::try_from_points(&Vec::<Point>::from([
         pt(0.0, 0.0),
         pt(4.0, 0.0),
@@ -75,7 +100,8 @@ fn packed_polygon_view_walks_csr_rows_and_rings_in_order() {
         coords.clone(),
         ring_offsets.clone(),
         polygon_offsets.clone(),
-        Frame::default(),
+        PolygonRegions::Planar,
+        Space::default(),
     )
     .unwrap();
     let points = array.coordinate_view().collect_points();
@@ -93,7 +119,8 @@ fn packed_polygon_view_walks_csr_rows_and_rings_in_order() {
         coords,
         ring_offsets,
         polygon_offsets,
-        Frame::default(),
+        PolygonRegions::Planar,
+        Space::default(),
         RowSelection::gather_checked_native(vec![1, 0], 2).unwrap(),
     )
     .unwrap();
@@ -131,7 +158,7 @@ fn identity_packed_lines_row_index_fills_from_csr_offsets() {
     ])
     .unwrap();
     let offsets = CsrOffsetColumn::try_new(vec![0, 2, 5], 5).unwrap();
-    let array = PyGeometryArray::packed_lines(coords, offsets, Frame::default()).unwrap();
+    let array = PyGeometryArray::packed_lines(coords, offsets, Space::default()).unwrap();
     let view = array.coordinate_view();
     assert_eq!(view.row_index_i64(), vec![0, 0, 1, 1, 1]);
     assert_eq!(view.row_index(), vec![0, 0, 1, 1, 1]);
@@ -141,6 +168,8 @@ fn identity_packed_lines_row_index_fills_from_csr_offsets() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn identity_packed_polygons_row_index_spans_all_rings() {
+    use crate::geometry::storage::areal::PolygonRegions;
+
     let coords = CoordSeq::try_from_points(&Vec::<Point>::from([
         pt(0.0, 0.0),
         pt(4.0, 0.0),
@@ -161,9 +190,14 @@ fn identity_packed_polygons_row_index_spans_all_rings() {
     .unwrap();
     let ring_offsets = CsrOffsetColumn::<RingLevel>::try_new(vec![0, 5, 10, 15], 15).unwrap();
     let polygon_offsets = CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 2, 3], 3).unwrap();
-    let array =
-        PyGeometryArray::packed_polygons(coords, ring_offsets, polygon_offsets, Frame::default())
-            .unwrap();
+    let array = PyGeometryArray::packed_polygons(
+        coords,
+        ring_offsets,
+        polygon_offsets,
+        PolygonRegions::Planar,
+        Space::default(),
+    )
+    .unwrap();
     let view = array.coordinate_view();
     // Row 0: shell (5) + hole (5); row 1: shell (5).
     assert_eq!(view.row_index_i64(), vec![
@@ -187,7 +221,7 @@ fn gathered_packed_lines_row_index_uses_logical_rows() {
     let gathered = PyGeometryArray::packed_lines_mapped(
         coords,
         offsets,
-        Frame::default(),
+        Space::default(),
         RowSelection::gather_checked_native(vec![2, 0], 3).unwrap(),
     )
     .unwrap();
@@ -340,7 +374,7 @@ fn packed_line_window_column_borrows_visible_span() {
     let array = PyGeometryArray::packed_lines_mapped(
         coords.clone(),
         offsets,
-        Frame::default(),
+        Space::default(),
         storage::row_selection_from_logical_rows(storage::RowSelectionRef::Identity, 3, 1..3),
     )
     .unwrap();

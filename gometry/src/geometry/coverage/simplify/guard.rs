@@ -1,14 +1,24 @@
+//! Original-support sweep checks and live shortcut contacts for affine coarsening.
+//!
+//! Original vertices remain a conservative sweep constraint. Only changed
+//! shortcuts need mutable indexing; merging unchanged collinear source support
+//! leaves both lazy original indexes and the live index empty.
+
 use super::{
-    AABB, BulkRTree, ChordIndex, Orientation, Segment, XY, orientation, same_point,
+    AABB, BulkRTree, ChordIndex, Orientation, PointKey, Segment, XY, orientation, same_point,
     segment_contact_exact, undirected_segment_edge_key,
 };
+
+#[cfg(test)]
+#[path = "guarded_scratch_tests.rs"]
+mod tests;
 
 /// The topology guard behind chain simplification: indexes every original
 /// segment and vertex once; a removal is safe when the shortcut crosses no
 /// other segment and no foreign vertex lies inside the swept triangle.
-/// Checking against the ORIGINAL linework is conservative (a segment already
-/// simplified away can still veto), which can under-simplify but can never
-/// produce a crossing.
+/// Original linework can conservatively veto an erased segment. Accepted
+/// shortcuts additionally remain indexed until their next replacement, so two
+/// different chains cannot collapse onto the same newly constructed chord.
 pub(in crate::geometry) struct TopologyGuard<'a> {
     segments: &'a [Segment],
     // Both trees build LAZILY on the first probe: exact-collinear removals
@@ -17,6 +27,31 @@ pub(in crate::geometry) struct TopologyGuard<'a> {
     segment_index: std::cell::OnceCell<ChordIndex>,
     vertex_cloud: std::cell::Cell<Vec<[f64; 2]>>,
     vertex_tree: std::cell::OnceCell<BulkRTree<[f64; 2]>>,
+    /// Only changed live geometry needs mutable storage; unchanged collinear
+    /// coarsening never initializes this allocating tree.
+    shortcuts: Option<rstar::RTree<Shortcut>>,
+}
+
+/// Changed live geometry. Equality identifies its undirected geometric edge.
+#[derive(Clone, Copy)]
+struct Shortcut(Segment);
+
+impl PartialEq for Shortcut {
+    fn eq(&self, other: &Self) -> bool {
+        undirected_segment_edge_key(self.0) == undirected_segment_edge_key(other.0)
+    }
+}
+
+impl rstar::RTreeObject for Shortcut {
+    type Envelope = AABB<[f64; 2]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        let Segment { start, end } = self.0;
+        AABB::from_corners([start.x.min(end.x), start.y.min(end.y)], [
+            start.x.max(end.x),
+            start.y.max(end.y),
+        ])
+    }
 }
 
 impl<'a> TopologyGuard<'a> {
@@ -33,6 +68,7 @@ impl<'a> TopologyGuard<'a> {
             segment_index: std::cell::OnceCell::new(),
             vertex_cloud: std::cell::Cell::new(vertex_cloud),
             vertex_tree: std::cell::OnceCell::new(),
+            shortcuts: None,
         }
     }
 
@@ -41,30 +77,81 @@ impl<'a> TopologyGuard<'a> {
             .get_or_init(|| ChordIndex::build(self.segments))
     }
 
-    pub(super) fn vertex_tree(&self) -> &BulkRTree<[f64; 2]> {
+    fn vertex_tree(&self) -> &BulkRTree<[f64; 2]> {
         self.vertex_tree
             .get_or_init(|| BulkRTree::bulk_load_with_params(self.vertex_cloud.take()))
     }
 
-    pub(in crate::geometry) fn removal_is_safe(
+    /// Admit and commit a replacement after all metric and protection checks.
+    ///
+    /// `false` leaves the live interaction index unchanged. `true` removes the
+    /// two old shortcut uses and publishes their replacement atomically with
+    /// respect to the caller's sequential coarsening walk.
+    /// `chain_edges` contains sorted undirected source-edge keys. An empty
+    /// slice uses the scalar simplifier's local-endpoint exemption instead.
+    pub(in crate::geometry) fn try_remove(
+        &mut self,
+        prev: XY,
+        vertex: XY,
+        next: XY,
+        chain_edges: &[(PointKey, PointKey)],
+    ) -> bool {
+        use rstar::RTreeObject as _;
+
+        let unchanged = collinear_subpath(prev, vertex, next);
+        if unchanged && self.shortcuts.is_none() {
+            return true;
+        }
+        if !unchanged && !self.original_removal_is_safe(prev, vertex, next, chain_edges) {
+            return false;
+        }
+        let old = [
+            Shortcut(Segment {
+                start: prev,
+                end: vertex,
+            }),
+            Shortcut(Segment {
+                start: vertex,
+                end: next,
+            }),
+        ];
+        let replacement = Shortcut(Segment {
+            start: prev,
+            end: next,
+        });
+        if !unchanged
+            && self.shortcuts.as_ref().is_some_and(|shortcuts| {
+                shortcuts
+                    .locate_in_envelope_intersecting(replacement.envelope())
+                    .any(|other| {
+                        !old.contains(other) && !contact_preserves_endpoints(replacement.0, other.0)
+                    })
+            })
+        {
+            return false;
+        }
+        let (removed_first, removed_second) =
+            self.shortcuts.as_mut().map_or((false, false), |shortcuts| {
+                (
+                    shortcuts.remove(&old[0]).is_some(),
+                    shortcuts.remove(&old[1]).is_some(),
+                )
+            });
+        if !unchanged || removed_first || removed_second {
+            self.shortcuts
+                .get_or_insert_with(rstar::RTree::new)
+                .insert(replacement);
+        }
+        true
+    }
+
+    fn original_removal_is_safe(
         &self,
         prev: XY,
         vertex: XY,
         next: XY,
-        chain_segments: &[Segment],
+        chain_edges: &[(PointKey, PointKey)],
     ) -> bool {
-        // Exact-collinear interior vertex: the shortcut occupies precisely
-        // the union of the two original segments — the linework's point set
-        // is unchanged, so both probes are vacuous. This keeps gridded /
-        // densified inputs from ever touching the trees.
-        if orientation(prev, vertex, next) == Orientation::Collinear
-            && vertex.x >= prev.x.min(next.x)
-            && vertex.x <= prev.x.max(next.x)
-            && vertex.y >= prev.y.min(next.y)
-            && vertex.y <= prev.y.max(next.y)
-        {
-            return true;
-        }
         // The contact guard and the swept-region guard below are separate:
         // the first preserves the embedding against linework contacts, while
         // the second preserves the ownership of vertices inside the region
@@ -74,7 +161,7 @@ impl<'a> TopologyGuard<'a> {
             end: next,
         };
         let no_contact = self.segment_index().all_candidates(shortcut, |entry| {
-            let chain_segment = if chain_segments.is_empty() {
+            let chain_segment = if chain_edges.is_empty() {
                 // The public scalar simplifier has no shared-chain
                 // provenance. Preserve its established local-endpoint
                 // exemption; coverage callers always provide the exact
@@ -87,29 +174,14 @@ impl<'a> TopologyGuard<'a> {
                             || same_point(point, next)
                     })
             } else {
-                chain_segments.iter().any(|segment| {
-                    undirected_segment_edge_key(*segment)
-                        == undirected_segment_edge_key(entry.segment)
-                })
+                chain_edges
+                    .binary_search(&undirected_segment_edge_key(entry.segment))
+                    .is_ok()
             };
             if chain_segment {
                 return true;
             }
-            match segment_contact_exact(shortcut, entry.segment) {
-                crate::geometry::Contact::Disjoint => true,
-                crate::geometry::Contact::Cross => false,
-                crate::geometry::Contact::Touch(endpoint) => {
-                    let point = endpoint.point(shortcut, entry.segment);
-                    same_point(point, prev) || same_point(point, next)
-                },
-                contact @ crate::geometry::Contact::Collinear => {
-                    let span = contact
-                        .shared_span(shortcut, entry.segment)
-                        .expect("collinear contact has a shared span");
-                    same_point(span.start, span.end)
-                        && (same_point(span.start, prev) || same_point(span.start, next))
-                },
-            }
+            contact_preserves_endpoints(shortcut, entry.segment)
         });
         if !no_contact {
             return false;
@@ -118,7 +190,8 @@ impl<'a> TopologyGuard<'a> {
         // original valid linework, a segment entering this region would have
         // to cross one of its two original sides (already an invalid source
         // contact) or have an endpoint in the region. Thus these two guards
-        // together certify the replacement without a dynamic spatial graph.
+        // preserve swept-region ownership. Newly constructed chord contacts
+        // are checked separately against the current shortcut index.
         let (min_x, max_x) = (
             prev.x.min(vertex.x).min(next.x),
             prev.x.max(vertex.x).max(next.x),
@@ -148,4 +221,32 @@ fn point_in_triangle(point: XY, a: XY, b: XY, c: XY) -> bool {
         .all(|&o| o != Orientation::CounterClockwise);
     let counter = [oab, obc, oca].iter().all(|&o| o != Orientation::Clockwise);
     clockwise || counter
+}
+
+/// Exactly collinear local coarsening preserves the complete current support.
+fn collinear_subpath(prev: XY, vertex: XY, next: XY) -> bool {
+    orientation(prev, vertex, next) == Orientation::Collinear
+        && vertex.x >= prev.x.min(next.x)
+        && vertex.x <= prev.x.max(next.x)
+        && vertex.y >= prev.y.min(next.y)
+        && vertex.y <= prev.y.max(next.y)
+}
+
+/// Existing endpoint contacts survive; crossings and positive-length overlap do not.
+fn contact_preserves_endpoints(shortcut: Segment, other: Segment) -> bool {
+    match segment_contact_exact(shortcut, other) {
+        crate::geometry::Contact::Disjoint => true,
+        crate::geometry::Contact::Cross => false,
+        crate::geometry::Contact::Touch(endpoint) => {
+            let point = endpoint.point(shortcut, other);
+            same_point(point, shortcut.start) || same_point(point, shortcut.end)
+        },
+        contact @ crate::geometry::Contact::Collinear => {
+            let span = contact
+                .shared_span(shortcut, other)
+                .expect("collinear contact has a shared span");
+            same_point(span.start, span.end)
+                && (same_point(span.start, shortcut.start) || same_point(span.start, shortcut.end))
+        },
+    }
 }

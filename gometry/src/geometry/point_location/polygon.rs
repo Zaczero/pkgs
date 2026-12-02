@@ -1,53 +1,34 @@
+//! Bounded coordinate-plane polygon indexes and their source-query fallbacks.
+
 use super::{
-    Bounds, ControlFlow, HeapSize, Loc, Point, PointQuery, Polygon, Result, RingClass,
-    RingPointIndex, Shape, SourcePointLocation, StreamingLocation, YStabbingIndex,
-    checked_index_count, point_in_bounds,
+    Bounds, ControlFlow, HeapSize, Point, PointQuery, Polygon, Result, RingPointIndex, Shape,
+    SourcePointLocation, StreamingLocation, YStabbingIndex, checked_index_count, point_in_bounds,
 };
 
-/// One polygon: shell minus holes, with hierarchical Y-stabbing on both levels.
+/// One bounded winding polygon: shell minus holes, with Y-stabbing on both levels.
 pub(crate) struct PolygonPointIndex {
     pub(super) bounds: Option<Bounds>,
     pub(super) shell: RingPointIndex,
     pub(super) holes: YStabbingIndex<RingPointIndex>,
-    /// Every ring carries areal winding; a collapsed ring is line support.
-    winding_rings: bool,
 }
 
 impl PolygonPointIndex {
-    pub(crate) fn build(polygon: &Polygon) -> Result<Self> {
-        let hole_count = checked_index_count(polygon.holes.len())?;
-        let shell = RingPointIndex::build(&polygon.shell)?;
-        let mut winding_rings = shell.kind == crate::geometry::RingKind::Winding;
-        let mut hole_rings = Vec::with_capacity(hole_count as usize);
-        for hole in polygon.holes.iter() {
-            let ring = RingPointIndex::build(hole)?;
-            winding_rings &= ring.kind == crate::geometry::RingKind::Winding;
-            hole_rings.push(ring);
-        }
-        Self::from_rings(shell, hole_rings, winding_rings)
-    }
-
     pub(crate) fn build_areal(polygon: &Polygon) -> Result<Option<Self>> {
-        let Some(shell) = RingPointIndex::build_winding(&polygon.shell)? else {
+        let Some(shell) = polygon.shell() else {
             return Ok(None);
         };
-        let hole_count = checked_index_count(polygon.holes.len())?;
+        let Some(shell) = RingPointIndex::build_winding(shell)? else {
+            return Ok(None);
+        };
+        let hole_count = checked_index_count(polygon.holes().len())?;
         let mut holes = Vec::with_capacity(hole_count as usize);
-        for hole in polygon.holes.iter() {
+        for hole in polygon.holes() {
             let Some(ring) = RingPointIndex::build_winding(hole)? else {
                 return Ok(None);
             };
             holes.push(ring);
         }
-        Self::from_rings(shell, holes, true).map(Some)
-    }
-
-    fn from_rings(
-        shell: RingPointIndex,
-        hole_rings: Vec<RingPointIndex>,
-        winding_rings: bool,
-    ) -> Result<Self> {
-        let holes = YStabbingIndex::build(hole_rings, |ring| {
+        let holes = YStabbingIndex::build(holes, |ring| {
             (
                 ring.bounds.minx(),
                 ring.bounds.maxx(),
@@ -55,23 +36,18 @@ impl PolygonPointIndex {
                 ring.bounds.maxy(),
             )
         })?;
-        Ok(Self {
+        Ok(Some(Self {
             bounds: Some(shell.bounds),
             shell,
             holes,
-            winding_rings,
-        })
+        }))
     }
 
-    /// Whether a probe that avoids every ring edge is interior; `None` when it
-    /// touches an edge or a ring is collapsed, which the exact source scan
-    /// resolves.
+    /// Whether a probe that avoids every ring edge is interior; an edge contact
+    /// remains for the exact source scan.
     pub(super) fn occupied_off_boundary(&self, x: f64, y: f64) -> Option<bool> {
         if !self.in_bounds_xy(x, y) {
             return Some(false);
-        }
-        if !self.winding_rings {
-            return None;
         }
         let shell = self.shell.winding_off_boundary(x, y)?;
         if self.holes.items().is_empty() {
@@ -101,9 +77,6 @@ impl PolygonPointIndex {
             && !point_in_bounds(query, bounds)?
         {
             return Ok(Some(false));
-        }
-        if !self.winding_rings {
-            return Ok(None);
         }
         let Some(shell) = self.shell.winding_off_boundary_query(query)? else {
             return Ok(None);
@@ -141,20 +114,6 @@ impl PolygonPointIndex {
         location.visit_indexed_polygon_views(rings)
     }
 
-    pub(in crate::geometry) fn location_and_area(&self, point: Point) -> SourcePointLocation {
-        if let Some(occupied) = self.occupied_off_boundary(point.x, point.y) {
-            return SourcePointLocation {
-                location: if occupied {
-                    Loc::Interior
-                } else {
-                    Loc::Exterior
-                },
-                area: occupied,
-            };
-        }
-        self.location_from_indexed_edges(point)
-    }
-
     pub(super) fn location_from_indexed_edges(&self, point: Point) -> SourcePointLocation {
         let mut location = StreamingLocation::for_stored_point(point);
         self.visit_indexed_into(&mut location)
@@ -168,25 +127,6 @@ impl PolygonPointIndex {
         self.bounds.is_some_and(|bounds| {
             x >= bounds.minx() && x <= bounds.maxx() && y >= bounds.miny() && y <= bounds.maxy()
         })
-    }
-
-    pub(crate) fn covers_point(&self, point: Point) -> bool {
-        self.covers_xy(point.x, point.y)
-    }
-
-    pub(super) fn covers_xy(&self, x: f64, y: f64) -> bool {
-        if !self.in_bounds_xy(x, y) {
-            return false;
-        }
-        self.location(Point::new_raw_xy(x, y)) != RingClass::Exterior
-    }
-
-    pub(super) fn location(&self, point: Point) -> RingClass {
-        match self.location_and_area(point).location {
-            Loc::Interior => RingClass::Interior,
-            Loc::Boundary => RingClass::Boundary,
-            Loc::Exterior => RingClass::Exterior,
-        }
     }
 }
 

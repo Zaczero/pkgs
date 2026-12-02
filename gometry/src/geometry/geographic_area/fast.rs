@@ -9,15 +9,28 @@ pub(super) struct FastArea {
     pub(super) maximum_latitude: f64,
     pub(super) coefficient_error: f64,
     pub(super) sign_uncertain: bool,
+    pub(super) needs_surface_offset: bool,
+}
+
+/// Coordinate chart and its coupled translation and scale for fast area moments.
+pub(super) struct FastAreaChart {
+    /// The native coordinate interpretation of the polygon.
+    pub(super) frame: GeographicFrame,
+    /// Native longitude and latitude at the moment origin, respectively.
+    pub(super) origin: [f64; 2],
+    /// Native-to-normalized moment scales in longitude and latitude order.
+    pub(super) scale: [Bounded; 2],
 }
 
 pub(super) fn accumulate_fast(
     polygon: &Polygon,
-    frame: GeographicFrame,
-    x_origin: f64,
-    y_origin: f64,
-    longitude_coordinate_scale: Bounded,
-    latitude_coordinate_scale: Bounded,
+    curve: GeographicAreaCurve,
+    selection: AreaSelection,
+    FastAreaChart {
+        frame,
+        origin: [x_origin, y_origin],
+        scale: [longitude_coordinate_scale, latitude_coordinate_scale],
+    }: FastAreaChart,
     coefficients: &[AreaCoefficient],
     ring_moments: &mut [BoundedSum],
     polygon_moments: &mut [BoundedSum],
@@ -28,18 +41,56 @@ pub(super) fn accumulate_fast(
     let mut variation = 0.0;
     let mut maximum_latitude = 0.0_f64;
     let mut sign_uncertain = false;
+    let mut needs_surface_offset = false;
     for (ring_index, ring) in polygon.rings().enumerate() {
         let mut row_certificate = RowCertificate::default();
-        if !rectangle_moments(
-            ring,
-            frame,
-            y_origin,
-            longitude_coordinate_scale,
-            latitude_coordinate_scale,
-            ring_moments,
-            &mut variation,
-            &mut maximum_latitude,
-        ) {
+        let rectangle = if curve == GeographicAreaCurve::Chart {
+            rectangle_moments::<true>(
+                ring,
+                frame,
+                y_origin,
+                longitude_coordinate_scale,
+                latitude_coordinate_scale,
+                ring_moments,
+                &mut variation,
+                &mut maximum_latitude,
+            )
+        } else {
+            rectangle_moments::<false>(
+                ring,
+                frame,
+                y_origin,
+                longitude_coordinate_scale,
+                latitude_coordinate_scale,
+                ring_moments,
+                &mut variation,
+                &mut maximum_latitude,
+            )
+        };
+        if !rectangle && curve == GeographicAreaCurve::Planar {
+            let mut previous = ring.nth_coord(0);
+            let mut previous_x =
+                scaled_x(frame, previous.x, 0, x_origin, longitude_coordinate_scale);
+            let mut previous_z = scaled_y(previous.y, y_origin, latitude_coordinate_scale);
+            for next in ring.iter_coords().skip(1) {
+                let next_x = scaled_x(frame, next.x, 0, x_origin, longitude_coordinate_scale);
+                let next_z = scaled_y(next.y, y_origin, latitude_coordinate_scale);
+                let delta_x = scaled_x(frame, next.x, 0, previous.x, longitude_coordinate_scale);
+                let delta_z = scaled_y(next.y, previous.y, latitude_coordinate_scale);
+                add_fast_determinant(
+                    previous_x.mul(delta_z).sub(previous_z.mul(delta_x)),
+                    previous_z,
+                    next_z,
+                    ring_moments,
+                    &mut variation,
+                    &mut maximum_latitude,
+                    &mut row_certificate,
+                );
+                previous = next;
+                previous_x = next_x;
+                previous_z = next_z;
+            }
+        } else if !rectangle {
             let mut chart_turn = 0_i64;
             let mut previous = ring.nth_coord(0);
             let first_connection = frame
@@ -61,16 +112,6 @@ pub(super) fn accumulate_fast(
                     .longitude()
                     .chart_connection(previous.x, next.x)
                     .expect("area geometry longitude edge was admitted");
-                if let ChartStep::Shortest(crate::geographic::EdgeDirection::HalfTurn(direction)) =
-                    connection.step
-                {
-                    return Err(GeometryErrorKind::parameter(
-                        "longitude",
-                        crate::geographic::EdgeDirection::HalfTurn(direction)
-                            .delta(frame.longitude()),
-                        "edge spans exactly half the longitude period; add a vertex",
-                    ));
-                }
                 // Each lift is an `i8`, so overflowing `i64` would take about
                 // 2^56 edges.
                 chart_turn = chart_turn.wrapping_add(i64::from(connection.source_lift));
@@ -107,9 +148,9 @@ pub(super) fn accumulate_fast(
             if chart_turn != 0 {
                 let summary = ring_summary(ring, frame);
                 debug_assert_eq!(chart_turn, summary.chart_turn);
-                // Close the integration chain at the selected pole; these edges are
-                // not emitted or added to the stored ring.
-                let pole = frame.chart_pole_latitude(selected_pole(summary));
+                // The closure establishes an integral gauge; it is not
+                // emitted or added to the stored ring.
+                let pole = area_closure_latitude(summary, frame);
                 let pole_z = scaled_y(pole, y_origin, latitude_coordinate_scale);
                 let start_canonical = first_connection.start;
                 let start_x = scaled_x(
@@ -170,6 +211,13 @@ pub(super) fn accumulate_fast(
             }
             continue;
         }
+        if !sign_uncertain
+            && curve == GeographicAreaCurve::Chart
+            && selection == AreaSelection::Stored
+            && chart_ring_opposes_lift(polygon, ring_index, sign > 0.0)?
+        {
+            needs_surface_offset = true;
+        }
         let polarity = if ring_index == 0 { 1.0 } else { -1.0 };
         for (polygon_moment, ring_moment) in polygon_moments.iter_mut().zip(ring_moments.iter()) {
             let value = Bounded {
@@ -194,10 +242,11 @@ pub(super) fn accumulate_fast(
         maximum_latitude,
         coefficient_error,
         sign_uncertain,
+        needs_surface_offset,
     })
 }
 
-pub(super) fn rectangle_moments(
+pub(super) fn rectangle_moments<const CHART: bool>(
     ring: &Ring,
     frame: GeographicFrame,
     y_origin: f64,
@@ -246,39 +295,42 @@ pub(super) fn rectangle_moments(
         } else {
             return false;
         };
-    let axis = frame.longitude();
-    let forward = axis
-        .chart_connection(left, right)
-        .expect("rectangle longitude source was admitted");
-    let reverse = axis
-        .chart_connection(reverse_left, reverse_right)
-        .expect("rectangle longitude source was admitted");
-    for (from, to) in verticals {
-        let connection = axis
-            .chart_connection(from, to)
+    let width = if CHART {
+        let axis = frame.longitude();
+        let forward = axis
+            .chart_connection(left, right)
             .expect("rectangle longitude source was admitted");
-        if connection.start != connection.end || connection.source_lift != 0 {
+        let reverse = axis
+            .chart_connection(reverse_left, reverse_right)
+            .expect("rectangle longitude source was admitted");
+        for (from, to) in verticals {
+            let connection = axis
+                .chart_connection(from, to)
+                .expect("rectangle longitude source was admitted");
+            if connection.start != connection.end || connection.source_lift != 0 {
+                return false;
+            }
+        }
+        if forward.start != reverse.end
+            || forward.end != reverse.start
+            || i64::from(forward.source_lift) != i64::from(reverse.source_lift).wrapping_neg()
+            || matches!(
+                forward.step,
+                ChartStep::Shortest(crate::geographic::EdgeDirection::HalfTurn(_))
+            )
+        {
             return false;
         }
-    }
-    if forward.start != reverse.end
-        || forward.end != reverse.start
-        || i64::from(forward.source_lift) != i64::from(reverse.source_lift).wrapping_neg()
-        || matches!(
-            forward.step,
-            ChartStep::Shortest(crate::geographic::EdgeDirection::HalfTurn(_))
+        scaled_x(
+            frame,
+            forward.end.get(),
+            i64::from(forward.source_lift),
+            forward.start.get(),
+            longitude_scale,
         )
-    {
-        return false;
-    }
-
-    let width = scaled_x(
-        frame,
-        forward.end.get(),
-        i64::from(forward.source_lift),
-        forward.start.get(),
-        longitude_scale,
-    );
+    } else {
+        scaled_x(frame, right, 0, left, longitude_scale)
+    };
     let height = scaled_y(top, first.y, latitude_scale);
     let determinant = width.mul(height).mul(Bounded::exact(polarity));
     let z0 = scaled_y(first.y, y_origin, latitude_scale);

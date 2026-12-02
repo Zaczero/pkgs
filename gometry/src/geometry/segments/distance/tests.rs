@@ -42,6 +42,8 @@ fn exact_clearance_strip_oracle(
     .is_gt()
 }
 
+/// The closest point on the horizontal segment is its interior perpendicular
+/// foot at `(5, 0)`, not either endpoint.
 #[test]
 fn segment_nearest_points_returns_edge_interior_foot() {
     let horizontal = Segment {

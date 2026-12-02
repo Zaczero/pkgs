@@ -21,9 +21,7 @@ pub(crate) struct CoverStats {
     #[cfg(test)]
     pub(super) visited_unique_candidates: usize,
     #[cfg(test)]
-    pub(super) unique_local_point_probes: usize,
-    #[cfg(test)]
-    pub(super) local_duplicate_hits: usize,
+    pub(super) center_membership_probes: usize,
     #[cfg(test)]
     pub(super) carried_certificate_hits: usize,
     #[cfg(test)]
@@ -82,17 +80,10 @@ impl CoverStats {
         }
     }
 
-    pub(super) const fn unique_local_point_probe(&mut self) {
+    pub(super) const fn center_membership_probe(&mut self) {
         #[cfg(test)]
         {
-            Self::increment(&mut self.unique_local_point_probes);
-        }
-    }
-
-    pub(super) const fn local_duplicate_hit(&mut self) {
-        #[cfg(test)]
-        {
-            Self::increment(&mut self.local_duplicate_hits);
+            Self::increment(&mut self.center_membership_probes);
         }
     }
 

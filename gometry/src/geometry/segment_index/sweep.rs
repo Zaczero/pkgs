@@ -18,23 +18,8 @@ pub(crate) const SEGMENT_INDEX_MIN_PAIRS: usize = 4096;
 /// Tiny pools cost less to test directly than to stage monotone runs and
 /// sweep their envelopes.
 const SWEEP_MIN_ITEMS: usize = 8;
-
-/// Sweep operand tag: self-joins tag every entry `SelfJoin (0)`; bipartite
-/// sweeps tag `Left (1)` and `Right (2)` so same-operand pairs are rejected by
-/// a single bitwise `(a & b) == 0` test.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-enum SweepSide {
-    SelfJoin = 0,
-    Left = 1,
-    Right = 2,
-}
-
-impl SweepSide {
-    const fn pairs_with(self, other: Self) -> bool {
-        (self as u8) & (other as u8) == 0
-    }
-}
+const CROSS_LEFT_SIDE: u8 = 1;
+const CROSS_RIGHT_SIDE: u8 = 2;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -132,14 +117,32 @@ pub(in crate::geometry) fn for_each_indexed_overlapping_bounds_pair_with_work<B,
 /// One envelope in [`for_each_candidate_pair`]'s sweep order: extents along
 /// the primary sweep axis (sorted on `sweep_min`) and the secondary interval
 /// (the XY cross axis or an oblique projection), plus the input ordinal.
+/// Small pools stay on the stack rather than paying dynamic TLS checkout
+/// (`_dl_tlsdesc_dynamic_xsavec`) or heap allocation on every pairwise overlay.
+const STACK_SWEEP_MAX: usize = 64;
+
+#[derive(Clone, Copy)]
 struct SweepEntry {
     sweep_min: f64,
     sweep_max: f64,
     cross_min: f64,
     cross_max: f64,
     ordinal: u32,
-    /// Operand side for self- vs cross-join filtering (`SweepSide::pairs_with`).
-    side: SweepSide,
+    /// Bipartite sweeps tag the two operands `1` and `2`, so a pair from one
+    /// operand is `left.side & right.side != 0` and skips before any extent
+    /// compare; a self-join leaves every entry at `0`.
+    side: u8,
+}
+
+impl SweepEntry {
+    const ZERO: Self = Self {
+        sweep_min: 0.0,
+        sweep_max: 0.0,
+        cross_min: 0.0,
+        cross_max: 0.0,
+        ordinal: 0,
+        side: 0,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +188,7 @@ fn projected_point_interval(point: XY, projection: ObliqueProjection) -> Option<
 )]
 fn run_oblique_bounds_with_work<W: Work>(
     pool: &[Segment],
-    run: &MonotoneRun,
+    run: MonotoneRun,
     projection: ObliqueProjection,
     work: &mut W,
 ) -> Result<(f64, f64)> {
@@ -270,6 +273,7 @@ fn finish_sweep_entries_with_work<W: Work>(
 /// can never intersect (both coordinates are monotone along the run), and
 /// the per-segment sweep extents are CONSECUTIVE intervals — so
 /// chain-vs-chain candidate scans are linear two-pointer joins.
+#[derive(Clone, Copy)]
 pub(in crate::geometry) struct MonotoneRun {
     pub(in crate::geometry) start: u32,
     pub(in crate::geometry) end: u32,
@@ -281,11 +285,17 @@ pub(in crate::geometry) struct MonotoneRun {
 }
 
 impl MonotoneRun {
-    const fn ascending(&self, swapped: bool) -> bool {
+    const ZERO: Self = Self {
+        start: 0,
+        end: 0,
+        sign_x: 0,
+        sign_y: 0,
+    };
+    const fn ascending(self, swapped: bool) -> bool {
         (if swapped { self.sign_y } else { self.sign_x }) >= 0
     }
 
-    const fn len(&self) -> u32 {
+    const fn len(self) -> u32 {
         self.end.wrapping_sub(self.start)
     }
 }
@@ -400,6 +410,40 @@ fn try_overlapping_bounds_sweep<B, W: Work>(
     if let Some(last) = count.checked_sub(1) {
         u32_ordinal(last)?;
     }
+    if count <= STACK_SWEEP_MAX {
+        work.charge_product_into_error(count, 1)?;
+        let mut stack_entries = [SweepEntry::ZERO; STACK_SWEEP_MAX];
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "ordinal < count <= STACK_SWEEP_MAX"
+        )]
+        for (ordinal, b) in bounds.iter().enumerate() {
+            work.charge_into_error(3)?;
+            let (x_lo, x_hi, y_lo, y_hi) = (b.minx(), b.maxx(), b.miny(), b.maxy());
+            min_x = min_x.min(x_lo);
+            max_x = max_x.max(x_hi);
+            min_y = min_y.min(y_lo);
+            max_y = max_y.max(y_hi);
+            stack_entries[ordinal] = SweepEntry {
+                sweep_min: x_lo,
+                sweep_max: x_hi,
+                cross_min: y_lo,
+                cross_max: y_hi,
+                ordinal: ordinal as u32,
+                side: 0,
+            };
+        }
+        #[expect(clippy::indexing_slicing, reason = "count <= STACK_SWEEP_MAX")]
+        let entries = &mut stack_entries[..count];
+        finish_sweep_entries_with_work(
+            entries,
+            wider_axis_swapped(min_x, max_x, min_y, max_y),
+            work,
+        )?;
+        return plain_windows(entries, work, visit);
+    }
     let mut entries = crate::scratch_pool::ScratchPool::checkout(&SWEEP_ENTRY_SCRATCH);
     // Reserve the logical entry row before touching retained scratch storage.
     work.charge_product_into_error(count, 1)?;
@@ -420,7 +464,7 @@ fn try_overlapping_bounds_sweep<B, W: Work>(
             cross_min: y_lo,
             cross_max: y_hi,
             ordinal: ordinal as u32,
-            side: SweepSide::SelfJoin,
+            side: 0,
         });
     }
     finish_sweep_entries_with_work(
@@ -461,7 +505,7 @@ fn try_overlapping_bounds_cross_sweep<B, W: Work>(
     entries.reserve(count);
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    for (side, bounds) in [(SweepSide::Left, left), (SweepSide::Right, right)] {
+    for (side, bounds) in [(CROSS_LEFT_SIDE, left), (CROSS_RIGHT_SIDE, right)] {
         for (ordinal, bound) in bounds.iter().enumerate() {
             // Read the bounds, fold their extents, and publish one entry.
             work.charge_into_error(3)?;
@@ -560,6 +604,20 @@ pub(in crate::geometry) fn for_each_candidate_pair_with_work<B, W: Work>(
     if pool.len() < SWEEP_MIN_ITEMS {
         return brute_candidate_pairs_with_work(pool.len(), work, &mut visit);
     }
+    if pool.len() <= STACK_SWEEP_MAX {
+        let mut stack_runs = [MonotoneRun::ZERO; STACK_SWEEP_MAX];
+        let run_count = monotone_runs_into_slice_with_work(pool, &chain_of, &mut stack_runs, work)?;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "run_count <= pool.len() <= STACK_SWEEP_MAX"
+        )]
+        return candidate_pairs_over_staged_runs_with_work::<false, _, _>(
+            pool,
+            &stack_runs[..run_count],
+            work,
+            &mut visit,
+        );
+    }
     // Per-call scratch reuse: bulk predicates sweep thousands of small rows, and
     // this run buffer was their only allocation.
     thread_local! {
@@ -636,6 +694,44 @@ fn try_candidate_pairs_over_runs<const OBLIQUE: bool, B, W: Work>(
     work: &mut W,
     visit: &mut impl FnMut(usize, usize, &mut W) -> Result<ControlFlow<B>>,
 ) -> Result<ControlFlow<B>> {
+    if !OBLIQUE && runs.len() <= STACK_SWEEP_MAX {
+        work.charge_product_into_error(runs.len(), 1)?;
+        let mut stack_entries = [SweepEntry::ZERO; STACK_SWEEP_MAX];
+        let mut entry_count = 0_usize;
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (ordinal, run) in runs.iter().enumerate() {
+            work.charge_into_error(1)?;
+            if run.start == run.end {
+                continue;
+            }
+            let first = pool[run.start as usize].start;
+            let last = pool[run.end.wrapping_sub(1) as usize].end;
+            let (x_lo, x_hi) = (first.x.min(last.x), first.x.max(last.x));
+            let (y_lo, y_hi) = (first.y.min(last.y), first.y.max(last.y));
+            work.charge_into_error(2)?;
+            min_x = min_x.min(x_lo);
+            min_y = min_y.min(y_lo);
+            max_x = max_x.max(x_hi);
+            max_y = max_y.max(y_hi);
+            stack_entries[entry_count] = SweepEntry {
+                sweep_min: x_lo,
+                sweep_max: x_hi,
+                cross_min: y_lo,
+                cross_max: y_hi,
+                ordinal: ordinal as u32,
+                side: 0,
+            };
+            entry_count = entry_count.wrapping_add(1);
+        }
+        let entries = &mut stack_entries[..entry_count];
+        let swapped = wider_axis_swapped(min_x, max_x, min_y, max_y);
+        finish_sweep_entries_with_work(entries, swapped, work)?;
+        let mut run_visit = |left: usize, right: usize, work: &mut W| {
+            run_pair_join::<false, _, _>(pool, runs[left], runs[right], swapped, false, work, visit)
+        };
+        return plain_windows(entries, work, &mut run_visit);
+    }
     let mut entries = crate::scratch_pool::ScratchPool::checkout(&SWEEP_ENTRY_SCRATCH);
     // Reserve one logical envelope row per staged run.
     work.charge_product_into_error(runs.len(), 1)?;
@@ -682,7 +778,7 @@ fn try_candidate_pairs_over_runs<const OBLIQUE: bool, B, W: Work>(
             cross_min: y_lo,
             cross_max: y_hi,
             ordinal: u32_ordinal(ordinal)?,
-            side: SweepSide::SelfJoin,
+            side: 0,
         });
     }
     let projection = if OBLIQUE && runs.len() < SWEEP_BAND_MIN {
@@ -699,7 +795,7 @@ fn try_candidate_pairs_over_runs<const OBLIQUE: bool, B, W: Work>(
         // certified gap between run envelopes can prune the XY sweep.
         for entry in entries.iter_mut() {
             work.charge_into_error(1)?;
-            let run = &runs[entry.ordinal as usize];
+            let run = runs[entry.ordinal as usize];
             (entry.cross_min, entry.cross_max) =
                 run_oblique_bounds_with_work(pool, run, projection, work)?;
         }
@@ -726,8 +822,8 @@ fn try_candidate_pairs_over_runs<const OBLIQUE: bool, B, W: Work>(
     let mut run_visit = |left: usize, right: usize, work: &mut W| {
         run_pair_join::<OBLIQUE, _, _>(
             pool,
-            &runs[left],
-            &runs[right],
+            runs[left],
+            runs[right],
             swapped,
             projection_active,
             work,
@@ -741,6 +837,93 @@ fn try_candidate_pairs_over_runs<const OBLIQUE: bool, B, W: Work>(
     } else {
         plain_windows(&entries, work, &mut run_visit)
     }
+}
+
+/// Stack-buffered variant of [`monotone_runs_with_work`] for small pools
+/// (`pool.len() <= out.len()`), avoiding dynamic TLS and heap allocation.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "each monotone run consumes at least one segment, so run_count <= pool.len() <= out.len()"
+)]
+fn monotone_runs_into_slice_with_work<W: Work>(
+    pool: &[Segment],
+    chain_of: &impl Fn(usize) -> u32,
+    out: &mut [MonotoneRun],
+    work: &mut W,
+) -> Result<usize> {
+    let len = u32_ordinal(pool.len())?;
+    let mut count = 0_usize;
+    let mut start = 0_u32;
+    let (mut sign_x, mut sign_y) = (0_i8, 0_i8);
+    let mut previous_segment = None;
+    for (index, segment) in pool.iter().enumerate() {
+        work.charge_into_error(1)?;
+        let index_u32 = index as u32;
+        let dx = segment.end.x - segment.start.x;
+        let dy = segment.end.y - segment.start.y;
+        let (sx, sy) = (sign_of(dx), sign_of(dy));
+        let degenerate = sx == 0 && sy == 0;
+        let previous = previous_segment;
+        previous_segment = Some((index, segment));
+        let chained = index_u32 > start
+            && !degenerate
+            && if let Some((previous_index, previous_segment)) = previous {
+                work.charge_into_error(1)?;
+                let previous_chain = chain_of(previous_index);
+                work.charge_into_error(1)?;
+                previous_chain == chain_of(index)
+                    && PointKey::new(previous_segment.end) == PointKey::new(segment.start)
+            } else {
+                false
+            }
+            && (sx == 0 || sign_x == 0 || sx == sign_x)
+            && (sy == 0 || sign_y == 0 || sy == sign_y);
+        if chained {
+            if sign_x == 0 {
+                sign_x = sx;
+            }
+            if sign_y == 0 {
+                sign_y = sy;
+            }
+            continue;
+        }
+        if index_u32 > start {
+            work.charge_into_error(1)?;
+            out[count] = MonotoneRun {
+                start,
+                end: index_u32,
+                sign_x,
+                sign_y,
+            };
+            count = count.wrapping_add(1);
+        }
+        start = index_u32;
+        (sign_x, sign_y) = (sx, sy);
+        if degenerate {
+            let end = index_u32.wrapping_add(1);
+            work.charge_into_error(1)?;
+            out[count] = MonotoneRun {
+                start,
+                end,
+                sign_x: 0,
+                sign_y: 0,
+            };
+            count = count.wrapping_add(1);
+            start = end;
+            (sign_x, sign_y) = (0, 0);
+        }
+    }
+    if len > start {
+        work.charge_into_error(1)?;
+        out[count] = MonotoneRun {
+            start,
+            end: len,
+            sign_x,
+            sign_y,
+        };
+        count = count.wrapping_add(1);
+    }
+    Ok(count)
 }
 
 /// Decompose the input into maximal monotone runs: a run extends while
@@ -849,8 +1032,8 @@ pub(in crate::geometry) fn sign_of(value: f64) -> i8 {
 /// set: every pair whose envelopes overlap on both axes, each once.
 fn run_pair_join<const OBLIQUE: bool, B, W: Work>(
     pool: &[Segment],
-    a: &MonotoneRun,
-    b: &MonotoneRun,
+    a: MonotoneRun,
+    b: MonotoneRun,
     swapped: bool,
     projection_active: bool,
     work: &mut W,
@@ -891,23 +1074,42 @@ fn run_pair_join<const OBLIQUE: bool, B, W: Work>(
             swapped,
         },
     );
-    bisect_runs(&a, 0, a.len(), &b, 0, b.len(), work, visit)
+    let a_first = a.vertex(0);
+    let a_last = a.vertex(a.len());
+    let b_first = b.vertex(0);
+    let b_last = b.vertex(b.len());
+    bisect_runs(
+        &a,
+        0,
+        a.len(),
+        a_first,
+        a_last,
+        &b,
+        0,
+        b.len(),
+        b_first,
+        b_last,
+        work,
+        visit,
+    )
 }
 
 /// One monotone run viewed by ascending sweep position, whichever way its
 /// segments were stored.
 struct RunChain<'a> {
     pool: &'a [Segment],
-    run: &'a MonotoneRun,
+    run: MonotoneRun,
     swapped: bool,
 }
 
 impl RunChain<'_> {
+    #[inline]
     const fn len(&self) -> u32 {
         self.run.len()
     }
 
     /// Pool ordinal of the segment at ascending position `position`.
+    #[inline]
     const fn ordinal(&self, position: u32) -> usize {
         if self.run.ascending(self.swapped) {
             self.run.start.wrapping_add(position) as usize
@@ -917,6 +1119,7 @@ impl RunChain<'_> {
     }
 
     /// Chain vertex at ascending position `position` (`0..=len`).
+    #[inline]
     #[expect(
         clippy::indexing_slicing,
         reason = "the run and bisected vertex position are bounded by this exact pool slice"
@@ -937,8 +1140,8 @@ impl RunChain<'_> {
 
     /// The envelope of positions `lo..hi`, from its two end vertices: a
     /// monotone run's sweep and cross coordinates both move one way.
-    fn envelope(&self, lo: u32, hi: u32) -> (f64, f64, f64, f64) {
-        let (first, last) = (self.vertex(lo), self.vertex(hi));
+    #[inline]
+    fn envelope_from(&self, first: XY, last: XY) -> (f64, f64, f64, f64) {
         let (sweep, cross) = if self.swapped {
             ((first.y, last.y), (first.x, last.x))
         } else {
@@ -952,8 +1155,8 @@ impl RunChain<'_> {
     /// After the parent envelopes overlap, a two-segment range can still
     /// miss both child boxes. Their remaining bounds are the shared vertex;
     /// the parent comparison already settled the outer bounds.
-    fn two_segment_gap(&self, lo: u32, (s_lo, s_hi, c_lo, c_hi): (f64, f64, f64, f64)) -> bool {
-        let middle = self.vertex(lo.wrapping_add(1));
+    #[inline]
+    fn two_segment_gap(&self, middle: XY, (s_lo, s_hi, c_lo, c_hi): (f64, f64, f64, f64)) -> bool {
         let (s_middle, c_middle) = if self.swapped {
             (middle.y, middle.x)
         } else {
@@ -967,35 +1170,36 @@ impl RunChain<'_> {
     }
 }
 
+#[inline]
 fn ordered(a: f64, b: f64) -> (f64, f64) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carrying the endpoint vertices avoids recomputing RunChain::vertex at every recursive split"
+)]
 fn bisect_runs<B, W: Work>(
     a: &RunChain<'_>,
     a_lo: u32,
     a_hi: u32,
+    a_first: XY,
+    a_last: XY,
     b: &RunChain<'_>,
     b_lo: u32,
     b_hi: u32,
+    b_first: XY,
+    b_last: XY,
     work: &mut W,
     visit: &mut impl FnMut(usize, usize, &mut W) -> Result<ControlFlow<B>>,
 ) -> Result<ControlFlow<B>> {
     work.charge_into_error(1)?;
-    let (as_lo, as_hi, ac_lo, ac_hi) = a.envelope(a_lo, a_hi);
-    let (bs_lo, bs_hi, bc_lo, bc_hi) = b.envelope(b_lo, b_hi);
+    let (as_lo, as_hi, ac_lo, ac_hi) = a.envelope_from(a_first, a_last);
+    let (bs_lo, bs_hi, bc_lo, bc_hi) = b.envelope_from(b_first, b_last);
     if as_hi < bs_lo || bs_hi < as_lo || ac_hi < bc_lo || bc_hi < ac_lo {
         return Ok(ControlFlow::Continue(()));
     }
     let (a_len, b_len) = (a_hi.wrapping_sub(a_lo), b_hi.wrapping_sub(b_lo));
-    let children_miss = if a_len == 2 {
-        a.two_segment_gap(a_lo, (bs_lo, bs_hi, bc_lo, bc_hi))
-    } else {
-        b_len == 2 && b.two_segment_gap(b_lo, (as_lo, as_hi, ac_lo, ac_hi))
-    };
-    if children_miss {
-        return Ok(ControlFlow::Continue(()));
-    }
     if a_len == 1 && b_len == 1 {
         let (x, y) = (a.ordinal(a_lo), b.ordinal(b_lo));
         // One pool: input-ordinal order. Two pools: `a` then `b`, whatever
@@ -1009,18 +1213,34 @@ fn bisect_runs<B, W: Work>(
     }
     if a_len >= b_len {
         let mid = a_lo.wrapping_add(a_len / 2);
-        match bisect_runs(a, a_lo, mid, b, b_lo, b_hi, work, visit)? {
+        let mid_v = a.vertex(mid);
+        if a_len == 2 && a.two_segment_gap(mid_v, (bs_lo, bs_hi, bc_lo, bc_hi)) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        match bisect_runs(
+            a, a_lo, mid, a_first, mid_v, b, b_lo, b_hi, b_first, b_last, work, visit,
+        )? {
             ControlFlow::Continue(()) => {},
             ControlFlow::Break(value) => return Ok(ControlFlow::Break(value)),
         }
-        bisect_runs(a, mid, a_hi, b, b_lo, b_hi, work, visit)
+        bisect_runs(
+            a, mid, a_hi, mid_v, a_last, b, b_lo, b_hi, b_first, b_last, work, visit,
+        )
     } else {
         let mid = b_lo.wrapping_add(b_len / 2);
-        match bisect_runs(a, a_lo, a_hi, b, b_lo, mid, work, visit)? {
+        let mid_v = b.vertex(mid);
+        if b_len == 2 && b.two_segment_gap(mid_v, (as_lo, as_hi, ac_lo, ac_hi)) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        match bisect_runs(
+            a, a_lo, a_hi, a_first, a_last, b, b_lo, mid, b_first, mid_v, work, visit,
+        )? {
             ControlFlow::Continue(()) => {},
             ControlFlow::Break(value) => return Ok(ControlFlow::Break(value)),
         }
-        bisect_runs(a, a_lo, a_hi, b, mid, b_hi, work, visit)
+        bisect_runs(
+            a, a_lo, a_hi, a_first, a_last, b, mid, b_hi, mid_v, b_last, work, visit,
+        )
     }
 }
 
@@ -1038,7 +1258,7 @@ fn plain_windows<B, W: Work>(
             if right.sweep_min > left.sweep_max {
                 break;
             }
-            if left.side.pairs_with(right.side)
+            if left.side & right.side == 0
                 && right.cross_min <= left.cross_max
                 && right.cross_max >= left.cross_min
             {
@@ -1133,7 +1353,7 @@ fn banded_windows<B, W: Work>(
                 if right.sweep_min > left.sweep_max {
                     break;
                 }
-                if left.side.pairs_with(right.side)
+                if left.side & right.side == 0
                     && right.cross_min <= left.cross_max
                     && right.cross_max >= left.cross_min
                     && band_of(left.cross_min).max(band_of(right.cross_min)) == band
@@ -1157,16 +1377,13 @@ fn visit_pair<B, W: Work>(
     visit: &mut impl FnMut(usize, usize, &mut W) -> Result<ControlFlow<B>>,
 ) -> Result<ControlFlow<B>> {
     match (left.side, right.side) {
-        (SweepSide::Left, SweepSide::Right) => {
+        (CROSS_LEFT_SIDE, CROSS_RIGHT_SIDE) => {
             return visit(left.ordinal as usize, right.ordinal as usize, work);
         },
-        (SweepSide::Right, SweepSide::Left) => {
+        (CROSS_RIGHT_SIDE, CROSS_LEFT_SIDE) => {
             return visit(right.ordinal as usize, left.ordinal as usize, work);
         },
-        (SweepSide::SelfJoin, _)
-        | (_, SweepSide::SelfJoin)
-        | (SweepSide::Left, SweepSide::Left)
-        | (SweepSide::Right, SweepSide::Right) => {},
+        _ => {},
     }
     let (low, high) = if left.ordinal < right.ordinal {
         (left.ordinal, right.ordinal)
@@ -1188,10 +1405,10 @@ mod window_tests {
         #[case] expected: Vec<(usize, usize)>,
     ) {
         let entries = [
-            (7, SweepSide::Left, [0.0, 2.0], [-2.0, first_cross_max]),
-            (4, SweepSide::Right, [1.0, 3.0], [0.0, 2.0]),
-            (3, SweepSide::Left, [2.0, 4.0], [-1.0, 1.0]),
-            (5, SweepSide::Right, [5.0, 6.0], [-4.0, 0.0]),
+            (7, CROSS_LEFT_SIDE, [0.0, 2.0], [-2.0, first_cross_max]),
+            (4, CROSS_RIGHT_SIDE, [1.0, 3.0], [0.0, 2.0]),
+            (3, CROSS_LEFT_SIDE, [2.0, 4.0], [-1.0, 1.0]),
+            (5, CROSS_RIGHT_SIDE, [5.0, 6.0], [-4.0, 0.0]),
         ]
         .map(
             |(ordinal, side, [sweep_min, sweep_max], [cross_min, cross_max])| SweepEntry {
@@ -1262,7 +1479,7 @@ mod run_bounds_tests {
         let mut work = RecordingWork::with_remaining("run_bounds", 100).unwrap();
         let actual = run_oblique_bounds_with_work(
             &pool,
-            &run,
+            run,
             ObliqueProjection { x: 1.0, y: 0.0 },
             &mut work,
         )
@@ -1289,7 +1506,7 @@ mod run_bounds_tests {
             sign_y: 0,
         };
         let mut work = RecordingWork::with_remaining("run_bounds", 0).unwrap();
-        run_oblique_bounds_with_work(&pool, &run, ObliqueProjection { x: 1.0, y: 0.0 }, &mut work)
+        run_oblique_bounds_with_work(&pool, run, ObliqueProjection { x: 1.0, y: 0.0 }, &mut work)
             .unwrap_err();
         assert_eq!(work.attempted, [1]);
         assert!(work.accepted.is_empty());

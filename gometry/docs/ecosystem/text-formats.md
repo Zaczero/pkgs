@@ -1,161 +1,452 @@
 ---
-description: Text and binary geometry I/O in gometry — WKB/EWKB, WKT/EWKT, GeoJSON, __geo_interface__, and pickle round-trip rules.
+description: gometry text and binary IO — WKB/EWKB for databases, WKT/EWKT, GeoJSON Z/M rules, Features.__geo_interface__, pickle, and CRS/epoch round-trip behavior.
 ---
 
 # Text & binary formats
 
-gometry serializes and parses WKB, EWKB, WKT, EWKT, GeoJSON, `__geo_interface__`,
-and [pickle](https://docs.python.org/3/library/pickle.html). Z is preserved
-wherever supported; M is preserved when supported and **rejected** (never
-silently dropped) when unsupported; SRID embedding is opt-in.
+gometry moves geometry in and out as WKB, EWKB, WKT, EWKT, GeoJSON, the
+`__geo_interface__` protocol, and [pickle](https://docs.python.org/3/library/pickle.html). Each format carries CRS, curve model, Z, and M
+differently. Z is preserved unless you ask to drop it; M is preserved in formats
+that can hold it and **rejected** in formats that can't (rather than silently
+discarded); SRID is embedded only when you
+opt in.
 
 ## Round-trip cheat sheet
 
-| Format | CRS | Coordinate epoch | Z / M |
-| --- | --- | --- | --- |
-| [ISO WKB](#wkb-and-ewkb) / [WKT](#wkt-and-ewkt) | Not stored | Not stored | Both preserved |
-| [EWKB](#wkb-and-ewkb) / [EWKT](#wkt-and-ewkt) | Integer SRID | Not stored | Both preserved |
-| [GeoJSON](#geojson) / [`__geo_interface__`](#__geo_interface__) | WGS 84 lon/lat; no source label | Not stored | Z preserved; M rejected |
-| [GeoArrow](arrow.md) | PROJJSON | gometry extension metadata | Both preserved |
-| [pandas](dataframes.md#pandas-geometry-storage) | Preserved | Preserved | Both preserved |
-| [GeoPandas](dataframes.md#geopandas-interchange) | Preserved | Not stored | Preserved where peer supports |
-| [Polars](dataframes.md#polars-binary-storage) | EWKB SRID, unless dropped | Not stored | Both preserved |
-| [Pickle](#pickle-multiprocessing-and-copies) | Preserved | Preserved | Both preserved |
+| Format | CRS | Curve model | Coordinate epoch | Z / M |
+| --- | --- | --- | --- | --- |
+| [ISO WKB](#wkb-and-ewkb) / [WKT](#wkt-and-ewkt) | Not stored | Not stored; Planar unless declared on import | Not stored | Both preserved |
+| [EWKB](#wkb-and-ewkb) / [EWKT](#wkt-and-ewkt) | Integer SRID | Not stored; Planar unless declared on import | Not stored | Both preserved |
+| [GeoJSON](#geojson) / [`__geo_interface__`](#__geo_interface__) | WGS 84 lon/lat; no source CRS label | Planar | Not stored | Z preserved; M rejected |
+| [GeoArrow](arrow.md) | PROJJSON | Declared Planar or Spherical edges | gometry extension metadata | Both preserved |
+| [GeoParquet](arrow.md#geoparquet-durable-columnar-storage) | PROJJSON | Declared Planar or Spherical edges | Decimal year metadata | Both preserved |
+| [pandas](dataframes.md#pandas-geometry-storage) | Preserved | Preserved | Preserved | Both preserved |
+| [GeoPandas](dataframes.md#geopandas-interchange) | Preserved | Planar only; non-Planar export is rejected | Not stored | Preserved where the peer supports them |
+| [Polars](dataframes.md#polars-binary-storage) | EWKB SRID, unless dropped | Not stored; Planar unless declared on import | Not stored | Both preserved |
+| [Pickle](#pickle-multiprocessing-and-copies) | Preserved | Preserved, including selected polygon interiors | Preserved | Both preserved |
 
-Serializers that cannot store an epoch require `drop_epoch=True` when one is
-present (`__geo_interface__` has no flag — clear with `with_epoch(None)` first).
-WKT and WKB preserve dimensional empties (`POINT Z EMPTY`); GeoJSON emits a
-coordinate-less top-level empty and raises rather than flattening Z/M or empty
-multipart slots.
+Coordinate formats omit an epoch when they have no epoch field; serialization
+does not change the source value. GeoJSON also requires you to remove M
+explicitly. GeoArrow epoch preservation requires gometry or another consumer
+that understands its extension metadata. Pickle is for trusted Python data only.
+
+WKB and WKT serialize coordinates, not the complete Space. Use
+`gm.from_wkb(..., model=...)` or `gm.from_wkt(..., model=...)` when the source
+declares a non-Planar model, or pass `space=` when the source contract also
+supplies CRS and epoch. GeoArrow and GeoParquet retain their declared Planar or
+Spherical edge model; neither format names gometry's periodic Chart model.
 
 ## WKB and EWKB
 
-[`to_wkb()`][gometry.Geometry.to_wkb] writes portable **ISO WKB** by default
-(dropping CRS metadata). Pass `include_srid=True` to write PostGIS **EWKB** with
-an integer EPSG SRID (also mapping `OGC:CRS84` → 4326 and `OGC:CRS84h` → 4979;
-other non-EPSG CRSs raise). Because `CRS(4326) != CRS("OGC:CRS84")`, pass
-`crs="OGC:CRS84"` to [`gm.from_wkb`][gometry.from_wkb] when decoding if you want
-to restore the OGC spelling. Epoch never rides WKB or EWKB.
+[`to_wkb`][gometry.Geometry.to_wkb] writes **ISO** [WKB](https://www.ogc.org/standard/sfa/)
+by default — the portable, standards-based binary boundary. It does **not** embed
+an SRID. `srid=None` omits one, `srid='auto'` selects an explicit EPSG code or a
+recognized PostGIS wire alias, and an integer writes that destination identifier
+directly. `srid=0` explicitly means unspecified. EWKB is a PostGIS extension
+(not an OGC standard); use it with systems
+that explicitly speak PostGIS EWKB (PostGIS itself, and some drivers that
+document EWKB support). For a portable boundary, prefer ISO WKB plus CRS in side
+metadata (or GeoArrow).
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-p = gm.Point(21.0, 52.0, crs=4326)
-iso, ewkb = p.to_wkb(), p.to_wkb(include_srid=True)
-print("ISO bytes:", len(iso), "crs:", gm.from_wkb(iso).crs)
-print("EWKB bytes:", len(ewkb), "crs:", gm.from_wkb(ewkb).crs)
+p = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
+iso = p.to_wkb()
+ewkb = p.to_wkb(srid='auto')
+print('ISO WKB bytes:', len(iso))
+print('EWKB bytes:', len(ewkb))
+print('from ISO WKB crs:', gm.from_wkb(iso).crs)
+print('from EWKB crs:', gm.from_wkb(ewkb).crs)
 ```
 
-For database boundaries (SQLite, PostgreSQL/PostGIS), batch-encode and decode
-whole columns in one `to_wkb` / `from_wkb` call rather than per-row loops:
+!!! warning "ISO WKB drops the CRS; EWKB carries an integer SRID"
+    [`from_wkb(to_wkb(...))`][gometry.from_wkb] returns geometry with **no CRS** — ISO WKB has nowhere
+    to store one. EWKB can embed an integer EPSG SRID when the geometry's CRS has
+    an EPSG authority code, or when it is one of the exact **PostGIS wire aliases**
+    `OGC:CRS84` → SRID 4326 and `OGC:CRS84h` → SRID 4979
+    (`to_wkb(srid='auto')` rejects other non-EPSG CRS values). These aliases
+    are a deliberate PostGIS serialization convention (lon/lat storage matches
+    EPSG:4326 on the wire), **not** universal CRS identity: object equality
+    [`CRS(4326) == CRS("OGC:CRS84")`][gometry.CRS] stays `False`, and a bare EWKB round-trip
+    therefore loses the OGC spelling:
+
+    ```python title="partial: requires the preceding WKB setup"
+    from_wkb(Point(10, 50, crs="OGC:CRS84").to_wkb(srid='auto')).crs
+    ```
+
+    Pass `crs="OGC:CRS84"` at decode to restore the alias when the embedded SRID
+    is exactly 4326 (a genuine SRID/CRS conflict still raises). Epoch and curve
+    model do not ride either WKB flavour; supply a complete `space=` when
+    restoring the source interpretation.
+
+### The database boundary
+
+The **portable** binary boundary is ISO WKB with CRS/epoch in side metadata, or
+GeoArrow with CRS plus gometry's epoch extension when the peer understands it.
+Use **EWKB** with PostGIS or another system that documents EWKB SRID support.
+For PostgreSQL, the [Gres](https://gres.monicz.dev/) driver maps PostGIS
+values to gometry directly; see [PostgreSQL & PostGIS](postgis.md). With other
+database clients, keep the boundary
+binary and columnar — write bytes out, read bytes back, and decode the whole
+ column in one `gm.from_wkb` call rather than a per-row geometry
+loop:
 
 ```python exec="on" source="block" result="text"
 import sqlite3
+
 import gometry as gm
 
-geoms = gm.points([21.0, 22.0], [52.0, 53.0], crs=4326)
+geoms = gm.points([21.0, 22.0], [52.0, 53.0], space=gm.Space(crs=4326))
+ewkb_rows = geoms.to_wkb(srid='auto')
+
 db = sqlite3.connect(":memory:")
 db.execute("create table places (id integer primary key, geom blob not null)")
-db.executemany("insert into places values (?, ?)", enumerate(geoms.to_wkb(include_srid=True), start=1))
-restored = gm.from_wkb([row[0] for row in db.execute("select geom from places order by id")])
+db.executemany(
+    "insert into places (id, geom) values (?, ?)",
+    enumerate(ewkb_rows, start=1),
+)
+
+payloads = [row[0] for row in db.execute("select geom from places order by id")]
+restored = gm.from_wkb(payloads)
 db.close()
 
-print("restored:", restored.crs.to_authority(), restored.to_wkt())
-print("WKB Arrow type:", geoms.to_arrow(encoding="wkb").type)
+print(restored)
+print("crs:", restored.crs.to_authority())
+print(restored.to_wkt())
 ```
+
+Use EWKB (`srid='auto'`) when talking to PostGIS-compatible storage that
+should embed an EPSG SRID. Use plain ISO WKB when the CRS lives in a side column
+or table contract, then attach it at ingress with
+`gm.from_wkb(payloads, crs=...)`. For columnar handoff (DuckDB, Arrow IPC),
+prefer GeoArrow via [`to_arrow`][gometry.GeometryArray.to_arrow] — including
+`encoding='wkb'` when a WKB Arrow column is the peer contract rather than a
+packed GeoArrow layout.
+
+For database-local SRIDs, pass `srids={identifier: crs}` to
+[`from_wkb`][gometry.from_wkb] or [`from_wkt`][gometry.from_wkt] to resolve
+nonzero wire identifiers. A supplied mapping is the complete namespace; an
+unknown identifier fails instead of being interpreted as EPSG. `crs=` remains
+the fallback for payloads without an SRID. Readers resolve only identifiers in
+the payload; unrelated projected entries in the same catalog do not change a
+geography value.
+
+For a database interface that expects binary fields rather than a GeoArrow
+extension, [`to_wkb_column`][gometry.GeometryArray.to_wkb_column] returns an
+owning, nullable Arrow large-binary array provider. Pass it directly to
+[`from_wkb`][gometry.from_wkb] or another Arrow C array consumer. Missing rows
+remain null; an empty geometry is a non-null WKB value. An explicit destination
+SRID is checked against the declared array CRS even when every value is null.
+Use `from_arrow` for GeoArrow extension columns so the declared CRS and edge
+model are preserved. The binary column does
+not carry a coordinate epoch or model. Select `convention='postgis_geography'`
+on both the writer and reader for PostGIS geography rather than treating its
+rings as planar geometry.
+
+[`to_wkb`][gometry.Geometry.to_wkb] and [`to_wkt`][gometry.Geometry.to_wkt]
+accept the same mapping to validate an emitted nonzero identifier against the
+geometry CRS. This check labels coordinates; it does not transform them.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+geoms = gm.points([21.0, 22.0], [52.0, 53.0], space=gm.Space(crs=4326))
+wkb_arrow = geoms.to_arrow(encoding="wkb")
+print(wkb_arrow.type)
+```
+
 
 ## WKT and EWKT
 
-WKT preserves `Z`, `M`, and `ZM` tags; pass `include_srid=True` for PostGIS
-`SRID=...;` EWKT, or `precision=N` to quantize coordinates on write:
+WKT is the human-readable format. gometry reads and writes the `Z`, `M`, and
+`ZM` dimensional tags, preserving the ordinates the geometry carries. Pass
+`srid='auto'` to emit **EWKT** with an `SRID=` prefix so the CRS survives
+the text round-trip.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-pz = gm.Point(21.0, 52.0, z=100.0, crs=4979)
-print("WKT:", pz.to_wkt(), "| EWKT:", pz.to_wkt(include_srid=True))
-print("parsed axes:", gm.from_wkt("POINT ZM (1 2 3 4)").coordinate_axes)
+pz = gm.Point(21.0, 52.0, z=100.0, space=gm.Space(crs=4979))
+print("default:", pz.to_wkt())
+print("force 2D:", pz.force_2d().to_wkt())
+print("EWKT:", pz.to_wkt(srid='auto'))
+
+print("parse:", gm.from_wkt("POINT ZM (1 2 3 4)").coordinate_axes)
 ```
+
+!!! note "WKT is for humans, not throughput"
+    Use WKT for debugging, logs, and copy-paste. For high-volume storage prefer
+    WKB/EWKB or GeoArrow — parsing decimal text is far slower than reading packed
+    binary.
 
 ## GeoJSON
 
-[RFC 7946](https://datatracker.ietf.org/doc/html/rfc7946) GeoJSON defines
-WGS 84 `[lon, lat, (alt)]` positions with no M or epoch slot:
-[`to_geojson`][gometry.Geometry.to_geojson] raises on M (clear with
-`with_coordinates(m=None)` or `force_2d()`) and requires `drop_epoch=True` for
-epoch-bearing geometry. Tagged input must already be in the WGS 84 geographic
-family (no silent reprojection); CRS-free input is validated against
-`[-180, 180]` × `[-90, 90]`. Antimeridian-crossing geometries split into RFC
-7946 pieces with inserted Z values interpolated by ellipsoidal arclength (see
-[Z/M under operations](../guide/geometry.md#zm-under-operations)).
+[GeoJSON](https://datatracker.ietf.org/doc/html/rfc7946) (RFC 7946) defines
+positions as `[lon, lat]` with an optional third altitude element. It has no
+place for M or coordinate epoch metadata. [`to_geojson`][gometry.Geometry.to_geojson]
+and `__geo_interface__` reject M; they omit coordinate epoch without modifying
+the source value.
 
-[`gm.from_geojson`][gometry.from_geojson] parses raw JSON strings/bytes,
-mappings, Features, FeatureCollections, and `__geo_interface__` objects,
-stamping `crs='OGC:CRS84'` by default (pass `crs=4326` or `crs=None` to
-override). Every vertex within a single line, multipoint, or ring must share one
-axis layout (mixed 2D/3D positions raise [`ParseError`][gometry.ParseError]).
+GeoJSON uses OGC:CRS84 longitude/latitude order and carries no source CRS label.
+A tagged geometry must already be in the WGS 84 geographic family. GeoJSON
+coordinates use Planar edges; convert Chart or Spherical values to a complete
+Planar Space before export. Serialization does not reproject, densify, or cut
+the stored path. A CRS-free geometry is an explicit assumption that its
+coordinates already have OGC:CRS84 semantics. Output validates longitude in
+`[-180, 180]` and latitude in `[-90, 90]`, while preserving antimeridian-crossing
+segments as stored coordinate paths.
+
+On read, the default `crs='OGC:CRS84'` and Planar model record these semantics;
+pass `crs=None` only when you intentionally want to discard CRS metadata.
+
+An antimeridian-crossing Planar line remains one line with its original
+coordinates. No seam vertex is introduced. Z stays attached to the stored
+vertices; see [Z/M under operations](../guide/geometry.md#zm-under-operations).
 
 ```python exec="on" source="block" result="text"
 import json
+
 import gometry as gm
 
-crossing = gm.LineString([(170, 10, 10), (-170, 10, 30)], crs="OGC:CRS84")
-print("split GeoJSON:", json.loads(crossing.to_geojson())["type"], json.loads(crossing.to_geojson())["coordinates"])
-
-fc = {
-    "type": "FeatureCollection",
-    "features": [
-        {"type": "Feature", "id": 7, "properties": {"name": "A"}, "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}},
-        {"type": "Feature", "properties": {"name": "B"}, "geometry": {"type": "Point", "coordinates": [3.0, 4.0]}},
-    ],
-}
-features = gm.from_geojson(fc)
-print("Features:", len(features), features.ids, features.properties)
+crossing = gm.LineString([(170, 10, 10), (-170, 10, 30)], space=gm.Space(crs='OGC:CRS84'))
+geojson = json.loads(crossing.to_geojson())
+print(geojson["type"])
+print(geojson["coordinates"])
 ```
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+p = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
+print("2D:", p.to_geojson())
+
+pz = gm.Point(21.0, 52.0, z=100.0, space=gm.Space(crs=4979))
+print("with Z:", pz.to_geojson())
+```
+
+Construction accepts M; the restriction applies at **serialization** time:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+pm = gm.Point(21.0, 52.0, m=5.0, space=gm.Space(crs=4326))
+try:
+    pm.to_geojson()
+except gm.InvalidGeometryError as e:
+    print("M ordinate raises on to_geojson:", type(e).__name__)
+```
+
+!!! warning "GeoJSON cannot carry M or epoch"
+    `to_geojson` and `__geo_interface__` raise on M. Epoch is omitted from the
+    coordinates without changing the source value. Clear M with
+    [`with_coordinates(m=None)`][gometry.Geometry.with_coordinates] or
+    [`force_2d()`][gometry.Geometry.force_2d]. WKB/EWKB preserves M but not
+    epoch. For lossless M/epoch interchange, use gometry's
+    GeoArrow extension metadata with gometry or an extension-aware consumer;
+    standard GeoArrow metadata alone does not carry epoch.
 
 ## `__geo_interface__`
 
-Geometries implement `__geo_interface__` (interoperating directly with Shapely
-and other Python geo libraries).
-
-### `Features.to_geojson()` and `Features.__geo_interface__` {#features__geo_interface__}
-
-[`Feature.to_geojson()`][gometry.Feature.to_geojson] and
-[`Features.to_geojson()`][gometry.Features.to_geojson] write compact RFC 7946
-strings; `feature.__geo_interface__` and `features.__geo_interface__` return
-fresh Python dicts. Missing geometries and `"properties": null` remain `null`
-(omitted `properties` normalize to `{}` on GeoJSON read); rows without IDs omit
-`id`. The same WGS 84, M, and epoch rules apply.
+gometry geometries implement the `__geo_interface__` protocol, so they interoperate
+with any library that speaks it. [`gm.from_geojson`][gometry.from_geojson] is the
+inverse — it ingests anything exposing that protocol (or a raw GeoJSON-like
+mapping), including GeoJSON features with their properties and IDs.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-p = gm.Point(21.0, 52.0, crs=4326)
-print("mapping:", p.__geo_interface__)
-print("round-trip:", gm.from_geojson(p.__geo_interface__, crs=4326).to_wkt())
+p = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
+mapping = p.__geo_interface__
+print("mapping:", mapping)
+
+back = gm.from_geojson(mapping, crs=4326)
+feature = gm.from_geojson(
+    {"type": "Feature", "properties": {"name": "site"}, "geometry": mapping},
+    crs=4326,
+)
+print("round-trip:", back.to_wkt(), "| Feature:", feature.geometry.to_wkt())
 ```
+
+[`gm.from_geojson`][gometry.from_geojson] is the one entry point for everything
+GeoJSON-shaped: JSON strings, mappings, Features, FeatureCollections, and any object
+exposing `__geo_interface__`. GeoJSON is WGS 84 lon/lat by specification
+([RFC 7946](https://www.rfc-editor.org/info/rfc7946) / OGC:CRS84), so decoded
+geometry declares `OGC:CRS84` by default (matching GeoParquet); pass
+`crs=4326` for EPSG:4326, `crs=None` to opt out, or `crs=4979` for a
+WGS84-family 3D frame.
+
+A `FeatureCollection` decodes to [`Features`][gometry.Features] with aligned
+geometries, properties and IDs. A single Feature decodes to [`Feature`][gometry.Feature],
+and a geometry document decodes to a geometry.
+
+!!! note "Uniform axes per coordinate sequence"
+    RFC 7946 makes the third ordinate optional per *position*, but a gometry
+    coordinate sequence is one set of columns: every vertex in a [`LineString`][gometry.LineString],
+    [`MultiPoint`][gometry.MultiPoint], or ring must share the same axes (all XY or all XYZ). Mixed
+    positions such as `[[0, 0], [1, 1, 5]]` raise [`ParseError`][gometry.ParseError] rather than
+    inventing elevation (`0`) or using non-finite sentinels (NaN is rejected
+    by the finite-coordinate contract). Distinct members of a
+    [`GeometryCollection`][gometry.GeometryCollection] may still differ in axes.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+g = gm.from_geojson({"type": "Point", "coordinates": [1.0, 2.0]})
+print(g.to_wkt(), g.crs)
+fc = {
+    "type": "FeatureCollection",
+    "features": [
+        {"type": "Feature", "id": 7, "properties": {"name": "A"},
+         "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}},
+        {"type": "Feature", "properties": {"name": "B"},
+         "geometry": {"type": "Point", "coordinates": [3.0, 4.0]}},
+    ],
+}
+print(gm.from_geojson(fc))
+features = gm.from_geojson(fc)
+print(features.properties, features.ids, len(features))
+```
+
+The [`Features`][gometry.Features] container has aligned
+`geometries`, `properties` and `ids` fields. Iterating over it yields `Feature`
+rows, and `len(features)` gives the row count. Use `as_features=True` to
+normalize geometry documents or geometry-only batches to the same container.
+
+[`Features`][gometry.Features] is an immutable, row-aligned snapshot. Integer
+indexing returns one `Feature`; slices, masks and gathers select geometry,
+properties and IDs together. Property mappings are read-only, including nested
+mappings; input lists become immutable sequences. A missing
+`properties` member normalizes to `{}`, while an explicit GeoJSON
+`"properties": null` remains `None` and round-trips as JSON null.
+When constructing [`Features`][gometry.Features] directly, omitted or explicit
+`properties=None` records `None` for every row; pass `properties={}` when
+empty mappings are wanted. Edits return replacement snapshots rather than
+changing an existing row.
+
+### `Features.__geo_interface__`
+
+`features.__geo_interface__` returns a fresh `FeatureCollection` with the
+record's geometries, properties, and IDs. Missing geometries and properties
+remain `null`, and rows without an ID omit `id`; encoding uses the same WGS 84,
+epoch, and M constraints as
+[`gm.to_feature_collection`][gometry.to_feature_collection].
+
+[`gm.to_feature_collection`][gometry.to_feature_collection] assembles a
+`FeatureCollection` from separate geometry and metadata columns, with keyword-only
+`properties` (and optional `ids`). Its geometry members are JSON-ready. The mapping is
+suitable for `json.dumps` **only when every property value is JSON-serializable**
+(strings, numbers, bools, `None`, and nested lists/dicts of those) — arbitrary
+Python objects in `properties` raise `TypeError` at dump time.
+
+`to_geojson` honors
+the WGS84 contract on the way out too: transform with
+[`to_space(Space(crs=4326, model="planar"))`][gometry.Geometry.to_space] first if your
+geometry is in another frame.
+For CRS-free geometry, the same contract assumes that the stored coordinates
+already are WGS84 longitude/latitude.
+
+Pass one mapping to broadcast shared metadata across every row (each feature gets
+an independent outer dictionary), or pass an aligned iterable of mappings/`None`.
+Omitting `properties` creates independent empty mappings. IDs are always aligned;
+scalar IDs never broadcast, avoiding accidental duplicate identifiers.
 
 ## Pickle, multiprocessing, and copies
 
-All durable value and container types (`Geometry`, `GeometryArray`, `Circle`,
-`CircleArray`, `CellArray`, `ListArray`, `Features`, `Feature`, `CRS`, cell
-classes, `Coordinates`, `GeometryParts`, and `SpatialIndex`) support `pickle`,
-`multiprocessing`, `copy.copy`/`deepcopy` (sharing immutable storage), and
-`copy.replace` on `Feature`/`Features` (Python 3.13+). Pickles preserve CRS,
-epochs, Z/M, missing masks, solved exact circles, and live spatial-index
-handles, while rebuilding derived caches and search trees on load. With pickle
-protocol 5, packed `GeometryArray` buffers support out-of-band `PickleBuffer`
-callbacks.
+Pickle applies to durable public value and container types: [`Geometry`][gometry.Geometry],
+`GeometryArray`, [`Circle`][gometry.Circle], [`CircleArray`][gometry.CircleArray],
+[`CellArray`][gometry.CellArray], [`ListArray`][gometry.ListArray],
+[`Features`][gometry.Features], `CRS`, [`H3Cell`][gometry.H3Cell], and
+[`S2Cell`][gometry.S2Cell].
+Their CRS, epoch, and Z/M metadata remain intact through pickle.
+
+The same value
+protocol supports [`multiprocessing`](https://docs.python.org/3/library/multiprocessing.html),
+[`concurrent.futures`](https://docs.python.org/3/library/concurrent.futures.html), joblib, and cache
+storage; [`copy`](https://docs.python.org/3/library/copy.html#copy.copy)/[`deepcopy`](https://docs.python.org/3/library/copy.html#copy.deepcopy) use it as well.
+
+Spatial indexes and prepared
+geometries serialize durable input state and rebuild derived acceleration
+structures when loaded. [`Coordinates`][gometry.Coordinates] is picklable as an owner-retaining
+view, preserving its selected layout and flattened row indexes; iterator types
+are not picklable. [`GeometryParts`][gometry.GeometryParts] is picklable as an
+immutable parent view; it is reconstructed from its geometry when unpickled.
+
+Both `copy.copy(features)` and `copy.deepcopy(features)` share the admitted
+immutable geometry, property and ID storage. Neither operation needs to walk
+every row. Use `features.materialize()` when a small selection should stop
+retaining its larger parent buffers.
+
+On Python 3.13 and newer, `copy.replace` works with both `Feature` and `Features`.
+It shares omitted fields and validates replacement values. An explicit `None`
+clears a field; omitting it retains the original.
+
+```python exec="on" source="block" result="text"
+from copy import replace
+
+import gometry as gm
+
+feature = gm.Feature(gm.Point(1, 2))
+features = gm.Features([feature.geometry])
+transformed_geometries = gm.points([3], [4])
+updated_row = replace(feature, id=42)
+updated_features = replace(features, geometries=transformed_geometries)
+```
+
+For named property columns, use `features.with_columns({"rank": new_ranks})`.
+The supplied columns must match the feature count. `with_geometries`, `with_ids`
+and `select_columns` compose with the same immutable snapshot and alignment rules.
+
+With pickle protocol 5, packed `GeometryArray` payload columns and their offsets
+can be sent out of band when the pickler uses `buffer_callback`. Those buffers
+are read-only `PickleBuffer` values; the unpickler must receive the collected
+buffers. Pickle protocol 5 alone does not make ordinary process-pool transfers
+zero-copy or create shared memory.
+
+Circle pickles retain the solved disk, including its exact planar values and
+working CRS. Loading does not repeat the optimization or replace the solution
+with its rounded center and radius.
+
+### Stored-format compatibility
+
+New releases retain support for reading released pickle formats.
+Older releases need not read pickles written by newer ones.
+
+The durable state includes coordinate dimensions, CRS definitions, coordinate
+epochs, missing rows, group offsets, and spatial-index handles, including removed
+handles. Packed numeric columns use little-endian values with fixed-width
+offsets, independent of the host architecture. Derived indexes, prepared
+geometry, CRS caches, and validation verdicts are rebuilt, so numerical results
+and diagnostics can reflect bug fixes and updated CRS authority data.
+
+WKB, WKT, GeoJSON, GeoArrow, and GeoParquet retain their standard formats rather
+than acquiring a gometry-specific envelope. GeoParquet carries its own format
+version; unknown major versions are rejected. For storage shared with other
+applications, use [Arrow and GeoParquet](arrow.md) and check their documented
+CRS, epoch, and dimension support. Pickles require gometry and any optional
+packages used by the stored objects; only load pickles from trusted sources.
 
 ```python exec="on" source="block" result="text"
 import pickle
+
 import gometry as gm
 
-point = gm.Point(1, 2, crs=4326, epoch=2020.5)
+point = gm.Point(1, 2, space=gm.Space(crs=4326, epoch=2020.5))
 restored = pickle.loads(pickle.dumps(point))
-print("pickle match:", restored == point, restored.crs, restored.epoch)
+print(restored == point, restored.crs, restored.epoch)
 ```
 
-New releases remain backward-compatible with older released pickle formats. Only
-unpickle trusted data — for cross-service or untrusted exchange, use WKB,
-GeoJSON, or [Arrow / GeoParquet](arrow.md).
+!!! note "Dimensional empties"
+    WKT and WKB preserve empty axes (`POINT Z EMPTY` stays XYZ). GeoJSON has no
+    dimensional-empty or explicit empty-multipart encoding — `to_geojson()` emits
+    a coordinate-less top-level empty, and raises rather than dropping a member
+    or flattening Z/M identity. Prefer WKT/WKB/[`equals_identical`][gometry.equals_identical]
+    when axes or multipart member positions matter.
+
+Coming from Shapely? See [Migrating](../migrating/index.md#coming-from-shapely).
+
+## See also
+
+- [Arrow & storage](arrow.md) — the columnar boundary that carries gometry's epoch extension, plus GeoParquet and lonboard.
+- [DataFrames](dataframes.md) — Polars uses the WKB/EWKB binary storage boundary.
+- [Ecosystem & interoperability](index.md) — the partner matrix.

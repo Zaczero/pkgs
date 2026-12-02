@@ -39,8 +39,9 @@ impl PartialOrd for BadTriangle {
 
 impl Ord for BadTriangle {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.angle
-            .total_cmp(&other.angle)
+        self.area_bad
+            .cmp(&other.area_bad)
+            .then_with(|| self.angle.total_cmp(&other.angle))
             .then_with(|| self.area.total_cmp(&other.area))
             .then_with(|| {
                 self.corners
@@ -61,12 +62,12 @@ impl BadTriangle {
         coordinates: &CdtCoordinates,
         min_angle: Option<f64>,
         max_area: Option<f64>,
-    ) -> Result<Option<Self>> {
+    ) -> Option<Self> {
         #[cfg(test)]
         update_work(|work| {
             work.quality_checks = work.quality_checks.saturating_add(1);
         });
-        let mut corners = coordinates.metric_frame(triangle)?;
+        let mut corners = coordinates.triangle_points(triangle);
         if max_area.is_some() {
             corners
                 .sort_unstable_by(|&left, &right| super::exact_delaunay::compare_xy(left, right));
@@ -74,30 +75,28 @@ impl BadTriangle {
         let [a, b, c] = corners;
         let angle_bad = min_angle.is_some_and(|limit| triangle_min_angle_degrees(a, b, c) < limit);
         let area = max_area.map_or(0.0, |_| open_xy_cycle_magnitude(&[a, b, c]).get());
-        let area_bad = if let Some(limit) = max_area {
-            coordinates.triangle_exceeds_area(triangle, limit)?
-        } else {
-            false
-        };
+        let area_bad =
+            max_area.is_some_and(|limit| coordinates.triangle_exceeds_area(triangle, limit));
         if !angle_bad && !area_bad {
-            return Ok(None);
+            return None;
         }
         if max_area.is_none() {
             corners
                 .sort_unstable_by(|&left, &right| super::exact_delaunay::compare_xy(left, right));
         }
         let [a, b, c] = corners;
-        Ok(Some(Self {
+        Some(Self {
             face,
             triangle,
             corners,
+            area_bad,
             angle: if angle_bad {
                 radius_edge_ratio(a, b, c)
             } else {
                 0.0
             },
             area,
-        }))
+        })
     }
 }
 
@@ -251,7 +250,7 @@ impl ConstraintCircle {
 }
 
 impl ConstraintIndex {
-    fn new(pieces: &ConstraintPieces, coordinates: &CdtCoordinates) -> Result<Self> {
+    pub(super) fn new(pieces: &ConstraintPieces, coordinates: &CdtCoordinates) -> Result<Self> {
         let circles = pieces
             .values()
             .map(|piece| ConstraintCircle::new(coordinates, piece.start_site, piece.end_site))
@@ -268,12 +267,12 @@ impl ConstraintIndex {
         center: XY,
     ) -> Result<Option<HalfedgeId>> {
         let query = coordinates.point_query(center);
-        let bounds = coordinates.axis_bounds(query)?;
+        let bounds = coordinates.axis_bounds(query);
         let [(min_x, max_x), (min_y, max_y)] = bounds;
         let envelope = AABB::from_corners([min_x, min_y], [max_x, max_y]);
         let mut selected = None;
         for circle in self.tree.locate_in_envelope_intersecting(envelope) {
-            if !coordinates.in_diametral_circle(circle.sites.0, circle.sites.1, query)? {
+            if !coordinates.in_diametral_circle(circle.sites.0, circle.sites.1, query) {
                 continue;
             }
             let replace = selected.is_none_or(|previous: &ConstraintCircle| {
@@ -295,13 +294,22 @@ impl ConstraintIndex {
             .transpose()
     }
 
-    fn remove(&mut self, coordinates: &CdtCoordinates, piece: &ConstraintPiece) -> Result<()> {
+    pub(super) fn remove(
+        &mut self,
+        coordinates: &CdtCoordinates,
+        piece: &ConstraintPiece,
+    ) -> Result<()> {
         let circle = ConstraintCircle::new(coordinates, piece.start_site, piece.end_site)?;
         self.tree.remove(&circle);
         Ok(())
     }
 
-    fn insert(&mut self, coordinates: &CdtCoordinates, start: usize, end: usize) -> Result<()> {
+    pub(super) fn insert(
+        &mut self,
+        coordinates: &CdtCoordinates,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
         self.tree
             .insert(ConstraintCircle::new(coordinates, start, end)?);
         Ok(())
@@ -309,31 +317,12 @@ impl ConstraintIndex {
 }
 
 impl FaceLabels {
-    pub(super) fn new(count: usize) -> Self {
-        Self(vec![None; count])
-    }
-
     #[expect(
         clippy::indexing_slicing,
         reason = "FaceId is enumerated from the same live mesh whose face count sizes this label table"
     )]
     pub(super) fn get(&self, face: FaceId) -> Option<bool> {
         self.0[face.index()]
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "FaceId is enumerated from the same live mesh whose face count sizes this label table"
-    )]
-    pub(super) fn set(&mut self, face: FaceId, value: bool) {
-        self.0[face.index()] = Some(value);
-    }
-
-    pub(super) fn into_inside(self) -> Vec<bool> {
-        self.0
-            .into_iter()
-            .map(|value| value.unwrap_or(false))
-            .collect()
     }
 }
 
@@ -405,8 +394,8 @@ pub(in crate::geometry::tessellation::delaunay) fn triangle_min_angle_degrees(
 fn longest_edge_midpoint_for(
     coordinates: &CdtCoordinates,
     [a, b, c]: [usize; 3],
-) -> Result<(XY, [usize; 2])> {
-    let [pa, pb, pc] = coordinates.metric_frame([a, b, c])?;
+) -> (XY, [usize; 2]) {
+    let [pa, pb, pc] = coordinates.triangle_points([a, b, c]);
     let length = |left: XY, right: XY| (left.x - right.x).hypot(left.y - right.y);
     let edge = if length(pa, pb) >= length(pb, pc) && length(pa, pb) >= length(pc, pa) {
         (a, b)
@@ -417,14 +406,45 @@ fn longest_edge_midpoint_for(
     };
     let edge_sites: [usize; 2] = edge.into();
     let [start, end] = edge_sites;
-    Ok((coordinates.rounded_midpoint(start, end)?, edge_sites))
+    (coordinates.rounded_midpoint(start, end), edge_sites)
 }
 
 impl ConstrainedMesh {
+    /// An input corner bounded by two constrained sides cannot be widened by
+    /// splitting either side. Do not repeatedly refine that same unavoidable
+    /// angle when area does not independently require work.
+    fn fixed_corner_below(&self, sites: [usize; 3], target: f64) -> bool {
+        let [a, b, c] = self.coordinates.triangle_points(sites);
+        let [ia, ib, ic] = sites;
+        for ((previous, corner, next), (a, center, b)) in [
+            ((ic, ia, ib), (c, a, b)),
+            ((ia, ib, ic), (a, b, c)),
+            ((ib, ic, ia), (b, c, a)),
+        ] {
+            let constrained = |a, b| {
+                self.mesh
+                    .edge_slot(a, b)
+                    .or_else(|| self.mesh.edge_slot(b, a))
+                    .is_some_and(|edge| self.is_constrained(edge))
+            };
+            if !constrained(previous, corner) || !constrained(corner, next) {
+                continue;
+            }
+            let ax = a.x - center.x;
+            let ay = a.y - center.y;
+            let bx = b.x - center.x;
+            let by = b.y - center.y;
+            let angle = (ax * by - ay * bx).abs().atan2(ax * bx + ay * by);
+            if angle.to_degrees() < target {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Ruppert refinement of the inside faces to `min_angle` degrees and/or
-    /// `max_area`, inserting at most `limit` vertices. A budget refusal reports
-    /// the prospective count of the next required insertion, excluding input
-    /// vertices. Construction failures retain their native error.
+    /// `max_area`, inserting at most `limit` vertices. The last complete mesh
+    /// is retained when optional refinement reaches that limit.
     pub(in crate::geometry::tessellation::delaunay) fn refine(
         &mut self,
         points: &mut Vec<Point>,
@@ -432,8 +452,88 @@ impl ConstrainedMesh {
         max_area: Option<f64>,
         limit: usize,
     ) -> Result<()> {
+        let original_count = points.len();
+        if max_area.is_some() {
+            self.refine_phase(points, None, max_area, limit, true)?;
+        }
+        let Some(target) = min_angle.filter(|target| *target <= 60.0) else {
+            // This owner measures planar coordinate triangles. Geographic
+            // refinement has its separate physical retained-tangent owner.
+            return Ok(());
+        };
+        let remaining = limit.saturating_sub(points.len().saturating_sub(original_count));
+        if remaining == 0 {
+            return Ok(());
+        }
+        let before = self.angle_deficits(target);
+        if before.is_empty() {
+            return Ok(());
+        }
+        // One complete phase transaction, not a whole-mesh clone per proposal.
+        // Its finite frontier contains the initial faces only; descendants do
+        // not acquire fresh angle work simply because insertion created them.
+        let incumbent = self.clone();
+        let incumbent_points = points.clone();
+        let result = self.refine_phase(points, Some(target), None, remaining, false);
+        if let Err(error) = result {
+            *self = incumbent;
+            *points = incumbent_points;
+            return Err(error);
+        }
+        let after = self.angle_deficits(target);
+        let improved = after
+            .iter()
+            .zip(&before)
+            .map(|(after, before)| after.total_cmp(before))
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| after.len().cmp(&before.len()))
+            .is_lt();
+        if !improved {
+            *self = incumbent;
+            *points = incumbent_points;
+        }
+        Ok(())
+    }
+
+    /// Compare the worst remaining attainable angle deficits first. Fixed
+    /// boundary corners do not hide improvements elsewhere in the region.
+    fn angle_deficits(&self, target: f64) -> Vec<f64> {
+        let inside = self.inside_faces();
+        let mut deficits = Vec::new();
+        for (face, kept) in self.mesh.face_ids().zip(inside) {
+            if !kept || !self.mesh.alive(face) {
+                continue;
+            }
+            let sites = self.mesh.triangle(face);
+            if self.fixed_corner_below(sites, target) {
+                continue;
+            }
+            let [a, b, c] = self.coordinates.triangle_points(sites);
+            let deficit = target - triangle_min_angle_degrees(a, b, c);
+            if deficit > 0.0 {
+                deficits.push(deficit);
+            }
+        }
+        deficits.sort_unstable_by(|a, b| b.total_cmp(a));
+        deficits
+    }
+
+    fn refine_phase(
+        &mut self,
+        points: &mut Vec<Point>,
+        min_angle: Option<f64>,
+        max_area: Option<f64>,
+        limit: usize,
+        enqueue_descendants: bool,
+    ) -> Result<()> {
         let inside = self.inside_faces();
         let mut bad = BinaryHeap::new();
+        let maximum_faces = inside
+            .iter()
+            .filter(|inside| **inside)
+            .count()
+            .saturating_add(limit.saturating_mul(2));
+        let mut desired_faces = 0.0_f64;
         #[cfg(test)]
         update_work(|counters| {
             counters.bad_face_scans = counters.bad_face_scans.saturating_add(1);
@@ -447,11 +547,18 @@ impl ConstrainedMesh {
                     &self.coordinates,
                     min_angle,
                     max_area,
-                )?
+                )
             {
+                if let Some(area) = max_area {
+                    desired_faces += (entry.area / area).min(maximum_faces as f64 + 1.0);
+                }
                 bad.push(entry);
             }
         }
+        // When the area estimate exceeds the existing output allowance, give
+        // each initial deficient neighborhood useful work once. Exhausting the
+        // allowance on descendants would still leave this target unresolved.
+        let enqueue_descendants = enqueue_descendants && desired_faces <= maximum_faces as f64;
         if bad.is_empty() {
             return Ok(());
         }
@@ -466,38 +573,32 @@ impl ConstrainedMesh {
             {
                 continue;
             }
+            if !entry.area_bad
+                && let Some(target) = min_angle
+                && self.fixed_corner_below(entry.triangle, target)
+            {
+                continue;
+            }
             if inserted >= limit {
-                return Err(GeometryErrorKind::GeneratedOutputTooLarge {
-                    operation: "triangulate",
-                    parameter: if min_angle.is_none() {
-                        "max_area"
-                    } else if max_area.is_none() {
-                        "min_angle"
-                    } else {
-                        "min_angle/max_area"
-                    },
-                    produced: inserted.saturating_add(1),
-                    limit,
-                }
-                .into());
+                break;
             }
             // No finite binary64 can represent this center. Ruppert can
             // still make progress with the explicitly chosen longest-edge
             // midpoint; this is not a recovery for construction errors.
-            let (center, center_construction) =
-                if let Some(center) = self.coordinates.circumcenter(entry.triangle)? {
-                    (center, RefinementConstruction::Circumcenter)
-                } else {
-                    let (midpoint, edge) =
-                        longest_edge_midpoint_for(&self.coordinates, entry.triangle)?;
-                    (midpoint, RefinementConstruction::LongestEdgeMidpoint(edge))
-                };
+            let (center, center_construction) = if let Some(center) =
+                self.coordinates.circumcenter(entry.triangle)?
+            {
+                (center, RefinementConstruction::Circumcenter)
+            } else {
+                let (midpoint, edge) = longest_edge_midpoint_for(&self.coordinates, entry.triangle);
+                (midpoint, RefinementConstruction::LongestEdgeMidpoint(edge))
+            };
             // A constrained edge or the hull stops this center's location walk.
             // Rounded source splits carry a half-ULP incidence certificate.
             let encroached = circles.encroached(&self.mesh, &self.coordinates, center)?;
             let center_query = self.coordinates.point_query(center);
             let placed = if let Some(edge) = encroached {
-                self.prepare_split(&circles, edge)?
+                self.prepare_split(&circles, edge)
             } else {
                 match self.mesh.locate_bounded(
                     &self.coordinates,
@@ -508,16 +609,33 @@ impl ConstrainedMesh {
                     LocationOutcome::Located(Located::OnEdge(edge))
                         if self.is_constrained(edge) =>
                     {
-                        self.prepare_split(&circles, edge)?
+                        self.prepare_split(&circles, edge)
                     },
-                    LocationOutcome::Located(located) => PreparedSplit {
+                    LocationOutcome::Located(located) => Ok(PreparedSplit {
                         candidate: center,
                         located,
                         constraint: None,
                         construction: Some(center_construction),
-                    },
-                    LocationOutcome::Blocked(edge) => self.prepare_split(&circles, edge)?,
+                    }),
+                    LocationOutcome::Blocked(edge) => self.prepare_split(&circles, edge),
                 }
+            };
+            // Candidate preparation has not mutated the mesh. A split that
+            // cannot be represented is a local refinement plateau, not a
+            // failure to produce the already complete constrained mesh.
+            let placed = match placed {
+                Ok(placed) => placed,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        crate::error::ErrorKind::Geometry(
+                            GeometryErrorKind::UnrepresentableOutput { .. }
+                        )
+                    ) =>
+                {
+                    continue;
+                },
+                Err(error) => return Err(error),
             };
             let PreparedSplit {
                 candidate,
@@ -526,7 +644,7 @@ impl ConstrainedMesh {
                 construction,
             } = placed;
             if matches!(located, Located::OnVertex) {
-                return Err(GeometryErrorKind::unrepresentable_output("triangulate"));
+                continue;
             }
             let site = points.len();
             if self.coordinates.sites.len() != site {
@@ -639,7 +757,7 @@ impl ConstrainedMesh {
                 circles.insert(&self.coordinates, site, piece.end_site)?;
             }
             faces.refresh(&self.mesh, &self.constrained, &mut changed)?;
-            for &face in &changed {
+            for &face in changed.iter().filter(|_| enqueue_descendants) {
                 if self.mesh.alive(face)
                     && faces.get(face) == Some(true)
                     && let Some(entry) = BadTriangle::new(
@@ -648,12 +766,13 @@ impl ConstrainedMesh {
                         &self.coordinates,
                         min_angle,
                         max_area,
-                    )?
+                    )
                 {
                     bad.push(entry);
                 }
             }
-            if !changed.contains(&entry.face)
+            if enqueue_descendants
+                && !changed.contains(&entry.face)
                 && self.mesh.alive(entry.face)
                 && self.mesh.triangle(entry.face) == entry.triangle
                 && faces.get(entry.face) == Some(true)
@@ -665,7 +784,11 @@ impl ConstrainedMesh {
         Ok(())
     }
 
-    fn prepare_split(&self, circles: &ConstraintIndex, e: HalfedgeId) -> Result<PreparedSplit> {
+    pub(super) fn prepare_split(
+        &self,
+        circles: &ConstraintIndex,
+        e: HalfedgeId,
+    ) -> Result<PreparedSplit> {
         let (start, end) = self.mesh.edge_vertices(e);
         if self.is_constrained(e) {
             let Some(piece) = self.constraint_pieces.get(ordered(start, end)) else {
@@ -697,7 +820,7 @@ impl ConstrainedMesh {
                 construction: None,
             });
         }
-        let midpoint = self.coordinates.rounded_midpoint(start, end)?;
+        let midpoint = self.coordinates.rounded_midpoint(start, end);
         let located = match self.mesh.locate_bounded(
             &self.coordinates,
             e.face(),

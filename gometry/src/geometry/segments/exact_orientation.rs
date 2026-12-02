@@ -63,6 +63,23 @@ fn stored_orientation_sign_slow(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy:
     {
         return sign;
     }
+    match stored_orientation_sum(ax, ay, bx, by, cx, cy).ordering() {
+        std::cmp::Ordering::Less => ExactSign::Negative,
+        std::cmp::Ordering::Equal => ExactSign::Zero,
+        std::cmp::Ordering::Greater => ExactSign::Positive,
+    }
+}
+
+/// Determinant of the original coordinates, with no intermediate rounding.
+/// `stored_orientation_sign` is usually cheaper when only its sign is needed.
+pub(in crate::geometry) fn stored_orientation_sum(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+) -> ExactSum {
     let mut sum = ExactSum::zero();
     sum.add_product(bx, cy);
     sum.subtract_product(bx, ay);
@@ -70,11 +87,7 @@ fn stored_orientation_sign_slow(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy:
     sum.subtract_product(by, cx);
     sum.add_product(by, ax);
     sum.add_product(ay, cx);
-    match sum.ordering() {
-        std::cmp::Ordering::Less => ExactSign::Negative,
-        std::cmp::Ordering::Equal => ExactSign::Zero,
-        std::cmp::Ordering::Greater => ExactSign::Positive,
-    }
+    sum
 }
 
 /// Exact sign of `(b - a) x (d - c)` over stored binary64 coordinates: the

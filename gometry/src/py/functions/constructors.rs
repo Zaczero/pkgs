@@ -5,14 +5,13 @@ use pyo3::types::PyAny;
 use crate::geometry::{CoordSeq, LineSeq, Point, Polygon, Ring, Shape};
 use crate::py::errors::InvalidGeometryError;
 use crate::{
-    CoordinateAxes, Crs, Frame, FrameAdoption, GeometryKind, PyGeometry, PyGeometryArray, Typed,
-    box_polygon, broadcast_coordinate_group, broadcast_crs_coordinate_inputs,
-    coordinate_column_values, coordinate_column_values_exact, coordinate_column_values_from_buffer,
-    coordinate_epoch_option, coordinate_sequence_len_hint, crs, ensure_homogeneous_axes,
-    exact_geometry, extract_coordinate, extract_coordinate_or_empty, extract_points,
-    finite_coordinate_required, optional_coordinate_column_values,
-    optional_coordinate_column_values_from_buffer, optional_coordinates, parse_crs,
-    parse_crs_epoch,
+    CoordinateAxes, GeometryKind, PyGeometry, PyGeometryArray, Space, Typed, box_polygon,
+    broadcast_coordinate_group, broadcast_crs_coordinate_inputs, coordinate_column_values,
+    coordinate_column_values_exact, coordinate_column_values_from_buffer,
+    coordinate_sequence_len_hint, crs, ensure_homogeneous_axes, exact_geometry, extract_coordinate,
+    extract_coordinate_or_empty, extract_points, finite_coordinate_required,
+    optional_coordinate_column_values, optional_coordinate_column_values_from_buffer,
+    optional_coordinates,
 };
 
 mod builders;
@@ -20,8 +19,9 @@ mod pyfuncs;
 
 use builders::{build_box_shape, build_geometry_array};
 pub(crate) use builders::{
-    build_geometry_collection, build_line_string, build_multi_line_string, build_multi_point,
-    build_multi_polygon, build_point, build_polygon,
+    build_circular_string, build_composite, build_geometry_collection, build_line_string,
+    build_multi_line_string, build_multi_point, build_multi_polygon, build_point, build_polygon,
+    require_planar,
 };
 use pyfuncs::{
     box_, boxes, line_strings, multi_line_strings, multi_points, multi_polygons, points, polygons,

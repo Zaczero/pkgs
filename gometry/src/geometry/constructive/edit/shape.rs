@@ -37,6 +37,13 @@ impl Shape {
                 geometries.try_map_members(|geometry| geometry.map_xy_with(op))?,
             ),
             Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                )
+                .into());
+            },
         })
     }
 
@@ -78,20 +85,45 @@ impl Shape {
         {
             return Ok(self.clone());
         }
+        self.require_circular_similarity("affine_transform", [
+            matrix[0], matrix[1], matrix[2], matrix[3],
+        ])?;
         self.affine(matrix)
+    }
+
+    /// Admit a linear map for a value holding circular arcs. Only a similarity (rotation,
+    /// reflection and uniform scaling, within 1e-12 of the matrix's largest entry) maps a
+    /// circle to a circle, so its image is the arc through the mapped control points. Any
+    /// other map would draw an ellipse, which no curve kind represents.
+    fn require_circular_similarity(
+        &self,
+        operation: &'static str,
+        [a, b, d, e]: [f64; 4],
+    ) -> Result<()> {
+        let tolerance = 1e-12 * a.abs().max(b.abs()).max(d.abs()).max(e.abs());
+        let rotation = (a - e).abs() <= tolerance && (b + d).abs() <= tolerance;
+        let reflection = (a + e).abs() <= tolerance && (b - d).abs() <= tolerance;
+        if rotation || reflection {
+            return Ok(());
+        }
+        self.circular_arc_kind().map_or(Ok(()), |kind| {
+            Err(crate::geometry::GeometryErrorKind::arc_distortion(
+                operation, kind,
+            ))
+        })
     }
 
     pub fn rotate(&self, angle: f64, origin: (f64, f64)) -> Result<Self> {
         let (sin, cos) = angle.sin_cos();
-        self.affine_about_origin(cos, -sin, sin, cos, origin)
+        self.affine_about_origin("rotate", cos, -sin, sin, cos, origin)
     }
 
     pub fn scale(&self, xfact: f64, yfact: f64, origin: (f64, f64)) -> Result<Self> {
-        self.affine_about_origin(xfact, 0.0, 0.0, yfact, origin)
+        self.affine_about_origin("scale", xfact, 0.0, 0.0, yfact, origin)
     }
 
     pub fn skew(&self, xs: f64, ys: f64, origin: (f64, f64)) -> Result<Self> {
-        self.affine_about_origin(1.0, xs.tan(), ys.tan(), 1.0, origin)
+        self.affine_about_origin("skew", 1.0, xs.tan(), ys.tan(), 1.0, origin)
     }
 
     /// Linear map about `origin` evaluated as `origin + M*(p - origin)` so
@@ -99,6 +131,7 @@ impl Shape {
     /// `xoff = ox - a*ox` form (which can produce `inf - inf` NaNs).
     fn affine_about_origin(
         &self,
+        operation: &'static str,
         m00: f64,
         m01: f64,
         m10: f64,
@@ -109,6 +142,7 @@ impl Shape {
         if linear.is_identity() {
             return Ok(self.clone());
         }
+        self.require_circular_similarity(operation, [m00, m01, m10, m11])?;
         let transform = linear.at(origin)?;
         self.try_map_coordseqs(
             |seq| seq.try_affine_about_origin(&transform),
@@ -135,6 +169,12 @@ impl Shape {
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => (0.0, 0.0),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 

@@ -220,11 +220,29 @@ def test_finite_voronoi_clip_retains_every_analytic_hull_bisector(
         }
 
 
-def test_voronoi_ray_starting_on_clip_boundary_is_a_dropped_edge_not_an_error() -> None:
+def test_voronoi_clip_drops_boundary_and_point_only_rays() -> None:
     sites = gm.MultiPoint([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])
-    edges = sites.voronoi(output='edges', clip=gm.box(0.5, -1.0, 2.0, 2.0))
-    assert len(edges) == 2
-    assert all(len(set(edge.coords)) == 2 for edge in edges)
+    vertex = (0.5, 0.5)
+    diagonal = frozenset((vertex, (2.0, 2.0)))
+    outward = frozenset((vertex, (0.25, 0.5)))
+    coincident = frozenset((vertex, (0.5, -1.0)))
+
+    def assert_edges(min_x, expected):
+        clip = gm.box(min_x, -1.0, 2.0, 2.0)
+        edges = sites.voronoi(output='edges', clip=clip)
+        assert len(edges) == len(expected)
+        assert {
+            frozenset(tuple(point) for point in edge.coords) for edge in edges
+        } == expected
+        return sites.voronoi(output='polygons', clip=clip)
+
+    # The circumcenter is interior: all three rays separate occupied cells.
+    assert_edges(0.25, {diagonal, outward, coincident})
+    # At x=1/2 the west ray clips to a point, and the south ray lies on the
+    # clip exterior. Neither separates two positive-area clipped cells.
+    cells = assert_edges(0.5, {diagonal})
+    assert cells[0].geometry_type == 'Polygon' and cells[0].is_empty
+    assert gm.equals(gm.intersection(cells[1], cells[2]), gm.LineString(list(diagonal)))
 
 
 def test_zm_interpolation_uses_the_convex_form_on_every_path() -> None:
@@ -240,17 +258,17 @@ def test_zm_interpolation_uses_the_convex_form_on_every_path() -> None:
     assert big - (-big) == math.inf  # the trap the convex form avoids
 
     for crs in (None, 4326, 3857):
-        low = gm.Point(0.0, 0.0, z=-big, crs=crs)
-        high = gm.Point(1.0, 0.0, z=big, crs=crs)
+        low = gm.Point(0.0, 0.0, z=-big, space=gm.Space(crs=crs))
+        high = gm.Point(1.0, 0.0, z=big, space=gm.Space(crs=crs))
         assert gm.point_between(low, high, 0.5, normalized=True).z == 0.0, crs
 
-        low_m = gm.Point(0.0, 0.0, m=-big, crs=crs)
-        high_m = gm.Point(1.0, 0.0, m=big, crs=crs)
+        low_m = gm.Point(0.0, 0.0, m=-big, space=gm.Space(crs=crs))
+        high_m = gm.Point(1.0, 0.0, m=big, space=gm.Space(crs=crs))
         assert gm.point_between(low_m, high_m, 0.5, normalized=True).m == 0.0, crs
 
     # ordinary magnitudes are unchanged
-    a = gm.Point(0, 0, z=10.0, crs=4326)
-    b = gm.Point(1, 0, z=20.0, crs=4326)
+    a = gm.Point(0, 0, z=10.0, space=gm.Space(crs=4326))
+    b = gm.Point(1, 0, z=20.0, space=gm.Space(crs=4326))
     assert gm.point_between(a, b, 0.5, normalized=True).z == 15.0
 
 

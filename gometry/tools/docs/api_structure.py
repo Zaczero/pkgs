@@ -48,6 +48,18 @@ GEOMETRY_LEAVES = (
     'GeometryCollection',
 )
 
+# PostGIS and ISO SQL/MM curve and surface kinds, documented beside the simple features.
+CURVE_LEAVES = (
+    'CircularString',
+    'CompoundCurve',
+    'CurvePolygon',
+    'MultiCurve',
+    'MultiSurface',
+    'PolyhedralSurface',
+    'TIN',
+    'Triangle',
+)
+
 ERRORS = (
     'GeometryError',
     'InvalidGeometryError',
@@ -218,9 +230,12 @@ PAGES: tuple[Page, ...] = (
     Page(
         'geometry-types',
         'Geometry types',
-        'The seven typed geometry classes and the members unique to each type. Shared operations live on Geometry.',
-        (section(*GEOMETRY_LEAVES),),
-        (('Geometry', 'geometry.md'),),
+        'The seven simple-feature classes, the eight curve and surface classes, and the members unique to each type. Shared operations live on Geometry.',
+        (
+            section(*GEOMETRY_LEAVES, title='Simple features'),
+            section(*CURVE_LEAVES, title='Curves and surfaces'),
+        ),
+        (('Geometry', 'geometry.md'), ('Curves & surfaces', '../../guide/curves.md')),
     ),
     Page(
         'geometry-array',
@@ -248,7 +263,7 @@ PAGES: tuple[Page, ...] = (
         'CRS',
         'Coordinate reference systems, transformations, catalogs, and grid resources.',
         (
-            section('CRS', title='CRS object'),
+            section('CRS', 'Space', 'Sphere', title='CRS and space types'),
             section(title='CRS functions', prefixes=('crs_',)),
         ),
         (('CRS, units & measurement', '../guide/crs.md'),),
@@ -257,7 +272,15 @@ PAGES: tuple[Page, ...] = (
         'grids',
         'Grids & cells',
         'Grid-generic cells and the shared columnar CellArray container.',
-        (section('Cell', 'CellArray'),),
+        (
+            section('Cell', 'CellArray', title='Types'),
+            section(
+                'cell_difference',
+                'cell_intersection',
+                'cell_union',
+                title='Set operations',
+            ),
+        ),
         (('Grids & geocodes', '../guide/grids.md'),),
     ),
     Page(

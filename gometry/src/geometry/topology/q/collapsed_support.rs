@@ -1,7 +1,9 @@
+//! Residual curve and point support after admitted areal regions absorb it.
+
 use super::{
     ChartSpan, CollapsedPointFaces, ExactGeographicChartInventory, FaceOccupancyState,
     GeometryErrorKind, GlobalFaceId, GlobalFaceTopology, QNodeId, QuotientFaces, ResourceError,
-    Result, RingKind, SourceEdgeKind, SourcePolygonId, SourceRowId,
+    Result, RingKind, RingSourceDomain, SourceEdgeKind, SourcePolygonId, SourceRingId, SourceRowId,
 };
 
 #[derive(Clone, Copy)]
@@ -23,9 +25,6 @@ pub(in crate::geometry::topology::q) fn collapsed_ring_node(
     ring: &super::super::exact::ExactSourceRing,
     topology: &QuotientFaces,
 ) -> Result<Option<QNodeId>> {
-    if ring.kind != RingKind::Collapsed {
-        return Ok(None);
-    }
     let mut node = None;
     for edge_index in ring.source_edges.clone() {
         let ports = topology.source_edge_ports.get(edge_index).ok_or_else(|| {
@@ -50,6 +49,7 @@ pub(in crate::geometry::topology::q) fn collapsed_ring_node(
 
 pub(in crate::geometry::topology::q) fn collapsed_point_candidates(
     sources: &ExactGeographicChartInventory,
+    domains: &[RingSourceDomain],
     topology: &QuotientFaces,
     global: &GlobalFaceTopology,
     face_count: usize,
@@ -58,7 +58,7 @@ pub(in crate::geometry::topology::q) fn collapsed_point_candidates(
     for ring in sources
         .rings
         .iter()
-        .filter(|ring| ring.hole && ring.kind == RingKind::Collapsed)
+        .filter(|ring| ring.hole && ring_is_collapsed(sources, domains, ring.id))
     {
         for edge_index in ring.source_edges.clone() {
             let ports = topology.source_edge_ports.get(edge_index).ok_or_else(|| {
@@ -90,9 +90,10 @@ pub(in crate::geometry::topology::q) fn collapsed_point_candidates(
             if let SourceEdgeKind::Ring {
                 polygon,
                 hole: true,
-                kind: RingKind::Collapsed,
+                ring,
                 ..
             } = edge.kind
+                && ring_is_collapsed(sources, domains, ring)
             {
                 collapsed_hole_nodes.push((polygon, span.nodes[0]));
             }
@@ -103,10 +104,17 @@ pub(in crate::geometry::topology::q) fn collapsed_point_candidates(
 
     let mut candidates = Vec::<CollapsedRingPointCandidate>::new();
     for (polygon_index, polygon) in sources.polygons.iter().enumerate() {
-        let Some(shell) = sources.rings.get(polygon.rings.start) else {
+        let Some(shell) = polygon
+            .rings
+            .clone()
+            .next()
+            .and_then(|ring| sources.rings.get(ring))
+        else {
             continue;
         };
-        if let Some(node) = collapsed_ring_node(shell, topology)? {
+        if ring_is_collapsed(sources, domains, shell.id)
+            && let Some(node) = collapsed_ring_node(shell, topology)?
+        {
             candidates.push(CollapsedRingPointCandidate {
                 node,
                 row: polygon.row,
@@ -131,9 +139,10 @@ pub(in crate::geometry::topology::q) fn collapsed_point_candidates(
             if let SourceEdgeKind::Ring {
                 polygon,
                 hole: false,
-                kind: RingKind::Collapsed,
+                ring,
                 ..
             } = edge.kind
+                && ring_is_collapsed(sources, domains, ring)
             {
                 candidates.push(CollapsedRingPointCandidate {
                     node: span.nodes[0],
@@ -155,20 +164,10 @@ pub(in crate::geometry::topology::q) fn collapsed_point_candidates(
     let mut face_candidates = Vec::<(usize, usize)>::new();
     for (candidate_index, candidate) in candidates.iter().enumerate() {
         let node_index = candidate.node.0 as usize;
-        let start = *topology.outgoing_offsets.get(node_index).ok_or_else(|| {
+        let fan = topology.node_fans().get_row(node_index).ok_or_else(|| {
             GeometryErrorKind::Invalid("collapsed ring point has no fan start".into())
         })?;
-        let end = *topology
-            .outgoing_offsets
-            .get(
-                node_index
-                    .checked_add(1)
-                    .ok_or(ResourceError::SizeOverflow)?,
-            )
-            .ok_or_else(|| {
-                GeometryErrorKind::Invalid("collapsed ring point has no fan end".into())
-            })?;
-        if start == end {
+        if fan.is_empty() {
             let face = global
                 .source_node_faces
                 .get(node_index)
@@ -182,9 +181,6 @@ pub(in crate::geometry::topology::q) fn collapsed_point_candidates(
             face_candidates.push((face.0 as usize, candidate_index));
             continue;
         }
-        let fan = topology.outgoing.get(start..end).ok_or_else(|| {
-            GeometryErrorKind::Invalid("collapsed ring point has an invalid fan".into())
-        })?;
         for &dart_id in fan {
             let local = *topology.dart_faces.get(dart_id.0 as usize).ok_or_else(|| {
                 GeometryErrorKind::Invalid("collapsed ring point fan has no local face".into())
@@ -216,12 +212,11 @@ pub(in crate::geometry::topology::q) fn trim_collapsed_points_on_face(
             GeometryErrorKind::Invalid("collapsed point face index is unknown".into())
         })?;
         let holes = state
-            .polygon_holes
-            .get(candidate.polygon.0 as usize)
+            .checked_polygon_holes(candidate.polygon)
             .ok_or_else(|| {
                 GeometryErrorKind::Invalid("collapsed point polygon is unknown".into())
             })?;
-        if *holes != 0 {
+        if holes != 0 {
             candidate.trimmed = true;
         }
     }
@@ -233,17 +228,25 @@ pub(in crate::geometry::topology::q) fn append_explicit_node_point_support(
     topology: &QuotientFaces,
     memberships: &mut Vec<(usize, SourceRowId)>,
 ) -> Result<()> {
-    if topology.source_point_ports.len() != sources.points.len() {
+    if topology.source_point_ports.len() != sources.source_catalog.points.len() {
         return Err(GeometryErrorKind::Invalid(
             "Q source-point ports do not match the source inventory".into(),
         )
         .into());
     }
-    for (source, &port_id) in sources.points.iter().zip(&topology.source_point_ports) {
+    for (source, &port_id) in sources
+        .source_catalog
+        .points
+        .iter()
+        .zip(&topology.source_point_ports)
+    {
         let port = topology.ports.get(port_id.0 as usize).ok_or_else(|| {
             GeometryErrorKind::Invalid("Q source point has an unknown port".into())
         })?;
-        memberships.push((port.node.0 as usize, source.row));
+        memberships.push((
+            port.node.0 as usize,
+            SourceRowId(u32::try_from(source.row).map_err(|_| ResourceError::SizeOverflow)?),
+        ));
     }
     for span in &topology.spans {
         if span.nodes[0] != span.nodes[1] {
@@ -267,6 +270,7 @@ pub(in crate::geometry::topology::q) fn append_explicit_node_point_support(
 pub(in crate::geometry::topology::q) fn span_has_collapsed_shell(
     span: &ChartSpan,
     sources: &ExactGeographicChartInventory,
+    domains: &[RingSourceDomain],
 ) -> Result<bool> {
     for owner in &span.owners {
         let edge = sources
@@ -275,11 +279,11 @@ pub(in crate::geometry::topology::q) fn span_has_collapsed_shell(
             .ok_or_else(|| {
                 GeometryErrorKind::Invalid("Q span has an unknown source edge".into())
             })?;
-        if matches!(edge.kind, SourceEdgeKind::Ring {
-            hole: false,
-            kind: RingKind::Collapsed,
-            ..
-        }) {
+        if let SourceEdgeKind::Ring {
+            hole: false, ring, ..
+        } = edge.kind
+            && ring_is_collapsed(sources, domains, ring)
+        {
             return Ok(true);
         }
     }
@@ -289,6 +293,7 @@ pub(in crate::geometry::topology::q) fn span_has_collapsed_shell(
 pub(in crate::geometry::topology::q) fn collect_collapsed_shell_candidates(
     span: &ChartSpan,
     sources: &ExactGeographicChartInventory,
+    domains: &[RingSourceDomain],
     state: Option<&FaceOccupancyState>,
     shells: &mut Vec<(SourceRowId, SourcePolygonId)>,
     holes: &mut Vec<(SourceRowId, SourcePolygonId)>,
@@ -307,9 +312,10 @@ pub(in crate::geometry::topology::q) fn collect_collapsed_shell_candidates(
         if let SourceEdgeKind::Ring {
             polygon,
             hole,
-            kind: RingKind::Collapsed,
+            ring,
             ..
         } = edge.kind
+            && ring_is_collapsed(sources, domains, ring)
         {
             let membership = (edge.row, polygon);
             if hole {
@@ -328,7 +334,7 @@ pub(in crate::geometry::topology::q) fn collect_collapsed_shell_candidates(
             continue;
         }
         let holes_before = if let Some(state) = state {
-            *state.polygon_holes.get(polygon.0 as usize).ok_or_else(|| {
+            state.checked_polygon_holes(polygon).ok_or_else(|| {
                 GeometryErrorKind::Invalid(
                     "collapsed shell references an unknown polygon occupancy".into(),
                 )
@@ -343,4 +349,28 @@ pub(in crate::geometry::topology::q) fn collect_collapsed_shell_candidates(
         });
     }
     Ok(())
+}
+
+/// Directed source admission, rather than coordinate collinearity, determines
+/// whether a ring contributes residual lower-dimensional support.
+fn ring_is_collapsed(
+    sources: &ExactGeographicChartInventory,
+    domains: &[RingSourceDomain],
+    ring: SourceRingId,
+) -> bool {
+    let index = ring.0 as usize;
+    match domains.get(index).expect("source domains cover every ring") {
+        RingSourceDomain::Planar => {
+            sources
+                .rings
+                .get(index)
+                .expect("source ring IDs belong to the inventory")
+                .kind
+                == RingKind::Collapsed
+        },
+        RingSourceDomain::Collapsed => true,
+        RingSourceDomain::PhysicalJordan
+        | RingSourceDomain::ClosedLift(_)
+        | RingSourceDomain::Invalid(_) => false,
+    }
 }

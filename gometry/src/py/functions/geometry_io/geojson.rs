@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use pyo3::exceptions::PyTypeError;
@@ -10,10 +11,12 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::collections::{HashMap, try_hash_map};
+use crate::geometry::space::GeometryModel;
 use crate::py::functions::bulk_rows::{StreamedShape, batch_bulk};
+use crate::py::space::PySpace;
 use crate::py::{errors, support};
 use crate::{
-    Crs, Frame, GeoJsonDecodeContext, PyGeometry, PyGeometryArray, Shape, Typed, Wgs84DefaultCrs,
+    Crs, GeoJsonDecodeContext, PyGeometry, PyGeometryArray, Shape, Space, Typed, Wgs84DefaultCrs,
     coerce_geojson_geometry_value, coerce_geojson_geometry_value_at, coordinate_epoch_option,
     copy_one_byte_buffer, exact_geometry, exact_geometry_array, guard_epoch_frame, io,
     is_concrete_batch, is_py_bytes_or_bytearray, mapping_as_dict, parse_geojson_geometry_value,
@@ -22,7 +25,7 @@ use crate::{
 
 enum DecodedGeoJson {
     Array(PyGeometryArray),
-    Scalar(Shape, Frame),
+    Scalar(Shape, Space),
 }
 
 fn decode_geojson_value(
@@ -108,7 +111,7 @@ fn geometry_document_into_py(
 ///     geometry-only and empty batches. Missing rows retain null properties
 ///     and no ID. When omitted, this is false.
 ///
-/// crs : CRS-like, default 'OGC:CRS84'
+/// crs : CRS-like or None
 ///     CRS to attach. GeoJSON coordinates are WGS 84 by specification, so
 ///     the default declares OGC:CRS84 (lon/lat, matching GeoParquet);
 ///     pass ``None`` for a CRS-free geometry or ``crs=4326`` for EPSG:4326.
@@ -119,6 +122,10 @@ fn geometry_document_into_py(
 ///
 /// epoch : numeric scalar or 0-D numeric array, optional
 ///     Coordinate epoch (decimal year) to attach as frame metadata.
+///
+/// space : Space, optional
+///     Complete Planar interpretation for the GeoJSON coordinates. It cannot
+///     be combined with non-None ``crs`` or ``epoch`` values.
 ///
 /// Returns
 /// -------
@@ -138,6 +145,9 @@ fn geometry_document_into_py(
 /// CRSError
 ///     If ``crs`` is not a recognized CRS or is outside the WGS84 family, or
 ///     ``epoch`` is set with ``crs=None``.
+/// TypeError
+///     If ``space`` is non-Planar or is combined with non-None ``crs`` or
+///     ``epoch`` values.
 /// GeometryError
 ///     If ``epoch`` is not a finite decimal year.
 ///
@@ -164,8 +174,8 @@ fn geometry_document_into_py(
 /// 'POINT (1 2)'
 #[pyfunction]
 #[pyo3(
-    signature = (data, *, as_features = false, crs = Wgs84DefaultCrs::Default, epoch = None),
-    text_signature = "(data, *, as_features=False, crs='OGC:CRS84', epoch=None)"
+    signature = (data, *, as_features = false, crs = Wgs84DefaultCrs::Default, epoch = None, space = None),
+    text_signature = "(data, *, as_features=False, crs=..., epoch=None, space=None)"
 )]
 pub(crate) fn from_geojson(
     py: Python<'_>,
@@ -173,12 +183,26 @@ pub(crate) fn from_geojson(
     as_features: bool,
     crs: Wgs84DefaultCrs,
     epoch: Option<&Bound<'_, PyAny>>,
+    space: Option<&PySpace>,
 ) -> PyResult<Py<PyAny>> {
     let column = support::normalize_format_column(data)?;
     let data = column.as_ref().map_or(data, |column| column.as_any());
-    let crs = crs.into_crs();
+    let (crs, parsed_epoch) = if let Some(space) = space {
+        if matches!(&crs, Wgs84DefaultCrs::Resolved(Some(_))) || epoch.is_some() {
+            return Err(PyTypeError::new_err(
+                "space cannot be combined with non-None crs or epoch arguments",
+            ));
+        }
+        if space.value.model() != GeometryModel::Planar {
+            return Err(PyTypeError::new_err(
+                "GeoJSON coordinates use Planar edges; convert to Planar Space before import",
+            ));
+        }
+        (space.value.frame().crs_owned(), space.value.frame().epoch())
+    } else {
+        (crs.into_crs(), coordinate_epoch_option("epoch", epoch)?)
+    };
     require_geojson_crs(crs.as_ref().map(Crs::as_str))?;
-    let parsed_epoch = coordinate_epoch_option("epoch", epoch)?;
     guard_epoch_frame(parsed_epoch, crs.as_ref())?;
     parse_features_input(py, data, crs, parsed_epoch, as_features)
 }
@@ -326,7 +350,7 @@ fn decode_features_top(
         validate_text_side_data(&row)?;
         side_rows.push((row.properties, row.id));
     }
-    let frame = Frame::new(crs, epoch)?;
+    let frame = Space::new_planar(crs, epoch)?;
     let geometries = shapes.finish(frame)?;
     Ok(TextFeatureOutput {
         geometries,
@@ -691,17 +715,17 @@ fn build_python_features(
             let policy = io::LegacyGeoJsonCrsPolicy::Fixed(parse_crs.as_deref());
             let mut declarations = io::GeoJsonCrs::new(policy);
             if let Some(legacy) = legacy {
-                declarations.reconcile_declaration(legacy)?;
+                declarations.reconcile_declaration(&legacy)?;
             }
             match geometry {
                 FeatureGeometryInput::Null => Ok(StreamedShape::Missing),
                 FeatureGeometryInput::Json(value) => {
                     let Some((shape, _)) = coerce_geojson_geometry_value_at(
-                        value,
+                        &value,
                         GeoJsonDecodeContext::NullableRow,
                         policy,
                         None,
-                        path,
+                        &path,
                     )?
                     else {
                         return Ok(StreamedShape::Missing);
@@ -715,7 +739,7 @@ fn build_python_features(
                 FeatureGeometryInput::Raw(raw) => {
                     let shape = io::parse_geojson_bytes_streaming_with_legacy_crs(
                         raw.get().as_bytes(),
-                        path,
+                        &path,
                         &mut declarations,
                     )?;
                     Ok(StreamedShape::Present {
@@ -1033,7 +1057,7 @@ fn build_features(
         ids.push(id);
     }
     let result = py.detach(move || -> crate::error::Result<PyGeometryArray> {
-        let frame = Frame::new(crs, epoch)?;
+        let frame = Space::new_planar(crs, epoch)?;
         shapes.finish(frame)
     });
     let geometries = match result {
@@ -1590,8 +1614,8 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
         // HashMap allocation. On out-of-order or duplicate keys, spill into a
         // sorted deduplicated pass preserving last-wins semantics and sorted
         // key order.
-        let mut prev_key: Option<std::borrow::Cow<'text, str>> = None;
-        let mut spilled: Option<Vec<(std::borrow::Cow<'text, str>, Py<PyAny>)>> = None;
+        let mut prev_key: Option<Cow<'text, str>> = None;
+        let mut spilled: Option<Vec<(Cow<'text, str>, Py<PyAny>)>> = None;
         loop {
             self.skip_whitespace();
             if self.current() != Some(b'"') {
@@ -1611,7 +1635,7 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
                 let mut entries = Vec::with_capacity(dict.len().wrapping_add(2));
                 for (existing_k, existing_v) in dict.iter() {
                     let existing_str = existing_k.cast::<PyString>()?.to_str()?.to_owned();
-                    entries.push((std::borrow::Cow::Owned(existing_str), existing_v.unbind()));
+                    entries.push((Cow::Owned(existing_str), existing_v.unbind()));
                 }
                 entries.push((key, value));
                 spilled = Some(entries);
@@ -1678,14 +1702,19 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
         Ok(())
     }
 
-    fn parse_string(&mut self) -> PyResult<std::borrow::Cow<'text, str>> {
+    fn parse_string(&mut self) -> PyResult<Cow<'text, str>> {
         let start = self.position;
         self.consume(b'"')?;
         let content_start = self.position;
         let bytes = self.text.as_bytes();
         let mut escaped = false;
-        while let Some(&byte) = bytes.get(self.position) {
-            self.advance();
+        while self.position < bytes.len() {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "self.position < bytes.len() is checked in the loop condition"
+            )]
+            let byte = bytes[self.position];
+            self.position = self.position.wrapping_add(1);
             match byte {
                 b'"' => {
                     if !escaped {
@@ -1694,7 +1723,7 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
                             .text
                             .get(content_start..content_end)
                             .ok_or_else(|| self.invalid("invalid JSON string boundary"))?;
-                        return Ok(std::borrow::Cow::Borrowed(slice));
+                        return Ok(Cow::Borrowed(slice));
                     }
                     let text = self
                         .text
@@ -1702,14 +1731,14 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
                         .ok_or_else(|| self.invalid("invalid JSON string boundary"))?;
                     let decoded: String =
                         support::deserialize_json(text.as_bytes()).map_err(PyErr::from)?;
-                    return Ok(std::borrow::Cow::Owned(decoded));
+                    return Ok(Cow::Owned(decoded));
                 },
                 b'\\' => {
                     escaped = true;
-                    if self.current().is_none() {
+                    if self.position >= bytes.len() {
                         return Err(self.invalid("unterminated string escape"));
                     }
-                    self.advance();
+                    self.position = self.position.wrapping_add(1);
                 },
                 0x00..=0x1F => {
                     return Err(self.invalid("unescaped control character in string"));
@@ -1856,7 +1885,7 @@ fn feature_value_array(
             rows.try_push_missing()?;
         }
     }
-    rows.finish(Frame::new(crs, epoch)?)
+    rows.finish(Space::new_planar(crs, epoch)?)
 }
 
 #[cfg(test)]

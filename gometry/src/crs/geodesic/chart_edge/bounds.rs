@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use geographiclib_rs::Geodesic;
 
 use super::ChartEdge;
-use crate::geographic::GeographicFrame;
+use crate::geographic::{GeodeticPole, GeographicFrame};
 use crate::geometry::interval::{
     HALF_PI_LOWER, HALF_PI_UPPER, Interval as CertifiedInterval, PI_LOWER, PI_UPPER,
 };
@@ -93,9 +93,9 @@ fn exact_sum_interval(sum: &ExactSum) -> Option<CertifiedInterval> {
 
 fn affine_latitude(edge: &ChartEdge, parameter: f64) -> Option<CertifiedInterval> {
     let mut value = ExactSum::zero();
-    value.add_product(edge.start_latitude, 1.0);
-    value.add_product(edge.end_latitude, parameter);
-    value.subtract_product(edge.start_latitude, parameter);
+    value.add_product(edge.latitude.start(), 1.0);
+    value.add_product(edge.latitude.end(), parameter);
+    value.subtract_product(edge.latitude.start(), parameter);
     exact_sum_interval(&value)
 }
 
@@ -143,34 +143,35 @@ fn relative_latitude(
     target_parameter: f64,
 ) -> Option<CertifiedInterval> {
     let mut difference = ExactSum::zero();
-    difference.add_product(target.start_latitude, 1.0);
-    difference.add_product(target.end_latitude, target_parameter);
-    difference.subtract_product(target.start_latitude, target_parameter);
-    difference.subtract_product(source.start_latitude, 1.0);
-    difference.subtract_product(source.end_latitude, source_parameter);
-    difference.add_product(source.start_latitude, source_parameter);
+    difference.add_product(target.latitude.start(), 1.0);
+    difference.add_product(target.latitude.end(), target_parameter);
+    difference.subtract_product(target.latitude.start(), target_parameter);
+    difference.subtract_product(source.latitude.start(), 1.0);
+    difference.subtract_product(source.latitude.end(), source_parameter);
+    difference.add_product(source.latitude.start(), source_parameter);
     exact_sum_interval(&difference)
 }
 
-fn longitude_sheet_shift(source: &ChartEdge, target: &ChartEdge) -> i64 {
+/// Align the actual compared intervals, including a reversed retained traversal.
+///
+/// Any integral shift gives a valid path upper. The midpoint nominates a nearby
+/// common sheet; the exact relative ordinates below still qualify the bound.
+fn longitude_sheet_shift(
+    source: &ChartEdge,
+    target: &ChartEdge,
+    source_interval: [f64; 2],
+    target_interval: [f64; 2],
+) -> Option<i64> {
     let axis = source.frame.longitude();
-    let source_start = source.longitude.endpoints()[0].get();
-    let target_start = target.longitude.endpoints()[0].get();
-    let mut difference = ExactSum::zero();
-    difference.add_product(target_start, 1.0);
-    difference.subtract_product(source_start, 1.0);
-
-    let mut above_positive_half = difference.clone();
-    above_positive_half.subtract_product(axis.half_period(), 1.0);
-    if above_positive_half.ordering() == Ordering::Greater {
-        return -1;
-    }
-    let mut below_negative_half = difference;
-    below_negative_half.add_product(axis.half_period(), 1.0);
-    if below_negative_half.ordering() == Ordering::Less {
-        return 1;
-    }
-    0
+    let difference = relative_longitude(
+        source,
+        target,
+        source_interval[0].midpoint(source_interval[1]),
+        target_interval[0].midpoint(target_interval[1]),
+        0,
+    )?;
+    let shift = -(difference.lower().midpoint(difference.upper()) / axis.period()).round();
+    shift.is_finite().then_some(shift as i64)
 }
 
 fn relative_longitude(
@@ -197,10 +198,10 @@ fn relative_longitude(
 }
 
 fn add_latitude_rate(sum: &mut ExactSum, edge: &ChartEdge, start: f64, end: f64, subtract: bool) {
-    add_or_subtract_product(sum, edge.end_latitude, end, subtract);
-    add_or_subtract_product(sum, edge.end_latitude, start, !subtract);
-    add_or_subtract_product(sum, edge.start_latitude, end, !subtract);
-    add_or_subtract_product(sum, edge.start_latitude, start, subtract);
+    add_or_subtract_product(sum, edge.latitude.end(), end, subtract);
+    add_or_subtract_product(sum, edge.latitude.end(), start, !subtract);
+    add_or_subtract_product(sum, edge.latitude.start(), end, !subtract);
+    add_or_subtract_product(sum, edge.latitude.start(), start, subtract);
 }
 
 fn add_longitude_rate(
@@ -249,9 +250,9 @@ fn chart_position_rounding_error(
     let longitude_error = exact_sum_interval(&longitude_residual)?.max_abs_upper();
 
     let mut latitude_residual = ExactSum::zero();
-    latitude_residual.add_product(edge.start_latitude, 1.0);
-    latitude_residual.add_product(edge.end_latitude, parameter);
-    latitude_residual.subtract_product(edge.start_latitude, parameter);
+    latitude_residual.add_product(edge.latitude.start(), 1.0);
+    latitude_residual.add_product(edge.latitude.end(), parameter);
+    latitude_residual.subtract_product(edge.latitude.start(), parameter);
     latitude_residual.subtract_product(point.y, 1.0);
     let latitude_error = exact_sum_interval(&latitude_residual)?.max_abs_upper();
 
@@ -325,10 +326,6 @@ pub(super) fn upper_hypot(left: f64, right: f64) -> f64 {
 }
 
 impl ChartEdge {
-    #[expect(
-        clippy::float_cmp,
-        reason = "an exact pole witness has a monotone distance along affine latitude"
-    )]
     pub(in crate::crs::geodesic) fn pole_distance_upper_bound(
         self,
         geodesic: &Geodesic,
@@ -339,9 +336,7 @@ impl ChartEdge {
         let latitude = frame
             .to_geodesic_latitude(target.y)
             .expect("the target witness was admitted before chart distance");
-        if latitude.abs() != 90.0 {
-            return None;
-        }
+        GeodeticPole::at_degrees(latitude)?;
         let target = frame
             .to_geodesic_point(target)
             .expect("the target witness was admitted before chart distance");
@@ -365,6 +360,87 @@ impl ChartEdge {
         );
         let distance = start_distance.max(end_distance);
         distance.is_finite().then_some(distance)
+    }
+
+    /// Bound variation to a fixed target by rotating that target instead of
+    /// the source parallel. Rotation about the ellipsoid axis is an isometry.
+    pub(crate) fn parallel_target_variation_upper(
+        &self,
+        interval: [f64; 2],
+        target: Point,
+        geodesic: &Geodesic,
+    ) -> Option<f64> {
+        if !self.is_parallel()
+            || self.frame != GeographicFrame::crs84()
+            || !(0.0..=1.0).contains(&interval[0])
+            || !(0.0..=1.0).contains(&interval[1])
+            || interval[0] >= interval[1]
+            || !target.y.is_finite()
+            || target.y.abs() > 90.0
+        {
+            return None;
+        }
+        let bounds = ellipsoid_metric_bounds(geodesic)?;
+        let colatitude = CertifiedInterval::exact(90.0)
+            .sub(CertifiedInterval::exact(target.y.abs()))
+            .mul(CertifiedInterval::exact(
+                self.frame.latitude_radians_per_unit().next_up(),
+            ))
+            .upper()
+            .max(0.0);
+        // cos(latitude) <= min(1, colatitude) on the admitted latitude range.
+        let radius = CertifiedInterval::exact(bounds.prime_vertical_max)
+            .mul(CertifiedInterval::exact(colatitude.min(1.0).next_up()));
+        let mut longitude = ExactSum::zero();
+        add_longitude_rate(
+            &mut longitude,
+            self,
+            self.frame.longitude().period(),
+            interval[0],
+            interval[1],
+            false,
+        );
+        let radians = exact_sum_interval(&longitude)?
+            .mul(CertifiedInterval::exact(
+                self.frame.longitude().radians_per_unit().next_up(),
+            ))
+            .max_abs_upper();
+        let variation = radius.mul(CertifiedInterval::exact(radians)).upper();
+        variation.is_finite().then_some(variation)
+    }
+
+    /// Bound the counter-rotated target's speed and covariant acceleration per
+    /// source parameter. A parallel's covariant acceleration is no greater
+    /// than its speed times its angular longitude rate.
+    pub(crate) fn parallel_target_differential_bounds(
+        &self,
+        target: Point,
+        geodesic: &Geodesic,
+    ) -> Option<crate::geometry::SourceCurveDifferentialBounds> {
+        let speed = self.parallel_target_variation_upper([0.0, 1.0], target, geodesic)?;
+        let mut longitude = ExactSum::zero();
+        add_longitude_rate(
+            &mut longitude,
+            self,
+            self.frame.longitude().period(),
+            0.0,
+            1.0,
+            false,
+        );
+        let radians = exact_sum_interval(&longitude)?
+            .mul(CertifiedInterval::exact(
+                self.frame.longitude().radians_per_unit().next_up(),
+            ))
+            .max_abs_upper();
+        let acceleration = CertifiedInterval::exact(speed)
+            .mul(CertifiedInterval::exact(radians))
+            .upper();
+        acceleration
+            .is_finite()
+            .then_some(crate::geometry::SourceCurveDifferentialBounds {
+                speed,
+                covariant_acceleration: acceleration,
+            })
     }
 
     pub(crate) fn moving_correspondence_upper(
@@ -402,7 +478,8 @@ impl ChartEdge {
 
         let bounds = ellipsoid_metric_bounds(geodesic)?;
         let longitude_axis = self.frame.longitude();
-        let longitude_sheet = longitude_sheet_shift(self, target);
+        let longitude_sheet =
+            longitude_sheet_shift(self, target, source_interval, target_interval)?;
 
         let latitude_left = relative_latitude(self, target, source_left, target_left)?;
         let latitude_right = relative_latitude(self, target, source_right, target_right)?;
@@ -612,7 +689,19 @@ impl ChartEdge {
             .add(CertifiedInterval::exact(variation))
             .div(CertifiedInterval::exact(2.0))
             .upper();
-        let upper = left_distance.max(right_distance).max(cone_crossing);
+        // At every paired parameter, a meridian followed by a parallel joins
+        // the two original curve positions. Both coordinate differences are
+        // affine, so their maximum absolute values occur at these interval
+        // endpoints; the chosen parallel-radius upper covers either route.
+        // This complete path bound uses the retained sheets directly, rather
+        // than treating rounded endpoint samples as proof of the interior.
+        let path_upper = distance_path
+            .add(CertifiedInterval::exact(allowance))
+            .upper();
+        let upper = left_distance
+            .max(right_distance)
+            .max(cone_crossing)
+            .min(path_upper);
         upper.is_finite().then_some(upper)
     }
 

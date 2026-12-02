@@ -166,26 +166,6 @@ pub(super) trait PointBinaryF64Kernel: Copy + Send + Sync + pyo3::marker::Ungil 
         left: Point,
         right: Point,
     ) -> PyResult<f64>;
-
-    /// Geodesic array path: resolve the ellipsoid once, then map rows.
-    fn eval_rows_geodesic<const HAS_MISSING: bool, P>(
-        self,
-        metric: &crs::GeodesicMetric,
-        len: usize,
-        missing: Option<&ValidityMask>,
-        points: P,
-    ) -> PyResult<Vec<f64>>
-    where
-        P: FnMut(usize) -> (Point, Point),
-    {
-        point_binary_f64_rows::<HAS_MISSING, _>(
-            self,
-            len,
-            missing,
-            points,
-            |kernel, left, right| kernel.eval_geodesic(metric, left, right),
-        )
-    }
 }
 
 fn point_binary_f64_rows<const HAS_MISSING: bool, K: PointBinaryF64Kernel>(
@@ -213,8 +193,10 @@ pub(super) fn point_binary_f64_eval<K: PointBinaryF64Kernel>(
     right: Point,
 ) -> PyResult<f64> {
     match model {
-        crs::MetricModel::Geodesic { .. } => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
+        crs::MetricModel::Geodesic { frame, .. } => {
+            crs::ensure_geographic_lonlat_in_frame(*frame, left.x, left.y)?;
+            crs::ensure_geographic_lonlat_in_frame(*frame, right.x, right.y)?;
+            let metric = crs::GeodesicMetric::from_selected_model(model)?;
             kernel.eval_geodesic(&metric, left, right)
         },
         crs::MetricModel::Planar { to_metre } => kernel.eval_planar(to_metre.get(), left, right),
@@ -229,13 +211,25 @@ pub(super) fn point_binary_f64_rows_dispatch<K: PointBinaryF64Kernel>(
     points: impl FnMut(usize) -> (Point, Point),
 ) -> PyResult<Vec<f64>> {
     match model {
-        crs::MetricModel::Geodesic { .. } => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
+        crs::MetricModel::Geodesic { frame, .. } => {
+            let mut metric = None;
+            let mut evaluate = |kernel: K, left: Point, right: Point| {
+                if metric.is_none() {
+                    crs::ensure_geographic_lonlat_in_frame(*frame, left.x, left.y)?;
+                    crs::ensure_geographic_lonlat_in_frame(*frame, right.x, right.y)?;
+                    metric = Some(crs::GeodesicMetric::from_selected_model(model)?);
+                }
+                kernel.eval_geodesic(
+                    metric.as_ref().expect("the point metric is resolved"),
+                    left,
+                    right,
+                )
+            };
             match missing {
                 Some(mask) => {
-                    kernel.eval_rows_geodesic::<true, _>(&metric, len, Some(mask), points)
+                    point_binary_f64_rows::<true, _>(kernel, len, Some(mask), points, &mut evaluate)
                 },
-                None => kernel.eval_rows_geodesic::<false, _>(&metric, len, None, points),
+                None => point_binary_f64_rows::<false, _>(kernel, len, None, points, &mut evaluate),
             }
         },
         crs::MetricModel::Planar { to_metre } => match missing {
@@ -357,8 +351,10 @@ pub(super) fn point_binary_geometry_eval<K: PointBinaryGeometryKernel>(
     right: Point,
 ) -> PyResult<Shape> {
     match model {
-        crs::MetricModel::Geodesic { .. } => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
+        crs::MetricModel::Geodesic { frame, .. } => {
+            crs::ensure_geographic_lonlat_in_frame(*frame, left.x, left.y)?;
+            crs::ensure_geographic_lonlat_in_frame(*frame, right.x, right.y)?;
+            let metric = crs::GeodesicMetric::from_selected_model(model)?;
             kernel.eval_geodesic(&metric, row, left, right)
         },
         crs::MetricModel::Planar { to_metre } => {
@@ -373,16 +369,47 @@ pub(super) fn point_binary_geometry_coords_dispatch<K: PointBinaryGeometryKernel
     len: usize,
     axes: CoordinateAxes,
     missing: Option<&ValidityMask>,
-    points: impl FnMut(usize) -> (Point, Point),
+    mut points: impl FnMut(usize) -> (Point, Point),
 ) -> PyResult<CoordSeq> {
     match model {
-        crs::MetricModel::Geodesic { .. } => {
-            let metric = crs::GeodesicMetric::from_model(model)?;
+        crs::MetricModel::Geodesic { frame, .. } => {
+            let first = (0..len).find(|&row| !missing.is_some_and(|mask| mask.is_missing(row)));
+            let Some(first) = first else {
+                let mut builder = CoordSeqBuilder::with_capacity(axes, len);
+                for _ in 0..len {
+                    builder.push(point_nav_missing_point_with_axes(axes));
+                }
+                return finish_point_nav_coords(builder, missing);
+            };
+            let (left, right) = points(first);
+            crs::ensure_geographic_lonlat_in_frame(*frame, left.x, left.y)
+                .map_err(|error| crate::note_array_row(error.into(), first))?;
+            crs::ensure_geographic_lonlat_in_frame(*frame, right.x, right.y)
+                .map_err(|error| crate::note_array_row(error.into(), first))?;
+            let metric = crs::GeodesicMetric::from_selected_model(model)
+                .map_err(|error| crate::note_array_row(error.into(), first))?;
+            let mut admitted_points = |row| {
+                if row == first {
+                    (left, right)
+                } else {
+                    points(row)
+                }
+            };
             match missing {
-                Some(mask) => {
-                    kernel.coords_rows_geodesic::<true, _>(&metric, len, axes, Some(mask), points)
-                },
-                None => kernel.coords_rows_geodesic::<false, _>(&metric, len, axes, None, points),
+                Some(mask) => kernel.coords_rows_geodesic::<true, _>(
+                    &metric,
+                    len,
+                    axes,
+                    Some(mask),
+                    &mut admitted_points,
+                ),
+                None => kernel.coords_rows_geodesic::<false, _>(
+                    &metric,
+                    len,
+                    axes,
+                    None,
+                    &mut admitted_points,
+                ),
             }
         },
         crs::MetricModel::Planar { to_metre } => match missing {

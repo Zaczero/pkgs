@@ -333,9 +333,6 @@ def test_line_interpolate_drains_at_provider_before_processing_array_rows() -> N
             lambda: gm.s2_cover(gm.Point(0, 0), level_mod=True),
             id='level_mod',
         ),
-        pytest.param(
-            lambda: gm.Point(0, 0).buffer(1, quadrant_segments=True), id='count'
-        ),
         pytest.param(lambda: gm.crs_catalog('WGS', limit=True), id='limit'),
         pytest.param(lambda: gm.pluscode_encode(0, 0, length=True), id='length'),
         pytest.param(
@@ -353,7 +350,7 @@ def test_integer_parameter_lanes_reject_bool(operation) -> None:
 
 
 def test_s2_cover_rejects_conflicting_fixed_and_adaptive_controls() -> None:
-    point = gm.Point(0, 0, crs=4326)
+    point = gm.Point(0, 0, space=gm.Space(crs=4326))
 
     adaptive = gm.s2_cover(point)
     assert adaptive == gm.s2_cover(
@@ -388,7 +385,7 @@ def test_s2_cover_integer_index_providers_and_overflow() -> None:
         def __index__(self) -> int:
             return self.value
 
-    point = gm.Point(1, 1, crs=4326)
+    point = gm.Point(1, 1, space=gm.Space(crs=4326))
     assert len(gm.s2_cover(point, level=IndexValue(4), max_cells=IndexValue(1))) == 1
     adaptive = gm.s2_cover(
         point,
@@ -841,9 +838,8 @@ def test_generic_fancy_sequence_failure_precedes_item_provider() -> None:
 
 def test_empty_replace_at_consumes_both_inputs_before_returning() -> None:
     array = gm.GeometryArray(
-        [gm.Point(0, 0, z=1, m=2, crs=4326, epoch=2020.0), None],
-        crs=4326,
-        epoch=2020.0,
+        [gm.Point(0, 0, z=1, m=2, space=gm.Space(crs=4326, epoch=2020.0)), None],
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
 
     class Tracked:

@@ -42,7 +42,9 @@ def test_h3_cells_hierarchy_and_compaction_match_h3_py_oracle() -> None:
     h3 = h3_oracle()
     cell = gm.H3Cell(21.0, 52.0, resolution=7)
     coverage = gm.h3_cover(
-        gm.box(20.99, 51.99, 21.01, 52.01, crs=4326), resolution=8, cell_rule='center'
+        gm.box(20.99, 51.99, 21.01, 52.01, space=gm.Space(crs=4326)),
+        resolution=8,
+        cell_rule='center',
     )
     tokens = [str(value) for value in coverage]
     assert str(cell) == h3.latlng_to_cell(52.0, 21.0, 7)
@@ -60,7 +62,12 @@ def test_h3_cells_hierarchy_and_compaction_match_h3_py_oracle() -> None:
         tokens
     )
     assert cell.is_pentagon == h3.is_pentagon(str(cell))
-    assert cell.area == pytest.approx(h3.cell_area(str(cell), unit='m^2'))
+    assert cell.area == cell.polygon.area
+    # Compare solid angles so H3's reference sphere and the CRS ellipsoid
+    # cannot contribute different square-metre scales to this oracle.
+    assert gm.area(cell.polygon, metric=gm.Sphere(1)) == pytest.approx(
+        h3.cell_area(str(cell), unit='rads^2')
+    )
     assert gm.H3Cell(str(cell)) == cell
     assert gm.H3Cell(cell.id) == cell
 
@@ -69,7 +76,9 @@ def test_s2_cells_and_hierarchy_match_s2sphere_oracle() -> None:
     lat_lng = s2sphere.LatLng.from_degrees(52.0, 21.0)
     oracle = s2sphere.CellId.from_lat_lng(lat_lng).parent(12)
     cell = gm.S2Cell(21.0, 52.0, level=12)
-    _ = gm.s2_cover(gm.box(20.99, 51.99, 21.01, 52.01, crs=4326), level=12)
+    _ = gm.s2_cover(
+        gm.box(20.99, 51.99, 21.01, 52.01, space=gm.Space(crs=4326)), level=12
+    )
     assert cell.id == oracle.id()
     assert cell.token == oracle.to_token()
     assert cell.parent(10).id == oracle.parent(10).id()
@@ -86,10 +95,11 @@ def test_s2_cells_and_hierarchy_match_s2sphere_oracle() -> None:
 
 def test_geodesic_measurements_match_pyproj_oracle() -> None:
     geod = pyproj.Geod(ellps='WGS84')
-    point = gm.Point(21.0, 52.0, crs=4326)
-    other = gm.Point(22.0, 52.0, crs=4326)
+    point = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
+    other = gm.Point(22.0, 52.0, space=gm.Space(crs=4326))
     square = gm.Polygon(
-        [(21.0, 52.0), (21.1, 52.0), (21.1, 52.1), (21.0, 52.1), (21.0, 52.0)], crs=4326
+        [(21.0, 52.0), (21.1, 52.0), (21.1, 52.1), (21.0, 52.1), (21.0, 52.0)],
+        space=gm.Space(crs=4326),
     )
     assert gm.distance(point, other) == pytest.approx(
         geod.inv(21.0, 52.0, 22.0, 52.0)[2], rel=1e-09
@@ -136,17 +146,21 @@ def test_utm_transforms_match_pyproj_oracle_across_zones() -> None:
     for crs, lon, lat in samples:
         transformer = pyproj.Transformer.from_crs(4326, crs, always_xy=True)
         expected_x, expected_y = transformer.transform(lon, lat)
-        point = gm.Point(lon, lat, z=3.0, m=4.0, crs=4326).to_crs(crs)
+        point = gm.Point(lon, lat, z=3.0, m=4.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=crs, model='planar')
+        )
         assert point.x == pytest.approx(expected_x, abs=0.02)
         assert point.y == pytest.approx(expected_y, abs=0.02)
         assert point.z == 3.0
         assert point.m == 4.0
-        inverse = point.to_crs(4326)
+        inverse = point.to_space(gm.Space(crs=4326, model='planar'))
         assert inverse.x == pytest.approx(lon, abs=2e-06)
         assert inverse.y == pytest.approx(lat, abs=2e-06)
         assert inverse.z == 3.0
         assert inverse.m == 4.0
-    beyond = gm.Point(0.0, 85.0, crs=4326).to_crs(32631)
+    beyond = gm.Point(0.0, 85.0, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=32631, model='planar')
+    )
     beyond_x, beyond_y = pyproj.Transformer.from_crs(
         4326, 32631, always_xy=True
     ).transform(0.0, 85.0)
@@ -177,7 +191,7 @@ def test_utm_catalog_matches_pyproj_database_oracle() -> None:
 
 def test_estimated_polar_crs_matches_pyproj_oracle() -> None:
     for lon, lat in [(0.0, 89.0), (0.0, -89.0)]:
-        actual = gm.Point(lon, lat, crs=4326).estimate_local_crs()
+        actual = gm.Point(lon, lat, space=gm.Space(crs=4326)).estimate_local_crs()
         crs = pyproj.CRS.from_user_input(str(actual))
         assert crs.is_projected
         assert crs.name == gm.CRS(actual).info['name']
@@ -217,9 +231,9 @@ def test_tmerc_origin_relative_northing_matches_meridian_integral(
 
 def test_estimated_local_crs_is_projected_across_domains() -> None:
     cases = [
-        gm.box(20.0, 51.0, 22.0, 53.0, crs=4326),
-        gm.Point(0.0, 89.0, crs=4326),
-        gm.Point(0.0, -89.0, crs=4326),
+        gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 89.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, -89.0, space=gm.Space(crs=4326)),
     ]
     for geometry in cases:
         actual = geometry.estimate_local_crs()
@@ -262,14 +276,20 @@ def test_raw_crs_transform_matches_pyproj_for_3d_coordinates() -> None:
     assert actual_t[2] == pytest.approx(expected_4d[2])
 
 
-def test_geometry_to_crs_transforms_xyz_with_proj_oracle() -> None:
+def test_point_transform_and_line_vertex_transform_match_proj_oracle() -> None:
     transformer = pyproj.Transformer.from_crs(4979, 4978, always_xy=True)
     xs = [21.0, 22.0]
     ys = [52.0, 53.0]
     zs = [100.0, 200.0]
+    source_space = gm.Space(crs=4979, model='planar')
+    target_space = gm.Space(crs=4978, model='planar')
     expected_xs, expected_ys, expected_zs = transformer.transform(xs, ys, zs)
-    point = gm.Point(xs[0], ys[0], z=zs[0], m=7.0, crs=4979).to_crs(4978)
-    line = gm.LineString(list(zip(xs, ys, strict=True)), z=zs, crs=4979).to_crs(4978)
+    point = gm.Point(xs[0], ys[0], z=zs[0], m=7.0, space=source_space).to_space(
+        target_space
+    )
+    line = gm.LineString(
+        list(zip(xs, ys, strict=True)), z=zs, space=source_space
+    ).to_space_vertices(target_space)
     assert point.crs == gm.CRS('EPSG:4978')
     assert list(point.coords[0]) == pytest.approx([
         expected_xs[0],
@@ -313,10 +333,10 @@ def test_crs_constrained_transform_numeric_paths_match_pyproj() -> None:
     # from this implementation's observed discrepancy.
     transform_tolerance = 8.0 * math.ulp(64.0)
 
-    point = gm.Point(980000.0, 190000.0, crs=2263)
+    point = gm.Point(980000.0, 190000.0, space=gm.Space(crs=2263))
     expected_point = transformer.transform(point.x, point.y)
     with pytest.warns(gm.AccuracyWarning, match='us_noaa_njhpgn'):
-        actual_point = point.to_crs(4326, **options)
+        actual_point = point.to_space(gm.Space(crs=4326, model='planar'), **options)
     assert list(actual_point.coords[0]) == pytest.approx(
         expected_point, rel=0.0, abs=transform_tolerance
     )
@@ -325,7 +345,9 @@ def test_crs_constrained_transform_numeric_paths_match_pyproj() -> None:
     ys = [190000.0, 200000.0]
     expected_xs, expected_ys = transformer.transform(xs, ys)
     with pytest.warns(gm.AccuracyWarning, match='us_noaa_njhpgn'):
-        points = gm.points(xs, ys, crs=2263).to_crs(4326, **options)
+        points = gm.points(xs, ys, space=gm.Space(crs=2263)).to_space(
+            gm.Space(crs=4326, model='planar'), **options
+        )
     for actual_row, expected_row in zip(
         points.coords.select('XY'),
         zip(expected_xs, expected_ys, strict=True),
@@ -351,16 +373,18 @@ def test_crs_constrained_transform_refusal_preserves_context() -> None:
     with pytest.raises(
         gm.TransformError, match='cannot create CRS transform'
     ) as scalar_error:
-        gm.Point(980000.0, 190000.0, crs=2263).to_crs(4326, **options)
+        gm.Point(980000.0, 190000.0, space=gm.Space(crs=2263)).to_space(
+            gm.Space(crs=4326, model='planar'), **options
+        )
     assert scalar_error.value.source == 'EPSG:2263'
     assert scalar_error.value.target == 'EPSG:4326'
 
     with pytest.raises(
         gm.TransformError, match='cannot create CRS transform'
     ) as packed_error:
-        gm.points([980000.0, 990000.0], [190000.0, 200000.0], crs=2263).to_crs(
-            4326, **options
-        )
+        gm.points(
+            [980000.0, 990000.0], [190000.0, 200000.0], space=gm.Space(crs=2263)
+        ).to_space(gm.Space(crs=4326, model='planar'), **options)
     assert packed_error.value.source == 'EPSG:2263'
     assert packed_error.value.target == 'EPSG:4326'
 
@@ -390,8 +414,8 @@ def test_geodesic_point_navigation_matches_pyproj_ellipsoid_oracle() -> None:
         geod = pyproj.Geod(
             a=ellipsoid['semi_major_meter'], rf=ellipsoid['inverse_flattening']
         )
-        start = gm.Point(-73.0, 41.0, crs=crs)
-        end = gm.Point(-74.0, 42.0, crs=crs)
+        start = gm.Point(-73.0, 41.0, space=gm.Space(crs=crs))
+        end = gm.Point(-74.0, 42.0, space=gm.Space(crs=crs))
         forward, back, distance = geod.inv(-73.0, 41.0, -74.0, 42.0)
         assert gm.bearing(start, end) == pytest.approx(forward % 360.0)
         assert gm.bearing(end, start) == pytest.approx(back % 360.0)
@@ -431,11 +455,11 @@ def test_crs_chart_geometry_measurements_match_ellipsoid_oracles() -> None:
         (-73.0, 41.0),
     ]
     hole = [(-72.7, 41.3), (-72.3, 41.3), (-72.3, 41.7), (-72.7, 41.7), (-72.7, 41.3)]
-    line = gm.LineString(coordinates[:3], crs=4267)
-    polygon = gm.Polygon(coordinates, holes=[hole], crs=4267)
+    line = gm.LineString(coordinates[:3], space=gm.Space(crs=4267))
+    polygon = gm.Polygon(coordinates, holes=[hole], space=gm.Space(crs=4267))
     # PROJ lacks ca_nrc_ntv2_0.tif, so this NAD27 transform degrades explicitly.
     with pytest.warns(gm.AccuracyWarning, match='ca_nrc_ntv2_0[.]tif'):
-        projected_polygon = polygon.to_crs(3857)
+        projected_polygon = polygon.to_space(gm.Space(crs=3857, model='planar'))
     ellipsoid = gm.CRS(4267).info['ellipsoid']
     assert ellipsoid is not None
     geod = pyproj.Geod(
@@ -457,7 +481,9 @@ def test_crs_chart_geometry_measurements_match_ellipsoid_oracles() -> None:
     )
     assert polygon.area == pytest.approx(abs(expected_area))
     with pytest.warns(gm.AccuracyWarning, match='ca_nrc_ntv2_0[.]tif'):
-        restored_area = projected_polygon.to_crs(4267).area
+        restored_area = projected_polygon.to_space(
+            gm.Space(crs=4267, model='planar')
+        ).area
     assert restored_area == pytest.approx(abs(expected_area))
     assert polygon.length == pytest.approx(expected_perimeter)
     assert line.length == pytest.approx(expected_length)
@@ -493,8 +519,10 @@ def test_dynamic_crs_transform_threads_source_epoch_to_time_lane() -> None:
     assert abs(got_lon - no_time_lon) > 1e-9
     assert abs(got_lat - no_time_lat) > 1e-9
 
-    point = gm.Point(lon, lat, crs=9990).with_epoch(epoch)
-    transformed = point.to_crs(9000)
+    point = gm.Point(lon, lat, space=gm.Space(crs=9990)).with_space(
+        gm.Point(lon, lat, space=gm.Space(crs=9990)).space.__replace__(epoch=epoch)
+    )
+    transformed = point.to_space(gm.Space(crs=9000, model='planar'))
     assert (transformed.x, transformed.y) == pytest.approx(
         (expected_lon, expected_lat), abs=1e-12
     )
@@ -757,24 +785,24 @@ def test_minimum_bounding_circle_polygon_regression() -> None:
         gm
         .from_wkt('POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))')
         .minimum_bounding_circle()
-        .to_polygon()
+        .to_geometry()
     )
     assert circle.geometry_type == 'Polygon' and circle.is_valid
     assert circle.area == pytest.approx(math.pi * 8, rel=0.01)
     assert (
-        gm.from_wkt('POINT (3 4)').minimum_bounding_circle().to_polygon().to_wkt()
+        gm.from_wkt('POINT (3 4)').minimum_bounding_circle().to_geometry().to_wkt()
         == 'POINT (3 4)'
     )
     assert (
         gm
         .from_wkt('MULTIPOINT ((1 1), (1 1))')
         .minimum_bounding_circle()
-        .to_polygon()
+        .to_geometry()
         .to_wkt()
         == 'POINT (1 1)'
     )
     assert (
-        gm.from_wkt('POLYGON EMPTY').minimum_bounding_circle().to_polygon().to_wkt()
+        gm.from_wkt('POLYGON EMPTY').minimum_bounding_circle().to_geometry().to_wkt()
         == 'POLYGON EMPTY'
     )
 

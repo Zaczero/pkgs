@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+pub(crate) use feature::cartesian_feature_clearance;
+
 use crate::error::Result;
 use crate::geometry::distance::exact_segment::{
     ExactCarrier, ExactPoint, UnreducedRatio, point_span_distance_squared,
@@ -20,6 +22,7 @@ use crate::geometry::{
 };
 
 mod cycle;
+mod feature;
 mod index;
 pub(crate) mod inradius;
 mod instrumentation;
@@ -34,6 +37,10 @@ pub(crate) mod symmetric;
 mod upper;
 
 use index::{BoundaryEdge, PrimitiveId, SupportIndex};
+#[cfg(test)]
+pub(crate) use index::{
+    CLEARANCE_INDEX_EXACT, CLEARANCE_INDEX_ITEMS, CLEARANCE_INDEX_NODES, CLEARANCE_INDEX_SUPPORTS,
+};
 use instrumentation::line_filter_enabled;
 #[cfg(test)]
 use instrumentation::{
@@ -111,7 +118,13 @@ struct SearchContext<'a> {
     exact_upper: bool,
     require_positive_witness: bool,
     output_scale: Rational,
-    output_tolerance: Rational,
+    output_tolerance: DirectedTolerance,
+}
+
+/// Absolute caller budget or accuracy proportional to an attained radius.
+enum DirectedTolerance {
+    Absolute(Rational),
+    Relative(f64),
 }
 
 impl<'a> SearchContext<'a> {
@@ -124,7 +137,7 @@ impl<'a> SearchContext<'a> {
             exact_upper: false,
             require_positive_witness: false,
             output_scale: Rational::one(),
-            output_tolerance: Rational::zero(),
+            output_tolerance: DirectedTolerance::Absolute(Rational::zero()),
         }
     }
 
@@ -141,8 +154,18 @@ impl<'a> SearchContext<'a> {
             exact_upper: true,
             require_positive_witness: false,
             output_scale,
-            output_tolerance,
+            output_tolerance: DirectedTolerance::Absolute(output_tolerance),
         }
+    }
+
+    fn new_directed_relative(
+        accuracy: &'a Accuracy,
+        output_scale: Rational,
+        fraction: f64,
+    ) -> Self {
+        let mut context = Self::new_directed(accuracy, output_scale, Rational::zero());
+        context.output_tolerance = DirectedTolerance::Relative(fraction);
+        context
     }
 
     fn update_lower(&mut self, squared: Rational) -> Result<()> {
@@ -186,11 +209,21 @@ impl<'a> SearchContext<'a> {
             absolute: finite(budget).unwrap_or(0.0) * SHARE,
         };
         if self.exact_upper {
-            return absolute(
-                self.output_tolerance
-                    .try_quotient(&self.output_scale)
-                    .and_then(|budget| budget.round()),
-            );
+            return match &self.output_tolerance {
+                DirectedTolerance::Absolute(tolerance) => absolute(
+                    tolerance
+                        .try_quotient(&self.output_scale)
+                        .and_then(|budget| budget.round()),
+                ),
+                DirectedTolerance::Relative(fraction) => Tightness {
+                    relative: 0.0,
+                    absolute: self
+                        .lower_squared
+                        .as_ref()
+                        .and_then(|value| finite(value.round_sqrt()))
+                        .map_or(0.0, |radius| radius * *fraction * SHARE),
+                },
+            };
         }
         match &self.accuracy.error {
             ErrorBound::Relative(relative) => Tightness {
@@ -210,6 +243,8 @@ impl<'a> SearchContext<'a> {
 struct DirectedCandidate {
     center: Point,
     center_squared: Rational,
+    /// Surviving complete-source enclosure, before witness rounding.
+    upper: Rational,
     #[cfg(test)]
     proof: DirectedCandidateProof,
 }

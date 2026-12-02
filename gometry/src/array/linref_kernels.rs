@@ -4,7 +4,7 @@ use crate::array::{
     Bound, CollectRows as _, DistanceUnit, GeometryError, I64Param, InterpolatePlan, Py, PyAny,
     PyGeometryArray, PyResult, Python, Shape, crs, line_interpolate_points_coordseq,
     line_interpolate_points_shape, line_locate_coordseq, note_array_row, parse_interpolate_plan,
-    positive_int, resolve_metric, rows_err,
+    positive_int, rows_err,
 };
 use crate::broadcast::degrade_linref_float;
 use crate::dispatch::{LinearReferenceRow, kernels};
@@ -80,11 +80,14 @@ pub(crate) fn line_locate_point_on_lines(
                 crs: geodesic_crs,
                 frame,
                 state,
+                ..
             } => {
                 let map = row_map.as_deref();
-                let first_present = (0..logical_len)
-                    .find(|&row| missing.as_ref().is_none_or(|mask| !mask.is_missing(row)));
-                if let Some(row) = first_present {
+                let mut first_present = None;
+                for row in 0..logical_len {
+                    if missing.as_ref().is_some_and(|mask| mask.is_missing(row)) {
+                        continue;
+                    }
                     let line = GeometryArrayStorage::line_view(&coords, &offsets, map, row);
                     crate::crs::ensure_geographic_coordseq_in_frame(*frame, &line)
                         .map_err(|error| (row, error))?;
@@ -93,9 +96,14 @@ pub(crate) fn line_locate_point_on_lines(
                         crate::crs::ensure_geographic_lonlat_in_frame(*frame, query.x, query.y)
                             .map_err(|error| (row, error))?;
                     }
+                    if !line.is_empty() && !query.x.is_nan() {
+                        first_present = Some(row);
+                        break;
+                    }
                 }
                 if let Some(first_present) = first_present {
                     crate::crs::with_geographic_coordseq_metric_at(geodesic_crs, state, |metric| {
+                        metric.ensure_measuring_surface()?;
                         let rows = (0..logical_len)
                             .map(|row| {
                                 if missing.as_ref().is_some_and(|mask| mask.is_missing(row)) {
@@ -119,10 +127,7 @@ pub(crate) fn line_locate_point_on_lines(
                     })
                     .map_err(|error| (first_present, error))?
                 } else {
-                    crate::crs::with_geographic_coordseq_metric_at(geodesic_crs, state, |_| {
-                        Ok(Ok(vec![f64::NAN; logical_len]))
-                    })
-                    .map_err(|error| (0, error))?
+                    Ok(vec![f64::NAN; logical_len])
                 }
             },
             crs::MetricModel::Planar { .. } => {
@@ -154,6 +159,7 @@ pub(crate) fn line_interpolate_points_rows(
     distances: Option<&Bound<'_, PyAny>>,
     normalized: bool,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Groups> {
     let plan = match (count, distances) {
         (Some(count), None) => {
@@ -186,7 +192,7 @@ pub(crate) fn line_interpolate_points_rows(
             ));
         },
     };
-    line_interpolate_row_plan(py, array, plan, unit)
+    line_interpolate_row_plan(py, array, plan, unit, selection)
 }
 
 pub(crate) fn line_interpolate_station_groups(
@@ -196,6 +202,7 @@ pub(crate) fn line_interpolate_station_groups(
     normalized: bool,
     measured: bool,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Groups> {
     if !positions.is_numeric() {
         return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -224,6 +231,7 @@ pub(crate) fn line_interpolate_station_groups(
             measured,
         },
         unit,
+        selection,
     )
 }
 
@@ -232,11 +240,14 @@ fn line_interpolate_row_plan(
     array: &PyGeometryArray,
     plan: RowInterpolatePlan,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Groups> {
-    let model = resolve_metric(
-        array.crs_str(),
+    let model = crate::broadcast::resolve_selected_metric_at(
+        &array.frame,
+        selection,
         unit,
         crate::dispatch::MetricOp::LineInterpolate,
+        None,
     )?;
     if let GeometryArrayStorage::Packed(PackedStorage::Lines {
         coords,
@@ -288,7 +299,13 @@ fn line_interpolate_row_plan(
     let array = array.clone();
     let frame = array.frame.clone();
     let missing = plan.missing(&array);
-    let result = py.detach(move || interpolate_mixed_row_groups(&array, &plan, &model));
+    let domain = py.detach(|| match &model {
+        crs::MetricModel::Geodesic { state, .. } => {
+            crate::geometry::topology_domain_at(&frame, Some(state))
+        },
+        crs::MetricModel::Planar { .. } => crate::geometry::topology_domain(&frame),
+    })?;
+    let result = py.detach(move || interpolate_mixed_row_groups(&array, &plan, &model, domain));
     let builder = match result {
         Ok(builder) => builder,
         Err((row, error)) => return Err(note_array_row(error.into(), row)),
@@ -300,6 +317,7 @@ fn interpolate_mixed_row_groups(
     array: &PyGeometryArray,
     plan: &RowInterpolatePlan,
     model: &crs::MetricModel,
+    domain: crate::geometry::TopologyDomain,
 ) -> std::result::Result<crate::CsrBuilder<Shape>, (usize, crate::error::Error)> {
     let mut builder = crate::CsrBuilder::<Shape>::with_capacity(0, array.len());
     let mut rows = array.row_operation();
@@ -331,7 +349,11 @@ fn interpolate_mixed_row_groups(
                         crate::geometry::GeographicPrepared::try_new(&line, &cache, *frame)?;
                     }
                     if metric.is_none() {
-                        metric = Some(crs::ResolvedMetric::from_model(model)?);
+                        metric = Some(if measured {
+                            crs::ResolvedMetric::from_model(model)?
+                        } else {
+                            crs::ResolvedMetric::from_selected_model(model)?
+                        });
                     }
                     if measured {
                         let InterpolatePlan::Distances(stations, _) = plan else {
@@ -339,6 +361,7 @@ fn interpolate_mixed_row_groups(
                         };
                         let context = LinearReferenceRow {
                             lane: crate::dispatch::Lane::Array(logical),
+                            domain,
                             metric: metric.as_ref().expect("metric resolved for present row"),
                             cache: &cache,
                         };
@@ -357,6 +380,7 @@ fn interpolate_mixed_row_groups(
                         metric
                             .as_ref()
                             .expect("a present row resolves the operation metric"),
+                        domain,
                         &line,
                         &cache,
                         plan,
@@ -377,6 +401,7 @@ mod tests {
     use crate::array::PyGeometryArray;
     use crate::crs::frame::{Frame, crs_arc};
     use crate::crs::{DistanceMode, MetricModel};
+    use crate::geometry::space::Space;
     use crate::geometry::storage::{GeometryArrayStorage, ValidityMask};
     use crate::geometry::{CoordSeq, LineSeq, Shape};
     use crate::test_support::linear_reference_counters;
@@ -393,7 +418,7 @@ mod tests {
             Some(vec![10.0, 20.0]),
         ));
         let xy = Shape::LineString(line_seq(vec![0.0, 4.0], vec![0.0, 0.0], None, None));
-        let array = PyGeometryArray::from_shapes(vec![zm, xy], Frame::None).unwrap();
+        let array = PyGeometryArray::from_shapes(vec![zm, xy], Space::default()).unwrap();
         assert!(
             matches!(array.storage(), GeometryArrayStorage::Mixed(_)),
             "unequal axes must take the mixed interpolate walk"
@@ -402,7 +427,7 @@ mod tests {
     }
 
     fn geographic_lines(lines: Vec<Shape>, crs: &str) -> PyGeometryArray {
-        PyGeometryArray::from_shapes(lines, Frame::Crs(crs_arc(crs))).unwrap()
+        PyGeometryArray::from_shapes(lines, Space::planar(Frame::Crs(crs_arc(crs)))).unwrap()
     }
 
     fn geographic_line(end_latitude: f64) -> Shape {
@@ -428,6 +453,7 @@ mod tests {
             &array,
             &RowInterpolatePlan::Counts(crate::I64Param::Scalar(2)),
             &MetricModel::COORDINATE,
+            crate::geometry::topology_domain(&array.frame).unwrap(),
         )
         .expect("count samples");
         let (shapes, offsets) = builder.finish();
@@ -448,6 +474,7 @@ mod tests {
                 DistanceMode::Absolute,
             )),
             &MetricModel::COORDINATE,
+            crate::geometry::topology_domain(&array.frame).unwrap(),
         )
         .expect("at samples");
         let (shapes, offsets) = builder.finish();
@@ -465,6 +492,7 @@ mod tests {
             &array,
             &RowInterpolatePlan::Counts(crate::I64Param::Scalar(2)),
             &MetricModel::COORDINATE,
+            crate::geometry::topology_domain(&array.frame).unwrap(),
         )
         .expect("missing empty group");
         let (shapes, offsets) = builder.finish();
@@ -488,9 +516,14 @@ mod tests {
         )
         .unwrap();
         linear_reference_counters::reset();
-        let (row, error) = interpolate_mixed_row_groups(&two_faults, &plan, &model)
-            .err()
-            .expect("source admission rejects the invalid line");
+        let (row, error) = interpolate_mixed_row_groups(
+            &two_faults,
+            &plan,
+            &model,
+            crate::geometry::topology_domain(&two_faults.frame).unwrap(),
+        )
+        .err()
+        .expect("source admission rejects the invalid line");
         assert_eq!(row, 0);
         assert!(
             error
@@ -508,9 +541,14 @@ mod tests {
         )
         .unwrap();
         linear_reference_counters::reset();
-        let (_, error) = interpolate_mixed_row_groups(&valid_source, &plan, &model)
-            .err()
-            .expect("ellipsoid resolution rejects the unsupported flattening");
+        let (_, error) = interpolate_mixed_row_groups(
+            &valid_source,
+            &plan,
+            &model,
+            crate::geometry::topology_domain(&valid_source.frame).unwrap(),
+        )
+        .err()
+        .expect("ellipsoid resolution rejects the unsupported flattening");
         assert!(
             error
                 .to_string()
@@ -526,9 +564,14 @@ mod tests {
         )
         .unwrap();
         linear_reference_counters::reset();
-        let (_, error) = interpolate_mixed_row_groups(&invalid_source, &plan, &model)
-            .err()
-            .expect("source admission rejects the invalid latitude");
+        let (_, error) = interpolate_mixed_row_groups(
+            &invalid_source,
+            &plan,
+            &model,
+            crate::geometry::topology_domain(&invalid_source.frame).unwrap(),
+        )
+        .err()
+        .expect("source admission rejects the invalid latitude");
         assert!(
             error
                 .to_string()
@@ -546,9 +589,14 @@ mod tests {
         )
         .unwrap();
         linear_reference_counters::reset();
-        let (row, error) = interpolate_mixed_row_groups(&nullable, &plan, &model)
-            .err()
-            .expect("source admission rejects the first present invalid line");
+        let (row, error) = interpolate_mixed_row_groups(
+            &nullable,
+            &plan,
+            &model,
+            crate::geometry::topology_domain(&nullable.frame).unwrap(),
+        )
+        .err()
+        .expect("source admission rejects the first present invalid line");
         assert_eq!(row, 1);
         assert!(
             error
@@ -589,6 +637,7 @@ mod tests {
             &array,
             &RowInterpolatePlan::Counts(crate::I64Param::Scalar(2)),
             &model,
+            crate::geometry::topology_domain(&array.frame).unwrap(),
         )
         .expect("geographic count samples");
         let (shapes, offsets) = builder.finish();

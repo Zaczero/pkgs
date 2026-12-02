@@ -11,15 +11,16 @@
 use pyo3::prelude::*;
 
 use crate::geographic::lonlat::{MAX_LATITUDE, MAX_LONGITUDE, MIN_LATITUDE, MIN_LONGITUDE};
+use crate::geometry::space::{GeometryModel, ReinterpretationAdmission, Space};
 use crate::geometry::{
     CoordSeq, CoordSeqBuilder, CoordinateAxes, GeometryKind, LineSeq, Point, storage,
 };
 use crate::py::errors::InvalidGeometryError;
 use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
+use crate::py::space::PySpace;
 use crate::py::{errors, support};
 use crate::{
-    CRSError, Coordinates, Crs, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, Shape,
-    Typed, Wgs84DefaultCrs, coordinate_epoch_option, guard_epoch_frame, is_wgs84_family_crs,
+    CRSError, Coordinates, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, Shape, Typed, Wgs84DefaultCrs, coordinate_epoch_option, PyValueError, ShapeRow, is_wgs84_family_crs,
     note_array_row,
 };
 
@@ -33,6 +34,50 @@ pub(crate) fn polyline_precision_factor(precision: i32) -> PyResult<f64> {
         )));
     }
     Ok(10_f64.powi(precision))
+}
+
+fn admit_polyline_model(shape: &Shape, space: &Space) -> PyResult<()> {
+    if space.model() == GeometryModel::Planar {
+        return Ok(());
+    }
+    let planar = Space::new_planar(space.frame().crs_owned(), space.epoch())?;
+    if let Some(admission) = ReinterpretationAdmission::new(&planar, space)? {
+        admission.row(ShapeRow::Shape(shape))?;
+    }
+    Ok(())
+}
+
+fn resolve_polyline_space(
+    crs: Wgs84DefaultCrs,
+    epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    requested_space: Option<&PySpace>,
+) -> PyResult<Space> {
+    let space = if let Some(space) = requested_space {
+        if matches!(&crs, Wgs84DefaultCrs::Resolved(Some(_))) || epoch.is_some() || model.is_some()
+        {
+            return Err(PyTypeError::new_err(
+                "space cannot be combined with non-None crs, epoch, or model arguments",
+            ));
+        }
+        space.value.clone()
+    } else {
+        let crs = crs.into_crs();
+        let epoch = coordinate_epoch_option("epoch", epoch)?;
+        let model = match model.unwrap_or("planar") {
+            "planar" => GeometryModel::Planar,
+            "chart" => GeometryModel::Chart,
+            "spherical" => GeometryModel::Spherical,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "model must be 'planar', 'chart', or 'spherical'",
+                ));
+            },
+        };
+        Space::new(crate::Frame::new(crs, epoch)?, model)?
+    };
+    require_polyline_crs(space.frame().crs_str())?;
+    Ok(space)
 }
 
 /// Scale one ordinate with the format's `Math.round` rule (half toward
@@ -128,6 +173,10 @@ fn encode_shape(shape: &Shape, factor: f64) -> PyResult<String> {
             "LineString or Point",
             Some(shape.geometry_type()),
         )),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind())
+                .into(),
+        ),
     }
 }
 
@@ -297,7 +346,7 @@ fn require_polyline_crs(crs: Option<&str>) -> PyResult<()> {
         Err(CRSError::new_err(
             "to_polyline requires WGS84 longitude/latitude coordinates (EPSG:4326, \
              EPSG:4979, OGC:CRS84, or OGC:CRS84h; polylines are WGS84 by definition); \
-             use to_crs(...) first",
+             use to_space(...) first",
         ))
     }
 }
@@ -359,11 +408,17 @@ pub(crate) fn polyline_of(geometry: &PyGeometry, factor: f64) -> PyResult<String
 /// precision : int, default 5
 ///     Decimal digits encoded per ordinate (``0`` to ``11``); 5 is the
 ///     classic default, 6 the high-resolution variant.
-/// crs : CRS-like or None, default 'OGC:CRS84'
-///     Frame for the decoded longitude/latitude coordinates. Only WGS84
-///     longitude/latitude CRS are valid; pass ``None`` for CRS-free output.
+/// crs : CRS-like or None
+///     Space for the decoded longitude/latitude coordinates. Only WGS84
+///     longitude/latitude CRS are valid. When neither ``crs`` nor ``space``
+///     is supplied, use ``OGC:CRS84``. Pass ``crs=None`` for CRS-free output.
 /// epoch : numeric scalar or 0-D numeric array, optional
 ///     Coordinate epoch (decimal year) to attach as frame metadata.
+/// model : {"planar", "chart", "spherical"}, optional
+///     Curve model for the decoded coordinates. Omission uses Planar.
+/// space : Space, optional
+///     Complete WGS84 coordinate interpretation. It cannot be combined with
+///     separate ``crs``, ``epoch``, or ``model`` values.
 ///
 /// Returns
 /// -------
@@ -376,9 +431,14 @@ pub(crate) fn polyline_of(geometry: &PyGeometry, factor: f64) -> PyResult<String
 /// ParseError
 ///     If the text is not valid polyline data.
 /// GeometryError
-///     If ``precision`` is out of range.
+///     If ``precision`` is out of range or the curve model is incompatible
+///     with the decoded coordinates.
 /// CRSError
-///     If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+///     If ``epoch`` is set without ``crs``, ``crs`` is not a WGS84-family CRS,
+///     or the selected Space cannot be constructed for the frame.
+/// TypeError
+///     If ``space`` is combined with non-None ``crs``, ``epoch``, or ``model``
+///     values, or ``model`` is not supported.
 ///
 /// See Also
 /// --------
@@ -391,8 +451,8 @@ pub(crate) fn polyline_of(geometry: &PyGeometry, factor: f64) -> PyResult<String
 /// 'LINESTRING (-120.2 38.5, -120.95 40.7, -126.453 43.252)'
 #[pyfunction]
 #[pyo3(
-    signature = (data, *, precision = 5, crs = Wgs84DefaultCrs::Default, epoch = None),
-    text_signature = "(data, *, precision=5, crs='OGC:CRS84', epoch=None)"
+    signature = (data, *, precision = 5, crs = Wgs84DefaultCrs::Default, epoch = None, model = None, space = None),
+    text_signature = "(data, *, precision=5, crs=..., epoch=None, model=None, space=None)"
 )]
 pub(crate) fn from_polyline(
     py: Python<'_>,
@@ -400,37 +460,37 @@ pub(crate) fn from_polyline(
     #[pyo3(from_py_with = crate::strict_i32)] precision: i32,
     crs: Wgs84DefaultCrs,
     epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    space: Option<&PySpace>,
 ) -> PyResult<Py<PyAny>> {
     let factor = polyline_precision_factor(precision)?;
-    let crs = crs.into_crs();
-    require_polyline_crs(crs.as_ref().map(Crs::as_str))?;
-    let epoch = coordinate_epoch_option("epoch", epoch)?;
-    guard_epoch_frame(epoch, crs.as_ref())?;
+    let space = resolve_polyline_space(crs, epoch, model, space)?;
     let column = support::normalize_format_column(data)?;
     let data = column.as_ref().map_or(data, |column| column.as_any());
     let decode_tagged = |text: &str| -> PyResult<Shape> {
         let points = decode_line(text, factor)
             .map_err(|err| errors::tag_parse_format(err, crate::error::ParseFormat::Polyline))?;
-        Ok(shape_from_decoded_polyline(points))
+        let shape = shape_from_decoded_polyline(points);
+        admit_polyline_model(&shape, &space)?;
+        Ok(shape)
     };
     if let Ok(text) = data.cast::<pyo3::types::PyString>() {
         let text = text.to_cow()?.into_owned();
         let shape = py.detach(move || decode_tagged(&text))?;
-        return Ok(Typed(PyGeometry::new_with_crs_epoch(shape, crs, epoch)?)
+        return Ok(Typed(PyGeometry::with_frame(shape, space))
             .into_pyobject(py)?
             .unbind());
     }
     let error = || PyTypeError::new_err("expected polyline string or iterable of strings");
     let iter = crate::py_iter_or_error(data, error)?;
-    let array = stream_bulk(data, iter, crs, epoch, None, |item, rows, _row| {
+    let array = stream_bulk(data, iter, space.clone(), None, |item, _row| {
         let text = item
             .cast::<pyo3::types::PyString>()
             .map_err(|_| error())?
             .to_cow()?;
-        rows.try_push(decode_tagged(text.as_ref())?)?;
         Ok(StreamedRow {
-            crs: None,
-            epoch: None,
+            shape: decode_tagged(text.as_ref())?,
+            space: space.clone(),
         })
     })?;
     Ok(array.into_pyobject(py)?.unbind().into())

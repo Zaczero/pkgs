@@ -1,5 +1,5 @@
 //! Discrete global grid `PyO3` surface — grid factories, cells, and their
-//! `CellArray`/`ListArray` results. Factories derive cell keys from caller-owned
+//! `CellArray`/`Groups` results. Factories derive cell keys from caller-owned
 //! source geometry; exact membership uses free `covers`/`contains`/`intersects`
 //! predicates.
 
@@ -76,12 +76,27 @@ pub(crate) use construct::{
 #[cfg(test)]
 pub(crate) use coverage_ops::GridCoverError;
 pub(super) use engine::grid_cover_dispatch;
-use engine::{
-    bounding_query_bounds, bounding_query_region, coverage_to_polygon, lonlat_point_geometry,
-    rect_cells_to_polygon,
-};
+use engine::{bounding_query_bounds, bounding_query_region, rect_cells_to_polygon};
 pub(crate) use grid_kind::GridKind;
 pub(crate) use h3::{PyH3EdgeArray, PyH3VertexArray};
+
+/// Whether `value` is a raw byte payload (`bytes`, `bytearray`, or byte-format
+/// `memoryview`) that must not be treated as a cell collection.
+pub(super) fn is_byte_payload(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if value.is_instance_of::<pyo3::types::PyBytes>()
+        || value.is_instance_of::<pyo3::types::PyByteArray>()
+    {
+        return Ok(true);
+    }
+    if !value.is_instance_of::<pyo3::types::PyMemoryView>() {
+        return Ok(false);
+    }
+    let format = value.getattr(pyo3::intern!(value.py(), "format"))?;
+    Ok(matches!(
+        format.cast::<pyo3::types::PyString>()?.to_str()?,
+        "B" | "b" | "c"
+    ))
+}
 
 /// Callers first normalize dtype and alignment with `require_aligned_numpy`.
 /// They must also keep the source quiescent; this readonly borrow does not

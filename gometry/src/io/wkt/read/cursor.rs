@@ -229,7 +229,9 @@ impl WktParser<'_> {
             crate::error::ErrorKind::Io(_) => error.with_parse_position(self.position()),
             crate::error::ErrorKind::Crs(_)
             | crate::error::ErrorKind::Frame(_)
-            | crate::error::ErrorKind::Resource(_) => error,
+            | crate::error::ErrorKind::Resource(_)
+            | crate::error::ErrorKind::IntegrationIncomplete { .. }
+            | crate::error::ErrorKind::SelectionPolicyChanged => error,
         }
     }
 

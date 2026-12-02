@@ -28,7 +28,6 @@ pub(crate) use pole::{
 };
 pub(crate) use properties::shape_is_closed_in_domain;
 pub(in crate::geometry) use relate::LineworkChains;
-pub(in crate::geometry) use repair::remove_antenna_vertices;
 pub(crate) use repair::{line_repair, multiline_repair, polygonal_repair};
 pub(in crate::geometry) use shape_data::classify_ring_pair_with_contacts;
 pub(crate) use shape_data::{
@@ -39,13 +38,14 @@ pub(crate) use simplicity::{
     collect_duplicate_points, collect_offending_pair, indexed_segments_are_simple,
     segment_intersection_is_simple, segments_are_adjacent,
 };
-pub(in crate::geometry) use validate::{shell_is_convex, shell_is_strictly_convex};
+pub(in crate::geometry) use validate::shell_is_convex;
+#[cfg(test)]
+pub(in crate::geometry) use validate::shell_is_strictly_convex;
 pub(crate) use validate::{validate_line, validate_point, validate_points, validate_ring};
 pub(in crate::geometry) use validity_helpers::face_interior_point;
 pub(crate) use validity_helpers::{
-    MinimumClearanceWitness, line_is_ccw, line_is_closed, line_is_closed_in_domain, line_is_simple,
-    line_is_valid, minimum_clearance_witness, minimum_clearance_witness_with_support,
-    multiline_is_simple, polygon_is_valid,
+    line_is_ccw, line_is_closed, line_is_closed_in_domain, line_is_simple, line_is_valid,
+    minimum_clearance_witness, multiline_is_simple, polygon_is_valid,
 };
 
 #[cfg(test)]

@@ -1,9 +1,10 @@
 //! Shared chart-edge geometry, measures, and arclength parametrization.
 //!
-//! Longitude direction and explicit-period circles come from
-//! `PeriodicAxis::chart_step`; latitude stays in native units until
-//! pole-referenced colatitude is formed.
+//! Longitude direction comes from `PeriodicAxis::chart_step`; latitude stays in
+//! native units until pole-referenced colatitude is formed. Endpoint aliases
+//! alone do not encode a complete lap.
 
+use super::affine_latitude::AffineLatitude;
 use super::{GeodesicMetric, edge_distance, ellipsoid_metric, envelope, inverse_distance};
 
 pub(super) mod arclength;
@@ -19,8 +20,7 @@ use derivatives::retained_longitude_radians;
 
 use crate::error::Result;
 use crate::geographic::{
-    ChartStep, CircularInterval, EdgeDirection, GeographicFrame, Latitude, LongitudeWindows,
-    RetainedChartDisplacement,
+    CircularInterval, GeodeticPole, GeographicFrame, LongitudeWindows, RetainedChartDisplacement,
 };
 use crate::geometry::{
     ChartBox, ChartMetric, CoordinateAxes, GeometryErrorKind, HasM, HasZ, MOrdinate, NodeOrdinates,
@@ -33,14 +33,9 @@ pub(crate) struct ChartEdge {
     frame: GeographicFrame,
     meridian: Option<MeridianCoordinates>,
     longitude: RetainedChartDisplacement,
-    start_latitude: f64,
-    end_latitude: f64,
-    latitude_delta: f64,
+    latitude: AffineLatitude,
     longitude_delta_native: f64,
     longitude_delta: f64,
-    latitude_unit: f64,
-    /// Native chart-pole magnitude; geodetic north/south are frame conversions.
-    chart_pole: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,12 +54,12 @@ pub(super) struct ChartEdgeDerivatives {
 }
 
 impl ChartEdge {
-    fn latitude_rate(&self) -> f64 {
-        if self.latitude_delta.is_finite() {
-            self.latitude_delta * self.latitude_unit
-        } else {
-            self.end_latitude * self.latitude_unit - self.start_latitude * self.latitude_unit
-        }
+    /// Reject native latitude outside the affine source interval.
+    pub(in crate::crs::geodesic) fn excludes_native_latitude(&self, point: Point) -> bool {
+        let latitude = crate::geographic::Latitude::from_admitted(self.frame, point.y).get();
+        let start = self.latitude.start();
+        let end = self.latitude.end();
+        latitude < start.min(end) || latitude > start.max(end)
     }
 
     pub(crate) const fn frame(self) -> GeographicFrame {
@@ -76,10 +71,16 @@ impl ChartEdge {
         reason = "exact chart deltas and the native chart-pole magnitude determine physical degeneracy"
     )]
     pub(crate) fn is_degenerate(&self) -> bool {
-        self.latitude_delta == 0.0
-            && (self.longitude_delta_native == 0.0 || self.start_latitude.abs() == self.chart_pole)
+        self.latitude.delta() == 0.0
+            && (self.longitude_delta_native == 0.0
+                || self.latitude.start().abs() == self.latitude.pole())
     }
 
+    /// Classify whether the clock owns an interior or endpoint witness.
+    #[expect(
+        clippy::same_name_method,
+        reason = "the private distance trait forwards to this same native witness classification"
+    )]
     pub(crate) fn witness_role(&self, parameter: f64) -> crate::geometry::WitnessRole {
         if !self.is_degenerate() && parameter > 0.0 && parameter < 1.0 {
             crate::geometry::WitnessRole::Interior
@@ -88,23 +89,19 @@ impl ChartEdge {
         }
     }
 
+    /// Build the metric carrier for an ordinary chart branch. Latitudes come
+    /// from admitted geographic coordinates; longitude branch admission can fail.
     pub(crate) fn new(start: Point, end: Point, frame: GeographicFrame) -> Result<Self> {
         let axis = frame.longitude();
         let connection = axis
             .chart_connection(start.x, end.x)
-            .expect("chart-edge coordinates were admitted before measurement");
-        let edge = Self::from_retained_admitted(start, end, frame, connection.retained());
-        // Longitude aliases at one pole have point support, not an ambiguous arc.
-        if let ChartStep::Shortest(EdgeDirection::HalfTurn(direction)) = connection.step
-            && !edge.is_degenerate()
-        {
-            return Err(GeometryErrorKind::parameter(
-                "longitude",
-                EdgeDirection::HalfTurn(direction).delta(axis),
-                "edge spans exactly half the longitude period; add a vertex",
-            ));
-        }
-        Ok(edge)
+            .map_err(|error| GeometryErrorKind::message(error.to_string()))?;
+        Ok(Self::from_retained_admitted(
+            start,
+            end,
+            frame,
+            connection.retained(),
+        ))
     }
 
     /// Build a metric edge from an already selected source or producer branch.
@@ -141,15 +138,13 @@ impl ChartEdge {
         let canonical_start = longitude.endpoints()[0];
         let canonical_end = longitude.endpoints()[1];
         let longitude_delta_native = longitude.delta_native(axis);
-        let start_latitude = Latitude::from_admitted(frame, start.y).get();
-        let end_latitude = Latitude::from_admitted(frame, end.y).get();
-        let latitude_delta = end_latitude - start_latitude;
-        let meridian = (longitude_delta_native == 0.0 && latitude_delta != 0.0).then(|| {
+        let latitude = AffineLatitude::from_admitted(frame, start.y, end.y);
+        let meridian = (longitude_delta_native == 0.0 && latitude.delta() != 0.0).then(|| {
             let (longitude, start_latitude) = frame
-                .to_geodesic_xy(canonical_start.get(), start_latitude)
+                .to_geodesic_xy(canonical_start.get(), latitude.start())
                 .expect("chart-edge coordinates were admitted before measurement");
             let (_, end_latitude) = frame
-                .to_geodesic_xy(canonical_end.get(), end_latitude)
+                .to_geodesic_xy(canonical_end.get(), latitude.end())
                 .expect("chart-edge coordinates were admitted before measurement");
             MeridianCoordinates {
                 longitude,
@@ -162,9 +157,7 @@ impl ChartEdge {
             frame,
             meridian,
             longitude,
-            start_latitude,
-            end_latitude,
-            latitude_delta,
+            latitude,
             longitude_delta_native,
             longitude_delta: retained_longitude_radians(
                 longitude,
@@ -172,8 +165,6 @@ impl ChartEdge {
                 frame.longitude_orientation_sign(),
                 longitude_delta_native,
             ),
-            latitude_unit: frame.latitude_radians_per_unit() * frame.latitude_orientation_sign(),
-            chart_pole: frame.pole().abs(),
         }
     }
 
@@ -184,8 +175,8 @@ impl ChartEdge {
             axis.native_site_at(&longitude, parameter)?;
         let native = *site.native();
         let latitude = crate::geometry::interpolate_subdivision_ordinate(
-            self.start_latitude,
-            self.end_latitude,
+            self.latitude.start(),
+            self.latitude.end(),
             parameter,
         );
         let (longitude, latitude) = self
@@ -195,27 +186,21 @@ impl ChartEdge {
         Ok(Point::new_raw_xy(longitude, latitude))
     }
 
+    /// Directed native longitude interval, retaining its half-turn branch.
     pub(crate) const fn retained_displacement(self) -> RetainedChartDisplacement {
         self.longitude
     }
 
-    const fn retained_longitude(self) -> RetainedChartDisplacement {
-        self.longitude
-    }
-
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact poles and explicit circle edges require a full-longitude bound"
-    )]
-    pub(crate) fn bounds(self) -> ChartBox {
+    /// Conservative longitude/latitude bounds in the geodesic frame, in degrees.
+    pub(crate) fn geodesic_bounds(self) -> ChartBox {
         let [source_start, source_end] = *self.longitude.endpoints();
         let (start_longitude, start_latitude) = self
             .frame
-            .to_geodesic_xy(source_start.get(), self.start_latitude)
+            .to_geodesic_xy(source_start.get(), self.latitude.start())
             .expect("chart-edge endpoints were admitted");
         let (end_longitude, end_latitude) = self
             .frame
-            .to_geodesic_xy(source_end.get(), self.end_latitude)
+            .to_geodesic_xy(source_end.get(), self.latitude.end())
             .expect("chart-edge endpoints were admitted");
         let south = start_latitude.min(end_latitude).next_down().max(-90.0);
         let north = start_latitude.max(end_latitude).next_up().min(90.0);
@@ -225,7 +210,10 @@ impl ChartEdge {
         // Canonicalizing both endpoints would erase that distinction.
         let circle = self.longitude_delta_native.abs() > self.frame.longitude().half_period();
         let longitude_delta = self.longitude_delta.to_degrees();
-        let interval = if start_latitude.abs() == 90.0 || end_latitude.abs() == 90.0 || circle {
+        let interval = if GeodeticPole::at_degrees(start_latitude).is_some()
+            || GeodeticPole::at_degrees(end_latitude).is_some()
+            || circle
+        {
             CircularInterval::Full
         } else {
             let (west, east) = if longitude_delta < 0.0 {

@@ -1,5 +1,23 @@
-mod plan;
+//! Retained-vertex simplification and model-native topology guards.
+//!
+//! Douglas-Peucker and Visvalingam-Whyatt share stored-ring publication, carrying
+//! geographic sides through ring removal.
+//! Normal-sphere edits reconnect canonical endpoint images while retaining
+//! complete original curved windows for their distance-error decisions.
+
+mod area;
+mod normal;
+mod normal_guard;
 mod rdp;
+
+pub(crate) use area::vw_keep_physical;
+pub(in crate::geometry) use normal::{
+    deviation_area as normal_simplification_area, shortcut as normal_simplification_shortcut,
+};
+pub(in crate::geometry) use normal_guard::{
+    NormalShortcutGuard, arc_envelope as normal_source_envelope,
+    compare_on_arc as normal_source_ray_order, on_arc as normal_source_contains_ray,
+};
 
 use crate::NonNegative;
 use crate::error::Result;
@@ -7,13 +25,15 @@ use crate::geographic::{ChartSpanGuard, PeriodicAxis};
 use crate::geometry::constructive::{
     WalkJoinRule, WalkPlan, materialize_walk, vw_keep, vw_keep_scaled,
 };
+use crate::geometry::coverage::{original_span_window, original_window_priority};
+use crate::geometry::types::{PolygonRegion, SurfaceRing};
 use crate::geometry::{
     CoordSeq, Coordinates as _, ExpansionBudget, GeometryKind, LineSeq, MultiLineString,
     MultiMember, MultiPolygon, Orientation, Point, PointKey, Polygon, Ring, Segment, Shape,
     ShapeCountQuery, SimplifyMethod, TopologyGuard, XY, dedup_consecutive_points, line_segments,
-    open_point_cycle_winding, orientation, point_segment_distance,
-    point_segment_exact_distance_key, same_point, simplified_polygon_delta_is_simple,
-    simplify_chain_guarded, triangle_area, vw_area_tolerance,
+    open_point_cycle_winding, orientation, point_segment_exact_distance_key, same_point,
+    same_topological_coordinate, simplified_polygon_delta_is_simple, simplify_chain_guarded,
+    triangle_area, vw_area_tolerance,
 };
 
 pub(crate) trait RdpEdgeSpanGuard: Copy {
@@ -265,8 +285,8 @@ pub(crate) fn strict_cycle(coords: &CoordSeq, clockwise: bool) -> Option<Vec<Poi
 
 /// Raw offset loop of a strictly-turning cycle walked with the interior on
 /// the LEFT: each edge offsets to the right (outward) by `distance`; convex
-/// (counter-clockwise) turns join with an inscribed arc of step
-/// `<= pi/2/quadrant_segments`, reflex turns with a clipped miter where the offset
+/// (counter-clockwise) turns join with a positionally refined inscribed arc,
+/// reflex turns with a clipped miter where the offset
 /// edges still meet, otherwise THROUGH the original vertex (the standard
 /// raw-offset excursion — the winding arrangement cancels it). Open column
 /// form; the caller closes.
@@ -274,29 +294,19 @@ pub(crate) fn raw_offset_loop(
     strict: &[Point],
     distance: f64,
     rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
+    tolerance: Option<f64>,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
-    let quadrant_segments = quadrant_segments.get();
-    let step_angle = std::f64::consts::FRAC_PI_2 / f64::from(quadrant_segments);
     let Some(plan) = WalkPlan::new(strict, true, distance, rule)? else {
         return Ok(None);
     };
     // Capacity: two offset points per edge, up to one reflex insert per
-    // vertex, and one full turn (4 quadrants) of arc steps.
-    let Some(columns) = materialize_walk(&plan, step_angle, false, budget, true)? else {
+    // vertex. Optional arcs reserve the remaining mandatory walk events.
+    let Some(columns) = materialize_walk(&plan, tolerance, false, budget, true)? else {
         return Ok(None);
     };
     let (xs, ys, _) = columns.into_columns();
     Ok(Some((xs, ys)))
-}
-
-/// Validate buffer style parameters before touching the winding engine.
-pub(crate) const fn validate_buffer_style(
-    quadrant_segments: std::num::NonZeroU32,
-    miter_limit: crate::Positive,
-) {
-    let _ = (quadrant_segments, miter_limit);
 }
 
 /// Whether `coords` contains at least three XY-distinct vertices under
@@ -364,14 +374,6 @@ enum RawSimplify {
     Changed(Shape),
 }
 
-/// Source vertex indices retained by polygonal geographic simplification.
-///
-/// `polygons` follows the output shape's polygon-value order. Each polygon
-/// contains one index list per output ring, in shell-then-hole order.
-pub(crate) struct PolygonalSimplificationPlan {
-    pub(crate) polygons: Vec<Vec<Vec<usize>>>,
-}
-
 impl RawSimplify {
     #[cfg(test)]
     fn into_shape(self, original: &Shape) -> Shape {
@@ -394,52 +396,31 @@ fn kept_coords(
     points: &CoordSeq,
     scratch: &mut KeepScratch,
     keep_mask: &mut impl FnMut(&[f64], &[f64], &mut KeepScratch) -> Result<Option<usize>>,
-    kept_vertices: Option<&mut Vec<usize>>,
 ) -> Result<Option<CoordSeq>> {
     let Some(kept) = keep_mask(points.xs(), points.ys(), scratch)? else {
-        if let Some(kept_vertices) = kept_vertices {
-            kept_vertices.extend(0..points.len());
-        }
         return Ok(None);
     };
     if kept == points.len() {
-        if let Some(kept_vertices) = kept_vertices {
-            kept_vertices.extend(0..points.len());
-        }
         return Ok(None);
-    }
-    if let Some(kept_vertices) = kept_vertices {
-        kept_vertices.extend(
-            scratch
-                .keep
-                .iter()
-                .enumerate()
-                .filter_map(|(index, &keep)| keep.then_some(index)),
-        );
     }
     Ok(Some(points.select_mask(&scratch.keep, kept)))
 }
 
-enum RingKeep {
+enum RingKeep<T = Ring> {
     Same,
     Drop,
-    New(Ring),
+    New(T),
 }
 
 fn keep_ring(
     ring: &Ring,
     scratch: &mut KeepScratch,
     keep_mask: &mut impl FnMut(&[f64], &[f64], &mut KeepScratch) -> Result<Option<usize>>,
-    capture_plan: bool,
-) -> Result<(RingKeep, Option<Vec<usize>>)> {
-    let mut kept_vertices = capture_plan.then(Vec::new);
-    let output = kept_coords(ring.coords(), scratch, keep_mask, kept_vertices.as_mut())?;
-    Ok(match output {
-        None => (RingKeep::Same, kept_vertices),
-        Some(coords) => Ring::from_closed(coords).map_or((RingKeep::Drop, None), |ring| {
-            (RingKeep::New(ring), kept_vertices)
-        }),
-    })
+) -> Result<RingKeep> {
+    let output = kept_coords(ring.coords(), scratch, keep_mask)?;
+    Ok(output.map_or(RingKeep::Same, |coords| {
+        Ring::from_closed(coords).map_or(RingKeep::Drop, RingKeep::New)
+    }))
 }
 
 enum PolygonKeep {
@@ -448,7 +429,7 @@ enum PolygonKeep {
     New(Polygon),
 }
 
-fn clone_ring_prefix(holes: &[Ring], end: usize) -> Vec<Ring> {
+fn clone_ring_prefix<T: Clone>(holes: &[T], end: usize) -> Vec<T> {
     holes
         .get(..end)
         .expect("hole prefix ends within the source holes")
@@ -459,61 +440,74 @@ fn keep_polygon(
     polygon: &Polygon,
     scratch: &mut KeepScratch,
     keep_mask: &mut impl FnMut(&[f64], &[f64], &mut KeepScratch) -> Result<Option<usize>>,
-    capture_plan: bool,
-) -> Result<(PolygonKeep, Option<Vec<Vec<usize>>>)> {
-    let mut ring_plans =
-        capture_plan.then(|| Vec::with_capacity(polygon.holes.len().saturating_add(1)));
-    let (shell_keep, shell_plan) = keep_ring(&polygon.shell, scratch, keep_mask, capture_plan)?;
+) -> Result<PolygonKeep> {
+    match &polygon.region {
+        PolygonRegion::Planar { shell, holes } => keep_polygon_boundaries(
+            shell,
+            holes,
+            |ring| keep_ring(ring, scratch, keep_mask),
+            Polygon::new,
+        ),
+        PolygonRegion::Surface { shell, holes } => keep_polygon_boundaries(
+            shell,
+            holes,
+            |boundary| {
+                let result = keep_ring(&boundary.ring, scratch, keep_mask)?;
+                let result = match result {
+                    RingKeep::Same => RingKeep::Same,
+                    RingKeep::Drop => RingKeep::Drop,
+                    RingKeep::New(ring) => RingKeep::New(SurfaceRing::new(ring, boundary.interior)),
+                };
+                Ok(result)
+            },
+            Polygon::surface,
+        ),
+        PolygonRegion::Full => Ok(PolygonKeep::Same),
+    }
+}
+
+/// Simplify stored boundaries without losing their associated selected sides.
+/// Unchanged prefixes stay borrowed until the first changed or removed ring.
+fn keep_polygon_boundaries<T: Clone>(
+    shell: &T,
+    holes: &[T],
+    mut keep: impl FnMut(&T) -> Result<RingKeep<T>>,
+    publish: impl FnOnce(T, Vec<T>) -> Polygon,
+) -> Result<PolygonKeep> {
+    let shell_keep = keep(shell)?;
     let new_shell = match shell_keep {
-        RingKeep::Drop => return Ok((PolygonKeep::Empty, None)),
+        RingKeep::Drop => return Ok(PolygonKeep::Empty),
         RingKeep::Same => None,
         RingKeep::New(shell) => Some(shell),
     };
-    if let Some(ring_plans) = &mut ring_plans {
-        ring_plans.push(shell_plan.expect("a retained shell has a source vertex plan"));
-    }
-    let mut holes_out = new_shell
-        .is_some()
-        .then(|| Vec::with_capacity(polygon.holes.len()));
-    for (index, hole) in polygon.holes.iter().enumerate() {
-        let (ring_keep, ring_plan) = keep_ring(hole, scratch, keep_mask, capture_plan)?;
+    let mut holes_out = new_shell.is_some().then(|| Vec::with_capacity(holes.len()));
+    for (index, hole) in holes.iter().enumerate() {
+        let ring_keep = keep(hole)?;
         match ring_keep {
             RingKeep::Same => {
                 if let Some(holes) = holes_out.as_mut() {
                     holes.push(hole.clone());
                 }
-                if let Some(ring_plans) = &mut ring_plans {
-                    ring_plans.push(ring_plan.expect("a retained hole has a source vertex plan"));
-                }
             },
             RingKeep::Drop => {
                 if holes_out.is_none() {
-                    holes_out = Some(clone_ring_prefix(&polygon.holes, index));
+                    holes_out = Some(clone_ring_prefix(holes, index));
                 }
             },
             RingKeep::New(ring) => {
                 if let Some(holes) = holes_out.as_mut() {
                     holes.push(ring);
                 } else {
-                    let mut holes = clone_ring_prefix(&polygon.holes, index);
-                    holes.push(ring);
-                    holes_out = Some(holes);
-                }
-                if let Some(ring_plans) = &mut ring_plans {
-                    ring_plans.push(ring_plan.expect("a rebuilt hole has a source vertex plan"));
+                    let mut output = clone_ring_prefix(holes, index);
+                    output.push(ring);
+                    holes_out = Some(output);
                 }
             },
         }
     }
-    Ok((
-        holes_out.map_or(PolygonKeep::Same, |holes| {
-            PolygonKeep::New(Polygon::new(
-                new_shell.unwrap_or_else(|| polygon.shell.clone()),
-                holes,
-            ))
-        }),
-        ring_plans,
-    ))
+    Ok(holes_out.map_or(PolygonKeep::Same, |holes| {
+        PolygonKeep::New(publish(new_shell.unwrap_or_else(|| shell.clone()), holes))
+    }))
 }
 
 fn prefix_members<'a, T: Clone + 'a>(
@@ -542,7 +536,7 @@ fn keep_multi_lines(
                     members.push(MultiMember::Empty);
                 }
             },
-            MultiMember::Value(line) => match kept_coords(line, scratch, keep_mask, None)? {
+            MultiMember::Value(line) => match kept_coords(line, scratch, keep_mask)? {
                 None => {
                     if let Some(members) = out.as_mut() {
                         members.push(MultiMember::Value(line.clone()));
@@ -577,10 +571,8 @@ fn keep_multi_polygons(
     polygons: &MultiPolygon,
     scratch: &mut KeepScratch,
     keep_mask: &mut impl FnMut(&[f64], &[f64], &mut KeepScratch) -> Result<Option<usize>>,
-    capture_plan: bool,
-) -> Result<(RawSimplify, Vec<Vec<Vec<usize>>>)> {
+) -> Result<RawSimplify> {
     let mut out: Option<Vec<MultiMember<Polygon>>> = None;
-    let mut plans = Vec::with_capacity(if capture_plan { polygons.len() } else { 0 });
     for (index, member) in polygons.members_with_values().enumerate() {
         match member {
             MultiMember::Empty => {
@@ -589,14 +581,11 @@ fn keep_multi_polygons(
                 }
             },
             MultiMember::Value(polygon) => {
-                let (keep, plan) = keep_polygon(polygon, scratch, keep_mask, capture_plan)?;
+                let keep = keep_polygon(polygon, scratch, keep_mask)?;
                 match keep {
                     PolygonKeep::Same => {
                         if let Some(members) = out.as_mut() {
                             members.push(MultiMember::Value(polygon.clone()));
-                        }
-                        if capture_plan {
-                            plans.push(plan.expect("a retained polygon has a source vertex plan"));
                         }
                     },
                     PolygonKeep::Empty => {
@@ -624,27 +613,28 @@ fn keep_multi_polygons(
                             members.push(MultiMember::Value(polygon));
                             out = Some(members);
                         }
-                        if capture_plan {
-                            plans.push(plan.expect("a rebuilt polygon has a source vertex plan"));
-                        }
                     },
                 }
             },
         }
     }
-    Ok((
-        match out {
-            None => RawSimplify::Unchanged,
-            Some(members) => RawSimplify::Changed(Shape::MultiPolygon(MultiPolygon::try_new(
-                polygons.axes(),
-                members,
-            )?)),
-        },
-        plans,
-    ))
+    Ok(match out {
+        None => RawSimplify::Unchanged,
+        Some(members) => RawSimplify::Changed(Shape::MultiPolygon(MultiPolygon::try_new(
+            polygons.axes(),
+            members,
+        )?)),
+    })
 }
 
-fn scaled_vw_score(a: XY, b: XY, c: XY, tolerance: f64, scale: f64) -> Result<Option<f64>> {
+/// Selected-unit affine triangle score, compared before rounding its square root.
+pub(in crate::geometry) fn scaled_vw_score(
+    a: XY,
+    b: XY,
+    c: XY,
+    tolerance: f64,
+    scale: f64,
+) -> Result<Option<f64>> {
     use crate::geometry::tessellation::exact::{ExactDyadic, round_sqrt_ratio};
 
     let difference = |left: f64, right: f64| {
@@ -667,7 +657,47 @@ fn scaled_vw_score(a: XY, b: XY, c: XY, tolerance: f64, scale: f64) -> Result<Op
     Ok(Some(round_sqrt_ratio(&scaled, &ExactDyadic::one())?))
 }
 
+/// Admit the complete original affine window before queuing its coarsening.
+fn affine_window_score(
+    points: &CoordSeq,
+    before: usize,
+    after: usize,
+    tolerance: f64,
+    scale: f64,
+) -> Result<Option<f64>> {
+    let target = Segment {
+        start: points.point_at(before).xy(),
+        end: points.point_at(after).xy(),
+    };
+    let window = || original_span_window(before, after, points.coord_count());
+    for index in window().chain(std::iter::once(after)) {
+        if !point_segment_exact_distance_key(points.point_at(index).xy(), target)
+            .within_scaled_distance(tolerance, scale)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(original_window_priority(0, window().count())))
+}
+
 impl Shape {
+    /// Simplify retained normal arcs with the selected measuring surface.
+    ///
+    /// Topology preservation covers this whole member tree. Original subpaths
+    /// remain the distance-error authority after earlier vertices are removed.
+    /// The caller admits geographic coordinates and the selected metric before
+    /// entry; curve-free values then need no native construction.
+    pub(crate) fn simplify_spherical(
+        &self,
+        frame: crate::geographic::GeographicFrame,
+        metric: &crate::crs::GeodesicMetric,
+        tolerance: f64,
+        method: SimplifyMethod,
+        preserve_topology: bool,
+    ) -> Result<Self> {
+        normal::simplify(self, frame, metric, tolerance, method, preserve_topology)
+    }
+
     pub(crate) fn simplify_scaled(
         &self,
         tolerance: f64,
@@ -676,6 +706,11 @@ impl Shape {
         preserve_topology: bool,
     ) -> Result<Self> {
         let tolerance = NonNegative::try_new("tolerance", tolerance)?.get();
+        if preserve_topology && matches!(self, Self::GeometryCollection(_)) {
+            return self.simplify_separated_planar_members(&|member| {
+                member.simplify_scaled(tolerance, scale, method, true)
+            });
+        }
         let mut scratch = KeepScratch::default();
         let raw = self.simplify_raw(&mut scratch, &mut |xs, ys, scratch| match method {
             SimplifyMethod::Dp => rdp_keep_scaled(
@@ -690,19 +725,15 @@ impl Shape {
         })?;
         let axis = crate::geographic::GeographicFrame::crs84().longitude();
         self.finish_simplify(raw, preserve_topology, || {
-            self.simplify_guarded_with::<false>(axis, |previous, vertex, next| match method {
-                SimplifyMethod::Dp => {
-                    let key = point_segment_exact_distance_key(vertex, Segment {
-                        start: previous,
-                        end: next,
-                    });
-                    if key.within_scaled_distance(tolerance, scale)? {
-                        Ok(Some(key.scaled_distance(scale)?))
-                    } else {
-                        Ok(None)
-                    }
-                },
-                SimplifyMethod::Vw => scaled_vw_score(previous, vertex, next, tolerance, scale),
+            self.simplify_guarded_with::<false>(axis, |points, before, index, after| match method {
+                SimplifyMethod::Dp => affine_window_score(points, before, after, tolerance, scale),
+                SimplifyMethod::Vw => scaled_vw_score(
+                    points.point_at(before).xy(),
+                    points.point_at(index).xy(),
+                    points.point_at(after).xy(),
+                    tolerance,
+                    scale,
+                ),
             })
         })
     }
@@ -711,7 +742,8 @@ impl Shape {
     /// default), an output that raw DP made invalid (a collapsed or
     /// self-intersecting ring) or non-simple (a previously simple line now
     /// crossing itself) is recomputed by guarded greedy removal: vertices
-    /// whose chord deviation is within `tolerance` drop smallest-first, but
+    /// whose complete original-window deviation is within `tolerance` coarsen
+    /// short windows first, but
     /// only when the shortcut neither crosses surviving linework nor sweeps
     /// another vertex — same-shape output, always topology-safe. The raw
     /// pass is the fast path; the kept-topology check is the BRANCH
@@ -730,9 +762,15 @@ impl Shape {
         &self,
         tolerance: f64,
         preserve_topology: bool,
-        axis: PeriodicAxis,
+        frame: crate::geographic::GeographicFrame,
     ) -> Result<Self> {
-        self.simplify_dp_with_edge_guard::<true>(tolerance, preserve_topology, axis)
+        if preserve_topology && matches!(self, Self::GeometryCollection(_)) {
+            NonNegative::try_new("tolerance", tolerance)?;
+            return self.simplify_separated_chart_members(frame, &|member| {
+                member.simplify_dp_with_edge_guard::<true>(tolerance, true, frame.longitude())
+            });
+        }
+        self.simplify_dp_with_edge_guard::<true>(tolerance, preserve_topology, frame.longitude())
     }
 
     fn simplify_dp_with_edge_guard<const CHECK_EDGE_SPAN: bool>(
@@ -741,10 +779,117 @@ impl Shape {
         preserve_topology: bool,
         axis: PeriodicAxis,
     ) -> Result<Self> {
+        if !CHECK_EDGE_SPAN && preserve_topology && matches!(self, Self::GeometryCollection(_)) {
+            NonNegative::try_new("tolerance", tolerance)?;
+            return self
+                .simplify_separated_planar_members(&|member| member.simplify_dp(tolerance, true));
+        }
         let raw = self.simplify_raw_dp_with_edge_guard::<CHECK_EDGE_SPAN>(tolerance, axis)?;
         self.finish_simplify(raw, preserve_topology, || {
             self.simplify_guarded::<CHECK_EDGE_SPAN>(tolerance, axis)
         })
+    }
+
+    /// In Planar Space a retained-vertex shortcut stays within its original
+    /// member's bounds, as does its swept region. Only simplify independently
+    /// where those closed bounds prove separation from every sibling. Within
+    /// a separated collection the same proof applies recursively.
+    fn simplify_separated_planar_members(
+        &self,
+        simplify: &impl Fn(&Self) -> Result<Self>,
+    ) -> Result<Self> {
+        self.simplify_separated_members(true, simplify)
+    }
+
+    /// For lineal and point members in one ordinary Chart bank, the entire
+    /// source and shortcut trace is contained by the same closed bounds.
+    /// A polygon can select the unbounded side of its trace; raw extrema do
+    /// not certify its support. Retain such collections and uncertified banks.
+    fn simplify_separated_chart_members(
+        &self,
+        frame: crate::geographic::GeographicFrame,
+        simplify: &impl Fn(&Self) -> Result<Self>,
+    ) -> Result<Self> {
+        if !self
+            .bounds()
+            .is_some_and(|bounds| frame.bounds_certify_ordinary_support(bounds))
+            || !chart_collection_has_only_line_and_point_support(self)
+        {
+            return Ok(self.clone());
+        }
+        self.simplify_separated_members(false, simplify)
+    }
+
+    fn simplify_separated_members(
+        &self,
+        exact_planar_line_exemption: bool,
+        simplify: &impl Fn(&Self) -> Result<Self>,
+    ) -> Result<Self> {
+        use rstar::primitives::{GeomWithData, Rectangle};
+
+        use crate::geometry::BulkRTree;
+
+        let corners = |bounds: crate::geometry::Bounds| {
+            ([bounds.minx(), bounds.miny()], [
+                bounds.maxx(),
+                bounds.maxy(),
+            ])
+        };
+        let Self::GeometryCollection(members) = self else {
+            return simplify(self);
+        };
+        let mut bounds = Vec::with_capacity(members.iter().len());
+        for member in members {
+            if member.has_full_polygon() {
+                return Ok(self.clone());
+            }
+            let extent = member.bounds();
+            if extent.is_none() && !member.is_empty() {
+                return Ok(self.clone());
+            }
+            bounds.push(extent);
+        }
+        let index = BulkRTree::bulk_load_with_params(
+            bounds
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, bounds)| {
+                    let (lower, upper) = corners((*bounds)?);
+                    Some(GeomWithData::new(
+                        Rectangle::from_corners(lower, upper),
+                        ordinal,
+                    ))
+                })
+                .collect(),
+        );
+        let mut output = Vec::with_capacity(bounds.len());
+        for (ordinal, (member, bounds)) in members.iter().zip(bounds).enumerate() {
+            let Some(bounds) = bounds else {
+                output.push(member.clone());
+                continue;
+            };
+            let (lower, upper) = corners(bounds);
+            let overlaps = index
+                .locate_in_envelope_intersecting(rstar::AABB::from_corners(lower, upper))
+                .any(|other| other.data != ordinal);
+            output.push(if overlaps {
+                // A monotone straight line keeps its exact closed support and
+                // boundary under any endpoint-preserving vertex subset.
+                if exact_planar_line_exemption
+                    && let Self::LineString(line) = member
+                    && planar_monotone_line(line.as_coords())
+                {
+                    simplify(member)?
+                } else {
+                    member.clone()
+                }
+            } else {
+                member.simplify_separated_members(exact_planar_line_exemption, simplify)?
+            });
+        }
+        Ok(Self::GeometryCollection(
+            members.try_rebuild_members(output)?,
+        ))
     }
 
     fn finish_simplify(
@@ -786,36 +931,30 @@ impl Shape {
     /// untouched. Keeps `simplify`/`simplify_vw` with `preserve_topology=False`
     /// from leaking a degenerate invalid polygon.
     fn dropping_collapsed_rings(self) -> Result<Self> {
-        fn clean(polygon: &Polygon) -> Option<Polygon> {
-            if !has_three_distinct_xy(polygon.shell.coords()) {
-                return None;
-            }
-            Some(Polygon::new(
-                polygon.shell.clone(),
-                polygon
-                    .holes
-                    .iter()
-                    .filter(|hole| has_three_distinct_xy(hole.coords()))
-                    .cloned()
-                    .collect(),
-            ))
+        fn clean(polygon: &Polygon) -> Result<Option<Polygon>> {
+            polygon
+                .map_rings_collapsing(|ring| Ok(has_three_distinct_xy(ring).then(|| ring.clone())))
         }
         Ok(match self {
-            Self::Polygon(polygon) => clean(&polygon).map_or_else(
+            Self::Polygon(polygon) => clean(&polygon)?.map_or_else(
                 || Self::typed_empty(GeometryKind::Polygon, polygon.axes()),
                 Self::Polygon,
             ),
             Self::MultiPolygon(polygons) => {
                 let members = polygons
                     .members_with_values()
-                    .map(|member| match member {
-                        crate::geometry::MultiMember::Empty => crate::geometry::MultiMember::Empty,
-                        crate::geometry::MultiMember::Value(polygon) => clean(polygon).map_or(
-                            crate::geometry::MultiMember::Empty,
-                            crate::geometry::MultiMember::Value,
-                        ),
+                    .map(|member| {
+                        Ok(match member {
+                            crate::geometry::MultiMember::Empty => {
+                                crate::geometry::MultiMember::Empty
+                            },
+                            crate::geometry::MultiMember::Value(polygon) => clean(polygon)?.map_or(
+                                crate::geometry::MultiMember::Empty,
+                                crate::geometry::MultiMember::Value,
+                            ),
+                        })
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>>>()?;
                 if members.is_empty() {
                     Self::empty_polygon()
                 } else {
@@ -830,14 +969,20 @@ impl Shape {
             | Self::LineString(_)
             | Self::MultiLineString(_)
             | Self::Empty(..) => self,
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 
     /// Whether raw output satisfies the per-geometry topology checks:
     /// valid polygonal input stays valid and non-collapsed; simple lineal input
     /// stays simple, and closed line strings retain a closed non-degenerate
-    /// form. Geometry-collection children are checked independently, so
-    /// relationships between separate children are not preserved.
+    /// form. This check concerns the individual components. Collection-level
+    /// shortcut admission separately protects relationships between siblings.
     fn simplify_kept_topology(&self, simplified: &Self) -> Result<bool> {
         match self {
             Self::Polygon(_) | Self::MultiPolygon(_) => {
@@ -884,23 +1029,23 @@ impl Shape {
                 Ok(true)
             },
             Self::Point(_) | Self::MultiPoint(_) | Self::Empty(..) => Ok(true),
+            Self::Extended(extended) => Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            )),
         }
     }
 
     /// Guarded greedy simplification: per chain (line or ring), repeatedly
-    /// remove the vertex with the smallest chord deviation `<= tolerance`
-    /// whose removal the topology guard accepts.
+    /// coarsen short original windows whose complete chord-deviation bound is
+    /// within tolerance and whose removal the live topology guard accepts.
     fn simplify_guarded<const CHECK_EDGE_SPAN: bool>(
         &self,
         tolerance: f64,
         axis: PeriodicAxis,
     ) -> Result<Self> {
-        self.simplify_guarded_with::<CHECK_EDGE_SPAN>(axis, |prev, vertex, next| {
-            let deviation = point_segment_distance(vertex, Segment {
-                start: prev,
-                end: next,
-            })?;
-            Ok((deviation <= tolerance).then_some(deviation))
+        self.simplify_guarded_with::<CHECK_EDGE_SPAN>(axis, |points, before, _, after| {
+            affine_window_score(points, before, after, tolerance, 1.0)
         })
     }
 
@@ -911,18 +1056,8 @@ impl Shape {
     fn simplify_guarded_with<const CHECK_EDGE_SPAN: bool>(
         &self,
         axis: PeriodicAxis,
-        candidate: impl Fn(XY, XY, XY) -> Result<Option<f64>>,
+        candidate: impl Fn(&CoordSeq, usize, usize, usize) -> Result<Option<f64>>,
     ) -> Result<Self> {
-        self.simplify_guarded_with_capture::<CHECK_EDGE_SPAN>(axis, candidate, false)
-            .map(|(shape, _)| shape)
-    }
-
-    fn simplify_guarded_with_capture<const CHECK_EDGE_SPAN: bool>(
-        &self,
-        axis: PeriodicAxis,
-        candidate: impl Fn(XY, XY, XY) -> Result<Option<f64>>,
-        capture_plan: bool,
-    ) -> Result<(Self, Option<Vec<Vec<usize>>>)> {
         let mut counts = ShapeCountQuery::default();
         let segment_count = counts.segments(self)?;
         let coordinate_count = counts.coordinates(self)?;
@@ -940,9 +1075,8 @@ impl Shape {
             vertex_cloud.push([point.x, point.y]);
             Ok::<_, std::convert::Infallible>(())
         });
-        let guard = TopologyGuard::new(&segments, vertex_cloud);
-        let mut chain_plans = capture_plan.then(Vec::new);
-        let shape = self.map_chains(&mut |points: &CoordSeq| {
+        let mut guard = TopologyGuard::new(&segments, vertex_cloud);
+        let shape = self.map_chains(&mut |points: &CoordSeq, ring: bool| {
             let xs = points.xs();
             let ys = points.ys();
             let count = xs.len();
@@ -963,33 +1097,36 @@ impl Shape {
                         .expect("guarded simplification vertex belongs to its source"),
                 )
             };
-            let kept = simplify_chain_guarded(
+            let mut kept = simplify_chain_guarded(
                 count,
                 xy,
                 closed,
                 &|prev, vertex, next| {
-                    if span_guard
-                        .as_ref()
-                        .is_some_and(|guard| guard.rejects_span(prev, next))
+                    if (closed && !ring && vertex == 0)
+                        || span_guard
+                            .as_ref()
+                            .is_some_and(|guard| guard.rejects_span(prev, next))
                     {
                         Ok(None)
                     } else {
-                        candidate(xy(prev), xy(vertex), xy(next))
+                        candidate(points, prev, vertex, next)
                     }
                 },
-                &guard,
+                &mut guard,
             )?;
+            if closed && !ring && kept.len() != count {
+                *kept
+                    .last_mut()
+                    .expect("a closed line retains its endpoints") = count.wrapping_sub(1);
+            }
             let output = if kept.len() == count {
                 None
             } else {
                 Some(points.select(kept.iter().copied())?)
             };
-            if let Some(chain_plans) = &mut chain_plans {
-                chain_plans.push(kept);
-            }
             Ok(output)
         })?;
-        Ok((shape, chain_plans))
+        Ok(shape)
     }
 
     #[cfg(test)]
@@ -1016,9 +1153,15 @@ impl Shape {
         &self,
         tolerance: f64,
         preserve_topology: bool,
-        axis: PeriodicAxis,
+        frame: crate::geographic::GeographicFrame,
     ) -> Result<Self> {
-        self.simplify_vw_with_edge_guard::<true>(tolerance, preserve_topology, axis)
+        if preserve_topology && matches!(self, Self::GeometryCollection(_)) {
+            NonNegative::try_new("tolerance", tolerance)?;
+            return self.simplify_separated_chart_members(frame, &|member| {
+                member.simplify_vw_with_edge_guard::<true>(tolerance, true, frame.longitude())
+            });
+        }
+        self.simplify_vw_with_edge_guard::<true>(tolerance, preserve_topology, frame.longitude())
     }
 
     fn simplify_vw_with_edge_guard<const CHECK_EDGE_SPAN: bool>(
@@ -1027,11 +1170,20 @@ impl Shape {
         preserve_topology: bool,
         axis: PeriodicAxis,
     ) -> Result<Self> {
+        if !CHECK_EDGE_SPAN && preserve_topology && matches!(self, Self::GeometryCollection(_)) {
+            NonNegative::try_new("tolerance", tolerance)?;
+            return self
+                .simplify_separated_planar_members(&|member| member.simplify_vw(tolerance, true));
+        }
         let raw = self.simplify_raw_vw_with_edge_guard::<CHECK_EDGE_SPAN>(tolerance, axis)?;
         self.finish_simplify(raw, preserve_topology, || {
             let area_tolerance = vw_area_tolerance(tolerance);
-            self.simplify_guarded_with::<CHECK_EDGE_SPAN>(axis, |prev, vertex, next| {
-                let area = triangle_area(prev, vertex, next);
+            self.simplify_guarded_with::<CHECK_EDGE_SPAN>(axis, |points, prev, vertex, next| {
+                let area = triangle_area(
+                    points.point_at(prev).xy(),
+                    points.point_at(vertex).xy(),
+                    points.point_at(next).xy(),
+                );
                 Ok((area < area_tolerance).then_some(area))
             })
         })
@@ -1111,21 +1263,19 @@ impl Shape {
     ) -> Result<RawSimplify> {
         Ok(match self {
             Self::Point(_) | Self::MultiPoint(_) | Self::Empty(..) => RawSimplify::Unchanged,
-            Self::LineString(points) => kept_coords(points, scratch, keep_mask, None)?
+            Self::LineString(points) => kept_coords(points, scratch, keep_mask)?
                 .map_or(RawSimplify::Unchanged, |coords| {
                     RawSimplify::Changed(Self::LineString(LineSeq::from_proven(coords)))
                 }),
             Self::MultiLineString(lines) => keep_multi_lines(lines, scratch, keep_mask)?,
-            Self::Polygon(polygon) => match keep_polygon(polygon, scratch, keep_mask, false)?.0 {
+            Self::Polygon(polygon) => match keep_polygon(polygon, scratch, keep_mask)? {
                 PolygonKeep::Same => RawSimplify::Unchanged,
                 PolygonKeep::Empty => {
                     RawSimplify::Changed(Self::typed_empty(GeometryKind::Polygon, polygon.axes()))
                 },
                 PolygonKeep::New(polygon) => RawSimplify::Changed(Self::Polygon(polygon)),
             },
-            Self::MultiPolygon(polygons) => {
-                keep_multi_polygons(polygons, scratch, keep_mask, false)?.0
-            },
+            Self::MultiPolygon(polygons) => keep_multi_polygons(polygons, scratch, keep_mask)?,
             Self::GeometryCollection(geometries) => {
                 let mut out: Option<Vec<Self>> = None;
                 for (index, geometry) in geometries.iter().enumerate() {
@@ -1161,8 +1311,56 @@ impl Shape {
                     )),
                 }
             },
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
+}
+
+fn chart_collection_has_only_line_and_point_support(shape: &Shape) -> bool {
+    match shape {
+        Shape::GeometryCollection(members) => members
+            .iter()
+            .all(chart_collection_has_only_line_and_point_support),
+        Shape::Point(_)
+        | Shape::MultiPoint(_)
+        | Shape::LineString(_)
+        | Shape::MultiLineString(_) => true,
+        Shape::Polygon(_) | Shape::MultiPolygon(_) | Shape::Empty(..) => shape.is_empty(),
+        crate::geometry::Shape::Extended(_) => false,
+    }
+}
+
+fn planar_monotone_line(line: &CoordSeq) -> bool {
+    let (Some(&ax), Some(&bx), Some(&ay), Some(&by)) = (
+        line.xs().first(),
+        line.xs().last(),
+        line.ys().first(),
+        line.ys().last(),
+    ) else {
+        return false;
+    };
+    let start = XY::new(ax, ay);
+    let end = XY::new(bx, by);
+    if same_point(start, end) {
+        return false;
+    }
+    let (axis, increasing) = if same_topological_coordinate(ax, bx) {
+        (line.ys(), ay < by)
+    } else {
+        (line.xs(), ax < bx)
+    };
+    axis.array_windows::<2>()
+        .all(|&[a, b]| if increasing { a <= b } else { a >= b })
+        && line
+            .xs()
+            .iter()
+            .zip(line.ys())
+            .all(|(&x, &y)| orientation(start, end, XY::new(x, y)) == Orientation::Collinear)
 }
 
 #[cfg(test)]
@@ -1216,11 +1414,11 @@ mod collapsed_ring_distinct_tests {
 #[cfg(test)]
 mod keep_identity_tests {
 
-    use super::RawSimplify;
+    use super::{RawSimplify, SurfaceRing};
     use crate::geometry::segment_index::take_contact_visits;
     use crate::geometry::{
-        CoordSeq, CoordinateAxes, GeometryKind, LineSeq, MultiLineString, MultiPolygon, Polygon,
-        Ring, Shape,
+        CoordSeq, CoordinateAxes, Coordinates as _, GeometryKind, LineSeq, MultiLineString,
+        MultiPolygon, Polygon, Ring, Shape,
     };
 
     fn line_xy(xs: &[f64], ys: &[f64]) -> LineSeq {
@@ -1431,24 +1629,92 @@ mod keep_identity_tests {
     }
 
     #[test]
-    fn middle_hole_drop_clones_unchanged_prefix() {
+    fn guarded_closed_line_preserves_both_authored_endpoint_records() {
+        let input = crate::io::parse_wkt(
+            "LINESTRING ZM (0 0 1 10,1 0 2 20,2 0 3 30,2 2 4 40,0 2 5 50,0 0 9 90)",
+        )
+        .unwrap();
+        let output = input
+            .simplify_guarded::<false>(0.1, crate::geographic::GeographicFrame::crs84().longitude())
+            .unwrap();
+        let Shape::LineString(line) = output else {
+            panic!("the closed line remains lineal")
+        };
+        assert!(
+            line.coord_count() < 6,
+            "the redundant middle vertex is removed"
+        );
+        let first = line.point_at(0);
+        let last = line.point_at(line.coord_count() - 1);
+        assert_eq!((first.z(), first.m()), (Some(1.0), Some(10.0)));
+        assert_eq!((last.z(), last.m()), (Some(9.0), Some(90.0)));
+    }
+
+    #[rstest::rstest]
+    #[case::planar(false)]
+    #[case::selected_surface(true)]
+    fn middle_hole_drop_clones_unchanged_prefix_and_retains_sides(#[case] surface: bool) {
+        use crate::geometry::types::SurfaceSide;
+
         let shell = closed_ring(&[0.0, 8.0, 8.0, 0.0, 0.0], &[0.0, 0.0, 8.0, 8.0, 0.0]);
         let keep_a = closed_ring(&[1.0, 2.0, 2.0, 1.0, 1.0], &[1.0, 1.0, 2.0, 2.0, 1.0]);
         let drop = closed_ring(&[4.0, 6.0, 5.0, 4.0], &[4.0, 4.0, 4.01, 4.0]);
         let keep_b = closed_ring(&[1.0, 2.0, 2.0, 1.0, 1.0], &[5.0, 5.0, 6.0, 6.0, 5.0]);
         let a_ptr = keep_a.xs().as_ptr();
         let b_ptr = keep_b.xs().as_ptr();
-        let polygon = Shape::Polygon(Polygon::new(shell, vec![keep_a, drop, keep_b]));
+        let polygon = Shape::Polygon(if surface {
+            Polygon::surface(SurfaceRing::new(shell, SurfaceSide::Right), vec![
+                SurfaceRing::new(keep_a, SurfaceSide::Left),
+                SurfaceRing::new(drop, SurfaceSide::Left),
+                SurfaceRing::new(keep_b, SurfaceSide::Right),
+            ])
+        } else {
+            Polygon::new(shell, vec![keep_a, drop, keep_b])
+        });
         // 0.5 keeps the 1×1 holes (diagonal offset ≈ 0.707) and drops the
         // 0.01-high spike below four closed vertices.
         let Shape::Polygon(out) = polygon.simplify_dp_raw(0.5).unwrap() else {
             panic!("shell remains a polygon");
         };
-        let [kept_a, kept_b] = out.holes.as_slice() else {
+        let mut holes = out.holes();
+        let (Some(kept_a), Some(kept_b), None) = (holes.next(), holes.next(), holes.next()) else {
             panic!("both 1x1 holes survive the simplification");
         };
         assert_eq!(kept_a.xs().as_ptr(), a_ptr);
         assert_eq!(kept_b.xs().as_ptr(), b_ptr);
+        assert_eq!(out.ring_interior(0), surface.then_some(SurfaceSide::Right));
+        assert_eq!(out.ring_interior(1), surface.then_some(SurfaceSide::Left));
+        assert_eq!(out.ring_interior(2), surface.then_some(SurfaceSide::Right));
+    }
+
+    #[test]
+    fn guarded_dp_keeps_the_error_of_previously_removed_vertices() {
+        let input = Shape::LineString(line_xy(&[0.0, 1.0, 2.0, 3.0, 4.0], &[
+            0.0, 1.0, 0.6, -0.2, 0.0,
+        ]));
+        let output = input
+            .simplify_guarded::<false>(0.8, crate::geographic::GeographicFrame::crs84().longitude())
+            .unwrap();
+        let Shape::LineString(line) = output else {
+            panic!("the guarded path stays lineal")
+        };
+        // The original height-one peak is outside the final local swept
+        // triangle, so topology alone cannot enforce the distance contract.
+        assert!(line.xs().len() > 2);
+        assert!(line.xs().len() < 5);
+    }
+
+    #[test]
+    fn full_simplification_retains_selection_without_coordinate_records() {
+        let full = Shape::Polygon(Polygon::full());
+        assert_eq!(full.simplify_dp_raw(1.0).unwrap(), full);
+        assert_eq!(full.simplify_vw_raw(1.0).unwrap(), full);
+        assert_eq!(full.simplify_dp(1.0, false).unwrap(), full);
+        assert_eq!(full.simplify_vw(1.0, false).unwrap(), full);
+        let simplified = full
+            .simplify_dp_geographic(1.0, true, crate::geographic::GeographicFrame::crs84())
+            .unwrap();
+        assert_eq!(simplified, full);
     }
 
     #[test]
@@ -1781,17 +2047,19 @@ mod guarded_borrow_tests {
         let Shape::Polygon(src) = &polygon else {
             panic!("sliver fixture");
         };
-        let src_xs = src.shell.xs().as_ptr();
-        let src_zs = src.shell.zs().unwrap().as_ptr();
-        let src_ms = src.shell.ms().unwrap().as_ptr();
+        let source_shell = src.shell().expect("sliver fixture has a shell");
+        let src_xs = source_shell.xs().as_ptr();
+        let src_zs = source_shell.zs().unwrap().as_ptr();
+        let src_ms = source_shell.ms().unwrap().as_ptr();
         let Shape::Polygon(out) = polygon.simplify_dp(1.0, true).unwrap() else {
             panic!("topology-preserving sliver remains a polygon");
         };
-        assert_eq!(out.shell.xs().as_ptr(), src_xs);
-        assert_eq!(out.shell.zs().unwrap().as_ptr(), src_zs);
-        assert_eq!(out.shell.ms().unwrap().as_ptr(), src_ms);
-        assert_eq!(out.shell.zs(), Some(&[1.0, 2.0, 3.0, 1.0][..]));
-        assert_eq!(out.shell.ms(), Some(&[10.0, 20.0, 30.0, 10.0][..]));
+        let shell = out.shell().expect("simplified sliver has a shell");
+        assert_eq!(shell.xs().as_ptr(), src_xs);
+        assert_eq!(shell.zs().unwrap().as_ptr(), src_zs);
+        assert_eq!(shell.ms().unwrap().as_ptr(), src_ms);
+        assert_eq!(shell.zs(), Some(&[1.0, 2.0, 3.0, 1.0][..]));
+        assert_eq!(shell.ms(), Some(&[10.0, 20.0, 30.0, 10.0][..]));
     }
 
     #[test]
@@ -1812,10 +2080,11 @@ mod guarded_borrow_tests {
         let Shape::Polygon(out) = polygon.simplify_dp(1.0, true).unwrap() else {
             panic!("topology-preserving thin ring remains a polygon");
         };
-        let xs = out.shell.xs();
-        let ys = out.shell.ys();
-        let zs = out.shell.zs().expect("XYZM");
-        let ms = out.shell.ms().expect("XYZM");
+        let shell = out.shell().expect("simplified thin ring has a shell");
+        let xs = shell.xs();
+        let ys = shell.ys();
+        let zs = shell.zs().expect("XYZM");
+        let ms = shell.ms().expect("XYZM");
         assert!(
             (4..6).contains(&xs.len()),
             "guarded cyclic floor is a triangle, got {}",

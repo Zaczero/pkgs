@@ -313,7 +313,10 @@ def test_missing_path_entry_does_not_fall_back_to_a_valid_installed_package(
     _write_python_wrapper(wrapper)
 
     with tempfile.TemporaryDirectory(dir=package_root.parent) as stale_root_name:
-        stale_root = Path(stale_root_name)
+        # A long facade path must not displace the rejection reason from the
+        # bounded diagnostic, even when the checkout itself has a short path.
+        stale_root = Path(stale_root_name).joinpath(*(['stale' * 32] * 6))
+        stale_root.mkdir(parents=True)
         _stale_install(package_root, stale_root)
         environment = os.environ.copy()
         environment.update({

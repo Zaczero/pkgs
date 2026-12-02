@@ -2,9 +2,10 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::{
-    AreaLocationCells, ExactDyadic, Point, PointArena, PointKey, RingKind, RootMetricState,
-    Segment, SegmentProvenance, XY, embedding,
+    AreaLocationCells, ExactDyadic, PointArena, PointKey, RingKind, RootMetricState, Segment,
+    SegmentProvenance, SegmentSource, XY, embedding,
 };
+use crate::geometry::sources::{OriginalSourceVertex, SourceCatalog};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(in crate::geometry) struct NodeId(pub u32);
@@ -24,6 +25,11 @@ pub(in crate::geometry) enum NodeRecipe {
         segments: [u32; 2],
         exact: std::cell::OnceCell<Box<[ExactDyadic; 3]>>,
     },
+    /// Orthogonal horizontal-by-vertical crossing whose exact mathematical
+    /// intersection is already an exact binary64 pair in `PointArena::rounded`.
+    ExactCrossing {
+        segments: [u32; 2],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +46,11 @@ pub(in crate::geometry) struct ExactMetricNode {
 }
 
 impl ExactMetricNode {
+    /// Original partition node identity for source-ordinate resolution.
+    pub(in crate::geometry) const fn node_id(&self) -> NodeId {
+        NodeId(self.node)
+    }
+
     #[expect(
         clippy::indexing_slicing,
         reason = "the node ordinal is admitted from the same frozen exact point table this metric handle owns"
@@ -51,6 +62,8 @@ impl ExactMetricNode {
 
 #[derive(Debug)]
 pub(in crate::geometry) struct ExactMetricSpan {
+    /// Span in the same native partition as `area_location_cells`.
+    pub native_span: u32,
     pub start: ExactMetricNode,
     pub end: ExactMetricNode,
     pub start_parameter: [ExactDyadic; 2],
@@ -111,10 +124,15 @@ pub(in crate::geometry) struct ExactPartition<'a> {
     /// emission must not do the same to an endpoint already in the input.
     pub(super) points: PointArena<'a>,
     pub spans: Vec<ExactSpan>,
+    /// Nonzero original carriers credited before canonical span-growth charging.
+    /// Retained publication shares that baseline with exact construction.
+    pub(super) source_span_baseline: usize,
     pub provenance: SegmentProvenance,
     pub isolated: Vec<NodeId>,
     /// Node ownership in explicit input-point occurrence order, including duplicates.
     pub point_nodes: Vec<NodeId>,
+    /// Incident or isolated sites of zero-length source carriers, paired with
+    /// every original carrier ordinal. Proper spans keep their own provenance.
     pub point_sources: Vec<(NodeId, u32)>,
     /// Source-ring winding at an interior face adjacent to the rectangle
     /// boundary. Clipped partitions omit outside arcs, so face zero need not
@@ -145,6 +163,23 @@ pub(in crate::geometry) enum KeptNodes {
     OffRings(Vec<bool>),
 }
 
+/// The owner of one original carrier's contribution to the retained drawing.
+pub(super) enum SourceCellOwner {
+    /// A line contributes directly to its operand row.
+    Line(usize),
+    /// A ring contributes to its own boundary and residual-support record.
+    Ring(usize),
+}
+
+impl SourceCellOwner {
+    fn for_occurrence<F: FnOnce() -> u32>(ring: Option<u32>, operand: F) -> Self {
+        ring.map_or_else(
+            || Self::Line(operand() as usize),
+            |ring| Self::Ring(ring as usize),
+        )
+    }
+}
+
 /// Fallible Cartesian source inventory shared by overlay, relation, clipping,
 /// repair, and raw linework consumers.
 ///
@@ -161,29 +196,107 @@ pub(in crate::geometry) struct ExactSourceInventory {
     pub(super) ring_kinds: Vec<RingKind>,
     pub(super) ring_polygons: Vec<u32>,
     pub(super) ring_holes: Vec<bool>,
-    pub(super) polygon_count: usize,
     pub(super) polygon_operands: Vec<u32>,
     pub(super) polygon_ring_ranges: Vec<Range<usize>>,
-    pub(super) source_points: Option<Vec<SourceArcRecord>>,
+    /// Original records and curves, independent of deduplicated carriers.
+    pub(super) source_catalog: SourceCatalog,
+    /// Per-edge evaluator state; coordinate and record ownership stays in the catalog.
+    pub(super) source_metric_states: Option<Vec<Cell<RootMetricState>>>,
+    /// Original record identity parallel to each isolated topology point.
+    pub(super) isolated_sources: Vec<OriginalSourceVertex>,
     pub(super) polygon_rings: Vec<Vec<Range<usize>>>,
-    pub(super) ring_count: usize,
     pub(super) isolated: Vec<XY>,
-    pub(super) isolated_points: Vec<Point>,
     pub(super) isolated_operands: Vec<u32>,
     pub(super) line_boundaries: Vec<(u32, PointKey)>,
 }
 
-pub(super) struct SourceArcRecord {
-    pub(super) points: [Point; 2],
-    pub(super) metric: Cell<RootMetricState>,
-}
+impl ExactSourceInventory {
+    /// Number of admitted original polygon members, including synthetic clip owners.
+    pub(super) const fn polygon_count(&self) -> usize {
+        self.polygon_operands.len()
+    }
 
-impl SourceArcRecord {
-    pub(super) fn new(points: [Point; 2]) -> Self {
-        Self {
-            points,
-            metric: Cell::new(RootMetricState::default()),
-        }
+    /// Number of enrolled winding/collapsed rings, including raw test loops.
+    pub(super) const fn ring_count(&self) -> usize {
+        self.ring_kinds.len()
+    }
+
+    /// Winding or collapsed-shell role carried by an admitted original ring.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the ring roster issues its role and polygon owner together"
+    )]
+    pub(super) fn ring_kind(&self, ring: usize) -> RingKind {
+        self.ring_kinds[ring]
+    }
+
+    /// Original operand row of a retained polygon member.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "member ordinals come from the inventory that enrolled these operands"
+    )]
+    pub(super) fn polygon_row(&self, polygon: usize) -> usize {
+        self.polygon_operands[polygon] as usize
+    }
+
+    /// Recorded polygon ordinal of an admitted ring. A grid clip may use a
+    /// synthetic owner; the caller still decides whether it is a recipient.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the inventory's ring columns publish one polygon ordinal per ring"
+    )]
+    pub(super) fn polygon_for_ring(&self, ring: usize) -> u32 {
+        self.ring_polygons[ring]
+    }
+
+    /// Original ring uses of one polygon member on an admitted boundary atom.
+    /// Preserve occurrence order and direction; exclude coincident independent owners.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "partition provenance names the original carrier rows of this inventory"
+    )]
+    pub(super) fn member_ring_uses<'a>(
+        &'a self,
+        owners: &'a [SegmentSource],
+        polygon: usize,
+    ) -> impl Iterator<Item = (usize, bool)> + 'a {
+        owners.iter().filter_map(move |&(root, reversed)| {
+            let ring = self.source_rings[root as usize]? as usize;
+            (self.polygon_for_ring(ring) as usize == polygon).then_some((ring, reversed))
+        })
+    }
+
+    /// Operand of an original carrier issued by this exact inventory.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "retained provenance names original carrier ordinals in this operand column"
+    )]
+    pub(super) fn source_operand(&self, source: usize) -> u32 {
+        self.source_operands[source]
+    }
+
+    /// Retained cell owner of an admitted original carrier occurrence.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the original carrier ordinal indexes its enrolled ring and operand columns"
+    )]
+    pub(super) fn cell_owner(&self, root: usize) -> SourceCellOwner {
+        SourceCellOwner::for_occurrence(self.source_rings[root], || self.source_operand(root))
+    }
+
+    /// Original polygon containing an admitted source segment. A line use has
+    /// no polygon even when another source owns the same geometric carrier.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the original segment pool publishes one optional ring per source ordinal"
+    )]
+    pub(super) fn polygon_for_edge(&self, root: usize) -> Option<usize> {
+        self.source_rings[root].map(|ring| self.polygon_for_ring(ring as usize) as usize)
+    }
+
+    /// Transfer original records and field ownership to a retained metric scope.
+    pub(in crate::geometry) fn into_source_catalog(self) -> SourceCatalog {
+        self.source_catalog
     }
 }
 
@@ -194,7 +307,9 @@ impl SourceArcRecord {
 /// repeated shared owners before they enter this buffer.
 pub(in crate::geometry) struct StagedExactSources {
     pub(super) segments: Vec<Segment>,
-    pub(super) source_points: Option<Vec<SourceArcRecord>>,
+    pub(super) source_catalog: SourceCatalog,
+    pub(super) source_metric_states: Option<Vec<Cell<RootMetricState>>>,
+    pub(super) isolated_sources: Vec<OriginalSourceVertex>,
     /// Source endpoint Z/M values are unnecessary for XY-only consumers.
     pub(super) xy_only: bool,
     pub(super) source_operands: Vec<u32>,
@@ -202,13 +317,10 @@ pub(in crate::geometry) struct StagedExactSources {
     pub(super) ring_kinds: Vec<RingKind>,
     pub(super) ring_polygons: Vec<u32>,
     pub(super) ring_holes: Vec<bool>,
-    pub(super) polygon_count: usize,
     pub(super) polygon_operands: Vec<u32>,
     pub(super) polygon_ring_ranges: Vec<Range<usize>>,
     pub(super) polygon_rings: Vec<Vec<Range<usize>>>,
-    pub(super) ring_count: usize,
     pub(super) isolated: Vec<XY>,
-    pub(super) isolated_points: Vec<Point>,
     pub(super) isolated_operands: Vec<u32>,
     pub(super) line_boundaries: Vec<(u32, PointKey)>,
     pub(super) relation_components: Option<Box<RelationComponents>>,

@@ -1,33 +1,14 @@
-use crate::crs::frame::crs_arc;
 use crate::{
     AABB, Bound, Bounds, BufferCapStyle, BufferJoinStyle, BufferSide, CRSError, CoordSeq,
-    CoordinateAxes, Crs, DistanceUnit, DwithinDistance, Frame, FromPyObject, GeometryError,
+    CoordinateAxes, Crs, DistanceUnit, DwithinDistance, FromPyObject, GeometryError,
     GeometryErrorKind, GeometryInput, InvalidGeometryError, LineIndex, NonNegative, PlanarMetric,
     Point, Polygon, PolygonizeFull, Positive, Py, PyAny, PyAnyMethods, PyBool, PyBoolMethods,
     PyDictMethods, PyErr, PyFloatMethods, PyGeometry, PyGeometryArray, PyInt, PyListMethods,
     PyOnceLock, PyResult, PyStringMethods, PyTuple, PyTupleMethods, PyTypeError, PyTypeMethods,
-    Python, RepairMethod, Result, Ring, Shape, SimplifyMethod, SmoothMethod, Value,
-    VoronoiBoundary, classify_input, coerce_geometry, coordinate_epoch_option, exact_geometry,
-    float_values, float_values_at_most, float_values_exact, metric_nearest_points_resolved,
-    non_negative_int, pyfunction, rows_err, wgs84_crs,
+    Python, RepairMethod, Result, Ring, Shape, SimplifyMethod, SmoothMethod, Space, Value,
+    classify_input, coerce_geometry, exact_geometry, float_values, float_values_at_most,
+    float_values_exact, metric_nearest_points_resolved, pyfunction, rows_err, wgs84_crs,
 };
-
-pub(crate) const QUADRANT_SEGMENTS_DEFAULT_I64: i64 = 8;
-
-/// Resolve the chart metric used by a GeoJSON writer's temporary antimeridian
-/// split. CRS-free coordinates use the CRS84 frame explicitly assigned by
-/// RFC 7946; a named source frame retains its ellipsoid and angular units.
-pub(crate) fn geojson_domain_metric<'a>(
-    crs: Option<&str>,
-    scratch: &'a mut crate::dispatch::MetricScratch,
-) -> PyResult<(
-    crate::geometry::TopologyDomain,
-    crate::dispatch::MetricCtx<'a>,
-)> {
-    let source_crs = crs.map_or_else(wgs84_crs, crs_arc);
-    let frame = Frame::new(Some(source_crs), None)?;
-    Ok(crate::dispatch::MetricResolver::GeographicCarry.resolve_topology_ctx(&frame, scratch)?)
-}
 
 /// Cached `gometry._types.Extremes` constructor — `extremes()` runs in
 /// user loops, so the per-call module import + attribute lookup is hoisted
@@ -76,16 +57,12 @@ mod geojson;
 mod io_encoders;
 mod linref;
 mod nearest;
+mod site_construction;
 mod tokens;
 mod validate;
 
-pub(crate) use bounds_index::{
-    bounds_envelope, global_geographic_candidate_envelope, index_envelopes, point_from_bounds,
-};
-pub(crate) use constructive::{
-    VoronoiClipInput, owned_voronoi_boundary, py_polygonize_full, voronoi_edge_lines_flatten,
-    voronoi_flatten,
-};
+pub(crate) use bounds_index::{bounds_envelope, index_bounds, index_envelopes, point_from_bounds};
+pub(crate) use constructive::py_polygonize_full;
 pub(crate) use extract::{
     OwnedBytes, coerce_present_geometry_items, copy_wkb_payload, ensure_homogeneous_axes,
     exact_backed_bytes, extract_coordinate, extract_coordinate_or_empty, extract_points,
@@ -93,8 +70,7 @@ pub(crate) use extract::{
     own_geometry_item, parse_owned_geometry_item, point_xy,
 };
 pub(crate) use frame_args::{
-    Wgs84DefaultCrs, deserialized_epoch, guard_epoch_frame, parse_crs, parse_crs_epoch,
-    py_text_borrow,
+    Wgs84DefaultCrs, deserialized_epoch, guard_epoch_frame, parse_crs, py_text_borrow,
 };
 pub(crate) use geojson::{
     GeoJsonDecodeContext, JsonValueError, MAX_JSON_NESTING, ScalarOrIterator,
@@ -114,10 +90,10 @@ pub(crate) use linref::{
     line_substring_shape_m, parse_interpolate_plan, prepare_line_locate,
 };
 pub(crate) use nearest::{
-    fixed_geometry_array_nearest_points_admitted, fixed_geometry_array_shortest_line_geodesic,
-    locate_query, nearest_point_columns_masked,
+    fixed_geometry_array_nearest_points_admitted, locate_query, nearest_point_columns_masked,
 };
 pub(crate) use pyo3_extra::{add_classes, add_functions};
+pub(crate) use site_construction::{VoronoiPlan, point_site_metric_selection};
 pub(crate) use tokens::{
     _token_vocabulary, LineReferenceBasis, NavigationPath, SpatialCurve, TriangulationMethod,
     VoronoiOutput,
@@ -126,6 +102,5 @@ pub(crate) use validate::{
     check_i32_min, note_array_row, parse_curve_bounds, parse_precision, parse_spatial_index_handle,
     validate_buffer_miter_limit, validate_densify_fraction, validate_distance,
     validate_dwithin_distance, validate_dwithin_distance_arg, validate_equals_exact_tolerance,
-    validate_max_segment_length, validate_nearest_k, validate_quadrant_segments,
-    validate_smooth_iterations,
+    validate_max_segment_length,
 };

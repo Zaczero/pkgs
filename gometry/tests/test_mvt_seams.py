@@ -27,8 +27,8 @@ def test_adjacent_polygon_tiles_share_visible_boundary_trace(
 ) -> None:
     source = gm.Features([gm.from_wkt(wkt)], properties=[{'kind': 'polygon'}], ids=[7])
     frames = (
-        gm.TileBounds((0, 0, 16, 16), crs=None),
-        gm.TileBounds((16, 0, 32, 16), crs=None),
+        gm.TileBounds((0, 0, 16, 16)),
+        gm.TileBounds((16, 0, 32, 16)),
     )
     for frame, edge_x in zip(frames, (16, 0), strict=True):
         layer = gm.mvt_prepare(source, frame=frame, extent=16, buffer=buffer)

@@ -1,6 +1,6 @@
 use std::borrow::Borrow;
 
-use super::super::emission::plan::{QDiagnosticLine, QEmissionPlan, QProducer};
+use super::super::linework::{DiagnosticKind, QDiagnosticLine, QProducer};
 use super::super::q::ExactGeographicTopology;
 use crate::error::{ResourceError, Result};
 use crate::geographic::GeographicInputs;
@@ -10,6 +10,7 @@ use crate::geometry::publication::{
     PendingPublicationRow, ProducerDrawingReceipt, StorageTarget, finish_producer_drawing,
     geographic_drawing_pending_row,
 };
+use crate::geometry::space::Space;
 use crate::geometry::{
     CoordinateAxes, GeometryErrorKind, LineSeq, PolygonizeFull, Shape, TopologyDomain,
 };
@@ -23,7 +24,7 @@ pub(in crate::geometry) fn exact_geographic_linework_from_shapes<
     diagnostics: bool,
     strict: bool,
     context: &SourceArcContext<'_, '_, M>,
-    publication_frame: crate::Frame,
+    publication_frame: Space,
 ) -> Result<Shape> {
     let (shape, _) = exact_geographic_linework_drawing_from_shapes(
         shapes,
@@ -50,7 +51,7 @@ pub(in crate::geometry) fn exact_geographic_linework_pending_row<
     diagnostics: bool,
     strict: bool,
     context: &SourceArcContext<'_, '_, M>,
-    publication_frame: &crate::Frame,
+    publication_frame: &Space,
     logical_row: usize,
 ) -> Result<PendingPublicationRow> {
     let (shape, _construction_work) = exact_geographic_linework_drawing_from_shapes(
@@ -72,7 +73,7 @@ pub(in crate::geometry) fn exact_geographic_linework_drawing_from_shapes<
     diagnostics: bool,
     strict: bool,
     context: &SourceArcContext<'_, '_, M>,
-    publication_frame: crate::Frame,
+    publication_frame: Space,
 ) -> Result<(Shape, EvaluationBudget)> {
     let (shape, budget, _) = exact_geographic_linework_drawing_with_diagnostics_from_shapes(
         shapes,
@@ -93,9 +94,9 @@ fn exact_geographic_linework_drawing_with_diagnostics_from_shapes<
     diagnostics: bool,
     strict: bool,
     context: &SourceArcContext<'_, '_, M>,
-    publication_frame: crate::Frame,
+    publication_frame: Space,
 ) -> Result<(Shape, EvaluationBudget, Vec<QDiagnosticLine>)> {
-    let TopologyDomain::Geographic(frame) = context.domain() else {
+    let TopologyDomain::Chart(frame) = context.domain() else {
         return Err(GeometryErrorKind::Invalid(
             "exact Q linework requires a geographic source context".into(),
         )
@@ -114,7 +115,7 @@ fn exact_geographic_linework_drawing_with_diagnostics_from_shapes<
     let mut budget = EvaluationBudget::new(producer.operation(), 0)?;
     let (shape, diagnostic_lines) = {
         let mut work = EvaluationOnly::new(&mut budget);
-        QEmissionPlan::build_pooled_linework(
+        super::publish::construct_geographic_linework(
             &topology,
             producer,
             diagnostics,
@@ -139,11 +140,11 @@ pub(crate) fn exact_geographic_polygonize_full_from_shapes<M: crate::geometry::C
             true,
             strict,
             context,
-            crate::Frame::None,
+            Space::default(),
         )?;
     let (shape, _) = finish_producer_drawing(
         ProducerDrawingReceipt::drawing(shape)?,
-        crate::Frame::None,
+        Space::default(),
         StorageTarget::Scalar,
     )?
     .into_scalar()?;
@@ -163,12 +164,12 @@ pub(crate) fn exact_geographic_polygonize_full_from_shapes<M: crate::geometry::C
     invalid_rings.resize_with(shapes.len(), Vec::new);
     for diagnostic in diagnostic_lines {
         budget.charge_into_error(1)?;
-        let row = usize::try_from(diagnostic.tag.source_row.0)
-            .map_err(|_| ResourceError::SizeOverflow)?;
-        let group = match diagnostic.tag.kind {
-            super::super::emission::plan::DiagnosticKind::Cut => &mut cuts,
-            super::super::emission::plan::DiagnosticKind::Dangle => &mut dangles,
-            super::super::emission::plan::DiagnosticKind::InvalidRing => &mut invalid_rings,
+        let row =
+            usize::try_from(diagnostic.source_row.0).map_err(|_| ResourceError::SizeOverflow)?;
+        let group = match diagnostic.kind {
+            DiagnosticKind::Cut => &mut cuts,
+            DiagnosticKind::Dangle => &mut dangles,
+            DiagnosticKind::InvalidRing => &mut invalid_rings,
         };
         group
             .get_mut(row)
@@ -212,6 +213,12 @@ fn collect_q_polygon_parts(
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
         | Shape::Empty(..) => {},
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            ));
+        },
     }
     Ok(())
 }

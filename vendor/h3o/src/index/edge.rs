@@ -5,7 +5,7 @@ use core::str::FromStr;
 
 use super::{IndexMode, bits};
 use crate::coord::FaceIJK;
-use crate::{Boundary, CellIndex, Direction, EARTH_RADIUS_KM, error, grid};
+use crate::{Boundary, CellIndex, Direction, EARTH_RADIUS_KM, ProjectionSeed, error, grid};
 
 /// Minimum value for a cell edge.
 const MIN: u8 = 1;
@@ -225,6 +225,31 @@ impl DirectedEdgeIndex {
         } else {
             fijk.hexagon_boundary(resolution, start_vertex, 2)
         }
+    }
+
+    /// Return the distortion insertion input, without projecting the edge.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn insertion_seed(self) -> Option<ProjectionSeed> {
+        let origin = self.origin();
+        let resolution = origin.resolution();
+        if !resolution.is_class3() {
+            return None;
+        }
+        let start = Direction::from(self.edge()).vertex(origin);
+        let fijk = FaceIJK::from(origin);
+        let mut insertion = None;
+        let visit = |seed, _| {
+            if matches!(seed, ProjectionSeed::Intersection { .. }) {
+                insertion = Some(seed);
+            }
+        };
+        if origin.is_pentagon() {
+            fijk.visit_pentagon_boundary_seeds(resolution, start, 2, visit);
+        } else {
+            fijk.visit_hexagon_boundary_seeds(resolution, start, 2, visit);
+        }
+        insertion
     }
 
     /// Computes the length of this directed edge, in radians.

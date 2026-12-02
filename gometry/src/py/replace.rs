@@ -4,9 +4,25 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::geometry::space::Space;
+use crate::py::space::PySpace;
+
 pub(crate) enum ReplacePresence<T> {
     Unset,
     Set(T),
+}
+
+/// Copy a complete replacement Space, or retain the value's current context.
+pub(crate) fn replace_space(
+    kwargs: Option<&Bound<'_, PyDict>>,
+    current: &Space,
+) -> PyResult<Space> {
+    if let Some(kwargs) = kwargs
+        && let Some(value) = kwargs.get_item("space")?
+    {
+        return Ok(value.cast::<PySpace>()?.get().value.clone());
+    }
+    Ok(current.clone())
 }
 
 pub(crate) fn replace_presence(
@@ -57,36 +73,5 @@ pub(crate) fn replace_optional_f64(
         Some(value) => Ok(ReplacePresence::Set(Some(
             crate::finite_coordinate_required(name, &value)?,
         ))),
-    }
-}
-
-pub(crate) fn replace_crs(
-    kwargs: Option<&Bound<'_, PyDict>>,
-    key: &str,
-) -> PyResult<ReplacePresence<Option<crate::Crs>>> {
-    let Some(kwargs) = kwargs else {
-        return Ok(ReplacePresence::Unset);
-    };
-    match kwargs.get_item(key)? {
-        None => Ok(ReplacePresence::Unset),
-        Some(value) if value.is_none() => Ok(ReplacePresence::Set(None)),
-        Some(value) => Ok(ReplacePresence::Set(crate::parse_crs(Some(&value))?)),
-    }
-}
-
-pub(crate) fn replace_epoch(
-    kwargs: Option<&Bound<'_, PyDict>>,
-    key: &str,
-) -> PyResult<ReplacePresence<Option<f64>>> {
-    let Some(kwargs) = kwargs else {
-        return Ok(ReplacePresence::Unset);
-    };
-    match kwargs.get_item(key)? {
-        None => Ok(ReplacePresence::Unset),
-        Some(value) if value.is_none() => Ok(ReplacePresence::Set(None)),
-        Some(value) => Ok(ReplacePresence::Set(crate::coordinate_epoch_option(
-            "epoch",
-            Some(&value),
-        )?)),
     }
 }

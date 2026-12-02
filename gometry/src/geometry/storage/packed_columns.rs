@@ -20,7 +20,7 @@ pub(crate) use map::{map_selected_points, quantize_selected_columns};
 pub(crate) use replace::{replace_packed_columns_dispatch, validate_replacement_ring};
 pub(crate) use resolve::{PackedColumnOutput, assemble_packed_output};
 pub(super) use resolve::{batch_err, resolve_packed_columns, row_err};
-pub(crate) use transform::map_selected_to_crs;
+pub(crate) use transform::map_selected_vertices;
 pub(crate) use views::{
     LineColumns, PackedColumns, PointColumns, PointRows, PolygonColumns, SegmentedRuns, XyColumns,
 };
@@ -33,10 +33,12 @@ use super::admission::{CheckedRingWindow, RingWindowError};
 use super::builder::PackedColumnBuilder;
 #[cfg(test)]
 use super::kernels as packed_column_kernels;
-use super::kernels::map_masked_point_columns_to_crs;
 use super::replacement::{CoordinateReplacement, ReplacementAxis};
 use crate::crs::TransformFailure;
+#[cfg(test)]
 use crate::geographic::GeographicFrame;
+#[cfg(test)]
+use crate::geometry::GeometryErrorKind;
 use crate::geometry::storage::validity::MissingIter;
 use crate::geometry::storage::{
     ArrayRows, GeometryArrayStorage, PackedRow, PackedStorage, RowSelectionRef, ValidityMask,
@@ -45,5 +47,5 @@ use crate::geometry::storage::{
 };
 use crate::geometry::{
     CoordSeq, CoordSeqBuilder, CoordWindow, CoordinateAxes, CsrOffsetBuilder, CsrOffsetColumn,
-    GeometryErrorKind, Point, PolygonLevel, RingLevel, storage,
+    Point, PolygonLevel, RingLevel, storage,
 };

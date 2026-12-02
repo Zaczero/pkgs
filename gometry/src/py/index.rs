@@ -4,7 +4,7 @@
 //!
 //! Predicate facts come from the unified [`Predicate`] table
 //! (`crate::predicates::engine`), and exact refinement runs through the shared
-//! the shared predicate matrix owner, so the index cannot drift from the
+//! predicate matrix owner, so the index cannot drift from the
 //! broadcast/prepared surfaces. Geographic nearest/`dwithin` queries prune the
 //! immutable runs with the sound geodesic lower bound in [`geodesic`].
 
@@ -23,18 +23,77 @@ use str_tree::{StaticStrForest, StaticStrTree};
 
 use crate::array::{ArrayRowOperation, BoundsSeed};
 use crate::collections::sort_unique_row_ids;
+pub(crate) use crate::crs::MetricSelection;
 use crate::error::{BatchError, BatchResult, Result};
+use crate::geometry::space::{GeometryModel, ModelConstraint, resolve_relationship_model};
 use crate::geometry::{Bounds, Point, Shape, ShapeData, TopologyDomain};
 use crate::py::errors::{GeometryError, parameter_error};
 use crate::py::numpy::float64_array;
+use crate::py::support::index_bounds;
 use crate::{
-    Crs, DistanceUnit, DwithinDistance, Frame, GeometryArrayStorage, HeapSize, IndexEnvelope,
-    NonNegative, PointRows, Predicate, PyGeometry, PyGeometryArray, ShapeRow, bounds_envelope, crs,
-    exact_geometry, exact_geometry_array, geometry_items, global_geographic_candidate_envelope,
-    index_envelopes, pair_distance_geodesic, pair_distance_planar, pair_dwithin_geodesic,
-    pair_dwithin_planar, point_from_bounds, resolve_metric, validate_dwithin_distance_arg,
-    validate_nearest_k,
+    DistanceUnit, DwithinDistance, GeometryArrayStorage, HeapSize, IndexEnvelope, NonNegative,
+    PointRows, Predicate, PyGeometry, PyGeometryArray, ShapeRow, Space, bounds_envelope, crs,
+    exact_geometry, exact_geometry_array, geometry_items, index_envelopes, pair_distance_planar,
+    pair_dwithin_planar, point_from_bounds, validate_dwithin_distance_arg,
 };
+
+/// A nearest-result request retained at Python integer precision until bounded.
+pub(crate) enum NearestCount {
+    /// The public default of one result.
+    One,
+    /// An admitted nonnegative integer, not yet bounded by live population.
+    Requested(Py<PyAny>),
+}
+
+/// A bounded count retaining whether the caller requested any results.
+#[derive(Clone, Copy)]
+pub(crate) enum BoundedNearestCount {
+    /// The caller explicitly requested zero.
+    Zero,
+    /// A positive request bounded by the current live population.
+    Requested(usize),
+}
+
+impl BoundedNearestCount {
+    const fn limit(self) -> usize {
+        match self {
+            Self::Zero => 0,
+            Self::Requested(limit) => limit,
+        }
+    }
+
+    const fn requested_nonzero(self) -> bool {
+        matches!(self, Self::Requested(_))
+    }
+}
+
+/// Admit the integer-index protocol without narrowing a nonbinding count.
+fn parse_nearest_count(value: &Bound<'_, PyAny>) -> PyResult<NearestCount> {
+    let integer = crate::py_index_object("nearest k", value)?;
+    if integer.lt(0)? {
+        return Err(GeometryError::new_err("nearest k must be non-negative"));
+    }
+    Ok(NearestCount::Requested(integer.unbind()))
+}
+
+impl NearestCount {
+    /// Bound the requested count before converting it to a native capacity.
+    fn bounded(self, py: Python<'_>, live: usize) -> PyResult<BoundedNearestCount> {
+        match self {
+            Self::One => Ok(BoundedNearestCount::Requested(live.min(1))),
+            Self::Requested(integer) => {
+                let integer = integer.bind(py);
+                if !integer.gt(0)? {
+                    Ok(BoundedNearestCount::Zero)
+                } else if integer.gt(live)? {
+                    Ok(BoundedNearestCount::Requested(live))
+                } else {
+                    Ok(BoundedNearestCount::Requested(integer.extract()?))
+                }
+            },
+        }
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -186,79 +245,109 @@ pub(crate) fn query_distance(
     Ok(Some(validate_dwithin_distance_arg(distance)?))
 }
 
-/// Query domain needed only when an unframed empty index has no stored frame
-/// whose periodic window construction would admit a geographic query.
+/// Query and indexed support interpretations retained for one operation.
+///
+/// Coordinate admission follows the query model or selected physical metric;
+/// it never changes the model used to construct support bounds.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct QueryDomain(Option<crate::geographic::GeographicFrame>);
+pub(crate) enum QueryDomain {
+    /// Use the index's interpretation without an external query model.
+    #[default]
+    Indexed,
+    /// An external query keeps its own model even when the index is unbound.
+    External {
+        topology: TopologyDomain,
+        indexed_topology: TopologyDomain,
+    },
+}
 
 impl QueryDomain {
     pub(crate) fn for_query_frame(
         index: &PySpatialIndex,
-        query_frame: Option<&Frame>,
+        query_frame: Option<&Space>,
     ) -> Result<Self> {
-        if index.metadata.is_some() {
-            return Ok(Self(None));
-        }
         let Some(query_frame) = query_frame else {
-            return Ok(Self(None));
+            return Ok(Self::default());
         };
-        let TopologyDomain::Geographic(frame) = crate::geometry::topology_domain(query_frame)?
+        Ok(Self::External {
+            topology: crate::geometry::topology_domain(query_frame)?,
+            indexed_topology: index.domain()?,
+        })
+    }
+
+    /// Domain of the query's own support, before pairing with indexed rows.
+    pub(crate) fn topology(self, index: &PySpatialIndex) -> Result<TopologyDomain> {
+        match self {
+            Self::Indexed => index.domain(),
+            Self::External { topology, .. } => Ok(topology),
+        }
+    }
+
+    /// Resolve a query and indexed row without assigning either point a curve model.
+    pub(crate) fn pair_domain(
+        self,
+        index: &PySpatialIndex,
+        constraints: impl FnOnce() -> (ModelConstraint, ModelConstraint),
+        operation: &str,
+    ) -> Result<TopologyDomain> {
+        let Some(space) = &index.metadata else {
+            return self.topology(index);
+        };
+        let Self::External {
+            topology,
+            indexed_topology,
+        } = self
         else {
-            return Ok(Self(None));
+            return index.domain();
         };
-        Ok(Self(Some(frame)))
+        if topology == indexed_topology {
+            return Ok(indexed_topology);
+        }
+        let query_model = match topology {
+            TopologyDomain::Cartesian => GeometryModel::Planar,
+            TopologyDomain::Chart(_) => GeometryModel::Chart,
+            TopologyDomain::Spherical(_) => GeometryModel::Spherical,
+        };
+        let model = resolve_relationship_model(space.model(), query_model, constraints, operation)?;
+        if model == query_model && model != space.model() {
+            Ok(topology)
+        } else {
+            Ok(indexed_topology)
+        }
     }
 
     pub(crate) const fn needs_admission(self) -> bool {
-        self.0.is_some()
+        matches!(self, Self::External { topology, .. } if topology.is_geographic())
     }
 
-    pub(crate) fn admit_shape(
+    /// Admit native coordinates before candidate or result-count shortcuts.
+    /// Packed rows stay borrowed; topology bounds are prepared separately.
+    pub(crate) fn admit_row(
         self,
-        shape: &Shape,
-        bounds: Option<Bounds>,
+        row: ShapeRow<'_>,
+        metric: Option<&crs::MetricModel>,
         logical_row: Option<usize>,
     ) -> BatchResult<()> {
-        let Some(frame) = self.0 else {
-            return Ok(());
+        let frame = match (metric, self) {
+            (Some(crs::MetricModel::Geodesic { frame, .. }), _) => *frame,
+            (
+                _,
+                Self::External {
+                    topology: TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame),
+                    ..
+                },
+            ) => frame,
+            _ => return Ok(()),
         };
-        let result = bounds.map_or(Ok(()), |bounds| {
-            index_envelopes(shape, bounds, TopologyDomain::Geographic(frame)).map(|_| ())
-        });
+        let result = crs::ensure_geographic_row_in_frame(frame, row);
         match logical_row {
             Some(row) => result.map_err(|error| BatchError::Row { row, error }),
             None => result.map_err(Into::into),
         }
     }
-
-    pub(crate) fn admit_row(
-        self,
-        row: ShapeRow<'_>,
-        seeded_bounds: BoundsSeed,
-        logical_row: Option<usize>,
-    ) -> BatchResult<Option<Bounds>> {
-        let Some(frame) = self.0 else {
-            return Ok(None);
-        };
-        let bounds = match seeded_bounds {
-            BoundsSeed::Unset => row.quick_bounds(),
-            BoundsSeed::Value(bounds) => bounds,
-        };
-        let Some(bounds) = bounds else {
-            return Ok(None);
-        };
-        let result = row.with_shape(|shape| {
-            index_envelopes(shape, bounds, TopologyDomain::Geographic(frame)).map(|_| ())
-        })?;
-        match logical_row {
-            Some(row) => result.map_err(|error| BatchError::Row { row, error })?,
-            None => result?,
-        }
-        Ok(Some(bounds))
-    }
 }
 
-/// Validated, frame-level query state shared by scalar, bulk, join, self-join,
+/// Validated, Space-level query state shared by scalar, bulk, join, self-join,
 /// and candidate-only lanes. Geometry-specific bounds/pruner state is
 /// prepared separately per row so hot bulk loops reuse predicate and metric
 /// resolution without allocating a `PyGeometry` wrapper.
@@ -332,16 +421,12 @@ impl PreparedIndexQuery {
         index: &PySpatialIndex,
         predicate: Option<IndexPredicate>,
         distance: Option<DwithinDistance>,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
     ) -> Result<Self> {
-        Self::for_frame(
-            index,
-            index.metadata.as_ref(),
-            index.metadata.as_ref().and_then(Frame::crs_str),
-            predicate,
-            distance,
-            unit,
-        )
+        let default_space = Space::default();
+        let space = index.metadata.as_ref().unwrap_or(&default_space);
+        Self::for_space(index, space, predicate, distance, selection, unit)
     }
 
     pub(crate) fn for_geometry(
@@ -349,16 +434,13 @@ impl PreparedIndexQuery {
         geometry: &PyGeometry,
         predicate: Option<IndexPredicate>,
         distance: Option<DwithinDistance>,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
     ) -> Result<Self> {
-        Self::for_frame(
-            index,
-            Some(&geometry.frame),
-            index.metric_crs_str(geometry.crs_str()),
-            predicate,
-            distance,
-            unit,
-        )
+        if predicate.is_some() {
+            geometry.reject_curves("spatial index query")?;
+        }
+        Self::for_space(index, &geometry.frame, predicate, distance, selection, unit)
     }
 
     pub(crate) fn for_array(
@@ -366,58 +448,58 @@ impl PreparedIndexQuery {
         array: &PyGeometryArray,
         predicate: Option<IndexPredicate>,
         distance: Option<DwithinDistance>,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
     ) -> Result<Self> {
-        Self::for_frame(
-            index,
-            Some(&array.frame),
-            index.metric_crs_str(array.crs_str()),
-            predicate,
-            distance,
-            unit,
-        )
+        if predicate.is_some() {
+            array.reject_curves("spatial index query")?;
+        }
+        Self::for_space(index, &array.frame, predicate, distance, selection, unit)
     }
 
-    fn for_frame(
+    fn for_space(
         index: &PySpatialIndex,
-        query_frame: Option<&Frame>,
-        metric_crs: Option<&str>,
+        query_space: &Space,
         predicate: Option<IndexPredicate>,
         distance: Option<DwithinDistance>,
+        selection: MetricSelection,
         unit: Option<DistanceUnit>,
     ) -> Result<Self> {
-        let crs = query_frame.and_then(Frame::crs_ref);
-        let epoch = query_frame.and_then(Frame::epoch);
-        index.ensure_frame_compatible(crs, epoch, "spatial index query")?;
+        index.ensure_query_compatible(query_space, "spatial index query")?;
+        let metric_space = index.metadata.as_ref().unwrap_or(query_space);
         match (predicate, distance) {
             (None, None) => Ok(Self::Candidates {
-                query_domain: QueryDomain::for_query_frame(index, query_frame)?,
+                query_domain: QueryDomain::for_query_frame(index, Some(query_space))?,
             }),
             (None, Some(distance)) => {
-                let metric = resolve_metric(
-                    metric_crs,
+                let metric = crate::broadcast::resolve_selected_metric_at(
+                    metric_space,
+                    selection,
                     unit,
                     crate::dispatch::MetricOp::SpatialIndexDistanceQuery,
+                    None,
                 )?;
                 Ok(Self::CandidatesDwithin {
-                    query_domain: QueryDomain::for_query_frame(index, query_frame)?,
+                    query_domain: QueryDomain::for_query_frame(index, Some(query_space))?,
                     distance,
                     metric,
                 })
             },
             (Some(IndexPredicate::Topological(predicate)), None) => Ok(Self::Topological {
-                query_domain: QueryDomain::for_query_frame(index, query_frame)?,
+                query_domain: QueryDomain::for_query_frame(index, Some(query_space))?,
                 predicate,
             }),
             (Some(IndexPredicate::Dwithin), Some(distance)) => {
-                let metric = resolve_metric(
-                    metric_crs,
+                let metric = crate::broadcast::resolve_selected_metric_at(
+                    metric_space,
+                    selection,
                     unit,
                     crate::dispatch::MetricOp::SpatialIndexDistanceQuery,
+                    None,
                 )?;
                 let resolved = crs::ResolvedMetric::from_model(&metric)?;
                 Ok(Self::Dwithin {
-                    query_domain: QueryDomain::for_query_frame(index, query_frame)?,
+                    query_domain: QueryDomain::for_query_frame(index, Some(query_space))?,
                     distance,
                     metric,
                     resolved,
@@ -450,37 +532,89 @@ impl PreparedIndexQuery {
         seeded_bounds: BoundsSeed,
         logical_row: Option<usize>,
     ) -> BatchResult<PreparedIndexRow> {
-        let admitted_bounds = self
-            .query_domain()
-            .admit_row(row, seeded_bounds, logical_row)?;
-        let pruner_point = row.point();
-        let bounds = admitted_bounds.or_else(|| match seeded_bounds {
+        self.query_domain()
+            .admit_row(row, self.candidate_parts().2, logical_row)?;
+        let raw_bounds = match seeded_bounds {
             BoundsSeed::Unset => row.quick_bounds(),
             BoundsSeed::Value(bounds) => bounds,
-        });
-        // Shape-query pruning uses the shared chart cover, not a geodesic
+        };
+        let topology = self.query_domain().topology(index)?;
+        let bounds = if topology == TopologyDomain::Cartesian {
+            raw_bounds
+        } else {
+            row.try_with_shape(|shape| index_bounds(shape, raw_bounds, topology))?
+        };
+        let query_point = row.point();
+        let metric_frame = match self {
+            Self::CandidatesDwithin {
+                metric: crs::MetricModel::Geodesic { frame, .. },
+                ..
+            }
+            | Self::Dwithin {
+                metric: crs::MetricModel::Geodesic { frame, .. },
+                ..
+            } => Some(*frame),
+            Self::Candidates { .. }
+            | Self::CandidatesDwithin { .. }
+            | Self::Topological { .. }
+            | Self::Dwithin { .. } => None,
+        };
+        let query_requires_full_scan =
+            match (bounds, query_point, metric_frame, index.metadata.as_ref()) {
+                (Some(bounds), Some(point), Some(frame), Some(space)) => {
+                    let shape = Shape::Point(point);
+                    planar_geographic_query_requires_full_scan(space, &shape, bounds, frame)
+                },
+                _ => false,
+            };
+        let pruner_point = (!query_requires_full_scan).then_some(query_point).flatten();
+        // Shape-query pruning uses the model's support cover, not a geodesic
         // anchor/reach cap. Admit the metric coordinates before the cover can
         // exclude an invalid query row.
-        let box_pruner = match (self, pruner_point, bounds) {
+        let box_pruner = match (self, query_requires_full_scan, pruner_point, bounds) {
             (
                 Self::CandidatesDwithin {
-                    metric: crs::MetricModel::Geodesic { crs, frame, state },
+                    metric:
+                        crs::MetricModel::Geodesic {
+                            crs,
+                            frame,
+                            state,
+                            sphere,
+                        },
                     ..
                 }
                 | Self::Dwithin {
-                    metric: crs::MetricModel::Geodesic { crs, frame, state },
+                    metric:
+                        crs::MetricModel::Geodesic {
+                            crs,
+                            frame,
+                            state,
+                            sphere,
+                        },
                     ..
                 },
+                false,
                 None,
                 Some(bounds),
             ) => Some(row.try_with_shape(|shape| {
-                crs::ensure_geographic_domain_in_frame(*frame, shape)?;
+                if index.metadata.as_ref().is_some_and(|space| {
+                    planar_geographic_query_requires_full_scan(space, shape, bounds, *frame)
+                }) {
+                    return Ok(None);
+                }
                 if *frame != crate::geographic::GeographicFrame::crs84()
                     || index.non_prunable_live != 0
                 {
                     return Ok(None);
                 }
-                let cover = index_envelopes(shape, bounds, TopologyDomain::Geographic(*frame))?;
+                let cover = index_envelopes(shape, bounds, self.query_domain().topology(index)?)?;
+                if let Some(radius) = sphere {
+                    return Ok(Some(GeodesicBoxPruner::new(
+                        radius.resolve(crs, state)?.get(),
+                        0.0,
+                        cover.entries(),
+                    )));
+                }
                 crs::with_ellipsoid_metric_at(crs, &[shape], state, |metric| {
                     let (semi_major, flattening) = metric.ellipsoid_parameters();
                     Ok(GeodesicBoxPruner::new(
@@ -503,15 +637,16 @@ impl PreparedIndexQuery {
 }
 // ---- SpatialIndex pyclass + STR entry + builders ----
 
-/// A packed STR-tree over geometries sharing one CRS/epoch frame.
+/// A packed STR-tree over geometries sharing one exact complete Space.
 ///
 /// Built by ``SpatialIndex(geoms)``: ask set questions against the indexed
 /// geometries — exact predicate matches (``idx.query(geom)``), bounding-box
 /// candidates (``idx.candidates(geom)``), proximity (``idx.nearest(geom)``),
 /// self-joins (``idx.self_join()``) — and mutate it incrementally with
-/// ``insert``/``remove``. Distances follow the indexed CRS: meters on a
-/// geographic frame, native linear units on a projected frame, raw coordinate
-/// units when CRS-free.
+/// ``insert``/``remove``. Queries use an operationally compatible CRS and
+/// epoch; geographic points do not select a curve model. Distance-based methods use the CRS metric
+/// by default and accept an explicit ``metric=`` selection when another
+/// measuring surface is needed.
 #[pyclass(name = "SpatialIndex", module = "gometry", immutable_type)]
 #[derive(Debug)]
 pub(crate) struct PySpatialIndex {
@@ -528,16 +663,14 @@ pub(crate) struct PySpatialIndex {
     overflow: StaticStrForest,
     /// Insert/remove generation used by live index iterators.
     mutation_gen: u64,
-    // The CRS + coordinate epoch shared by every indexed geometry, learned from
-    // the first item. Queries must match it (predicate/distance refinement
-    // compares coordinates directly, so mixed frames would silently mis-match).
-    // `None` until the first geometry is indexed.
-    metadata: Option<Frame>,
-    /// Cached topology domain derived from `metadata` (`Cartesian` when unset).
-    /// Avoids recomputing CRS domain classification on every query.
-    cached_domain: TopologyDomain,
-    // Count of live CRS84 points outside the raw point-metric domain. Shape
-    // metrics normalize periodic longitude aliases at their chart boundary.
+    // The complete Space shared by every indexed geometry, learned from the
+    // first item. Query refinement compares stored coordinates directly, so a
+    // different CRS, epoch, or curve model would silently mis-match. `None`
+    // until a declared Space or first geometry binds the index.
+    metadata: Option<Space>,
+    // Count of live rows whose raw envelopes cannot safely exclude CRS84
+    // physical-distance matches. Metric refinement normalizes longitude
+    // aliases independently of Planar topology's literal coordinates.
     non_prunable_live: usize,
 }
 
@@ -551,7 +684,6 @@ impl Clone for PySpatialIndex {
             overflow: self.overflow.clone(),
             mutation_gen: self.mutation_gen,
             metadata: self.metadata.clone(),
-            cached_domain: self.cached_domain,
             non_prunable_live: self.non_prunable_live,
         }
     }
@@ -563,19 +695,36 @@ pub(crate) struct IndexEntry {
     envelope: AABB<[f64; 2]>,
 }
 
-/// Column-shared storage retained by an index built from a packed array.
-/// The array remains the coordinate owner; compact nullable points additionally
-/// need original-present IDs to address its physical point ordinals.
+/// Addressing within a retained packed block, established at admission.
 #[derive(Clone, Debug)]
 enum PackedRowAddressing {
     /// A live handle is the source's logical row.
     Logical,
     /// Original logical ID of each physical row, in source storage order.
     PresentOrdinals(Arc<[usize]>),
+    /// Sorted stable handles for a compact restored payload.
+    Handles(Arc<[usize]>),
 }
 
+impl PackedRowAddressing {
+    /// Logical row of a handle in an already-admitted block interval.
+    fn logical_row(&self, start: usize, handle: usize) -> Option<usize> {
+        match self {
+            Self::Logical | Self::PresentOrdinals(_) => Some(handle.wrapping_sub(start)),
+            Self::Handles(directory) => directory.binary_search(&handle).ok(),
+        }
+    }
+}
+
+/// One handle interval and its retained coordinate and row-product owner.
+///
+/// The enclosing map key is the first handle; `end` is exclusive. An interval
+/// may contain retired or absent handles, whose liveness belongs to IndexRows.
+/// The block is dropped as soon as its last live handle is removed.
 #[derive(Clone, Debug)]
 pub(crate) struct PackedStore {
+    end: usize,
+    live: usize,
     pub(crate) source: PyGeometryArray,
     addressing: PackedRowAddressing,
 }
@@ -584,20 +733,21 @@ impl HeapSize for PackedStore {
     fn heap_bytes(&self) -> usize {
         let addressing = match &self.addressing {
             PackedRowAddressing::Logical => 0,
-            PackedRowAddressing::PresentOrdinals(handles) => crate::heap_size::ARC_CONTROL_BYTES
+            PackedRowAddressing::PresentOrdinals(handles)
+            | PackedRowAddressing::Handles(handles) => crate::heap_size::ARC_CONTROL_BYTES
                 .saturating_add(handles.len().saturating_mul(size_of::<usize>())),
         };
         self.source.heap_bytes().saturating_add(addressing)
     }
 }
 
-/// The indexed rows. Building from a packed array shares its coordinate
-/// columns zero-copy (no per-row boxing); Mixed-array rows, iterable rows, and
-/// every later `insert` are boxed handles. A handle is its build/insert
-/// position: packed rows first, then boxed rows.
+/// Stable handles and independently retired immutable packed payload blocks.
+///
+/// Partial deletion retains the shared block; compaction waits for complete
+/// retirement rather than repeatedly copying coordinates still shared by views.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IndexRows {
-    pub(crate) packed: Option<PackedStore>,
+    pub(crate) packed: BTreeMap<usize, PackedStore>,
     boxed: BoxedRows,
     /// Never-reused identity for the next successful insertion.
     next_handle: usize,
@@ -607,20 +757,23 @@ pub(crate) struct IndexRows {
 
 #[derive(Clone, Debug)]
 enum BoxedRows {
-    Dense(Vec<PyGeometry>),
+    Dense { base: usize, rows: Vec<PyGeometry> },
     Sparse(BTreeMap<usize, PyGeometry>),
 }
 
 impl Default for BoxedRows {
     fn default() -> Self {
-        Self::Dense(Vec::new())
+        Self::Dense {
+            base: 0,
+            rows: Vec::new(),
+        }
     }
 }
 
 impl BoxedRows {
     fn from_dense(rows: Vec<PyGeometry>, live: &live_handles::LiveHandles) -> Self {
         if live.len() == rows.len() {
-            return Self::Dense(rows);
+            return Self::Dense { base: 0, rows };
         }
         Self::Sparse(
             rows.into_iter()
@@ -638,11 +791,13 @@ impl BoxedRows {
         total_rows: usize,
     ) -> Self {
         if live.len() == total_rows {
-            return Self::Dense(
-                rows.into_iter()
+            return Self::Dense {
+                base: 0,
+                rows: rows
+                    .into_iter()
                     .map(|row| row.expect("every input row is live"))
                     .collect(),
-            );
+            };
         }
         Self::Sparse(
             rows.into_iter()
@@ -661,14 +816,16 @@ impl BoxedRows {
 
     fn from_pairs(handles: &[usize], rows: Vec<PyGeometry>, next_handle: usize) -> Self {
         if handles.len() == next_handle {
-            return Self::Dense(rows);
+            return Self::Dense { base: 0, rows };
         }
         Self::Sparse(handles.iter().copied().zip(rows).collect())
     }
 
-    fn get(&self, handle: usize, packed_len: usize) -> Option<&PyGeometry> {
+    fn get(&self, handle: usize) -> Option<&PyGeometry> {
         match self {
-            Self::Dense(rows) => rows.get(handle.wrapping_sub(packed_len)),
+            Self::Dense { base, rows } => handle
+                .checked_sub(*base)
+                .and_then(|offset| rows.get(offset)),
             Self::Sparse(rows) => rows.get(&handle),
         }
     }
@@ -676,33 +833,40 @@ impl BoxedRows {
     #[cfg(test)]
     const fn len(&self) -> usize {
         match self {
-            Self::Dense(rows) => rows.len(),
+            Self::Dense { rows, .. } => rows.len(),
             Self::Sparse(rows) => rows.len(),
         }
     }
 
-    #[cfg(test)]
     const fn is_empty(&self) -> bool {
-        self.len() == 0
+        match self {
+            Self::Dense { rows, .. } => rows.is_empty(),
+            Self::Sparse(rows) => rows.is_empty(),
+        }
     }
 
     fn reserve_insert(&mut self, additional: usize) {
-        if let Self::Dense(rows) = self {
+        if let Self::Dense { rows, .. } = self {
             rows.reserve(additional);
         }
     }
 
-    fn push(&mut self, handle: usize, packed_len: usize, geometry: PyGeometry) {
+    fn push(&mut self, handle: usize, geometry: PyGeometry) {
         match self {
-            Self::Dense(rows) if handle == packed_len.wrapping_add(rows.len()) => {
+            Self::Dense { base, rows } if rows.is_empty() => {
+                *base = handle;
                 rows.push(geometry);
             },
-            Self::Dense(rows) => {
+            Self::Dense { base, rows } if handle == base.wrapping_add(rows.len()) => {
+                rows.push(geometry);
+            },
+            Self::Dense { base, rows } => {
+                let base = *base;
                 let old = std::mem::take(rows);
                 let mut sparse: BTreeMap<_, _> = old
                     .into_iter()
                     .enumerate()
-                    .map(|(offset, geometry)| (packed_len.wrapping_add(offset), geometry))
+                    .map(|(offset, geometry)| (base.wrapping_add(offset), geometry))
                     .collect();
                 sparse.insert(handle, geometry);
                 *self = Self::Sparse(sparse);
@@ -714,16 +878,17 @@ impl BoxedRows {
         }
     }
 
-    fn remove(&mut self, handle: usize, packed_len: usize) {
+    fn remove(&mut self, handle: usize) {
         match self {
-            Self::Dense(rows) => {
-                let removed = handle.wrapping_sub(packed_len);
+            Self::Dense { base, rows } => {
+                let base = *base;
+                let removed = handle.wrapping_sub(base);
                 let old = std::mem::take(rows);
                 let sparse = old
                     .into_iter()
                     .enumerate()
                     .filter_map(|(offset, geometry)| {
-                        (offset != removed).then_some((packed_len.wrapping_add(offset), geometry))
+                        (offset != removed).then_some((base.wrapping_add(offset), geometry))
                     })
                     .collect();
                 *self = Self::Sparse(sparse);
@@ -736,7 +901,7 @@ impl BoxedRows {
 
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Dense(rows) => rows.heap_bytes(),
+            Self::Dense { rows, .. } => rows.heap_bytes(),
             Self::Sparse(rows) => rows.iter().fold(0_usize, |bytes, (_, geometry)| {
                 bytes
                     .saturating_add(size_of::<(usize, PyGeometry)>())
@@ -754,7 +919,34 @@ impl BoxedRows {
 /// owner and admitted row-addressing mode.
 pub(crate) struct IndexRowOperation<'a> {
     rows: &'a IndexRows,
-    packed: Option<ArrayRowOperation<'a>>,
+    single_packed: Option<(usize, &'a PackedStore)>,
+    packed: IndexOperations<'a>,
+}
+
+enum IndexOperations<'a> {
+    None,
+    One(Option<ArrayRowOperation<'a>>),
+    Many(BTreeMap<usize, ArrayRowOperation<'a>>),
+}
+
+impl<'a> IndexOperations<'a> {
+    const fn new(count: usize) -> Self {
+        match count {
+            0 => Self::None,
+            1 => Self::One(None),
+            _ => Self::Many(BTreeMap::new()),
+        }
+    }
+
+    fn get(&mut self, index: usize, source: &'a PyGeometryArray) -> &mut ArrayRowOperation<'a> {
+        match self {
+            Self::One(operation) => operation.get_or_insert_with(|| source.row_operation()),
+            Self::Many(operations) => operations
+                .entry(index)
+                .or_insert_with(|| source.row_operation()),
+            Self::None => unreachable!("packed block has an operation slot"),
+        }
+    }
 }
 
 enum IndexRowSource<'operation, 'data> {
@@ -775,6 +967,22 @@ impl<'data> ResolvedIndexRow<'_, 'data> {
         match &self.source {
             IndexRowSource::Packed { row, .. } => *row,
             IndexRowSource::Boxed(geometry) => ShapeRow::Shape(geometry.shape.shape()),
+        }
+    }
+
+    /// Bounds support curves and surfaces; the exact index kernels do not.
+    /// Packed rows are simple features by construction. Check boxed values,
+    /// including nested collections, before any exact kernel or shortcut.
+    pub(crate) fn admit_exact(&self, operation: &str) -> Result<()> {
+        crate::geometry::GeometryErrorKind::reject_curves(self.row().extended_kind(), operation)
+    }
+
+    /// Reuse a boxed geometry's literal bounds without preparing topology or
+    /// mistaking an index cover window for the geometry's complete extent.
+    fn existing_bounds(&self) -> Option<Bounds> {
+        match &self.source {
+            IndexRowSource::Boxed(geometry) => geometry.shape.existing_bounds(),
+            IndexRowSource::Packed { .. } => None,
         }
     }
 
@@ -804,12 +1012,17 @@ impl<'data> ResolvedIndexRow<'_, 'data> {
 
 impl<'a> IndexRowOperation<'a> {
     fn new(rows: &'a IndexRows) -> Self {
+        let single_packed = (rows.packed.len() == 1)
+            .then(|| {
+                rows.packed
+                    .first_key_value()
+                    .map(|(&start, store)| (start, store))
+            })
+            .flatten();
         Self {
             rows,
-            packed: rows
-                .packed
-                .as_ref()
-                .map(|packed| packed.source.row_operation()),
+            single_packed,
+            packed: IndexOperations::new(rows.packed.len()),
         }
     }
 
@@ -836,50 +1049,32 @@ impl<'a> IndexRowOperation<'a> {
         if !self.rows.live_handles.contains(handle) {
             return Err(Self::missing_handle(handle));
         }
-        self.resolve_admitted(handle)
-    }
-
-    /// Resolve a handle that the caller has already verified is live (for
-    /// example, emitted by `append_live` or iterated from `live_handles`).
-    pub(crate) fn resolve_live<'operation>(
-        &'operation mut self,
-        handle: usize,
-    ) -> crate::error::Result<ResolvedIndexRow<'operation, 'a>> {
-        debug_assert!(self.rows.live_handles.contains(handle));
-        self.resolve_admitted(handle)
-    }
-
-    fn resolve_admitted<'operation>(
-        &'operation mut self,
-        handle: usize,
-    ) -> crate::error::Result<ResolvedIndexRow<'operation, 'a>> {
         #[cfg(test)]
         INDEX_ROW_RESOLUTIONS.with(|count| count.set(count.get().saturating_add(1)));
-        let packed_len = self.rows.packed_len();
-        if handle < packed_len {
-            let packed_store = self
-                .rows
-                .packed
-                .as_ref()
-                .expect("packed length implies an index-owned packed source");
-            let packed = self
-                .packed
-                .as_mut()
-                .expect("packed length implies an operation-owned packed row view");
-            let (logical, row) = match &packed_store.addressing {
-                PackedRowAddressing::Logical => {
-                    let row = packed
-                        .present_row_at(handle)
-                        .ok_or_else(|| Self::missing_handle(handle))?;
-                    (row.logical(), row.row())
-                },
-                PackedRowAddressing::PresentOrdinals(handles) => {
-                    let ordinal = handles
-                        .binary_search(&handle)
+        let rows: &'a IndexRows = self.rows;
+        let packed_block = if let Some((start, store)) = self.single_packed {
+            (handle >= start && handle < store.end).then_some((start, store))
+        } else {
+            rows.packed_for(handle)
+        };
+        if let Some((block, packed_store)) = packed_block {
+            let packed = self.packed.get(block, &packed_store.source);
+            let logical = packed_store
+                .addressing
+                .logical_row(block, handle)
+                .ok_or_else(|| Self::missing_handle(handle))?;
+            let row =
+                if let PackedRowAddressing::PresentOrdinals(directory) = &packed_store.addressing {
+                    let ordinal = directory
+                        .binary_search(&logical)
                         .map_err(|_| Self::missing_handle(handle))?;
-                    (handle, packed_store.source.storage().row(ordinal))
-                },
-            };
+                    packed_store.source.storage().row(ordinal)
+                } else {
+                    packed
+                        .present_row_at(logical)
+                        .ok_or_else(|| Self::missing_handle(handle))?
+                        .row()
+                };
             return Ok(ResolvedIndexRow {
                 source: IndexRowSource::Packed {
                     operation: packed,
@@ -891,11 +1086,23 @@ impl<'a> IndexRowOperation<'a> {
         let rows: &'a IndexRows = self.rows;
         let geometry = rows
             .boxed
-            .get(handle, packed_len)
+            .get(handle)
             .ok_or_else(|| Self::missing_handle(handle))?;
         Ok(ResolvedIndexRow {
             source: IndexRowSource::Boxed(geometry),
         })
+    }
+
+    /// Resolve a candidate about to be passed to exact refinement, not a row
+    /// used only for envelopes, readback, or mutation.
+    pub(crate) fn resolve_exact(
+        &mut self,
+        handle: usize,
+        operation: &str,
+    ) -> Result<ResolvedIndexRow<'_, 'a>> {
+        let row = self.resolve(handle)?;
+        row.admit_exact(operation)?;
+        Ok(row)
     }
 
     pub(crate) fn row(&mut self, handle: usize) -> crate::error::Result<ShapeRow<'a>> {
@@ -905,7 +1112,7 @@ impl<'a> IndexRowOperation<'a> {
     pub(crate) fn geometry(
         &mut self,
         handle: usize,
-        frame: Frame,
+        frame: Space,
     ) -> crate::error::Result<PyGeometry> {
         let rows = self.rows;
         match self.resolve(handle)?.source {
@@ -916,9 +1123,9 @@ impl<'a> IndexRowOperation<'a> {
             } => {
                 let plan = operation.prepared_at(logical, row)?.into_owned_plan();
                 let source = &rows
-                    .packed
-                    .as_ref()
+                    .packed_for(handle)
                     .expect("packed handle has a source")
+                    .1
                     .source;
                 Ok(PyGeometry::with_row_products(
                     Arc::clone(plan.shape_arc()),
@@ -946,20 +1153,52 @@ impl IndexRows {
         IndexRowOperation::new(self)
     }
 
-    fn packed_len(&self) -> usize {
-        self.packed.as_ref().map_or(0, |packed| packed.source.len())
+    /// Whether every live entry in this index comes from packed `Point` storage
+    /// (so each tree envelope is an exact single-point box `[x, y]..[x, y]`).
+    pub(crate) fn is_packed_points_only(&self) -> bool {
+        self.boxed.is_empty()
+            && self
+                .packed
+                .values()
+                .all(|store| store.source.storage().point_rows().is_some())
+    }
+
+    /// Locate the live payload block covering a stable handle.
+    fn packed_for(&self, handle: usize) -> Option<(usize, &PackedStore)> {
+        let (&start, block) = self.packed.range(..=handle).next_back()?;
+        (handle < block.end).then_some((start, block))
     }
 
     fn push(&mut self, geometry: PyGeometry) -> usize {
         let handle = self.next_handle;
-        self.boxed.push(handle, self.packed_len(), geometry);
+        self.boxed.push(handle, geometry);
         self.live_handles.insert(handle);
         self.next_handle = self.next_handle.wrapping_add(1);
         handle
     }
 
     /// Materialize only live geometries and their stable handles for pickle.
-    fn pickle_live_rows(&self, frame: Frame) -> Result<(PyGeometryArray, Vec<usize>)> {
+    fn pickle_live_rows(&self, frame: Space) -> Result<(PyGeometryArray, Vec<usize>)> {
+        if self.boxed.is_empty()
+            && let Some((&start, block)) = self.packed.first_key_value()
+            && self.packed.len() == 1
+            && !matches!(&block.addressing, PackedRowAddressing::PresentOrdinals(_))
+        {
+            let handles = self.live_handles.iter().collect::<Vec<_>>();
+            let mut logical = Vec::with_capacity(handles.len());
+            for &handle in &handles {
+                logical.push(
+                    block
+                        .addressing
+                        .logical_row(start, handle)
+                        .ok_or_else(|| IndexRowOperation::missing_handle(handle))?,
+                );
+            }
+            return Ok((block.source.gather_logical_rows(&logical)?, handles));
+        }
+        // Compact nullable point blocks already own a present-ordinal directory.
+        // Resolving those physical rows avoids rebuilding validity ranks over the
+        // historical logical span during serialization.
         let mut shapes = Vec::with_capacity(self.live_handles.len());
         let mut handles = Vec::with_capacity(self.live_handles.len());
         let mut rows = self.operation();
@@ -983,9 +1222,15 @@ impl IndexRows {
         if !self.live_handles.contains(handle) {
             return false;
         }
-        let packed_len = self.packed_len();
-        if handle >= packed_len {
-            self.boxed.remove(handle, packed_len);
+        if let Some((start, _)) = self.packed_for(handle) {
+            let block = self.packed.get_mut(&start).expect("admitted packed block");
+            // This handle is live and belongs to the block's accounting interval.
+            block.live = block.live.wrapping_sub(1);
+            if block.live == 0 {
+                self.packed.remove(&start);
+            }
+        } else {
+            self.boxed.remove(handle);
         }
         self.live_handles.remove(handle)
     }
@@ -1003,7 +1248,7 @@ impl PySpatialIndex {
     fn metadata_heap_bytes(&self) -> usize {
         self.metadata
             .as_ref()
-            .and_then(Frame::crs_ref)
+            .and_then(Space::crs_ref)
             .map_or(0, HeapSize::heap_bytes)
     }
 
@@ -1022,8 +1267,11 @@ impl PySpatialIndex {
 impl HeapSize for IndexRows {
     fn heap_bytes(&self) -> usize {
         self.packed
-            .as_ref()
-            .map_or(0, HeapSize::heap_bytes)
+            .values()
+            .fold(0_usize, |size, block| {
+                size.saturating_add(size_of::<(usize, PackedStore)>())
+                    .saturating_add(block.heap_bytes())
+            })
             .saturating_add(self.boxed.heap_bytes())
             .saturating_add(self.live_handles.heap_bytes())
     }
@@ -1047,59 +1295,75 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3::types::PyMapping::register::<PySpatialIndex>(m.py())?;
     Ok(())
 }
-/// Whether a CRS84 point must reach exact metric refinement before an
-/// envelope can exclude its row. Shape metrics normalize periodic longitude
-/// aliases when they admit their chart edges; point-pair metrics use raw lon/lat.
-pub(crate) fn geodesic_domain_invalid(shape: &Shape, domain: TopologyDomain) -> bool {
-    let TopologyDomain::Geographic(frame) = domain else {
+/// Geographic frame needed to decide whether a Cartesian index row's raw
+/// envelope is safe for the CRS84 physical-distance pruner.
+///
+/// Chart and Spherical domains already carry their admitted frame. A Planar
+/// Space may still have a geographic CRS; resolve that metadata once per
+/// index build or mutation batch so aliases in stored longitude sheets can be
+/// marked without reinterpreting the stored coordinates.
+pub(crate) fn index_geographic_frame(
+    space: &Space,
+    domain: TopologyDomain,
+) -> Result<Option<crate::geographic::GeographicFrame>> {
+    match domain {
+        TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => Ok(Some(frame)),
+        TopologyDomain::Cartesian => {
+            if space.model() != GeometryModel::Planar {
+                return Ok(None);
+            }
+            let Some(crs) = space.crs_str() else {
+                return Ok(None);
+            };
+            Ok(crs::info(crs)?.geographic_frame())
+        },
+    }
+}
+
+/// Whether an index row's stored envelope can omit a physical geodesic match.
+///
+/// Planar geographic rows keep literal longitude bounds. On CRS84, physical
+/// distance identifies periodic aliases; seam-crossing, pole-reaching, and
+/// areal shapes also need their geographic support rather than raw envelopes.
+/// Chart and Spherical point rows outside the admitted coordinate domain fail
+/// open so exact refinement reports their coordinate error.
+pub(crate) fn geodesic_pruning_requires_full_scan(
+    shape: Option<&Shape>,
+    bounds: Option<Bounds>,
+    domain: TopologyDomain,
+    geographic_frame: Option<crate::geographic::GeographicFrame>,
+) -> bool {
+    let Some(frame) = geographic_frame else {
         return false;
     };
     if frame != crate::geographic::GeographicFrame::crs84() {
         return false;
     }
-    matches!(
-        shape,
-        Shape::Point(point)
-            if !((-180.0..=180.0).contains(&point.x) && (-90.0..=90.0).contains(&point.y))
-    )
+    match domain {
+        TopologyDomain::Cartesian => shape.zip(bounds).is_some_and(|(shape, bounds)| {
+            !crate::geometry::raw_coordinate_bounds_are_sound_in_frame(Some(shape), bounds, frame)
+        }),
+        TopologyDomain::Chart(_) | TopologyDomain::Spherical(_) => matches!(
+            shape,
+            Some(Shape::Point(point))
+                if !((-frame.longitude().half_period()..=frame.longitude().half_period())
+                    .contains(&point.x))
+                    || !((-frame.pole()..=frame.pole()).contains(&point.y))
+        ),
+    }
 }
 
-pub(crate) fn sort_unique_row_ids_with_scratch(
-    ids: &mut Vec<usize>,
-    start: usize,
-    universe: usize,
-    scratch: &mut Vec<u64>,
-) {
-    let tail = ids
-        .get_mut(start..)
-        .expect("row-id tail starts within output");
-    if tail.len() < 2 {
-        return;
-    }
-    let unique = if tail.len().saturating_mul(256) < universe {
-        tail.sort_unstable();
-        tail.partition_dedup().0.len()
-    } else {
-        let words = universe.div_ceil(64);
-        scratch.clear();
-        scratch.resize(words, 0);
-        for &id in tail.iter() {
-            *scratch.get_mut(id / 64).expect("row id is within universe") |= 1 << (id % 64);
-        }
-        let mut output = tail.iter_mut();
-        for (word_index, word) in scratch.iter_mut().enumerate() {
-            let mut bits = std::mem::replace(word, 0);
-            while bits != 0 {
-                *output.next().expect("unique rows fit in the input tail") = word_index
-                    .wrapping_mul(64)
-                    .wrapping_add(bits.trailing_zeros() as usize);
-                bits &= bits.wrapping_sub(1);
-            }
-        }
-        let remaining = output.len();
-        tail.len().wrapping_sub(remaining)
-    };
-    ids.truncate(start.wrapping_add(unique));
+/// A Planar geographic query whose raw bounds cannot represent its support
+/// cannot use that cover as a physical-distance lower bound.
+pub(crate) fn planar_geographic_query_requires_full_scan(
+    space: &Space,
+    shape: &Shape,
+    bounds: Bounds,
+    frame: crate::geographic::GeographicFrame,
+) -> bool {
+    space.model() == GeometryModel::Planar
+        && frame == crate::geographic::GeographicFrame::crs84()
+        && !crate::geometry::raw_coordinate_bounds_are_sound_in_frame(Some(shape), bounds, frame)
 }
 
 pub(crate) const fn shape_pruner_point(shape: &Shape) -> Option<Point> {
@@ -1111,6 +1375,7 @@ pub(crate) const fn shape_pruner_point(shape: &Shape) -> Option<Point> {
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
-        | Shape::Empty(..) => None,
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => None,
     }
 }

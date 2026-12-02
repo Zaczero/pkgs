@@ -39,7 +39,7 @@ fn packed_size_endpoints_match_row_replay_for_views_and_gathers() {
         .unwrap(),
     );
     let mixed =
-        PyGeometryArray::mixed_shapes(vec![shared_shape.clone(), shared_shape], Frame::None)
+        PyGeometryArray::mixed_shapes(vec![shared_shape.clone(), shared_shape], Space::default())
             .unwrap();
 
     let arrays = [
@@ -129,7 +129,7 @@ fn compact_points_preserve_every_coordinate_layout(
             m.then(|| vec![4.0]),
         )
         .unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let array = PyGeometryArray::scatter_present_rows(
@@ -146,7 +146,7 @@ fn compact_points_preserve_every_coordinate_layout(
 fn point_gathers_preserve_missing_order_duplicates_and_all_missing_type() {
     let present = PyGeometryArray::packed_points(
         CoordSeq::try_from_vecs(vec![10.0, 20.0], vec![1.0, 2.0], None, None).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let array = PyGeometryArray::scatter_present_rows(
@@ -198,7 +198,7 @@ fn line_and_polygon_gathers_keep_nested_csr_windows_and_missing_rows() {
         )
         .unwrap(),
         CsrOffsetColumn::try_new(vec![0, 2, 4, 6], 6).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let lines = PyGeometryArray::scatter_present_rows(&lines, mask.clone()).unwrap();
@@ -244,7 +244,8 @@ fn line_and_polygon_gathers_keep_nested_csr_windows_and_missing_rows() {
         .unwrap(),
         CsrOffsetColumn::<RingLevel>::try_new(vec![0, 5, 10, 15], 15).unwrap(),
         CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1, 2, 3], 3).unwrap(),
-        Frame::None,
+        PolygonRegions::Planar,
+        Space::default(),
     )
     .unwrap();
     let polygons = PyGeometryArray::scatter_present_rows(&polygons, mask).unwrap();
@@ -258,7 +259,8 @@ fn line_and_polygon_gathers_keep_nested_csr_windows_and_missing_rows() {
                     row.with_shape(|shape| {
                         if let Shape::Polygon(polygon) = shape {
                             polygon
-                                .shell
+                                .shell()
+                                .unwrap()
                                 .coords()
                                 .xs()
                                 .first()
@@ -298,7 +300,7 @@ fn masking_dense_lines_and_polygons_removes_missing_csr_payload_windows() {
         )
         .unwrap(),
         CsrOffsetColumn::try_new(vec![0, 2, 4, 6], 6).unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let source_line_cache = lines.row_products.frame_cache(0);
@@ -336,7 +338,8 @@ fn masking_dense_lines_and_polygons_removes_missing_csr_payload_windows() {
         .unwrap(),
         CsrOffsetColumn::<RingLevel>::try_new(vec![0, 5, 10, 15], 15).unwrap(),
         CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1, 2, 3], 3).unwrap(),
-        Frame::None,
+        PolygonRegions::Planar,
+        Space::default(),
     )
     .unwrap();
     let source_polygon_cache = polygons.row_products.frame_cache(0);

@@ -12,6 +12,8 @@ pub(in crate::grid) mod affine_arc;
 pub(in crate::grid) mod arcs;
 pub(in crate::grid) mod contact;
 pub(crate) mod h3_boundary;
+mod h3_center;
+pub(crate) use h3_center::{h3_boundary_point, h3_center_point};
 pub(in crate::grid) mod h3_fan;
 /// The two adjacent binary64 values bracketing mathematical pi.
 mod h3_lattice;
@@ -30,7 +32,8 @@ const HALF_PI_LO: f64 = PI_LO * 0.5;
 const HALF_PI_HI: f64 = PI_HI * 0.5;
 const QUARTER_PI_LO: f64 = PI_LO * 0.25;
 const QUARTER_PI_HI: f64 = PI_HI * 0.25;
-const MAX_H3_BOUNDARY_ARCS: usize = 10;
+/// Five pentagon corners and at most five face-crossing insertions.
+pub(in crate::grid) const MAX_H3_BOUNDARY_ARCS: usize = 10;
 
 /// Contact result used by the ordered source-edge/cell-arc relation.  It is
 /// deliberately four-valued: every undecidable case is a visible boundary.
@@ -161,15 +164,6 @@ pub(in crate::grid) struct H3ArcSet {
     len: u8,
 }
 
-/// Outward point windows which may establish only a positive target-leaf
-/// witness.  This deliberately carries no fan: a missed witness falls
-/// through to the logical-bbox classifier rather than becoming a negative.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::grid) struct H3BboxWitnesses {
-    values: [Option<CertifiedDegreeWindows>; MAX_H3_BOUNDARY_ARCS + 1],
-    len: u8,
-}
-
 /// One native H3 cell preparation.  Build the raw ordered boundary once and
 /// share it between the exact logical-bbox certificate and the fan, which is
 /// derived only when an exact overlap classification survives cheap bounds.
@@ -269,7 +263,7 @@ pub(in crate::grid) struct AffineParentMap {
 }
 
 /// A source segment which remains affine in its exact input longitude and
-/// latitude. Structural endpoint/pole facts are supplied by `GeographicCoverageSource`;
+/// latitude. Structural endpoint/pole facts are supplied by the source adapter;
 /// outward radians only evaluate the already-chosen parent piece.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::grid) struct AffineSourceArc {

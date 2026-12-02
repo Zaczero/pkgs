@@ -13,6 +13,45 @@ use super::{
 };
 
 impl PreparedSupport {
+    /// Query the selected native area, without periodic physical preimages.
+    pub(in crate::geometry) fn covers_area_xy(&self, point: XY) -> Result<bool> {
+        self.contains_area(&ExactPoint::from_xy(point))
+    }
+
+    /// Prepare already selected, closed planar boundary cycles without noding.
+    ///
+    /// The caller owns incidence and guarantees nonoverlapping component
+    /// interiors. Cycle orientation does not affect the closed even/odd area.
+    pub(in crate::geometry) fn from_selected_cycles(cycles: Vec<Vec<XY>>) -> Result<Self> {
+        let count = cycles.iter().map(Vec::len).sum();
+        let mut spans = Vec::with_capacity(count);
+        let mut points = Vec::new();
+        for cycle in &cycles {
+            for (&start, &end) in cycle
+                .iter()
+                .zip(cycle.iter().cycle().skip(1))
+                .take(cycle.len())
+            {
+                push_raw_segment(Segment { start, end }, &mut spans, &mut points);
+            }
+        }
+        let cycles = cycles
+            .into_iter()
+            .map(|cycle| cycle.into_iter().map(ExactPoint::from_xy).collect())
+            .collect();
+        Self::from_parts(spans, points, vec![cycles])
+    }
+
+    /// A point from this selected support, or `None` when it is empty.
+    pub(in crate::geometry) fn selected_point(&self) -> Result<Option<crate::geometry::Point>> {
+        self.first_boundary_point()
+            .map(|site| -> Result<_> {
+                let xy = site.rounded_xy()?;
+                Ok(crate::geometry::Point::new_raw_xy(xy.x, xy.y))
+            })
+            .transpose()
+    }
+
     pub(in crate::geometry) fn from_shape<'a>(
         shape: impl Into<storage::ShapeRow<'a>>,
         budget: &mut ExpansionBudget,
@@ -34,7 +73,7 @@ impl PreparedSupport {
             });
             return Self::from_parts(spans, points, Vec::new());
         }
-        let inventory = ExactSourceInventory::from_rows([shape].into_iter())?;
+        let inventory = ExactSourceInventory::from_rows_xy([shape].into_iter())?;
         let partition = inventory.partition(budget)?;
         let area_location = AreaLocationStrategy::for_span_count(partition.spans.len());
         let support = inventory.metric_support(&partition, area_location)?;
@@ -48,11 +87,11 @@ impl PreparedSupport {
         if !shape.has_area_parts() {
             return Self::from_shape(shape, budget).map(Some);
         }
-        let inventory = ExactSourceInventory::from_shapes(&[shape])?;
+        let inventory = ExactSourceInventory::from_shapes_xy(&[shape])?;
         let partition = inventory.partition(budget)?;
         let area_location = AreaLocationStrategy::for_span_count(partition.spans.len());
         let support = inventory.metric_support_with_boundary(&partition, area_location)?;
-        if support.faces.is_empty() {
+        if support.faces.is_empty() && support.spans.is_empty() && support.points.is_empty() {
             return Ok(None);
         }
         Self::from_metric_support(support).map(Some)
@@ -140,6 +179,26 @@ impl PreparedSupport {
         points: Vec<ExactPoint>,
         faces: Vec<Vec<Vec<ExactPoint>>>,
     ) -> Result<Self> {
+        Self::from_indexed_parts(spans, points, faces, SupportIndex::build)
+    }
+
+    /// Original-feature clearance needs only selected spans and original sites.
+    pub(super) fn from_clearance_parts(
+        spans: Vec<SupportSpan>,
+        points: Vec<ExactPoint>,
+        endpoints: &[[FloatBox; 2]],
+    ) -> Result<Self> {
+        Self::from_indexed_parts(spans, points, Vec::new(), |spans, points| {
+            SupportIndex::build_clearance(spans, points, endpoints)
+        })
+    }
+
+    fn from_indexed_parts(
+        spans: Vec<SupportSpan>,
+        points: Vec<ExactPoint>,
+        faces: Vec<Vec<Vec<ExactPoint>>>,
+        index: impl FnOnce(&[SupportSpan], &[ExactPoint]) -> Result<SupportIndex>,
+    ) -> Result<Self> {
         let mut boundary_edges = Vec::new();
         for face in &faces {
             for cycle in face {
@@ -179,7 +238,7 @@ impl PreparedSupport {
         }
 
         let parallel_carriers = may_have_parallel_carriers(&spans);
-        let index = Arc::new(SupportIndex::build(&spans, &points)?);
+        let index = Arc::new(index(&spans, &points)?);
         Ok(Self {
             spans: spans.into(),
             points: points.into(),
@@ -320,8 +379,7 @@ impl PreparedSupport {
     }
 
     pub(super) fn contains_area_bounded(&self, point: &ExactPoint) -> Result<bool> {
-        // This path is selected only for tiny exact arrangements. Its walks
-        // label the already-selected union faces, so shared internal edges
+        // The walks label already-selected union faces; shared internal edges
         // cancel in the ray fold while exact contacts remain closed support.
         let mut inside = false;
         for edge in &self.boundary_edges {
@@ -590,10 +648,27 @@ pub(super) const fn raw_support_span(source: Segment) -> SupportSpan {
 }
 
 pub(super) fn support_span(span: &ExactMetricSpan) -> Result<SupportSpan> {
+    Ok(support_span_with_endpoints(span)?.0)
+}
+
+/// Prepare a selected span and lend its endpoint enclosures to directional
+/// index construction without solving either source parameter a second time.
+pub(super) fn support_span_with_endpoints(
+    span: &ExactMetricSpan,
+) -> Result<(SupportSpan, [FloatBox; 2])> {
     if span.start_parameter[0].is_zero()
         && span.end_parameter[0].cmp(&span.end_parameter[1]) == Ordering::Equal
     {
-        return Ok(raw_support_span(span.source));
+        let bounds = |xy: XY| FloatBox {
+            min_x: xy.x,
+            max_x: xy.x,
+            min_y: xy.y,
+            max_y: xy.y,
+        };
+        return Ok((raw_support_span(span.source), [
+            bounds(span.source.start),
+            bounds(span.source.end),
+        ]));
     }
     let start = ExactPoint::from_homogeneous(span.start.homogeneous().clone())?;
     let end = ExactPoint::from_homogeneous(span.end.homogeneous().clone())?;
@@ -605,16 +680,20 @@ pub(super) fn support_span(span: &ExactMetricSpan) -> Result<SupportSpan> {
     if t_lo.try_cmp(&t_hi)? == Ordering::Greater {
         std::mem::swap(&mut t_lo, &mut t_hi);
     }
-    let bounds = FloatBox::from_point(&start)?.include(FloatBox::from_point(&end)?);
-    Ok(SupportSpan {
-        source: span.source,
-        carrier: std::sync::OnceLock::new(),
-        range: Some(Box::new(SelectedSpan {
-            parameters: [t_lo, t_hi],
-            start,
-        })),
-        bounds,
-    })
+    let endpoints = [FloatBox::from_point(&start)?, FloatBox::from_point(&end)?];
+    let bounds = endpoints[0].include(endpoints[1]);
+    Ok((
+        SupportSpan {
+            source: span.source,
+            carrier: std::sync::OnceLock::new(),
+            range: Some(Box::new(SelectedSpan {
+                parameters: [t_lo, t_hi],
+                start,
+            })),
+            bounds,
+        },
+        endpoints,
+    ))
 }
 
 pub(super) fn span_point(span: &SupportSpan, parameter: &Rational) -> Result<ExactPoint> {

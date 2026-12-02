@@ -29,6 +29,7 @@ impl Point3 {
         Self::new(self.x / norm, self.y / norm, self.z / norm)
     }
 
+    #[cfg(test)]
     pub(crate) fn dot(self, other: Self) -> f64 {
         self.x * other.x + self.y * other.y + self.z * other.z
     }

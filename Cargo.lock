@@ -834,6 +834,7 @@ dependencies = [
  "fast_hilbert",
  "geographiclib-rs",
  "getrandom 0.4.3",
+ "gometry-spherical-sys",
  "h3o",
  "lexical-core",
  "libc",
@@ -853,6 +854,7 @@ dependencies = [
  "sha2",
  "smol_str",
  "thiserror",
+ "wkb",
  "zerocopy",
  "zmij",
 ]
@@ -864,6 +866,15 @@ dependencies = [
  "cmake 0.1.58",
  "cmake-flags",
  "libz-sys",
+]
+
+[[package]]
+name = "gometry-spherical-sys"
+version = "0.1.0"
+dependencies = [
+ "cmake 0.1.58",
+ "cmake-flags",
+ "rstest",
 ]
 
 [[package]]

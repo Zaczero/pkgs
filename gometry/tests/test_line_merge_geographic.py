@@ -10,11 +10,8 @@ import pytest
 @pytest.mark.parametrize(('crs', 'seam'), [(4326, 180.0), (4807, 200.0)])
 def test_directed_merge_joins_forward_seam_aliases(crs: int, seam: float) -> None:
     source = gm.MultiLineString(
-        [
-            [(seam - 10, 0), (seam, 0)],
-            [(-seam, 0), (-seam + 10, 0)],
-        ],
-        crs=crs,
+        [[(seam - 10, 0), (seam, 0)], [(-seam, 0), (-seam + 10, 0)]],
+        space=gm.Space(crs=crs, model='chart'),
     )
     result = source.line_merge(directed=True)
     assert isinstance(result, gm.LineString)
@@ -25,13 +22,34 @@ def test_directed_merge_joins_forward_seam_aliases(crs: int, seam: float) -> Non
 
 def test_directed_merge_does_not_reverse_opposed_seam_lines() -> None:
     source = gm.MultiLineString(
-        [
-            [(170, 0), (180, 0)],
-            [(-170, 0), (-180, 0)],
-        ],
-        crs=4326,
+        [[(170, 0), (180, 0)], [(-170, 0), (-180, 0)]],
+        space=gm.Space(crs=4326, model='chart'),
     )
     assert source.line_merge(directed=True) == source
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart'])
+@pytest.mark.parametrize('directed', [False, True])
+def test_merge_uses_the_source_models_endpoint_identity(model, directed: bool) -> None:
+    space = gm.Space(crs=4326, model=model)
+    right = [(-180, 0, 2, 20), (-170, 0, 3, 30)]
+    # An undirected walk must transport the right branch in reverse.
+    source = gm.MultiLineString(
+        [[(170, 0, 1, 10), (180, 0, 2, 20)], right if directed else right[::-1]],
+        space=space,
+    )
+    result = source.line_merge(directed=directed)
+    assert result.space == space
+    assert gm.equals(result, source)
+    if model == 'planar':
+        assert isinstance(result, gm.MultiLineString)
+        assert len(result.parts) == 2
+        return
+    assert isinstance(result, gm.LineString)
+    coords = [tuple(point) for point in result.coords]
+    assert {coords[0], coords[-1]} == {(170, 0, 1, 10), (-170, 0, 3, 30)}
+    assert all(point[2:] == (2, 20) for point in coords[1:-1])
+    assert len(coords) >= 3
 
 
 def test_directed_seam_join_keeps_distinct_ordinate_occurrences_and_nullable_rows() -> (
@@ -39,8 +57,7 @@ def test_directed_seam_join_keeps_distinct_ordinate_occurrences_and_nullable_row
 ):
     source = gm.from_wkt(
         'MULTILINESTRING ZM ((170 0 1 10, 180 0 3 30), (-180 0 4 40, -170 0 5 50))',
-        crs=4326,
-        epoch=2025,
+        space=gm.Space(crs=4326, model='chart', epoch=2025),
     )
     result = source.line_merge(directed=True)
     assert isinstance(result, gm.LineString)
@@ -58,11 +75,84 @@ def test_directed_seam_join_keeps_distinct_ordinate_occurrences_and_nullable_row
     assert result.length == pytest.approx(source.length, rel=1e-10)
     rows = gm.GeometryArray([None, source, source])[::-1].line_merge(directed=True)
     assert rows.epoch == result.epoch
-    assert rows.to_wkt(drop_epoch=True) == [
-        result.to_wkt(drop_epoch=True),
-        result.to_wkt(drop_epoch=True),
+    assert rows.to_wkt() == [
+        result.to_wkt(),
+        result.to_wkt(),
         None,
     ]
+
+
+@pytest.mark.parametrize('spelling', [-180, 180])
+@pytest.mark.parametrize('directed', [False, True])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_chart_merge_resolves_conflicts_at_a_join_independently_of_spelling(
+    spelling: int, directed: bool, reverse: bool
+) -> None:
+    space = gm.Space(crs=4326, model='chart', epoch=2025)
+    members = [
+        [(179, 0, 30, 10), (180, 0, 31, 11)],
+        [(spelling, 0, 99, 19), (-179, 0, 98, 20)],
+    ]
+    if reverse:
+        members = [member[::-1] for member in reversed(members)]
+    source = gm.MultiLineString(members, space=space)
+    result = source.line_merge(directed=directed)
+    assert isinstance(result, gm.LineString)
+    assert result.space == source.space
+    assert gm.equals(result, source)
+    assert result.length == pytest.approx(source.length, rel=1e-10)
+    coords = [tuple(point) for point in result.coords]
+    if directed:
+        assert coords[0][0] == (-179 if reverse else 179)
+    if coords[0][0] == -179:
+        coords.reverse()
+    assert [point[:3] for point in (coords[0], coords[-1])] == [
+        (179, 0, 30),
+        (-179, 0, 98),
+    ]
+    assert all(abs(point[0]) == 180 for point in coords[1:-1])
+    if directed:
+        assert result.coordinate_axes == 'XYZM'
+        assert [point[2:] for point in coords] == [
+            (30, 10),
+            (31, 11),
+            (99, 19),
+            (98, 20),
+        ]
+    else:
+        assert result.coordinate_axes == 'XYZ'
+        assert {point[2] for point in coords[1:-1]} == {65}
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_chart_merge_queries_source_interiors_on_the_retained_edge(
+    reverse: bool,
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    # The midpoint at the seam is in the Chart edge; the raw chord instead
+    # passes through Greenwich. Neither interior location is a merge junction.
+    crossing = [(170, -10, 100, 30), (-170, 10, 200, 50)]
+    if reverse:
+        crossing.reverse()
+    members = [
+        crossing,
+        [(180, 0, 50, 40), (180, 1, 55, 41)],
+        [(0, 0, 20, 10), (0, 1, 30, 11)],
+    ]
+    edge = gm.LineString(crossing, space=space)
+    assert gm.covers(edge, gm.Point(180, 0, space=space))
+    assert not gm.covers(edge, gm.Point(0, 0, space=space))
+
+    source = gm.MultiLineString(members, space=space)
+    result = source.line_merge()
+    assert isinstance(result, gm.MultiLineString)
+    assert len(result.parts) == 3
+    assert result.coordinate_axes == 'XYZM'
+    assert gm.equals(result, source)
+    by_xy = {(x, y): (z, m) for part in result.parts for x, y, z, m in part.coords}
+    # Symmetry makes the seam half the source ellipsoid arclength in both orders.
+    assert by_xy[180, 0] == pytest.approx((100, 40), rel=0.0, abs=2e-9)
+    assert by_xy[0, 0] == (20, 10)
 
 
 @pytest.mark.parametrize('crs', [None, 4326])
@@ -80,15 +170,20 @@ def test_directed_join_keeps_distinct_signed_zero_ordinates(crs) -> None:
 
 
 @pytest.mark.parametrize('sign', [1, -1], ids=['eastward', 'westward'])
-def test_directed_join_preserves_authored_full_period_edges(sign: int) -> None:
+def test_directed_join_preserves_authored_full_period_lap(sign: int) -> None:
     source = gm.MultiLineString(
         [
             [(0, -10), (sign * 10, -10)],
-            [(sign * 370, -10), (sign * 730, 10)],
+            [
+                (sign * 370, -10),
+                (sign * 490, -10 / 3),
+                (sign * 610, 10 / 3),
+                (sign * 730, 10),
+            ],
             [(sign * 10, 10), (sign * 20, 10)],
         ],
-        crs=4326,
-    )
+        space=gm.Space(crs=4326),
+    ).with_space(gm.Space(crs=4326, model='chart'))
     result = source.line_merge(directed=True)
     assert isinstance(result, gm.LineString)
     assert gm.equals(result, source)
@@ -100,38 +195,35 @@ def test_full_period_loop_remains_a_branch_barrier() -> None:
     source = gm.MultiLineString(
         [
             [(0, 0), (10, 0)],
-            [(10, 0), (370, 0)],
+            [(10, 0), (130, 0), (250, 0), (370, 0)],
             [(10, 0), (20, 0)],
         ],
-        crs=4326,
-    )
+        space=gm.Space(crs=4326),
+    ).with_space(gm.Space(crs=4326, model='chart'))
     result = source.line_merge(directed=True)
     assert isinstance(result, gm.MultiLineString)
     assert len(result.parts) == 3
     assert result.length == pytest.approx(source.length, rel=1e-10)
 
 
-def test_full_period_join_samples_inserted_zm_from_its_own_source_arc() -> None:
+def test_full_period_join_keeps_original_zm_records() -> None:
     source = gm.from_wkt(
         'MULTILINESTRING ZM ('
         '(0 -10 1 10, 10 -10 2 20), '
-        '(370 -10 3 30, 730 10 5 50), '
+        '(370 -10 3 30, 490 -3.3333333333333335 3.6666666666666665 36.666666666666664, '
+        '610 3.3333333333333335 4.333333333333333 43.333333333333336, 730 10 5 50), '
         '(10 10 6 60, 20 10 7 70))',
         crs=4326,
-    )
+    ).with_space(gm.Space(crs=4326, model='chart'))
     result = source.line_merge(directed=True)
     assert isinstance(result, gm.LineString)
     coords = np.asarray(result.coords)
-    # The symmetric -10..10 degree full-period source arc has its metric
-    # midpoint at latitude zero; its endpoint ordinates are (3, 30) and (5, 50).
-    midpoint = coords[coords[:, 1] == 0]
-    assert len(midpoint) == 1
-    np.testing.assert_allclose(midpoint[:, 2:], [[4, 40]], rtol=1e-12)
-    # The first quarter is farther from the equator than the middle quarters,
-    # so its arclength fraction is below its chart fraction of one quarter.
-    first_quarter = coords[coords[:, 1] == -5]
-    assert len(first_quarter) == 1
-    assert 30 < first_quarter[0, 3] < 35
+    interior = coords[np.isclose(np.abs(coords[:, 1]), 10 / 3)]
+    np.testing.assert_allclose(
+        interior[:, 2:],
+        [[11 / 3, 110 / 3], [13 / 3, 130 / 3]],
+        rtol=1e-12,
+    )
     assert gm.equals(result, source)
     assert result.length == pytest.approx(source.length, rel=1e-10)
 
@@ -143,8 +235,10 @@ def test_seam_alias_edge_is_a_meridian_not_an_authored_full_period() -> None:
         '(-180 -10 3 30, 180 10 5 50), '
         '(-180 10 6 60, -170 10 7 70))',
         crs=4326,
-    )
-    meridian = gm.LineString([(-180, -10), (-180, 10)], crs=4326)
+    ).with_space(gm.Space(crs=4326, model='chart'))
+    meridian = gm.LineString(
+        [(-180, -10), (-180, 10)], space=gm.Space(crs=4326)
+    ).with_space(gm.Space(crs=4326, model='chart'))
     result = source.line_merge(directed=True)
     assert gm.equals(source.parts[1], meridian)
     assert gm.equals(result, source)
@@ -167,11 +261,8 @@ def test_directed_merge_joins_pole_aliases_without_changing_source_meridians(
     crs: int, pole: float
 ) -> None:
     source = gm.MultiLineString(
-        [
-            [(0, pole - 10), (0, pole)],
-            [(120, pole), (120, pole - 10)],
-        ],
-        crs=crs,
+        [[(0, pole - 10), (0, pole)], [(120, pole), (120, pole - 10)]],
+        space=gm.Space(crs=crs, model='chart'),
     )
     result = source.line_merge(directed=True)
     assert isinstance(result, gm.LineString)
@@ -198,26 +289,34 @@ def test_pole_only_half_period_has_zero_metric_length(
     half: float,
     sign: int,
 ) -> None:
-    line = gm.LineString([(0, sign * pole), (half, sign * pole)], crs=crs)
+    line = gm.LineString(
+        [(0, sign * pole), (half, sign * pole)], space=gm.Space(crs=crs)
+    )
     assert line.length == 0
 
 
 @pytest.mark.parametrize(
     ('crs', 'pole', 'half'), [(4326, 90.0, 180.0), (4807, 100.0, 200.0)]
 )
-def test_non_degenerate_near_pole_half_period_still_requires_disambiguation(
+def test_non_degenerate_near_pole_half_period_keeps_its_parallel_length(
     crs: int,
     pole: float,
     half: float,
 ) -> None:
     latitude = np.nextafter(pole, 0.0)
-    line = gm.LineString([(0, latitude), (half, latitude)], crs=crs)
-    with pytest.raises(gm.GeometryError, match='edge spans exactly half'):
-        _ = line.length
+    space = gm.Space(crs=crs, model='chart')
+    line = gm.LineString([(0, latitude), (half, latitude)], space=space)
+    subdivided = gm.LineString(
+        [(0, latitude), (half / 2, latitude), (half, latitude)], space=space
+    )
+    assert line.length > 0.0
+    assert line.length == pytest.approx(
+        subdivided.length, rel=32 * np.finfo(float).eps, abs=0.0
+    )
 
 
 @pytest.mark.parametrize(
-    'longitude', [180, 360], ids=['pole_half_turn', 'pole_full_turn']
+    'longitude', [180, 360], ids=['pole_half_turn', 'pole_period_alias']
 )
 def test_alias_join_does_not_sample_ambiguous_ordinates_on_a_pole_only_edge(
     longitude: int,
@@ -227,6 +326,7 @@ def test_alias_join_does_not_sample_ambiguous_ordinates_on_a_pole_only_edge(
         f'MULTILINESTRING ZM ((0 80 1 10, 0 90 2 20, {longitude} 90 3 30, '
         f'{longitude} 70 4 40), ({alias} 70 5 50, {alias} 60 6 60))',
         crs=4326,
+        model='chart',
     )
     result = source.line_merge(directed=True)
     assert isinstance(result, gm.LineString)

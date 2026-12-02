@@ -116,7 +116,7 @@ pub(super) fn tile_cells(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+/// >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
 /// >>> tile = gm.tile_bounding_cell(berlin)
 /// >>> (tile.zoom, tile.x, tile.y)
 /// (5, 17, 10)

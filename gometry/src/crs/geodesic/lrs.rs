@@ -61,13 +61,11 @@ pub(crate) fn chart_line_locate_coordseq_admitted(
     index.locate_chart_point(query, distance_mode.is_normalized(), metric)
 }
 
-/// CRS-aware `interpolate_m`: resolved geographic metrics use ellipsoidal
-/// chart-edge arclength, while planar metrics use 2D coordinate distance,
-/// including an explicit planar override on a geographic CRS. Unlike the
-/// constructive ops this NEVER reprojects — X/Y/Z stay exact; only edge lengths
-/// feed the stationing.
+/// Assign measures by the selected metric on the retained source edges.
+/// The original X/Y/Z records are preserved.
 pub(crate) fn metric_interpolate_m(
     model: &crate::crs::MetricModel,
+    domain: crate::geometry::TopologyDomain,
     shape: &Shape,
     range: crate::geometry::MeasureRange,
     overwrite: bool,
@@ -78,16 +76,42 @@ pub(crate) fn metric_interpolate_m(
         crate::crs::MetricModel::Planar { .. } => shape.interpolate_m(range, overwrite, |a, b| {
             Ok(crate::geometry::point_distance(a, b))
         }),
-        crate::crs::MetricModel::Geodesic {
-            crs: geodesic_crs,
-            state,
-            ..
-        } => crate::crs::with_ellipsoid_metric_at(geodesic_crs, &[shape], state, |metric| {
+        crate::crs::MetricModel::Geodesic { .. } => {
             use crate::geometry::ChartMetric as _;
-            shape.interpolate_m(range, overwrite, |a, b| {
-                let edge = metric.chart_edge(a, b)?;
-                metric.chart_edge_length(&edge)
-            })
-        }),
+            let metric = crate::crs::GeodesicMetric::from_selected_model(model)?;
+            crate::crs::ensure_geographic_domain_in_frame(metric.frame, shape)?;
+            match domain {
+                crate::geometry::TopologyDomain::Cartesian => {
+                    shape.interpolate_m(range, overwrite, |a, b| {
+                        let source = [a, b];
+                        let path = crate::geographic::PlanarGeographicPath::from_admitted(
+                            metric.frame,
+                            &source,
+                        );
+                        crate::geometry::ExactRational::from_dyadic(
+                            metric.literal_path_length(path)?,
+                        )
+                        .round()
+                    })
+                },
+                crate::geometry::TopologyDomain::Chart(_) => {
+                    shape.interpolate_m(range, overwrite, |a, b| {
+                        let edge = metric.chart_edge(a, b)?;
+                        metric.chart_edge_length(&edge)
+                    })
+                },
+                crate::geometry::TopologyDomain::Spherical(frame) => {
+                    shape.interpolate_m(range, overwrite, |a, b| {
+                        let Some(arc) =
+                            crate::geographic::NormalArc::from_admitted(frame, &[a, b])?
+                        else {
+                            return Ok(0.0);
+                        };
+                        crate::geometry::ExactRational::from_dyadic(metric.normal_arc_length(&arc)?)
+                            .round()
+                    })
+                },
+            }
+        },
     }
 }

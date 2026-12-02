@@ -18,17 +18,23 @@ fn traced_line_ranges_reject_clip_rectangle_segments_as_line_provenance() {
         .source_span_trace_views(&inventory.source_segments, &source_ids, &mut work)
         .unwrap();
     let views = SourceLineTraceViews { source_ids, views };
-    let selected = vec![false; partition.spans.len()];
-    let traces = [SourceTrace::from_edge_rows([Vec::new()], &mut work).unwrap()];
+    let drawing =
+        super::super::retained::RetainedDrawing::build(&partition, "subdivide", &mut budget)
+            .unwrap();
+    let rows = drawing
+        .row_support(&inventory, &partition, false, &mut work)
+        .unwrap();
+    let selected = CellSelection::intersection_pair(&rows, [0, 1]);
+    let embedding = embedding::Embedding::from_retained(&partition, drawing);
 
     assert!(
         ranges.iter().map(Range::len).sum::<usize>() < views.views.len(),
         "the partition inventory includes clip-rectangle segments"
     );
     reset_source_line_runs_calls();
-    let Err(error) =
-        inventory.source_line_runs(&partition, &ranges, &views, &selected, &traces, &mut work)
-    else {
+    let Err(error) = inventory.source_line_runs(
+        &partition, &embedding, &ranges, &views, &selected, true, &mut work,
+    ) else {
         panic!("clip-rectangle segments have no source-line trace");
     };
     assert_eq!(source_line_runs_calls(), 1);
@@ -53,10 +59,11 @@ fn traced_line_ranges_reject_clip_rectangle_segments_as_line_provenance() {
     reset_source_line_runs_calls();
     let Err(error) = inventory.source_line_runs(
         &partition,
+        &embedding,
         &ranges,
         &omitted_source,
         &selected,
-        &traces,
+        true,
         &mut work,
     ) else {
         panic!("an omitted operand-0 source row cannot be admitted");
@@ -107,19 +114,16 @@ fn ordinary_traced_subdivision_resolves_reversed_and_partial_root_coowners() -> 
         Ok(LineSeq::from_proven(CoordSeq::try_from_points(&points)?))
     };
 
-    for (partial_end_z, complete_ordinates) in [(7.0, true), (9.0, false)] {
+    for (partial_z, complete_ordinates) in [(7.0, true), (9.0, false)] {
         let original = Shape::multi_line_string(axes, vec![
             line(&[(0.0, 0.0), (12.0, 6.0)], &[(7.0, 70.0), (7.0, 70.0)])?,
             line(&[(12.0, 6.0), (0.0, 0.0)], &[(7.0, 70.0), (7.0, 70.0)])?,
             line(&[(4.0, 2.0), (10.0, 5.0)], &[
-                (7.0, 70.0),
-                (partial_end_z, 70.0),
+                (partial_z, 70.0),
+                (partial_z, 70.0),
             ])?,
         ]);
-        let root_xy_positions_needed =
-            SubdivisionRootCatalog::needs_root_xy_positions(&original, original.bounds(), frame);
-        let (roots, initial_traces) =
-            SubdivisionRootCatalog::from_line_shape(&original, frame, root_xy_positions_needed)?;
+        let (roots, initial_traces) = SubdivisionRootCatalog::from_line_shape(&original, frame)?;
         drop(initial_traces);
 
         let zero = ExactRational::zero();
@@ -193,7 +197,7 @@ fn ordinary_traced_subdivision_resolves_reversed_and_partial_root_coowners() -> 
             Ok(&metric)
         };
         let context = SourceArcContext::new(
-            crate::geometry::TopologyDomain::Geographic(frame),
+            crate::geometry::TopologyDomain::Chart(frame),
             Some(&metric_access),
         );
 
@@ -205,13 +209,10 @@ fn ordinary_traced_subdivision_resolves_reversed_and_partial_root_coowners() -> 
                 source_shape: &child,
                 source_traces: Some(&traces),
                 roots: &roots,
-                root_positions: root_xy_positions_needed.then_some(&roots),
                 declared_axes: axes,
                 strict: false,
                 clip_operands: [1, 2],
                 context: &context,
-                fallback_inventory: Some(&inventory),
-                reuse_existing_source_vertices: true,
             },
             &mut evaluation_states,
             &mut budget,
@@ -254,10 +255,14 @@ fn ordinary_traced_subdivision_resolves_reversed_and_partial_root_coowners() -> 
             assert!(cut_points.iter().all(|point| point.z() == Some(7.0)));
             assert!(cut_points.iter().all(|point| point.m() == Some(70.0)));
         } else {
-            let measured =
-                CoordinateAxes::new(crate::geometry::HasZ(false), crate::geometry::HasM(true));
-            assert!(cut_points.iter().all(|point| point.axes == measured));
-            assert!(cut_points.iter().all(|point| point.z().is_none()));
+            // Constant source fields make the independent mean 23/3 regardless
+            // of the physical metric's unequal endpoint-relative fractions.
+            assert!(cut_points.iter().all(|point| point.axes == axes));
+            assert!(cut_points.iter().all(|point| {
+                point
+                    .z()
+                    .is_some_and(|z| (z - 23.0 / 3.0).abs() <= 2.0 * f64::EPSILON * z.abs())
+            }));
             assert!(cut_points.iter().all(|point| point.m() == Some(70.0)));
         }
     }
@@ -265,13 +270,13 @@ fn ordinary_traced_subdivision_resolves_reversed_and_partial_root_coowners() -> 
 }
 
 #[test]
-fn public_geographic_seam_subdivision_uses_ordinary_source_line_runs() {
+fn public_chart_subdivision_uses_ordinary_source_line_runs() {
     let shape = crate::io::parse_wkt(
-        "LINESTRING (179 0, -179 30, -178 31, -177 32, -176 33, -175 34, -174 35, -173 36, -172 37)",
+        "LINESTRING (30 0, -30 30, -29 31, -28 32, -27 33, -26 34, -25 35, -24 36, -23 37)",
     )
     .unwrap();
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+        crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
         None,
     );
 
@@ -282,7 +287,7 @@ fn public_geographic_seam_subdivision_uses_ordinary_source_line_runs() {
         source_line_runs_calls() > 0,
         "ordinary geographic subdivision carries original line roots through exact cuts"
     );
-    let parts = result.expect("ordinary geographic subdivision preserves seam support");
+    let parts = result.expect("ordinary Chart subdivision preserves the retained branch");
     let mut counts = crate::geometry::ShapeCountQuery::default();
     assert!(!parts.is_empty());
     assert!(parts.iter().all(|part| {
@@ -296,22 +301,53 @@ fn public_geographic_seam_subdivision_uses_ordinary_source_line_runs() {
         points
     });
     let points = points.collect::<Vec<_>>();
-    assert!(
-        points
-            .iter()
-            .any(|point| (point.x.abs() - 180.0).abs() <= 1e-12 && (point.y - 15.0).abs() <= 1e-12),
-        "ordinary geographic clipping retains the original edge's seam site"
-    );
-    for point in points.iter().filter(|point| point.y < 30.0) {
-        let continuous_x = if point.x >= 179.0 - 1e-12 {
-            point.x
-        } else if point.x <= -179.0 + 1e-12 {
-            point.x + 360.0
-        } else {
-            panic!("output point {point:?} is outside the original seam edge");
-        };
-        assert!((point.y - 15.0 * (continuous_x - 179.0)).abs() <= 2e-12);
+    for (x, y) in [(30.0, 0.0), (-30.0, 30.0)] {
+        assert!(
+            points
+                .iter()
+                .any(|&point| crate::geometry::same_point(point, crate::geometry::XY::new(x, y))),
+            "subdivision retains the source edge endpoint ({x}, {y})"
+        );
     }
+    let mut cuts = points
+        .iter()
+        .filter(|point| 0.0 < point.y && point.y < 30.0)
+        .peekable();
+    assert!(
+        cuts.peek().is_some(),
+        "the first source edge must actually be cut"
+    );
+    for point in cuts {
+        assert!(
+            (point.x - (30.0 - 2.0 * point.y)).abs() <= 2e-12,
+            "output point {point:?} is off the authored Chart branch"
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::wrapped(-179.0)]
+#[case::lifted(181.0)]
+fn chart_subdivision_retains_literal_seam_edge_and_fields(#[case] end: f64) {
+    let shape = crate::io::parse_wkt(&format!(
+        "LINESTRING ZM (179 0 1 11, {end} 30 2 12, -178 31 3 13, -177 32 4 14, \
+         -176 33 5 15, -175 34 6 16, -174 35 7 17, -173 36 8 18, -172 37 9 19)"
+    ))
+    .unwrap();
+    let context = SourceArcContext::new(
+        crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
+        None,
+    );
+    let parts = shape.subdivide_with_context(8, false, &context).unwrap();
+    let points = |shape: &crate::geometry::Shape| {
+        let mut points = Vec::new();
+        shape.for_each_point(|point| points.push(point));
+        points
+    };
+    let original = points(&shape);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(points(&parts[0]), original[..8]);
+    assert_eq!(points(&parts[1]), original[7..]);
 }
 
 #[test]

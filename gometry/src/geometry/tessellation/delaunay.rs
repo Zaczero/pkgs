@@ -12,21 +12,15 @@ use std::cmp::Ordering;
 use crate::geographic::retained_exact::sites::{
     retained_site_longitude, retained_site_orientation,
 };
-use crate::geographic::{
-    ChartPointSite, ChartPole, GeographicFrame, GeographicRing, PointSelectionChart,
-    RetainedLongitudeSite, RingDomain, RingSummary, SeamIdentity,
-};
-use crate::geometry::publication::{
-    ChartCutSide, ChartRestriction, DirectedChartRestrictionUse, SyntheticChartVertex,
-};
+use crate::geographic::{ChartPointSite, GeographicFrame, PointSelectionChart};
 use crate::geometry::tessellation::{
     EMPTY, MeshEdgeRole, MeshProducer, MeshSiteLocation, MeshUseId, PreparedMeshBoundaryUse,
     PreparedMeshFace, PreparedMeshPublication, PreparedMeshSite, RingOwner, Triangulation, exact,
     next_halfedge, overlapping_rings_error, prev_halfedge,
 };
 use crate::geometry::{
-    CoordinateAxes, Coordinates as _, ExpansionBudget, GENERATED_ITEM_LIMIT, GeometryErrorKind,
-    HasM, HasZ, MOrdinate, Point, PointKey, Result, Ring, XY, ZOrdinate, same_point,
+    CoordinateAxes, Coordinates as _, ExpansionBudget, GeometryErrorKind, HasM, HasZ, MOrdinate,
+    Point, PointKey, Result, Ring, XY, ZOrdinate, same_point,
 };
 
 #[cfg(test)]
@@ -52,39 +46,50 @@ pub(super) fn take_delaunay_output_reserves() -> usize {
 
 #[path = "cdt.rs"]
 mod cdt;
-#[cfg(test)]
-pub(crate) use cdt::CdtSideBoundaryUse;
-pub(crate) use cdt::ConstrainedMeshPlan;
+pub(super) use cdt::prepare_planar_metric_region;
+pub(crate) use cdt::{ConstrainedMeshPlan, prepare_known_constraint_plan};
 mod certified;
+mod chart_geometry;
+mod chart_region;
+mod chart_seed;
 mod hull;
 mod publication;
 mod refinement;
+mod region;
+mod region_metric;
+mod region_seed;
 mod retained;
 mod source;
+mod spherical_refinement;
 
 pub(super) use certified::{
     CertifiedDelaunay, CertifiedPrimalEdge, Site, certified_delaunay,
     certified_delaunay_with_coordinates,
 };
+pub(super) use chart_region::chart_region_mesh;
+pub(in crate::geometry) use chart_region::subdivide_chart_region;
 use hull::delaunay_halfedges;
+#[cfg(test)]
 pub(crate) use hull::delaunay_triangulation;
 pub(super) use hull::{exact_corner_hull_cycle_with, exact_hull_cycle_with};
 pub(crate) use publication::publish_constrained_plan;
 pub(super) use publication::{
     prepare_constrained_triangle_plan, prepare_raw_delaunay_publication,
-    prepare_retained_delaunay_publication,
+    prepare_retained_delaunay_publication, selected_triangle_points,
 };
 pub(crate) use refinement::CdtRefinement;
-use refinement::{effective_refinement, validate_refinement_request};
-pub(super) use retained::{RetainedPointCoordinates, certified_delaunay_for_retained_points};
-use retained::{
-    RetainedPolarClosure, compare_retained_x, retained_chart_area,
-    retained_point_in_coordinate_cycle, retained_point_in_cycle, retained_site_key,
+use refinement::effective_refinement;
+pub(crate) use region::RegionMeshMethod;
+pub(super) use region::{full_surface_mesh, spherical_region_mesh};
+pub(crate) use region_seed::{
+    SelectedSphericalHullMesh, constrained_spherical_hull_mesh,
+    original_spherical_subdivision_mesh, visit_spherical_region_triangles,
 };
+pub(super) use retained::{RetainedPointCoordinates, certified_delaunay_for_retained_points};
 use source::{ConstrainedSourcePlan, constrained_source_plan};
-#[cfg(test)]
-#[path = "delaunay/chart_restriction_tests.rs"]
-mod chart_restriction_tests;
+pub(crate) use spherical_refinement::{
+    SphericalConformingHullMesh, spherical_conforming_hull_mesh,
+};
 #[cfg(test)]
 #[path = "delaunay/tests.rs"]
 mod tests;
@@ -94,9 +99,6 @@ pub(super) use hull::{exact_corner_hull_cycle, exact_hull_cycle};
 pub(super) use source::cleanup_constraint_lines;
 #[path = "exact_delaunay.rs"]
 pub(super) mod exact_delaunay;
-#[cfg(test)]
-#[path = "delaunay/world_band_tests.rs"]
-mod world_band_tests;
 
 // Test-only companion to the output budget: constrained output admission
 // must happen before the result vector is reserved.

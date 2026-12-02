@@ -1,10 +1,11 @@
 //! Exact face selection for already-noded integer grid rings.
 
 use super::{
-    ExactPartition, ExactSourceInventory, ExactSpan, KeptNodes, NodeId, PointArena, Result,
-    RingKind, Segment, SegmentProvenance, XY, embedding,
+    ExactPartition, ExactSourceInventory, ExactSpan, KeptNodes, NodeId, PointArena,
+    PolygonOccupancy, Result, RingKind, Segment, SegmentProvenance, XY, embedding,
 };
 use crate::error::ResourceError;
+use crate::geometry::sources::SourceCatalog;
 use crate::geometry::tile_grid::GridPoint;
 use crate::geometry::{HashMap, OverlayOp};
 
@@ -27,16 +28,18 @@ fn node(
 
 /// Select the union of the source polygons, optionally intersected with a
 /// rectangle. The rings must already be noded together, including the rectangle.
+/// Return emitted polygons, optional ring-occupancy flags, and, when `SOURCES`
+/// is enabled, which input polygons retain occupied support inside the clip.
 #[expect(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     reason = "node and edge IDs are allocated in these parallel inventories; the optional rectangle contributes exactly one ring"
 )]
-pub(in crate::geometry) fn polygonize_grid(
+pub(in crate::geometry) fn polygonize_grid<const SOURCES: bool>(
     polygons: &[GridPolygon],
     rectangle: Option<&GridRing>,
     track_rings: bool,
-) -> Result<(Vec<GridPolygon>, Vec<bool>)> {
+) -> Result<(Vec<GridPolygon>, Vec<bool>, Vec<bool>)> {
     let state = crate::collections::collection_hash_state()?.clone();
     let mut point_index = HashMap::with_hasher(state.clone());
     let mut edge_index = HashMap::with_hasher(state);
@@ -70,7 +73,7 @@ pub(in crate::geometry) fn polygonize_grid(
             ring_kinds.push(RingKind::Winding);
             ring_polygons.push(polygon_id);
             ring_holes.push(ring_offset != 0);
-            for [start, end] in ring.array_windows::<2>() {
+            for [start, end] in ring.array_windows() {
                 if start == end {
                     continue;
                 }
@@ -120,6 +123,7 @@ pub(in crate::geometry) fn polygonize_grid(
         offsets.push(u32::try_from(entries.len()).map_err(|_| ResourceError::SizeOverflow)?);
     }
     let provenance = SegmentProvenance::from_csr(offsets, entries);
+    let polygon_count = polygon_operands.len();
     let inventory = ExactSourceInventory {
         source_segments,
         unique,
@@ -129,14 +133,16 @@ pub(in crate::geometry) fn polygonize_grid(
         ring_kinds,
         ring_polygons,
         ring_holes,
-        polygon_count: polygon_operands.len(),
         polygon_operands,
         polygon_ring_ranges,
-        source_points: None,
+        source_catalog: SourceCatalog::empty(
+            crate::geometry::TopologyDomain::Cartesian,
+            polygon_count,
+        ),
+        source_metric_states: None,
+        isolated_sources: Vec::new(),
         polygon_rings,
-        ring_count: source_ring_count + usize::from(rectangle.is_some()),
         isolated: Vec::new(),
-        isolated_points: Vec::new(),
         isolated_operands: Vec::new(),
         line_boundaries: Vec::new(),
     };
@@ -148,6 +154,7 @@ pub(in crate::geometry) fn polygonize_grid(
         unique: &inventory.unique,
         points: arena,
         spans,
+        source_span_baseline: inventory.unique.len(),
         provenance,
         isolated: Vec::new(),
         point_nodes: Vec::new(),
@@ -160,23 +167,59 @@ pub(in crate::geometry) fn polygonize_grid(
     let (topology, edges) = partition.local_topology()?;
     let global = partition.global_faces(&topology, &edges)?;
     let mut occupied = vec![false; source_ring_count];
-    if track_rings {
-        partition.visit_face_windings(
+    let mut sources = SOURCES.then(|| {
+        (
+            PolygonOccupancy::new(&inventory, false),
+            std::collections::BTreeSet::new(),
+            vec![false; polygons.len()],
+        )
+    });
+    if track_rings || SOURCES {
+        partition.visit_face_windings_with_hook(
             &topology,
             &edges,
             &global,
             &inventory.winding_source_rings(),
-            inventory.ring_count,
-            |_, winding| {
+            inventory.ring_count(),
+            &mut sources,
+            |winding, ring, direction, sources| {
+                if let Some((occupancy, pending, members)) = sources {
+                    occupancy.cross(winding, ring, direction);
+                    let polygon = inventory.polygon_for_ring(ring as usize) as usize;
+                    if polygon < members.len() && !members[polygon] {
+                        if occupancy.polygon_occupied(polygon) {
+                            pending.insert(polygon);
+                        } else {
+                            pending.remove(&polygon);
+                        }
+                    }
+                } else {
+                    let ring = ring as usize;
+                    winding[ring] = winding[ring].wrapping_add(direction);
+                }
+                Ok(())
+            },
+            |_, winding, sources| {
                 if rectangle.is_none() || winding[source_ring_count] != 0 {
-                    for (occupied, &value) in occupied.iter_mut().zip(winding) {
-                        *occupied |= value != 0;
+                    if track_rings {
+                        for (occupied, &value) in occupied.iter_mut().zip(winding) {
+                            *occupied |= value != 0;
+                        }
+                    }
+                    if let Some((_, pending, members)) = sources {
+                        // Report only completed faces: crossing a coincident
+                        // shell and hole can transiently occupy their polygon.
+                        // Already reported members leave the pending frontier.
+                        while let Some(polygon) = pending.pop_first() {
+                            members[polygon] = true;
+                        }
                     }
                 }
                 Ok(())
             },
         )?;
     }
+    let members = sources.map_or_else(Vec::new, |(_, _, members)| members);
     let operation = if rectangle.is_some() {
         OverlayOp::Intersection
     } else {
@@ -203,5 +246,5 @@ pub(in crate::geometry) fn polygonize_grid(
                 .collect()
         })
         .collect();
-    Ok((polygons, occupied))
+    Ok((polygons, occupied, members))
 }

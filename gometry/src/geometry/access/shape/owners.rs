@@ -133,13 +133,16 @@ pub(super) fn shape_may_repeat_coord_run(shape: &Shape) -> bool {
     match shape {
         Shape::Point(_) | Shape::MultiPoint(_) | Shape::LineString(_) | Shape::Empty(..) => false,
         Shape::MultiLineString(lines) => lines.as_slice().len() > 1,
-        Shape::Polygon(polygon) => !polygon.holes.is_empty(),
+        Shape::Polygon(polygon) => polygon.holes().len() != 0,
         Shape::MultiPolygon(polygons) => {
             polygons.as_slice().len() > 1
-                || polygons.iter().any(|polygon| !polygon.holes.is_empty())
+                || polygons.iter().any(|polygon| polygon.holes().len() != 0)
         },
         Shape::GeometryCollection(members) => {
             members.len() > 1 || members.iter().any(shape_may_repeat_coord_run)
+        },
+        crate::geometry::Shape::Extended(extended) => {
+            matches!(extended.parts(), crate::geometry::ExtendedParts::Members(_))
         },
     }
 }

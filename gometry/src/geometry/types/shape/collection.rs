@@ -20,6 +20,74 @@ impl Shape {
         )?))
     }
 
+    /// Narrow published atomic parts only when their kind and axes agree.
+    /// Otherwise keep their order and independent axes in a collection. The
+    /// producing operation supplies the type and declared axes of empty output.
+    pub(in crate::geometry) fn assemble_atomic_parts(
+        mut parts: Vec<Self>,
+        empty_kind: GeometryKind,
+        empty_axes: CoordinateAxes,
+    ) -> Result<Self> {
+        let Some((first, rest)) = parts.split_first() else {
+            return Ok(Self::typed_empty(empty_kind, empty_axes));
+        };
+        if rest.is_empty() {
+            return Ok(parts.pop().expect("one published part"));
+        }
+        let axes = first.axes();
+        let kind = std::mem::discriminant(first);
+        if !rest
+            .iter()
+            .all(|part| std::mem::discriminant(part) == kind && part.axes() == axes)
+        {
+            return Self::geometry_collection(parts);
+        }
+        match first {
+            Self::Point(_) => Self::narrow_points(
+                axes,
+                parts
+                    .into_iter()
+                    .map(|part| {
+                        let Self::Point(point) = part else {
+                            unreachable!("homogeneous points")
+                        };
+                        point
+                    })
+                    .collect(),
+            ),
+            Self::LineString(_) => Ok(Self::narrow_lines(
+                axes,
+                parts
+                    .into_iter()
+                    .map(|part| {
+                        let Self::LineString(line) = part else {
+                            unreachable!("homogeneous lines")
+                        };
+                        line
+                    })
+                    .collect(),
+            )),
+            Self::Polygon(_) => Ok(Self::narrow_polygons(
+                axes,
+                parts
+                    .into_iter()
+                    .map(|part| {
+                        let Self::Polygon(polygon) = part else {
+                            unreachable!("homogeneous polygons")
+                        };
+                        polygon
+                    })
+                    .collect(),
+            )),
+            Self::MultiPoint(_)
+            | Self::MultiLineString(_)
+            | Self::MultiPolygon(_)
+            | Self::GeometryCollection(_)
+            | Self::Empty(..)
+            | Self::Extended(_) => Self::geometry_collection(parts),
+        }
+    }
+
     /// Maximum collection depth in this shape.
     pub(crate) const fn nesting_depth(&self) -> usize {
         match self {
@@ -30,7 +98,8 @@ impl Shape {
             | Self::MultiLineString(_)
             | Self::Polygon(_)
             | Self::MultiPolygon(_)
-            | Self::Empty(..) => 0,
+            | Self::Empty(..)
+            | Self::Extended(_) => 0,
         }
     }
 }

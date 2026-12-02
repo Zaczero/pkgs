@@ -133,7 +133,7 @@ impl SegmentIntersectionExt for exact::SegmentIntersection {
     }
 }
 
-pub(super) fn clip_rectangle(clip: &NormalizedClip<'_>) -> Result<[exact::ExactPoint; 4]> {
+pub(super) fn clip_rectangle(clip: &NormalizedClip) -> Result<[exact::ExactPoint; 4]> {
     if let [ring] = clip.rings.as_slice()
         && let [a, b, c, d] = ring.as_slice()
     {
@@ -173,7 +173,7 @@ pub(super) fn sort_unique_along(
     try_sort_by(points, |left, right| {
         exact::incidence::compare_along(origin, hint, left, right)
     })?;
-    try_dedup_by(points, exact::ExactPoint::same_position)
+    try_dedup_by(points, |later, earlier| later.same_position(earlier))
 }
 
 pub(super) fn span_from_points(

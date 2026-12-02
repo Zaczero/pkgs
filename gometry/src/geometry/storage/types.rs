@@ -10,7 +10,7 @@ pub(crate) use iter::{
 };
 pub(crate) use rows::{
     LineRows, PackedRow, PointRows, packed_line_row, packed_polygon_bounds,
-    packed_polygon_vertex_window, packed_polygon_view,
+    packed_polygon_vertex_window,
 };
 pub(crate) use selection::{
     RowSelection, RowSelectionRef, admitted_csr_window, contiguous_physical_range, csr_value_range,
@@ -66,6 +66,7 @@ pub(crate) enum PackedStorage {
         coords: Arc<CoordSeq>,
         ring_offsets: CsrOffsetColumn<RingLevel>,
         polygon_offsets: CsrOffsetColumn<PolygonLevel>,
+        regions: super::areal::PolygonRegions,
         row_map: RowSelection,
     },
 }

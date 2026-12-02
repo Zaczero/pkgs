@@ -4,10 +4,10 @@ use super::{
     CoordSeq, CoordinateFrame, CoordinateOwner, CoordinatePointCursor, CoordinateStep,
     CoordinateView, Point, Shape,
 };
-use crate::geometry::CoordWindow;
 use crate::geometry::storage::{
     self, GeometryArrayStorage, PackedStorage, ValidityMask, csr_value_window,
 };
+use crate::geometry::{CoordWindow, ExtendedParts};
 
 impl CoordinatePointCursor {
     pub(super) fn new(view: CoordinateView, reverse: bool) -> Self {
@@ -77,7 +77,7 @@ impl CoordinatePointCursor {
                         });
                     },
                     Shape::Polygon(polygon) => {
-                        let rings = polygon.holes.len().wrapping_add(1);
+                        let rings = polygon.rings().len();
                         self.frames.push(CoordinateFrame::PolygonRings {
                             polygon,
                             remaining: 0..rings,
@@ -98,6 +98,19 @@ impl CoordinatePointCursor {
                         });
                     },
                     Shape::Empty(..) => {},
+                    Shape::Extended(extended) => {
+                        let frame = match extended.parts() {
+                            ExtendedParts::Coords(coordinates) => CoordinateFrame::Sequence {
+                                remaining: 0..coordinates.len(),
+                                coordinates: coordinates.clone(),
+                            },
+                            ExtendedParts::Members(members) => CoordinateFrame::Members {
+                                remaining: 0..members.len(),
+                                shape: Arc::clone(&extended),
+                            },
+                        };
+                        self.frames.push(frame);
+                    },
                 }
                 continue;
             }
@@ -189,20 +202,30 @@ impl CoordinateFrame {
             Self::PolygonRings { polygon, remaining } => {
                 let index = next_index(remaining, reverse);
                 index.map_or(CoordinateStep::Pop, |index| {
-                    let coordinates = if index == 0 {
-                        polygon.shell.coords()
-                    } else {
-                        polygon
-                            .holes
-                            .get(index.wrapping_sub(1))
-                            .expect("polygon ring index follows its shell")
-                            .coords()
-                    }
-                    .clone();
+                    let coordinates = polygon
+                        .rings()
+                        .nth(index)
+                        .expect("polygon ring index belongs to its stored record range")
+                        .coords()
+                        .clone();
                     CoordinateStep::Push(Self::Sequence {
                         remaining: 0..coordinates.len(),
                         coordinates,
                     })
+                })
+            },
+            Self::Members { shape, remaining } => {
+                let index = next_index(remaining, reverse);
+                index.map_or(CoordinateStep::Pop, |index| {
+                    let ExtendedParts::Members(members) = shape.parts() else {
+                        unreachable!("member frame owns a composite curve or surface");
+                    };
+                    CoordinateStep::Push(Self::Shape(
+                        members
+                            .get(index)
+                            .expect("member frame index is within its admitted member range")
+                            .clone(),
+                    ))
                 })
             },
             Self::ArrayRows {
@@ -282,6 +305,7 @@ impl CoordinateFrame {
                         ring_offsets,
                         polygon_offsets,
                         row_map,
+                        ..
                     }) => {
                         if rows.missing().is_some_and(|mask| mask.is_missing(row)) {
                             return CoordinateStep::Continue;

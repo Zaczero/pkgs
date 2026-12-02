@@ -8,9 +8,6 @@ pub(super) const BASE_EVALUATION_LIMIT: u64 = 1 << 16;
 
 pub(super) const EVALUATIONS_PER_CONSTRUCTED_NODE: u64 = 1 << 12;
 
-/// Two times the largest measured residual rate: ceil(2 * 548,837 / 5,472).
-const EVALUATIONS_PER_PUBLISHED_LEAF: u64 = 201;
-
 pub(super) const WORK_TICKS_PER_EVALUATION: u128 = 16;
 
 /// One mutable owner for raw primitive work and evaluation events.
@@ -60,36 +57,28 @@ impl SearchAccount for EvaluationOnly<'_> {
 pub(in crate::geometry) struct EvaluationBudget {
     operation: &'static str,
     constructed: usize,
-    published_leaves: usize,
     pub(super) limit: u64,
     pub(super) spent_ticks: u128,
 }
 
 impl EvaluationBudget {
     pub(in crate::geometry) fn new(operation: &'static str, constructed: usize) -> Result<Self> {
-        let limit = Self::limit_for(constructed, 0)?;
+        let limit = Self::limit_for(constructed)?;
         Ok(Self {
             operation,
             constructed,
-            published_leaves: 0,
             limit,
             spent_ticks: 0,
         })
     }
 
-    fn limit_for(constructed: usize, published_leaves: usize) -> Result<u64> {
+    fn limit_for(constructed: usize) -> Result<u64> {
         let constructed = u64::try_from(constructed).map_err(|_| ResourceError::SizeOverflow)?;
-        let published_leaves =
-            u64::try_from(published_leaves).map_err(|_| ResourceError::SizeOverflow)?;
         let per_node = EVALUATIONS_PER_CONSTRUCTED_NODE
             .checked_mul(constructed)
             .ok_or(ResourceError::SizeOverflow)?;
-        let per_leaf = EVALUATIONS_PER_PUBLISHED_LEAF
-            .checked_mul(published_leaves)
-            .ok_or(ResourceError::SizeOverflow)?;
         BASE_EVALUATION_LIMIT
             .checked_add(per_node)
-            .and_then(|limit| limit.checked_add(per_leaf))
             .ok_or_else(|| ResourceError::SizeOverflow.into())
     }
 
@@ -114,26 +103,8 @@ impl EvaluationBudget {
             )
             .into());
         }
-        let limit = Self::limit_for(constructed, self.published_leaves)?;
+        let limit = Self::limit_for(constructed)?;
         self.constructed = constructed;
-        self.limit = limit;
-        if self.spent_ticks > self.limit_ticks() {
-            return Err(self.limit_error());
-        }
-        Ok(())
-    }
-
-    pub(in crate::geometry) fn set_published_leaves(
-        &mut self,
-        published_leaves: usize,
-    ) -> Result<()> {
-        if published_leaves < self.published_leaves {
-            return Err(
-                GeometryErrorKind::Invalid("published-leaf budget cannot decrease".into()).into(),
-            );
-        }
-        let limit = Self::limit_for(self.constructed, published_leaves)?;
-        self.published_leaves = published_leaves;
         self.limit = limit;
         if self.spent_ticks > self.limit_ticks() {
             return Err(self.limit_error());
@@ -149,13 +120,6 @@ impl EvaluationBudget {
     #[cfg(test)]
     pub(in crate::geometry) const fn spent_ticks_for_test(&self) -> u128 {
         self.spent_ticks
-    }
-
-    pub(in crate::geometry) fn include_constructed(&mut self, constructed: usize) -> Result<()> {
-        if constructed > self.constructed {
-            self.set_constructed(constructed)?;
-        }
-        Ok(())
     }
 
     /// Charge an evaluation event before running the corresponding predicate.

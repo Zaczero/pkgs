@@ -89,28 +89,6 @@ pub(crate) fn collect_sequence_items(sequence: &Bound<'_, PySequence>) -> PyResu
     collect_py_iter(sequence.as_any(), |item| Ok(item.unbind()))
 }
 
-/// Collect a sequence of concrete byte payloads (pickle mixed rows). Each
-/// element must be `bytes` / a buffer; never `Vec<u8>` from a generic sequence.
-pub(crate) fn collect_bytes_rows(rows: &Bound<'_, PyAny>) -> PyResult<Vec<crate::OwnedBytes>> {
-    let sequence = rows.cast::<PySequence>().map_err(|_| {
-        PyTypeError::new_err("mixed geometry array pickle rows must be a sequence of bytes")
-    })?;
-    collect_py_iter(sequence.as_any(), |item| extract_bytes_payload(&item))
-}
-
-fn extract_bytes_payload(item: &Bound<'_, PyAny>) -> PyResult<crate::OwnedBytes> {
-    if let Some(bytes) = crate::exact_backed_bytes(item) {
-        return Ok(crate::OwnedBytes::Backed(bytes));
-    }
-    match copy_exported_byte_buffer(item) {
-        Ok(bytes) => Ok(crate::OwnedBytes::Copied(bytes)),
-        Err(ByteBufferCopyError::NotOneByte) => Err(PyTypeError::new_err(
-            "mixed geometry array pickle rows must be bytes-like",
-        )),
-        Err(ByteBufferCopyError::PythonError(error)) => Err(error),
-    }
-}
-
 /// Copy a one-byte Python buffer into exclusive Rust storage. This is the
 /// owning counterpart to [`with_one_byte_buffer`].
 /// The source producer must remain quiescent until the copy returns; owning

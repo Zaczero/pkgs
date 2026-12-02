@@ -2,17 +2,20 @@ use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::types::{PyBool, PyDict, PyMapping, PyTuple, PyTupleMethods as _};
 use pyo3::{IntoPyObjectExt as _, PyErr};
 
+use crate::geometry::space::{GeometryModel, Space};
 use crate::parse_spatial_index_handle;
 use crate::py::crs::PyCrs;
 use crate::py::index::{
     Bound, DistanceUnit, GeometryError, HeapSize as _, IndexPredicate, IntoPyObject as _,
-    NearestOptions, Py, PyAny, PyAnyMethods as _, PyResult, PySpatialIndex, Python,
+    NearestCount, NearestOptions, Py, PyAny, PyAnyMethods as _, PyResult, PySpatialIndex, Python,
     build_spatial_index, exact_geometry, exact_geometry_array, format_nearest, geometry_items,
-    index_ids, join_indexed, nearest_columns, parse_max_distance, pyfunction, pymethods,
-    query_distance, restore_spatial_index, spatial_index, validate_nearest_k,
+    index_ids, join_indexed, nearest_columns, parse_max_distance, parse_nearest_count, pyfunction,
+    pymethods, query_distance, restore_spatial_index, spatial_index,
 };
+use crate::py::metric::parse_metric;
 use crate::py::numpy::int64_array;
 use crate::py::sizeof::python_sizeof;
+use crate::py::space::PySpace;
 
 type SpatialIndexReduce = (
     Py<PyAny>,
@@ -70,7 +73,7 @@ pub(crate) fn _unpickle_spatial_index_v1(
                 "spatial index pickle handles must be integers, not bool",
             ));
         }
-        let handle = parse_handle_like(&value)?;
+        let handle = parse_spatial_index_handle(&value)?;
         if handle >= next_handle {
             return Err(GeometryError::new_err(
                 "spatial index pickle handle must be less than next_handle",
@@ -109,17 +112,8 @@ fn parse_index_next_handle(value: &Bound<'_, PyAny>) -> PyResult<usize> {
     Ok(handle)
 }
 
-fn parse_handle_like(value: &Bound<'_, PyAny>) -> PyResult<usize> {
-    parse_spatial_index_handle(value)
-}
-
-fn handle_like_or_none(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
-    if value.cast_exact::<PyBool>().is_ok() {
-        return Ok(None);
-    }
-    if !crate::py_index_check(value) {
-        return Ok(None);
-    }
+/// Classify an integer lookup without imposing the stored-handle range on absence.
+fn lookup_handle(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     let integer = crate::py_index_object("spatial index handle", value)?;
     Ok(integer.extract::<usize>().ok())
 }
@@ -134,12 +128,20 @@ impl PySpatialIndex {
     ///     Geometries to index. Iterable rows may be native geometries, WKB
     ///     buffers, GeoJSON mappings, or objects exposing
     ///     ``__geo_interface__``. ``None`` builds an empty mutable index for
-    ///     later ``insert`` calls. Every indexed geometry must share one CRS
-    ///     and coordinate epoch. Missing rows are skipped but retain their
+    ///     later ``insert`` calls. Every indexed geometry must share the same
+    ///     complete Space, including the retained CRS label. Missing rows are skipped but retain their
     ///     original positions as stable, non-live handles, so query and join
     ///     results always refer to the input row ids. Packed arrays retain
     ///     their immutable column storage; empty rows likewise have no live
     ///     tree entry.
+    ///
+    /// space : Space, optional
+    ///     Bind the index to this complete interpretation, including when input
+    ///     is empty or all missing. Native values must already have this exact
+    ///     Space. Raw WKB and GeoJSON rows can complete absent source metadata
+    ///     from it. Without a selection, a native column declares the binding
+    ///     or the first admitted value supplies it; anonymous empty input leaves
+    ///     the index unbound.
     ///
     /// Returns
     /// -------
@@ -150,6 +152,8 @@ impl PySpatialIndex {
     /// ------
     /// CRSMismatchError
     ///     If items carry conflicting CRS or coordinate-epoch metadata.
+    /// GeometryError
+    ///     If stored values or the requested Space have different models.
     ///
     /// See Also
     /// --------
@@ -162,12 +166,36 @@ impl PySpatialIndex {
     /// >>> [int(i) for i in idx.query(gm.Point(0.5, 0.5), predicate='intersects')]
     /// [0]
     #[new]
-    #[pyo3(signature = (values = None), text_signature = "(values=None)")]
-    fn new(py: Python<'_>, values: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+    #[pyo3(signature = (values = None, *, space = None))]
+    fn new(
+        py: Python<'_>,
+        values: Option<&Bound<'_, PyAny>>,
+        space: Option<&PySpace>,
+    ) -> PyResult<Self> {
         values.map_or_else(
-            || Ok(spatial_index(Vec::new())?),
-            |values| build_spatial_index(py, values),
+            || {
+                Ok(spatial_index(
+                    Vec::new(),
+                    space.map(|space| space.value.clone()),
+                )?)
+            },
+            |values| build_spatial_index(py, values, space.map(|space| &space.value)),
         )
+    }
+
+    /// Complete stored interpretation, or ``None`` while the index is unbound.
+    ///
+    /// Empty declared columns and explicit constructor Spaces bind the index.
+    /// Removing its final live entry preserves that binding.
+    ///
+    /// Returns
+    /// -------
+    /// Space or None
+    #[getter]
+    fn space(&self) -> Option<PySpace> {
+        self.metadata.as_ref().map(|space| PySpace {
+            value: space.clone(),
+        })
     }
 
     /// CRS shared by the indexed geometries, or ``None`` for an unframed index.
@@ -179,7 +207,7 @@ impl PySpatialIndex {
     fn crs(&self) -> Option<PyCrs> {
         self.metadata
             .as_ref()
-            .and_then(crate::Frame::crs_ref)
+            .and_then(Space::crs_ref)
             .cloned()
             .map(PyCrs::from_definition)
     }
@@ -191,7 +219,7 @@ impl PySpatialIndex {
     /// float or None
     #[getter]
     fn epoch(&self) -> Option<f64> {
-        self.metadata.as_ref().and_then(crate::Frame::epoch)
+        self.metadata.as_ref().and_then(Space::epoch)
     }
 
     /// Number of live (non-removed) geometries in the index.
@@ -242,9 +270,9 @@ impl PySpatialIndex {
 
     /// Return the geometry at a live handle.
     ///
-    /// The handle must be a non-negative integer accepted by ``__index__``;
-    /// ``bool`` is not accepted. Raises ``KeyError`` when a valid handle is
-    /// unknown or has been removed.
+    /// The handle must be an integer accepted by ``__index__``; ``bool`` is not
+    /// accepted. Raises ``KeyError`` for any unknown or removed handle,
+    /// including negative integers and integers outside the native handle range.
     ///
     /// Returns
     /// -------
@@ -253,11 +281,10 @@ impl PySpatialIndex {
     ///     never the bare base `Geometry` class.
     pub(crate) fn __getitem__(&self, handle: &Bound<'_, PyAny>) -> PyResult<crate::Typed> {
         let py = handle.py();
-        let handle = parse_handle_like(handle)?;
-        if !self.is_live_handle(handle) {
-            return Err(PyKeyError::new_err(handle));
+        match lookup_handle(handle)? {
+            Some(key) if self.is_live_handle(key) => lookup_geometry(py, self, key),
+            _ => Err(PyKeyError::new_err(handle.clone().unbind())),
         }
-        lookup_geometry(py, self, handle)
     }
 
     /// Compare live handles and geometries using mapping value semantics.
@@ -285,7 +312,10 @@ impl PySpatialIndex {
     /// -------
     /// bool
     pub(crate) fn __contains__(&self, handle: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(handle_like_or_none(handle)?.is_some_and(|handle| self.is_live_handle(handle)))
+        if handle.cast_exact::<PyBool>().is_ok() || !crate::py_index_check(handle) {
+            return Ok(false);
+        }
+        Ok(lookup_handle(handle)?.is_some_and(|handle| self.is_live_handle(handle)))
     }
 
     /// Iterate live handles lazily in ascending handle order.
@@ -360,9 +390,8 @@ impl PySpatialIndex {
     /// Parameters
     /// ----------
     /// handle : SupportsIndex
-    ///     A non-negative integer/index handle (positional-only; ``bool`` is
-    ///     rejected). Invalid or negative handles raise instead of returning
-    ///     ``default``.
+    ///     An integer/index handle (positional-only; ``bool`` is rejected).
+    ///     Negative, out-of-range and removed handles return ``default``.
     ///
     /// default : object, optional
     ///     Value returned when the handle is not live.
@@ -386,8 +415,9 @@ impl PySpatialIndex {
         handle: &Bound<'_, PyAny>,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let handle = parse_handle_like(handle)?;
-        if self.is_live_handle(handle) {
+        if let Some(handle) = lookup_handle(handle)?
+            && self.is_live_handle(handle)
+        {
             return Ok(lookup_geometry(py, self, handle)?
                 .into_pyobject(py)?
                 .unbind());
@@ -406,49 +436,15 @@ impl PySpatialIndex {
             )
     }
 
-    /// Compact HTML summary card for Jupyter notebooks.
-    pub(crate) fn _repr_html_(&self) -> String {
-        let mut rows: Vec<(&str, String)> =
-            vec![("Live geometries", self.rows.live_handles.len().to_string())];
-        if let Some(frame) = &self.metadata {
-            if let Some(crs) = frame.crs_str() {
-                rows.push(("CRS", crs.to_owned()));
-            }
-            if let Some(epoch) = frame.epoch() {
-                rows.push(("Epoch", format!("{epoch}")));
-            }
-        }
-        if let Some(bounds) = self.bulk.root_bounds()
-            && self.overflow.live_entry_count() == 0
-            && !self.rows.live_handles.is_empty()
-        {
-            rows.push((
-                "Bounds",
-                format!(
-                    "({:.4}, {:.4}, {:.4}, {:.4})",
-                    bounds.minx(),
-                    bounds.miny(),
-                    bounds.maxx(),
-                    bounds.maxy()
-                ),
-            ));
-        }
-        crate::render::render_summary_card_html(
-            "gometry-spatial-index-html",
-            &self.__repr__(),
-            &rows,
-        )
-    }
-
-    /// ``sys.getsizeof`` support: Python's allocation base plus the retained
-    /// native index payload — row geometry coordinates, the immutable STR
-    /// tree, overflow runs, and frame metadata. Shared buffers are reported as
-    /// this index's logical retained footprint.
+    /// `sys.getsizeof` support: Python's allocation base plus the retained Rust-side
+    /// index payload — packed or boxed row geometry coordinates, the immutable
+    /// STR tree, overflow STR runs, and frame metadata. Shared buffers are
+    /// reported as this index's logical retained footprint.
     ///
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's platform integer range.
+    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
     pub(crate) fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         let index = slf.borrow();
         let native = &*index;
@@ -462,7 +458,7 @@ impl PySpatialIndex {
     /// Topological predicates use `'intersects'` when `predicate` is omitted;
     /// `'dwithin'` requires an explicit predicate and distance. Use
     /// candidates for a bounding-box-only prefilter. A single geometry
-    /// returns an int64 ndarray; arrays and iterables return ListArray, with one
+    /// returns an int64 ndarray; arrays and iterables return Groups, with one
     /// id row per input row.
     ///
     /// Parameters
@@ -477,17 +473,26 @@ impl PySpatialIndex {
     ///     omit ``predicate`` to use ``'intersects'``; ``'dwithin'`` forms
     ///     require an explicit predicate and distance.
     /// distance : float, optional
-    ///     ``'dwithin'`` distance threshold, in ``unit``. A positive infinite
-    ///     threshold is accepted; other values must be finite and
-    ///     non-negative. Missing query rows remain missing result groups;
+    ///     ``'dwithin'`` distance threshold in the selected metric's units,
+    ///     converted by ``unit`` when supplied. A positive infinite threshold is
+    ///     accepted; other values must be finite and non-negative. Missing rows
+    ///     remain missing result groups;
     ///     present empty query rows produce empty result groups.
+    /// metric : {"cartesian"} or Sphere, optional
+    ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+    ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+    ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+    ///     explicit positive finite radius is in metres and does not change the
+    ///     source Space. With an explicit metric, ``unit=None`` keeps that
+    ///     metric's natural units.
+    ///     Topological queries accept only ``None``.
     #[doc = unit_parameter_doc!()]
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray or ListArray
+    /// int64 numpy.ndarray or Groups
     ///     Matching index handles (row ids). A scalar query returns a read-only
-    ///     ``int64`` ndarray of handles; an array query returns ``ListArray`` of
+    ///     ``int64`` ndarray of handles; an array query returns ``Groups`` of
     ///     handles, one row per query row. Missing queries yield ``None`` rows,
     ///     while present queries with no matches yield empty groups. Each result
     ///     is in ascending source-row order.
@@ -495,10 +500,11 @@ impl PySpatialIndex {
     /// Raises
     /// ------
     /// CRSMismatchError
-    ///     If the query does not share the index's CRS/epoch frame.
+    ///     If the query CRS is not operationally equivalent to the index CRS,
+    ///     or its coordinate epoch differs.
     /// GeometryError
-    ///     If a query parameter is invalid, or ``unit='meters'`` is requested
-    ///     for a CRS-free geometry.
+    ///     If a refined pair has incompatible curve models, a query parameter
+    ///     is invalid, or ``unit='meters'`` is requested for a CRS-free geometry.
     /// CRSError
     ///     If geographic ``dwithin`` refinement cannot prove a result within
     ///     the point-edge evaluation budget.
@@ -509,29 +515,38 @@ impl PySpatialIndex {
     /// >>> idx = gm.SpatialIndex([gm.box(0, 0, 1, 1), gm.box(2, 2, 3, 3)])
     /// >>> idx.query(gm.Point(0.5, 0.5)).tolist()
     /// [0]
-    #[pyo3(signature = (geom, *, predicate = "intersects", distance = None, unit = None))]
+    #[pyo3(signature = (geom, *, predicate = "intersects", distance = None, metric = None, unit = None))]
     pub(crate) fn query(
         &self,
         py: Python<'_>,
         geom: &Bound<'_, PyAny>,
         predicate: &str,
         distance: Option<&Bound<'_, PyAny>>,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Py<PyAny>> {
         let predicate = IndexPredicate::parse(predicate)?;
         let distance = query_distance(Some(predicate), distance)?;
+        let selection = parse_metric(metric)?;
+        if !predicate.requires_distance()
+            && (selection != crate::crs::MetricSelection::Default || unit.is_some())
+        {
+            return Err(GeometryError::new_err(
+                "metric and unit are only valid with predicate='dwithin'",
+            ));
+        }
         let geom = crate::normalize_geometry_batch(py, geom)?;
         if let Some(geometry) = exact_geometry(&geom) {
             let geometry = geometry.clone();
             let matches = py.detach(move || {
-                self.query_exact(&geometry, predicate, distance, unit)
+                self.query_exact(&geometry, predicate, distance, selection, unit)
                     .map(index_ids)
             })?;
             return int64_array(py, matches);
         }
         if let Some(array) = exact_geometry_array(&geom) {
             return py
-                .detach(|| self.query_array(array, predicate, distance, unit))?
+                .detach(|| self.query_array(array, predicate, distance, selection, unit))?
                 .into_py_any(py);
         }
         Err(PyTypeError::new_err("expected Geometry or GeometryArray"))
@@ -554,9 +569,18 @@ impl PySpatialIndex {
     ///     omit ``predicate`` to use ``'intersects'``; ``'dwithin'`` forms
     ///     require an explicit predicate and distance.
     /// distance : float, optional
-    ///     Required when ``predicate='dwithin'``: the maximum separation in
-    ///     CRS-natural units. Finite non-negative values and positive infinity
-    ///     are accepted; missing query rows produce no pairs.
+    ///     Required when ``predicate='dwithin'``: the maximum separation in the
+    ///     selected metric's units, converted by ``unit`` when supplied.
+    ///     Finite non-negative values and positive infinity are accepted;
+    ///     missing query rows produce no pairs.
+    /// metric : {"cartesian"} or Sphere, optional
+    ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+    ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+    ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+    ///     explicit positive finite radius is in metres and does not change the
+    ///     source Space. With an explicit metric, ``unit=None`` keeps that
+    ///     metric's natural units.
+    ///     Topological joins accept only ``None``.
     #[doc = unit_parameter_doc!()]
     ///
     /// Returns
@@ -567,9 +591,11 @@ impl PySpatialIndex {
     /// Raises
     /// ------
     /// CRSMismatchError
-    ///     If the query and index CRS/coordinate-epoch frames differ.
+    ///     If the query CRS is not operationally equivalent to the index CRS,
+    ///     or its coordinate epoch differs.
     /// GeometryError
-    ///     If a predicate or distance option is invalid.
+    ///     If a refined pair has incompatible curve models or a predicate or
+    ///     distance option is invalid.
     /// CRSError
     ///     If geographic ``dwithin`` refinement cannot prove a result within
     ///     the point-edge evaluation budget.
@@ -581,18 +607,27 @@ impl PySpatialIndex {
     /// >>> left, right = idx.join(gm.GeometryArray([gm.Point(0.5, 0.5)]))
     /// >>> (left.tolist(), right.tolist())
     /// ([0], [0])
-    #[pyo3(signature = (queries, *, predicate = "intersects", distance = None, unit = None))]
+    #[pyo3(signature = (queries, *, predicate = "intersects", distance = None, metric = None, unit = None))]
     pub(crate) fn join(
         &self,
         py: Python<'_>,
         queries: &Bound<'_, PyAny>,
         predicate: &str,
         distance: Option<&Bound<'_, PyAny>>,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Py<PyAny>> {
         let predicate = IndexPredicate::parse(predicate)?;
         let distance = query_distance(Some(predicate), distance)?;
-        join_indexed(py, queries, self, predicate, distance, unit)
+        let selection = parse_metric(metric)?;
+        if !predicate.requires_distance()
+            && (selection != crate::crs::MetricSelection::Default || unit.is_some())
+        {
+            return Err(GeometryError::new_err(
+                "metric and unit are only valid with predicate='dwithin'",
+            ));
+        }
+        join_indexed(py, queries, self, predicate, distance, selection, unit)
     }
 
     /// All index pairs ``(i, j)`` with ``i < j`` whose geometries satisfy a
@@ -607,9 +642,18 @@ impl PySpatialIndex {
     ///     rejected — unordered pairs would drop the reverse direction; use
     ///     ``join(...)`` for directed relations.
     /// distance : float, optional
-    ///     ``'dwithin'`` distance threshold, in ``unit``. Positive infinity is
-    ///     accepted; other values must be finite and non-negative. Empty
-    ///     geometries never produce a pair.
+    ///     ``'dwithin'`` distance threshold in the selected metric's units,
+    ///     converted by ``unit`` when supplied. Positive infinity is accepted;
+    ///     other values must be finite and non-negative. Empty geometries never
+    ///     produce a pair.
+    /// metric : {"cartesian"} or Sphere, optional
+    ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+    ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+    ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+    ///     explicit positive finite radius is in metres and does not change the
+    ///     source Space. With an explicit metric, ``unit=None`` keeps that
+    ///     metric's natural units.
+    ///     Topological self-joins accept only ``None``.
     #[doc = unit_parameter_doc!()]
     ///
     /// Returns
@@ -622,9 +666,10 @@ impl PySpatialIndex {
     /// CRSMismatchError
     ///     If indexed items carry conflicting CRS/epoch frames.
     /// GeometryError
-    ///     If ``predicate`` is unknown or directional, ``distance`` is missing
-    ///     or invalid for ``predicate='dwithin'``, or ``unit='meters'`` is
-    ///     requested for a CRS-free geometry.
+    ///     If indexed items carry conflicting curve models, ``predicate`` is
+    ///     unknown or directional, ``distance`` is missing or invalid for
+    ///     ``predicate='dwithin'``, or ``unit='meters'`` is requested for a
+    ///     CRS-free geometry.
     /// CRSError
     ///     If geographic ``dwithin`` refinement cannot prove a result within
     ///     the point-edge evaluation budget.
@@ -636,12 +681,13 @@ impl PySpatialIndex {
     /// >>> left, right = idx.self_join()
     /// >>> (left.tolist(), right.tolist())
     /// ([], [])
-    #[pyo3(signature = (*, predicate = "intersects", distance = None, unit = None))]
+    #[pyo3(signature = (*, predicate = "intersects", distance = None, metric = None, unit = None))]
     pub(crate) fn self_join(
         &self,
         py: Python<'_>,
         predicate: &str,
         distance: Option<&Bound<'_, PyAny>>,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let predicate = IndexPredicate::parse(predicate)?;
@@ -653,7 +699,16 @@ impl PySpatialIndex {
             )));
         }
         let distance = query_distance(Some(predicate), distance)?;
-        let (left, right) = py.detach(|| self.self_join_pairs(predicate, distance, unit))?;
+        let selection = parse_metric(metric)?;
+        if !predicate.requires_distance()
+            && (selection != crate::crs::MetricSelection::Default || unit.is_some())
+        {
+            return Err(GeometryError::new_err(
+                "metric and unit are only valid with predicate='dwithin'",
+            ));
+        }
+        let (left, right) =
+            py.detach(|| self.self_join_pairs(predicate, distance, selection, unit))?;
         Ok((int64_array(py, left)?, int64_array(py, right)?))
     }
 
@@ -662,7 +717,7 @@ impl PySpatialIndex {
     /// evaluate it as ``predicate(query_geometry, indexed_geometry)``.
     ///
     /// A single geometry returns an `int64` ndarray; arrays and iterables
-    /// return `ListArray` — one candidate row per input row.
+    /// return `Groups` — one candidate row per input row.
     ///
     /// Parameters
     /// ----------
@@ -671,22 +726,32 @@ impl PySpatialIndex {
     ///     produce ``None`` groups; present rows with no candidates produce
     ///     empty groups.
     /// distance : float, optional
-    ///     Expand the query envelope by this much, in ``unit``. Finite
-    ///     non-negative expansions and positive infinity are accepted;
+    ///     Expand the query envelope by this much in the selected metric's
+    ///     units, converted by ``unit`` when supplied. Finite non-negative
+    ///     expansions and positive infinity are accepted;
     ///     infinity admits every live non-empty row for a query with bounds.
+    /// metric : {"cartesian"} or Sphere, optional
+    ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+    ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+    ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+    ///     explicit positive finite radius is in metres and does not change the
+    ///     source Space. With an explicit metric, ``unit=None`` keeps that
+    ///     metric's natural units.
+    ///     Without ``distance``, only ``None`` is accepted.
     #[doc = unit_parameter_doc!()]
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray or ListArray
+    /// int64 numpy.ndarray or Groups
     ///     Source-row handles in ascending order.
     ///
     /// Raises
     /// ------
     /// CRSMismatchError
-    ///     If the query does not share the index's CRS/epoch frame.
+    ///     If the query CRS is not operationally equivalent to the index CRS,
+    ///     or its coordinate epoch differs.
     /// GeometryError
-    ///     If a query parameter is invalid, or ``unit='meters'`` is requested
+    ///     If a query parameter is invalid or ``unit='meters'`` is requested
     ///     for a CRS-free geometry.
     ///
     /// Examples
@@ -695,28 +760,65 @@ impl PySpatialIndex {
     /// >>> idx = gm.SpatialIndex([gm.box(0, 0, 1, 1), gm.box(2, 2, 3, 3)])
     /// >>> idx.candidates(gm.box(0, 0, 1, 1)).tolist()
     /// [0]
-    #[pyo3(signature = (geom, *, distance = None, unit = None))]
+    #[pyo3(signature = (geom, *, distance = None, metric = None, unit = None))]
     pub(crate) fn candidates(
         &self,
         py: Python<'_>,
         geom: &Bound<'_, PyAny>,
         distance: Option<&Bound<'_, PyAny>>,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Py<PyAny>> {
         let distance = query_distance(None, distance)?;
+        let selection = parse_metric(metric)?;
+        if distance.is_none()
+            && (selection != crate::crs::MetricSelection::Default || unit.is_some())
+        {
+            return Err(GeometryError::new_err(
+                "metric and unit require an explicit candidate distance",
+            ));
+        }
         let geom = crate::normalize_geometry_batch(py, geom)?;
+        let index_crs_local = self
+            .metadata
+            .as_ref()
+            .is_none_or(|space| space.crs_str().is_none_or(crate::crs::is_wgs84_lonlat));
+        let same_planar_space = |query_frame: &Space| {
+            self.metadata
+                .as_ref()
+                .is_some_and(|space| space == query_frame && space.model() == GeometryModel::Planar)
+        };
         if let Some(geometry) = exact_geometry(&geom) {
-            let matches = py.detach(|| {
-                self.candidate_ids_sorted(geometry, distance, unit)
-                    .map(index_ids)
-            })?;
+            let local = distance.is_none()
+                && (same_planar_space(&geometry.frame)
+                    || (index_crs_local
+                        && geometry.crs_str().is_none_or(crate::crs::is_wgs84_lonlat)))
+                && self.rows.live_handles.len() <= 100_000;
+            let matches = if local {
+                self.candidate_ids_sorted(geometry, distance, selection, unit)
+                    .map(index_ids)?
+            } else {
+                py.detach(|| {
+                    self.candidate_ids_sorted(geometry, distance, selection, unit)
+                        .map(index_ids)
+                })?
+            };
             return int64_array(py, matches);
         }
         if let Some(array) = exact_geometry_array(&geom) {
-            let groups = if array.len() >= 64 {
-                py.detach(|| self.candidate_array(array, distance, unit))?
+            let local = distance.is_none()
+                && array.len() <= 16
+                && (same_planar_space(&array.frame)
+                    || (index_crs_local
+                        && array
+                            .frame
+                            .crs_str()
+                            .is_none_or(crate::crs::is_wgs84_lonlat)))
+                && self.rows.live_handles.len() <= 100_000;
+            let groups = if local {
+                self.candidate_array(array, distance, selection, unit)?
             } else {
-                self.candidate_array(array, distance, unit)?
+                py.detach(|| self.candidate_array(array, distance, selection, unit))?
             };
             return groups.into_py_any(py);
         }
@@ -732,13 +834,22 @@ impl PySpatialIndex {
     ///     produce ``None`` groups and retain their logical positions.
     /// k : int, default 1
     ///     How many nearest neighbors to return; ``0`` returns no neighbors.
+    ///     Requests larger than the live population return all eligible matches.
     /// max_distance : float, optional
-    ///     Ignore matches farther than this, in ``unit``. Must be finite and
-    ///     non-negative.
+    ///     Ignore matches farther than this in the selected metric's units,
+    ///     converted by ``unit`` when supplied. Must be finite and non-negative.
     /// return_distance : bool
     ///     Return distances alongside handles — ``(indices, distances)`` for
     ///     a scalar query, ``(matches, distances)`` for an array query. The
     ///     distance-returning form requires ``return_distance=True``.
+    /// metric : {"cartesian"} or Sphere, optional
+    ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+    ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+    ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+    ///     explicit positive finite radius is in metres and does not change the
+    ///     source Space. With an explicit metric, ``unit=None`` keeps that
+    ///     metric's natural units. The
+    ///     selection governs ordering, filtering, ties, and returned distances.
     #[doc = unit_parameter_doc!()]
     /// exclusive : bool, default False
     ///     Skip an indexed geometry equal to the query (self-matches in
@@ -749,9 +860,9 @@ impl PySpatialIndex {
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray, ListArray, or tuple
+    /// int64 numpy.ndarray, Groups, or tuple
     ///     The nearest handles — an `int64` ndarray for a scalar query,
-    ///     CSR `ListArray` for an array query. With ``return_distance=True``,
+    ///     CSR `Groups` for an array query. With ``return_distance=True``,
     ///     plain tuple field order is ``(indices, distances)`` for a scalar
     ///     query or ``(matches, distances)`` for an array query (distances
     ///     parallel to ``matches.values``).
@@ -759,10 +870,12 @@ impl PySpatialIndex {
     /// Raises
     /// ------
     /// CRSMismatchError
-    ///     If the query does not share the index's CRS/epoch frame.
+    ///     If the query CRS is not operationally equivalent to the index CRS,
+    ///     or its coordinate epoch differs.
     /// GeometryError
-    ///     If ``k`` or ``max_distance`` is invalid, or ``unit='meters'`` is
-    ///     requested for a CRS-free geometry.
+    ///     If a refined pair has incompatible curve models, ``k`` or
+    ///     ``max_distance`` is invalid, or ``unit='meters'`` is requested for
+    ///     a CRS-free geometry.
     ///
     /// Examples
     /// --------
@@ -771,30 +884,39 @@ impl PySpatialIndex {
     /// >>> idx.nearest(gm.Point(4, 4)).tolist()
     /// [1]
     #[pyo3(
-        signature = (geom, *, k = 1, max_distance = None, return_distance = false, unit = None, exclusive = false, ties = false),
-        text_signature = "($self, geom, *, k=1, max_distance=None, return_distance=False, unit=None, exclusive=False, ties=False)"
+        signature = (geom, *, k = NearestCount::One, max_distance = None, return_distance = false, metric = None, unit = None, exclusive = false, ties = false),
+        text_signature = "($self, geom, *, k=1, max_distance=None, return_distance=False, metric=None, unit=None, exclusive=False, ties=False)"
     )]
     pub(crate) fn nearest(
         &self,
         py: Python<'_>,
         geom: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = crate::strict_i64)] k: i64,
+        #[pyo3(from_py_with = parse_nearest_count)] k: NearestCount,
         max_distance: Option<f64>,
         return_distance: bool,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
         exclusive: bool,
         ties: bool,
     ) -> PyResult<Py<PyAny>> {
-        let k = validate_nearest_k(k)?;
+        let k = k.bounded(py, self.__len__())?;
         let max_distance = parse_max_distance(max_distance)?;
+        let selection = parse_metric(metric)?;
         let geom = crate::normalize_geometry_batch(py, geom)?;
         if let Some(geometry) = exact_geometry(&geom) {
             let geometry = geometry.clone();
             let (ids, distances) = py.detach(move || {
-                self.nearest_one(&geometry, k, unit, max_distance, NearestOptions {
-                    exclude_equal: exclusive,
-                    include_ties: ties,
-                })
+                self.nearest_one(
+                    &geometry,
+                    k,
+                    selection,
+                    unit,
+                    max_distance,
+                    NearestOptions {
+                        exclude_equal: exclusive,
+                        include_ties: ties,
+                    },
+                )
                 .map(|pairs| nearest_columns(pairs, return_distance))
             })?;
             return format_nearest(py, int64_array(py, ids)?, distances);
@@ -806,6 +928,7 @@ impl PySpatialIndex {
                     k,
                     max_distance,
                     return_distance,
+                    selection,
                     unit,
                     NearestOptions {
                         exclude_equal: exclusive,
@@ -822,9 +945,9 @@ impl PySpatialIndex {
     ///
     /// A single `Geometry` returns one ``int`` handle. A `GeometryArray` or
     /// generic iterable of geometries returns a read-only `int64` ndarray of
-    /// handles in input order. Batch inserts follow the same frame rules as
-    /// scalar insert: the first inserted row fixes an empty index's CRS/epoch
-    /// frame, and later inserts must match it. A GeometryArray containing a
+    /// handles in input order. Batch inserts follow the same Space rules as
+    /// scalar insert: the first inserted row fixes an empty index's Space,
+    /// and later inserts must match it. A GeometryArray containing a
     /// missing row is rejected. All input-validation failures leave the index
     /// unchanged; this is not a transaction guarantee for allocation or
     /// publication failures.
@@ -832,8 +955,9 @@ impl PySpatialIndex {
     /// Parameters
     /// ----------
     /// values : Geometry or GeometryArray or iterable of Geometry
-    ///     Values to append to the index; all must share the index's
-    ///     CRS/epoch frame. Empty geometries and missing GeometryArray rows
+    ///     Values to append to the index; all must share its exact complete
+    ///     Space, including the retained CRS label.
+    ///     Empty geometries and missing GeometryArray rows
     ///     cannot be inserted.
     ///
     /// Returns
@@ -845,11 +969,11 @@ impl PySpatialIndex {
     /// Raises
     /// ------
     /// CRSMismatchError
-    ///     If the geometry or geometries do not share the index's CRS/epoch
-    ///     frame.
+    ///     If the geometry or geometries have a different retained CRS label
+    ///     or coordinate epoch from the index.
     /// GeometryError
-    ///     If any inserted geometry is empty, or a GeometryArray contains a
-    ///     missing row.
+    ///     If an inserted geometry has a different model, is empty, or a
+    ///     GeometryArray contains a missing row.
     ///
     /// Examples
     /// --------
@@ -885,19 +1009,12 @@ impl PySpatialIndex {
     /// Parameters
     /// ----------
     /// handle : SupportsIndex
-    ///     The handle returned by ``insert`` (or a position from building).
+    ///     An integer handle. Unknown, removed or out-of-range handles are absent.
     ///
     /// Returns
     /// -------
     /// bool
     ///     Whether a live geometry was removed.
-    ///
-    /// Raises
-    /// ------
-    /// TypeError
-    ///     If ``handle`` is not an integer (or is ``bool``).
-    /// GeometryError
-    ///     If ``handle`` is negative or overflows the handle range.
     ///
     /// Examples
     /// --------
@@ -908,7 +1025,9 @@ impl PySpatialIndex {
     /// True
     pub(crate) fn remove(&mut self, handle: &Bound<'_, PyAny>) -> PyResult<bool> {
         let py = handle.py();
-        let handle = parse_handle_like(handle)?;
+        let Some(handle) = lookup_handle(handle)? else {
+            return Ok(false);
+        };
         if !self.is_live_handle(handle) {
             return Ok(false);
         }

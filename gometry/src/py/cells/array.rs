@@ -32,9 +32,7 @@ use crate::py::cells::{
 };
 use crate::py::list_array::ListArray;
 use crate::py::numpy::{
-    FrozenSliceOr, ImmutableSliceOwner, astype_readonly, bool_array, false_bool_array,
-    float64_array, frozen_i64_owner, frozen_slice_view_or, int64_array, object_array,
-    requested_dtype, uint64_array,
+    FrozenSliceOr, ImmutableSliceOwner, astype_readonly, bool_array, false_bool_array, float64_array, frozen_i64_owner, frozen_slice_view_or, int64_array, object_array, requested_dtype, uint64_array,
 };
 use crate::py::row::{RowContainer, RowGetItemContainer, array_getitem, slice_row_indices};
 use crate::py::sizeof::python_sizeof;

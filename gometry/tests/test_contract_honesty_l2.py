@@ -8,7 +8,7 @@ import pytest
 
 
 def test_cellarray_pickle_roundtrip_preserves_custom_target() -> None:
-    area = gm.box(0, 80, 10, 85, crs=4326)
+    area = gm.box(0, 80, 10, 85, space=gm.Space(crs=4326))
     custom = gm.s2_cover(area, min_level=2, max_level=12, target_cells=24)
     restored = pickle.loads(pickle.dumps(custom))
     assert restored == custom
@@ -20,24 +20,20 @@ def test_cellarray_pickle_roundtrip_preserves_custom_target() -> None:
 @pytest.mark.parametrize(
     'value',
     [
-        gm.Point(0, 0, crs=4326, epoch=2020.0),
-        gm.GeometryArray([gm.Point(0, 0, crs=4326, epoch=2020.0)]),
+        gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.0)),
+        gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.0))]),
     ],
 )
 @pytest.mark.parametrize('serializer', ['to_wkb', 'to_wkt', 'to_geojson'])
-def test_lossy_core_serializers_require_epoch_drop_acknowledgement(
+def test_coordinate_serializers_omit_epoch_without_permission_flag(
     value, serializer
 ) -> None:
     method = getattr(value, serializer)
-    with pytest.raises(gm.GeometryError, match='drop_epoch=True'):
-        method()
-    assert method(drop_epoch=True) is not None
+    assert method() is not None
 
 
-def test_arrow_preserves_epoch_while_lossy_serializers_require_acknowledgement() -> (
-    None
-):
-    values = gm.GeometryArray([gm.Point(0, 0, crs=4326, epoch=2020.0)])
+def test_arrow_preserves_epoch_while_coordinate_serializers_omit_it() -> None:
+    values = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.0))])
     restored = gm.from_arrow(values.to_arrow())
     assert restored.epoch == 2020.0
 

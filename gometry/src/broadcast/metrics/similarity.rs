@@ -4,13 +4,14 @@ use pyo3::types::{PyAny, PyAnyMethods as _};
 
 use crate::array::ArrayRow;
 use crate::broadcast::metrics;
-use crate::broadcast::metrics::pair::{ensure_hausdorff_geodesic_shape, metric_hausdorff};
+use crate::broadcast::metrics::pair::metric_hausdorff;
 use crate::broadcast::metrics::{
-    Arc, Bound, CollectRows as _, DistanceUnit, F64Param, Frame, GeometryInput, Py,
-    PyGeometryArray, PyResult, Python, Shape, crs, float64_array, resolve_metric, rows_err,
+    Arc, Bound, CollectRows as _, DistanceUnit, F64Param, GeometryInput, Py, PyGeometryArray,
+    PyResult, Python, Shape, Space, crs, float64_array, rows_err,
     same_storage_similarity_metric_zeros,
 };
 use crate::dispatch::{MetricOp, MetricRowContext};
+use crate::geometry::space::ReinterpretationAdmission;
 use crate::geometry::storage::{GeometryArrayStorage, LineRows, PackedStorage, ValidityMask};
 use crate::geometry::{FrechetDpScratch, PackedLineColumnView, PreparedPlan, storage};
 use crate::py::errors;
@@ -81,36 +82,22 @@ impl SimilarityOp {
         }
     }
 
-    /// Bounded certification is planar-only. The geodesic sibling retains its
-    /// numerical contract and therefore must not receive a bound.
-    pub(crate) fn validate_model(&self, model: &crs::MetricModel) -> crate::error::Result<()> {
-        match self {
-            Self::Hausdorff { max_error: Some(_) }
-                if matches!(model, crs::MetricModel::Geodesic { .. }) =>
-            {
-                Err(crate::geometry::GeometryErrorKind::message(
-                    "max_error is only supported for planar Hausdorff distance; \
-                     omit it for geodesic metrics",
-                ))
-            },
-            Self::Hausdorff { .. } | Self::Frechet { .. } => Ok(()),
-        }
-    }
-
     pub(crate) fn eval_shapes_at(
         &self,
         model: &crs::MetricModel,
+        domain: crate::geometry::TopologyDomain,
         left: &Shape,
         right: &Shape,
         row: usize,
         scratch: &mut FrechetDpScratch,
     ) -> crate::error::Result<f64> {
-        self.eval_rows_at(model, left.into(), right.into(), row, scratch)
+        self.eval_rows_at(model, domain, left.into(), right.into(), row, scratch)
     }
 
     pub(crate) fn eval_rows_at(
         &self,
         model: &crs::MetricModel,
+        domain: crate::geometry::TopologyDomain,
         left: storage::ShapeRow<'_>,
         right: storage::ShapeRow<'_>,
         row: usize,
@@ -130,13 +117,6 @@ impl SimilarityOp {
                     );
                 },
                 Self::Frechet { densify } if densify.at(row).is_none() => {
-                    let mut counts = crate::geometry::ShapeCountQuery::default();
-                    crate::geometry::ExpansionBudget::pairwise(
-                        "frechet_distance",
-                        "densify",
-                        left.coordinates(&mut counts)?,
-                        right.coordinates(&mut counts)?,
-                    )?;
                     if left.is_empty() || right.is_empty() {
                         return Ok(f64::INFINITY);
                     }
@@ -154,9 +134,12 @@ impl SimilarityOp {
         }
         left.try_with_shape(|left| {
             right.try_with_shape(|right| match self {
-                Self::Hausdorff { max_error } => metric_hausdorff(model, left, right, *max_error),
+                Self::Hausdorff { max_error } => {
+                    metric_hausdorff(model, domain, left, right, *max_error)
+                },
                 Self::Frechet { densify } => metrics::metric_frechet_densified_with_scratch(
                     model,
+                    domain,
                     left,
                     right,
                     densify.at(row),
@@ -166,21 +149,29 @@ impl SimilarityOp {
         })
     }
 
-    pub(crate) fn eval_scalar(
+    /// Evaluate a prepared scalar or logical array row with its own parameters.
+    pub(crate) fn eval_prepared(
         &self,
         left: &PreparedPlan,
         right: &PreparedPlan,
         context: &MetricRowContext<'_>,
     ) -> crate::error::Result<f64> {
         let model = context.metric.require_model(self.metric_op())?;
-        self.validate_model(model)?;
         let mut scratch = FrechetDpScratch::default();
-        self.eval_shapes_at(model, left.shape(), right.shape(), 0, &mut scratch)
+        self.eval_shapes_at(
+            model,
+            context.domain,
+            left.shape(),
+            right.shape(),
+            context.lane.row(),
+            &mut scratch,
+        )
     }
 
     pub(crate) fn try_same_storage_identity(
         &self,
         model: &crs::MetricModel,
+        domain: crate::geometry::TopologyDomain,
         storage: &GeometryArrayStorage,
         missing: Option<&ValidityMask>,
     ) -> crate::error::Result<Option<Vec<f64>>> {
@@ -200,20 +191,28 @@ impl SimilarityOp {
             return Ok(None);
         }
         let mut has_areal_support = false;
+        let mut has_nonempty = false;
         for (row_index, row) in storage.iter_rows().enumerate() {
             if missing.is_some_and(|mask| mask.is_missing(row_index)) {
                 continue;
             }
+            has_nonempty |= !row.is_empty();
             let areal = row.try_with_shape(|shape| -> crate::error::Result<bool> {
                 if let crs::MetricModel::Geodesic { frame, .. } = model {
-                    ensure_hausdorff_geodesic_shape(*frame, shape)?;
+                    crs::ensure_geographic_domain_in_frame(*frame, shape)?;
+                }
+                if let crate::geometry::TopologyDomain::Spherical(frame) = domain {
+                    ReinterpretationAdmission::Spherical(frame).row(shape.into())?;
                 }
                 Ok(shape.has_area_parts())
             })?;
             has_areal_support |= areal;
         }
-        if has_areal_support && matches!(model, crs::MetricModel::Planar { .. }) {
+        if has_areal_support {
             return Ok(None);
+        }
+        if has_nonempty && matches!(model, crs::MetricModel::Geodesic { .. }) {
+            crs::GeodesicMetric::from_model(model)?.ensure_measuring_surface()?;
         }
         Ok(Some(same_storage_similarity_metric_zeros(storage)))
     }
@@ -282,13 +281,13 @@ fn parse_max_error(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<f64>> {
     }
     let Some(value) = crate::f64_scalar_named("max_error", value)? else {
         return Err(errors::parameter_error(
-            "max_error must be a scalar positive finite float",
+            "max_error must be a scalar nonnegative finite float",
             "max_error",
         ));
     };
-    if !(value.is_finite() && value > 0.0) {
+    if !(value.is_finite() && value >= 0.0) {
         return Err(errors::float_parameter_error(
-            format!("max_error must be a positive finite scalar, got {value}"),
+            format!("max_error must be a nonnegative finite scalar, got {value}"),
             "max_error",
             value,
         ));
@@ -327,13 +326,21 @@ pub(crate) fn array_crs_frechet_metric_per_densify(
     py: Python<'_>,
     array: &PyGeometryArray,
     other: GeometryInput<'_>,
-    _frame: &Frame,
+    frame: &Space,
     operation: SimilarityOp,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
+    let domain = crate::geometry::topology_domain(frame)?;
     match other {
         GeometryInput::One(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation.metric_op())?;
+            let model = crate::broadcast::resolve_selected_metric_at(
+                frame,
+                selection,
+                unit,
+                operation.metric_op(),
+                None,
+            )?;
             let right = Arc::clone(&right.shape);
             float64_array(
                 py,
@@ -348,6 +355,7 @@ pub(crate) fn array_crs_frechet_metric_per_densify(
                                 let logical = left.logical();
                                 operation.eval_rows_at(
                                     &model,
+                                    domain,
                                     left.row(),
                                     right.shape().into(),
                                     logical,
@@ -361,7 +369,13 @@ pub(crate) fn array_crs_frechet_metric_per_densify(
             )
         },
         GeometryInput::Many(right) => {
-            let model = resolve_metric(array.crs_str(), unit, operation.metric_op())?;
+            let model = crate::broadcast::resolve_selected_metric_at(
+                frame,
+                selection,
+                unit,
+                operation.metric_op(),
+                None,
+            )?;
             let left = array.clone();
             let right = right.clone();
             float64_array(
@@ -376,6 +390,7 @@ pub(crate) fn array_crs_frechet_metric_per_densify(
                                 let logical = left.logical();
                                 operation.eval_rows_at(
                                     &model,
+                                    domain,
                                     left.row(),
                                     right.row(),
                                     logical,

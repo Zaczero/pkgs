@@ -130,16 +130,28 @@ def test_token_rejections_follow_the_canonical_template(
     ('trigger', 'param', 'value'),
     [
         pytest.param(
-            lambda: gm.h3_cover(gm.box(-1, -1, 1, 1, crs=4326), resolution=99),
+            lambda: gm.h3_cover(
+                gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)), resolution=99
+            ),
             'resolution',
             99,
             id='h3-resolution-range',
         ),
         pytest.param(
-            lambda: gm.Point(0, 0).buffer(1, quadrant_segments=0),
-            'quadrant_segments',
-            0,
-            id='buffer-quadrant-segments',
+            lambda: gm.Point(0, 0).buffer(1, tolerance=-1),
+            'tolerance',
+            -1,
+            id='buffer-negative-tolerance',
+        ),
+        pytest.param(
+            lambda: gm.h3_cover(
+                gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)),
+                resolution=7,
+                max_cells=1,
+            ),
+            'max_cells',
+            1,
+            id='h3-cover-budget',
         ),
     ],
 )
@@ -167,8 +179,8 @@ def test_metric_token_error_keeps_its_parameter() -> None:
     assert excinfo.value.value is None
 
 
-def test_voronoi_clip_typo_uses_canonical_suggestion() -> None:
-    with pytest.raises(ValueError, match="did you mean 'envelope'\\?"):
+def test_voronoi_clip_requires_a_polygonal_geometry() -> None:
+    with pytest.raises(TypeError):
         gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)]).voronoi(
-            output='polygons', clip='envlope'
+            output='polygons', clip='envelope'
         )

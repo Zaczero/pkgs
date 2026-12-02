@@ -200,14 +200,14 @@ impl PyGeometryArray {
 mod tests {
 
     use super::*;
-    use crate::crs::frame::Frame;
     use crate::geometry::Point;
+    use crate::geometry::space::Space;
 
     fn mixed_with_missing() -> PyGeometryArray {
         let shapes = (0..3)
             .map(|x| Shape::Point(Point::new_raw_xy(f64::from(x), 0.0)))
             .collect();
-        PyGeometryArray::mixed_shapes(shapes, Frame::None)
+        PyGeometryArray::mixed_shapes(shapes, Space::default())
             .unwrap()
             .with_missing_mask(ValidityMask::from_sparse(3, &[1]))
             .unwrap()

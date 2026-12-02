@@ -9,59 +9,47 @@ use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple};
 
+use super::source::source_row_offset;
 use super::{geometry, wire};
 use crate::array::{ArrayRow, StreamingShapes};
 use crate::error::ParseFormat;
+use crate::py::crs::drain_accuracy_warning;
 use crate::py::errors::{CRSError, GeometryError, geometry_type_err_with, parse_error};
 use crate::py::feature_views::FeaturePropertyRows;
+use crate::py::space::PySpace;
 use crate::py::support::{OwnedBytes, exact_backed_bytes, features_type};
-use crate::{Frame, PyGeometryArray, copy_one_byte_buffer};
+use crate::{PyGeometryArray, Space, copy_one_byte_buffer};
 
 #[pyclass(
     frozen,
     immutable_type,
-    name = "_MVTSpatialIndex",
+    name = "_MVTOriginalSource",
     module = "gometry._lib"
 )]
-struct MVTSpatialIndex {
-    index: super::index::SourceIndex,
-    periodic: bool,
+struct MVTOriginalSource {
+    source: super::source::SourceSnapshot,
 }
 
 #[pymethods]
-impl MVTSpatialIndex {
+impl MVTOriginalSource {
     #[new]
+    #[pyo3(signature = (geometries, target, row_offset=0))]
     fn new(
         py: Python<'_>,
         geometries: &Bound<'_, PyGeometryArray>,
-        periodic: bool,
+        target: &PySpace,
+        row_offset: usize,
     ) -> PyResult<Self> {
         let geometries = geometries.get();
-        py.detach(|| {
-            let mut bounds = Vec::new();
-            for row in geometries.row_operation().rows_with_missing(|| ()) {
-                let ArrayRow::Present(row) = row else {
-                    continue;
-                };
-                let logical = row.logical();
-                crate::check_detached_python_signals(logical)?;
-                if let Some(bounds_value) = row
-                    .row()
-                    .try_with_shape(|shape| Ok::<_, crate::error::Error>(shape.bounds()))?
-                {
-                    bounds.push((logical, [
-                        bounds_value.minx(),
-                        bounds_value.miny(),
-                        bounds_value.maxx(),
-                        bounds_value.maxy(),
-                    ]));
-                }
-            }
-            Ok(Self {
-                index: super::index::SourceIndex::new(bounds, periodic)?,
-                periodic,
-            })
-        })
+        let rows = geometries.row_owner();
+        let frame = &geometries.frame;
+        let target = target.value.clone();
+        let source =
+            py.detach(move || super::source::SourceSnapshot::new(rows, frame, target, row_offset))?;
+        if let Some(execution) = source.execution() {
+            drain_accuracy_warning(py, &execution)?;
+        }
+        Ok(Self { source })
     }
 
     #[expect(
@@ -74,21 +62,82 @@ impl MVTSpatialIndex {
         regions: Vec<[f64; 4]>,
         periodic: bool,
     ) -> PyResult<Vec<usize>> {
-        if periodic && !self.periodic {
-            return Err(GeometryError::new_err("source index has no periodic frame"));
-        }
-        if regions.iter().any(|[minx, miny, maxx, maxy]| {
-            !minx.is_finite()
-                || !miny.is_finite()
-                || !maxx.is_finite()
-                || !maxy.is_finite()
-                || minx > maxx
-                || miny > maxy
-        }) {
-            return Err(GeometryError::new_err("invalid source query bounds"));
-        }
-        Ok(py.detach(|| self.index.candidates(&regions, periodic)))
+        validate_source_query(self.source.target(), &regions, periodic)?;
+        py.detach(|| self.source.candidates(&regions, periodic))
     }
+}
+
+#[pyclass(
+    frozen,
+    immutable_type,
+    name = "_MVTCoverageSource",
+    module = "gometry._lib"
+)]
+struct MVTCoverageSource {
+    source: super::source::CoverageSnapshot,
+}
+
+#[pymethods]
+impl MVTCoverageSource {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        geometries: Vec<Py<PyGeometryArray>>,
+        target: &PySpace,
+    ) -> PyResult<Self> {
+        let batches = geometries
+            .into_iter()
+            .map(|geometries| {
+                let geometries = geometries.get();
+                (geometries.row_owner().clone(), geometries.frame.clone())
+            })
+            .collect();
+        let target = target.value.clone();
+        let run = py.detach(move || super::source::CoverageSnapshot::new(batches, target));
+        let source = run.result?;
+        for execution in &run.executions {
+            drain_accuracy_warning(py, execution)?;
+        }
+        Ok(Self { source })
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts the Python region sequence into an owned Vec"
+    )]
+    fn candidates(
+        &self,
+        py: Python<'_>,
+        regions: Vec<[f64; 4]>,
+        periodic: bool,
+    ) -> PyResult<Vec<usize>> {
+        validate_source_query(self.source.target(), &regions, periodic)?;
+        Ok(py.detach(|| self.source.candidates(&regions, periodic)))
+    }
+}
+
+/// Admit the query interpretation shared by independent and joint source indexes.
+fn validate_source_query(target: &Space, regions: &[[f64; 4]], periodic: bool) -> PyResult<()> {
+    if periodic && (target.crs_str() != Some("EPSG:3857") || target.epoch().is_some()) {
+        return Err(PyValueError::new_err("source index has no periodic frame"));
+    }
+    if regions.iter().any(|[minx, miny, maxx, maxy]| {
+        !minx.is_finite()
+            || !miny.is_finite()
+            || !maxx.is_finite()
+            || !maxy.is_finite()
+            || minx > maxx
+            || miny > maxy
+    }) {
+        return Err(PyValueError::new_err("invalid source query bounds"));
+    }
+    Ok(())
+}
+
+/// Independent rows and original-global coverage retain different source owners.
+enum TileSources {
+    Independent(Vec<Py<MVTOriginalSource>>),
+    Coverage(Py<MVTCoverageSource>),
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -195,18 +244,21 @@ fn feature_id(value: &Bound<'_, PyAny>, row: usize) -> PyResult<Option<u64>> {
 }
 
 #[pyfunction(name = "_mvt_validate_inputs")]
+#[pyo3(signature = (geometries, properties, ids, rows, row_offset=0))]
 fn validate_inputs(
     py: Python<'_>,
     geometries: &Bound<'_, PyGeometryArray>,
     properties: &Bound<'_, FeaturePropertyRows>,
     ids: &Bound<'_, PyAny>,
     rows: usize,
+    row_offset: usize,
 ) -> PyResult<()> {
+    source_row_offset(row_offset, rows)?;
     let geometries = geometries.get();
     py.detach(|| {
         for row in geometries.row_operation().rows_with_missing(|| ()) {
             if let ArrayRow::Present(row) = row {
-                let logical = row.logical();
+                let logical = row_offset.wrapping_add(row.logical());
                 crate::check_detached_python_signals(logical)?;
                 if row.row().try_with_shape(|shape| {
                     Ok::<_, crate::error::Error>(matches!(
@@ -227,12 +279,13 @@ fn validate_inputs(
     let properties = properties.borrow();
     for row in 0..rows {
         crate::check_python_signals(py, row)?;
-        feature_id(&ids.get_item(row)?, row)?;
+        let logical = row_offset.wrapping_add(row);
+        feature_id(&ids.get_item(row)?, logical)?;
         properties.visit_values(py, row, |key, value| {
             let key = key.cast::<PyString>()?.to_str().map_err(|_| {
-                PyValueError::new_err(format!("row {row}: property key must be valid UTF-8"))
+                PyValueError::new_err(format!("row {logical}: property key must be valid UTF-8"))
             })?;
-            Scalar::from_python(value, || format!("row {row}, field {key:?}"))?;
+            Scalar::from_python(value, || format!("row {logical}, field {key:?}"))?;
             Ok(())
         })?;
     }
@@ -240,14 +293,14 @@ fn validate_inputs(
 }
 
 #[pyfunction(name = "_mvt_prepare_grid")]
+#[pyo3(signature = (sources, bounds, tile, extent, buffer, clip, raise_on_collapse, tolerance, douglas_peucker, row_offset=0))]
 #[expect(
     clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
     reason = "this private Python bridge transfers the preparation policy's independently typed fields"
 )]
 fn prepare_grid(
     py: Python<'_>,
-    geometries: &Bound<'_, PyGeometryArray>,
+    sources: &Bound<'_, PyAny>,
     bounds: Option<(f64, f64, f64, f64)>,
     tile: Option<(u32, u32, u32)>,
     extent: u32,
@@ -256,13 +309,18 @@ fn prepare_grid(
     raise_on_collapse: bool,
     tolerance: f64,
     douglas_peucker: bool,
-    coverage: bool,
+    row_offset: usize,
 ) -> PyResult<(Py<PyGeometryArray>, Vec<usize>)> {
+    let sources = if sources.is_instance_of::<MVTCoverageSource>() {
+        TileSources::Coverage(sources.extract()?)
+    } else {
+        TileSources::Independent(sources.extract()?)
+    };
+    let coverage = matches!(&sources, TileSources::Coverage(_));
     let grid = grid(bounds, tile, extent)?;
     let buffer = crate::geometry::buffer_from_bytes(buffer.as_bytes())?;
-    let geometries = geometries.get();
     let (prepared, selected) = py.detach(|| {
-        let mut output = StreamingShapes::with_capacity(0, geometries.len());
+        let mut output = StreamingShapes::with_capacity(0, 0);
         let mut selected = Vec::new();
         let mut publish = |logical: usize, shape, collapsed| -> PyResult<()> {
             if collapsed && raise_on_collapse {
@@ -293,71 +351,93 @@ fn prepare_grid(
                         GeometryError::new_err(format!("feature {logical}: {error}"))
                     })?;
                     output.try_push(shape)?;
-                    selected.push(logical);
+                    selected.push(logical.wrapping_sub(row_offset));
                 }
             }
             Ok(())
         };
-        if coverage {
-            let mut shapes = Vec::new();
-            let mut logical_rows = Vec::new();
-            for row in geometries.row_operation().rows_with_missing(|| ()) {
-                if let ArrayRow::Present(row) = row {
-                    crate::check_detached_python_signals(row.logical())?;
-                    shapes.push(
-                        row.row()
-                            .try_with_shape(|shape| Ok::<_, crate::error::Error>(shape.clone()))?,
-                    );
-                    logical_rows.push(row.logical());
-                }
-            }
-            let mut prepared = grid.prepare_coverage(&shapes, &buffer, clip, raise_on_collapse)?;
-            if tolerance != 0.0 {
-                let surviving: Vec<_> = prepared
-                    .iter()
-                    .filter_map(|(shape, _)| shape.clone())
-                    .collect();
-                if !surviving.is_empty() {
-                    let simplified = grid.simplify_coverage(
-                        &surviving,
-                        &buffer,
-                        clip,
-                        tolerance,
-                        if douglas_peucker {
-                            crate::geometry::SimplifyMethod::Dp
-                        } else {
-                            crate::geometry::SimplifyMethod::Vw
-                        },
-                    )?;
-                    let mut simplified = simplified.into_iter();
-                    for (shape, _) in &mut prepared {
-                        if shape.is_some() {
-                            *shape = Some(
-                                simplified
-                                    .next()
-                                    .expect("each surviving coverage row is simplified"),
-                            );
+        match &sources {
+            TileSources::Coverage(source) => {
+                let source = &source.get().source;
+                source_row_offset(row_offset, source.len())?;
+                let requested = if clip {
+                    crate::geometry::RequestedImage::Bounded(
+                        super::source::projection_regions(&grid, &buffer, tile.is_some())?
+                            .into_boxed_slice(),
+                    )
+                } else {
+                    crate::geometry::RequestedImage::Whole
+                };
+                let run = source.prepare(&grid, &requested, &buffer, clip, raise_on_collapse);
+                // Coordinate and held-guard failures return directly. Completed
+                // execution warnings precede simplification or output failures,
+                // as on the independent source path.
+                let mut prepared = run.result?;
+                Python::attach(|py| {
+                    for execution in &run.executions {
+                        drain_accuracy_warning(py, execution)?;
+                    }
+                    Ok::<_, PyErr>(())
+                })?;
+                if tolerance != 0.0 {
+                    let surviving: Vec<_> = prepared
+                        .iter()
+                        .filter_map(|(shape, _)| shape.clone())
+                        .collect();
+                    if !surviving.is_empty() {
+                        let simplified = grid.simplify_coverage(
+                            &surviving,
+                            &buffer,
+                            clip,
+                            tolerance,
+                            if douglas_peucker {
+                                crate::geometry::SimplifyMethod::Dp
+                            } else {
+                                crate::geometry::SimplifyMethod::Vw
+                            },
+                        )?;
+                        let mut simplified = simplified.into_iter();
+                        for (shape, _) in &mut prepared {
+                            if shape.is_some() {
+                                *shape = Some(
+                                    simplified
+                                        .next()
+                                        .expect("each surviving coverage row is simplified"),
+                                );
+                            }
                         }
                     }
                 }
-            }
-            for (logical, (shape, collapsed)) in logical_rows.into_iter().zip(prepared) {
-                publish(logical, shape, collapsed)?;
-            }
-        } else {
-            for row in geometries.row_operation().rows_with_missing(|| ()) {
-                let ArrayRow::Present(row) = row else {
-                    continue;
-                };
-                let logical = row.logical();
-                crate::check_detached_python_signals(logical)?;
-                let (shape, collapsed) = row.row().try_with_shape(|shape| {
-                    grid.prepare_shape(shape, &buffer, clip, raise_on_collapse)
-                })?;
-                publish(logical, shape, collapsed)?;
-            }
+                for (logical, (shape, collapsed)) in prepared.into_iter().enumerate() {
+                    publish(row_offset.wrapping_add(logical), shape, collapsed)?;
+                }
+            },
+            TileSources::Independent(sources) => {
+                let mut offset = row_offset;
+                for source in sources {
+                    let source = &source.get().source;
+                    let end = source_row_offset(offset, source.len())?;
+                    source.visit_projected(
+                        offset..end,
+                        &grid,
+                        &buffer,
+                        tile.is_some(),
+                        clip,
+                        |logical, image| {
+                            let (shape, collapsed) = image
+                                .prepare(&buffer, clip, raise_on_collapse)
+                                .map_err(|error| crate::error::BatchError::Row {
+                                    row: logical,
+                                    error,
+                                })?;
+                            publish(logical, shape, collapsed)
+                        },
+                    )?;
+                    offset = end;
+                }
+            },
         }
-        Ok::<_, PyErr>((output.finish(Frame::default())?, selected))
+        Ok::<_, PyErr>((output.finish(Space::default())?, selected))
     })?;
     Ok((Py::new(py, prepared)?, selected))
 }
@@ -399,7 +479,7 @@ fn locate_grid(
                 },
             }
         }
-        output.finish(Frame::default()).map_err(PyErr::from)
+        output.finish(Space::default()).map_err(PyErr::from)
     })?;
     Py::new(py, output)
 }
@@ -621,7 +701,7 @@ fn decode_local(
                 })?;
                 shapes.try_push(shape)?;
             }
-            shapes.finish(Frame::default()).map_err(PyErr::from)
+            shapes.finish(Space::default()).map_err(PyErr::from)
         })?;
         let mut ids = Vec::with_capacity(layer.features.len());
         let mut offsets = Vec::with_capacity(layer.features.len().saturating_add(1));
@@ -688,7 +768,8 @@ fn decode_local(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<MVTSpatialIndex>()?;
+    module.add_class::<MVTOriginalSource>()?;
+    module.add_class::<MVTCoverageSource>()?;
     pyo3_extra::add_functions!(
         module;
         encode_layer_py,

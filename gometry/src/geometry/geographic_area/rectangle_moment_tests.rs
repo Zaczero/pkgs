@@ -48,7 +48,7 @@ fn authenticated_rectangle_moments_match_exact_source_fans() {
                 .collect();
             let mut variation = 0.0;
             let mut maximum_latitude = 0.0;
-            assert!(rectangle_moments(
+            assert!(rectangle_moments::<true>(
                 &ring,
                 frame,
                 0.0,
@@ -123,7 +123,7 @@ fn authenticated_rectangle_declines_a_half_period_edge() {
     let longitude_scale = Bounded::exact(1.0 / 64.0);
     let latitude_scale = Bounded::exact(LATITUDE_SCALE);
 
-    assert!(!rectangle_moments(
+    assert!(!rectangle_moments::<true>(
         &ring,
         frame,
         0.0,

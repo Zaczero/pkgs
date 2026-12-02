@@ -4,8 +4,8 @@
 use std::cell::Cell;
 
 use crate::geometry::{
-    CoordSeqBuilder, HasM, HasZ, MOrdinate, MultiLineString, MultiMember, MultiPoint, MultiPolygon,
-    ZOrdinate,
+    CoordSeqBuilder, ExtendedShape, HasM, HasZ, MOrdinate, MultiLineString, MultiMember,
+    MultiPoint, MultiPolygon, ZOrdinate,
 };
 use crate::io::{
     CoordSeq, CoordinateAxes, GeometryKind, IoError, LineSeq, MAX_NESTING, ParseFormat, Point,
@@ -172,6 +172,25 @@ impl<'a> WktParser<'a> {
                 let polygon = self.parse_polygon_rings(&mut polygon_axes)?;
                 Ok(Shape::Polygon(polygon))
             },
+            GeometryKind::CircularString => {
+                let axes = match axes {
+                    Some(axes) => axes,
+                    None => self.infer_axes(true, true)?,
+                };
+                let coordinates = self.parse_coordinate_sequence(axes, true)?;
+                ExtendedShape::circular_string(coordinates)
+            },
+            GeometryKind::Triangle => {
+                let mut triangle_axes = axes;
+                let polygon = self.parse_polygon_rings(&mut triangle_axes)?;
+                self.triangle_from_polygon(&polygon)
+            },
+            kind @ (GeometryKind::CompoundCurve
+            | GeometryKind::CurvePolygon
+            | GeometryKind::MultiCurve
+            | GeometryKind::MultiSurface
+            | GeometryKind::PolyhedralSurface
+            | GeometryKind::Tin) => self.parse_extended_members_body(kind, depth, axes),
         }
     }
 }

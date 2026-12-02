@@ -1,3 +1,9 @@
+//! Owning scalar and array pickle payloads, including complete Space.
+//!
+//! Native snapshots preserve stored values independently of coordinate
+//! interchange. Packed payloads preserve selected rows and polygon interpretation
+//! through typed little-endian columns; Python buffer ownership ends after restore.
+
 use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt as _;
@@ -5,13 +11,18 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
 use crate::geometry::storage::admission::CheckedRingWindow;
+use crate::geometry::storage::areal::PolygonRegions;
 use crate::geometry::storage::{
     ArrayRows, GeometryArrayStorage, LogicalRow, PackedStorage, RowSelectionRef, ValidityMask,
 };
 use crate::geometry::{CsrOffsetColumn, SharedSlice};
-use crate::{CoordSeq, Crs, Frame, PyGeometry, PyGeometryArray, ShapeData, Typed};
+use crate::py::space::PySpace;
+use crate::{CoordSeq, PyGeometry, PyGeometryArray, ShapeData, Space, Typed};
+
+mod snapshot;
 
 type EncodedPointColumns<T = Vec<u8>> = (T, T, Option<T>, Option<T>);
+type EncodedRegions<T = Vec<u8>> = Option<(T, T)>;
 
 #[pyfunction(name = "_unpickle_coordinates_v1")]
 pub(crate) fn unpickle_coordinates_v1(
@@ -45,12 +56,9 @@ fn pickle_bytes_like<'py>(
 
 // --- Pickle support ----------------------------------------------------------
 //
-// `__reduce__` payloads round-trip geometry rows through plain WKB (Z/M
-// preserved; the frame travels separately as the stored CRS definition plus
-// epoch) and packed point/line/polygon arrays through their raw f64 columns
-// (plus CSR offsets for lineal storage). Data types
-// pickle; derived engines (spatial indexes, prepared geometries, coverages)
-// are rebuilt instead, like their ecosystem counterparts.
+// Owning snapshots retain stored value structure and complete Space. Packed
+// arrays retain typed columns, CSR offsets and selected polygon state. Derived
+// operation products are rebuilt rather than serialized.
 
 fn extend_f64_le_bytes(out: &mut Vec<u8>, values: &[f64]) {
     if cfg!(target_endian = "little") {
@@ -136,32 +144,23 @@ fn rebased_i32_offsets_le_bytes(
     Ok(out)
 }
 
-/// The frame a reducer wrote. Unpickling already runs arbitrary code, so a
-/// forged frame is not a boundary this reader defends.
-fn pickled_frame(crs: Option<String>, epoch: Option<f64>) -> crate::error::Result<Frame> {
-    Frame::new(crs.map(Crs::from), epoch)
-}
-
 #[expect(
     clippy::used_underscore_items,
     reason = "the leading underscore is the Python convention for a module-private helper, and pickle stores these names in its stream, so the name is a wire contract rather than a Rust style choice"
 )]
-/// Rebuild a pickled `Geometry` from WKB (internal; see
+/// Rebuild a pickled `Geometry` from its owning snapshot (internal; see
 /// ``Geometry.__reduce__``).
 #[pyfunction]
-pub(crate) fn _unpickle_geometry_v1(
+pub(crate) fn _unpickle_geometry_v2(
     py: Python<'_>,
-    wkb: &[u8],
-    crs: Option<String>,
-    epoch: Option<f64>,
+    state: &Bound<'_, PyAny>,
+    space: &PySpace,
 ) -> PyResult<Typed> {
-    // PyO3 extracts &[u8] only from immutable PyBytes; the call retains its owner.
+    let snapshot = snapshot::Snapshot::<pyo3::pybacked::PyBackedBytes>::extract(state)?;
+    let space = space.value.clone();
     let geometry = py
         .detach(move || {
-            Ok::<_, crate::error::Error>(PyGeometry::with_frame(
-                crate::io::parse_wkb(wkb)?.shape,
-                pickled_frame(crs, epoch)?,
-            ))
+            Ok::<_, crate::error::Error>(PyGeometry::with_frame(snapshot.restore()?, space))
         })
         .map_err(PyErr::from)?;
     Ok(Typed(geometry))
@@ -171,27 +170,23 @@ pub(crate) fn _unpickle_geometry_v1(
     clippy::used_underscore_items,
     reason = "the leading underscore is the Python convention for a module-private helper, and pickle stores these names in its stream, so the name is a wire contract rather than a Rust style choice"
 )]
-/// Rebuild a pickled mixed-storage `GeometryArray` from WKB rows (internal;
+/// Rebuild a pickled mixed-storage `GeometryArray` from owning rows (internal;
 /// see ``GeometryArray.__reduce__``).
-///
-/// Always builds Mixed storage: WKB intentionally preserves malformed rings
-/// for `validate()`, and must never enter trusted packed columns.
 #[pyfunction]
-pub(crate) fn _unpickle_geometry_array_v1(
+pub(crate) fn _unpickle_geometry_array_v2(
     py: Python<'_>,
     rows: &Bound<'_, PyAny>,
-    crs: Option<String>,
-    epoch: Option<f64>,
-    missing: Option<&Bound<'_, PyAny>>,
+    space: &PySpace,
 ) -> PyResult<PyGeometryArray> {
-    let rows = crate::collect_bytes_rows(rows)?;
-    let missing_bytes = missing
-        .map(|value| pickle_bytes_like(py, value))
-        .transpose()?;
-    let missing = missing_bytes
-        .as_ref()
-        .map(pyo3::types::PyBytesMethods::as_bytes);
-    py.detach(move || unpickle_geometry_array_detached(&rows, crs, epoch, missing))
+    let rows = crate::collect_py_iter(rows, |row| {
+        if row.is_none() {
+            Ok(None)
+        } else {
+            snapshot::Snapshot::<pyo3::pybacked::PyBackedBytes>::extract(&row).map(Some)
+        }
+    })?;
+    let space = space.value.clone();
+    py.detach(move || unpickle_geometry_array_detached(rows, space))
         .map_err(PyErr::from)
 }
 
@@ -205,17 +200,20 @@ pub(crate) fn _unpickle_geometry_array_v1(
 /// ``GeometryArray.__reduce__``).
 ///
 /// The payload carries only present rows; an optional missing mask restores
-/// their logical positions.
+/// their logical positions. Surface selection supplies Full-row and ring-side
+/// columns aligned with those present rows. Space has already been restored;
+/// coordinate-reference and epoch admission are not repeated.
 #[pyfunction]
-pub(crate) fn _unpickle_packed_array_v1(
+#[pyo3(signature = (xs, ys, zs, ms, offsets, regions, space, missing))]
+pub(crate) fn _unpickle_packed_array_v2(
     py: Python<'_>,
     xs: &Bound<'_, PyAny>,
     ys: &Bound<'_, PyAny>,
     zs: Option<&Bound<'_, PyAny>>,
     ms: Option<&Bound<'_, PyAny>>,
     offsets: &Bound<'_, PyTuple>,
-    crs: Option<String>,
-    epoch: Option<f64>,
+    regions: Option<&Bound<'_, PyTuple>>,
+    space: &PySpace,
     missing: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyGeometryArray> {
     let xs = pickle_bytes_like(py, xs)?;
@@ -225,6 +223,23 @@ pub(crate) fn _unpickle_packed_array_v1(
     let missing = missing
         .map(|value| pickle_bytes_like(py, value))
         .transpose()?;
+    let region_owners = regions
+        .map(|regions| -> PyResult<_> {
+            if regions.len() != 2 {
+                return Err(
+                    pickle_error("packed surface snapshot requires full and side columns").into(),
+                );
+            }
+            Ok((
+                pickle_bytes_like(py, &regions.get_item(0)?)?,
+                pickle_bytes_like(py, &regions.get_item(1)?)?,
+            ))
+        })
+        .transpose()?;
+    let regions = region_owners
+        .as_ref()
+        .map(|(full, sides)| (full.as_bytes(), sides.as_bytes()));
+    let space = space.value.clone();
     let level = |index: usize| -> PyResult<Bound<'_, PyBytes>> {
         pickle_bytes_like(py, &offsets.get_item(index)?)
     };
@@ -252,7 +267,7 @@ pub(crate) fn _unpickle_packed_array_v1(
         ms.as_ref().map(pyo3::types::PyBytesMethods::as_bytes),
     );
     let missing = missing.as_ref().map(pyo3::types::PyBytesMethods::as_bytes);
-    py.detach(move || unpickle_packed_array_detached(columns, levels, crs, epoch, missing))
+    py.detach(move || unpickle_packed_array_detached(columns, levels, regions, space, missing))
         .map_err(PyErr::from)
 }
 
@@ -320,7 +335,9 @@ fn pickled_csr_offsets<Level>(
             | crate::error::ErrorKind::Crs(_)
             | crate::error::ErrorKind::Io(_)
             | crate::error::ErrorKind::Frame(_)
-            | crate::error::ErrorKind::Resource(_) => error,
+            | crate::error::ErrorKind::Resource(_)
+            | crate::error::ErrorKind::IntegrationIncomplete { .. }
+            | crate::error::ErrorKind::SelectionPolicyChanged => error,
         }
     })
 }
@@ -356,41 +373,37 @@ fn pickled_coordseq(
     let ys = column(ys)?;
     let zs = zs.map(column).transpose()?;
     let ms = ms.map(column).transpose()?;
-    // `from_owned_columns` leaves equal column lengths to its caller.
+    // Preserve the packed writer's raw ordinates while rejecting malformed
+    // column lengths before constructing the coordinate sequence.
     if xs.len() != ys.len()
         || zs.as_ref().is_some_and(|column| column.len() != xs.len())
         || ms.as_ref().is_some_and(|column| column.len() != xs.len())
     {
         return Err(pickle_error("packed-array pickle columns differ in length"));
     }
-    CoordSeq::from_owned_columns(xs, ys, zs, ms)
+    CoordSeq::try_from_vecs(xs, ys, zs, ms)
 }
 
-fn unpickle_geometry_array_detached(
-    rows: &[crate::OwnedBytes],
-    crs: Option<String>,
-    epoch: Option<f64>,
-    missing: Option<&[u8]>,
+fn unpickle_geometry_array_detached<B: AsRef<[u8]>>(
+    rows: Vec<Option<snapshot::Snapshot<B>>>,
+    space: Space,
 ) -> crate::error::Result<PyGeometryArray> {
-    let mask = match missing {
-        Some(bytes) if bytes.len() != rows.len() => {
-            return Err(pickle_error(
-                "mixed-array pickle missing mask length differs from its rows",
-            ));
-        },
-        Some(bytes) => pickled_missing_mask(bytes),
-        None => None,
-    };
-    let mut shapes = Vec::with_capacity(rows.len());
-    for (row, wkb) in rows.iter().enumerate() {
-        let shape = if mask.as_ref().is_some_and(|mask| mask.is_missing(row)) {
-            ArrayRows::missing_placeholder()
-        } else {
-            crate::io::parse_wkb(wkb.as_slice())?.shape
-        };
-        shapes.push(shape);
+    let missing = ValidityMask::from_missing_iter(rows.len(), rows.iter().map(Option::is_none));
+    let mut shapes = Vec::with_capacity(
+        missing
+            .as_ref()
+            .map_or(rows.len(), ValidityMask::present_count),
+    );
+    for row in rows.into_iter().flatten() {
+        shapes.push(row.restore()?);
     }
-    PyGeometryArray::mixed_shapes(shapes, pickled_frame(crs, epoch)?)?.with_missing_mask(mask)
+    PyGeometryArray::from_result_storage(
+        Arc::new(GeometryArrayStorage::Mixed(shapes)),
+        space,
+        missing,
+        crate::array::StorageLayout::PresentOnly,
+        crate::array::ComputedCaches::fresh(),
+    )
 }
 
 /// Packed rows are read through constructors that assert their shape, so
@@ -398,14 +411,13 @@ fn unpickle_geometry_array_detached(
 fn unpickle_packed_array_detached(
     (xs, ys, zs, ms): EncodedPointColumns<&[u8]>,
     levels: OffsetLevels<&[u8]>,
-    crs: Option<String>,
-    epoch: Option<f64>,
+    regions: EncodedRegions<&[u8]>,
+    space: Space,
     missing: Option<&[u8]>,
 ) -> crate::error::Result<PyGeometryArray> {
     let seq = pickled_coordseq(xs, ys, zs, ms)?;
-    let frame = pickled_frame(crs, epoch)?;
     let present = match levels {
-        OffsetLevels::Points => PyGeometryArray::packed_points(seq, frame)?,
+        OffsetLevels::Points => PyGeometryArray::packed_points(seq, space)?,
         OffsetLevels::Lines(offsets) => {
             let offsets = pickled_csr_offsets(offsets, seq.len())?;
             if offsets
@@ -414,7 +426,7 @@ fn unpickle_packed_array_detached(
             {
                 return Err(pickle_error("line-array pickle row has a single vertex"));
             }
-            PyGeometryArray::packed_lines(seq, offsets, frame)?
+            PyGeometryArray::packed_lines(seq, offsets, space)?
         },
         OffsetLevels::Polygons { rings, polygons } => {
             let rings = pickled_csr_offsets(rings, seq.len())?;
@@ -423,10 +435,21 @@ fn unpickle_packed_array_detached(
                     .map_err(|error| pickle_error(format!("polygon-array pickle {error}")))?;
             }
             let polygons = pickled_csr_offsets(polygons, rings.len().wrapping_sub(1))?;
-            // Equal outer offsets encode a present typed polygon with zero rings.
-            // CSR admission rejects descending offsets; the ring loop above still
-            // rejects malformed nonempty rings.
-            PyGeometryArray::packed_polygons(seq, rings, polygons, frame)?
+            let regions = match regions {
+                None => PolygonRegions::Planar,
+                Some((full, sides)) => PolygonRegions::try_surface(
+                    full.iter().map(|&value| value != 0).collect(),
+                    sides
+                        .iter()
+                        .copied()
+                        .map(snapshot::tag_side)
+                        .collect::<crate::error::Result<_>>()?,
+                    seq.axes(),
+                    &rings,
+                    &polygons,
+                )?,
+            };
+            PyGeometryArray::packed_polygons(seq, rings, polygons, regions, space)?
         },
     };
     let Some(bytes) = missing else {
@@ -439,38 +462,34 @@ fn unpickle_packed_array_detached(
 }
 
 struct GeometryPicklePayload {
-    wkb: Vec<u8>,
-    crs: Option<String>,
-    epoch: Option<f64>,
+    snapshot: snapshot::Snapshot,
+    space: Space,
 }
 
 fn geometry_pickle_payload_detached(
     shape: &ShapeData,
-    crs: Option<String>,
-    epoch: Option<f64>,
+    space: Space,
 ) -> crate::error::Result<GeometryPicklePayload> {
     Ok(GeometryPicklePayload {
-        wkb: crate::io::to_wkb(shape.shape(), None, false)?,
-        crs,
-        epoch,
+        snapshot: snapshot::Snapshot::capture(shape.shape())?,
+        space,
     })
 }
 
-/// A `GeometryArray.__reduce__` row payload: WKB rows for mixed storage, or
-/// typed columns and offsets for packed storage.
+/// Owning mixed snapshots or typed packed columns with their missing positions.
 enum PickleRows {
-    Mixed(Vec<Vec<u8>>),
+    Mixed(Vec<Option<snapshot::Snapshot>>),
     Packed {
         columns: EncodedPointColumns,
         levels: OffsetLevels,
+        regions: EncodedRegions,
+        missing: Option<Vec<u8>>,
     },
 }
 
 struct ArrayPicklePayload {
     rows: PickleRows,
-    crs: Option<String>,
-    epoch: Option<f64>,
-    missing: Option<Vec<u8>>,
+    space: Space,
 }
 
 /// Detached payload planning for `Geometry.__reduce__`.
@@ -479,20 +498,20 @@ pub(crate) fn reduce_geometry(
     geometry: &PyGeometry,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let shape = Arc::clone(&geometry.shape);
-    let crs = geometry.crs_str().map(str::to_owned);
-    let epoch = geometry.epoch();
+    let space = geometry.frame.clone();
     let payload = py
-        .detach(move || geometry_pickle_payload_detached(&shape, crs, epoch))
+        .detach(move || geometry_pickle_payload_detached(&shape, space))
         .map_err(PyErr::from)?;
     let callable = crate::gometry_lib_module(py)?
-        .getattr(pyo3::intern!(py, "_unpickle_geometry_v1"))?
+        .getattr(pyo3::intern!(py, "_unpickle_geometry_v2"))?
         .unbind();
-    let args = (
-        PyBytes::new(py, &payload.wkb),
-        payload.crs.as_deref(),
-        payload.epoch,
-    )
-        .into_py_any(py)?;
+    let state = payload.snapshot.into_python(py, &|bytes| {
+        Ok(PyBytes::new(py, &bytes).unbind().into_any())
+    })?;
+    let space = Bound::new(py, PySpace {
+        value: payload.space,
+    })?;
+    let args = (state, space).into_py_any(py)?;
     Ok((callable, args))
 }
 
@@ -503,49 +522,31 @@ pub(crate) fn reduce_geometry_array(
     protocol: i32,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let rows = array.row_owner().clone();
-    let crs = array.crs_str().map(str::to_owned);
-    let epoch = array.epoch();
+    let space = array.frame.clone();
     let payload = py
         .detach(move || -> crate::error::Result<ArrayPicklePayload> {
             Ok(ArrayPicklePayload {
                 rows: pickle_rows(&rows)?,
-                crs,
-                epoch,
-                missing: rows.missing().map(missing_bytes),
+                space,
             })
         })
         .map_err(PyErr::from)?;
     materialize_array_pickle_payload(py, payload, protocol >= 5)
 }
 
-/// Packed payloads hold finite present rows only; storage with a nonfinite
-/// present ordinate falls back to WKB rows.
+/// Packed payloads retain present coordinate records without format admission.
 fn pickle_rows(rows: &ArrayRows) -> crate::error::Result<PickleRows> {
     let storage = rows.storage();
     let missing = rows.missing();
-    let mixed =
-        || -> crate::error::Result<PickleRows> { Ok(PickleRows::Mixed(wkb_rows_for_mask(rows)?)) };
     match (storage, missing) {
-        (GeometryArrayStorage::Mixed(_), _) => mixed(),
-        (GeometryArrayStorage::Packed(PackedStorage::Points { coords, row_map }), None) => {
+        (GeometryArrayStorage::Mixed(_), _) => Ok(PickleRows::Mixed(snapshot_rows_for_mask(rows)?)),
+        (GeometryArrayStorage::Packed(PackedStorage::Points { coords, row_map }), mask) => {
             let selection = row_map.as_deref();
-            if !points_are_finite(coords, selection) {
-                return mixed();
-            }
             Ok(PickleRows::Packed {
                 columns: encode_points_selection(coords, selection)?,
                 levels: OffsetLevels::Points,
-            })
-        },
-        (GeometryArrayStorage::Packed(PackedStorage::Points { coords, row_map }), Some(_)) => {
-            let selection = row_map.as_deref();
-            if !points_are_finite(coords, selection) {
-                return mixed();
-            }
-            let columns = encode_points_selection(coords, selection)?;
-            Ok(PickleRows::Packed {
-                columns,
-                levels: OffsetLevels::Points,
+                regions: None,
+                missing: mask.map(missing_bytes),
             })
         },
         (
@@ -557,15 +558,14 @@ fn pickle_rows(rows: &ArrayRows) -> crate::error::Result<PickleRows> {
             mask,
         ) => {
             let windows = selected_line_windows(offsets, row_map.as_deref(), mask);
-            if !columns_are_finite(coords, &windows) {
-                return mixed();
-            }
             Ok(PickleRows::Packed {
                 columns: encode_windows(coords, &windows)?,
                 levels: OffsetLevels::Lines(rebased_i32_offsets_le_bytes(
                     windows.iter().map(std::ops::Range::len),
                     windows.len(),
                 )?),
+                regions: None,
+                missing: mask.map(missing_bytes),
             })
         },
         (
@@ -573,6 +573,7 @@ fn pickle_rows(rows: &ArrayRows) -> crate::error::Result<PickleRows> {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }),
             mask,
@@ -583,10 +584,8 @@ fn pickle_rows(rows: &ArrayRows) -> crate::error::Result<PickleRows> {
                 mask,
             );
             let mut windows = Vec::with_capacity(rows.len());
-            let mut polygon_ring_counts = Vec::with_capacity(rows.len());
             for &row in &rows {
                 let ring_indices = row_map.as_deref().csr_window(polygon_offsets, row);
-                polygon_ring_counts.push(ring_indices.len());
                 let ring_ends = ring_offsets
                     .as_slice()
                     .get(ring_indices.start..=ring_indices.end)
@@ -595,9 +594,13 @@ fn pickle_rows(rows: &ArrayRows) -> crate::error::Result<PickleRows> {
                     windows.push(*start as usize..*end as usize);
                 }
             }
-            if !columns_are_finite(coords, &windows) {
-                return mixed();
-            }
+            let regions = encode_regions(
+                regions,
+                polygon_offsets,
+                row_map.as_deref(),
+                &rows,
+                windows.len(),
+            );
             Ok(PickleRows::Packed {
                 columns: encode_windows(coords, &windows)?,
                 levels: OffsetLevels::Polygons {
@@ -606,11 +609,52 @@ fn pickle_rows(rows: &ArrayRows) -> crate::error::Result<PickleRows> {
                         windows.len(),
                     )?,
                     polygons: rebased_i32_offsets_le_bytes(
-                        polygon_ring_counts.into_iter(),
+                        rows.iter()
+                            .map(|&row| row_map.as_deref().csr_window(polygon_offsets, row).len()),
                         rows.len(),
                     )?,
                 },
+                regions,
+                missing: mask.map(missing_bytes),
             })
+        },
+    }
+}
+
+fn encode_regions(
+    regions: &PolygonRegions,
+    polygon_offsets: &[i32],
+    selection: RowSelectionRef<'_>,
+    rows: &[usize],
+    ring_count: usize,
+) -> EncodedRegions {
+    match regions {
+        PolygonRegions::Planar => None,
+        PolygonRegions::Uniform(side) => Some((vec![0; rows.len()], vec![
+            snapshot::side_tag(*side);
+            ring_count
+        ])),
+        PolygonRegions::Surface { full, sides } => {
+            let mut full_bytes = Vec::with_capacity(rows.len());
+            let mut side_bytes = Vec::with_capacity(ring_count);
+            for &row in rows {
+                let physical = selection.physical(row);
+                full_bytes.push(u8::from(
+                    *full
+                        .get(physical)
+                        .expect("selected surface row was admitted"),
+                ));
+                let rings = selection.csr_window(polygon_offsets, row);
+                side_bytes.extend(
+                    sides
+                        .get(rings)
+                        .expect("selected surface rings were admitted")
+                        .iter()
+                        .copied()
+                        .map(snapshot::side_tag),
+                );
+            }
+            Some((full_bytes, side_bytes))
         },
     }
 }
@@ -655,65 +699,6 @@ fn selected_line_windows(
     windows
 }
 
-fn points_are_finite(coords: &CoordSeq, selection: RowSelectionRef<'_>) -> bool {
-    (0..selection.len(coords.len())).all(|logical| {
-        let index = selection.physical(logical);
-        coords
-            .xs()
-            .get(index)
-            .expect("pickle row selection is admitted against the X column")
-            .is_finite()
-            && coords
-                .ys()
-                .get(index)
-                .expect("pickle row selection is admitted against the Y column")
-                .is_finite()
-            && coords.zs().is_none_or(|values| {
-                values
-                    .get(index)
-                    .expect("coordinate axes keep the Z column aligned")
-                    .is_finite()
-            })
-            && coords.ms().is_none_or(|values| {
-                values
-                    .get(index)
-                    .expect("coordinate axes keep the M column aligned")
-                    .is_finite()
-            })
-    })
-}
-
-fn columns_are_finite(coords: &CoordSeq, windows: &[std::ops::Range<usize>]) -> bool {
-    windows.iter().all(|window| {
-        coords
-            .xs()
-            .get(window.clone())
-            .expect("pickle CSR windows are admitted against the X column")
-            .iter()
-            .all(|value| value.is_finite())
-            && coords
-                .ys()
-                .get(window.clone())
-                .expect("pickle CSR windows are admitted against the Y column")
-                .iter()
-                .all(|value| value.is_finite())
-            && coords.zs().is_none_or(|values| {
-                values
-                    .get(window.clone())
-                    .expect("coordinate axes keep the Z column aligned")
-                    .iter()
-                    .all(|value| value.is_finite())
-            })
-            && coords.ms().is_none_or(|values| {
-                values
-                    .get(window.clone())
-                    .expect("coordinate axes keep the M column aligned")
-                    .iter()
-                    .all(|value| value.is_finite())
-            })
-    })
-}
-
 fn encode_points_selection(
     coords: &CoordSeq,
     selection: RowSelectionRef<'_>,
@@ -753,12 +738,14 @@ fn encode_windows(
     Ok((xs, ys, zs, ms))
 }
 
-fn wkb_rows_for_mask(rows: &ArrayRows) -> crate::error::Result<Vec<Vec<u8>>> {
+fn snapshot_rows_for_mask(
+    rows: &ArrayRows,
+) -> crate::error::Result<Vec<Option<snapshot::Snapshot>>> {
     rows.logical_rows()
         .map(|row| match row {
-            LogicalRow::Missing { .. } => Ok(Vec::new()),
+            LogicalRow::Missing { .. } => Ok(None),
             LogicalRow::Present { row, .. } => {
-                row.try_with_shape(|shape| crate::io::to_wkb(shape, None, false))
+                row.try_with_shape(snapshot::Snapshot::capture).map(Some)
             },
         })
         .collect()
@@ -769,12 +756,7 @@ fn materialize_array_pickle_payload(
     payload: ArrayPicklePayload,
     out_of_band: bool,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-    let ArrayPicklePayload {
-        rows,
-        crs,
-        epoch,
-        missing,
-    } = payload;
+    let ArrayPicklePayload { rows, space } = payload;
     let pickle_buffer = out_of_band
         .then(|| py.import("pickle")?.getattr("PickleBuffer"))
         .transpose()?;
@@ -786,21 +768,23 @@ fn materialize_array_pickle_payload(
             None => Ok(bytes.unbind().into_any()),
         }
     };
-    let missing = missing.map(bytes).transpose()?;
+    let space = Bound::new(py, PySpace { value: space })?;
     let (name, args) = match rows {
         PickleRows::Mixed(rows) => {
             let mut py_rows = Vec::with_capacity(rows.len());
             for row in rows {
-                py_rows.push(bytes(row)?);
+                py_rows.push(row.map(|row| row.into_python(py, &bytes)).transpose()?);
             }
             (
-                "_unpickle_geometry_array_v1",
-                (py_rows, crs.as_deref(), epoch, missing).into_py_any(py)?,
+                "_unpickle_geometry_array_v2",
+                (py_rows, space).into_py_any(py)?,
             )
         },
         PickleRows::Packed {
             columns: (xs, ys, zs, ms),
             levels,
+            regions,
+            missing,
         } => {
             let offsets = match levels {
                 OffsetLevels::Points => PyTuple::empty(py),
@@ -809,16 +793,22 @@ fn materialize_array_pickle_payload(
                     PyTuple::new(py, [bytes(rings)?, bytes(polygons)?])?
                 },
             };
+            let regions = regions
+                .map(|(full, sides)| -> PyResult<_> {
+                    PyTuple::new(py, [bytes(full)?, bytes(sides)?])
+                })
+                .transpose()?;
+            let missing = missing.map(bytes).transpose()?;
             (
-                "_unpickle_packed_array_v1",
+                "_unpickle_packed_array_v2",
                 (
                     bytes(xs)?,
                     bytes(ys)?,
                     zs.map(bytes).transpose()?,
                     ms.map(bytes).transpose()?,
                     offsets,
-                    crs.as_deref(),
-                    epoch,
+                    regions,
+                    space,
                     missing,
                 )
                     .into_py_any(py)?,
@@ -832,6 +822,8 @@ fn materialize_array_pickle_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::space::GeometryModel;
+    use crate::geometry::types::SurfaceSide;
     use crate::geometry::{CoordinateAxes, GeometryKind, Shape};
 
     fn f64_bytes(values: &[f64]) -> Vec<u8> {
@@ -848,13 +840,44 @@ mod tests {
             .collect()
     }
 
+    fn restore_packed_payload(payload: PickleRows, space: Space) -> PyGeometryArray {
+        let PickleRows::Packed {
+            columns: (xs, ys, zs, ms),
+            levels,
+            regions,
+            missing,
+        } = payload
+        else {
+            panic!("homogeneous stored rows stay packed");
+        };
+        let levels = match &levels {
+            OffsetLevels::Points => OffsetLevels::Points,
+            OffsetLevels::Lines(offsets) => OffsetLevels::Lines(offsets.as_slice()),
+            OffsetLevels::Polygons { rings, polygons } => OffsetLevels::Polygons {
+                rings: rings.as_slice(),
+                polygons: polygons.as_slice(),
+            },
+        };
+        unpickle_packed_array_detached(
+            (xs.as_slice(), ys.as_slice(), zs.as_deref(), ms.as_deref()),
+            levels,
+            regions
+                .as_ref()
+                .map(|(full, sides)| (full.as_slice(), sides.as_slice())),
+            space,
+            missing.as_deref(),
+        )
+        .expect("packed owning snapshot restores")
+    }
+
     fn assert_mask_count_error(
         columns: EncodedPointColumns<&[u8]>,
         levels: OffsetLevels<&[u8]>,
         missing: &[u8],
     ) {
-        let error = unpickle_packed_array_detached(columns, levels, None, None, Some(missing))
-            .expect_err("mask present count must match packed payload rows");
+        let error =
+            unpickle_packed_array_detached(columns, levels, None, Space::default(), Some(missing))
+                .expect_err("mask present count must match packed payload rows");
         assert!(
             error.to_string().contains("present count"),
             "unexpected packed mask error: {error}"
@@ -934,25 +957,10 @@ mod tests {
     #[test]
     fn packed_polygon_pickle_preserves_present_typed_empty() {
         let array = crate::test_support::nullable_polygon_typed_empty_fixture();
-        let PickleRows::Packed { columns, levels } =
-            pickle_rows(array.row_owner()).expect("admitted polygon fixture packs")
-        else {
-            panic!("finite homogeneous polygon fixture stays packed");
-        };
-        let (xs, ys, zs, ms) = &columns;
-        let columns = (xs.as_slice(), ys.as_slice(), zs.as_deref(), ms.as_deref());
-        let levels = match &levels {
-            OffsetLevels::Points => OffsetLevels::Points,
-            OffsetLevels::Lines(offsets) => OffsetLevels::Lines(offsets.as_slice()),
-            OffsetLevels::Polygons { rings, polygons } => OffsetLevels::Polygons {
-                rings: rings.as_slice(),
-                polygons: polygons.as_slice(),
-            },
-        };
-        let missing = array.missing().map(missing_bytes);
-        let restored =
-            unpickle_packed_array_detached(columns, levels, None, None, missing.as_deref())
-                .expect("packed nullable polygon pickle round-trips");
+        let restored = restore_packed_payload(
+            pickle_rows(array.row_owner()).expect("admitted polygon fixture packs"),
+            array.frame.clone(),
+        );
 
         assert_eq!(restored.len(), array.len());
         let mask = restored.missing().expect("restored rows retain validity");
@@ -973,5 +981,180 @@ mod tests {
             Shape::typed_empty(GeometryKind::Polygon, CoordinateAxes::XY)
         );
         assert_eq!(shape_at(&restored, 3), shape_at(&array, 3));
+    }
+
+    #[rstest::rstest]
+    #[case::left(SurfaceSide::Left, 0)]
+    #[case::right(SurfaceSide::Right, 1)]
+    fn uniform_region_snapshot_uses_existing_explicit_tags(
+        #[case] side: SurfaceSide,
+        #[case] tag: u8,
+    ) {
+        let encoded = encode_regions(
+            &PolygonRegions::Uniform(side),
+            &[0, 1, 3, 4],
+            RowSelectionRef::Identity,
+            &[1, 1, 0],
+            5,
+        );
+        assert_eq!(encoded, Some((vec![0, 0, 0], vec![tag; 5])));
+    }
+
+    #[rstest::rstest]
+    #[case::chart(GeometryModel::Chart)]
+    #[case::spherical(GeometryModel::Spherical)]
+    fn snapshot_preserves_selected_rows_and_space_after_owner_drop(#[case] model: GeometryModel) {
+        use crate::geometry::types::{PolygonRegion, SurfaceRing};
+        use crate::geometry::{Point, Polygon, Ring};
+
+        let ring = Ring::closed(vec![
+            Point::new_raw_xy(-0.0, 0.0),
+            Point::new_raw_xy(4.0, 0.0),
+            Point::new_raw_xy(0.0, 4.0),
+        ])
+        .unwrap();
+        let surface = Polygon::surface(SurfaceRing::new(ring, SurfaceSide::Right), Vec::new());
+        let space = Space::restored(
+            crate::Frame::CrsEpoch("urn:gometry:test:retired-frame".into(), 2016.75),
+            model,
+        );
+        let mut stream = crate::array::StreamingShapes::new();
+        stream.try_push_missing().unwrap();
+        stream.try_push(Shape::Polygon(Polygon::full())).unwrap();
+        stream
+            .try_push(Shape::typed_empty(
+                GeometryKind::Polygon,
+                CoordinateAxes::XY,
+            ))
+            .unwrap();
+        stream.try_push(Shape::Polygon(surface.clone())).unwrap();
+        let source = stream.finish(space.clone()).unwrap();
+        let gathered = source
+            .gather_logical_rows(&[3, 0, 2, 1, 3])
+            .unwrap()
+            .gather_logical_rows(&[4, 2, 1, 3, 0])
+            .unwrap();
+        let payload = pickle_rows(gathered.row_owner()).unwrap();
+        drop(source);
+        drop(gathered);
+        let restored = match payload {
+            PickleRows::Mixed(rows) => unpickle_geometry_array_detached(rows, space.clone())
+                .expect("owning snapshot restores"),
+            packed @ PickleRows::Packed { .. } => restore_packed_payload(packed, space.clone()),
+        };
+        assert_eq!(restored.frame, space);
+        assert_eq!(restored.len(), 5);
+        assert!(restored.is_row_missing(2));
+        assert!(matches!(
+            restored.geometry_at(1).unwrap().shape.shape(),
+            Shape::Empty(GeometryKind::Polygon, _)
+        ));
+        assert!(
+            matches!(restored.geometry_at(3).unwrap().shape.shape(), Shape::Polygon(polygon) if polygon.is_full())
+        );
+        for row in [0, 4] {
+            let value = restored.geometry_at(row).unwrap();
+            let Shape::Polygon(polygon) = value.shape.shape() else {
+                panic!("surface polygon")
+            };
+            assert_eq!(polygon, &surface);
+            let PolygonRegion::Surface { shell, .. } = &polygon.region else {
+                panic!("retained selection")
+            };
+            assert_eq!(shell.interior, SurfaceSide::Right);
+            assert_eq!(
+                shell.ring.coords().point_at(0).x.to_bits(),
+                (-0.0_f64).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn packed_snapshot_retains_present_nonfinite_ordinates() {
+        let source = PyGeometryArray::packed_points(
+            CoordSeq::try_from_vecs(
+                vec![f64::NAN, f64::INFINITY, -0.0],
+                vec![5.0, f64::NEG_INFINITY, 7.0],
+                None,
+                Some(vec![11.0, f64::NAN, 13.0]),
+            )
+            .unwrap(),
+            Space::default(),
+        )
+        .unwrap();
+        let restored = restore_packed_payload(
+            pickle_rows(source.row_owner()).unwrap(),
+            source.frame.clone(),
+        );
+        assert_eq!(restored.len(), 3);
+        assert!(restored.missing().is_none());
+        for row in 0..3 {
+            let original = source.geometry_at(row).unwrap();
+            let output = restored.geometry_at(row).unwrap();
+            let (Shape::Point(original), Shape::Point(output)) =
+                (original.shape.shape(), output.shape.shape())
+            else {
+                panic!("nonfinite coordinates must not turn present points into Empty");
+            };
+            assert_eq!(output.x.to_bits(), original.x.to_bits());
+            assert_eq!(output.y.to_bits(), original.y.to_bits());
+            assert_eq!(output.m().map(f64::to_bits), original.m().map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn mixed_snapshot_reader_retains_missing_full_and_complete_space() {
+        use crate::geometry::{Point, Polygon};
+
+        crate::test_support::initialize_python();
+        Python::attach(|py| {
+            let originals = [
+                None,
+                Some(Shape::Point(Point::new_raw_xy(-0.0, 19.0))),
+                Some(Shape::Polygon(Polygon::full())),
+                Some(Shape::typed_empty(
+                    GeometryKind::Polygon,
+                    CoordinateAxes::XY,
+                )),
+                None,
+            ];
+            let states = originals
+                .iter()
+                .map(|shape| {
+                    shape.as_ref().map(|shape| {
+                        snapshot::Snapshot::capture(shape)
+                            .unwrap()
+                            .into_python(py, &|bytes| {
+                                Ok(PyBytes::new(py, &bytes).unbind().into_any())
+                            })
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let states = states.into_py_any(py).unwrap();
+            let space = PySpace {
+                value: Space::restored(
+                    crate::Frame::CrsEpoch("urn:gometry:test:retired-frame".into(), 2007.5),
+                    GeometryModel::Spherical,
+                ),
+            };
+            let restored = _unpickle_geometry_array_v2(py, states.bind(py), &space).unwrap();
+            drop(states);
+            assert_eq!(restored.frame, space.value);
+            assert_eq!(restored.len(), originals.len());
+            for (row, original) in originals.iter().enumerate() {
+                match original {
+                    None => assert!(restored.is_row_missing(row)),
+                    Some(original) => {
+                        assert_eq!(restored.geometry_at(row).unwrap().shape.shape(), original);
+                    },
+                }
+            }
+            let Shape::Point(point) = restored.geometry_at(1).unwrap().shape.shape().clone() else {
+                panic!("point")
+            };
+            assert_eq!(point.x.to_bits(), (-0.0_f64).to_bits());
+        });
     }
 }

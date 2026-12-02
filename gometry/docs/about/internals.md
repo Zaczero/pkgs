@@ -1,84 +1,71 @@
 ---
-description: Native architecture, bundled PROJ, geographic numerical tolerances, and concurrency in gometry.
+description: How gometry's native engine, bundled PROJ, and concurrency model affect Python applications.
 ---
 
-# Engine and concurrency
+# Engine and concurrency {#internals}
 
 gometry runs geometry operations in Rust and uses Python for ecosystem
-integration, keeping array work out of Python loops and bundling its geometry
-and CRS engines in one wheel.
+integration. This keeps array operations out of Python loops and lets the
+package bundle its geometry and CRS engines together.
 
-## Native and Python responsibilities
+## Native and Python responsibilities {#ownership-layers}
 
 | Layer | Responsibility |
 | --- | --- |
 | Native geometry core | Construction, predicates, overlay, measurement, CRS handling, geodesy, grids, indexing, validation, repair, and geometry I/O. |
 | Python interface | Python protocols, type annotations, and optional adapters. |
-| CRS authority | Bundled [PROJ](https://proj.org/) supplies CRS definitions, datum pipelines, grid-aware transforms, and standards parsing. gometry owns frame checks, X/Y ordering, Z/M policy, and Python errors around that boundary. |
-| Interchange adapters | Arrow/[GeoArrow](https://geoarrow.org/), WKB, dataframe, [GeoParquet](https://geoparquet.org/), and map adapters translate at explicit boundaries and state when they copy or lose metadata. |
+| CRS authority | The bundled PROJ backend supplies CRS definitions, datum pipelines, grid-aware transforms, and standards parsing. Gometry owns frame checks, X/Y ordering, Z/M policy, and Python errors around that boundary. |
+| Interchange adapters | Arrow/GeoArrow, WKB, dataframe, GeoParquet, and map adapters translate at explicit boundaries and state when they copy or lose metadata. |
 
-## Bundled CRS transformations
+## Bundled CRS transformations {#crs-authority-boundary}
 
-gometry bundles PROJ and its CRS database; no system installation is required.
+Gometry bundles PROJ and its CRS database; no system installation is needed.
 The Python API uses X/Y even when an authority definition declares a different
 native axis order. See [CRS, units & measurement](../guide/crs.md) for frame
 matching, units, and transformation resources.
 
-## Geographic topology and numerical precision
+## Geographic topology {#geographic-quotient-embedding}
 
-Geographic topology treats seam-equivalent longitudes and longitude aliases at
-the poles as the same locations while keeping edges straight in the source
-coordinate chart. Overlay and constructive outputs use binary64 coordinates and
-raise [`RepresentabilityError`][gometry.RepresentabilityError] rather than
-silently changing topology when rounded coordinates cannot preserve exact
-incidences. See [Geographic topology & antimeridian](../guide/geographic.md).
+Chart topology treats seam-equivalent longitudes and pole aliases as the same
+locations. Spherical topology follows great-circle arcs without a longitude
+seam; Planar topology uses literal X/Y. Physical measurement does not change the
+stored curve model. Results use binary64 coordinates, and an operation reports
+an error rather than silently changing topology when rounded coordinates cannot
+preserve the required relationships. Z and M behavior remains specific to each operation; see
+[geometry and coordinates](../guide/geometry.md#zm-under-operations).
 
-### Ellipsoidal geodesic domain and search tolerances
-
-- **Ellipsoid domain** — GeographicLib's binary64 geodesic series requires
-  positive finite semi-axes `a` and `b = a (1 - f)` with flattening
-  `|f| <= 0.02`, and finite normal binary64 values for squared axes, authalic
-  radius squared, and full ellipsoid area. Unsupported ellipsoids raise
-  [`CRSError`][gometry.CRSError]. Within `|f| <= 0.02`, GeographicLib reports an
-  approximate maximum point-to-point distance error of `30 nm`.
-- **Point-to-segment search** — geographic linework `distance`, `nearest_points`,
-  `shortest_line`, and `line_locate` search each straight longitude/latitude edge
-  with a radius-scaled convergence gap of `4e-11 × a` and a cap of `128`
-  evaluations per point-edge query. If the cap is reached, those operations
-  return their best attained witness; `dwithin` instead raises `CRSError` if it
-  cannot certify whether the pair is within or outside the threshold. These are
-  numerical quality budgets, not universal real-arithmetic certificates; exact
-  chart topology establishes contact.
-- **Geographic Hausdorff** — continuous geographic `hausdorff_distance` (points
-  and linework only) targets an algorithmic gap of `a × (0.01 / 6_378_137)`
-  (~1 cm on WGS 84) and raises `CRSError` if coordinate precision prevents
-  closing that gap. Planar Hausdorff defaults to a certified `1e-9` relative
-  bound (or a caller-supplied absolute `max_error`).
-
-## Data interchange
+## Data interchange {#hard-boundaries}
 
 Exchange geometry with dataframes and databases through Arrow, GeoArrow, or
-WKB. gometry does not provide a storage or SQL engine. The Arrow C Data
-Interface is an ABI boundary: providers must conform to the interface, and
-gometry copies and validates their buffers before decoding. See
-[Arrow & storage](../ecosystem/arrow.md) and
-[Security & untrusted input](security.md).
+WKB. gometry does not provide a storage or SQL engine.
+
+The Arrow C Data Interface is an ABI boundary. Providers must conform to the
+interface; gometry copies and validates their data before decoding it. See
+[Arrow & storage](../ecosystem/arrow.md) and [Security & untrusted input](security.md)
+for the trust and resource boundaries.
 
 ## Runtime concurrency
 
-On standard CPython, native work can release the GIL after Python inputs are
-captured, including bulk array work and scalar predicate and nearest-point
-evaluation (an implementation detail, not a per-API parallelism guarantee). On
-[free-threaded builds](compatibility.md#runtime-and-platform-matrix), the same
-API works without separate thread-specific entry points.
+On standard CPython, native work can release the interpreter lock after Python
+inputs are captured, including bulk array work and scalar topology predicate and
+nearest-point evaluation. Lock release is an implementation detail, not a
+per-API parallelism guarantee. On a [free-threaded build](compatibility.md#runtime-and-platform-matrix),
+the same public API is used without separate thread-specific entry points.
 
 Immutable geometries, arrays, cells, CRS values, and grouped containers can be
-shared across threads after construction, including the internal indexes a
-geometry builds when probed repeatedly. [`SpatialIndex`][gometry.SpatialIndex]
-supports concurrent read-only queries; callers must serialize writes and
-queries that need to observe a specific write boundary.
+shared after construction, including the indexes a geometry builds for itself
+when it is probed repeatedly. [`SpatialIndex`][gometry.SpatialIndex] supports concurrent
+query-only use; callers should serialize writes and queries that must observe a
+particular write boundary.
 
 Use processes when hard isolation, independent resource budgets, or standard
-CPython process-level parallelism is required.
-[`pickle`](https://docs.python.org/3/library/pickle.html) carries durable values
-and containers while reconstructing derived index or prepared state on load.
+CPython process-level parallelism is the requirement. [`pickle`](https://docs.python.org/3/library/pickle.html) carries the durable
+geometry values and containers, while derived index or prepared state is
+reconstructed when loaded.
+
+## See also
+
+- [API conventions](design.md) — naming and result conventions.
+- [Compatibility](compatibility.md) — runtime and optional-integration matrix.
+- [Arrow & storage](../ecosystem/arrow.md) — columnar interchange behavior.
+- [Security & untrusted input](security.md) — ingress trust boundaries and limits.

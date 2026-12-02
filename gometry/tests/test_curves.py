@@ -35,7 +35,9 @@ def test_morton_keys_interleave_and_sort_orders_storage() -> None:
         2,
         3,
     ]
-    scattered = gm.points([5.0, 0.0, 5.1, 0.1], [5.0, 0.0, 5.1, 0.1], crs=3857)
+    scattered = gm.points(
+        [5.0, 0.0, 5.1, 0.1], [5.0, 0.0, 5.1, 0.1], space=gm.Space(crs=3857)
+    )
     ordered = scattered.sort_by_spatial_key(curve='hilbert')
     assert ordered.crs == gm.CRS('EPSG:3857')
     assert [round(p.x, 1) for p in ordered] == [0.0, 0.1, 5.0, 5.1]

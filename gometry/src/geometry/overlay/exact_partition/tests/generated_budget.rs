@@ -114,28 +114,21 @@ fn line_polygon_selection_preserves_charged_and_unbudgeted_partition_modes() {
     let inventory = ExactSourceInventory::from_shapes(&[&line, &polygon]).unwrap();
     let mut budget = ExpansionBudget::new("intersection", "exact partition");
     budget.add(GENERATED_ITEM_LIMIT - 1).unwrap();
-    let error = inventory
-        .overlay_line_polygon(
-            &polygon,
-            0,
-            OverlayOp::Intersection,
-            CoordinateAxes::XY,
-            false,
-            Some(&mut budget),
-        )
-        .unwrap_err();
+    let error = inventory.partition(&mut budget).unwrap_err();
     assert!(matches!(
         error.kind(),
         crate::error::ErrorKind::Geometry(GeometryErrorKind::GeneratedOutputTooLarge { .. })
     ));
+    let partition = inventory.partition_without_budget().unwrap();
+    let mut publication = ExpansionBudget::for_input("intersection", "intermediate publication");
     let output = inventory
-        .overlay_line_polygon(
-            &polygon,
-            0,
+        .overlay_shape::<crate::crs::GeodesicMetric>(
+            &partition,
             OverlayOp::Intersection,
             CoordinateAxes::XY,
             false,
-            None,
+            &crate::geometry::SourceArcContext::cartesian(),
+            &mut publication,
         )
         .unwrap();
     let Shape::LineString(line) = output else {

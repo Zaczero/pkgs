@@ -14,11 +14,14 @@ use crate::py::errors::{CRSError, InvalidGeometryError};
 
 mod model;
 pub(crate) use model::{
-    PyGeometry, PyGeometryCollection, PyGeometryParts, PyGeometryPartsIter, PyLineString,
-    PyMultiLineString, PyMultiPoint, PyMultiPolygon, PyPoint, PyPolygon, Typed,
+    PyCircularString, PyCompoundCurve, PyCurvePolygon, PyGeometry, PyGeometryCollection,
+    PyGeometryParts, PyGeometryPartsIter, PyLineString, PyMultiCurve, PyMultiLineString,
+    PyMultiPoint, PyMultiPolygon, PyMultiSurface, PyPoint, PyPolygon, PyPolyhedralSurface, PyTin,
+    PyTriangle, Typed,
 };
 
 mod methods_core;
 mod methods_frame;
+pub(crate) use methods_frame::parse_shape_transform_controls;
 mod methods_io;
 mod ops;

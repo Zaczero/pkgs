@@ -2062,10 +2062,28 @@ def test_function_template_keeps_ordinary_and_single_form_signatures(
     assert '<div class="doc-canonical-signature">' in ordinary_html
     assert '<details' not in ordinary_html
     assert len(ordinary_forms) == 1
-    assert ordinary_forms[0].form == check.RenderedCallForm(
-        (('keyword-only', 'unit', "Literal['planar', 'meters'] | None", 'None'),),
-        'float',
+    # The template owns presentation; the checked-in stub owns the signature.
+    doc_model = load_tool(
+        'check_doc_model', GOMETRY_ROOT / 'tools/gates/_check_doc_model.py'
     )
+    lib = pkg.members['_lib']
+    assert isinstance(lib, griffe.Module)
+    module = ast.parse(doc_model.STUB.read_text(encoding='utf-8'))
+    (owner,) = (
+        node
+        for node in module.body
+        if isinstance(node, ast.ClassDef) and node.name == 'Geometry'
+    )
+    (definition,) = (
+        node
+        for node in owner.body
+        if isinstance(node, ast.FunctionDef) and node.name == ordinary.name
+    )
+    expected = doc_model._stub_call_form(
+        definition, lib, doc_model.annotation_aliases(pkg), receiver='self'
+    )
+    assert expected is not None
+    assert ordinary_forms[0].form == check.RenderedCallForm(*expected)
 
 
 def test_griffe_preserves_public_constructor_forms_in_authored_order(

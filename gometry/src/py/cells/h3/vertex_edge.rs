@@ -1,13 +1,14 @@
 use pyo3::types::{PyAny, PyAnyMethods as _};
 use pyo3::{Bound, Py, PyResult, Python, pyfunction};
 
-use crate::geometry::LineSeq;
+use crate::grid::cell::GridCell;
+use crate::grid::h3_boundary::{edge_shape, vertex_xy};
 use crate::py::cells::h3::{
-    DirectedEdgeIndex, LatLng, PyH3Cell, PyH3Edge, PyH3Vertex, VertexIndex, parse_h3_index,
+    CellIndex, DirectedEdgeIndex, PyH3Cell, PyH3Edge, PyH3Vertex, VertexIndex, parse_h3_index,
     validate_h3_index_id,
 };
 use crate::py::sizeof::python_sizeof;
-use crate::{CoordSeq, Point, PyGeometry, Shape, Typed};
+use crate::{PyGeometry, Shape, Typed};
 
 frozen_pymethods! {
 impl PyH3Vertex {
@@ -78,14 +79,14 @@ impl PyH3Vertex {
     /// Returns
     /// -------
     /// Point
-    ///     Longitude/latitude point tagged ``OGC:CRS84``.
+    ///     Longitude/latitude point in the H3 grid's Spherical Space.
     #[getter]
     #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
-    fn point(&self) -> Typed {
-        let latlng = LatLng::from(self.vertex);
-        PyGeometry::typed_wgs84(Shape::Point(Point::new_raw_xy(
-            latlng.lng(),
-            latlng.lat(),
+    fn point(&self) -> PyResult<Typed> {
+        let space = <CellIndex as GridCell>::geometry_space()?;
+        Ok(Typed(PyGeometry::with_frame(
+            Shape::Point(vertex_xy(self.vertex)?.point()),
+            space,
         )))
     }
 
@@ -271,26 +272,16 @@ fn reverse(&self) -> Self {
     /// Returns
     /// -------
     /// LineString
-    ///     Longitude/latitude line tagged ``OGC:CRS84``.
+    ///     Longitude/latitude line in the H3 grid's Spherical Space.
     #[getter]
     #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn line(&self) -> PyResult<Typed> {
-        let points: Vec<Point> = self
-            .edge
-            .boundary()
-            .iter()
-            .map(|latlng| Point::new_raw_xy(latlng.lng(), latlng.lat()))
-            .collect();
-        let shape = Shape::LineString(LineSeq::from_proven(CoordSeq::try_from_points(&points)?));
-        let shape = crate::geometry::publish_stored_computed_shape(
-            &shape,
-            crate::geographic::GeographicFrame::crs84(),
-            "H3 edge",
-        )?;
-        Ok(PyGeometry::typed_wgs84(shape))
+        let shape = edge_shape(self.edge)?;
+        let space = <CellIndex as GridCell>::geometry_space()?;
+        Ok(Typed(PyGeometry::with_frame(shape, space)))
     }
 
-    /// Length of the edge in meters (spherical, like `H3Cell.area`).
+    /// Length of the H3 edge in meters, as defined by H3.
     ///
     /// Returns
     /// -------

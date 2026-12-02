@@ -70,6 +70,177 @@ mod fixture_conversions {
     }
 }
 
+mod areal_selection_tests {
+    use super::*;
+    use crate::geometry::compare_polygons;
+
+    fn ring(points: &[(f64, f64)]) -> Ring {
+        Ring::try_from_closed(
+            CoordSeq::try_from_points(
+                &points
+                    .iter()
+                    .map(|&(x, y)| Point::new_raw_xy(x, y))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reverse_and_normalize_preserve_independently_selected_boundaries() {
+        let shell = ring(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 0.0)]);
+        let hole = ring(&[(1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 1.0)]);
+        let polygon = Polygon::surface(SurfaceRing::new(shell.clone(), SurfaceSide::Left), vec![
+            SurfaceRing::new(hole.clone(), SurfaceSide::Right),
+        ]);
+        let reversed = polygon.reverse().unwrap();
+        let PolygonRegion::Surface {
+            shell: reversed_shell,
+            holes,
+        } = &reversed.region
+        else {
+            panic!("reversing a geographic polygon retains surface selection");
+        };
+        assert_eq!(reversed_shell.ring, shell.reversed().unwrap());
+        assert_eq!(reversed_shell.interior, SurfaceSide::Right);
+        assert_eq!(holes.first().unwrap().ring, hole.reversed().unwrap());
+        assert_eq!(holes.first().unwrap().interior, SurfaceSide::Left);
+        assert_eq!(reversed.reverse().unwrap(), polygon);
+
+        // Reverse only the shell, transporting its side; leave the hole alone.
+        // Canonicalization must recover one value from these equivalent records.
+        let independently_reoriented = Polygon::surface(
+            SurfaceRing::new(shell.reversed().unwrap(), SurfaceSide::Right),
+            vec![SurfaceRing::new(hole, SurfaceSide::Right)],
+        );
+        let normalized = polygon.normalize().unwrap();
+        assert_eq!(independently_reoriented.normalize().unwrap(), normalized);
+        assert_eq!(reversed.normalize().unwrap(), normalized);
+        assert_eq!(
+            polygon.orient(true).unwrap().normalize().unwrap(),
+            normalized
+        );
+        assert_eq!(
+            polygon.orient(false).unwrap().normalize().unwrap(),
+            normalized
+        );
+    }
+
+    #[test]
+    fn equal_coordinates_do_not_erase_selected_side_or_planar_interpretation() {
+        let shell = ring(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 0.0)]);
+        let left = Polygon::surface(
+            SurfaceRing::new(shell.clone(), SurfaceSide::Left),
+            Vec::new(),
+        );
+        let right = Polygon::surface(
+            SurfaceRing::new(shell.clone(), SurfaceSide::Right),
+            Vec::new(),
+        );
+        let planar = Polygon::new(shell, Vec::new());
+        assert!(!left.equals_exact_impl::<false, false>(&right, 0.0));
+        assert!(!left.equals_exact_impl::<false, false>(&planar, 0.0));
+        assert!(
+            !left
+                .normalize()
+                .unwrap()
+                .equals_exact_impl::<false, false>(&right.normalize().unwrap(), 0.0,)
+        );
+        assert_ne!(compare_polygons(&left, &right), std::cmp::Ordering::Equal);
+        assert_ne!(compare_polygons(&left, &planar), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn raw_coordinate_reversal_carries_side_instead_of_reinterpreting_winding() {
+        let polygon = Polygon::surface(
+            SurfaceRing::new(
+                ring(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 0.0)]),
+                SurfaceSide::Left,
+            ),
+            Vec::new(),
+        );
+        let shape = Shape::Polygon(polygon.clone());
+        let mapped = shape
+            .try_map_coordinate_sequences(&mut CoordSeq::reversed)
+            .unwrap();
+        let Shape::Polygon(mapped_polygon) = &mapped else {
+            panic!("raw reversal retains polygon records");
+        };
+        let PolygonRegion::Surface { shell, .. } = &mapped_polygon.region else {
+            panic!("raw edits retain geographic interpretation");
+        };
+        assert_eq!(shell.interior, SurfaceSide::Left);
+        assert_eq!(shell.ring, polygon.shell().unwrap().reversed().unwrap(),);
+        // The dedicated reverse operation instead transports the represented
+        // region: the same reversed coordinates carry the opposite stored side.
+        assert_ne!(mapped, Shape::Polygon(polygon.reverse().unwrap()));
+    }
+
+    #[test]
+    fn collapsing_coordinate_maps_retain_surviving_surface_sides() {
+        let shell = ring(&[(0.0, 0.0), (8.0, 0.0), (8.0, 8.0), (0.0, 0.0)]);
+        let removed = ring(&[(1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 1.0)]);
+        let kept = ring(&[(4.0, 4.0), (5.0, 4.0), (5.0, 5.0), (4.0, 4.0)]);
+        let polygon = Polygon::surface(SurfaceRing::new(shell, SurfaceSide::Right), vec![
+            SurfaceRing::new(removed, SurfaceSide::Right),
+            SurfaceRing::new(kept.clone(), SurfaceSide::Left),
+        ]);
+        let mapped = polygon
+            .map_rings_collapsing(|coordinates| {
+                Ok((!matches!(coordinates.point_at(0).x, 1.0)).then(|| coordinates.clone()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.ring_interior(0), Some(SurfaceSide::Right));
+        assert_eq!(mapped.ring_interior(1), Some(SurfaceSide::Left));
+        assert_eq!(mapped.holes().cloned().collect::<Vec<_>>(), vec![kept]);
+    }
+
+    #[test]
+    fn full_retains_areal_identity_without_coordinate_records_or_map_callbacks() {
+        let full = Polygon::full();
+        let mapped = full
+            .try_map_ring_seqs::<crate::error::Error>(|_| {
+                panic!("Full has no coordinate records to transform");
+            })
+            .unwrap();
+        assert!(mapped.is_full());
+        assert!(
+            full.map_rings_collapsing(|_| panic!("Full has no collapsing-map coordinates"))
+                .unwrap()
+                .unwrap()
+                .is_full()
+        );
+        assert!(full.reverse().unwrap().is_full());
+        assert!(full.normalize().unwrap().is_full());
+        assert_eq!(full.rings().len(), 0);
+        assert!(full.shell().is_none());
+        assert_eq!(full.holes().len(), 0);
+        assert_eq!(full.heap_bytes_saturating(), 0);
+        let shape = Shape::Polygon(full);
+        let mut counts = ShapeCountQuery::default();
+        assert_eq!(counts.coordinates(&shape).unwrap(), 0);
+        assert_eq!(counts.segments(&shape).unwrap(), 0);
+        assert!(!counts.has_segments(&shape));
+        assert!(!shape.is_empty());
+        assert_eq!(shape.axes(), CoordinateAxes::XY);
+        assert_eq!(shape.part_count(), 1);
+        assert_eq!(
+            shape
+                .try_map_coordinate_sequences::<crate::error::Error>(&mut |_| panic!(
+                    "Full has no raw coordinate callback"
+                ),)
+                .unwrap(),
+            shape,
+        );
+        assert_ne!(
+            shape,
+            Shape::typed_empty(GeometryKind::Polygon, CoordinateAxes::XY)
+        );
+    }
+}
+
 mod multipoint_iteration_tests {
     use super::*;
 

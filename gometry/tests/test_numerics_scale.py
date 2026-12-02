@@ -143,7 +143,7 @@ def test_voronoi_affine_extremes_succeed() -> None:
             (0.0, side),
             (0.5 * side, 0.5 * side),
         ])
-        edges = sites.voronoi(output='edges', clip='envelope')
+        edges = sites.voronoi(output='edges', clip=sites.envelope())
         assert len(edges) >= 1, f'side={side}: no edges'
 
 
@@ -155,7 +155,7 @@ def test_delaunay_and_raw_voronoi_keep_the_source_euclidean_metric() -> None:
     assert frozenset(((-5.0, 2.0), (99.0, -11.0))) in edges
 
     sites = gm.MultiPoint([(0.0, 0.0), (10.0, 0.0), (4.0, 1.0)])
-    segments = sites.voronoi(output='edges', clip='envelope')
+    segments = sites.voronoi(output='edges', clip=sites.envelope())
     assert {tuple(sorted(line.coords)) for line in segments} == {
         ((1.875, 1.0), (2.125, 0.0)),
         ((6.916666666666667, 0.0), (7.083333333333333, 1.0)),
@@ -175,7 +175,7 @@ def test_native_voronoi_five_site_tiny_partition() -> None:
     """Five-site envelope Voronoi cell areas must sum to the envelope."""
     s = 1e-20
     sites = gm.MultiPoint([(0.0, 0.0), (s, 0.0), (s, s), (0.0, s), (0.5 * s, 0.5 * s)])
-    cells = sites.voronoi(output='polygons', clip='envelope')
+    cells = sites.voronoi(output='polygons', clip=sites.envelope())
     total = sum(c.area for c in cells)
     envelope = s * s
     assert abs(total - envelope) / envelope < 1e-9, f'sum={total} env={envelope}'
@@ -251,7 +251,7 @@ def test_reciprocal_axis_delaunay_and_voronoi_stay_in_the_source_metric(
         (-large, tiny),
         (0.0, 0.0),
     ])
-    cells = sites.voronoi(output='polygons', clip='envelope')
+    cells = sites.voronoi(output='polygons', clip=sites.envelope())
     assert len(cells) == 5
     assert sum((_fraction_ring_area(cell) for cell in cells), Fraction()) == exact_area
 
@@ -305,8 +305,9 @@ def test_reciprocal_tessellation_family_has_no_similarity_axis_loss(
         # Voronoi sites are the same five source vertices regardless of their
         # carrier.  Exercise every public extraction route rather than giving
         # MultiPoint a private regression lane.
-        cells = source.voronoi(output='polygons', clip='envelope')
-        edges = source.voronoi(output='edges', clip='envelope')
+        clip = source.envelope()
+        cells = source.voronoi(output='polygons', clip=clip)
+        edges = source.voronoi(output='edges', clip=clip)
         assert len(cells) == 5
         assert edges
         assert all(
@@ -607,8 +608,8 @@ def test_geographic_delaunay_uses_the_retained_site_chart() -> None:
     }
 
     for source in (
-        gm.MultiPoint(sites, crs=4326),
-        gm.Polygon(sites, crs=4326),
+        gm.MultiPoint(sites, space=gm.Space(crs=4326)),
+        gm.Polygon(sites, space=gm.Space(crs=4326)),
     ):
         scalar = source.triangulate(method='delaunay')
         packed = gm.GeometryArray([source]).triangulate(method='delaunay')[0]
@@ -657,9 +658,10 @@ def test_geographic_delaunay_uses_the_retained_site_chart() -> None:
             assert chart_area == 180
 
 
-def test_geographic_delaunay_retains_periodic_source_site_identity() -> None:
+def test_planar_delaunay_keeps_distinct_longitudes_and_first_duplicate_record() -> None:
     source_sites = [
         (170.0, 1.0, 7.0, 10.0),
+        (170.0, 1.0, 77.0, 88.0),
         (530.0, 1.0, 99.0, 99.0),
         (-170.0, 1.0, 8.0, 11.0),
         (-100.0, 1.0, 9.0, 12.0),
@@ -667,36 +669,57 @@ def test_geographic_delaunay_retains_periodic_source_site_identity() -> None:
         (0.200_000_000_000_000_04, 1.0, 11.0, 14.0),
         (170.0, 2.0, 12.0, 15.0),
     ]
-    retained_sites = set(source_sites) - {source_sites[1]}
+    source = gm.MultiPoint(source_sites, space=gm.Space(crs=4326, model='planar'))
     expected_faces = {
-        frozenset((source_sites[0], source_sites[2], source_sites[6])),
-        frozenset((source_sites[2], source_sites[3], source_sites[6])),
-        frozenset((source_sites[3], source_sites[4], source_sites[6])),
-        frozenset((source_sites[4], source_sites[5], source_sites[6])),
+        frozenset(source_sites[index] for index in face)
+        for face in ((3, 4, 7), (4, 5, 7), (5, 6, 7), (6, 0, 7), (0, 2, 7))
     }
-    source = gm.MultiPoint(source_sites, crs=4326)
 
     for triangles in (
         source.triangulate(method='delaunay'),
         gm.GeometryArray([source]).triangulate(method='delaunay')[0],
     ):
-        observed_faces = [
-            frozenset(
-                tuple(coordinate[:4])
-                for coordinate in triangle.exterior.coords
-                if tuple(coordinate[:4]) in retained_sites
-            )
+        assert triangles.space == source.space
+        assert len(triangles) == len(expected_faces)
+        assert all(triangle.coordinate_axes == 'XYZM' for triangle in triangles)
+        assert {
+            frozenset(tuple(coordinate) for coordinate in triangle.exterior.coords[:3])
             for triangle in triangles
-        ]
-        published_records = {
-            tuple(coordinate[:4])
+        } == expected_faces
+
+
+@pytest.mark.parametrize('reverse_aliases', [False, True])
+def test_spherical_delaunay_uses_first_geographic_alias_record(
+    reverse_aliases: bool,
+) -> None:
+    aliases = [(0.0, 0.0, 1.0, 101.0), (360.0, 0.0, 99.0, 199.0)]
+    if reverse_aliases:
+        aliases.reverse()
+    other_sites = [
+        (30.0, 0.0, 2.0, 102.0),
+        (0.0, 30.0, 3.0, 103.0),
+        (10.0, 5.0, 4.0, 104.0),
+    ]
+    source = gm.MultiPoint(
+        aliases + other_sites, space=gm.Space(crs=4326, model='spherical')
+    )
+    retained = aliases[:1] + other_sites
+    expected_faces = {
+        frozenset(retained[index] for index in face)
+        for face in ((0, 3, 2), (0, 1, 3), (2, 3, 1))
+    }
+
+    for triangles in (
+        source.triangulate(method='delaunay'),
+        gm.GeometryArray([source]).triangulate(method='delaunay')[0],
+    ):
+        assert triangles.space == source.space
+        assert len(triangles) == len(expected_faces)
+        assert all(triangle.coordinate_axes == 'XYZM' for triangle in triangles)
+        assert {
+            frozenset(tuple(coordinate) for coordinate in triangle.exterior.coords[:3])
             for triangle in triangles
-            for coordinate in triangle.exterior.coords
-        }
-        assert set(observed_faces) == expected_faces
-        assert len(observed_faces) == len(expected_faces)
-        assert source_sites[0] in published_records
-        assert source_sites[1] not in published_records
+        } == expected_faces
 
 
 @pytest.mark.parametrize('swap_axes', [False, True])
@@ -796,17 +819,10 @@ def test_reciprocal_constrained_delaunay_preserves_hole_constraints(
 
 
 @pytest.mark.parametrize('swap_axes', [False, True])
-def test_reciprocal_voronoi_polygon_clip_and_unsnapped_tolerance_share_metric_path(
+def test_reciprocal_voronoi_accuracy_target_never_snaps_source_sites(
     swap_axes: bool,
 ) -> None:
-    """Equivalent clip syntax and a no-op tolerance cannot change Voronoi cells.
-
-    The envelope equality and pair-distance proof are independent of the
-    tessellator. A lone Point site owns the whole explicit clip polygon, its
-    degenerate envelope clips to nothing, and it has no bisector edges; the
-    representative polygon reaches the same five-site result in scalar,
-    packed, and one-member-wrapper form.
-    """
+    """A broad accuracy target preserves distinct sites and their cells."""
     # Exponent 40 keeps an 1e80 axis ratio and the exact certified fallback
     # while avoiding the needless 1e154 magnitude of the original corpus.
     points = _reciprocal_pentagon(40, swap_axes=swap_axes)
@@ -827,13 +843,9 @@ def test_reciprocal_voronoi_polygon_clip_and_unsnapped_tolerance_share_metric_pa
     for source in (gm.Point(*points[0]), polygon):
         lone = isinstance(source, gm.Point)
         for carrier in (source, gm.GeometryCollection([source])):
-            for kwargs in (
-                {'clip': clip},
-                {'clip': 'envelope', 'tolerance': tolerance},
-            ):
-                cells = 5
-                if lone:
-                    cells = 1 if kwargs['clip'] is clip else 0
+            for tolerance_option in ({}, {'tolerance': tolerance}):
+                kwargs = {'clip': clip, **tolerance_option}
+                cells = 1 if lone else 5
                 for result in (
                     carrier.voronoi(output='polygons', **kwargs),
                     gm.GeometryArray([carrier]).voronoi(output='polygons', **kwargs)[0],
@@ -859,7 +871,8 @@ def test_native_voronoi_affine_copies_partition_their_stored_envelope() -> None:
             (side / 2.0, side / 2.0),
         ]
         envelope = gm.box(0.0, 0.0, side, side)
-        cells = gm.MultiPoint(points).voronoi(output='polygons', clip='envelope')
+        sites = gm.MultiPoint(points)
+        cells = sites.voronoi(output='polygons', clip=envelope)
         exact_envelope = _stored_fraction(side) ** 2
         exact_cells = sum((_fraction_ring_area(cell) for cell in cells), Fraction())
         # Unframing one cell boundary costs at most a few stored-coordinate
@@ -1179,7 +1192,8 @@ def test_native_voronoi_shifted_six_sites_have_a_certified_partition(
         ]
     ])
     source = gm.GeometryArray([sites]) if array else sites
-    result = source.voronoi(output='polygons', clip='envelope')
+    clip = gm.box(offset, offset, offset + 10, offset + 10)
+    result = source.voronoi(output='polygons', clip=clip)
     cells = result[0] if array else result
     assert len(cells) == 6
     assert all(cell.is_valid for cell in cells)
@@ -1458,7 +1472,9 @@ def test_rhumb_adjacent_longitude_nonzero() -> None:
     lon1 = 45.0
     lon2 = math.nextafter(45.0, -math.inf)
     d = gm.distance(
-        gm.Point(lon1, 0.0, crs=4326), gm.Point(lon2, 0.0, crs=4326), path='rhumb'
+        gm.Point(lon1, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(lon2, 0.0, space=gm.Space(crs=4326)),
+        path='rhumb',
     )
     assert d > 0.0
     assert math.isfinite(d)
@@ -1479,7 +1495,7 @@ def test_catmull_rom_tiny_scale_midpoint() -> None:
         (2.0 * scale, 0.0),
         (3.0 * scale, 0.0),
     ])
-    smooth = line.smooth(iterations=1, method='catmull_rom')
+    smooth = line.smooth(method='catmull_rom')
     # Must produce finite non-empty geometry (no absolute-epsilon collapse).
     assert not smooth.is_empty
     for x, y in smooth.coords:
@@ -1535,9 +1551,9 @@ def test_s2_leaf_area_positive_finite() -> None:
 def test_chart_shape_length_compensated_multipart() -> None:
     """Chart-edge MultiLineString length exceeds the big-member length."""
     # Shape-length fold only — NOT LRS prefixes (N11 closed; no blanket Kahan there).
-    big = gm.LineString([(-10.0, 0.0), (10.0, 0.0)], crs=4326)
+    big = gm.LineString([(-10.0, 0.0), (10.0, 0.0)], space=gm.Space(crs=4326))
     tiny_coords = [(0.0, i * 1e-9) for i in range(101)]
-    ml = gm.MultiLineString([list(big.coords), tiny_coords], crs=4326)
+    ml = gm.MultiLineString([list(big.coords), tiny_coords], space=gm.Space(crs=4326))
     assert ml.length > big.length
 
 

@@ -145,6 +145,7 @@ pub(super) fn packed_contiguous_coord_span(
             ring_offsets,
             polygon_offsets,
             row_map,
+            ..
         } => match row_map.as_deref() {
             RowSelectionRef::Identity => Some((coords.as_ref(), 0..coords.len())),
             RowSelectionRef::Window { start, len } => {
@@ -246,12 +247,14 @@ fn packed_columnar_equal(
                 ring_offsets: ra,
                 polygon_offsets: pa,
                 row_map: ma,
+                ..
             }),
             GeometryArrayStorage::Packed(PackedStorage::Polygons {
                 coords: cb,
                 ring_offsets: rb,
                 polygon_offsets: pb,
                 row_map: mb,
+                ..
             }),
         ) => packed_polygons_columnar_eq(
             ca,

@@ -3,7 +3,12 @@ fn exact_point_query_visits_only_nearby_indexed_candidates() {
     let dense = Shape::geometry_collection(nested_box_shapes(8)).unwrap();
     let dense_topology = exact_topology(&dense);
     let dense_span_count = dense_topology.q.spans.len();
-    dense_topology.q.spatial_index.reset_candidate_visits();
+    dense_topology
+        .q
+        .support()
+        .unwrap()
+        .spatial_index
+        .reset_candidate_visits();
     assert_eq!(
         dense_topology
             .locate_point(Point::new_raw_xy(0.0, 80.0))
@@ -12,9 +17,20 @@ fn exact_point_query_visits_only_nearby_indexed_candidates() {
         Loc::Exterior
     );
     assert!(
-        dense_topology.q.spatial_index.candidate_visits() < dense_span_count / 8,
+        dense_topology
+            .q
+            .support()
+            .unwrap()
+            .spatial_index
+            .candidate_visits()
+            < dense_span_count / 8,
         "dense point query visited {} of {dense_span_count} span candidates",
-        dense_topology.q.spatial_index.candidate_visits()
+        dense_topology
+            .q
+            .support()
+            .unwrap()
+            .spatial_index
+            .candidate_visits()
     );
 
     let sparse = Shape::geometry_collection(
@@ -29,7 +45,12 @@ fn exact_point_query_visits_only_nearby_indexed_candidates() {
     )
     .unwrap();
     let sparse_topology = exact_topology(&sparse);
-    sparse_topology.q.spatial_index.reset_candidate_visits();
+    sparse_topology
+        .q
+        .support()
+        .unwrap()
+        .spatial_index
+        .reset_candidate_visits();
     assert_eq!(
         sparse_topology
             .locate_point(Point::new_raw_xy(0.0, 0.0))
@@ -37,7 +58,15 @@ fn exact_point_query_visits_only_nearby_indexed_candidates() {
             .geometry,
         Loc::Exterior
     );
-    assert_eq!(sparse_topology.q.spatial_index.candidate_visits(), 0);
+    assert_eq!(
+        sparse_topology
+            .q
+            .support()
+            .unwrap()
+            .spatial_index
+            .candidate_visits(),
+        0
+    );
 }
 
 fn exact_topology_for_line_index_queries() -> (

@@ -165,33 +165,6 @@ fn computed_period_edges_include_a_seam_anchored_turn() {
         ]
     );
 }
-#[test]
-fn stored_chart_circle_step_subdivides_before_canonical_publication() {
-    let points = [Point::new_raw_xy(10.0, 0.0), Point::new_raw_xy(370.0, 0.0)];
-    let mut budget = ExpansionBudget::new("test", "stored computed edge");
-    let output = publish_computed_chain(
-        degrees(),
-        points.as_slice(),
-        false,
-        &mut budget,
-        |_, _, _| {
-            ComputedEdgeIntent::retained_chart_witness(
-                degrees(),
-                [points[0].x, points[1].x],
-                ChartStep::Circle(TurnDirection::Positive),
-            )
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(output, [
-        Point::new_raw_xy(10.0, 0.0),
-        Point::new_raw_xy(100.0, 0.0),
-        Point::new_raw_xy(-170.0, 0.0),
-        Point::new_raw_xy(-80.0, 0.0),
-        Point::new_raw_xy(10.0, 0.0),
-    ]);
-}
 #[rstest::rstest]
 #[case::negative_latitude_90_0(-90.0)]
 #[case::latitude_10_0(10.0)]
@@ -298,11 +271,12 @@ fn positive_half_period_closing_cap_is_not_rotated_or_split() {
         &mut budget,
         |index, start, end| {
             if index == 2 {
-                ComputedEdgeIntent::retained_chart_witness(
-                    frame,
-                    [start.x, end.x],
-                    ChartStep::Shortest(EdgeDirection::HalfTurn(TurnDirection::Positive)),
-                )
+                Ok(ComputedEdgeIntent::retained_native(
+                    frame
+                        .longitude()
+                        .retained_native_endpoints(start.x, end.x, 0)
+                        .unwrap(),
+                ))
             } else {
                 ComputedEdgeIntent::retained_binary64_pair(frame.longitude(), [start.x, end.x])
             }

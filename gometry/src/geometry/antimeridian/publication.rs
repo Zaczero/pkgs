@@ -10,13 +10,13 @@ pub(super) use restrictions::restriction_for_edge;
 
 #[cfg(test)]
 mod tests {
-    use crate::Frame;
     use crate::geometry::embedding_completion::literals::{FlatLiteralLayout, LiteralAddress};
     use crate::geometry::embedding_completion::storage::FrozenLiteralBuffers;
     use crate::geometry::publication::{
         ProducerDrawingReceipt, ProducerImageId, ProducerLiteral, ProducerReceipt, PublicationCall,
         PublicationOutcome, PublicationRejection, StorageTarget, finish_geographic,
     };
+    use crate::geometry::space::Space;
     use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
     use crate::geometry::{
         ChartMetric as _, CoordSeq, CoordinateAxes, MOrdinate, Point, Polygon, Ring, Shape,
@@ -47,6 +47,30 @@ mod tests {
         )
         .unwrap();
         (drawing.shape, layout, literals)
+    }
+
+    #[test]
+    fn captured_full_drawing_keeps_surface_presence_without_boundary_literals() {
+        let source = Shape::Polygon(Polygon::full());
+        let grad = crate::geographic::AngularFactor::try_new("grad", std::f64::consts::PI / 200.0)
+            .unwrap();
+        for frame in [
+            crate::geographic::GeographicFrame::crs84(),
+            crate::geographic::GeographicFrame::try_new(grad, grad, 17.5).unwrap(),
+        ] {
+            let drawing = source
+                .split_antimeridian_captured_in_frame_with_metric::<crate::crs::GeodesicMetric>(
+                    frame, None,
+                )
+                .unwrap();
+            let (shape, _, literals) = capture(drawing);
+            let Shape::Polygon(polygon) = shape else {
+                panic!("Full remains polygonal in a captured drawing");
+            };
+            assert!(polygon.is_full());
+            assert_eq!(polygon.rings().len(), 0);
+            assert!(literals.is_empty());
+        }
     }
 
     fn independent_oblique_edge_fraction(
@@ -222,7 +246,7 @@ mod tests {
         let outcome = finish_geographic(
             PublicationCall::new(
                 ProducerReceipt::ProducerDrawing(receipt),
-                Frame::None,
+                Space::default(),
                 &mut work,
             ),
             StorageTarget::Scalar,
@@ -261,7 +285,7 @@ mod tests {
         assert!(pole_cap, "the fixture must publish a north-pole cap");
 
         let finished = drawing
-            .finish_scalar(Frame::None)
+            .finish_scalar(Space::default())
             .expect("the pole-cap output passes final storage readback");
         let (published, _) = finished.into_scalar().unwrap();
         assert_eq!(published.validate().unwrap(), None, "{published:?}");
@@ -297,7 +321,7 @@ mod tests {
         let outcome = finish_geographic(
             PublicationCall::new(
                 ProducerReceipt::ProducerDrawing(receipt),
-                Frame::None,
+                Space::default(),
                 &mut work,
             ),
             StorageTarget::Scalar,

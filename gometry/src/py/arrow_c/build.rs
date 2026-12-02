@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Number;
 
+use crate::geometry::space::GeometryModel;
 use crate::geometry::{SharedSlice, storage};
 use crate::py::arrow_c::{
     ARROW_FLAG_NULLABLE, ArrayPrivate, ArrowArray, ArrowSchema, CoordSeq, CoordinateAxes,
@@ -690,11 +691,12 @@ pub(crate) fn extension_schema(
     storage: SchemaNode,
     crs: Option<&str>,
     epoch: Option<f64>,
+    model: GeometryModel,
 ) -> NativeArrowExportResult<SchemaNode> {
     let extension_name = encoding.extension_name();
     let mut metadata = Vec::with_capacity(2);
     metadata.push(("ARROW:extension:name".to_owned(), extension_name.to_owned()));
-    if let Some(value) = extension_metadata_json(crs, epoch)? {
+    if let Some(value) = extension_metadata_json(crs, epoch, model)? {
         metadata.push(("ARROW:extension:metadata".to_owned(), value));
     }
     Ok(SchemaNode {
@@ -713,12 +715,21 @@ const CRS_DEFINITION_FIELD_SUFFIX: &str = "\":";
 const EPOCH_FIELD: &str = ",\"epoch\":";
 const EPOCH_ONLY_PREFIX: &str = "{\"epoch\":";
 const OBJECT_END: &str = "}";
+const SPHERICAL_EDGES_FIELD: &str = ",\"edges\":\"spherical\"";
+const SPHERICAL_EDGES_ONLY: &str = "{\"edges\":\"spherical\"}";
 
 pub(crate) fn extension_metadata_json(
     crs: Option<&str>,
     epoch: Option<f64>,
+    model: GeometryModel,
 ) -> NativeArrowExportResult<Option<String>> {
-    if crs.is_none() && epoch.is_none() {
+    if model == GeometryModel::Chart {
+        return Err(NativeArrowExportError::geometry(
+            "GeoArrow cannot represent the chart curve model; explicitly convert the geometry before export",
+        ));
+    }
+    let spherical = model == GeometryModel::Spherical;
+    if crs.is_none() && epoch.is_none() && !spherical {
         return Ok(None);
     }
     let projjson = crs.map(crate::crs::to_projjson).transpose()?;
@@ -735,6 +746,7 @@ pub(crate) fn extension_metadata_json(
         projjson,
         crs_definition.as_deref(),
         epoch,
+        spherical,
     )))
 }
 
@@ -745,10 +757,12 @@ fn assemble_extension_metadata(
     projjson: Option<String>,
     crs_definition: Option<&str>,
     epoch: Option<Number>,
+    spherical: bool,
 ) -> String {
+    let has_frame = projjson.is_some() || epoch.is_some();
     debug_assert!(
-        projjson.is_some() || epoch.is_some(),
-        "absent CRS and epoch is returned as None before assembly"
+        has_frame || spherical,
+        "absent CRS, epoch and model metadata is returned as None before assembly"
     );
     let crs_definition_field_len = CRS_DEFINITION_FIELD_PREFIX
         .len()
@@ -783,7 +797,20 @@ fn assemble_extension_metadata(
             .wrapping_add(OBJECT_END.len()),
         (false, false) => 0,
     };
-    let needed = projjson.as_deref().map_or(0, str::len).wrapping_add(extra);
+    let edge_bytes = if spherical {
+        if has_frame {
+            SPHERICAL_EDGES_FIELD.len()
+        } else {
+            SPHERICAL_EDGES_ONLY.len()
+        }
+    } else {
+        0
+    };
+    let needed = projjson
+        .as_deref()
+        .map_or(0, str::len)
+        .wrapping_add(extra)
+        .wrapping_add(edge_bytes);
     let mut out = String::with_capacity(needed);
     if let Some(projjson) = projjson {
         out.push_str(CRS_PREFIX);
@@ -800,6 +827,14 @@ fn assemble_extension_metadata(
     } else if let Some(epoch) = epoch {
         out.push_str(EPOCH_ONLY_PREFIX);
         write!(out, "{epoch}").expect("writing into a reserved String cannot fail");
+    }
+    if spherical {
+        if has_frame {
+            out.push_str(SPHERICAL_EDGES_FIELD);
+        } else {
+            out.push_str(SPHERICAL_EDGES_ONLY);
+            return out;
+        }
     }
     out.push_str(OBJECT_END);
     out
@@ -891,7 +926,11 @@ mod owner_export_tests {
 
     #[test]
     fn extension_metadata_json_is_absent_without_crs_or_epoch() {
-        assert!(extension_metadata_json(None, None).unwrap().is_none());
+        assert!(
+            extension_metadata_json(None, None, GeometryModel::Planar)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[rstest::rstest]
@@ -899,7 +938,7 @@ mod owner_export_tests {
     #[case::f64_infinity(f64::INFINITY)]
     #[case::f64_neg_infinity(f64::NEG_INFINITY)]
     fn extension_metadata_json_rejects_nonfinite_epoch(#[case] epoch: f64) {
-        let error = extension_metadata_json(None, Some(epoch)).unwrap_err();
+        let error = extension_metadata_json(None, Some(epoch), GeometryModel::Planar).unwrap_err();
         assert!(
             matches!(&error, NativeArrowExportError::Geometry(message) if message.contains("finite")),
             "{error:?}"
@@ -908,7 +947,7 @@ mod owner_export_tests {
 
     #[test]
     fn extension_metadata_json_epoch_only_is_semantic_json() {
-        let text = extension_metadata_json(None, Some(2010.0))
+        let text = extension_metadata_json(None, Some(2010.0), GeometryModel::Planar)
             .unwrap()
             .expect("epoch metadata must be present");
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -921,7 +960,8 @@ mod owner_export_tests {
     fn assemble_extension_metadata_embeds_projjson_bytes() {
         let projjson = "{\"type\":\"GeographicCRS\",\"name\":\"fixture\"}".to_owned();
         let definition = serde_json::to_string("EPSG:4326").unwrap();
-        let text = assemble_extension_metadata(Some(projjson.clone()), Some(&definition), None);
+        let text =
+            assemble_extension_metadata(Some(projjson.clone()), Some(&definition), None, false);
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["crs_type"], "projjson");
         assert_eq!(
@@ -934,6 +974,7 @@ mod owner_export_tests {
             Some(projjson),
             Some(&definition),
             Number::from_f64(2010.5),
+            false,
         );
         let value: serde_json::Value = serde_json::from_str(&with_epoch).unwrap();
         assert_eq!(value["epoch"].as_f64(), Some(2010.5));
@@ -950,7 +991,7 @@ mod owner_export_tests {
         let number = Number::from_f64(epoch).expect("finite epoch");
         let reserved = number.clone();
         let (text, allocations) = crate::test_support::allocation_count(|| {
-            assemble_extension_metadata(None, None, Some(reserved))
+            assemble_extension_metadata(None, None, Some(reserved), false)
         });
         assert_eq!(allocations, 1, "epoch {epoch:?} allocated {allocations}");
         let token = text
@@ -964,7 +1005,7 @@ mod owner_export_tests {
         );
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(value["epoch"].is_number(), "{text}");
-        let repeated = assemble_extension_metadata(None, None, Some(number));
+        let repeated = assemble_extension_metadata(None, None, Some(number), false);
         assert_eq!(repeated, text);
     }
 
@@ -972,7 +1013,7 @@ mod owner_export_tests {
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn extension_metadata_json_wraps_cached_projjson() {
         let projjson = crate::crs::to_projjson("EPSG:4326").expect("cached EPSG:4326 PROJJSON");
-        let text = extension_metadata_json(Some("EPSG:4326"), Some(2010.0))
+        let text = extension_metadata_json(Some("EPSG:4326"), Some(2010.0), GeometryModel::Planar)
             .unwrap()
             .expect("CRS metadata must be present");
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -983,9 +1024,19 @@ mod owner_export_tests {
         );
         assert_eq!(value["gometry:crs_definition"], "EPSG:4326");
         assert_eq!(value["epoch"].as_f64(), Some(2010.0));
+        assert_eq!(value.get("edges"), None);
         assert!(
             text.contains(&projjson),
             "trusted PROJJSON bytes must appear as the crs value"
         );
+    }
+
+    #[test]
+    fn extension_metadata_json_retains_spherical_edges() {
+        let text = extension_metadata_json(Some("OGC:CRS84"), None, GeometryModel::Spherical)
+            .unwrap()
+            .expect("spherical edge metadata must be present");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["edges"], "spherical");
     }
 }

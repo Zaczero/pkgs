@@ -1,11 +1,10 @@
 use pyo3::prelude::*;
 
 use crate::dispatch::{MetricOp, kernels};
-use crate::py::errors::{
-    GeometryError, note_array_geometry_type_got, note_scalar_geometry_type_got,
-};
-use crate::py::list_array::ListArray;
+use crate::py::errors::GeometryError;
+use crate::py::metric::parse_metric;
 use crate::py::support::LineReferenceBasis;
+use crate::py::vectors::Groups;
 use crate::{
     DistanceUnit, F64Param, GeometryInput, NavigationPath, PyGeometry, PyGeometryArray, Typed,
     parameter_input_with_expected, parse_interpolate_plan,
@@ -32,11 +31,9 @@ stored vertex; normalized ``0`` and ``1`` select the first and last stored
 vertices. M-basis interpolation follows the stored monotonic measure and keeps
 vertices whose active Z/M ordinates differ even when X/Y is equal.
 
-With CRS-aware units (the default on a geographic CRS), each source edge is
-straight in the CRS's longitude and latitude chart and distance is ellipsoidal
-arclength along that edge. An independently interpolated point uses canonical
-longitude; original endpoints retain their stored spelling. ``unit='planar'``
-instead uses Cartesian distance in the stored coordinate space.
+Distance stations follow cumulative length on the retained source edges
+under the selected metric. An independently interpolated geographic point
+uses canonical longitude; original endpoints retain their stored spelling.
 
 Parameters
 ----------
@@ -45,19 +42,19 @@ at : float or sequence of float, optional
     ``basis='m'``, pass one stored M value for a scalar result or a sequence of
     stored M values for one line; an array accepts one M value per row.
 
-    For an array, numeric ``ListArray`` supplies a separate sequence of explicit
+    For an array, numeric ``Groups`` supplies a separate sequence of explicit
     locations per route, for either basis. Group count must match array length.
 
     Empty station groups produce empty point groups; missing routes or station
     groups produce missing groups. Empty routes yield one empty point per station.
     A plain numeric sequence stays flat, including an empty sequence; only
-    ``ListArray`` selects per-route groups.
+    ``Groups`` selects per-route groups.
 
 ";
     scalar: (r"
 count : int, optional
-    Number of evenly spaced distance-basis samples (``>= 1``) along the metric
-    selected by ``unit``. Mutually exclusive with ``at`` and unavailable with
+    Number of evenly spaced distance-basis samples (``>= 1``) under the
+    selected metric. Mutually exclusive with ``at`` and unavailable with
     ``basis='m'``; ``normalized=True`` is invalid because count already supplies
     fractional positions.
 ", r"
@@ -72,7 +69,7 @@ Point or GeometryArray[Point]
     array: (r"
 count : int or iterable of int, optional
     Number of evenly spaced distance-basis samples per row (``>= 1``) along the
-    metric selected by ``unit``. A scalar broadcasts; otherwise pass one count
+    selected metric. A scalar broadcasts; otherwise pass one count
     per row. Mutually exclusive with ``at`` and unavailable with ``basis='m'``;
     ``normalized=True`` is invalid because count already supplies fractional
     positions.
@@ -80,25 +77,27 @@ count : int or iterable of int, optional
 
 Returns
 -------
-GeometryArray[Point] or ListArray[GeometryArray[Point]]
+GeometryArray[Point] or Groups[GeometryArray[Point]]
     One point per row for scalar or row-aligned ``at``; one point group per
-    row for ``count`` samples or numeric ``ListArray`` of explicit stations.
+    row for ``count`` samples or numeric ``Groups`` of explicit stations.
 
 ");
     post: concat!(r"
 basis : {'distance', 'm'}
     Use CRS-aware distance, or the line's monotonic M ordinate. Distance forms
-    omit ``basis``; M stationing requires ``basis='m'``. Its M fraction selects
-    the same arclength fraction on each edge: ellipsoidal chart-edge arclength
-    on a geographic CRS, planar length otherwise.
+    omit ``basis``; M stationing requires ``basis='m'`` and inverts the
+    stored measure using the source edge's ordinate parameterization.
 
 normalized : bool, default False
     Interpret distance-basis ``at`` values as fractions of the route length
-    under the selected metric. Changing ``unit`` can change their positions.
+    under the selected metric. Changing ``metric`` can change their positions.
     Invalid with ``basis='m'``.
 
-", unit_parameter_doc!(), r"
-    Available only with ``basis='distance'``; invalid with
+metric : {'cartesian'}, Sphere, or None
+    Measuring surface for distance stationing. With ``None``, use the
+    geometry's default metric. An override is unavailable with ``basis='m'``.
+
+", unit_parameter_doc!(), r"    Available only with ``basis='distance'``; invalid with
     ``basis='m'``.");
     tail: r"
 Raises
@@ -138,10 +137,9 @@ no distance but remain in the result when their active ordinates differ,
 including consecutive vertices with identical X/Y. This applies to distance
 and M basis.
 
-With CRS-aware units, geographic cut points are inverted by ellipsoidal
-arclength along straight source-chart edges. New endpoints embedded in a
-retained source edge keep that edge's continuous longitude spelling.
-``unit='planar'`` instead interpolates in the stored coordinate space.
+Distance stations follow cumulative length on the retained source edges
+under the selected metric. New endpoints embedded in a retained source edge
+keep that edge's continuous longitude spelling.
 
 Parameters
 ----------
@@ -151,16 +149,19 @@ start, end : float or sequence of float
 
 basis : {'distance', 'm'}
     Use CRS-aware distance, or the line's monotonic M ordinate. Distance forms
-    omit ``basis``; M stationing requires ``basis='m'``. Its M fraction selects
-    the same arclength fraction on each edge: ellipsoidal chart-edge arclength
-    on a geographic CRS, planar length otherwise.
+    omit ``basis``; M stationing requires ``basis='m'`` and inverts the
+    stored measure using the source edge's ordinate parameterization.
 
 normalized : bool, default False
     Interpret distance-basis positions as fractions of the route length under
-    the selected metric. Changing ``unit`` can change the cut points. Invalid
+    the selected metric. Changing ``metric`` can change the cut points. Invalid
     with ``basis='m'``.
-", unit_parameter_doc!(), r"
-    Available only with ``basis='distance'``; invalid with
+
+metric : {'cartesian'}, Sphere, or None
+    Measuring surface for distance stationing. With ``None``, use the
+    geometry's default metric. An override is unavailable with ``basis='m'``.
+
+", unit_parameter_doc!(), r"    Available only with ``basis='distance'``; invalid with
     ``basis='m'``.");
     scalar: r"
 
@@ -206,18 +207,16 @@ Examples
 
 method_doc! {
     doc_interpolate_m;
-pre: r"Interpolate an M ordinate along the line's arc length (CRS-aware). M runs
-from ``start_m`` at the start to ``end_m`` at the end, continuously across
-multipart linework (the PostGIS ``ST_AddMeasure`` shape). The stationing
-uses ellipsoidal arclength along straight source-chart edges on geographic CRSs
-and planar distance otherwise; ``unit='planar'`` always uses Cartesian
-coordinate space. Coordinates are never moved. Geographic length, perimeter,
-and LRS use the same chart-edge model with CRS-aware units.
+pre: r"Assign M ordinates by cumulative length along the retained linework.
 
-Z is preserved;
-existing M requires ``overwrite=True``. Every stored vertex is retained; a
-zero-length X/Y segment has equal M values at both ends. Empty linework returns
-the same empty with an M axis.
+M runs from ``start_m`` to ``end_m`` across all parts, with no distance
+added between parts. The selected metric measures the source curves without
+changing them or rescaling the supplied M range. It determines the stored
+values, not how M is later evaluated between vertices.
+
+Every vertex, its X/Y and Z, and the Space are preserved. Existing M requires
+``overwrite=True``. A zero-length X/Y segment has equal M values at both
+ends. Empty linework stays empty and gains an M axis.
 
 Parameters
 ----------";
@@ -241,13 +240,16 @@ start_m, end_m : float or sequence of float
 Returns
 -------
 GeometryArray
-    One result per row (kinds preserved).
+    One result per row, preserving geometry kinds and missing rows.
 
 ");
-    post: concat!(r"overwrite : bool, default False
+    post: r"overwrite : bool, default False
     Replace existing M ordinates instead of raising.
 
-", unit_parameter_doc!());
+metric : {'cartesian'} or Sphere, optional
+    ``None`` uses the default metric for the Space. ``'cartesian'`` requires
+    Planar Space; ``Sphere()`` or ``Sphere(radius)`` selects a spherical
+    measuring surface for a geographic CRS.";
     tail: r"
 Raises
 ------
@@ -286,10 +288,10 @@ measurements, including the chart projection trial, rather than asserting an
 exact geodesic minimum. With ``basis='m'``, the returned M is taken from the
 selected projection.
 
-With CRS-aware units on a geographic CRS, locate minimizes geodesic distance to
-the straight chart edges and returns cumulative ellipsoidal arclength to the
-nearest point. ``unit='planar'`` instead uses Cartesian distance in the stored
-coordinate space.
+The Space defines the route: Planar segments retain their literal coordinate
+paths, Chart segments follow the longitude/latitude chart, and Spherical
+segments follow great-circle arcs. The selected metric measures that route
+without changing it.
 
 Parameters
 ----------
@@ -299,17 +301,23 @@ point : Point or GeometryArray[Point | None]
 
 basis : {'distance', 'm'}
     Return a CRS-aware distance, or the line's monotonic M ordinate. Distance
-    forms omit ``basis``; M stationing requires ``basis='m'``. M-based
-    projection follows the same chart-edge metric: ellipsoidal arclength on a
-    geographic CRS, planar length otherwise.
+    forms omit ``basis``; M stationing requires ``basis='m'``. The selected
+    metric chooses the nearest projection. Its source M is interpolated by
+    coordinate fraction in Planar Space, or original-CRS ellipsoidal arclength
+    in Chart/Spherical Space, independently of a selected Sphere.
 
 normalized : bool, default False
     Return a distance-basis fraction in [0, 1] under the selected metric.
-    Changing ``unit`` can change the nearest projection and returned fraction.
+    Changing ``metric`` can change the nearest projection and returned fraction.
     Invalid with ``basis='m'``.
 
-", unit_parameter_doc!(), r"
-    Available only with ``basis='distance'``; invalid with
+metric : {'cartesian'} or Sphere, optional
+    ``None`` uses the CRS metric. ``'cartesian'`` requires Planar Space.
+    ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere on a
+    geographic CRS. Available with either basis; it does not reinterpret the
+    route or change the source M field.
+
+", unit_parameter_doc!(), r"    Available only with ``basis='distance'``; invalid with
     ``basis='m'``.");
     scalar: r"
 
@@ -360,8 +368,8 @@ Examples
 impl PyGeometry {
     #[doc = doc_line_interpolate!(scalar)]
     #[pyo3(
-        signature = (at = None, *, count = None, basis = LineReferenceBasis::Distance, normalized = false, unit = None),
-        text_signature = "($self, at=None, *, count=None, basis='distance', normalized=False, unit=None)"
+        signature = (at = None, *, count = None, basis = LineReferenceBasis::Distance, normalized = false, unit = None, metric = None),
+        text_signature = "($self, at=None, *, count=None, basis='distance', normalized=False, unit=None, metric=None)"
     )]
     pub fn line_interpolate(
         &self,
@@ -371,7 +379,15 @@ impl PyGeometry {
         basis: LineReferenceBasis,
         normalized: bool,
         unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        self.reject_curves("line_interpolate")?;
+        let selection = parse_metric(metric)?;
+        if basis == LineReferenceBasis::M && selection != crate::crs::MetricSelection::Default {
+            return Err(GeometryError::new_err(
+                "basis='m' does not accept a metric override",
+            ));
+        }
         let at_scalar = at
             .map(|value| crate::f64_scalar_named("at", value))
             .transpose()?
@@ -396,8 +412,7 @@ impl PyGeometry {
                 |data, ctx, station| {
                     kernels::unary_line_interpolate_point_m(data, ctx, &F64Param::Scalar(station))
                 },
-            )
-            .map_err(|err| note_scalar_geometry_type_got(err, self))?;
+            )?;
             return value.into_pyobject(py).map(|value| value.unbind().into());
         }
         if count.is_some() || at_scalar.is_none() {
@@ -407,8 +422,7 @@ impl PyGeometry {
                 ));
             }
             let plan = parse_interpolate_plan(count, at, normalized)?;
-            return crate::dispatch::line_interpolate_points_scalar(self, &plan, unit)
-                .map_err(|err| note_scalar_geometry_type_got(err, self))
+            return crate::dispatch::line_interpolate_points_scalar(self, &plan, unit, selection)
                 .and_then(|value| value.into_pyobject(py).map(|value| value.unbind().into()));
         }
         let at = at_scalar.expect("checked above");
@@ -423,26 +437,29 @@ impl PyGeometry {
                 op,
                 op.resolver_with_unit(None),
                 move |data, ctx| kernels::unary_line_interpolate_point_m(data, ctx, &m),
-            )
-            .map_err(|err| note_scalar_geometry_type_got(err, self))?;
+            )?;
             return value.into_pyobject(py).map(Bound::unbind);
         }
         let op = crate::dispatch::Operation::Metric(MetricOp::LineInterpolate);
         let distance = F64Param::Scalar(at);
         distance.ensure_finite("at")?;
-        let resolver = op.resolver_with_unit(unit);
-        let value =
-            crate::dispatch::unary_scalar_linref_shape(py, self, op, resolver, move |data, ctx| {
+        let resolver = op.resolver_with_unit(unit).with_metric(selection);
+        let value = crate::dispatch::unary_scalar_linref_shape(
+            py,
+            self,
+            op,
+            resolver,
+            move |data, ctx| {
                 kernels::unary_line_interpolate_point(data, ctx, &distance, normalized)
-            })
-            .map_err(|err| note_scalar_geometry_type_got(err, self))?;
+            },
+        )?;
         value.into_pyobject(py).map(Bound::unbind)
     }
 
     #[doc = doc_line_substring!(scalar)]
     #[pyo3(
-        signature = (start, end, *, basis = LineReferenceBasis::Distance, normalized = false, unit = None),
-        text_signature = "($self, start, end, *, basis='distance', normalized=False, unit=None)"
+        signature = (start, end, *, basis = LineReferenceBasis::Distance, normalized = false, unit = None, metric = None),
+        text_signature = "($self, start, end, *, basis='distance', normalized=False, unit=None, metric=None)"
     )]
     pub fn line_substring(
         &self,
@@ -452,8 +469,16 @@ impl PyGeometry {
         basis: LineReferenceBasis,
         normalized: bool,
         unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Typed> {
+        self.reject_curves("line_substring")?;
+        let selection = parse_metric(metric)?;
         if basis == LineReferenceBasis::M {
+            if selection != crate::crs::MetricSelection::Default {
+                return Err(GeometryError::new_err(
+                    "basis='m' does not accept a metric override",
+                ));
+            }
             reject_m_basis_distance_options(normalized, unit)?;
             let start = F64Param::parse_raw(start, "start", unary_len!(scalar))?;
             let end = F64Param::parse_raw(end, "end", unary_len!(scalar))?;
@@ -466,50 +491,47 @@ impl PyGeometry {
                 op,
                 op.resolver_with_unit(None),
                 move |data, ctx| kernels::unary_line_substring_m(data, ctx, &start, &end),
-            )
-            .map_err(|err| note_scalar_geometry_type_got(err, self));
+            );
         }
         let op = crate::dispatch::Operation::Metric(MetricOp::LineSubstring);
         let start_distance = F64Param::parse_raw(start, "start", unary_len!(scalar))?;
         let end_distance = F64Param::parse_raw(end, "end", unary_len!(scalar))?;
         start_distance.ensure_finite("start")?;
         end_distance.ensure_finite("end")?;
-        let resolver = op.resolver_with_unit(unit);
+        let resolver = op.resolver_with_unit(unit).with_metric(selection);
         crate::dispatch::unary_scalar_linref_shape(py, self, op, resolver, move |data, ctx| {
             kernels::unary_line_substring(data, ctx, &start_distance, &end_distance, normalized)
         })
-        .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 
     #[doc = doc_interpolate_m!(scalar)]
-    #[pyo3(signature = (start_m, end_m, *, overwrite = false, unit = None))]
+    #[pyo3(signature = (start_m, end_m, *, overwrite = false, metric = None))]
     pub fn interpolate_m(
         &self,
         py: Python<'_>,
         start_m: &Bound<'_, PyAny>,
         end_m: &Bound<'_, PyAny>,
         overwrite: bool,
-        unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Typed> {
         let start_m = F64Param::parse_raw(start_m, "start_m", unary_len!(scalar))?;
         let end_m = F64Param::parse_raw(end_m, "end_m", unary_len!(scalar))?;
         start_m.ensure_finite("start_m")?;
         end_m.ensure_finite("end_m")?;
-        unary_spine_shapes!(
-            scalar,
+        crate::dispatch::unary_scalar_shape_with_metric(
             py,
             self,
             crate::dispatch::Operation::Metric(MetricOp::InterpolateM),
-            unit,
-            default,
-            move |data, ctx| kernels::unary_interpolate_m(data, ctx, &start_m, &end_m, overwrite,)
+            None,
+            parse_metric(metric)?,
+            move |data, ctx| kernels::unary_interpolate_m(data, ctx, &start_m, &end_m, overwrite),
         )
     }
 
     #[doc = doc_line_locate!(scalar)]
     #[pyo3(
-        signature = (point, *, basis = LineReferenceBasis::Distance, normalized = false, unit = None),
-        text_signature = "($self, point, *, basis='distance', normalized=False, unit=None)"
+        signature = (point, *, basis = LineReferenceBasis::Distance, normalized = false, metric = None, unit = None),
+        text_signature = "($self, point, *, basis='distance', normalized=False, metric=None, unit=None)"
     )]
     pub fn line_locate(
         &self,
@@ -517,8 +539,10 @@ impl PyGeometry {
         point: &Bound<'_, PyAny>,
         basis: LineReferenceBasis,
         normalized: bool,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Py<PyAny>> {
+        self.reject_curves("line_locate")?;
         if basis == LineReferenceBasis::M {
             reject_m_basis_distance_options(normalized, unit)?;
         }
@@ -529,6 +553,7 @@ impl PyGeometry {
             basis,
             normalized,
             unit,
+            parse_metric(metric)?,
         )
     }
 }
@@ -549,7 +574,10 @@ impl PyGeometryArray {
     ///     Route model. Geodesic forms omit ``path``; rhumb forms require
     ///     ``path='rhumb'`` and a geographic CRS.
     #[doc = unit_parameter_doc!()]
-    ///     ``path='rhumb'`` uses meters and does not accept a unit override.
+    ///     Rhumb paths accept the default or an explicit metre unit.
+    /// metric : None, "cartesian", or Sphere, optional
+    ///     Measuring surface. Cartesian requires Planar Space; Sphere requires
+    ///     a geographic CRS. The default follows the CRS.
     ///
     /// Returns
     /// -------
@@ -571,13 +599,13 @@ impl PyGeometryArray {
     /// --------
     /// >>> import gometry as gm
     /// >>> points = gm.GeometryArray([
-    /// ...     gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=4326)
+    /// ...     gm.Point(0, 0, space=gm.Space(crs=4326)), gm.Point(1, 1, space=gm.Space(crs=4326))
     /// ... ])
-    /// >>> points.destination(90, 1000).to_wkt(precision=5)[0]
+    /// >>> points.destination(90, 1000).quantize(5).to_wkt()[0]
     /// 'POINT (0.00898 0)'
     #[pyo3(
-        signature = (bearing, distance, *, path = NavigationPath::Geodesic, unit = None),
-        text_signature = "($self, bearing, distance, *, path='geodesic', unit=None)"
+        signature = (bearing, distance, *, path = NavigationPath::Geodesic, unit = None, metric = None),
+        text_signature = "($self, bearing, distance, *, path='geodesic', unit=None, metric=None)"
     )]
     pub fn destination(
         &self,
@@ -586,16 +614,24 @@ impl PyGeometryArray {
         distance: &Bound<'_, PyAny>,
         path: NavigationPath,
         unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let points = Py::new(py, self.clone())?;
-        crate::measures::destination(py, points.bind(py), bearing, distance, path, unit)
-            .map_err(|err| note_array_geometry_type_got(err, self))
+        crate::measures::destination(
+            py,
+            points.bind(py),
+            bearing,
+            distance,
+            path,
+            unit,
+            parse_metric(metric)?,
+        )
     }
 
     #[doc = doc_line_interpolate!(array)]
     #[pyo3(
-        signature = (at = None, *, count = None, basis = LineReferenceBasis::Distance, normalized = false, unit = None),
-        text_signature = "($self, at=None, *, count=None, basis='distance', normalized=False, unit=None)"
+        signature = (at = None, *, count = None, basis = LineReferenceBasis::Distance, normalized = false, unit = None, metric = None),
+        text_signature = "($self, at=None, *, count=None, basis='distance', normalized=False, unit=None, metric=None)"
     )]
     pub fn line_interpolate(
         &self,
@@ -605,7 +641,15 @@ impl PyGeometryArray {
         basis: LineReferenceBasis,
         normalized: bool,
         unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        self.reject_curves("line_interpolate")?;
+        let selection = parse_metric(metric)?;
+        if basis == LineReferenceBasis::M && selection != crate::crs::MetricSelection::Default {
+            return Err(GeometryError::new_err(
+                "basis='m' does not accept a metric override",
+            ));
+        }
         if count.is_some() {
             if basis != LineReferenceBasis::Distance || at.is_some() {
                 return Err(GeometryError::new_err(
@@ -613,15 +657,14 @@ impl PyGeometryArray {
                 ));
             }
             return crate::array::line_interpolate_points_rows(
-                py, self, count, None, normalized, unit,
-            )
-            .map_err(|err| note_array_geometry_type_got(err, self))?
+                py, self, count, None, normalized, unit, selection,
+            )?
             .into_pyobject(py)
             .map(|value| value.unbind().into());
         }
         let at =
             at.ok_or_else(|| GeometryError::new_err("line_interpolate requires at or count"))?;
-        if let Ok(positions) = at.cast::<ListArray>() {
+        if let Ok(positions) = at.cast::<Groups>() {
             if basis == LineReferenceBasis::M {
                 reject_m_basis_distance_options(normalized, unit)?;
             }
@@ -632,8 +675,8 @@ impl PyGeometryArray {
                 normalized,
                 basis == LineReferenceBasis::M,
                 unit,
-            )
-            .map_err(|err| note_array_geometry_type_got(err, self))?
+                selection,
+            )?
             .into_pyobject(py)
             .map(|value| value.unbind().into());
         }
@@ -643,19 +686,34 @@ impl PyGeometryArray {
             m.ensure_finite("at")?;
             let model =
                 crate::broadcast::resolve_metric(self.crs_str(), None, MetricOp::LineInterpolate)?;
-            let value = crate::dispatch::unary_array_linref_with_model(
+            let value = crate::dispatch::unary_array_linref_with_source_model(
                 py,
                 self,
                 &model,
                 move |data, ctx| kernels::unary_line_interpolate_point_m(data, ctx, &m),
-            )
-            .map_err(|err| note_array_geometry_type_got(err, self))?;
+            )?;
             return value.into_pyobject(py).map(|value| value.unbind().into());
         }
         let distance = F64Param::parse_raw(at, "at", unary_len!(array, self))?;
         distance.ensure_finite("at")?;
-        let model =
-            crate::broadcast::resolve_metric(self.crs_str(), unit, MetricOp::LineInterpolate)?;
+        let model = crate::broadcast::resolve_selected_metric_at(
+            &self.frame,
+            selection,
+            unit,
+            MetricOp::LineInterpolate,
+            None,
+        )?;
+        if selection != crate::crs::MetricSelection::Default {
+            let value = crate::dispatch::unary_array_linref_with_model(
+                py,
+                self,
+                &model,
+                move |data, ctx| {
+                    kernels::unary_line_interpolate_point(data, ctx, &distance, normalized)
+                },
+            )?;
+            return value.into_pyobject(py).map(|value| value.unbind().into());
+        }
         let packed = crate::dispatch::PackedLinearReference::InterpolatePoint {
             distance: distance.clone(),
             normalized,
@@ -664,15 +722,14 @@ impl PyGeometryArray {
         let value =
             crate::dispatch::unary_array_linref_shapes(py, self, &packed, move |data, ctx| {
                 kernels::unary_line_interpolate_point(data, ctx, &distance, normalized)
-            })
-            .map_err(|err| note_array_geometry_type_got(err, self))?;
+            })?;
         value.into_pyobject(py).map(|value| value.unbind().into())
     }
 
     #[doc = doc_line_substring!(array)]
     #[pyo3(
-        signature = (start, end, *, basis = LineReferenceBasis::Distance, normalized = false, unit = None),
-        text_signature = "($self, start, end, *, basis='distance', normalized=False, unit=None)"
+        signature = (start, end, *, basis = LineReferenceBasis::Distance, normalized = false, unit = None, metric = None),
+        text_signature = "($self, start, end, *, basis='distance', normalized=False, unit=None, metric=None)"
     )]
     pub fn line_substring(
         &self,
@@ -682,8 +739,16 @@ impl PyGeometryArray {
         basis: LineReferenceBasis,
         normalized: bool,
         unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        self.reject_curves("line_substring")?;
+        let selection = parse_metric(metric)?;
         if basis == LineReferenceBasis::M {
+            if selection != crate::crs::MetricSelection::Default {
+                return Err(GeometryError::new_err(
+                    "basis='m' does not accept a metric override",
+                ));
+            }
             reject_m_basis_distance_options(normalized, unit)?;
             let start = F64Param::parse_raw(start, "start", unary_len!(array, self))?;
             let end = F64Param::parse_raw(end, "end", unary_len!(array, self))?;
@@ -691,20 +756,40 @@ impl PyGeometryArray {
             end.ensure_finite("end")?;
             let model =
                 crate::broadcast::resolve_metric(self.crs_str(), None, MetricOp::LineSubstring)?;
-            return crate::dispatch::unary_array_linref_with_model(
+            return crate::dispatch::unary_array_linref_with_source_model(
                 py,
                 self,
                 &model,
                 move |data, ctx| kernels::unary_line_substring_m(data, ctx, &start, &end),
-            )
-            .map_err(|err| note_array_geometry_type_got(err, self));
+            );
         }
         let start_distance = F64Param::parse_raw(start, "start", unary_len!(array, self))?;
         let end_distance = F64Param::parse_raw(end, "end", unary_len!(array, self))?;
         start_distance.ensure_finite("start")?;
         end_distance.ensure_finite("end")?;
-        let model =
-            crate::broadcast::resolve_metric(self.crs_str(), unit, MetricOp::LineSubstring)?;
+        let model = crate::broadcast::resolve_selected_metric_at(
+            &self.frame,
+            selection,
+            unit,
+            MetricOp::LineSubstring,
+            None,
+        )?;
+        if selection != crate::crs::MetricSelection::Default {
+            return crate::dispatch::unary_array_linref_with_model(
+                py,
+                self,
+                &model,
+                move |data, ctx| {
+                    kernels::unary_line_substring(
+                        data,
+                        ctx,
+                        &start_distance,
+                        &end_distance,
+                        normalized,
+                    )
+                },
+            );
+        }
         let packed = crate::dispatch::PackedLinearReference::Substring {
             start_distance: start_distance.clone(),
             end_distance: end_distance.clone(),
@@ -714,38 +799,37 @@ impl PyGeometryArray {
         crate::dispatch::unary_array_linref_shapes(py, self, &packed, move |data, ctx| {
             kernels::unary_line_substring(data, ctx, &start_distance, &end_distance, normalized)
         })
-        .map_err(|err| note_array_geometry_type_got(err, self))
     }
 
     #[doc = doc_interpolate_m!(array)]
-    #[pyo3(signature = (start_m, end_m, *, overwrite = false, unit = None))]
+    #[pyo3(signature = (start_m, end_m, *, overwrite = false, metric = None))]
     pub fn interpolate_m(
         &self,
         py: Python<'_>,
         start_m: &Bound<'_, PyAny>,
         end_m: &Bound<'_, PyAny>,
         overwrite: bool,
-        unit: Option<DistanceUnit>,
+        metric: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let start_m = F64Param::parse_raw(start_m, "start_m", unary_len!(array, self))?;
         let end_m = F64Param::parse_raw(end_m, "end_m", unary_len!(array, self))?;
         start_m.ensure_finite("start_m")?;
         end_m.ensure_finite("end_m")?;
-        unary_spine_shapes!(
-            array,
+        crate::dispatch::unary_array_shapes_with_metric(
             py,
             self,
             crate::dispatch::Operation::Metric(MetricOp::InterpolateM),
-            unit,
-            default,
-            move |data, ctx| kernels::unary_interpolate_m(data, ctx, &start_m, &end_m, overwrite,)
+            None,
+            parse_metric(metric)?,
+            None,
+            move |data, ctx| kernels::unary_interpolate_m(data, ctx, &start_m, &end_m, overwrite),
         )
     }
 
     #[doc = doc_line_locate!(array)]
     #[pyo3(
-        signature = (point, *, basis = LineReferenceBasis::Distance, normalized = false, unit = None),
-        text_signature = "($self, point, *, basis='distance', normalized=False, unit=None)"
+        signature = (point, *, basis = LineReferenceBasis::Distance, normalized = false, metric = None, unit = None),
+        text_signature = "($self, point, *, basis='distance', normalized=False, metric=None, unit=None)"
     )]
     pub fn line_locate(
         &self,
@@ -753,8 +837,10 @@ impl PyGeometryArray {
         point: &Bound<'_, PyAny>,
         basis: LineReferenceBasis,
         normalized: bool,
+        metric: Option<&Bound<'_, PyAny>>,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Py<PyAny>> {
+        self.reject_curves("line_locate")?;
         if basis == LineReferenceBasis::M {
             reject_m_basis_distance_options(normalized, unit)?;
         }
@@ -765,7 +851,7 @@ impl PyGeometryArray {
             basis,
             normalized,
             unit,
+            parse_metric(metric)?,
         )
-        .map_err(|err| note_array_geometry_type_got(err, self))
     }
 }

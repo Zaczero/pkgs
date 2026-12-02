@@ -8,6 +8,7 @@ pub(super) fn metric(geodesic: &Geodesic, frame: GeographicFrame) -> EllipsoidCh
         authalic_series,
         frame,
         state: crate::crs::runtime_state_snapshot().expect("runtime state"),
+        sphere: None,
     }
 }
 
@@ -23,7 +24,7 @@ pub(super) fn point_edge_minimum(
         .point_edge_query(
             point,
             &edge,
-            metric.point_envelope_bound(point)(edge.bounds()),
+            metric.point_envelope_bound(point)(edge.geodesic_bounds()),
             PointEdgeQuery::Minimum {
                 cutoff: f64::INFINITY,
             },
@@ -34,7 +35,9 @@ pub(super) fn point_edge_minimum(
         PointEdgeQueryResult::Minimum(minimum) => minimum,
         result @ (PointEdgeQueryResult::Excluded
         | PointEdgeQueryResult::Within { .. }
+        | PointEdgeQueryResult::Contact
         | PointEdgeQueryResult::Outside { .. }
+        | PointEdgeQueryResult::OutsideZero { .. }
         | PointEdgeQueryResult::Unresolved { .. }) => {
             panic!("unbounded point-edge query did not return a minimum: {result:?}")
         },

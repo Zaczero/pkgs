@@ -4,7 +4,7 @@ use crate::array::RingLevel;
 use crate::geometry::{
     CoordSeq, CsrOffsetColumn, LineSeq, Point, PolygonLevel, Shape, ShapeData, storage,
 };
-use crate::{Frame, PyGeometryArray};
+use crate::{PyGeometryArray, Space};
 
 pub(super) fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y).unwrap()
@@ -50,7 +50,8 @@ pub(super) fn packed_polygons(
         coords,
         ring_offsets,
         polygon_offsets,
-        Frame::default(),
+        storage::areal::PolygonRegions::Planar,
+        Space::default(),
         storage::row_selection_from_logical_rows(
             storage::RowSelectionRef::Identity,
             n_polygons,

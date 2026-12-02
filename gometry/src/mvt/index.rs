@@ -25,7 +25,11 @@ pub(super) struct SourceIndex {
 }
 
 impl SourceIndex {
-    pub(super) fn new(rows: Vec<(usize, [f64; 4])>, periodic: bool) -> Result<Self> {
+    /// Index literal envelopes and, when supplied, their periodic source sheet.
+    ///
+    /// `half_period` is in the envelope's coordinate units: projected metres
+    /// and original geographic degrees are distinct index products.
+    pub(super) fn new(rows: Vec<(usize, [f64; 4])>, half_period: Option<f64>) -> Result<Self> {
         let mut literal = Vec::with_capacity(rows.len());
         let mut wrapped = Vec::new();
         for (row, [minx, miny, maxx, maxy]) in rows {
@@ -33,8 +37,8 @@ impl SourceIndex {
                 row,
                 envelope: AABB::from_corners([minx, miny], [maxx, maxy]),
             });
-            if periodic {
-                for [left, right] in canonical_intervals(minx, maxx)? {
+            if let Some(half_period) = half_period {
+                for [left, right] in canonical_intervals(minx, maxx, half_period)? {
                     wrapped.push(Entry {
                         row,
                         envelope: AABB::from_corners([left, miny], [right, maxy]),
@@ -44,7 +48,7 @@ impl SourceIndex {
         }
         Ok(Self {
             literal: RTree::bulk_load(literal),
-            periodic: periodic.then(|| RTree::bulk_load(wrapped)),
+            periodic: half_period.map(|_| RTree::bulk_load(wrapped)),
         })
     }
 
@@ -71,8 +75,7 @@ impl SourceIndex {
     }
 }
 
-fn canonical_intervals(minx: f64, maxx: f64) -> Result<Vec<[f64; 2]>> {
-    let world_float = std::f64::consts::PI * 6_378_137.0;
+pub(super) fn canonical_intervals(minx: f64, maxx: f64, world_float: f64) -> Result<Vec<[f64; 2]>> {
     let world = ExactRational::from_f64(world_float);
     let negative_world = ExactRational::from_f64(-world_float);
     let period = world.try_add(&world)?;

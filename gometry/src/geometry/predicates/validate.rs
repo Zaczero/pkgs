@@ -213,6 +213,7 @@ pub(in crate::geometry) fn shell_is_convex<C: Coordinates + ?Sized>(shell: &C) -
 /// [`shell_is_convex`], a collinear turn or a zero-length edge declines: the
 /// relation shortcut only admits polygons whose boundary contact classes are
 /// unambiguous from the convex shell certificate.
+#[cfg(test)]
 pub(in crate::geometry) fn shell_is_strictly_convex<C: Coordinates + ?Sized>(shell: &C) -> bool {
     shell_convexity(shell, true)
 }

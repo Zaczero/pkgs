@@ -93,6 +93,7 @@ fn shape_bounds_with_coord_bounds(
                 .filter_map(|geometry| shape_bounds_with_coord_bounds(geometry, coord_bounds)),
         ),
         Shape::Empty(..) => None,
+        crate::geometry::Shape::Extended(extended) => extended.bounds(),
     }
 }
 

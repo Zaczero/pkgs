@@ -1,45 +1,27 @@
 use std::collections::BTreeSet;
 
 use super::shared_spans::offer_ring_pair;
-use super::{
-    Candidate, ExactGeographicTopology, IssueKind, SourceEdgeKind, SourceRingId, node_witness,
-    source_edge,
-};
+use super::{ExactGeographicTopology, IssueKind, SourceRingId, node_witness, span_boundary_rings};
 use crate::error::Result;
 use crate::geometry::{GeometryErrorKind, fan_alternations};
 
 pub(super) fn crossing_issues(
     topology: &ExactGeographicTopology,
-    best: &mut Option<Candidate>,
+    best: &mut super::RowIssues,
 ) -> Result<()> {
     let q = &topology.q;
-    for node_index in 0..q.nodes.len() {
-        let start = *q
-            .outgoing_offsets
-            .get(node_index)
-            .ok_or_else(|| GeometryErrorKind::Invalid("Q node has no fan start".into()))?;
-        let end_index = node_index
-            .checked_add(1)
-            .ok_or_else(|| GeometryErrorKind::Invalid("Q node fan-end index overflows".into()))?;
-        let end = *q
-            .outgoing_offsets
-            .get(end_index)
-            .ok_or_else(|| GeometryErrorKind::Invalid("Q node has no fan end".into()))?;
-        let fan_len = end
-            .checked_sub(start)
-            .ok_or_else(|| GeometryErrorKind::Invalid("Q node fan offsets are reversed".into()))?;
+    let mut boundary_rings = Vec::new();
+    let fans = q.node_fans().rows();
+    debug_assert_eq!(fans.len(), q.nodes.len());
+    for (node, fan) in q.nodes.iter().zip(fans) {
+        let fan_len = fan.len();
         if fan_len < 4 {
             continue;
         }
-        let node_id =
-            q.nodes.get(node_index).map(|node| node.id).ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q node fan has no node record".into())
-            })?;
+        let node_id = node.id;
         let mut rings_by_ray = Vec::<BTreeSet<SourceRingId>>::with_capacity(fan_len);
         let mut all_rings = BTreeSet::new();
-        for dart_id in q.outgoing.get(start..end).ok_or_else(|| {
-            GeometryErrorKind::Invalid("Q node fan has an invalid dart range".into())
-        })? {
+        for dart_id in fan {
             let dart = q
                 .darts
                 .get(dart_id.0 as usize)
@@ -49,13 +31,10 @@ pub(super) fn crossing_issues(
                 .get(dart.span.0 as usize)
                 .ok_or_else(|| GeometryErrorKind::Invalid("Q fan has an unknown span".into()))?;
             let mut rings = BTreeSet::new();
-            for owner in &span.owners {
-                if let SourceEdgeKind::Ring { ring, .. } =
-                    source_edge(topology, owner.source_edge)?.kind
-                {
-                    rings.insert(ring);
-                    all_rings.insert(ring);
-                }
+            span_boundary_rings(topology, span, &mut boundary_rings)?;
+            for &ring in &boundary_rings {
+                rings.insert(ring);
+                all_rings.insert(ring);
             }
             rings_by_ray.push(rings);
         }

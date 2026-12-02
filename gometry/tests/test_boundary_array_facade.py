@@ -54,18 +54,21 @@ def test_with_missing_invalidates_stale_total_bounds() -> None:
     assert masked.total_bounds == (0.0, 0.0, 50.0, 50.0)
 
 
-# --- B2: all-missing index stays frame-free ----------------------------------
+# --- B2: all-missing index retains its declared Space ------------------------
 
 
-def test_all_missing_spatial_index_adopts_frame_on_first_insert() -> None:
+def test_all_missing_spatial_index_retains_declared_space() -> None:
     arr = gm.GeometryArray([None, None, None])
     idx = gm.SpatialIndex(arr)
-    # Frame-free: a CRS-tagged insert must be accepted and lock the frame.
-    handle = idx.insert(gm.Point(0, 0, crs=4326))
+    with pytest.raises(gm.CRSMismatchError):
+        idx.insert(gm.Point(0, 0, space=gm.Space(crs=4326)))
+    handle = idx.insert(gm.Point(0, 0))
     assert handle >= 0
     assert isinstance(idx[handle], gm.Point)
     with pytest.raises(gm.CRSMismatchError):
-        idx.insert(gm.Point(1, 1, crs=3857))
+        idx.insert(gm.Point(1, 1, space=gm.Space(crs=3857)))
+    tagged = gm.SpatialIndex(gm.GeometryArray([None], space=gm.Space(crs=4326)))
+    assert tagged.insert(gm.Point(1, 1, space=gm.Space(crs=4326))) >= 0
 
 
 # --- B4: tiny views report logical sizeof, not full parent -------------------
@@ -86,9 +89,9 @@ def test_tiny_view_sizeof_much_smaller_than_parent() -> None:
 
 def test_drop_missing_preserves_frame_on_present_rows() -> None:
     arr = gm.GeometryArray([
-        gm.Point(0, 0, crs=4326),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(1, 1, crs=4326),
+        gm.Point(1, 1, space=gm.Space(crs=4326)),
     ])
     dense = arr.drop_missing()
     assert len(dense) == 2
@@ -193,8 +196,8 @@ def test_affine_origin_propagates_iter_errors() -> None:
 
 
 def test_tile_cover_rejects_out_of_domain_latitude() -> None:
-    in_domain = gm.box(-10, 84, 10, 85, crs=4326)
-    out_domain = gm.box(-10, 84, 10, 89.9, crs=4326)
+    in_domain = gm.box(-10, 84, 10, 85, space=gm.Space(crs=4326))
+    out_domain = gm.box(-10, 84, 10, 89.9, space=gm.Space(crs=4326))
     cov = gm.tile_cover(in_domain, zoom=3)
     assert len(cov) >= 1
     with pytest.raises(gm.InvalidGeometryError, match='Web Mercator'):

@@ -38,6 +38,9 @@ pub(super) fn polygons_from_shape(shape: Shape) -> Result<Vec<Polygon>> {
         | Shape::GeometryCollection(_) => Err(GeometryErrorKind::antimeridian_split_failed(
             "subtracting crossing holes produced non-areal output",
         )),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }
 
@@ -82,10 +85,7 @@ pub(super) fn assemble_fragments(
         let lineage = match (shell.lineage, catalog.as_deref_mut()) {
             (Some(lineage), Some(catalog)) => {
                 let world_lineage = synthetic_lineage_ring(lineage.member, &world, catalog)?;
-                Some(LineagePolygon {
-                    shell: world_lineage,
-                    holes: vec![lineage],
-                })
+                Some(LineagePolygon::new(world_lineage, vec![lineage]))
             },
             (None, None) => None,
             _ => {
@@ -150,10 +150,7 @@ pub(super) fn assemble_fragments(
         }
         let lineage = match (shell_lineage, catalog.is_some()) {
             (Some(shell), true) if hole_lineages.len() == hole_rings.len() => {
-                Some(LineagePolygon {
-                    shell,
-                    holes: hole_lineages,
-                })
+                Some(LineagePolygon::new(shell, hole_lineages))
             },
             (None, false) => None,
             _ => {
@@ -163,7 +160,16 @@ pub(super) fn assemble_fragments(
                 .into());
             },
         };
-        output.push((Polygon::new(polygon.shell, hole_rings), lineage));
+        output.push((
+            Polygon::new(
+                polygon
+                    .shell()
+                    .expect("an assembled seam shell has stored coordinates")
+                    .clone(),
+                hole_rings,
+            ),
+            lineage,
+        ));
     }
     Ok(output)
 }

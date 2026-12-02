@@ -45,31 +45,91 @@ def test_union_keeps_holes_of_a_member_bordering_an_antimeridian_member(
 
 
 def test_collection_area_counts_overlapping_members_once() -> None:
-    first = gm.box(0, 0, 2, 2, crs=4326)
-    second = gm.box(1, 0, 3, 2, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    first = gm.box(0, 0, 2, 2, space=chart)
+    second = gm.box(1, 0, 3, 2, space=chart)
 
-    collection_area = gm.GeometryCollection([first, second], crs=4326).area
+    collection_area = gm.GeometryCollection([first, second], space=chart).area
     dissolved = gm.union_all([first, second])
 
     assert collection_area == pytest.approx(dissolved.area, rel=1e-12)
     assert collection_area < first.area + second.area
 
 
+def test_spherical_dissolve_unions_each_group_and_retains_its_complete_space() -> None:
+    space = gm.Space(crs=4326, model='spherical', epoch=2020.0)
+    west = gm.Polygon(
+        [(-20, -10), (0, -10), (0, 10), (-20, 10)],
+        z=[1.0, 2.0, 3.0, 4.0],
+        m=[11.0, 12.0, 13.0, 14.0],
+        space=space,
+    )
+    east = gm.Polygon(
+        [(0, -10), (20, -10), (20, 10), (0, 10)],
+        z=[2.0, 5.0, 6.0, 3.0],
+        m=[12.0, 15.0, 16.0, 13.0],
+        space=space,
+    )
+    point = gm.Point(80, 0, z=7.0, m=17.0, space=space)
+    empty = gm.from_wkt('POLYGON ZM EMPTY', space=space)
+
+    class MissingKey:
+        def __hash__(self) -> int:
+            raise AssertionError('missing-row key must not be hashed')
+
+    rows = gm.GeometryArray([west, None, east, point, empty], space=space)
+    dissolved, keys = rows.dissolve(
+        by=['joined', MissingKey(), 'joined', 'point', 'empty']
+    )
+
+    assert keys == ['joined', 'point', 'empty']
+    assert dissolved.space == space
+    assert all(geometry.space == space for geometry in dissolved)
+
+    joined = dissolved[0]
+    assert joined.coordinate_axes == 'XYZM'
+    assert gm.contains(joined, gm.Point(-10, 0, space=space))
+    assert gm.contains(joined, gm.Point(10, 0, space=space))
+    assert not gm.contains(joined, gm.Point(60, 0, space=space))
+    assert joined.geometry_type in ('Polygon', 'MultiPolygon')
+    polygons = [joined] if isinstance(joined, gm.Polygon) else list(joined.parts)
+    records = {
+        tuple(coordinate)
+        for polygon in polygons
+        for coordinate in polygon.exterior.coords
+    }
+    for record in (
+        (-20.0, -10.0, 1.0, 11.0),
+        (-20.0, 10.0, 4.0, 14.0),
+        (20.0, -10.0, 5.0, 15.0),
+        (20.0, 10.0, 6.0, 16.0),
+    ):
+        assert record in records
+
+    dissolved_point = dissolved[1]
+    assert gm.equals(dissolved_point, point)
+    assert dissolved_point.coordinate_axes == 'XYZM'
+    assert tuple(dissolved_point.coords[0]) == (80.0, 0.0, 7.0, 17.0)
+    assert dissolved[2].geometry_type == 'Polygon'
+    assert dissolved[2].is_empty
+    assert dissolved[2].coordinate_axes == 'XYZM'
+
+
 def test_union_with_a_member_touching_the_seam_stays_valid() -> None:
     crossing = gm.Polygon(
         [(170.0, 0.0), (-170.0, 0.0), (-170.0, 10.0), (170.0, 10.0), (170.0, 0.0)],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     touching = gm.Polygon(
         [(178.0, 20.0), (180.0, 20.0), (180.0, 21.0), (178.0, 21.0), (178.0, 20.0)],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
 
     union = gm.union_all([crossing, touching])
 
     assert union.is_valid
-    assert gm.contains(union, gm.Point(179.0, 20.5, crs=4326))
-    assert not gm.contains(union, gm.Point(-179.0, 20.5, crs=4326))
+    assert gm.contains(union, gm.Point(179.0, 20.5, space=gm.Space(crs=4326)))
+    assert not gm.contains(union, gm.Point(-179.0, 20.5, space=gm.Space(crs=4326)))
 
 
 def test_dissolve_stops_after_expected_plus_one() -> None:
@@ -86,3 +146,30 @@ def test_dissolve_stops_after_expected_plus_one() -> None:
 
     with pytest.raises(gm.GeometryError, match='one key per geometry'):
         arr.dissolve(by=['a'])
+
+
+def test_overlay_consumers_keep_missing_empty_and_full_distinct() -> None:
+    space = gm.Space(crs=4326, model='spherical', epoch=2020.0)
+    full = gm.Polygon.full(space=space)
+    empty = gm.from_wkt('POLYGON EMPTY', space=space)
+    point = gm.Point(20, 10, space=space)
+    rows = gm.GeometryArray([None, full, empty], space=space)
+
+    paired = rows & gm.GeometryArray([point, point, point], space=space)
+    assert paired.space == space
+    assert paired[0] is None
+    assert gm.equals(paired[1], point)
+    assert paired[2].is_empty
+    assert (point & rows).to_wkt() == paired.to_wkt()
+
+    assert gm.equals(gm.union_all(rows), full)
+    assert gm.intersection_all(rows).is_empty
+    with pytest.raises(gm.InvalidGeometryError) as absent:
+        gm.intersection_all(rows[:1])
+    assert absent.value.operation == 'intersection_all'
+
+    dissolved, keys = rows.dissolve(by=['absent', 'full', 'empty'])
+    assert keys == ['full', 'empty']
+    assert dissolved.space == space
+    assert gm.equals(dissolved[0], full)
+    assert dissolved[1].is_empty

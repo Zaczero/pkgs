@@ -13,12 +13,17 @@ use crate::crs::{
     datum_admits_geometry_epoch, datum_info, domain_infos, ellipsoid_info, exported_owned_crs,
     geographic_frame, id_authority, live_crs_admits_geometry_epoch, optional_c_string,
     owned_authority_object_info, owned_crs_coordinate_operation_info, preserve_resource_error,
-    prime_meridian_info, proj_context_error_message, proj_transform_error, ptr, split_authority,
-    sub_crs_infos,
+    prime_meridian_info, proj_context_error_message, proj_transform_error, ptr, spatial_axis_count,
+    split_authority, sub_crs_infos,
 };
 use crate::error::Result;
 
 impl ProjObject {
+    /// Spatial dimensionality of this live CRS, excluding temporal axes.
+    pub(super) fn spatial_axis_count(&self, definition: &str) -> Result<usize> {
+        spatial_axis_count(&self.context, &self.object, definition)
+    }
+
     pub(super) fn new_with_state(crs: &str, state: &RuntimeState) -> Result<Self> {
         let definition = cstring(crs)?;
         let context = ProjContext::new_with_state(state).map_err(|error| {
@@ -210,7 +215,7 @@ impl ProjObject {
             };
             live_crs_admits_geometry_epoch(context, source, &normalized)?
         } else {
-            datum.as_ref().is_some_and(datum_admits_geometry_epoch)
+            has_pmo || datum.as_ref().is_some_and(datum_admits_geometry_epoch)
         };
         Ok(CrsInfo {
             definition: normalized.into(),
@@ -322,6 +327,42 @@ impl ProjObject {
                 criterion,
             ) != 0
         }
+    }
+
+    /// Compare the live horizontal datum or ensemble of two geodetic CRSs.
+    ///
+    /// PROJ follows projected, bound and compound CRS components. Datum names,
+    /// authority labels and ellipsoid equality alone do not establish identity.
+    pub(super) fn has_equivalent_horizontal_datum(&self, other: &Self) -> Result<bool> {
+        // SAFETY: Each typed CRS and its creating context remain live on this
+        // thread. The returned datum objects are separately owned references.
+        let (left, right) = unsafe {
+            (
+                OwnedPj::try_from_owned(proj_sys::proj_crs_get_horizontal_datum(
+                    self.context.as_ptr(),
+                    self.object.as_ptr(),
+                )),
+                OwnedPj::try_from_owned(proj_sys::proj_crs_get_horizontal_datum(
+                    other.context.as_ptr(),
+                    other.object.as_ptr(),
+                )),
+            )
+        };
+        let (Some(left), Some(right)) = (left, right) else {
+            return Err(CrsError::invalid(
+                "could not resolve the horizontal datums for three-dimensional shape conversion",
+            ));
+        };
+        // SAFETY: Both owned datum/ensemble objects and the comparison context
+        // remain live for this synchronous call. No pointer escapes the call.
+        Ok(unsafe {
+            proj_sys::proj_is_equivalent_to_with_ctx(
+                self.context.as_ptr(),
+                left.as_ptr(),
+                right.as_ptr(),
+                proj_sys::PJ_COMPARISON_CRITERION_PJ_COMP_EQUIVALENT,
+            ) != 0
+        })
     }
 
     /// Normalize axis order for visualization (lon/lat or easting/northing)

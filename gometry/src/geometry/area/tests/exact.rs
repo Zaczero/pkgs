@@ -20,7 +20,7 @@ fn rational_area_accumulator_rounds_selected_fraction_once() {
         exact(1.0),
     ])
     .expect("third edge");
-    assert_eq!(area.round_abs_half().expect("rounded area"), 0.5);
+    assert_eq!(area.round_abs_half_scaled(1.0).expect("rounded area"), 0.5);
 
     let mut rational = ExactRationalArea::new();
     rational
@@ -29,5 +29,10 @@ fn rational_area_accumulator_rounds_selected_fraction_once() {
     rational
         .add_fraction(exact(1.0), exact(6.0))
         .expect("sixth");
-    assert_eq!(rational.round_abs_half().expect("rounded rational"), 0.25);
+    assert_eq!(
+        rational
+            .round_abs_half_scaled(1.0)
+            .expect("rounded rational"),
+        0.25
+    );
 }

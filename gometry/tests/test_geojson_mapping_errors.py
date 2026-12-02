@@ -231,7 +231,7 @@ def test_geometry_array_mapping_errors_are_geojson_parse_errors(
     _same_details: bool,
 ) -> None:
     with pytest.raises(gm.ParseError) as exc_info:
-        gm.GeometryArray([mapping], crs=None)
+        gm.GeometryArray([mapping])
     assert exc_info.value.format == 'geojson'
 
 

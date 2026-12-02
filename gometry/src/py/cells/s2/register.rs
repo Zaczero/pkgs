@@ -1,268 +1,61 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
-use rstar::{AABB, RTree, RTreeObject};
-
 use crate::error::ResourceError;
-use crate::geometry::{Bounds, Component, Coordinates as _, Shape};
-use crate::grid::affine_source::{
-    GeographicCoverageSource, SphericalGridTarget, WorkingShapeRelation,
-};
+use crate::geometry::Shape;
 use crate::grid::s2::cellid::CellId;
 use crate::grid::s2::coverer::{CoverRule, Coverer, Covering};
-use crate::py::cells::coverage_ops::{GridCoverError, cover_working_shape, envelope_window_shapes};
+use crate::grid::source_query::GridSourceOwner;
+use crate::py::cells::coverage_ops::{
+    GridCoverError, cover_working_shape, envelope_windows, spherical_envelope_windows,
+};
 use crate::py::cells::s2::PyS2Cell;
 use crate::py::cells::s2::functions::{_unpickle_s2_cell_v1, s2_bounding_cell, s2_cells, s2_cover};
 use crate::py::cells::s2::parse::S2LevelBudget;
 use crate::py::cells::{Bound, CellRule, PyGeometry, PyModule, PyModuleMethods as _, PyResult};
 
-impl From<S2ComponentCoverError> for GridCoverError {
-    fn from(error: S2ComponentCoverError) -> Self {
+impl From<S2CoverError> for GridCoverError {
+    fn from(error: S2CoverError) -> Self {
         match error {
-            S2ComponentCoverError::Budget(error) => Self::Budget(error),
-            S2ComponentCoverError::Preparation(error) => Self::Native(error),
+            S2CoverError::Budget(error) => Self::Budget(error),
+            S2CoverError::Preparation(error) => Self::Native(error),
         }
     }
 }
 
-/// Failure that can occur while building a union of atomic S2 covers.
-///
+/// Failure that can occur while building an S2 source cover or bbox-window union.
 #[derive(Debug)]
-pub(super) enum S2ComponentCoverError {
+pub(super) enum S2CoverError {
     Budget(crate::grid::CoverBudgetExceeded),
     Preparation(crate::error::Error),
 }
 
-/// Cover one atomic source component.  The caller owns the aggregate target;
-/// this helper keeps antimeridian working topology and the retained affine
-/// authority identical for both its floor probe and final adaptive cover.
-fn cover_s2_component(
-    component: &Shape,
+/// Cover one complete admitted source through its model-specific selected query.
+fn cover_s2_source(
+    source: &Shape,
+    domain: crate::geometry::TopologyDomain,
     min_level: u8,
     max_level: u8,
     level_mod: u8,
     max_cells: Option<usize>,
     target_cells: usize,
     rule: CoverRule,
-) -> Result<Covering, S2ComponentCoverError> {
-    let (working, relation) = if component.crosses_antimeridian() {
-        (
-            component
-                .split_antimeridian()
-                .map_err(S2ComponentCoverError::Preparation)?,
-            WorkingShapeRelation::AntimeridianSplit,
-        )
-    } else {
-        (component.clone(), WorkingShapeRelation::Identity)
-    };
-    let affine = GeographicCoverageSource::from_validated(component, SphericalGridTarget::S2)
-        .map_err(S2ComponentCoverError::Preparation)?;
-    Coverer {
+) -> Result<Covering, S2CoverError> {
+    let coverer = Coverer {
         min_level,
         max_level,
         level_mod,
         max_cells,
         target_cells,
-    }
-    .cover_for_rule(&working, &affine, relation, rule)
-    .map_err(|error| match error {
-        crate::grid::CoverError::Preparation(error) => S2ComponentCoverError::Preparation(error),
-        crate::grid::CoverError::Budget(error) => S2ComponentCoverError::Budget(error),
-    })
-}
-
-/// S2's covering target is global, so aggregate syntax cannot decide either
-/// the component ordering or the share of an adaptive target.  The key is the
-/// full XY topology that reaches the grid (Z/M are deliberately absent): it is
-/// an in-process ordering key, never a serialized geometry identity.
-fn s2_component_key(component: Component<'_>) -> Vec<u64> {
-    fn append_points(key: &mut Vec<u64>, points: impl IntoIterator<Item = crate::geometry::Point>) {
-        for point in points {
-            key.push(point.x.to_bits());
-            key.push(point.y.to_bits());
-        }
-    }
-    let mut key = Vec::new();
-    match component {
-        Component::Point(point) => {
-            key.reserve(3);
-            key.push(0);
-            key.push(point.x.to_bits());
-            key.push(point.y.to_bits());
-        },
-        Component::LineString(line) => {
-            key.reserve(
-                line.len()
-                    .checked_mul(2)
-                    .and_then(|words| words.checked_add(2))
-                    .expect("an existing coordinate sequence has a representable key length"),
-            );
-            key.push(1);
-            key.push(line.len() as u64);
-            append_points(&mut key, line.iter());
-        },
-        Component::Polygon(polygon) => {
-            key.reserve(
-                polygon
-                    .shell
-                    .coord_count()
-                    .checked_mul(2)
-                    .and_then(|words| words.checked_add(3))
-                    .expect("an existing polygon shell has a representable key length"),
-            );
-            key.push(2);
-            key.push(polygon.holes.len() as u64);
-            key.push(polygon.shell.coord_count() as u64);
-            append_points(&mut key, polygon.shell.iter());
-            for hole in polygon.holes.iter() {
-                key.reserve(
-                    hole.coord_count()
-                        .checked_mul(2)
-                        .and_then(|words| words.checked_add(1))
-                        .expect("an existing polygon hole has a representable key length"),
-                );
-                key.push(hole.coord_count() as u64);
-                append_points(&mut key, hole.iter());
-            }
-        },
-    }
-    key
-}
-
-/// An atomic source component in the canonicalization broad phase.
-///
-/// Exact `Shape::covers` decides semantic containment; this index only avoids
-/// asking it about components whose planar envelopes cannot possibly contain
-/// one another.  In particular, a large ordinary MultiPoint has one R-tree
-/// candidate (itself) per point instead of a quadratic all-pairs scan.
-struct IndexedS2Component {
-    index: usize,
-    envelope: AABB<[f64; 2]>,
-}
-
-struct S2SourceComponent {
-    key: Vec<u64>,
-    shape: Shape,
-    bounds: Option<Bounds>,
-}
-
-impl RTreeObject for IndexedS2Component {
-    type Envelope = AABB<[f64; 2]>;
-
-    fn envelope(&self) -> Self::Envelope {
-        self.envelope
-    }
-}
-
-fn bounds_contain(outer: crate::geometry::Bounds, inner: crate::geometry::Bounds) -> bool {
-    outer.minx() <= inner.minx()
-        && outer.maxx() >= inner.maxx()
-        && outer.miny() <= inner.miny()
-        && outer.maxy() >= inner.maxy()
-}
-
-fn component_covers(left: &Shape, right: &Shape) -> crate::error::Result<bool> {
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let left_plan = crate::geometry::PreparedPlan::transient(left);
-    let right_plan = crate::geometry::PreparedPlan::transient(right);
-    let left_cache = crate::geometry::FrameDependentCaches::default();
-    let right_cache = crate::geometry::FrameDependentCaches::default();
-    let left = crate::geometry::GeographicPrepared::try_new(&left_plan, &left_cache, frame)?;
-    let right = crate::geometry::GeographicPrepared::try_new(&right_plan, &right_cache, frame)?;
-    crate::geometry::graph_relate_data_geographic(left, right)
-        .map(crate::geometry::De9im::is_covers)
-}
-
-/// Canonical components of one grid source.
-///
-/// A component that is already covered by another component adds no source
-/// support, so it cannot receive a private share of one adaptive target. This
-/// uses the source topology itself as a positive subset proof: ordering, ring
-/// start/direction, nested one-member collections, and contained points,
-/// lines, or polygons all describe the same region and therefore collapse.
-/// No grid proxy is allowed to establish that negative decision.
-fn canonical_s2_components(source: &Shape) -> Result<Vec<Shape>, S2ComponentCoverError> {
-    let mut components = Vec::new();
-    source
-        .try_for_each_first_component(&mut |component| {
-            components.push(S2SourceComponent {
-                key: s2_component_key(component),
-                shape: component.to_shape(),
-                bounds: None,
-            });
-            Ok::<_, std::convert::Infallible>(())
+    };
+    let owner = GridSourceOwner::build(source, domain).map_err(S2CoverError::Preparation)?;
+    let query = owner.query().map_err(S2CoverError::Preparation)?;
+    coverer
+        .cover_selected(source, query, rule)
+        .map_err(|error| match error {
+            crate::grid::CoverError::Preparation(error) => S2CoverError::Preparation(error),
+            crate::grid::CoverError::Budget(error) => S2CoverError::Budget(error),
         })
-        .expect("component collection cannot fail");
-    components.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    components.dedup_by(|left, right| left.key == right.key);
-
-    for component in &mut components {
-        component.bounds = component.shape.bounds();
-    }
-    let indexed_bounds = components
-        .iter()
-        .enumerate()
-        .filter_map(|(entry, component)| {
-            component.bounds.map(|bounds| IndexedS2Component {
-                index: entry,
-                envelope: AABB::from_corners([bounds.minx(), bounds.miny()], [
-                    bounds.maxx(),
-                    bounds.maxy(),
-                ]),
-            })
-        })
-        .collect();
-    let index = RTree::bulk_load(indexed_bounds);
-
-    // Deterministic raw ordering makes equal supports choose one stable
-    // representative. Keep only maximal source supports. The R-tree is a
-    // broad phase only: geographic covers is still the exact source predicate,
-    // never a cell or chord proxy. A component can be discarded only when an
-    // exact larger/equal support covers it; the lower key wins an equal pair.
-    let mut canonical = Vec::with_capacity(components.len());
-    for (candidate_index, candidate) in components.iter().enumerate() {
-        let Some(candidate_bounds) = candidate.bounds else {
-            canonical.push(candidate.shape.clone());
-            continue;
-        };
-        let candidate_envelope =
-            AABB::from_corners([candidate_bounds.minx(), candidate_bounds.miny()], [
-                candidate_bounds.maxx(),
-                candidate_bounds.maxy(),
-            ]);
-        let mut subsumed = false;
-        for support in index.locate_in_envelope_intersecting(candidate_envelope) {
-            if support.index == candidate_index {
-                continue;
-            }
-            let support_component = components
-                .get(support.index)
-                .expect("R-tree entries retain their source-component index");
-            let Some(support_bounds) = support_component.bounds else {
-                continue;
-            };
-            if !bounds_contain(support_bounds, candidate_bounds)
-                || !component_covers(&support_component.shape, &candidate.shape)
-                    .map_err(S2ComponentCoverError::Preparation)?
-            {
-                continue;
-            }
-            // Topologically equal supports cover each other; retain only
-            // the deterministically earlier raw key. A strict superset
-            // always wins regardless of its raw ordering.
-            if support.index < candidate_index
-                || !component_covers(&candidate.shape, &support_component.shape)
-                    .map_err(S2ComponentCoverError::Preparation)?
-            {
-                subsumed = true;
-                break;
-            }
-        }
-        if !subsumed {
-            canonical.push(candidate.shape.clone());
-        }
-    }
-    Ok(canonical)
 }
 
 /// Retain the first occurrence of each exact bbox window without changing its order.
@@ -294,7 +87,7 @@ fn cover_s2_shapes(
     max_cells: Option<usize>,
     target_cells: usize,
     rule: CoverRule,
-) -> Result<Vec<(CellId, bool)>, S2ComponentCoverError> {
+) -> Result<Vec<(CellId, bool)>, S2CoverError> {
     deduplicate_bbox_windows(&mut components);
     if components.is_empty() {
         return Ok(Vec::new());
@@ -315,20 +108,25 @@ fn cover_s2_shapes(
             NonZeroUsize::new(components.len()).expect("empty bbox windows returned above");
         let floors = components
             .iter()
-            .map(|component| -> Result<usize, S2ComponentCoverError> {
-                Ok(cover_s2_component(
-                    component, min_level, max_level, level_mod, max_cells, 1, rule,
+            .map(|component| -> Result<usize, S2CoverError> {
+                Ok(cover_s2_source(
+                    component,
+                    crate::geometry::TopologyDomain::Cartesian,
+                    min_level,
+                    max_level,
+                    level_mod,
+                    max_cells,
+                    1,
+                    rule,
                 )?
                 .into_cells()
                 .len())
             })
-            .collect::<Result<Vec<_>, S2ComponentCoverError>>()?;
+            .collect::<Result<Vec<_>, S2CoverError>>()?;
         let floor_total = floors
             .iter()
             .try_fold(0_usize, |total, &floor| total.checked_add(floor))
-            .ok_or_else(|| {
-                S2ComponentCoverError::Preparation(ResourceError::SizeOverflow.into())
-            })?;
+            .ok_or_else(|| S2CoverError::Preparation(ResourceError::SizeOverflow.into()))?;
         let remaining = target_cells.saturating_sub(floor_total);
         let per_component = remaining
             .checked_div(component_count.get())
@@ -352,8 +150,9 @@ fn cover_s2_shapes(
     let mut tagged = Vec::new();
     let mut unique = max_cells.map(|_| BTreeMap::<CellId, bool>::new());
     for (component, component_target) in components.iter().zip(component_targets) {
-        let covered = cover_s2_component(
+        let covered = cover_s2_source(
             component,
+            crate::geometry::TopologyDomain::Cartesian,
             min_level,
             max_level,
             level_mod,
@@ -374,7 +173,7 @@ fn cover_s2_shapes(
                     .checked_add(1)
                     .expect("unique S2 cell count fits usize");
                 crate::grid::ensure_cover_budget(next_len, Some(limit))
-                    .map_err(S2ComponentCoverError::Budget)?;
+                    .map_err(S2CoverError::Budget)?;
                 unique.insert(cell, interior);
             }
         } else {
@@ -401,31 +200,23 @@ fn cover_s2_shapes(
     Ok(merged)
 }
 
-/// Cover the semantic source in one adaptive traversal.
+/// Cover the complete semantic source in one adaptive traversal.
 ///
-/// `target_cells` is a quality target for the covered region, not an amount to
-/// divide between syntactic members. Passing a collection wholesale preserves
-/// the same source predicate for a bare polygon, a one-member wrapper, that
-/// polygon plus a contained line, and equivalent ring traversals. The bbox
-/// spelling still canonically decomposes disjoint longitude windows at its
-/// own owner below; it is a request for envelopes rather than this source set.
-pub(super) fn cover_s2_components(
+/// The selected source owner composes a collection before the coverer sees any
+/// candidate. Bbox windows retain their separate target apportionment below.
+pub(super) fn cover_s2_selected(
     source: &Shape,
+    domain: crate::geometry::TopologyDomain,
     min_level: u8,
     max_level: u8,
     level_mod: u8,
     max_cells: Option<usize>,
     target_cells: usize,
     rule: CoverRule,
-) -> Result<Vec<(CellId, bool)>, S2ComponentCoverError> {
-    let mut components = canonical_s2_components(source)?;
-    let canonical_source = match components.len() {
-        0 => return Ok(Vec::new()),
-        1 => components.pop().expect("one canonical S2 component"),
-        _ => Shape::geometry_collection(components).map_err(S2ComponentCoverError::Preparation)?,
-    };
-    cover_s2_component(
-        &canonical_source,
+) -> Result<Vec<(CellId, bool)>, S2CoverError> {
+    cover_s2_source(
+        source,
+        domain,
         min_level,
         max_level,
         level_mod,
@@ -467,9 +258,37 @@ pub(crate) fn build_coverage(
     if geometry.shape.is_empty() {
         return Err(GridCoverError::Empty("S2"));
     }
+    let domain = crate::geometry::topology_domain(&geometry.frame)?;
+    if cell_rule != CellRule::Bbox
+        && let crate::geometry::TopologyDomain::Spherical(frame) = domain
+    {
+        let rule = cover_rule(cell_rule);
+        let tagged = Coverer {
+            min_level: budget.min_level,
+            max_level: budget.max_level,
+            level_mod: budget.level_mod,
+            max_cells: budget.max_cells,
+            target_cells: budget.target_cells,
+        }
+        .cover_spherical(geometry.shape.as_ref(), frame, rule)?
+        .into_cells();
+        return Ok(membership_from_tagged(tagged, cell_rule, None));
+    }
     let (tagged, bbox_visible) = if cell_rule == CellRule::Bbox {
-        let cover_shape = cover_working_shape(&geometry.frame, geometry.shape.as_ref())?;
-        let windows = envelope_window_shapes(&cover_shape)?;
+        let windows = match domain {
+            crate::geometry::TopologyDomain::Spherical(frame) => {
+                spherical_envelope_windows(geometry.shape.as_ref(), frame)?
+            },
+            crate::geometry::TopologyDomain::Cartesian
+            | crate::geometry::TopologyDomain::Chart(_) => {
+                let cover_shape = cover_working_shape(&geometry.frame, geometry.shape.as_ref())?;
+                envelope_windows(&cover_shape)
+            },
+        };
+        let windows = windows
+            .into_iter()
+            .map(crate::geometry::bounds_to_shape)
+            .collect::<crate::error::Result<Vec<_>>>()?;
         let cells = cover_s2_shapes(
             windows,
             budget.min_level,
@@ -484,14 +303,10 @@ pub(crate) fn build_coverage(
         .collect();
         (Vec::new(), Some(cells))
     } else {
-        let rule = match cell_rule {
-            CellRule::Overlap => CoverRule::Overlap,
-            CellRule::Within => CoverRule::Within,
-            CellRule::Center => CoverRule::Center,
-            CellRule::Bbox => unreachable!("bbox uses window covering"),
-        };
-        let tagged = cover_s2_components(
+        let rule = cover_rule(cell_rule);
+        let tagged = cover_s2_selected(
             geometry.shape.as_ref(),
+            domain,
             budget.min_level,
             budget.max_level,
             budget.level_mod,
@@ -503,6 +318,15 @@ pub(crate) fn build_coverage(
     };
 
     Ok(membership_from_tagged(tagged, cell_rule, bbox_visible))
+}
+
+fn cover_rule(cell_rule: CellRule) -> CoverRule {
+    match cell_rule {
+        CellRule::Overlap => CoverRule::Overlap,
+        CellRule::Within => CoverRule::Within,
+        CellRule::Center => CoverRule::Center,
+        CellRule::Bbox => unreachable!("bbox uses its envelope windows"),
+    }
 }
 
 /// Register the S2 classes, flat functions, and pickle rebuilder.
@@ -517,9 +341,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod bbox_window_dedup_tests {
-    use super::{canonical_s2_components, deduplicate_bbox_windows, s2_component_key};
+    use super::deduplicate_bbox_windows;
     use crate::geometry::{LineSeq, Point, Shape};
-    use crate::py::cells::coverage_ops::envelope_window_shapes;
+    use crate::py::cells::coverage_ops::envelope_windows;
 
     fn line(west: f64, east: f64, latitude: f64) -> Shape {
         Shape::LineString(
@@ -533,77 +357,10 @@ mod bbox_window_dedup_tests {
 
     fn windows(lines: Vec<Shape>) -> Vec<Shape> {
         let source = Shape::geometry_collection(lines).expect("valid bbox components");
-        envelope_window_shapes(&source).expect("valid bbox query windows")
-    }
-
-    #[test]
-    fn first_owner_canonicalization_matches_occurrence_traversal_for_distinct_owners() {
-        let first = line(-4.0, -2.0, 1.0);
-        let second = line(2.0, 4.0, 1.0);
-        let equal_but_distinct = line(-4.0, -2.0, 1.0);
-        let source = Shape::geometry_collection(vec![first, second, equal_but_distinct])
-            .expect("distinct source components");
-
-        let mut keyed_occurrences = Vec::new();
-        source.for_each_component(&mut |component| {
-            keyed_occurrences.push((s2_component_key(component), component.to_shape()));
-        });
-        let occurrences: Vec<_> = keyed_occurrences
-            .iter()
-            .map(|(_, shape)| shape.clone())
-            .collect();
-        let mut first_owners = Vec::new();
-        source
-            .try_for_each_first_component(&mut |component| {
-                first_owners.push(component.to_shape());
-                Ok::<_, std::convert::Infallible>(())
-            })
-            .expect("component collection cannot fail");
-        assert_eq!(first_owners, occurrences);
-
-        keyed_occurrences.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        keyed_occurrences.dedup_by(|left, right| left.0 == right.0);
-        let expected: Vec<_> = keyed_occurrences
+        envelope_windows(&source)
             .into_iter()
-            .map(|(_, shape)| shape)
-            .collect();
-        assert_eq!(canonical_s2_components(&source).unwrap(), expected);
-    }
-
-    #[test]
-    fn first_owner_canonicalization_visits_a_shared_dag_once() {
-        let mut source = line(-4.0, -2.0, 1.0);
-        for _ in 0..9 {
-            source = Shape::geometry_collection(vec![source.clone(), source])
-                .expect("shared collection node");
-        }
-        let mut occurrences = 0;
-        source.for_each_component(&mut |_| occurrences += 1);
-        let canonical = canonical_s2_components(&source).expect("canonical source");
-        assert_eq!(occurrences, 1 << 9);
-        assert_eq!(canonical.len(), 1);
-    }
-
-    #[test]
-    fn canonicalization_keeps_exact_subset_elimination_between_distinct_owners() {
-        let polygon = crate::io::parse_wkt("POLYGON ((-4 -4, 4 -4, 4 4, -4 4, -4 -4))")
-            .expect("test polygon");
-        let duplicate = crate::io::parse_wkt("POLYGON ((-4 -4, 4 -4, 4 4, -4 4, -4 -4))")
-            .expect("distinct equal polygon");
-        let contained_line = line(-1.0, 1.0, 0.0);
-        let contained_point = Shape::Point(Point::new_raw_xy(0.0, 0.0));
-        let source = Shape::geometry_collection(vec![
-            polygon.clone(),
-            contained_line,
-            contained_point,
-            duplicate,
-        ])
-        .expect("distinct supported components");
-
-        assert_eq!(
-            canonical_s2_components(&source).expect("canonical components"),
-            vec![polygon]
-        );
+            .map(|bounds| crate::geometry::bounds_to_shape(bounds).unwrap())
+            .collect()
     }
 
     #[test]

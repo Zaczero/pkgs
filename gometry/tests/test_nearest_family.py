@@ -40,6 +40,11 @@ def _xy(point: gm.Geometry) -> tuple[float, float]:
     return (float(point.coords.x[0]), float(point.coords.y[0]))
 
 
+def _terminal_xy(line: gm.Geometry) -> list[tuple[float, float]]:
+    coords = line.coords
+    return [(float(coords.x[i]), float(coords.y[i])) for i in (0, -1)]
+
+
 def _alternating_line(vertex_count: int) -> gm.Geometry:
     return gm.LineString([
         (float(index), float(index % 2)) for index in range(vertex_count)
@@ -173,7 +178,7 @@ class TestObliqueFoot:
 def test_long_noncontact_line_nearest_points_use_exact_edge_projection() -> None:
     line = _alternating_line(4097)
     query = gm.Point(2048.25, 0.4)
-    left, right = gm.nearest_points(line, query, unit='planar')
+    left, right = gm.nearest_points(line, query, metric='cartesian')
     # On edge (2048, 0)-(2049, 1), the exact parameter is 13/40.
     assert left.x == pytest.approx(2048.0 + 13.0 / 40.0, abs=1e-12)
     assert left.y == pytest.approx(13.0 / 40.0, abs=1e-12)
@@ -245,7 +250,7 @@ class TestDegenerate:
     def test_collapsed_polygon_shell_nearest_points_use_line_support(self) -> None:
         collapsed = gm.from_wkt('POLYGON ((0 0,2 0,1 0,0 0))')
         query = gm.Point(1.0, 1.0)
-        left, right = gm.nearest_points(collapsed, query, unit='planar')
+        left, right = gm.nearest_points(collapsed, query, metric='cartesian')
 
         assert left.to_wkt() == 'POINT (1 0)'
         assert right.to_wkt() == 'POINT (1 1)'
@@ -333,7 +338,7 @@ class TestEmptyContract:
 
     def test_empty_sentinels_carry_crs(self) -> None:
         empty = gm.from_wkt('POLYGON EMPTY', crs=3857)
-        point = gm.Point(1, 1, crs=3857)
+        point = gm.Point(1, 1, space=gm.Space(crs=3857))
         a, b = gm.nearest_points(empty, point)
         assert a.crs == gm.CRS('EPSG:3857')
         assert b.crs == gm.CRS('EPSG:3857')
@@ -396,16 +401,20 @@ class TestSurfaceConsistency:
         )
         values = [gm.Point(1, 3, z=99, m=30), None, gm.Point(3, -2, z=7, m=40)]
         points = gm.GeometryArray(values)
-        gm.nearest_points(fixed, gm.Point(1, 3, z=99, m=30), unit='planar')
+        gm.nearest_points(fixed, gm.Point(1, 3, z=99, m=30), metric='cartesian')
         fixed_size = fixed.__sizeof__()
-        left, right = gm.nearest_points(fixed, points, unit='planar')
+        left, right = gm.nearest_points(fixed, points, metric='cartesian')
         assert left.to_wkt() == ['POINT ZM (1 0 2 12)', None, 'POINT ZM (3 0 6 16)']
         assert right.to_wkt() == ['POINT ZM (1 3 99 30)', None, 'POINT ZM (3 -2 7 40)']
         assert fixed.__sizeof__() == fixed_size
 
-        crossing = gm.LineString([(179, 0), (-179, 0)], crs=4326)
+        crossing = gm.LineString([(179, 0), (-179, 0)], space=gm.Space(crs=4326))
         probes = gm.GeometryArray(
-            [gm.Point(180, 1, crs=4326), None, gm.Point(170, 1, crs=4326)],
+            [
+                gm.Point(180, 1, space=gm.Space(crs=4326)),
+                None,
+                gm.Point(170, 1, space=gm.Space(crs=4326)),
+            ],
         )
         for operands in ((crossing, probes), (probes, crossing)):
             actual = gm.nearest_points(*operands)
@@ -477,16 +486,18 @@ class TestGeodesic:
     def test_geographic_witness_role_preserves_primitive_ordinates(
         self, source_wkt, expected_z, expected_m, reverse
     ) -> None:
-        point = gm.from_wkt('POINT ZM (0 0 7 70)', crs=4326, epoch=2020.0)
-        source = gm.from_wkt(source_wkt, crs=4326, epoch=2020.0)
+        space = gm.Space(crs=4326, epoch=2020.0, model='chart')
+        point = gm.from_wkt('POINT ZM (0 0 7 70)', space=space)
+        source = gm.from_wkt(source_wkt, space=space)
         left, right = (source, point) if reverse else (point, source)
         pair = gm.nearest_points(left, right)
         witness = pair[0 if reverse else 1]
         assert witness.z == pytest.approx(expected_z, rel=0.0, abs=4e-14)
         assert witness.m == expected_m
-        assert witness.crs == source.crs
-        assert witness.epoch == 2020.0
-        assert gm.distance(left, right).hex() == '0x1.afee6378861e6p+16'
+        assert witness.space == space
+        assert _xy(witness) == pytest.approx((0.0, 1.0), abs=1e-12)
+        expected_distance = Geod(ellps='WGS84').inv(0.0, 0.0, 0.0, 1.0)[2]
+        assert gm.distance(left, right) == pytest.approx(expected_distance, rel=1e-12)
         shortest = gm.shortest_line(left, right)
         index = 0 if reverse else -1
         assert shortest.coords.z[index] == pytest.approx(expected_z, rel=0.0, abs=4e-14)
@@ -499,11 +510,11 @@ class TestGeodesic:
     def test_geographic_witness_role_nullable_gathered_broadcast(
         self, reverse, array_pair
     ) -> None:
-        point = gm.from_wkt('POINT ZM (0 0 7 70)', crs=4326, epoch=2020.0)
+        space = gm.Space(crs=4326, epoch=2020.0, model='chart')
+        point = gm.from_wkt('POINT ZM (0 0 7 70)', space=space)
         source = gm.from_wkt(
             'MULTILINESTRING ZM ((0 1 10 100,1 2 20 200),(-1 1 30 300,1 1 50 500))',
-            crs=4326,
-            epoch=2020.0,
+            space=space,
         )
         sources = gm.GeometryArray([source, None, source])[[2, 0, 1, 2]]
         queries = gm.GeometryArray([point] * 4) if array_pair else point
@@ -516,14 +527,82 @@ class TestGeodesic:
             else:
                 assert witness.z == 40.0
                 assert witness.m == 400.0
-                assert witness.crs == source.crs
-                assert witness.epoch == 2020.0
+                assert witness.space == space
+                assert _xy(witness) == pytest.approx((0.0, 1.0), abs=1e-12)
         for row, shortest in enumerate(gm.shortest_line(left, right)):
             if row == 2:
                 assert shortest is None
             else:
                 assert shortest.coords.z[0 if reverse else -1] == 40.0
                 assert shortest.coords.m[0 if reverse else -1] == 400.0
+
+    @pytest.mark.parametrize('layout', ['scalar', 'gathered', 'paired'])
+    @pytest.mark.parametrize('reverse', [False, True])
+    @pytest.mark.parametrize('contact', [False, True])
+    def test_chart_nearest_keeps_operand_fields_on_the_crs_clock(
+        self, layout: str, reverse: bool, contact: bool
+    ) -> None:
+        space = gm.Space(crs=4326, model='chart')
+        source = gm.from_wkt('LINESTRING ZM (0 10 0 100, 0 70 200 500)', space=space)
+        lon = 0.0 if contact else 10.0
+        # The closest point on this meridian under a spherical metric has
+        # tan(latitude) = tan(probe latitude) / cos(longitude difference).
+        lat = math.degrees(
+            math.atan(math.tan(math.radians(40.0)) * math.cos(math.radians(lon)))
+        )
+        probe = gm.Point(lon, lat, z=7.0, m=70.0, space=space)
+        metric = gm.Sphere(radius=6_371_000.0)
+        geod = Geod(ellps='WGS84')
+        fraction = geod.inv(0.0, 10.0, 0.0, 40.0)[2] / geod.inv(0.0, 10.0, 0.0, 70.0)[2]
+        expected_z = 200.0 * fraction
+        expected_m = 100.0 + 400.0 * fraction
+        if layout == 'scalar':
+            sources, probes = source, probe
+        else:
+            sources = gm.GeometryArray([source, None, source])[[2, 1, 0]]
+            probes = gm.GeometryArray([probe] * 3) if layout == 'paired' else probe
+        left, right = (sources, probes) if reverse else (probes, sources)
+        pair = gm.nearest_points(left, right, metric=metric)
+        lines = gm.shortest_line(left, right, metric=metric)
+        rows = (
+            [(*pair, lines)]
+            if layout == 'scalar'
+            else list(zip(*pair, lines, strict=True))
+        )
+        for row, (first, last, line) in enumerate(rows):
+            if layout != 'scalar' and row == 1:
+                assert (first, last, line) == (None, None, None)
+                continue
+            src, query = (first, last) if reverse else (last, first)
+            assert src.space == query.space == line.space == space
+            assert _xy(src) == pytest.approx((0.0, 40.0), abs=2e-6)
+            assert (src.z, src.m) == pytest.approx((expected_z, expected_m), abs=2e-5)
+            assert (query.z, query.m) == (7.0, 70.0)
+            assert (line.coords.z[0], line.coords.m[0]) == (first.z, first.m)
+            assert (line.coords.z[-1], line.coords.m[-1]) == (last.z, last.m)
+
+    @pytest.mark.parametrize(
+        'model,expected_z,expected_m',
+        [('planar', 25.0, None), ('spherical', 10.0, 100.0)],
+    )
+    def test_physical_nearest_uses_the_stored_curve_model(
+        self, model, expected_z, expected_m
+    ) -> None:
+        space = gm.Space(crs=4326, model=model)
+        source = gm.from_wkt(
+            'MULTILINESTRING ZM ((0 1 10 100,1 2 20 200),(-1 1 30 300,1 1 50 500))',
+            space=space,
+        )
+        probe = gm.Point(0.0, 0.0, z=7.0, m=70.0, space=space)
+        # The Planar parallel has an eligible midpoint coincident with the
+        # first edge's endpoint. The Spherical minor arc bows north instead.
+        witness = gm.nearest_points(probe, source)[1]
+        assert _xy(witness) == (0.0, 1.0)
+        assert witness.z == expected_z
+        if expected_m is None:
+            assert not witness.has_m
+        else:
+            assert witness.m == expected_m
 
     @pytest.mark.parametrize(
         'longitude',
@@ -539,17 +618,17 @@ class TestGeodesic:
     def test_exact_geodesic_segment_contacts_survive_endpoint_guard(
         self, longitude: float
     ) -> None:
-        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], crs=4326)
-        query = gm.Point(longitude, 0.0, crs=4326)
+        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], space=gm.Space(crs=4326))
+        query = gm.Point(longitude, 0.0, space=gm.Space(crs=4326))
 
         assert gm.distance(query, line) == 0.0
         assert gm.dwithin(query, line, 0.0)
         assert gm.nearest_points(query, line)[1].to_wkt() == query.to_wkt()
 
     def test_point_to_line_geodesic_clamps_to_endpoint_without_tie_drift(self) -> None:
-        query = gm.Point(6.0, 3.0, crs=4326)
-        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], crs=4326)
-        endpoint = gm.Point(5.0, 0.0, crs=4326)
+        query = gm.Point(6.0, 3.0, space=gm.Space(crs=4326))
+        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], space=gm.Space(crs=4326))
+        endpoint = gm.Point(5.0, 0.0, space=gm.Space(crs=4326))
 
         # The equator is a geodesic, and the perpendicular meridian through
         # (6, 3) meets its supporting line at longitude 6, beyond the finite
@@ -562,13 +641,16 @@ class TestGeodesic:
         endpoint_distance = gm.distance(query, endpoint)
         rounding_floor = 32.0 * math.ulp(max(line_distance, endpoint_distance, 1.0))
         assert abs(line_distance - endpoint_distance) <= rounding_floor
-        assert gm.shortest_line(query, line).to_wkt() == 'LINESTRING (6 3, 5 0)'
+        connector = gm.shortest_line(query, line)
+        assert _terminal_xy(connector) == [(6.0, 3.0), (5.0, 0.0)]
+        assert connector.space == line.space
+        assert connector.length == pytest.approx(endpoint_distance, rel=1e-8)
         assert line.line_locate(query) == line.length
 
     def test_point_near_geodesic_endpoint_is_not_fabricated_contact(self) -> None:
-        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], crs=4326)
-        endpoint = gm.Point(5.0, 0.0, crs=4326)
-        query = gm.Point(5.0, 1.0e-12, crs=4326)
+        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], space=gm.Space(crs=4326))
+        endpoint = gm.Point(5.0, 0.0, space=gm.Space(crs=4326))
+        query = gm.Point(5.0, 1e-12, space=gm.Space(crs=4326))
 
         # The query is just north of the equator, not on it. Its distance to
         # the endpoint is positive, so a contact tolerance must not return the
@@ -584,12 +666,16 @@ class TestGeodesic:
         [1.0e-12, 1.0e-11, 1.0e-9],
         ids=['one-trillionth-degree', 'ten-trillionths-degree', 'one-billionth-degree'],
     )
+    @pytest.mark.parametrize('reverse', [False, True], ids=['forward', 'reverse'])
     def test_positive_geodesic_dwithin_refines_near_endpoint(
-        self, delta: float
+        self, delta: float, *, reverse: bool
     ) -> None:
-        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], crs=4326)
-        endpoint = gm.Point(5.0, 0.0, crs=4326)
-        query = gm.Point(5.0 + delta, 0.0, crs=4326)
+        vertices = [(0.0, 0.0), (5.0, 0.0)]
+        if reverse:
+            vertices.reverse()
+        line = gm.LineString(vertices, space=gm.Space(crs=4326))
+        endpoint = gm.Point(5.0, 0.0, space=gm.Space(crs=4326))
+        query = gm.Point(5.0 + delta, 0.0, space=gm.Space(crs=4326))
         endpoint_distance = gm.distance(query, endpoint)
 
         assert endpoint_distance > 0.0
@@ -602,8 +688,8 @@ class TestGeodesic:
     def test_geodesic_dwithin_rejects_a_point_1000_001_metres_beyond_radius(
         self,
     ) -> None:
-        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], crs=4326)
-        endpoint = gm.Point(5.0, 0.0, crs=4326)
+        line = gm.LineString([(0.0, 0.0), (5.0, 0.0)], space=gm.Space(crs=4326))
+        endpoint = gm.Point(5.0, 0.0, space=gm.Space(crs=4326))
         query = endpoint.destination(90.0, 1000.001)
         endpoint_distance = gm.distance(query, endpoint)
 
@@ -626,11 +712,13 @@ class TestGeodesic:
     def test_geodesic_point_segment_sweep_is_attained(
         self, segment_length: float
     ) -> None:
-        line = gm.LineString([(0.0, 0.0), (segment_length, 0.0)], crs=4326)
-        exhibited = gm.Point(segment_length / 2.0, 0.0, crs=4326)
+        line = gm.LineString(
+            [(0.0, 0.0), (segment_length, 0.0)], space=gm.Space(crs=4326)
+        )
+        exhibited = gm.Point(segment_length / 2.0, 0.0, space=gm.Space(crs=4326))
 
         for latitude in (1.0e-9, 1.0e-7, 1.0e-5, 1.0e-4, 1.0e-2, 1.0, 20.0):
-            query = gm.Point(segment_length / 2.0, latitude, crs=4326)
+            query = gm.Point(segment_length / 2.0, latitude, space=gm.Space(crs=4326))
             distance = gm.distance(query, line)
             exhibited_distance = gm.distance(query, exhibited)
             _, witness = gm.nearest_points(query, line)
@@ -650,19 +738,21 @@ class TestGeodesic:
     def test_geodesic_hausdorff_extremum_is_bounded_and_attained(
         self, first_target: float, second_target: float, argmax: float
     ) -> None:
-        source = gm.LineString([(0.0, 0.0), (10.0, 0.0)], crs=4326)
-        target = gm.MultiPoint([(first_target, 0.0), (second_target, 0.0)], crs=4326)
+        source = gm.LineString([(0.0, 0.0), (10.0, 0.0)], space=gm.Space(crs=4326))
+        target = gm.MultiPoint(
+            [(first_target, 0.0), (second_target, 0.0)], space=gm.Space(crs=4326)
+        )
 
         reported = gm.hausdorff_distance(source, target)
-        exhibited = gm.distance(gm.Point(argmax, 0.0, crs=4326), target)
+        exhibited = gm.distance(gm.Point(argmax, 0.0, space=gm.Space(crs=4326)), target)
         rounding_floor = 32.0 * math.ulp(max(reported, exhibited, 1.0))
 
         assert reported <= exhibited + rounding_floor
         assert exhibited - reported <= 1.0e-2 + rounding_floor
 
     def test_point_to_line_geodesic(self) -> None:
-        point = gm.Point(0.5, 0.5, crs=4326)
-        line = gm.LineString([(0, 0), (10, 0)], crs=4326)
+        point = gm.Point(0.5, 0.5, space=gm.Space(crs=4326))
+        line = gm.LineString([(0, 0), (10, 0)], space=gm.Space(crs=4326))
         line_geom = gm.shortest_line(point, line)
         ends = _endpoints(line_geom)
         assert ends[0] == pytest.approx((0.5, 0.5))
@@ -695,11 +785,12 @@ class TestGeodesic:
     def test_geodesic_point_shortest_line_preserves_selected_source_positions(
         self, target_is_collection: bool, query_is_left: bool
     ) -> None:
-        query = gm.Point(-123.456789, -55.678912, crs=4326)
-        target_point = gm.Point(168.4349693, 54.4497109, crs=4326)
+        space = gm.Space(crs=4326, model='chart')
+        query = gm.Point(-123.456789, -55.678912, space=space)
+        target_point = gm.Point(168.4349693, 54.4497109, space=space)
         target_collection = gm.from_wkt(
             'GEOMETRYCOLLECTION (POINT (168.4349693 54.4497109))',
-            crs=4326,
+            space=space,
         )
         bare_operands = (
             (query, target_point) if query_is_left else (target_point, query)
@@ -725,13 +816,21 @@ class TestGeodesic:
 
         bare_line = gm.shortest_line(*bare_operands)
         line = gm.shortest_line(*operands)
-        assert _endpoints(bare_line) == expected_endpoints
-        assert _endpoints(line) == expected_endpoints
+        assert _terminal_xy(bare_line) == expected_endpoints
+        assert _terminal_xy(line) == expected_endpoints
+        assert line.space == space
+
+    def test_planar_shortest_line_rejects_wrapped_connector(self) -> None:
+        space = gm.Space(crs=4326)
+        query = gm.Point(-123.456789, -55.678912, space=space)
+        target = gm.Point(168.4349693, 54.4497109, space=space)
+        with pytest.raises(gm.InvalidGeometryError, match='planar longitude branch'):
+            gm.shortest_line(query, target)
 
     def test_geodesic_shortest_line_connects_collection_interior_witness_with_zm(
         self,
     ) -> None:
-        query = gm.Point(5.0, 1.0, z=30.0, m=300.0, crs=4326)
+        query = gm.Point(5.0, 1.0, z=30.0, m=300.0, space=gm.Space(crs=4326))
         target = gm.from_wkt(
             'GEOMETRYCOLLECTION (LINESTRING ZM (0 0 10 100, 10 0 20 200))',
             crs=4326,
@@ -762,11 +861,12 @@ class TestGeodesic:
     def test_geodesic_fixed_array_shortest_line_reads_wrapped_point_witnesses(
         self, layout: str, query_is_left: bool
     ) -> None:
-        query = gm.Point(-123.456789, -55.678912, crs=4326)
-        target_point = gm.Point(168.4349693, 54.4497109, crs=4326)
+        space = gm.Space(crs=4326, model='chart')
+        query = gm.Point(-123.456789, -55.678912, space=space)
+        target_point = gm.Point(168.4349693, 54.4497109, space=space)
         target_collection = gm.from_wkt(
             'GEOMETRYCOLLECTION (POINT (168.4349693 54.4497109))',
-            crs=4326,
+            space=space,
         )
         if layout == 'dense':
             array = gm.GeometryArray([target_point, target_collection])
@@ -776,7 +876,7 @@ class TestGeodesic:
             expected_targets = [None, target_collection, target_point]
         else:
             source = gm.GeometryArray([
-                gm.Point(-1.0, -1.0, crs=4326),
+                gm.Point(-1.0, -1.0, space=space),
                 target_collection,
                 None,
                 target_point,
@@ -792,6 +892,7 @@ class TestGeodesic:
         assert result.is_missing.tolist() == [
             target is None for target in expected_targets
         ]
+        assert result.space == space
         expected_endpoints = (
             [(-123.456789, -55.678912), (168.4349693, 54.4497109)]
             if query_is_left
@@ -802,21 +903,24 @@ class TestGeodesic:
             if target is None:
                 assert line is None
                 continue
-            assert _endpoints(line) == expected_endpoints
+            assert _terminal_xy(line) == expected_endpoints
 
     def test_planar_override(self) -> None:
-        point = gm.Point(0.5, 0.5, crs=4326)
-        line = gm.LineString([(0, 0), (10, 0)], crs=4326)
+        point = gm.Point(0.5, 0.5, space=gm.Space(crs=4326))
+        line = gm.LineString([(0, 0), (10, 0)], space=gm.Space(crs=4326))
         assert (
-            gm.shortest_line(point, line, unit='planar')
+            gm.shortest_line(point, line, metric='cartesian')
         ).to_wkt() == 'LINESTRING (0.5 0.5, 0.5 0)'
 
     def test_subdivided_half_turn_shortest_line_uses_common_axes(self) -> None:
-        left = gm.from_wkt('POINT Z (180 89 12)', crs=4326)
-        right = gm.Point(0.0, 89.0, crs=4326)
+        space = gm.Space(crs=4326, model='chart')
+        left = gm.from_wkt('POINT Z (180 89 12)', space=space)
+        right = gm.Point(0.0, 89.0, space=space)
         line = gm.shortest_line(left, right)
         assert line.coordinate_axes == 'XY'
-        assert list(line.coords) == [(-180.0, 89.0), (90.0, 89.0), (0.0, 89.0)]
+        assert _terminal_xy(line) == [(180.0, 89.0), (0.0, 89.0)]
+        assert max(line.coords.y) == 90.0
+        assert line.space == space
 
     @pytest.mark.parametrize(
         ('layout', 'fixed_is_left', 'expected'),
@@ -850,9 +954,10 @@ class TestGeodesic:
         # Equatorial 179→-179 is the 2° seam segment. (180, 1) sits on that
         # meridian, so the foot is (180, 0), the same meridian as (-180, 0).
         # The second row is point-point, so the vertices are the inputs.
-        crossing = gm.LineString([(179.0, 0.0), (-179.0, 0.0)], crs=4326, epoch=2020.0)
-        plain = gm.Point(170.0, 1.0, crs=4326, epoch=2020.0)
-        probe = gm.Point(180.0, 1.0, crs=4326, epoch=2020.0)
+        space = gm.Space(crs=4326, epoch=2020.0, model='chart')
+        crossing = gm.LineString([(179.0, 0.0), (-179.0, 0.0)], space=space)
+        plain = gm.Point(170.0, 1.0, space=space)
+        probe = gm.Point(180.0, 1.0, space=space)
         if layout == 'dense':
             array = gm.GeometryArray([crossing, plain])
             missing = [False, False]
@@ -907,9 +1012,10 @@ class TestGeodesic:
         fixed_is_left: bool,
         expected: list[tuple[tuple[float, float], tuple[float, float]]],
     ) -> None:
-        pole = gm.Point(0.0, 90.0, crs=4326, epoch=2020.0)
-        high = gm.Point(180.0, 89.0, crs=4326, epoch=2020.0)
-        probe = gm.Point(0.0, 89.0, crs=4326, epoch=2020.0)
+        space = gm.Space(crs=4326, epoch=2020.0, model='chart')
+        pole = gm.Point(0.0, 90.0, space=space)
+        high = gm.Point(180.0, 89.0, space=space)
+        probe = gm.Point(0.0, 89.0, space=space)
         if layout == 'dense':
             array = gm.GeometryArray([pole, high])
             missing = [False, False]

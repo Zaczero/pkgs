@@ -8,7 +8,10 @@ use super::sites::{
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::{ExactDyadic, ExactRational};
 
-pub(super) fn retained_edge_displacement(
+/// Signed native displacement of an already retained branch, before rounding.
+///
+/// The endpoints and relative period count belong to the same admitted edge.
+pub(crate) fn retained_edge_displacement(
     edge: crate::geographic::RetainedChartDisplacement,
     axis: crate::geographic::PeriodicAxis,
 ) -> crate::error::Result<ExactDyadic> {
@@ -30,8 +33,107 @@ fn retained_edge_delta(
     )?))
 }
 
-fn exact_lifted_edge_delta(endpoints: [&ExactRational; 2]) -> crate::error::Result<ExactRational> {
-    endpoints[1].try_subtract(endpoints[0])
+/// Invert an admitted periodic Chart edge at an exact model position.
+///
+/// The retained directed longitude relation, including a half-turn's bank,
+/// owns the parameter. A horizontal edge selects the earliest matching visit;
+/// a stationary pole connection returns its entry. Incidence is independent
+/// of measuring surface and numerical proximity.
+pub(crate) fn retained_source_parameter(
+    frame: crate::geographic::GeographicFrame,
+    edge: crate::geographic::RetainedChartDisplacement,
+    latitudes: [f64; 2],
+    point: crate::geometry::Point,
+) -> crate::error::Result<Option<ExactRational>> {
+    retained_source_parameter_exact(frame, edge, latitudes, &[
+        ExactRational::from_f64(point.x),
+        ExactRational::from_f64(crate::geographic::Latitude::from_admitted(frame, point.y).get()),
+    ])
+}
+
+/// Exact lifted coordinates at one original Chart parameter.
+pub(crate) fn retained_source_coordinates(
+    frame: crate::geographic::GeographicFrame,
+    edge: crate::geographic::RetainedChartDisplacement,
+    latitudes: [f64; 2],
+    parameter: &ExactRational,
+) -> crate::error::Result<[ExactRational; 2]> {
+    let axis = frame.longitude();
+    let latitudes =
+        latitudes.map(|value| crate::geographic::Latitude::from_admitted(frame, value).get());
+    let longitude = ExactRational::from_f64(edge.endpoints()[0].get())
+        .try_add(&retained_edge_delta(edge, axis)?.try_product(parameter)?)?;
+    let start = ExactRational::from_f64(latitudes[0]);
+    let latitude = start.try_add(
+        &ExactRational::from_f64(latitudes[1])
+            .try_subtract(&start)?
+            .try_product(parameter)?,
+    )?;
+    Ok([longitude, latitude])
+}
+
+/// Invert an exact geographic position without rounding a constructed cut site.
+pub(crate) fn retained_source_parameter_exact(
+    frame: crate::geographic::GeographicFrame,
+    edge: crate::geographic::RetainedChartDisplacement,
+    latitudes: [f64; 2],
+    point: &[ExactRational; 2],
+) -> crate::error::Result<Option<ExactRational>> {
+    use super::sites::split_rational_native_site_with_work;
+    use crate::work::Unmetered;
+    let axis = frame.longitude();
+    let latitudes =
+        latitudes.map(|value| crate::geographic::Latitude::from_admitted(frame, value).get());
+    let start = ExactRational::from_f64(edge.endpoints()[0].get());
+    let delta = retained_edge_delta(edge, axis)?;
+    let latitude = &point[1];
+    let latitude_start = ExactRational::from_f64(latitudes[0]);
+    let latitude_delta = ExactRational::from_f64(latitudes[1]).try_subtract(&latitude_start)?;
+    let pole = latitude
+        .try_cmp(&ExactRational::from_f64(frame.pole()))?
+        .is_eq()
+        || latitude
+            .try_cmp(&ExactRational::from_f64(-frame.pole()))?
+            .is_eq();
+    let zero = ExactRational::zero();
+    let one = ExactRational::one();
+    let phase = |value: &ExactRational| -> crate::error::Result<ExactRational> {
+        let (residual, _) = split_rational_native_site_with_work(
+            value,
+            axis.period(),
+            axis.half_period(),
+            &mut Unmetered,
+        )?;
+        Ok(residual.into_owned())
+    };
+    let query = &point[0];
+    let parameter = if latitude_delta.is_zero() {
+        if latitude.try_cmp(&latitude_start)?.is_ne() {
+            return Ok(None);
+        }
+        if pole {
+            return Ok(Some(zero));
+        }
+        let mut offset = phase(&query.try_subtract(&start)?)?;
+        if delta.is_zero() {
+            return Ok(offset.is_zero().then_some(zero));
+        }
+        if offset.try_cmp(&zero)?.is_lt() && delta.try_cmp(&zero)?.is_gt() {
+            offset = offset.try_add(&ExactRational::from_f64(axis.period()))?;
+        } else if offset.try_cmp(&zero)?.is_gt() && delta.try_cmp(&zero)?.is_lt() {
+            offset = offset.try_subtract(&ExactRational::from_f64(axis.period()))?;
+        }
+        offset.try_quotient(&delta)?
+    } else {
+        latitude
+            .try_subtract(&latitude_start)?
+            .try_quotient(&latitude_delta)?
+    };
+    if parameter.try_cmp(&zero)?.is_lt() || parameter.try_cmp(&one)?.is_gt() {
+        return Ok(None);
+    }
+    let longitude = start.try_add(&delta.try_product(&parameter)?)?;
+    Ok((pole || phase(&longitude.try_subtract(query)?)?.is_zero()).then_some(parameter))
 }
 
 pub(crate) fn retained_edge_from_lifted_binary64_pair(
@@ -73,110 +175,6 @@ pub(crate) fn retained_edge_from_lifted_binary64_pair(
             relative_periods,
         ),
     )
-}
-
-/// Rebuild a same-frame retained relation from the endpoint pair and the
-/// producer's discrete chart class. `Minor` magnitude is deliberately ignored;
-/// a half-turn witness selects one of the two valid directed branches.
-pub(crate) fn retained_edge_from_chart_witness(
-    axis: crate::geographic::PeriodicAxis,
-    endpoints: [f64; 2],
-    witness: crate::geographic::ChartStep,
-) -> crate::error::Result<crate::geographic::RetainedChartDisplacement> {
-    use crate::geographic::{ChartStep, EdgeDirection, RetainedChartDisplacement, TurnDirection};
-
-    let connection = axis
-        .chart_connection(endpoints[0], endpoints[1])
-        .map_err(|error| crate::geometry::GeometryErrorKind::Invalid(error.to_string().into()))?;
-    let natives = [connection.start, connection.end];
-    let relation = match witness {
-        ChartStep::Circle(direction) => {
-            if connection.step != ChartStep::Circle(direction) {
-                return Err(crate::geometry::GeometryErrorKind::Invalid(
-                    "stored chart circle disagrees with its represented endpoint pair".into(),
-                )
-                .into());
-            }
-            let sign = if direction == TurnDirection::Negative {
-                -1.0
-            } else {
-                1.0
-            };
-            let target = ExactRational::from_f64(sign * axis.period());
-            let periods = retained_periods_for_exact_delta(axis, natives, &target)?;
-            RetainedChartDisplacement::from_native_endpoints(natives, periods)
-        },
-        ChartStep::Shortest(EdgeDirection::HalfTurn(direction)) => {
-            let sign = if direction == TurnDirection::Negative {
-                -1.0
-            } else {
-                1.0
-            };
-            let target = ExactRational::from_f64(sign * axis.half_period());
-            let periods = retained_periods_for_exact_delta(axis, natives, &target)?;
-            let edge = RetainedChartDisplacement::from_native_endpoints(natives, periods);
-            if retained_native_interval_class(edge, axis, 0.0, 1.0)?
-                != crate::geographic::RetainedLongitudeClass::HalfTurn(direction)
-            {
-                return Err(crate::geometry::GeometryErrorKind::Invalid(
-                    "stored half-turn direction disagrees with its represented endpoint pair"
-                        .into(),
-                )
-                .into());
-            }
-            edge
-        },
-        ChartStep::Shortest(EdgeDirection::Minor(0.0)) => {
-            let edge = RetainedChartDisplacement::from_native_endpoints(natives, 0);
-            if retained_native_interval_class(edge, axis, 0.0, 1.0)?
-                != crate::geographic::RetainedLongitudeClass::Zero
-            {
-                return Err(crate::geometry::GeometryErrorKind::Invalid(
-                    "stored zero chart step disagrees with its represented endpoint pair".into(),
-                )
-                .into());
-            }
-            edge
-        },
-        ChartStep::Shortest(EdgeDirection::Minor(delta)) => {
-            let direction = if delta.is_sign_negative() {
-                TurnDirection::Negative
-            } else {
-                TurnDirection::Positive
-            };
-            let edge = connection.retained();
-            if retained_native_interval_class(edge, axis, 0.0, 1.0)?
-                != crate::geographic::RetainedLongitudeClass::Minor(direction)
-            {
-                return Err(crate::geometry::GeometryErrorKind::Invalid(
-                    "stored minor direction disagrees with its represented endpoint pair".into(),
-                )
-                .into());
-            }
-            edge
-        },
-    };
-    Ok(relation)
-}
-
-fn retained_periods_for_exact_delta(
-    axis: crate::geographic::PeriodicAxis,
-    endpoints: [crate::geographic::CanonicalLongitude; 2],
-    target_delta: &ExactRational,
-) -> crate::error::Result<i64> {
-    let native_delta = ExactRational::from_f64(endpoints[1].get())
-        .try_subtract(&ExactRational::from_f64(endpoints[0].get()))?;
-    let relative_lift = target_delta
-        .try_subtract(&native_delta)?
-        .try_quotient(&ExactRational::from_f64(axis.period()))?;
-    let (numerator, denominator) = relative_lift.parts();
-    if !denominator.is_one() {
-        return Err(crate::geometry::GeometryErrorKind::Invalid(
-            "stored chart class does not select an integral endpoint lift".into(),
-        )
-        .into());
-    }
-    exact_integer_i64(numerator)
 }
 
 fn exact_parameter_span(from: f64, to: f64) -> crate::error::Result<ExactRational> {
@@ -242,17 +240,6 @@ pub(crate) fn retained_native_interval_class(
     exact_delta_class(&delta, axis)
 }
 
-pub(crate) fn retained_exact_interval_class(
-    endpoints: [&ExactRational; 2],
-    axis: crate::geographic::PeriodicAxis,
-    from: f64,
-    to: f64,
-) -> crate::error::Result<crate::geographic::RetainedLongitudeClass> {
-    let span = exact_parameter_span(from, to)?;
-    let delta = exact_lifted_edge_delta(endpoints)?.try_product(&span)?;
-    exact_delta_class(&delta, axis)
-}
-
 fn strict_subhalf_piece_count(
     delta: &ExactRational,
     axis: crate::geographic::PeriodicAxis,
@@ -285,13 +272,6 @@ pub(crate) fn retained_native_split_piece_count(
     axis: crate::geographic::PeriodicAxis,
 ) -> crate::error::Result<usize> {
     strict_subhalf_piece_count(&retained_edge_delta(edge, axis)?, axis)
-}
-
-pub(crate) fn retained_exact_split_piece_count(
-    endpoints: [&ExactRational; 2],
-    axis: crate::geographic::PeriodicAxis,
-) -> crate::error::Result<usize> {
-    strict_subhalf_piece_count(&exact_lifted_edge_delta(endpoints)?, axis)
 }
 
 fn written_exact_longitude(
@@ -358,31 +338,6 @@ pub(crate) fn retained_native_publisher_sample(
     retained_exact_site_sample(axis, &position)
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "zero and one are exact publisher parameters selecting authentic endpoint records"
-)]
-pub(crate) fn retained_exact_publisher_sample(
-    axis: crate::geographic::PeriodicAxis,
-    endpoints: [&ExactRational; 2],
-    parameter: f64,
-) -> crate::error::Result<RetainedComputedSample> {
-    if !(parameter.is_finite() && (0.0..=1.0).contains(&parameter)) {
-        return Err(crate::geometry::GeometryErrorKind::unrepresentable_output(
-            "computed edge",
-        ));
-    }
-    let position = if parameter == 0.0 {
-        endpoints[0].clone()
-    } else if parameter == 1.0 {
-        endpoints[1].clone()
-    } else {
-        let delta = exact_lifted_edge_delta(endpoints)?;
-        endpoints[0].try_add(&delta.try_product(&ExactRational::from_f64(parameter))?)?
-    };
-    retained_exact_site_sample(axis, &position)
-}
-
 /// Recover a local retained relation from two emitted samples.
 ///
 /// Subtract the exact chart positions before narrowing the relative period
@@ -435,7 +390,7 @@ pub(crate) fn retained_source_interval_reads_as(
 ) -> crate::error::Result<bool> {
     use std::cmp::Ordering;
 
-    use crate::geographic::{ChartStep, EdgeDirection, Latitude, SeamIdentity, TurnDirection};
+    use crate::geographic::{ChartStep, EdgeDirection, Latitude, SeamIdentity};
 
     let axis = frame.longitude();
     if !(from.is_finite()
@@ -478,15 +433,8 @@ pub(crate) fn retained_source_interval_reads_as(
 
     let longitude_delta_is_zero = delta.is_zero();
     let negative = delta.negative;
-    let direction_matches = |direction| {
-        matches!(
-            (direction, negative),
-            (TurnDirection::Negative, true) | (TurnDirection::Positive, false)
-        )
-    };
     let magnitude = delta.abs();
     let half_period = ExactDyadic::from_f64(axis.half_period());
-    let period = ExactDyadic::from_f64(axis.period());
     let longitude_matches = match readback {
         ChartStep::Shortest(EdgeDirection::Minor(value)) if longitude_delta_is_zero => value == 0.0,
         ChartStep::Shortest(EdgeDirection::Minor(value)) => {
@@ -495,9 +443,6 @@ pub(crate) fn retained_source_interval_reads_as(
                 && value.is_sign_negative() == negative
         },
         ChartStep::Shortest(EdgeDirection::HalfTurn(_)) => false,
-        ChartStep::Circle(direction) => {
-            magnitude.cmp(&period) == Ordering::Equal && direction_matches(direction)
-        },
     };
     let latitude_matches = if latitude_delta.is_zero() {
         start_latitude == end_latitude

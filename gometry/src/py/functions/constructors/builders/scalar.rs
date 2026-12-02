@@ -1,5 +1,7 @@
 use super::*;
 use crate::geometry::same_topological_coordinate;
+use crate::geometry::space::GeometryModel;
+use crate::geometry::types::ensure_coordseq_vertex_capacity;
 
 /// The canonical `LINESTRING EMPTY`.
 pub(super) const fn empty_line_string() -> Shape {
@@ -32,10 +34,9 @@ pub(crate) fn build_point(
     y: Option<&Bound<'_, PyAny>>,
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<PyGeometry> {
-    let mut row_frame = Frame::None;
+    let mut source = None;
     let shape = match (x, y) {
         (Some(x), Some(y)) => {
             let x = finite_coordinate_required("x", x)?;
@@ -48,7 +49,7 @@ pub(crate) fn build_point(
             let point = if let Some(geometry) = exact_geometry(value) {
                 match geometry.shape.shape() {
                     Shape::Point(point) => {
-                        row_frame = geometry.frame.clone();
+                        source = Some(geometry.frame.clone());
                         *point
                     },
                     Shape::Empty(GeometryKind::Point, axes) => {
@@ -57,12 +58,10 @@ pub(crate) fn build_point(
                                 "empty point takes no z/m; pass x and y for a non-empty point",
                             ));
                         }
-                        row_frame = geometry.frame.clone();
-                        return geometry_with_frame(
+                        return geometry_from_source(
                             Shape::typed_empty(GeometryKind::Point, *axes),
-                            row_frame,
-                            crs,
-                            epoch,
+                            &geometry.frame,
+                            request,
                         );
                     },
                     shape @ (Shape::MultiPoint(_)
@@ -80,6 +79,13 @@ pub(crate) fn build_point(
                             "Point",
                             Some(shape.geometry_type()),
                         ));
+                    },
+                    crate::geometry::Shape::Extended(extended) => {
+                        return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                            "this operation",
+                            extended.kind(),
+                        )
+                        .into());
                     },
                 }
             } else {
@@ -103,10 +109,10 @@ pub(crate) fn build_point(
             ));
         },
     };
-    if matches!(row_frame, Frame::None) {
-        geometry_with_crs_epoch(shape, crs, epoch)
+    if let Some(source) = source {
+        geometry_from_source(shape, &source, request)
     } else {
-        geometry_with_frame(shape, row_frame, crs, epoch)
+        Ok(PyGeometry::with_frame(shape, request.into_raw()))
     }
 }
 
@@ -140,26 +146,52 @@ pub(crate) fn build_line_string(
     y: Option<&Bound<'_, PyAny>>,
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<PyGeometry> {
     // No coordinates → `LINESTRING EMPTY` (Shapely-compatible `LineString()`).
     if coordinates.is_none() && x.is_none() && y.is_none() && z.is_none() && m.is_none() {
-        return geometry_with_crs_epoch(empty_line_string(), crs, epoch);
+        return Ok(PyGeometry::with_frame(
+            empty_line_string(),
+            request.into_raw(),
+        ));
     }
     let vertices = coordinate_vertices(coordinates, x, y, z, m)?;
     if vertices.is_empty() {
-        return geometry_with_crs_epoch(
+        return Ok(PyGeometry::with_frame(
             Shape::typed_empty(GeometryKind::LineString, vertices.axes()),
-            crs,
-            epoch,
-        );
+            request.into_raw(),
+        ));
     }
-    geometry_with_crs_epoch(
+    Ok(PyGeometry::with_frame(
         Shape::LineString(LineSeq::try_new(vertices).map_err(PyErr::from)?),
-        crs,
-        epoch,
-    )
+        request.into_raw(),
+    ))
+}
+
+/// Build a planar `CircularString` without applying line-string admission to
+/// its control points. The arc kind owns its point-count diagnostic.
+pub(crate) fn build_circular_string(
+    coordinates: Option<&Bound<'_, PyAny>>,
+    x: Option<&Bound<'_, PyAny>>,
+    y: Option<&Bound<'_, PyAny>>,
+    z: Option<&Bound<'_, PyAny>>,
+    m: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
+) -> PyResult<PyGeometry> {
+    let kind = GeometryKind::CircularString;
+    let frame = request.into_raw();
+    super::require_planar(kind, &frame)?;
+    let vertices = if [coordinates, x, y, z, m].iter().all(Option::is_none) {
+        CoordSeq::empty(CoordinateAxes::XY)
+    } else {
+        coordinate_vertices(coordinates, x, y, z, m)?
+    };
+    let shape = if vertices.is_empty() {
+        Shape::typed_empty(kind, vertices.axes())
+    } else {
+        crate::geometry::ExtendedShape::circular_string(vertices)?
+    };
+    Ok(PyGeometry::with_frame(shape, frame))
 }
 
 /// Resolve a line/multipoint's vertices from EITHER a coordinate sequence
@@ -179,6 +211,9 @@ pub(super) fn coordinate_vertices(
         // Contiguous / strided N×D buffer → final SoA Arcs (no Vec<Point>).
         // Nested lists / iterators keep the extract_points path.
         (Some(coordinates), None, None) => {
+            if let Some(vertices) = try_native_vertices(coordinates, z, m)? {
+                return Ok(vertices);
+            }
             if let Some(buffer) = crate::try_coordseq_from_nd_buffer(
                 coordinates,
                 z,
@@ -269,6 +304,63 @@ pub(super) fn coordinate_vertices(
     }
 }
 
+/// A native `Coordinates` view carries its axis names, unlike a bare tuple
+/// stream. It still carries no Space into the geometry being constructed.
+pub(super) fn try_native_vertices(
+    value: &Bound<'_, PyAny>,
+    z: Option<&Bound<'_, PyAny>>,
+    m: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<CoordSeq>> {
+    let Ok(value) = value.cast_exact::<crate::PyCoordinates>() else {
+        return Ok(None);
+    };
+    let coords = value.get();
+    let z = z.filter(|value| !value.is_none());
+    let m = m.filter(|value| !value.is_none());
+    if let Some(seq) = coords.view.single_seq()
+        && coords.layout.is_none_or(|layout| layout == seq.axes())
+        && z.is_none()
+        && m.is_none()
+    {
+        return Ok(Some(seq.clone()));
+    }
+    let py = value.py();
+    let len = coords.view.len_for_python(py)?;
+    ensure_coordseq_vertex_capacity(len)?;
+    let axes = if let Some(layout) = coords.layout {
+        layout
+    } else {
+        coords.view.axes_for_python(py)?
+    };
+    if (axes.has_z() || axes.has_m()) && (z.is_some() || m.is_some()) {
+        return Err(InvalidGeometryError::new_err(
+            "inline Z/M coordinates cannot be combined with z/m arrays",
+        ));
+    }
+    let z = optional_coordinates(z, len, "z")?;
+    let m = optional_coordinates(m, len, "m")?;
+    let axes = CoordinateAxes::new(
+        HasZ(axes.has_z() || z.is_some()),
+        HasM(axes.has_m() || m.is_some()),
+    );
+    py.detach(|| {
+        let mut builder = CoordSeqBuilder::with_capacity(axes, len);
+        let mut zs = z.as_deref().into_iter().flatten();
+        let mut ms = m.as_deref().into_iter().flatten();
+        let mut cursor = coords.view.point_cursor(false);
+        while let Some(point) = cursor.next_point() {
+            let point = coords.constructor_point(point)?;
+            builder.push_xyzm(
+                point.x,
+                point.y,
+                point.z().or_else(|| zs.next().copied()),
+                point.m().or_else(|| ms.next().copied()),
+            );
+        }
+        Ok(Some(builder.finish()?))
+    })
+}
+
 /// Build a ``Polygon`` from an exterior ring and optional holes.
 pub(crate) fn build_polygon(
     py: pyo3::Python<'_>,
@@ -278,8 +370,7 @@ pub(crate) fn build_polygon(
     y: Option<&Bound<'_, PyAny>>,
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<PyGeometry> {
     // No shell (or an empty one) yields `POLYGON EMPTY` (Shapely-compatible
     // `Polygon()`). A bare empty shell with holes is contradictory.
@@ -319,11 +410,10 @@ pub(crate) fn build_polygon(
                 },
             }
         }
-        return geometry_with_crs_epoch(
+        return Ok(PyGeometry::with_frame(
             Shape::typed_empty(GeometryKind::Polygon, shell_coords.axes()),
-            crs,
-            epoch,
-        );
+            request.into_raw(),
+        ));
     }
     let close_shell = Ring::closure_requires_append(&shell_coords)?;
     // Rings must share one axes layout at construction (same rule as WKT/WKB
@@ -338,6 +428,7 @@ pub(crate) fn build_polygon(
         None => Vec::new(),
     };
     let attached = !close_shell && holes.is_empty();
+    let frame = request.into_raw();
     let finish = || -> crate::error::Result<_> {
         let shell = Ring::closed_coordseq(shell_coords)?;
         let holes = holes
@@ -346,14 +437,14 @@ pub(crate) fn build_polygon(
             .collect::<crate::error::Result<Vec<_>>>()?;
         let shape = Shape::Polygon(Polygon::new(shell, holes));
         crate::io::require_serializable_axes(&shape)?;
-        Ok(shape)
+        Ok(data::admit_coordinate_polygons(shape, &frame))
     };
     let shape = if attached {
         finish()?
     } else {
         py.detach(finish)?
     };
-    geometry_with_crs_epoch(shape, crs, epoch)
+    Ok(PyGeometry::with_frame(shape, frame))
 }
 
 fn geographic_box_piece(
@@ -362,23 +453,37 @@ fn geographic_box_piece(
 ) -> PyResult<Polygon> {
     // A seam-split piece can still exceed half a turn; insert chart vertices so
     // its long directed side is not reinterpreted as the opposite short side.
-    if bounds.miny() < bounds.maxy()
-        && bounds.maxx() - bounds.minx() >= frame.longitude().half_period()
-    {
-        let Shape::Polygon(polygon) =
-            geographic_bounds_to_shape(bounds, frame).map_err(PyErr::from)?
-        else {
-            unreachable!("a positive-area geographic rectangle is polygonal");
-        };
-        Ok(polygon)
-    } else {
-        Ok(box_polygon(
-            bounds.minx(),
-            bounds.miny(),
-            bounds.maxx(),
-            bounds.maxy(),
-        )?)
+    match crate::geometry::geographic_bounds_chart(bounds, frame).map_err(PyErr::from)? {
+        Shape::Polygon(polygon) => Ok(polygon),
+        Shape::Point(_) | Shape::LineString(_) | Shape::MultiPoint(_) | Shape::Empty(..) => {
+            surface_geographic_box_polygon(
+                bounds.minx(),
+                bounds.miny(),
+                bounds.maxx(),
+                bounds.maxy(),
+                frame,
+            )
+        },
+        Shape::MultiLineString(_) | Shape::MultiPolygon(_) | Shape::GeometryCollection(_) => {
+            unreachable!("geographic rectangle bounds produce at most one polygonal part")
+        },
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind())
+                .into(),
+        ),
     }
+}
+
+fn surface_geographic_box_polygon(
+    minx: f64,
+    miny: f64,
+    maxx: f64,
+    maxy: f64,
+    frame: crate::geographic::GeographicFrame,
+) -> PyResult<Polygon> {
+    box_polygon(minx, miny, maxx, maxy)?
+        .with_surface_sides(vec![crate::geometry::geographic_rectangle_side(frame)])
+        .map_err(PyErr::from)
 }
 
 pub(in crate::py::functions::constructors) fn build_box_shape(
@@ -386,52 +491,157 @@ pub(in crate::py::functions::constructors) fn build_box_shape(
     miny: f64,
     maxx: f64,
     maxy: f64,
-    crs: Option<&Crs>,
-    ccw: bool,
+    space: &Space,
+    ccw: Option<bool>,
+    tolerance: Option<f64>,
 ) -> PyResult<Shape> {
     if miny > maxy {
         return Err(InvalidGeometryError::new_err(format!(
             "box miny ({miny}) must not exceed maxy ({maxy})"
         )));
     }
-    let frame = crs
-        .map(|crs| crs::info(crs))
-        .transpose()
-        .map_err(PyErr::from)?
-        .and_then(|info| info.geographic_frame());
-    let shape = if let Some(frame) = frame {
-        if minx > maxx {
-            let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
-            let [west, east] = bounds
-                .split_geographic(frame)
-                .expect("west greater than east crosses the geographic seam");
-            Shape::multi_polygon(crate::geometry::CoordinateAxes::XY, vec![
-                geographic_box_piece(west, frame)?,
-                geographic_box_piece(east, frame)?,
-            ])
-        } else if same_topological_coordinate(minx, -frame.longitude().half_period())
-            && same_topological_coordinate(maxx, frame.longitude().half_period())
-            && miny < maxy
-            && let Ok(bounds) = Bounds::full_geographic_longitude(frame, miny, maxy)
-        {
-            geographic_bounds_to_shape(bounds, frame).map_err(PyErr::from)?
-        } else if let Ok(bounds) = Bounds::new_geographic(frame, minx, miny, maxx, maxy)
-            && minx < maxx
-            && miny < maxy
-        {
-            geographic_bounds_to_shape(bounds, frame).map_err(PyErr::from)?
-        } else {
+    let shape = match space.model() {
+        GeometryModel::Planar => {
+            if minx > maxx {
+                return Err(InvalidGeometryError::new_err(format!(
+                    "Planar box minx ({minx}) must not exceed maxx ({maxx})"
+                )));
+            }
             Shape::Polygon(box_polygon(minx, miny, maxx, maxy)?)
-        }
-    } else {
-        if minx > maxx {
-            return Err(InvalidGeometryError::new_err(format!(
-                "box minx ({minx}) must not exceed maxx ({maxx}) without a geographic CRS"
-            )));
-        }
-        Shape::Polygon(box_polygon(minx, miny, maxx, maxy)?)
+        },
+        GeometryModel::Chart => {
+            if ccw.is_some() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "ccw is a Planar box control; geographic bounds select a region",
+                ));
+            }
+            let frame = geographic_frame(space)?;
+            if minx > maxx {
+                let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
+                let [west, east] = bounds
+                    .split_geographic(frame)
+                    .expect("west greater than east crosses the geographic seam");
+                Shape::multi_polygon(crate::geometry::CoordinateAxes::XY, vec![
+                    geographic_box_piece(west, frame)?,
+                    geographic_box_piece(east, frame)?,
+                ])
+            } else if same_topological_coordinate(minx, -frame.longitude().half_period())
+                && same_topological_coordinate(maxx, frame.longitude().half_period())
+                && miny < maxy
+                && let Ok(bounds) = Bounds::full_geographic_longitude(frame, miny, maxy)
+            {
+                geographic_bounds_to_shape(bounds, frame).map_err(PyErr::from)?
+            } else if minx < maxx && miny < maxy {
+                let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
+                geographic_bounds_to_shape(bounds, frame).map_err(PyErr::from)?
+            } else {
+                let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
+                Shape::Polygon(surface_geographic_box_polygon(
+                    bounds.minx(),
+                    bounds.miny(),
+                    bounds.maxx(),
+                    bounds.maxy(),
+                    frame,
+                )?)
+            }
+        },
+        GeometryModel::Spherical => {
+            if ccw.is_some() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "ccw is a Planar box control; geographic bounds select a region",
+                ));
+            }
+            let frame = geographic_frame(space)?;
+            let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
+            if crate::geometry::same_topological_coordinate(minx, maxx)
+                || crate::geometry::same_topological_coordinate(miny, maxy)
+            {
+                if minx > maxx {
+                    let [west, east] = bounds
+                        .split_geographic(frame)
+                        .expect("west greater than east crosses the geographic seam");
+                    Shape::multi_polygon(crate::geometry::CoordinateAxes::XY, vec![
+                        surface_geographic_box_polygon(
+                            west.minx(),
+                            west.miny(),
+                            west.maxx(),
+                            west.maxy(),
+                            frame,
+                        )?,
+                        surface_geographic_box_polygon(
+                            east.minx(),
+                            east.miny(),
+                            east.maxx(),
+                            east.maxy(),
+                            frame,
+                        )?,
+                    ])
+                } else {
+                    Shape::Polygon(surface_geographic_box_polygon(
+                        minx, miny, maxx, maxy, frame,
+                    )?)
+                }
+            } else {
+                let (tolerance, radius_bound) =
+                    spherical_rectangle_quality(space, frame, bounds, tolerance)?;
+                let mut budget = crate::geometry::ExpansionBudget::new("box", "tolerance");
+                crate::geometry::spherical_rectangle(
+                    bounds,
+                    frame,
+                    tolerance,
+                    radius_bound,
+                    &mut budget,
+                    |point| crate::geometry::spherical_site(frame, point).map(|site| site.ray),
+                )
+                .map_err(PyErr::from)?
+            }
+        },
     };
-    // Box construction already orders its chart sides counterclockwise.
-    // Planar orientation after canonical seam publication can reverse a band.
-    Ok(if ccw { shape } else { shape.reverse()? })
+    Ok(
+        if space.model() == GeometryModel::Planar && ccw == Some(false) {
+            shape.reverse()?
+        } else {
+            shape
+        },
+    )
+}
+
+fn geographic_frame(space: &Space) -> PyResult<crate::geographic::GeographicFrame> {
+    let crs = space.crs_str().expect("geographic Space has a CRS");
+    crs::info(crs)
+        .map_err(PyErr::from)?
+        .geographic_frame()
+        .ok_or_else(|| {
+            PyErr::from(crate::crs::CrsError::invalid(
+                "geographic Space requires a geographic CRS",
+            ))
+        })
+}
+
+fn spherical_rectangle_quality(
+    space: &Space,
+    frame: crate::geographic::GeographicFrame,
+    bounds: Bounds,
+    tolerance: Option<f64>,
+) -> PyResult<(f64, f64)> {
+    let mut scratch = crate::dispatch::MetricScratch::default();
+    let (domain, metric_context) = crate::dispatch::MetricResolver::GeographicCarry
+        .resolve_topology_ctx(space, &mut scratch)
+        .map_err(PyErr::from)?;
+    if !matches!(domain, crate::geometry::TopologyDomain::Spherical(_)) {
+        unreachable!("the selected Space is spherical");
+    }
+    let metric = metric_context
+        .geographic_chart_metric()
+        .map_err(PyErr::from)?
+        .expect("spherical Space has its CRS metric");
+    let radius_bound = metric.maximum_principal_radius();
+    let tolerance =
+        crate::geometry::spherical_rectangle_tolerance(bounds, frame, radius_bound, tolerance);
+    if !tolerance.is_finite() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "tolerance overflows the geographic distance scale",
+        ));
+    }
+    Ok((tolerance, radius_bound))
 }

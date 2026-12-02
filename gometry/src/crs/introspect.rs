@@ -9,7 +9,7 @@ mod operations;
 
 pub(super) use metadata::{
     CompoundAxisMetadata, area_of_use, axes, axis_role, compound_axis_metadata,
-    coordinate_system_type, domain_infos, geographic_frame,
+    coordinate_system_type, domain_infos, geographic_frame, spatial_axis_count,
 };
 pub(crate) use objects::Confidence;
 pub(super) use objects::{

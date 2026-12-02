@@ -180,8 +180,8 @@ def test_manual_endian_point_round_trip(byte_order: int) -> None:
 
 def test_ewkb_srid_bidirectional() -> None:
     """EWKB with SRID flag: gometry ↔ shapely."""
-    geom = gm.Point(10.0, 20.0, crs=4326)
-    ewkb = geom.to_wkb(include_srid=True)
+    geom = gm.Point(10.0, 20.0, space=gm.Space(crs=4326))
+    ewkb = geom.to_wkb(srid='auto')
     shapely_geom = shapely.from_wkb(ewkb)
     assert shapely.get_srid(shapely_geom) == 4326
     assert shapely_geom.x == pytest.approx(10.0)
@@ -209,12 +209,12 @@ def test_ewkb_nested_collection_with_srid() -> None:
     """Nested GeometryCollection EWKB survives the shapely hop."""
     geom = gm.GeometryCollection(
         [
-            gm.Point(1.0, 2.0, crs=4326),
-            gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326),
+            gm.Point(1.0, 2.0, space=gm.Space(crs=4326)),
+            gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
-    payload = geom.to_wkb(include_srid=True)
+    payload = geom.to_wkb(srid='auto')
     shapely_geom = shapely.from_wkb(payload)
     assert shapely_geom.geom_type == 'GeometryCollection'
     assert len(shapely_geom.geoms) == 2

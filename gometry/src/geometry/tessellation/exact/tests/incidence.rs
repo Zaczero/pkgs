@@ -76,3 +76,35 @@ fn exact_angle_orders_high_valence_star_without_scale() {
         XY::new(0.0, f64::MAX)
     );
 }
+#[test]
+fn homogeneous_incircle_preserves_rational_coordinates_and_unbounded_projections() {
+    let point = |x, y, w| {
+        ExactPoint::from_homogeneous_dyadics([
+            ExactDyadic::from_i64(x),
+            ExactDyadic::from_i64(y),
+            ExactDyadic::from_i64(w),
+        ])
+    };
+    let [a, b, c] = [point(1, 0, 2), point(0, 3, 6), point(-5, 0, 10)];
+    for (d, expected) in [
+        (point(0, 0, 1), ExactSign::Positive),
+        (point(0, -1, 2), ExactSign::Zero),
+        (point(0, -1, 1), ExactSign::Negative),
+    ] {
+        assert_eq!(
+            super::incidence::incircle_points(&a, &b, &c, &d).unwrap(),
+            expected
+        );
+    }
+    let large = ExactDyadic::from_f64(f64::MAX)
+        .try_product(&ExactDyadic::from_f64(f64::MAX))
+        .unwrap();
+    let a = ExactPoint::from_dyadics(large.clone(), ExactDyadic::zero());
+    let b = ExactPoint::from_dyadics(ExactDyadic::zero(), large.clone());
+    let c = ExactPoint::from_dyadics(large.neg(), ExactDyadic::zero());
+    let d = point(0, 0, 1);
+    assert_eq!(
+        super::incidence::incircle_points(&a, &b, &c, &d).unwrap(),
+        ExactSign::Positive
+    );
+}

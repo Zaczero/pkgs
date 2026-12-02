@@ -1,172 +1,489 @@
-use std::num::NonZeroU32;
+//! Native plane offset walks and original-record carry.
+//!
+//! Structural corner grouping preserves stored occurrences for attribute
+//! resolution; walk geometry and emitted chord fractions do not replace them.
 
-use crate::geometry::constructive::{
-    Result, WalkColumns, WalkJoinRule, WalkPlan, materialize_walk, source_vector,
-};
+use crate::geometry::constructive::{Result, WalkJoinRule, WalkPlan, WalkSink as _, source_vector};
 use crate::geometry::{
-    BufferJoinStyle, CoordSeq, Coordinates, ExpansionBudget, GeometryErrorKind, GeometryKind,
-    LineSeq, MOrdinate, MultiLineString, Point, Segment, Shape, XY, ZOrdinate, axis_pow2_scale,
-    dedup_consecutive_points, interpolate_f64, same_point, same_topological_coordinate,
+    BufferJoinStyle, Coordinates, ExpansionBudget, MOrdinate, Point, Segment, Shape, XY, ZOrdinate,
+    axis_pow2_scale, interpolate_f64, ordinates, same_point, same_topological_coordinate,
     scaled_residual,
 };
 use crate::{Finite, Positive};
 
+mod clean;
+mod fields;
+mod footprint;
+pub(super) mod row;
+
 /// The finite source vertex run, with only exact zero-length edges removed,
-/// plus its closure flag. This is structural edge admission, not a
+/// with original corner and closing occurrences. This is structural edge admission, not a
 /// tolerance-based simplification; offset curves and sided-buffer walks share
 /// the same source order.
 pub(crate) struct OffsetSource {
     vertices: Vec<Point>,
-    closed: bool,
+    records: OffsetRecords,
 }
 
-pub(crate) fn offset_source<C: Coordinates + ?Sized>(points: &C) -> Option<OffsetSource> {
-    let mut vertices = points
-        .iter_coords()
-        .filter(|point| point.x.is_finite() && point.y.is_finite())
-        .collect::<Vec<_>>();
-    dedup_consecutive_points(&mut vertices);
-    if vertices.len() < 2 {
-        return None;
+/// Original occurrence groups shared by geometric planning and field binding.
+#[derive(Clone)]
+struct OffsetRecords {
+    /// Ordinary stored occurrences belonging to each distinct source corner.
+    corner_records: Vec<std::ops::Range<usize>>,
+    /// Distinct closing occurrences belong to the first geometric corner.
+    closure: OffsetClosure,
+}
+
+/// Closing occurrences exist precisely when the original walk is cyclic.
+#[derive(Clone)]
+enum OffsetClosure {
+    Open,
+    Closed(std::ops::Range<usize>),
+}
+
+impl OffsetSource {
+    /// End attribute ownership before an XY-only buffer walk is materialized.
+    pub(in crate::geometry::constructive) fn into_geometry(self) -> (Vec<Point>, bool) {
+        (self.vertices, self.records.closed())
     }
-    let closed = vertices
-        .first()
-        .zip(vertices.last())
-        .is_some_and(|(first, last)| same_point(*first, *last));
-    if closed {
-        vertices.pop();
-        if vertices.len() < 2 {
-            return None;
+}
+
+impl OffsetRecords {
+    const fn closed(&self) -> bool {
+        matches!(self.closure, OffsetClosure::Closed(_))
+    }
+
+    fn records_at_corner(&self, corner: usize) -> impl Iterator<Item = usize> + '_ {
+        self.corner_records
+            .get(corner)
+            .expect("corner belongs to the original walk")
+            .clone()
+            .chain(
+                match (&self.closure, corner) {
+                    (OffsetClosure::Closed(records), 0) => Some(records.clone()),
+                    (OffsetClosure::Open | OffsetClosure::Closed(_), _) => None,
+                }
+                .into_iter()
+                .flatten(),
+            )
+    }
+}
+
+pub(crate) fn offset_source<C: Coordinates + ?Sized>(points: &C) -> Result<Option<OffsetSource>> {
+    let records = points
+        .iter_coords()
+        .enumerate()
+        .map(|record @ (_, point)| {
+            if point.x.is_finite() && point.y.is_finite() {
+                Ok(record)
+            } else {
+                Err(crate::geometry::GeometryErrorKind::NonFiniteCoordinate.into())
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let groups: Vec<_> = records
+        .chunk_by(|(_, left), (_, right)| same_point(*left, *right))
+        .collect();
+    let Some((_, first)) = records.first() else {
+        return Ok(None);
+    };
+    let closed = records
+        .last()
+        .is_some_and(|(_, last)| same_point(*first, *last));
+    let count = groups.len().saturating_sub(usize::from(closed));
+    if count < 2 {
+        return Ok(None);
+    }
+    let mut vertices = Vec::with_capacity(count);
+    let mut corner_records = Vec::with_capacity(count);
+    let closing_records = closed.then(|| {
+        let closing = groups.last().expect("a closed source has closing records");
+        closing.first().expect("a group is nonempty").0
+            ..closing
+                .last()
+                .expect("a group is nonempty")
+                .0
+                .wrapping_add(1)
+    });
+    for (group, records_at_vertex) in groups.iter().take(count).enumerate() {
+        let (record, corner) = records_at_vertex
+            .first()
+            .expect("coordinate groups are nonempty");
+        corner_records.push(
+            *record
+                ..records_at_vertex
+                    .last()
+                    .expect("a group is nonempty")
+                    .0
+                    .wrapping_add(1),
+        );
+        let extra = (closed && group == 0).then(|| {
+            *groups
+                .last()
+                .expect("a closed source has a final endpoint group")
+        });
+        if (!first.axes().has_z() && !first.axes().has_m())
+            || (records_at_vertex.len() == 1 && extra.is_none())
+        {
+            vertices.push(*corner);
+            continue;
+        }
+        let ordinary = records_at_vertex.iter().copied();
+        let closure = extra
+            .into_iter()
+            .flat_map(|records_at_vertex| records_at_vertex.iter().copied());
+        let mut values = ordinary
+            .chain(closure)
+            .map(|(record, point)| ordinates::SourceValue::vertex(0, record, point))
+            .collect();
+        let (z, m) = ordinates::resolve_original_values(&mut values, first.axes(), |_| None)?;
+        vertices.push(Point::new_raw_axes(corner.x, corner.y, z, m));
+    }
+    Ok(Some(OffsetSource {
+        vertices,
+        records: OffsetRecords {
+            corner_records,
+            closure: closing_records.map_or(OffsetClosure::Open, OffsetClosure::Closed),
+        },
+    }))
+}
+
+/// One original path and its source-labelled native offset image.
+///
+/// Cleaning consumes these receipts before raw field publication, preserving
+/// the untrimmed carrier and genuine corner-image distinction through noding.
+struct PreparedOffset<'source, C: Coordinates + ?Sized> {
+    original: &'source C,
+    records: OffsetRecords,
+    walk: Vec<Point>,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    sources: super::walk::WalkSources,
+    reversed: bool,
+}
+
+/// An original offset whose geometric plan survives mandatory row preflight.
+struct OffsetConstruction<'source, C: Coordinates + ?Sized> {
+    original: &'source C,
+    records: OffsetRecords,
+    plan: WalkPlan<'static>,
+    reversed: bool,
+}
+
+impl<'source, C: Coordinates + ?Sized> OffsetConstruction<'source, C> {
+    fn new(original: &'source C, distance: f64, rule: WalkJoinRule) -> Result<Option<Self>> {
+        Self::with_plan(original, distance, rule, WalkPlan::from_owned)
+    }
+
+    /// The same original records with the buffer's round reversal primitive.
+    fn new_stroke(original: &'source C, distance: f64, rule: WalkJoinRule) -> Result<Option<Self>> {
+        Self::with_plan(original, distance, rule, WalkPlan::from_owned_stroke)
+    }
+
+    fn with_plan(
+        original: &'source C,
+        distance: f64,
+        rule: WalkJoinRule,
+        build: impl FnOnce(Vec<Point>, bool, f64, WalkJoinRule) -> Result<Option<WalkPlan<'static>>>,
+    ) -> Result<Option<Self>> {
+        let Some(OffsetSource {
+            mut vertices,
+            records,
+        }) = offset_source(original)?
+        else {
+            return Ok(None);
+        };
+        let reversed = distance > 0.0;
+        if reversed {
+            vertices.reverse();
+        }
+        let Some(plan) = build(vertices, records.closed(), distance.abs(), rule)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            original,
+            records,
+            plan,
+            reversed,
+        }))
+    }
+
+    fn minimum_vertices(&self, tolerance: Option<f64>, budget: &ExpansionBudget) -> Result<usize> {
+        let sites = self.plan.mandatory_vertex_count(tolerance, budget)?;
+        Ok(sites.wrapping_add(usize::from(self.records.closed() && sites > 1)))
+    }
+
+    fn propose(
+        self,
+        tolerance: Option<f64>,
+        budget: &mut ExpansionBudget,
+    ) -> Result<Option<PreparedOffset<'source, C>>> {
+        let Self {
+            original,
+            records,
+            plan,
+            reversed,
+        } = self;
+        let Some(columns) =
+            super::walk::propose_walk(&plan, tolerance, budget.proposal_capacity(0))?
+        else {
+            return Ok(None);
+        };
+        // A cyclic source can have a point image, which owns no closing copy.
+        // Hold that copy only after a complete proposal actually needs it.
+        let columns =
+            if records.closed() && columns.len() > 1 && columns.len() == budget.remaining() {
+                drop(columns);
+                let Some(columns) = budget.with_reserved(1, |budget| {
+                    super::walk::propose_walk(&plan, tolerance, budget.proposal_capacity(0))
+                })?
+                else {
+                    return Ok(None);
+                };
+                columns
+            } else {
+                columns
+            };
+        let (xs, ys, sources) = columns.into_columns();
+        Ok(Some(PreparedOffset {
+            original,
+            records,
+            walk: plan.into_source().into_owned(),
+            xs,
+            ys,
+            sources: sources.expect("offset candidates retain construction receipts"),
+            reversed,
+        }))
+    }
+}
+
+fn prepare_offset_walk<'source, C: Coordinates + ?Sized>(
+    points: &'source C,
+    distance: f64,
+    rule: WalkJoinRule,
+    tolerance: Option<f64>,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<PreparedOffset<'source, C>>> {
+    let Some(construction) = OffsetConstruction::new(points, distance, rule)? else {
+        return Ok(None);
+    };
+    construction.propose(tolerance, budget)
+}
+
+impl<C: Coordinates + ?Sized> PreparedOffset<'_, C> {
+    const fn original_corner(&self, corner: usize) -> usize {
+        if self.reversed {
+            self.records
+                .corner_records
+                .len()
+                .wrapping_sub(1)
+                .wrapping_sub(corner)
+        } else {
+            corner
         }
     }
-    Some(OffsetSource { vertices, closed })
-}
 
-fn offset_walk_columns(
-    mut walk: Vec<Point>,
-    closed: bool,
-    distance: f64,
-    rule: WalkJoinRule,
-    quadrant_segments: NonZeroU32,
-    budget: &mut ExpansionBudget,
-    track_sources: bool,
-    reject_nonfinite: bool,
-) -> Result<Option<(Vec<Point>, WalkColumns, bool)>> {
-    let left = distance > 0.0;
-    if left {
-        walk.reverse();
+    fn append_corner_requests(
+        &self,
+        corner: usize,
+        fields: &fields::OffsetFields<'_, C>,
+        requests: &mut Vec<ordinates::RootRequest>,
+    ) -> Result<()> {
+        for record in self.records.records_at_corner(self.original_corner(corner)) {
+            let point = self.original.nth_coord(record);
+            if point.x.is_finite() && point.y.is_finite() {
+                requests.push(fields.corner(record)?);
+            }
+        }
+        Ok(())
     }
-    let step_angle = std::f64::consts::FRAC_PI_2 / f64::from(quadrant_segments.get());
-    let Some(plan) = WalkPlan::new(&walk, closed, distance.abs(), rule)? else {
-        return Ok(None);
-    };
-    let Some(columns) =
-        materialize_walk(&plan, step_angle, track_sources, budget, reject_nonfinite)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((walk, columns, left)))
-}
 
-/// One positively wound strip loop: the offset side followed by the source
-/// in the opposite direction. Closed inputs retain their repeated endpoint,
-/// so both ends meet there with flat caps instead of forming an annular seam.
-pub(crate) fn sided_buffer_loop<C: Coordinates + ?Sized>(
-    points: &C,
-    distance: f64,
-    rule: WalkJoinRule,
-    quadrant_segments: NonZeroU32,
-    budget: &mut ExpansionBudget,
-) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
-    let Some(mut source) = offset_source(points) else {
-        return Ok(None);
-    };
-    if source.closed
-        && let Some(&first) = source.vertices.first()
-    {
-        source.vertices.push(first);
+    /// Bind a noded proxy contact to its unchanged original construction.
+    ///
+    /// `endpoint` comes only from the derived owner's genuine endpoint-image
+    /// receipt. A projected proxy fraction of zero or one is not sufficient.
+    /// `end` is the arriving raw site, including zero on a closing interval.
+    fn append_contact_requests(
+        &self,
+        end: usize,
+        endpoint: Option<usize>,
+        point: &[crate::geometry::ExactDyadic; 3],
+        distance: f64,
+        requests: &mut Vec<ordinates::RootRequest>,
+    ) -> Result<()> {
+        let fields = fields::OffsetFields::new(self.original);
+        if let Some(vertex) = endpoint {
+            for corner in self.sources.corners(vertex) {
+                self.append_corner_requests(corner as usize, &fields, requests)?;
+            }
+            return Ok(());
+        }
+        match self
+            .sources
+            .vertices
+            .get(end)
+            .expect("an offset interval ends at one of its sites")
+            .incoming
+        {
+            super::walk::WalkSpanSource::Carrier(edge) => {
+                let edge = edge as usize;
+                let first = if self.reversed {
+                    self.original_corner(crate::geometry::wrap_index(
+                        edge.wrapping_add(1),
+                        self.records.corner_records.len(),
+                    ))
+                } else {
+                    self.original_corner(edge)
+                };
+                let record = self
+                    .records
+                    .corner_records
+                    .get(first)
+                    .expect("a carrier starts at an original corner")
+                    .end
+                    .wrapping_sub(1);
+                requests.push(fields.carrier(record, distance, point)?);
+            },
+            super::walk::WalkSpanSource::Corner(corner) => {
+                self.append_corner_requests(corner as usize, &fields, requests)?;
+            },
+        }
+        Ok(())
     }
-    let source_count = source.vertices.len();
-    let Some((walk, columns, _left)) = offset_walk_columns(
-        source.vertices,
-        false,
-        distance,
-        rule,
-        quadrant_segments,
-        budget,
-        false,
-        true,
-    )?
-    else {
-        return Ok(None);
-    };
-    let (mut xs, mut ys, _) = columns.into_columns();
-    budget.add(source_count)?;
-    xs.reserve(source_count);
-    ys.reserve(source_count);
-    xs.extend(walk.iter().rev().map(|point| point.x));
-    ys.extend(walk.iter().rev().map(|point| point.y));
-    Ok(Some((xs, ys)))
 }
 
 /// The planned offset curve with the buffer's join vocabulary: round
-/// fillet arcs (`quadrant_segments`), limit-clipped miters, or bevels — positive
+/// fillet arcs, limit-clipped miters, or bevels — positive
 /// `distance` offsets LEFT of the line direction, negative RIGHT, and the
 /// output keeps the input direction either way (the left side is the
 /// right-offset of the REVERSED walk, un-reversed after emission). Closed
-/// inputs offset cyclically and close the output. `None` means that the
-/// unrepresentable offset has no line result or the source has no segment.
+/// inputs offset cyclically and close the output. One returned coordinate is a
+/// collapsed point; `None` means that the source has no usable segment.
+#[cfg(test)]
 pub(crate) fn offset_curve_points<C: Coordinates + ?Sized>(
     points: &C,
     distance: f64,
     rule: WalkJoinRule,
-    quadrant_segments: std::num::NonZeroU32,
+    tolerance: Option<f64>,
     budget: &mut ExpansionBudget,
 ) -> Result<Option<Vec<Point>>> {
-    // Fewer than two occupied source vertices is a genuine typed collapse.
-    let Some(source) = offset_source(points) else {
+    let Some(plan) = prepare_offset_walk(points, distance, rule, tolerance, budget)? else {
         return Ok(None);
     };
-    let closed = source.closed;
-    let Some((walk, columns, left)) = offset_walk_columns(
-        source.vertices,
-        closed,
-        distance,
-        rule,
-        quadrant_segments,
-        budget,
-        true,
-        false,
-    )?
-    else {
-        return Ok(None);
-    };
-    let (xs, ys, sources) = columns.into_columns();
-    let sources = sources.expect("tracked walk columns retain a source per emitted vertex");
+    let result = materialize_offset_points(plan, budget)?;
+    Ok((!result.is_empty()).then_some(result))
+}
+
+/// Publish a previously admitted walk with its original stored-record fields.
+fn materialize_offset_points<C: Coordinates + ?Sized>(
+    prepared: PreparedOffset<'_, C>,
+    budget: &mut ExpansionBudget,
+) -> Result<Vec<Point>> {
+    let PreparedOffset {
+        original: points,
+        records: source,
+        walk,
+        xs,
+        ys,
+        sources,
+        reversed: left,
+    } = prepared;
+    let closed = source.closed();
     // Each output vertex inherits the ordinates of the source vertex it
     // derives from (arc and join points belong to their corner) — the same
     // per-vertex Z/M carry the miter emitter always had.
-    let mut result: Vec<Point> = std::iter::zip(std::iter::zip(xs, ys), sources)
-        .map(|((x, y), origin)| {
-            let origin = *walk
-                .get(origin as usize)
-                .expect("offset walk source ordinal belongs to its source vertices");
-            Point::new_raw_axes(x, y, ZOrdinate(origin.z()), MOrdinate(origin.m()))
-        })
-        .collect();
+    let mut result = Vec::with_capacity(xs.len());
+    for (vertex, (x, y)) in std::iter::zip(xs, ys).enumerate() {
+        let mut origins = sources.corners(vertex);
+        let corner = origins.next().expect("an emitted site has a corner image") as usize;
+        let origin = *walk
+            .get(corner)
+            .expect("corner image belongs to the original walk");
+        let Some(extra) = origins.next() else {
+            result.push(Point::new_raw_axes(
+                x,
+                y,
+                ZOrdinate(origin.z()),
+                MOrdinate(origin.m()),
+            ));
+            continue;
+        };
+        // Coincident corner images retain their original stored-record weights.
+        // Averaging the precomposed corner values would count groups equally.
+        let mut values = std::iter::once(corner as u32)
+            .chain(std::iter::once(extra))
+            .chain(origins)
+            .flat_map(|corner| {
+                let corner = corner as usize;
+                let original = if left {
+                    source
+                        .corner_records
+                        .len()
+                        .wrapping_sub(1)
+                        .wrapping_sub(corner)
+                } else {
+                    corner
+                };
+                source.records_at_corner(original)
+            })
+            .map(|record| (record, points.nth_coord(record)))
+            .filter(|(_, point)| point.x.is_finite() && point.y.is_finite())
+            .map(|(record, point)| ordinates::SourceValue::vertex(0, record, point))
+            .collect();
+        let (z, m) = ordinates::resolve_original_values(
+            &mut values,
+            points
+                .first_coord()
+                .expect("an offset has original records")
+                .axes(),
+            |_| None,
+        )?;
+        result.push(Point::new_raw_axes(x, y, z, m));
+    }
+    // A conflict at one required corner drops that axis for the whole emitted
+    // line, rather than making a mixed-axis CoordSeq or overwriting other fields.
+    let keep_z = result.iter().all(|point| point.z().is_some());
+    let keep_m = result.iter().all(|point| point.m().is_some());
+    for point in &mut result {
+        *point = Point::new_raw_axes(
+            point.x,
+            point.y,
+            ZOrdinate(if keep_z { point.z() } else { None }),
+            MOrdinate(if keep_m { point.m() } else { None }),
+        );
+    }
+    if let [point] = result.as_mut_slice() {
+        use crate::geometry::ordinates::{SourceValue, resolve_original_values};
+
+        let axes = points
+            .first_coord()
+            .expect("a collapsed walk has an original source")
+            .axes();
+        if axes.has_z() || axes.has_m() {
+            let mut values = points
+                .iter_coords()
+                .enumerate()
+                .filter(|(_, source)| source.x.is_finite() && source.y.is_finite())
+                .map(|(index, source)| SourceValue::vertex(0, index, source))
+                .collect();
+            let (z, m) = resolve_original_values(&mut values, axes, |_| None)?;
+            *point = Point::new_raw_axes(point.x, point.y, z, m);
+        }
+        budget.add(1)?;
+        return Ok(result);
+    }
     if closed && let Some(&first) = result.first() {
         // `WalkPlan` is open for the offset/winding shared representation;
         // this public closed curve owns one more coordinate and admits it
         // before appending, rather than reviving the old input-size estimate.
-        budget.add(1)?;
+        budget.check_additional(result.len().saturating_add(1))?;
         result.push(first);
     }
     if left {
         result.reverse();
     }
-    // A walk that emitted fewer than two vertices is another genuine
-    // geometric collapse and becomes the typed empty at the caller.
-    Ok((result.len() >= 2).then_some(result))
+    budget.add(result.len())?;
+    Ok(result)
 }
 
 /// The default miter limit, in offset widths from the vertex.
@@ -333,104 +650,25 @@ impl Shape {
         &self,
         distance: f64,
         join_style: BufferJoinStyle,
-        quadrant_segments: NonZeroU32,
+        tolerance: Option<f64>,
         miter_limit: Positive,
+        mode: crate::geometry::OffsetMode,
         budget: &mut ExpansionBudget,
     ) -> Result<Self> {
         let distance = Finite::try_new("distance", distance)?.get();
         if same_topological_coordinate(distance, 0.0) {
-            return match self {
-                Self::LineString(_)
-                | Self::MultiLineString(_)
-                | Self::Empty(
-                    GeometryKind::LineString
-                    | GeometryKind::MultiLineString
-                    | GeometryKind::GeometryCollection,
-                    _,
-                ) => Ok(self.clone()),
-                Self::GeometryCollection(geometries) => Ok(Self::GeometryCollection(
-                    geometries.try_map_members(|geometry| {
-                        geometry.offset_curve_budgeted(
-                            distance,
-                            join_style,
-                            quadrant_segments,
-                            miter_limit,
-                            budget,
-                        )
-                    })?,
-                )),
-                Self::Point(_)
-                | Self::MultiPoint(_)
-                | Self::Polygon(_)
-                | Self::MultiPolygon(_)
-                | Self::Empty(
-                    GeometryKind::Point
-                    | GeometryKind::MultiPoint
-                    | GeometryKind::Polygon
-                    | GeometryKind::MultiPolygon,
-                    _,
-                ) => Err(GeometryErrorKind::LinealRequired.into()),
-            };
+            row::validate_lineal(self)?;
+            return Ok(self.clone());
         }
-        let rule = WalkJoinRule::new(join_style, miter_limit.get());
-        let mut offset = |line: &CoordSeq| -> Result<Option<Vec<Point>>> {
-            // The planned walk owns every style. A missing result is handled
-            // as typed empty or documented raw-offset unrepresentability;
-            // it never changes the requested join style.
-            offset_curve_points(line, distance, rule, quadrant_segments, budget)
-        };
-        Ok(match self {
-            Self::LineString(points) => match offset(points)? {
-                None => Self::typed_empty(GeometryKind::LineString, points.axes()),
-                Some(line) => {
-                    Self::LineString(LineSeq::try_new(CoordSeq::try_from_points(&line)?)?)
-                },
-            },
-            Self::MultiLineString(lines) => {
-                let members = lines
-                    .members_with_values()
-                    .map(|member| match member {
-                        crate::geometry::MultiMember::Empty => {
-                            Ok(crate::geometry::MultiMember::Empty)
-                        },
-                        crate::geometry::MultiMember::Value(line) => offset(line.as_coords())?
-                            .map_or(Ok(crate::geometry::MultiMember::Empty), |line| {
-                                Ok(crate::geometry::MultiMember::Value(LineSeq::try_new(
-                                    CoordSeq::try_from_points(&line)?,
-                                )?))
-                            }),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Self::MultiLineString(MultiLineString::try_new(lines.axes(), members)?)
-            },
-            Self::GeometryCollection(geometries) => {
-                Self::GeometryCollection(geometries.try_map_members(|geometry| {
-                    geometry.offset_curve_budgeted(
-                        distance,
-                        join_style,
-                        quadrant_segments,
-                        miter_limit,
-                        budget,
-                    )
-                })?)
-            },
-            Self::Empty(
-                GeometryKind::LineString
-                | GeometryKind::MultiLineString
-                | GeometryKind::GeometryCollection,
-                _,
-            ) => self.clone(),
-            Self::Point(_)
-            | Self::MultiPoint(_)
-            | Self::Polygon(_)
-            | Self::MultiPolygon(_)
-            | Self::Empty(
-                GeometryKind::Point
-                | GeometryKind::MultiPoint
-                | GeometryKind::Polygon
-                | GeometryKind::MultiPolygon,
-                _,
-            ) => return Err(GeometryErrorKind::LinealRequired.into()),
-        })
+        if matches!(mode, crate::geometry::OffsetMode::Clean) {
+            return clean::offset(self, distance, join_style, tolerance, miter_limit, budget);
+        }
+        row::raw(
+            self,
+            distance,
+            WalkJoinRule::new(join_style, miter_limit.get()),
+            tolerance,
+            budget,
+        )
     }
 }

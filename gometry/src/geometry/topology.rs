@@ -9,17 +9,20 @@ use crate::geometry::{
     simd_reduce_f64,
 };
 
-/// Coordinate domain of a topology operation. Geographic operations carry
-/// the frame that defines their longitude quotient and poles.
+/// Admitted topology model and its coordinate frame.
+///
+/// Chart and spherical paths share geographic point identity but not edge
+/// incidence. Matching the variants makes that distinction explicit at kernels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TopologyDomain {
     Cartesian,
-    Geographic(crate::geographic::GeographicFrame),
+    Chart(crate::geographic::GeographicFrame),
+    Spherical(crate::geographic::GeographicFrame),
 }
 
 impl TopologyDomain {
     pub(crate) const fn is_geographic(self) -> bool {
-        matches!(self, Self::Geographic(_))
+        matches!(self, Self::Chart(_) | Self::Spherical(_))
     }
 }
 
@@ -34,7 +37,7 @@ impl VertexKey {
     pub(crate) fn new(point: Point, domain: TopologyDomain) -> Self {
         match domain {
             TopologyDomain::Cartesian => Self::Cartesian(PointKey::new(point)),
-            TopologyDomain::Geographic(frame) => {
+            TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => {
                 Self::Geographic(frame.quotient_vertex(point.x, point.y))
             },
         }
@@ -44,20 +47,54 @@ impl VertexKey {
 mod exact;
 pub(in crate::geometry) use exact::{
     ExactChartPoint, point_on_exact_segment_with_work, vector_cross_with_work,
-    vector_difference_with_work,
+    vector_difference_with_work, within_segment_bounds_with_work,
 };
-mod emission;
-pub(in crate::geometry) use emission::{EmissionPortId, QSourceImage, SourceTrace};
+mod source_trace;
+pub(in crate::geometry) use source_trace::{SourceTrace, TraceParameter};
 mod coverage;
 pub(in crate::geometry) mod linework;
 pub(in crate::geometry) mod overlay;
 pub(crate) use coverage::{
-    GeographicCoverageAnalysis, analyze_geographic_coverage, analyze_geographic_coverage_with_work,
+    ChartCoverageInterface, ChartCoverageSimplification, GeographicCoverageAnalysis,
+    analyze_geographic_coverage, analyze_geographic_coverage_with_work,
 };
+mod planar_image;
+pub(crate) use planar_image::{
+    PlanarImageActivity, PlanarImageContactRange, PlanarImageCurve, PlanarImageQuery,
+    PlanarImageSource,
+};
+mod grid_retry;
 mod q;
-pub(in crate::geometry) use q::exact_segments_intersect_with_work;
-pub(in crate::geometry) mod q_embedding;
-pub(crate) use q::{ExactGeographicRectangleLocation, ExactGeographicTopology};
+mod spherical;
+pub(in crate::geometry) use q::{
+    ChartGridSelection, DerivedChartTopology, MappedAttempt, MappedEdge, MappedPort,
+    MappedQCandidate, MappedSampleRequest, exact_segments_intersect_with_work,
+};
+pub(crate) use q::{
+    ExactGeographicRectangleLocation, ExactGeographicTopology, NativeChartCurve, NativeChartQuery,
+    NativeChartSource, SelectedChartComplex, SelectedChartCut,
+};
+#[cfg(test)]
+pub(crate) use spherical::SphericalWalkField;
+pub(crate) use spherical::{
+    CollapsedSphericalSource, PreparedSphericalPoints, SelectedSphericalComplex,
+    SelectedSphericalSupport, SphericalCoverage, SphericalDiagram, SphericalDiagramPiece,
+    SphericalLocationIndex, SphericalPointOperand, SphericalSourceLocation, SphericalSourceSpan,
+    SphericalSourceWalks, SphericalWalkPosition, SphericalWalkVisit, spherical_boundary,
+    spherical_is_ring, spherical_node, spherical_overlay, spherical_point_on_surface,
+    spherical_polygonize, spherical_relate, spherical_repair, spherical_self_intersections,
+    spherical_shape_area, spherical_simple, spherical_site, spherical_subdivide,
+    spherical_validity,
+};
+pub(in crate::geometry) use spherical::{
+    DerivedSphericalDrawing, OriginalCells, OriginalMeshPatch, OriginalMeshSelection,
+    OriginalWindowSite, RetainedSphericalSource, SphericalCarrierBounds, SphericalCarrierStation,
+    SphericalWindowContact, admit_spherical, changes_spherical_chord, grid_recovery,
+    spherical_coverage_clean_zero_gap, spherical_coverage_invalid_edges,
+    spherical_coverage_is_valid, spherical_coverage_members_are_valid, spherical_coverage_union,
+    spherical_repair_with_dimension, spherical_valid_ring_background,
+    spherical_valid_ring_smaller_side,
+};
 
 /// SIMD ray-crossing decision for one chunk of ring edges, or `None` when any
 /// straddling lane's crossing sign cannot be trusted in plain `f64` (the

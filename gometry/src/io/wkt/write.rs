@@ -1,9 +1,10 @@
-use crate::geometry::GeometryErrorKind;
+use crate::geometry::types::SurfaceSide;
+use crate::geometry::{ExtendedParts, GeometryErrorKind};
 use crate::io::wkt::{
-    CoordinateAxes, Coordinates, GeometryKind, Point, Polygon, Result, Shape, extended_srid_code,
+    CoordinateAxes, Coordinates, GeometryKind, Point, Polygon, Result, Shape,
     require_serializable_axes,
 };
-use crate::io::{CheckedText, TextShapeSummary, wkt_text_summary};
+use crate::io::{CheckedText, TextShapeSummary, wkt_member_is_bare, wkt_text_summary};
 
 trait WktSink {
     fn len(&self) -> usize;
@@ -75,29 +76,61 @@ impl WktSink for CheckedWkt {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn to_wkt(shape: &Shape) -> Result<String> {
-    require_serializable_axes(shape)?;
+    crate::io::require_coordinate_encoding(shape, "WKT")?;
     format_wkt(shape, WktNumberFormat::Shortest)
 }
 
-fn wkt_srid_prefix(crs: Option<&str>, include_srid: bool) -> Result<Option<String>> {
-    extended_srid_code(crs, include_srid, "EWKT")
-        .map(|code| code.map(|code| format!("SRID={code};")))
-}
-
+#[cfg(test)]
 pub(crate) fn to_wkt_with_srid(
     shape: &Shape,
     crs: Option<&str>,
     include_srid: bool,
 ) -> Result<String> {
+    let selection = if include_srid {
+        crate::io::SridSelection::Auto
+    } else {
+        crate::io::SridSelection::Omit
+    };
+    to_wkt_with_srid_selection(shape, crs, selection, None)
+}
+
+pub(crate) fn to_wkt_with_srid_selection(
+    shape: &Shape,
+    crs: Option<&str>,
+    selection: crate::io::SridSelection,
+    namespace: Option<&crate::io::DestinationCrs>,
+) -> Result<String> {
+    to_wkt_with_srid_selection_and_code(shape, crs, selection, namespace).map(|(text, _)| text)
+}
+
+pub(crate) fn to_wkt_with_srid_selection_and_code(
+    shape: &Shape,
+    crs: Option<&str>,
+    selection: crate::io::SridSelection,
+    namespace: Option<&crate::io::DestinationCrs>,
+) -> Result<(String, Option<u32>)> {
+    let label = match selection {
+        crate::io::SridSelection::Omit => "WKT",
+        crate::io::SridSelection::Auto | crate::io::SridSelection::Explicit(_) => "EWKT",
+    };
+    crate::io::require_coordinate_encoding(shape, label)?;
+    // Reject an impossible body width before validating the optional EWKT
+    // prefix, preserving the writer's established error precedence.
+    wkt_text_summary(shape)
+        .wkt_lower_bound(isize::MAX.unsigned_abs())
+        .require_within()?;
+    let srid = crate::io::resolve_output_srid(crs, selection, namespace, "EWKT")?;
+    Ok((to_wkt_with_srid_code(shape, srid)?, srid))
+}
+
+pub(crate) fn to_wkt_with_srid_code(shape: &Shape, srid: Option<u32>) -> Result<String> {
     // Reject heterogeneous-axis multiparts before inventing missing Z/M as 0.
-    require_serializable_axes(shape)?;
-    // Preserve body-error precedence over a malformed SRID prefix.
-    let prefix = wkt_srid_prefix(crs, include_srid);
-    let prefix_text = prefix.as_ref().ok().and_then(Option::as_deref);
-    let output = format_wkt_with_prefix(shape, WktNumberFormat::Shortest, prefix_text)?;
-    prefix?;
-    Ok(output)
+    crate::io::require_coordinate_encoding(shape, if srid.is_some() { "EWKT" } else { "WKT" })?;
+    // The SRID is already admitted; render it directly as the optional prefix.
+    let prefix = srid.map(|code| format!("SRID={code};"));
+    format_wkt_with_prefix(shape, WktNumberFormat::Shortest, prefix.as_deref())
 }
 
 /// How `format(geom, spec)` renders WKT ordinates — display-only control,
@@ -185,7 +218,10 @@ impl WktNumberFormat {
     }
 }
 
-/// WKT with display-formatted ordinates; backs `Geometry.__format__`.
+/// Geometry display text with formatted ordinates; backs Python value display.
+///
+/// Ordinary values use WKT syntax. Coordinate-free Full uses the diagnostic
+/// token `FULL`, including within collections; coordinate encoders reject it.
 pub(crate) fn to_wkt_display(shape: &Shape, format: WktNumberFormat) -> Result<String> {
     require_serializable_axes(shape)?;
     format_wkt(shape, format)
@@ -269,7 +305,9 @@ fn format_wkt_with_prefix(
     Ok(text.into_string())
 }
 
-/// WKT rendered only far enough to fill `limit` bytes for bounded previews.
+/// Geometry display rendered only far enough to fill a bounded preview.
+///
+/// Coordinate-free Full uses the same diagnostic `FULL` token as value display.
 pub(crate) fn to_wkt_preview(shape: &Shape, limit: usize) -> Result<String> {
     let capacity = limit
         .checked_add(4096)
@@ -347,6 +385,7 @@ fn write_wkt<S: WktSink>(
             out.push(')')?;
             Ok(())
         },
+        Shape::Polygon(polygon) if polygon.is_full() => out.push_str("POLYGON FULL"),
         Shape::Polygon(polygon) => {
             let axes = shape.axes();
             out.write_formatted(format_args!("POLYGON{} (", axes.wkt_tag()))?;
@@ -366,6 +405,9 @@ fn write_wkt<S: WktSink>(
                 }
                 match member {
                     crate::geometry::MultiMember::Empty => out.push_str("EMPTY")?,
+                    crate::geometry::MultiMember::Value(polygon) if polygon.is_full() => {
+                        out.push_str("FULL")?;
+                    },
                     crate::geometry::MultiMember::Value(polygon) => {
                         out.push('(')?;
                         write_wkt_polygon(out, polygon, axes, format, limit)?;
@@ -391,18 +433,98 @@ fn write_wkt<S: WktSink>(
             Ok(())
         },
         Shape::Empty(kind, axes) => {
-            let keyword = match kind {
-                GeometryKind::Point => "POINT",
-                GeometryKind::MultiPoint => "MULTIPOINT",
-                GeometryKind::LineString => "LINESTRING",
-                GeometryKind::Polygon => "POLYGON",
-                GeometryKind::MultiLineString => "MULTILINESTRING",
-                GeometryKind::MultiPolygon => "MULTIPOLYGON",
-                GeometryKind::GeometryCollection => "GEOMETRYCOLLECTION",
-            };
+            let keyword = wkt_keyword(*kind);
             write_wkt_empty(out, keyword, *axes)?;
             Ok(())
         },
+        Shape::Extended(extended) => {
+            let kind = extended.kind();
+            let axes = extended.axes();
+            out.write_formatted(format_args!("{}{} (", wkt_keyword(kind), axes.wkt_tag()))?;
+            match extended.parts() {
+                ExtendedParts::Coords(coords) if kind == GeometryKind::Triangle => {
+                    out.push('(')?;
+                    write_wkt_ring(out, coords, axes, format, limit)?;
+                    out.push(')')?;
+                },
+                ExtendedParts::Coords(coords) => write_wkt_ring(out, coords, axes, format, limit)?,
+                ExtendedParts::Members(members) => {
+                    for (index, member) in members.iter().enumerate() {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        if index > 0 {
+                            out.push_str(", ")?;
+                        }
+                        write_wkt_member(out, kind, member, axes, format, limit)?;
+                    }
+                },
+            }
+            out.push(')')?;
+            Ok(())
+        },
+    }
+}
+
+/// A composite member as PostGIS writes it: line strings, polygons and a TIN's triangles
+/// bare, every other member typed with its own keyword and axis tag.
+fn write_wkt_member<S: WktSink>(
+    out: &mut S,
+    container: GeometryKind,
+    member: &Shape,
+    axes: CoordinateAxes,
+    format: WktNumberFormat,
+    limit: usize,
+) -> Result<()> {
+    if !wkt_member_is_bare(container, GeometryKind::of(member)) {
+        return write_wkt(out, member, format, limit);
+    }
+    match member {
+        Shape::LineString(line) => {
+            out.push('(')?;
+            write_wkt_ring(out, line, axes, format, limit)?;
+            out.push(')')
+        },
+        Shape::Polygon(polygon) if polygon.is_full() => out.push_str("FULL"),
+        Shape::Polygon(polygon) => {
+            out.push('(')?;
+            write_wkt_polygon(out, polygon, axes, format, limit)?;
+            out.push(')')
+        },
+        Shape::Extended(triangle) => {
+            out.push_str("((")?;
+            if let ExtendedParts::Coords(coords) = triangle.parts() {
+                write_wkt_ring(out, coords, axes, format, limit)?;
+            }
+            out.push_str("))")
+        },
+        Shape::Empty(..) => out.push_str("EMPTY"),
+        Shape::Point(_)
+        | Shape::MultiPoint(_)
+        | Shape::MultiLineString(_)
+        | Shape::MultiPolygon(_)
+        | Shape::GeometryCollection(_) => write_wkt(out, member, format, limit),
+    }
+}
+
+/// The ISO WKT keyword of a geometry kind.
+const fn wkt_keyword(kind: GeometryKind) -> &'static str {
+    match kind {
+        GeometryKind::Point => "POINT",
+        GeometryKind::MultiPoint => "MULTIPOINT",
+        GeometryKind::LineString => "LINESTRING",
+        GeometryKind::Polygon => "POLYGON",
+        GeometryKind::MultiLineString => "MULTILINESTRING",
+        GeometryKind::MultiPolygon => "MULTIPOLYGON",
+        GeometryKind::GeometryCollection => "GEOMETRYCOLLECTION",
+        GeometryKind::CircularString => "CIRCULARSTRING",
+        GeometryKind::CompoundCurve => "COMPOUNDCURVE",
+        GeometryKind::CurvePolygon => "CURVEPOLYGON",
+        GeometryKind::MultiCurve => "MULTICURVE",
+        GeometryKind::MultiSurface => "MULTISURFACE",
+        GeometryKind::PolyhedralSurface => "POLYHEDRALSURFACE",
+        GeometryKind::Tin => "TIN",
+        GeometryKind::Triangle => "TRIANGLE",
     }
 }
 
@@ -546,17 +668,40 @@ fn write_wkt_polygon_impl<S: WktSink, const Z: bool, const M: bool>(
     format: WktNumberFormat,
     limit: usize,
 ) -> Result<()> {
-    require_wkt_axes(polygon.shell.axes(), axes)?;
-    out.push('(')?;
-    write_wkt_ring_impl::<S, Z, M, _>(out, &polygon.shell, format, limit)?;
-    out.push(')')?;
-    for hole in polygon.holes.iter() {
+    for (index, ring) in polygon.rings().enumerate() {
         if out.len() >= limit {
             break;
         }
-        require_wkt_axes(hole.axes(), axes)?;
-        out.push_str(", (")?;
-        write_wkt_ring_impl::<S, Z, M, _>(out, hole, format, limit)?;
+        require_wkt_axes(ring.axes(), axes)?;
+        if index > 0 {
+            out.push_str(", ")?;
+        }
+        out.push('(')?;
+        if polygon.ring_interior(index) == Some(SurfaceSide::Right) {
+            write_wkt_column_rows::<S, Z, M, _>(
+                out,
+                format,
+                limit,
+                ring.coords().iter().rev().map(|point| {
+                    (
+                        point.x,
+                        point.y,
+                        if Z {
+                            point.z().expect("WKT Z axis was preflighted")
+                        } else {
+                            0.0
+                        },
+                        if M {
+                            point.m().expect("WKT M axis was preflighted")
+                        } else {
+                            0.0
+                        },
+                    )
+                }),
+            )?;
+        } else {
+            write_wkt_ring_impl::<S, Z, M, _>(out, ring, format, limit)?;
+        }
         out.push(')')?;
     }
     Ok(())
@@ -619,6 +764,53 @@ mod tests {
     use crate::error::{ErrorKind, ResourceError};
     use crate::geometry::{MOrdinate, ZOrdinate};
     use crate::io::{CoordSeq, Ring, TextWidthBound};
+
+    #[test]
+    fn full_has_diagnostic_display_but_no_wkt_coordinate_encoding() {
+        let full = Shape::Polygon(Polygon::full());
+        assert!(matches!(
+            to_wkt(&full).unwrap_err().kind(),
+            ErrorKind::Geometry(GeometryErrorKind::UnsupportedFullEncoding { format: "WKT" })
+        ));
+        assert_eq!(
+            to_wkt_display(&full, WktNumberFormat::Shortest).unwrap(),
+            "POLYGON FULL"
+        );
+        assert_eq!(to_wkt_preview(&full, 120).unwrap(), "POLYGON FULL");
+        assert!(matches!(
+            wkt_text_summary(&full).wkt_lower_bound(11),
+            TextWidthBound::Exceeds { .. }
+        ));
+        assert_eq!(
+            format_wkt_with_limit(&full, WktNumberFormat::Shortest, 12).unwrap(),
+            "POLYGON FULL"
+        );
+        let nested = Shape::geometry_collection(vec![full]).unwrap();
+        assert_eq!(
+            to_wkt_preview(&nested, 120).unwrap(),
+            "GEOMETRYCOLLECTION (POLYGON FULL)"
+        );
+        to_wkt(&nested).unwrap_err();
+    }
+
+    #[test]
+    fn wkt_directs_right_rings_with_their_original_z_and_m_records() {
+        use crate::geometry::types::{SurfaceRing, SurfaceSide};
+        let shell = Ring::closed(vec![
+            Point::new_raw_axes(0.0, 0.0, ZOrdinate(Some(3.0)), MOrdinate(Some(5.0))),
+            Point::new_raw_axes(2.0, 0.0, ZOrdinate(Some(7.0)), MOrdinate(Some(11.0))),
+            Point::new_raw_axes(0.0, 2.0, ZOrdinate(Some(13.0)), MOrdinate(Some(17.0))),
+        ])
+        .unwrap();
+        let source = Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(shell, SurfaceSide::Right),
+            Vec::new(),
+        ));
+        assert_eq!(
+            to_wkt(&source).unwrap(),
+            "POLYGON ZM ((0 0 3 5, 0 2 13 17, 2 0 7 11, 0 0 3 5))"
+        );
+    }
 
     #[rstest::rstest]
     #[case::point_0_0("POINT (0 0)")]

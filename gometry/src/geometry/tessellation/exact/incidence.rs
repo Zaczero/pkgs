@@ -10,7 +10,88 @@ use crate::error::Result;
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::{GeometryErrorKind, XY};
 
-fn on_segment(a: &ExactPoint, b: &ExactPoint, point: &ExactPoint) -> Result<bool> {
+/// In-circle sign on homogeneous rational points, with an interval fast path.
+///
+/// Positive means inside for a counter-clockwise first triple. The exact
+/// fallback clears each translated row's positive squared denominator.
+pub(in crate::geometry) fn incircle_points(
+    a: &ExactPoint,
+    b: &ExactPoint,
+    c: &ExactPoint,
+    d: &ExactPoint,
+) -> Result<ExactSign> {
+    let filtered = || {
+        let [dx, dy] = d.bounds();
+        let interval_row = |point: &ExactPoint| {
+            let [x, y] = point.bounds();
+            (x.sub(dx), y.sub(dy))
+        };
+        let (ax, ay) = interval_row(a);
+        let (bx, by) = interval_row(b);
+        let (cx, cy) = interval_row(c);
+        if ![ax, ay, bx, by, cx, cy]
+            .into_iter()
+            .all(Interval::is_finite)
+        {
+            return None;
+        }
+        let az = ax.mul(ax).add(ay.mul(ay));
+        let bz = bx.mul(bx).add(by.mul(by));
+        let cz = cx.mul(cx).add(cy.mul(cy));
+        let bc = bx.mul(cy).sub(by.mul(cx));
+        let ca = cx.mul(ay).sub(cy.mul(ax));
+        let ab = ax.mul(by).sub(ay.mul(bx));
+        if ![az, bz, cz, bc, ca, ab]
+            .into_iter()
+            .all(Interval::is_finite)
+        {
+            return None;
+        }
+        let determinant = az.mul(bc).add(bz.mul(ca)).add(cz.mul(ab));
+        determinant
+            .is_finite()
+            .then(|| determinant.sign())
+            .flatten()
+    };
+    if let Some(sign) = filtered() {
+        return Ok(sign);
+    }
+    let row = |point: &ExactPoint| -> Result<[ExactDyadic; 3]> {
+        let x = point
+            .x()?
+            .try_product(d.w()?)?
+            .try_subtract(d.x()?.try_product(point.w()?)?)?;
+        let y = point
+            .y()?
+            .try_product(d.w()?)?
+            .try_subtract(d.y()?.try_product(point.w()?)?)?;
+        let w = point.w()?.try_product(d.w()?)?;
+        Ok([
+            x.try_product(&w)?,
+            y.try_product(&w)?,
+            x.try_product(&x)?.try_add(y.try_product(&y)?)?,
+        ])
+    };
+    Ok(determinant3(&row(a)?, &row(b)?, &row(c)?)?.sign())
+}
+
+/// Determinant of three dyadic rows, without rounding intermediate products.
+pub(in crate::geometry) fn determinant3(
+    [ax, ay, az]: &[ExactDyadic; 3],
+    [bx, by, bz]: &[ExactDyadic; 3],
+    [cx, cy, cz]: &[ExactDyadic; 3],
+) -> Result<ExactDyadic> {
+    ax.try_product(&by.try_product(cz)?.try_subtract(bz.try_product(cy)?)?)?
+        .try_subtract(ay.try_product(&bx.try_product(cz)?.try_subtract(bz.try_product(cx)?)?)?)?
+        .try_add(az.try_product(&bx.try_product(cy)?.try_subtract(by.try_product(cx)?)?)?)
+}
+
+/// Inclusive incidence on one finite exact constructed segment.
+pub(in crate::geometry::tessellation) fn on_segment(
+    a: &ExactPoint,
+    b: &ExactPoint,
+    point: &ExactPoint,
+) -> Result<bool> {
     let between = |pa: Ordering, pb: Ordering| {
         (pa != Ordering::Less && pb != Ordering::Greater)
             || (pb != Ordering::Less && pa != Ordering::Greater)
@@ -369,7 +450,8 @@ fn orient_points_filtered(a: &ExactPoint, b: &ExactPoint, c: &ExactPoint) -> Opt
     determinant.sign()
 }
 
-pub(in crate::geometry::tessellation) fn orient_points(
+/// Classify the orientation of three represented homogeneous points.
+pub(in crate::geometry) fn orient_points(
     a: &ExactPoint,
     b: &ExactPoint,
     c: &ExactPoint,

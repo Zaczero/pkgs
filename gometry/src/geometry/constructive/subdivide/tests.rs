@@ -1,6 +1,8 @@
 use super::*;
 use crate::crs::{self, GeodesicMetric};
 use crate::geometry::overlay::{partition_calls, reset_partition_calls};
+use crate::geometry::topology::ExactGeographicTopology;
+use crate::geometry::types::SurfaceRing;
 use crate::geometry::{CoordSeq, Point, Polygon, Ring, ordinates, overlay};
 
 fn ring_shape(points: &[Point]) -> Shape {
@@ -14,6 +16,107 @@ fn line_shape(points: &[Point]) -> Shape {
     Shape::LineString(LineSeq::from_proven(
         CoordSeq::try_from_points(points).unwrap(),
     ))
+}
+
+#[test]
+fn chart_collection_subdivision_preserves_wrapped_line_support() {
+    let frame = GeographicFrame::crs84();
+    let domain = crate::geometry::TopologyDomain::Chart(frame);
+    let context: SourceArcContext<'_, '_, GeodesicMetric> = SourceArcContext::new(domain, None);
+    let shape = crate::io::parse_wkt(
+        "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING ZM \
+         (179 0 0 10,-179 15 1 11,-178 17 2 12,-175 18 3 13,-172 19 4 14,\
+         -170 19.5 5 15,-160 20 6 16,-153 24 7 17,-150 25 8 18))",
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut budget = ExpansionBudget::new("subdivide", "max_vertices");
+    split(shape.clone(), 8, false, &context, &mut out, &mut budget).unwrap();
+    let mut counts = ShapeCountQuery::default();
+    assert!(out.iter().all(|part| counts.coordinates_at_most(part, 8)));
+    let [point, first, second] = out.as_slice() else {
+        panic!("expected the source point and two line windows");
+    };
+    let mut members = shape.parts();
+    assert_eq!(Some(point.clone()), members.next());
+    let source = members.next().unwrap();
+    let records = all_points(&source);
+    assert_eq!(all_points(first), records[..8]);
+    assert_eq!(all_points(second), records[7..]);
+}
+
+#[test]
+fn chart_collection_subdivision_preserves_wrapped_region_and_residuals() {
+    let frame = GeographicFrame::crs84();
+    let context: SourceArcContext<'_, '_, GeodesicMetric> =
+        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), None);
+    let shape = crate::io::parse_wkt(
+        "GEOMETRYCOLLECTION (POLYGON ((170 0,175 -1,179 -2,-179 -1,-174 -2,\
+         -170 0,-170 10,-175 11,-179 12,179 11,174 12,170 10,170 0)),\
+         POLYGON ((30 0,32 0,32 2,30 2,30 0)), LINESTRING (40 0,41 0), POINT (0 40))",
+    )
+    .unwrap();
+    let drawing = shape.subdivide_with_context(8, false, &context).unwrap();
+    assert!(
+        drawing
+            .iter()
+            .all(|part| ShapeCountQuery::default().coordinates_at_most(part, 8))
+    );
+    let combined = Shape::geometry_collection(drawing).unwrap();
+    let topology = ExactGeographicTopology::from_views(
+        frame,
+        [&shape, &combined].into_iter().map(|shape| {
+            crate::geographic::ScalarGeographicView::previously_admitted(frame, shape)
+        }),
+    )
+    .unwrap();
+    assert!(topology.relate_pair().unwrap().is_equal_topo());
+}
+
+#[test]
+fn chart_subdivision_duplicate_carriers_do_not_credit_growth_twice() -> Result<()> {
+    let frame = GeographicFrame::crs84();
+    let context: SourceArcContext<'_, '_, GeodesicMetric> =
+        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), None);
+    let polygon = crate::io::parse_wkt(
+        "POLYGON ((170 0,175 -1,179 -2,-179 -1,-174 -2,-170 0,\
+         -170 10,-175 11,-179 12,179 11,174 12,170 10,170 0))",
+    )?;
+    let repeated = Shape::geometry_collection(vec![polygon.clone(), polygon.clone()])?;
+    let run = |shape, budget: &mut ExpansionBudget| {
+        let mut drawing = Vec::new();
+        split(shape, 8, false, &context, &mut drawing, budget)?;
+        Ok::<_, crate::error::Error>(drawing)
+    };
+    let mut baseline = ExpansionBudget::new("subdivide", "max_vertices");
+    let mut duplicate = baseline.clone();
+    let before = baseline.remaining();
+    assert!(run(polygon, &mut baseline)?.len() > 1);
+    assert!(run(repeated.clone(), &mut duplicate)?.len() > 1);
+    let growth = before.checked_sub(baseline.remaining()).unwrap();
+    assert!(growth > 0);
+    assert_eq!(baseline.remaining(), duplicate.remaining());
+
+    let mut insufficient = ExpansionBudget::new("subdivide", "max_vertices");
+    insufficient.add(baseline.remaining().checked_add(1).unwrap())?;
+    let remaining = insufficient.remaining();
+    let mut drawing = Vec::new();
+    assert!(matches!(
+        split(
+            repeated,
+            8,
+            false,
+            &context,
+            &mut drawing,
+            &mut insufficient
+        )
+        .unwrap_err()
+        .kind(),
+        crate::error::ErrorKind::Geometry(GeometryErrorKind::GeneratedOutputTooLarge { .. })
+    ));
+    assert!(drawing.is_empty());
+    assert_eq!(insufficient.remaining(), remaining);
+    Ok(())
 }
 
 fn wgs84_geodesic_metric() -> Result<(GeographicFrame, GeodesicMetric)> {
@@ -36,7 +139,13 @@ fn subdivision_output_vertices(parts: &[Shape]) -> usize {
         .sum()
 }
 
-fn evaluated_metric_roots(observations: &[ordinates::SourceArcObservation]) -> usize {
+#[expect(
+    clippy::float_cmp,
+    reason = "these local Chart fixtures use literal parallels and meridians"
+)]
+fn evaluated_metric_setup_counts(
+    observations: &[ordinates::SourceArcObservation],
+) -> (usize, usize) {
     let mut roots = std::collections::BTreeSet::new();
     for observation in observations {
         if observation.parameter <= 0.0
@@ -54,7 +163,16 @@ fn evaluated_metric_roots(observations: &[ordinates::SourceArcObservation]) -> u
             )
         }));
     }
-    roots.len()
+    let length_roots = roots
+        .iter()
+        .filter(|source| {
+            // Parallels have constant speed; the meridian kernel computes
+            // its normalized length directly.
+            f64::from_bits(source[0].0) != f64::from_bits(source[1].0)
+                && f64::from_bits(source[0].1) != f64::from_bits(source[1].1)
+        })
+        .count();
+    (roots.len(), length_roots)
 }
 
 #[derive(Default)]
@@ -168,7 +286,7 @@ fn geographic_subdivide_splits_a_wide_computed_cut_edge() {
             8,
             false,
             &crate::geometry::SourceArcContext::new(
-                crate::geometry::TopologyDomain::Geographic(frame),
+                crate::geometry::TopologyDomain::Chart(frame),
                 Some(&no_metric),
             ),
         )
@@ -206,7 +324,7 @@ fn geographic_adjacent_binary64_line_keeps_the_no_cut_fallback() {
         .collect::<Vec<_>>();
     let shape = line_shape(&points);
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(GeographicFrame::crs84()),
+        crate::geometry::TopologyDomain::Chart(GeographicFrame::crs84()),
         None,
     );
 
@@ -225,6 +343,131 @@ fn geographic_adjacent_binary64_line_keeps_the_no_cut_fallback() {
     }));
 }
 
+#[rstest::rstest]
+#[case::single(false)]
+#[case::opposed_member_fields(true)]
+fn spherical_line_subdivision_preserves_original_edge_records(#[case] multipart: bool) {
+    let records = [
+        [170.0, -0.0, 7.0, 10.0],
+        [-175.0, 25.0, 11.0, 30.0],
+        [-135.0, 55.0, 13.0, 50.0],
+        [-40.0, 90.0, -0.0, 70.0],
+        [75.0, 50.0, 17.0, 90.0],
+        [90.0, 10.0, 19.0, 110.0],
+        [130.0, -20.0, 23.0, 130.0],
+        [175.0, -45.0, 29.0, 150.0],
+        [-140.0, -70.0, 31.0, 170.0],
+    ];
+    let points = records.map(|[x, y, z, m]| {
+        Point::new_raw_axes(
+            x,
+            y,
+            crate::geometry::ZOrdinate(Some(z)),
+            crate::geometry::MOrdinate(Some(m)),
+        )
+    });
+    let line = LineSeq::from_proven(CoordSeq::try_from_points(&points).unwrap());
+    let key = |point: Point| {
+        [
+            point.x.to_bits(),
+            point.y.to_bits(),
+            point.z().unwrap().to_bits(),
+            point.m().unwrap().to_bits(),
+        ]
+    };
+    let mut expected = points
+        .array_windows()
+        .map(|&[start, end]| [key(start), key(end)])
+        .collect::<Vec<_>>();
+    let shape = if multipart {
+        let opposite = records.map(|[x, y, z, m]| {
+            Point::new_raw_axes(
+                x,
+                y,
+                crate::geometry::ZOrdinate(Some(-z)),
+                crate::geometry::MOrdinate(Some(-m)),
+            )
+        });
+        expected.extend(
+            opposite
+                .array_windows()
+                .map(|&[start, end]| [key(start), key(end)]),
+        );
+        Shape::multi_line_string(line.axes(), vec![
+            line,
+            LineSeq::from_proven(CoordSeq::try_from_points(&opposite).unwrap()),
+        ])
+    } else {
+        Shape::LineString(line)
+    };
+    let context: SourceArcContext<'_, '_, GeodesicMetric> = SourceArcContext::new(
+        crate::geometry::TopologyDomain::Spherical(GeographicFrame::crs84()),
+        None,
+    );
+    let unchanged = shape.subdivide_with_context(64, false, &context).unwrap();
+    assert_eq!(unchanged, vec![shape.clone()]);
+    drop(unchanged);
+    let parts = shape.subdivide_with_context(5, false, &context).unwrap();
+    drop(shape);
+    assert!(parts.len() > 1);
+    let mut actual = Vec::new();
+    for part in &parts {
+        let Shape::LineString(line) = part else {
+            panic!("a split source line must remain lineal");
+        };
+        assert!((2..=5).contains(&line.len()));
+        actual.extend(
+            all_points(part)
+                .array_windows()
+                .map(|&[start, end]| [key(start), key(end)]),
+        );
+    }
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn spherical_subdivision_keeps_coordinate_free_full_and_literal_small_rows() {
+    let context: SourceArcContext<'_, '_, GeodesicMetric> = SourceArcContext::new(
+        crate::geometry::TopologyDomain::Spherical(GeographicFrame::crs84()),
+        None,
+    );
+    let full = Shape::Polygon(Polygon::full());
+    assert_eq!(
+        full.subdivide_with_context(5, false, &context).unwrap(),
+        vec![full],
+    );
+    let empty = Shape::typed_empty(
+        crate::geometry::GeometryKind::Polygon,
+        crate::geometry::CoordinateAxes::XY,
+    );
+    assert!(
+        empty
+            .subdivide_with_context(5, false, &context)
+            .unwrap()
+            .is_empty()
+    );
+    let ring = Ring::from_closed(
+        CoordSeq::try_from_points(&[
+            Point::new_raw_xy(0.0, 0.0),
+            Point::new_raw_xy(90.0, 0.0),
+            Point::new_raw_xy(0.0, 90.0),
+            Point::new_raw_xy(0.0, 0.0),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let triangle = Shape::Polygon(Polygon::surface(
+        SurfaceRing::new(ring, SurfaceSide::Right),
+        Vec::new(),
+    ));
+    assert_eq!(
+        triangle.subdivide_with_context(5, false, &context).unwrap(),
+        vec![triangle],
+    );
+}
+
 #[test]
 #[expect(
     clippy::panic_in_result_fn,
@@ -240,7 +483,7 @@ fn ordinary_geographic_xy_polygon_skips_unneeded_root_catalog() -> Result<()> {
     points.push(points[0]);
     let shape = ring_shape(&points);
     let context: SourceArcContext<'_, '_, crs::GeodesicMetric> = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(GeographicFrame::crs84()),
+        crate::geometry::TopologyDomain::Chart(GeographicFrame::crs84()),
         None,
     );
     let mut parts = Vec::new();
@@ -248,13 +491,11 @@ fn ordinary_geographic_xy_polygon_skips_unneeded_root_catalog() -> Result<()> {
 
     reset_ordinary_root_catalog_builds();
     ordinates::reset_root_range_mapping_counts();
-    overlay::reset_subdivision_root_xy_position_calls();
     split(shape, 16, false, &context, &mut parts, &mut budget)?;
 
     assert_eq!(parts.len(), 16);
     assert_eq!(ordinary_root_catalog_builds(), 0);
     assert_eq!(ordinates::root_range_mapping_counts(), (0, 0));
-    assert_eq!(overlay::subdivision_root_xy_position_calls(), 0);
     let mut counts = ShapeCountQuery::default();
     assert!(parts.iter().all(|part| {
         counts
@@ -281,7 +522,7 @@ fn ordinary_geographic_xy_line_without_chart_transit_skips_root_catalog() -> Res
         .collect::<Vec<_>>();
     let shape = line_shape(&points);
     let context: SourceArcContext<'_, '_, crs::GeodesicMetric> = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(GeographicFrame::crs84()),
+        crate::geometry::TopologyDomain::Chart(GeographicFrame::crs84()),
         None,
     );
     let mut parts = Vec::new();
@@ -289,13 +530,11 @@ fn ordinary_geographic_xy_line_without_chart_transit_skips_root_catalog() -> Res
 
     reset_ordinary_root_catalog_builds();
     ordinates::reset_root_range_mapping_counts();
-    overlay::reset_subdivision_root_xy_position_calls();
     split(shape, 16, false, &context, &mut parts, &mut budget)?;
 
     assert_eq!(parts.len(), 16);
     assert_eq!(ordinary_root_catalog_builds(), 0);
     assert_eq!(ordinates::root_range_mapping_counts(), (0, 0));
-    assert_eq!(overlay::subdivision_root_xy_position_calls(), 0);
     assert!(parts.iter().all(|part| {
         ShapeCountQuery::default()
             .coordinate_count(part)
@@ -315,7 +554,6 @@ fn ordinary_geographic_xy_line_without_chart_transit_skips_root_catalog() -> Res
     let mut wide_budget = ExpansionBudget::new("subdivide", "max_vertices");
     reset_ordinary_root_catalog_builds();
     ordinates::reset_root_range_mapping_counts();
-    overlay::reset_subdivision_root_xy_position_calls();
     split(
         line_shape(&wide_points),
         16,
@@ -327,7 +565,6 @@ fn ordinary_geographic_xy_line_without_chart_transit_skips_root_catalog() -> Res
     assert_eq!(wide_parts.len(), 16);
     assert_eq!(ordinary_root_catalog_builds(), 0);
     assert_eq!(ordinates::root_range_mapping_counts(), (0, 0));
-    assert_eq!(overlay::subdivision_root_xy_position_calls(), 0);
     Ok(())
 }
 
@@ -336,7 +573,7 @@ fn ordinary_geographic_xy_line_without_chart_transit_skips_root_catalog() -> Res
     clippy::panic_in_result_fn,
     reason = "assertions define the test oracle while Result propagates setup errors"
 )]
-fn ordinary_geographic_xy_line_builds_one_root_catalog_across_cuts() -> Result<()> {
+fn seam_chart_xy_line_reuses_source_records_without_a_cut_catalog() -> Result<()> {
     let mut points = vec![
         Point::new_raw_xy(179.0, 0.0),
         Point::new_raw_xy(-179.0, 30.0),
@@ -347,7 +584,7 @@ fn ordinary_geographic_xy_line_builds_one_root_catalog_across_cuts() -> Result<(
     }));
     let shape = line_shape(&points);
     let context: SourceArcContext<'_, '_, crs::GeodesicMetric> = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(GeographicFrame::crs84()),
+        crate::geometry::TopologyDomain::Chart(GeographicFrame::crs84()),
         None,
     );
     let mut parts = Vec::new();
@@ -355,28 +592,31 @@ fn ordinary_geographic_xy_line_builds_one_root_catalog_across_cuts() -> Result<(
 
     reset_ordinary_root_catalog_builds();
     ordinates::reset_root_range_mapping_counts();
-    overlay::reset_subdivision_root_xy_position_calls();
     reset_subdivision_work();
     split(shape, 16, false, &context, &mut parts, &mut budget)?;
 
-    assert_eq!(ordinary_root_catalog_builds(), 1);
-    assert!(subdivision_work().1 > 1);
+    assert_eq!(ordinary_root_catalog_builds(), 0);
+    assert_eq!(subdivision_work().1, 0);
+    assert!(parts.len() > 2);
     assert!(parts.iter().all(|part| {
         ShapeCountQuery::default()
             .coordinate_count(part)
             .is_some_and(|count| count <= 16)
     }));
-    let (endpoint_requests, interior_mappings) = ordinates::root_range_mapping_counts();
-    assert!(endpoint_requests > 0);
-    assert!(
-        interior_mappings <= subdivision_output_vertices(&parts).saturating_mul(4),
-        "only inserted cut vertices need interior original-root mapping"
-    );
-    assert!(
-        overlay::subdivision_root_xy_position_calls()
-            <= subdivision_output_vertices(&parts).saturating_mul(4),
-        "root XY correction should only visit emitted cut vertices"
-    );
+    assert_eq!(ordinates::root_range_mapping_counts(), (0, 0));
+    let mut next = 0;
+    for (index, part) in parts.iter().enumerate() {
+        let mut written = Vec::new();
+        part.for_each_point(|point| written.push(point));
+        if index != 0 {
+            assert_eq!(written.first(), points.get(next - 1));
+        }
+        for point in written.into_iter().skip(usize::from(index != 0)) {
+            assert_eq!(Some(&point), points.get(next));
+            next += 1;
+        }
+    }
+    assert_eq!(next, points.len());
     Ok(())
 }
 
@@ -385,7 +625,7 @@ fn ordinary_geographic_xy_line_builds_one_root_catalog_across_cuts() -> Result<(
     clippy::panic_in_result_fn,
     reason = "assertions define the test oracle while Result propagates setup errors"
 )]
-fn ordinary_geographic_xy_polygon_seam_uses_partition_roots_only() -> Result<()> {
+fn chart_xy_polygon_subdivision_preserves_seam_support_without_field_work() -> Result<()> {
     let points = [
         (179.0, -2.0),
         (-179.0, -2.0),
@@ -402,7 +642,7 @@ fn ordinary_geographic_xy_polygon_seam_uses_partition_roots_only() -> Result<()>
     .map(|(x, y)| Point::new_raw_xy(x, y));
     let shape = ring_shape(&points);
     let context: SourceArcContext<'_, '_, crs::GeodesicMetric> = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(GeographicFrame::crs84()),
+        crate::geometry::TopologyDomain::Chart(GeographicFrame::crs84()),
         None,
     );
     let mut parts = Vec::new();
@@ -410,18 +650,25 @@ fn ordinary_geographic_xy_polygon_seam_uses_partition_roots_only() -> Result<()>
 
     reset_ordinary_root_catalog_builds();
     ordinates::reset_root_range_mapping_counts();
-    overlay::reset_subdivision_root_xy_position_calls();
-    split(shape, 8, false, &context, &mut parts, &mut budget)?;
+    split(shape.clone(), 8, false, &context, &mut parts, &mut budget)?;
 
-    assert_eq!(parts.len(), 2);
+    assert!(parts.len() > 1);
     assert_eq!(ordinary_root_catalog_builds(), 0);
     assert_eq!(ordinates::root_range_mapping_counts(), (0, 0));
-    assert_eq!(overlay::subdivision_root_xy_position_calls(), 0);
     assert!(parts.iter().all(|part| {
         ShapeCountQuery::default()
             .coordinate_count(part)
             .is_some_and(|count| count <= 8)
     }));
+    let combined = Shape::geometry_collection(parts)?;
+    let frame = GeographicFrame::crs84();
+    let topology = ExactGeographicTopology::from_views(
+        frame,
+        [&shape, &combined].into_iter().map(|shape| {
+            crate::geographic::ScalarGeographicView::previously_admitted(frame, shape)
+        }),
+    )?;
+    assert!(topology.relate_pair()?.is_equal_topo());
     Ok(())
 }
 
@@ -435,7 +682,7 @@ fn ordinary_geographic_zm_polygon_builds_one_root_catalog_and_maps_cut_vertices(
     let (frame, metric) = wgs84_geodesic_metric()?;
     let metric_access = || -> Result<&crs::GeodesicMetric> { Ok(&metric) };
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         Some(&metric_access),
     );
     let mut points = (0..127)
@@ -456,7 +703,6 @@ fn ordinary_geographic_zm_polygon_builds_one_root_catalog_and_maps_cut_vertices(
 
     reset_ordinary_root_catalog_builds();
     ordinates::reset_root_range_mapping_counts();
-    overlay::reset_subdivision_root_xy_position_calls();
     split(shape, 16, false, &context, &mut parts, &mut budget)?;
 
     assert_eq!(parts.len(), 16);
@@ -467,7 +713,6 @@ fn ordinary_geographic_zm_polygon_builds_one_root_catalog_and_maps_cut_vertices(
         interior_mappings <= subdivision_output_vertices(&parts).saturating_mul(4),
         "interior original-root mappings should track inserted output vertices"
     );
-    assert_eq!(overlay::subdivision_root_xy_position_calls(), 0);
     Ok(())
 }
 
@@ -481,7 +726,7 @@ fn ordinary_geographic_zm_line_builds_one_root_catalog_and_maps_cut_vertices() -
     let (frame, metric) = wgs84_geodesic_metric()?;
     let metric_access = || -> Result<&crs::GeodesicMetric> { Ok(&metric) };
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         Some(&metric_access),
     );
     let points = (0..128)
@@ -501,7 +746,6 @@ fn ordinary_geographic_zm_line_builds_one_root_catalog_and_maps_cut_vertices() -
 
     reset_ordinary_root_catalog_builds();
     ordinates::reset_root_range_mapping_counts();
-    overlay::reset_subdivision_root_xy_position_calls();
     split(shape, 16, false, &context, &mut parts, &mut budget)?;
 
     assert_eq!(parts.len(), 16);
@@ -512,87 +756,166 @@ fn ordinary_geographic_zm_line_builds_one_root_catalog_and_maps_cut_vertices() -
         interior_mappings <= subdivision_output_vertices(&parts).saturating_mul(4),
         "interior original-root mappings should track inserted output vertices"
     );
-    assert_eq!(overlay::subdivision_root_xy_position_calls(), 0);
     Ok(())
 }
 
-#[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
+#[rstest::rstest]
+#[case::line("line")]
+#[case::polygon("polygon")]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn ordinary_geographic_zm_subdivision_uses_one_request_table_per_cut() -> Result<()> {
+fn ordinary_geographic_zm_subdivision_uses_one_request_table_per_cut(
+    #[case] kind: &str,
+) -> Result<()> {
     let (frame, metric) = wgs84_geodesic_metric()?;
     let metric_access = || -> Result<&crs::GeodesicMetric> { Ok(&metric) };
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         Some(&metric_access),
     );
-    for kind in ["line", "polygon"] {
-        for input_vertices in [32, 64, 128, 256] {
-            let mut points = (0..input_vertices)
-                .map(|index| {
-                    let fraction = f64::from(index) / f64::from(input_vertices - 1);
-                    let (x, y) = if kind == "polygon" {
-                        let angle =
-                            std::f64::consts::TAU * f64::from(index) / f64::from(input_vertices);
-                        (8.0 * angle.cos(), 8.0 * angle.sin())
-                    } else {
-                        (
-                            -9.0 + 18.0 * fraction,
-                            2.0 * (3.0 * std::f64::consts::PI * fraction).sin(),
-                        )
-                    };
-                    Point::new_raw_axes(
-                        x,
-                        y,
-                        crate::geometry::ZOrdinate(Some(f64::from(index) + 1.0)),
-                        crate::geometry::MOrdinate(Some(f64::from(index) + 1000.0)),
+    for input_vertices in [32_i32, 64, 128, 256] {
+        let mut points = (0..input_vertices)
+            .map(|index| {
+                let fraction = f64::from(index) / f64::from(input_vertices.wrapping_sub(1));
+                let (x, y) = if kind == "polygon" {
+                    let angle =
+                        std::f64::consts::TAU * f64::from(index) / f64::from(input_vertices);
+                    (8.0 * angle.cos(), 8.0 * angle.sin())
+                } else {
+                    (
+                        -9.0 + 18.0 * fraction,
+                        2.0 * (3.0 * std::f64::consts::PI * fraction).sin(),
                     )
-                })
-                .collect::<Vec<_>>();
-            let shape = if kind == "polygon" {
-                points.push(points[0]);
-                ring_shape(&points)
-            } else {
-                line_shape(&points)
-            };
-            let mut parts = Vec::new();
-            let mut budget = ExpansionBudget::new("subdivide", "max_vertices");
+                };
+                Point::new_raw_axes(
+                    x,
+                    y,
+                    crate::geometry::ZOrdinate(Some(f64::from(index) + 1.0)),
+                    crate::geometry::MOrdinate(Some(f64::from(index) + 1000.0)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let shape = if kind == "polygon" {
+            points.push(points[0]);
+            ring_shape(&points)
+        } else {
+            line_shape(&points)
+        };
+        let mut parts = Vec::new();
+        let mut budget = ExpansionBudget::new("subdivide", "max_vertices");
 
-            ordinates::reset_root_range_mapping_counts();
-            overlay::reset_source_span_view_order_counts();
-            drop(ordinates::take_source_arc_observations());
-            split(shape, 16, false, &context, &mut parts, &mut budget)?;
+        ordinates::reset_root_range_mapping_counts();
+        ordinates::reset_root_work_counters();
+        overlay::reset_source_span_view_order_counts();
+        drop(ordinates::take_source_arc_observations());
+        split(shape, 16, false, &context, &mut parts, &mut budget)?;
 
-            let table_builds = ordinates::root_request_table_builds();
-            let local_root_row_sorts = ordinates::root_request_row_sorts();
-            let (
-                source_span_sorts,
-                ordered_source_span_views,
-                source_span_endpoint_parameters,
-                source_span_interior_parameters,
-            ) = overlay::source_span_view_order_counts();
-            let root_observations = ordinates::take_source_arc_observations();
+        let table_builds = ordinates::root_request_table_builds();
+        let (
+            source_span_sorts,
+            ordered_source_span_views,
+            source_span_endpoint_parameters,
+            source_span_interior_parameters,
+        ) = overlay::source_span_view_order_counts();
+        let root_observations = ordinates::take_source_arc_observations();
+        if kind == "line" {
             assert!(
                 parts
                     .iter()
-                    .all(|part| part.axes().has_z() && part.axes().has_m())
+                    .all(|part| part.axes() == crate::geometry::CoordinateAxes::XYZM)
             );
-            let emitted_vertices = subdivision_output_vertices(&parts);
-            let cuts = parts.len().saturating_sub(1);
-            assert_eq!(table_builds, cuts);
-            assert!(ordered_source_span_views > 0);
-            assert!(source_span_sorts <= cuts.saturating_mul(4));
-            assert!(source_span_sorts > 0);
-            assert!(source_span_endpoint_parameters > 0);
-            assert!(source_span_interior_parameters <= cuts.saturating_mul(8));
-            assert!(local_root_row_sorts <= emitted_vertices);
-            assert!(root_observations.len() <= cuts.saturating_add(1) * 2);
+        } else if input_vertices == 32 {
+            assert_chart_subdivision_interfaces(&parts);
+        }
+        let cuts = parts.len().saturating_sub(1);
+        assert_eq!(table_builds, cuts);
+        assert!(ordered_source_span_views > 0);
+        assert!(source_span_sorts <= cuts.saturating_mul(4));
+        assert!(source_span_sorts > 0);
+        assert!(source_span_endpoint_parameters > 0);
+        assert!(source_span_interior_parameters <= cuts.saturating_mul(8));
+        let evaluations = ordinates::root_work_counters().source_fraction_evaluations;
+        assert!(
+            evaluations <= cuts.saturating_add(1).saturating_mul(2),
+            "{kind}, {input_vertices} source vertices: {evaluations} fractions for {cuts} cuts"
+        );
+        if kind == "line" {
+            assert_eq!(evaluations, cuts);
+            assert!(
+                root_observations.len() > evaluations,
+                "the fixture revisits cut stations"
+            );
         }
     }
     Ok(())
+}
+
+fn assert_chart_subdivision_interfaces(parts: &[Shape]) {
+    let bounds = |part: &Shape| part.bounds().unwrap();
+    let mut parts = parts.iter().collect::<Vec<_>>();
+    parts.sort_unstable_by(|a, b| {
+        bounds(a)
+            .maxx()
+            .is_sign_positive()
+            .cmp(&bounds(b).maxx().is_sign_positive())
+            .then_with(|| bounds(a).miny().total_cmp(&bounds(b).miny()))
+    });
+    let [west_south, west_north, east_south, east_north] = parts.as_slice() else {
+        panic!("the 32-vertex fixture must produce four parts");
+    };
+    let meridian = bounds(west_south).maxx().to_bits();
+    assert_eq!(bounds(west_north).maxx().to_bits(), meridian);
+    assert_eq!(bounds(east_south).minx().to_bits(), meridian);
+    assert_eq!(bounds(east_north).minx().to_bits(), meridian);
+
+    let interval = |part: &Shape, vertical: bool, cut: u64| {
+        assert_eq!(part.axes(), crate::geometry::CoordinateAxes::XY);
+        let Shape::Polygon(polygon) = part else {
+            panic!("each part must be a polygon");
+        };
+        let coords = polygon.shell().unwrap().coords();
+        assert!(coords.len() <= 16);
+        let project = |point: Point| {
+            if vertical {
+                (point.x.to_bits(), point.y)
+            } else {
+                (point.y.to_bits(), point.x)
+            }
+        };
+        let mut edges = coords
+            .iter()
+            .zip(coords.iter().skip(1))
+            .filter_map(|(a, b)| {
+                let (a_cut, a) = project(a);
+                let (b_cut, b) = project(b);
+                (a_cut == cut && b_cut == cut).then(|| {
+                    let [low, high] = if a.total_cmp(&b).is_lt() {
+                        [a, b]
+                    } else {
+                        [b, a]
+                    };
+                    [low.to_bits(), high.to_bits()]
+                })
+            });
+        let span = edges.next().expect("each part publishes its cut edge");
+        assert!(edges.next().is_none());
+        span
+    };
+    let bank = |south: &Shape, north: &Shape| {
+        // Each child chooses its own median latitude. Each cut still belongs
+        // to both of its siblings, and the first cut spans both whole banks.
+        let parallel = bounds(south).maxy().to_bits();
+        assert_eq!(bounds(north).miny().to_bits(), parallel);
+        assert_eq!(
+            interval(south, false, parallel),
+            interval(north, false, parallel)
+        );
+        let [low, south_join] = interval(south, true, meridian);
+        let [north_join, high] = interval(north, true, meridian);
+        assert_eq!(south_join, parallel);
+        assert_eq!(north_join, parallel);
+        [low, high]
+    };
+    assert_eq!(bank(west_south, west_north), bank(east_south, east_north));
 }
 
 #[test]
@@ -623,7 +946,7 @@ fn ordinary_geographic_subdivision_resolves_two_cuts_on_the_original_root() -> R
         Ok(&metric)
     };
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(*frame),
+        crate::geometry::TopologyDomain::Chart(*frame),
         Some(&metric_access),
     );
     let degrees = [
@@ -710,7 +1033,8 @@ fn ordinary_geographic_subdivision_resolves_two_cuts_on_the_original_root() -> R
             && (observation.parameter - 5.0 / 12.0).abs() <= 1e-15
     }));
     assert_eq!(second_cut.z(), root_request.z);
-    assert_eq!(second_cut.m(), root_request.m);
+    // The observation records interpolation for Z before Z transport. M uses
+    // its own evaluation and is checked against the physical value below.
     assert!(
         (second_cut.z().unwrap() - 126.777_239_929_426_68).abs() <= 2e-5,
         "the original ellipsoidal arc gives the second cut Z"
@@ -719,10 +1043,10 @@ fn ordinary_geographic_subdivision_resolves_two_cuts_on_the_original_root() -> R
         (second_cut.m().unwrap() - 683.886_199_647_133_4).abs() <= 1e-4,
         "the original ellipsoidal arc gives the second cut M"
     );
-    let evaluated_roots = evaluated_metric_roots(&observations);
-    assert!(evaluated_roots > 0);
-    assert_eq!(root_work.root_metric_edge_setups, evaluated_roots);
-    assert_eq!(root_work.root_metric_length_setups, evaluated_roots);
+    let (edge_roots, length_roots) = evaluated_metric_setup_counts(&observations);
+    assert!(edge_roots > 0);
+    assert_eq!(root_work.root_metric_edge_setups, edge_roots);
+    assert_eq!(root_work.root_metric_length_setups, length_roots);
     let mut counts = ShapeCountQuery::default();
     assert!(parts.iter().all(|part| {
         counts
@@ -760,7 +1084,7 @@ fn ordinary_geographic_polygon_subdivision_carries_shell_roots_across_cuts() -> 
         Ok(&metric)
     };
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(*frame),
+        crate::geometry::TopologyDomain::Chart(*frame),
         Some(&metric_access),
     );
     let scale = 10.0 / 9.0;
@@ -835,10 +1159,10 @@ fn ordinary_geographic_polygon_subdivision_carries_shell_roots_across_cuts() -> 
     assert!(metric_access_calls.get() > 0);
     assert!((second_cut.z().unwrap() - 126.777_239_929_426_68).abs() <= 2e-5);
     assert!((second_cut.m().unwrap() - 683.886_199_647_133_4).abs() <= 1e-4);
-    let evaluated_roots = evaluated_metric_roots(&observations);
-    assert!(evaluated_roots > 0);
-    assert_eq!(root_work.root_metric_edge_setups, evaluated_roots);
-    assert_eq!(root_work.root_metric_length_setups, evaluated_roots);
+    let (edge_roots, length_roots) = evaluated_metric_setup_counts(&observations);
+    assert!(edge_roots > 0);
+    assert_eq!(root_work.root_metric_edge_setups, edge_roots);
+    assert_eq!(root_work.root_metric_length_setups, length_roots);
     let mut counts = ShapeCountQuery::default();
     assert!(parts.iter().all(|part| {
         counts
@@ -1128,6 +1452,7 @@ fn expand_collection_owners(shape: &Shape) -> Shape {
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::Empty(..) => shape.clone(),
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
 }
 
@@ -1149,7 +1474,7 @@ fn geographic_shared_line_subdivision_matches_expanded_occurrences(#[case] depth
         ))
     };
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         Some(&no_metric),
     );
 
@@ -1189,7 +1514,7 @@ fn geographic_deep_shared_polygon_subdivision_keeps_support(#[case] depth: usize
         ))
     };
     let context = SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         Some(&no_metric),
     );
 
@@ -1204,7 +1529,7 @@ fn geographic_deep_shared_polygon_subdivision_keeps_support(#[case] depth: usize
     assert!(!parts.is_empty(), "depth {depth}");
     let parts_union = Shape::union_all_topo(
         &parts,
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         crate::geometry::Strictness::Lenient,
     )
     .expect("deep geographic subdivision parts union");
@@ -1212,7 +1537,7 @@ fn geographic_deep_shared_polygon_subdivision_keeps_support(#[case] depth: usize
 
     let source_union = Shape::union_all_topo(
         &[&shared],
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         crate::geometry::Strictness::Lenient,
     )
     .expect("deep geographic source union");

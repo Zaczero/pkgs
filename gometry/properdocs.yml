@@ -173,6 +173,7 @@ nav:
   - Guide:
     - Guide overview: guide/index.md
     - Geometry & dimensions: guide/geometry.md
+    - Curves & surfaces: guide/curves.md
     - CRS, units & measurement: guide/crs.md
     - Geographic topology & antimeridian: guide/geographic.md
     - Arrays & performance: guide/arrays.md
@@ -189,6 +190,7 @@ nav:
     - Arrow & storage: ecosystem/arrow.md
     - DataFrames: ecosystem/dataframes.md
     - Text & binary formats: ecosystem/text-formats.md
+    - PostgreSQL & PostGIS: ecosystem/postgis.md
     - Mapbox Vector Tiles: ecosystem/vector-tiles.md
     - Notebooks & visualization: ecosystem/visualization.md
   - Reference:

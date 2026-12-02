@@ -4,7 +4,8 @@
     portable_simd,
     slice_partition_dedup,
     trusted_len,
-    try_trait_v2
+    try_trait_v2,
+    type_changing_struct_update
 )]
 #![expect(
     clippy::empty_enums,
@@ -23,11 +24,10 @@ pub(crate) use writer_ordinate_policy;
 mod boundary;
 use boundary::{
     CoordSeqBuffer, CoordSeqBufferMode, CoordSeqStructure, CoordinateInput, CrsCoordinateArgs,
-    DefaultedF64Input, DefaultedI64Input, F64Param, GridOrigin, I64Param, TransformOptionArgs,
-    angle_radians, broadcast_coordinate_group, broadcast_coordinate_input,
-    broadcast_crs_coordinate_inputs, buffer_to_vec_u64, cdt_refinement_values,
-    check_detached_python_signals, check_python_signals, collect_bool_mask, collect_bytes_rows,
-    collect_i64_sequence, collect_py_iter, collect_py_iter_at_most_from_iter,
+    DefaultedF64Input, F64Param, GridOrigin, I64Param, TransformOptionArgs, angle_radians,
+    broadcast_coordinate_group, broadcast_coordinate_input, broadcast_crs_coordinate_inputs,
+    buffer_to_vec_u64, cdt_refinement_values, check_detached_python_signals, check_python_signals,
+    collect_bool_mask, collect_i64_sequence, collect_py_iter, collect_py_iter_at_most_from_iter,
     collect_py_iter_exact, collect_py_iter_exact_from_iter, collect_py_iter_from_iter,
     collect_py_strings, collect_sequence_items, collect_u64_sequence, coordinate_column_values,
     coordinate_column_values_exact, coordinate_column_values_from_buffer, coordinate_epoch_option,
@@ -37,8 +37,8 @@ use boundary::{
     float_values_exact, has_iter_protocol, is_one_byte_buffer, json_to_py, non_negative_int,
     optional_coordinate_column_values, optional_coordinate_column_values_from_buffer,
     optional_coordinate_input_with_expected, optional_len, parameter_input_with_expected,
-    parse_affine_matrix, parse_area, parse_cdt_refinement, parse_grid_size, parse_sample_count,
-    parse_sample_seed, point_tuple, positive_int, py_i64_required, py_index_check, py_index_object,
+    parse_affine_matrix, parse_area, parse_cdt_refinement, parse_sample_count, parse_sample_seed,
+    parse_snap_grid, point_tuple, positive_int, py_i64_required, py_index_check, py_index_object,
     py_isize_required, py_iter_or_error, py_iter_or_none, py_u64_if_index, py_u64_required,
     reject_multidimensional_coordinate_array, reserve_from_py_len, strict_i32, strict_i32_overflow,
     strict_i64, strict_i64_overflow, strict_i128, strict_optional_i64, strict_u64,
@@ -47,20 +47,15 @@ use boundary::{
 };
 use collections::csr::CsrBuilder;
 use collections::reserve_hint;
-use crs::frame::{
-    Crs, Frame, FrameAdoption, FrameEdit, FrameError, GeometryTransformFrame, crs_arc, crs_label,
-    crs_operationally_equal, wgs84_crs,
-};
+use crs::frame::{Crs, Frame, FrameError, crs_arc, crs_label, crs_operationally_equal, wgs84_crs};
 use crs::{Zt, ZtLaneRefs, ZtLanes, ZtValues};
 use geographic::lonlat::validate_lonlat_shape;
+use geometry::space::Space;
 mod collections;
 #[cfg(test)]
 mod compile_fail_gate;
 mod crs;
 mod curves;
-#[cfg(test)]
-#[path = "../native/digest_encoding.rs"]
-mod digest_encoding;
 mod error;
 mod geographic;
 mod geometry;
@@ -97,26 +92,29 @@ mod array;
 pub(crate) use array::PyGeometryArray;
 pub(crate) use geometry::storage::{GeometryArrayStorage, PointRows, ShapeRow};
 mod broadcast;
+#[cfg(test)]
+use broadcast::pair_distance_geodesic;
 use broadcast::{
     DistanceUnit, GeometryInput, LonLatPointsError, broadcast2, broadcast2_geometry,
     classify_input, classify_required, coerce_geometry, ensure_same_len, exact_geometry,
     exact_geometry_array, expected_geometry_or_array, lonlat_points, lonlat_shape,
     metric_minimum_clearance, metric_minimum_clearance_line, metric_nearest_points_resolved,
-    metric_shortest_line_resolved, pair_distance_geodesic, pair_distance_planar,
-    pair_dwithin_geodesic, pair_dwithin_planar, parse_wkb_geometry, py_bool,
-    relate_pattern_broadcast, relate_string_broadcast, resolve_metric, rows_err,
+    metric_shortest_line_resolved, pair_distance_planar, pair_dwithin_planar, parse_wkb_geometry,
+    py_bool, relate_pattern_broadcast, relate_string_broadcast, resolve_metric, rows_err,
     splitter_points_from_array, xy_predicate,
 };
 mod dispatch;
 pub(crate) use py::classes::{
-    PyCoordinates, PyCoordinatesIter, PyGeometry, PyGeometryCollection, PyGeometryParts,
-    PyGeometryPartsIter, PyLineString, PyMultiLineString, PyMultiPoint, PyMultiPolygon, PyPoint,
-    PyPolygon, Typed, map_coordinates_callback, parse_coordinate_replacement,
+    PyCircularString, PyCompoundCurve, PyCoordinates, PyCoordinatesIter, PyCurvePolygon,
+    PyGeometry, PyGeometryCollection, PyGeometryParts, PyGeometryPartsIter, PyLineString,
+    PyMultiCurve, PyMultiLineString, PyMultiPoint, PyMultiPolygon, PyMultiSurface, PyPoint,
+    PyPolygon, PyPolyhedralSurface, PyTin, PyTriangle, Typed, map_coordinates_callback,
+    parse_coordinate_replacement,
 };
 use py::functions::polyline::from_polyline;
 use py::functions::{
-    _to_feature, _to_feature_collection, _unpickle_geometry_array_v1, _unpickle_geometry_v1,
-    _unpickle_packed_array_v1, _unpickle_validation_report_v1, OverlayOp, PyValidationReport,
+    _to_feature, _to_feature_collection, _unpickle_geometry_array_v2, _unpickle_geometry_v2,
+    _unpickle_packed_array_v2, _unpickle_validation_report_v1, OverlayOp, PyValidationReport,
     coverage_clean, coverage_invalid_edges, coverage_is_valid, coverage_simplify,
     coverage_union_all, difference, from_geojson, from_wkb, from_wkt, intersection,
     intersection_all, osm_shortlink_encode, osm_shortlink_location, overlay_operator,
@@ -142,35 +140,31 @@ use geometry::{
     Bounds, BufferCapStyle, BufferJoinStyle, BufferSide, CoordSeq, CoordinateAxes, Coordinates,
     GeometryErrorKind, GeometryKind, LineIndex, OriginSpec, PlanarMetric, Point, Polygon,
     PolygonizeFull, PreparedPlan, RepairMethod, Ring, Shape, ShapeData, SimplifyMethod,
-    SmoothMethod, ValidationIssue, VoronoiBoundary, point_distance, row_sample_seed,
+    SmoothMethod, ValidationIssue, point_distance, row_sample_seed,
 };
 use py::arrow::ArrowEncoding;
 use py::crs::PyCrs;
 use py::errors::{CRSError, GeometryError, InvalidGeometryError, geometry_type_err};
 use py::support::{
     _token_vocabulary, GeoJsonDecodeContext, H3_MAX_RESOLUTION, InterpolatePlan, NavigationPath,
-    OwnedBytes, QUADRANT_SEGMENTS_DEFAULT_I64, SVG_ARRAY_PREVIEW, ScalarOrIterator, SpatialCurve,
-    VoronoiClipInput, VoronoiOutput, Wgs84DefaultCrs, add_classes, add_functions, bounds_envelope,
-    box_polygon, check_i32_min, classify_scalar_or_iterator, coerce_geojson_geometry_value,
-    coerce_geojson_geometry_value_at, coerce_present_geometry_items, copy_wkb_payload,
-    deserialized_epoch, ensure_homogeneous_axes, exact_backed_bytes, extract_coordinate,
-    extract_coordinate_or_empty, extract_points, features_type,
-    fixed_geometry_array_nearest_points_admitted, fixed_geometry_array_shortest_line_geodesic,
-    geometry_items, global_geographic_candidate_envelope, gometry_lib_module, guard_epoch_frame,
-    index_envelopes, is_concrete_batch, is_mapping_like, is_py_bytes_or_bytearray,
-    is_wgs84_family_crs, is_wkt_string, line_interpolate_coordseq,
+    OwnedBytes, SVG_ARRAY_PREVIEW, ScalarOrIterator, SpatialCurve, VoronoiOutput, Wgs84DefaultCrs,
+    add_classes, add_functions, bounds_envelope, box_polygon, check_i32_min,
+    classify_scalar_or_iterator, coerce_geojson_geometry_value, coerce_geojson_geometry_value_at,
+    coerce_present_geometry_items, copy_wkb_payload, deserialized_epoch, ensure_homogeneous_axes,
+    exact_backed_bytes, extract_coordinate, extract_coordinate_or_empty, extract_points,
+    features_type, fixed_geometry_array_nearest_points_admitted, geometry_items,
+    gometry_lib_module, guard_epoch_frame, index_envelopes, is_concrete_batch, is_mapping_like,
+    is_py_bytes_or_bytearray, is_wgs84_family_crs, is_wkt_string, line_interpolate_coordseq,
     line_interpolate_points_coordseq, line_interpolate_points_shape, line_interpolate_shape,
     line_interpolate_shape_m, line_locate_coordseq, line_substring_coordseq, line_substring_shape,
     line_substring_shape_m, locate_query, mapping_as_dict, missing_geometry_items_error,
     nearest_point_columns_masked, normalize_geometry_batch, note_array_row, optional_coordinates,
-    owned_voronoi_boundary, parse_crs, parse_crs_epoch, parse_curve_bounds,
-    parse_geojson_geometry_value, parse_geojson_slice, parse_interpolate_plan, parse_precision,
-    parse_spatial_index_handle, point_from_bounds, point_xy, py_polygonize_full, py_text_borrow,
-    py_to_json_value, require_geojson_crs, validate_buffer_miter_limit, validate_densify_fraction,
-    validate_distance, validate_dwithin_distance, validate_dwithin_distance_arg,
-    validate_equals_exact_tolerance, validate_max_segment_length, validate_nearest_k,
-    validate_quadrant_segments, validate_smooth_iterations, voronoi_edge_lines_flatten,
-    voronoi_flatten,
+    parse_crs, parse_curve_bounds, parse_geojson_geometry_value, parse_geojson_slice,
+    parse_interpolate_plan, parse_spatial_index_handle, point_from_bounds, point_xy,
+    py_polygonize_full, py_text_borrow, py_to_json_value, require_geojson_crs,
+    validate_buffer_miter_limit, validate_densify_fraction, validate_distance,
+    validate_dwithin_distance, validate_dwithin_distance_arg, validate_equals_exact_tolerance,
+    validate_max_segment_length,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -232,6 +226,15 @@ fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
         PyPolygon,
         PyMultiPolygon,
         PyGeometryCollection,
+        // Curve and surface leaves (ISO SQL/MM).
+        PyCircularString,
+        PyCompoundCurve,
+        PyCurvePolygon,
+        PyMultiCurve,
+        PyMultiSurface,
+        PyPolyhedralSurface,
+        PyTin,
+        PyTriangle,
         PyGeometryParts,
         PyGeometryPartsIter,
         PyGeometryArray,
@@ -262,7 +265,7 @@ fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
         from_wkt, from_wkb, from_geojson, _to_feature, _to_feature_collection,
         from_polyline, require,
         // Pickle payload rebuilders (private; see the `__reduce__` impls).
-         _unpickle_geometry_v1, _unpickle_geometry_array_v1, _unpickle_packed_array_v1,
+         _unpickle_geometry_v2, _unpickle_geometry_array_v2, _unpickle_packed_array_v2,
          unpickle_coordinates_v1,
         _unpickle_validation_report_v1,
         // Token vocabularies for the stub-parity gate (private).
@@ -275,6 +278,8 @@ fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mvt::register(m)?;
     py::arrow_c::values::register(m)?;
     py::crs::register(m)?;
+    m.add_class::<py::metric::PySphere>()?;
+    m.add_class::<py::space::PySpace>()?;
     py::list_array::register(m)?;
     py::errors::register(m)?;
     py::circles::register(m)?;

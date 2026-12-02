@@ -1,15 +1,16 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::array::{ArrayRow, ComputedCaches, StorageLayout};
+use crate::array::{ArrayRow, ArrayRows, ComputedCaches, StorageLayout};
+use crate::geometry::space::WireConvention;
 use crate::geometry::storage::GeometryArrayStorage;
 use crate::geometry::storage::validity::ValidityMask;
 use crate::geometry::{
-    GeometryKind, Shape, TopologyDomain, admit_literal_geographic_shape,
+    GeometryErrorKind, GeometryKind, Shape, TopologyDomain, admit_literal_geographic_shape,
     geographic_interchange_drawing, geographic_interchange_ready,
 };
 use crate::py::arrow_c::{NativeArrowExportError, NativeArrowExportResult};
-use crate::{Frame, PyGeometryArray};
+use crate::{PyGeometryArray, Space};
 
 /// One publication feeds encoding selection, payload and GeoParquet metadata.
 pub(crate) struct InterchangeArray<'a> {
@@ -21,7 +22,7 @@ impl<'a> InterchangeArray<'a> {
         let mut scratch = crate::dispatch::MetricScratch::default();
         let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
             .resolve_topology_ctx(&array.frame, &mut scratch)?;
-        let TopologyDomain::Geographic(frame) = domain else {
+        let TopologyDomain::Chart(frame) = domain else {
             return Ok(Self {
                 array: Cow::Borrowed(array),
             });
@@ -143,21 +144,47 @@ fn promote_families(shapes: &mut [Shape]) {
 
 pub(crate) fn admit_storage(
     storage: GeometryArrayStorage,
-    frame: &Frame,
+    frame: &Space,
+    interior: Option<WireConvention>,
 ) -> crate::error::Result<GeometryArrayStorage> {
-    let TopologyDomain::Geographic(geographic) = crate::geometry::topology_domain(frame)? else {
-        return Ok(storage);
-    };
-    let mut ready = true;
-    for shape in storage.iter_shapes() {
-        ready &= geographic_interchange_ready(shape?.as_ref(), geographic);
+    let domain = crate::geometry::topology_domain(frame)?;
+    // The WKB decoder preserves literal geometry types. Check that the selected
+    // Space can interpret those types before either geographic fast path.
+    if domain.is_geographic()
+        && let Some(kind) = storage.extended_kind()
+    {
+        return Err(GeometryErrorKind::planar_only(kind));
     }
-    if ready {
-        return Ok(storage);
+    match domain {
+        TopologyDomain::Cartesian => Ok(storage),
+        TopologyDomain::Spherical(_) => {
+            // The smaller convention selects directly from the decoded rings.
+            // Assigning directed sides first would consume that raw input.
+            if interior == Some(WireConvention::Smaller) {
+                return Ok(storage);
+            }
+            // Arrow carries spherical edge metadata but no polygon-side field.
+            // Its default source convention is directed Left; apply that
+            // selection through the shared row owner without unpacking columns.
+            let rows = ArrayRows::admit(Arc::new(storage), None, StorageLayout::PresentOnly)?;
+            let selected = rows.with_directed_regions();
+            drop(rows);
+            Ok(Arc::try_unwrap(selected.into_storage())
+                .expect("Arrow region admission retains one storage owner"))
+        },
+        TopologyDomain::Chart(geographic) => {
+            let mut ready = true;
+            for shape in storage.iter_shapes() {
+                ready &= geographic_interchange_ready(shape?.as_ref(), geographic);
+            }
+            if ready {
+                return Ok(storage);
+            }
+            let mut shapes = Vec::with_capacity(storage.len());
+            for shape in storage.iter_shapes() {
+                shapes.push(admit_literal_geographic_shape(shape?.as_ref(), geographic)?);
+            }
+            PyGeometryArray::storage_from_shapes(shapes)
+        },
     }
-    let mut shapes = Vec::with_capacity(storage.len());
-    for shape in storage.iter_shapes() {
-        shapes.push(admit_literal_geographic_shape(shape?.as_ref(), geographic)?);
-    }
-    PyGeometryArray::storage_from_shapes(shapes)
 }

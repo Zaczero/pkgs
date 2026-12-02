@@ -37,8 +37,10 @@ _HOSTILE_INI = '[general]\nnetwork = on\ntmerc_default_algo = evenden_snyder\n'
 
 def _proj_tmerc_xy(target: str) -> tuple[float, float]:
     gm.crs_clear_cache()
-    point = gm.Point(20.0, 50.0, crs=_GRS80_LONLAT)
-    out = point.to_crs(target, area_of_interest=_TMERC_AOI)
+    point = gm.Point(20.0, 50.0, space=gm.Space(crs=_GRS80_LONLAT))
+    out = point.to_space(
+        gm.Space(crs=target, model='planar'), area_of_interest=_TMERC_AOI
+    )
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
     return (float(out.x), float(out.y))
 
@@ -145,10 +147,14 @@ def test_crs_runtime_config_controls_proj_contexts_and_resets(tmp_path: Path) ->
                 == engine['database_path'].split('&vfs=', 1)[0]
             )
         assert gm.CRS(4326).info == before
-        assert gm.Point(1, 2, crs=4326).to_crs(3857).crs == gm.CRS('EPSG:3857')
+        assert gm.Point(1, 2, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        ).crs == gm.CRS('EPSG:3857')
         assert gm.crs_clear_cache() is None
         assert gm.CRS(4326).info == before
-        assert gm.Point(1, 2, crs=4326).to_crs(3857).crs == gm.CRS('EPSG:3857')
+        assert gm.Point(1, 2, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        ).crs == gm.CRS('EPSG:3857')
 
         with pytest.raises(ValueError, match='search_paths entries'):
             gm.crs_configure(search_paths=[''])
@@ -273,8 +279,11 @@ import gometry as gm
 tmp = Path(os.environ['TMPDIR'])
 for _ in range(8):
     gm.crs_clear_cache()
-    point = gm.Point(20.0, 50.0, crs={_GRS80_LONLAT!r})
-    point.to_crs({_GRS80_TMERC!r}, area_of_interest={_TMERC_AOI!r})
+    point = gm.Point(20.0, 50.0, space=gm.Space(crs={_GRS80_LONLAT!r}))
+    point.to_space(
+        gm.Space(crs={_GRS80_TMERC!r}, model='planar'),
+        area_of_interest={_TMERC_AOI!r},
+    )
     leftover = list(tmp.glob('gometry-proj-*'))
     if leftover:
         raise SystemExit('leftover ' + repr([str(path) for path in leftover]))

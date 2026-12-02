@@ -1,3 +1,5 @@
+//! Extended-range boundary-length scores and stable original-row ownership.
+
 use std::cmp::Ordering;
 
 use crate::geometry::numerics::product::{dd_add, floor_binary_exponent, two_sum};
@@ -14,6 +16,35 @@ pub(crate) struct ScaledLength {
 }
 
 impl ScaledLength {
+    /// Rank a numerical source length before binary64 range reduction.
+    ///
+    /// These lengths contain products/reductions of finite coordinate, angular
+    /// and metric factors. Their combined exponent fits the extended `i32`
+    /// carrier even when the reported binary64 length would overflow.
+    pub(crate) fn from_dyadic(
+        mut value: crate::geometry::ExactDyadic,
+    ) -> crate::error::Result<Self> {
+        let Some(&top) = value.limbs.last() else {
+            return Ok(Self::default());
+        };
+        let bits = value
+            .limbs
+            .len()
+            .wrapping_sub(1)
+            .wrapping_mul(64)
+            .wrapping_add(64_usize.wrapping_sub(top.leading_zeros() as usize));
+        let exponent = value.exponent.wrapping_add(
+            i64::try_from(bits.wrapping_sub(1))
+                .expect("source length significand fits its index domain"),
+        );
+        value.exponent = value.exponent.wrapping_sub(exponent);
+        let significand = crate::geometry::ExactRational::from_dyadic(value).round()?;
+        Ok(Self::from_scaled(
+            significand,
+            i32::try_from(exponent).expect("finite source factors bound the length exponent"),
+        ))
+    }
+
     pub(crate) fn from_finite(value: f64) -> Self {
         debug_assert!(value.is_finite() && value >= 0.0);
         Self::from_scaled(value, 0)
@@ -63,12 +94,6 @@ pub(crate) struct ScaledLengthSum {
     nonzero: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum BorderTieBreak {
-    LowestRow,
-    HighestRow,
-}
-
 impl ScaledLengthSum {
     pub(crate) fn add(&mut self, length: ScaledLength) {
         if !length.is_positive() {
@@ -112,29 +137,12 @@ impl ScaledLengthSum {
     }
 }
 
-pub(crate) fn longest_border_owner(
-    rows: impl IntoIterator<Item = usize>,
-    overflowed_ranks: &[ScaledLength],
-    tie_break: BorderTieBreak,
-    include_zero: bool,
-) -> Option<usize> {
-    longest_border_ranked_owner(
-        rows.into_iter().map(|row| {
-            (
-                row,
-                *overflowed_ranks
-                    .get(row)
-                    .expect("row ordinal comes from the parallel border-rank column"),
-            )
-        }),
-        tie_break,
-        include_zero,
-    )
-}
-
+/// Choose the longest computed complete border; equal scores use the lowest row.
+///
+/// Overlap ownership can admit zero scores. Gap recipients require a positive
+/// shared border with an already owned region.
 pub(crate) fn longest_border_ranked_owner(
     rows: impl IntoIterator<Item = (usize, ScaledLength)>,
-    tie_break: BorderTieBreak,
     include_zero: bool,
 ) -> Option<usize> {
     let mut best: Option<(usize, ScaledLength)> = None;
@@ -144,12 +152,7 @@ pub(crate) fn longest_border_ranked_owner(
         }
         let replace = if let Some((best_row, best_rank)) = best {
             let order = rank.compare(best_rank);
-            order == Ordering::Greater
-                || (order == Ordering::Equal
-                    && match tie_break {
-                        BorderTieBreak::LowestRow => row < best_row,
-                        BorderTieBreak::HighestRow => row > best_row,
-                    })
+            order == Ordering::Greater || (order == Ordering::Equal && row < best_row)
         } else {
             true
         };
@@ -203,4 +206,111 @@ fn scaled_difference(start: f64, end: f64) -> (f64, i32) {
         scaled_residual(end, start, scale),
         power_of_two_exponent(scale).wrapping_neg(),
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::overflow(f64::MAX, 2.0, Ordering::Greater)]
+    #[case::underflow(f64::from_bits(1), 0.5, Ordering::Less)]
+    fn dyadic_source_lengths_retain_order_outside_binary64_range(
+        #[case] value: f64,
+        #[case] factor: f64,
+        #[case] order: Ordering,
+    ) {
+        let product = crate::geometry::ExactDyadic::from_f64(value)
+            .try_product(&crate::geometry::ExactDyadic::from_f64(factor))
+            .unwrap();
+        let rank = ScaledLength::from_dyadic(product).unwrap();
+        assert!(rank.is_positive());
+        assert_eq!(rank.compare(ScaledLength::from_finite(value)), order);
+    }
+
+    #[test]
+    fn scaled_point_distance_keeps_small_residual_at_large_offset() {
+        let origin = XY::new(1.0e308, 0.0);
+        let short = scaled_point_distance(origin, XY::new(1.0e308, 1.0e-300));
+        let long = scaled_point_distance(origin, XY::new(1.0e308, 2.0e-300));
+        assert!(short.is_positive());
+        assert!(long.is_positive());
+        assert_eq!(short.compare(long), Ordering::Less);
+    }
+
+    #[test]
+    fn scaled_point_distance_carries_norm_past_f64_max() {
+        let maximum = f64::MAX;
+        let length = scaled_point_distance(XY::new(-maximum, -maximum), XY::new(maximum, maximum));
+        assert!(length.is_positive());
+        assert!(length.significand.is_finite());
+        assert!(length.exponent > floor_binary_exponent(maximum));
+    }
+
+    #[test]
+    fn scaled_point_distance_keeps_multiaxis_overflow_ranks_finite() {
+        let axis = scaled_point_distance(XY::new(0.0, 0.0), XY::new(1.5e308, 0.0));
+        let diagonal = scaled_point_distance(XY::new(0.0, 0.0), XY::new(1.5e308, 1.5e308));
+        assert!((1.0..2.0).contains(&axis.significand));
+        assert!((1.0..2.0).contains(&diagonal.significand));
+        assert_eq!(diagonal.compare(axis), Ordering::Greater);
+        let axis = scaled_point_distance(XY::new(-1.2e308, 0.0), XY::new(1.2e308, 0.0));
+        let diagonal =
+            scaled_point_distance(XY::new(-1.2e308, -1.2e308), XY::new(1.2e308, 1.2e308));
+        assert!((1.0..2.0).contains(&axis.significand));
+        assert!((1.0..2.0).contains(&diagonal.significand));
+        assert_eq!(diagonal.compare(axis), Ordering::Greater);
+        let subnormal =
+            scaled_point_distance(XY::new(-1.2e308, 0.0), XY::new(1.2e308, f64::from_bits(1)));
+        assert_eq!(subnormal.compare(axis), Ordering::Equal);
+    }
+
+    #[test]
+    fn compensated_length_rank_retains_small_following_terms() {
+        use crate::geometry::numerics::product::exact_power_of_two;
+        let mut base = ScaledLengthSum::default();
+        base.add(ScaledLength::from_finite(exact_power_of_two(60)));
+        let base_rank = base.rank();
+        let mut below = base;
+        for _ in 0..127 {
+            below.add(ScaledLength::from_finite(1.0));
+        }
+        assert_eq!(below.rank().compare(base_rank), Ordering::Equal);
+        let mut above = base;
+        for _ in 0..256 {
+            above.add(ScaledLength::from_finite(1.0));
+        }
+        assert_eq!(above.rank().compare(base_rank), Ordering::Greater);
+    }
+
+    #[test]
+    fn overlap_rank_preserves_lowest_row_when_all_borders_are_zero() {
+        let zero = ScaledLength::default();
+        assert_eq!(
+            longest_border_ranked_owner([(1, zero), (0, zero)], true),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn gap_rank_ignores_rows_without_a_border() {
+        let zero = ScaledLength::default();
+        let positive = ScaledLength::from_finite(1.0);
+        assert_eq!(
+            longest_border_ranked_owner([(0, zero), (1, positive)], false),
+            Some(1)
+        );
+        assert_eq!(
+            longest_border_ranked_owner([(0, zero), (1, zero)], false),
+            None
+        );
+    }
+
+    #[test]
+    fn overflowed_gap_rank_keeps_lowest_row_tie() {
+        let tied = ScaledLength::from_scaled(1.5, 1024);
+        assert_eq!(
+            longest_border_ranked_owner([(1, tied), (0, tied)], false),
+            Some(0)
+        );
+    }
 }

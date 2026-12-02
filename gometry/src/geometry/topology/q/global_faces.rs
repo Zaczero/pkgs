@@ -1,11 +1,14 @@
+//! Connected Chart face ownership across the cut, detached hosts, and seed regions.
+
+use super::super::exact::{ExactSourcePolygon, SourceLineId};
+use super::host_sweep::sweep_host_status;
 use super::{
     ChartPole, ExactChartPoint, ExactGeographicChartInventory, ExactRational, ExactSign,
-    FallibleAvl, GeographicFrame, GeometryErrorKind, GlobalFaceId, GlobalFaceStructure,
-    GlobalFaceTopology, HostGerm, HostQuery, HostQueryTarget, HostRoot, Ordering, QComponentId,
-    QLocalFaceId, QNodeId, QSpanOwner, QuotientFaces, ROOT_CUT_FACE_SIDE, ResourceError, Result,
-    SeedRaySpan, SweepEvent, SweepEventKind, UnionFind, apply_cut_event_winding,
-    apply_ring_transition, compare_span_to_query, compare_spans_at, face_in_direction,
-    for_each_span_ring_transition, resolve_host_queries, span_has_ring_transition, try_sort_by,
+    GeographicFrame, GeometryErrorKind, GlobalFaceId, GlobalFaceStructure, GlobalFaceTopology,
+    HostGerm, HostQuery, HostQueryTarget, HostRoot, QComponentId, QLocalFaceId, QNodeId,
+    QSpanOwner, QuotientFaces, ROOT_CUT_FACE_SIDE, ResourceError, Result, SeedRaySpan, UnionFind,
+    apply_cut_event_winding, apply_ring_transition, face_in_direction,
+    for_each_span_ring_transition, resolve_host_queries, span_has_ring_transition,
 };
 
 #[derive(Clone, Debug)]
@@ -17,25 +20,17 @@ pub(in crate::geometry::topology::q) struct SeedFaceGerm {
 pub(in crate::geometry::topology::q) fn select_seed_face_germ(
     topology: &QuotientFaces,
 ) -> Result<Option<SeedFaceGerm>> {
-    for (span_index, span) in topology.spans.iter().enumerate() {
-        if !span_has_ring_transition(span)?
-            || topology
-                .span_darts
-                .get(span_index)
-                .copied()
-                .flatten()
-                .is_none()
-        {
+    for incidence in topology.span_incidents() {
+        if !span_has_ring_transition(incidence.span)? {
             continue;
         }
-        let start = topology
-            .ports
-            .get(span.ports[0].0 as usize)
-            .ok_or_else(|| GeometryErrorKind::Invalid("Q seed span has no first port".into()))?;
-        let end = topology
-            .ports
-            .get(span.ports[1].0 as usize)
-            .ok_or_else(|| GeometryErrorKind::Invalid("Q seed span has no second port".into()))?;
+        let Some([left_face, _]) = incidence.faces else {
+            continue;
+        };
+        let [start, end] = incidence.endpoint_ports([
+            "Q seed span has no first port",
+            "Q seed span has no second port",
+        ])?;
         let dx = end.point.x.try_subtract(&start.point.x)?;
         let dy = end.point.y.try_subtract(&start.point.y)?;
         if dx.is_zero() && dy.is_zero() {
@@ -45,12 +40,6 @@ pub(in crate::geometry::topology::q) fn select_seed_face_germ(
             start.point.x.try_midpoint(&end.point.x)?,
             start.point.y.try_midpoint(&end.point.y)?,
         );
-        let left_face = topology
-            .span_local_faces
-            .get(span_index)
-            .and_then(|faces| *faces)
-            .map(|faces| faces[0])
-            .ok_or_else(|| GeometryErrorKind::Invalid("Q seed span has no left face".into()))?;
         return Ok(Some(SeedFaceGerm {
             local_face: left_face,
             germ: HostGerm {
@@ -67,19 +56,20 @@ pub(in crate::geometry::topology::q) fn node_has_edges(
     topology: &QuotientFaces,
     node: QNodeId,
 ) -> Result<bool> {
-    let index = node.0 as usize;
-    let next = index.checked_add(1).ok_or(ResourceError::SizeOverflow)?;
-    let start = topology
-        .outgoing_offsets
-        .get(index)
-        .copied()
+    let fan = topology
+        .node_fans()
+        .get_row(node.0 as usize)
         .ok_or_else(|| GeometryErrorKind::Invalid("Q node has no fan offset".into()))?;
-    let end = topology
-        .outgoing_offsets
-        .get(next)
-        .copied()
-        .ok_or_else(|| GeometryErrorKind::Invalid("Q node has no fan end".into()))?;
-    Ok(start != end)
+    Ok(!fan.is_empty())
+}
+
+/// Winding north of a ring that does not traverse the pole itself.
+pub(super) fn north_pole_ring_seed(ring: &super::super::exact::ExactSourceRing) -> i64 {
+    if ring.summary.bounded_pole() == Some(ChartPole::North) {
+        ring.summary.chart_turn
+    } else {
+        0
+    }
 }
 
 pub(in crate::geometry::topology::q) fn north_pole_ring_windings(
@@ -92,15 +82,15 @@ pub(in crate::geometry::topology::q) fn north_pole_ring_windings(
     let period = ExactRational::from_f64(axis.period());
     let mut windings = Vec::with_capacity(sources.rings.len());
     for ring in &sources.rings {
-        if matches!(ring.summary.domain, crate::geographic::RingDomain::SeamOnly) {
+        // A native world-chart cut can have only seam meridians as physical
+        // linework. Its polar gauge still establishes unit sheet coverage.
+        if ring.interior.is_none()
+            && matches!(ring.summary.domain, crate::geographic::RingDomain::SeamOnly)
+        {
             windings.push(0);
             continue;
         }
-        let mut winding = if ring.summary.bounded_pole() == Some(ChartPole::North) {
-            ring.summary.chart_turn
-        } else {
-            0
-        };
+        let mut winding = north_pole_ring_seed(ring);
         if ring.summary.north.get().to_bits() == north_pole.to_bits() {
             let edges = sources
                 .edges
@@ -109,7 +99,7 @@ pub(in crate::geometry::topology::q) fn north_pole_ring_windings(
                     GeometryErrorKind::Invalid("Q source ring has an invalid edge range".into())
                 })?;
             for edge in edges {
-                let [start, end] = edge.source;
+                let [start, end] = sources.source_edge_points(edge.id);
                 if crate::geographic::Latitude::from_admitted(frame, start.y)
                     .get()
                     .to_bits()
@@ -183,29 +173,101 @@ pub(in crate::geometry::topology::q) fn apply_span_ring_transitions(
     })
 }
 
+/// Map a local face already established by this cut or its original incidence.
 #[expect(
     clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "component, port, face, and status IDs index the dense Q columns that construct them"
+    reason = "the completed map covers each face in this local bank"
 )]
+const fn admitted_global_face(map: &[GlobalFaceId], local: QLocalFaceId) -> GlobalFaceId {
+    map[local.0 as usize]
+}
+
+/// Number sewn components by the first local face that reaches each root.
+/// The rotation admitted the entire dart count as u32 and each local face
+/// owns at least one dart, so a global face count also fits that width.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the same local-face count sizes the union and its root map"
+)]
+fn publish_global_faces(
+    mut union: UnionFind,
+    count: usize,
+    work: &mut impl crate::work::Work,
+) -> Result<(Vec<GlobalFaceId>, usize)> {
+    let mut by_root = vec![None; count];
+    let mut by_local = Vec::with_capacity(count);
+    let mut next = 0_u32;
+    for local in 0..count {
+        let root = union.find_with_work(local, work)?;
+        let slot = &mut by_root[root];
+        let face = if let Some(face) = *slot {
+            face
+        } else {
+            let face = GlobalFaceId(next);
+            next = next.checked_add(1).ok_or(ResourceError::SizeOverflow)?;
+            *slot = Some(face);
+            face
+        };
+        by_local.push(face);
+    }
+    Ok((by_local, next as usize))
+}
+
+/// The isolated host of a physical node, independent of its coordinate port.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the global map has one host slot per physical node"
+)]
+const fn source_node_face(map: &[Option<GlobalFaceId>], node: QNodeId) -> Option<GlobalFaceId> {
+    map[node.0 as usize]
+}
+
+/// Update a roster sized by this cut with a component issued by its rotation.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "component rosters have one row per component in the cut"
+)]
+const fn component_slot<T>(roster: &mut [T], component: QComponentId) -> &mut T {
+    &mut roster[component.0 as usize]
+}
+
 pub(in crate::geometry::topology) fn global_face_structure(
     frame: GeographicFrame,
     topology: &QuotientFaces,
 ) -> Result<GlobalFaceStructure> {
-    let component_count = topology.cut_index.component_runs.len();
+    global_face_structure_with_work(frame, topology, &mut crate::work::Unmetered)
+}
+
+/// Sew general native cut and detached component faces on the caller's account.
+fn global_face_structure_with_work(
+    frame: GeographicFrame,
+    topology: &QuotientFaces,
+    work: &mut impl crate::work::Work,
+) -> Result<GlobalFaceStructure> {
+    let component_count = topology.cut_index.component_count();
+    work.charge_product_into_error(component_count, 12)?;
+    work.charge_product_into_error(topology.local_faces.len(), 7)?;
+    work.charge_product_into_error(topology.nodes.len(), 4)?;
+    work.charge_product_into_error(topology.spans.len(), 3)?;
+    work.charge_product_into_error(topology.cut_index.intervals.len(), 3)?;
     let mut edge_component = vec![false; component_count];
     for face in &topology.local_faces {
-        edge_component[face.component.0 as usize] = true;
+        *component_slot(&mut edge_component, face.component) = true;
     }
     let mut roots = vec![None; component_count];
-    for component in 0..component_count {
-        if !edge_component[component] {
+    for (component, ((root_slot, &has_edge), &root_port)) in roots
+        .iter_mut()
+        .zip(&edge_component)
+        .zip(topology.cut_index.root_ports())
+        .enumerate()
+    {
+        if !has_edge {
             continue;
         }
         let component_id =
             QComponentId(u32::try_from(component).map_err(|_| ResourceError::SizeOverflow)?);
-        let root = if let Some(port) = topology.cut_index.root_ports[component] {
-            let port_data = &topology.ports[port.0 as usize];
+        let root = if let Some(port) = root_port {
+            let port_data = topology.port(port);
             let face = if port_data.cut {
                 topology.cut_index.local_face_at(
                     component_id,
@@ -216,8 +278,7 @@ pub(in crate::geometry::topology) fn global_face_structure(
                 face_in_direction(
                     topology.face_chart(),
                     &topology.darts,
-                    &topology.outgoing,
-                    &topology.outgoing_offsets,
+                    topology.node_fans(),
                     &topology.dart_faces,
                     port_data.node,
                     &(ExactRational::from_f64(-1.0), ExactRational::zero()),
@@ -226,7 +287,7 @@ pub(in crate::geometry::topology) fn global_face_structure(
             HostRoot {
                 component: component_id,
                 face,
-                port: (!port_data.cut).then_some(port),
+                off_cut: !port_data.cut,
                 point: port_data.point.clone(),
             }
         } else {
@@ -236,19 +297,16 @@ pub(in crate::geometry::topology) fn global_face_structure(
                 face: topology
                     .cut_index
                     .local_face_at(component_id, &latitude, 1)?,
-                port: None,
+                off_cut: false,
                 point: ExactChartPoint::from_rationals(topology.cut.clone(), latitude),
             }
         };
-        roots[component] = Some(root);
+        *root_slot = Some(root);
     }
 
-    let mut reference: Option<QComponentId> = None;
+    let mut reference: Option<&HostRoot> = None;
     for root in roots.iter().flatten() {
         let replace = if let Some(previous) = reference {
-            let previous = roots[previous.0 as usize]
-                .as_ref()
-                .expect("the reference is an edge-bearing component");
             root.point
                 .compare_lex(&previous.point)?
                 .then_with(|| root.component.cmp(&previous.component))
@@ -257,15 +315,15 @@ pub(in crate::geometry::topology) fn global_face_structure(
             true
         };
         if replace {
-            reference = Some(root.component);
+            reference = Some(root);
         }
     }
-    if reference.is_none() {
-        reference = edge_component
+    let reference = reference.map(|root| root.component).or_else(|| {
+        edge_component
             .iter()
             .position(|&is_edge| is_edge)
-            .map(|index| QComponentId(u32::try_from(index).expect("component IDs were admitted")));
-    }
+            .map(|index| QComponentId(u32::try_from(index).expect("component IDs were admitted")))
+    });
     let Some(reference) = reference else {
         let span_global_faces = vec![None; topology.spans.len()];
         return Ok(GlobalFaceStructure {
@@ -289,19 +347,19 @@ pub(in crate::geometry::topology) fn global_face_structure(
     let mut isolated_node_host_by_node = vec![None; topology.nodes.len()];
     let seed = select_seed_face_germ(topology)?;
     let mut seed_ray_spans = Vec::new();
-    for (component, root) in roots.iter().enumerate() {
+    for (root, host_slot) in roots.iter().zip(&mut host_faces) {
         let Some(root) = root else {
             continue;
         };
         if root.component == reference {
             continue;
         }
-        if let Some(port) = root.port {
+        if root.off_cut {
             queries.push(HostQuery {
                 component: root.component,
                 target: HostQueryTarget::Component(root.component),
                 germ: HostGerm {
-                    point: topology.ports[port.0 as usize].point.clone(),
+                    point: root.point.clone(),
                     dx: ExactRational::zero(),
                     dy: ExactRational::zero().try_subtract(&ExactRational::one())?,
                 },
@@ -313,13 +371,13 @@ pub(in crate::geometry::topology) fn global_face_structure(
                 &root.point.y,
                 ROOT_CUT_FACE_SIDE,
             )?;
-            if topology.local_faces[host.0 as usize].component == root.component {
+            if topology.local_face(host).component == root.component {
                 return Err(GeometryErrorKind::Invalid(
                     "a pole-only Q component selected itself as its host".into(),
                 )
                 .into());
             }
-            host_faces[component] = Some(host);
+            *host_slot = Some(host);
         }
     }
     for node in &topology.nodes {
@@ -327,8 +385,8 @@ pub(in crate::geometry::topology) fn global_face_structure(
             continue;
         }
         let port_id = topology
-            .node_ports
-            .get(node.ports.start)
+            .node_port_ids(node.id)
+            .and_then(|ports| ports.first())
             .copied()
             .ok_or_else(|| {
                 GeometryErrorKind::Invalid("isolated Q node has no chart port".into())
@@ -337,7 +395,7 @@ pub(in crate::geometry::topology) fn global_face_structure(
             GeometryErrorKind::Invalid("isolated Q node has an unknown chart port".into())
         })?;
         queries.push(HostQuery {
-            component: topology.node_components[node.id.0 as usize],
+            component: topology.node_component(node.id),
             target: HostQueryTarget::IsolatedNode(node.id),
             germ: HostGerm {
                 point: port.point.clone(),
@@ -346,281 +404,119 @@ pub(in crate::geometry::topology) fn global_face_structure(
             },
         });
     }
-    let mut events = Vec::new();
-    let event_capacity = topology
-        .spans
-        .len()
-        .checked_mul(2)
-        .and_then(|count| count.checked_add(queries.len()))
-        .and_then(|count| count.checked_add(usize::from(seed.is_some())))
-        .ok_or(ResourceError::SizeOverflow)?;
-    events.reserve(event_capacity);
-    for (span_id, span) in topology.spans.iter().enumerate() {
-        if topology.span_darts[span_id].is_none() {
-            continue;
-        }
-        let start = &topology.ports[span.ports[0].0 as usize].point;
-        let end = &topology.ports[span.ports[1].0 as usize].point;
-        match start.y.try_cmp(&end.y)? {
-            Ordering::Less => {
-                events.push(SweepEvent {
-                    y: start.y.clone(),
-                    kind: SweepEventKind::Start(span_id),
-                });
-                events.push(SweepEvent {
-                    y: end.y.clone(),
-                    kind: SweepEventKind::End(span_id),
-                });
-            },
-            Ordering::Greater => {
-                events.push(SweepEvent {
-                    y: end.y.clone(),
-                    kind: SweepEventKind::Start(span_id),
-                });
-                events.push(SweepEvent {
-                    y: start.y.clone(),
-                    kind: SweepEventKind::End(span_id),
-                });
-            },
-            Ordering::Equal => {},
-        }
-    }
-    for (query, root) in queries.iter().enumerate() {
-        events.push(SweepEvent {
-            y: root.germ.point.y.clone(),
-            kind: SweepEventKind::Query(query),
-        });
-    }
-    if let Some(seed) = &seed {
-        events.push(SweepEvent {
-            y: seed.germ.point.y.clone(),
-            kind: SweepEventKind::Seed,
-        });
-    }
-    try_sort_by(&mut events, |left, right| left.y.try_cmp(&right.y))?;
-    let status_capacity = topology
-        .span_darts
-        .iter()
-        .filter(|span| span.is_some())
-        .count();
-    let mut status = FallibleAvl::with_capacity(status_capacity);
-    let mut ends = Vec::new();
-    let mut starts = Vec::new();
-    let mut queries_below = Vec::new();
-    let mut query_events = Vec::new();
+    let mut host_face_by_component = host_faces;
     #[cfg(test)]
     let mut host_status_comparisons = 0_usize;
-    #[cfg(test)]
-    let mut host_status_max_height = 0_usize;
-    let mut root_face_by_component = vec![None; component_count];
-    let mut host_face_by_component = host_faces;
-    for root in roots.iter().flatten() {
-        root_face_by_component[root.component.0 as usize] = Some(root.face);
-    }
-    let mut cursor = 0_usize;
-    while cursor < events.len() {
-        let event_y = events[cursor].y.clone();
-        let group_start = cursor;
-        while cursor < events.len() && events[cursor].y.try_cmp(&event_y)?.is_eq() {
-            cursor += 1;
-        }
-        ends.clear();
-        starts.clear();
-        queries_below.clear();
-        query_events.clear();
-        let seed_event = events[group_start..cursor]
-            .iter()
-            .any(|event| matches!(event.kind, SweepEventKind::Seed));
-        for event in &events[group_start..cursor] {
-            match event.kind {
-                SweepEventKind::End(span) => ends.push(span),
-                SweepEventKind::Start(span) => starts.push(span),
-                SweepEventKind::Query(query) => {
-                    let query_data = queries.get(query).ok_or_else(|| {
-                        GeometryErrorKind::Invalid("Q sweep has an unknown host query".into())
-                    })?;
-                    if query_data.germ.dy.try_cmp(&ExactRational::zero())?.is_lt() {
-                        queries_below.push(query);
-                    } else {
-                        query_events.push(query);
-                    }
-                },
-                SweepEventKind::Seed => {},
-            }
-        }
+    let mut observe_comparison = || {
+        #[cfg(test)]
         {
-            let mut observe_comparison = || {
-                #[cfg(test)]
-                {
-                    host_status_comparisons = host_status_comparisons.saturating_add(1);
-                }
-            };
+            host_status_comparisons = host_status_comparisons.saturating_add(1);
+        }
+    };
+    let host_status_max_height = sweep_host_status(
+        topology,
+        &queries,
+        seed.as_ref().map(|seed| &seed.germ.point.y),
+        work,
+        &mut observe_comparison,
+        |queries, seed_event, status, observe_comparison, work| {
             resolve_host_queries(
-                &queries_below,
-                &queries,
+                queries,
                 reference,
                 topology,
-                &status,
+                status,
                 &mut host_face_by_component,
                 &mut isolated_node_host_by_node,
-                &mut observe_comparison,
+                observe_comparison,
+                work,
             )?;
-        }
-        for &span in &ends {
-            let mut compare_below = |left: &usize, right: &usize| {
-                #[cfg(test)]
-                {
-                    host_status_comparisons = host_status_comparisons.saturating_add(1);
-                }
-                compare_spans_at(
-                    &topology.ports,
-                    &topology.spans,
-                    *left,
-                    *right,
-                    &event_y,
-                    -1,
-                )
-            };
-            if !status.remove(&span, &mut compare_below)? {
-                return Err(GeometryErrorKind::Invalid(
-                    "the exact Q host sweep ended an inactive span".into(),
-                )
-                .into());
-            }
-            #[cfg(test)]
-            {
-                host_status_max_height = host_status_max_height.max(status.tree_height());
-            }
-        }
-        try_sort_by(&mut starts, |left, right| {
-            #[cfg(test)]
-            {
-                host_status_comparisons = host_status_comparisons.saturating_add(1);
-            }
-            compare_spans_at(&topology.ports, &topology.spans, *left, *right, &event_y, 1)
-        })?;
-        for &span in &starts {
-            let mut compare_above = |left: &usize, right: &usize| {
-                #[cfg(test)]
-                {
-                    host_status_comparisons = host_status_comparisons.saturating_add(1);
-                }
-                compare_spans_at(&topology.ports, &topology.spans, *left, *right, &event_y, 1)
-            };
-            if !status.insert(span, &mut compare_above)? {
-                return Err(GeometryErrorKind::Invalid(
-                    "the exact Q host sweep started an active span twice".into(),
-                )
-                .into());
-            }
-            #[cfg(test)]
-            {
-                host_status_max_height = host_status_max_height.max(status.tree_height());
-            }
-        }
-        starts.clear();
-        {
-            let mut observe_comparison = || {
-                #[cfg(test)]
-                {
-                    host_status_comparisons = host_status_comparisons.saturating_add(1);
-                }
-            };
-            resolve_host_queries(
-                &query_events,
-                &queries,
-                reference,
-                topology,
-                &status,
-                &mut host_face_by_component,
-                &mut isolated_node_host_by_node,
-                &mut observe_comparison,
-            )?;
-        }
-        ends.clear();
-        query_events.clear();
-        if seed_event {
-            let seed = seed
-                .as_ref()
-                .ok_or_else(|| GeometryErrorKind::Invalid("Q sweep lost its seed germ".into()))?;
-            status.for_each(&mut |span_id| {
-                let span = topology.spans.get(*span_id).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("Q seed sweep has an unknown span".into())
+            if seed_event {
+                let seed = seed.as_ref().ok_or_else(|| {
+                    GeometryErrorKind::Invalid("Q sweep lost its seed germ".into())
                 })?;
-                let order = {
-                    #[cfg(test)]
-                    {
-                        host_status_comparisons = host_status_comparisons.saturating_add(1);
-                    }
-                    compare_span_to_query(&topology.ports, &topology.spans, *span_id, &seed.germ)?
-                };
-                if order.is_eq() {
-                    return Err(GeometryErrorKind::Invalid(
-                        "the exact Q seed germ lies on an unmerged span".into(),
-                    )
-                    .into());
-                }
-                if order.is_gt() {
-                    let start = topology
-                        .ports
-                        .get(span.ports[0].0 as usize)
-                        .ok_or_else(|| {
-                            GeometryErrorKind::Invalid("Q seed span has no first port".into())
-                        })?;
-                    let end = topology
-                        .ports
-                        .get(span.ports[1].0 as usize)
-                        .ok_or_else(|| {
-                            GeometryErrorKind::Invalid("Q seed span has no second port".into())
-                        })?;
-                    let vertical_order = start.point.y.try_cmp(&end.point.y)?;
-                    if vertical_order.is_eq() {
+                status.for_each(&mut |span_id| {
+                    let incidence = topology.span_incidence(*span_id).ok_or_else(|| {
+                        GeometryErrorKind::Invalid("Q seed sweep has an unknown span".into())
+                    })?;
+                    let order = {
+                        observe_comparison();
+                        super::host_sweep::compare_span_to_query_with_work(
+                            &topology.ports,
+                            &topology.spans,
+                            *span_id,
+                            &seed.germ,
+                            work,
+                        )?
+                    };
+                    if order.is_eq() {
                         return Err(GeometryErrorKind::Invalid(
-                            "a horizontal Q span entered the exact seed status".into(),
+                            "the exact Q seed germ lies on an unmerged span".into(),
                         )
                         .into());
                     }
-                    let multiplier = if vertical_order.is_lt() { -1 } else { 1 };
-                    seed_ray_spans.push(SeedRaySpan {
-                        span: *span_id,
-                        multiplier,
-                    });
-                }
-                Ok(())
-            })?;
-        }
-    }
+                    if order.is_gt() {
+                        let [start, end] = incidence.endpoint_ports([
+                            "Q seed span has no first port",
+                            "Q seed span has no second port",
+                        ])?;
+                        let vertical_order = start.point.y.try_cmp_with_work(&end.point.y, work)?;
+                        if vertical_order.is_eq() {
+                            return Err(GeometryErrorKind::Invalid(
+                                "a horizontal Q span entered the exact seed status".into(),
+                            )
+                            .into());
+                        }
+                        let multiplier = if vertical_order.is_lt() { -1 } else { 1 };
+                        seed_ray_spans.push(SeedRaySpan {
+                            span: *span_id,
+                            multiplier,
+                        });
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        },
+    )?;
+
+    #[cfg(not(test))]
+    let _ = host_status_max_height;
 
     let edge_component_count = edge_component.iter().filter(|&&edge| edge).count();
     let mut face_union = UnionFind::new(topology.local_faces.len());
     let mut links = 0_usize;
-    for (component, root_face) in root_face_by_component.iter().enumerate() {
-        if !edge_component[component] || reference.0 as usize == component {
+    for (component, ((root, &has_edge), &host)) in roots
+        .iter()
+        .zip(&edge_component)
+        .zip(&host_face_by_component)
+        .enumerate()
+    {
+        if !has_edge || reference.0 as usize == component {
             continue;
         }
-        let root_face = root_face.ok_or_else(|| {
+        let root_face = root.as_ref().map(|root| root.face).ok_or_else(|| {
             GeometryErrorKind::Invalid("an edge component has no local root face".into())
         })?;
-        let host_face = host_face_by_component[component].ok_or_else(|| {
+        let host_face = host.ok_or_else(|| {
             GeometryErrorKind::Invalid("an edge component has no exact host face".into())
         })?;
-        let root_component = topology.local_faces[root_face.0 as usize].component;
-        let host_component = topology.local_faces[host_face.0 as usize].component;
+        let root_component = topology.local_face(root_face).component;
+        let host_component = topology.local_face(host_face).component;
         if root_component.0 as usize != component || host_component == root_component {
             return Err(GeometryErrorKind::Invalid(
                 "a Q host link does not connect distinct edge components".into(),
             )
             .into());
         }
-        let root = face_union.find(root_face.0 as usize);
-        let host = face_union.find(host_face.0 as usize);
+        let root = face_union.find_with_work(root_face.0 as usize, work)?;
+        let host = face_union.find_with_work(host_face.0 as usize, work)?;
         if root == host {
             return Err(GeometryErrorKind::Invalid(
                 "Q component host links contain a cycle".into(),
             )
             .into());
         }
-        face_union.union(root, host);
+        face_union.union_with_work(root, host, work)?;
         links = links.checked_add(1).ok_or(ResourceError::SizeOverflow)?;
     }
     let expected_links = edge_component_count
@@ -633,46 +529,18 @@ pub(in crate::geometry::topology) fn global_face_structure(
         .into());
     }
 
-    let mut root_to_global = vec![None; topology.local_faces.len()];
-    let mut local_to_global = Vec::with_capacity(topology.local_faces.len());
-    let mut global_face_count = 0_usize;
-    for local in 0..topology.local_faces.len() {
-        let root = face_union.find(local);
-        let global = if let Some(global) = root_to_global[root] {
-            global
-        } else {
-            let global = GlobalFaceId(
-                u32::try_from(global_face_count).map_err(|_| ResourceError::SizeOverflow)?,
-            );
-            root_to_global[root] = Some(global);
-            global_face_count = global_face_count
-                .checked_add(1)
-                .ok_or(ResourceError::SizeOverflow)?;
-            global
-        };
-        local_to_global.push(global);
-    }
-    let count = global_face_count;
+    let (local_to_global, count) =
+        publish_global_faces(face_union, topology.local_faces.len(), work)?;
+    let global = |local| admitted_global_face(&local_to_global, local);
     let span_global_faces = topology
         .span_local_faces
         .iter()
-        .map(|faces| {
-            faces
-                .map(|faces| {
-                    Ok([
-                        local_to_global[faces[0].0 as usize],
-                        local_to_global[faces[1].0 as usize],
-                    ])
-                })
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut component_hosts = vec![None; component_count];
-    for (component, root) in root_face_by_component.iter().enumerate() {
-        if let Some(root) = root {
-            component_hosts[component] = Some(local_to_global[root.0 as usize]);
-        }
-    }
+        .map(|pair| pair.map(|pair| pair.map(global)))
+        .collect();
+    let component_hosts = roots
+        .into_iter()
+        .map(|root| root.map(|root| global(root.face)))
+        .collect();
     let cut_interval_faces = topology
         .cut_index
         .validate_global_intervals(&local_to_global, reference)?;
@@ -717,6 +585,611 @@ pub(in crate::geometry::topology) fn global_face_structure(
     })
 }
 
+/// Sew native signed-grid faces, including traversals of the cut. The
+/// caller establishes the original winding and station correspondence.
+pub(super) fn signed_grid_faces(
+    frame: GeographicFrame,
+    topology: &QuotientFaces,
+    work: &mut impl crate::work::Work,
+) -> Result<GlobalFaceTopology> {
+    let structure = global_face_structure_with_work(frame, topology, work)?;
+    work.charge_product_into_error(topology.source_point_ports.len(), 1)?;
+    let source_point_faces = topology
+        .source_point_ports
+        .iter()
+        .map(|&port| source_node_face(&structure.source_node_faces, topology.port(port).node))
+        .collect();
+    Ok(GlobalFaceTopology {
+        local_to_global: structure.local_to_global,
+        span_global_faces: structure.span_global_faces,
+        component_hosts: structure.component_hosts,
+        cut_interval_faces: structure.cut_interval_faces,
+        source_node_faces: structure.source_node_faces,
+        source_point_faces,
+        seed_face: None,
+        seed_winding: Vec::new(),
+        count: structure.count,
+        #[cfg(test)]
+        host_status_comparisons: structure.host_status_comparisons,
+        #[cfg(test)]
+        host_status_max_height: structure.host_status_max_height,
+    })
+}
+
+/// Attach the global faces of a cut-free grid drawing. A forest or
+/// connected drawing needs no host query; ring occupancy is separate.
+pub(in crate::geometry::topology::q) fn cut_free_grid_faces(
+    topology: &QuotientFaces,
+    work: &mut impl crate::work::Work,
+) -> Result<Option<GlobalFaceTopology>> {
+    if !topology.cut_index.events.is_empty() || topology.cut_index.intervals.len() != 1 {
+        return Ok(None);
+    }
+    // Spherical Euler validation implies a tree when a component has only
+    // one local face. Disjoint embedded trees cannot separate the sphere.
+    let mut first = None;
+    let mut connected = true;
+    for node in &topology.node_components {
+        work.charge_into_error(1)?;
+        if *first.get_or_insert(*node) != *node {
+            connected = false;
+        }
+    }
+    if connected && topology.local_faces.len() > 1 {
+        let component = first.expect("a nonempty connected graph");
+        let [outside] = topology.cut_index.component_faces(component) else {
+            return Ok(None);
+        };
+        let count = topology.local_faces.len();
+        work.charge_product_into_error(count, 1)?;
+        work.charge_product_into_error(topology.span_local_faces.len(), 1)?;
+        work.charge_product_into_error(topology.nodes.len(), 1)?;
+        work.charge_product_into_error(topology.source_point_ports.len(), 1)?;
+        // Every local face of one connected embedded graph is global.
+        // The native cut run already names the face containing the cut.
+        return Ok(Some(GlobalFaceTopology {
+            local_to_global: (0..count)
+                .map(|i| GlobalFaceId(u32::try_from(i).expect("admitted face ID")))
+                .collect(),
+            span_global_faces: topology
+                .span_local_faces
+                .iter()
+                .map(|sides| sides.map(|faces| faces.map(|id| GlobalFaceId(id.0))))
+                .collect(),
+            component_hosts: vec![Some(GlobalFaceId(outside.0))],
+            cut_interval_faces: vec![GlobalFaceId(outside.0)],
+            source_node_faces: vec![None; topology.nodes.len()],
+            source_point_faces: vec![None; topology.source_point_ports.len()],
+            seed_face: None,
+            seed_winding: Vec::new(),
+            count,
+            #[cfg(test)]
+            host_status_comparisons: 0,
+            #[cfg(test)]
+            host_status_max_height: 0,
+        }));
+    }
+    let face = GlobalFaceId(0);
+    work.charge_product_into_error(topology.span_local_faces.len(), 1)?;
+    let mut span_global_faces = Vec::with_capacity(topology.span_local_faces.len());
+    for sides in &topology.span_local_faces {
+        work.charge_into_error(1)?;
+        if sides.is_none() {
+            return Ok(None);
+        }
+        span_global_faces.push(Some([face; 2]));
+    }
+    work.charge_product_into_error(topology.cut_index.component_count(), 1)?;
+    let mut component_hosts = vec![None; topology.cut_index.component_count()];
+    for local in &topology.local_faces {
+        work.charge_into_error(1)?;
+        if component_slot(&mut component_hosts, local.component)
+            .replace(face)
+            .is_some()
+        {
+            return ringless_grid_detached_hosts(topology, work);
+        }
+    }
+    work.charge_product_into_error(topology.local_faces.len(), 1)?;
+    work.charge_product_into_error(topology.nodes.len(), 1)?;
+    let mut source_node_faces = Vec::with_capacity(topology.nodes.len());
+    for isolated in topology.node_fans().isolation() {
+        work.charge_into_error(1)?;
+        source_node_faces.push(isolated.then_some(face));
+    }
+    work.charge_product_into_error(topology.source_point_ports.len(), 1)?;
+    let mut source_point_faces = Vec::with_capacity(topology.source_point_ports.len());
+    for &port in &topology.source_point_ports {
+        work.charge_into_error(1)?;
+        source_point_faces.push(source_node_face(
+            &source_node_faces,
+            topology.port(port).node,
+        ));
+    }
+    Ok(Some(GlobalFaceTopology {
+        local_to_global: vec![face; topology.local_faces.len()],
+        span_global_faces,
+        component_hosts,
+        cut_interval_faces: vec![face],
+        source_node_faces,
+        source_point_faces,
+        seed_face: None,
+        seed_winding: Vec::new(),
+        count: 1,
+        #[cfg(test)]
+        host_status_comparisons: 0,
+        #[cfg(test)]
+        host_status_max_height: 0,
+    }))
+}
+
+/// One detached component's cut exterior and the node that can prove its host.
+#[derive(Clone, Copy, Default)]
+struct RinglessComponent<'a> {
+    representative: Option<&'a ExactChartPoint>,
+    exterior: Option<QLocalFaceId>,
+    host: Option<QLocalFaceId>,
+}
+
+impl RinglessComponent<'_> {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the detached roster is sized from this quotient's own components"
+    )]
+    const fn at(bank: &[Self], id: QComponentId) -> &Self {
+        &bank[id.0 as usize]
+    }
+}
+
+/// Attach each component's exterior to the face reached by its west ray.
+/// From a leftmost port, any hit has strictly smaller x, so host links among
+/// edge components cannot cycle. No hit joins the reference exterior; an
+/// isolated node only gets a face location and never merges faces.
+fn ringless_grid_detached_hosts(
+    topology: &QuotientFaces,
+    work: &mut impl crate::work::Work,
+) -> Result<Option<GlobalFaceTopology>> {
+    let component_count = topology.cut_index.component_count();
+    work.charge_product_into_error(component_count, 4)?;
+    let mut components = vec![RinglessComponent::default(); component_count];
+    let mut reference: Option<(usize, &ExactChartPoint, QLocalFaceId)> = None;
+    for port in &topology.ports {
+        work.charge_into_error(1)?;
+        let component = topology.node_component(port.node);
+        let representative = &mut component_slot(&mut components, component).representative;
+        if let Some(prior) = *representative
+            && !port.point.compare_lex_with_work(prior, work)?.is_lt()
+        {
+            continue;
+        }
+        *representative = Some(&port.point);
+    }
+    for (i, (runs, component)) in topology
+        .cut_index
+        .component_face_runs()
+        .zip(&mut components)
+        .enumerate()
+    {
+        work.charge_into_error(1)?;
+        let outside = match runs {
+            [] => continue,
+            [outside] => *outside,
+            _ => return Ok(None),
+        };
+        component.exterior = Some(outside);
+        let Some(port) = component.representative else {
+            return Ok(None);
+        };
+        if let Some((_, prior, _)) = reference
+            && !port.compare_lex_with_work(prior, work)?.is_lt()
+        {
+            continue;
+        }
+        reference = Some((i, port, outside));
+    }
+    let Some((reference_component, _, outside)) = reference else {
+        return Ok(None);
+    };
+    work.charge_product_into_error(topology.local_faces.len(), 4)?;
+    let mut joined = UnionFind::new(topology.local_faces.len());
+    for (i, component) in components.iter_mut().enumerate() {
+        work.charge_into_error(1)?;
+        let Some(point) = component.representative else {
+            return Ok(None);
+        };
+        let host = if i == reference_component {
+            outside
+        } else {
+            super::host_sweep::west_ray_host(
+                topology,
+                point,
+                QComponentId(u32::try_from(i).map_err(|_| ResourceError::SizeOverflow)?),
+                outside,
+                work,
+            )?
+        };
+        component.host = Some(host);
+        if i != reference_component
+            && let Some(exterior) = component.exterior
+        {
+            joined.union_with_work(exterior.0 as usize, host.0 as usize, work)?;
+        }
+    }
+    let (local_to_global, count) = publish_global_faces(joined, topology.local_faces.len(), work)?;
+    let outside_global = admitted_global_face(&local_to_global, outside);
+    let component_hosts = components
+        .iter()
+        .map(|component| {
+            component
+                .exterior
+                .map(|face| admitted_global_face(&local_to_global, face))
+        })
+        .collect();
+    work.charge_product_into_error(topology.span_local_faces.len(), 1)?;
+    let span_global_faces = topology
+        .span_local_faces
+        .iter()
+        .map(|sides| sides.map(|faces| faces.map(|id| admitted_global_face(&local_to_global, id))))
+        .collect();
+    work.charge_product_into_error(topology.nodes.len(), 1)?;
+    let source_node_faces: Vec<_> = topology
+        .node_fans()
+        .isolation()
+        .zip(&topology.node_components)
+        .map(|(isolated, &component)| {
+            if isolated {
+                RinglessComponent::at(&components, component)
+                    .host
+                    .map(|face| admitted_global_face(&local_to_global, face))
+            } else {
+                None
+            }
+        })
+        .collect();
+    work.charge_product_into_error(topology.source_point_ports.len(), 1)?;
+    let source_point_faces = topology
+        .source_point_ports
+        .iter()
+        .map(|&port| source_node_face(&source_node_faces, topology.port(port).node))
+        .collect();
+    Ok(Some(GlobalFaceTopology {
+        local_to_global,
+        span_global_faces,
+        component_hosts,
+        cut_interval_faces: vec![outside_global],
+        source_node_faces,
+        source_point_faces,
+        seed_face: None,
+        seed_winding: Vec::new(),
+        count,
+        #[cfg(test)]
+        host_status_comparisons: 0,
+        #[cfg(test)]
+        host_status_max_height: 0,
+    }))
+}
+
+/// Original line and open band claimed by this connected component's atoms.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DetachedCutAttachment {
+    line: SourceLineId,
+    band: usize,
+    face: QLocalFaceId,
+}
+
+/// Evidence accumulated before admitting a detached component.
+#[derive(Clone, Copy, Default)]
+enum ComponentCutAttachment {
+    /// No atoms have identified this component.
+    #[default]
+    Empty,
+    /// Only ordinary atoms have been observed.
+    Ordinary,
+    /// At least one detached original edge makes a consistent claim.
+    Claimed {
+        detached: DetachedCutAttachment,
+        /// A component with ordinary atoms cannot use the detached-line host proof.
+        has_other_atoms: bool,
+    },
+}
+
+impl ComponentCutAttachment {
+    /// Retain the first claim and reject any conflicting line, band, or face.
+    fn claim(&mut self, detached: DetachedCutAttachment) -> bool {
+        match *self {
+            Self::Empty | Self::Ordinary => {
+                *self = Self::Claimed {
+                    detached,
+                    has_other_atoms: matches!(*self, Self::Ordinary),
+                };
+                true
+            },
+            Self::Claimed {
+                detached: prior, ..
+            } => prior == detached,
+        }
+    }
+
+    /// Record ordinary atoms without rejecting before the ownership scan ends.
+    const fn observe_ordinary(&mut self) {
+        match self {
+            Self::Empty => *self = Self::Ordinary,
+            Self::Ordinary => {},
+            Self::Claimed {
+                has_other_atoms, ..
+            } => *has_other_atoms = true,
+        }
+    }
+
+    /// After component validation, the admitted line claim supplies the cut host.
+    const fn detached(self) -> Option<DetachedCutAttachment> {
+        match self {
+            Self::Claimed { detached, .. } => Some(detached),
+            Self::Empty | Self::Ordinary => None,
+        }
+    }
+}
+
+/// Sew the ordered periodic cut intervals, attaching an independent line only
+/// to the one open band proved by its complete original and drawn intervals.
+pub(super) fn periodic_grid_faces(
+    topology: &QuotientFaces,
+    expected_cut_count: Option<usize>,
+    detached: &[super::super::exact::DetachedPeriodicEdge],
+    work: &mut impl crate::work::Work,
+) -> Result<Option<GlobalFaceTopology>> {
+    let events = &topology.cut_index.events;
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let mut roots = UnionFind::new(topology.local_faces.len());
+    work.charge_product_into_error(topology.local_faces.len(), 4)?;
+    let interval_count = events
+        .len()
+        .checked_add(1)
+        .ok_or(ResourceError::SizeOverflow)?;
+    work.charge_product_into_error(interval_count, 3)?;
+    work.charge_product_into_error(topology.cut_index.component_count(), 2)?;
+    let attachments = if detached.is_empty() {
+        Vec::new()
+    } else {
+        let count = topology.cut_index.component_count();
+        work.charge_product_into_error(count, 2)?;
+        work.charge_product_into_error(detached.len(), 1)?;
+        let mut attachments = vec![ComponentCutAttachment::default(); count];
+        let mut seen = vec![false; detached.len()];
+        for incidence in topology.span_incidents() {
+            work.charge_into_error(1)?;
+            let span = incidence.span;
+            let [node, _] = span.nodes;
+            let target = component_slot(&mut attachments, topology.node_component(node));
+            for owner in &span.owners {
+                work.charge_product_into_error(detached.len().ilog2() as usize + 1, 1)?;
+                if let Ok(id) =
+                    detached.binary_search_by_key(&owner.source_edge, |entry| entry.source)
+                {
+                    let Some([a, b]) = incidence.faces else {
+                        return Ok(None);
+                    };
+                    if a != b || owner.ring_transition.is_some() {
+                        return Ok(None);
+                    }
+                    // The binary search and the observation bits use the same edge order.
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "the search finds an ordinal in the detached edge slice"
+                    )]
+                    let edge = &detached[id];
+                    let attachment = DetachedCutAttachment {
+                        line: edge.line,
+                        band: edge.band,
+                        face: a,
+                    };
+                    if !target.claim(attachment) {
+                        return Ok(None);
+                    }
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "one observation bit was allocated per searched edge"
+                    )]
+                    let found = &mut seen[id];
+                    *found = true;
+                } else {
+                    target.observe_ordinary();
+                }
+            }
+        }
+        work.charge_product_into_error(seen.len(), 1)?;
+        if !seen.into_iter().all(|found| found) {
+            return Ok(None);
+        }
+        for (i, local) in topology.local_faces.iter().enumerate() {
+            work.charge_into_error(1)?;
+            if let ComponentCutAttachment::Claimed {
+                detached,
+                has_other_atoms,
+            } = *component_slot(&mut attachments, local.component)
+                && (detached.face.0 as usize != i || has_other_atoms)
+            {
+                return Ok(None);
+            }
+        }
+        attachments
+    };
+    let attached = |event: &super::QCutEvent| {
+        attachments
+            .get(event.component.0 as usize)
+            .copied()
+            .and_then(ComponentCutAttachment::detached)
+    };
+    let mut structural = events.iter().filter(|e| attached(e).is_none()).peekable();
+    let Some(first) = structural.peek() else {
+        return Ok(None);
+    };
+    let mut bands = vec![first.south_face];
+    while let Some(event) = structural.next() {
+        work.charge_into_error(1)?;
+        if let Some(next) = structural.peek() {
+            if event.component == next.component {
+                if event.north_face != next.south_face {
+                    return Ok(None);
+                }
+            } else {
+                roots.union_with_work(
+                    event.north_face.0 as usize,
+                    next.south_face.0 as usize,
+                    work,
+                )?;
+            }
+        }
+        bands.push(event.north_face);
+    }
+    let mut ordered_bands = bands.iter().copied().enumerate();
+    let mut band = ordered_bands
+        .next()
+        .expect("the southernmost host precedes every structural cut");
+    if expected_cut_count.is_some_and(|expected| ordered_bands.len() != expected) {
+        return Ok(None);
+    }
+    // Native cut intervals still include every line event. A detached
+    // component's codec join has identical local faces on both sides and
+    // does not advance the ordered areal band.
+    let mut interval_locals = Vec::with_capacity(interval_count);
+    interval_locals.push(band.1);
+    for event in events {
+        work.charge_into_error(1)?;
+        if let Some(DetachedCutAttachment {
+            band: expected,
+            face,
+            ..
+        }) = attached(event)
+        {
+            if band.0 != expected || event.south_face != face || event.north_face != face {
+                return Ok(None);
+            }
+        } else {
+            band = ordered_bands
+                .next()
+                .expect("each structural cut advances its original band");
+        }
+        interval_locals.push(band.1);
+    }
+    let mut detached_faces = Vec::new();
+    for (c, attachment) in attachments.into_iter().enumerate() {
+        work.charge_into_error(1)?;
+        if let Some(DetachedCutAttachment { band, face, .. }) = attachment.detached() {
+            let Some(&host) = bands.get(band) else {
+                return Ok(None);
+            };
+            roots.union_with_work(face.0 as usize, host.0 as usize, work)?;
+            let component = QComponentId(u32::try_from(c).expect("admitted Q component"));
+            detached_faces.push((component, face));
+        }
+    }
+    drop(bands);
+    let (local_to_global, global_count) =
+        publish_global_faces(roots, topology.local_faces.len(), work)?;
+    let mut hosts = vec![None; topology.cut_index.component_count()];
+    for event in events {
+        work.charge_into_error(1)?;
+        component_slot(&mut hosts, event.component)
+            .get_or_insert_with(|| admitted_global_face(&local_to_global, event.south_face));
+    }
+    work.charge_product_into_error(topology.nodes.len(), 1)?;
+    for (component, face) in detached_faces {
+        work.charge_into_error(1)?;
+        *component_slot(&mut hosts, component) = Some(admitted_global_face(&local_to_global, face));
+    }
+    let mut source_node_faces = vec![None; topology.nodes.len()];
+    let mut queries = Vec::new();
+    let entries = topology.nodes.iter().zip(&topology.node_components);
+    for ((node, &component), isolated) in entries.zip(topology.node_fans().isolation()) {
+        work.charge_into_error(1)?;
+        if !isolated {
+            continue;
+        }
+        let port = topology.first_node_port(node.id);
+        queries.push(HostQuery {
+            component,
+            target: HostQueryTarget::IsolatedNode(node.id),
+            germ: HostGerm {
+                point: topology.port(port).point.try_clone_with_work(work)?,
+                dx: ExactRational::zero(),
+                dy: ExactRational::one(),
+            },
+        });
+    }
+    let _ = sweep_host_status(
+        topology,
+        &queries,
+        None,
+        work,
+        &mut || {},
+        |queries, _, status, _, work| {
+            for &query in queries {
+                work.charge_into_error(1)?;
+                let point = &query.germ.point;
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "N ordered events have N+1 recorded intervals"
+                )]
+                let local = if let Some(local) =
+                    super::host_sweep::isolated_west_host(topology, status, point, work)?
+                {
+                    local
+                } else {
+                    // No west hit: use the upper latitude germ of the cut interval.
+                    let interval = crate::collections::try_partition_point(events, |event| {
+                        Ok(!point.y.try_cmp_with_work(&event.y, work)?.is_lt())
+                    })?;
+                    interval_locals[interval]
+                };
+                let HostQueryTarget::IsolatedNode(node) = query.target else {
+                    unreachable!("isolated periodic query")
+                };
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "the query was issued from the same physical-node bank that sizes these hosts"
+                )]
+                let host = &mut source_node_faces[node.0 as usize];
+                *host = Some(admitted_global_face(&local_to_global, local));
+            }
+            Ok(())
+        },
+    )?;
+    work.charge_product_into_error(topology.source_point_ports.len(), 1)?;
+    let source_point_faces = topology
+        .source_point_ports
+        .iter()
+        .map(|&port| source_node_face(&source_node_faces, topology.port(port).node))
+        .collect();
+    work.charge_product_into_error(topology.span_local_faces.len(), 1)?;
+    let span_global_faces = topology
+        .span_local_faces
+        .iter()
+        .map(|pair| pair.map(|pair| pair.map(|id| admitted_global_face(&local_to_global, id))))
+        .collect();
+    let cut_interval_faces = interval_locals
+        .into_iter()
+        .map(|face| admitted_global_face(&local_to_global, face))
+        .collect();
+    Ok(Some(GlobalFaceTopology {
+        local_to_global,
+        span_global_faces,
+        component_hosts: hosts,
+        cut_interval_faces,
+        source_node_faces,
+        source_point_faces,
+        seed_face: None,
+        seed_winding: Vec::new(),
+        count: global_count,
+        #[cfg(test)]
+        host_status_comparisons: 0,
+        #[cfg(test)]
+        host_status_max_height: 0,
+    }))
+}
+
 pub(in crate::geometry::topology::q) fn build_global_face_topology(
     frame: GeographicFrame,
     sources: &ExactGeographicChartInventory,
@@ -724,15 +1197,21 @@ pub(in crate::geometry::topology::q) fn build_global_face_topology(
 ) -> Result<GlobalFaceTopology> {
     let structure = global_face_structure(frame, topology)?;
     if structure.local_to_global.is_empty() {
+        let (seed_face, seed_winding) = if sources.polygons.iter().any(ExactSourcePolygon::is_full)
+        {
+            (Some(GlobalFaceId(0)), vec![0; sources.rings.len()])
+        } else {
+            (None, Vec::new())
+        };
         return Ok(GlobalFaceTopology {
             local_to_global: structure.local_to_global,
             span_global_faces: structure.span_global_faces,
             component_hosts: structure.component_hosts,
             cut_interval_faces: structure.cut_interval_faces,
             source_node_faces: structure.source_node_faces,
-            source_point_faces: vec![Some(GlobalFaceId(0)); sources.points.len()],
-            seed_face: None,
-            seed_winding: Vec::new(),
+            source_point_faces: vec![Some(GlobalFaceId(0)); sources.source_catalog.points.len()],
+            seed_face,
+            seed_winding,
             count: structure.count,
             #[cfg(test)]
             host_status_comparisons: structure.host_status_comparisons,
@@ -771,18 +1250,17 @@ pub(in crate::geometry::topology::q) fn build_global_face_topology(
                 })?,
         )
     } else {
-        seed_winding
-            .iter()
-            .any(|&winding| winding != 0)
-            .then_some(GlobalFaceId(0))
+        (seed_winding.iter().any(|&winding| winding != 0)
+            || sources.polygons.iter().any(ExactSourcePolygon::is_full))
+        .then_some(GlobalFaceId(0))
     };
-    if topology.source_point_ports.len() != sources.points.len() {
+    if topology.source_point_ports.len() != sources.source_catalog.points.len() {
         return Err(GeometryErrorKind::Invalid(
             "Q source-point ports do not match the source inventory".into(),
         )
         .into());
     }
-    let mut source_point_faces = Vec::with_capacity(sources.points.len());
+    let mut source_point_faces = Vec::with_capacity(sources.source_catalog.points.len());
     for &port_id in &topology.source_point_ports {
         let port = topology.ports.get(port_id.0 as usize).ok_or_else(|| {
             GeometryErrorKind::Invalid("Q source point has an unknown port".into())
@@ -831,9 +1309,9 @@ pub(in crate::geometry::topology::q) fn validate_global_euler(
     global_face_count: usize,
 ) -> Result<()> {
     let vertices = topology
-        .outgoing_offsets
-        .array_windows::<2>()
-        .filter(|[start, end]| start != end)
+        .node_fans()
+        .isolation()
+        .filter(|&isolated| !isolated)
         .count();
     let edges = topology
         .span_darts

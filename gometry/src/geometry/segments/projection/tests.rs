@@ -291,27 +291,6 @@ mod exact_projection_allocation_tests {
     }
 
     #[test]
-    fn retained_exact_ratio_publication_allocates_one_owner() {
-        let segment = Segment {
-            start: XY::new(0.0, 0.0),
-            end: XY::new(1.0, 1.0),
-        };
-        let point = XY::new(1.0, 1.0_f64.next_down());
-        let selection = super::super::point_segment_selection(point, segment).unwrap();
-        assert!(
-            selection
-                .projection(point, segment)
-                .unwrap()
-                .uses_exact_ratio()
-        );
-        assert_allocation_count(1, || {
-            selection.projection(point, segment).map(|projection| {
-                assert!(projection.uses_exact_ratio());
-            })
-        });
-    }
-
-    #[test]
     fn exact_ratio_interpolation_is_allocation_free() {
         let segment = Segment {
             start: XY::new(0.0, 0.0),

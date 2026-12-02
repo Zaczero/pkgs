@@ -80,9 +80,18 @@ impl Shape {
                 | GeometryKind::MultiPoint
                 | GeometryKind::Polygon
                 | GeometryKind::MultiPolygon
-                | GeometryKind::GeometryCollection,
+                | GeometryKind::GeometryCollection
+                | crate::geometry::GeometryKind::CircularString
+                | crate::geometry::GeometryKind::CompoundCurve
+                | crate::geometry::GeometryKind::CurvePolygon
+                | crate::geometry::GeometryKind::MultiCurve
+                | crate::geometry::GeometryKind::MultiSurface
+                | crate::geometry::GeometryKind::PolyhedralSurface
+                | crate::geometry::GeometryKind::Tin
+                | crate::geometry::GeometryKind::Triangle,
                 _,
-            ) => None,
+            )
+            | Self::Extended(_) => None,
         }
     }
 
@@ -104,10 +113,32 @@ impl Shape {
                 | GeometryKind::MultiPoint
                 | GeometryKind::LineString
                 | GeometryKind::MultiLineString
-                | GeometryKind::GeometryCollection,
+                | GeometryKind::GeometryCollection
+                | crate::geometry::GeometryKind::CircularString
+                | crate::geometry::GeometryKind::CompoundCurve
+                | crate::geometry::GeometryKind::CurvePolygon
+                | crate::geometry::GeometryKind::MultiCurve
+                | crate::geometry::GeometryKind::MultiSurface
+                | crate::geometry::GeometryKind::PolyhedralSurface
+                | crate::geometry::GeometryKind::Tin
+                | crate::geometry::GeometryKind::Triangle,
                 _,
-            ) => None,
+            )
+            | Self::Extended(_) => None,
         }
+    }
+
+    /// Whether any nonempty polygon retains physical surface selection.
+    /// Repeated immutable collection owners are visited only once.
+    pub(crate) fn has_surface_regions(&self) -> bool {
+        self.try_for_each_first_component(&mut |component| {
+            if matches!(component, Component::Polygon(polygon) if polygon.is_surface()) {
+                Err(())
+            } else {
+                Ok(())
+            }
+        })
+        .is_err()
     }
 
     /// Visit each first-occurrence atom in the metric support of the shape.
@@ -185,7 +216,7 @@ impl Shape {
                     }
                 }
             },
-            Self::Empty(..) => {},
+            Self::Empty(..) | Self::Extended(_) => {},
         }
         ControlFlow::Continue(())
     }
@@ -260,7 +291,7 @@ impl Shape {
         visit: &mut impl FnMut(&CoordSeq) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         match self {
-            Self::Point(_) | Self::MultiPoint(_) | Self::Empty(..) => {},
+            Self::Point(_) | Self::MultiPoint(_) | Self::Empty(..) | Self::Extended(_) => {},
             Self::LineString(points) => {
                 if owners
                     .as_mut()
@@ -390,6 +421,21 @@ impl Shape {
                 }
             },
             Self::Empty(..) => {},
+            Self::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    if owners
+                        .as_mut()
+                        .is_none_or(|owners| owners.first_coord_seq(coords, identity))
+                    {
+                        visit(CoordRun::Seq(coords))?;
+                    }
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    for member in members {
+                        member.for_each_coord_run_inner(owners, identity, visit)?;
+                    }
+                },
+            },
         }
         R::from_output(())
     }
@@ -459,7 +505,9 @@ impl Shape {
                     }
                 }
             },
-            Self::Empty(..) => {},
+            // Curves and surfaces have no simple-feature components; operations that
+            // walk components reject them at their boundary.
+            Self::Empty(..) | Self::Extended(_) => {},
         }
         Ok(())
     }

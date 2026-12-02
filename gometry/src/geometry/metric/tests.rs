@@ -30,3 +30,20 @@ mod dwithin_outcome_tests {
         ));
     }
 }
+
+#[test]
+fn nearest_bounds_union_retains_unknown_contributors() {
+    let known = NearestDistanceBounds {
+        estimate: 3.0,
+        lower: 2.5,
+        upper: 3.5,
+    };
+    let mut combined = known;
+    combined.include(NearestDistanceBounds::unknown(2.0));
+    assert_eq!(combined.estimate, 2.0);
+    assert_eq!(combined.lower, 0.0);
+    assert_eq!(combined.upper, 3.5);
+    let mut empty = NearestDistanceBounds::EMPTY;
+    empty.include(known);
+    assert_eq!((empty.estimate, empty.lower, empty.upper), (3.0, 2.5, 3.5));
+}

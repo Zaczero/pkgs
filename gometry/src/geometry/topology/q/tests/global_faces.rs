@@ -16,14 +16,12 @@ fn reference_north_germ_winding(
         .expect("ring source edges belong to the chart inventory");
     let latitude = |y: f64| ExactRational::from_f64(Latitude::from_admitted(frame, y).get());
     let edge = |edge: &super::super::exact::ExactSourceEdge| {
-        super::super::exact::local_longitude_edge(
-            frame,
-            edge.source[0].x,
-            edge.retained_longitude(),
-        )
+        let [start, _] = sources.source_edge_points(edge.id);
+        super::super::exact::local_longitude_edge(frame, start.x, edge.retained_longitude())
     };
     let mut x = ExactRational::from_f64(edge(&edges[0]).start_x);
-    let mut lifted = vec![(x.clone(), latitude(edges[0].source[0].y))];
+    let [first, _] = sources.source_edge_points(edges[0].id);
+    let mut lifted = vec![(x.clone(), latitude(first.y))];
     for source_edge in edges {
         x = x
             .try_add(&ExactRational::from_dyadic(
@@ -32,7 +30,8 @@ fn reference_north_germ_winding(
                     .unwrap(),
             ))
             .unwrap();
-        lifted.push((x.clone(), latitude(source_edge.source[1].y)));
+        let [_, end] = sources.source_edge_points(source_edge.id);
+        lifted.push((x.clone(), latitude(end.y)));
     }
     let net = lifted.last().unwrap().0.try_subtract(&lifted[0].0).unwrap();
     let turns = (-3_i64..=3).find(|&turn| {
@@ -369,7 +368,7 @@ fn assert_global_cut_event_wedges(q: &ExactGeographicQ) {
         .cut_index
         .events
         .iter()
-        .zip(q.cut_interval_faces.array_windows::<2>())
+        .zip(q.cut_interval_faces.array_windows())
     {
         assert_eq!(
             q.global_face_of_local
@@ -385,14 +384,7 @@ fn assert_global_cut_event_wedges(q: &ExactGeographicQ) {
                 .expect("cut event north face has a global ID"),
             *north_interval
         );
-        assert!(
-            q.nodes
-                .get(event.node.0 as usize)
-                .expect("cut event has a Q node")
-                .ports
-                .len()
-                >= 2
-        );
+        assert!(q.node_port_ids(event.node).len() >= 2);
     }
 }
 
@@ -402,15 +394,7 @@ fn pole_fan_degree(q: &ExactGeographicQ, pole: ChartPole) -> usize {
         .iter()
         .find(|node| node.pole == Some(pole))
         .expect("the source ring has a quotient pole node");
-    let Some([start, end]) = q
-        .outgoing_offsets
-        .array_windows::<2>()
-        .nth(node.id.0 as usize)
-    else {
-        unreachable!("pole node has an outgoing fan offset pair");
-    };
-    end.checked_sub(*start)
-        .expect("outgoing fan offsets are monotone")
+    q.node_fan(node.id.0 as usize).len()
 }
 
 #[test]
@@ -444,8 +428,10 @@ fn isolated_source_points_resolve_hosts_in_the_global_face_table() {
         .copied()
         .flatten()
         .expect("the exterior point has an exact host face");
-    assert_eq!(q.face_rows.rows_for(inside), &[SourceRowId(0)]);
-    assert!(q.face_rows.rows_for(outside).is_empty());
+    assert_eq!(q.support().unwrap().face_rows.rows_for(inside), &[
+        SourceRowId(0)
+    ]);
+    assert!(q.support().unwrap().face_rows.rows_for(outside).is_empty());
     assert_ne!(inside, outside);
 }
 
@@ -466,7 +452,7 @@ fn isolated_collapsed_ring_node_resolves_a_global_host_without_point_sources() {
         vec![],
     ));
     let (sources, q) = q_graph_for_shapes(&[outer, collapsed]);
-    assert!(sources.points.is_empty());
+    assert!(sources.source_catalog.points.is_empty());
     let edge = sources
         .edges
         .iter()
@@ -493,7 +479,9 @@ fn isolated_collapsed_ring_node_resolves_a_global_host_without_point_sources() {
         .copied()
         .flatten()
         .expect("the isolated collapsed ring node has an exact host");
-    assert_eq!(q.face_rows.rows_for(host), &[SourceRowId(0)]);
+    assert_eq!(q.support().unwrap().face_rows.rows_for(host), &[
+        SourceRowId(0)
+    ]);
 }
 
 #[test]
@@ -520,7 +508,9 @@ fn isolated_north_pole_point_uses_its_quotient_cut_host_face() {
         .copied()
         .flatten()
         .expect("the isolated pole point has an exact cut-interval host");
-    assert_eq!(q.face_rows.rows_for(north), &[SourceRowId(0)]);
+    assert_eq!(q.support().unwrap().face_rows.rows_for(north), &[
+        SourceRowId(0)
+    ]);
 }
 
 #[test]
@@ -542,8 +532,8 @@ fn line_only_q_hosts_an_isolated_point_in_its_single_global_face() {
     .unwrap();
     let (_, q) = q_graph(&collection);
     assert_eq!(q.global_face_count, 1);
-    assert_eq!(q.face_rows.count(GlobalFaceId(0)), 0);
-    assert!(q.face_rows.intervals.is_empty());
+    assert_eq!(q.support().unwrap().face_rows.count(GlobalFaceId(0)), 0);
+    assert_eq!(q.support().unwrap().face_rows.interval_count(), 0);
     assert_eq!(q.source_point_faces.as_ref(), &[Some(GlobalFaceId(0))]);
 }
 
@@ -571,9 +561,19 @@ fn nested_disconnected_shells_link_the_inner_exterior_to_the_host_face() {
     assert_eq!(inner_outside, outer_inside);
     assert_ne!(inner_inside, inner_outside);
     assert_ne!(outer_outside, outer_inside);
-    assert_eq!(q.face_rows.rows_for(outer_inside), &[SourceRowId(0)]);
-    assert_eq!(q.face_rows.rows_for(inner_inside), &[SourceRowId(0)]);
-    assert!(q.face_rows.rows_for(outer_outside).is_empty());
+    assert_eq!(q.support().unwrap().face_rows.rows_for(outer_inside), &[
+        SourceRowId(0)
+    ]);
+    assert_eq!(q.support().unwrap().face_rows.rows_for(inner_inside), &[
+        SourceRowId(0)
+    ]);
+    assert!(
+        q.support()
+            .unwrap()
+            .face_rows
+            .rows_for(outer_outside)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -599,9 +599,19 @@ fn disjoint_shell_exteriors_share_one_global_face() {
     assert_ne!(first_inside, first_outside);
     assert_ne!(second_inside, second_outside);
     assert_ne!(first_inside, second_inside);
-    assert_eq!(q.face_rows.rows_for(first_inside), &[SourceRowId(0)]);
-    assert_eq!(q.face_rows.rows_for(second_inside), &[SourceRowId(0)]);
-    assert!(q.face_rows.rows_for(first_outside).is_empty());
+    assert_eq!(q.support().unwrap().face_rows.rows_for(first_inside), &[
+        SourceRowId(0)
+    ]);
+    assert_eq!(q.support().unwrap().face_rows.rows_for(second_inside), &[
+        SourceRowId(0)
+    ]);
+    assert!(
+        q.support()
+            .unwrap()
+            .face_rows
+            .rows_for(first_outside)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -631,14 +641,60 @@ fn nested_shell_hole_and_disconnected_island_publish_exact_row_occupancy() {
     let (hole_left, hole_right) = source_shell_faces(&q, &sources, 4);
     let (island_left, island_right) = source_shell_faces(&q, &sources, 8);
     assert_eq!(q.global_face_count, 4);
-    assert_eq!(q.face_rows.rows_for(shell_left), &[SourceRowId(0)]);
-    assert!(q.face_rows.rows_for(shell_right).is_empty());
-    assert_eq!(q.face_rows.rows_for(hole_left), &[SourceRowId(0)]);
-    assert!(q.face_rows.rows_for(hole_right).is_empty());
-    assert_eq!(q.face_rows.rows_for(island_left), &[SourceRowId(1)]);
-    assert!(q.face_rows.rows_for(island_right).is_empty());
+    assert_eq!(q.support().unwrap().face_rows.rows_for(shell_left), &[
+        SourceRowId(0)
+    ]);
+    assert!(
+        q.support()
+            .unwrap()
+            .face_rows
+            .rows_for(shell_right)
+            .is_empty()
+    );
+    assert_eq!(q.support().unwrap().face_rows.rows_for(hole_left), &[
+        SourceRowId(0)
+    ]);
+    assert!(
+        q.support()
+            .unwrap()
+            .face_rows
+            .rows_for(hole_right)
+            .is_empty()
+    );
+    assert_eq!(q.support().unwrap().face_rows.rows_for(island_left), &[
+        SourceRowId(1)
+    ]);
+    assert!(
+        q.support()
+            .unwrap()
+            .face_rows
+            .rows_for(island_right)
+            .is_empty()
+    );
     assert_eq!(hole_right, island_right);
     assert_source_transition_cycles(&q);
+}
+
+#[test]
+fn face_rows_keep_empty_slots_and_coalesce_only_adjacent_intervals() {
+    let rows =
+        GlobalFaceRowOccupancy::from_intervals(vec![0, 1, 2, 3, 4], vec![1, 2, 1, 0, 1], 3, vec![
+            (SourceRowId(0), [0, 1]),
+            (SourceRowId(2), [1, 2]),
+            (SourceRowId(0), [1, 3]),
+            (SourceRowId(2), [4, 5]),
+        ]);
+    let expected: [&[[usize; 2]]; 3] = [&[[0, 3]], &[], &[[1, 2], [4, 5]]];
+    assert_eq!(rows.row_count(), 3);
+    assert_eq!(rows.row_intervals().collect::<Vec<_>>(), expected);
+    assert_eq!(rows.row_interval_counts().collect::<Vec<_>>(), [1, 0, 2]);
+    assert_eq!(rows.rows_for(GlobalFaceId(1)), [
+        SourceRowId(0),
+        SourceRowId(2)
+    ]);
+    assert!(rows.rows_for(GlobalFaceId(3)).is_empty());
+    assert_eq!(rows.rows_for(GlobalFaceId(4)), [SourceRowId(2)]);
+    assert!(!rows.contains(GlobalFaceId(1), SourceRowId(3)));
 }
 
 #[test]
@@ -650,14 +706,16 @@ fn nested_component_host_sweep_and_row_work_scale_with_the_graph() {
     assert_eq!(small.global_face_count, 9);
     assert_eq!(large.global_face_count, 33);
     assert_eq!(large.spans.len(), 128);
-    assert_eq!(small.face_rows.intervals.len(), 8);
-    assert_eq!(large.face_rows.intervals.len(), 32);
+    assert_eq!(small.support().unwrap().face_rows.interval_count(), 8);
+    assert_eq!(large.support().unwrap().face_rows.interval_count(), 32);
     for face in 0..large.global_face_count {
         let face = GlobalFaceId(u32::try_from(face).unwrap());
-        let depth = large.face_rows.count(face);
+        let depth = large.support().unwrap().face_rows.count(face);
         for row in 0..32 {
             assert_eq!(
                 large
+                    .support()
+                    .unwrap()
                     .face_rows
                     .contains(face, SourceRowId(u32::try_from(row).unwrap())),
                 row < depth,
@@ -819,8 +877,8 @@ fn host_ray_ending_at_an_east_dart_node_keeps_the_component_in_the_outer_face(
         topology
             .q
             .component_hosts
-            .windows(2)
-            .all(|pair| pair.first() == pair.last()),
+            .array_windows()
+            .all(|[left, right]| left == right),
         "{name}: every component's outer face is the one global outer face"
     );
     assert_eq!(
@@ -930,8 +988,8 @@ fn host_quotient_route_matches_the_planar_partition_without_a_seam() {
             topology
                 .q
                 .component_hosts
-                .windows(2)
-                .all(|pair| pair.first() == pair.last()),
+                .array_windows()
+                .all(|[left, right]| left == right),
             "{polygons:?}: components share one outer face"
         );
     }

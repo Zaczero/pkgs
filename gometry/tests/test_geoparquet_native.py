@@ -62,7 +62,7 @@ def test_native_geometry_roundtrip_and_pyarrow_cross_read(
     tmp_path: Path, crs: int | None, axes: dict[str, float]
 ) -> None:
     path = tmp_path / 'native.parquet'
-    source = gm.GeometryArray([gm.Point(7, 13, crs=crs, **axes), None])
+    source = gm.GeometryArray([gm.Point(7, 13, space=gm.Space(crs=crs), **axes), None])
     source.to_geoparquet(path, encoding='geometry', attributes={'id': [31, 47]})
     features = gm.from_geoparquet(path)
     restored = features.geometries
@@ -78,6 +78,54 @@ def test_native_geometry_roundtrip_and_pyarrow_cross_read(
     )
     if 'm' in axes:
         assert file.metadata.row_group(0).column(0).geo_statistics.mmin == 23.0
+
+
+@pytest.mark.parametrize('geo_metadata', ['absent', 'omitted-edges'])
+def test_native_geography_admission_persists_spherical_edges(
+    tmp_path: Path, geo_metadata: str
+) -> None:
+    source = gm.GeometryArray([
+        gm.Point(7, 13, space=gm.Space(crs=4326, model='spherical'))
+    ])
+    original = tmp_path / 'geography.parquet'
+    source.to_geoparquet(original, encoding='geometry')
+    original_file = pq.ParquetFile(original)
+    assert (
+        json.loads(original_file.schema.column(0).logical_type.to_json())['Type']
+        == 'Geography'
+    )
+
+    table = pq.read_table(original)
+    metadata = dict(table.schema.metadata or {})
+    if geo_metadata == 'absent':
+        metadata.pop(b'geo', None)
+    else:
+        geo = json.loads(metadata[b'geo'])
+        geo['columns']['geometry'].pop('edges', None)
+        metadata[b'geo'] = json.dumps(geo).encode()
+    path = tmp_path / f'geography-{geo_metadata}.parquet'
+    pq.write_table(table.replace_schema_metadata(metadata or None), path)
+    assert (
+        json.loads(pq.ParquetFile(path).schema.column(0).logical_type.to_json())['Type']
+        == 'Geography'
+    )
+
+    features = gm.from_geoparquet(path)
+
+    # Without GeoParquet metadata, the native logical type supplies the frame.
+    # PyArrow may rewrite that CRS without its original authority identifier.
+    if geo_metadata == 'absent':
+        logical = json.loads(
+            pq.ParquetFile(path).schema.column(0).logical_type.to_json()
+        )
+        expected_crs = logical['crs']
+    else:
+        expected_crs = 4326
+    assert features.geometries.space.model == 'spherical'
+    assert (
+        gm.require(features.geometries, crs=expected_crs).space
+        == features.geometries.space
+    )
 
 
 @pytest.mark.parametrize('rows', [[], [None], [gm.from_wkt('POINT M EMPTY')]])
@@ -179,7 +227,7 @@ def test_arrow_frame_types_remain_composable_after_reading_many_frames() -> None
 
 def test_native_and_geo_crs_must_agree(tmp_path: Path) -> None:
     path = tmp_path / 'conflict.parquet'
-    source = gm.points([7], [13], crs=3857)
+    source = gm.points([7], [13], space=gm.Space(crs=3857))
     source.to_geoparquet(path, encoding='geometry')
     table = pq.read_table(path)
     metadata = dict(table.schema.metadata)
@@ -246,15 +294,13 @@ def test_native_crs_survives_a_stored_schema_without_frame_metadata(
     assert len(features) == 1
 
 
-def test_geography_requires_explicit_curve_conversion(tmp_path: Path) -> None:
+def test_geoparquet_spherical_edges_retain_spherical_space(tmp_path: Path) -> None:
     path = tmp_path / 'geography.parquet'
     pq.write_table(
         pa.table({'geometry': _foreign_geometry({'edges': 'spherical'})}), path
     )
-    with pytest.raises(
-        gm.ParseError, match=r'straight source-chart edges.*Explicitly convert'
-    ):
-        gm.from_geoparquet(path)
+    restored = gm.from_geoparquet(path)
+    assert restored.geometries.space.model == 'spherical'
 
 
 def test_native_bbox_prunes_geometry_decoding(tmp_path: Path) -> None:

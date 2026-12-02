@@ -1,4 +1,5 @@
 use crate::dispatch::kernels;
+use crate::geometry::circular_arc::Linearization;
 use crate::py::methods::unary_transform_methods::{
     Bound, DefaultedF64Input, GeometryArrayStorage, OriginSpec, PyAny, PyGeometry, PyGeometryArray,
     PyResult, Python, angle_radians, finite_f64_required, parse_affine_matrix, pymethods,
@@ -360,6 +361,80 @@ impl PyGeometryArray {
                 tan_y,
             },
             move |data, ctx| { kernels::unary_skew(data, ctx, xs, ys, spec) }
+        )
+    }
+}
+
+/// The arc discretization selected by `linearize`'s keyword arguments.
+fn linearization(
+    quadrant_segments: Option<i64>,
+    max_deviation: Option<f64>,
+) -> PyResult<Linearization> {
+    match (quadrant_segments, max_deviation) {
+        (Some(_), Some(_)) => Err(crate::GeometryError::new_err(
+            "pass quadrant_segments or max_deviation, not both",
+        )),
+        (Some(segments), None) => u32::try_from(segments)
+            .ok()
+            .filter(|segments| *segments >= 1)
+            .map(Linearization::QuadrantSegments)
+            .ok_or_else(|| {
+                crate::GeometryError::new_err(format!(
+                    "quadrant_segments must be a positive integer, got {segments}"
+                ))
+            }),
+        (None, Some(deviation)) if deviation.is_finite() && deviation > 0.0 => {
+            Ok(Linearization::MaxDeviation(deviation))
+        },
+        (None, Some(deviation)) => Err(crate::GeometryError::new_err(format!(
+            "max_deviation must be a positive finite distance, got {deviation}"
+        ))),
+        (None, None) => Ok(Linearization::DEFAULT),
+    }
+}
+
+#[pymethods]
+impl PyGeometry {
+    #[doc = doc_linearize!(scalar)]
+    #[pyo3(signature = (*, quadrant_segments = None, max_deviation = None))]
+    pub fn linearize(
+        &self,
+        py: Python<'_>,
+        quadrant_segments: Option<i64>,
+        max_deviation: Option<f64>,
+    ) -> PyResult<crate::Typed> {
+        let policy = linearization(quadrant_segments, max_deviation)?;
+        unary_spine_shapes!(
+            scalar,
+            py,
+            self,
+            crate::dispatch::Operation::Linearize,
+            None,
+            default,
+            move |data, _ctx| kernels::unary_linearize(data, policy)
+        )
+    }
+}
+
+#[pymethods]
+impl PyGeometryArray {
+    #[doc = doc_linearize!(array)]
+    #[pyo3(signature = (*, quadrant_segments = None, max_deviation = None))]
+    pub fn linearize(
+        &self,
+        py: Python<'_>,
+        quadrant_segments: Option<i64>,
+        max_deviation: Option<f64>,
+    ) -> PyResult<Self> {
+        let policy = linearization(quadrant_segments, max_deviation)?;
+        unary_spine_shapes!(
+            array,
+            py,
+            self,
+            crate::dispatch::Operation::Linearize,
+            None,
+            default,
+            move |data, _ctx| kernels::unary_linearize(data, policy)
         )
     }
 }

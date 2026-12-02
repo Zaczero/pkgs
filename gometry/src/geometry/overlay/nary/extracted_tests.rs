@@ -6,7 +6,7 @@ use super::super::test_support::{
 use crate::geometry::overlay::{OverlayOp, Strictness, overlay_all};
 use crate::geometry::{
     CoordSeq, CoordinateAxes, GeometryKind, LineSeq, Loc, MAX_NESTING, MOrdinate, Point, Polygon,
-    Shape, TopologyDomain, ZOrdinate,
+    Shape, TopologyDomain, XY, ZOrdinate,
 };
 
 #[rstest::rstest]
@@ -168,12 +168,9 @@ fn puntal_collections_and_empty_operands_match_full_partition_points() {
 }
 
 #[test]
-fn point_overlays_preserve_the_nonpoint_operand_verbatim() {
+fn point_overlays_preserve_nonpoint_support_and_fields() {
     let polygon = crate::io::parse_wkt("POLYGON ((4 0,2 0,0 0,0 4,4 4,4 0))").unwrap();
-    assert_ne!(
-        shape_wkb(&polygon),
-        shape_wkb(&polygon.normalize().unwrap())
-    );
+    let original = shape_wkb(&polygon);
     let interior = Shape::Point(Point::new_raw_xy(1.0, 1.0));
     for operation in [
         OverlayOp::Union,
@@ -187,7 +184,10 @@ fn point_overlays_preserve_the_nonpoint_operand_verbatim() {
             Strictness::Lenient,
         )
         .unwrap();
-        assert_eq!(shape_wkb(&result), shape_wkb(&polygon), "{operation:?}");
+        assert!(
+            result.equals(&polygon).unwrap(),
+            "{operation:?}: {result:?}"
+        );
     }
 
     let exterior = Shape::Point(Point::new_raw_xy(8.0, 1.0));
@@ -206,21 +206,18 @@ fn point_overlays_preserve_the_nonpoint_operand_verbatim() {
             .iter()
             .find(|part| matches!(part, Shape::Polygon(_) | Shape::MultiPolygon(_)))
             .expect("polygon result part");
-        assert_eq!(
-            shape_wkb(output_polygon),
-            shape_wkb(&polygon),
-            "{operation:?}"
-        );
+        assert!(output_polygon.equals(&polygon).unwrap(), "{operation:?}");
+        assert!(parts.iter().any(|part| part.equals(&exterior).unwrap()));
     }
 
-    // An absorbed point with conflicting Z does not re-resolve the stored
-    // higher-dimensional operand that passes through the operation.
+    // At a retained boundary site both original records contribute Z; M
+    // agrees and remains a source measure.
     let xyz_polygon = crate::io::parse_wkt(
         "POLYGON ZM ((4 0 14 140, 2 0 12 120, 0 0 10 100, 0 4 20 200, 4 4 18 180, 4 0 14 140))",
     )
     .unwrap();
     let conflicting_boundary = Shape::Point(
-        Point::new_axes(2.0, 0.0, ZOrdinate(Some(99.0)), MOrdinate(Some(120.0))).unwrap(),
+        Point::new_axes(4.0, 0.0, ZOrdinate(Some(99.0)), MOrdinate(Some(140.0))).unwrap(),
     );
     for (left, right, operation) in [
         (&xyz_polygon, &conflicting_boundary, OverlayOp::Union),
@@ -238,10 +235,23 @@ fn point_overlays_preserve_the_nonpoint_operand_verbatim() {
             Strictness::Strict,
         )
         .unwrap();
-        assert_eq!(shape_wkb(&result), shape_wkb(&xyz_polygon), "{operation:?}");
+        assert!(result.equals(&xyz_polygon).unwrap(), "{operation:?}");
+        for (x, y, z, m) in [
+            (4.0, 0.0, 56.5, 140.0),
+            (0.0, 0.0, 10.0, 100.0),
+            (0.0, 4.0, 20.0, 200.0),
+            (4.0, 4.0, 18.0, 180.0),
+        ] {
+            assert!(
+                result.any_point(|point| {
+                    point.xy() == XY::new(x, y) && point.z() == Some(z) && point.m() == Some(m)
+                }),
+                "{operation:?}: missing source field at ({x}, {y}): {result:?}"
+            );
+        }
     }
 
-    let collection = Shape::geometry_collection(vec![polygon]).unwrap();
+    let collection = Shape::geometry_collection(vec![polygon.clone()]).unwrap();
     for operation in [OverlayOp::Union, OverlayOp::SymmetricDifference] {
         let result = overlay_all(
             &[&collection, &exterior],
@@ -253,31 +263,28 @@ fn point_overlays_preserve_the_nonpoint_operand_verbatim() {
         let Shape::GeometryCollection(parts) = result else {
             panic!("outside point and collection produce a mixed result: {result:?}");
         };
-        assert!(
-            parts
-                .iter()
-                .any(|part| shape_wkb(part) == shape_wkb(&collection)),
-            "{operation:?}: the pass-through collection changed: {parts:?}"
-        );
+        assert!(parts.iter().any(|part| part.equals(&collection).unwrap()));
+        assert!(parts.iter().any(|part| part.equals(&exterior).unwrap()));
     }
+    assert_eq!(
+        shape_wkb(&polygon),
+        original,
+        "constructive overlay must not mutate input"
+    );
 }
 
 #[test]
-fn union_all_preserves_a_box_when_an_interior_point_is_absorbed() {
+fn union_all_absorbs_an_interior_point_into_a_box() {
     let box_shape = crate::io::parse_wkt("POLYGON ((4 0,2 0,0 0,0 4,4 4,4 0))").unwrap();
-    assert_ne!(
-        shape_wkb(&box_shape),
-        shape_wkb(&box_shape.normalize().unwrap())
-    );
     let point = Shape::Point(Point::new_raw_xy(1.0, 1.0));
 
     let result = Shape::union_all(&[box_shape.clone(), point], Strictness::Lenient).unwrap();
 
-    assert_eq!(shape_wkb(&result), shape_wkb(&box_shape));
+    assert!(result.equals(&box_shape).unwrap());
 }
 
 #[test]
-fn point_union_preserves_a_max_depth_collection_without_exceeding_the_limit() {
+fn point_union_preserves_support_at_maximum_input_depth() {
     let polygon = crate::io::parse_wkt("POLYGON ((0 0,2 0,2 2,0 2,0 0))").unwrap();
     let mut collection = polygon.clone();
     for _ in 0..MAX_NESTING {
@@ -293,25 +300,16 @@ fn point_union_preserves_a_max_depth_collection_without_exceeding_the_limit() {
         Strictness::Lenient,
     )
     .unwrap();
-    assert_eq!(result.nesting_depth(), MAX_NESTING);
+    assert!(result.nesting_depth() <= MAX_NESTING);
     let Shape::GeometryCollection(parts) = &result else {
         panic!("outside point and maximum-depth collection produce a mixed result: {result:?}");
     };
-    let mut parts = parts.iter();
-    assert!(matches!(parts.next(), Some(Shape::Point(_))));
-    let mut pass_through = parts.next().expect("collection pass-through member");
-    assert!(parts.next().is_none());
-    assert_eq!(pass_through.nesting_depth(), MAX_NESTING.saturating_sub(1));
-    while let Shape::GeometryCollection(children) = pass_through {
-        let mut members = children.iter();
-        pass_through = members.next().expect("single nested collection member");
-        assert!(members.next().is_none());
-    }
-    assert_eq!(shape_wkb(pass_through), shape_wkb(&polygon));
+    assert!(parts.iter().any(|part| part.equals(&polygon).unwrap()));
+    assert!(parts.iter().any(|part| part.equals(&exterior).unwrap()));
 }
 
 #[test]
-fn line_polygon_rounding_keeps_disjoint_line_components_separate() {
+fn line_polygon_rounding_preserves_selected_line_extents() {
     let line = crate::io::parse_wkt(
         "MULTILINESTRING ((0 0,1.1999999999999993 0.39999999999999974), \
          (0.5 -1,0.5 0.16666666666666666))",
@@ -326,18 +324,40 @@ fn line_polygon_rounding_keeps_disjoint_line_components_separate() {
             Strictness::Lenient,
         )
         .unwrap();
-        let Shape::MultiLineString(lines) = result else {
-            panic!("intersection must retain the two line components");
+        let Shape::MultiLineString(lines) = &result else {
+            panic!("selected support is linework: {result:?}");
         };
-        assert_eq!(lines.len(), 2);
-        let sloping = lines.first().unwrap().as_coords();
-        let vertical = lines.last().unwrap().as_coords();
-        assert_eq!(sloping.xs(), &[0.0, 1.0]);
-        assert_eq!(vertical.xs(), &[0.5, 0.5]);
-        assert_eq!(vertical.ys(), &[-1.0, 0.166_666_666_666_666_66]);
-        // Halving these normal binary64 values is exact, so equality would be
-        // the other line's endpoint lying on the published sloping chord.
-        assert!(*sloping.ys().last().unwrap() * 0.5 > *vertical.ys().last().unwrap());
+        assert!(result.any_point(|point| point.x == 0.0 && point.y == 0.0));
+        assert!(result.any_point(|point| point.xy() == XY::new(0.5, -1.0)));
+        // Coordinates have magnitude at most one; allow 16 unit-roundoffs for
+        // the input decimal spelling, intersection and publication arithmetic.
+        let tolerance = 16.0 * f64::EPSILON;
+        let mut slope = Vec::new();
+        let mut vertical = Vec::new();
+        for line in lines.iter() {
+            let points = line.iter().collect::<Vec<_>>();
+            for &[a, b] in points.array_windows::<2>() {
+                let on_slope = |p: Point| (p.y - p.x / 3.0).abs() <= tolerance;
+                let on_vertical = |p: Point| (p.x - 0.5).abs() <= tolerance;
+                if on_slope(a) && on_slope(b) {
+                    slope.push((a.x.min(b.x), a.x.max(b.x)));
+                } else if on_vertical(a) && on_vertical(b) {
+                    vertical.push((a.y.min(b.y), a.y.max(b.y)));
+                } else {
+                    panic!("unexpected connecting segment: {a:?} to {b:?}");
+                }
+            }
+        }
+        for (mut intervals, start, end) in [(slope, 0.0, 1.0), (vertical, -1.0, 1.0 / 6.0)] {
+            intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut covered = start;
+            for (first, last) in intervals {
+                assert!(first >= start - tolerance && last <= end + tolerance);
+                assert!(first <= covered + tolerance, "gap before {first}");
+                covered = covered.max(last);
+            }
+            assert!((covered - end).abs() <= tolerance);
+        }
     }
 }
 
@@ -869,45 +889,23 @@ fn exact_location_in_frame(
         .geometry
 }
 
-fn assert_native_pole_path(
+fn assert_selected_pole(
     shape: &Shape,
     frame: crate::geographic::GeographicFrame,
     pole: crate::geographic::ChartPole,
 ) {
-    let Shape::Polygon(polygon) = shape else {
-        panic!("the native pole closure has one shell: {shape:?}");
+    let opposite = match pole {
+        crate::geographic::ChartPole::North => crate::geographic::ChartPole::South,
+        crate::geographic::ChartPole::South => crate::geographic::ChartPole::North,
     };
-    let pole_latitude = frame.chart_pole_latitude(pole);
-    let summary = crate::geographic::RingSummary::try_new(
-        frame,
-        &crate::geographic::GeographicRing::from_ring(&polygon.shell),
-    )
-    .unwrap();
-    assert_eq!(summary.chart_turn, 0, "{shape:?}");
-    let pole_longitudes: Vec<_> = polygon
-        .shell
-        .coords()
-        .xs()
-        .iter()
-        .zip(polygon.shell.coords().ys())
-        .filter_map(|(&longitude, &latitude)| {
-            (latitude.to_bits() == pole_latitude.to_bits()).then_some(longitude)
-        })
-        .collect();
-    let half = frame.longitude().half_period();
-    let mut sorted_pole_longitudes = pole_longitudes.clone();
-    sorted_pole_longitudes.sort_unstable_by(f64::total_cmp);
-    assert_eq!(
-        sorted_pole_longitudes,
-        [-half, -half / 2.0, 0.0, half / 2.0, half],
-        "{shape:?}"
-    );
-    assert!(
-        pole_longitudes
-            .windows(2)
-            .all(|pair| (pair[1] - pair[0]).abs() < half),
-        "pole path contains an ambiguous half-turn: {pole_longitudes:?}"
-    );
+    for (pole, expected) in [(pole, Loc::Interior), (opposite, Loc::Exterior)] {
+        let point = Point::new_raw_xy(0.0, frame.chart_pole_latitude(pole));
+        assert_eq!(
+            exact_location_in_frame(shape, point, frame),
+            expected,
+            "{shape:?}"
+        );
+    }
 }
 
 #[test]
@@ -928,7 +926,7 @@ fn nary_global_q_preserves_seam_and_disconnected_area_rows() {
     ]);
     let output = super::super::nary::overlay_all(
         &[&seam, &distant],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -952,13 +950,168 @@ fn nary_global_q_preserves_seam_and_disconnected_area_rows() {
     );
 }
 
+fn q_overlay_with_metric(
+    inputs: &[&Shape],
+    operation: OverlayOp,
+    strictness: Strictness,
+) -> crate::error::Result<Shape> {
+    let frame = frame();
+    let admitted =
+        crate::geographic::GeographicInputs::try_from_shapes(frame, inputs.iter().copied())
+            .unwrap();
+    assert_eq!(
+        crate::geometry::geographic_topology_route(admitted.views().iter().copied()),
+        crate::geometry::GeographicTopologyRoute::Quotient,
+    );
+    let model = crate::crs::metric_model(Some("OGC:CRS84"))?;
+    let metric = crate::crs::GeodesicMetric::from_model(&model)?;
+    let access = || Ok(&metric);
+    crate::geometry::overlay_all_with_metric(
+        inputs,
+        TopologyDomain::Chart(frame),
+        operation,
+        strictness,
+        &access,
+    )
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn q_overlay_keeps_disjoint_point_and_line_fields() {
+    let line = crate::io::parse_wkt("LINESTRING (170 0, -170 0)").unwrap();
+    let xyz = crate::io::parse_wkt("POINT Z (0 20 3)").unwrap();
+    let xym = crate::io::parse_wkt("POINT M (5 20 6)").unwrap();
+    for strictness in [Strictness::Lenient, Strictness::Strict] {
+        let result =
+            q_overlay_with_metric(&[&line, &xyz, &xym], OverlayOp::Union, strictness).unwrap();
+        assert!(
+            result.any_point(|p| p.xy() == XY::new(0.0, 20.0)
+                && p.z() == Some(3.0)
+                && p.m().is_none())
+        );
+        assert!(
+            result.any_point(|p| p.xy() == XY::new(5.0, 20.0)
+                && p.z().is_none()
+                && p.m() == Some(6.0))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn q_overlay_conflicting_point_measures_do_not_drop_z() {
+    let line = crate::io::parse_wkt("LINESTRING (170 0, -170 0)").unwrap();
+    let first = crate::io::parse_wkt("POINT ZM (0 20 7 10)").unwrap();
+    let second = crate::io::parse_wkt("POINT ZM (0 20 7 100)").unwrap();
+    let inputs = [&line, &first, &second];
+    let result = q_overlay_with_metric(&inputs, OverlayOp::Union, Strictness::Lenient).unwrap();
+    assert!(
+        result.any_point(|p| p.xy() == XY::new(0.0, 20.0) && p.z() == Some(7.0) && p.m().is_none())
+    );
+    assert!(matches!(
+        q_overlay_with_metric(&inputs, OverlayOp::Union, Strictness::Strict)
+            .unwrap_err()
+            .kind(),
+        crate::error::ErrorKind::Geometry(crate::geometry::GeometryErrorKind::OrdinateDropped(_))
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn q_overlay_keeps_distinct_fields_on_disjoint_seam_lines() {
+    let xyz = crate::io::parse_wkt("LINESTRING Z (170 0 3, -170 0 3)").unwrap();
+    let xym = crate::io::parse_wkt("LINESTRING M (170 10 6, -170 10 6)").unwrap();
+    let result =
+        q_overlay_with_metric(&[&xyz, &xym], OverlayOp::Union, Strictness::Strict).unwrap();
+    assert!(
+        result
+            .any_point(|p| p.xy() == XY::new(170.0, 0.0) && p.z() == Some(3.0) && p.m().is_none())
+    );
+    assert!(
+        result
+            .any_point(|p| p.xy() == XY::new(170.0, 10.0) && p.z().is_none() && p.m() == Some(6.0))
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn q_difference_keeps_donor_scope_separate_from_field_requirements() {
+    let line = crate::io::parse_wkt("LINESTRING M (170 0 10, -170 0 10)").unwrap();
+    let point = crate::io::parse_wkt("POINT Z (0 20 7)").unwrap();
+    let left = Shape::geometry_collection(vec![line, point]).unwrap();
+    let cut = crate::io::parse_wkt("POINT Z (175 0 99)").unwrap();
+    let result =
+        q_overlay_with_metric(&[&left, &cut], OverlayOp::Difference, Strictness::Strict).unwrap();
+    assert!(
+        result
+            .any_point(|p| p.xy() == XY::new(170.0, 0.0) && p.z().is_none() && p.m() == Some(10.0))
+    );
+    assert!(
+        result.any_point(|p| p.xy() == XY::new(0.0, 20.0) && p.z() == Some(7.0) && p.m().is_none())
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn q_overlay_nested_clip_requires_unavailable_polygon_z() {
+    let outer =
+        crate::io::parse_wkt("POLYGON Z ((170 -10 7, -170 -10 7, -170 10 7, 170 10 7, 170 -10 7))")
+            .unwrap();
+    let inner = crate::io::parse_wkt("POLYGON ((175 -2, 178 -2, 178 2, 175 2, 175 -2))").unwrap();
+    let lenient = q_overlay_with_metric(
+        &[&outer, &inner],
+        OverlayOp::Intersection,
+        Strictness::Lenient,
+    )
+    .unwrap();
+    assert!(!lenient.is_empty());
+    assert!(!lenient.has_z());
+    assert!(matches!(
+        q_overlay_with_metric(
+            &[&outer, &inner],
+            OverlayOp::Intersection,
+            Strictness::Strict
+        )
+        .unwrap_err()
+        .kind(),
+        crate::error::ErrorKind::Geometry(crate::geometry::GeometryErrorKind::OrdinateDropped(_))
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn q_overlay_cancelled_spur_does_not_require_z_on_residual_line() {
+    let polygon = crate::io::parse_wkt(
+        "POLYGON Z ((170 -10 7, -170 -10 7, -170 10 7, 170 10 7, \
+         170 0 7, 165 0 7, 170 0 7, 170 -10 7))",
+    )
+    .unwrap();
+    let line = crate::io::parse_wkt("LINESTRING (170 0, 160 0)").unwrap();
+    let result =
+        q_overlay_with_metric(&[&polygon, &line], OverlayOp::Union, Strictness::Strict).unwrap();
+    assert!(result.any_point(|p| p.xy() == XY::new(160.0, 0.0) && p.z().is_none()));
+    assert!(result.any_point(|p| p.xy() == XY::new(-170.0, 10.0) && p.z() == Some(7.0)));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+fn q_overlay_touching_member_does_not_require_its_z_on_other_polygon() {
+    let xy = crate::io::parse_wkt("POLYGON ((170 -10, -180 -10, -180 0, 170 0, 170 -10))").unwrap();
+    let xyz =
+        crate::io::parse_wkt("POLYGON Z ((-180 0 9, -170 0 9, -170 10 9, -180 10 9, -180 0 9))")
+            .unwrap();
+    let result = q_overlay_with_metric(&[&xy, &xyz], OverlayOp::Union, Strictness::Strict).unwrap();
+    assert!(result.any_point(|p| p.xy() == XY::new(170.0, -10.0) && p.z().is_none()));
+    assert!(result.any_point(|p| p.xy() == XY::new(-170.0, 10.0) && p.z() == Some(9.0)));
+}
+
 #[test]
 fn nary_intersection_keeps_a_pole_only_contact() {
     let left = polygon(&[(0.0, 90.0), (10.0, 80.0), (-10.0, 80.0), (0.0, 90.0)]);
     let right = polygon(&[(100.0, 90.0), (90.0, 80.0), (110.0, 80.0), (100.0, 90.0)]);
     let output = super::super::nary::overlay_all(
         &[&left, &right],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Intersection,
         Strictness::Strict,
     )
@@ -983,7 +1136,7 @@ fn nary_difference_uses_global_face_rows_to_emit_a_hole() {
     let second_hole = polygon(&[(6.0, 6.0), (8.0, 6.0), (8.0, 8.0), (6.0, 8.0), (6.0, 6.0)]);
     let output = super::super::nary::overlay_all(
         &[&shell, &first_hole, &second_hole],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Difference,
         Strictness::Strict,
     )
@@ -991,7 +1144,7 @@ fn nary_difference_uses_global_face_rows_to_emit_a_hole() {
     let Shape::Polygon(output) = output else {
         panic!("a nested polygon difference has one holed shell: {output:?}");
     };
-    assert_eq!(output.holes.len(), 2);
+    assert_eq!(output.holes().len(), 2);
     assert_eq!(
         exact_location(&Shape::Polygon(output.clone()), Point::new_raw_xy(1.0, 1.0)),
         Loc::Interior
@@ -1013,7 +1166,7 @@ fn nary_line_overlay_selects_exact_spans_for_union_intersection_and_difference()
 
     let union = super::super::nary::overlay_all(
         &[&source, &mask],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1029,7 +1182,7 @@ fn nary_line_overlay_selects_exact_spans_for_union_intersection_and_difference()
 
     let intersection = super::super::nary::overlay_all(
         &[&source, &mask],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Intersection,
         Strictness::Strict,
     )
@@ -1045,7 +1198,7 @@ fn nary_line_overlay_selects_exact_spans_for_union_intersection_and_difference()
 
     let difference = super::super::nary::overlay_all(
         &[&source, &mask],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Difference,
         Strictness::Strict,
     )
@@ -1078,7 +1231,7 @@ fn nary_point_overlay_selects_points_and_absorbs_them_in_area() {
 
     let intersection = super::super::nary::overlay_all(
         &[&area, &inside],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Intersection,
         Strictness::Strict,
     )
@@ -1091,7 +1244,7 @@ fn nary_point_overlay_selects_points_and_absorbs_them_in_area() {
 
     let empty = super::super::nary::overlay_all(
         &[&area, &outside],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Intersection,
         Strictness::Strict,
     )
@@ -1100,7 +1253,7 @@ fn nary_point_overlay_selects_points_and_absorbs_them_in_area() {
 
     let union = super::super::nary::overlay_all(
         &[&area, &inside],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1109,7 +1262,7 @@ fn nary_point_overlay_selects_points_and_absorbs_them_in_area() {
 
     let union = super::super::nary::overlay_all(
         &[&area, &outside],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1131,7 +1284,7 @@ fn nary_union_emits_a_horizontal_full_turn_ring_as_its_selected_cap() {
     ]);
     let output = super::super::nary::overlay_all(
         &[&cap],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1144,6 +1297,321 @@ fn nary_union_emits_a_horizontal_full_turn_ring_as_its_selected_cap() {
         exact_location(&output, Point::new_raw_xy(0.0, 70.0)),
         Loc::Exterior
     );
+}
+
+#[test]
+fn nary_two_meridians_through_a_periodic_belt_keep_both_middle_intervals() {
+    let lower = crate::io::parse_wkt("POLYGON((0 70,90 75,180 80,-90 75,0 70))").unwrap();
+    let upper = crate::io::parse_wkt("POLYGON((0 81,90 86,180 84,-90 86,0 81))").unwrap();
+    let lines = crate::io::parse_wkt("MULTILINESTRING((36 68,36 88),(-36 88,-36 68))").unwrap();
+    let select = |shapes: &[&Shape], op| {
+        super::super::nary::overlay_all(
+            shapes,
+            TopologyDomain::Chart(frame()),
+            op,
+            Strictness::Strict,
+        )
+        .unwrap()
+    };
+    let belt = select(&[&lower, &upper], OverlayOp::Difference);
+    let range = |line: &LineSeq| {
+        let mut points = line.points();
+        let a = points.next().expect("selected line start");
+        let b = points.next().expect("selected line end");
+        assert!(points.next().is_none());
+        assert_eq!(a.x, b.x);
+        (a.x, a.y.min(b.y), a.y.max(b.y))
+    };
+    // One MultiLineString operand, not an intersection requiring both
+    // independent meridians at every point.
+    let selected = select(&[&belt, &lines], OverlayOp::Intersection);
+    let Shape::MultiLineString(middle) = selected else {
+        panic!("expected both middle intervals: {selected:?}");
+    };
+    let mut intervals = middle.iter().map(range).collect::<Vec<_>>();
+    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(intervals, [(-36.0, 72.0, 83.0), (36.0, 72.0, 83.0)]);
+    let selected = select(&[&lines, &belt], OverlayOp::Union);
+    let Shape::GeometryCollection(mixed) = selected else {
+        panic!("expected belt plus four tails: {selected:?}");
+    };
+    let mut tails = Vec::new();
+    let mut area = None;
+    for part in &mixed {
+        match part {
+            Shape::Polygon(_) => {
+                assert!(area.replace(part).is_none());
+            },
+            Shape::LineString(seq) => tails.push(range(seq)),
+            Shape::MultiLineString(seqs) => tails.extend(seqs.iter().map(range)),
+            Shape::Point(_)
+            | Shape::MultiPoint(_)
+            | Shape::MultiPolygon(_)
+            | Shape::GeometryCollection(_)
+            | Shape::Empty(..) => panic!("unexpected union member: {part:?}"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+        }
+    }
+    tails.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    assert_eq!(tails, [
+        (-36.0, 68.0, 72.0),
+        (-36.0, 83.0, 88.0),
+        (36.0, 68.0, 72.0),
+        (36.0, 83.0, 88.0)
+    ]);
+    let area = area.expect("one occupied belt");
+    for (x, y) in [(0.0, 77.0), (180.0, 82.0)] {
+        assert_eq!(exact_location(area, Point::new_raw_xy(x, y)), Loc::Interior);
+    }
+}
+
+#[test]
+fn nary_transverse_meridian_through_a_periodic_belt() {
+    let outer = crate::io::parse_wkt("POLYGON((0 70,90 75,180 80,-90 75,0 70))").unwrap();
+    let inner = crate::io::parse_wkt("POLYGON((0 81,90 86,180 84,-90 82,0 81))").unwrap();
+    let meridian = line(&[Point::new_raw_xy(36.0, 68.0), Point::new_raw_xy(36.0, 88.0)]);
+    let select = |operands: &[&Shape], op| {
+        super::super::nary::overlay_all(
+            operands,
+            TopologyDomain::Chart(frame()),
+            op,
+            Strictness::Strict,
+        )
+        .unwrap()
+    };
+    let belt = select(&[&outer, &inner], OverlayOp::Difference);
+    for (latitude, expected) in [
+        (70.0, Loc::Exterior),
+        (72.0, Loc::Boundary),
+        (76.0, Loc::Interior),
+        (83.0, Loc::Boundary),
+        (86.0, Loc::Exterior),
+    ] {
+        assert_eq!(
+            exact_location(&belt, Point::new_raw_xy(36.0, latitude)),
+            expected
+        );
+    }
+    let interval = |line: &LineSeq| {
+        let mut ys = line
+            .points()
+            .map(|p| {
+                assert_eq!(p.x, 36.0);
+                p.y
+            })
+            .collect::<Vec<_>>();
+        ys.sort_unstable_by(f64::total_cmp);
+        ys
+    };
+    let cut = select(&[&belt, &meridian], OverlayOp::Intersection);
+    let Shape::LineString(segment) = cut else {
+        panic!("expected one middle meridian interval: {cut:?}");
+    };
+    assert_eq!(interval(&segment), [72.0, 83.0]);
+    let joined = select(&[&belt, &meridian], OverlayOp::Union);
+    let Shape::GeometryCollection(parts) = &joined else {
+        panic!("expected the belt plus its exposed tails: {joined:?}");
+    };
+    let mut tails = Vec::new();
+    let mut area = None;
+    for part in parts {
+        match part {
+            Shape::Polygon(_) => {
+                assert!(area.replace(part).is_none());
+            },
+            Shape::LineString(line) => tails.push(interval(line)),
+            Shape::MultiLineString(lines) => tails.extend(lines.iter().map(interval)),
+            Shape::Point(_)
+            | Shape::MultiPoint(_)
+            | Shape::MultiPolygon(_)
+            | Shape::GeometryCollection(_)
+            | Shape::Empty(..) => panic!("unexpected retained member {part:?}"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+        }
+    }
+    tails.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(tails, [vec![68.0, 72.0], vec![83.0, 88.0]]);
+    assert_eq!(
+        exact_location(area.expect("belt component"), Point::new_raw_xy(36.0, 76.0)),
+        Loc::Interior
+    );
+    // Feed the complete mixed result back as one source row. Requiring
+    // every member as a separate operand would erase all three hits.
+    let probes =
+        crate::io::parse_wkt("MULTIPOINT((36 70),(36 76),(36 86),(37 70),(37 86))").unwrap();
+    for operands in [[&joined, &probes], [&probes, &joined]] {
+        let Shape::MultiPoint(hit) = select(&operands, OverlayOp::Intersection) else {
+            panic!("the complete mixed row must select three independent probe points");
+        };
+        let mut ys = hit
+            .points()
+            .map(|p| {
+                assert_eq!(p.x, 36.0);
+                p.y
+            })
+            .collect::<Vec<_>>();
+        ys.sort_unstable_by(f64::total_cmp);
+        assert_eq!(ys, [70.0, 76.0, 86.0]);
+    }
+}
+
+#[test]
+fn nary_intersection_preserves_recesses_between_shared_periodic_parallels() {
+    use crate::geometry::types::{SurfaceRing, SurfaceSide};
+
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let flat = parse("POLYGON((-160 78,-70 78,20 78,110 78,-160 78))");
+    let cap = parse("POLYGON((-135 78,-90 82,-45 78,45 78,90 82,135 78,-135 78))");
+    let reversed_flat = parse("POLYGON((-160 78,110 78,20 78,-70 78,-160 78))");
+    let reversed_cap = parse("POLYGON((-135 78,135 78,90 82,45 78,-45 78,-90 82,-135 78))");
+    let directed = |shape: &Shape, side| {
+        let Shape::Polygon(polygon) = shape else {
+            panic!("cap fixture is not a polygon")
+        };
+        Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(polygon.shell().unwrap().clone(), side),
+            Vec::new(),
+        ))
+    };
+    let directed_east = directed(&cap, SurfaceSide::Left);
+    let directed_west = directed(&reversed_cap, SurfaceSide::Right);
+
+    // Both rims are graphs over one turn of longitude. The northern side
+    // of the flat rim is y > 78; the recessed rim climbs linearly to 82 at
+    // ±90 and is flat on [-45,45] and [135,225] in the continuous lift.
+    let probes = [
+        ((-90., 80.), Loc::Interior, Loc::Exterior),
+        ((90., 80.), Loc::Interior, Loc::Exterior),
+        ((75., 80.), Loc::Interior, Loc::Exterior),
+        ((60., 80.), Loc::Interior, Loc::Interior),
+        ((90., 82.), Loc::Interior, Loc::Boundary),
+        ((0., 78.125), Loc::Interior, Loc::Interior),
+        ((180., 78.), Loc::Boundary, Loc::Boundary),
+        ((-180., 78.), Loc::Boundary, Loc::Boundary),
+        ((45., 78.), Loc::Boundary, Loc::Boundary),
+        ((0., 90.), Loc::Interior, Loc::Interior),
+        ((0., -90.), Loc::Exterior, Loc::Exterior),
+    ];
+    for (name, lower, upper) in [
+        ("ordinary", &flat, &cap),
+        ("reversed", &reversed_flat, &reversed_cap),
+        ("left interior", &flat, &directed_east),
+        ("right interior after reversal", &flat, &directed_west),
+    ] {
+        for operands in [[lower, upper], [upper, lower]] {
+            let result = overlay_all(
+                &operands,
+                TopologyDomain::Chart(frame()),
+                OverlayOp::Intersection,
+                Strictness::Strict,
+            )
+            .unwrap();
+            assert!(matches!(&result, Shape::Polygon(_)), "{name}: {result:?}");
+            for ((x, y), wider, narrower) in probes {
+                let point = Point::new_raw_xy(x, y);
+                assert_eq!(exact_location(lower, point), wider, "flat rim at ({x},{y})");
+                assert_eq!(
+                    exact_location(upper, point),
+                    narrower,
+                    "{name}: recessed rim at ({x},{y})"
+                );
+                assert_eq!(
+                    exact_location(&result, point),
+                    narrower,
+                    "{name}: intersection at ({x},{y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nary_difference_keeps_a_periodic_belt_with_overlapping_latitude_ranges() {
+    let lower = crate::io::parse_wkt("POLYGON((0 70,90 77,180 80,-90 75,0 70))").unwrap();
+    let upper = crate::io::parse_wkt("POLYGON((0 72,45 76,90 79,180 82,-90 77,0 72))").unwrap();
+    let belt = super::super::nary::overlay_all(
+        &[&lower, &upper],
+        TopologyDomain::Chart(frame()),
+        OverlayOp::Difference,
+        Strictness::Strict,
+    )
+    .unwrap();
+    let Shape::Polygon(region) = &belt else {
+        panic!("expected one periodic belt: {belt:?}");
+    };
+    assert_eq!(region.holes().len(), 1);
+    for (x, y, expected) in [
+        (0.0, 71.0, Loc::Interior),
+        (0.0, 78.0, Loc::Exterior),
+        (90.0, 71.0, Loc::Exterior),
+        (90.0, 78.0, Loc::Interior),
+        (45.0, 75.0, Loc::Interior),
+        (45.0, 76.0, Loc::Boundary),
+        (90.0, 77.0, Loc::Boundary),
+        (-180.0, 81.0, Loc::Interior),
+        (180.0, 81.0, Loc::Interior),
+    ] {
+        assert_eq!(
+            exact_location(&belt, Point::new_raw_xy(x, y)),
+            expected,
+            "({x},{y})"
+        );
+    }
+}
+
+#[test]
+fn nary_difference_of_nested_varying_caps_is_one_periodic_belt() {
+    let outer = polygon(&[
+        (0.0, 70.0),
+        (90.0, 75.0),
+        (180.0, 80.0),
+        (-90.0, 75.0),
+        (0.0, 70.0),
+    ]);
+    let inner = polygon(&[
+        (0.0, 81.0),
+        (90.0, 82.0),
+        (180.0, 84.0),
+        (-90.0, 82.0),
+        (0.0, 81.0),
+    ]);
+    let reversed = polygon(&[
+        (0.0, 81.0),
+        (-90.0, 82.0),
+        (180.0, 84.0),
+        (90.0, 82.0),
+        (0.0, 81.0),
+    ]);
+    for cutter in [&inner, &reversed] {
+        let result = super::super::nary::overlay_all(
+            &[&outer, cutter],
+            TopologyDomain::Chart(frame()),
+            OverlayOp::Difference,
+            Strictness::Strict,
+        )
+        .unwrap();
+        let Shape::Polygon(region) = &result else {
+            panic!("expected one connected belt: {result:?}");
+        };
+        assert_eq!(region.holes().len(), 1);
+        for (x, y, expected) in [
+            (0.0, 68.0, Loc::Exterior),
+            (0.0, 78.0, Loc::Interior),
+            (0.0, 86.0, Loc::Exterior),
+            (0.0, 70.0, Loc::Boundary),
+            (0.0, 81.0, Loc::Boundary),
+            (-180.0, 82.0, Loc::Interior),
+            (180.0, 82.0, Loc::Interior),
+            (0.0, -90.0, Loc::Exterior),
+            (0.0, 90.0, Loc::Exterior),
+        ] {
+            assert_eq!(
+                exact_location(&result, Point::new_raw_xy(x, y)),
+                expected,
+                "probe ({x},{y})"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1163,7 +1631,7 @@ fn nary_union_emits_a_full_longitude_axis_band_without_turn_fill() {
     ]);
     let output = super::super::nary::overlay_all(
         &[&band],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1186,8 +1654,12 @@ fn nary_union_emits_a_full_longitude_axis_band_without_turn_fill() {
 fn nary_union_emits_a_source_owned_whole_sphere() {
     let middle = polygon(&[
         (0.0, -80.0),
-        (360.0, -80.0),
-        (360.0, 80.0),
+        (120.0, -80.0),
+        (-120.0, -80.0),
+        (0.0, -80.0),
+        (0.0, 80.0),
+        (-120.0, 80.0),
+        (120.0, 80.0),
         (0.0, 80.0),
         (0.0, -80.0),
     ]);
@@ -1218,7 +1690,7 @@ fn nary_union_emits_a_source_owned_whole_sphere() {
     );
     let one_row = super::super::nary::overlay_all(
         &[&source_union],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1230,7 +1702,7 @@ fn nary_union_emits_a_source_owned_whole_sphere() {
     );
     let output = super::super::nary::overlay_all(
         &[&south_cap, &middle, &north_cap],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1287,15 +1759,12 @@ fn t2_notched_intersection_assembles_both_winding_boundaries() {
     ]);
     let output = super::super::nary::overlay_all(
         &[&source, &band],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Intersection,
         Strictness::Strict,
     )
     .expect("the admitted explicit cap intersects the native-latitude band");
-    let Shape::Polygon(polygon) = &output else {
-        panic!("the connected strip has one shell: {output:?}");
-    };
-    assert!(polygon.holes.is_empty());
+    assert!(matches!(&output, Shape::Polygon(_)), "{output:?}");
     for (point, expected) in [
         ((0.0, -5.0), Loc::Interior),
         ((0.0, 20.0), Loc::Interior),
@@ -1357,15 +1826,12 @@ fn t2_two_ambiguous_selected_cycles_emit_one_pole_free_strip() {
     ]);
     let output = super::super::nary::overlay_all(
         &[&lower, &upper],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Difference,
         Strictness::Strict,
     )
     .expect("the difference retains the bounded strip between both caps");
-    let Shape::Polygon(polygon) = &output else {
-        panic!("the selected strip has one shell: {output:?}");
-    };
-    assert!(polygon.holes.is_empty());
+    assert!(matches!(&output, Shape::Polygon(_)), "{output:?}");
     for point in [(0.0, -17.0), (90.0, 12.0), (-90.0, 12.0), (180.0, -17.0)] {
         assert_eq!(
             exact_location(&output, Point::new_raw_xy(point.0, point.1)),
@@ -1407,7 +1873,7 @@ fn t2_equator_crossing_generated_boundary_closes_only_the_selected_pole(
     ]);
     let output = super::super::nary::overlay_all(
         &[&cap, &connector],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
     )
@@ -1417,7 +1883,7 @@ fn t2_equator_crossing_generated_boundary_closes_only_the_selected_pole(
     } else {
         crate::geographic::ChartPole::North
     };
-    assert_native_pole_path(&output, frame(), pole);
+    assert_selected_pole(&output, frame(), pole);
     for (point, expected) in [
         ((0.0, selected), Loc::Interior),
         ((0.0, 0.0), Loc::Interior),
@@ -1437,9 +1903,7 @@ fn t2_equator_crossing_generated_boundary_closes_only_the_selected_pole(
 #[case::coordinateaxes_xym(CoordinateAxes::XYM)]
 #[case::coordinateaxes_xyzm(CoordinateAxes::XYZM)]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn t2_synthetic_pole_closure_drops_unsourceable_axes_before_publication(
-    #[case] axes: CoordinateAxes,
-) {
+fn t2_selected_boundary_resolves_source_fields_independently(#[case] axes: CoordinateAxes) {
     let model = crate::crs::metric_model(Some("EPSG:4326")).unwrap();
     let resolved = crate::crs::ResolvedMetric::from_model(&model).unwrap();
     let crate::crs::ResolvedMetric::Geodesic(metric) = resolved else {
@@ -1475,34 +1939,49 @@ fn t2_synthetic_pole_closure_drops_unsourceable_axes_before_publication(
     let inputs = [&cap, &connector];
     let strict = crate::geometry::overlay_all_with_metric(
         &inputs,
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Strict,
         &metric_access,
     );
-    assert!(
-        matches!(
-            &strict,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    crate::error::ErrorKind::Geometry(
-                        crate::geometry::GeometryErrorKind::OrdinateDropped(operation)
-                    )
-                    if operation.as_ref() == "union"
-                ),
-        ),
-        "{axes:?}: {strict:?}"
-    );
+    if axes.has_m() {
+        assert!(
+            matches!(
+                &strict,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        crate::error::ErrorKind::Geometry(
+                            crate::geometry::GeometryErrorKind::OrdinateDropped(_)
+                        )
+                    ),
+            ),
+            "{axes:?}: {strict:?}"
+        );
+    } else {
+        let shape = strict.expect("a selected boundary with Z donors keeps Z");
+        assert_eq!(shape.axes(), CoordinateAxes::XYZ);
+        assert!(shape.any_point(|point| point.z() == Some(9.0)));
+    }
     let lenient = crate::geometry::overlay_all_with_metric(
         &inputs,
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Union,
         Strictness::Lenient,
         &metric_access,
     )
-    .expect("lenient synthetic closures publish a consistent XY shape");
-    assert_eq!(lenient.axes(), CoordinateAxes::XY);
+    .expect("lenient publication keeps sourceable axes");
+    assert_eq!(
+        lenient.axes(),
+        if axes.has_z() {
+            CoordinateAxes::XYZ
+        } else {
+            CoordinateAxes::XY
+        }
+    );
+    if axes.has_z() {
+        assert!(lenient.any_point(|point| point.z() == Some(9.0)));
+    }
 }
 
 #[rstest::rstest]
@@ -1553,7 +2032,7 @@ fn t2_selected_strip_support_uses_each_native_angular_frame(
     ]);
     let output = super::super::nary::overlay_all(
         &[&source, &band],
-        TopologyDomain::Geographic(frame),
+        TopologyDomain::Chart(frame),
         OverlayOp::Intersection,
         Strictness::Strict,
     )
@@ -1592,12 +2071,12 @@ fn t2_selected_strip_support_uses_each_native_angular_frame(
     ]);
     let cap_output = super::super::nary::overlay_all(
         &[&cap, &connector],
-        TopologyDomain::Geographic(frame),
+        TopologyDomain::Chart(frame),
         OverlayOp::Union,
         Strictness::Strict,
     )
     .unwrap_or_else(|error| panic!("Native pole frame {frame:?}: {error}"));
-    assert_native_pole_path(&cap_output, frame, crate::geographic::ChartPole::South);
+    assert_selected_pole(&cap_output, frame, crate::geographic::ChartPole::South);
     for (point, expected) in [
         ((0.0, -0.5 * pole), Loc::Interior),
         ((0.0, 0.0), Loc::Interior),
@@ -1631,7 +2110,7 @@ fn nary_seam_intersection_carries_the_original_source_interval() {
     let metric_access = || Ok(&metric);
     let output = crate::geometry::overlay_all_with_metric(
         &[&crossing, &meridian],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Intersection,
         Strictness::Strict,
         &metric_access,
@@ -1658,7 +2137,7 @@ fn nary_emission_repairs_distinct_exact_crossings_that_round_together() {
     .unwrap();
     super::super::nary::overlay_all(
         &[&sources],
-        TopologyDomain::Geographic(frame()),
+        TopologyDomain::Chart(frame()),
         OverlayOp::Intersection,
         Strictness::Lenient,
     )

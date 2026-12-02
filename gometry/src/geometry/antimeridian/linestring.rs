@@ -1,12 +1,12 @@
 use super::lineage::{LineageCatalog, MemberId};
-use crate::geographic::{ChartPole, GeographicFrame};
+use crate::geographic::{ChartPole, GeodeticPole, GeographicFrame};
 use crate::geometry::ordinates::NodeOrdinates;
+use crate::geometry::sources::{SourceCatalog, SourcePathKind};
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 use crate::geometry::{
-    ChartMetric, Coordinates, MOrdinate, Point, SourceArcMetricAccess, ZOrdinate,
-    interpolate_subdivision_ordinate, same_point,
+    ChartMetric, CoordSeq, Coordinates, MOrdinate, Point, SourceArcMetricAccess, ZOrdinate,
+    interpolate_subdivision_ordinate, same_point, same_topological_coordinate,
 };
-use crate::work::Unmetered;
 
 pub(super) fn collect_points<C: Coordinates + ?Sized>(points: &C) -> Vec<Point> {
     points.iter_coords().collect()
@@ -68,7 +68,7 @@ fn resolve_seam_aliases<P: TransitVertex>(coords: &mut [P]) {
     for vertex in coords {
         let mut point = vertex.point();
         let source = point.x;
-        if point.y.abs() != 90.0 {
+        if GeodeticPole::at_degrees(point.y).is_none() {
             if source == 180.0 && previous == -180.0 {
                 point.x = -180.0;
             } else if source == -180.0 && previous == 180.0 {
@@ -98,18 +98,46 @@ fn dedup_consecutive<P: TransitVertex>(coords: Vec<P>) -> Vec<P> {
     result
 }
 
+fn source_catalog_for_coordinates(
+    coordinates: &CoordSeq,
+    frame: GeographicFrame,
+    ring: bool,
+) -> crate::error::Result<SourceCatalog> {
+    let weight = (coordinates.z_column().is_some() || coordinates.m_column().is_some())
+        .then(ExactDyadic::one);
+    let kind = if ring {
+        SourcePathKind::Ring {
+            polygon: 0,
+            hole: false,
+            interior: None,
+        }
+    } else {
+        SourcePathKind::Line {
+            row: 0,
+            endpoint_odd: true,
+        }
+    };
+    SourceCatalog::single_path(
+        crate::geometry::TopologyDomain::Chart(frame),
+        coordinates,
+        kind,
+        weight.as_ref(),
+    )
+}
+
 /// Walk one chart-coordinate sequence, retaining source occurrences only for
 /// callers that need to compose lineage.
 fn segment_coords_core<P: TransitVertex, M: ChartMetric>(
     mut coords: Vec<P>,
     frame: GeographicFrame,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
+    sources: SourceCatalog,
 ) -> crate::error::Result<Vec<Vec<P>>> {
     resolve_seam_aliases(&mut coords);
     let coords = dedup_consecutive(coords);
     let mut piece = Vec::new();
     let mut pieces = Vec::new();
-    let mut lineage = LineageCatalog::new(frame);
+    let mut lineage = LineageCatalog::with_sources(frame, sources);
     let member = lineage.member()?;
     for (edge, [start, end]) in coords.array_windows::<2>().enumerate() {
         push_distinct(&mut piece, start.clone());
@@ -146,16 +174,18 @@ fn segment_coords_core<P: TransitVertex, M: ChartMetric>(
     Ok(pieces)
 }
 
-/// Walk a coordinate chain and split it at every antimeridian crossing.
-/// Returns the seam-separated pieces, or empty when nothing crosses. A
-/// closed input ring re-joins its trailing piece onto the leading one so
-/// every returned piece starts and ends on the seam.
-pub(crate) fn segment_coords_with_metric<M: ChartMetric>(
-    points: &[Point],
+pub(crate) fn segment_coords_with_metric_from_coordinates<M: ChartMetric>(
+    coordinates: &CoordSeq,
     frame: GeographicFrame,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
 ) -> crate::error::Result<Vec<Vec<Point>>> {
-    segment_coords_core(points.to_vec(), frame, metric_access)
+    let points: Vec<_> = coordinates.iter_coords().collect();
+    segment_coords_core(
+        points,
+        frame,
+        metric_access,
+        source_catalog_for_coordinates(coordinates, frame, false)?,
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,32 +328,41 @@ pub(crate) enum SeamRing {
     Whole(SeamPiece),
 }
 
-pub(in crate::geometry) fn segment_coords_with_occurrences<M: ChartMetric>(
-    points: &[Point],
+pub(in crate::geometry) fn segment_coords_with_occurrences_from_coordinates<M: ChartMetric>(
+    coordinates: &CoordSeq,
     frame: GeographicFrame,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
 ) -> crate::error::Result<Vec<SeamPiece>> {
-    segment_coords_core(indexed_points(points), frame, metric_access)
-        .map(|pieces| pieces.into_iter().map(seam_piece).collect())
+    let points: Vec<_> = coordinates.iter_coords().collect();
+    segment_coords_core(
+        indexed_points(&points),
+        frame,
+        metric_access,
+        source_catalog_for_coordinates(coordinates, frame, false)?,
+    )
+    .map(|pieces| pieces.into_iter().map(seam_piece).collect())
 }
 
-/// Cut a closed ring at every seam transit.
-///
-/// A seam vertex lies on both chart sides, so its spelling decides nothing.
-/// A run of seam vertices enters on the side of the vertex it came from and
-/// leaves on the side of the vertex it goes to. In a transiting ring each run
-/// lies in the cut: seam stitching rebuilds its edges on whichever side the
-/// interior occupies, which neither neighbour alone determines. A run that
-/// returns to its entry latitude on the side it entered from only touches the
-/// seam.
-#[expect(
-    clippy::float_cmp,
-    reason = "this operation classifies exact antimeridian or pole coordinates before chart mapping"
-)]
-pub(crate) fn split_ring_at_seam_with_metric<M: ChartMetric>(
+/// Cut a closed coordinate ring at seam transits while preserving source uses.
+pub(crate) fn split_ring_at_seam_with_coordinates<M: ChartMetric>(
+    coordinates: &CoordSeq,
+    frame: GeographicFrame,
+    metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
+) -> crate::error::Result<SeamRing> {
+    let points: Vec<_> = coordinates.iter_coords().collect();
+    split_ring_at_seam_with_catalog(
+        &points,
+        frame,
+        metric_access,
+        source_catalog_for_coordinates(coordinates, frame, true)?,
+    )
+}
+
+fn split_ring_at_seam_with_catalog<M: ChartMetric>(
     points: &[Point],
     frame: GeographicFrame,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
+    source_catalog: SourceCatalog,
 ) -> crate::error::Result<SeamRing> {
     let coords = indexed_points(points);
     let Some((_, cycle)) = coords.split_last() else {
@@ -332,7 +371,11 @@ pub(crate) fn split_ring_at_seam_with_metric<M: ChartMetric>(
     let Some(start) = cycle.iter().position(|vertex| !on_seam(vertex.point)) else {
         // Preserve the source seam runs. A ring that spells both seam aliases
         // without intermediate longitudes collapses to this support.
-        let pieces = segment_coords_with_occurrences(points, frame, metric_access)?;
+        let pieces: Vec<_> =
+            segment_coords_core(coords.clone(), frame, metric_access, source_catalog)?
+                .into_iter()
+                .map(seam_piece)
+                .collect();
         return Ok(if pieces.is_empty() {
             SeamRing::Whole(seam_piece(coords))
         } else {
@@ -355,7 +398,7 @@ pub(crate) fn split_ring_at_seam_with_metric<M: ChartMetric>(
     let mut pieces: Vec<Vec<IndexedPoint>> = Vec::new();
     let mut piece = vec![vertex(0)];
     let mut transits = false;
-    let mut lineage = LineageCatalog::new(frame);
+    let mut lineage = LineageCatalog::with_sources(frame, source_catalog);
     let member = lineage.member()?;
     let mut offset = 1;
     while offset <= cycle_len {
@@ -419,11 +462,17 @@ pub(crate) fn split_ring_at_seam_with_metric<M: ChartMetric>(
         } else {
             seam_side(next.point, last.point)
         };
-        transits |= entry != exit;
+        let same_bank = same_topological_coordinate(entry, exit);
+        transits |= !same_bank;
         for index in run..offset {
             push_distinct(&mut whole, spelled_indexed(vertex(index), entry));
         }
-        if entry == exit && (first.point.y == last.point.y || next_is_pole) {
+        #[expect(
+            clippy::float_cmp,
+            reason = "a horizontal original seam run requires IEEE equality, not an epsilon or NaN payload identity"
+        )]
+        let same_latitude = first.point.y == last.point.y;
+        if same_bank && (same_latitude || next_is_pole) {
             for index in run..offset {
                 push_distinct(&mut piece, spelled_indexed(vertex(index), entry));
             }
@@ -476,7 +525,7 @@ pub(crate) fn ring_follows_seam(points: &[Point]) -> bool {
     reason = "this operation classifies exact antimeridian or pole coordinates before chart mapping"
 )]
 fn on_seam(point: Point) -> bool {
-    point.x.abs() == 180.0 && point.y.abs() != 90.0
+    point.x.abs() == 180.0 && GeodeticPole::at_degrees(point.y).is_none()
 }
 
 #[expect(
@@ -522,17 +571,14 @@ fn split_transit<P: TransitVertex, M: ChartMetric>(
     if delta > 180.0 && delta != 360.0 {
         // Westward exit: close on -180, reopen on 180.
         let (west, east, parameter) =
-            crossing_points(start, end, frame, metric_access, lineage, member)?;
+            crossing_points([start, end], edge, frame, metric_access, lineage, member)?;
         let (west, east) = P::edge_pair(west, east, edge, parameter);
         push_distinct(piece, west);
         pieces.push(std::mem::replace(piece, vec![east]));
     } else if -delta > 180.0 && -delta != 360.0 {
         // Eastward exit: close on 180, reopen on -180.
-        let (west, east, reverse_parameter) =
-            crossing_points(end, start, frame, metric_access, lineage, member)?;
-        let mut work = Unmetered;
-        let parameter =
-            ExactRational::one().try_subtract_with_work(&reverse_parameter, &mut work)?;
+        let (west, east, parameter) =
+            crossing_points([start, end], edge, frame, metric_access, lineage, member)?;
         let (west, east) = P::edge_pair(west, east, edge, parameter);
         push_distinct(piece, east);
         pieces.push(std::mem::replace(piece, vec![west]));
@@ -543,18 +589,30 @@ fn split_transit<P: TransitVertex, M: ChartMetric>(
 /// The seam-point pair for an ordered chart segment. X/Y follow the affine
 /// chart crossing; eligible Z/M follow arclength along that retained edge.
 fn crossing_points<M: ChartMetric>(
-    west: Point,
-    east: Point,
+    [start, end]: [Point; 2],
+    source_edge: usize,
     frame: GeographicFrame,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
     lineage: &mut LineageCatalog,
     member: MemberId,
 ) -> crate::error::Result<(Point, Point, ExactRational)> {
-    let (latitude, parameter, longitude) = crossing_latitude_and_parameter(west, east, frame)?;
-    let source = [west, east];
+    let reversed = start.x > end.x;
+    let [west, east] = if reversed { [end, start] } else { [start, end] };
+    let (latitude, mut parameter, mut longitude) =
+        crossing_latitude_and_parameter(west, east, frame)?;
+    if reversed {
+        parameter = ExactRational::one().try_subtract(&parameter)?;
+        longitude = frame
+            .longitude()
+            .chart_connection(east.x, west.x)
+            .map_err(|error| {
+                crate::geometry::GeometryErrorKind::antimeridian_split_failed(error.to_string())
+            })?
+            .retained();
+    }
     let axes = west.axes().union(east.axes());
     let ordinates = if axes.has_z() || axes.has_m() {
-        let root = lineage.edge_root(member, &source, longitude)?;
+        let root = lineage.edge_root(member, source_edge, longitude)?;
         lineage.resolve_root(root, &parameter, axes, metric_access)?
     } else {
         NodeOrdinates::default()

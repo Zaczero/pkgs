@@ -11,7 +11,7 @@ use crate::py::classes::coordinate_methods::{
     RowIndexOrSlice, column_axis_to_py, coordinates, coordinates_object, parse_row_index_or_slice,
     py_bool, pymethods,
 };
-use crate::py::numpy::{astype_readonly, int64_array, numpy_module};
+use crate::py::numpy::{astype_readonly, int64_array, parse_numpy_dtype};
 use crate::py::row::normalize_row;
 use crate::py::sizeof::python_sizeof;
 use crate::py::support::note_array_row;
@@ -43,7 +43,7 @@ impl PyCoordinates {
     }
 
     /// ``sys.getsizeof`` support: Python's allocation base plus the logical
-    /// native coordinate heap retained by this view (ordinate payload and
+    /// Rust-side coordinate heap retained by this view (ordinate payload and
     /// structural row metadata for array-backed views). Shared backing buffers
     /// are estimated from the visible view, not the full parent allocation.
     /// Parent geometry/array sidecars (prepared caches, coverage membership,
@@ -52,7 +52,7 @@ impl PyCoordinates {
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's platform integer range.
+    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
     pub fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         python_sizeof(
             slf.py(),
@@ -69,13 +69,6 @@ impl PyCoordinates {
     /// Returns
     /// -------
     /// tuple or list of tuple
-    ///
-    /// Raises
-    /// ------
-    /// IndexError
-    ///     If an integer index is out of range.
-    /// TypeError
-    ///     If ``index`` is neither an integer nor a slice.
     pub fn __getitem__(&self, py: Python<'_>, index: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if index.cast::<pyo3::types::PySlice>().is_ok() {
             let len = self.view.len_for_python(py)?;
@@ -221,11 +214,6 @@ impl PyCoordinates {
     /// Coordinates
     ///     The same coordinates with the selected view layout.
     ///
-    /// Raises
-    /// ------
-    /// GeometryError
-    ///     If ``axes`` is not one of ``'XY'``, ``'XYZ'``, ``'XYM'``, or ``'XYZM'``.
-    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
@@ -342,17 +330,29 @@ impl PyCoordinates {
             None => this.view.axes_for_python(py)?,
         };
         drop(this);
-        dict.set_item("x", column_axis_to_py(py, slf, CoordinateAxis::X)?)?;
-        dict.set_item("y", column_axis_to_py(py, slf, CoordinateAxis::Y)?)?;
+        dict.set_item(
+            pyo3::intern!(py, "x"),
+            column_axis_to_py(py, slf, CoordinateAxis::X)?,
+        )?;
+        dict.set_item(
+            pyo3::intern!(py, "y"),
+            column_axis_to_py(py, slf, CoordinateAxis::Y)?,
+        )?;
         if layout.has_z() {
-            dict.set_item("z", column_axis_to_py(py, slf, CoordinateAxis::Z)?)?;
+            dict.set_item(
+                pyo3::intern!(py, "z"),
+                column_axis_to_py(py, slf, CoordinateAxis::Z)?,
+            )?;
         }
         if layout.has_m() {
-            dict.set_item("m", column_axis_to_py(py, slf, CoordinateAxis::M)?)?;
+            dict.set_item(
+                pyo3::intern!(py, "m"),
+                column_axis_to_py(py, slf, CoordinateAxis::M)?,
+            )?;
         }
         if index {
             dict.set_item(
-                "index",
+                pyo3::intern!(py, "index"),
                 int64_array(py, slf.borrow().view.try_row_index_i64(py)?)?,
             )?;
         }
@@ -388,35 +388,28 @@ impl PyCoordinates {
         dtype: Option<&Bound<'_, PyAny>>,
         copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
-        static NP_FLOAT64: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
-
         if copy == Some(false) {
             return Err(PyValueError::new_err(
                 "gometry cannot return the requested array without copying",
             ));
         }
         let array = self.to_numpy_internal(py, None, f64::NAN)?;
-        let Some(dtype) = dtype.filter(|value| !value.is_none()) else {
+        let Some(dtype) = dtype else {
             return Ok(array);
         };
-        // Native float64 is already the output dtype. Retain the identity
-        // shortcut for the common requests before invoking the converter.
-        let np_float64 = NP_FLOAT64.get_or_try_init(py, || {
-            numpy_module(py)?
-                .getattr(pyo3::intern!(py, "float64"))
-                .map(Bound::unbind)
-        })?;
-        if dtype.is(np_float64.bind(py)) || dtype.is(py.get_type::<pyo3::types::PyFloat>()) {
+        if dtype.is_none() {
             return Ok(array);
         }
-        let dtype = numpy::PyArrayDescr::new(py, dtype)?;
-        if dtype.kind() != b'f' {
+        let dtype = parse_numpy_dtype(dtype)?;
+        let kind = dtype.kind();
+        let native = dtype.is_native_byteorder().unwrap_or(true);
+        if kind == b'f' && dtype.itemsize() == 8 && native {
+            return Ok(array);
+        }
+        if kind != b'f' {
             return Err(GeometryError::new_err(
                 "dtype must be a floating dtype or None",
             ));
-        }
-        if dtype.itemsize() == size_of::<f64>() && dtype.is_native_byteorder().unwrap_or(true) {
-            return Ok(array);
         }
         astype_readonly(array.bind(py), dtype.as_any())
     }

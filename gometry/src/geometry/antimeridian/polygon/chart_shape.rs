@@ -13,7 +13,6 @@ struct ChartEdgeMapping {
     longitude_scale: f64,
     latitude_scale: f64,
     include_seam: bool,
-    circle_witnesses: bool,
     band: Option<(f64, f64, f64)>,
 }
 
@@ -54,7 +53,6 @@ fn append_source_chart_edge<M: ChartMetric>(
         mapping.latitude_scale,
         metric_access,
         mapping.include_seam,
-        mapping.circle_witnesses,
         mapping.band,
         &mut source_capture,
     )?;
@@ -125,7 +123,6 @@ fn chart_line_captured<M: ChartMetric>(
                 longitude_scale,
                 latitude_scale,
                 include_seam: true,
-                circle_witnesses: true,
                 band: None,
             },
             member,
@@ -243,7 +240,6 @@ fn chart_ring_captured<M: ChartMetric>(
                     longitude_scale,
                     latitude_scale,
                     include_seam: false,
-                    circle_witnesses: start.y.to_bits() == end.y.to_bits(),
                     band: Some((start.x, end.x, west)),
                 },
                 member,
@@ -270,7 +266,6 @@ fn chart_ring_captured<M: ChartMetric>(
                     longitude_scale,
                     latitude_scale,
                     include_seam: true,
-                    circle_witnesses: true,
                     band: None,
                 },
                 member,
@@ -306,26 +301,6 @@ fn chart_ring_captured<M: ChartMetric>(
     Ok((ring, lineage))
 }
 
-#[cfg(test)]
-pub(super) fn chart_polygon<M: ChartMetric>(
-    polygon: &Polygon,
-    frame: GeographicFrame,
-    longitude_scale: f64,
-    latitude_scale: f64,
-    metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
-) -> Result<Polygon> {
-    chart_polygon_captured(
-        polygon,
-        frame,
-        longitude_scale,
-        latitude_scale,
-        metric_access,
-        None,
-        None,
-    )
-    .map(|(polygon, _)| polygon)
-}
-
 fn chart_polygon_captured<M: ChartMetric>(
     polygon: &Polygon,
     frame: GeographicFrame,
@@ -339,22 +314,12 @@ fn chart_polygon_captured<M: ChartMetric>(
         Some(capture) => Some(capture.next_member()?),
         None => member,
     };
-    let (shell, shell_lineage) = chart_ring_captured(
-        &polygon.shell,
-        frame,
-        longitude_scale,
-        latitude_scale,
-        metric_access,
-        member,
-        capture.as_deref_mut(),
-    )?;
-    let mut holes = Vec::new();
-    let mut hole_lineages = Vec::new();
-    holes.reserve_exact(polygon.holes.len());
-    hole_lineages.reserve_exact(polygon.holes.len());
-    for hole in polygon.holes.iter() {
-        let (hole, lineage) = chart_ring_captured(
-            hole,
+    let mut ring_lineages = capture
+        .as_ref()
+        .map(|_| Vec::with_capacity(polygon.rings().len()));
+    let output = polygon.try_map_stored_rings(|ring, _| {
+        let (ring, lineage) = chart_ring_captured(
+            ring,
             frame,
             longitude_scale,
             latitude_scale,
@@ -362,16 +327,16 @@ fn chart_polygon_captured<M: ChartMetric>(
             member,
             capture.as_deref_mut(),
         )?;
-        holes.push(hole);
         if let Some(lineage) = lineage {
-            hole_lineages.push(lineage);
+            ring_lineages
+                .as_mut()
+                .expect("captured rings have a lineage destination")
+                .push(lineage);
         }
-    }
-    let lineage = shell_lineage.map(|shell| super::super::lineage::LineagePolygon {
-        shell,
-        holes: hole_lineages,
-    });
-    Ok((Polygon::new(shell, holes), lineage))
+        Ok::<_, crate::error::Error>((ring, false))
+    })?;
+    let lineage = ring_lineages.map(|rings| super::super::lineage::LineagePolygon { rings });
+    Ok((output, lineage))
 }
 
 pub(super) fn chart_shape<M: ChartMetric>(
@@ -535,6 +500,9 @@ pub(super) fn chart_shape<M: ChartMetric>(
                 capture.map(|_| super::super::lineage::ShapeLineage::Empty),
             ))
         },
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }
 
@@ -565,5 +533,8 @@ pub(super) fn map_xy_with_shared_owners(
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::Empty(..) => shape.map_xy_with(map),
+        crate::geometry::Shape::Extended(extended) => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind()),
+        ),
     }
 }

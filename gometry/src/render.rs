@@ -2,7 +2,8 @@
 //! string; no `PyO3`. The Y axis is flipped so geographic north points up.
 
 use crate::error::Result;
-use crate::geometry::{Bounds, CoordSeq, Coordinates, Point, Polygon, Shape};
+use crate::geometry::circular_arc::{self, Arc};
+use crate::geometry::{Bounds, CoordSeq, Coordinates, ExtendedShape, Point, Polygon, Shape};
 
 fn write_string(output: &mut String, args: std::fmt::Arguments<'_>) {
     std::fmt::write(output, args).expect("writing to String cannot fail");
@@ -157,6 +158,16 @@ pub(crate) fn render_shape_svg(shape: &Shape) -> Result<String> {
     if shape.is_empty() {
         return Ok(EMPTY.to_owned());
     }
+    if shape.has_full_polygon() {
+        return Ok(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"gometry-geom\" \
+             width=\"150\" height=\"80\" viewBox=\"0 0 150 80\" role=\"img\" \
+             aria-label=\"Full geographic surface\">\
+             <text x=\"75\" y=\"44\" text-anchor=\"middle\" font-size=\"14\" \
+             fill=\"currentColor\">Full surface</text></svg>"
+                .to_owned(),
+        );
+    }
     let Some(bounds) = svg_bounds(shape) else {
         return Ok(EMPTY.to_owned());
     };
@@ -188,12 +199,14 @@ pub(crate) fn render_shape_svg(shape: &Shape) -> Result<String> {
     let box_w = px_w + 2.0 * pad;
     let box_h = px_h + 2.0 * pad;
     let flip_y = px_h + pad;
-    let valid = shape.validate()?.is_none();
-    let stroke = if valid { "#22c55e" } else { "#ef4444" };
-    let fill = if valid {
-        "rgba(34,197,94,0.25)"
+    // Green and red report simple-feature validity. Gometry does not judge curves and
+    // surfaces valid or invalid, so they draw in a neutral blue.
+    let (stroke, fill) = if shape.extended_kind().is_some() {
+        ("#2563eb", "rgba(37,99,235,0.2)")
+    } else if shape.validate()?.is_none() {
+        ("#22c55e", "rgba(34,197,94,0.25)")
     } else {
-        "rgba(239,68,68,0.25)"
+        ("#ef4444", "rgba(239,68,68,0.25)")
     };
     let body = svg_elements_local(shape, stroke, fill, sw, r, minx, miny, scale);
     // The flip about `flip_y` puts y increasing up and insets the drawing by
@@ -291,8 +304,11 @@ fn svg_elements_local(
         );
     };
     let polygon_path = |out: &mut String, polygon: &Polygon| {
-        let mut d = svg_path_points_local(&polygon.shell, true, minx, miny, scale);
-        for hole in polygon.holes.iter() {
+        let mut rings = polygon.rings();
+        let mut d = rings.next().map_or_else(String::new, |ring| {
+            svg_path_points_local(ring, true, minx, miny, scale)
+        });
+        for hole in rings {
             write_string(
                 &mut d,
                 format_args!(" {}", svg_path_points_local(hole, true, minx, miny, scale)),
@@ -332,8 +348,138 @@ fn svg_elements_local(
             }
         },
         Shape::Empty(..) => {},
+        Shape::Extended(extended) => match extended.as_ref() {
+            ExtendedShape::CircularString(_) | ExtendedShape::CompoundCurve(_) => {
+                let mut d = String::new();
+                curve_path_local(shape, &mut d, minx, miny, scale);
+                write_string(
+                    &mut out,
+                    format_args!(
+                        "<path d=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.6}\"/>",
+                        d.trim_end()
+                    ),
+                );
+            },
+            ExtendedShape::CurvePolygon(rings) => {
+                let mut d = String::new();
+                for ring in rings.as_slice() {
+                    curve_path_local(ring, &mut d, minx, miny, scale);
+                    d.push_str("Z ");
+                }
+                write_string(
+                    &mut out,
+                    format_args!(
+                        "<path fill-rule=\"evenodd\" d=\"{}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.6}\"/>",
+                        d.trim_end()
+                    ),
+                );
+            },
+            ExtendedShape::Triangle(coords) => {
+                let d = svg_path_points_local(coords, true, minx, miny, scale);
+                write_string(
+                    &mut out,
+                    format_args!(
+                        "<path d=\"{d}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.6}\"/>"
+                    ),
+                );
+            },
+            ExtendedShape::MultiCurve(members)
+            | ExtendedShape::MultiSurface(members)
+            | ExtendedShape::PolyhedralSurface(members)
+            | ExtendedShape::Tin(members) => {
+                for member in members.as_slice() {
+                    out.push_str(&svg_elements_local(
+                        member, stroke, fill, sw, r, minx, miny, scale,
+                    ));
+                }
+            },
+        },
     }
     out
+}
+
+/// Append SVG path commands tracing a `LineString`, `CircularString` or `CompoundCurve` in
+/// the local pixel frame, starting with a move to its first point. Each circular arc is one
+/// `A` command with equal radii, so the preview draws the true arc rather than chords; a
+/// full circle takes two half-turn commands, because one SVG arc cannot end where it starts.
+fn curve_path_local(curve: &Shape, d: &mut String, minx: f64, miny: f64, scale: f64) {
+    let mut started = false;
+    append_curve_local(curve, d, &mut started, minx, miny, scale);
+}
+
+fn append_curve_local(
+    curve: &Shape,
+    d: &mut String,
+    started: &mut bool,
+    minx: f64,
+    miny: f64,
+    scale: f64,
+) {
+    let line_to = |d: &mut String, started: &mut bool, (x, y): (f64, f64)| {
+        let (x, y) = map_xy(x, y, minx, miny, scale);
+        let command = if *started { 'L' } else { 'M' };
+        *started = true;
+        write_string(d, format_args!("{command}{x:.6} {y:.6} "));
+    };
+    match curve {
+        Shape::LineString(line) => {
+            for point in line.as_coords().iter_coords() {
+                line_to(d, started, (point.x, point.y));
+            }
+        },
+        Shape::Extended(extended) => match extended.as_ref() {
+            ExtendedShape::CircularString(coords) => {
+                for [p0, p1, p2] in circular_arc::arcs(coords) {
+                    if !*started {
+                        line_to(d, started, p0);
+                    }
+                    match Arc::new(p0, p1, p2) {
+                        Arc::Linear => {
+                            line_to(d, started, p1);
+                            line_to(d, started, p2);
+                        },
+                        Arc::Circular { radius, sweep, .. } => {
+                            let radius = radius * scale;
+                            let sweep_flag = u8::from(sweep > 0.0);
+                            let arc_to = |d: &mut String, large: u8, (x, y): (f64, f64)| {
+                                let (x, y) = map_xy(x, y, minx, miny, scale);
+                                write_string(
+                                    d,
+                                    format_args!(
+                                        "A{radius:.6} {radius:.6} 0 {large} {sweep_flag} {x:.6} {y:.6} "
+                                    ),
+                                );
+                            };
+                            if p0 == p2 {
+                                arc_to(d, 0, p1);
+                                arc_to(d, 0, p2);
+                            } else {
+                                arc_to(d, u8::from(sweep.abs() > std::f64::consts::PI), p2);
+                            }
+                        },
+                    }
+                }
+            },
+            ExtendedShape::CompoundCurve(sections) => {
+                for section in sections.as_slice() {
+                    append_curve_local(section, d, started, minx, miny, scale);
+                }
+            },
+            ExtendedShape::CurvePolygon(_)
+            | ExtendedShape::MultiCurve(_)
+            | ExtendedShape::MultiSurface(_)
+            | ExtendedShape::PolyhedralSurface(_)
+            | ExtendedShape::Tin(_)
+            | ExtendedShape::Triangle(_) => {},
+        },
+        Shape::Point(_)
+        | Shape::MultiPoint(_)
+        | Shape::MultiLineString(_)
+        | Shape::Polygon(_)
+        | Shape::MultiPolygon(_)
+        | Shape::GeometryCollection(_)
+        | Shape::Empty(..) => {},
+    }
 }
 
 #[cfg(test)]

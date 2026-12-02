@@ -479,7 +479,7 @@ fn endpoint_intervals_preserve_authentic_endpoints_and_closed_windows() {
     );
     assert_eq!(
         CircularInterval::from_chart_connection(axis.chart_connection(0.0, 360.0).unwrap()),
-        CircularInterval::Full
+        CircularInterval::point(canonical(0.0))
     );
 
     let start = 0.1_f64;
@@ -588,8 +588,8 @@ fn seam_transits_preserve_direction_aliases_and_multiple_windings() {
     assert_eq!(axis.seam_transit(0.0, -180.0).unwrap(), 0);
     assert_eq!(axis.seam_transit(180.0, 0.0).unwrap(), -1);
     assert_eq!(axis.seam_transit(-180.0, 0.0).unwrap(), 0);
-    assert_eq!(axis.full_turn_delta(-180.0, 180.0), None);
-    assert_eq!(axis.full_turn_delta(180.0, -180.0), None);
+    assert!(axis.exact_period_alias(-180.0, 180.0));
+    assert!(axis.exact_period_alias(180.0, -180.0));
     assert_eq!(
         axis.shortest_alias_step(-180.0, 180.0).unwrap(),
         EdgeDirection::Minor(0.0)
@@ -598,15 +598,25 @@ fn seam_transits_preserve_direction_aliases_and_multiple_windings() {
         axis.shortest_alias_step(180.0, -180.0).unwrap(),
         EdgeDirection::Minor(0.0)
     );
-    assert_eq!(axis.full_turn_delta(0.0, 360.0), Some(360.0));
-    assert_eq!(axis.full_turn_delta(360.0, 0.0), Some(-360.0));
-    let positive_circle = axis.chart_step(0.0, 360.0).unwrap();
-    assert_eq!(positive_circle, ChartStep::Circle(TurnDirection::Positive));
-    assert_eq!(positive_circle.transit(axis, 0.0, 360.0).unwrap(), 1);
-    let negative_circle = axis.chart_step(360.0, 0.0).unwrap();
-    assert_eq!(negative_circle, ChartStep::Circle(TurnDirection::Negative));
-    assert_eq!(negative_circle.transit(axis, 360.0, 0.0).unwrap(), -1);
-    assert_eq!(axis.full_turn_delta(1.0e-20, 360.0), None);
+    assert!(axis.exact_period_alias(0.0, 360.0));
+    assert!(axis.exact_period_alias(360.0, 0.0));
+    let positive_alias = axis.chart_step(0.0, 360.0).unwrap();
+    assert_eq!(
+        positive_alias,
+        ChartStep::Shortest(EdgeDirection::Minor(0.0))
+    );
+    assert_eq!(positive_alias.transit(axis, 0.0, 360.0).unwrap(), 0);
+    let negative_alias = axis.chart_step(360.0, 0.0).unwrap();
+    assert_eq!(
+        negative_alias,
+        ChartStep::Shortest(EdgeDirection::Minor(0.0))
+    );
+    assert_eq!(negative_alias.transit(axis, 360.0, 0.0).unwrap(), 0);
+    assert_eq!(
+        axis.chart_step(0.0, 720.0).unwrap(),
+        ChartStep::Shortest(EdgeDirection::Minor(0.0))
+    );
+    assert!(!axis.exact_period_alias(1.0e-20, 360.0));
     assert_eq!(
         axis.chart_step(1.0e-20, 360.0).unwrap(),
         ChartStep::Shortest(EdgeDirection::Minor(-1.0e-20))
@@ -663,12 +673,12 @@ fn chart_connections_keep_canonical_endpoints_and_integer_lifts() {
         ChartStep::Shortest(EdgeDirection::Minor(-20.0))
     );
 
-    let circle = axis.chart_connection(0.0, 360.0).unwrap();
-    assert_eq!(circle.step, ChartStep::Circle(TurnDirection::Positive));
-    assert_eq!(circle.source_lift, 1);
-    assert_eq!(circle.source_lift, circle.seam_transit());
-    assert_bits(circle.start.get(), 0.0);
-    assert_bits(circle.end.get(), 0.0);
+    let alias = axis.chart_connection(0.0, 360.0).unwrap();
+    assert_eq!(alias.step, ChartStep::Shortest(EdgeDirection::Minor(0.0)));
+    assert_eq!(alias.source_lift, 0);
+    assert_eq!(alias.source_lift, alias.seam_transit());
+    assert_bits(alias.start.get(), 0.0);
+    assert_bits(alias.end.get(), 0.0);
 
     let proper_minor = axis.chart_connection(1.0e-20, 360.0).unwrap();
     assert_eq!(

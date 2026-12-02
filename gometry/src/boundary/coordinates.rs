@@ -157,6 +157,11 @@ enum CoordinateFrame {
         polygon: Polygon,
         remaining: std::ops::Range<usize>,
     },
+    /// Sections, rings or members of a composite curve or surface.
+    Members {
+        shape: Arc<crate::geometry::ExtendedShape>,
+        remaining: std::ops::Range<usize>,
+    },
     ArrayRows {
         rows: ArrayRows,
         remaining: std::ops::Range<usize>,

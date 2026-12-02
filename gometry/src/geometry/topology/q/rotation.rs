@@ -1,24 +1,39 @@
+use super::model::{QNodeFans, QRotation};
 use super::{
     ChartPole, ChartSpan, ChartSpanId, CutChart, ExactChartPoint, ExactRational, ExactSign,
     GeographicFrame, GeometryErrorKind, Ordering, QComponentId, QCutIndex, QDart, QDartId,
     QFaceChart, QLocalFace, QLocalFaceId, QNodeId, QPortId, QuotientFaces, ResourceError, Result,
-    try_sort_by, vector_cross, vector_difference,
+    try_sort_by_with_work,
 };
+use crate::collections::try_partition_point;
+use crate::geometry::graph::DartIncidence;
+use crate::geometry::topology::{vector_cross_with_work, vector_difference_with_work};
+use crate::work::{Unmetered, Work};
 
 impl QuotientFaces {
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        reason = "Q IDs and outgoing CSR offsets are created together from checked source spans"
-    )]
     pub(in crate::geometry::topology) fn build(
         frame: GeographicFrame,
         chart_data: CutChart,
     ) -> Result<Self> {
+        Self::build_with_work(frame, chart_data, &mut Unmetered)
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Q IDs and outgoing CSR offsets are created together from checked source spans"
+    )]
+    pub(in crate::geometry::topology::q) fn build_with_work(
+        frame: GeographicFrame,
+        chart_data: CutChart,
+        work: &mut impl Work,
+    ) -> Result<Self> {
+        work.charge_product_into_error(chart_data.nodes.len(), 8)?;
+        work.charge_product_into_error(chart_data.spans.len(), 3)?;
         let mut union_find = UnionFind::new(chart_data.nodes.len());
         let mut degree = vec![0_usize; chart_data.nodes.len()];
         let mut face_span = vec![false; chart_data.spans.len()];
         for span in &chart_data.spans {
+            work.charge_into_error(1)?;
             if is_collapsed_pole_span(frame, &chart_data, span)? {
                 continue;
             }
@@ -29,14 +44,14 @@ impl QuotientFaces {
                     .checked_add(1)
                     .ok_or(ResourceError::SizeOverflow)?;
             }
-            union_find.union(span.nodes[0].0 as usize, span.nodes[1].0 as usize);
+            union_find.union_with_work(span.nodes[0].0 as usize, span.nodes[1].0 as usize, work)?;
         }
 
         let mut root_components = vec![None; chart_data.nodes.len()];
         let mut node_components = Vec::with_capacity(chart_data.nodes.len());
         let mut component_count = 0_usize;
         for node in 0..chart_data.nodes.len() {
-            let root = union_find.find(node);
+            let root = union_find.find_with_work(node, work)?;
             let component = if let Some(component) = root_components[root] {
                 component
             } else {
@@ -56,15 +71,22 @@ impl QuotientFaces {
         let dart_count = face_span_count
             .checked_mul(2)
             .ok_or(ResourceError::SizeOverflow)?;
-        u32::try_from(dart_count).map_err(|_| ResourceError::SizeOverflow)?;
+        // Only face-bearing spans issue darts. Keep the admitted ID range for
+        // pair creation, fan scattering and face seeds.
+        let dart_limit = u32::try_from(dart_count).map_err(|_| ResourceError::SizeOverflow)?;
+        let dart_ids = || (0..dart_limit).map(QDartId);
+        work.charge_product_into_error(dart_count, 5)?;
         let mut darts = Vec::with_capacity(dart_count);
         let mut span_darts = vec![None; chart_data.spans.len()];
+        let mut forward_ids = dart_ids().step_by(2);
         for span in &chart_data.spans {
+            work.charge_into_error(1)?;
             if !face_span[span.id.0 as usize] {
                 continue;
             }
-            let forward =
-                QDartId(u32::try_from(darts.len()).map_err(|_| ResourceError::SizeOverflow)?);
+            let forward = forward_ids
+                .next()
+                .expect("each retained span has an admitted dart pair");
             darts.push(QDart {
                 span: span.id,
                 from_port: span.ports[0],
@@ -82,70 +104,41 @@ impl QuotientFaces {
             span_darts[span.id.0 as usize] = Some(forward);
         }
 
-        let offset_count = chart_data
-            .nodes
-            .len()
-            .checked_add(1)
-            .ok_or(ResourceError::SizeOverflow)?;
-        let mut outgoing_offsets = Vec::with_capacity(offset_count);
-        outgoing_offsets.push(0_usize);
-        for count in &degree {
-            let next = outgoing_offsets
-                .last()
-                .copied()
-                .expect("the offsets begin with zero")
-                .checked_add(*count)
-                .ok_or(ResourceError::SizeOverflow)?;
-            outgoing_offsets.push(next);
-        }
-        if outgoing_offsets.last().copied() != Some(darts.len()) {
-            return Err(GeometryErrorKind::Invalid(
-                "Q fan degrees do not match the dart total".into(),
-            )
-            .into());
-        }
-        let mut outgoing = vec![QDartId(0); darts.len()];
-        let mut cursor = outgoing_offsets[..chart_data.nodes.len()].to_vec();
-        for (index, dart) in darts.iter().enumerate() {
-            let node = dart.from_node.0 as usize;
-            let position = cursor[node];
-            outgoing[position] =
-                QDartId(u32::try_from(index).map_err(|_| ResourceError::SizeOverflow)?);
-            cursor[node] = position.wrapping_add(1);
-        }
-
-        for node_index in 0..chart_data.nodes.len() {
-            let start = outgoing_offsets[node_index];
-            let end = outgoing_offsets[node_index + 1];
-            let row = &mut outgoing[start..end];
-            try_sort_by(row, |left, right| {
-                compare_q_darts(chart_data.face_chart(), &darts, *left, *right)
-            })?;
-        }
+        let mut fans = DartIncidence::from_degrees(
+            &degree,
+            dart_limit,
+            dart_ids()
+                .zip(&darts)
+                .rev()
+                .map(|(id, dart)| (dart.from_node.0, id)),
+            QDartId(0),
+        )?;
         let mut dart_positions = vec![0_usize; darts.len()];
-        for node_index in 0..chart_data.nodes.len() {
-            for (position, dart) in outgoing
-                [outgoing_offsets[node_index]..outgoing_offsets[node_index + 1]]
-                .iter()
-                .enumerate()
-            {
+        fans.try_for_each_row_mut(|row| {
+            try_sort_by_with_work(row, work, |left, right, work| {
+                compare_q_darts_with_work(chart_data.face_chart(), &darts, *left, *right, work)
+            })?;
+            for (position, dart) in row.iter().enumerate() {
                 dart_positions[dart.0 as usize] = position;
             }
-        }
+            Ok(())
+        })?;
 
+        let rotation = QRotation::new(&darts, &fans, &dart_positions);
         let mut dart_faces = vec![None; darts.len()];
         let mut local_faces = Vec::new();
-        for seed_index in 0..darts.len() {
+        for seed in dart_ids() {
+            let seed_index = seed.0 as usize;
             if dart_faces[seed_index].is_some() {
                 continue;
             }
             let face = QLocalFaceId(
                 u32::try_from(local_faces.len()).map_err(|_| ResourceError::SizeOverflow)?,
             );
-            let seed = QDartId(u32::try_from(seed_index).map_err(|_| ResourceError::SizeOverflow)?);
             let component = node_components[darts[seed_index].from_node.0 as usize];
             let mut current = seed;
             loop {
+                work.charge_into_error(1)?;
                 let current_index = current.0 as usize;
                 if let Some(previous) = dart_faces[current_index] {
                     if current == seed && previous == face {
@@ -157,21 +150,9 @@ impl QuotientFaces {
                     .into());
                 }
                 dart_faces[current_index] = Some(face);
-                let dart = darts[current_index];
-                let twin = QDartId(current.0 ^ 1);
-                let twin_position = dart_positions[twin.0 as usize];
-                let target = dart.to_node.0 as usize;
-                let row_start = outgoing_offsets[target];
-                let row_end = outgoing_offsets[target + 1];
-                let row_len = row_end - row_start;
-                if row_len == 0 {
-                    return Err(GeometryErrorKind::Invalid(
-                        "an exact Q dart reaches a node with an empty fan".into(),
-                    )
-                    .into());
-                }
-                let next_position = twin_position.wrapping_add(row_len).wrapping_sub(1) % row_len;
-                current = outgoing[row_start + next_position];
+                current = rotation.checked_left_successor(current).ok_or_else(|| {
+                    GeometryErrorKind::Invalid("an exact Q dart has no successor in its fan".into())
+                })?;
                 if current == seed {
                     if dart_faces[current.0 as usize] != Some(face) {
                         return Err(GeometryErrorKind::Invalid(
@@ -193,15 +174,22 @@ impl QuotientFaces {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut span_local_faces = vec![None; chart_data.spans.len()];
-        for (span, dart) in chart_data.spans.iter().zip(&span_darts) {
-            if let Some(dart) = dart {
-                span_local_faces[span.id.0 as usize] = Some([
-                    dart_faces[dart.0 as usize],
-                    dart_faces[(dart.0 ^ 1) as usize],
-                ]);
-            }
-        }
+        // Forward and reverse darts were issued together in span order.
+        let span_local_faces = span_darts
+            .iter()
+            .map(|dart| {
+                dart.map(|forward| {
+                    [
+                        dart_faces[forward.0 as usize],
+                        dart_faces[(forward.0 ^ 1) as usize],
+                    ]
+                })
+            })
+            .collect();
+        work.charge_product_into_error(component_count, 4)?;
+        work.charge_product_into_error(degree.len(), 1)?;
+        work.charge_product_into_error(face_span.len(), 1)?;
+        work.charge_product_into_error(local_faces.len(), 1)?;
         validate_spherical_components(
             component_count,
             &chart_data.spans,
@@ -216,9 +204,10 @@ impl QuotientFaces {
             &node_components,
             component_count,
             &darts,
-            &outgoing,
-            &outgoing_offsets,
+            &fans,
             &dart_faces,
+            &local_faces,
+            work,
         )?;
 
         let cut = chart_data.cut;
@@ -232,8 +221,7 @@ impl QuotientFaces {
             spans: chart_data.spans,
             darts,
             span_darts,
-            outgoing,
-            outgoing_offsets,
+            fans,
             dart_positions,
             dart_faces,
             local_faces,
@@ -259,32 +247,56 @@ impl UnionFind {
         }
     }
 
+    pub(in crate::geometry::topology::q) fn find(&mut self, node: usize) -> usize {
+        self.find_with_work(node, &mut Unmetered)
+            .expect("unmetered union-find")
+    }
+
     #[expect(
         clippy::indexing_slicing,
         reason = "union-find IDs are admitted from the exact component and local-face counts"
     )]
-    pub(in crate::geometry::topology::q) fn find(&mut self, mut node: usize) -> usize {
+    pub(super) fn find_with_work(
+        &mut self,
+        mut node: usize,
+        work: &mut impl Work,
+    ) -> Result<usize> {
+        work.charge_into_error(1)?;
         while self.parent[node] != node {
+            work.charge_into_error(1)?;
             self.parent[node] = self.parent[self.parent[node]];
             node = self.parent[node];
         }
-        node
+        Ok(node)
+    }
+
+    pub(in crate::geometry::topology::q) fn union(&mut self, left: usize, right: usize) {
+        self.union_with_work(left, right, &mut Unmetered)
+            .expect("unmetered union-find");
     }
 
     #[expect(
         clippy::indexing_slicing,
         reason = "union-find roots are produced by find over the same admitted arrays"
     )]
-    pub(in crate::geometry::topology::q) fn union(&mut self, left: usize, right: usize) {
-        let (mut left, mut right) = (self.find(left), self.find(right));
-        if left == right {
-            return;
+    pub(super) fn union_with_work(
+        &mut self,
+        left: usize,
+        right: usize,
+        work: &mut impl Work,
+    ) -> Result<()> {
+        let (mut left, mut right) = (
+            self.find_with_work(left, work)?,
+            self.find_with_work(right, work)?,
+        );
+        if left != right {
+            if self.size[left] < self.size[right] {
+                std::mem::swap(&mut left, &mut right);
+            }
+            self.parent[right] = left;
+            self.size[left] = self.size[left].wrapping_add(self.size[right]);
         }
-        if self.size[left] < self.size[right] {
-            std::mem::swap(&mut left, &mut right);
-        }
-        self.parent[right] = left;
-        self.size[left] = self.size[left].wrapping_add(self.size[right]);
+        Ok(())
     }
 }
 
@@ -315,13 +327,24 @@ pub(in crate::geometry::topology::q) fn is_collapsed_pole_span(
     Ok(start.point.y.try_cmp(&latitude)?.is_eq() && end.point.y.try_cmp(&latitude)?.is_eq())
 }
 
+#[cfg(test)]
 pub(in crate::geometry::topology::q) fn compare_q_darts(
     chart: QFaceChart<'_>,
     darts: &[QDart],
     left: QDartId,
     right: QDartId,
 ) -> Result<Ordering> {
-    let order = compare_q_darts_with_points(chart, darts, left, right, |port_id| {
+    compare_q_darts_with_work(chart, darts, left, right, &mut Unmetered)
+}
+
+fn compare_q_darts_with_work(
+    chart: QFaceChart<'_>,
+    darts: &[QDart],
+    left: QDartId,
+    right: QDartId,
+    work: &mut impl Work,
+) -> Result<Ordering> {
+    let order = compare_q_darts_with_points_and_work(chart, darts, left, right, work, |port_id| {
         chart
             .ports
             .get(port_id.0 as usize)
@@ -364,8 +387,8 @@ pub(in crate::geometry::topology::q) fn compare_q_darts(
         )
     } else {
         (
-            vector_difference(&left_origin.point, &left_target.point)?,
-            vector_difference(&right_origin.point, &right_target.point)?,
+            vector_difference_with_work(&left_origin.point, &left_target.point, work)?,
+            vector_difference_with_work(&right_origin.point, &right_target.point, work)?,
         )
     };
     Err(coincident_q_ray_error(
@@ -377,13 +400,15 @@ pub(in crate::geometry::topology::q) fn compare_q_darts(
     ))
 }
 
-pub(in crate::geometry::topology) fn compare_q_darts_with_points<'point>(
+fn compare_q_darts_with_points_and_work<'point>(
     chart: QFaceChart<'_>,
     darts: &[QDart],
     left: QDartId,
     right: QDartId,
+    work: &mut impl Work,
     mut point_for_port: impl FnMut(QPortId) -> Result<&'point ExactChartPoint>,
 ) -> Result<Ordering> {
+    work.charge_into_error(1)?;
     let left = darts
         .get(left.0 as usize)
         .ok_or_else(|| GeometryErrorKind::Invalid("Q fan references an unknown dart".into()))?;
@@ -406,16 +431,9 @@ pub(in crate::geometry::topology) fn compare_q_darts_with_points<'point>(
     let right_target = point_for_port(right.to_port)?;
 
     if let Some(pole) = node.pole {
-        let canonical_longitude = |longitude: &ExactRational| -> Result<ExactRational> {
-            if longitude.try_cmp(chart.cut_east)?.is_eq() {
-                Ok(chart.cut.clone())
-            } else {
-                Ok(longitude.clone())
-            }
-        };
-        let left_longitude = canonical_longitude(&left_origin.x)?;
-        let right_longitude = canonical_longitude(&right_origin.x)?;
-        let longitude_order = compare_pole_meridians(pole, &left_longitude, &right_longitude)?;
+        let left_longitude = canonical_pole_longitude(chart, &left_origin.x)?;
+        let right_longitude = canonical_pole_longitude(chart, &right_origin.x)?;
+        let longitude_order = compare_pole_meridians(pole, left_longitude, right_longitude)?;
         if !longitude_order.is_eq() {
             return Ok(longitude_order);
         }
@@ -424,9 +442,9 @@ pub(in crate::geometry::topology) fn compare_q_darts_with_points<'point>(
         return compare_pole_tangent_rays(pole, &left_ray, &right_ray);
     }
 
-    let left_ray = vector_difference(left_origin, left_target)?;
-    let right_ray = vector_difference(right_origin, right_target)?;
-    compare_exact_rays_allow_equal(&left_ray, &right_ray)
+    let left_ray = vector_difference_with_work(left_origin, left_target, work)?;
+    let right_ray = vector_difference_with_work(right_origin, right_target, work)?;
+    compare_exact_rays_with_work(&left_ray, &right_ray, work)
 }
 
 pub(in crate::geometry::topology::q) fn coincident_q_ray_error(
@@ -445,29 +463,24 @@ pub(in crate::geometry::topology::q) fn coincident_q_ray_error(
     .into()
 }
 
-pub(in crate::geometry::topology::q) fn compare_exact_rays(
-    left: &(ExactRational, ExactRational),
-    right: &(ExactRational, ExactRational),
-) -> Result<Ordering> {
-    let order = compare_exact_rays_allow_equal(left, right)?;
-    if order.is_eq() {
-        return Err(GeometryErrorKind::Invalid(
-            "two exact Q spans leave a quotient port in the same tangent direction".into(),
-        )
-        .into());
-    }
-    Ok(order)
-}
-
 pub(in crate::geometry::topology::q) fn compare_exact_rays_allow_equal(
     left: &(ExactRational, ExactRational),
     right: &(ExactRational, ExactRational),
 ) -> Result<Ordering> {
+    compare_exact_rays_with_work(left, right, &mut Unmetered)
+}
+
+fn compare_exact_rays_with_work(
+    left: &(ExactRational, ExactRational),
+    right: &(ExactRational, ExactRational),
+    work: &mut impl Work,
+) -> Result<Ordering> {
+    work.charge_into_error(1)?;
     let half_order = exact_ray_half(left).cmp(&exact_ray_half(right));
     if !half_order.is_eq() {
         return Ok(half_order);
     }
-    match vector_cross(left, right)?.sign() {
+    match vector_cross_with_work(left, right, work)?.sign() {
         ExactSign::Positive => Ok(Ordering::Less),
         ExactSign::Negative => Ok(Ordering::Greater),
         ExactSign::Zero => Ok(Ordering::Equal),
@@ -496,11 +509,12 @@ pub(in crate::geometry::topology::q) fn pole_tangent_ray(
     Ok((dx, dy))
 }
 
-pub(in crate::geometry::topology::q) fn compare_q_dart_to_direction(
+fn compare_q_dart_to_direction_with_work(
     chart: QFaceChart<'_>,
     darts: &[QDart],
     dart: QDartId,
     direction: &(ExactRational, ExactRational),
+    work: &mut impl Work,
 ) -> Result<Ordering> {
     let dart = darts.get(dart.0 as usize).ok_or_else(|| {
         GeometryErrorKind::Invalid("Q direction references an unknown dart".into())
@@ -522,64 +536,147 @@ pub(in crate::geometry::topology::q) fn compare_q_dart_to_direction(
         .ports
         .get(dart.to_port.0 as usize)
         .ok_or_else(|| GeometryErrorKind::Invalid("Q direction has no target port".into()))?;
-    compare_exact_rays(&vector_difference(&origin.point, &target.point)?, direction)
+    compare_exact_rays_with_work(
+        &vector_difference_with_work(&origin.point, &target.point, work)?,
+        direction,
+        work,
+    )
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "the Q outgoing range is the admitted CSR fan for this dense node ID"
-)]
 pub(in crate::geometry::topology::q) fn face_in_direction(
     chart: QFaceChart<'_>,
     darts: &[QDart],
-    outgoing: &[QDartId],
-    offsets: &[usize],
+    fans: QNodeFans<'_>,
     dart_faces: &[QLocalFaceId],
     node: QNodeId,
     direction: &(ExactRational, ExactRational),
 ) -> Result<QLocalFaceId> {
-    let node_index = node.0 as usize;
-    let start = *offsets.get(node_index).ok_or_else(|| {
+    face_in_direction_with_work(
+        chart,
+        darts,
+        fans,
+        dart_faces,
+        node,
+        direction,
+        &mut Unmetered,
+    )
+}
+
+pub(super) fn face_in_direction_with_work(
+    chart: QFaceChart<'_>,
+    darts: &[QDart],
+    fans: QNodeFans<'_>,
+    dart_faces: &[QLocalFaceId],
+    node: QNodeId,
+    direction: &(ExactRational, ExactRational),
+    work: &mut impl Work,
+) -> Result<QLocalFaceId> {
+    face_in_direction_limit(
+        chart,
+        darts,
+        fans,
+        dart_faces,
+        node,
+        direction,
+        Ordering::Equal,
+        work,
+    )
+}
+
+/// Cut-ray face in the chart-west limit, including a cut-aligned source span.
+///
+/// The north ray tilts counterclockwise and the south ray clockwise. This
+/// symbolic side survives encoded cut contacts without a coordinate epsilon.
+pub(in crate::geometry::topology::q) fn face_west_of_cut_with_work(
+    chart: QFaceChart<'_>,
+    darts: &[QDart],
+    fans: QNodeFans<'_>,
+    dart_faces: &[QLocalFaceId],
+    node: QNodeId,
+    north: bool,
+    work: &mut impl Work,
+) -> Result<QLocalFaceId> {
+    let direction = (
+        ExactRational::zero(),
+        ExactRational::from_f64(if north { 1.0 } else { -1.0 }),
+    );
+    face_in_direction_limit(
+        chart,
+        darts,
+        fans,
+        dart_faces,
+        node,
+        &direction,
+        if north {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        },
+        work,
+    )
+}
+
+/// The last dart before the boundary, wrapping to the last ray at angle zero.
+fn preceding_dart(fan: &[QDartId], boundary: usize) -> Option<QDartId> {
+    let (prefix, _) = fan.split_at(boundary);
+    prefix.last().or_else(|| fan.last()).copied()
+}
+
+fn face_in_direction_limit(
+    chart: QFaceChart<'_>,
+    darts: &[QDart],
+    fans: QNodeFans<'_>,
+    dart_faces: &[QLocalFaceId],
+    node: QNodeId,
+    direction: &(ExactRational, ExactRational),
+    limit: Ordering,
+    work: &mut impl Work,
+) -> Result<QLocalFaceId> {
+    let fan = fans.get_row(node.0 as usize).ok_or_else(|| {
         GeometryErrorKind::Invalid("Q face query references an unknown node".into())
     })?;
-    let end = *offsets.get(node_index + 1).ok_or_else(|| {
-        GeometryErrorKind::Invalid("Q face query references an incomplete fan".into())
-    })?;
-    if start == end {
+    if fan.is_empty() {
         return Err(
             GeometryErrorKind::Invalid("Q face query reached an isolated node".into()).into(),
         );
     }
-    let mut low = start;
-    let mut high = end;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        let dart = outgoing[middle];
-        match compare_q_dart_to_direction(chart, darts, dart, direction)? {
-            Ordering::Less => low = middle + 1,
-            Ordering::Equal => {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q face germ overlaps an exact source span".into(),
-                )
-                .into());
-            },
-            Ordering::Greater => high = middle,
+    let boundary = try_partition_point(fan, |&dart| {
+        work.charge_into_error(1)?;
+        match compare_q_dart_to_direction_with_work(chart, darts, dart, direction, work)? {
+            Ordering::Less => Ok(true),
+            Ordering::Greater => Ok(false),
+            Ordering::Equal if limit == Ordering::Equal => Err(GeometryErrorKind::Invalid(
+                "Q face germ overlaps an exact source span".into(),
+            )
+            .into()),
+            Ordering::Equal => Ok(limit == Ordering::Greater),
         }
-    }
-    let preceding = if low == start { end - 1 } else { low - 1 };
-    let dart = outgoing[preceding];
+    })?;
+    let dart = preceding_dart(fan, boundary)
+        .ok_or_else(|| GeometryErrorKind::Invalid("Q face query found no dart face".into()))?;
     dart_faces
         .get(dart.0 as usize)
         .copied()
         .ok_or_else(|| GeometryErrorKind::Invalid("Q face query found no dart face".into()).into())
 }
 
-pub(in crate::geometry::topology::q) fn compare_pole_dart_to_longitude(
+/// Both cut banks use the west meridian when ordering departures at a pole.
+fn canonical_pole_longitude<'a>(
+    chart: QFaceChart<'a>,
+    longitude: &'a ExactRational,
+) -> Result<&'a ExactRational> {
+    if longitude.try_cmp(chart.cut_east)?.is_eq() {
+        Ok(chart.cut)
+    } else {
+        Ok(longitude)
+    }
+}
+
+fn pole_departure_before_west_cut(
     chart: QFaceChart<'_>,
     darts: &[QDart],
     dart: QDartId,
-) -> Result<Ordering> {
+) -> Result<bool> {
     let dart = darts
         .get(dart.0 as usize)
         .ok_or_else(|| GeometryErrorKind::Invalid("pole fan references an unknown dart".into()))?;
@@ -594,25 +691,14 @@ pub(in crate::geometry::topology::q) fn compare_pole_dart_to_longitude(
         .ports
         .get(dart.from_port.0 as usize)
         .ok_or_else(|| GeometryErrorKind::Invalid("pole dart has no origin port".into()))?;
-    let target = chart
-        .ports
-        .get(dart.to_port.0 as usize)
-        .ok_or_else(|| GeometryErrorKind::Invalid("pole dart has no target port".into()))?;
-    let longitude = if origin.point.x.try_cmp(chart.cut_east)?.is_eq() {
-        chart.cut.clone()
-    } else {
-        origin.point.x.clone()
-    };
-    let order = compare_pole_meridians(pole, &longitude, chart.cut)?;
+    let longitude = canonical_pole_longitude(chart, &origin.point.x)?;
+    let order = compare_pole_meridians(pole, longitude, chart.cut)?;
     if !order.is_eq() {
-        return Ok(order);
+        return Ok(order.is_lt());
     }
-    let cut_germ = (ExactRational::zero(), ExactRational::from_f64(-1.0));
-    compare_pole_tangent_rays(
-        pole,
-        &pole_tangent_ray(&origin.point, &target.point)?,
-        &cut_germ,
-    )
+    // The meridian limit precedes the complete north-pole group, and follows
+    // the complete south-pole group because its circular order is reversed.
+    Ok(pole == ChartPole::South)
 }
 
 pub(in crate::geometry::topology::q) fn compare_pole_meridians(
@@ -643,48 +729,26 @@ pub(in crate::geometry::topology::q) fn compare_pole_tangent_rays(
     })
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "the Q outgoing range is the admitted CSR fan for this dense pole node ID"
-)]
-pub(in crate::geometry::topology::q) fn face_at_pole_longitude(
+pub(in crate::geometry::topology::q) fn face_west_of_cut_at_pole(
     chart: QFaceChart<'_>,
     darts: &[QDart],
-    outgoing: &[QDartId],
-    offsets: &[usize],
+    fans: QNodeFans<'_>,
     dart_faces: &[QLocalFaceId],
     node: QNodeId,
 ) -> Result<QLocalFaceId> {
-    let node_index = node.0 as usize;
-    let start = *offsets.get(node_index).ok_or_else(|| {
+    let fan = fans.get_row(node.0 as usize).ok_or_else(|| {
         GeometryErrorKind::Invalid("pole query references an unknown node".into())
     })?;
-    let end = *offsets.get(node_index + 1).ok_or_else(|| {
-        GeometryErrorKind::Invalid("pole query references an incomplete fan".into())
-    })?;
-    if start == end {
+    if fan.is_empty() {
         return Err(
             GeometryErrorKind::Invalid("pole query reached an isolated pole".into()).into(),
         );
     }
-    let mut low = start;
-    let mut high = end;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        match compare_pole_dart_to_longitude(chart, darts, outgoing[middle])? {
-            Ordering::Less => low = middle + 1,
-            Ordering::Equal => {
-                return Err(GeometryErrorKind::Invalid(
-                    "the selected cut overlaps a pole tangent germ".into(),
-                )
-                .into());
-            },
-            Ordering::Greater => high = middle,
-        }
-    }
-    let preceding = if low == start { end - 1 } else { low - 1 };
-    let dart = outgoing[preceding];
+    let boundary = try_partition_point(fan, |&dart| {
+        pole_departure_before_west_cut(chart, darts, dart)
+    })?;
+    let dart = preceding_dart(fan, boundary)
+        .ok_or_else(|| GeometryErrorKind::Invalid("pole query found no incident face".into()))?;
     dart_faces.get(dart.0 as usize).copied().ok_or_else(|| {
         GeometryErrorKind::Invalid("pole query found no incident face".into()).into()
     })

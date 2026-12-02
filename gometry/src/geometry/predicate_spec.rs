@@ -66,9 +66,19 @@ const fn kind_class(kind: GeometryKind) -> KindClass {
     match kind {
         GeometryKind::Point => KindClass::Point,
         GeometryKind::MultiPoint => KindClass::MultiPoint,
-        GeometryKind::LineString | GeometryKind::MultiLineString => KindClass::Curve,
-        GeometryKind::Polygon | GeometryKind::MultiPolygon => KindClass::Surface,
+        GeometryKind::LineString
+        | GeometryKind::MultiLineString
+        | GeometryKind::CircularString
+        | GeometryKind::CompoundCurve
+        | GeometryKind::MultiCurve => KindClass::Curve,
         GeometryKind::GeometryCollection => KindClass::Collection,
+        GeometryKind::Polygon
+        | GeometryKind::MultiPolygon
+        | GeometryKind::CurvePolygon
+        | GeometryKind::MultiSurface
+        | GeometryKind::PolyhedralSurface
+        | GeometryKind::Tin
+        | GeometryKind::Triangle => KindClass::Surface,
     }
 }
 

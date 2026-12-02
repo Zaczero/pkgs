@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import itertools
 import math
-import operator
 import random
 from fractions import Fraction
-from itertools import combinations, pairwise
+from itertools import combinations
 
 import gometry as gm
 import numpy as np
@@ -23,7 +22,7 @@ def _carrier(points: tuple[tuple[float, float], ...], carrier: str) -> gm.Geomet
 
 
 def _edges(
-    source: gm.Geometry, clip: gm.Geometry | str, frontend: str
+    source: gm.Geometry, clip: gm.Geometry | None, frontend: str
 ) -> gm.GeometryArray:
     if frontend == 'packed':
         return gm.GeometryArray([source]).voronoi(output='edges', clip=clip)[0]
@@ -46,34 +45,17 @@ def _normalized_edges(
     return tuple(sorted(normalized))
 
 
-def _outcome(
-    points: list[tuple[float, float]], clip: gm.Geometry | str
-) -> tuple[str, object]:
-    # Cells are byte-identical between the lanes. Edges are the same segments,
-    # but each lane orders and directs its list by its own construction (the
-    # subdivision walk versus the dual's lexicographic canon), so they compare
-    # as a set of undirected segments.
-    try:
-        source = gm.MultiPoint(points)
-        segments = set()
-        for edge in source.voronoi(output='edges', clip=clip):
-            coords = [tuple(xy[:2]) for xy in edge.coords]
-            segments.update(
-                (start, end) if start <= end else (end, start)
-                for start, end in pairwise(coords)
-            )
-        return (
-            'ok',
-            tuple(
-                cell.to_wkb() for cell in source.voronoi(output='polygons', clip=clip)
-            ),
-            frozenset(segments),
-        )
-    except (gm.GeometryError, OverflowError, gm.ResourceLimitError) as error:
-        return ('error', str(error))
+def _diagram(
+    points: list[tuple[float, float]], clip: gm.Polygon | None
+) -> tuple[tuple[bytes, ...], tuple[tuple[tuple[float, float], ...], ...]]:
+    source = gm.MultiPoint(points)
+    return (
+        tuple(cell.to_wkb() for cell in source.voronoi(output='polygons', clip=clip)),
+        _normalized_edges(source.voronoi(output='edges', clip=clip)),
+    )
 
 
-def _rectangle_clip(points: list[tuple[float, float]], mode: str) -> gm.Geometry:
+def _rectangle_clip(points: list[tuple[float, float]], mode: str) -> gm.Polygon:
     source = gm.MultiPoint(points)
     bounds = source.bounds
     assert bounds is not None
@@ -105,11 +87,8 @@ def _rectangle_clip(points: list[tuple[float, float]], mode: str) -> gm.Geometry
     )
 
 
-def _differential_cases() -> list[tuple[str, list[tuple[float, float]], str]]:
-    # The dual branch is selected for at least three normal sites. One random
-    # Frozen coordinates from the prior random six-site case cover both finite
-    # boundary spellings; a cocircular case keeps the exact tie topology
-    # without replaying production-scale inputs.
+def _rectangle_cases() -> list[tuple[str, list[tuple[float, float]], str]]:
+    # Six stored sites exercise both an explicit envelope and the padded domain.
     random6 = [
         (636.9616873214543, 269.7867137638703),
         (40.97352393619469, 16.527635528529096),
@@ -141,20 +120,24 @@ def _differential_cases() -> list[tuple[str, list[tuple[float, float]], str]]:
             'envelope',
         ),
         (
-            'subnormal-envelope',
-            [
-                (0.0, 0.0),
-                (5e-324, 0.0),
-                (0.0, 5e-324),
-                (1e-300, 1e-300),
-                (2e-300, 3e-300),
-            ],
+            'representable-subnormal-envelope',
+            _subnormal_sites(4 * math.ulp(0.0)),
             'envelope',
         ),
     ]
 
 
-DIFFERENTIAL_CASES = _differential_cases()
+def _subnormal_sites(spacing: float) -> list[tuple[float, float]]:
+    return [
+        (0.0, 0.0),
+        (spacing, 0.0),
+        (0.0, spacing),
+        (1e-300, 1e-300),
+        (2e-300, 3e-300),
+    ]
+
+
+RECTANGLE_CASES = _rectangle_cases()
 
 PERMUTATION_FAMILIES: list[tuple[str, tuple[tuple[float, float], ...]]] = [
     (
@@ -181,38 +164,59 @@ PERMUTATION_FAMILIES: list[tuple[str, tuple[tuple[float, float], ...]]] = [
 ]
 
 
-# One case per branch rather than one for the old production-scale sweep. The
-# case id names the input that diverged and keeps the named/polygon comparison
-# independently reportable under xdist.
 @pytest.mark.parametrize(
     ('points', 'clip'),
+    [pytest.param(points, clip, id=label) for label, points, clip in RECTANGLE_CASES],
+)
+def test_explicit_rectangle_preserves_domain(
+    points: list[tuple[float, float]], clip: str
+) -> None:
+    rectangle = _rectangle_clip(points, clip)
+    source = gm.MultiPoint(points)
+    cells = source.voronoi(output='polygons', clip=rectangle)
+    _assert_partition(cells, rectangle)
+    for cell, site in zip(cells, points, strict=True):
+        assert gm.covers(cell, gm.Point(*site))
+    if clip == 'padded':
+        assert _diagram(points, None) == _diagram(points, rectangle)
+
+
+@pytest.mark.parametrize('frontend', ['scalar', 'packed'])
+@pytest.mark.parametrize(
+    ('output', 'operation'),
     [
-        pytest.param(points, clip, id=label)
-        for label, points, clip in DIFFERENTIAL_CASES
+        ('polygons', 'voronoi_cells'),
+        ('edges', 'voronoi_edge_lines'),
     ],
 )
-def test_combinatorial_dual_is_byte_identical_to_explicit_rectangle(
-    points: list[tuple[float, float]],
-    clip: str,
+def test_clip_contact_between_adjacent_subnormal_sites_is_unrepresentable(
+    frontend: str, output: str, operation: str
 ) -> None:
-    named = _outcome(points, clip)
-    explicit = _outcome(points, _rectangle_clip(points, clip))
-    assert named == explicit
+    # The bottom-edge separator must fall strictly between the corner site
+    # and its neighbor: either endpoint would collapse a vertex or hit a site.
+    points = _subnormal_sites(math.ulp(0.0))
+    source = gm.MultiPoint(points)
+    clip = _rectangle_clip(points, 'envelope')
+    draw = _cells if output == 'polygons' else _edges
+    with pytest.raises(OverflowError) as raised:
+        draw(source, clip, frontend)
+    assert raised.value.code == 'output_unrepresentable'
+    assert raised.value.operation == operation
 
 
 @pytest.mark.parametrize(
     'family',
     [pytest.param(family, id=label) for label, family in PERMUTATION_FAMILIES],
 )
-def test_voronoi_is_byte_identical_to_explicit_rectangle_under_representative_site_orders(
+def test_default_matches_explicit_padding_for_representative_site_orders(
     family: tuple[tuple[float, float], ...],
 ) -> None:
     # Original, cyclic shift, and reverse cover order direction and a changed
     # insertion start without replaying all n! equivalent permutations.
     orders = (family, family[1:] + family[:1], family[::-1])
     assert all(
-        _outcome(list(order), 'envelope')
-        == _outcome(list(order), _rectangle_clip(list(order), 'envelope'))
+        _diagram(list(order), None)
+        == _diagram(list(order), _rectangle_clip(list(order), 'padded'))
         for order in orders
     )
 
@@ -298,7 +302,7 @@ def test_seeded_binary64_witnesses_are_repaired_for_both_products() -> None:
 
     for index, points in enumerate(witnesses):
         source = gm.MultiPoint(points)
-        cells = source.voronoi(output='polygons', clip='padded')
+        cells = source.voronoi(output='polygons')
         assert len(cells) == len(points), index
         assert all(cell.is_valid for cell in cells), index
         assert gm.coverage_is_valid(cells), index
@@ -306,7 +310,7 @@ def test_seeded_binary64_witnesses_are_repaired_for_both_products() -> None:
             sum(gm.covers(cell, gm.Point(*site)) for cell in cells) == 1
             for site in points
         ), index
-        edges = source.voronoi(output='edges', clip='padded')
+        edges = source.voronoi(output='edges')
         assert all(edge.geometry_type == 'LineString' for edge in edges), index
 
 
@@ -341,14 +345,16 @@ def test_strip_cells_take_adjacent_floats_beside_colliding_clip_vertices(
     # the bisector's side, splitting the rectangle into three horizontal strips.
     lower = math.nextafter(-0.45, math.inf)
     upper = math.nextafter(0.55, -math.inf)
-    assert sorted((cell.bounds for cell in cells), key=operator.itemgetter(1)) == [
+    assert len(cells) == len(points)
+    assert isinstance(cells[-1], gm.Polygon)
+    assert cells[-1].is_empty
+    assert [cell.bounds for cell in cells[:3]] == [
         (-1.0, -2.0, 1.0, lower),
         (-1.0, lower, 1.0, upper),
         (-1.0, upper, 1.0, 2.0),
     ]
-    for point in points[:3]:
-        assert sum(gm.covers(cell, gm.Point(*point)) for cell in cells) == 1
-    assert not any(gm.covers(cell, gm.Point(*points[3])) for cell in cells)
+    for cell, point in zip(cells[:3], points[:3], strict=True):
+        assert gm.covers(cell, gm.Point(*point))
 
 
 @pytest.mark.parametrize('carrier', ['multipart', 'collection'])
@@ -372,8 +378,9 @@ def test_noncocircular_near_diagram_is_exact_and_permutation_invariant(
             ((0.0, 0.0), (62.0, -59.04761904761905)),
         ))
     )
+    clip = _rectangle_clip(list(sites), 'envelope')
     observed = {
-        _normalized_edges(_edges(_carrier(order, carrier), 'envelope', frontend))
+        _normalized_edges(_edges(_carrier(order, carrier), clip, frontend))
         for order in itertools.permutations(sites)
     }
     assert observed == {expected}
@@ -427,7 +434,12 @@ def test_mixed_outer_and_unit_sites_keep_two_active_cells(
     source = _carrier(tuple(sites), carrier)
     clip = gm.box(-2, -2, 2, 2)
     cells = _cells(source, clip, frontend)
-    assert len(cells) == 2
+    assert len(cells) == len(sites)
+    for cell, site in zip(cells, sites, strict=True):
+        if site in outer:
+            assert cell.is_empty and isinstance(cell, gm.Polygon)
+        else:
+            assert gm.covers(cell, gm.Point(*site))
     _assert_partition(cells, clip)
     assert _normalized_edges(_edges(source, clip, frontend)) == (
         ((0.5, -2.0), (0.5, 2.0)),
@@ -525,7 +537,8 @@ def test_array_voronoi_edge_lines_concat_preserves_missing_and_empty_groups() ->
         gm.MultiPoint([(0.0, 0.0)]),
         gm.MultiPoint([(0.0, 0.0), (4.0, 4.0)]),
     ])
-    edges = arr.voronoi(output='edges', clip='envelope')
+    clip = gm.box(0.0, 0.0, 4.0, 4.0)
+    edges = arr.voronoi(output='edges', clip=clip)
     assert isinstance(edges, gm.ListArray)
     assert len(edges) == 4
     assert edges.offsets.tolist() == [0, 1, 1, 1, 2]
@@ -618,7 +631,7 @@ def test_seeded_4097_site_padded_diagram_completes_under_the_public_budget() -> 
     rng = random.Random(0xC0DEC0DE)
     sites = [(rng.random(), rng.random()) for _ in range(4097)]
 
-    cells = gm.MultiPoint(sites).voronoi(output='polygons', clip='padded')
+    cells = gm.MultiPoint(sites).voronoi(output='polygons')
 
     assert len(cells) == len(sites)
     assert all(cell.is_valid for cell in cells)
@@ -629,7 +642,7 @@ def test_convex_position_completes_with_certified_frame_walk() -> None:
     # puts every site on the same convex parabola chain.
     sites = [(float(i), float(i * i)) for i in range(6)]
 
-    cells = gm.MultiPoint(sites).voronoi(output='polygons', clip='padded')
+    cells = gm.MultiPoint(sites).voronoi(output='polygons')
 
     assert len(cells) == len(sites)
     assert all(cell.is_valid for cell in cells)

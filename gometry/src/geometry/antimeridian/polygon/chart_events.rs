@@ -203,7 +203,8 @@ pub(super) fn lineal_shape_has_certified_no_chart_events(
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
-        | Shape::Empty(..) => false,
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => false,
     }
 }
 
@@ -307,7 +308,6 @@ pub(super) fn append_source_edge_events<M: ChartMetric>(
     latitude_scale: f64,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
     include_seam: bool,
-    circle_witnesses: bool,
     band: Option<(f64, f64, f64)>,
     source_capture: &mut ChartSourceCapture<'_>,
 ) -> Result<()> {
@@ -315,9 +315,8 @@ pub(super) fn append_source_edge_events<M: ChartMetric>(
         return Ok(());
     }
     let source_connection = chart_connection(source[0], source[1], frame)?;
-    let connection = if source_connection.step.is_circle()
-        || (source_connection.start.get().to_bits() == source[0].x.to_bits()
-            && source_connection.end.get().to_bits() == source[1].x.to_bits())
+    let connection = if source_connection.start.get().to_bits() == source[0].x.to_bits()
+        && source_connection.end.get().to_bits() == source[1].x.to_bits()
     {
         source_connection
     } else {
@@ -329,21 +328,6 @@ pub(super) fn append_source_edge_events<M: ChartMetric>(
     };
     let longitude = connection.retained();
     let mut events = Vec::new();
-    if circle_witnesses && connection.step.is_circle() {
-        events.reserve_exact(if include_seam { 4 } else { 3 });
-        for quarter in 1_i64..=3 {
-            insert_chart_event(&mut events, ChartEdgeEvent {
-                source: *source,
-                longitude,
-                parameter: ExactRational::new(
-                    ExactDyadic::from_i64(quarter),
-                    ExactDyadic::from_i64(4),
-                )?,
-                seam_longitude: None,
-                source_root: source_capture.root,
-            })?;
-        }
-    }
     if include_seam && let Some(event) = seam_event(source, longitude, frame, source_capture.root)?
     {
         insert_chart_event(&mut events, event)?;

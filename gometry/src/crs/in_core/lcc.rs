@@ -2,7 +2,8 @@
 
 use crate::crs::in_core::adjlon;
 use crate::crs::in_core::kernel::{
-    EPS10, Ellipsoid, ProjectionKernel, eccentricity, eccentricity_squared, msfn, phi2, tsfn,
+    EPS10, Ellipsoid, ProjectionKernel, eccentricity, eccentricity_squared, is_literal_pole, msfn,
+    phi2, tsfn,
 };
 use crate::crs::in_core::params::{
     FrameSpec, MethodSpec, OperationSpec, Projected, Requirement, admit_projection, epsg,
@@ -77,7 +78,7 @@ pub(super) fn lcc_setup(ellipsoid: Ellipsoid, params: LccParams) -> Option<Setup
         return None;
     }
 
-    let rho0 = if (phi0.abs() - std::f64::consts::FRAC_PI_2).abs() < EPS10 {
+    let rho0 = if is_literal_pole(phi0) {
         0.0
     } else {
         let (s0, c0) = phi0.sin_cos();
@@ -104,7 +105,9 @@ pub(super) fn geographic_to_lcc_unframed(
     let lam = adjlon(lam_rad);
     let phi = lat_rad;
 
-    let rho = if (phi.abs() - std::f64::consts::FRAC_PI_2).abs() < EPS10 {
+    // `tsfn` remains finite immediately beside either pole. An angular
+    // tolerance here would erase finite conic radii and invent a domain cap.
+    let rho = if is_literal_pole(phi) {
         if phi * setup.n <= 0.0 {
             return Err(GeometryErrorKind::projection_domain(
                 "coordinate is outside the Lambert Conformal Conic domain",
@@ -189,6 +192,7 @@ fn finalize_lcc_2sp(params: LccParams) -> Option<LccParams> {
 }
 
 impl ProjectionKernel for Lcc {
+    const PERIODIC_LONGITUDE: bool = true;
     type Setup = Setup;
     type MethodParams = LccParams;
 
@@ -279,4 +283,56 @@ pub(super) fn admit(
     ellipsoid: Ellipsoid,
 ) -> Option<Projected<Lcc>> {
     admit_projection::<Lcc>(operation, ellipsoid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spherical_setup(latitude_of_origin: f64) -> Setup {
+        lcc_setup(Ellipsoid::from_a_f(6_378_137.0, 0.0), LccParams {
+            lat_0_deg: latitude_of_origin,
+            lat_1_deg: 30.0,
+            lat_2_deg: 30.0,
+            k0: 1.0,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn neighbouring_latitudes_do_not_inherit_the_conic_pole_case() {
+        let setup = spherical_setup(0.0);
+        let pole = std::f64::consts::FRAC_PI_2;
+        for latitude in [
+            pole - 5.0e-11,
+            pole.next_down(),
+            -pole + 5.0e-11,
+            (-pole).next_up(),
+        ] {
+            // Positive longitude and positive cone constant give positive
+            // easting at every nonpolar latitude, including the former EPS10 cap.
+            let (x, y) =
+                geographic_to_lcc_unframed(std::f64::consts::FRAC_PI_3, latitude, &setup).unwrap();
+            assert!(x.is_finite() && x > 0.0);
+            assert!(y.is_finite());
+        }
+        let (x, _) = geographic_to_lcc_unframed(1.0, pole, &setup).unwrap();
+        assert_eq!(x, 0.0);
+        assert!(matches!(
+            geographic_to_lcc_unframed(1.0, -pole, &setup)
+                .unwrap_err()
+                .kind(),
+            crate::error::ErrorKind::Geometry(GeometryErrorKind::ProjectionDomain(_))
+        ));
+    }
+
+    #[test]
+    fn a_near_pole_origin_keeps_its_finite_reference_radius() {
+        let latitude = 90.0_f64 - 1.0e-9;
+        let setup = spherical_setup(latitude);
+        assert!(setup.rho0 > 0.0);
+        let (x, y) = geographic_to_lcc_unframed(0.0, latitude.to_radians(), &setup).unwrap();
+        assert_eq!(x, 0.0);
+        assert_eq!(y, 0.0, "the supplied origin maps to the false origin");
+    }
 }

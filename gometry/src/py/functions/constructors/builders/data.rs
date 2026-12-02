@@ -1,4 +1,20 @@
 use super::*;
+use crate::geometry::space::{DirectedRegionAdmission, ModelConstraint, SpaceResolver};
+
+/// Finish coordinate interpretation after native source context has resolved.
+///
+/// Native planar curves cannot pass a geographic result's Space admission.
+/// Remaining Planar polygon payloads therefore came from coordinate-only input;
+/// already-selected geographic values keep their stored boundary sides.
+pub(super) fn admit_coordinate_polygons(shape: Shape, space: &Space) -> Shape {
+    use crate::geometry::space::GeometryModel;
+    if matches!(space.model(), GeometryModel::Planar) {
+        return shape;
+    }
+    DirectedRegionAdmission::default()
+        .admit(&shape)
+        .unwrap_or(shape)
+}
 
 pub(super) fn geometry_from_buffer(
     buffer: crate::CoordSeqBuffer,
@@ -16,6 +32,9 @@ pub(super) fn geometry_from_buffer(
         GeometryKind::Point | GeometryKind::GeometryCollection => {
             unreachable!("coordinate-array factories construct sequences or polygons")
         },
+        kind @ crate::geometry::extended_kind!() => Err(
+            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", kind),
+        ),
     }
 }
 
@@ -147,7 +166,9 @@ fn multi_polygon_from_polygons(polygons: Vec<Polygon>) -> crate::error::Result<S
 pub(super) fn geometry_from_data_item(
     item: &Bound<'_, PyAny>,
     kind: GeometryKind,
-) -> PyResult<(Shape, Frame)> {
+    resolver: &mut SpaceResolver,
+    row: usize,
+) -> PyResult<Shape> {
     if let Some(geometry) = exact_geometry(item) {
         let shape = geometry.shape.shape();
         if GeometryKind::of(shape) != kind {
@@ -161,33 +182,62 @@ pub(super) fn geometry_from_data_item(
                 Some(shape.geometry_type()),
             ));
         }
-        return Ok((shape.clone(), geometry.frame.clone()));
+        resolver.push(
+            &geometry.frame,
+            ModelConstraint::of(shape),
+            row,
+            "GeometryArray",
+        )?;
+        return Ok(shape.clone());
     }
     match kind {
-        GeometryKind::LineString => Ok((
-            line_string_from_coordinates(coordinate_vertices(Some(item), None, None, None, None)?)?,
-            Frame::None,
-        )),
-        GeometryKind::Polygon => Ok((polygon_from_coordinates_item(item)?, Frame::None)),
-        GeometryKind::MultiPoint => {
-            Ok(
-                build_multi_point_parts(Some(item), None, None, None, None, None, None)?
-                    .finish()?,
-            )
-        },
-        GeometryKind::MultiLineString => {
-            Ok(build_multi_line_string_parts(Some(item), None, None)?.finish()?)
-        },
-        GeometryKind::MultiPolygon => {
-            Ok(build_multi_polygon_parts(Some(item), None, None)?.finish()?)
-        },
+        GeometryKind::LineString => Ok(line_string_from_coordinates(coordinate_vertices(
+            Some(item),
+            None,
+            None,
+            None,
+            None,
+        )?)?),
+        GeometryKind::Polygon => polygon_from_coordinates_item(item),
+        GeometryKind::MultiPoint => Ok(build_multi_point_parts(
+            Some(item),
+            None,
+            None,
+            None,
+            None,
+            SpaceRequest::default(),
+        )?
+        .collect_sources(resolver)?
+        .0),
+        GeometryKind::MultiLineString => Ok(build_multi_line_string_parts(
+            Some(item),
+            SpaceRequest::default(),
+        )?
+        .collect_sources(resolver)?
+        .0),
+        GeometryKind::MultiPolygon => Ok(build_multi_polygon_parts(
+            Some(item),
+            SpaceRequest::default(),
+        )?
+        .collect_sources(resolver)?
+        .0),
         GeometryKind::Point | GeometryKind::GeometryCollection => {
             unreachable!("coordinate-array factory kind")
+        },
+        kind @ crate::geometry::extended_kind!() => {
+            Err(crate::geometry::GeometryErrorKind::curve_or_surface("this operation", kind).into())
         },
     }
 }
 
 pub(super) fn polygon_from_coordinates_item(item: &Bound<'_, PyAny>) -> PyResult<Shape> {
+    if let Some(shell) = try_native_vertices(item, None, None)? {
+        return Ok(if shell.is_empty() {
+            Shape::typed_empty(GeometryKind::Polygon, shell.axes())
+        } else {
+            Shape::Polygon(Polygon::new(Ring::closed_coordseq(shell)?, Vec::new()))
+        });
+    }
     if let Some(buffer) = crate::try_coordseq_from_nd_buffer(
         item,
         None,
@@ -333,6 +383,9 @@ enum PolygonMember<'py> {
 }
 
 fn materialize_polygon_member<'py>(member: &Bound<'py, PyAny>) -> PyResult<PolygonMember<'py>> {
+    if let Some(coords) = try_native_vertices(member, None, None)? {
+        return Ok(PolygonMember::Buffer(coords));
+    }
     if let Some(buffer) = crate::try_coordseq_from_nd_buffer(
         member,
         None,

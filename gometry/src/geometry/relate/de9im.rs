@@ -33,6 +33,13 @@ impl De9im {
         String::from_utf8_lossy(&self.0).into_owned()
     }
 
+    /// Highest dimension occupied by the left operand, including boundary-only
+    /// support. An empty operand has no dimension. This reads the completed
+    /// model-owned relation, independently of declared kinds or area measures.
+    pub(crate) fn left_support_dimension(self) -> Option<Dimension> {
+        matrix_predicates::left_support_dimension(self)
+    }
+
     /// OGC pattern match on an ingress-validated pattern: `T` = non-empty,
     /// `F` = empty, digits exact, `*` = anything.
     pub(crate) fn matches(self, pattern: CompiledPattern) -> bool {

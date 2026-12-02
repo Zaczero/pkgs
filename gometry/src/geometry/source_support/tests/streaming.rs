@@ -137,7 +137,11 @@ fn assert_streaming_ring_vertices_and_edges(wkt: &str) {
     let Shape::Polygon(polygon) = &source else {
         panic!("fixture is a polygon");
     };
-    let vertices: Vec<_> = polygon.shell.iter_coords().collect();
+    let vertices: Vec<_> = polygon
+        .shell()
+        .expect("fixture polygon has a stored shell")
+        .iter_coords()
+        .collect();
     for &point in &vertices {
         assert_streaming_matches_reference(&source, point);
     }

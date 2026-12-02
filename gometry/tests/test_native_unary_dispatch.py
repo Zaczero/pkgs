@@ -7,9 +7,9 @@ import pytest
 
 def test_scalar_and_array_unary_facts_and_measures_are_identical() -> None:
     values = [
-        gm.box(0, 0, 1, 1, crs=4326),
-        gm.LineString([(0, 0), (1, 0)], crs=4326),
-        gm.Point(0, 0, crs=4326),
+        gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)),
+        gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326)),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
     ]
     array = gm.GeometryArray(values)
 
@@ -23,7 +23,7 @@ def test_scalar_and_array_unary_facts_and_measures_are_identical() -> None:
 
 
 def test_native_array_unary_paths_preserve_missing_rows_and_frame() -> None:
-    polygon = gm.box(0, 0, 1, 1, crs=4326)
+    polygon = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     array = gm.GeometryArray([polygon, None, polygon])
 
     assert array.crs == polygon.crs
@@ -38,14 +38,14 @@ def test_native_array_unary_paths_preserve_missing_rows_and_frame() -> None:
 def test_free_measures_normalize_nullable_native_iterables() -> None:
     geometries = [gm.box(0, 0, 2, 2), None, gm.LineString([(0, 0), (3, 4)])]
 
-    areas = gm.area(geometries, unit='planar')
-    lengths = gm.length(iter(geometries), unit='planar')
+    areas = gm.area(geometries, metric='cartesian')
+    lengths = gm.length(iter(geometries), metric='cartesian')
     assert areas[0] == 4.0 and math.isnan(areas[1]) and areas[2] == 0.0
     assert lengths[0] == 8.0 and math.isnan(lengths[1]) and lengths[2] == 5.0
 
 
 def test_native_antimeridian_errors_match_for_scalar_and_array() -> None:
-    projected = gm.LineString([(0, 0), (1, 1)], crs=3857)
+    projected = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=3857))
     with pytest.raises(gm.CRSError, match='geographic'):
         _ = projected.crosses_antimeridian
     with pytest.raises(gm.CRSError, match='geographic'):
@@ -53,8 +53,8 @@ def test_native_antimeridian_errors_match_for_scalar_and_array() -> None:
 
 
 def test_distance_3d_array_metric_resolution_error_stays_public() -> None:
-    values = gm.GeometryArray([gm.Point(0, 0, z=0, crs=4326)])
-    target = gm.Point(1, 0, z=0, crs=4326)
+    values = gm.GeometryArray([gm.Point(0, 0, z=0, space=gm.Space(crs=4326))])
+    target = gm.Point(1, 0, z=0, space=gm.Space(crs=4326))
 
     with pytest.raises(gm.CRSError) as raised:
         gm.distance_3d(values, target)
@@ -62,7 +62,7 @@ def test_distance_3d_array_metric_resolution_error_stays_public() -> None:
 
 
 def test_native_line_reference_methods_keep_typed_results_and_frames() -> None:
-    line = gm.LineString([(0, 0), (2, 0)], crs=3857)
+    line = gm.LineString([(0, 0), (2, 0)], space=gm.Space(crs=3857))
     points = line.line_interpolate(count=3)
 
     assert isinstance(points, gm.GeometryArray)
@@ -72,9 +72,9 @@ def test_native_line_reference_methods_keep_typed_results_and_frames() -> None:
 
     rows = gm.GeometryArray([line, None, line])
     probes = gm.GeometryArray([
-        gm.Point(1, 0, crs=3857),
+        gm.Point(1, 0, space=gm.Space(crs=3857)),
         None,
-        gm.Point(2, 0, crs=3857),
+        gm.Point(2, 0, space=gm.Space(crs=3857)),
     ])
     located = rows.line_locate(probes)
     assert located[0] == pytest.approx(1.0)
@@ -83,8 +83,8 @@ def test_native_line_reference_methods_keep_typed_results_and_frames() -> None:
 
 
 def test_geometry_collection_boundary_accepts_one_sequence_and_generator() -> None:
-    left = gm.box(0, 0, 1, 1, crs=3857)
-    right = gm.box(1, 0, 2, 1, crs=3857)
+    left = gm.box(0, 0, 1, 1, space=gm.Space(crs=3857))
+    right = gm.box(1, 0, 2, 1, space=gm.Space(crs=3857))
 
     single = gm.union_all(left)
     sequence = gm.union_all([left, right])
@@ -100,4 +100,4 @@ def test_pooled_iterables_use_the_geometry_array_boundary() -> None:
     with pytest.raises(TypeError, match='expected Geometry'):
         gm.union_all([gm.Point(0, 0), object()])
     with pytest.raises(gm.CRSMismatchError):
-        gm.union_all([gm.Point(0, 0), gm.Point(1, 1, crs=4326)])
+        gm.union_all([gm.Point(0, 0), gm.Point(1, 1, space=gm.Space(crs=4326))])

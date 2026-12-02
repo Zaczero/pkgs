@@ -256,8 +256,8 @@ def test_authored_compound_child_definition_is_exposed_and_used_for_metrics() ->
         WGS84_A * math.asinh(math.tan(0.5 * DEGREE)),
     )
 
-    left = gm.Point(100.0, 0.5, crs=compound)
-    right = gm.Point(101.0, 0.5, crs=compound)
+    left = gm.Point(100.0, 0.5, space=gm.Space(crs=compound))
+    right = gm.Point(101.0, 0.5, space=gm.Space(crs=compound))
     assert gm.distance(left, right) > 120_000.0
 
 
@@ -282,7 +282,10 @@ def test_authored_definition_crosses_pickle_arrow_geoparquet_and_pandas(
     pytest.importorskip('pyarrow')
     pytest.importorskip('pandas')
     authored = _mixed_geographic('lat-lon', 'east-north')
-    values = gm.GeometryArray([gm.Point(100.0, 0.5, crs=authored)], crs=authored)
+    values = gm.GeometryArray(
+        [gm.Point(100.0, 0.5, space=gm.Space(crs=authored))],
+        space=gm.Space(crs=authored),
+    )
 
     assert pickle.loads(pickle.dumps(authored)).definition == authored.definition
     arrow = gm.from_arrow(values.to_arrow())
@@ -318,11 +321,8 @@ def test_arrow_encodings_capsules_and_ipc_preserve_exact_crs_definition(
     pa = pytest.importorskip('pyarrow')
     expected_crs = gm.CRS(crs_input)
     values = gm.GeometryArray(
-        [
-            gm.Point(100.0, 0.5, crs=expected_crs),
-            None,
-        ],
-        crs=expected_crs,
+        [gm.Point(100.0, 0.5, space=gm.Space(crs=expected_crs)), None],
+        space=gm.Space(crs=expected_crs),
     )
 
     for encoding in ('auto', 'wkb'):
@@ -331,7 +331,7 @@ def test_arrow_encodings_capsules_and_ipc_preserve_exact_crs_definition(
         assert metadata['gometry:crs_definition'] == expected_crs.definition
 
         restored = gm.from_arrow(arrow)
-        assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+        assert restored.to_wkt() == values.to_wkt()
         assert restored.crs is not None
         assert restored.crs.definition == expected_crs.definition
         assert restored.is_missing.tolist() == [False, True]
@@ -344,7 +344,7 @@ def test_arrow_encodings_capsules_and_ipc_preserve_exact_crs_definition(
             'geometry'
         ]
         ipc_restored = gm.from_arrow(ipc_geometry)
-        assert ipc_restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+        assert ipc_restored.to_wkt() == values.to_wkt()
         assert ipc_restored.crs is not None
         assert ipc_restored.crs.definition == expected_crs.definition
 
@@ -357,7 +357,7 @@ def test_arrow_encodings_capsules_and_ipc_preserve_exact_crs_definition(
             return values.__arrow_c_stream__(requested_schema)
 
     stream_restored = gm.from_arrow(StreamOnly())
-    assert stream_restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+    assert stream_restored.to_wkt() == values.to_wkt()
     assert stream_restored.crs is not None
     assert stream_restored.crs.definition == expected_crs.definition
 
@@ -365,7 +365,9 @@ def test_arrow_encodings_capsules_and_ipc_preserve_exact_crs_definition(
 def test_arrow_epoch_roundtrip_preserves_exact_crs_definition() -> None:
     pa = pytest.importorskip('pyarrow')
     authored = gm.CRS(4326)
-    values = gm.points([1.0, 2.0], [3.0, 4.0], crs=authored, epoch=2020.0)
+    values = gm.points(
+        [1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=authored, epoch=2020.0)
+    )
 
     for encoding in ('auto', 'wkb'):
         arrow = values.to_arrow(encoding=encoding)
@@ -394,18 +396,20 @@ def test_geoparquet_roundtrip_preserves_exact_crs_definition_and_epoch(
     pytest.importorskip('pyarrow')
     authored = gm.CRS(4326)
     values = gm.GeometryArray(
-        [
-            gm.Point(1.0, 2.0, crs=authored),
-            None,
-        ],
-        crs=authored,
-    ).with_epoch(2020.0)
+        [gm.Point(1.0, 2.0, space=gm.Space(crs=authored)), None],
+        space=gm.Space(crs=authored),
+    ).with_space(
+        gm.GeometryArray(
+            [gm.Point(1.0, 2.0, space=gm.Space(crs=authored)), None],
+            space=gm.Space(crs=authored),
+        ).space.__replace__(epoch=2020.0)
+    )
     path = tmp_path / f'{encoding}.parquet'
 
     values.to_geoparquet(path, encoding=encoding)
     restored = gm.from_geoparquet(path).geometries
 
-    assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+    assert restored.to_wkt() == values.to_wkt()
     assert restored.crs is not None
     assert restored.crs.definition == authored.definition
     assert restored.epoch == values.epoch
@@ -417,7 +421,7 @@ def test_geoparquet_rejects_private_crs_definition_that_conflicts_with_projjson(
 ) -> None:
     pytest.importorskip('pyarrow')
     pq = pytest.importorskip('pyarrow.parquet')
-    values = gm.points([1.0], [2.0], crs=4326)
+    values = gm.points([1.0], [2.0], space=gm.Space(crs=4326))
     path = tmp_path / 'conflicting-crs.parquet'
     values.to_geoparquet(path)
     table = pq.read_table(path)

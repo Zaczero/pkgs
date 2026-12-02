@@ -20,7 +20,7 @@ def assert_optional_float_array(actual: object, expected: list[float | None]) ->
 
 
 def test_packed_point_array_values_and_auto_packing() -> None:
-    packed = gm.points([0, 1, 2], [10, 11, 12], z=[5, 6, 7], crs=4326)
+    packed = gm.points([0, 1, 2], [10, 11, 12], z=[5, 6, 7], space=gm.Space(crs=4326))
     assert len(packed) == 3
     assert (packed[1]).to_wkt() == 'POINT Z (1 11 6)' and packed[1].crs == gm.CRS(
         'EPSG:4326'
@@ -54,7 +54,10 @@ def test_packed_point_array_values_and_auto_packing() -> None:
         (g).to_wkt() for g in gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1, z=9)])
     ] == ['POINT (0 0)', 'POINT Z (1 1 9)']
     with pytest.raises(ValueError, match='matching CRS'):
-        gm.distance(gm.points([0], [0], crs=4326), gm.points([0], [0], crs=3857))
+        gm.distance(
+            gm.points([0], [0], space=gm.Space(crs=4326)),
+            gm.points([0], [0], space=gm.Space(crs=3857)),
+        )
 
 
 def test_mixed_coordinate_axes_report_each_row() -> None:
@@ -105,13 +108,16 @@ def test_geometry_array_numpy_protocol_accepts_object_dtype_spellings(
         np.asarray(array, dtype='int64')
 
 
-def test_array_with_crs_strips_and_relabels_the_whole_frame() -> None:
-    pts = gm.points([1.0, 2.0], [3.0, 4.0], crs=4326)
-    plain = (pts).with_crs(None)
+def test_array_with_space_strips_and_relabels_the_whole_frame() -> None:
+    pts = gm.points([1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=4326))
+    plain = pts.with_space(pts.space.__replace__(crs=None, epoch=None))
     assert plain.crs is None and plain[0].crs is None
     with pytest.raises(ValueError, match='overwrite=True'):
-        pts.with_crs(('EPSG', 3857))
-    relabelled = pts.with_crs(('EPSG', 3857), overwrite=True)
+        pts.with_space(pts.space.__replace__(crs=('EPSG', 3857)))
+    relabelled = pts.with_space(
+        pts.space.__replace__(crs=('EPSG', 3857)),
+        overwrite=True,
+    )
     assert relabelled.crs == gm.CRS('EPSG:3857')
     assert [p.crs for p in relabelled] == [gm.CRS('EPSG:3857')] * 2
     assert relabelled.to_arrow().type.extension_name == 'geoarrow.point'
@@ -247,8 +253,8 @@ def test_require_axes_rejects_axes_before_validity() -> None:
 
 def test_require_axes_rejects_crs_before_axes() -> None:
     mixed = gm.GeometryArray([
-        gm.Point(0, 0, z=1, crs=4326),
-        gm.Point(1, 1, crs=4326),
+        gm.Point(0, 0, z=1, space=gm.Space(crs=4326)),
+        gm.Point(1, 1, space=gm.Space(crs=4326)),
     ])
     with pytest.raises(gm.CRSMismatchError):
         gm.require(mixed, crs=3857, axes='XYZ')
@@ -287,12 +293,11 @@ def test_packed_axes_survive_selection_and_missing_rows_for_every_storage_kind()
 def test_fancy_index_preserves_nullable_axes_and_frame_metadata() -> None:
     array = gm.GeometryArray(
         [
-            gm.Point(1, 2, z=3, m=4, crs=4326, epoch=2020.0),
+            gm.Point(1, 2, z=3, m=4, space=gm.Space(crs=4326, epoch=2020.0)),
             None,
-            gm.Point(5, 6, z=7, m=8, crs=4326, epoch=2020.0),
+            gm.Point(5, 6, z=7, m=8, space=gm.Space(crs=4326, epoch=2020.0)),
         ],
-        crs=4326,
-        epoch=2020.0,
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
 
     selected = array[[2, 1, 0]]
@@ -325,6 +330,42 @@ def test_mixed_axes_delaunay_triangles_matches_rowwise() -> None:
     groups = mixed.triangulate(method='delaunay')
     assert groups[0] == sites_z.triangulate(method='delaunay')
     assert groups[1] == sites_xy.triangulate(method='delaunay')
+
+
+@pytest.mark.parametrize('mixed_axes', [False, True])
+def test_spherical_delaunay_groups_keep_global_original_site_faces(
+    mixed_axes: bool,
+) -> None:
+    # Four tetrahedral directions surround the sphere: their solid
+    # triangulation has four faces, rather than the planar rectangle's two.
+    space = gm.Space(crs=4326, model='spherical')
+    latitude = 35.264389682754654
+    coordinates = [
+        (45.0, latitude),
+        (-135.0, latitude),
+        (135.0, -latitude),
+        (-45.0, -latitude),
+    ]
+    sites_xy = gm.MultiPoint(coordinates, space=space)
+    records = [(*point, float(index + 11)) for index, point in enumerate(coordinates)]
+    sites_z = gm.MultiPoint(records, space=space)
+    first = sites_z if mixed_axes else sites_xy
+    rows = gm.GeometryArray([first, None, sites_xy], space=space)
+
+    groups = rows.triangulate(method='delaunay')
+
+    assert groups.counts.tolist() == [4, 0, 4]
+    assert groups.is_missing.tolist() == [False, True, False]
+    assert groups[1] is None
+    for row_index, sites in [(0, first), (2, sites_xy)]:
+        triangles = groups[row_index]
+        assert triangles is not None
+        assert triangles.space == space
+        assert triangles == sites.triangulate(method='delaunay')
+        source = records if mixed_axes and row_index == 0 else coordinates
+        for triangle in triangles:
+            assert triangle is not None
+            assert all(tuple(point) in source for point in triangle.exterior.coords)
 
 
 def test_array_parts_preserve_source_row_grouping() -> None:
@@ -399,11 +440,12 @@ def test_mixed_axis_geometry_collection_delaunay_triangles_does_not_panic() -> N
 
 
 def test_require_crs_reports_frames_without_debug_formatting() -> None:
-    assert gm.require(gm.GeometryArray([]), crs=4326).crs == gm.CRS('EPSG:4326')
-    tagged = gm.GeometryArray([], crs=('EPSG', 4326))
+    with pytest.raises(gm.CRSMismatchError):
+        gm.require(gm.GeometryArray([]), crs=4326)
+    tagged = gm.GeometryArray([], space=gm.Space(crs=('EPSG', 4326)))
     assert gm.require(tagged, crs=gm.CRS(4326)).crs == gm.CRS('EPSG:4326')
     with pytest.raises(ValueError, match='expected CRS "EPSG:3857", got "EPSG:4326"'):
-        gm.require(gm.Point(0, 0, crs=4326), crs=3857)
+        gm.require(gm.Point(0, 0, space=gm.Space(crs=4326)), crs=3857)
 
 
 def test_array_iterator_is_a_lazy_iterator_object() -> None:
@@ -417,8 +459,14 @@ def test_array_iterator_is_a_lazy_iterator_object() -> None:
 
 
 def test_geometry_array_selection_take_filter_concat_is_valid() -> None:
+    space = gm.Space(crs=4326)
     array = gm.GeometryArray(
-        [gm.Point(0, 0), gm.LineString([(0, 0), (1, 1)]), gm.box(0, 0, 1, 1)], crs=4326
+        [
+            gm.Point(0, 0, space=space),
+            gm.LineString([(0, 0), (1, 1)], space=space),
+            gm.box(0, 0, 1, 1, space=space),
+        ],
+        space=space,
     )
     np.testing.assert_array_equal(array.is_valid, [True, True, True])
     taken = array[[2, 0, -1]]
@@ -428,7 +476,7 @@ def test_geometry_array_selection_take_filter_concat_is_valid() -> None:
     assert [g.geometry_type for g in kept] == ['Point', 'Polygon']
     with pytest.raises(ValueError, match='mask length'):
         array[[True]]
-    more = gm.GeometryArray([gm.Point(5, 5)], crs=4326)
+    more = gm.GeometryArray([gm.Point(5, 5, space=space)], space=space)
     joined = array.concat(more)
     assert len(joined) == 4 and joined.crs == gm.CRS('EPSG:4326')
     with pytest.raises(ValueError, match='shared CRS'):
@@ -642,12 +690,8 @@ def test_scalar_tuple_list_and_replace_at_index_boundaries() -> None:
 
 def test_empty_replace_at_preserves_nullable_zm_values_and_frame() -> None:
     array = gm.GeometryArray(
-        [
-            gm.Point(1, 2, z=3, m=4, crs=4326, epoch=2020.0),
-            None,
-        ],
-        crs=4326,
-        epoch=2020.0,
+        [gm.Point(1, 2, z=3, m=4, space=gm.Space(crs=4326, epoch=2020.0)), None],
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
     result = array._replace_at([], [])
 
@@ -660,10 +704,10 @@ def test_empty_replace_at_preserves_nullable_zm_values_and_frame() -> None:
 
 
 def test_dense_geometry_replace_does_not_change_source() -> None:
-    array = gm.points([0.0, 1.0, 2.0], [10.0, 11.0, 12.0], crs=4326)
+    array = gm.points([0.0, 1.0, 2.0], [10.0, 11.0, 12.0], space=gm.Space(crs=4326))
     before = [(0.0, 10.0), (1.0, 11.0), (2.0, 12.0)]
 
-    result = array._replace_at([1], [gm.Point(9.0, 19.0, crs=4326)])
+    result = array._replace_at([1], [gm.Point(9.0, 19.0, space=gm.Space(crs=4326))])
 
     assert list(result.coords) == [(0.0, 10.0), (9.0, 19.0), (2.0, 12.0)]
     assert result.is_missing.tolist() == [False, False, False]
@@ -724,13 +768,14 @@ def test_numpy_index_ignores_an_ndarray_subclass_tobytes_override() -> None:
 
 
 def test_geometry_array_3d_accessors_match_scalar() -> None:
+    space = gm.Space(crs=3857)
     arr = gm.GeometryArray(
         [
-            gm.from_wkt('POINT Z (0 0 5)'),
-            gm.from_wkt('LINESTRING Z (0 0 1, 3 4 5)'),
-            gm.Point(9, 9),
+            gm.from_wkt('POINT Z (0 0 5)', space=space),
+            gm.from_wkt('LINESTRING Z (0 0 1, 3 4 5)', space=space),
+            gm.Point(9, 9, space=space),
         ],
-        crs=3857,
+        space=space,
     )
     assert_optional_float_array(arr.min_z, [g.min_z for g in arr])
     assert_optional_float_array(arr.max_z, [g.max_z for g in arr])
@@ -740,50 +785,45 @@ def test_geometry_array_3d_accessors_match_scalar() -> None:
 
 
 def test_packed_z_accessors_use_column_paths() -> None:
-    points = gm.points([0, 1], [0, 1], z=[5, 9], crs=4326)
+    points = gm.points([0, 1], [0, 1], z=[5, 9], space=gm.Space(crs=4326))
     assert_optional_float_array(points.min_z, [5.0, 9.0])
     assert_optional_float_array(points.max_z, [5.0, 9.0])
-    lines = gm.GeometryArray(
-        [
-            gm.from_wkt('LINESTRING Z (0 0 1, 3 4 5)'),
-            gm.from_wkt('LINESTRING Z (0 0 8, 1 0 2)'),
-            gm.from_wkt('LINESTRING EMPTY'),
-        ],
-        crs=4326,
+    line_wkts = [
+        'LINESTRING Z (0 0 1, 3 4 5)',
+        'LINESTRING Z (0 0 8, 1 0 2)',
+        'LINESTRING Z EMPTY',
+    ]
+    lines = gm.from_wkt(
+        line_wkts,
+        space=gm.Space(crs=4326),
     )
     assert_optional_float_array(lines.min_z, [g.min_z for g in lines])
     assert_optional_float_array(lines.max_z, [g.max_z for g in lines])
     assert_optional_float_array(lines.min_z, [1.0, 2.0, None])
-    lines_for_length = gm.GeometryArray(
-        [
-            gm.from_wkt('LINESTRING Z (0 0 1, 3 4 5)'),
-            gm.from_wkt('LINESTRING Z (0 0 8, 1 0 2)'),
-            gm.from_wkt('LINESTRING EMPTY'),
-        ],
-        crs=3857,
+    lines_for_length = gm.from_wkt(
+        line_wkts,
+        space=gm.Space(crs=3857),
     )
     np.testing.assert_allclose(
         (lines_for_length).length_3d, [(g).length_3d for g in lines_for_length]
     )
     assert (lines_for_length).length_3d[0] == pytest.approx(6.4031242374328485)
-    shell_only = gm.from_wkt('POLYGON Z ((0 0 10, 4 0 10, 4 4 10, 0 4 10, 0 0 10))')
-    with_hole = gm.from_wkt(
-        'POLYGON Z ((0 0 10, 4 0 10, 4 4 10, 0 4 10, 0 0 10), (1 1 1, 2 1 1, 2 2 1, 1 2 1, 1 1 1))'
-    )
-    polygons = gm.GeometryArray(
-        [shell_only, with_hole, gm.from_wkt('POLYGON EMPTY')], crs=4326
-    )
+    polygon_wkts = [
+        'POLYGON Z ((0 0 10, 4 0 10, 4 4 10, 0 4 10, 0 0 10))',
+        'POLYGON Z ((0 0 10, 4 0 10, 4 4 10, 0 4 10, 0 0 10), (1 1 1, 2 1 1, 2 2 1, 1 2 1, 1 1 1))',
+        'POLYGON Z EMPTY',
+    ]
+    polygons = gm.from_wkt(polygon_wkts, space=gm.Space(crs=4326))
     assert_optional_float_array(polygons.min_z, [g.min_z for g in polygons])
     assert_optional_float_array(polygons.max_z, [g.max_z for g in polygons])
     assert_optional_float_array(polygons.min_z, [10.0, 1.0, None])
-    polygons_for_length = gm.GeometryArray(
-        [shell_only, with_hole, gm.from_wkt('POLYGON EMPTY')], crs=3857
-    )
+    polygons_for_length = gm.from_wkt(polygon_wkts, space=gm.Space(crs=3857))
     np.testing.assert_allclose(
         (polygons_for_length).length_3d, [(g).length_3d for g in polygons_for_length]
     )
-    xy_lines = gm.GeometryArray(
-        [gm.LineString([(0, 0), (1, 0)]), gm.LineString([(0, 0), (3, 4)])], crs=3857
+    xy_lines = gm.from_wkt(
+        ['LINESTRING (0 0, 1 0)', 'LINESTRING (0 0, 3 4)'],
+        space=gm.Space(crs=3857),
     )
     assert np.isnan((xy_lines).length_3d).all()
     with pytest.raises(ValueError, match='requires a Z ordinate'):
@@ -794,12 +834,24 @@ def test_geometry_array_pickle_round_trip_equality() -> None:
     """GeometryArray pickle/unpickle round-trips equal across storage kinds."""
     import pickle
 
-    packed_points = gm.points([0.0, 1.0, 2.0], [3.0, 4.0, 5.0], crs=4326)
-    lines = gm.GeometryArray(
-        [gm.LineString([(0, 0), (1, 1)]), gm.LineString([(2, 2), (3, 3)])], crs=4326
+    packed_points = gm.points(
+        [0.0, 1.0, 2.0], [3.0, 4.0, 5.0], space=gm.Space(crs=4326)
     )
-    polygons = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(2, 2, 3, 3)], crs=4326)
-    mixed = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.Point(2, 3)], crs=4326)
+    space = gm.Space(crs=4326)
+    lines = gm.GeometryArray(
+        [
+            gm.LineString([(0, 0), (1, 1)], space=space),
+            gm.LineString([(2, 2), (3, 3)], space=space),
+        ],
+        space=space,
+    )
+    polygons = gm.GeometryArray(
+        [gm.box(0, 0, 1, 1, space=space), gm.box(2, 2, 3, 3, space=space)],
+        space=space,
+    )
+    mixed = gm.GeometryArray(
+        [gm.box(0, 0, 1, 1, space=space), gm.Point(2, 3, space=space)], space=space
+    )
     sliced = packed_points[::2]
     for arr in (packed_points, lines, polygons, mixed, sliced):
         assert pickle.loads(pickle.dumps(arr)) == arr
@@ -820,19 +872,25 @@ def test_m_aggregate_family_scalar_and_array() -> None:
 
 def test_total_bounds_is_memoized_and_refreshes_on_frame_retag() -> None:
     """Array-level total_bounds cache: warm re-reads agree; retag does not share."""
+    space = gm.Space(crs=3857)
     arr = gm.GeometryArray(
-        [gm.box(0, 0, 1, 1), gm.box(2, 2, 3, 3), gm.Point(4, 5)],
-        crs=3857,
+        [
+            gm.box(0, 0, 1, 1, space=space),
+            gm.box(2, 2, 3, 3, space=space),
+            gm.Point(4, 5, space=space),
+        ],
+        space=space,
     )
     first = arr.total_bounds
     second = arr.total_bounds
     assert first == second == (0.0, 0.0, 4.0, 5.0)
 
     # Geographic crossing keeps the west>east convention, and warm re-reads agree.
+    chart = gm.Space(crs=4326, model='chart')
     seam = gm.GeometryArray([
         gm.Polygon(
             [(170, 40), (-170, 40), (-170, 50), (170, 50), (170, 40)],
-            crs=4326,
+            space=chart,
         )
     ])
     geo_first = seam.total_bounds
@@ -844,12 +902,16 @@ def test_total_bounds_is_memoized_and_refreshes_on_frame_retag() -> None:
     assert miny == pytest.approx(40.0)
     assert maxy == pytest.approx(50.0)
 
-    # with_crs retags storage: cache must not inherit a stale geographic fold.
-    plain = seam.with_crs(None, overwrite=True)
+    # This selected region cannot be reinterpreted as a bounded planar polygon.
+    with pytest.raises(gm.GeometryError, match='bounded Planar ring'):
+        seam.with_space(gm.Space(model='planar'), overwrite=True)
+
+    # A line can be reinterpreted; its warmed cache must follow the new model.
+    line = gm.GeometryArray([gm.LineString([(170, 40), (-170, 50)], space=chart)])
+    assert line.total_bounds == (170.0, 40.0, -170.0, 50.0)
+    plain = line.with_space(gm.Space(model='planar'), overwrite=True)
     plain_bounds = plain.total_bounds
-    fresh_plain = gm.GeometryArray([
-        gm.Polygon([(170, 40), (-170, 40), (-170, 50), (170, 50), (170, 40)])
-    ])
+    fresh_plain = gm.GeometryArray([gm.LineString([(170, 40), (-170, 50)])])
     assert plain_bounds == fresh_plain.total_bounds
     # Without a geographic frame the planar fold reports the raw lon min/max
     # (east of west numerically for a wrapping ring).

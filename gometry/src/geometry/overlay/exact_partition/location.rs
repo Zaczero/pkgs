@@ -200,19 +200,24 @@ fn exact_location_edges(
     faces.resize(partition.spans.len(), [u32::MAX; 2]);
     let mut node_fans = Vec::with_capacity(partition.node_count());
     node_fans.resize_with(partition.node_count(), Vec::new);
-    for (slot, &span_id) in edges.iter().enumerate() {
+    for (slot, (((&span_id, &owner), &target), &face)) in edges
+        .iter()
+        .zip(&topology.owners)
+        .zip(&topology.targets)
+        .zip(&topology.face_of)
+        .enumerate()
+    {
         let span = partition.spans[span_id as usize];
-        let left_face = global.walk_faces[topology.face_of[slot] as usize];
-        node_fans[topology.owners[slot] as usize].push(ExactLocationDart {
-            target: topology.targets[slot],
+        let left_face = global.walk_faces[face as usize];
+        node_fans[owner as usize].push(ExactLocationDart {
+            target,
             span: span_id,
             left_face,
         });
-        if topology.owners[slot] == span.start.0 {
-            let twin = topology.twins[slot] as usize;
+        if owner == span.start.0 {
             faces[span_id as usize] = [
                 left_face,
-                global.walk_faces[topology.face_of[twin] as usize],
+                global.walk_faces[topology.opposite_face(slot) as usize],
             ];
         }
     }

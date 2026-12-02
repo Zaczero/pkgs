@@ -1,10 +1,11 @@
-use pyo3::types::{PyBytes, PyTuple, PyTupleMethods as _};
-use pyo3::{IntoPyObject as _, pyclass, pyfunction, pymethods};
+use pyo3::types::PyBytes;
+use pyo3::{pyclass, pyfunction, pymethods};
 use serde_json::Value;
 
 use crate::crs::frame::{optional_crs_labels_operationally_equal, optional_epochs_equal};
+use crate::geometry::space::GeometryModel;
 use crate::py::arrow::{
-    Bound, GeometryEncoding, Py, PyAny, PyAnyMethods as _, PyErr, PyModule, PyResult, PyTypeError,
+    Bound, GeometryEncoding, PyAny, PyAnyMethods as _, PyErr, PyModule, PyResult, PyTypeError,
     PyTypeMethods as _, Python, WkbOffsetWidth,
 };
 use crate::py::arrow_c::NativeArrowClassification;
@@ -24,7 +25,7 @@ mod tests;
 
 pub(crate) use geoarrow_metadata::{
     decode_extension_name, geoarrow_parse_error, parse_geoarrow_extension_metadata,
-    parse_geoarrow_extension_metadata_for, py_parse_geoarrow_extension_metadata,
+    parse_geoarrow_extension_metadata_with_model_declaration, py_parse_geoarrow_extension_metadata,
     reconcile_extension_sources,
 };
 use geoarrow_metadata::{extension_name_present, field_extension_source, type_extension_source};

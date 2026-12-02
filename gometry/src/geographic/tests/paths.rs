@@ -38,17 +38,13 @@ fn geographic_ring_reports_local_coordinate_index_for_nested_window() {
 fn scalar_errors_preserve_nested_logical_members_and_ring_indices() {
     use crate::geometry::{
         CoordinateAxes, LineSeq, MultiLineString, MultiMember, MultiPolygon, Polygon, Shape,
-        SharedSlice,
     };
 
     let shell = ring(vec![0.0, 2.0, 2.0, 0.0, 0.0], vec![0.0, 0.0, 2.0, 2.0, 0.0]);
     let bad_hole = ring(vec![0.5, 1.5, 1.5, 0.5, 0.5], vec![
         0.5, 0.5, 91.0, 1.5, 0.5,
     ]);
-    let polygon = Polygon {
-        shell,
-        holes: SharedSlice::from_vec(vec![bad_hole]),
-    };
+    let polygon = Polygon::new(shell, vec![bad_hole]);
     let multipart = MultiPolygon::try_new(CoordinateAxes::XY, vec![
         MultiMember::Empty,
         MultiMember::Value(polygon),
@@ -214,8 +210,8 @@ fn pending_ring_gate_keeps_spilled_member_path_after_later_pops() {
         CoordinateAxes, GeometryKind, MultiMember, MultiPolygon, Point, Polygon, Shape,
     };
 
-    let ambiguous = ring(vec![0.0, 360.0, 300.0, 0.0], vec![
-        -10.0, -10.0, 10.0, -10.0,
+    let ambiguous = ring(vec![0.0, 120.0, 240.0, 360.0, 480.0, 600.0, 0.0], vec![
+        20.0, -20.0, 20.0, -20.0, 20.0, -20.0, 20.0,
     ]);
     let multipart = Shape::MultiPolygon(
         MultiPolygon::try_new(CoordinateAxes::XY, vec![

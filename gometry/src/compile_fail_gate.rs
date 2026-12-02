@@ -135,7 +135,7 @@ struct CodedSite {
 }
 
 fn manifest_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    crate::test_support::package_root()
 }
 
 fn src_dir() -> PathBuf {

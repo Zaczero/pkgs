@@ -11,7 +11,7 @@ fn compact_bulk_publication_and_validation_use_the_cursor() {
             None,
         )
         .unwrap(),
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let array = PyGeometryArray::scatter_present_rows(
@@ -48,7 +48,7 @@ fn logical_nullable_point_publication_compacts_hidden_payload() {
     }));
     let source = PyGeometryArray::from_result_storage(
         storage,
-        Frame::None,
+        Space::default(),
         Some(ValidityMask::from_vec(4, vec![true, false, true, false]).unwrap()),
         StorageLayout::LogicalRows,
         ComputedCaches::fresh(),
@@ -84,7 +84,7 @@ fn logical_nullable_point_publication_compacts_hidden_payload() {
             coords: Arc::new(mapped),
             row_map: RowSelection::Identity,
         })),
-        Frame::None,
+        Space::default(),
         source.missing().cloned(),
         StorageLayout::PresentOnly,
         ComputedCaches::fresh(),
@@ -101,32 +101,29 @@ fn logical_nullable_point_publication_compacts_hidden_payload() {
 #[cfg(test)]
 mod computed_triangle_publication_tests {
     use super::*;
-    use crate::crs::frame::crs_arc_static;
+    use crate::crs::frame::{Frame, crs_arc_static};
+    use crate::geometry::space::GeometryModel;
+    use crate::geometry::types::SurfaceSide;
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ CRS admission")]
     fn geographic_packed_triangles_publish_variable_ring_offsets() {
         let vertices = [
-            Point::new_raw_xy(10.0, 20.0),
-            Point::new_raw_xy(260.0, 40.0),
-            Point::new_raw_xy(260.0, 60.0),
-            Point::new_raw_xy(10.0, 20.0),
+            Point::new_raw_xy(0.0, 0.0),
+            Point::new_raw_xy(90.0, 0.0),
+            Point::new_raw_xy(90.0, 90.0),
+            Point::new_raw_xy(0.0, 90.0),
+            Point::new_raw_xy(0.0, 0.0),
         ];
-        let domain = crate::geometry::TopologyDomain::Geographic(
-            crate::geographic::GeographicFrame::crs84(),
-        );
-        let context = crate::geometry::SourceArcContext::new(domain, None);
-        let mut budget = crate::geometry::ExpansionBudget::new("triangulate", "method");
-        let published = crate::geometry::publish_triangle_vertex_stream_budgeted(
-            &vertices,
-            crate::geographic::GeographicFrame::crs84(),
-            &context,
-            &mut budget,
-        )
-        .unwrap();
         let array = PyGeometryArray::packed_triangles_with_ring_ends(
-            &published.points,
-            &published.ring_ends,
-            Frame::Crs(crs_arc_static("EPSG:4326")),
+            &vertices,
+            &[vertices.len()],
+            vec![SurfaceSide::Left],
+            Space::new(
+                Frame::Crs(crs_arc_static("EPSG:4326")),
+                GeometryModel::Chart,
+            )
+            .unwrap(),
         )
         .unwrap();
         let GeometryArrayStorage::Packed(PackedStorage::Polygons {
@@ -138,15 +135,8 @@ mod computed_triangle_publication_tests {
         else {
             panic!("triangle output remains packed polygons");
         };
-        assert_eq!(ring_offsets.as_slice(), &[0, 6]);
+        assert_eq!(ring_offsets.as_slice(), &[0, 5]);
         assert_eq!(polygon_offsets.as_slice(), &[0, 1]);
-        assert_eq!(coords.iter().collect::<Vec<_>>(), [
-            Point::new_raw_xy(10.0, 20.0),
-            Point::new_raw_xy(135.0, 30.0),
-            Point::new_raw_xy(-100.0, 40.0),
-            Point::new_raw_xy(-100.0, 60.0),
-            Point::new_raw_xy(135.0, 40.0),
-            Point::new_raw_xy(10.0, 20.0),
-        ]);
+        assert_eq!(coords.iter().collect::<Vec<_>>(), vertices);
     }
 }

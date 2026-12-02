@@ -12,12 +12,13 @@ Everything lives under ``if TYPE_CHECKING`` — the misuse must never execute.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from datetime import UTC, date, datetime
 
     import gometry as gm
+    import pyarrow as pa
 
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     POINT = gm.Point(0.0, 0.0)
     POLY = gm.box(0.0, 0.0, 2.0, 2.0)
     POINTS = gm.GeometryArray([POINT])
+    ARROW_READER = cast('pa.RecordBatchReader', object())
     GEOMS: gm.GeometryArray[gm.Geometry] = gm.GeometryArray([POLY])
     H3_CELLS = gm.h3_cells([1.0], [2.0], resolution=9)
     S2_CELLS = gm.s2_cells([1.0], [2.0], level=9)
@@ -58,7 +60,7 @@ if TYPE_CHECKING:
     # Argument types: strings are not distances.
     POINT.buffer('1.0')  # type: ignore[arg-type]
     gm.Point(0.0, 0.0, crs=4326, epoch=date(2020, 1, 1))  # type: ignore[call-overload]
-    POINT.with_epoch(datetime(2020, 1, 1, tzinfo=UTC))  # type: ignore[arg-type]
+    POINT.with_space(POINT.space.__replace__(epoch=datetime(2020, 1, 1, tzinfo=UTC)))  # type: ignore[arg-type]
 
     # Unknown keyword arguments are rejected.
     POINT.buffer(1.0, wrong_kw=2)  # type: ignore[call-arg]
@@ -84,36 +86,40 @@ if TYPE_CHECKING:
     LINE.segmentize()  # type: ignore[call-overload]
     LINE.segmentize(None)  # type: ignore[call-overload]
     LINE.segmentize(0.5, path='straight')  # type: ignore[call-overload]
-    LINE.segmentize(0.5, path='rhumb', unit='meters')  # type: ignore[call-overload]
-    LINE.segmentize(fraction=0.5, path='geodesic', unit='planar')  # type: ignore[call-overload]
+    LINE.segmentize(fraction=0.5, path='geodesic', metric='cartesian')  # type: ignore[call-overload]
+    LINE.segmentize(fraction=0.5, unit='meters')  # type: ignore[call-overload]
 
     # ``basis`` is a closed vocabulary. The native boundary validates
     # distance-only kwargs whenever runtime ``basis='m'`` is chosen; the
     # canonical fallback keeps that exact runtime signature available.
     LINE.line_interpolate(1.0, basis='not_a_basis')  # type: ignore[call-overload]
 
-    # Rhumb navigation is point-only and always uses metres: a literal rhumb
-    # route must not accept the geodesic ``unit`` override.
+    # Rhumb navigation is point-only, uses metres, and cannot select Cartesian.
     gm.bearing(POINT, POINT, path='constant')  # type: ignore[call-overload]
     gm.bearing(POLY, POINT)  # type: ignore[call-overload]
     gm.bearing(GEOMS, POINT)  # type: ignore[arg-type]
-    POINT.destination(90.0, 1_000.0, path='rhumb', unit='meters')  # type: ignore[call-overload]
+    gm.bearing(POINT, POINT, path='rhumb', metric='cartesian')  # type: ignore[call-overload]
+    POINT.destination(90.0, 1_000.0, path='rhumb', metric='cartesian')  # type: ignore[call-overload]
+    POINT.destination(90.0, 1_000.0, path='rhumb', unit='planar')  # type: ignore[call-overload]
     POLY.destination(90.0, 1_000.0, path='rhumb')  # type: ignore[attr-defined]
     GEOMS.destination(90.0, 1_000.0)  # type: ignore[misc]
-    gm.point_between(POINT, POINT, 0.5, path='rhumb', unit='meters')  # type: ignore[call-overload]
+    gm.point_between(POINT, POINT, 0.5, path='rhumb', metric='cartesian')  # type: ignore[call-overload]
     gm.point_between(POINT, POINT, 0.5, path='rhumb', unit='planar')  # type: ignore[call-overload]
     gm.point_between(POLY, POINT, 0.5)  # type: ignore[call-overload]
     gm.point_between(GEOMS, POINT, 0.5)  # type: ignore[arg-type]
     gm.distance(POLY, POINT, path='rhumb')  # type: ignore[call-overload]
     gm.distance(GEOMS, POINT, path='rhumb')  # type: ignore[call-overload]
-    gm.distance(POINT, POINT, path='rhumb', unit='meters')  # type: ignore[call-overload]
+    gm.distance(POINT, POINT, path='rhumb', metric='cartesian')  # type: ignore[call-overload]
+    gm.distance(POINT, POINT, path='rhumb', unit='planar')  # type: ignore[call-overload]
     LINE.line_interpolate(1.0, basis='m', unit='meters')  # type: ignore[call-overload]
+    LINE.line_interpolate(1.0, basis='m', metric='cartesian')  # type: ignore[call-overload]
     LINE.line_interpolate(count=2, basis='m')  # type: ignore[call-overload]
     LINE.line_interpolate(count=2, normalized=True)  # type: ignore[call-overload]
     LINE.line_locate(POLY)  # type: ignore[call-overload]
     LINE.line_locate(geom=POINT)  # type: ignore[call-overload]
     POINT.voronoi(output='triangles')  # type: ignore[call-overload]
-    LINE.line_substring(0.0, 1.0, basis='m', unit='planar')  # type: ignore[call-overload]
+    POINT.voronoi(tolerance='near')  # type: ignore[call-overload]
+    LINE.line_substring(0.0, 1.0, basis='m', metric='cartesian')  # type: ignore[call-overload]
     LINE.line_substring(0.0, 1.0, basis='m', normalized=True)  # type: ignore[call-overload]
 
     # Runtime-final classes cannot be subclassed.
@@ -237,6 +243,10 @@ if TYPE_CHECKING:
     # from_wkt/from_wkb reject wrong payload types.
     gm.from_wkt(123)  # type: ignore[call-overload]
     gm.from_wkb(123)  # type: ignore[call-overload]
+    gm.from_wkb(b'\x00', space=gm.Space(crs=4326, model='spherical'), model='spherical')  # type: ignore[call-overload]
+    gm.from_polyline('_seK_ibE', space=gm.Space(crs=4326), crs=4326)  # type: ignore[call-overload]
+    gm.from_geojson(POINT.__geo_interface__, space=POINT.space, crs=4326)  # type: ignore[call-overload]
+    gm.from_arrow_batches(ARROW_READER, space=gm.Space(crs=4326), crs=4326)  # type: ignore[call-overload]
     # Point constructor rejects non-numeric coordinates.
     gm.Point('x', 'y')  # type: ignore[call-overload]
     gm.Point(None, 1.0)  # type: ignore[call-overload]
@@ -257,10 +267,13 @@ if TYPE_CHECKING:
     # arrays are not framework Series/GeoSeries values.
     gm.from_pandas(POINTS)  # type: ignore[arg-type]
     POINTS.to_pandas(name=[])  # type: ignore[arg-type]
-    gm.from_polars(POINTS)  # type: ignore[arg-type]
+    gm.from_polars(POINTS)  # type: ignore[call-overload]
+    gm.from_polars(POINTS.to_polars(), space=gm.Space(crs=4326), crs=4326)  # type: ignore[call-overload]
     POINTS.to_polars(name=1)  # type: ignore[arg-type]
+    POINTS.to_polars(srids={'4326': 4326})  # type: ignore[dict-item]
+    gm.from_polars(POINTS.to_polars(), srids={'4326': 4326})  # type: ignore[dict-item]
     gm.from_geopandas(POINTS)  # type: ignore[call-overload]
-    POINTS.to_geopandas(drop_epoch='yes')  # type: ignore[arg-type]
+    POINTS.to_geopandas(drop_epoch='yes')  # type: ignore[call-arg]
 
     # Geometry-like collection lanes accept native geometries, binary buffers,
     # mappings, and __geo_interface__ objects — not ambiguous text or numbers.
@@ -275,6 +288,8 @@ if TYPE_CHECKING:
     h3_id_cell = H3_CELLS[0]
     assert h3_id_cell is not None
     gm.CellArray([h3_id_cell.id])  # type: ignore[list-item]
+    gm.cell_union(h3_id_cell.id, h3_id_cell.id)  # type: ignore[call-overload]
+    gm.cell_union([h3_id_cell], [h3_id_cell])  # type: ignore[call-overload]
 
     # Cell factories have two disjoint grammars: an existing identity, or a
     # point/longitude plus its required depth. A bare point is neither.

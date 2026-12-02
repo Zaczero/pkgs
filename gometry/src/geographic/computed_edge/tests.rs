@@ -1,8 +1,7 @@
 use crate::geographic::{
-    AngularFactor, ChartStep, ComputedEdgeIntent, ComputedSampleOrdinates, ComputedVertexIntent,
-    EdgeDirection, GeographicFrame, RetainedChartDisplacement, TurnDirection,
-    publish_certified_minor_chain, publish_computed_chain,
-    publish_computed_chain_with_vertex_intents,
+    AngularFactor, ComputedEdgeIntent, ComputedSampleOrdinates, ComputedVertexIntent,
+    GeographicFrame, RetainedChartDisplacement, publish_certified_minor_chain,
+    publish_computed_chain, publish_computed_chain_with_vertex_intents,
     publish_computed_chain_with_vertex_intents_and_samples,
 };
 use crate::geometry::{

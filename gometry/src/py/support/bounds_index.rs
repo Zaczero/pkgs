@@ -1,3 +1,9 @@
+//! Coordinate-domain index seeds and conservative support-window construction.
+//!
+//! Stored coordinate bounds are normally a useful seed, but their absence does
+//! not imply empty support: a coordinate-free Full region spans its geographic
+//! domain. Geographic covers are still resolved by the support-envelope owner.
+
 use rstar::Envelope as _;
 
 use crate::geographic::{
@@ -53,6 +59,40 @@ pub(crate) fn bounds_envelope(bounds: Bounds) -> AABB<[f64; 2]> {
     ])
 }
 
+/// Bounds seed for index admission and query preparation.
+///
+/// Unlike stored coordinate bounds, this includes coordinate-free Full support.
+/// A finite geographic seed is not itself a conservative support envelope;
+/// [`index_envelopes`] owns periodic, polar, and selected-region coverage.
+pub(crate) fn index_bounds(
+    shape: &Shape,
+    coordinate_bounds: Option<Bounds>,
+    domain: TopologyDomain,
+) -> crate::error::Result<Option<Bounds>> {
+    if let TopologyDomain::Spherical(frame) = domain
+        && !shape.point_set_only()
+    {
+        return crate::geometry::spherical_shape_bounds(shape, frame);
+    }
+    if let Some(bounds) = coordinate_bounds {
+        return Ok(Some(bounds));
+    }
+    Ok(if shape.is_empty() {
+        None
+    } else {
+        // Full is the only nonempty stored value without coordinate bounds.
+        // Collections and multipart values containing only Full share this case.
+        match domain {
+            TopologyDomain::Cartesian => None,
+            TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => {
+                let half_period = frame.longitude().half_period();
+                let pole = frame.pole();
+                Some(Bounds::new_raw(-half_period, -pole, half_period, pole))
+            },
+        }
+    })
+}
+
 /// Minimal conservative index windows in the coordinate system of `frame`.
 /// Periodic coverage comes from the native geographic support owner.
 pub(crate) fn index_envelopes(
@@ -63,7 +103,15 @@ pub(crate) fn index_envelopes(
     let planar = bounds_envelope(bounds);
     let whole = match domain {
         TopologyDomain::Cartesian => vec![planar],
-        TopologyDomain::Geographic(frame) => geographic_index_envelopes(shape, frame)?,
+        TopologyDomain::Chart(frame) => geographic_index_envelopes(shape, frame)?,
+        TopologyDomain::Spherical(frame) if shape.point_set_only() => {
+            geographic_index_envelopes(shape, frame)?
+        },
+        TopologyDomain::Spherical(frame) => {
+            return Ok(EnvelopeCover::Whole(spherical_bounds_envelopes(
+                bounds, frame,
+            )?));
+        },
     };
     let [only] = whole.as_slice() else {
         return Ok(EnvelopeCover::Whole(whole));
@@ -71,10 +119,47 @@ pub(crate) fn index_envelopes(
     if *only != planar {
         return Ok(EnvelopeCover::Whole(whole));
     }
+    if matches!(domain, TopologyDomain::Spherical(_)) {
+        return Ok(EnvelopeCover::Whole(whole));
+    }
     Ok(match part_cover(shape, planar) {
         Some(parts) => EnvelopeCover::Scattered { whole, parts },
         None => EnvelopeCover::Whole(whole),
     })
+}
+
+fn spherical_bounds_envelopes(
+    bounds: Bounds,
+    frame: GeographicFrame,
+) -> crate::error::Result<Vec<AABB<[f64; 2]>>> {
+    let half_period = frame.longitude().half_period();
+    let south = bounds.miny();
+    let north = bounds.maxy();
+    let longitude_is_full = south <= -frame.pole()
+        || north >= frame.pole()
+        || (bounds.minx().total_cmp(&-half_period).is_eq()
+            && bounds.maxx().total_cmp(&half_period).is_eq());
+    let longitude = if longitude_is_full {
+        CircularInterval::Full
+    } else {
+        CircularInterval::from_endpoints(
+            frame
+                .longitude()
+                .canonicalize(bounds.minx())
+                .map_err(|error| {
+                    crate::geometry::GeometryErrorKind::Invalid(error.to_string().into())
+                })?,
+            frame
+                .longitude()
+                .canonicalize(bounds.maxx())
+                .map_err(|error| {
+                    crate::geometry::GeometryErrorKind::Invalid(error.to_string().into())
+                })?,
+        )
+    };
+    Ok(geographic_interval_index_envelopes(
+        longitude, south, north, frame,
+    ))
 }
 
 /// Split disconnected multipart support when the tighter windows pay for their
@@ -90,12 +175,12 @@ fn part_cover(shape: &Shape, whole: AABB<[f64; 2]>) -> Option<Vec<AABB<[f64; 2]>
         return None;
     }
     let mut cover = Vec::new();
-    for_each_part(shape, &mut |part| admit(&mut cover, part));
+    for_each_part(shape, &mut |part| admit(&mut cover, part))?;
     let covered: f64 = cover.iter().map(margin).sum();
     (cover.len() > 1 && covered < margin(&whole)).then_some(cover)
 }
 
-fn for_each_part(shape: &Shape, visit: &mut impl FnMut(AABB<[f64; 2]>)) {
+fn for_each_part(shape: &Shape, visit: &mut impl FnMut(AABB<[f64; 2]>)) -> Option<()> {
     match shape {
         Shape::MultiPoint(points) => {
             for point in points {
@@ -111,22 +196,31 @@ fn for_each_part(shape: &Shape, visit: &mut impl FnMut(AABB<[f64; 2]>)) {
         },
         Shape::MultiPolygon(polygons) => {
             for polygon in polygons.iter() {
-                if let Some(bounds) = Bounds::from_coords(polygon.shell.coords()) {
+                if polygon.is_surface() {
+                    return None;
+                }
+                if let Some(bounds) = Bounds::from_coords(polygon.shell()?.coords()) {
                     visit(bounds_envelope(bounds));
                 }
             }
         },
         Shape::GeometryCollection(members) => {
             for member in members {
-                for_each_part(member, visit);
+                for_each_part(member, visit)?;
             }
         },
-        Shape::Point(_) | Shape::LineString(_) | Shape::Polygon(_) | Shape::Empty(..) => {
+        Shape::Polygon(polygon) if polygon.is_surface() => return None,
+        Shape::Point(_)
+        | Shape::LineString(_)
+        | Shape::Polygon(_)
+        | Shape::Extended(_)
+        | Shape::Empty(..) => {
             if let Some(bounds) = shape.bounds() {
                 visit(bounds_envelope(bounds));
             }
         },
     }
+    Some(())
 }
 
 /// Merge overlaps for free, then spend the smallest margin increase at the cap.
@@ -170,10 +264,7 @@ fn margin(envelope: &AABB<[f64; 2]>) -> f64 {
     (upper[0] - lower[0]) + (upper[1] - lower[1])
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "exact canonical seam endpoints determine mirrored index windows"
-)]
+// Exact canonical seam endpoints determine mirrored index windows.
 fn geographic_index_envelopes(
     shape: &Shape,
     frame: GeographicFrame,
@@ -187,6 +278,21 @@ fn geographic_index_envelopes(
     } else {
         support.longitude
     };
+    Ok(geographic_interval_index_envelopes(
+        longitude, south, north, frame,
+    ))
+}
+
+#[expect(
+    clippy::float_cmp,
+    reason = "exact canonical seam endpoints determine mirrored index windows"
+)]
+fn geographic_interval_index_envelopes(
+    longitude: CircularInterval,
+    south: f64,
+    north: f64,
+    frame: GeographicFrame,
+) -> Vec<AABB<[f64; 2]>> {
     let mut envelopes = Vec::with_capacity(2);
     let half_period = frame.longitude().half_period();
     let mut push = |window: [f64; 2]| {
@@ -211,11 +317,7 @@ fn geographic_index_envelopes(
         },
         None => {},
     }
-    Ok(envelopes)
-}
-
-pub(crate) fn global_geographic_candidate_envelope() -> AABB<[f64; 2]> {
-    AABB::from_bounds([-f64::MAX, -f64::MAX], [f64::MAX, f64::MAX])
+    envelopes
 }
 
 pub(crate) fn point_from_bounds(bounds: Bounds) -> Option<Point> {
@@ -245,6 +347,100 @@ mod tests {
             frame_with_unit(std::f64::consts::TAU / 400.0),
             frame_with_unit(1.0),
         ]
+    }
+
+    #[test]
+    fn coordinate_free_full_has_native_index_bounds_but_no_coordinate_bounds() {
+        let shape = Shape::Polygon(crate::geometry::Polygon::full());
+        assert!(shape.bounds().is_none());
+        for frame in native_frames() {
+            for domain in [
+                TopologyDomain::Chart(frame),
+                TopologyDomain::Spherical(frame),
+            ] {
+                let bounds = index_bounds(&shape, None, domain).unwrap().unwrap();
+                assert_eq!(bounds.minx(), -frame.longitude().half_period());
+                assert_eq!(bounds.maxx(), frame.longitude().half_period());
+                assert_eq!(bounds.miny(), -frame.pole());
+                assert_eq!(bounds.maxy(), frame.pole());
+                let cover = index_envelopes(&shape, bounds, domain).unwrap();
+                assert_eq!(cover.entries(), &[bounds_envelope(bounds)]);
+                // Stored points can make the raw box equal the whole world. Full
+                // still prevents replacing that cover with the points' small boxes.
+                let collection = Shape::geometry_collection(vec![
+                    shape.clone(),
+                    multipoint(&[
+                        (bounds.minx(), bounds.miny()),
+                        (bounds.maxx(), bounds.maxy()),
+                    ]),
+                ])
+                .unwrap();
+                let cover = index_envelopes(&collection, bounds, domain).unwrap();
+                assert_eq!(cover.entries(), &[bounds_envelope(bounds)]);
+            }
+        }
+    }
+
+    #[test]
+    fn spherical_curve_index_cover_retains_arc_midpoint_and_narrows_windows() {
+        let frame = frame();
+        let shape = line(&[-45.0, 45.0], &[30.0, 30.0]);
+        let bounds = index_bounds(&shape, shape.bounds(), TopologyDomain::Spherical(frame))
+            .unwrap()
+            .unwrap();
+        let cover = index_envelopes(&shape, bounds, TopologyDomain::Spherical(frame)).unwrap();
+        let midpoint_latitude = (30.0_f64.to_radians().sin())
+            .atan2(30.0_f64.to_radians().cos() * 45.0_f64.to_radians().cos())
+            .to_degrees();
+        assert!(bounds.maxy() >= midpoint_latitude);
+        assert!(bounds.minx() > -frame.longitude().half_period());
+        assert!(bounds.maxx() < frame.longitude().half_period());
+        assert!(cover.entries().iter().any(|window| {
+            window.lower()[0] <= 0.0
+                && 0.0 <= window.upper()[0]
+                && window.lower()[1] <= midpoint_latitude
+                && midpoint_latitude <= window.upper()[1]
+        }));
+    }
+
+    #[test]
+    fn spherical_point_index_cover_keeps_periodic_point_identity() {
+        let frame = frame();
+        let shape = multipoint(&[(-180.0, 10.0), (179.0, 10.0)]);
+        let bounds = index_bounds(&shape, shape.bounds(), TopologyDomain::Spherical(frame))
+            .unwrap()
+            .unwrap();
+        let cover = index_envelopes(&shape, bounds, TopologyDomain::Spherical(frame)).unwrap();
+
+        assert!(cover.entries().len() <= 2);
+        assert!(
+            cover
+                .entries()
+                .iter()
+                .all(|window| { window.lower()[1] <= 10.0 && 10.0 <= window.upper()[1] })
+        );
+    }
+
+    #[test]
+    fn spherical_index_classifies_shared_point_collections_once_per_owner() {
+        let frame = frame();
+        let mut shape = multipoint(&[(-180.0, 10.0), (179.0, 10.0)]);
+        for _ in 0..8 {
+            shape = Shape::geometry_collection(vec![shape.clone(), shape.clone()]).unwrap();
+        }
+
+        assert!(shape.point_set_only());
+        let bounds = index_bounds(&shape, None, TopologyDomain::Spherical(frame))
+            .unwrap()
+            .unwrap();
+        let cover = index_envelopes(&shape, bounds, TopologyDomain::Spherical(frame)).unwrap();
+        assert!(cover.entries().len() <= 2);
+        assert!(
+            cover
+                .entries()
+                .iter()
+                .all(|window| { window.lower()[1] <= 10.0 && 10.0 <= window.upper()[1] })
+        );
     }
 
     fn assert_close(actual: f64, expected: f64, period: f64) {

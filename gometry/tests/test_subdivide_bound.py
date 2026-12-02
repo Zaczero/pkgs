@@ -233,6 +233,7 @@ def test_subdivision_separates_multipolygon_members_that_fit() -> None:
 
 
 def test_geographic_subdivide_keeps_seam_edge_support_in_scalar_and_array() -> None:
+    space = gm.Space(crs='EPSG:4326', model='chart')
     line = gm.LineString(
         [
             (179, 0),
@@ -245,10 +246,10 @@ def test_geographic_subdivide_keeps_seam_edge_support_in_scalar_and_array() -> N
             (-173, 36),
             (-172, 37),
         ],
-        crs='EPSG:4326',
+        space=space,
     )
     scalar_parts = line.subdivide(max_vertices=8)
-    ordinary = gm.LineString([(0, 0), (1, 1), (2, 0)], crs='EPSG:4326')
+    ordinary = gm.LineString([(0, 0), (1, 1), (2, 0)], space=space)
     groups = gm.GeometryArray([line, ordinary]).subdivide(max_vertices=8)
 
     assert all(part.num_coordinates <= 8 for part in scalar_parts)
@@ -278,7 +279,7 @@ def test_geographic_subdivide_keeps_seam_edge_support_in_scalar_and_array() -> N
                 assert y == pytest.approx(15 * (continuous_x - 179), abs=2e-12)
 
 
-def test_geographic_subdivide_resolves_seam_ordinates_on_the_original_root() -> None:
+def test_chart_subdivide_preserves_records_for_later_seam_publication() -> None:
     coordinates = [
         (179, 0),
         (-179, 30),
@@ -290,19 +291,25 @@ def test_geographic_subdivide_resolves_seam_ordinates_on_the_original_root() -> 
         (-173, 36),
         (-172, 37),
     ]
+    space = gm.Space(crs='EPSG:4326', model='chart')
+    z = [10, 210, 310, 410, 510, 610, 710, 810, 910]
+    m = [100, 1100, 2100, 3100, 4100, 5100, 6100, 7100, 8100]
     line = gm.LineString(
         coordinates,
-        z=[10, 210, 310, 410, 510, 610, 710, 810, 910],
-        m=[100, 1100, 2100, 3100, 4100, 5100, 6100, 7100, 8100],
-        crs='EPSG:4326',
+        z=z,
+        m=m,
+        space=space,
     )
     scalar_parts = line.subdivide(max_vertices=8)
-    ordinary = gm.LineString([(0, 0), (1, 1), (2, 0)], crs='EPSG:4326')
+    ordinary = gm.LineString([(0, 0), (1, 1), (2, 0)], space=space)
     groups = gm.GeometryArray([line, ordinary]).subdivide(max_vertices=8)
 
     assert [part.to_wkb() for part in groups[0]] == [
         part.to_wkb() for part in scalar_parts
     ]
+    records = [(x, y, zi, mi) for (x, y), zi, mi in zip(coordinates, z, m, strict=True)]
+    part_records = [list(map(tuple, part.coords)) for part in scalar_parts]
+    assert part_records == [records[:8], records[7:]]
 
     geod = pyproj.Geod(ellps='WGS84')
     chart_points = [
@@ -318,7 +325,9 @@ def test_geographic_subdivide_resolves_seam_ordinates_on_the_original_root() -> 
     assert abs(arclength_fraction - 0.5) > 1e-5
 
     seam_vertices = []
-    for part in scalar_parts:
+    target = gm.Space(crs='EPSG:4326', model='planar')
+    for source in scalar_parts:
+        part = source.to_space(target)
         members = [part] if part.geometry_type == 'LineString' else list(part.parts)
         for member in members:
             seam_vertices.extend(
@@ -328,25 +337,26 @@ def test_geographic_subdivide_resolves_seam_ordinates_on_the_original_root() -> 
                 and abs(coordinate[1] - 15) < 1e-12
             )
 
-    assert seam_vertices
+    assert sorted(coordinate[0] for coordinate in seam_vertices) == [-180, 180]
     for coordinate in seam_vertices:
         assert coordinate[2] == pytest.approx(10 + 200 * arclength_fraction, abs=2e-5)
         assert coordinate[3] == pytest.approx(100 + 1000 * arclength_fraction, abs=1e-4)
 
 
 def test_geographic_array_subdivide_keeps_original_roots_per_row() -> None:
+    space = gm.Space(crs='EPSG:4326', model='chart')
     lines = [
         gm.LineString(
             [(10 * index, 5 * index) for index in range(9)],
             z=[10 + 100 * index for index in range(9)],
             m=[100 + 1000 * index for index in range(9)],
-            crs='EPSG:4326',
+            space=space,
         ),
         gm.LineString(
             [(5 * index, 10 * index) for index in range(9)],
             z=[1000 + 200 * index for index in range(9)],
             m=[10000 + 2000 * index for index in range(9)],
-            crs='EPSG:4326',
+            space=space,
         ),
     ]
 
@@ -415,10 +425,114 @@ def test_geographic_polygon_subdivide_keeps_seam_source_edges_bounded() -> None:
             (179, -1),
             (179, -2),
         ],
-        crs='EPSG:4326',
+        space=gm.Space(crs='EPSG:4326'),
     )
 
     parts = polygon.subdivide(max_vertices=8)
 
     assert len(parts) == 2
     assert all(part.num_coordinates <= 8 for part in parts)
+
+
+@pytest.mark.parametrize(
+    ('ring', 'inside', 'outside'),
+    [
+        (
+            [
+                (170, 0),
+                (175, -1),
+                (179, -2),
+                (-179, -1),
+                (-174, -2),
+                (-170, 0),
+                (-170, 10),
+                (-175, 11),
+                (-179, 12),
+                (179, 11),
+                (174, 12),
+                (170, 10),
+            ],
+            (179, 5),
+            (0, 5),
+        ),
+        (
+            [
+                (-10, 10),
+                (-8, 12),
+                (-5, 11),
+                (-2, 12),
+                (2, 11),
+                (5, 10),
+                (5, 0),
+                (2, -2),
+                (-2, -1),
+                (-5, -2),
+                (-8, -1),
+                (-10, 0),
+            ],
+            (120, 0),
+            (0, 5),
+        ),
+    ],
+    ids=['wrapped', 'complement'],
+)
+def test_chart_subdivision_preserves_selected_polygon_support(
+    ring: list[tuple[int, int]], inside: tuple[int, int], outside: tuple[int, int]
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    source = gm.Polygon(ring, space=space)
+    parts = source.subdivide(max_vertices=8)
+    combined = gm.GeometryCollection(list(parts), space=space)
+
+    assert len(parts) > 1
+    assert all(part.num_coordinates <= 8 and part.is_valid for part in parts)
+    assert gm.intersects(combined, gm.Point(*inside, space=space))
+    assert not gm.intersects(combined, gm.Point(*outside, space=space))
+    assert gm.relate(source, combined) == '2FFF1FFF2'
+
+
+@pytest.mark.parametrize('mixed', [False, True], ids=['multipart', 'mixed'])
+def test_chart_subdivision_preserves_aggregate_support(mixed: bool) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    wrapped = gm.Polygon(
+        [
+            (170, 0),
+            (175, -1),
+            (179, -2),
+            (-179, -1),
+            (-174, -2),
+            (-170, 0),
+            (-170, 10),
+            (-175, 11),
+            (-179, 12),
+            (179, 11),
+            (174, 12),
+            (170, 10),
+        ],
+        space=space,
+    )
+    local = gm.Polygon([(30, 0), (32, 0), (32, 2), (30, 2)], space=space)
+    if mixed:
+        source: gm.Geometry = gm.GeometryCollection(
+            [
+                wrapped,
+                local,
+                gm.LineString([(40, 0), (41, 0)], space=space),
+                gm.Point(0, 40, space=space),
+            ],
+            space=space,
+        )
+    else:
+        source = gm.MultiPolygon([wrapped, local], space=space)
+    scalar = source.subdivide(max_vertices=8)
+    packed = gm.GeometryArray([source]).subdivide(max_vertices=8)[0]
+    assert [part.to_wkb() for part in scalar] == [part.to_wkb() for part in packed]
+    assert all(part.num_coordinates <= 8 and part.is_valid for part in scalar)
+    combined = gm.GeometryCollection(list(scalar), space=space)
+    assert gm.equals(source, combined)
+    assert gm.intersects(combined, gm.Point(179, 5, space=space))
+    assert gm.intersects(combined, gm.Point(31, 1, space=space))
+    assert not gm.intersects(combined, gm.Point(0, 5, space=space))
+    if mixed:
+        assert gm.intersects(combined, gm.Point(40.5, 0, space=space))
+        assert gm.intersects(combined, gm.Point(0, 40, space=space))

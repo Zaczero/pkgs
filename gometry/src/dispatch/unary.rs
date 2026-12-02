@@ -5,7 +5,7 @@ use crate::broadcast::{
     BulkElement, CollectRows as _, GeometryInput, classify_input, expected_geometry_or_array,
     rows_err,
 };
-use crate::crs::frame::Frame;
+use crate::crs::local::CircleContext;
 use crate::dispatch::metric::{
     Lane, LinearReferenceRow, MetricCtx, MetricResolver, MetricRowContext, MetricScratch,
 };
@@ -16,10 +16,69 @@ use crate::dispatch::packed::{
 };
 use crate::error::Result;
 use crate::geometry::publication::{GeometryOutput, PublicationRows};
+use crate::geometry::space::{GeometryModel, Space};
 use crate::geometry::{PreparedPlan, Shape, TopologyDomain};
+use crate::py::circles::CircleOutput;
 use crate::{DistanceUnit, PyGeometry, PyGeometryArray, Typed};
 
-fn execute_unary_scalar<R: BulkElement>(
+/// Admit one geometry: its Space must suit the operation, and curves and surfaces
+/// reach only the operations defined on them.
+fn admit_scalar(op: Operation, geometry: &PyGeometry) -> Result<()> {
+    admit_source_model(op, &geometry.frame)?;
+    admit_curves(op, || geometry.shape.extended_kind())
+}
+
+/// Admit every row of an array under the rules of [`admit_scalar`].
+fn admit_array(op: Operation, array: &PyGeometryArray) -> Result<()> {
+    admit_source_model(op, &array.frame)?;
+    admit_curves(op, || array.extended_kind())
+}
+
+fn admit_curves(
+    op: Operation,
+    kind: impl FnOnce() -> Option<crate::geometry::GeometryKind>,
+) -> Result<()> {
+    if op.admits_curves() {
+        return Ok(());
+    }
+    crate::geometry::GeometryErrorKind::reject_curves(kind(), op.name())
+}
+
+/// Admit model-specific construction domains before scalar or packed dispatch.
+fn admit_source_model(op: Operation, space: &Space) -> Result<()> {
+    if matches!(
+        op,
+        Operation::AffineTransform
+            | Operation::Translate
+            | Operation::Rotate
+            | Operation::Scale
+            | Operation::Skew
+            | Operation::Smooth
+            | Operation::MinimumRotatedRectangle
+            | Operation::Metric(MetricOp::MinimumWidth)
+    ) && space.model() != GeometryModel::Planar
+    {
+        return Err(crate::geometry::GeometryErrorKind::message(format!(
+            "{} requires a planar Space; use with_space(...) or to_space(...) to choose one",
+            op.name()
+        )));
+    }
+    if matches!(
+        op,
+        Operation::ConvexHull | Operation::Metric(MetricOp::ConcaveHull)
+    ) && space.model() == GeometryModel::Chart
+    {
+        return Err(crate::geometry::GeometryErrorKind::ModelMismatch {
+            operation: op.name().into(),
+            left: space.model().name(),
+            right: "planar or spherical",
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn execute_unary_scalar<R: pyo3::marker::Ungil>(
     geometry: &PyGeometry,
     plan: &PreparedPlan,
     domain: TopologyDomain,
@@ -90,13 +149,38 @@ pub(crate) fn unary_scalar<R: BulkElement>(
     unit: Option<DistanceUnit>,
     kernel: impl FnOnce(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 ) -> PyResult<R> {
-    let resolver = op.resolver_with_unit(unit);
+    unary_scalar_with_resolver(py, geometry, op, op.resolver_with_unit(unit), kernel)
+}
+
+/// Scalar measure lane with an explicitly selected measuring surface.
+pub(crate) fn unary_scalar_with_metric<R: BulkElement>(
+    py: Python<'_>,
+    geometry: &PyGeometry,
+    op: Operation,
+    unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
+    kernel: impl FnOnce(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
+) -> PyResult<R> {
+    let resolver = op.resolver_with_unit(unit).with_metric(selection);
+    unary_scalar_with_resolver(py, geometry, op, resolver, kernel)
+}
+
+fn unary_scalar_with_resolver<R: BulkElement>(
+    py: Python<'_>,
+    geometry: &PyGeometry,
+    op: Operation,
+    resolver: MetricResolver,
+    kernel: impl FnOnce(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
+) -> PyResult<R> {
+    admit_scalar(op, geometry)?;
     let plan = geometry.prepared_plan();
     if matches!(resolver, MetricResolver::None) {
         let potentially_bounded = scalar_unary_is_bounded(op, &plan, TopologyDomain::Cartesian)
             || (op == Operation::IsValid && plan.existing_structure_issue().is_some());
         if potentially_bounded {
-            if let Some(domain) = geometry.frame.cached_topology_domain() {
+            let crs = geometry.crs_str();
+            if crs.is_none_or(crate::crs::is_wgs84_lonlat) {
+                let domain = crate::geometry::topology_domain(&geometry.frame)?;
                 if scalar_unary_is_bounded(op, &plan, domain) {
                     return Ok(execute_unary_scalar(
                         geometry,
@@ -112,29 +196,29 @@ pub(crate) fn unary_scalar<R: BulkElement>(
             }
             let state = crate::crs::runtime_state_snapshot()?;
             if crate::crs::thread_caches_are_current(&state)
-                && let Some(info) =
-                    crate::crs::info_if_cached(geometry.crs_str().expect("tagged frame"), &state)?
+                && let Some(info) = crate::crs::info_if_cached(crs.expect("tagged frame"), &state)?
             {
-                let domain = info
-                    .geographic_frame()
-                    .map_or(TopologyDomain::Cartesian, TopologyDomain::Geographic);
-                crate::crs::cache_topology_domain(
-                    geometry.crs_str().expect("tagged frame"),
-                    domain,
-                    &state,
-                );
-                if scalar_unary_is_bounded(op, &plan, domain) {
-                    return Ok(execute_unary_scalar(
-                        geometry,
-                        &plan,
-                        domain,
-                        MetricCtx::None,
-                        kernel,
-                    )?);
+                let domain = match geometry.frame.model() {
+                    GeometryModel::Planar => Some(TopologyDomain::Cartesian),
+                    GeometryModel::Chart => info.geographic_frame().map(TopologyDomain::Chart),
+                    GeometryModel::Spherical => {
+                        info.geographic_frame().map(TopologyDomain::Spherical)
+                    },
+                };
+                if let Some(domain) = domain {
+                    if scalar_unary_is_bounded(op, &plan, domain) {
+                        return Ok(execute_unary_scalar(
+                            geometry,
+                            &plan,
+                            domain,
+                            MetricCtx::None,
+                            kernel,
+                        )?);
+                    }
+                    return Ok(py.detach(|| {
+                        execute_unary_scalar(geometry, &plan, domain, MetricCtx::None, kernel)
+                    })?);
                 }
-                return Ok(py.detach(|| {
-                    execute_unary_scalar(geometry, &plan, domain, MetricCtx::None, kernel)
-                })?);
             }
             return Ok(py.detach(|| {
                 let domain = crate::geometry::topology_domain_at(&geometry.frame, Some(&state))?;
@@ -153,7 +237,33 @@ pub(crate) fn unary_scalar<R: BulkElement>(
     {
         return Ok(run()?);
     }
+    if matches!(resolver, MetricResolver::Metric {
+        op: MetricOp::Length | MetricOp::Area,
+        ..
+    }) && geometry.crs_str().is_none_or(crate::crs::is_wgs84_lonlat)
+        && scalar_measure_is_bounded(plan.shape())
+    {
+        return Ok(run()?);
+    }
     Ok(py.detach(run)?)
+}
+
+fn scalar_measure_is_bounded(shape: &Shape) -> bool {
+    match shape {
+        Shape::Point(_) | Shape::Empty(..) => true,
+        Shape::LineString(line) => line.len() <= 256,
+        Shape::Polygon(polygon) => {
+            polygon.holes().next().is_none()
+                && polygon
+                    .shell()
+                    .is_none_or(|shell| shell.coords().len() <= 256)
+        },
+        Shape::MultiPoint(_)
+        | Shape::MultiLineString(_)
+        | Shape::MultiPolygon(_)
+        | Shape::GeometryCollection(_)
+        | crate::geometry::Shape::Extended(_) => false,
+    }
 }
 
 /// How the per-row unary fallback materializes a [`PreparedPlan`] handle.
@@ -181,8 +291,37 @@ pub(crate) fn unary_array<R: BulkElement>(
     packed: Option<&PackedUnary>,
     kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 ) -> PyResult<Py<PyAny>> {
-    let resolver = op.resolver_with_unit(unit);
-    if let Some(result) = try_unary_packed_f64(py, array, op, unit) {
+    unary_array_with_metric(
+        py,
+        array,
+        op,
+        unit,
+        crate::crs::MetricSelection::Default,
+        packed,
+        kernel,
+    )
+}
+
+pub(crate) fn unary_array_with_metric<R: BulkElement>(
+    py: Python<'_>,
+    array: &PyGeometryArray,
+    op: Operation,
+    unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
+    packed: Option<&PackedUnary>,
+    kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
+) -> PyResult<Py<PyAny>> {
+    admit_array(op, array)?;
+    let resolver = op.resolver_with_unit(unit).with_metric(selection);
+    if op == Operation::CrossesAntimeridian {
+        py.detach(|| {
+            let domain = crate::geometry::topology_domain(&array.frame)?;
+            crate::geometry::antimeridian_query_frame(&array.frame, domain).map(|_| ())
+        })?;
+    }
+    if selection == crate::crs::MetricSelection::Default
+        && let Some(result) = try_unary_packed_f64(py, array, op, unit)
+    {
         return result;
     }
     if let Some(result) = try_unary_packed_bool(py, array, op) {
@@ -219,41 +358,9 @@ const fn unary_row_mode(op: Operation) -> UnaryRowMode {
         Operation::AffineTransform
         | Operation::Boundary
         | Operation::BuildArea
-        | Operation::Centroid
-        | Operation::ConvexHull
-        | Operation::CrossesAntimeridian
-        | Operation::Difference
-        | Operation::Envelope
-        | Operation::Force2d
-        | Operation::Force3d
-        | Operation::Intersection
-        | Operation::IsCcw
-        | Operation::IsClosed
-        | Operation::IsConvex
-        | Operation::IsEmpty
-        | Operation::MinimumRotatedRectangle
-        | Operation::Node
-        | Operation::Normalize
-        | Operation::OrientPolygons
-        | Operation::PointOnSurface
-        | Operation::Quantize
-        | Operation::RemoveRepeatedPoints
-        | Operation::Repair
-        | Operation::Reverse
-        | Operation::Rotate
-        | Operation::Scale
-        | Operation::Skew
-        | Operation::Snap
-        | Operation::Smooth
-        | Operation::SnapToGrid
-        | Operation::SplitAntimeridian
-        | Operation::SwapXy
-        | Operation::SymmetricDifference
-        | Operation::Translate
-        | Operation::Union
-        | Operation::UniquePoints
         | Operation::Metric(
-            MetricOp::Bearing
+            MetricOp::Centroid
+            | MetricOp::Bearing
             | MetricOp::Buffer
             | MetricOp::ConcaveHull
             | MetricOp::CrossTrackDistance
@@ -278,6 +385,7 @@ const fn unary_row_mode(op: Operation) -> UnaryRowMode {
             | MetricOp::PointBetween
             | MetricOp::PointBetweenRhumb
             | MetricOp::Polylabel
+            | MetricOp::RemoveRepeatedPoints
             | MetricOp::RhumbBearing
             | MetricOp::RhumbDestination
             | MetricOp::RhumbDistance
@@ -285,24 +393,58 @@ const fn unary_row_mode(op: Operation) -> UnaryRowMode {
             | MetricOp::Segmentize
             | MetricOp::ShortestLine
             | MetricOp::Simplify
-            | MetricOp::SpatialIndexDistanceQuery,
+            | MetricOp::Snap
+            | MetricOp::SpatialIndexDistanceQuery
+            | MetricOp::Split
+            | MetricOp::Triangulate,
         )
+        | Operation::ConvexHull
+        | Operation::CrossesAntimeridian
+        | Operation::Difference
+        | Operation::Envelope
+        | Operation::Force2d
+        | Operation::Force3d
+        | Operation::Intersection
+        | Operation::IsCcw
+        | Operation::IsClosed
+        | Operation::IsConvex
+        | Operation::IsEmpty
+        | Operation::Linearize
+        | Operation::MinimumRotatedRectangle
+        | Operation::Node
+        | Operation::Normalize
+        | Operation::OrientPolygons
+        | Operation::PointOnSurface
+        | Operation::Quantize
+        | Operation::Repair
+        | Operation::Reverse
+        | Operation::Rotate
+        | Operation::Scale
+        | Operation::Skew
+        | Operation::Smooth
+        | Operation::SnapToGrid
+        | Operation::SwapXy
+        | Operation::SymmetricDifference
+        | Operation::Translate
+        | Operation::Union
+        | Operation::UniquePoints
         | Operation::Predicate(_) => UnaryRowMode::ShapeOnly,
     }
 }
 
-fn execute_unary_rows<T: BulkElement>(
+fn execute_unary_rows<T: pyo3::marker::Ungil>(
     py: Python<'_>,
     array: PyGeometryArray,
     domain: TopologyDomain,
     metric: MetricCtx<'_>,
     mode: UnaryRowMode,
+    missing: impl Fn() -> T + Copy + pyo3::marker::Ungil,
     kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>, &mut ArrayRowOperation<'_>) -> Result<T>
     + pyo3::marker::Ungil,
 ) -> std::result::Result<Vec<T>, (usize, crate::error::Error)> {
     py.detach(move || {
         let mut rows = array.row_operation();
-        rows.rows_with_missing(T::missing_value)
+        rows.rows_with_missing(missing)
             .map(|row| match row {
                 ArrayRow::Missing { value, .. } => Ok(value),
                 ArrayRow::Present(present) => {
@@ -426,13 +568,20 @@ fn run_unary_rows<T: BulkElement>(
     mode: UnaryRowMode,
     kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>, &mut ArrayRowOperation<'_>) -> Result<T>
     + pyo3::marker::Ungil,
-) -> PyResult<(Vec<T>, Frame)> {
+) -> PyResult<(Vec<T>, Space)> {
     match resolver {
         MetricResolver::None => {
             let domain = crate::geometry::topology_domain(&array.frame)?;
-            let values =
-                execute_unary_rows(py, array.clone(), domain, MetricCtx::None, mode, kernel)
-                    .map_err(rows_err)?;
+            let values = execute_unary_rows(
+                py,
+                array.clone(),
+                domain,
+                MetricCtx::None,
+                mode,
+                T::missing_value,
+                kernel,
+            )
+            .map_err(rows_err)?;
             Ok((values, array.frame.clone()))
         },
         resolver @ (MetricResolver::Antimeridian
@@ -441,9 +590,15 @@ fn run_unary_rows<T: BulkElement>(
         | MetricResolver::GeographicCarry) => {
             let mut metric_scratch = MetricScratch::default();
             let result = match resolver.resolve_topology_ctx(&array.frame, &mut metric_scratch) {
-                Ok((domain, metric)) => {
-                    execute_unary_rows(py, array.clone(), domain, metric, mode, kernel)
-                },
+                Ok((domain, metric)) => execute_unary_rows(
+                    py,
+                    array.clone(),
+                    domain,
+                    metric,
+                    mode,
+                    T::missing_value,
+                    kernel,
+                ),
                 Err(error) => {
                     drop(metric_scratch);
                     return Err(error.into());
@@ -456,6 +611,66 @@ fn run_unary_rows<T: BulkElement>(
     }
 }
 
+/// Resolve a retained circle's shared context before running any array row.
+pub(crate) fn unary_circle_array(
+    py: Python<'_>,
+    array: &PyGeometryArray,
+    op: Operation,
+    unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
+    kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<CircleOutput> + pyo3::marker::Ungil,
+) -> PyResult<(Vec<CircleOutput>, std::sync::Arc<CircleContext>)> {
+    admit_array(op, array)?;
+    let resolver = op.resolver_with_unit(unit).with_metric(selection);
+    let mut scratch = MetricScratch::default();
+    let (domain, metric) = resolver.resolve_topology_ctx(&array.frame, &mut scratch)?;
+    let operation = op.metric_op().expect("circle operations select a metric");
+    let context = std::sync::Arc::new(CircleContext::from_resolved(
+        &array.frame,
+        metric.require_resolved(operation)?,
+        unit,
+    )?);
+    let values = execute_unary_rows(
+        py,
+        array.clone(),
+        domain,
+        metric,
+        unary_row_mode(op),
+        || CircleOutput(None),
+        move |data, ctx, _rows| kernel(data, ctx),
+    )
+    .map_err(rows_err)?;
+    Ok((values, context))
+}
+
+/// Resolve a retained scalar circle and its context in the same metric scope.
+pub(crate) fn unary_circle_scalar(
+    py: Python<'_>,
+    geometry: &PyGeometry,
+    op: Operation,
+    unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
+    kernel: impl FnOnce(&PreparedPlan, &MetricRowContext<'_>) -> Result<CircleOutput>
+    + pyo3::marker::Ungil,
+) -> PyResult<(CircleOutput, std::sync::Arc<CircleContext>)> {
+    admit_scalar(op, geometry)?;
+    let plan = geometry.prepared_plan();
+    let resolver = op.resolver_with_unit(unit).with_metric(selection);
+    py.detach(|| {
+        let mut scratch = MetricScratch::default();
+        let (domain, metric) = resolver.resolve_topology_ctx(&geometry.frame, &mut scratch)?;
+        let operation = op.metric_op().expect("circle operations select a metric");
+        let context = std::sync::Arc::new(CircleContext::from_resolved(
+            &geometry.frame,
+            metric.require_resolved(operation)?,
+            unit,
+        )?);
+        let value = execute_unary_scalar(geometry, &plan, domain, metric, kernel)?;
+        Ok::<_, crate::error::Error>((value, context))
+    })
+    .map_err(PyErr::from)
+}
+
 /// Scalar geometry method returning a typed leaf geometry.
 pub(crate) fn unary_scalar_shape(
     py: Python<'_>,
@@ -464,100 +679,25 @@ pub(crate) fn unary_scalar_shape(
     unit: Option<DistanceUnit>,
     kernel: impl FnOnce(&PreparedPlan, &MetricRowContext<'_>) -> Result<Shape> + pyo3::marker::Ungil,
 ) -> PyResult<Typed> {
-    if op == Operation::SplitAntimeridian {
-        return unary_scalar_split_antimeridian(py, geometry);
-    }
     let frame = geometry.frame.clone();
     let shape = unary_scalar(py, geometry, op, unit, kernel)?;
     Ok(Typed(PyGeometry::with_frame(shape, frame)))
 }
 
-fn split_drawing(
-    data: &PreparedPlan,
-    ctx: &MetricRowContext<'_>,
-) -> Result<crate::geometry::SplitDrawing> {
-    let frame = crate::geometry::antimeridian_frame(ctx.frame, ctx.domain, "split_antimeridian")?;
-    if ctx.frame.crs_ref().is_none() {
-        return data.shape().split_antimeridian_captured_in_crs84();
-    }
-    let metric_access = || {
-        ctx.metric.geographic_chart_metric()?.ok_or_else(|| {
-            crate::crs::CrsError::invalid(
-                "geographic antimeridian source ordinates require the operation's CRS metric",
-            )
-        })
-    };
-    data.shape()
-        .split_antimeridian_captured_in_frame_with_metric(frame, Some(&metric_access))
-}
-
-fn unary_scalar_split_antimeridian(py: Python<'_>, geometry: &PyGeometry) -> PyResult<Typed> {
-    let frame = geometry.frame.clone();
-    let shape = unary_scalar(
-        py,
-        geometry,
-        Operation::SplitAntimeridian,
-        None,
-        |data, ctx| {
-            let drawing = split_drawing(data, ctx)?;
-            let finished = drawing.finish_scalar(ctx.frame.clone())?;
-            let (shape, _) = finished.into_scalar()?;
-            Ok(shape)
-        },
-    )?;
-    Ok(Typed(PyGeometry::with_frame(shape, frame)))
-}
-
-fn unary_array_split_antimeridian(
+/// Scalar geometry operation whose public contract selects a measurement
+/// surface independently of the geometry's stored Space.
+pub(crate) fn unary_scalar_shape_with_metric(
     py: Python<'_>,
-    array: &PyGeometryArray,
-) -> PyResult<PyGeometryArray> {
-    let frame = array.frame.clone();
-    let mut metric_scratch = MetricScratch::default();
-    let (domain, metric) = Operation::SplitAntimeridian
-        .resolver_with_unit(None)
-        .resolve_topology_ctx(&frame, &mut metric_scratch)?;
-    let array = array.clone();
-    let output_frame = frame.clone();
-    let finished = py
-        .detach(
-            move || -> std::result::Result<_, (usize, crate::error::Error)> {
-                let mut publication = PublicationRows::with_producer_drawing_capacity(array.len());
-                let rows = array.row_operation();
-                for row in rows.rows_with_missing(Shape::empty_point) {
-                    match row {
-                        ArrayRow::Missing { logical, .. } => {
-                            publication
-                                .try_push_missing()
-                                .map_err(|error| (logical, error))?;
-                        },
-                        ArrayRow::Present(present) => {
-                            let logical = present.logical();
-                            let data = crate::array::PreparedRow::transient(present.row())
-                                .map_err(|error| (logical, error))?;
-                            let ctx = MetricRowContext {
-                                frame: &array.frame,
-                                domain,
-                                metric,
-                                lane: Lane::Array(logical),
-                                frame_caches: None,
-                            };
-                            let drawing =
-                                split_drawing(&data, &ctx).map_err(|error| (logical, error))?;
-                            drawing
-                                .append_to(&mut publication, logical)
-                                .map_err(|error| (logical, error))?;
-                        },
-                    }
-                }
-                publication
-                    .finish_geometry(output_frame)
-                    .map_err(|error| (0, error))
-            },
-        )
-        .map_err(rows_err);
-    drop(metric_scratch);
-    PyGeometryArray::from_finished(finished?).map_err(PyErr::from)
+    geometry: &PyGeometry,
+    op: Operation,
+    unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
+    kernel: impl FnOnce(&PreparedPlan, &MetricRowContext<'_>) -> Result<Shape> + pyo3::marker::Ungil,
+) -> PyResult<Typed> {
+    let frame = geometry.frame.clone();
+    let resolver = op.resolver_with_unit(unit).with_metric(selection);
+    let shape = unary_scalar_with_resolver(py, geometry, op, resolver, kernel)?;
+    Ok(Typed(PyGeometry::with_frame(shape, frame)))
 }
 
 /// Array geometry method returning a `GeometryArray` — natively, without the
@@ -575,10 +715,19 @@ pub(crate) fn unary_array_shapes<R: Into<GeometryOutput>>(
     packed: Option<&PackedUnary>,
     kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 ) -> PyResult<PyGeometryArray> {
-    if op == Operation::SplitAntimeridian {
-        return unary_array_split_antimeridian(py, array);
-    }
     let resolver = op.resolver_with_unit(unit);
+    unary_array_shapes_with_resolver(py, array, op, resolver, packed, kernel)
+}
+
+fn unary_array_shapes_with_resolver<R: Into<GeometryOutput>>(
+    py: Python<'_>,
+    array: &PyGeometryArray,
+    op: Operation,
+    resolver: MetricResolver,
+    packed: Option<&PackedUnary>,
+    kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
+) -> PyResult<PyGeometryArray> {
+    admit_array(op, array)?;
     if let Some(result) = try_unary_packed_array(py, array, op, resolver, packed) {
         return result;
     }
@@ -591,6 +740,21 @@ pub(crate) fn unary_array_shapes<R: Into<GeometryOutput>>(
     )
 }
 
+/// Array geometry operation whose public contract selects a measurement
+/// surface independently of the geometry's stored Space.
+pub(crate) fn unary_array_shapes_with_metric<R: Into<GeometryOutput>>(
+    py: Python<'_>,
+    array: &PyGeometryArray,
+    op: Operation,
+    unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
+    packed: Option<&PackedUnary>,
+    kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
+) -> PyResult<PyGeometryArray> {
+    let resolver = op.resolver_with_unit(unit).with_metric(selection);
+    unary_array_shapes_with_resolver(py, array, op, resolver, packed, kernel)
+}
+
 fn execute_scalar_linref<R: pyo3::marker::Ungil>(
     py: Python<'_>,
     geometry: &PyGeometry,
@@ -601,8 +765,8 @@ fn execute_scalar_linref<R: pyo3::marker::Ungil>(
     let frame = &geometry.frame;
     let mut scratch = MetricScratch::default();
     let result = {
-        let metric = match resolver.resolve_ctx(frame, &mut scratch) {
-            Ok(metric) => metric,
+        let (domain, metric) = match resolver.resolve_topology_ctx(frame, &mut scratch) {
+            Ok(resolved) => resolved,
             Err(error) => {
                 drop(scratch);
                 return Err(error.into());
@@ -620,6 +784,7 @@ fn execute_scalar_linref<R: pyo3::marker::Ungil>(
         };
         let row = LinearReferenceRow {
             lane: Lane::Scalar,
+            domain,
             metric: resolved_metric,
             cache: &geometry.frame_cache(),
         };
@@ -685,7 +850,45 @@ pub(crate) fn unary_array_linref_with_model(
     model: &crate::crs::MetricModel,
     kernel: impl Fn(&PreparedPlan, &LinearReferenceRow<'_>) -> Result<Shape> + pyo3::marker::Ungil,
 ) -> PyResult<PyGeometryArray> {
+    unary_array_linref_with_model_role(
+        py,
+        array,
+        model,
+        crate::crs::ResolvedMetric::from_selected_model,
+        kernel,
+    )
+}
+
+/// Evaluate M-basis rows using the original source ellipsoid.
+pub(crate) fn unary_array_linref_with_source_model(
+    py: Python<'_>,
+    array: &PyGeometryArray,
+    model: &crate::crs::MetricModel,
+    kernel: impl Fn(&PreparedPlan, &LinearReferenceRow<'_>) -> Result<Shape> + pyo3::marker::Ungil,
+) -> PyResult<PyGeometryArray> {
+    unary_array_linref_with_model_role(
+        py,
+        array,
+        model,
+        crate::crs::ResolvedMetric::from_model,
+        kernel,
+    )
+}
+
+fn unary_array_linref_with_model_role(
+    py: Python<'_>,
+    array: &PyGeometryArray,
+    model: &crate::crs::MetricModel,
+    resolve: fn(&crate::crs::MetricModel) -> Result<crate::crs::ResolvedMetric>,
+    kernel: impl Fn(&PreparedPlan, &LinearReferenceRow<'_>) -> Result<Shape> + pyo3::marker::Ungil,
+) -> PyResult<PyGeometryArray> {
     let frame = array.frame.clone();
+    let domain = py.detach(|| match model {
+        crate::crs::MetricModel::Geodesic { state, .. } => {
+            crate::geometry::topology_domain_at(&frame, Some(state))
+        },
+        crate::crs::MetricModel::Planar { .. } => crate::geometry::topology_domain(&frame),
+    })?;
     let array = array.clone();
     let result = py.detach(move || {
         let mut rows = array.row_operation();
@@ -701,15 +904,23 @@ pub(crate) fn unary_array_linref_with_model(
                         .and_then(|data| {
                             let cache = rows.frame_cache(row_index);
                             if let crate::crs::MetricModel::Geodesic { frame, .. } = model {
-                                crate::geometry::GeographicPrepared::try_new(
-                                    &data, &cache, *frame,
-                                )?;
+                                if matches!(domain, TopologyDomain::Chart(_)) {
+                                    crate::geometry::GeographicPrepared::try_new(
+                                        &data, &cache, *frame,
+                                    )?;
+                                } else {
+                                    crate::crs::ensure_geographic_domain_in_frame(
+                                        *frame,
+                                        data.shape(),
+                                    )?;
+                                }
                             }
                             if resolved.is_none() {
-                                resolved = Some(crate::crs::ResolvedMetric::from_model(model)?);
+                                resolved = Some(resolve(model)?);
                             }
                             let row = LinearReferenceRow {
                                 lane: Lane::Array(row_index),
+                                domain,
                                 metric: resolved
                                     .as_ref()
                                     .expect("a present linear-reference row resolves its metric"),
@@ -730,14 +941,14 @@ pub(crate) fn unary_array_linref_with_model(
 }
 
 /// Geometry-returning array lane for constructive operations whose generated
-/// work must be bounded across the entire logical array.  It intentionally
-/// stays serial inside one detached closure: the mutable budget is the owner
-/// shared by rows, while the kernel threads it into all nested parts/rings.
+/// work is bounded independently per present original row. Each row's kernel
+/// shares its account across all nested parts/rings; missing rows spend nothing.
 pub(crate) fn unary_array_shapes_budgeted(
     py: Python<'_>,
     array: &PyGeometryArray,
     op: Operation,
     unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
     parameter: &'static str,
     mut kernel: impl FnMut(
         &PreparedPlan,
@@ -746,7 +957,8 @@ pub(crate) fn unary_array_shapes_budgeted(
     ) -> Result<Shape>
     + pyo3::marker::Ungil,
 ) -> PyResult<PyGeometryArray> {
-    let resolver = op.resolver_with_unit(unit);
+    admit_array(op, array)?;
+    let resolver = op.resolver_with_unit(unit).with_metric(selection);
     let frame = array.frame.clone();
     let output_frame = frame.clone();
     let mut metric_scratch =
@@ -805,11 +1017,12 @@ pub(crate) fn unary_array_shapes_budgeted(
 /// Unified unary scalar/array dispatch: classify once, resolve metric once,
 /// try packed-column fast paths on the array lane, then run one kernel per row
 /// inside a single ``py.detach``, bulk-convert via [`BulkElement`].
-pub(crate) fn dispatch_unary<R: BulkElement>(
+pub(crate) fn dispatch_unary_with_metric<R: BulkElement>(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
     op: Operation,
     unit: Option<DistanceUnit>,
+    selection: crate::crs::MetricSelection,
     packed: Option<&PackedUnary>,
     kernel: impl Fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<R> + pyo3::marker::Ungil,
 ) -> PyResult<Py<PyAny>> {
@@ -820,10 +1033,13 @@ pub(crate) fn dispatch_unary<R: BulkElement>(
     match input {
         One(geometry) => {
             let frame = geometry.frame.clone();
-            let result = unary_scalar(py, geometry, op, unit, |data, ctx| kernel(data, ctx))?;
+            let result =
+                unary_scalar_with_metric(py, geometry, op, unit, selection, |data, ctx| {
+                    kernel(data, ctx)
+                })?;
             R::into_py(result, py, &frame)
         },
-        Many(array) => unary_array(py, array, op, unit, packed, kernel),
+        Many(array) => unary_array_with_metric(py, array, op, unit, selection, packed, kernel),
     }
 }
 
@@ -832,13 +1048,13 @@ mod scalar_boundary_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::crs::frame::crs_arc_static;
+    use crate::crs::frame::{Frame, crs_arc_static};
     use crate::dispatch::kernels;
     use crate::test_support::{boundary_probe, initialize_python, python_is_attached};
 
     type Kernel = fn(&PreparedPlan, &MetricRowContext<'_>) -> Result<bool>;
 
-    fn make_geometry(wkt: &str, frame: Frame) -> PyGeometry {
+    fn make_geometry(wkt: &str, frame: Space) -> PyGeometry {
         PyGeometry::with_frame(crate::io::parse_wkt(wkt).unwrap(), frame)
     }
 
@@ -899,7 +1115,7 @@ mod scalar_boundary_tests {
                     true,
                 ),
             ] {
-                let geometry = make_geometry(wkt, Frame::None);
+                let geometry = make_geometry(wkt, Space::default());
                 assert_eq!(
                     predicate(py, &geometry, op, kernel, true).unwrap(),
                     expected,
@@ -934,7 +1150,7 @@ mod scalar_boundary_tests {
                     false,
                 ),
             ] {
-                let geometry = make_geometry(wkt, Frame::None);
+                let geometry = make_geometry(wkt, Space::default());
                 let plan = geometry.prepared_plan();
                 assert_eq!(plan.existing_validity(), None);
                 assert_eq!(plan.existing_simplicity(), None);
@@ -957,7 +1173,11 @@ mod scalar_boundary_tests {
         Python::attach(|py| {
             let geometry = make_geometry(
                 "LINESTRING (180 10, 170 20, 175 30, -180 10)",
-                Frame::Crs(crs_arc_static("EPSG:4326")),
+                Space::new(
+                    Frame::Crs(crs_arc_static("EPSG:4326")),
+                    GeometryModel::Chart,
+                )
+                .unwrap(),
             );
             for _ in 0..2 {
                 assert!(
@@ -993,7 +1213,11 @@ mod scalar_boundary_tests {
             }
             let invalid = make_geometry(
                 "LINESTRING (0 91, 1 92)",
-                Frame::Crs(crs_arc_static("EPSG:4326")),
+                Space::new(
+                    Frame::Crs(crs_arc_static("EPSG:4326")),
+                    GeometryModel::Chart,
+                )
+                .unwrap(),
             );
             predicate(
                 py,
@@ -1016,11 +1240,19 @@ mod scalar_boundary_tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-    fn projected_metadata_miss_and_generation_change_share_the_native_boundary() {
+    fn geographic_metadata_miss_and_generation_change_share_the_native_boundary() {
+        let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         initialize_python();
         Python::attach(|py| {
+            let geometry = make_geometry(
+                "POINT (1 2)",
+                Space::new(
+                    Frame::Crs(crs_arc_static("EPSG:4269")),
+                    GeometryModel::Chart,
+                )
+                .unwrap(),
+            );
             crate::crs::reset_runtime_config().unwrap();
-            let geometry = make_geometry("POINT (1 2)", Frame::Crs(crs_arc_static("EPSG:3857")));
             for _ in 0..2 {
                 let (result, events) = boundary_probe::capture(|| {
                     predicate(
@@ -1054,10 +1286,81 @@ mod scalar_boundary_tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn cached_geographic_metadata_preserves_the_explicit_model() {
+        let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
+        initialize_python();
+        Python::attach(|py| {
+            let reference = Frame::Crs(crs_arc_static("EPSG:4269"));
+            // These constructors also establish the real non-WGS84 metadata
+            // cache; every value still retains its own model.
+            let chart = Space::new(reference.clone(), GeometryModel::Chart).unwrap();
+            let spherical = Space::new(reference.clone(), GeometryModel::Spherical).unwrap();
+            let planar = Space::planar(reference);
+            for (space, model, expected_valid) in [
+                (planar, GeometryModel::Planar, true),
+                (chart, GeometryModel::Chart, false),
+                (spherical, GeometryModel::Spherical, false),
+            ] {
+                let geometry = make_geometry("POINT (0 91)", space);
+                let model_matches = AtomicBool::new(false);
+                let attached = AtomicBool::new(false);
+                let (result, events) = boundary_probe::capture(|| {
+                    unary_scalar(py, &geometry, Operation::IsValid, None, |plan, ctx| {
+                        attached.store(python_is_attached(), Ordering::Relaxed);
+                        model_matches.store(
+                            matches!(
+                                (model, ctx.domain),
+                                (GeometryModel::Planar, TopologyDomain::Cartesian)
+                                    | (GeometryModel::Chart, TopologyDomain::Chart(_))
+                                    | (GeometryModel::Spherical, TopologyDomain::Spherical(_))
+                            ),
+                            Ordering::Relaxed,
+                        );
+                        kernels::unary_is_valid(plan, ctx)
+                    })
+                });
+                assert_eq!(result.unwrap(), expected_valid, "{model:?}");
+                assert!(model_matches.load(Ordering::Relaxed), "{model:?}");
+                assert!(attached.load(Ordering::Relaxed), "{model:?}");
+                assert!(events.is_empty(), "warm metadata needs no new resolution");
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn projected_planar_point_keeps_its_coordinate_plane_domain() {
+        initialize_python();
+        Python::attach(|py| {
+            let geometry = make_geometry(
+                "POINT (1 2)",
+                Space::planar(Frame::Crs(crs_arc_static("EPSG:3857"))),
+            );
+            for _ in 0..2 {
+                let planar = AtomicBool::new(false);
+                let valid = unary_scalar(py, &geometry, Operation::IsValid, None, |plan, ctx| {
+                    planar.store(
+                        matches!(ctx.domain, TopologyDomain::Cartesian),
+                        Ordering::Relaxed,
+                    );
+                    kernels::unary_is_valid(plan, ctx)
+                })
+                .unwrap();
+                assert!(valid);
+                assert!(planar.load(Ordering::Relaxed));
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn invalid_context_precedes_even_a_constant_predicate_kernel() {
         initialize_python();
         Python::attach(|py| {
-            let geometry = make_geometry("POINT (1 2)", Frame::Crs("EPSG:not-a-code".into()));
+            let geometry = make_geometry(
+                "POINT (1 2)",
+                Space::planar(Frame::Crs("EPSG:not-a-code".into())),
+            );
             let called = AtomicBool::new(false);
             let result = unary_scalar(py, &geometry, Operation::IsCcw, None, |plan, ctx| {
                 called.store(true, Ordering::Relaxed);
@@ -1083,7 +1386,7 @@ mod shape_streaming_tests {
                 crate::io::parse_wkt("LINESTRING M (3 0 40, 4 0 50, 5 0 60)")
                     .expect("second measured line"),
             ],
-            Frame::None,
+            Space::default(),
         )
         .expect("homogeneous lines pack");
         PyGeometryArray::scatter_present_rows(
@@ -1153,7 +1456,7 @@ mod shape_streaming_tests {
                     Shape::Point(crate::geometry::Point::new_raw_xy(1.0, 2.0)),
                     Shape::Point(crate::geometry::Point::new_raw_xy(3.0, 4.0)),
                 ],
-                Frame::None,
+                Space::default(),
             )
             .expect("homogeneous points pack");
             let array = PyGeometryArray::scatter_present_rows(
@@ -1166,6 +1469,7 @@ mod shape_streaming_tests {
                 &array,
                 Operation::Translate,
                 None,
+                crate::crs::MetricSelection::Default,
                 "test expansion",
                 |plan, _, _| Ok(plan.shape().clone()),
             )
@@ -1192,7 +1496,7 @@ mod shape_streaming_tests {
                     Shape::Point(crate::geometry::Point::new_raw_xy(1.0, 2.0)),
                     Shape::Point(crate::geometry::Point::new_raw_xy(3.0, 4.0)),
                 ],
-                Frame::None,
+                Space::default(),
             )
             .expect("homogeneous points pack");
             let array = PyGeometryArray::scatter_present_rows(
@@ -1233,7 +1537,7 @@ mod shape_streaming_tests {
                     crate::io::parse_wkt("LINESTRING (0 0, 1 1)").expect("first line"),
                     crate::io::parse_wkt("LINESTRING (2 2, 3 3)").expect("second line"),
                 ],
-                Frame::None,
+                Space::default(),
             )
             .expect("mixed geometries admit");
             let array = PyGeometryArray::scatter_present_rows(
@@ -1254,6 +1558,9 @@ mod shape_streaming_tests {
                         | Shape::MultiPolygon(_)
                         | Shape::GeometryCollection(_)
                         | Shape::Empty(..) => Ok(plan.shape().clone()),
+                        Shape::Extended(_) => {
+                            unreachable!("test fixtures hold simple features only")
+                        },
                     }
                 })
                 .expect_err("the first row error is propagated");

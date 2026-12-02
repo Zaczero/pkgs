@@ -28,32 +28,32 @@ from gometry import CRSMismatchError
 
 
 def test_crs84_4326_predicates_metrics_overlay_lrs_prepared() -> None:
-    a = gm.Point(10.0, 50.0, crs=4326)
-    b = gm.Point(10.0, 50.0, crs='OGC:CRS84')
+    a = gm.Point(10.0, 50.0, space=gm.Space(crs=4326))
+    b = gm.Point(10.0, 50.0, space=gm.Space(crs='OGC:CRS84'))
     assert gm.equals(a, b) is True
     assert gm.equals(b, a) is True
     assert gm.distance(a, b) == 0.0
     assert gm.distance(b, a) == 0.0
     assert gm.dwithin(a, b, 1.0) is True
 
-    poly_a = gm.box(0, 0, 2, 2, crs=4326)
-    poly_b = gm.box(1, 1, 3, 3, crs='OGC:CRS84')
+    poly_a = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326))
+    poly_b = gm.box(1, 1, 3, 3, space=gm.Space(crs='OGC:CRS84'))
     inter = gm.intersection(poly_a, poly_b)
     assert inter.crs == gm.CRS('EPSG:4326')  # left-biased label
     rev = gm.intersection(poly_b, poly_a)
     assert rev.crs == gm.CRS('OGC:CRS84')
     assert gm.equals(inter, rev)  # coordinate result commutative
 
-    line = gm.LineString([(0, 0), (1, 1)], crs=4326)
-    pt = gm.Point(0.5, 0.5, crs='OGC:CRS84')
+    line = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
+    pt = gm.Point(0.5, 0.5, space=gm.Space(crs='OGC:CRS84'))
     # LRS across axis-order aliases must not raise CRSMismatchError.
     assert 0.0 < line.line_locate(pt, normalized=True) < 1.0
-    assert gm.contains(poly_a, gm.Point(1, 1, crs='OGC:CRS84')) is True
+    assert gm.contains(poly_a, gm.Point(1, 1, space=gm.Space(crs='OGC:CRS84'))) is True
 
 
 def test_crs84h_4979_operational() -> None:
-    a = gm.Point(10.0, 50.0, z=0.0, crs=4979)
-    b = gm.Point(10.0, 50.0, z=0.0, crs='OGC:CRS84h')
+    a = gm.Point(10.0, 50.0, z=0.0, space=gm.Space(crs=4979))
+    b = gm.Point(10.0, 50.0, z=0.0, space=gm.Space(crs='OGC:CRS84h'))
     assert gm.equals(a, b) is True
     assert gm.distance(a, b) == 0.0
 
@@ -68,8 +68,14 @@ def test_same_as_ignore_axis_order_matches_operations() -> None:
 
 
 def test_array_broadcast_and_index_query_accept_axis_aliases() -> None:
-    arr = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)], crs=4326)
-    other = gm.Point(0, 0, crs='OGC:CRS84')
+    arr = gm.GeometryArray(
+        [
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(1, 1, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
+    )
+    other = gm.Point(0, 0, space=gm.Space(crs='OGC:CRS84'))
     mask = gm.equals(arr, other)
     assert mask.tolist() == [True, False]
 
@@ -100,8 +106,8 @@ def test_projected_axis_order_swap_operational() -> None:
 
     # gometry always stores lon/lat / (x,y) in storage order; both frames hold
     # the same projected easting/northing numbers under visualization order.
-    p_ne = gm.Point(637000.0, 486000.0, crs=2180)
-    p_en = gm.Point(637000.0, 486000.0, crs=en_crs)
+    p_ne = gm.Point(637000.0, 486000.0, space=gm.Space(crs=2180))
+    p_en = gm.Point(637000.0, 486000.0, space=gm.Space(crs=en_crs))
     assert gm.CRS(2180).same_as(en_crs, mode='ignore_axis_order') is True
     assert gm.equals(p_ne, p_en) is True
     assert gm.distance(p_ne, p_en) == 0.0
@@ -115,8 +121,8 @@ def test_ups_polar_axes_operational() -> None:
     # same_as and a geometry op after a round-trip through ignore_axis_order.
     ups = gm.CRS(32661)
     assert ups.same_as(32661, mode='ignore_axis_order') is True
-    a = gm.Point(2_000_000.0, 2_000_000.0, crs=32661)
-    b = gm.Point(2_000_000.0, 2_000_000.0, crs=32661)
+    a = gm.Point(2000000.0, 2000000.0, space=gm.Space(crs=32661))
+    b = gm.Point(2000000.0, 2000000.0, space=gm.Space(crs=32661))
     assert gm.equals(a, b) is True
     # Axis-normalized form (visualization) must still compare operationally.
     assert ups.same_as(ups, mode='ignore_axis_order') is True
@@ -128,9 +134,15 @@ def test_comparison_symmetry_and_cache_invalidation() -> None:
     assert gm.CRS(left).same_as(right, mode='ignore_axis_order') is True
     assert gm.CRS(right).same_as(left, mode='ignore_axis_order') is True
     # Warm the comparison cache, then clear — results must remain correct.
-    assert gm.equals(gm.Point(1, 2, crs=left), gm.Point(1, 2, crs=right))
+    assert gm.equals(
+        gm.Point(1, 2, space=gm.Space(crs=left)),
+        gm.Point(1, 2, space=gm.Space(crs=right)),
+    )
     gm.crs_clear_cache()
-    assert gm.equals(gm.Point(1, 2, crs=left), gm.Point(1, 2, crs=right))
+    assert gm.equals(
+        gm.Point(1, 2, space=gm.Space(crs=left)),
+        gm.Point(1, 2, space=gm.Space(crs=right)),
+    )
     assert gm.CRS(left).same_as(right, mode='ignore_axis_order') is True
 
 
@@ -148,55 +160,62 @@ def test_collection_seams_accept_equivalent_crs_and_keep_the_receiver_label() ->
     refused. The practical effect of the old split was that an array could
     measure and compare a pair of geometries it then refused to hold.
     """
-    arr = gm.GeometryArray([gm.Point(0, 0), None], crs=4326)
-    alias = gm.Point(1, 1, crs='OGC:CRS84')
+    arr = gm.GeometryArray(
+        [gm.Point(0, 0, space=gm.Space(crs=4326)), None], space=gm.Space(crs=4326)
+    )
+    alias = gm.Point(1, 1, space=gm.Space(crs='OGC:CRS84'))
 
     filled = arr.fill_missing(alias)
     assert filled.crs == gm.CRS('EPSG:4326')  # the column's label, not the fill's
     assert filled[1].to_wkt() == 'POINT (1 1)'
 
-    replaced = arr._replace_at([0], [gm.Point(9, 9, crs='OGC:CRS84')])
+    replaced = arr._replace_at([0], [gm.Point(9, 9, space=gm.Space(crs='OGC:CRS84'))])
     assert replaced.crs == gm.CRS('EPSG:4326')
     assert replaced[0].to_wkt() == 'POINT (9 9)'
 
-    joined = gm.GeometryArray([gm.Point(0, 0, crs=4326)]).concat(
+    joined = gm.GeometryArray([gm.Point(0, 0, space=gm.Space(crs=4326))]).concat(
         gm.GeometryArray([alias])
     )
     assert joined.crs == gm.CRS('EPSG:4326')
     assert len(joined) == 2
 
     # Construction is first-biased, in both directions.
-    assert gm.GeometryArray([alias, gm.Point(0, 0, crs=4326)]).crs == gm.CRS(
-        'OGC:CRS84'
-    )
-    assert gm.GeometryArray([gm.Point(0, 0, crs=4326), alias]).crs == gm.CRS(
+    assert gm.GeometryArray([
+        alias,
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+    ]).crs == gm.CRS('OGC:CRS84')
+    assert gm.GeometryArray([
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        alias,
+    ]).crs == gm.CRS('EPSG:4326')
+    # An explicit crs= is the requested output label.
+    assert gm.GeometryArray([alias], space=gm.Space(crs=4326)).crs == gm.CRS(
         'EPSG:4326'
     )
-    # An explicit crs= is the requested output label.
-    assert gm.GeometryArray([alias], crs=4326).crs == gm.CRS('EPSG:4326')
 
 
-def test_index_insert_and_query_both_accept_equivalent_crs() -> None:
-    idx = gm.SpatialIndex([gm.Point(0, 0, crs=4326)])
-    idx.insert(gm.Point(1, 1, crs='OGC:CRS84'))
-    assert len(idx) == 2
-    hits = idx.query(gm.Point(0, 0, crs='OGC:CRS84'), predicate='intersects')
+def test_index_query_accepts_equivalent_crs_but_insertion_preserves_identity() -> None:
+    idx = gm.SpatialIndex([gm.Point(0, 0, space=gm.Space(crs=4326))])
+    with pytest.raises(gm.CRSMismatchError):
+        idx.insert(gm.Point(1, 1, space=gm.Space(crs='OGC:CRS84')))
+    assert len(idx) == 1
+    hits = idx.query(
+        gm.Point(0, 0, space=gm.Space(crs='OGC:CRS84')), predicate='intersects'
+    )
     assert hits.tolist() == [0]
 
 
-def test_require_retags_an_equivalent_label_to_the_requested_one() -> None:
-    """``require(crs=)`` attaches rather than merely asserting, so a value
-    already in the requested frame is relabelled to what the caller asked for.
-    """
+def test_require_preserves_an_equivalent_original_label() -> None:
+    """Validation accepts an equivalent frame without relabelling the value."""
     g = gm.from_geojson('{"type":"Point","coordinates":[10,50]}')
     assert g.crs == gm.CRS('OGC:CRS84')
-    assert gm.require(g, crs=4326).crs == gm.CRS('EPSG:4326')
-    assert gm.require(gm.GeometryArray([g]), crs=4326).crs == gm.CRS('EPSG:4326')
+    assert gm.require(g, crs=4326).crs == g.crs
+    assert gm.require(gm.GeometryArray([g]), crs=4326).crs == g.crs
 
 
 def test_equals_identical_and_object_eq_stay_exact() -> None:
-    a = gm.Point(1, 2, crs=4326)
-    b = gm.Point(1, 2, crs='OGC:CRS84')
+    a = gm.Point(1, 2, space=gm.Space(crs=4326))
+    b = gm.Point(1, 2, space=gm.Space(crs='OGC:CRS84'))
     assert gm.equals(a, b) is True  # topological / operational
     assert gm.equals_identical(a, b) is False  # value identity includes CRS string
     assert (a == b) is False
@@ -206,7 +225,7 @@ def test_geojson_default_stays_crs84() -> None:
     g = gm.from_geojson('{"type":"Point","coordinates":[10,50]}')
     assert g.crs == gm.CRS('OGC:CRS84')
     # And it interoperates with EPSG:4326 points operationally.
-    assert gm.equals(g, gm.Point(10, 50, crs=4326)) is True
+    assert gm.equals(g, gm.Point(10, 50, space=gm.Space(crs=4326))) is True
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +243,8 @@ def test_geojson_default_stays_crs84() -> None:
     ],
 )
 def test_required_negatives_keep_raising(left: int, right: int) -> None:
-    a = gm.Point(1.0, 1.0, crs=left)
-    b = gm.Point(1.0, 1.0, crs=right)
+    a = gm.Point(1.0, 1.0, space=gm.Space(crs=left))
+    b = gm.Point(1.0, 1.0, space=gm.Space(crs=right))
     with pytest.raises(CRSMismatchError):
         gm.equals(a, b)
     with pytest.raises(CRSMismatchError):
@@ -250,8 +269,8 @@ def test_collection_seams_keep_rejecting_the_negatives(left: int, right: int) ->
     ellipsoid, prime meridian, units, dimension) yet places the same raw
     coordinate somewhere entirely different.
     """
-    a = gm.Point(1.0, 1.0, crs=left)
-    b = gm.Point(1.0, 1.0, crs=right)
+    a = gm.Point(1.0, 1.0, space=gm.Space(crs=left))
+    b = gm.Point(1.0, 1.0, space=gm.Space(crs=right))
     with pytest.raises(CRSMismatchError):
         gm.GeometryArray([a, b])
     with pytest.raises(CRSMismatchError):
@@ -269,12 +288,16 @@ def test_collection_seams_keep_rejecting_the_negatives(left: int, right: int) ->
 
 
 def test_mixed_epoch_and_presence_still_raise() -> None:
-    a = gm.Point(1, 2, crs=4326).with_epoch(2020.0)
-    b = gm.Point(1, 2, crs='OGC:CRS84').with_epoch(2021.0)
+    a = gm.Point(1, 2, space=gm.Space(crs=4326)).with_space(
+        gm.Point(1, 2, space=gm.Space(crs=4326)).space.__replace__(epoch=2020.0)
+    )
+    b = gm.Point(1, 2, space=gm.Space(crs='OGC:CRS84')).with_space(
+        gm.Point(1, 2, space=gm.Space(crs='OGC:CRS84')).space.__replace__(epoch=2021.0)
+    )
     with pytest.raises(CRSMismatchError):
         gm.equals(a, b)
     bare = gm.Point(1, 2)
-    tagged = gm.Point(1, 2, crs=4326)
+    tagged = gm.Point(1, 2, space=gm.Space(crs=4326))
     with pytest.raises(CRSMismatchError):
         gm.equals(bare, tagged)
 
@@ -287,7 +310,10 @@ def test_west_positive_and_radian_axes_incompatible() -> None:
         'AXIS["Longitude",WEST],AXIS["Latitude",NORTH]]'
     )
     with pytest.raises(CRSMismatchError):
-        gm.equals(gm.Point(1, 0.5, crs=4326), gm.Point(1, 0.5, crs=west))
+        gm.equals(
+            gm.Point(1, 0.5, space=gm.Space(crs=4326)),
+            gm.Point(1, 0.5, space=gm.Space(crs=west)),
+        )
     assert gm.CRS(4326).same_as(west, mode='ignore_axis_order') is False
 
     # Radian axes reinterpret the numbers — must stay incompatible.
@@ -297,13 +323,16 @@ def test_west_positive_and_radian_axes_incompatible() -> None:
         'AXIS["Longitude",EAST],AXIS["Latitude",NORTH]]'
     )
     with pytest.raises(CRSMismatchError):
-        gm.equals(gm.Point(1, 0.5, crs=4326), gm.Point(1, 0.5, crs=rad))
+        gm.equals(
+            gm.Point(1, 0.5, space=gm.Space(crs=4326)),
+            gm.Point(1, 0.5, space=gm.Space(crs=rad)),
+        )
     assert gm.CRS(4326).same_as(rad, mode='ignore_axis_order') is False
 
 
 def test_ewkb_identity_loss_and_alias_restore() -> None:
-    g = gm.Point(10, 50, crs='OGC:CRS84')
-    ewkb = g.to_wkb(include_srid=True)
+    g = gm.Point(10, 50, space=gm.Space(crs='OGC:CRS84'))
+    ewkb = g.to_wkb(srid='auto')
     lost = gm.from_wkb(ewkb)
     assert lost.crs == gm.CRS('EPSG:4326')
     restored = gm.from_wkb(ewkb, crs='OGC:CRS84')

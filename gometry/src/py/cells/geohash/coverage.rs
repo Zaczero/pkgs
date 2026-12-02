@@ -2,7 +2,8 @@
 
 use crate::grid::geohash::{self as kernel, Geohash};
 use crate::py::cells::coverage_ops::{
-    RectCoverSpec, build_rect_coverage_ids, coverage_factory_shapes, parse_max_cells,
+    GridCoverError, RectCoverSpec, build_rect_coverage_ids, coverage_factory_shapes,
+    parse_max_cells,
 };
 use crate::py::cells::geohash::cell::parse_geohash_precision;
 use crate::py::cells::{
@@ -19,7 +20,6 @@ impl RectCoverSpec for GeohashCoverSpec {
         cell.identity_key()
     }
 }
-
 /// Cover a geometry with geohash cells at a fixed precision.
 ///
 /// The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
@@ -83,9 +83,8 @@ pub(super) fn geohash_cover(
     geom: &Bound<'_, PyAny>,
     precision: &Bound<'_, PyAny>,
     cell_rule: CellRule,
-    #[pyo3(from_py_with = crate::strict_optional_i64)] max_cells: Option<i64>,
+    #[pyo3(from_py_with = parse_max_cells)] max_cells: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
-    let max_cells = parse_max_cells(max_cells)?;
     let precision = parse_geohash_precision(precision)?;
     grid_cover_dispatch(
         py,
@@ -93,10 +92,18 @@ pub(super) fn geohash_cover(
         GridKind::GeohashCell,
         max_cells,
         |geometry, effective_max_cells| {
-            let cover_shape = coverage_factory_shapes(geometry, "geohash")?;
+            if geometry.shape.is_empty() {
+                return Err(GridCoverError::Empty("geohash"));
+            }
+            let bbox_shape = (cell_rule == CellRule::Bbox)
+                .then(|| coverage_factory_shapes(geometry, "geohash"))
+                .transpose()?;
+            let cover_shape = bbox_shape
+                .as_ref()
+                .unwrap_or_else(|| geometry.shape.as_ref());
             build_rect_coverage_ids::<GeohashCoverSpec>(
                 geometry,
-                &cover_shape,
+                cover_shape,
                 precision,
                 cell_rule,
                 effective_max_cells,

@@ -1,30 +1,22 @@
-use crate::Frame;
+//! Producer-owned records and deferred final-storage publication.
+//!
+//! Frozen layouts bind complete occurrence addresses to immutable records.
+//! Checked pending rows retain their layout and evaluation account until writing.
+
 use crate::error::Result;
-use crate::geometry::embedding_completion::literals::{
-    FlatLiteralLayout, LiteralAddress, LiteralRowLayout, ShapeStructure,
-};
+use crate::geometry::embedding_completion::literals::{FlatLiteralLayout, LiteralAddress};
 #[cfg(test)]
 use crate::geometry::embedding_completion::literals::{
-    LiteralPoint, LiteralPolygon, LiteralSequence, ShapeLiteralLayout,
+    LiteralPoint, LiteralPolygon, LiteralRowLayout, LiteralSequence, ShapeLiteralLayout,
 };
 use crate::geometry::embedding_completion::storage::FrozenLiteralBuffers;
 use crate::geometry::embedding_search::account::EvaluationBudget;
+use crate::geometry::space::Space;
 use crate::geometry::storage::{GeometryArrayStorage, StorageLayout, ValidityMask};
-use crate::geometry::topology::q_embedding::publication::{
-    NativeCandidatePublication, SourceOnlyPublication,
-};
-use crate::geometry::topology::{EmissionPortId, QSourceImage};
 #[cfg(test)]
 use crate::geometry::{CoordSeq, CoordinateAxes, Coordinates as _, Point, Polygon, Ring};
 use crate::geometry::{GeometryErrorKind, GeometryKind, Shape};
 use crate::work::Work;
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(in crate::geometry) enum PublicationImage {
-    Native(EmissionPortId),
-    SourceOnly(QSourceImage),
-    ProducerDrawn(ProducerImageId),
-}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::geometry) struct ProducerImageId(usize);
@@ -35,16 +27,14 @@ impl ProducerImageId {
     }
 }
 
-pub(in crate::geometry) struct PublicationLiteral<I> {
+/// One immutable producer record at its complete final-storage address.
+pub(in crate::geometry) struct ProducerLiteral {
     pub(in crate::geometry) address: LiteralAddress,
-    pub(in crate::geometry) image: I,
+    pub(in crate::geometry) image: ProducerImageId,
     pub(in crate::geometry) record: crate::Point,
 }
 
-pub(super) type CheckedPublicationLiteral = PublicationLiteral<PublicationImage>;
-pub(in crate::geometry) type ProducerLiteral = PublicationLiteral<ProducerImageId>;
-
-impl PublicationLiteral<ProducerImageId> {
+impl ProducerLiteral {
     pub(in crate::geometry) const fn from_point(
         address: LiteralAddress,
         image: ProducerImageId,
@@ -64,19 +54,6 @@ pub(in crate::geometry) struct ProducerDrawingReceipt {
 }
 
 impl ProducerDrawingReceipt {
-    pub(in crate::geometry) fn point_selection(shape: Shape) -> Result<Self> {
-        if !matches!(
-            &shape,
-            Shape::Point(_) | Shape::LineString(_) | Shape::Polygon(_) | Shape::Empty(..)
-        ) {
-            return Err(GeometryErrorKind::Invalid(
-                "point-selection receipt requires a Point, LineString, or Polygon output".into(),
-            )
-            .into());
-        }
-        Self::drawing(shape)
-    }
-
     pub(in crate::geometry) fn drawing(shape: Shape) -> Result<Self> {
         let mut layout = FlatLiteralLayout::with_capacity(1);
         let count = crate::geometry::ShapeCountQuery::default().coordinates(&shape)?;
@@ -106,24 +83,6 @@ impl ProducerDrawingReceipt {
             literals.push(ProducerLiteral::from_point(address, image, record));
             Ok(image)
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn point_selection_layout(
-        shape: &Shape,
-    ) -> Result<(ShapeLiteralLayout<ProducerImageId>, Vec<ProducerLiteral>)> {
-        if !matches!(
-            shape,
-            Shape::Point(_) | Shape::LineString(_) | Shape::Polygon(_) | Shape::Empty(..)
-        ) {
-            return Err(GeometryErrorKind::Invalid(
-                "point-selection receipt requires a Point, LineString, or Polygon output".into(),
-            )
-            .into());
-        }
-        let mut next_image = 0;
-        let mut outputs = (0, 0, 0);
-        Self::drawing_layout(shape, 0, None, None, &mut next_image, &mut outputs)
     }
 
     pub(in crate::geometry) fn point(shape: Shape) -> Result<Self> {
@@ -209,6 +168,10 @@ impl ProducerDrawingReceipt {
                     "producer line receipt requires a LineString output".into(),
                 )
                 .into());
+            },
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+            Shape::Empty(crate::geometry::extended_kind!(), _) => {
+                unreachable!("test fixtures hold simple features only")
             },
         };
         Ok((layout.with_structure(shape), literals))
@@ -345,6 +308,7 @@ impl ProducerDrawingReceipt {
                     }
                 },
                 Shape::Empty(..) => {},
+                Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
             }
             Ok(())
         }
@@ -453,16 +417,16 @@ impl ProducerDrawingReceipt {
         output: u32,
         next_image: &mut usize,
     ) -> Result<(LiteralPolygon<ProducerImageId>, Vec<ProducerLiteral>)> {
-        let (shell, mut literals) = Self::ring_layout(
-            &polygon.shell,
-            logical_row,
-            group_row,
-            value_row,
-            output,
-            next_image,
-        )?;
-        let mut holes = Vec::with_capacity(polygon.holes.len());
-        for hole in polygon.holes.iter() {
+        let (shell, mut literals) = match polygon.shell() {
+            Some(ring) => {
+                let (shell, literals) =
+                    Self::ring_layout(ring, logical_row, group_row, value_row, output, next_image)?;
+                (Some(shell), literals)
+            },
+            None => (None, Vec::new()),
+        };
+        let mut holes = Vec::with_capacity(polygon.holes().len());
+        for hole in polygon.holes() {
             let (layout, mut ring_literals) =
                 Self::ring_layout(hole, logical_row, group_row, value_row, output, next_image)?;
             holes.push(layout);
@@ -512,15 +476,13 @@ pub(crate) struct PendingPublicationRow {
     pub(super) admission: PendingAdmission,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "pending admission is moved directly into batch storage; boxing would allocate per Q row"
-)]
+// Pending admission is moved directly into batch storage; boxing would allocate per row.
 pub(super) enum PendingAdmission {
     Drawing,
     Checked {
-        layout: LiteralRowLayout<PublicationImage>,
-        records: Vec<CheckedPublicationLiteral>,
+        layout: Box<FlatLiteralLayout<ProducerImageId>>,
+        address: LiteralAddress,
+        records: Vec<ProducerLiteral>,
         work: EvaluationBudget,
         #[cfg(test)]
         producer_drawing: bool,
@@ -565,26 +527,27 @@ impl PendingPublicationRow {
                 output: literal.address.output,
             };
         }
-        let layout = super::finish::map_shape_layout(layout, &PublicationImage::ProducerDrawn);
         let work = EvaluationBudget::new(operation, producer_literals.len())?;
-        let records = producer_literals
-            .into_iter()
-            .map(|literal| CheckedPublicationLiteral {
-                address: literal.address,
-                image: PublicationImage::ProducerDrawn(literal.image),
-                record: literal.record,
-            })
-            .collect();
+        let records = producer_literals;
+        let mut flat = FlatLiteralLayout::with_capacity(1);
+        flat.push_layout(LiteralRowLayout {
+            operation: 0,
+            logical_row,
+            group_row: None,
+            value_row: None,
+            layout,
+        })?;
         Ok(Self {
             shape,
             logical_row,
             admission: PendingAdmission::Checked {
-                layout: LiteralRowLayout {
+                layout: Box::new(flat),
+                address: LiteralAddress {
                     operation: 0,
                     logical_row,
                     group_row: None,
                     value_row: None,
-                    layout,
+                    output: 0,
                 },
                 records,
                 producer_drawing: true,
@@ -599,7 +562,7 @@ impl PendingPublicationRow {
 
     pub(crate) fn replace_empty_shape(&mut self, shape: Shape) -> Result<()> {
         let has_records = matches!(&self.admission,
-            PendingAdmission::Checked { records, .. } if !records.is_empty());
+            PendingAdmission::Checked { layout, .. } if layout.scalar_literal_count() != 0);
         if !shape.is_empty() || !self.shape.is_empty() || has_records {
             return Err(GeometryErrorKind::Invalid(
                 "only an empty pending row can use a typed-empty replacement".into(),
@@ -608,7 +571,7 @@ impl PendingPublicationRow {
         }
         self.shape = shape;
         if let PendingAdmission::Checked { layout, .. } = &mut self.admission {
-            layout.layout.structure = Some(ShapeStructure::capture(&self.shape));
+            layout.replace_scalar_structure(&self.shape)?;
         }
         Ok(())
     }
@@ -626,10 +589,7 @@ impl PendingPublicationRow {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "boxing pending rows would allocate once per geographic array result"
-)]
+// Boxing pending rows would allocate once per geographic array result.
 pub(crate) enum GeometryOutput {
     Shape(Shape),
     Pending(PendingPublicationRow),
@@ -645,8 +605,8 @@ pub(in crate::geometry) struct ArrayPublicationBatch {
     pub(super) storage: std::sync::Arc<GeometryArrayStorage>,
     pub(super) missing: Option<ValidityMask>,
     pub(super) layout: StorageLayout,
-    pub(super) expected: FlatLiteralLayout<PublicationImage>,
-    pub(super) records: Vec<CheckedPublicationLiteral>,
+    pub(super) expected: FlatLiteralLayout<ProducerImageId>,
+    pub(super) records: Vec<ProducerLiteral>,
     pub(super) accounts: Vec<(usize, EvaluationBudget)>,
     pub(super) drawing_only: bool,
 }
@@ -658,23 +618,21 @@ pub(in crate::geometry) enum StorageTarget {
     Groups,
 }
 
-pub(in crate::geometry) enum ProducerReceipt<'call, 'reference, 'topology> {
-    QNative(NativeCandidatePublication<'call, 'reference, 'topology>),
-    QSourceOnly(SourceOnlyPublication<'call>),
+pub(in crate::geometry) enum ProducerReceipt {
     ArrayBatch(ArrayPublicationBatch),
     ProducerDrawing(ProducerDrawingReceipt),
 }
 
-pub(in crate::geometry) struct PublicationCall<'call, 'reference, 'topology, W: Work> {
-    pub(super) receipt: ProducerReceipt<'call, 'reference, 'topology>,
-    pub(super) frame: Frame,
+pub(in crate::geometry) struct PublicationCall<'call, W: Work> {
+    pub(super) receipt: ProducerReceipt,
+    pub(super) frame: Space,
     pub(super) work: &'call mut W,
 }
 
-impl<'call, 'reference, 'topology, W: Work> PublicationCall<'call, 'reference, 'topology, W> {
+impl<'call, W: Work> PublicationCall<'call, W> {
     pub(in crate::geometry) const fn new(
-        receipt: ProducerReceipt<'call, 'reference, 'topology>,
-        frame: Frame,
+        receipt: ProducerReceipt,
+        frame: Space,
         work: &'call mut W,
     ) -> Self {
         Self {
@@ -687,16 +645,11 @@ impl<'call, 'reference, 'topology, W: Work> PublicationCall<'call, 'reference, '
 
 #[derive(Debug)]
 pub(in crate::geometry) enum PublicationRejection {
-    Native,
-    SourceOnly(Vec<QSourceImage>),
-    Batch(Vec<PublicationImage>),
+    Batch(Vec<ProducerImageId>),
     ProducerDrawing(Vec<ProducerImageId>),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the consuming sink returns its admitted owner without a per-call box allocation"
-)]
+// The consuming sink returns its admitted owner without a per-call box allocation.
 pub(in crate::geometry) enum PublicationOutcome {
     Pass(super::finish::FinishedGeometry),
     Reject(PublicationRejection),

@@ -3,6 +3,7 @@ use super::{
     Predicate, PredicateSpec, PreparedPlan, PreparedTopologyPair, ShapeRow, row_point_intersection,
     topology_pair_after_gates,
 };
+use crate::geometry::{exposed_box_side_intersects, polygon_intersects_rectangle_fast};
 
 /// Predicate evaluation against one fixed operand. Callers own row selection,
 /// storage products and result publication; this owner retains query facts.
@@ -14,6 +15,7 @@ pub(crate) struct FixedPredicate<'a> {
     point_membership: Option<PointMembership>,
     point_queries: OnceCell<crate::geometry::PreparedPointQueries<'a>>,
     exact_topology: OnceCell<std::sync::Arc<crate::geometry::ExactGeographicTopology>>,
+    spherical_points: std::cell::RefCell<Option<Box<crate::geometry::PreparedSphericalPoints>>>,
 }
 
 impl<'a> FixedPredicate<'a> {
@@ -36,6 +38,7 @@ impl<'a> FixedPredicate<'a> {
                 }),
             point_queries: OnceCell::new(),
             exact_topology: OnceCell::new(),
+            spherical_points: std::cell::RefCell::new(None),
         }
     }
 
@@ -87,6 +90,13 @@ impl<'a> FixedPredicate<'a> {
                 .get_or_try_init(|| self.scalar.prepare_point_queries(element_count))?;
             return Ok(queries.membership(point, membership)? != (predicate == Predicate::Disjoint));
         }
+        if matches!(predicate, Predicate::Intersects | Predicate::Disjoint)
+            && self.gate.rectangle == Some(true)
+            && let Some(rect) = self.gate.bounds
+            && let Some(intersects) = row.line_intersects_rectangle(rect)
+        {
+            return Ok(intersects != (predicate == Predicate::Disjoint));
+        }
         self.cartesian_topology(row, bounds, prepare)
     }
 
@@ -94,10 +104,29 @@ impl<'a> FixedPredicate<'a> {
         &self,
         row: ShapeRow<'_>,
         bounds: Option<Bounds>,
-        prepare: impl FnOnce() -> crate::error::Result<P>,
+        _prepare: impl FnOnce() -> crate::error::Result<P>,
     ) -> crate::error::Result<bool> {
         let predicate = self.spec.predicate;
         let element = GateOperand::cartesian(row, bounds);
+        if matches!(predicate, Predicate::Intersects | Predicate::Disjoint)
+            && self.gate.rectangle == Some(true)
+            && element.kind == super::GeometryKind::Polygon
+            && let Some(rect) = self.gate.bounds
+        {
+            let Some(element_bounds) = element.bounds() else {
+                return Ok(predicate == Predicate::Disjoint);
+            };
+            if let Some(intersects) = polygon_intersects_rectangle_fast(row, element_bounds, rect) {
+                return Ok(intersects != (predicate == Predicate::Disjoint));
+            }
+            return crate::geometry::evaluate_cartesian_prepared_row_with_bounds(
+                self.scalar,
+                row,
+                Some(element_bounds),
+                self.scalar_is_left,
+                predicate,
+            );
+        }
         let (left, right) = self.ordered(&self.gate, &element);
         if let Some(verdict) = self.spec.pre_topology(left, right) {
             return Ok(verdict);
@@ -105,9 +134,12 @@ impl<'a> FixedPredicate<'a> {
         if matches!(predicate, Predicate::Intersects | Predicate::Disjoint) {
             if self.gate.rectangle == Some(true)
                 && let Some(rect) = self.gate.bounds
-                && let Some(intersects) = crate::geometry::rectangle_intersects_row(rect, row)
+                && (element.has_support_inside_box(rect)
+                    || element
+                        .bounds()
+                        .is_some_and(|bounds| exposed_box_side_intersects(row, bounds, rect)))
             {
-                return Ok(intersects != (predicate == Predicate::Disjoint));
+                return Ok(predicate == Predicate::Intersects);
             }
             if self.gate.kind == super::GeometryKind::Point
                 && let Some(verdict) =
@@ -115,42 +147,14 @@ impl<'a> FixedPredicate<'a> {
             {
                 return Ok(verdict);
             }
-        } else {
-            return crate::geometry::evaluate_cartesian_prepared_row(
-                self.scalar,
-                row,
-                self.scalar_is_left,
-                predicate,
-            );
         }
-        let element = prepare()?;
-        let (left, right) = self.ordered(self.scalar, &element);
-        topology_pair_after_gates(self.spec, &PreparedTopologyPair::Cartesian { left, right })
-    }
-
-    /// Fast path for geographic predicates when both the fixed scalar operand's
-    /// bounds and the candidate element's bounds satisfy
-    /// [`crate::geographic::GeographicFrame::bounds_certify_ordinary_support`].
-    /// Both operands are then certified to lie in one open, non-polar chart, so
-    /// evaluation routes directly to Cartesian without materializing
-    /// [`GeographicPrepared`].
-    pub(crate) fn geographic_ordinary_fast<P: std::ops::Deref<Target = PreparedPlan>>(
-        &self,
-        frame: crate::geographic::GeographicFrame,
-        row: ShapeRow<'_>,
-        bounds: Option<Bounds>,
-        element_count: usize,
-        prepare: impl FnOnce() -> crate::error::Result<P>,
-    ) -> Option<crate::error::Result<bool>> {
-        let scalar_bounds = self.gate.bounds?;
-        if !frame.bounds_certify_ordinary_support(scalar_bounds) {
-            return None;
-        }
-        let element_bounds = bounds.or_else(|| row.quick_bounds())?;
-        if !frame.bounds_certify_ordinary_support(element_bounds) {
-            return None;
-        }
-        Some(self.cartesian(row, Some(element_bounds), element_count, prepare))
+        crate::geometry::evaluate_cartesian_prepared_row_with_bounds(
+            self.scalar,
+            row,
+            element.bounds(),
+            self.scalar_is_left,
+            predicate,
+        )
     }
 
     pub(crate) fn geographic(
@@ -167,6 +171,22 @@ impl<'a> FixedPredicate<'a> {
                 element_count,
                 || Ok(element.plan()),
             );
+        }
+        if matches!(self.spec.predicate, Predicate::Intersects | Predicate::Disjoint)
+            && self.gate.rectangle == Some(true)
+            && let Some(rect) = self.gate.bounds
+            && let Some(mut extent) = element.plan().bounds()
+            && { extent.include_bounds(rect); scalar.frame().bounds_certify_ordinary_support(extent) }
+            && let crate::geometry::Shape::Polygon(polygon) = scalar.plan().shape()
+            && let Some(shell) = polygon.shell()
+            // Four corners plus closure, already certified axis-aligned. The
+            // winding and frame handedness distinguish this box from its complement.
+            && shell.coords().xs().len() == 5
+            && let Some(side) = polygon.ring_interior(0)
+            && (side == crate::geometry::geographic_rectangle_side(scalar.frame())) == crate::geometry::ring_winding(shell).is_ccw()
+            && let Some(hit) = ShapeRow::Shape(element.plan().shape()).line_intersects_rectangle(rect)
+        {
+            return Ok(hit != (self.spec.predicate == Predicate::Disjoint));
         }
         let scalar_gate = GateOperand {
             bounds_sound: scalar.bounds_sound(),
@@ -199,5 +219,75 @@ impl<'a> FixedPredicate<'a> {
             self.spec,
             &PreparedTopologyPair::from_geographic(left, right),
         )
+    }
+
+    /// Classify a point in the fixed operand's selected original cells.
+    pub(super) fn spherical_point(
+        &self,
+        row: ShapeRow<'_>,
+        frame: crate::geographic::GeographicFrame,
+    ) -> crate::error::Result<Option<bool>> {
+        let (Some(point), Some(membership)) = (row.point(), self.point_membership) else {
+            return Ok(None);
+        };
+        let location = self.spherical_prepared(frame)?.location(point)?;
+        Ok(Some(self.point_verdict(membership, location)))
+    }
+
+    /// Select the same location-only lane as the singleton predicate.
+    pub(super) fn spherical_probe(&self, row: ShapeRow<'_>) -> Option<crate::geometry::Point> {
+        self.point_membership.and_then(|_| row.point())
+    }
+
+    /// Append one ordered run's answers after the entire locator succeeds.
+    pub(super) fn spherical_point_run(
+        &self,
+        frame: crate::geographic::GeographicFrame,
+        points: &[crate::geometry::Point],
+        output: &mut Vec<bool>,
+    ) -> crate::error::Result<()> {
+        let membership = self.point_membership.expect("admitted spherical point run");
+        let locations = self.spherical_prepared(frame)?.locations(points)?;
+        output.extend(
+            locations
+                .into_iter()
+                .map(|location| self.point_verdict(membership, location)),
+        );
+        Ok(())
+    }
+
+    fn point_verdict(&self, membership: PointMembership, location: super::Loc) -> bool {
+        membership.accepts(location) != (self.spec.predicate == Predicate::Disjoint)
+    }
+
+    fn spherical_prepared(
+        &self,
+        frame: crate::geographic::GeographicFrame,
+    ) -> crate::error::Result<std::cell::RefMut<'_, crate::geometry::PreparedSphericalPoints>> {
+        let mut prepared = self.spherical_points.borrow_mut();
+        if prepared
+            .as_ref()
+            .is_none_or(|points| points.frame() != frame)
+        {
+            let points = self.scalar.spherical_point_queries(frame)?;
+            *prepared = Some(Box::new(points));
+        }
+        Ok(std::cell::RefMut::map(prepared, |points| {
+            points.as_deref_mut().expect("prepared spherical operand")
+        }))
+    }
+
+    /// General spherical pairs settle their joint source incidence.
+    pub(crate) fn spherical(
+        &self,
+        element: &PreparedPlan,
+        frame: crate::geographic::GeographicFrame,
+    ) -> crate::error::Result<bool> {
+        let (left, right) = self.ordered(self.scalar, element);
+        topology_pair_after_gates(self.spec, &PreparedTopologyPair::Spherical {
+            left,
+            right,
+            frame,
+        })
     }
 }

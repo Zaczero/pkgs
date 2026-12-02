@@ -3,7 +3,7 @@
 Borrowed gate: ``pandas.tests.extension.base`` exercises the behavior classes
 bespoke probes cannot enumerate (this suite would have caught both live glue
 bugs — the scalar ``__eq__`` and the empty-deleting ``dropna``). Sorting runs
-on the array's deterministic WKB-byte key; order comparisons, ``searchsorted``,
+on the array's non-spatial hash key; order comparisons, ``searchsorted``,
 ``diff`` and the numeric reductions and arithmetic are refused by design, and
 the overrides here pin each refusal. Focused interop tests cover the mutable
 pandas-container contract.
@@ -39,14 +39,16 @@ def _points(n: int) -> list[gm.Point]:
 def _ordered_points() -> tuple[gm.Point, gm.Point, gm.Point]:
     """Points A < B < C under the array's argsort key.
 
-    Geometries sort by WKB bytes (`_values_for_argsort`), and IEEE-754
-    little-endian bytes do not sort numerically — so pick x values that
-    differ only in the low mantissa byte, where byte order == value order.
+    Sorting uses an unspecified hash key, not spatial or numeric order.
+    Order these distinct fixtures by the same public scalar hashes.
     """
     base = 1.0
     first = np.nextafter(base, 2.0)
     second = np.nextafter(first, 2.0)
-    return gm.Point(base, 0.0), gm.Point(first, 0.0), gm.Point(second, 0.0)
+    points = [gm.Point(base, 0.0), gm.Point(first, 0.0), gm.Point(second, 0.0)]
+    assert len({hash(point) for point in points}) == 3
+    a, b, c = sorted(points, key=hash)
+    return a, b, c
 
 
 @pytest.fixture

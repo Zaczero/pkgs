@@ -1,9 +1,225 @@
 use super::{
-    ChartLineIndex, ChartMetric, ChartParts, CoordSeq, GeodesicMetric, GeometryErrorKind,
-    InterpolationProvenance, LineIndex, LineSegments, LineSeq, MeasureRange, Ordering, Point,
+    ChartLineIndex, ChartMetric, ChartParts, GeodesicMetric, GeometryErrorKind,
+    InterpolationProvenance, LineIndex, LineSegments, MeasureRange, Ordering, Point,
     PointEdgeScratch, Result, SegmentMetric, Shape, normalize_line_distance, point_chart_locate,
     push_distinct_active_position,
 };
+use crate::geometry::distance::original_literal_nearest;
+use crate::geometry::{
+    ExactRational, NormalRoutePosition, NormalRouteWitness, linear, ordinates,
+    point_normal_route_witness,
+};
+
+/// Select the literal geographic witness on the original coordinate clock.
+pub(crate) fn literal_route_witness(
+    segments: impl Iterator<Item = [Point; 2]>,
+    probe: Point,
+    metric: &crate::crs::GeodesicMetric,
+    include_collapsed: bool,
+) -> Result<Option<(usize, [Point; 2], ExactRational)>> {
+    let mut scratch = PointEdgeScratch::default();
+    let mut best: Option<(f64, bool, usize, [Point; 2], ExactRational)> = None;
+    for (i, [start, end]) in segments.enumerate() {
+        let same_latitude = start.y.to_bits() == end.y.to_bits();
+        let collapsed = same_latitude
+            && (start.x.to_bits() == end.x.to_bits()
+                || start.y.abs().to_bits() == metric.frame.pole().abs().to_bits());
+        if collapsed && !include_collapsed {
+            continue;
+        }
+        let (distance, witness) =
+            original_literal_nearest(metric, [start, end], probe, &mut scratch)?;
+        let Some((parameter, _)) = witness else {
+            return Err(GeometryErrorKind::unrepresentable_output(
+                "literal route witness",
+            ));
+        };
+        let interior = !collapsed && !parameter.is_zero() && !parameter.is_one();
+        let replace = best.as_ref().is_none_or(|(old, old_interior, ..)| {
+            distance
+                .estimate
+                .total_cmp(old)
+                .then_with(|| old_interior.cmp(&interior))
+                .is_lt()
+        });
+        if replace {
+            best = Some((distance.estimate, interior, i, [start, end], parameter));
+        }
+    }
+    Ok(best.map(|(_, _, ordinal, endpoints, parameter)| (ordinal, endpoints, parameter)))
+}
+
+impl LineIndex {
+    /// Locate on the literal geographic route in the selected physical arclength.
+    pub(crate) fn locate_literal(
+        &self,
+        probe: Point,
+        metric: &crate::crs::GeodesicMetric,
+        normalized: bool,
+    ) -> Result<f64> {
+        if probe.x.is_nan() {
+            return Ok(f64::NAN);
+        }
+        if self.wide.is_none() && self.total == 0.0 {
+            return Ok(0.0);
+        }
+        let Some((ordinal, endpoints, parameter)) = literal_route_witness(
+            self.segments
+                .iter()
+                .map(|segment| [segment.start, segment.end]),
+            probe,
+            metric,
+            false,
+        )?
+        else {
+            return Ok(0.0);
+        };
+        let path = crate::geographic::PlanarGeographicPath::from_admitted(metric.frame, &endpoints);
+        let fraction = crate::crs::literal_station_fraction(path, &metric.geodesic, &parameter)?;
+        if let Some(wide) = &self.wide {
+            return wide.locate_fraction(ordinal, &fraction, normalized, 1.0);
+        }
+        let start = *self.prefix.get(ordinal).expect("selected station prefix");
+        let end = *self
+            .prefix
+            .get(ordinal.wrapping_add(1))
+            .expect("selected station trailing prefix");
+        let station = start + (end - start) * fraction.round()?;
+        Ok(if normalized {
+            station / self.total
+        } else {
+            station
+        })
+    }
+
+    fn spherical_candidate<M>(
+        &self,
+        probe: Point,
+        frame: crate::geographic::GeographicFrame,
+        metric: &M,
+        include_collapsed: bool,
+    ) -> Result<Option<NormalRouteWitness>>
+    where
+        M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
+    {
+        point_normal_route_witness(
+            probe,
+            self.segments
+                .iter()
+                .map(|segment| [segment.start, segment.end]),
+            frame,
+            metric,
+            include_collapsed,
+        )
+    }
+
+    /// Locate a point on the original normal-sphere route while measuring
+    /// station distance on the selected ellipsoid.
+    pub(crate) fn locate_spherical_point<M>(
+        &self,
+        probe: Point,
+        normalized: bool,
+        frame: crate::geographic::GeographicFrame,
+        metric: &M,
+    ) -> Result<f64>
+    where
+        M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
+    {
+        if probe.x.is_nan() {
+            return Ok(f64::NAN);
+        }
+        if self.wide.is_none() && self.total == 0.0 {
+            return Ok(0.0);
+        }
+        let Some(best) = self.spherical_candidate(probe, frame, metric, false)? else {
+            return Ok(0.0);
+        };
+        let ordinal = best.ordinal;
+        let NormalRoutePosition::Arc { parameter, arc, .. } = best.position else {
+            unreachable!("distance location skips degenerate segments");
+        };
+        let from_end = parameter > 0.5;
+        let relative = if from_end { 1.0 - parameter } else { parameter };
+        let ratio = metric.normal_arc_arclength_ratio(&arc, relative, from_end)?;
+        // The exact carrier avoids losing an already-rounded station fraction
+        // when the prefix is wide. It does not certify the optimizer's source
+        // parameter or establish agreement with another source's M value.
+        let fraction = crate::geometry::ExactRational::from_f64(relative)
+            .try_product(&crate::geometry::ExactRational::from_f64(ratio))?;
+        let fraction = if from_end {
+            crate::geometry::ExactRational::one().try_subtract(&fraction)?
+        } else {
+            fraction
+        };
+        if let Some(wide) = &self.wide {
+            return wide.locate_fraction(ordinal, &fraction, normalized, 1.0);
+        }
+        let start = *self
+            .prefix
+            .get(ordinal)
+            .expect("nearest ordinal has a station prefix");
+        let end = *self
+            .prefix
+            .get(ordinal.wrapping_add(1))
+            .expect("nearest ordinal has a trailing station prefix");
+        let station = start + (end - start) * fraction.round()?;
+        Ok(if normalized {
+            station / self.total
+        } else {
+            station
+        })
+    }
+
+    /// Locate the source measure at the nearest normal-sphere route position.
+    pub(crate) fn locate_spherical_measure<M>(
+        &self,
+        probe: Point,
+        frame: crate::geographic::GeographicFrame,
+        metric: &M,
+        source_metric: &M,
+    ) -> Result<f64>
+    where
+        M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
+    {
+        if probe.x.is_nan() {
+            return Ok(f64::NAN);
+        }
+        let Some(best) = self.spherical_candidate(probe, frame, metric, true)? else {
+            return Ok(self.first.m().expect("measured route has M"));
+        };
+        let parameter = match best.position {
+            NormalRoutePosition::Arc { parameter, .. } => parameter,
+            NormalRoutePosition::Point(point) => {
+                return Ok(point.m().expect("measured route has M"));
+            },
+        };
+        // This carries the optimizer's rounded parameter through ordinate
+        // evaluation; it does not certify the projected source position.
+        let parameter = crate::geometry::ExactRational::from_f64(parameter);
+        let original = self
+            .segments
+            .get(best.ordinal)
+            .expect("the witness names an original route segment");
+        let endpoints = [original.start, original.end];
+        let request = crate::geometry::ordinates::SourceArcRequest::evaluated(
+            &endpoints,
+            crate::geometry::CoordinateAxes::XYM,
+            &parameter,
+            || Ok(ordinates::SourceArcCurve::Spherical { frame }),
+        )?;
+        let mut root = ordinates::RootMetricState::default();
+        let mut fraction = None;
+        let mut work = crate::work::Unmetered;
+        let ordinates = ordinates::source_arc_ordinates(
+            &request,
+            || Ok(source_metric),
+            &mut root,
+            &mut fraction,
+            &mut work,
+        )?;
+        Ok(ordinates.m_value().expect("measured route has M"))
+    }
+}
 
 impl ChartLineIndex {
     pub(crate) fn locate_chart_point<M>(
@@ -204,16 +420,35 @@ impl<S: LineSegments> LineIndex<S> {
         }
 
         let mut result = Vec::new();
-        // Only the overlapping prefix window is walked; semantics (distinct
-        // consecutive points, segment-end offsets) match the full scan.
-        let from_index = self.prefix.partition_point(|&boundary| boundary < start);
+        let mut pieces = Vec::new();
+        let first_point = self.interpolate_route_position(start, false, metric)?;
+        let last_point = self.interpolate_route_position(end, false, metric)?;
+        let first_index = self.segment_at(start).map_or(0, |(index, _)| index);
+        let last_index = if zero_length_normalized_span
+            || (self.has_zero_segments && end.total_cmp(&self.total).is_eq())
+        {
+            self.segments.len().saturating_sub(1)
+        } else {
+            self.segment_at(end).map_or(0, |(index, _)| index)
+        };
+        let mut breaks = self
+            .component_ends
+            .iter()
+            .copied()
+            .skip_while(|&boundary| boundary <= first_index)
+            .peekable();
         for (index, (segment, prefix_pair)) in self
             .segments
             .iter()
             .zip(self.prefix.array_windows::<2>())
             .enumerate()
-            .skip(from_index.saturating_sub(1))
+            .skip(first_index)
+            .take(last_index.saturating_sub(first_index).saturating_add(1))
         {
+            if breaks.peek().is_some_and(|&boundary| boundary == index) {
+                linear::push_line_piece(&mut result, &mut pieces)?;
+                breaks.next();
+            }
             let [segment_start, segment_end] = *prefix_pair;
             if segment_end < start {
                 continue;
@@ -228,26 +463,43 @@ impl<S: LineSegments> LineIndex<S> {
             }
             let length = segment_end - segment_start;
             if length == 0.0 {
-                if start <= segment_start && segment_start <= end {
+                if zero_length_normalized_span || (start < segment_start && segment_start < end) {
                     push_distinct_active_position(&mut result, segment.start);
                     push_distinct_active_position(&mut result, segment.end);
                 }
+                if !zero_length_normalized_span && index == first_index {
+                    push_distinct_active_position(&mut result, first_point);
+                }
+                if !zero_length_normalized_span && index == last_index {
+                    push_distinct_active_position(&mut result, last_point);
+                }
                 continue;
             }
-            self.segments.append_embedded_interval(
-                index,
-                metric,
-                length,
-                (from - segment_start) / length,
-                (to - segment_start) / length,
-                &mut result,
-            )?;
+            if from < to {
+                self.segments.append_embedded_interval(
+                    index,
+                    metric,
+                    length,
+                    (from - segment_start) / length,
+                    (to - segment_start) / length,
+                    &mut result,
+                )?;
+            } else {
+                if index == first_index {
+                    push_distinct_active_position(&mut result, first_point);
+                }
+                if index == last_index {
+                    push_distinct_active_position(&mut result, last_point);
+                }
+            }
         }
 
-        Ok(match result.as_slice() {
-            [] => Shape::Point(self.interpolate_route_position(start, false, metric)?),
-            [point] => Shape::Point(*point),
-            _ => Shape::LineString(LineSeq::from_proven(CoordSeq::try_from_points(&result)?)),
-        })
+        linear::push_line_piece(&mut result, &mut pieces)?;
+        if pieces.is_empty() {
+            return Ok(Shape::Point(
+                self.interpolate_route_position(start, false, metric)?,
+            ));
+        }
+        linear::assemble_line_pieces(pieces, self.first.axes())
     }
 }

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import inf, isfinite, isnan, nan, sqrt
+from math import inf, isfinite, isnan, nan, pi, radians, sqrt
 from pathlib import Path
 
 import gometry as gm
@@ -175,25 +175,69 @@ def test_planar_hausdorff_has_a_default_and_validates_explicit_bounds() -> None:
         1.0,
         DEFAULT_RELATIVE_ERROR,
     )
-    for value in (0.0, -1.0, nan, inf, -inf):
+    assert gm.hausdorff_distance(line, shifted, max_error=0.0) == 1.0
+    for value in (-1.0, nan, inf, -inf):
         with pytest.raises(ValueError, match='max_error'):
             gm.hausdorff_distance(line, line, max_error=value)
     with pytest.raises(ValueError, match='scalar'):
         gm.hausdorff_distance(line, line, max_error=[PLANAR_ERROR])
 
 
-def test_geodesic_hausdorff_rejects_a_supplied_bound() -> None:
-    left = gm.Point(0.0, 0.0, crs=4326)
-    right = gm.Point(1.0, 0.0, crs=4326)
+def test_geodesic_hausdorff_accepts_a_supplied_accuracy_target() -> None:
+    left = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
+    right = gm.Point(1.0, 0.0, space=gm.Space(crs=4326))
 
-    with pytest.raises(ValueError, match='only supported for planar'):
-        gm.hausdorff_distance(left, right, max_error=1.0)
-    assert gm.hausdorff_distance(left, right) > 0.0
+    # WGS84 equatorial one-degree distance is its semi-major axis times π/180.
+    expected = 6_378_137.0 * pi / 180.0
+    assert gm.hausdorff_distance(left, right, max_error=1.0) == pytest.approx(expected)
+    assert gm.hausdorff_distance(left, right, max_error=0.0) == pytest.approx(expected)
+
+
+def test_physical_filled_hausdorff_broadcasts_missing_empty_and_gathered_rows() -> None:
+    space = gm.Space(crs='+proj=longlat +R=7 +type=crs', model='chart')
+    coordinates = [(-10, -10), (10, -10), (10, 10), (-10, 10), (-10, -10)]
+    filled = gm.Polygon(coordinates, space=space)
+    boundary = gm.LineString(coordinates, space=space)
+    empty = gm.from_wkt('POLYGON EMPTY', space=space)
+    expected = 7.0 * radians(10)
+    scalar = gm.hausdorff_distance(filled, boundary, max_error=1e-5)
+    assert scalar == pytest.approx(expected, rel=0.0, abs=1e-5)
+    sources = gm.GeometryArray([filled, None, empty])
+    targets = gm.GeometryArray([boundary, boundary, boundary])
+    values = gm.hausdorff_distance(sources, targets, max_error=1e-5)
+    assert values[0] == pytest.approx(expected, rel=0.0, abs=1e-5)
+    assert isnan(values[1])
+    assert values[2] == inf
+    gathered = gm.hausdorff_distance(
+        sources[[2, 0, 1]], targets[[2, 0, 1]], max_error=1e-5
+    )
+    assert gathered[0] == inf
+    assert gathered[1] == pytest.approx(expected, rel=0.0, abs=1e-5)
+    assert isnan(gathered[2])
+    assert gm.hausdorff_distance(filled, gm.GeometryArray([boundary]), max_error=1e-5)[
+        0
+    ] == pytest.approx(expected, rel=0.0, abs=1e-5)
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_physical_full_hausdorff_never_uses_the_empty_coordinate_sentinel(
+    model: str,
+) -> None:
+    space = gm.Space(crs='+proj=longlat +R=7 +type=crs', model=model)
+    full = gm.Polygon.full(space=space)
+    point = gm.Point(20, 30, space=space)
+    assert gm.hausdorff_distance(full, full, max_error=0.0) == 0.0
+    assert gm.hausdorff_distance(full, point, max_error=0.0) == pytest.approx(
+        7.0 * pi, rel=0.0, abs=1e-8
+    )
+    values = gm.hausdorff_distance(gm.GeometryArray([full, None]), point, max_error=0.0)
+    assert values[0] == pytest.approx(7.0 * pi, rel=0.0, abs=1e-8)
+    assert isnan(values[1])
 
 
 def test_planar_hausdorff_bound_is_in_final_projected_units() -> None:
-    left = gm.Point(0.0, 0.0, crs=2263)
-    right = gm.Point(10.0, 0.0, crs=2263)
+    left = gm.Point(0.0, 0.0, space=gm.Space(crs=2263))
+    right = gm.Point(10.0, 0.0, space=gm.Space(crs=2263))
 
     expected_meters = 3.048006096012192
     assert_bounded(gm.hausdorff_distance(left, right, max_error=PLANAR_ERROR), 10.0)

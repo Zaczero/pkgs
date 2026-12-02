@@ -4,8 +4,22 @@ use super::{ExactDyadic, dd_interpolate};
 use crate::error::Result;
 use crate::geometry::numerics::product::two_sum;
 use crate::geometry::{
-    MOrdinate, Point, XY, ZOrdinate, axis_pow2_scale, round_ratio, scaled_residual,
+    ExactRational, MOrdinate, Point, XY, ZOrdinate, axis_pow2_scale, round_ratio, scaled_residual,
 };
+
+/// Interpolate exact Cartesian geometry without narrowing coordinates or parameter.
+///
+/// Any rational parameter is accepted. This carries no original-record endpoint
+/// preference or qualification of a field inverse on another source curve.
+pub(in crate::geometry) fn interpolate_rational_segment(
+    [a, b]: &[[ExactRational; 2]; 2],
+    parameter: &ExactRational,
+) -> Result<[ExactRational; 2]> {
+    let coordinate = |a: &ExactRational, b: &ExactRational| {
+        a.try_add(&b.try_subtract(a)?.try_product(parameter)?)
+    };
+    Ok([coordinate(&a[0], &b[0])?, coordinate(&a[1], &b[1])?])
+}
 
 /// Affinely interpolate between two finite points. A convex `fraction` in
 /// `[0, 1]` always yields a finite point; far extrapolation (e.g. a

@@ -20,7 +20,6 @@ use super::{ExactPartition, ExactSpan, KeptNodes, NodeId, NodeRecipe, OrdinateBi
 use crate::error::{Error, ResourceError};
 use crate::geometry::graph::{RayAxis as Axis, RayPointsWithWork, prefix_contact_offsets};
 use crate::geometry::numerics::product::ExactSign;
-pub(super) use crate::geometry::ordinates::AxisValue;
 use crate::geometry::overlay::noding::{SegmentProvenance, SegmentSource};
 use crate::geometry::segment_index::sweep::for_each_candidate_pair_with_work;
 use crate::geometry::segments::clip::{SegmentClipInterval, SegmentClipPoint};
@@ -40,6 +39,14 @@ use crate::geometry::{
     same_topological_coordinate, single_chain,
 };
 use crate::work::{Unmetered, Work};
+
+mod exact_inputs;
+
+/// Derived Cartesian endpoints in native units, before binary64 encoding.
+///
+/// Geometry admission owns finite coordinates and native input count. These
+/// values create no original source records or field-parameter certificates.
+pub(in crate::geometry) type ExactSegmentInput = [[super::ExactRational; 2]; 2];
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +133,9 @@ impl<'a> PointArena<'a> {
     pub(in crate::geometry) fn push_crossing(&mut self, segments: [u32; 2]) -> Result<u32> {
         let [first, second] = segments;
         let (first, second) = (self.unique[first as usize], self.unique[second as usize]);
+        if let Some(point) = exact_axis_crossing(first, second) {
+            return self.push(NodeRecipe::ExactCrossing { segments }, point);
+        }
         let crossing = crossing_point(first, second)?;
         let exact = crossing
             .exact
@@ -171,9 +181,32 @@ impl<'a> PointArena<'a> {
         matches!(self.recipes[index as usize], NodeRecipe::Stored)
     }
 
+    /// Whether `self.rounded[index]` equals this node's exact mathematical
+    /// coordinate with zero rounding error.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the admitted PointArena node ID addresses its recipe column"
+    )]
+    pub(in crate::geometry) fn is_exact_xy(&self, index: u32) -> bool {
+        matches!(
+            self.recipes[index as usize],
+            NodeRecipe::Stored | NodeRecipe::ExactCrossing { .. }
+        )
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the admitted PointArena node IDs address the rounded point column"
+    )]
     pub(in crate::geometry) fn same_exact_point(&self, left: u32, right: u32) -> Result<bool> {
         if left == right {
             return Ok(true);
+        }
+        if self.is_exact_xy(left) && self.is_exact_xy(right) {
+            return Ok(same_point(
+                self.rounded[left as usize],
+                self.rounded[right as usize],
+            ));
         }
         let left = self.exact(left)?;
         let right = self.exact(right)?;
@@ -208,7 +241,7 @@ impl<'a> PointArena<'a> {
         work: &mut W,
     ) -> Result<Cow<'_, [ExactDyadic; 3]>> {
         match &self.recipes[index as usize] {
-            NodeRecipe::Stored => {
+            NodeRecipe::Stored | NodeRecipe::ExactCrossing { .. } => {
                 let point = self.rounded[index as usize];
                 Ok(Cow::Owned([
                     ExactDyadic::from_f64(point.x),
@@ -261,7 +294,7 @@ impl<'a> PointArena<'a> {
         if rounded > value {
             return Ok(Ordering::Greater);
         }
-        if self.is_stored(index) {
+        if self.is_exact_xy(index) {
             return Ok(Ordering::Equal);
         }
         let point = self.exact(index)?;
@@ -278,15 +311,15 @@ impl<'a> PointArena<'a> {
         )
     }
 
-    /// Certified outward bounds on a coordinate: the stored value, or the
-    /// neighbours of a crossing's nearest-even rounding.
+    /// Certified outward bounds on a coordinate: the exact value when known in
+    /// binary64, or the neighbours of a crossing's nearest-even rounding.
     #[expect(
         clippy::indexing_slicing,
         reason = "the admitted PointArena node ID addresses its rounded point column"
     )]
     pub(super) fn axis_bounds(&self, index: u32, axis: Axis) -> (f64, f64) {
         let rounded = axis.of(self.rounded[index as usize]);
-        if self.is_stored(index) {
+        if self.is_exact_xy(index) {
             (rounded, rounded)
         } else {
             (rounded.next_down(), rounded.next_up())
@@ -346,16 +379,20 @@ pub(super) fn parameter_along(
     segment: Segment,
     point: &[ExactDyadic; 3],
 ) -> Result<[ExactDyadic; 2]> {
+    use crate::geometry::tessellation::exact::try_difference;
     let [x, y, w] = point;
     let (coordinate, start, end) = if same_topological_coordinate(segment.start.x, segment.end.x) {
         (y, segment.start.y, segment.end.y)
     } else {
         (x, segment.start.x, segment.end.x)
     };
-    let start = ExactDyadic::from_f64(start);
-    let direction = ExactDyadic::from_f64(end).try_subtract(start.clone())?;
+    let start_dyadic = ExactDyadic::from_f64(start);
+    let direction = try_difference(end, start)?;
+    if w.is_one() {
+        return Ok([coordinate.try_subtract_ref(&start_dyadic)?, direction]);
+    }
     Ok([
-        coordinate.clone().try_subtract(start.try_product(w)?)?,
+        coordinate.try_subtract_ref(&start_dyadic.try_product(w)?)?,
         w.try_product(&direction)?,
     ])
 }
@@ -462,7 +499,7 @@ impl<'a> Forest<'a> {
         let priority = |recipe: &NodeRecipe| match recipe {
             NodeRecipe::Stored => 0,
             NodeRecipe::Grid(_) | NodeRecipe::LargeGrid(_) | NodeRecipe::Constructed { .. } => 1,
-            NodeRecipe::Crossing { .. } => 2,
+            NodeRecipe::Crossing { .. } | NodeRecipe::ExactCrossing { .. } => 2,
         };
         let (keep, merge) = match (priority(left_recipe), priority(right_recipe)) {
             (0, 0) => {
@@ -475,10 +512,12 @@ impl<'a> Forest<'a> {
             (left, right) if right < left => (b, a),
             (2, 2) => {
                 let (
-                    NodeRecipe::Crossing { segments: left, .. },
+                    NodeRecipe::Crossing { segments: left, .. }
+                    | NodeRecipe::ExactCrossing { segments: left },
                     NodeRecipe::Crossing {
                         segments: right, ..
-                    },
+                    }
+                    | NodeRecipe::ExactCrossing { segments: right },
                 ) = (left_recipe, right_recipe)
                 else {
                     unreachable!("equal crossing priorities have crossing recipes")
@@ -577,17 +616,61 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
     provenance: &SegmentProvenance,
     isolated: &[XY],
     windowed: Option<(&[SegmentClipInterval], Bounds)>,
+    budget: Option<&mut ExpansionBudget>,
+    candidate_work: &mut impl Work,
+) -> Result<ExactPartition<'a>> {
+    partition_segments_impl::<ORDINATES, false>(
+        unique,
+        provenance,
+        isolated,
+        windowed,
+        None,
+        budget,
+        candidate_work,
+    )
+}
+
+/// Feed exact derived geometry through the same Cartesian partition owner.
+pub(super) fn partition_exact_segments<'a>(
+    proxies: &'a [Segment],
+    provenance: &SegmentProvenance,
+    exact: &[ExactSegmentInput],
+) -> Result<ExactPartition<'a>> {
+    partition_segments_impl::<false, true>(
+        proxies,
+        provenance,
+        &[],
+        None,
+        Some(exact),
+        None,
+        &mut Unmetered,
+    )
+}
+
+fn partition_segments_impl<'a, const ORDINATES: bool, const EXACT: bool>(
+    unique: &'a [Segment],
+    provenance: &SegmentProvenance,
+    isolated: &[XY],
+    windowed: Option<(&[SegmentClipInterval], Bounds)>,
+    exact: Option<&[ExactSegmentInput]>,
     mut budget: Option<&mut ExpansionBudget>,
     candidate_work: &mut impl Work,
 ) -> Result<ExactPartition<'a>> {
     debug_assert_eq!(provenance.len(), unique.len());
+    debug_assert_eq!(EXACT, exact.is_some());
+    if let Some(exact) = exact {
+        debug_assert_eq!(exact.len(), unique.len());
+        debug_assert!(windowed.is_none() && isolated.is_empty());
+    }
     if let Some((intervals, _)) = windowed {
         debug_assert_eq!(intervals.len(), unique.len());
     }
     let endpoint_capacity = partition_endpoint_capacity(unique.len(), isolated.len());
     let mut endpoint_of: HashMap<PointKey, u32> =
         HashMap::with_hasher(crate::collections::collection_hash_state()?.clone());
-    endpoint_of.reserve(endpoint_capacity);
+    if !EXACT {
+        endpoint_of.reserve(endpoint_capacity);
+    }
     let mut forest = Forest::with_capacity(unique, endpoint_capacity);
 
     /// Expand endpoint interning at each call site so outlining cannot add
@@ -613,7 +696,14 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
     start_handle.reserve(unique.len());
     end_handle.reserve(unique.len());
     let mut clip_endpoint_keys = Vec::new();
-    if let Some((intervals, _)) = windowed {
+    if EXACT {
+        exact_inputs::endpoints(
+            exact.expect("exact geometry mode"),
+            &mut forest,
+            &mut start_handle,
+            &mut end_handle,
+        )?;
+    } else if let Some((intervals, _)) = windowed {
         for interval in intervals {
             let mut push_endpoint = |endpoint: &SegmentClipPoint| {
                 let handle = if let Some(exact) = &endpoint.exact {
@@ -668,7 +758,11 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
     }
 
     drop(endpoint_of);
-    let pool = if let Some((intervals, _)) = windowed {
+    let pool = if EXACT {
+        Cow::Owned(exact_inputs::candidate_pool(
+            exact.expect("exact geometry mode"),
+        )?)
+    } else if let Some((intervals, _)) = windowed {
         let capacity = unique
             .len()
             .checked_add(extra_handles.len())
@@ -732,22 +826,32 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
         crate::test_support::allocation_phase(crate::test_support::AllocationPhase::CandidatePairs);
     if for_each_candidate_pair_with_work(
         &pool,
-        single_chain,
+        |input| {
+            if EXACT {
+                u32::try_from(input).expect("admitted exact input count")
+            } else {
+                single_chain(input)
+            }
+        },
         candidate_work,
         |left, right, _work| {
             #[cfg(test)]
             record_candidate_pair();
             Ok(
-                match visit_pool_pair(
-                    unique,
-                    &pool,
-                    left,
-                    right,
-                    &handles,
-                    &mut contacts,
-                    &mut forest,
-                    windowed.map(|(_, bounds)| bounds),
-                ) {
+                match if EXACT {
+                    exact_inputs::classify(left, right, &handles, &mut contacts, &mut forest)
+                } else {
+                    visit_pool_pair(
+                        unique,
+                        &pool,
+                        left,
+                        right,
+                        &handles,
+                        &mut contacts,
+                        &mut forest,
+                        windowed.map(|(_, bounds)| bounds),
+                    )
+                } {
                     Ok(overlap) => {
                         has_overlaps |= overlap;
                         ControlFlow::Continue(())
@@ -812,19 +916,32 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
         let end = contact_starts[index.wrapping_add(1)];
         let group = &mut along[start..end];
         if group.len() > 1 {
-            forest.points.order_along(
-                segment,
-                group,
-                |handle| handle,
-                |left, right| {
-                    equal_pairs.push((left, right));
-                    Ok(())
-                },
-            )?;
+            if EXACT {
+                exact_inputs::order_along(
+                    &forest.points,
+                    [start_handle[index], end_handle[index]],
+                    group,
+                    |handle| handle,
+                    |left, right| {
+                        equal_pairs.push((left, right));
+                        Ok(())
+                    },
+                )?;
+            } else {
+                forest.points.order_along(
+                    segment,
+                    group,
+                    |handle| handle,
+                    |left, right| {
+                        equal_pairs.push((left, right));
+                        Ok(())
+                    },
+                )?;
+            }
         }
         // Window endpoints can be constructed points, so a contact at the
         // clipped boundary must join the endpoint's exact identity.
-        if windowed.is_some() {
+        if EXACT || windowed.is_some() {
             for (contact, endpoint) in [
                 (group.first(), start_handle[index]),
                 (group.last(), end_handle[index]),
@@ -913,6 +1030,11 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
     let mut intervals: Vec<(u32, u32, u32)> =
         Vec::with_capacity(unique.len().saturating_add(along.len()));
     let mut baseline = 0_usize;
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "exact geometry mode supplies one original input per admitted proxy in the same order"
+    )]
+    let exact_input = |index: usize| &exact.expect("exact geometry mode")[index];
     for (index, (((segment, &start_handle), &end_handle), &[start_contact, end_contact])) in unique
         .iter()
         .zip(&start_handle)
@@ -921,7 +1043,11 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
         .enumerate()
     {
         // A zero-length segment is an isolated point, bound as a point source.
-        if same_point(segment.start, segment.end) {
+        if if EXACT {
+            exact_inputs::is_point(exact_input(index))?
+        } else {
+            same_point(segment.start, segment.end)
+        } {
             continue;
         }
         baseline = baseline.wrapping_add(1);
@@ -1020,7 +1146,11 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
         reason = "unique segment ordinals index the aligned start-handle column"
     )]
     for (index, segment) in unique.iter().enumerate() {
-        if same_point(segment.start, segment.end) {
+        if if EXACT {
+            exact_inputs::is_point(exact_input(index))?
+        } else {
+            same_point(segment.start, segment.end)
+        } {
             let node = NodeId(node_of(start_handle[index])?);
             let owners = provenance.owners(index);
             point_sources.reserve(owners.len());
@@ -1032,6 +1162,7 @@ pub(super) fn partition_unique_segments_with_budget<'a, const ORDINATES: bool>(
         unique,
         points,
         spans,
+        source_span_baseline: baseline,
         provenance: atom_provenance,
         isolated: isolated_nodes,
         point_nodes,
@@ -1252,36 +1383,43 @@ pub(super) fn classify_pair_into(
                 u32::try_from(left.max(right)).map_err(|_| ResourceError::SizeOverflow)?,
             ];
             let handle = if let Some(bounds) = window {
-                let crossing = crossing_point(a, b)?;
-                let rounded = crossing.point;
-                if rounded.x < bounds.minx()
-                    || rounded.x > bounds.maxx()
-                    || rounded.y < bounds.miny()
-                    || rounded.y > bounds.maxy()
-                {
-                    return Ok(false);
-                }
-                let exact = if rounded.x == bounds.minx()
-                    || rounded.x == bounds.maxx()
-                    || rounded.y == bounds.miny()
-                    || rounded.y == bounds.maxy()
-                {
-                    Some(
-                        crossing
-                            .exact
-                            .map_or_else(|| crossing_homogeneous(a, b), Ok)?,
-                    )
+                if let Some(point) = exact_axis_crossing(a, b) {
+                    if !bounds.contains_point(point) {
+                        return Ok(false);
+                    }
+                    forest.push_crossing(segments)?
                 } else {
-                    crossing.exact
-                };
-                if let Some(exact_point) = &exact
-                    && !homogeneous_point_in_bounds(exact_point, bounds)?
-                {
-                    return Ok(false);
-                }
-                match exact {
-                    Some(exact) => forest.push_crossing_with_exact(segments, rounded, exact)?,
-                    None => forest.push_crossing(segments)?,
+                    let crossing = crossing_point(a, b)?;
+                    let rounded = crossing.point;
+                    if rounded.x < bounds.minx()
+                        || rounded.x > bounds.maxx()
+                        || rounded.y < bounds.miny()
+                        || rounded.y > bounds.maxy()
+                    {
+                        return Ok(false);
+                    }
+                    let exact = if rounded.x == bounds.minx()
+                        || rounded.x == bounds.maxx()
+                        || rounded.y == bounds.miny()
+                        || rounded.y == bounds.maxy()
+                    {
+                        Some(
+                            crossing
+                                .exact
+                                .map_or_else(|| crossing_homogeneous(a, b), Ok)?,
+                        )
+                    } else {
+                        crossing.exact
+                    };
+                    if let Some(exact_point) = &exact
+                        && !homogeneous_point_in_bounds(exact_point, bounds)?
+                    {
+                        return Ok(false);
+                    }
+                    match exact {
+                        Some(exact) => forest.push_crossing_with_exact(segments, rounded, exact)?,
+                        None => forest.push_crossing(segments)?,
+                    }
                 }
             } else {
                 forest.push_crossing(segments)?
@@ -1290,6 +1428,26 @@ pub(super) fn classify_pair_into(
             push_contact(contacts, right, handle)?;
             Ok(false)
         },
+    }
+}
+
+/// Exact binary64 intersection of a vertical and a horizontal crossing pair.
+///
+/// The caller has already established `Contact::Cross`, so the two segments are
+/// nondegenerate and nonparallel; normalizing signed zero matches `round_ratio`.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact coordinate equality identifies axis-aligned segments"
+)]
+#[inline]
+fn exact_axis_crossing(first: Segment, second: Segment) -> Option<XY> {
+    let normalize = |v: f64| if v == 0.0 { 0.0 } else { v };
+    if first.start.x == first.end.x && second.start.y == second.end.y {
+        Some(XY::new(normalize(first.start.x), normalize(second.start.y)))
+    } else if first.start.y == first.end.y && second.start.x == second.end.x {
+        Some(XY::new(normalize(second.start.x), normalize(first.start.y)))
+    } else {
+        None
     }
 }
 

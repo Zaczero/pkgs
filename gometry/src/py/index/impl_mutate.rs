@@ -4,22 +4,23 @@
 use crate::error::Result;
 use crate::geometry::GeometryErrorKind;
 use crate::py::index::{
-    Frame, IndexEntry, PyGeometry, PyGeometryArray, PySpatialIndex, geodesic_domain_invalid,
-    index_envelopes, index_metadata,
+    IndexEntry, PyGeometry, PyGeometryArray, PySpatialIndex, Space,
+    geodesic_pruning_requires_full_scan, index_bounds, index_envelopes, index_geographic_frame,
+    index_metadata,
 };
 
 impl PySpatialIndex {
     pub(crate) fn scalar_insert_is_local(&self, geometry: &PyGeometry) -> bool {
         matches!(geometry.shape.shape(), crate::Shape::Point(_))
-            && geometry.frame == Frame::None
+            && geometry.frame == Space::default()
             && self
                 .metadata
                 .as_ref()
-                .is_none_or(|frame| *frame == Frame::None)
+                .is_none_or(|frame| *frame == Space::default())
             && !self.overflow.single_insert_carries()
             && match &self.rows.boxed {
-                super::BoxedRows::Dense(rows) => {
-                    self.rows.next_handle == self.rows.packed_len().wrapping_add(rows.len())
+                super::BoxedRows::Dense { base, rows } => {
+                    (rows.is_empty() || self.rows.next_handle == base.wrapping_add(rows.len()))
                         && rows.len() < rows.capacity()
                 },
                 super::BoxedRows::Sparse(_) => true,
@@ -42,11 +43,11 @@ impl PySpatialIndex {
         if rebuilds {
             return false;
         }
-        if handle < self.rows.packed_len() {
+        if self.rows.packed_for(handle).is_some() {
             return true;
         }
         match &self.rows.boxed {
-            super::BoxedRows::Dense(_) => false,
+            super::BoxedRows::Dense { .. } => false,
             super::BoxedRows::Sparse(rows) => rows.get(&handle).is_some_and(|geometry| {
                 matches!(geometry.shape.shape(), crate::Shape::Point(_))
                     && geometry.row_products.is_scalar_owner()
@@ -66,16 +67,19 @@ impl PySpatialIndex {
     }
 
     pub(crate) fn geometry_lookup_is_local(&self, handle: usize) -> Result<bool> {
-        if handle >= self.rows.packed_len() {
+        let Some((start, block)) = self.rows.packed_for(handle) else {
             return Ok(true);
-        }
-        let source = &self
-            .rows
-            .packed
-            .as_ref()
-            .expect("packed handle has a source")
-            .source;
-        if source.row_products.cached_prepared_plan(handle).is_some() {
+        };
+        let logical = block
+            .addressing
+            .logical_row(start, handle)
+            .expect("live packed handle");
+        if block
+            .source
+            .row_products
+            .cached_prepared_plan(logical)
+            .is_some()
+        {
             return Ok(true);
         }
         Ok(self.rows.operation().row(handle)?.point().is_some())
@@ -95,37 +99,27 @@ impl PySpatialIndex {
     }
 
     pub(crate) fn insert_one(&mut self, geometry: &PyGeometry) -> Result<usize> {
-        let geometry = geometry.with_prepared_plan(geometry.prepared_plan());
-        // A non-empty index validates the frame WITHOUT mutating; an empty index
-        // will adopt this geometry's frame, but only AFTER the geometry is proven
-        // indexable below — so a failed empty insert never frame-locks a fresh
-        // index (which must stay free to accept any frame).
-        if self.metadata.is_some() {
-            // Exact identity: indexed geometries are later returned with the
-            // index's single CRS label — do not silently retag.
-            self.ensure_frame_compatible(
-                geometry.crs_ref(),
-                geometry.epoch(),
-                "spatial index insert",
-            )?;
-        }
+        // A bound index validates stored Space without mutation, even when it
+        // has no live entries. An unbound index adopts only after envelope and
+        // handle admission succeed, so a rejected insertion leaves it unbound.
+        self.check_insert_frame(&geometry.frame)?;
         // Geographic-ness of the EFFECTIVE frame: the index frame when set, else
         // this geometry's own frame (which becomes the index frame on the first
         // insert) — so the first geographic antimeridian-crossing row still gets
         // the wrapped-band envelope.
-        let bounds = geometry
-            .shape
-            .bounds()
-            .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
         let effective_frame = self.metadata.as_ref().unwrap_or(&geometry.frame);
         let domain = crate::geometry::topology_domain(effective_frame)?;
+        let geographic_frame = index_geographic_frame(effective_frame, domain)?;
+        let bounds = index_bounds(geometry.shape.shape(), geometry.shape.bounds(), domain)?
+            .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
         let cover = index_envelopes(geometry.shape.shape(), bounds, domain)?;
-        let non_prunable_live =
-            usize::from(geodesic_domain_invalid(geometry.shape.shape(), domain));
-        let adopt_frame = self
-            .metadata
-            .is_none()
-            .then(|| (geometry.frame.clone(), domain));
+        let non_prunable_live = usize::from(geodesic_pruning_requires_full_scan(
+            Some(geometry.shape.shape()),
+            geometry.shape.bounds(),
+            domain,
+            geographic_frame,
+        ));
+        let adopt_frame = self.metadata.is_none().then(|| geometry.frame.clone());
         let mut entry_counts = [0_usize; 1];
         let mut entries = Vec::with_capacity(cover.entries().len());
         let idx = self.rows.next_handle;
@@ -137,6 +131,7 @@ impl PySpatialIndex {
         );
         entry_counts[0] = entries.len();
         let total_rows = super::checked_index_handle_end(idx, 1)?;
+        let geometry = geometry.with_prepared_plan(geometry.prepared_plan());
         self.insert_prepared_rows(
             std::iter::once(geometry),
             &entries,
@@ -159,6 +154,7 @@ impl PySpatialIndex {
         if let Some(frame) = &frame {
             self.check_insert_frame(frame)?;
         }
+        let adopt_frame = self.metadata.is_none().then(|| frame.clone()).flatten();
         let start = self.rows.next_handle;
         super::checked_index_handle_end(start, items.len())?;
         let mut entries = Vec::with_capacity(items.len());
@@ -169,16 +165,16 @@ impl PySpatialIndex {
                 .or(self.metadata.as_ref())
                 .expect("non-empty batch has a frame"),
         )?;
-        let adopt_frame = self
-            .metadata
-            .is_none()
-            .then(|| frame.map(|f| (f, domain)))
-            .flatten();
+        let geographic_frame = index_geographic_frame(
+            frame
+                .as_ref()
+                .or(self.metadata.as_ref())
+                .expect("non-empty batch has a frame"),
+            domain,
+        )?;
         let mut non_prunable_live = 0_usize;
         for (offset, geometry) in items.iter().enumerate() {
-            let bounds = geometry
-                .shape
-                .bounds()
+            let bounds = index_bounds(geometry.shape.shape(), geometry.shape.bounds(), domain)?
                 .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
             let cover = index_envelopes(geometry.shape.shape(), bounds, domain)?;
             for &envelope in cover.entries() {
@@ -188,9 +184,13 @@ impl PySpatialIndex {
                 });
             }
             entry_counts.push(cover.entries().len());
-            non_prunable_live = non_prunable_live.wrapping_add(usize::from(
-                geodesic_domain_invalid(geometry.shape.shape(), domain),
-            ));
+            non_prunable_live =
+                non_prunable_live.wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
+                    Some(geometry.shape.shape()),
+                    geometry.shape.bounds(),
+                    domain,
+                    geographic_frame,
+                )));
         }
         self.insert_prepared_batch(
             items,
@@ -216,22 +216,58 @@ impl PySpatialIndex {
             ));
         }
         self.check_insert_frame(&array.frame)?;
+        let adopt_frame = self.metadata.is_none().then(|| array.frame.clone());
         let start = self.rows.next_handle;
-        super::checked_index_handle_end(start, len)?;
+        let end = super::checked_index_handle_end(start, len)?;
+        if matches!(array.storage(), super::GeometryArrayStorage::Packed(_)) {
+            let (mut entries, live, non_prunable_live, addressing) =
+                super::build::packed_index_payload(array)?;
+            if live.len() != len {
+                return Err(GeometryErrorKind::message("cannot index empty geometry"));
+            }
+            let mut entry_counts = vec![0_usize; len];
+            for entry in &mut entries {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "packed payload entries name logical rows of this same array"
+                )]
+                let count = &mut entry_counts[entry.idx];
+                *count = count.wrapping_add(1);
+                entry.idx = start.wrapping_add(entry.idx);
+            }
+            let prepared = self.overflow.prepare_insert(&entries, end)?;
+            self.rows.packed.insert(start, super::PackedStore {
+                end,
+                live: len,
+                source: array.clone(),
+                addressing,
+            });
+            for (offset, count) in entry_counts.into_iter().enumerate() {
+                let handle = start.wrapping_add(offset);
+                self.rows.live_handles.insert(handle);
+                if count > 1 {
+                    self.cover_counts.insert(handle, count);
+                }
+            }
+            self.rows.next_handle = end;
+            if let Some(frame) = adopt_frame {
+                self.metadata = Some(frame);
+            }
+            self.overflow.commit_insert(prepared);
+            self.non_prunable_live = self.non_prunable_live.wrapping_add(non_prunable_live);
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
+            return Ok((start..end).collect());
+        }
         let mut entries = Vec::with_capacity(len);
         let mut items = Vec::with_capacity(len);
         let mut entry_counts = Vec::with_capacity(len);
         let domain = crate::geometry::topology_domain(&array.frame)?;
-        let adopt_frame = self
-            .metadata
-            .is_none()
-            .then(|| (array.frame.clone(), domain));
+        let geographic_frame = index_geographic_frame(&array.frame, domain)?;
         let mut non_prunable_live = 0_usize;
         for (offset, row) in array.storage().iter_rows().enumerate() {
-            let bounds = row
-                .quick_bounds()
-                .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
             let shape = row.with_shape(std::clone::Clone::clone)?;
+            let bounds = index_bounds(&shape, row.quick_bounds(), domain)?
+                .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
             let cover = index_envelopes(&shape, bounds, domain)?;
             for &envelope in cover.entries() {
                 entries.push(IndexEntry {
@@ -241,8 +277,13 @@ impl PySpatialIndex {
             }
             entry_counts.push(cover.entries().len());
             let plan = array.prepared_row(offset, row)?.into_owned_plan();
-            non_prunable_live = non_prunable_live
-                .wrapping_add(usize::from(geodesic_domain_invalid(plan.shape(), domain)));
+            non_prunable_live =
+                non_prunable_live.wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
+                    Some(plan.shape()),
+                    plan.shape().bounds(),
+                    domain,
+                    geographic_frame,
+                )));
             items.push(PyGeometry::from_prepared_plan(&plan, array.frame.clone()));
         }
         self.insert_prepared_batch(
@@ -254,14 +295,10 @@ impl PySpatialIndex {
         )
     }
 
-    pub(crate) fn check_insert_frame(&self, frame: &Frame) -> Result<()> {
-        match &self.metadata {
-            Some(_) => {
-                // Exact identity — see insert_one.
-                self.ensure_frame_compatible(frame.crs_ref(), frame.epoch(), "spatial index insert")
-            },
-            None => Ok(()),
-        }
+    pub(crate) fn check_insert_frame(&self, frame: &Space) -> Result<()> {
+        self.metadata.as_ref().map_or(Ok(()), |stored| {
+            stored.check_stored_identity(frame, "spatial index insert")
+        })
     }
 
     pub(crate) fn insert_prepared_batch(
@@ -270,7 +307,7 @@ impl PySpatialIndex {
         entries: &[IndexEntry],
         entry_counts: &[usize],
         non_prunable_live: usize,
-        adopt_frame: Option<(Frame, crate::geometry::TopologyDomain)>,
+        adopt_frame: Option<Space>,
     ) -> Result<Vec<usize>> {
         let start = self.rows.next_handle;
         let count = items.len();
@@ -296,7 +333,7 @@ impl PySpatialIndex {
         entries: &[IndexEntry],
         entry_counts: &[usize],
         non_prunable_live: usize,
-        adopt_frame: Option<(Frame, crate::geometry::TopologyDomain)>,
+        adopt_frame: Option<Space>,
         total_rows: usize,
     ) -> Result<usize> {
         let start = self.rows.next_handle;
@@ -311,9 +348,8 @@ impl PySpatialIndex {
         );
         let prepared = self.overflow.prepare_insert(entries, total_rows)?;
         self.rows.reserve_insert(count);
-        if let Some((frame, domain)) = adopt_frame {
+        if let Some(frame) = adopt_frame {
             self.metadata = Some(frame);
-            self.cached_domain = domain;
         }
         for (offset, (geometry, entry_count)) in items
             .into_iter()
@@ -339,10 +375,22 @@ impl PySpatialIndex {
         let non_prunable = if self.non_prunable_live == 0 {
             false
         } else {
-            let domain = self.domain();
+            let domain = self.domain()?;
+            let geographic_frame = index_geographic_frame(
+                self.metadata
+                    .as_ref()
+                    .expect("non-prunable index rows retain their Space"),
+                domain,
+            )?;
             let mut rows = self.rows.operation();
-            rows.row(handle)?
-                .with_shape(|shape| geodesic_domain_invalid(shape, domain))?
+            rows.row(handle)?.with_shape(|shape| {
+                geodesic_pruning_requires_full_scan(
+                    Some(shape),
+                    shape.bounds(),
+                    domain,
+                    geographic_frame,
+                )
+            })?
         };
         let removed = if handle < self.bulk.initial_len() {
             let removed_entries = self.cover_counts.get(&handle).copied().unwrap_or(1);
@@ -405,30 +453,31 @@ mod tests {
 
     use super::*;
     use crate::crs::frame;
+    use crate::geometry::space::GeometryModel;
     use crate::geometry::{CoordSeq, LineSeq, Point, Shape, ShapeData};
-    use crate::py::index::{DistanceUnit, NearestOptions, spatial_index};
+    use crate::py::index::{BoundedNearestCount, NearestOptions, spatial_index};
 
     fn point(x: f64, y: f64) -> PyGeometry {
         PyGeometry::with_frame(
             ShapeData::new(Shape::Point(Point::new_raw_xy(x, y))),
-            Frame::None,
+            Space::default(),
         )
     }
 
     fn empty_index() -> PySpatialIndex {
-        spatial_index(Vec::new()).expect("empty index")
+        spatial_index(Vec::new(), None).expect("empty index")
     }
 
     fn crossing_line() -> PyGeometry {
         let coordinates = CoordSeq::try_from_vecs(vec![170.0, -170.0], vec![0.0, 0.0], None, None)
             .expect("crossing coordinates");
         let shape = Shape::LineString(LineSeq::try_new(coordinates).expect("crossing line"));
-        let frame =
-            Frame::new(Some(frame::crs_arc_static("EPSG:4326")), None).expect("geographic frame");
+        let frame = Space::new(frame::Frame::Crs("EPSG:4326".into()), GeometryModel::Chart)
+            .expect("geographic frame");
         PyGeometry::with_frame(ShapeData::new(shape), frame)
     }
 
-    fn framed_point(x: f64, y: f64, frame: &Frame) -> PyGeometry {
+    fn framed_point(x: f64, y: f64, frame: &Space) -> PyGeometry {
         PyGeometry::with_frame(
             ShapeData::new(Shape::Point(Point::new_raw_xy(x, y))),
             frame.clone(),
@@ -436,12 +485,12 @@ mod tests {
     }
 
     fn clone_fixture() -> PySpatialIndex {
-        let frame =
-            Frame::new(Some(frame::crs_arc_static("EPSG:4326")), None).expect("geographic frame");
+        let frame = Space::new(frame::Frame::Crs("EPSG:4326".into()), GeometryModel::Chart)
+            .expect("geographic frame");
         let bulk = (0..4)
             .map(|handle| framed_point(f64::from(handle), 0.0, &frame))
             .collect();
-        let mut index = spatial_index(bulk).expect("bulk index");
+        let mut index = spatial_index(bulk, None).expect("bulk index");
         let overflow = (4..17)
             .map(|handle| framed_point(f64::from(handle), 0.0, &frame))
             .collect();
@@ -499,6 +548,7 @@ mod tests {
             (0..256)
                 .map(|handle| point(f64::from(handle), 0.0))
                 .collect(),
+            None,
         )
         .expect("bulk index");
         let copy = index.clone();
@@ -515,7 +565,7 @@ mod tests {
 
     #[test]
     fn bulk_compaction_accounts_for_periodic_cover_aliases() {
-        let mut index = spatial_index(vec![crossing_line(); 65]).expect("geographic index");
+        let mut index = spatial_index(vec![crossing_line(); 65], None).expect("geographic index");
         let copy = index.clone();
         for handle in 0..61 {
             assert!(index.remove_handle(handle).expect("remove periodic cover"));
@@ -597,14 +647,15 @@ mod tests {
         counted.collect_intersecting(&spatial_query, &mut clone_hits);
         assert_eq!(source_hits, clone_hits);
 
-        let query_frame =
-            Frame::new(Some(frame::crs_arc_static("EPSG:4326")), None).expect("query frame");
+        let query_frame = Space::new(frame::Frame::Crs("EPSG:4326".into()), GeometryModel::Chart)
+            .expect("query frame");
         let query = framed_point(14.25, 0.0, &query_frame);
         let source_nearest = source
             .nearest_one(
                 &query,
-                4,
-                Some(DistanceUnit::Planar),
+                BoundedNearestCount::Requested(4),
+                crate::crs::MetricSelection::Default,
+                None,
                 None,
                 NearestOptions {
                     exclude_equal: false,
@@ -615,8 +666,9 @@ mod tests {
         let clone_nearest = counted
             .nearest_one(
                 &query,
-                4,
-                Some(DistanceUnit::Planar),
+                BoundedNearestCount::Requested(4),
+                crate::crs::MetricSelection::Default,
+                None,
                 None,
                 NearestOptions {
                     exclude_equal: false,

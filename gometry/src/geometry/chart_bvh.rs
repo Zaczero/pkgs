@@ -1,6 +1,5 @@
 use crate::HeapSize;
 use crate::error::Result;
-use crate::geometry::distance::ChartEdgePart;
 use crate::geometry::{BvhCode, BvhNode, ChartBox, ChartMetric, Point};
 
 const BVH_LEAF_SIZE: usize = 8;
@@ -40,12 +39,92 @@ pub(crate) struct ChartEdgeBvh {
 }
 
 impl ChartEdgeBvh {
-    pub(crate) fn build(edges: &[ChartEdgePart]) -> Option<Self> {
-        let edge_count = u32::try_from(edges.len()).ok()?;
+    /// Conservative minimum-distance bound over all eligible contributors.
+    ///
+    /// `bounds` must return the same contributor envelopes used to build this
+    /// tree. `lower` must return a finite nonnegative distance lower bound to
+    /// every point in its supplied envelope. A node can be skipped only after
+    /// an eligible contributor supplies a no-larger bound. Returns `None` when
+    /// no contributor is eligible.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the immutable builder admits node, child and leaf ranges together"
+    )]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "leaf spans are admitted by the BVH builder"
+    )]
+    pub(crate) fn minimum_box_bound(
+        &self,
+        bounds: impl Fn(usize) -> ChartBox,
+        lower: impl Fn(ChartBox) -> f64,
+        eligible: impl Fn(usize) -> bool,
+        stack: &mut Vec<(u32, f64)>,
+    ) -> Option<f64> {
+        stack.clear();
+        stack.push((0, lower(self.boxes[0])));
+        let mut best = f64::INFINITY;
+        while let Some((node, bound)) = stack.pop() {
+            if bound >= best {
+                continue;
+            }
+            match BvhCode::new(self.codes[node as usize]).decode() {
+                BvhNode::Leaf(leaf_index) => {
+                    let leaf = self.leaves[leaf_index];
+                    let first = leaf.first as usize;
+                    for &edge in &self.edge_ids[first..first + leaf.len as usize] {
+                        let index = edge as usize;
+                        if eligible(index) {
+                            best = best.min(lower(bounds(index)));
+                        }
+                    }
+                },
+                BvhNode::Internal(first) => {
+                    let first = first as u32;
+                    let second = first.wrapping_add(1);
+                    let first_bound = lower(self.boxes[first as usize]);
+                    let second_bound = lower(self.boxes[second as usize]);
+                    let (near, far) = if first_bound <= second_bound {
+                        ((first, first_bound), (second, second_bound))
+                    } else {
+                        ((second, second_bound), (first, first_bound))
+                    };
+                    if far.1 < best {
+                        stack.push(far);
+                    }
+                    if near.1 < best {
+                        stack.push(near);
+                    }
+                },
+            }
+        }
+        best.is_finite().then_some(best)
+    }
+
+    /// Whether two indexed physical envelopes can share a location.
+    pub(crate) fn may_overlap(&self, other: &Self) -> bool {
+        self.boxes
+            .first()
+            .zip(other.boxes.first())
+            .is_some_and(|(left, right)| chart_boxes_intersect(*left, *right))
+    }
+
+    /// Index a dense envelope column, retaining its order as contributor IDs.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the builder issues indices only within the exact supplied column length"
+    )]
+    pub(crate) fn from_boxes(boxes: &[ChartBox]) -> Option<Self> {
+        Self::build(boxes.len(), |index| boxes[index])
+    }
+
+    /// Index immutable original-curve envelopes supplied by their owner.
+    pub(crate) fn build(count: usize, bounds: impl Fn(usize) -> ChartBox) -> Option<Self> {
+        let edge_count = u32::try_from(count).ok()?;
         if edge_count == 0 || edge_count > BvhCode::LEAF_BIT / 2 {
             return None;
         }
-        let leaf_count = balanced_leaf_count(edges.len());
+        let leaf_count = balanced_leaf_count(count);
         let node_count = leaf_count.checked_mul(2)?.checked_sub(1)?;
         let world_box = ChartBox {
             west: -180.0,
@@ -57,14 +136,12 @@ impl ChartEdgeBvh {
             boxes: vec![world_box; node_count].into_boxed_slice(),
             codes: vec![0; node_count].into_boxed_slice(),
             leaves: vec![ChartEdgeLeaf { first: 0, len: 0 }; leaf_count].into_boxed_slice(),
-            edge_ids: vec![0; edges.len()].into_boxed_slice(),
+            edge_ids: vec![0; count].into_boxed_slice(),
         };
-        let mut entries = edges
-            .iter()
-            .enumerate()
-            .map(|(index, edge)| ChartEdgeBuild {
+        let mut entries = (0..count)
+            .map(|index| ChartEdgeBuild {
                 index: index as u32,
-                center: chart_box_center(edge.bounds),
+                center: chart_box_center(bounds(index)),
             })
             .collect::<Vec<_>>();
         let mut next_node = 1;
@@ -75,12 +152,12 @@ impl ChartEdgeBvh {
             &mut next_node,
             &mut next_leaf,
             &mut next_edge,
-            edges,
+            &bounds,
             &mut entries,
         );
         debug_assert_eq!(next_node, node_count);
         debug_assert_eq!(next_leaf, leaf_count);
-        debug_assert_eq!(next_edge, edges.len());
+        debug_assert_eq!(next_edge, count);
         Some(tree)
     }
 
@@ -98,14 +175,11 @@ impl ChartEdgeBvh {
         next_node: &mut usize,
         next_leaf: &mut usize,
         next_edge: &mut usize,
-        edges: &[ChartEdgePart],
+        bounds: &impl Fn(usize) -> ChartBox,
         entries: &mut [ChartEdgeBuild],
     ) {
-        self.boxes[node] = chart_box_union(
-            entries
-                .iter()
-                .map(|entry| edges[entry.index as usize].bounds),
-        );
+        self.boxes[node] =
+            chart_box_union(entries.iter().map(|entry| bounds(entry.index as usize)));
         if entries.len() <= BVH_LEAF_SIZE {
             entries.sort_unstable_by_key(|entry| entry.index);
             let first = *next_edge as u32;
@@ -134,13 +208,13 @@ impl ChartEdgeBvh {
         let first_child = *next_node;
         *next_node = (*next_node).wrapping_add(2);
         self.codes[node] = BvhCode::internal(first_child as u32).raw();
-        self.fill_node(first_child, next_node, next_leaf, next_edge, edges, lower);
+        self.fill_node(first_child, next_node, next_leaf, next_edge, bounds, lower);
         self.fill_node(
             first_child + 1,
             next_node,
             next_leaf,
             next_edge,
-            edges,
+            bounds,
             upper,
         );
     }
@@ -154,7 +228,7 @@ impl ChartEdgeBvh {
     )]
     pub(crate) fn visit_point_candidates<T>(
         &self,
-        edges: &[ChartEdgePart],
+        bounds: impl Fn(usize) -> ChartBox,
         point: Point,
         metric: &impl ChartMetric,
         best: &mut f64,
@@ -185,7 +259,7 @@ impl ChartEdgeBvh {
                     };
                     for &edge_id in edge_ids {
                         let edge_index = edge_id as usize;
-                        let edge_bound = bound(edges[edge_index].bounds);
+                        let edge_bound = bound(bounds(edge_index));
                         if chart_bound_prunes(edge_bound, *best, limit) {
                             continue;
                         }
@@ -219,6 +293,75 @@ impl ChartEdgeBvh {
         }
         Ok(None)
     }
+
+    /// Visit entries whose conservative physical chart boxes meet `query`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "traversal IDs and leaf ranges are encoded by this immutable chart BVH builder"
+    )]
+    pub(crate) fn visit_box_candidates<T>(
+        &self,
+        bounds: impl Fn(usize) -> ChartBox,
+        query: ChartBox,
+        stack: &mut Vec<u32>,
+        mut visit: impl FnMut(usize) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        stack.clear();
+        if !chart_boxes_intersect(self.boxes[0], query) {
+            return Ok(None);
+        }
+        stack.push(0);
+        while let Some(node) = stack.pop() {
+            if !chart_boxes_intersect(self.boxes[node as usize], query) {
+                continue;
+            }
+            match BvhCode::new(self.codes[node as usize]).decode() {
+                BvhNode::Leaf(leaf_index) => {
+                    let leaf = self.leaves[leaf_index];
+                    let Some(edge_ids) = self
+                        .edge_ids
+                        .get(leaf.first as usize..)
+                        .and_then(|remaining| remaining.get(..leaf.len as usize))
+                    else {
+                        unreachable!("chart BVH leaf range belongs to its edge-id table")
+                    };
+                    for &edge_id in edge_ids {
+                        let index = edge_id as usize;
+                        if chart_boxes_intersect(bounds(index), query)
+                            && let Some(result) = visit(index)?
+                        {
+                            return Ok(Some(result));
+                        }
+                    }
+                },
+                BvhNode::Internal(first_child) => {
+                    let first = first_child as u32;
+                    stack.push(first.wrapping_add(1));
+                    stack.push(first);
+                },
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Inclusive intersection of periodic longitude/latitude boxes.
+fn chart_boxes_intersect(first: ChartBox, second: ChartBox) -> bool {
+    if first.north < second.south || second.north < first.south {
+        return false;
+    }
+    let parts = |bounds: ChartBox| {
+        if bounds.west <= bounds.east {
+            [(bounds.west, bounds.east), (bounds.west, bounds.east)]
+        } else {
+            [(bounds.west, 180.0), (-180.0, bounds.east)]
+        }
+    };
+    parts(first).into_iter().any(|(a, b)| {
+        parts(second).into_iter().any(|(c, d)| {
+            (a <= d && c <= b) || (b >= 180.0 && c <= -180.0) || (d >= 180.0 && a <= -180.0)
+        })
+    })
 }
 
 impl HeapSize for ChartEdgeBvh {
@@ -313,7 +456,83 @@ fn chart_split_axis(bounds: ChartBox) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::balanced_leaf_count;
+    use super::{ChartBox, ChartEdgeBvh, balanced_leaf_count, chart_boxes_intersect};
+
+    #[test]
+    fn minimum_box_bound_respects_eligibility_across_subtrees() {
+        let boxes = (0..24)
+            .map(|index| ChartBox {
+                west: 0.0,
+                south: f64::from(index),
+                east: 1.0,
+                north: f64::from(index) + 0.5,
+            })
+            .collect::<Vec<_>>();
+        let tree = ChartEdgeBvh::from_boxes(&boxes).unwrap();
+        let mut stack = Vec::new();
+        let minimum = tree.minimum_box_bound(
+            |index| boxes[index],
+            |bounds| bounds.south.max(0.0),
+            |index| index >= 13,
+            &mut stack,
+        );
+        assert_eq!(minimum, Some(13.0));
+        assert_eq!(
+            tree.minimum_box_bound(|index| boxes[index], |_| 0.0, |_| false, &mut stack),
+            None
+        );
+    }
+
+    #[test]
+    fn minimum_box_bound_visits_near_subtrees_before_far_subtrees() {
+        let mut counts = Vec::new();
+        for size in [1_024_u32, 8_192] {
+            let boxes = (0..size)
+                .map(|index| ChartBox {
+                    west: 0.0,
+                    south: f64::from(index) / f64::from(size),
+                    east: 0.000_01,
+                    north: (f64::from(index) + 0.5) / f64::from(size),
+                })
+                .collect::<Vec<_>>();
+            let tree = ChartEdgeBvh::from_boxes(&boxes).unwrap();
+            let calls = std::cell::Cell::new(0_usize);
+            let lower = |bounds: ChartBox| {
+                calls.set(calls.get() + 1);
+                1.0 + bounds.south.max(0.0) * f64::from(size)
+            };
+            let result =
+                tree.minimum_box_bound(|index| boxes[index], lower, |_| true, &mut Vec::new());
+            assert_eq!(result, Some(1.0));
+            assert!(calls.get() > 0);
+            assert!(calls.get() <= 2 * size.ilog2() as usize + 10);
+            counts.push(calls.get());
+        }
+        assert!(counts[1] <= counts[0] + 6);
+    }
+
+    #[test]
+    fn physical_box_intersection_includes_seam_aliases() {
+        let east = ChartBox {
+            west: 170.0,
+            south: -1.0,
+            east: 180.0,
+            north: 1.0,
+        };
+        let west = ChartBox {
+            west: -180.0,
+            south: -1.0,
+            east: -170.0,
+            north: 1.0,
+        };
+        assert!(chart_boxes_intersect(east, west));
+        let north = ChartBox {
+            south: 2.0,
+            north: 3.0,
+            ..west
+        };
+        assert!(!chart_boxes_intersect(east, north));
+    }
 
     #[rstest::rstest]
     #[case::segment_count_1(1, 1)]

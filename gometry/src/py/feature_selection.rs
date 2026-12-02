@@ -5,6 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
 use crate::PyGeometryArray;
+use crate::py::feature_views::{FeaturePropertyColumn, FeaturePropertyRows};
 use crate::py::row::{
     RowContainer, RowGetItemContainer, RowIterState, array_getitem, slice_row_indices,
 };
@@ -13,7 +14,7 @@ use crate::py::support::{feature_type, features_type};
 struct FeatureSelection {
     geometries: PyGeometryArray,
     properties: Py<PyAny>,
-    ids: Py<PyAny>,
+    ids: Option<Py<PyAny>>,
     id_column: Option<Py<PyString>>,
 }
 
@@ -26,7 +27,10 @@ impl FeatureSelection {
     ) -> PyResult<Py<PyAny>> {
         let geometry = self.geometries.scalar_row(py, row)?;
         let properties = self.properties.bind(py).get_item(row)?;
-        let id = self.ids.bind(py).get_item(row)?;
+        let id = self.ids.as_ref().map_or_else(
+            || Ok(py.None()),
+            |ids| ids.bind(py).get_item(row).map(Bound::unbind),
+        )?;
         Ok(factory.call1((geometry, properties, id))?.unbind())
     }
 
@@ -35,21 +39,33 @@ impl FeatureSelection {
         I: ExactSizeIterator<Item = usize> + Clone,
     {
         Python::attach(|py| {
-            let properties = self.properties.bind(py);
-            let ids = self.ids.bind(py);
-            let indices = PyTuple::new(py, rows.clone())?;
-            let selected_properties = properties.call_method1("_take", (&indices,))?;
-            let selected_ids = if let Ok(ids) = ids.cast_exact::<PyTuple>() {
-                let selected = rows
-                    .map(|index| ids.get_item(index))
-                    .collect::<PyResult<Vec<_>>>()?;
-                PyTuple::new(py, selected)?.into_any().unbind()
-            } else {
-                ids.call_method1("_take", (&indices,))?.unbind()
-            };
+            let properties = self
+                .properties
+                .bind(py)
+                .cast_exact::<FeaturePropertyRows>()?;
+            let selected_properties = properties.borrow().take_admitted(py, rows.clone())?;
+            let selected_ids = self
+                .ids
+                .as_ref()
+                .map(|ids| -> PyResult<Py<PyAny>> {
+                    let ids = ids.bind(py);
+                    if let Ok(ids) = ids.cast_exact::<PyTuple>() {
+                        let selected = rows
+                            .map(|index| ids.get_item(index))
+                            .collect::<PyResult<Vec<_>>>()?;
+                        Ok(PyTuple::new(py, selected)?.into_any().unbind())
+                    } else if let Ok(ids) = ids.cast_exact::<FeaturePropertyColumn>() {
+                        let selected = ids.borrow().take_admitted(py, rows)?;
+                        Ok(Py::new(py, selected)?.into_any())
+                    } else {
+                        let indices = PyTuple::new(py, rows)?;
+                        Ok(ids.call_method1("_take", (&indices,))?.unbind())
+                    }
+                })
+                .transpose()?;
             Ok(Self {
                 geometries,
-                properties: selected_properties.unbind(),
+                properties: Py::new(py, selected_properties)?.into_any(),
                 ids: selected_ids,
                 id_column: self.id_column.as_ref().map(|name| name.clone_ref(py)),
             })
@@ -138,11 +154,12 @@ impl FeatureIterator {
 }
 
 #[pyfunction(name = "_iter_feature_rows")]
+#[pyo3(signature = (geometries, properties, ids))]
 pub(crate) fn iter_feature_rows(
     py: Python<'_>,
     geometries: &Bound<'_, PyGeometryArray>,
     properties: &Bound<'_, PyAny>,
-    ids: &Bound<'_, PyAny>,
+    ids: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<FeatureIterator>> {
     let factory = feature_type(py)?.getattr("_from_snapshot")?.unbind();
     Py::new(py, FeatureIterator {
@@ -150,7 +167,7 @@ pub(crate) fn iter_feature_rows(
             selection: FeatureSelection {
                 geometries: geometries.get().clone(),
                 properties: properties.clone().unbind(),
-                ids: ids.clone().unbind(),
+                ids: ids.map(|ids| ids.clone().unbind()),
                 id_column: None,
             },
             factory,
@@ -195,14 +212,14 @@ pub(crate) fn select_feature_rows(
     py: Python<'_>,
     geometries: &Bound<'_, PyGeometryArray>,
     properties: &Bound<'_, PyAny>,
-    ids: &Bound<'_, PyAny>,
+    ids: Option<&Bound<'_, PyAny>>,
     id_column: Option<&Bound<'_, PyString>>,
     index: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
     let selection = FeatureSelection {
         geometries: geometries.get().clone(),
         properties: properties.clone().unbind(),
-        ids: ids.clone().unbind(),
+        ids: ids.map(|ids| ids.clone().unbind()),
         id_column: id_column.map(|name| name.clone().unbind()),
     };
     array_getitem(&selection, py, index)

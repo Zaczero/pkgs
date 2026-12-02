@@ -7,17 +7,21 @@ use pyo3::types::PySequence;
 use crate::array::{BoundsSeed, PreparedRow, RowProducts};
 use crate::boundary::coordinates::measure_shape;
 use crate::geometry::PreparedPlan;
+use crate::geometry::space::{
+    DirectedRegionAdmission, GeometryModel, PlanarRegionAdmission, ReinterpretationAdmission,
+};
 use crate::geometry::storage::ShapeRow;
 use crate::geometry::types::ShapeHeapMemo;
 use crate::py::row::{RowContainer, RowIndexOrSlice, RowIterState, parse_row_index_or_slice};
 use crate::py::sizeof::python_sizeof;
+use crate::py::space::PySpace;
 use crate::{
-    Bound, Crs, Frame, GeometryKind, HeapSize, IntoPyObject, Py, PyAny, PyAnyMethods as _,
-    PyClassInitializer, PyErr, PyRef, PyResult, Python, Result, ShapeData, exact_geometry, pyclass,
-    pymethods, wgs84_crs,
+    Bound, Crs, GeometryKind, HeapSize, IntoPyObject, Py, PyAny, PyAnyMethods as _,
+    PyClassInitializer, PyErr, PyRef, PyResult, Python, Result, ShapeData, Space, exact_geometry,
+    pyclass, pymethods,
 };
 #[cfg(test)]
-use crate::{Point, Shape};
+use crate::{Point, Shape, wgs84_crs};
 
 /// An immutable geometry with optional CRS.
 ///
@@ -50,9 +54,9 @@ pub struct PyGeometry {
     pub(crate) row_products: RowProducts,
     pub(crate) product_row: usize,
     /// CRS + coordinate epoch as one frame — the `epoch ⟹ crs` invariant lives
-    /// in the type (`Frame` has no epoch-without-CRS variant), not a runtime
+    /// in the type (`Space` has no epoch-without-CRS variant), not a runtime
     /// guard.
-    pub(crate) frame: Frame,
+    pub(crate) frame: Space,
 }
 
 impl HeapSize for PyGeometry {
@@ -80,8 +84,29 @@ impl HeapSize for PyGeometry {
 // rustfmt re-indents attributes inside `macro_rules!` deeper on every
 // run (non-idempotent), so this macro opts out and keeps a sane indent.
 #[rustfmt::skip]
+/// The contract every curve and surface class docstring states, written once so the
+/// eight copies cannot drift. A macro because `#[doc = concat!(...)]` accepts literals
+/// and macro calls, not constants.
+macro_rules! curve_contract {
+    () => {
+        "Curves and surfaces need a planar Space and round-trip exactly through WKB,
+WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+``centroid`` follow the true arcs in coordinate units, and rotation,
+reflection, translation and uniform scaling keep arcs circular. Other
+operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+value to simple features."
+    };
+}
+
 macro_rules! geometry_leaf {
+    // A curve or surface kind: its summary, the shared curve contract, then its parameters.
+    ($ident:ident, $name:literal, curve: $summary:literal, $params:literal) => {
+        geometry_leaf!(@leaf $ident, $name, concat!($summary, "\n\n", curve_contract!(), "\n\n", $params));
+    };
     ($ident:ident, $name:literal, $doc:literal) => {
+        geometry_leaf!(@leaf $ident, $name, $doc);
+    };
+    (@leaf $ident:ident, $name:literal, $doc:expr) => {
         #[doc = $doc]
         #[pyclass(
             name = $name,
@@ -111,10 +136,9 @@ z : float, optional
     Z ordinate (adds a 3D dimension).
 m : float, optional
     M (measure) ordinate.
-crs : CRS-like, optional
-    Coordinate reference system, attached as metadata (never transforms coordinates).
-epoch : numeric scalar, 0-D numeric array, or None, optional
-    Coordinate epoch metadata; the CRS frame must admit geometry epochs."
+space : Space, optional
+    Assign this Space to raw coordinates. An existing Point keeps its
+    Space and must match the supplied Space."
 );
 geometry_leaf!(
     PyMultiPoint,
@@ -127,10 +151,9 @@ coordinates : iterable of points or coordinate tuples, optional
     The member points; omitted builds an empty multipoint.
 x, y, z, m : sequence of float, optional
     Column form: parallel ordinate arrays, one entry per point.
-crs : CRS-like, optional
-    Coordinate reference system, attached as metadata (never transforms coordinates).
-epoch : numeric scalar, 0-D numeric array, or None, optional
-    Coordinate epoch metadata; the CRS frame must admit geometry epochs."
+space : Space, optional
+    Assign this Space to raw coordinates. Existing points must share
+    the resulting Space."
 );
 geometry_leaf!(
     PyLineString,
@@ -143,10 +166,8 @@ coordinates : iterable of coordinate tuples, optional
     The vertices as ``(x, y[, z, m])`` tuples; omitted builds an empty line.
 x, y, z, m : sequence of float, optional
     Column form: parallel ordinate arrays, one entry per vertex.
-crs : CRS-like, optional
-    Coordinate reference system, attached as metadata (never transforms coordinates).
-epoch : numeric scalar, 0-D numeric array, or None, optional
-    Coordinate epoch metadata; the CRS frame must admit geometry epochs."
+space : Space, optional
+    Interpret the coordinates in this Space. Omission uses unreferenced Planar Space."
 );
 geometry_leaf!(
     PyMultiLineString,
@@ -157,10 +178,9 @@ Parameters
 ----------
 lines : iterable of LineString or coordinate sequences, optional
     The member lines; omitted builds an empty multilinestring.
-crs : CRS-like, optional
-    Coordinate reference system, attached as metadata (never transforms coordinates).
-epoch : numeric scalar, 0-D numeric array, or None, optional
-    Coordinate epoch metadata; the CRS frame must admit geometry epochs."
+space : Space, optional
+    Assign this Space to raw coordinate sequences. Existing lines must share
+    the resulting Space."
 );
 geometry_leaf!(
     PyPolygon,
@@ -175,10 +195,8 @@ holes : iterable of rings, optional
     Interior rings, each a coordinate sequence.
 x, y, z, m : sequence of float, optional
     Column form for the exterior ring: parallel ordinate arrays.
-crs : CRS-like, optional
-    Coordinate reference system, attached as metadata (never transforms coordinates).
-epoch : numeric scalar, 0-D numeric array, or None, optional
-    Coordinate epoch metadata; the CRS frame must admit geometry epochs."
+space : Space, optional
+    Interpret the ring coordinates in this Space. Omission uses unreferenced Planar Space."
 );
 geometry_leaf!(
     PyMultiPolygon,
@@ -189,10 +207,8 @@ Parameters
 ----------
 polygons : iterable of Polygon or (shell, holes) pairs, optional
     The member polygons; omitted builds an empty multipolygon.
-crs : CRS-like, optional
-    Coordinate reference system, attached as metadata (never transforms coordinates).
-epoch : numeric scalar, 0-D numeric array, or None, optional
-    Coordinate epoch metadata; the CRS frame must admit geometry epochs."
+space : Space, optional
+    Assign this Space to raw rings. Existing polygons must share the resulting Space."
 );
 geometry_leaf!(
     PyGeometryCollection,
@@ -203,10 +219,138 @@ Parameters
 ----------
 geometries : sequence of Geometry, optional
     The member geometries, of any types; omitted builds an empty collection.
-crs : CRS-like, optional
-    Coordinate reference system, attached as metadata (never transforms coordinates).
-epoch : numeric scalar, 0-D numeric array, or None, optional
-    Coordinate epoch metadata; the CRS frame must admit geometry epochs."
+space : Space, optional
+    Require this Space for all existing members. When omitted, inherit their
+    common Space, or use unreferenced Planar Space for an empty collection."
+);
+geometry_leaf!(
+    PyCircularString,
+    "CircularString",
+    curve: "A string of circular arcs.
+
+Each arc passes through three control points and the next arc starts at its
+last point, so a circular string stores an odd number of at least three
+points. When an arc's first and last points coincide, it is the full circle
+whose diameter joins them to the middle point.",
+    "Parameters
+----------
+coordinates : iterable of coordinate tuples, optional
+    The control points as ``(x, y[, z, m])`` tuples; omitted builds an empty
+    circular string.
+x, y, z, m : sequence of float, optional
+    Column form: parallel ordinate arrays, one entry per control point.
+space : Space, optional
+    Interpret the coordinates in this planar Space. Omission uses unreferenced
+    Planar Space."
+);
+geometry_leaf!(
+    PyCompoundCurve,
+    "CompoundCurve",
+    curve: "A continuous curve of line and circular-arc sections.
+
+Each ``LineString`` or ``CircularString`` section starts where the previous
+one ends.",
+    "Parameters
+----------
+curves : iterable of LineString, CircularString or coordinate sequences, optional
+    The sections in order; a coordinate sequence is a ``LineString`` section.
+    Omitted builds an empty compound curve.
+space : Space, optional
+    Assign this planar Space to coordinate sequences. Existing members must
+    share the resulting Space; omission infers it from them or uses
+    unreferenced Planar Space."
+);
+geometry_leaf!(
+    PyCurvePolygon,
+    "CurvePolygon",
+    curve: "A polygon whose rings may contain circular arcs.
+
+Each ring is a closed ``LineString``, ``CircularString`` or ``CompoundCurve``.",
+    "Parameters
+----------
+shell : LineString, CircularString, CompoundCurve or coordinate sequence, optional
+    The exterior ring. A coordinate sequence is closed as a ``Polygon`` shell
+    is. Omitted builds an empty curve polygon.
+holes : iterable of rings, optional
+    Interior rings in the same forms as ``shell``.
+space : Space, optional
+    Assign this planar Space to coordinate sequences. Existing members must
+    share the resulting Space; omission infers it from them or uses
+    unreferenced Planar Space."
+);
+geometry_leaf!(
+    PyMultiCurve,
+    "MultiCurve",
+    curve: "A collection of ``LineString``, ``CircularString`` and ``CompoundCurve`` members.",
+    "Parameters
+----------
+curves : iterable of LineString, CircularString, CompoundCurve or coordinate sequences, optional
+    The members; a coordinate sequence is a ``LineString``. Omitted builds an
+    empty multicurve.
+space : Space, optional
+    Assign this planar Space to coordinate sequences. Existing members must
+    share the resulting Space; omission infers it from them or uses
+    unreferenced Planar Space."
+);
+geometry_leaf!(
+    PyMultiSurface,
+    "MultiSurface",
+    curve: "A collection of ``Polygon`` and ``CurvePolygon`` members.",
+    "Parameters
+----------
+surfaces : iterable of Polygon, CurvePolygon or shell coordinate sequences, optional
+    The members; a coordinate sequence is a ``Polygon`` shell. Omitted builds
+    an empty multisurface.
+space : Space, optional
+    Assign this planar Space to coordinate sequences. Existing members must
+    share the resulting Space; omission infers it from them or uses
+    unreferenced Planar Space."
+);
+geometry_leaf!(
+    PyPolyhedralSurface,
+    "PolyhedralSurface",
+    curve: "Polygon patches joined at shared edges, such as the faces of a solid.
+
+``is_closed`` reports whether every edge is shared by exactly two patches,
+and ``area`` is the total patch area projected onto the XY plane.",
+    "Parameters
+----------
+polygons : iterable of Polygon or shell coordinate sequences, optional
+    The patches; a coordinate sequence is a ``Polygon`` shell. Omitted builds
+    an empty polyhedral surface.
+space : Space, optional
+    Assign this planar Space to coordinate sequences. Existing members must
+    share the resulting Space; omission infers it from them or uses
+    unreferenced Planar Space."
+);
+geometry_leaf!(
+    PyTin,
+    "TIN",
+    curve: "A triangulated irregular network: ``Triangle`` patches joined at shared edges.",
+    "Parameters
+----------
+triangles : iterable of Triangle or three-vertex coordinate sequences, optional
+    The patches; a coordinate sequence of three points, or four with the
+    first repeated, is a ``Triangle``. Omitted builds an empty TIN.
+space : Space, optional
+    Assign this planar Space to coordinate sequences. Existing members must
+    share the resulting Space; omission infers it from them or uses
+    unreferenced Planar Space."
+);
+geometry_leaf!(
+    PyTriangle,
+    "Triangle",
+    curve: "A polygon with exactly three vertices and no holes.",
+    "Parameters
+----------
+shell : iterable of coordinate tuples, optional
+    Three vertices, or four with the first repeated at the end. Omitted builds
+    an empty triangle.
+x, y, z, m : sequence of float, optional
+    Column form for the vertices: parallel ordinate arrays.
+space : Space, optional
+    Interpret the coordinates in this planar Space. Omission uses unreferenced
+    Planar Space."
 );
 
 /// A geometry on its way back to Python as the leaf subclass matching its
@@ -240,6 +384,14 @@ impl<'py> IntoPyObject<'py> for Typed {
             GeometryKind::Polygon => leaf!(PyPolygon),
             GeometryKind::MultiPolygon => leaf!(PyMultiPolygon),
             GeometryKind::GeometryCollection => leaf!(PyGeometryCollection),
+            GeometryKind::CircularString => leaf!(PyCircularString),
+            GeometryKind::CompoundCurve => leaf!(PyCompoundCurve),
+            GeometryKind::CurvePolygon => leaf!(PyCurvePolygon),
+            GeometryKind::MultiCurve => leaf!(PyMultiCurve),
+            GeometryKind::MultiSurface => leaf!(PyMultiSurface),
+            GeometryKind::PolyhedralSurface => leaf!(PyPolyhedralSurface),
+            GeometryKind::Tin => leaf!(PyTin),
+            GeometryKind::Triangle => leaf!(PyTriangle),
         })
     }
 }
@@ -276,6 +428,11 @@ pub(crate) struct PyGeometryParts {
 }
 
 impl PyGeometryParts {
+    /// Declared interpretation retained even when this view has no members.
+    pub(crate) const fn space_ref(&self) -> &Space {
+        &self.geometry.frame
+    }
+
     fn part_matches(&self, row: usize, item: &Bound<'_, PyAny>) -> bool {
         geometry_part_matches(&self.geometry, row, item)
     }
@@ -288,7 +445,7 @@ fn geometry_part_matches(geometry: &PyGeometry, row: usize, item: &Bound<'_, PyA
     geometry_part_matches_shape(
         &geometry.shape,
         row,
-        geometry.crs_ref() == other.crs_ref() && geometry.epoch() == other.epoch(),
+        geometry.frame == other.frame,
         other.shape.shape(),
     )
 }
@@ -306,7 +463,7 @@ fn geometry_parts_contains(py: Python<'_>, geometry: &PyGeometry, item: &Bound<'
     let Some(other) = exact_geometry(item) else {
         return false;
     };
-    let same_frame = geometry.crs_ref() == other.crs_ref() && geometry.epoch() == other.epoch();
+    let same_frame = geometry.frame == other.frame;
     let geometry_shape = Arc::clone(&geometry.shape);
     let other_shape = Arc::clone(&other.shape);
     py.detach(move || {
@@ -391,6 +548,18 @@ fn geometry_parts_getitem(
 
 #[pymethods]
 impl PyGeometryParts {
+    /// The complete interpretation retained by this view, even when empty.
+    ///
+    /// Returns
+    /// -------
+    /// Space
+    #[getter]
+    fn space(&self) -> PySpace {
+        PySpace {
+            value: self.geometry.frame.clone(),
+        }
+    }
+
     // Sequences compare by value; like lists, they do not hash.
     #[expect(non_upper_case_globals, reason = "Python dunder name")]
     const __hash__: Option<Py<PyAny>> = None;
@@ -656,40 +825,90 @@ mod frame_cache_ownership_tests {
     use super::*;
     use crate::crs::frame::crs_arc_static;
 
+    #[rstest::rstest]
+    #[case::chart(GeometryModel::Chart)]
+    #[case::spherical(GeometryModel::Spherical)]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn with_space_admits_planar_rings_and_retains_existing_geographic_sides(
+        #[case] model: GeometryModel,
+    ) {
+        use crate::geometry::types::SurfaceSide;
+
+        let shape =
+            crate::io::parse_wkt("POLYGON ZM ((0 0 1 2, 0 10 3 4, 10 10 5 6, 10 0 7 8, 0 0 1 2))")
+                .unwrap();
+        let source = PyGeometry::with_frame(
+            shape,
+            Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap(),
+        );
+        let target = PySpace {
+            value: Space::new(source.frame.frame().clone(), model).unwrap(),
+        };
+        let admitted = source.with_space(&target, false).unwrap().0;
+        let Shape::Polygon(polygon) = admitted.shape.shape() else {
+            panic!("reinterpretation retains polygon kind");
+        };
+        assert_eq!(polygon.ring_interior(0), Some(SurfaceSide::Left));
+        let Shape::Polygon(original) = source.shape.shape() else {
+            unreachable!();
+        };
+        assert_eq!(original.ring_interior(0), None);
+        assert_eq!(
+            polygon.shell().unwrap().coords(),
+            original.shell().unwrap().coords(),
+        );
+
+        let reversed = admitted.with_shape(admitted.shape.reverse().unwrap());
+        let target = PySpace {
+            value: Space::new(
+                source.frame.frame().clone(),
+                if model == GeometryModel::Chart {
+                    GeometryModel::Spherical
+                } else {
+                    GeometryModel::Chart
+                },
+            )
+            .unwrap(),
+        };
+        let reinterpreted = reversed.with_space(&target, false).unwrap().0;
+        let Shape::Polygon(polygon) = reinterpreted.shape.shape() else {
+            unreachable!();
+        };
+        assert_eq!(polygon.ring_interior(0), Some(SurfaceSide::Right));
+        assert!(Arc::ptr_eq(&reversed.shape, &reinterpreted.shape));
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn scalar_retag_preserves_row_products_but_new_shapes_are_fresh() {
+    fn scalar_retag_shares_coordinates_and_refreshes_interpretation_products() {
         let geometry =
-            PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(1.0, 2.0)), Frame::None);
+            PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(1.0, 2.0)), Space::default());
         let clone = geometry.clone();
         assert!(Arc::ptr_eq(&geometry.frame_cache(), &clone.frame_cache()));
 
         let retagged = geometry.retag_frame(
-            Frame::new(Some(crs_arc_static("EPSG:4326")), None).expect("valid static CRS"),
+            Space::new_planar(Some(crs_arc_static("EPSG:4326")), None).expect("valid static CRS"),
         );
         assert!(Arc::ptr_eq(&geometry.shape, &retagged.shape));
-        assert!(Arc::ptr_eq(
+        assert!(!Arc::ptr_eq(
             &geometry.frame_cache(),
             &retagged.frame_cache()
         ));
-        assert!(Arc::ptr_eq(
+        assert!(!Arc::ptr_eq(
             &geometry.prepared_plan(),
             &retagged.prepared_plan()
         ));
         assert_eq!(geometry.heap_bytes(), retagged.heap_bytes());
 
-        let mut construction_retag = geometry.clone();
-        construction_retag
-            .set_crs_keep_epoch(Some(crs_arc_static("EPSG:4326")))
-            .expect("static CRS has no epoch to validate");
-        construction_retag
-            .set_epoch_keep_crs(Some(2020.0))
-            .expect("EPSG:4326 accepts a coordinate epoch");
-        assert!(Arc::ptr_eq(
+        let construction_retag = retagged.retag_frame(
+            Space::new_planar(retagged.frame.crs_owned(), Some(2020.0))
+                .expect("EPSG:4326 accepts a coordinate epoch"),
+        );
+        assert!(!Arc::ptr_eq(
             &geometry.prepared_plan(),
             &construction_retag.prepared_plan()
         ));
-        assert!(Arc::ptr_eq(
+        assert!(!Arc::ptr_eq(
             &geometry.frame_cache(),
             &construction_retag.frame_cache()
         ));
@@ -861,11 +1080,15 @@ geometry_parts_methods!(PyMultiPoint);
 geometry_parts_methods!(PyMultiLineString);
 geometry_parts_methods!(PyMultiPolygon);
 geometry_parts_methods!(PyGeometryCollection);
+geometry_parts_methods!(PyMultiCurve);
+geometry_parts_methods!(PyMultiSurface);
+geometry_parts_methods!(PyPolyhedralSurface);
+geometry_parts_methods!(PyTin);
 
 impl PyGeometry {
     pub(crate) const fn with_row_products(
         shape: Arc<ShapeData>,
-        frame: Frame,
+        frame: Space,
         row_products: RowProducts,
         product_row: usize,
     ) -> Self {
@@ -899,7 +1122,7 @@ impl PyGeometry {
         self.row_products.cached_prepared_plan(self.product_row)
     }
 
-    // Borrowing frame accessors keep internal kernels on the canonical `Frame`
+    // Borrowing frame accessors keep internal kernels on the canonical `Space`
     // representation while Python-facing getters wrap or clone public values.
 
     /// The CRS as a borrow — the internal counterpart to the `crs` getter
@@ -925,23 +1148,21 @@ impl PyGeometry {
             shape: shape.into_shared(),
             row_products: RowProducts::fresh(1),
             product_row: 0,
-            frame: Frame::new(crs, epoch)?,
+            frame: Space::new_planar(crs, epoch)?,
         })
     }
 
     /// New WGS84 lon/lat geometry with no coordinate epoch.
+    #[cfg(test)]
     pub(crate) fn wgs84(shape: impl crate::geometry::IntoSharedShape) -> Self {
-        Self::with_frame(shape, Frame::Crs(wgs84_crs()))
+        use crate::crs::frame::Frame;
+
+        Self::with_frame(shape, Space::planar(Frame::Crs(wgs84_crs())))
     }
 
-    /// [`wgs84`](Self::wgs84) wrapped as [`Typed`] for return to Python.
-    pub(crate) fn typed_wgs84(shape: impl crate::geometry::IntoSharedShape) -> Typed {
-        Typed(Self::wgs84(shape))
-    }
-
-    /// New geometry from an already-built [`Frame`] with fresh products — the
+    /// New geometry from an already-built [`Space`] with fresh products — the
     /// zero-conversion path for new coordinate storage.
-    pub(crate) fn with_frame(shape: impl crate::geometry::IntoSharedShape, frame: Frame) -> Self {
+    pub(crate) fn with_frame(shape: impl crate::geometry::IntoSharedShape, frame: Space) -> Self {
         Self {
             shape: shape.into_shared(),
             row_products: RowProducts::fresh(1),
@@ -950,27 +1171,46 @@ impl PyGeometry {
         }
     }
 
-    /// Re-tag immutable coordinates without invalidating their row products.
-    pub(crate) fn retag_frame(&self, frame: Frame) -> Self {
+    /// Reinterpret shared coordinates with fresh interpretation-dependent products.
+    pub(crate) fn retag_frame(&self, frame: Space) -> Self {
+        if self.frame == frame {
+            return self.clone();
+        }
+        let shape = if self.frame.model() == GeometryModel::Planar
+            && frame.model() != GeometryModel::Planar
+        {
+            DirectedRegionAdmission::default()
+                .admit(self.shape.shape())
+                .map_or_else(
+                    || Arc::clone(&self.shape),
+                    |shape| Arc::new(ShapeData::new(shape)),
+                )
+        } else {
+            Arc::clone(&self.shape)
+        };
         Self {
-            shape: Arc::clone(&self.shape),
-            row_products: self.row_products.clone(),
-            product_row: self.product_row,
+            shape,
+            row_products: RowProducts::fresh(1),
+            product_row: 0,
             frame,
         }
     }
 
-    /// Re-tag the CRS, keeping any epoch — a construction-time mutation (the
-    /// geometry is `frozen` to Python; these run before it is exposed).
-    pub(crate) fn set_crs_keep_epoch(&mut self, crs: Option<Crs>) -> crate::Result<()> {
-        self.frame = Frame::new(crs, self.frame.epoch())?;
-        Ok(())
-    }
-
-    /// Re-tag the epoch, keeping the CRS — see [`set_crs_keep_epoch`].
-    pub(crate) fn set_epoch_keep_crs(&mut self, epoch: Option<f64>) -> crate::Result<()> {
-        self.frame = Frame::new(self.frame.crs_owned(), epoch)?;
-        Ok(())
+    /// Reinterpret this geometry after admitting its target Space.
+    pub(crate) fn retag_admitted_space(&self, frame: Space) -> crate::Result<Self> {
+        if self.frame == frame {
+            return Ok(self.clone());
+        }
+        if let Some(admission) = ReinterpretationAdmission::new(&self.frame, &frame)? {
+            admission.row(ShapeRow::Shape(self.shape.shape()))?;
+        }
+        if self.frame.model() != GeometryModel::Planar && frame.model() == GeometryModel::Planar {
+            let mut planar = PlanarRegionAdmission::default();
+            if let Some(shape) = planar.admit(self.shape.shape())? {
+                return Ok(Self::with_frame(shape, frame));
+            }
+        }
+        Ok(self.retag_frame(frame))
     }
 
     /// New geometry that keeps this one's CRS and epoch but swaps in `shape`.
@@ -990,7 +1230,7 @@ impl PyGeometry {
         }
     }
 
-    pub(crate) fn from_prepared_plan(plan: &PreparedPlan, frame: Frame) -> Self {
+    pub(crate) fn from_prepared_plan(plan: &PreparedPlan, frame: Space) -> Self {
         Self {
             shape: Arc::clone(plan.shape_arc()),
             row_products: RowProducts::fresh(1),

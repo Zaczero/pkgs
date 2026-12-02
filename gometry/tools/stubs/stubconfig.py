@@ -121,13 +121,13 @@ TEXT_SIGNATURE_DEFAULT_ALIASES = {
         value=2.0,
         reason='The wrapper Default payload is the exposed effective scalar value.',
     ),
-    'DefaultedI64Input::Default(2)': TextSignatureDefault(
-        value=2,
-        reason='The wrapper Default payload is the exposed effective scalar value.',
-    ),
     'GridOrigin::DEFAULT': TextSignatureDefault(
         value=(0.0, 0.0),
         reason='GridOrigin::DEFAULT is the exposed coordinate pair.',
+    ),
+    'OverlaySpacing::DISABLED': TextSignatureDefault(
+        value=0.0,
+        reason='A scalar zero disables the operation-scoped grid.',
     ),
     'LineReferenceBasis::Distance': TextSignatureDefault(
         value='distance',
@@ -141,17 +141,25 @@ TEXT_SIGNATURE_DEFAULT_ALIASES = {
         value='geodesic',
         reason='The NavigationPath variant is exposed as its public token.',
     ),
+    'NearestCount::One': TextSignatureDefault(
+        value=1,
+        reason='An omitted nearest count requests one result before bounding by the live population.',
+    ),
+    'OffsetMode::Clean': TextSignatureDefault(
+        value='clean',
+        reason='The OffsetMode variant is exposed as its public token.',
+    ),
     'OriginSpec::Centroid': TextSignatureDefault(
         value='centroid',
         reason='The centroid anchor is exposed as the public origin token.',
     ),
-    'QUADRANT_SEGMENTS_DEFAULT_I64': TextSignatureDefault(
-        value=8,
-        reason='The named quadrant-segment constant is exposed as an integer.',
-    ),
     'RepairMethod::Linework': TextSignatureDefault(
         value='linework',
         reason='The RepairMethod variant is exposed as its public token.',
+    ),
+    'S2TargetCells::Default': TextSignatureDefault(
+        value=8,
+        reason='The omitted S2 cell target resolves to the ordinary adaptive target.',
     ),
     'SimplifyMethod::Vw': TextSignatureDefault(
         value='vw',
@@ -173,17 +181,13 @@ TEXT_SIGNATURE_DEFAULT_ALIASES = {
         value='hilbert',
         reason='The SpatialCurve variant is exposed as its public token.',
     ),
-    'VoronoiClipInput::DEFAULT': TextSignatureDefault(
-        value='padded',
-        reason='The default clip wrapper is presented as the public padded mode.',
-    ),
     'VoronoiOutput::Polygons': TextSignatureDefault(
         value='polygons',
         reason='The VoronoiOutput variant is exposed as its public token.',
     ),
     'Wgs84DefaultCrs::Default': TextSignatureDefault(
-        value='OGC:CRS84',
-        reason='The omitted CRS resolves to the public WGS84 longitude/latitude label.',
+        value=...,
+        reason='Omission supplies CRS84 only when no explicit Space supplies the CRS.',
     ),
     'crate::grid::GRID_MAX_CELLS': TextSignatureDefault(
         value=1_000_000,

@@ -1,15 +1,7 @@
-//! Local-frame selection, projection certificates, prepared inputs, and metric operations.
+//! Explicit local-CRS selection and retained model-aware circle values.
 
-mod certificate;
 mod circle;
 mod frame;
-mod input;
-mod operations;
-mod output;
 
-pub(crate) use circle::{FramedCircle, FramedCircleStateV1};
+pub(crate) use circle::{CircleContext, CircleContextStateV1, SolvedCircle, SolvedCircleStateV1};
 pub(crate) use frame::{UtmZone, bearing_from_azimuth, estimate_local_crs, normalize_longitude};
-pub(crate) use input::{LocalInputPurpose, PreparedLocalInput};
-pub(crate) use operations::{
-    geodesic_by_identity, metric_concave_hull, metric_constructive_shape_budgeted, metric_polylabel,
-};

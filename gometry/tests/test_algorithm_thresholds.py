@@ -72,8 +72,8 @@ def test_predicate_batch_length_agrees_scalar_15_16() -> None:
     kernel on short batches and answered from planar bounds — flipping at ±180.
     """
     poly = gm.Polygon(
-        [(-170.0, 0.0), (170.0, 0.0), (170.0, 10.0), (-170.0, 10.0)],
-        crs=4326,
+        [(170.0, 0.0), (-170.0, 0.0), (-170.0, 10.0), (170.0, 10.0)],
+        space=gm.Space(crs=4326, model='chart'),
     )
     # 17 points: mix interior, boundary, exterior, and antimeridian longitudes.
     lons = [
@@ -95,8 +95,10 @@ def test_predicate_batch_length_agrees_scalar_15_16() -> None:
         135.0,
         -135.0,
     ]
-    pts = [gm.Point(lon, 5.0, crs=4326) for lon in lons]
+    pts = [gm.Point(lon, 5.0, space=gm.Space(crs=4326, model='chart')) for lon in lons]
     assert len(pts) >= 16
+    assert gm.contains(poly, pts[0])
+    assert not gm.contains(poly, pts[3])
 
     # Planar control corpus (no CRS) — same sizes, no geo seam.
     poly_planar = gm.Polygon([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)])
@@ -138,11 +140,11 @@ def test_predicate_batch_length_agrees_scalar_15_16() -> None:
 
 def test_seam_predicate_holds_across_batch_threshold() -> None:
     poly = gm.Polygon(
-        [(-170.0, 0.0), (170.0, 0.0), (170.0, 10.0), (-170.0, 10.0)],
-        crs=4326,
+        [(170.0, 0.0), (-170.0, 0.0), (-170.0, 10.0), (170.0, 10.0)],
+        space=gm.Space(crs=4326, model='chart'),
     )
     pts = [
-        gm.Point(lon, 5.0, crs=4326)
+        gm.Point(lon, 5.0, space=gm.Space(crs=4326, model='chart'))
         for lon in (
             -180.0,
             -170.0,

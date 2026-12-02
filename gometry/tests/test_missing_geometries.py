@@ -89,11 +89,15 @@ def test_fill_missing_accepts_row_aligned_arrays(masked: gm.GeometryArray) -> No
     with pytest.raises(ValueError, match='fill array length 1 does not match'):
         masked.fill_missing(gm.GeometryArray([gm.Point(1.0, 1.0)]))
     with pytest.raises(gm.CRSMismatchError):
-        masked.with_crs(4326).fill_missing(
+        masked.with_space(
+            masked.space.__replace__(
+                crs=4326,
+            )
+        ).fill_missing(
             gm.GeometryArray([
-                gm.Point(0.0, 0.0, crs=3857),
-                gm.Point(1.0, 1.0, crs=3857),
-                gm.Point(2.0, 2.0, crs=3857),
+                gm.Point(0.0, 0.0, space=gm.Space(crs=3857)),
+                gm.Point(1.0, 1.0, space=gm.Space(crs=3857)),
+                gm.Point(2.0, 2.0, space=gm.Space(crs=3857)),
             ])
         )
     with pytest.raises(
@@ -122,7 +126,7 @@ def test_multiway_concat_preserves_packed_rows_order_and_missing_mask() -> None:
     assert joined.concat() == joined
     with pytest.raises(gm.CRSMismatchError):
         chunks[0].concat(
-            gm.GeometryArray([gm.Point(0.0, 0.0, crs=4326)]),
+            gm.GeometryArray([gm.Point(0.0, 0.0, space=gm.Space(crs=4326))]),
             object(),
         )
 
@@ -325,8 +329,15 @@ def test_masked_total_bounds_excludes_hidden_payload(
 @pytest.mark.parametrize(
     'hidden',
     [
-        pytest.param(gm.LineString([(100, 50), (101, 51)], crs=4326), id='packed'),
-        pytest.param(gm.Point(100, 50, crs=4326), id='mixed'),
+        pytest.param(
+            gm.LineString(
+                [(100, 50), (101, 51)], space=gm.Space(crs=4326, model='chart')
+            ),
+            id='packed',
+        ),
+        pytest.param(
+            gm.Point(100, 50, space=gm.Space(crs=4326, model='chart')), id='mixed'
+        ),
     ],
 )
 def test_masked_geographic_total_bounds_keep_antimeridian_crossing(
@@ -334,11 +345,13 @@ def test_masked_geographic_total_bounds_keep_antimeridian_crossing(
 ) -> None:
     array = gm.GeometryArray(
         [
-            gm.LineString([(170, 10), (-170, 20)], crs=4326),
+            gm.LineString(
+                [(170, 10), (-170, 20)], space=gm.Space(crs=4326, model='chart')
+            ),
             hidden,
-            gm.LineString([(1, 2), (3, 4)], crs=4326),
+            gm.LineString([(1, 2), (3, 4)], space=gm.Space(crs=4326, model='chart')),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )._with_missing([False, True, False])
     for selected in (array, array[::-1], array[[2, 1, 0]]):
         assert selected.total_bounds == (1.0, 2.0, -170.0, 20.0)
@@ -482,18 +495,22 @@ def test_length_3d_and_ordinate_extremes_degrade_missing_rows_to_nan() -> None:
 
 
 def test_geographic_metric_fast_paths_skip_missing_placeholders() -> None:
-    left = gm.points([0.0, 999.0, 1.0], [0.0, 999.0, 0.0], crs=4326)._with_missing([
+    left = gm.points(
+        [0.0, 999.0, 1.0], [0.0, 999.0, 0.0], space=gm.Space(crs=4326)
+    )._with_missing([
         False,
         True,
         False,
     ])
-    right = gm.points([0.0, 999.0, 1.0], [0.0, 999.0, 0.0], crs=4326)._with_missing([
+    right = gm.points(
+        [0.0, 999.0, 1.0], [0.0, 999.0, 0.0], space=gm.Space(crs=4326)
+    )._with_missing([
         False,
         True,
         False,
     ])
-    target = gm.Point(0.0, 0.0, crs=4326)
-    line = gm.LineString([(0.0, -1.0), (0.0, 1.0)], crs=4326)
+    target = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
+    line = gm.LineString([(0.0, -1.0), (0.0, 1.0)], space=gm.Space(crs=4326))
 
     scalar_distances = gm.distance(left, target)
     assert scalar_distances[0] == pytest.approx(0.0)
@@ -730,10 +747,13 @@ def test_malformed_m_array_rows_raise_with_original_row_notes(
 
 
 def test_scalar_invalid_m_line_keeps_ownership_over_query_array() -> None:
-    invalid = gm.LineString([(0.0, 0.0), (10.0, 0.0)], crs=4326)
+    invalid = gm.LineString([(0.0, 0.0), (10.0, 0.0)], space=gm.Space(crs=4326))
     queries = gm.GeometryArray(
-        [gm.Point(2.0, 0.0, crs=4326), gm.Point(5.0, 0.0, crs=4326)],
-        crs=4326,
+        [
+            gm.Point(2.0, 0.0, space=gm.Space(crs=4326)),
+            gm.Point(5.0, 0.0, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
     )
 
     with pytest.raises(
@@ -744,14 +764,15 @@ def test_scalar_invalid_m_line_keeps_ownership_over_query_array() -> None:
     assert scalar_error.value.__notes__ == ['while processing array element 0']
 
     measured = gm.LineString(
-        [(0.0, 0.0), (10.0, 0.0)],
-        m=[0.0, 100.0],
-        crs=4326,
+        [(0.0, 0.0), (10.0, 0.0)], m=[0.0, 100.0], space=gm.Space(crs=4326)
     )
-    line_rows = gm.GeometryArray([invalid, measured], crs=4326)
+    line_rows = gm.GeometryArray([invalid, measured], space=gm.Space(crs=4326))
     query_rows = gm.GeometryArray(
-        [gm.Point(2.0, 0.0, crs=4326), gm.Point(5.0, 0.0, crs=4326)],
-        crs=4326,
+        [
+            gm.Point(2.0, 0.0, space=gm.Space(crs=4326)),
+            gm.Point(5.0, 0.0, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
     )
     with pytest.raises(
         gm.InvalidGeometryError,
@@ -763,18 +784,18 @@ def test_scalar_invalid_m_line_keeps_ownership_over_query_array() -> None:
 
 def test_point_nav_float_array_lanes_degrade_missing_rows_to_nan() -> None:
     points = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(2.0, 2.0, crs=4326),
+        gm.Point(2.0, 2.0, space=gm.Space(crs=4326)),
     ])
     dense = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(2.0, 2.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(2.0, 2.0, space=gm.Space(crs=4326)),
     ])
-    target = gm.Point(1.0, 1.0, crs=4326)
+    target = gm.Point(1.0, 1.0, space=gm.Space(crs=4326))
     targets = gm.GeometryArray([
-        gm.Point(1.0, 1.0, crs=4326),
-        gm.Point(9.0, 9.0, crs=4326),
+        gm.Point(1.0, 1.0, space=gm.Space(crs=4326)),
+        gm.Point(9.0, 9.0, space=gm.Space(crs=4326)),
         None,
     ])
 
@@ -799,8 +820,8 @@ def test_point_nav_float_array_lanes_degrade_missing_rows_to_nan() -> None:
         dense_values = op(dense, target)
         assert np.isfinite(dense_values).all()
 
-    start = gm.Point(0.0, 0.0, crs=4326)
-    end = gm.Point(1.0, 0.0, crs=4326)
+    start = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
+    end = gm.Point(1.0, 0.0, space=gm.Space(crs=4326))
     cross_track = gm.cross_track_distance(points, start, end)
     assert np.isfinite(cross_track[[0, 2]]).all()
     assert math.isnan(cross_track[1])
@@ -826,18 +847,18 @@ def test_point_nav_float_array_lanes_degrade_missing_rows_to_nan() -> None:
 
 def test_point_nav_geometry_array_lanes_propagate_missing_rows() -> None:
     points = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(2.0, 2.0, crs=4326),
+        gm.Point(2.0, 2.0, space=gm.Space(crs=4326)),
     ])
     dense = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(2.0, 2.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(2.0, 2.0, space=gm.Space(crs=4326)),
     ])
-    target = gm.Point(1.0, 1.0, crs=4326)
+    target = gm.Point(1.0, 1.0, space=gm.Space(crs=4326))
     targets = gm.GeometryArray([
-        gm.Point(1.0, 1.0, crs=4326),
-        gm.Point(9.0, 9.0, crs=4326),
+        gm.Point(1.0, 1.0, space=gm.Space(crs=4326)),
+        gm.Point(9.0, 9.0, space=gm.Space(crs=4326)),
         None,
     ])
 
@@ -912,9 +933,27 @@ def test_mask_survives_row_aligned_ops(masked: gm.GeometryArray) -> None:
     buffered = masked.buffer(0.1)
     affine = masked.affine_transform([1.0, 0.0, 0.0, 1.0, 10.0, 10.0])
     survivors = [
-        masked.with_crs(4326),
-        masked.with_crs(4326).with_epoch(2020.0),
-        masked.with_crs(4326).to_crs(3857),
+        masked.with_space(
+            masked.space.__replace__(
+                crs=4326,
+            )
+        ),
+        masked.with_space(
+            masked.space.__replace__(
+                crs=4326,
+            )
+        ).with_space(
+            masked.with_space(
+                masked.space.__replace__(
+                    crs=4326,
+                )
+            ).space.__replace__(epoch=2020.0)
+        ),
+        masked.with_space(
+            masked.space.__replace__(
+                crs=4326,
+            )
+        ).to_space(gm.Space(crs=3857, model='planar')),
         masked.with_coordinates(z=1.0),
         masked.force_3d(),
         masked.reverse(),
@@ -951,14 +990,14 @@ def test_binary_geometry_streams_homogeneous_nullable_line_results() -> None:
 
 
 def test_frame_semantics_with_missing() -> None:
-    tagged = gm.GeometryArray([gm.Point(0.0, 0.0, crs=4326), None])
+    tagged = gm.GeometryArray([gm.Point(0.0, 0.0, space=gm.Space(crs=4326)), None])
     assert str(tagged.crs) == 'EPSG:4326'
     assert tagged.is_missing.tolist() == [False, True]
-    reprojected = tagged.to_crs(3857)
+    reprojected = tagged.to_space(gm.Space(crs=3857, model='planar'))
     assert reprojected.is_missing.tolist() == [False, True]
     assert str(reprojected.crs) == 'EPSG:3857'
     with pytest.raises(gm.CRSMismatchError):
-        tagged.fill_missing(gm.Point(1.0, 1.0, crs=3857))
+        tagged.fill_missing(gm.Point(1.0, 1.0, space=gm.Space(crs=3857)))
 
 
 def test_compact_arrow_round_trip_keeps_logical_rows() -> None:
@@ -1107,10 +1146,12 @@ def test_present_empty_integer_group_matches_empty_row() -> None:
 
 
 def test_missing_cell_group_does_not_contain_empty_cover_row() -> None:
-    missing = gm.h3_cover(gm.GeometryArray([None], crs=4326), resolution=4)
+    missing = gm.h3_cover(
+        gm.GeometryArray([None], space=gm.Space(crs=4326)), resolution=4
+    )
     empty_polygon = gm.from_wkt('POLYGON EMPTY', crs=4326)
     empty_cells = gm.h3_cover(
-        gm.GeometryArray([empty_polygon], crs=4326), resolution=4
+        gm.GeometryArray([empty_polygon], space=gm.Space(crs=4326)), resolution=4
     )[0]
 
     assert missing[0] is None
@@ -1120,7 +1161,7 @@ def test_missing_cell_group_does_not_contain_empty_cover_row() -> None:
 def test_present_empty_cell_group_contains_empty_cover_row() -> None:
     empty_polygon = gm.from_wkt('POLYGON EMPTY', crs=4326)
     present_empty = gm.h3_cover(
-        gm.GeometryArray([empty_polygon], crs=4326), resolution=4
+        gm.GeometryArray([empty_polygon], space=gm.Space(crs=4326)), resolution=4
     )
     empty_cells = present_empty[0]
 
@@ -1227,7 +1268,7 @@ def test_nullable_array_fanouts_retain_missing_source_rows() -> None:
         None,
         gm.MultiPoint([(4, 0), (6, 0), (5, 2)]),
     ])
-    assert sites.voronoi(clip='envelope').is_missing.tolist() == [
+    assert sites.voronoi().is_missing.tolist() == [
         False,
         True,
         False,
@@ -1252,17 +1293,17 @@ def test_masked_repr_ignores_placeholder_geometry_type() -> None:
 
 def test_geographic_packed_bounds_preserve_missing_and_antimeridian_rows() -> None:
     lines = gm.GeometryArray([
-        gm.LineString([(170.0, 10.0), (-170.0, 20.0)], crs='OGC:CRS84'),
+        gm.LineString([(170.0, 10.0), (-170.0, 20.0)], space=gm.Space(crs='OGC:CRS84')),
         None,
-        gm.LineString([(1.0, 2.0), (3.0, 4.0)], crs='OGC:CRS84'),
+        gm.LineString([(1.0, 2.0), (3.0, 4.0)], space=gm.Space(crs='OGC:CRS84')),
     ])
     polygons = gm.GeometryArray([
         gm.Polygon(
             [(170.0, 0.0), (-170.0, 0.0), (-170.0, 5.0), (170.0, 0.0)],
-            crs='OGC:CRS84',
+            space=gm.Space(crs='OGC:CRS84'),
         ),
         None,
-        gm.box(1.0, 2.0, 3.0, 4.0, crs='OGC:CRS84'),
+        gm.box(1.0, 2.0, 3.0, 4.0, space=gm.Space(crs='OGC:CRS84')),
     ])
 
     for values in (lines, polygons):
@@ -1324,14 +1365,20 @@ def test_masked_self_intersections_preserve_missing_group() -> None:
 
 def test_masked_polyline_returns_none_instead_of_type_error() -> None:
     arr = gm.GeometryArray([
-        gm.LineString([(0, 0), (1, 1)], crs=4326),
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
         None,
-        gm.LineString([(2, 2), (3, 3)], crs=4326),
+        gm.LineString([(2, 2), (3, 3)], space=gm.Space(crs=4326)),
     ])
     encoded = arr.to_polyline()
-    assert encoded[0] == gm.LineString([(0, 0), (1, 1)], crs=4326).to_polyline()
+    assert (
+        encoded[0]
+        == gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)).to_polyline()
+    )
     assert encoded[1] is None
-    assert encoded[2] == gm.LineString([(2, 2), (3, 3)], crs=4326).to_polyline()
+    assert (
+        encoded[2]
+        == gm.LineString([(2, 2), (3, 3)], space=gm.Space(crs=4326)).to_polyline()
+    )
 
 
 def test_masked_sample_points_preserve_missing_group() -> None:
@@ -1415,11 +1462,11 @@ def test_masked_nearest_geometry_outputs_propagate_missing_rows() -> None:
 
 def test_geographic_masked_nearest_and_shortest_line_skip_placeholders() -> None:
     rows = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(2.0, 2.0, crs=4326),
+        gm.Point(2.0, 2.0, space=gm.Space(crs=4326)),
     ])
-    probe = gm.Point(1.0, 1.0, crs=4326)
+    probe = gm.Point(1.0, 1.0, space=gm.Space(crs=4326))
 
     left, right = gm.nearest_points(rows, probe)
     assert left.is_missing.tolist() == [False, True, False]
@@ -1438,8 +1485,11 @@ def test_geographic_masked_shortest_line_matches_the_dense_answer() -> None:
     dense ones, so the present rows have to agree with the dense result
     element for element.
     """
-    present = [gm.Point(0.0, 0.0, crs=4326), gm.Point(2.0, 2.0, crs=4326)]
-    probe = gm.Point(1.0, 1.0, crs=4326)
+    present = [
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(2.0, 2.0, space=gm.Space(crs=4326)),
+    ]
+    probe = gm.Point(1.0, 1.0, space=gm.Space(crs=4326))
     masked = gm.shortest_line(gm.GeometryArray([present[0], None, present[1]]), probe)
     dense = gm.shortest_line(gm.GeometryArray(present), probe)
 
@@ -1452,26 +1502,26 @@ def test_geographic_masked_shortest_line_matches_the_dense_answer() -> None:
 
 def test_geographic_shortest_line_keeps_missing_rows_with_polygon_contacts() -> None:
     rows = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         None,
         gm.from_wkt('POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))', crs=4326),
     ])
-    probe = gm.Point(1.0, 1.0, crs=4326)
+    probe = gm.Point(1.0, 1.0, space=gm.Space(crs=4326))
     result = gm.shortest_line(rows, probe)
     assert result.is_missing.tolist() == [False, True, False]
     assert result[2].to_wkt() == 'LINESTRING (1 1, 1 1)'
 
 
 def test_geographic_nearest_points_validates_point_pair_array_latitudes() -> None:
-    rows = gm.points([0.0, 1.0], [0.0, 95.0], crs=4326)
-    fixed = gm.Point(0.0, 0.0, crs=4326)
+    rows = gm.points([0.0, 1.0], [0.0, 95.0], space=gm.Space(crs=4326))
+    fixed = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
     with pytest.raises(gm.GeometryError, match='invalid longitude/latitude'):
         gm.nearest_points(rows, fixed)
 
 
 def test_geographic_shortest_line_validates_point_pair_array_latitudes() -> None:
-    rows = gm.points([0.0, 1.0], [0.0, 95.0], crs=4326)
-    fixed = gm.Point(0.0, 0.0, crs=4326)
+    rows = gm.points([0.0, 1.0], [0.0, 95.0], space=gm.Space(crs=4326))
+    fixed = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
     with pytest.raises(gm.GeometryError, match='invalid longitude/latitude'):
         gm.shortest_line(rows, fixed)
 
@@ -1572,8 +1622,7 @@ def test_coverage_functions_skip_and_scatter_missing_array_rows() -> None:
     cleaned = gm.coverage_clean(coverage, grid_size=0.0)
     assert cleaned.is_missing.tolist() == [False, True, False]
     assert gm.coverage_union_all(coverage).geometry_type == 'Polygon'
-    with pytest.raises(gm.InvalidGeometryError):
-        gm.coverage_union_all(gm.GeometryArray([None, None]))
+    assert gm.coverage_union_all(gm.GeometryArray([None, None])).is_empty
 
 
 def test_free_coverage_functions_preserve_missing_iterable_rows() -> None:

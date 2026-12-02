@@ -5,16 +5,17 @@
 use super::line_index::InterpolationProvenance;
 use super::linear_3d;
 use crate::error::Result;
+#[cfg(test)]
+use crate::geometry::SourceArcContext;
 use crate::geometry::distance::{ChartParts, point_chart_locate};
-use crate::geometry::segments::ordering::try_sort_by;
-use crate::geometry::segments::projection::segment_projection;
+use crate::geometry::ordinates::{RootMetricState, SourceArcCurve, source_arc_ordinates};
+#[cfg(test)]
+use crate::geometry::point_distance;
 use crate::geometry::{
-    ChartMetric, CoordSeq, CoordinateAxes, Coordinates, Distance3dParts, FacetBvh,
-    GeometryErrorKind, GeometryKind, HasM, HasZ, LineSeq, Lineal, MColumn, MultiLineString,
-    Ordering, PlanarMetric, Point, PreparedLinework, PreparedPlan, RootMetricState, Segment,
-    SegmentMetric, SegmentProjection, Shape, SharedSlice, SourceArcContext, distance_3d_with_parts,
-    interpolate_fraction, interpolate_source_projection, point_distance, point_segment_selection,
-    push_distinct_active_position, same_point, shape_axes_all_z, source_arc_ordinates_eligible,
+    ChartMetric, CoordSeq, CoordinateAxes, Coordinates as _, Distance3dParts, GeometryErrorKind,
+    GeometryKind, HasM, HasZ, LineSeq, MColumn, MultiLineString, MultiPoint, Ordering,
+    PlanarMetric, Point, PreparedPlan, SegmentMetric, Shape, SharedSlice, distance_3d_with_parts,
+    interpolate_fraction, push_distinct_active_position, shape_axes_all_z,
     squared_norm_is_trustworthy,
 };
 use crate::{Finite, HeapSize};
@@ -84,90 +85,36 @@ impl Shape {
         )
     }
 
-    /// Split this lineal geometry at each splitter point that lies on it.
-    ///
-    /// `tolerance` (coordinate units, already validated non-negative at the
-    /// boundary) governs BOTH which points count as on-line and how near-equal
-    /// cut offsets collapse: the default `0.0` is exact topological membership
-    /// (a point splits only when it lies exactly on the linework) and
-    /// identity deduplication (two cuts collapse only at bit-identical offsets).
+    /// Coordinate-plane convenience for native source-publication controls.
+    #[cfg(test)]
     pub fn split(&self, splitter: &Self, tolerance: f64) -> Result<Vec<Self>> {
         self.split_at_points(&splitter.splitter_points()?, tolerance)
     }
 
-    /// [`Self::split`] against split locations the caller already holds.
-    pub(crate) fn split_at_points(&self, splitters: &[Point], tolerance: f64) -> Result<Vec<Self>> {
-        self.split_at_points_impl(splitters, tolerance, |start, end, projection, _state| {
-            projection.interpolate_point(start, end)
-        })
-    }
-
+    /// Coordinate-plane convenience over the production positioning owner.
     #[cfg(test)]
-    pub(crate) fn split_at_points_with_context<M: ChartMetric>(
-        &self,
-        splitters: &[Point],
-        tolerance: f64,
-        context: &SourceArcContext<'_, '_, M>,
-    ) -> Result<Vec<Self>> {
-        if !source_arc_ordinates_eligible(self.axes(), context.domain()) {
-            return self.split_at_points(splitters, tolerance);
-        }
-        self.split_at_points_with_source_arcs(splitters, tolerance, context)
-    }
-
-    /// Split after the caller selected source-arc interpolation for a
-    /// geographic shape with shared Z or M ordinates.
-    pub(crate) fn split_at_points_with_source_arcs<M: ChartMetric>(
-        &self,
-        splitters: &[Point],
-        tolerance: f64,
-        context: &SourceArcContext<'_, '_, M>,
-    ) -> Result<Vec<Self>> {
-        debug_assert!(source_arc_ordinates_eligible(self.axes(), context.domain()));
-        self.split_at_points_impl(
+    pub(crate) fn split_at_points(&self, splitters: &[Point], tolerance: f64) -> Result<Vec<Self>> {
+        self.split_proximity(
             splitters,
             tolerance,
-            |start, end, projection, root_state| {
-                interpolate_source_projection(context, start, end, projection, root_state)
-            },
+            &crate::crs::ResolvedMetric::COORDINATE,
+            &SourceArcContext::cartesian(),
         )
     }
 
-    pub(crate) fn split_with_source_arcs<M: ChartMetric>(
-        &self,
-        splitter: &Self,
-        tolerance: f64,
-        context: &SourceArcContext<'_, '_, M>,
-    ) -> Result<Vec<Self>> {
-        self.split_at_points_with_source_arcs(&splitter.splitter_points()?, tolerance, context)
-    }
-
-    fn split_at_points_impl(
+    #[cfg(test)]
+    pub(crate) fn split_at_points_with_context(
         &self,
         splitters: &[Point],
         tolerance: f64,
-        mut interpolate: impl FnMut(
-            Point,
-            Point,
-            &SegmentProjection,
-            &mut Option<RootMetricState>,
-        ) -> Result<Point>,
+        context: &SourceArcContext<'_, '_>,
     ) -> Result<Vec<Self>> {
-        let mut pieces = Vec::new();
-        let lines = match self.lineal().ok_or(GeometryErrorKind::LinealRequired)? {
-            Lineal::LineString(line) => std::slice::from_ref(line),
-            Lineal::MultiLineString(lines) => &**lines,
-            // Nothing to split: no pieces, as for a multipart of empty members.
-            Lineal::Empty => &[],
-        };
-        for line in lines {
-            for part in split_line_by_points(line, splitters, tolerance, &mut interpolate)? {
-                pieces.push(Self::LineString(LineSeq::from_proven(
-                    CoordSeq::try_from_points(&part)?,
-                )));
-            }
-        }
-        Ok(pieces)
+        self.split_proximity(
+            splitters,
+            tolerance,
+            &crate::crs::ResolvedMetric::COORDINATE,
+            context,
+        )
     }
 }
 
@@ -271,6 +218,12 @@ impl Shape {
                 Self::Polygon(_) => GeometryKind::Polygon,
                 Self::MultiPolygon(_) => GeometryKind::MultiPolygon,
                 Self::GeometryCollection(_) => GeometryKind::GeometryCollection,
+                Self::Extended(extended) => {
+                    return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                        "this operation",
+                        extended.kind(),
+                    ));
+                },
             };
             return Ok(Self::Empty(kind, self.axes().union(CoordinateAxes::XYM)));
         }
@@ -371,6 +324,12 @@ impl Shape {
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => unreachable!("linework returns only line strings"),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         })
     }
 
@@ -389,7 +348,10 @@ impl Shape {
     ) -> Result<Self> {
         let m = Finite::try_new("m", m)?.get();
         let index = MeasuredLineIndex::build(self)?;
-        Ok(Self::Point(index.interpolate_finite(m, metric)?))
+        Ok(index.interpolate_finite(m, metric)?.map_or_else(
+            || Self::typed_empty(GeometryKind::Point, index.axes()),
+            Self::Point,
+        ))
     }
 
     /// Interpolated M ordinate at the location on this geometry nearest
@@ -434,8 +396,10 @@ impl PreparedPlan {
         metric: &M,
     ) -> Result<Shape> {
         let m = Finite::try_new("m", m)?.get();
-        Ok(Shape::Point(
-            self.measured_line_index()?.interpolate_finite(m, metric)?,
+        let index = self.measured_line_index()?;
+        Ok(index.interpolate_finite(m, metric)?.map_or_else(
+            || Shape::typed_empty(GeometryKind::Point, index.axes()),
+            Shape::Point,
         ))
     }
 
@@ -482,10 +446,44 @@ pub(crate) struct MeasuredLineIndex {
 }
 
 impl MeasuredLineIndex {
-    pub(crate) fn points(&self) -> impl Iterator<Item = Point> {
+    fn axes(&self) -> CoordinateAxes {
         self.parts
             .iter()
-            .flat_map(std::iter::IntoIterator::into_iter)
+            .find_map(CoordSeq::first)
+            .expect("measured line index has a first point")
+            .axes()
+    }
+
+    /// Stored component paths in their admitted measure order.
+    pub(crate) fn parts(&self) -> &[CoordSeq] {
+        &self.parts
+    }
+
+    /// Locate a geographic Planar route using its original affine M clock.
+    /// No physical prefix is needed, and multipart boundaries are not edges.
+    pub(crate) fn literal_locate(
+        &self,
+        point: Point,
+        metric: &crate::crs::GeodesicMetric,
+    ) -> Result<f64> {
+        use crate::geometry::ExactRational;
+        if point.x.is_nan() {
+            return Ok(f64::NAN);
+        }
+        let segments = self.parts.iter().flat_map(|part| {
+            part.into_iter()
+                .zip(part.into_iter().skip(1))
+                .map(Into::into)
+        });
+        let Some((_, [start, end], parameter)) =
+            super::line_index::literal_route_witness(segments, point, metric, true)?
+        else {
+            return Ok(self.first_measure);
+        };
+        let a = ExactRational::from_f64(start.m().expect("validated M"));
+        let b = ExactRational::from_f64(end.m().expect("validated M"));
+        a.try_add(&b.try_subtract(&a)?.try_product(&parameter)?)?
+            .round()
     }
 
     pub(crate) fn chart_locate<M>(
@@ -493,6 +491,7 @@ impl MeasuredLineIndex {
         point: Point,
         parts: &ChartParts,
         metric: &M,
+        source_metric: &M,
     ) -> Result<f64>
     where
         M: crate::geometry::GeodesicMetric
@@ -508,13 +507,35 @@ impl MeasuredLineIndex {
             .edges
             .get(ordinal)
             .expect("measured ordinal belongs to the flattened route");
-        let length = metric.chart_edge_length(&part.edge)?;
-        let fraction = metric.chart_edge_arclength_fraction(&part.edge, parameter, Some(length))?;
-        Ok(crate::geometry::interpolate_f64(
-            part.start.m().unwrap_or(0.0),
-            part.end.m().unwrap_or(0.0),
-            fraction,
-        ))
+        if part.edge.is_degenerate() {
+            return Ok(part.start.m().expect("measured route has M"));
+        }
+        let source = [part.start, part.end];
+        // This carries the optimizer's rounded parameter through ordinate
+        // evaluation; it does not certify the projected source position.
+        let parameter = crate::geometry::ExactRational::from_f64(parameter);
+        let request = crate::geometry::ordinates::SourceArcRequest::evaluated(
+            &source,
+            CoordinateAxes::XYM,
+            &parameter,
+            || {
+                Ok(SourceArcCurve::Chart {
+                    frame: part.edge.frame(),
+                    longitude: part.edge.retained_displacement(),
+                })
+            },
+        )?;
+        let mut root = RootMetricState::from_admitted_edge(&part.edge, None);
+        let mut fraction = None;
+        let mut work = crate::work::Unmetered;
+        let ordinates = source_arc_ordinates(
+            &request,
+            || Ok(source_metric),
+            &mut root,
+            &mut fraction,
+            &mut work,
+        )?;
+        Ok(ordinates.m_value().expect("measured route has M"))
     }
 
     pub(crate) fn build(shape: &Shape) -> Result<Self> {
@@ -530,6 +551,12 @@ impl MeasuredLineIndex {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..) => return Err(MeasuredLineAdmission::NotLineal.into()),
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         };
         let mut owned = Vec::with_capacity(parts.len());
         owned.extend(parts.iter().map(|line| line.as_coords().clone()));
@@ -565,25 +592,13 @@ impl MeasuredLineIndex {
         })
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "build rejects measured linework without any coordinate"
-    )]
-    fn last_point(&self) -> Point {
-        self.parts
-            .iter()
-            .rev()
-            .find_map(CoordSeq::last)
-            .expect("measured line index has a last point")
-    }
-
     fn for_each_window(
         &self,
         mut visit: impl FnMut(usize, Point, Point) -> Result<bool>,
     ) -> Result<()> {
-        let mut previous = None;
         let mut ordinal = 0;
         for part in &self.parts {
+            let mut previous = None;
             for point in part {
                 if let Some(start) = previous
                     && !visit(ordinal, start, point)?
@@ -599,10 +614,13 @@ impl MeasuredLineIndex {
         Ok(())
     }
 
-    fn interpolate_finite<M: SegmentMetric>(&self, target: f64, metric: &M) -> Result<Point> {
+    fn interpolate_finite<M: SegmentMetric>(
+        &self,
+        target: f64,
+        metric: &M,
+    ) -> Result<Option<Point>> {
         self.interpolate_using(target, |_, start, end, fraction, provenance| {
-            let length = metric.admitted_length(start, end)?;
-            metric.interpolate(start, end, length, fraction, provenance)
+            metric.interpolate_measure(start, end, fraction, provenance)
         })
     }
 
@@ -611,7 +629,7 @@ impl MeasuredLineIndex {
         target: f64,
         parts: &ChartParts,
         metric: &impl ChartMetric,
-    ) -> Result<Point> {
+    ) -> Result<Option<Point>> {
         let target = Finite::try_new("m", target)?.get();
         self.interpolate_using(target, |ordinal, _, _, fraction, provenance| {
             let part = parts
@@ -627,11 +645,14 @@ impl MeasuredLineIndex {
         &self,
         target: f64,
         mut interpolate: impl FnMut(usize, Point, Point, f64, InterpolationProvenance) -> Result<Point>,
-    ) -> Result<Point> {
+    ) -> Result<Option<Point>> {
         let target = target.clamp(self.first_measure, self.last_measure);
         let mut result = None;
         self.for_each_window(|ordinal, start, end| -> Result<bool> {
             let (start_m, end_m) = (start.m().unwrap_or(0.0), end.m().unwrap_or(0.0));
+            if target < start_m {
+                return Ok(false);
+            }
             if target > end_m {
                 return Ok(true);
             }
@@ -655,7 +676,7 @@ impl MeasuredLineIndex {
             )?);
             Ok(false)
         })?;
-        Ok(result.unwrap_or_else(|| self.last_point()))
+        Ok(result)
     }
 
     pub(crate) fn locate(&self, point: Point, metric: &PlanarMetric) -> Result<f64> {
@@ -665,8 +686,8 @@ impl MeasuredLineIndex {
         let mut best_distance = f64::INFINITY;
         let mut best_measure = self.first_measure;
         let mut segment_scratch = ();
-        let mut previous = None;
         for part in &self.parts {
+            let mut previous = None;
             for end in part {
                 let Some(start) = previous else {
                     previous = Some(end);
@@ -696,8 +717,7 @@ impl MeasuredLineIndex {
 
     fn substring<M: SegmentMetric>(&self, range: MeasureRange, metric: &M) -> Result<Shape> {
         self.substring_using(range, |_, start, end, fraction, provenance| {
-            let length = metric.admitted_length(start, end)?;
-            metric.interpolate(start, end, length, fraction, provenance)
+            metric.interpolate_measure(start, end, fraction, provenance)
         })
     }
 
@@ -727,46 +747,113 @@ impl MeasuredLineIndex {
         let start = m0.clamp(lo, hi);
         let end = m1.clamp(lo, hi);
         if start.total_cmp(&end) == Ordering::Equal {
-            return Ok(Shape::Point(
-                self.interpolate_using(start, &mut interpolate)?,
-            ));
+            return Ok(self
+                .interpolate_using(start, &mut interpolate)?
+                .map_or_else(
+                    || Shape::typed_empty(GeometryKind::Point, self.axes()),
+                    Shape::Point,
+                ));
         }
-        let mut result = Vec::new();
-        self.for_each_window(|ordinal, segment_start, segment_end| -> Result<bool> {
-            let (start_m, end_m) = (
-                segment_start.m().unwrap_or(0.0),
-                segment_end.m().unwrap_or(0.0),
-            );
-            if end_m < start || start_m > end {
-                return Ok(true);
-            }
-            let fraction = |measure: f64| interpolate_fraction(start_m, end_m, measure);
-            #[expect(clippy::float_cmp, reason = "exact M boundary identity")]
-            let mut at = |measure: f64| -> Result<Point> {
-                if measure == start_m {
-                    Ok(segment_start)
-                } else if measure == end_m {
-                    Ok(segment_end)
-                } else {
-                    interpolate(
-                        ordinal,
-                        segment_start,
-                        segment_end,
-                        fraction(measure)?,
-                        InterpolationProvenance::Embedded,
-                    )
+        let mut pieces = Vec::new();
+        let mut ordinal = 0_usize;
+        for part in &self.parts {
+            let mut points = Vec::new();
+            for [segment_start, segment_end] in part.segment_pairs() {
+                let (start_m, end_m) = (
+                    segment_start.m().unwrap_or(0.0),
+                    segment_end.m().unwrap_or(0.0),
+                );
+                if end_m >= start && start_m <= end {
+                    #[expect(clippy::float_cmp, reason = "exact M boundary identity")]
+                    let mut at = |measure: f64| -> Result<Point> {
+                        if measure == start_m {
+                            Ok(segment_start)
+                        } else if measure == end_m {
+                            Ok(segment_end)
+                        } else {
+                            interpolate(
+                                ordinal,
+                                segment_start,
+                                segment_end,
+                                interpolate_fraction(start_m, end_m, measure)?,
+                                InterpolationProvenance::Embedded,
+                            )
+                        }
+                    };
+                    push_distinct_active_position(&mut points, at(start.max(start_m))?);
+                    push_distinct_active_position(&mut points, at(end.min(end_m))?);
                 }
-            };
-            push_distinct_active_position(&mut result, at(start.max(start_m))?);
-            push_distinct_active_position(&mut result, at(end.min(end_m))?);
-            Ok(true)
-        })?;
-        Ok(match result.as_slice() {
-            [] => Shape::Point(self.interpolate_using(start, &mut interpolate)?),
-            [point] => Shape::Point(*point),
-            _ => Shape::LineString(LineSeq::from_proven(CoordSeq::try_from_points(&result)?)),
-        })
+                ordinal = ordinal.wrapping_add(1);
+            }
+            push_line_piece(&mut points, &mut pieces)?;
+        }
+        assemble_line_pieces(pieces, self.axes())
     }
+}
+
+/// Publish independent selected line components without connecting their gaps.
+pub(super) fn assemble_line_pieces(mut pieces: Vec<Shape>, axes: CoordinateAxes) -> Result<Shape> {
+    if pieces.is_empty() {
+        return Ok(Shape::typed_empty(GeometryKind::LineString, axes));
+    }
+    if pieces.len() == 1 {
+        return Ok(pieces.pop().expect("one substring piece"));
+    }
+    if pieces.iter().all(|piece| matches!(piece, Shape::Point(_))) {
+        let points: Vec<_> = pieces
+            .into_iter()
+            .map(|piece| match piece {
+                Shape::Point(point) => point,
+                Shape::MultiPoint(_)
+                | Shape::LineString(_)
+                | Shape::MultiLineString(_)
+                | Shape::Polygon(_)
+                | Shape::MultiPolygon(_)
+                | Shape::GeometryCollection(_)
+                | Shape::Empty(..)
+                | Shape::Extended(_) => unreachable!("all pieces were checked as points"),
+            })
+            .collect();
+        return Ok(Shape::MultiPoint(MultiPoint::from_coordseq(
+            CoordSeq::try_from_points(&points)?,
+        )?));
+    }
+    if pieces
+        .iter()
+        .all(|piece| matches!(piece, Shape::LineString(_)))
+    {
+        let lines = pieces
+            .into_iter()
+            .map(|piece| match piece {
+                Shape::LineString(line) => line,
+                Shape::Point(_)
+                | Shape::MultiPoint(_)
+                | Shape::MultiLineString(_)
+                | Shape::Polygon(_)
+                | Shape::MultiPolygon(_)
+                | Shape::GeometryCollection(_)
+                | Shape::Empty(..)
+                | Shape::Extended(_) => unreachable!("all pieces were checked as lines"),
+            })
+            .collect();
+        return Ok(Shape::MultiLineString(
+            MultiLineString::from_dense(lines).expect("multiple line pieces"),
+        ));
+    }
+    Shape::geometry_collection(pieces)
+}
+
+/// Finish a single component while retaining point-only selections.
+pub(super) fn push_line_piece(points: &mut Vec<Point>, pieces: &mut Vec<Shape>) -> Result<()> {
+    match points.as_slice() {
+        [] => {},
+        [point] => pieces.push(Shape::Point(*point)),
+        _ => pieces.push(Shape::LineString(LineSeq::from_proven(
+            CoordSeq::try_from_points(points)?,
+        ))),
+    }
+    points.clear();
+    Ok(())
 }
 
 /// Cached admission result for the measured line product.
@@ -794,7 +881,9 @@ impl MeasuredLineIndexSlot {
                 ErrorKind::Geometry(GeometryErrorKind::NonMonotonicMeasure) => {
                     Ok(Self::Rejected(MeasuredLineAdmission::NonMonotonic))
                 },
-                ErrorKind::Geometry(_)
+                ErrorKind::SelectionPolicyChanged
+                | ErrorKind::IntegrationIncomplete { .. }
+                | ErrorKind::Geometry(_)
                 | ErrorKind::Crs(_)
                 | ErrorKind::Io(_)
                 | ErrorKind::Frame(_)
@@ -837,176 +926,6 @@ pub(super) fn normalize_line_distance(distance: f64, total: f64, normalized: boo
         distance
     }
     .clamp(0.0, total)
-}
-
-/// Split a line at each of `points` within `tolerance` of it, yielding the
-/// pieces. `tolerance` (coordinate units) bounds both membership and offset
-/// deduplication: `0.0` is exact on-line membership and identity dedup.
-pub(super) fn split_line_by_points<C: Coordinates + ?Sized>(
-    line: &C,
-    points: &[Point],
-    tolerance: f64,
-    mut interpolate: impl FnMut(
-        Point,
-        Point,
-        &SegmentProjection,
-        &mut Option<RootMetricState>,
-    ) -> crate::error::Result<Point>,
-) -> crate::error::Result<Vec<Vec<Point>>> {
-    let coords: Vec<Point> = line.iter_coords().collect();
-    let [first, .., _] = coords.as_slice() else {
-        return Ok(vec![coords]);
-    };
-    let Some(first_live) = coords
-        .array_windows::<2>()
-        .position(|pair| point_distance(pair[0], pair[1]) > 0.0)
-    else {
-        return Ok(vec![coords]);
-    };
-    let last_live = coords
-        .array_windows::<2>()
-        .rposition(|pair| point_distance(pair[0], pair[1]) > 0.0)
-        .expect("a first live segment has a last live segment");
-
-    let mut cuts = if coords.len().saturating_mul(points.len()) <= 256 {
-        points
-            .iter()
-            .filter_map(|point| line_point_offset(&coords, *point, tolerance).transpose())
-            .collect::<crate::error::Result<Vec<_>>>()?
-    } else {
-        let linework = PreparedLinework::from_chains(vec![CoordSeq::try_from_points(&coords)?])?;
-        let bvh = FacetBvh::build(&linework).expect("a live line has an indexable facet");
-        let mut stack = Vec::new();
-        let mut cuts = Vec::new();
-        for point in points {
-            let mut nearest = None;
-            bvh.nearest_point_with_stack::<true, true>(
-                &linework,
-                *point,
-                tolerance,
-                &|_, segment| !same_point(segment.start, segment.end),
-                &mut stack,
-                &mut nearest,
-            )?;
-            if let Some(nearest) = nearest
-                && let Some(ordinal) = nearest.segment_ordinal()
-            {
-                let [start, end] = coords
-                    .array_windows::<2>()
-                    .nth(ordinal)
-                    .expect("the selected source segment has two coordinates");
-                cuts.push((
-                    ordinal,
-                    segment_projection(*point, Segment {
-                        start: start.xy(),
-                        end: end.xy(),
-                    })?,
-                ));
-            }
-        }
-        cuts
-    };
-    cuts.retain(|(index, projection)| {
-        !(*index == first_live && projection.is_start()
-            || *index == last_live && projection.is_end())
-    });
-    try_sort_by(&mut cuts, |left, right| {
-        Ok(left.0.cmp(&right.0).then(left.1.cmp_along(&right.1)?))
-    })?;
-    let mut keep: Vec<(usize, SegmentProjection)> = Vec::with_capacity(cuts.len());
-    for cut in cuts {
-        if let Some(previous) = keep.last()
-            && previous.0 == cut.0
-        {
-            if previous.1.cmp_along(&cut.1)?.is_eq() {
-                continue;
-            }
-            if tolerance != 0.0 {
-                #[expect(
-                    clippy::indexing_slicing,
-                    reason = "cut ordinals address existing coordinate pairs in the original line"
-                )]
-                let (start, end) = (coords[cut.0], coords[cut.0.wrapping_add(1)]);
-                if point_distance(
-                    previous.1.interpolate_point(start, end)?,
-                    cut.1.interpolate_point(start, end)?,
-                ) <= tolerance
-                {
-                    continue;
-                }
-            }
-        }
-        keep.push(cut);
-    }
-    let cuts = keep;
-
-    if cuts.is_empty() {
-        return Ok(vec![coords]);
-    }
-
-    let mut pieces = Vec::with_capacity(cuts.len().wrapping_add(1));
-    let mut piece = vec![*first];
-    let mut cuts = cuts.into_iter().peekable();
-    for (segment_index, pair) in coords.array_windows::<2>().enumerate() {
-        let mut root_state = None;
-        while cuts
-            .peek()
-            .is_some_and(|(cut_index, _)| *cut_index == segment_index)
-        {
-            let (_, projection) = cuts.next().expect("peeked cut exists");
-            let point = interpolate(pair[0], pair[1], &projection, &mut root_state)?;
-            push_distinct_active_position(&mut piece, point);
-            if piece.len() >= 2 {
-                pieces.push(std::mem::replace(&mut piece, vec![point]));
-            }
-        }
-        push_distinct_active_position(&mut piece, pair[1]);
-    }
-    if piece.len() >= 2 {
-        pieces.push(piece);
-    }
-    Ok(pieces)
-}
-
-/// Segment-local position at which `point` lies on `line` within `tolerance`
-/// (coordinate units), if any. `tolerance == 0.0` requires exact membership.
-pub(super) fn line_point_offset<C: Coordinates + ?Sized>(
-    line: &C,
-    point: Point,
-    tolerance: f64,
-) -> crate::error::Result<Option<(usize, SegmentProjection)>> {
-    #[cfg(test)]
-    use crate::geometry::facet_bvh::NEAREST_WORK;
-
-    let mut best = None;
-    let mut best_key = None;
-    for (segment_index, [start, end]) in line.segment_pairs().enumerate() {
-        #[cfg(test)]
-        NEAREST_WORK.with(|work| work.set(work.get().saturating_add(1)));
-        let length = point_distance(start, end);
-        if length == 0.0 {
-            continue;
-        }
-        let segment = Segment {
-            start: start.xy(),
-            end: end.xy(),
-        };
-        let selection = point_segment_selection(point.xy(), segment)?;
-        let key = selection.distance_key(point.xy(), segment);
-        if !key.within_distance(tolerance)? {
-            continue;
-        }
-        let closer = match best_key.as_ref() {
-            None => true,
-            Some(incumbent) => key.cmp(incumbent)?.is_lt(),
-        };
-        if closer {
-            let projection = selection.projection(point.xy(), segment)?;
-            best_key = Some(key);
-            best = Some((segment_index, projection));
-        }
-    }
-    Ok(best)
 }
 
 #[cfg(test)]

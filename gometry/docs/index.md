@@ -41,7 +41,7 @@ Find Paris landmarks within 5 km of the Eiffel Tower. With EPSG:4326 attached,
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-origin = gm.Point(2.2945, 48.8584, crs=4326)
+origin = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
 landmarks = {
     "Arc de Triomphe": (2.2950, 48.8738),
     "Louvre": (2.3376, 48.8606),
@@ -51,7 +51,7 @@ landmarks = {
 
 print("Within 5 km of the Eiffel Tower")
 for name, coordinates in landmarks.items():
-    distance = gm.distance(origin, gm.Point(*coordinates, crs=4326))
+    distance = gm.distance(origin, gm.Point(*coordinates, space=gm.Space(crs=4326)))
     if distance <= 5_000:
         print(f"{name:<18} {distance / 1_000:>4.1f} km")
 ```
@@ -64,9 +64,10 @@ for name, coordinates in landmarks.items():
 
     ---
 
-    The CRS decides every metric, and the result is **native** for that CRS. No guessing whether
+    [`Space`][gometry.Space] records the CRS, curve model, and epoch. Measurements choose a
+    metric independently: geographic values use the ellipsoid by default, while
+    projected and unreferenced Planar values use Cartesian coordinates — no guessing whether
     [`area`][gometry.Geometry.area] is degrees² or m², or whether [`buffer(100)`][gometry.Geometry.buffer] means meters.
-    Geographic coordinates handle angular units and the antimeridian automatically.
 
     [:octicons-arrow-right-24: Measurement & the CRS](guide/crs.md)
 
@@ -96,8 +97,10 @@ for name, coordinates in landmarks.items():
 
 ### Explicit CRS and exact queries
 
-[`with_crs`][gometry.Geometry.with_crs] labels coordinates;
-[`to_crs`][gometry.Geometry.to_crs] transforms them.
+[`with_space`][gometry.Geometry.with_space] reinterprets coordinates in a
+complete CRS, curve model and epoch;
+[`to_space`][gometry.Geometry.to_space] transforms the represented shape into
+another complete Space.
 [Index candidates](guide/indexing.md#candidates-vs-query) and grid cells narrow
 a search; exact predicates on the source geometry decide membership.
 

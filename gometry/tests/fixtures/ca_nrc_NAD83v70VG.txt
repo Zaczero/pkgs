@@ -1,0 +1,8 @@
+NAD83(CSRS)v7 velocity grid, supplied by Natural Resources Canada and
+converted to GeoTIFF by PROJ.
+
+Source: https://cdn.proj.org/ca_nrc_NAD83v70VG.tif
+Provider information: https://cdn.proj.org/ca_nrc_README.txt
+Licence: Open Government Licence – Canada,
+https://open.canada.ca/en/open-government-licence-canada
+SHA-256: bfa4f958bd8ff287736fd2595bb524d874de88e6fa0670846abdb8394ab7587b

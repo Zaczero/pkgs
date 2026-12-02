@@ -1,10 +1,12 @@
 mod collection;
 mod count;
+mod extended;
 mod line;
 mod multipart;
 mod ownership;
 pub(crate) use collection::GeometryCollection;
 pub(crate) use count::ShapeCountQuery;
+pub(crate) use extended::{ExtendedParts, ExtendedShape};
 pub(crate) use line::LineSeq;
 use multipart::MultipartMembers;
 pub(crate) use ownership::{ShapeHeapMemo, ShapeOwnerKey};
@@ -29,7 +31,6 @@ pub(crate) const MAX_NESTING: usize = 128;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum VoronoiBoundary<'a> {
     Padded,
-    Envelope,
     Polygon(&'a Polygon),
 }
 
@@ -56,11 +57,19 @@ crate::tokens::token_enum! {
     /// Which side(s) of a lineal geometry a buffer grows: symmetric
     /// (``'both'``) or one-sided strips (``'left'``/``'right'`` of the line
     /// direction). One-sided buffers have flat ends and use the requested
-    /// ``join_style``, ``quadrant_segments``, and ``miter_limit``.
+    /// ``join_style``, ``tolerance``, and ``miter_limit``.
     pub enum BufferSide("buffer side", param = "side") {
         Both = "both",
         Left = "left",
         Right = "right",
+    }
+}
+
+crate::tokens::token_enum! {
+    /// Visibility policy for a source-corresponding signed offset walk.
+    pub enum OffsetMode("offset_curve mode", param = "mode") {
+        Clean = "clean",
+        Raw = "raw",
     }
 }
 
@@ -115,6 +124,9 @@ pub enum Shape {
     /// Every top-level empty has its OGC kind and coordinate axes. Empty
     /// multipart members are represented inside their owning multipart value.
     Empty(GeometryKind, CoordinateAxes),
+    /// A PostGIS curve or surface value ([`ExtendedShape`]). Simple-feature operations
+    /// reject it; it round-trips exactly and converts explicitly through `linearize`.
+    Extended(std::sync::Arc<ExtendedShape>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

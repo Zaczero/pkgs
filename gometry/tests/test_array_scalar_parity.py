@@ -82,7 +82,7 @@ def test_free_area_length_accept_raw_iterables():
     np.testing.assert_array_equal(
         gm.length(line for line in lines), gm.length(gm.GeometryArray(lines))
     )
-    assert isinstance(gm.area(boxes[0], unit='planar'), float)
+    assert isinstance(gm.area(boxes[0], metric='cartesian'), float)
 
 
 @pytest.mark.parametrize('metric', ['area', 'length'])

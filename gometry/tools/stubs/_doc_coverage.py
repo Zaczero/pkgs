@@ -73,6 +73,10 @@ RAISES_VALUEERROR_EXEMPT: dict[str, str] = {
     'MultiLineString.index': 'Sequence index lookup uses the list.index missing-value convention.',
     'MultiPoint.index': 'Sequence index lookup uses the list.index missing-value convention.',
     'MultiPolygon.index': 'Sequence index lookup uses the list.index missing-value convention.',
+    'MultiCurve.index': 'Sequence index lookup uses the list.index missing-value convention.',
+    'MultiSurface.index': 'Sequence index lookup uses the list.index missing-value convention.',
+    'PolyhedralSurface.index': 'Sequence index lookup uses the list.index missing-value convention.',
+    'TIN.index': 'Sequence index lookup uses the list.index missing-value convention.',
 }
 _MIRRORED_RAISES = frozenset({
     'coverage_is_valid',
@@ -143,14 +147,15 @@ _OP_EXTRAS: dict[str, frozenset[str]] = {
     'smooth': frozenset({'GeometryError'}),
     'offset_curve': frozenset({'GeometryError'}),
     'quantize': frozenset({'GeometryError'}),
-    'concave_hull': frozenset({'GeometryError'}),
+    'concave_hull': frozenset({'CRSError', 'GeometryError'}),
     'affine_transform': frozenset({'GeometryError'}),
     'equals_exact': frozenset({'GeometryError'}),
     'snap': frozenset({'GeometryError'}),
     'segmentize': frozenset({'GeometryError'}),
     'remove_repeated_points': frozenset({'GeometryError'}),
-    'to_wkt': frozenset({'CRSError', 'GeometryError'}),
-    'to_wkb': frozenset({'CRSError'}),
+    'to_wkt': frozenset({'CRSError', 'GeometryError', 'InvalidGeometryError'}),
+    'to_wkb': frozenset({'CRSError', 'GeometryError', 'InvalidGeometryError'}),
+    'to_space_vertices': frozenset({'CRSError', 'GeometryError', 'TransformError'}),
     'contains': frozenset({'InvalidGeometryError'}),
     'intersects': frozenset({'InvalidGeometryError'}),
     'require': frozenset({'InvalidGeometryError', 'CRSMismatchError'}),
@@ -243,14 +248,14 @@ def required_raises(
         'GeometryArray',
     ):
         required.add('ParseError')
+        if name in ('from_wkt', 'from_wkb'):
+            required.add('InvalidGeometryError')
     if qualname == 'from_arrow':
         # Arrow-C stream callback failures remain native protocol errors:
         # status 12 is MemoryError, other nonzero statuses are OSError.
         required |= {'MemoryError', 'OSError'}
     if qualname in ('box', 'points'):
         required.add('InvalidGeometryError')
-    if name == 'to_crs':
-        required |= {'CRSError', 'TransformError'}
     if qualname in ('crs_transform', 'crs_apply', 'crs_roundtrip'):
         required |= {
             'CRSError',
@@ -305,14 +310,11 @@ def required_raises(
     if qualname == 'h3_pentagons':
         required.add('GeometryError')
     if qualname in (
-        'h3_union',
-        'h3_intersection',
-        'h3_difference',
-        's2_union',
-        's2_intersection',
-        's2_difference',
+        'cell_union',
+        'cell_intersection',
+        'cell_difference',
     ):
-        required.add('ParseError')
+        required |= {'ParseError', 'TypeError'}
     if owner == 'SpatialIndex' and name in ('insert', 'query', 'nearest', 'candidates'):
         required.add('CRSMismatchError')
         if name in ('query', 'nearest', 'candidates'):

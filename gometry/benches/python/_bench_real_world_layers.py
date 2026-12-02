@@ -79,7 +79,7 @@ def country_boundary_vertices(
         for ring in _polygon_rings(geometry):
             xs.extend(ring.coords.x)
             ys.extend(ring.coords.y)
-    return gm.points(xs, ys, crs=4326)
+    return gm.points(xs, ys, space=gm.Space(crs=4326))
 
 
 def country_boundary_lines(
@@ -94,7 +94,7 @@ def country_boundary_lines(
             lines.append(geometry.exterior)
         elif geometry.geometry_type == 'MultiPolygon':
             lines.extend(part.exterior for part in geometry.parts)
-    return gm.GeometryArray(lines, crs=4326)
+    return gm.GeometryArray(lines, space=gm.Space(crs=4326))
 
 
 def country_exteriors_multilinestring(
@@ -104,7 +104,7 @@ def country_exteriors_multilinestring(
     lines = country_boundary_lines(parts)
     # Build MultiLineString from coordinate sequences
     chains = [list(zip(line.coords.x, line.coords.y, strict=True)) for line in lines]
-    return gm.MultiLineString(chains, crs=4326)
+    return gm.MultiLineString(chains, space=gm.Space(crs=4326))
 
 
 def brazil_geometry() -> gm.Geometry:
@@ -137,7 +137,7 @@ def brazil_bbox_polygon() -> gm.Geometry:
 
     def build():
         w, s, e, n = BRAZIL_BOUNDS
-        return gm.box(w, s, e, n, crs=4326)
+        return gm.box(w, s, e, n, space=gm.Space(crs=4326))
 
     return _cached('brazil_bbox', build)
 
@@ -168,7 +168,7 @@ def country_pois_10k() -> gm.GeometryArray:
         for i, (feat, geom) in enumerate(zip(features, parts, strict=True)):
             n_pts = 46 + (1 if i < 18 else 0)
             lon0, lat0 = _representative_lonlat(feat)
-            rep = gm.Point(lon0, lat0, crs=4326)
+            rep = gm.Point(lon0, lat0, space=gm.Space(crs=4326))
             # boundary clearance outside timing (this is fixture build)
             clearance = float(gm.distance(rep, geom.boundary(), unit='meters'))
             # disk radius in degrees ≈ metres / (111320 * cos(lat)) for lon,
@@ -196,7 +196,7 @@ def country_pois_10k() -> gm.GeometryArray:
                 xs.append(lon)
                 ys.append(lat)
         assert len(xs) == 10_000
-        return gm.points(xs, ys, crs=4326)
+        return gm.points(xs, ys, space=gm.Space(crs=4326))
 
     return _cached('country_pois_10k', build)
 

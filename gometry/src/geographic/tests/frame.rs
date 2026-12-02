@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn original_hemisphere_sides_keep_native_quadrants_poles_and_tiny_positions() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    let unit = factor(std::f64::consts::PI / 180.0);
+    for frame in [
+        GeographicFrame::crs84(),
+        GeographicFrame::try_new_with_orientation(
+            unit,
+            unit,
+            0.4,
+            GeographicAxisOrientation::from_axis_directions(false, false),
+        )
+        .unwrap(),
+    ] {
+        for (longitude, latitude, expected) in [
+            (0.0, 0.0, [Greater, Equal, Equal]),
+            (180.0, 0.0, [Less, Equal, Equal]),
+            (90.0, 0.0, [Equal, Greater, Equal]),
+            (-90.0, 0.0, [Equal, Less, Equal]),
+            (450.0, 0.0, [Equal, Greater, Equal]),
+            (10.0, 90.0, [Equal, Equal, Greater]),
+            (10.0, -90.0, [Equal, Equal, Less]),
+            (1e-322, 1e-322, [Greater; 3]),
+        ] {
+            assert_eq!(
+                frame
+                    .normal_hemisphere_sides(crate::geometry::Point::new_raw_xy(
+                        longitude, latitude
+                    ))
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn chart_and_geodetic_poles_remain_distinct_for_southward_latitude_axes() {
     let unit = factor(std::f64::consts::PI / 180.0);
     let frame = GeographicFrame::try_new_with_orientation(
@@ -14,6 +51,11 @@ fn chart_and_geodetic_poles_remain_distinct_for_southward_latitude_axes() {
     assert_eq!(frame.chart_pole_latitude(ChartPole::South), -90.0);
     assert_eq!(frame.native_latitude_pole(GeodeticPole::North), -90.0);
     assert_eq!(frame.native_latitude_pole(GeodeticPole::South), 90.0);
+    assert_eq!(frame.chart_pole_at(90.0), Some(ChartPole::North));
+    assert_eq!(frame.chart_pole_at(-90.0), Some(ChartPole::South));
+    assert_eq!(frame.chart_pole_at(90.0_f64.next_down()), None);
+    assert_eq!(frame.chart_pole_at(90.0_f64.next_up()), None);
+    assert_eq!(frame.chart_pole_at(f64::NAN), None);
 }
 #[rstest::rstest]
 #[case::enabled(true)]
@@ -44,6 +86,22 @@ fn conventional_degree_latitude_conversion_preserves_source_bits(#[case] latitud
         assert_bits(native.y, native_latitude);
     }
 }
+#[test]
+fn literal_seam_banks_do_not_admit_neighboring_longitudes_or_periodic_aliases() {
+    for frame in [degrees(), frame(std::f64::consts::TAU / 400.0), frame(1.0)] {
+        let axis = frame.longitude();
+        let seam = axis.half_period();
+        for bank in [-seam, seam] {
+            assert!(frame.is_literal_seam(bank));
+            assert!(!frame.is_literal_seam(bank.next_up()));
+            assert!(!frame.is_literal_seam(bank.next_down()));
+        }
+        assert!(!frame.is_literal_seam(seam + axis.period()));
+        assert!(!frame.is_literal_seam(-0.0));
+        assert!(!frame.is_literal_seam(f64::NAN));
+    }
+}
+
 #[test]
 fn frames_derive_degree_grad_and_radian_axes() {
     let degree = degrees();
@@ -126,6 +184,42 @@ fn frame_conversion_uses_one_greenwich_seam_for_points_and_lanes() {
     paris.lanes_from_geodesic(&mut xs, &mut ys).unwrap();
     assert_eq!(xs, [0.0, -180.0]);
 }
+
+#[test]
+fn frame_conversion_reduces_the_held_prime_meridian_in_both_directions() {
+    use crate::geometry::Point;
+
+    // Independent high-precision reduction of 10^20 radians modulo 2π.
+    let meridian_degrees = -40.184_518_589_482_97;
+    let frame = GeographicFrame::try_new_with_orientation(
+        factor(std::f64::consts::TAU / 400.0),
+        factor(1.0),
+        1e20,
+        GeographicAxisOrientation::from_axis_directions(false, false),
+    )
+    .unwrap();
+    // Ten west-positive gradians mean 9 degrees west of the meridian;
+    // a negative south-positive latitude denotes a northern point.
+    let native = Point::new_raw_xy(10.0, -0.5);
+    let greenwich = Point::new_raw_xy(meridian_degrees - 9.0, 0.5_f64.to_degrees());
+    let forward = frame.to_geodesic_point(native).unwrap();
+    let reverse = frame.point_from_geodesic(greenwich).unwrap();
+    for (actual, expected) in [
+        (forward.x, greenwich.x),
+        (forward.y, greenwich.y),
+        (reverse.x, native.x),
+        (reverse.y, native.y),
+    ] {
+        assert!((actual - expected).abs() < 5e-13, "{actual} != {expected}");
+    }
+
+    // The unwrapped map still preserves the caller's choice of chart turn.
+    let (lifted, _) = frame
+        .xy_from_geodesic_unwrapped(greenwich.x + 360.0, greenwich.y)
+        .unwrap();
+    assert!((lifted - (native.x - 400.0)).abs() < 5e-13);
+}
+
 #[test]
 fn computed_native_points_canonicalize_longitude_and_preserve_other_axes() {
     for (frame, longitude, expected) in [

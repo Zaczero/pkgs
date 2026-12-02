@@ -4,6 +4,7 @@ use super::{
     ValidityMask, storage,
 };
 use crate::error::BatchError;
+use crate::geometry::storage::areal::PolygonRegions;
 
 pub(crate) enum PackedColumnOutput {
     Points(CoordSeq),
@@ -15,6 +16,7 @@ pub(crate) enum PackedColumnOutput {
         coords: CoordSeq,
         ring_offsets: CsrOffsetColumn<RingLevel>,
         polygon_offsets: CsrOffsetColumn<PolygonLevel>,
+        regions: PolygonRegions,
     },
 }
 
@@ -40,11 +42,13 @@ fn resolve_columns<'a>(
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map,
         } => PackedColumns::Polygons(resolve_polygon_columns(
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map.as_deref(),
             missing,
         )),
@@ -81,6 +85,7 @@ pub(super) const fn resolve_polygon_columns<'a>(
     coords: &'a CoordSeq,
     ring_offsets: &'a CsrOffsetColumn<RingLevel>,
     polygon_offsets: &'a CsrOffsetColumn<PolygonLevel>,
+    regions: &'a PolygonRegions,
     row_map: RowSelectionRef<'a>,
     missing: Option<&'a ValidityMask>,
 ) -> PolygonColumns<'a> {
@@ -88,6 +93,7 @@ pub(super) const fn resolve_polygon_columns<'a>(
         coords,
         ring_offsets,
         polygon_offsets,
+        regions,
         row_map,
         missing,
     }
@@ -119,10 +125,12 @@ pub(crate) fn assemble_packed_output(output: PackedColumnOutput) -> GeometryArra
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
         } => GeometryArrayStorage::Packed(PackedStorage::Polygons {
             coords: Arc::new(coords),
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map: storage::RowSelection::Identity,
         }),
     }

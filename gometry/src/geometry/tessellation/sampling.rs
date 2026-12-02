@@ -1,9 +1,44 @@
 use super::{EarcutCornerId, EarcutTriangle, earcut_polygon_with_ids};
 use crate::error::Result;
+use crate::geographic::cube_basis::CubeBasis;
 use crate::geometry::storage::ValidityMask;
 use crate::geometry::{MultiMember, Point, Polygon, Segment, Shape, TopologyDomain};
 use crate::py::vectors::Groups;
-use crate::{Frame, PyGeometryArray};
+use crate::{PyGeometryArray, Space};
+
+/// Operation-local measuring model for source-admitted sampling rows.
+pub(crate) struct SamplingMetric<'a> {
+    /// Selected model and its captured CRS runtime state.
+    model: &'a crate::crs::MetricModel,
+    /// Surface resolved after the first nonempty source row is admitted.
+    resolved: Option<crate::crs::ResolvedMetric>,
+}
+
+impl<'a> SamplingMetric<'a> {
+    /// Retain one model and resolve its surface only when nonempty work needs it.
+    pub(crate) const fn new(model: &'a crate::crs::MetricModel) -> Self {
+        Self {
+            model,
+            resolved: None,
+        }
+    }
+
+    /// The source interpretation to admit before resolving the surface.
+    pub(crate) const fn model(&self) -> &crate::crs::MetricModel {
+        self.model
+    }
+
+    /// Resolve the selected surface once; a failed resolution is not retained.
+    pub(crate) fn resolve(&mut self) -> Result<&crate::crs::ResolvedMetric> {
+        if self.resolved.is_none() {
+            self.resolved = Some(crate::crs::ResolvedMetric::from_model(self.model)?);
+        }
+        Ok(self
+            .resolved
+            .as_ref()
+            .expect("the sampling metric is resolved"))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SampleOccurrenceId {
@@ -57,7 +92,7 @@ impl GeographicSampleSegment {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     not(test),
     expect(
@@ -65,7 +100,18 @@ impl GeographicSampleSegment {
         reason = "The common sampling sink consumes selected support identities for stored output"
     )
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the spherical support roster keeps exact directions contiguous; boxing would allocate once per spherical triangle"
+)]
 pub(crate) enum SampleSupport {
+    /// Complete geographic surface, independent of any artificial boundary.
+    FullSurface,
+    /// One selected seed face, retaining its exact homogeneous normal directions.
+    SphericalTriangle {
+        axes: CubeBasis,
+        vertices: [[crate::geometry::ExactDyadic; 3]; 3],
+    },
     AreaTriangle {
         occurrence: SampleOccurrenceId,
         vertices: [Point; 3],
@@ -86,8 +132,22 @@ pub(crate) enum SampleSupport {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SampleRecipe {
-    Triangle { spread: f64, blend: f64 },
-    Segment { along: f64 },
+    /// Geodetic longitude and sine of latitude of a whole-surface draw.
+    FullSurface {
+        longitude: f64,
+        sine_latitude: f64,
+    },
+    /// Projected position in the support's gnomonic cube patch.
+    SphericalTriangle {
+        projected: [f64; 2],
+    },
+    Triangle {
+        spread: f64,
+        blend: f64,
+    },
+    Segment {
+        along: f64,
+    },
     Atom,
 }
 
@@ -161,10 +221,16 @@ fn validate_prepared_sampling(prepared: &PreparedSampling, logical_row: usize) -
         };
         let matching_recipe = matches!(
             (support, draw.recipe),
-            (
-                SampleSupport::AreaTriangle { .. },
-                SampleRecipe::Triangle { .. }
-            ) | (SampleSupport::Segment { .. }, SampleRecipe::Segment { .. })
+            (SampleSupport::FullSurface, SampleRecipe::FullSurface { .. })
+                | (
+                    SampleSupport::SphericalTriangle { .. },
+                    SampleRecipe::SphericalTriangle { .. }
+                )
+                | (
+                    SampleSupport::AreaTriangle { .. },
+                    SampleRecipe::Triangle { .. }
+                )
+                | (SampleSupport::Segment { .. }, SampleRecipe::Segment { .. })
                 | (
                     SampleSupport::GeographicSegment { .. },
                     SampleRecipe::Segment { .. }
@@ -183,7 +249,7 @@ fn validate_prepared_sampling(prepared: &PreparedSampling, logical_row: usize) -
 
 pub(crate) fn publish_sampling_array(
     prepared: PreparedSampling,
-    frame: Frame,
+    frame: Space,
 ) -> Result<PyGeometryArray> {
     use crate::geometry::publication::PublicationRows;
 
@@ -199,7 +265,7 @@ pub(crate) fn publish_sampling_array(
 
 pub(crate) fn publish_sampling_groups(
     rows: Vec<Option<PreparedSampling>>,
-    frame: Frame,
+    frame: Space,
     missing: Option<ValidityMask>,
 ) -> Result<Groups> {
     use crate::geometry::publication::PublicationRows;
@@ -262,7 +328,7 @@ pub(crate) fn sample_weighted<T>(
     weight: impl Fn(&T) -> f64,
     place: impl Fn(&T, &mut u64) -> Result<(Point, SampleRecipe)>,
 ) -> Result<Option<Vec<SampleDraw>>> {
-    sample_weighted_filtered(count, seed, pieces, weight, place, |_, _, _| true)
+    sample_weighted_filtered(count, seed, pieces, weight, place, |_, _, _, _| true)
 }
 
 pub(crate) fn sample_weighted_filtered<T>(
@@ -271,7 +337,7 @@ pub(crate) fn sample_weighted_filtered<T>(
     pieces: &[T],
     weight: impl Fn(&T) -> f64,
     place: impl Fn(&T, &mut u64) -> Result<(Point, SampleRecipe)>,
-    accept: impl Fn(&T, Point, &mut u64) -> bool,
+    accept: impl Fn(&T, Point, SampleRecipe, &mut u64) -> bool,
 ) -> Result<Option<Vec<SampleDraw>>> {
     let mut total = 0.0;
     let mut largest = 0.0_f64;
@@ -301,14 +367,16 @@ pub(crate) fn sample_weighted_filtered<T>(
     let mut draws = Vec::with_capacity(count);
     let mut state = seed;
     while draws.len() < count {
-        let pick = uniform_f64(&mut state) * total;
+        // Multiplication can round a draw up to `total`; keep it in the
+        // half-open interval so trailing zero-weight supports stay unselected.
+        let pick = (uniform_f64(&mut state) * total).min(total.next_down());
         let index = cumulative.partition_point(|&edge| edge <= pick);
         let element_id = index.min(pieces.len().saturating_sub(1));
         let support = pieces
             .get(element_id)
             .expect("a positive finite total comes from at least one piece");
         let (point, recipe) = place(support, &mut state)?;
-        if !accept(support, point, &mut state) {
+        if !accept(support, point, recipe, &mut state) {
             continue;
         }
         draws.push(SampleDraw {
@@ -377,6 +445,12 @@ fn collect_sample_triangles_inner(
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
         | Shape::Empty(..) => {},
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            ));
+        },
     }
     Ok(())
 }
@@ -448,6 +522,12 @@ fn collect_sample_atoms_inner(
             }
         },
         Shape::Empty(..) => {},
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            ));
+        },
     }
     Ok(())
 }

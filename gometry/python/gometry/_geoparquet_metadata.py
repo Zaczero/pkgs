@@ -8,7 +8,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from gometry._lib import CRS, GeometryError, ParseError
 
@@ -56,6 +56,8 @@ def _embedded_frame_conflicts(
     declared_epoch: float | None,
     *,
     declared_epoch_present: bool = True,
+    embedded_model: str | None = None,
+    declared_model: str | None = None,
 ) -> bool:
     """Whether declared frame metadata contradicts an embedded frame.
 
@@ -65,6 +67,12 @@ def _embedded_frame_conflicts(
     if embedded_crs is not None and (
         declared_crs is None
         or not CRS(embedded_crs).same_as(declared_crs, mode='ignore_axis_order')
+    ):
+        return True
+    if (
+        embedded_model is not None
+        and declared_model is not None
+        and embedded_model != declared_model
     ):
         return True
     return (
@@ -213,7 +221,9 @@ def _parse_geo_metadata(schema: Any) -> Mapping[str, Any]:
 def _validate_column_metadata(
     metadata: Mapping[str, Any],
     column_name: str,
-) -> tuple[Mapping[str, Any], str, str | None, float | None]:
+) -> tuple[
+    Mapping[str, Any], str, str | None, float | None, Literal['planar', 'spherical']
+]:
     columns = metadata.get('columns')
     if not isinstance(columns, Mapping):
         raise _metadata_error('columns must be an object')
@@ -257,7 +267,7 @@ def _validate_column_metadata(
         if key in column_metadata
     }
     frame = _parse_geoparquet_column_frame(frame_payload, column_name)
-    crs, epoch = frame.crs, frame.epoch
+    crs, epoch, model = frame.crs, frame.epoch, frame.model
     bbox = column_metadata.get('bbox')
     if bbox is not None:
         _validate_bbox(
@@ -266,4 +276,4 @@ def _validate_column_metadata(
             allow_antimeridian=_crs_allows_antimeridian_bbox(crs),
             allow_m=metadata.get('version', '').startswith('2.'),
         )
-    return column_metadata, encoding, crs, epoch
+    return column_metadata, encoding, crs, epoch, model

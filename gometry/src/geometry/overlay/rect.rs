@@ -25,10 +25,10 @@ pub(crate) fn rectangle_bounds(shape: &Shape) -> Option<Bounds> {
     let Shape::Polygon(polygon) = shape else {
         return None;
     };
-    if !polygon.holes.is_empty() || polygon.axes() != CoordinateAxes::XY {
+    if polygon.holes().next().is_some() || polygon.axes() != CoordinateAxes::XY {
         return None;
     }
-    let ring = polygon.shell.coords();
+    let ring = polygon.shell()?.coords();
     if ring.len() != 5 {
         return None;
     }

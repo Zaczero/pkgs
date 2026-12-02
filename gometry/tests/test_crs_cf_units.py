@@ -221,8 +221,12 @@ def test_epsg_2227_pure_cf_roundtrip_native_offset() -> None:
     del cf['crs_wkt']
     rebuilt = gm.CRS(cf)
     origin_e, origin_n = cf['false_easting'], cf['false_northing']
-    g_native = gm.Point(origin_e + 1000.0, origin_n, crs=2227).to_crs(4326)
-    g_rebuilt = gm.Point(origin_e + 1000.0, origin_n, crs=rebuilt).to_crs(4326)
+    g_native = gm.Point(origin_e + 1000.0, origin_n, space=gm.Space(crs=2227)).to_space(
+        gm.Space(crs=4326, model='planar')
+    )
+    g_rebuilt = gm.Point(
+        origin_e + 1000.0, origin_n, space=gm.Space(crs=rebuilt)
+    ).to_space(gm.Space(crs=4326, model='planar'))
     assert abs(g_native.x - g_rebuilt.x) < 1e-8
     assert abs(g_native.y - g_rebuilt.y) < 1e-8
 

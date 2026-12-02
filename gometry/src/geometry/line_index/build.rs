@@ -133,6 +133,19 @@ impl LineSegments for std::sync::Arc<ChartParts> {
 }
 
 impl LineIndex {
+    fn component_ends(lines: &[LineSeq]) -> Box<[usize]> {
+        if lines.len() <= 1 {
+            return Box::default();
+        }
+        let mut ends = Vec::with_capacity(lines.len().saturating_sub(1));
+        let mut end = 0_usize;
+        for line in lines.iter().take(lines.len().saturating_sub(1)) {
+            end = end.saturating_add(line.len().saturating_sub(1));
+            ends.push(end);
+        }
+        ends.into_boxed_slice()
+    }
+
     fn storage(upper: Option<usize>) -> (Vec<OrdinateSegment>, Vec<f64>) {
         let mut segments = Vec::new();
         let mut prefix = Vec::new();
@@ -149,7 +162,28 @@ impl LineIndex {
     /// shapes and `EmptyLinework` when there is no first vertex. Zero-total
     /// linework retains both endpoint identities.
     pub(crate) fn build(shape: &Shape, metric: &PlanarMetric) -> Result<Self> {
+        Self::build_with(shape, metric, false, super::wide::WidePrefix::build)
+    }
+
+    /// Build a physical index over the input's retained geographic curves.
+    pub(crate) fn build_retained(
+        shape: &Shape,
+        metric: &impl RetainedSegmentMetric,
+    ) -> Result<Self> {
+        Self::build_with(shape, metric, true, |segments| {
+            super::wide::WidePrefix::build_retained(segments, metric)
+        })
+    }
+
+    // Zero and subnormal totals select the retained prefix representation.
+    fn build_with(
+        shape: &Shape,
+        metric: &impl SegmentMetric,
+        keep_zero_wide: bool,
+        build_wide: impl FnOnce(&[OrdinateSegment]) -> Result<super::wide::WidePrefix>,
+    ) -> Result<Self> {
         let lines = shape.linework()?;
+        let component_ends = Self::component_ends(lines);
         let first = linework_first_point(lines).ok_or(GeometryErrorKind::EmptyLinework)?;
         let upper = ShapeCountQuery::default().segments(shape).ok();
         let (mut segments, mut prefix) = Self::storage(upper);
@@ -183,8 +217,16 @@ impl LineIndex {
             .find_map(|line| line.last())
             .unwrap_or(last);
         let segments = segments.into_boxed_slice();
-        let wide = if total.is_infinite() || (total != 0.0 && !total.is_normal()) {
-            Some(Box::new(super::wide::WidePrefix::build(&segments)?))
+        let wide = if total.is_infinite()
+            || (total != 0.0 && !total.is_normal())
+            || (keep_zero_wide && total == 0.0 && !segments.is_empty())
+        {
+            let wide = build_wide(&segments)?;
+            if total == 0.0 && wide.total().is_zero() {
+                None
+            } else {
+                Some(Box::new(wide))
+            }
         } else {
             None
         };
@@ -196,6 +238,7 @@ impl LineIndex {
         Ok(Self {
             segments,
             prefix,
+            component_ends,
             wide,
             total,
             first,
@@ -243,6 +286,7 @@ impl LineIndex {
         Ok(Self {
             segments,
             prefix,
+            component_ends: Box::default(),
             wide,
             total,
             first,
@@ -274,6 +318,7 @@ impl ChartLineIndex {
         metric: &impl ChartMetric,
     ) -> Result<Self> {
         let lines = shape.linework()?;
+        let component_ends = LineIndex::component_ends(lines);
         let first = linework_first_point(lines).ok_or(GeometryErrorKind::EmptyLinework)?;
         let last = lines
             .iter()
@@ -303,6 +348,7 @@ impl ChartLineIndex {
         Ok(Self {
             segments: parts,
             prefix: prefix.into_boxed_slice(),
+            component_ends,
             wide: None,
             total,
             first,

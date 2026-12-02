@@ -5,7 +5,7 @@ use core::str::FromStr;
 
 use super::{IndexMode, bits};
 use crate::coord::FaceIJK;
-use crate::{CellIndex, Direction, LatLng, NUM_HEX_VERTS, NUM_PENT_VERTS, error};
+use crate::{CellIndex, Direction, LatLng, NUM_HEX_VERTS, NUM_PENT_VERTS, ProjectionSeed, error};
 
 /// Maximum value for a cell vertex.
 const MAX: u8 = 5;
@@ -234,6 +234,24 @@ impl TryFrom<u64> for VertexIndex {
 
         // XXX: 0 is rejected by the mode check (mode cannot be 0).
         Ok(Self(NonZeroU64::new(value).expect("non-zero vertex index")))
+    }
+}
+
+impl VertexIndex {
+    /// Return the canonical owner's raw corner, without evaluating its projection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn projection_seed(self) -> ProjectionSeed {
+        let owner = self.owner();
+        let fijk = FaceIJK::from(owner);
+        let mut corner = None;
+        let visit = |seed, _| corner = Some(seed);
+        if owner.is_pentagon() {
+            fijk.visit_pentagon_boundary_seeds(owner.resolution(), self.vertex(), 1, visit);
+        } else {
+            fijk.visit_hexagon_boundary_seeds(owner.resolution(), self.vertex(), 1, visit);
+        }
+        corner.expect("one corner requested from the canonical owner")
     }
 }
 

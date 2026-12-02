@@ -9,6 +9,11 @@ pub(super) const RAD_TO_DEG: f64 = 180.0 / std::f64::consts::PI;
 const PHI2_TOL: f64 = 1.0e-12;
 const PHI2_MAX_ITER: usize = 15;
 
+/// Whether a latitude in radians is exactly a pole, without a tolerance band.
+pub(super) const fn is_literal_pole(latitude: f64) -> bool {
+    latitude.abs().to_bits() == std::f64::consts::FRAC_PI_2.to_bits()
+}
+
 pub(super) fn eccentricity_squared(ellipsoid: Ellipsoid) -> f64 {
     let d = 1.0 + ellipsoid.n;
     4.0 * ellipsoid.n / (d * d)
@@ -66,6 +71,10 @@ pub(super) struct Authalic {
 }
 
 impl Authalic {
+    /// This fixed executor's analytic forward and retained inverse series.
+    pub(super) fn domain_latitude(self) -> Option<super::bounds::latitude::Latitude> {
+        super::bounds::latitude::Latitude::fixed_authalic(self.es, self.qp, self.apa)
+    }
     pub(super) fn new(ellipsoid: Ellipsoid) -> Option<Self> {
         let es = eccentricity_squared(ellipsoid);
         let e = es.sqrt();
@@ -143,6 +152,10 @@ pub(in crate::crs) trait ProjectionKernel: Sized + Copy {
     type MethodParams: Copy + 'static;
 
     const SPECS: &'static [OperationSpec<Self::MethodParams>];
+    /// Whether longitude aliases are reduced in degrees before radian conversion.
+    ///
+    /// Literal Mercator retains unwrapped travel instead.
+    const PERIODIC_LONGITUDE: bool;
 
     fn setup(ellipsoid: Ellipsoid, params: Self::MethodParams) -> Result<Self::Setup>;
 

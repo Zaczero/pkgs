@@ -87,32 +87,51 @@ fn geodetic_latitude(beta: Radians, one_minus_f: f64) -> Degrees {
     )
 }
 
-/// Geodesic distance lower bounds from one fixed query point, on one CRS
-/// ellipsoid.
+/// Geodesic distance lower bounds from one fixed query point on one selected
+/// geodesic metric.
 pub(crate) struct GeodesicPruner {
     envelope: GeodesicEnvelopeBound,
 }
 
 impl GeodesicPruner {
-    /// Build a pruner for `point` on the `crs` ellipsoid.
+    /// Build a pruner using the selected metric surface.
     ///
-    /// `None` when the
-    /// ellipsoid is not oblate (the bound's proof needs `0 ≤ f < 1`) — callers
-    /// fall back to the exact full scan.
-    pub(crate) fn new_at(
-        crs: &str,
-        point: Point,
-        state: &crate::crs::RuntimeState,
-    ) -> Option<Self> {
+    /// A selected sphere supplies its own radius and zero flattening. The
+    /// ellipsoid is resolved from the model only when no sphere was selected.
+    /// `None` when the bound's oblate-surface proof does not apply or the point
+    /// is outside the admitted geographic domain; callers then refine without
+    /// pruning.
+    pub(crate) fn new_at(metric: &crs::MetricModel, point: Point) -> Option<Self> {
+        let crs::MetricModel::Geodesic {
+            crs, state, sphere, ..
+        } = metric
+        else {
+            return None;
+        };
+        let (major, flattening) = if let Some(radius) = sphere {
+            (radius.resolve(crs, state).ok()?.get(), 0.0)
+        } else {
+            let shape = crs::ellipsoid_shape_at(crs, state).ok()?;
+            (shape.semi_major.get(), shape.flattening)
+        };
+        Self::from_axes(major, flattening, point)
+    }
+
+    /// Build a pruner from an already resolved selected surface.
+    pub(crate) fn new_resolved(metric: &crs::GeodesicMetric, point: Point) -> Option<Self> {
+        Self::from_axes(metric.geodesic.a, metric.geodesic.f, point)
+    }
+
+    fn from_axes(major: f64, flattening: f64, point: Point) -> Option<Self> {
+        if !(0.0..1.0).contains(&flattening) {
+            return None;
+        }
         // Out-of-domain coordinates fall back to the exact path so they raise
         // the same domain error every other geodesic spelling raises, instead
         // of being silently pruned to an empty window.
         if !(-180.0..=180.0).contains(&point.x) || !(-90.0..=90.0).contains(&point.y) {
             return None;
         }
-        let shape = crs::ellipsoid_shape_at(crs, state).ok()?;
-        let major = shape.semi_major.get();
-        let flattening = shape.flattening;
         Some(Self {
             envelope: GeodesicEnvelopeBound::new(
                 major,
@@ -263,9 +282,45 @@ mod tests {
     }
 
     fn pruner(lon: f64, lat: f64) -> GeodesicPruner {
-        let state = crs::runtime_state_snapshot().expect("CRS runtime state is readable");
-        GeodesicPruner::new_at("EPSG:4326", Point::new(lon, lat).expect("finite"), &state)
+        let model = crs::metric_model(Some("EPSG:4326")).expect("WGS84 resolves");
+        GeodesicPruner::new_at(&model, Point::new(lon, lat).expect("finite"))
             .expect("WGS84 is oblate and the point is in domain")
+    }
+
+    #[test]
+    fn prolate_metrics_decline_the_oblate_envelope_bound() {
+        assert!(
+            GeodesicPruner::from_axes(
+                7_000_000.0,
+                -1.0 / 150.0,
+                Point::new(0.0, 0.0).expect("finite"),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn selected_sphere_pruning_uses_its_radius() {
+        let source = crs::metric_model(Some("EPSG:4326")).expect("WGS84 resolves");
+        let crs::MetricModel::Geodesic {
+            crs, frame, state, ..
+        } = source
+        else {
+            panic!("WGS84 resolves to a geodesic model");
+        };
+        let radius = crs::SphereRadius::new(1_000_000.0).expect("positive radius");
+        let model = crs::MetricModel::Geodesic {
+            crs,
+            frame,
+            state,
+            sphere: Some(crs::SelectedSphere::Radius(radius)),
+        };
+        let pruner = GeodesicPruner::new_at(&model, Point::new(0.0, 0.0).expect("finite"))
+            .expect("spherical bound is valid");
+
+        assert_eq!(pruner.envelope.minor_radius(), radius.get());
+        assert_eq!(pruner.envelope.one_minus_f(), 1.0);
     }
 
     /// The envelope bound never exceeds the Karney distance to any sampled

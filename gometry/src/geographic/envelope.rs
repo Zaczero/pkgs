@@ -3,10 +3,9 @@ use std::collections::BTreeSet;
 
 use super::view::{GeographicAdmissionEvent, SharedCoordinateRunKey};
 use super::{
-    CanonicalLongitude, ChartConnection, ChartPole, ChartStep, CircularInterval,
-    GeographicAdmissionError, GeographicCollectionOwners, GeographicFrame, Latitude, RingDomain,
-    RingSummary, ScalarGeographicView, SeamIdentity, publish_certified_minor_chain,
-    union_circular_intervals,
+    CanonicalLongitude, ChartConnection, ChartPole, CircularInterval, GeographicAdmissionError,
+    GeographicCollectionOwners, GeographicFrame, Latitude, RingDomain, RingSummary,
+    ScalarGeographicView, SeamIdentity, publish_certified_minor_chain, union_circular_intervals,
 };
 use crate::geometry::{
     Bounds, CoordSeq, ExpansionBudget, LineSeq, Point, Polygon, Ring, Shape, SupportRunKind,
@@ -93,9 +92,7 @@ impl ConnectedSupportRun {
             self.upper = self.current;
         }
         let lift_span = self.upper.0.wrapping_sub(self.lower.0);
-        matches!(connection.step, ChartStep::Circle(_))
-            || lift_span > 1
-            || (lift_span == 1 && self.upper.1.get() >= self.lower.1.get())
+        lift_span > 1 || (lift_span == 1 && self.upper.1.get() >= self.lower.1.get())
     }
 }
 
@@ -174,6 +171,13 @@ impl GeographicSupportAccumulator {
                     .get_or_insert_with(PolygonEnvelopeEffects::default)
                     .include_ring(summary, hole);
             },
+            GeographicAdmissionEvent::Full => {
+                self.effects = RingEnvelopeEffects {
+                    full_longitude: true,
+                    north_pole: true,
+                    south_pole: true,
+                };
+            },
             GeographicAdmissionEvent::EndPolygon => {
                 if let Some(polygon) = self.polygon.take() {
                     self.effects.replay(polygon.finish());
@@ -187,15 +191,22 @@ impl GeographicSupportAccumulator {
         frame: GeographicFrame,
         extrema: CoordinateExtrema,
     ) -> GeographicSupportProducts {
-        let mut latitude = extrema.latitude_bounds(frame);
-        if let Some(bounds) = &mut latitude {
-            if self.effects.north_pole {
-                bounds.north = Latitude::from_admitted(frame, frame.pole());
-            }
-            if self.effects.south_pole {
-                bounds.south = Latitude::from_admitted(frame, -frame.pole());
-            }
-        }
+        let latitude = if self.effects.north_pole && self.effects.south_pole {
+            Some(LatitudeBounds {
+                south: Latitude::from_admitted(frame, -frame.pole()),
+                north: Latitude::from_admitted(frame, frame.pole()),
+            })
+        } else {
+            extrema.latitude_bounds(frame).map(|mut bounds| {
+                if self.effects.north_pole {
+                    bounds.north = Latitude::from_admitted(frame, frame.pole());
+                }
+                if self.effects.south_pole {
+                    bounds.south = Latitude::from_admitted(frame, -frame.pole());
+                }
+                bounds
+            })
+        };
         let support = if self.effects.full_longitude {
             GeographicSupportEnvelope {
                 longitude: CircularInterval::Full,
@@ -295,8 +306,13 @@ impl GeographicSupportProducts {
         shapes: &[impl Borrow<Shape>],
         raw_bounds: Option<Bounds>,
     ) -> Option<Bounds> {
-        if let Some(products) =
-            raw_bounds.and_then(|bounds| Self::from_ordinary_bounds(frame, bounds))
+        if let Some(products) = raw_bounds
+            .filter(|_| {
+                shapes
+                    .iter()
+                    .all(|shape| !shape.borrow().has_surface_regions())
+            })
+            .and_then(|bounds| Self::from_ordinary_bounds(frame, bounds))
         {
             return products.public_bounds(frame);
         }
@@ -304,7 +320,8 @@ impl GeographicSupportProducts {
             Ok(products) => products.public_bounds(frame),
             Err(GeographicAdmissionError::Geographic(_))
                 if shapes.iter().all(|shape| {
-                    !crate::geometry::crosses_antimeridian_in_frame(shape.borrow(), frame)
+                    !shape.borrow().has_surface_regions()
+                        && !crate::geometry::crosses_antimeridian_in_frame(shape.borrow(), frame)
                 }) =>
             {
                 // Invalid noncrossing rows keep their old raw bounds; a failed
@@ -374,9 +391,16 @@ impl GeographicSupportEnvelope {
     }
 
     pub(crate) fn into_shape(self, frame: GeographicFrame) -> crate::error::Result<Shape> {
-        let Some((south, north)) = self.latitude_bounds() else {
+        let Some(latitude) = self.latitude else {
             return Ok(Shape::empty_polygon());
         };
+        if matches!(self.longitude, CircularInterval::Full)
+            && latitude.south.chart_pole(frame) == Some(ChartPole::South)
+            && latitude.north.chart_pole(frame) == Some(ChartPole::North)
+        {
+            return Ok(Shape::Polygon(Polygon::full()));
+        }
+        let (south, north) = (latitude.south.get(), latitude.north.get());
         let axis = frame.longitude();
         let longitudes = realization_longitudes(self.longitude, axis);
         if longitudes.is_empty() {
@@ -514,8 +538,9 @@ impl GeographicSupportProducts {
         shape: &Shape,
         raw_bounds: Option<Bounds>,
     ) -> Result<Self, GeographicAdmissionError> {
-        if let Some(products) =
-            raw_bounds.and_then(|bounds| Self::from_ordinary_bounds(frame, bounds))
+        if let Some(products) = raw_bounds
+            .filter(|_| !shape.has_surface_regions())
+            .and_then(|bounds| Self::from_ordinary_bounds(frame, bounds))
         {
             return Ok(products);
         }

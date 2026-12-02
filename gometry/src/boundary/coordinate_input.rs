@@ -48,7 +48,7 @@ pub(crate) use model::{
     CoordSeqBuffer, CoordSeqBufferMode, CoordSeqShape, CoordSeqStructure, CoordinateInput,
 };
 pub(crate) use parameters::{
-    DefaultedF64Input, DefaultedI64Input, F64Param, FloatInput, I64Param, float_values,
-    float_values_at_most, float_values_exact, reject_multidimensional_coordinate_array,
+    DefaultedF64Input, F64Param, FloatInput, I64Param, float_values, float_values_at_most,
+    float_values_exact, reject_multidimensional_coordinate_array,
 };
 use parameters::{coordinate_scalar_named, reject_coordinate_buffer_rank};

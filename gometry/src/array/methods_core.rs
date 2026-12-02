@@ -1,25 +1,22 @@
 //! Core `GeometryArray` methods: construction, metadata, properties, iteration.
 
-use numpy::PyArrayMethods as _;
 use pyo3::PyErr;
-use pyo3::types::{PyInt, PyList};
+use pyo3::types::{PyInt, PyList, PyString, PyStringMethods as _};
 
 use crate::array::{
-    ArrayRow, Bound, Bounds, CRSError, Crs, FrameAdoption, GeometryKind, Py, PyAny,
-    PyAnyMethods as _, PyCoordinates, PyCrs, PyDict, PyDictMethods as _, PyGeometry,
-    PyGeometryArray, PyListMethods as _, PyRef, PyResult, PyTuple, PyTypeError, PyTypeMethods as _,
-    Python, Result, SVG_ARRAY_PREVIEW, Shape, bool_array, coerce_present_geometry_items,
-    coordinate_epoch_option, crs, crs_arc, exact_geometry, geometry,
+    ArrayRow, Bound, Bounds, CRSError, GeometryKind, Py, PyAny, PyAnyMethods as _, PyCoordinates,
+    PyCrs, PyDict, PyDictMethods as _, PyGeometryArray, PyListMethods as _, PyRef, PyResult,
+    PyTuple, PyTypeError, Python, Result, SVG_ARRAY_PREVIEW, Shape, bool_array,
+    coerce_present_geometry_items, crs, crs_arc, exact_geometry, geometry,
     geometry_array_svg_grid_html_masked, line_is_ccw, line_is_simple, line_is_valid,
-    map_coordinates_callback, parse_coordinate_replacement, parse_crs, polygon_is_valid, pymethods,
+    map_coordinates_callback, parse_coordinate_replacement, polygon_is_valid, pymethods,
     require_geojson_crs,
 };
 use crate::boundary::coordinates::checked_vector_len;
 use crate::boundary::metadata;
-use crate::crs::frame;
-use crate::crs::frame::FrameError;
 #[cfg(test)]
 use crate::geometry::CoordSeq;
+use crate::geometry::space::{Space, SpaceRequest};
 use crate::geometry::storage::kernels::{
     geographic_total_bounds_from_columns, raw_total_bounds_from_columns,
 };
@@ -28,60 +25,26 @@ use crate::geometry::{
     TopologyDomain, line_is_closed_in_domain, shape_is_closed_in_domain, storage,
 };
 use crate::predicates::unary;
-use crate::py::functions::bulk_rows::{StreamedShape, stream_bulk_owned};
+use crate::py::functions::bulk_rows::stream_geometry_values;
 use crate::py::functions::geometry_io;
-use crate::py::list_array::ListArray;
-use crate::py::numpy::int64_array;
-use crate::py::support::{geojson_domain_metric, own_geometry_item, parse_owned_geometry_item};
+use crate::py::numpy::{int64_array, is_numpy_ndarray, object_array};
+use crate::py::space::{PySpace, declared_space};
+use crate::py::vectors::Groups;
 use crate::py::viz;
-
-fn type_module(value: &Bound<'_, PyAny>) -> PyResult<String> {
-    value.get_type().getattr("__module__")?.extract()
-}
 
 fn polygon_row_is_valid(polygon: Option<&crate::geometry::Polygon>) -> Result<bool> {
     polygon.map_or(Ok(true), polygon_is_valid)
 }
 
-fn normalize_streamed_geometry(
-    mut geometry: PyGeometry,
-    explicit_crs: Option<&Crs>,
-    explicit_epoch: Option<f64>,
-    row: usize,
-) -> Result<PyGeometry> {
-    if let Some(expected) = explicit_crs {
-        if let Some(actual) = geometry.crs_ref()
-            && !frame::crs_operationally_equal(actual, expected)?
-        {
-            return Err(FrameError::SharedCrs {
-                context: "GeometryArray".into(),
-                index: row,
-                first: Some(expected.clone()),
-                other: Some(actual.clone()),
-            }
-            .into());
-        }
-        geometry.set_crs_keep_epoch(Some(expected.clone()))?;
-    }
-    if let Some(expected) = explicit_epoch {
-        if let Some(actual) = geometry.epoch()
-            && !frame::epochs_equal(actual, expected)
-        {
-            return Err(FrameError::SharedEpoch {
-                context: "GeometryArray".into(),
-                index: row,
-                first: Some(expected),
-                other: Some(actual),
-            }
-            .into());
-        }
-        geometry.set_epoch_keep_crs(Some(expected))?;
-    }
-    Ok(geometry)
-}
-
 fn is_shapely_geometry(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok(type_module(value)?.starts_with("shapely.geometry."))
+    let module = value
+        .get_type()
+        .getattr(pyo3::intern!(value.py(), "__module__"))?;
+    Ok(module
+        .cast::<PyString>()
+        .ok()
+        .and_then(|name| name.to_str().ok())
+        .is_some_and(|name| name.starts_with("shapely.geometry.")))
 }
 
 /// Vectorize homogeneous Shapely list/object-ndarray ingestion through one
@@ -93,12 +56,7 @@ fn shapely_wkb_batch<'py>(
     items: &[Bound<'py, PyAny>],
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let is_list = values.cast::<PyList>().is_ok();
-    let value_type = values.get_type();
-    let is_ndarray = value_type.name()? == "ndarray"
-        && value_type
-            .getattr(pyo3::intern!(values.py(), "__module__"))?
-            .extract::<&str>()?
-            == "numpy";
+    let is_ndarray = !is_list && is_numpy_ndarray(values)?;
     let Some(first) = items.first() else {
         return Ok(None);
     };
@@ -110,15 +68,16 @@ fn shapely_wkb_batch<'py>(
             return Ok(None);
         }
     }
+    let py = values.py();
     Ok(Some(
-        values
-            .py()
-            .import("shapely")?
-            .getattr("to_wkb")?
+        py.import("shapely")?
+            .getattr(pyo3::intern!(py, "to_wkb"))?
             .call1((values,))?,
     ))
 }
 
+// The leading underscore is the Python convention for a module-private helper, and pickle stores
+// these names in its stream, so the name is a wire contract rather than a Rust style choice.
 #[pymethods]
 impl PyGeometryArray {
     /// Estimate one conformal metric CRS for all present rows.
@@ -131,19 +90,14 @@ impl PyGeometryArray {
     /// -------
     /// CRS
     ///
-    /// Raises
-    /// ------
-    /// CRSError
-    ///     If the array is CRS-free, has no present non-empty geometries, or
-    ///     cannot be covered by a local conformal CRS within the scale ceiling.
-    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> arr = gm.GeometryArray([gm.Point(-122.4, 37.8, crs=4326)])
+    /// >>> arr = gm.GeometryArray([gm.Point(-122.4, 37.8, space=gm.Space(crs=4326))])
     /// >>> arr.estimate_local_crs()
     /// CRS("EPSG:32610")
     pub fn estimate_local_crs(&self, py: Python<'_>) -> PyResult<PyCrs> {
+        self.reject_curves("estimate_local_crs")?;
         let source = self.crs_str().ok_or_else(|| {
             CRSError::new_err("estimate_local_crs requires a CRS-tagged geometry array")
         })?;
@@ -167,6 +121,20 @@ impl PyGeometryArray {
         Ok(PyCrs::from_definition(definition))
     }
 
+    /// Return independently owned copies of the selected rows.
+    ///
+    /// Row order, duplicates, missing values, geometry kinds, axes, complete
+    /// Space, and selected polygon interiors are preserved. The result does not
+    /// retain coordinate, validity, or prepared-product owners from the source array.
+    ///
+    /// Returns
+    /// -------
+    /// GeometryArray
+    ///     A compact array with storage independent of the source selection.
+    pub fn materialize(&self) -> PyResult<Self> {
+        Ok(self.materialize_rows()?)
+    }
+
     // NEP 13: opt out of numpy ufunc dispatch (we have our own & | - ^ /
     // predicates)
     #[classattr]
@@ -178,8 +146,8 @@ impl PyGeometryArray {
     /// Iterable values are consumed once in input order. ``None`` creates a
     /// missing row. A single ``Geometry`` is not a row iterable; wrap it in a
     /// one-item sequence. Rows may be native geometries, WKB byte buffers,
-    /// GeoJSON mappings, or objects exposing ``__geo_interface__``. ``crs=``
-    /// attaches shared metadata and never transforms coordinates.
+    /// GeoJSON mappings, or objects exposing ``__geo_interface__``. ``space=``
+    /// assigns raw imports and validates native values without transforming them.
     ///
     /// Parameters
     /// ----------
@@ -187,12 +155,11 @@ impl PyGeometryArray {
     ///     One native geometry, WKB buffer, GeoJSON mapping, or object exposing
     ///     ``__geo_interface__`` per input position; ``None`` marks a missing
     ///     row.
-    /// crs : CrsInput or None, optional, default None
-    ///     Shared CRS label. CRS-free rows adopt it; existing CRS values must
-    ///     be equivalent to it.
-    /// epoch : numeric scalar, 0-D numeric array, or None, optional, default None
-    ///     Shared coordinate epoch for a CRS that admits geometry epochs.
-    ///     Existing epochs must agree with it.
+    /// space : Space, optional
+    ///     Complete shared interpretation. Omission infers from native values or
+    ///     a declared column; an anonymous empty input defaults to unreferenced
+    ///     planar. Native values must have compatible frames and domains, and
+    ///     their curves must already use the selected model.
     ///
     /// Returns
     /// -------
@@ -203,101 +170,71 @@ impl PyGeometryArray {
     /// ------
     /// TypeError
     ///     If ``values`` is a single geometry or contains an unsupported value.
-    /// CRSError
-    ///     If ``crs`` cannot be resolved or an epoch is invalid for its CRS.
     /// CRSMismatchError
-    ///     If input CRS or epoch metadata conflicts with the shared frame.
+    ///     If a native or declared source frame conflicts with the shared Space.
     /// GeometryError
-    ///     If ``epoch`` is non-finite.
+    ///     If models conflict or mixed geographic points lack a common Space.
     /// ParseError
     ///     If a WKB or GeoJSON row is malformed.
     #[new]
-    #[pyo3(signature = (values, *, crs = None, epoch = None))]
-    pub fn new(
-        values: &Bound<'_, PyAny>,
-        crs: Option<&Bound<'_, PyAny>>,
-        epoch: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
+    #[pyo3(signature = (values, *, space = None))]
+    pub fn new(values: &Bound<'_, PyAny>, space: Option<&PySpace>) -> PyResult<Self> {
         if exact_geometry(values).is_some() {
             return Err(PyTypeError::new_err(
                 "GeometryArray requires an iterable; use GeometryArray([geom]) for one row or GeometryArray(geom.parts) to explode parts explicitly",
             ));
         }
-        let value_type = values.get_type();
-        let is_ndarray = value_type.name()? == "ndarray"
-            && value_type
-                .getattr(pyo3::intern!(values.py(), "__module__"))?
-                .extract::<&str>()?
-                == "numpy";
+        let selected = space.map(|space| &space.value);
+        if let Some(array) = crate::exact_geometry_array(values) {
+            return match selected {
+                Some(space) => {
+                    Ok(array.retag_frame(space.compatible(&array.frame, "GeometryArray")?))
+                },
+                None => Ok(array.clone()),
+            };
+        }
+        let declared = declared_space(values);
+        let is_ndarray = is_numpy_ndarray(values)?;
         if values.cast::<PyList>().is_err() && !is_ndarray {
-            let explicit_crs = parse_crs(crs)?;
-            let explicit_epoch = coordinate_epoch_option("epoch", epoch)?;
-            let policy_crs = explicit_crs.clone();
-            let parse_crs = explicit_crs.clone();
             let iter = values.try_iter()?;
-            return stream_bulk_owned(
-                values,
-                iter,
-                explicit_crs,
-                explicit_epoch,
-                Some("GeometryArray"),
-                move |item, _row| {
-                    own_geometry_item(
-                        item,
-                        crate::io::LegacyGeoJsonCrsPolicy::Adopt(policy_crs.as_deref()),
-                    )
-                },
-                move |item, row| {
-                    let geometry = parse_owned_geometry_item(
-                        item,
-                        crate::io::LegacyGeoJsonCrsPolicy::Adopt(parse_crs.as_deref()),
-                    )?;
-                    let geometry = normalize_streamed_geometry(
-                        geometry,
-                        parse_crs.as_ref(),
-                        explicit_epoch,
-                        row,
-                    )?;
-                    Ok(StreamedShape::Present {
-                        shape: geometry.shape.shape().clone(),
-                        crs: geometry.crs_ref().cloned(),
-                        epoch: geometry.epoch(),
-                    })
-                },
-            );
+            return stream_geometry_values(values, iter, selected, declared);
         }
         // Concrete list/ndarray batches retain their existing Shapely fast path
         // and batch coercion; arbitrary iterators take the row-at-a-time lane.
         let raw_items = crate::collect_py_iter(values, Ok)?;
         if let Some(wkb) = shapely_wkb_batch(values, &raw_items)? {
-            let parsed = geometry_io::from_wkb(values.py(), &wkb, crs, epoch)?;
-            return Ok(parsed
+            let parsed =
+                geometry_io::from_wkb(values.py(), &wkb, None, None, None, None, None, None)?;
+            let array = parsed
                 .bind(values.py())
                 .extract::<PyRef<'_, Self>>()?
-                .clone());
+                .clone();
+            let space = Space::for_import(
+                array.frame.frame().clone(),
+                selected,
+                "GeometryArray import",
+            )?;
+            return Ok(array.retag_frame(space));
         }
         // First-class missing rows: `None` items mark the validity lane; only
         // present items participate in coercion and frame resolution. The
         // native row builder restores their logical positions on publication.
         let mut mask = Vec::with_capacity(raw_items.len());
         mask.extend(raw_items.iter().map(pyo3::types::PyAnyMethods::is_none));
-        let explicit_crs = parse_crs(crs)?;
-        let explicit_epoch = coordinate_epoch_option("epoch", epoch)?;
         let coerced = coerce_present_geometry_items(
             raw_items.iter().filter(|item| !item.is_none()),
             false,
-            crate::io::LegacyGeoJsonCrsPolicy::Adopt(explicit_crs.as_deref()),
+            crate::io::LegacyGeoJsonCrsPolicy::Adopt(selected.and_then(Space::crs_str)),
+            selected,
         )?;
         drop(raw_items);
         let py = values.py();
         let result = py.detach(move || -> Result<Self> {
-            let mut items = coerced;
-            let frame = metadata::resolve_geometry_frames(
-                &mut items,
-                FrameAdoption {
-                    crs: explicit_crs,
-                    epoch: explicit_epoch,
-                },
+            let items = coerced;
+            let frame = metadata::resolve_geometry_spaces(
+                &items,
+                declared,
+                SpaceRequest::from(selected),
                 "GeometryArray",
             )?;
             let mut rows = crate::array::StreamingShapes::with_capacity(0, mask.len());
@@ -347,6 +284,18 @@ impl PyGeometryArray {
             SVG_ARRAY_PREVIEW,
         )?)
     }
+    /// Complete interpretation shared by every row, including missing rows.
+    ///
+    /// Returns
+    /// -------
+    /// Space
+    #[getter]
+    pub(crate) fn space(&self) -> PySpace {
+        PySpace {
+            value: self.frame.clone(),
+        }
+    }
+
     /// CRS shared by every geometry in the array, or ``None``.
     ///
     /// Returns
@@ -372,32 +321,24 @@ impl PyGeometryArray {
     #[getter("__geo_interface__")]
     pub fn geo_interface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         use pyo3::types::{PyDict, PyList};
+        self.reject_curves("__geo_interface__")?;
         require_geojson_crs(self.crs_str())?;
-        if self.has_m() || self.epoch().is_some() {
-            return Err(crate::PyTypeError::new_err(
-                crate::io::geojson_interface_error(),
-            ));
+        if self.has_m() {
+            return Err(crate::PyTypeError::new_err(crate::io::GEOJSON_M_ERROR));
         }
         let array = self.clone();
-        let mut metric_scratch = crate::dispatch::MetricScratch::default();
-        let (domain, metric) = geojson_domain_metric(self.crs_str(), &mut metric_scratch)?;
-        let metric_access = move || {
-            metric.geographic_chart_metric()?.ok_or_else(|| {
-                crate::crs::CrsError::invalid(
-                    "geographic GeoJSON source ordinates require the array CRS metric",
-                )
-            })
-        };
+        let domain = self.geojson_output_domain()?;
         let geometry_texts = py
             .detach(move || {
                 let mut texts: Vec<Option<String>> = Vec::with_capacity(array.len());
                 for row in array.row_operation().rows_with_missing(|| ()) {
-                    let text = match row {
-                        ArrayRow::Missing { .. } => None,
-                        ArrayRow::Present(row) => Some(row.row().try_with_shape(|shape| {
-                            crate::io::to_geojson_string_with_metric(shape, domain, &metric_access)
-                        })?),
-                    };
+                    let text =
+                        match row {
+                            ArrayRow::Missing { .. } => None,
+                            ArrayRow::Present(row) => Some(row.row().try_with_shape(|shape| {
+                                crate::io::to_geojson_string(shape, domain)
+                            })?),
+                        };
                     texts.push(text);
                 }
                 Ok::<_, crate::error::Error>(texts)
@@ -406,19 +347,19 @@ impl PyGeometryArray {
         let features = PyList::empty(py);
         for (row, text) in geometry_texts.iter().enumerate() {
             let feature = PyDict::new(py);
-            feature.set_item(pyo3::intern!(py, "type"), "Feature")?;
-            feature.set_item(pyo3::intern!(py, "id"), row)?;
-            feature.set_item(pyo3::intern!(py, "properties"), PyDict::new(py))?;
+            feature.set_item("type", "Feature")?;
+            feature.set_item("id", row)?;
+            feature.set_item("properties", PyDict::new(py))?;
             let geometry = match text {
                 Some(text) => crate::boundary::json_text_to_py(py, text)?.into_bound(py),
                 None => py.None().into_bound(py),
             };
-            feature.set_item(pyo3::intern!(py, "geometry"), geometry)?;
+            feature.set_item("geometry", geometry)?;
             features.append(feature)?;
         }
         let collection = PyDict::new(py);
-        collection.set_item(pyo3::intern!(py, "type"), "FeatureCollection")?;
-        collection.set_item(pyo3::intern!(py, "features"), features)?;
+        collection.set_item("type", "FeatureCollection")?;
+        collection.set_item("features", features)?;
         Ok(collection)
     }
     /// Per-geometry ordinate layout (see `Geometry.coordinate_axes`), with
@@ -514,7 +455,7 @@ impl PyGeometryArray {
         Ok(py.detach(|| {
             let bounds = self.compute_total_bounds()?;
             self.total_bounds_cache.get_or_init(|| bounds);
-            Ok::<_, crate::error::Error>(bounds)
+            Ok::<_, crate::error::BatchError>(bounds)
         })?)
     }
     /// Per-geometry OGC type name (see `Geometry.geometry_type`), with
@@ -587,16 +528,16 @@ impl PyGeometryArray {
     }
     /// Top-level parts grouped by source row.
     ///
-    /// Simple geometries form one-element groups, multipart and collection
-    /// geometries expose their immediate members, empty geometries form empty
-    /// groups, and missing source rows remain missing groups.
+    /// Single-part geometries form one-element groups, including typed empties.
+    /// Multipart and collection geometries expose their immediate members, so
+    /// an empty member list forms an empty group. Missing rows remain missing groups.
     ///
     /// Returns
     /// -------
-    /// ListArray
+    /// Groups
     ///     One group per input row; missing rows yield `None`.
     #[getter]
-    pub fn parts(&self, py: Python<'_>) -> PyResult<ListArray> {
+    pub fn parts(&self, py: Python<'_>) -> PyResult<Groups> {
         self.flat_map_shapes_groups(py, |shape| {
             let mut parts = Vec::with_capacity(shape.part_count());
             parts.extend(shape.parts());
@@ -604,7 +545,7 @@ impl PyGeometryArray {
         })
     }
     /// Per-geometry top-level part count (see `Geometry.num_geometries`):
-    /// ``1`` for a single point/line/polygon, including a typed empty; the
+    /// ``1`` for a single-part geometry, including a typed empty; the
     /// member count for a multi/collection, and ``0`` for an empty multipart
     /// or collection. Explicit empty members still count in their multipart's
     /// member count. Missing rows have count ``0``; use `.is_missing` to
@@ -686,16 +627,10 @@ impl PyGeometryArray {
             });
             values.push(measure.count_pyint(py).into_any().unbind());
         }
-        if let Some(values) = object_values {
-            let array = numpy::PyArray1::from_owned_object_array(
-                py,
-                numpy::ndarray::Array1::from_vec(values),
-            );
-            array.try_readwrite()?.make_nonwriteable();
-            Ok(array.into_any().unbind())
-        } else {
-            int64_array(py, int64_values)
-        }
+        object_values.map_or_else(
+            || int64_array(py, int64_values),
+            |values| object_array(py, values),
+        )
     }
     /// Return an array with selected coordinate ordinates replaced.
     ///
@@ -720,14 +655,6 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// GeometryArray
-    ///
-    /// Raises
-    /// ------
-    /// GeometryError
-    ///     If matrix and column arguments are mixed, dimensions or lengths do
-    ///     not match, or X/Y removal is requested.
-    /// InvalidGeometryError
-    ///     If replacement coordinates are non-finite or violate ring closure.
     ///
     /// Examples
     /// --------
@@ -778,13 +705,6 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// GeometryArray
-    ///
-    /// Raises
-    /// ------
-    /// GeometryError
-    ///     If ``func`` does not return a matrix with matching shape.
-    /// InvalidGeometryError
-    ///     If transformed coordinates are non-finite or violate ring closure.
     ///
     /// Examples
     /// --------
@@ -927,13 +847,40 @@ impl PyGeometryArray {
 }
 
 impl PyGeometryArray {
+    fn present_shapes_for_bounds(&self) -> crate::error::Result<Vec<std::borrow::Cow<'_, Shape>>> {
+        self.row_operation()
+            .present_rows()
+            .map(|row| {
+                use crate::geometry::storage::ShapeRow;
+                Ok(match row.row() {
+                    ShapeRow::Handle(plan) => std::borrow::Cow::Borrowed(plan.shape()),
+                    ShapeRow::Shape(shape) => std::borrow::Cow::Borrowed(shape),
+                    ShapeRow::Point(point) => std::borrow::Cow::Owned(Shape::Point(point)),
+                    ShapeRow::Packed(row) => std::borrow::Cow::Owned(row.to_shape()?),
+                })
+            })
+            .collect()
+    }
+
     /// Uncached array-wide bounds fold (geographic antimeridian when needed).
     pub(crate) fn compute_total_bounds(
         &self,
-    ) -> crate::error::Result<Option<(f64, f64, f64, f64)>> {
+    ) -> crate::error::BatchResult<Option<(f64, f64, f64, f64)>> {
         let domain = crate::geometry::topology_domain(&self.frame).ok();
+        if let Some(TopologyDomain::Spherical(frame)) = domain {
+            let mut support = crate::geometry::SphericalBounds::new(frame);
+            for row in self.row_operation().present_rows() {
+                row.row()
+                    .try_with_shape(|shape| support.include(shape))
+                    .map_err(|error| crate::error::BatchError::Row {
+                        row: row.logical(),
+                        error,
+                    })?;
+            }
+            return Ok(support.finish().map(Bounds::into_tuple));
+        }
         let element_bounds = self.existing_element_bounds();
-        if let Some(crate::geometry::TopologyDomain::Geographic(frame)) = domain {
+        if let Some(crate::geometry::TopologyDomain::Chart(frame)) = domain {
             if element_bounds.is_none()
                 && let Some(columns) = self.packed_columns()
                 && let Ok(bounds) = geographic_total_bounds_from_columns(&columns, frame)
@@ -963,18 +910,7 @@ impl PyGeometryArray {
             if ordinary {
                 return Ok(raw.map(Bounds::into_tuple));
             }
-            let shapes = row_operation
-                .present_rows()
-                .map(|row| {
-                    use crate::geometry::storage::ShapeRow;
-                    Ok(match row.row() {
-                        ShapeRow::Handle(plan) => std::borrow::Cow::Borrowed(plan.shape()),
-                        ShapeRow::Shape(shape) => std::borrow::Cow::Borrowed(shape),
-                        ShapeRow::Point(point) => std::borrow::Cow::Owned(Shape::Point(point)),
-                        ShapeRow::Packed(row) => std::borrow::Cow::Owned(row.to_shape()?),
-                    })
-                })
-                .collect::<crate::error::Result<Vec<_>>>()?;
+            let shapes = self.present_shapes_for_bounds()?;
             return Ok(
                 crate::geographic::GeographicSupportProducts::public_bounds_for_shapes(
                     frame, &shapes, None,
@@ -1191,6 +1127,12 @@ impl PyGeometryArray {
                             | Shape::MultiPolygon(_)
                             | Shape::GeometryCollection(_)
                             | Shape::Empty(..) => false,
+                            crate::geometry::Shape::Extended(extended) => {
+                                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                                    "is_convex",
+                                    extended.kind(),
+                                ));
+                            },
                         }
                     };
                     output.push(value);
@@ -1199,28 +1141,13 @@ impl PyGeometryArray {
         }
         Ok(output)
     }
-
-    pub(crate) fn crosses_antimeridian_unary_packed(
-        &self,
-        frame: crate::geographic::GeographicFrame,
-    ) -> Option<crate::error::Result<Vec<bool>>> {
-        if let Some(crosses) = self
-            .storage()
-            .lines_bool(|coords| Ok(crate::geometry::chain_crosses_antimeridian(coords, frame)))
-        {
-            return Some(crosses);
-        }
-        if let GeometryArrayStorage::Packed(PackedStorage::Points { .. }) = self.storage() {
-            return Some(Ok(vec![false; self.len()]));
-        }
-        None
-    }
 }
 
 #[cfg(test)]
 mod geographic_total_bounds_tests {
     use super::*;
-    use crate::crs::frame::{Frame, crs_arc_static};
+    use crate::crs::frame::crs_arc_static;
+    use crate::geometry::space::{DirectedRegionAdmission, GeometryModel};
     use crate::geometry::{Point, Polygon, Ring};
 
     fn polygon(points: &[(f64, f64)]) -> Shape {
@@ -1231,17 +1158,24 @@ mod geographic_total_bounds_tests {
                 .collect::<Vec<_>>(),
         )
         .expect("polygon coordinates");
-        Shape::Polygon(Polygon::new(
+        let shape = Shape::Polygon(Polygon::new(
             Ring::try_from_closed(coordinates).expect("closed ring"),
             Vec::new(),
-        ))
+        ));
+        DirectedRegionAdmission::default()
+            .admit(&shape)
+            .expect("chart polygon has directed sides")
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn mixed_total_bounds_folds_certified_rows_and_retains_alias_crossing() {
         crate::test_support::initialize_python();
-        let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).expect("CRS84");
+        let frame = Space::new(
+            crate::Frame::Crs(crs_arc_static("OGC:CRS84")),
+            GeometryModel::Chart,
+        )
+        .expect("CRS84 chart");
         let ordinary = polygon(&[
             (-10.0, -5.0),
             (10.0, -5.0),
@@ -1289,7 +1223,7 @@ mod mixed_replacement_row_note_tests {
     use pyo3::prelude::*;
 
     use super::PyGeometryArray;
-    use crate::crs::frame::Frame;
+    use crate::geometry::space::Space;
     use crate::geometry::storage::ValidityMask;
     use crate::geometry::storage::replacement::{CoordinateReplacement, ReplacementAxis};
     use crate::geometry::{CoordinateAxes, Shape, SharedSlice};
@@ -1304,7 +1238,7 @@ mod mixed_replacement_row_note_tests {
                 .expect("measured polygon");
             let array = PyGeometryArray::mixed_shapes(
                 vec![Shape::empty_point(), empty, Shape::empty_point(), polygon],
-                Frame::None,
+                Space::default(),
             )
             .expect("mixed geometry array")
             .with_missing_mask(Some(

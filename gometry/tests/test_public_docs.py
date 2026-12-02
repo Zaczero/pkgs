@@ -47,9 +47,9 @@ def test_documented_geographic_segmentize_contract() -> None:
     """Geographic max_length is measured in metres, unlike planar override."""
     import gometry as gm
 
-    line = gm.LineString([(0.0, 0.0), (1.0, 0.0)], crs=4326)
+    line = gm.LineString([(0.0, 0.0), (1.0, 0.0)], space=gm.Space(crs=4326))
     assert len(line.segmentize(20_000).coords) == 7
-    assert len(line.segmentize(0.25, unit='planar').coords) == 5
+    assert len(line.segmentize(0.25, metric='cartesian').coords) == 5
 
 
 def test_docs_figures_carry_no_inline_color() -> None:
@@ -149,7 +149,7 @@ def test_docs_figure_frame_and_aspect() -> None:
     assert separate_boxes[0] != separate_boxes[1]
 
     # A lon/lat frame is drawn at its latitude's aspect unless asked otherwise.
-    box = gm.box(0, 60, 2, 61, crs=4326)
+    box = gm.box(0, 60, 2, 61, space=gm.Space(crs=4326))
     assert viewbox(figures.figure(box, 'corrected')) != viewbox(
         figures.figure(box, 'raw degrees', aspect='raw')
     )

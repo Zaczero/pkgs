@@ -44,6 +44,47 @@ pub(in crate::grid) fn classify_h3_arc_contact(
     }
     classify_arc_contact_with_h3_fan(source, arc, Some(fan))
 }
+
+/// Contact together with a source-parameter enclosure of every possible
+/// contact in the directed longitude overlap. Consumers qualify activity on
+/// this entire interval rather than on one projected midpoint.
+pub(in crate::grid) fn classify_h3_arc_contact_bracket(
+    source: &AffineSourceArc,
+    arc: &OrderedMinorArc,
+    fan: &H3FanPlan,
+) -> (ArcContact, Bound) {
+    let relation = classify_h3_arc_contact(source, arc, fan);
+    let mut bracket = None::<Bound>;
+    if let Some((first, last)) = source_arc_shift_range(source, arc) {
+        for shift in first..=last {
+            let Some(shifted) = arc.with_longitude_shift(shift) else {
+                return (relation, source.domain);
+            };
+            let Some(parameter) = source
+                .longitude_span()
+                .zip(shifted.longitude.and_then(DirectedLongitudeSpan::envelope))
+                .and_then(
+                    |(source_span, arc_span)| match source_span.overlap(arc_span) {
+                        LongitudeOverlap::Disjoint => None,
+                        LongitudeOverlap::Contact { outer, .. } => source
+                            .parameter_at_longitude(outer)
+                            .and_then(|parameter| parameter.intersection(source.domain)),
+                    },
+                )
+            else {
+                continue;
+            };
+            bracket = Some(bracket.map_or(parameter, |previous| {
+                Bound::new(previous.lo.min(parameter.lo), previous.hi.max(parameter.hi))
+                    .expect("finite source parameter hull")
+            }));
+        }
+    }
+    (relation, bracket.unwrap_or(source.domain))
+}
+
+mod planar_image;
+pub(in crate::grid) use planar_image::classify_planar_image_contact;
 fn classify_arc_contact_with_h3_fan(
     source: &AffineSourceArc,
     arc: &OrderedMinorArc,
@@ -162,6 +203,16 @@ fn classify_general_contact(source: &AffineSourceArc, arc: &OrderedMinorArc) -> 
     let LongitudeOverlap::Contact { outer, inner } = source_span.overlap(arc_span) else {
         return ArcContact::None;
     };
+    // A nonzero enclosure settles a noncontact even when the plane function
+    // turns within the overlap and therefore has no strict derivative sign.
+    if let Some(parameter) = source
+        .parameter_at_longitude(outer)
+        .and_then(|parameter| parameter.intersection(source.domain))
+        && let Some(value) = source.plane_value(arc, parameter)
+        && !value.contains_zero()
+    {
+        return ArcContact::None;
+    }
     let Some(left) = plane_at_overlap_longitude(source, arc, outer.lo) else {
         return ArcContact::Uncertain;
     };
@@ -198,6 +249,11 @@ fn classify_vertical_contact(source: &AffineSourceArc, arc: &OrderedMinorArc) ->
         return ArcContact::Uncertain;
     };
     if matches!(source_lon.overlap(arc_lon), LongitudeOverlap::Disjoint) {
+        return ArcContact::None;
+    }
+    if let Some(value) = source.plane_value(arc, source.domain)
+        && !value.contains_zero()
+    {
         return ArcContact::None;
     }
     let (Some(left), Some(right)) = (
@@ -295,12 +351,10 @@ fn plane_at_overlap_longitude(
 /// They are deliberately not interval midpoints: B5's root proof needs two
 /// literal f64 parameters known to lie in every possible overlap.
 fn strict_inner_samples(inner: Bound) -> Option<(f64, f64)> {
-    let width = inner.hi - inner.lo;
-    if !width.is_finite() || width <= 0.0 {
-        return None;
-    }
-    let first = inner.lo + width / 3.0;
-    let second = inner.lo + (2.0 * width) / 3.0;
+    // Bracket the complete representable interior. Fixed fractional samples
+    // miss ordinary crossings in the first or last third of the overlap.
+    let first = inner.lo.next_up();
+    let second = inner.hi.next_down();
     (first.is_finite()
         && second.is_finite()
         && inner.lo < first

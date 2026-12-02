@@ -344,7 +344,7 @@ pub(crate) struct AreaOfUse {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub(crate) struct AreaOfInterest {
     pub west: f64,
     pub south: f64,
@@ -352,7 +352,7 @@ pub(crate) struct AreaOfInterest {
     pub north: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, PartialOrd, Default)]
 pub(crate) struct TransformOptions {
     pub area_of_interest: Option<AreaOfInterest>,
     pub source_epoch: Option<f64>,
@@ -416,7 +416,7 @@ struct TransformExecutionState {
     operation: Option<OperationInfo>,
 }
 
-/// State accumulated by one [`TransformPlan`] execution.
+/// Execution policy and state accumulated by one [`TransformPlan`].
 ///
 /// The handle is cloneable so a plan can cross the Python GIL-release seam
 /// while its caller retains access to diagnostics. It is deliberately not
@@ -425,9 +425,35 @@ struct TransformExecutionState {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TransformExecution {
     state: std::sync::Arc<std::sync::Mutex<TransformExecutionState>>,
+    /// Required physical observation-epoch transition for geometry execution.
+    point_motion: Option<(f64, f64)>,
 }
 
 impl TransformExecution {
+    /// Begin an independent invocation with the same physical-motion policy.
+    ///
+    /// Unlike cloning a diagnostic handle, this does not share observations or
+    /// warning consumption with another query of a prepared source.
+    pub(crate) fn for_invocation(&self) -> Self {
+        Self {
+            state: std::sync::Arc::default(),
+            point_motion: self.point_motion,
+        }
+    }
+
+    /// Require each selected coordinate operation to carry this epoch motion.
+    pub(crate) fn with_point_motion(source_epoch: f64, target_epoch: f64) -> Self {
+        Self {
+            state: std::sync::Arc::default(),
+            point_motion: Some((source_epoch, target_epoch)),
+        }
+    }
+
+    /// Source and target observation epochs, when physical motion is required.
+    pub(crate) const fn point_motion(&self) -> Option<(f64, f64)> {
+        self.point_motion
+    }
+
     pub(crate) fn record_diagnostic(&self, message: String) {
         let mut state = self
             .state
@@ -607,6 +633,7 @@ pub(crate) struct GridInfo {
     pub available: bool,
 }
 
+/// Database metadata and local native-header availability of a transformation grid.
 #[derive(Debug, Clone, IntoPyObject)]
 pub(crate) struct GridDatabaseInfo {
     pub name: String,
@@ -614,6 +641,8 @@ pub(crate) struct GridDatabaseInfo {
     pub package_name: Option<String>,
     pub url: Option<String>,
     pub direct_download: bool,
+    /// Native grid metadata opens in the configured resource context.
+    /// This does not imply coverage or usable interpolation at every coordinate.
     pub available: bool,
 }
 
@@ -883,3 +912,25 @@ pub(crate) enum Zt<T> {
 pub(crate) type ZtLanes<'a> = Zt<&'a mut [f64]>;
 pub(crate) type ZtLaneRefs<'a> = Zt<&'a [f64]>;
 pub(crate) type ZtValues = Zt<f64>;
+
+#[cfg(test)]
+mod tests {
+    use super::TransformExecution;
+
+    #[test]
+    fn invocation_diagnostics_are_independent_and_keep_point_motion() {
+        let prepared = TransformExecution::with_point_motion(2012.5, 2026.0);
+        prepared.record_diagnostic("prepared".into());
+        let first = prepared.for_invocation();
+        let second = prepared.for_invocation();
+        first.record_diagnostic("first query".into());
+        second.record_diagnostic("second query".into());
+
+        assert_eq!(prepared.take_diagnostic().as_deref(), Some("prepared"));
+        assert_eq!(first.take_diagnostic().as_deref(), Some("first query"));
+        assert_eq!(second.take_diagnostic().as_deref(), Some("second query"));
+        for execution in [&prepared, &first, &second] {
+            assert_eq!(execution.point_motion(), Some((2012.5, 2026.0)));
+        }
+    }
+}

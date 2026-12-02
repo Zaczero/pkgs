@@ -83,7 +83,6 @@ fn ordinary_coverage_preparation_preserves_the_evaluation_balance() {
     let analysis = analyze_geographic_coverage_with_work(
         &rows,
         GeographicFrame::crs84(),
-        0.0,
         "coverage_clean",
         &mut work,
     )
@@ -108,7 +107,7 @@ fn ordinary_coverage_preparation_preserves_the_evaluation_balance() {
 }
 
 #[test]
-fn coverage_native_admission_debits_the_ordinary_accounts_budget() {
+fn coverage_native_publication_does_not_run_an_output_candidate_search() {
     let rows = overlapping_rows();
     let frame = GeographicFrame::crs84();
     let mut budget = EvaluationBudget::new("coverage_clean", 0).expect("coverage budget");
@@ -116,9 +115,8 @@ fn coverage_native_admission_debits_the_ordinary_accounts_budget() {
     work.charge_evaluations(1).expect("prepaid evaluation");
     let evaluation_ticks = work.budget_mut().spent_ticks_for_test();
     assert!(evaluation_ticks > 0);
-    let analysis =
-        analyze_geographic_coverage_with_work(&rows, frame, 0.0, "coverage_clean", &mut work)
-            .expect("ordinary source analysis");
+    let analysis = analyze_geographic_coverage_with_work(&rows, frame, "coverage_clean", &mut work)
+        .expect("ordinary source analysis");
     let assignment = analysis
         .assign_cleaning_faces(
             Some(&rows.each_ref().map(Shape::area)),
@@ -129,7 +127,7 @@ fn coverage_native_admission_debits_the_ordinary_accounts_budget() {
         )
         .expect("ordinary face selection");
     let context: SourceArcContext<'_, '_> =
-        SourceArcContext::new(TopologyDomain::Geographic(frame), None);
+        SourceArcContext::new(TopologyDomain::Chart(frame), None);
     let _receipt = analysis
         .coverage_drawing_receipt(
             &assignment,
@@ -141,12 +139,7 @@ fn coverage_native_admission_debits_the_ordinary_accounts_budget() {
         .expect("genuine Native coverage receipt");
     let evaluations = work.evaluations;
     let spent = work.budget_mut().spent_ticks_for_test();
-    assert!(evaluations > 1);
-    assert!(
-        spent
-            > u128::from(evaluations)
-                .checked_mul(evaluation_ticks)
-                .expect("fixture evaluation work fits"),
-        "Native admission must debit the same budget beyond outer evaluation events",
-    );
+    assert_eq!(evaluations, 1);
+    assert_eq!(spent, evaluation_ticks);
+    assert!(work.primitive_ticks > 0);
 }

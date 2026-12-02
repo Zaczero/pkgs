@@ -88,11 +88,13 @@ def test_transform_engine_reports_degraded_proj_directly() -> None:
 
 
 def test_internal_transform_diagnostic_does_not_leak_to_next_call() -> None:
-    values = gm.GeometryArray([gm.Point(-104.0, 40.0, crs=4267)])
+    values = gm.GeometryArray([gm.Point(-104.0, 40.0, space=gm.Space(crs=4267))])
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter('always')
         gm.h3_cells(values, resolution=5)
-        gm.Point(0.0, 0.0, crs=4326).to_crs(3857)
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        )
     assert not [item for item in seen if item.category is gm.AccuracyWarning]
 
 
@@ -198,19 +200,21 @@ def test_internal_transform_diagnostic_does_not_leak_to_next_call() -> None:
     ],
 )
 def test_internal_grid_operations_consume_reprojection_diagnostics(operation) -> None:
-    point = gm.Point(-104.0, 40.0, crs=4267)
+    point = gm.Point(-104.0, 40.0, space=gm.Space(crs=4267))
     values = gm.GeometryArray([point])
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter('always')
         operation(point, values)
-        gm.Point(0.0, 0.0, crs=4326).to_crs(3857)
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        )
     assert not [item for item in seen if item.category is gm.AccuracyWarning]
 
 
 def test_internal_grid_error_consumes_reprojection_diagnostic() -> None:
     values = gm.GeometryArray([
-        gm.Point(-104.0, 40.0, crs=4267),
-        gm.Point(-104.0, 89.0, crs=4267),
+        gm.Point(-104.0, 40.0, space=gm.Space(crs=4267)),
+        gm.Point(-104.0, 89.0, space=gm.Space(crs=4267)),
     ])
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter('always')
@@ -218,22 +222,26 @@ def test_internal_grid_error_consumes_reprojection_diagnostic() -> None:
             gm.InvalidGeometryError, match='square Web Mercator tile grid'
         ):
             gm.tile_cells(values, zoom=5)
-        gm.Point(0.0, 0.0, crs=4326).to_crs(3857)
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        )
     assert not [item for item in seen if item.category is gm.AccuracyWarning]
 
 
 def test_internal_transform_error_preserves_error_and_consumes_diagnostic() -> None:
     values = gm.GeometryArray([
-        gm.Point(-104.0, 40.0, crs=4267),
-        gm.Point(-104.0, 91.0, crs=4267),
+        gm.Point(-104.0, 40.0, space=gm.Space(crs=4267)),
+        gm.Point(-104.0, 91.0, space=gm.Space(crs=4267)),
     ])
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter('always')
         with pytest.raises(gm.TransformError) as error:
             gm.tile_cells(values, zoom=5)
-        gm.Point(0.0, 0.0, crs=4326).to_crs(3857)
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        )
     assert error.value.source == 'EPSG:4267'
-    assert error.value.target == 'EPSG:4326'
+    assert error.value.target == 'OGC:CRS84'
     assert 'while processing array element 1' in error.value.__notes__
     assert 'latitude 9.1e1 is outside the geographic coordinate domain' in str(
         error.value
@@ -242,13 +250,15 @@ def test_internal_transform_error_preserves_error_and_consumes_diagnostic() -> N
 
 
 def test_internal_grid_diagnostic_does_not_survive_cache_lifecycle() -> None:
-    point = gm.Point(-104.0, 40.0, crs=4267)
+    point = gm.Point(-104.0, 40.0, space=gm.Space(crs=4267))
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter('always')
         gm.H3Cell(point, resolution=5)
         gm.crs_clear_cache()
         gm.crs_reset()
-        gm.Point(0.0, 0.0, crs=4326).to_crs(3857)
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=3857, model='planar')
+        )
     assert not [item for item in seen if item.category is gm.AccuracyWarning]
 
 
@@ -256,8 +266,12 @@ def test_internal_grid_diagnostic_does_not_survive_cache_lifecycle() -> None:
     'transform',
     [
         lambda: gm.crs_transform(4267, 4326, -104.0, 40.0),
-        lambda: gm.Point(-104.0, 40.0, crs=4267).to_crs(4326),
-        lambda: gm.GeometryArray([gm.Point(-104.0, 40.0, crs=4267)]).to_crs(4326),
+        lambda: gm.Point(-104.0, 40.0, space=gm.Space(crs=4267)).to_space(
+            gm.Space(crs=4326, model='planar')
+        ),
+        lambda: gm.GeometryArray([
+            gm.Point(-104.0, 40.0, space=gm.Space(crs=4267))
+        ]).to_space(gm.Space(crs=4326, model='planar')),
         lambda: gm.crs_transform_bounds(4267, 4326, (-104.0, 40.0, -104.0, 40.0)),
     ],
     ids=['coordinates', 'geometry', 'array', 'bounds'],
@@ -315,6 +329,46 @@ def test_replaced_grid_is_reprobed_before_public_availability_and_execution(
     assert not [item for item in seen if item.category is gm.AccuracyWarning]
     with pytest.raises(gm.TransformError, match='No operation matching criteria found'):
         gm.crs_transform(4267, 4326, -104.0, 40.0, only_best=True)
+
+
+@pytest.mark.parametrize(
+    'name',
+    [
+        pytest.param('ca_nrc_NAD83v70VG.tif', id='velocity'),
+        pytest.param('us_noaa_alhpgn.tif', id='regional-horizontal'),
+    ],
+)
+def test_grid_availability_opens_native_headers_without_sampling(name: str) -> None:
+    gm.crs_configure(search_paths=[Path(__file__).with_name('fixtures')])
+
+    assert gm.crs_grid(name)['available'] is True
+
+
+def test_readable_grid_remains_available_outside_its_coordinate_coverage() -> None:
+    gm.crs_configure(search_paths=[Path(__file__).with_name('fixtures')])
+    name = 'us_noaa_alhpgn.tif'
+    assert gm.crs_grid(name)['available'] is True
+
+    # This Alabama grid is readable, but its extent excludes (-104, 40).
+    with pytest.raises(gm.TransformError, match='outside grid'):
+        gm.crs_apply(
+            f'+proj=hgridshift +grids={name} +ellps=WGS84',
+            math.radians(-104.0),
+            math.radians(40.0),
+        )
+    assert gm.crs_grid(name)['available'] is True
+
+
+def test_velocity_grid_availability_uses_the_configured_writable_directory(
+    tmp_path: Path,
+) -> None:
+    name = 'ca_nrc_NAD83v70VG.tif'
+    gm.crs_configure(search_paths=[tmp_path], user_writable_directory=None)
+    assert gm.crs_grid(name)['available'] is False
+
+    shutil.copyfile(Path(__file__).with_name('fixtures') / name, tmp_path / name)
+    gm.crs_configure(search_paths=[], user_writable_directory=tmp_path)
+    assert gm.crs_grid(name)['available'] is True
 
 
 def test_malformed_grid_is_not_reported_as_available(tmp_path: Path) -> None:
@@ -508,7 +562,7 @@ def test_free_threaded_internal_grid_diagnostics_stay_owned() -> None:
         point = gm.Point(
             -104.0 if index % 2 == 0 else -100.0,
             40.0 if index % 2 == 0 else 55.0,
-            crs=4267,
+            space=gm.Space(crs=4267),
         )
         barrier.wait(timeout=_FREE_THREADED_BARRIER_TIMEOUT_SECONDS)
         with warnings.catch_warnings(record=True) as seen:
@@ -517,7 +571,9 @@ def test_free_threaded_internal_grid_diagnostics_stay_owned() -> None:
                 gm.H3Cell(point, resolution=5)
             else:
                 gm.s2_cells(gm.GeometryArray([point]), level=5)
-            gm.Point(0.0, 0.0, crs=4326).to_crs(3857)
+            gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+                gm.Space(crs=3857, model='planar')
+            )
         warning_counts[index] = sum(
             item.category is gm.AccuracyWarning for item in seen
         )

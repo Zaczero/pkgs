@@ -1,7 +1,3 @@
-fn realization_budget() -> ExpansionBudget {
-    ExpansionBudget::new("minimum_bounding_circle", "realization")
-}
-
 #[expect(
     clippy::arithmetic_side_effects,
     reason = "the Fisher-Yates upper bound iterates from length down through two"

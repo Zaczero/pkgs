@@ -1,15 +1,34 @@
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use super::plan::{Plan, Route};
 use super::{
-    Arc, CoordSeq, ExpansionBudget, GeographicFrame, Point, Result,
-    ensure_coordseq_vertex_capacity, interpolate_subdivision_ordinate, line_segments,
+    CoordSeq, ExpansionBudget, GeographicFrame, Point, Result, ensure_coordseq_vertex_capacity,
+    interpolate_subdivision_ordinate, line_segments,
 };
+
+/// A distinct original CRS ellipsoid, shared by detached subdivision workers.
+/// Resolve it only when a route emits an attributed geographic source sample.
+pub(crate) struct SegmentSourceEllipsoid {
+    measuring: crate::crs::GeodesicMetric,
+    original: OnceLock<crate::crs::GeodesicMetric>,
+}
+
+impl SegmentSourceEllipsoid {
+    pub(super) fn get(&self) -> Result<&geographiclib_rs::Geodesic> {
+        let original = self.original.get_or_try_init(|| {
+            self.measuring
+                .source_ordinate_metric()
+                .map(|metric| metric.expect("explicit sphere has a distinct CRS field ellipsoid"))
+        })?;
+        Ok(&original.geodesic)
+    }
+}
 
 /// How interior vertices are placed along a segment.
 ///
-/// Z and M stay per-column under every placement — they are attribute ramps,
-/// not positions.
+/// Z and M follow the original source edge even when an explicit route places
+/// the new XY away from that edge.
 #[derive(Clone, Copy)]
 pub(crate) enum SegmentPlacement<'a> {
     /// Straight line in coordinate space (projected or CRS-free input).
@@ -18,34 +37,92 @@ pub(crate) enum SegmentPlacement<'a> {
     PlanarScaled(f64),
     /// Along the straight coordinate-chart edge, at equal ellipsoidal
     /// arclength, for geographic coordinates in the typed native frame.
-    Chart(&'a geographiclib_rs::Geodesic, GeographicFrame),
+    Chart(
+        &'a geographiclib_rs::Geodesic,
+        GeographicFrame,
+        Option<&'a SegmentSourceEllipsoid>,
+    ),
+    /// Literal coordinate-plane travel measured on a geographic spheroid.
+    Literal(&'a geographiclib_rs::Geodesic, GeographicFrame),
+    /// Along the source's minor great-circle arc, measured on the spheroid.
+    Spherical(
+        &'a geographiclib_rs::Geodesic,
+        GeographicFrame,
+        Option<&'a SegmentSourceEllipsoid>,
+    ),
     /// Along the shortest ellipsoidal path between geographic endpoints.
-    Geodesic(&'a geographiclib_rs::Geodesic, GeographicFrame),
+    Geodesic(
+        &'a geographiclib_rs::Geodesic,
+        GeographicFrame,
+        crate::geometry::TopologyDomain,
+        Option<&'a SegmentSourceEllipsoid>,
+    ),
     /// Along the constant-bearing route between geographic endpoints.
-    Rhumb {
-        crs: &'a str,
-        state: &'a crate::crs::RuntimeState,
-        frame: GeographicFrame,
-    },
+    Rhumb(
+        &'a crate::crs::GeodesicMetric,
+        crate::geometry::TopologyDomain,
+        Option<&'a SegmentSourceEllipsoid>,
+    ),
 }
 
 #[derive(Clone)]
 pub(crate) enum SegmentPlacementOwned {
     Planar,
-    Chart(geographiclib_rs::Geodesic, GeographicFrame),
-    Geodesic(geographiclib_rs::Geodesic, GeographicFrame),
-    Rhumb {
-        #[expect(
-            clippy::rc_buffer,
-            reason = "reuse the operation metric's canonical CRS allocation without copying the label"
-        )]
-        crs: Arc<String>,
-        state: Arc<crate::crs::RuntimeState>,
-        frame: GeographicFrame,
-    },
+    Chart(
+        geographiclib_rs::Geodesic,
+        GeographicFrame,
+        Option<Arc<SegmentSourceEllipsoid>>,
+    ),
+    Literal(geographiclib_rs::Geodesic, GeographicFrame),
+    Spherical(
+        geographiclib_rs::Geodesic,
+        GeographicFrame,
+        Option<Arc<SegmentSourceEllipsoid>>,
+    ),
+    Geodesic(
+        geographiclib_rs::Geodesic,
+        GeographicFrame,
+        crate::geometry::TopologyDomain,
+        Option<Arc<SegmentSourceEllipsoid>>,
+    ),
+    Rhumb(
+        crate::crs::GeodesicMetric,
+        crate::geometry::TopologyDomain,
+        Option<Arc<SegmentSourceEllipsoid>>,
+    ),
 }
 
 impl SegmentPlacementOwned {
+    /// Prepare the selected measuring route without admitting a field surface.
+    pub(crate) fn physical(
+        metric: &crate::crs::GeodesicMetric,
+        domain: crate::geometry::TopologyDomain,
+        path: Option<crate::NavigationPath>,
+    ) -> Self {
+        use crate::geometry::TopologyDomain;
+        let source = || {
+            (domain.is_geographic() && metric.sphere.is_some()).then(|| {
+                Arc::new(SegmentSourceEllipsoid {
+                    measuring: metric.clone(),
+                    original: OnceLock::new(),
+                })
+            })
+        };
+        match path {
+            None if matches!(domain, TopologyDomain::Spherical(_)) => {
+                Self::Spherical(*metric.geodesic, metric.frame, source())
+            },
+            None if matches!(domain, TopologyDomain::Cartesian) => {
+                Self::Literal(*metric.geodesic, metric.frame)
+            },
+            None => Self::Chart(*metric.geodesic, metric.frame, source()),
+            Some(crate::NavigationPath::Geodesic) => {
+                Self::Geodesic(*metric.geodesic, metric.frame, domain, source())
+            },
+            Some(crate::NavigationPath::Rhumb) => Self::Rhumb(metric.clone(), domain, source()),
+        }
+    }
+
     pub(crate) fn for_segmentize(&self, length: f64, scale: f64) -> (SegmentPlacement<'_>, f64) {
         let native = length / scale;
         if matches!(self, Self::Planar) && !native.is_normal() {
@@ -58,12 +135,18 @@ impl SegmentPlacementOwned {
     pub(crate) fn as_borrowed(&self) -> SegmentPlacement<'_> {
         match self {
             Self::Planar => SegmentPlacement::Planar,
-            Self::Chart(geodesic, frame) => SegmentPlacement::Chart(geodesic, *frame),
-            Self::Geodesic(geodesic, frame) => SegmentPlacement::Geodesic(geodesic, *frame),
-            Self::Rhumb { crs, state, frame } => SegmentPlacement::Rhumb {
-                crs,
-                state,
-                frame: *frame,
+            Self::Chart(geodesic, frame, source) => {
+                SegmentPlacement::Chart(geodesic, *frame, source.as_deref())
+            },
+            Self::Literal(geodesic, frame) => SegmentPlacement::Literal(geodesic, *frame),
+            Self::Spherical(geodesic, frame, source) => {
+                SegmentPlacement::Spherical(geodesic, *frame, source.as_deref())
+            },
+            Self::Geodesic(geodesic, frame, domain, source) => {
+                SegmentPlacement::Geodesic(geodesic, *frame, *domain, source.as_deref())
+            },
+            Self::Rhumb(metric, domain, source) => {
+                SegmentPlacement::Rhumb(metric, *domain, source.as_deref())
             },
         }
     }
@@ -71,9 +154,11 @@ impl SegmentPlacementOwned {
     pub(crate) const fn frame(&self) -> Option<GeographicFrame> {
         match self {
             Self::Planar => None,
-            Self::Chart(_, frame) | Self::Geodesic(_, frame) | Self::Rhumb { frame, .. } => {
-                Some(*frame)
-            },
+            Self::Chart(_, frame, _)
+            | Self::Literal(_, frame)
+            | Self::Spherical(_, frame, _)
+            | Self::Geodesic(_, frame, ..) => Some(*frame),
+            Self::Rhumb(metric, ..) => Some(metric.frame),
         }
     }
 }

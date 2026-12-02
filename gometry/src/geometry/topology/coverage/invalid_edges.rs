@@ -1,95 +1,121 @@
+//! Original-edge diagnostics published along their actual native paths.
+//!
+//! Flags identify original occurrences. Their encoded contributor spans retain
+//! canonical curve identities; row-local sparse walks never replay source XY.
+
 use std::sync::Arc;
 
-use super::super::q::{ExactGeographicTopology, QSpanOwner};
+use super::super::exact::SourceEdgeId;
+use super::super::q::QRecipient;
+use super::GeographicCoverageAnalysis;
 use crate::array::StreamingShapes;
 use crate::error::Result;
 use crate::geometry::embedding_completion::literals::{FlatLiteralLayout, LiteralAddress};
 use crate::geometry::embedding_completion::storage::FrozenLiteralBuffers;
+use crate::geometry::graph::{
+    ArealLayout, CellTopology as _, SelectedLayout, forward_dart, selected_lines,
+};
 use crate::geometry::publication::ProducerDrawingReceipt;
 use crate::geometry::storage::{StorageLayout, ValidityMask};
-use crate::geometry::{
-    CoordinateAxes, GeometryErrorKind, GeometryKind, LineSeq, Segment, Shape, XY,
-};
+use crate::geometry::{CoordinateAxes, GeometryErrorKind, GeometryKind, Shape};
 use crate::work::Work;
 
+impl GeographicCoverageAnalysis {
+    /// Recipient of a flagged edge in this analysis's active Chart inventory.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "coverage flags have one slot per active source edge in this same inventory"
+    )]
+    fn invalid_edge_recipient(&self, edge: SourceEdgeId) -> Option<usize> {
+        self.invalid_source_edge_flags[edge.0 as usize]
+            .then(|| self.topology.sources.active_edge(edge).row.0 as usize)
+    }
+}
+
+pub(super) fn project_shapes(
+    analysis: &GeographicCoverageAnalysis,
+    work: &mut impl Work,
+) -> Result<Vec<Shape>> {
+    let drawing = analysis.diagnostic_drawing(work)?;
+    let mut rows = vec![Vec::new(); analysis.topology.sources.row_count];
+    let mut recipients = Vec::new();
+    for span in 0..drawing.span_count() {
+        recipients.clear();
+        let dart = forward_dart(span);
+        for binding in drawing.span_bindings(&analysis.topology, dart) {
+            work.charge_into_error(1)?;
+            if let Some(row) = analysis.invalid_edge_recipient(binding.owner().source_edge) {
+                recipients.push(row);
+            }
+        }
+        recipients.sort_unstable();
+        recipients.dedup();
+        for &row in &recipients {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "source edge recipients are rows from this same inventory's row count"
+            )]
+            rows[row].push(span);
+        }
+    }
+    let recipients = rows
+        .iter()
+        .enumerate()
+        .map(|(row, spans)| QRecipient {
+            layout: SelectedLayout {
+                areal: ArealLayout::Empty,
+                lines: selected_lines(drawing, spans),
+                points: Vec::new(),
+            },
+            axes: CoordinateAxes::XY,
+            strict: false,
+            source_row: Some(row),
+        })
+        .collect();
+    let mut shapes = drawing.emit_recipients::<crate::crs::GeodesicMetric>(
+        &analysis.topology,
+        recipients,
+        None,
+        work,
+    )?;
+    for shape in &mut shapes {
+        if shape.is_empty() {
+            *shape = Shape::typed_empty(GeometryKind::LineString, CoordinateAxes::XY);
+        }
+    }
+    Ok(shapes)
+}
+
 pub(super) fn producer_drawing_receipt(
-    analysis: &super::GeographicCoverageAnalysis,
+    analysis: &GeographicCoverageAnalysis,
     missing: Option<ValidityMask>,
     work: &mut impl Work,
 ) -> Result<ProducerDrawingReceipt> {
-    let shapes = project_shapes(
-        &analysis.topology,
-        &analysis.invalid_source_edge_flags,
-        &analysis.invalid_source_owners,
-        work,
-    )?;
+    let shapes = project_shapes(analysis, work)?;
     if missing
         .as_ref()
         .is_some_and(|mask| mask.present_count() != shapes.len())
     {
         return Err(GeometryErrorKind::Invalid(
-            "coverage invalid-edge source validity does not match its present rows".into(),
+            "coverage invalid-edge validity does not match present source rows".into(),
         )
         .into());
     }
-
-    let mut logical_rows = Vec::with_capacity(shapes.len());
-    match missing.as_ref() {
-        Some(mask) => {
-            for logical_row in 0..mask.len() {
-                work.charge_into_error(1)?;
-                if !mask.is_missing(logical_row) {
-                    logical_rows.push(logical_row);
-                }
-            }
-        },
-        None => logical_rows.extend(0..shapes.len()),
-    }
-    if logical_rows.len() != shapes.len() {
-        return Err(GeometryErrorKind::Invalid(
-            "coverage invalid-edge logical rows do not match their source inventory".into(),
-        )
-        .into());
-    }
-
-    let mut writer = StreamingShapes::with_capacity(0, shapes.len());
     let logical_count = missing.as_ref().map_or(shapes.len(), ValidityMask::len);
     let mut row_map = FlatLiteralLayout::with_capacity(logical_count);
     let mut literals = Vec::new();
-    for (shape, logical_row) in shapes.into_iter().zip(logical_rows) {
-        match &shape {
-            Shape::LineString(line) => work.charge_into_error(
-                u64::try_from(line.len()).map_err(|_| crate::error::ResourceError::SizeOverflow)?,
-            )?,
-            Shape::MultiLineString(multi_line) => {
-                for line in multi_line.as_slice() {
-                    work.charge_into_error(
-                        u64::try_from(line.len())
-                            .map_err(|_| crate::error::ResourceError::SizeOverflow)?,
-                    )?;
-                }
-            },
-            Shape::Empty(GeometryKind::LineString | GeometryKind::MultiLineString, _) => {},
-            Shape::Point(_)
-            | Shape::MultiPoint(_)
-            | Shape::Polygon(_)
-            | Shape::MultiPolygon(_)
-            | Shape::GeometryCollection(_)
-            | Shape::Empty(
-                GeometryKind::Point
-                | GeometryKind::MultiPoint
-                | GeometryKind::Polygon
-                | GeometryKind::MultiPolygon
-                | GeometryKind::GeometryCollection,
-                _,
-            ) => {
-                return Err(GeometryErrorKind::Invalid(
-                    "coverage invalid-edge projection produced a non-lineal row".into(),
-                )
-                .into());
-            },
+    let mut writer = StreamingShapes::with_capacity(0, shapes.len());
+    let mut shapes = shapes.into_iter();
+    for logical_row in 0..logical_count {
+        work.charge_into_error(1)?;
+        if missing
+            .as_ref()
+            .is_some_and(|mask| mask.is_missing(logical_row))
+        {
+            row_map.rows.push(None);
+            continue;
         }
-        row_map.rows.resize_with(logical_row, || None);
+        let shape = shapes.next().expect("admitted present source rows");
         ProducerDrawingReceipt::capture_shape(
             &mut row_map,
             &mut literals,
@@ -104,8 +130,6 @@ pub(super) fn producer_drawing_receipt(
         )?;
         writer.try_push(shape)?;
     }
-
-    row_map.rows.resize_with(logical_count, || None);
     let (storage, ..) = writer.finish_parts()?;
     let buffers = FrozenLiteralBuffers::flat_rows(
         Arc::new(storage),
@@ -117,400 +141,186 @@ pub(super) fn producer_drawing_receipt(
     Ok(ProducerDrawingReceipt::new(buffers, literals))
 }
 
-pub(super) fn capture(
-    topology: &ExactGeographicTopology,
-    invalid_edges: &[bool],
-    work: &mut impl Work,
-) -> Result<Vec<QSpanOwner>> {
-    let mut has_invalid_edge = false;
-    for &invalid in invalid_edges {
-        work.charge_into_error(1)?;
-        if invalid {
-            has_invalid_edge = true;
-            break;
-        }
-    }
-    if !has_invalid_edge {
-        return Ok(Vec::new());
-    }
-
-    let mut owners = Vec::new();
-    for span in &topology.q.spans {
-        work.charge_into_error(1)?;
-        for owner in &span.owners {
-            work.charge_into_error(1)?;
-            let invalid = invalid_edges
-                .get(owner.source_edge.0 as usize)
-                .copied()
-                .ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "coverage invalid-edge owner is outside the source inventory".into(),
-                    )
-                })?;
-            if invalid {
-                owners.push(owner.clone());
-            }
-        }
-    }
-    if owners.is_empty() {
-        return Err(GeometryErrorKind::Invalid(
-            "coverage invalid source edge has no Q source owner".into(),
-        )
-        .into());
-    }
-    Ok(owners)
-}
-
-pub(super) fn project_shapes(
-    topology: &ExactGeographicTopology,
-    invalid_source_edge_flags: &[bool],
-    owners: &[QSpanOwner],
-    work: &mut impl Work,
-) -> Result<Vec<Shape>> {
-    if invalid_source_edge_flags.len() != topology.sources.edges.len() {
-        return Err(GeometryErrorKind::Invalid(
-            "coverage invalid-edge flags are out of sync with source edges".into(),
-        )
-        .into());
-    }
-    if owners.is_empty() {
-        for &invalid in invalid_source_edge_flags {
-            work.charge_into_error(1)?;
-            if invalid {
-                return Err(GeometryErrorKind::Invalid(
-                    "coverage invalid-edge source ownership is incomplete".into(),
-                )
-                .into());
-            }
-        }
-        return std::iter::repeat_with(|| {
-            Ok(Shape::typed_empty(
-                GeometryKind::LineString,
-                CoordinateAxes::XY,
-            ))
-        })
-        .take(topology.sources.row_count)
-        .collect();
-    }
-
-    let mut selected = vec![false; topology.sources.edges.len()];
-    for owner in owners {
-        work.charge_into_error(1)?;
-        let selected = selected
-            .get_mut(owner.source_edge.0 as usize)
-            .ok_or_else(|| {
-                GeometryErrorKind::Invalid(
-                    "coverage invalid-edge projection has an unknown source edge".into(),
-                )
-            })?;
-        *selected = true;
-    }
-
-    let mut output = vec![Vec::new(); topology.sources.row_count];
-    for (edge_index, (is_selected, is_invalid)) in selected
-        .into_iter()
-        .zip(invalid_source_edge_flags.iter().copied())
-        .enumerate()
-    {
-        work.charge_into_error(1)?;
-        if is_selected != is_invalid {
-            return Err(GeometryErrorKind::Invalid(
-                "coverage invalid-edge source ownership is incomplete".into(),
-            )
-            .into());
-        }
-        if !is_selected {
-            continue;
-        }
-        let edge = topology.sources.edges.get(edge_index).ok_or_else(|| {
-            GeometryErrorKind::Invalid("coverage invalid source edge is out of range".into())
-        })?;
-        output
-            .get_mut(edge.row.0 as usize)
-            .ok_or_else(|| {
-                GeometryErrorKind::Invalid("coverage invalid source row is out of range".into())
-            })?
-            .push(Segment {
-                start: XY::new(edge.source[0].x, edge.source[0].y),
-                end: XY::new(edge.source[1].x, edge.source[1].y),
-            });
-    }
-
-    let mut shapes = Vec::with_capacity(output.len());
-    for segments in output {
-        if segments.is_empty() {
-            shapes.push(Shape::typed_empty(
-                GeometryKind::LineString,
-                CoordinateAxes::XY,
-            ));
-            continue;
-        }
-        let lines = segments
-            .into_iter()
-            .map(|segment| LineSeq::segment(segment.start.point(), segment.end.point()))
-            .collect::<Result<Vec<_>>>()?;
-        shapes.push(Shape::multi_line_string(CoordinateAxes::XY, lines).line_merge()?);
-    }
-    Ok(shapes)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use super::super::GeographicCoverageAnalysis;
     use crate::geographic::GeographicFrame;
-    use crate::geometry::segments::ordering::try_sort_by;
-    use crate::geometry::{ExactRational, Shape};
+    use crate::geometry::{CoordSeq, Polygon, Ring, Shape};
+    use crate::work::Unmetered;
 
     fn analyze(rows: &[Shape], gap_width: f64) -> GeographicCoverageAnalysis {
+        let metric = (gap_width > 0.0).then(|| {
+            crate::crs::ResolvedMetric::from_model(
+                &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
+            )
+            .unwrap()
+        });
+        let measurement = || {
+            Ok(metric
+                .as_ref()
+                .expect("positive proximity selected a metric"))
+        };
+        let width = metric.as_ref().map(|metric| {
+            let crate::crs::ResolvedMetric::Geodesic(metric) = metric else {
+                unreachable!()
+            };
+            gap_width.to_radians() * metric.geodesic.a
+        });
         crate::geometry::coverage_invalid_edges_geographic_analysis(
             rows,
             GeographicFrame::crs84(),
-            gap_width,
+            width.map(|width| {
+                (
+                    width,
+                    &measurement as &crate::geometry::CoverageMetricAccess<'_>,
+                )
+            }),
             "coverage_invalid_edges",
         )
-        .expect("coverage analysis succeeds")
+        .expect("coverage analysis")
         .0
     }
 
     fn selected_source_edges(analysis: &GeographicCoverageAnalysis) -> BTreeSet<(usize, [u64; 4])> {
         analysis
-            .invalid_source_owners
+            .topology
+            .sources
+            .edges
             .iter()
-            .map(|owner| {
-                let edge = analysis
-                    .topology
-                    .sources
-                    .edges
-                    .get(owner.source_edge.0 as usize)
-                    .expect("captured source edge is in its topology");
+            .zip(&analysis.invalid_source_edge_flags)
+            .filter(|&(_, invalid)| *invalid)
+            .map(|(edge, _)| {
+                let [a, b] = analysis.topology.sources.source_edge_points(edge.id);
                 (edge.row.0 as usize, [
-                    edge.source[0].x.to_bits(),
-                    edge.source[0].y.to_bits(),
-                    edge.source[1].x.to_bits(),
-                    edge.source[1].y.to_bits(),
+                    a.x.to_bits(),
+                    a.y.to_bits(),
+                    b.x.to_bits(),
+                    b.y.to_bits(),
                 ])
             })
             .collect()
     }
 
-    fn edge(row: usize, start: [f64; 2], end: [f64; 2]) -> (usize, [u64; 4]) {
+    fn edge(row: usize, a: [f64; 2], b: [f64; 2]) -> (usize, [u64; 4]) {
         (row, [
-            start[0].to_bits(),
-            start[1].to_bits(),
-            end[0].to_bits(),
-            end[1].to_bits(),
+            a[0].to_bits(),
+            a[1].to_bits(),
+            b[0].to_bits(),
+            b[1].to_bits(),
         ])
     }
 
-    fn assert_full_source_ranges(analysis: &GeographicCoverageAnalysis) {
-        let mut ranges = Vec::<(u32, Vec<_>)>::new();
-        for owner in &analysis.invalid_source_owners {
-            let slot = owner.source_edge.0;
-            if let Some((_, ranges)) = ranges.iter_mut().find(|(edge, _)| *edge == slot) {
-                ranges.push(owner.source_range.clone());
-            } else {
-                ranges.push((slot, vec![owner.source_range.clone()]));
-            }
-        }
-        let zero = ExactRational::from_f64(0.0);
-        let one = ExactRational::from_f64(1.0);
-        for (_, mut edge_ranges) in ranges {
-            try_sort_by(&mut edge_ranges, |left, right| {
-                left.start.try_cmp(&right.start)
-            })
-            .expect("source range order is exact");
-            assert_eq!(
-                edge_ranges.first().map(|range| &range.start),
-                Some(&zero),
-                "the captured ranges begin at the original source endpoint",
-            );
-            assert_eq!(
-                edge_ranges.last().map(|range| &range.end),
-                Some(&one),
-                "the captured ranges end at the original source endpoint",
-            );
-            for [left, right] in edge_ranges.array_windows::<2>() {
-                assert_eq!(
-                    left.end, right.start,
-                    "captured source ranges cover the edge without a gap",
-                );
-            }
-        }
-    }
-
     #[test]
-    fn seam_t_join_retains_original_edge_ranges_and_rows() {
+    fn seam_t_join_retains_original_edge_recipients() {
         let rows = [
-            crate::io::parse_wkt("POLYGON ((180 0, -170 0, -170 10, 180 10, 180 0))")
-                .expect("seam-spanning row"),
-            crate::io::parse_wkt("POLYGON ((170 0, 180 0, 180 5, 170 5, 170 0))")
-                .expect("lower seam neighbor"),
-            crate::io::parse_wkt("POLYGON ((170 5, 180 5, 180 10, 170 10, 170 5))")
-                .expect("upper seam neighbor"),
+            crate::io::parse_wkt("POLYGON ((180 0, -170 0, -170 10, 180 10, 180 0))").unwrap(),
+            crate::io::parse_wkt("POLYGON ((170 0, 180 0, 180 5, 170 5, 170 0))").unwrap(),
+            crate::io::parse_wkt("POLYGON ((170 5, 180 5, 180 10, 170 10, 170 5))").unwrap(),
         ];
-        let analysis = analyze(&rows, 0.0);
-
         assert_eq!(
-            selected_source_edges(&analysis),
+            selected_source_edges(&analyze(&rows, 0.0)),
             BTreeSet::from([
                 edge(0, [180.0, 10.0], [180.0, 0.0]),
                 edge(1, [180.0, 0.0], [180.0, 5.0]),
                 edge(1, [180.0, 5.0], [170.0, 5.0]),
                 edge(2, [170.0, 5.0], [180.0, 5.0]),
                 edge(2, [180.0, 5.0], [180.0, 10.0]),
-            ]),
+            ])
         );
-        assert_full_source_ranges(&analysis);
     }
 
     #[test]
-    fn seam_gap_width_retains_both_original_boundary_ranges() {
+    #[cfg_attr(miri, ignore = "Miri cannot execute native CRS metric construction")]
+    fn seam_gap_marks_both_original_boundary_edges() {
         let rows = [
-            crate::io::parse_wkt("POLYGON ((170 0, 179.995 0, 179.995 1, 170 1, 170 0))")
-                .expect("east seam row"),
-            crate::io::parse_wkt("POLYGON ((-180 0, -170 0, -170 1, -180 1, -180 0))")
-                .expect("west seam row"),
+            crate::io::parse_wkt("POLYGON ((170 0, 179.995 0, 179.995 1, 170 1, 170 0))").unwrap(),
+            crate::io::parse_wkt("POLYGON ((-180 0, -170 0, -170 1, -180 1, -180 0))").unwrap(),
         ];
-        let analysis = analyze(&rows, 0.01);
-
-        let selected = selected_source_edges(&analysis);
+        let selected = selected_source_edges(&analyze(&rows, 0.01));
         assert!(selected.contains(&edge(0, [179.995, 0.0], [179.995, 1.0])));
         assert!(selected.contains(&edge(1, [-180.0, 1.0], [-180.0, 0.0])));
         assert!(!selected.contains(&edge(0, [170.0, 0.0], [170.0, 1.0])));
         assert!(!selected.contains(&edge(1, [-170.0, 0.0], [-170.0, 1.0])));
-        assert_full_source_ranges(&analysis);
     }
 
     #[test]
-    fn seam_aliases_keep_distinct_original_edge_and_row_owners() {
+    fn seam_aliases_keep_original_row_occurrences() {
         let rows = [
-            crate::io::parse_wkt("POLYGON ((170 0, 180 0, 180 10, 170 10, 170 0))")
-                .expect("positive seam spelling"),
-            crate::io::parse_wkt("POLYGON ((170 0, -180 0, -180 10, 170 10, 170 0))")
-                .expect("negative seam spelling"),
+            crate::io::parse_wkt("POLYGON ((170 0, 180 0, 180 10, 170 10, 170 0))").unwrap(),
+            crate::io::parse_wkt("POLYGON ((170 0, -180 0, -180 10, 170 10, 170 0))").unwrap(),
         ];
         let analysis = analyze(&rows, 0.0);
-        let selected = selected_source_edges(&analysis);
-
-        assert_eq!(
-            selected,
-            BTreeSet::from([
-                edge(0, [170.0, 0.0], [180.0, 0.0]),
-                edge(0, [180.0, 0.0], [180.0, 10.0]),
-                edge(0, [180.0, 10.0], [170.0, 10.0]),
-                edge(0, [170.0, 10.0], [170.0, 0.0]),
-                edge(1, [170.0, 0.0], [-180.0, 0.0]),
-                edge(1, [-180.0, 0.0], [-180.0, 10.0]),
-                edge(1, [-180.0, 10.0], [170.0, 10.0]),
-                edge(1, [170.0, 10.0], [170.0, 0.0]),
-            ]),
-        );
-        assert_full_source_ranges(&analysis);
-    }
-
-    #[test]
-    fn captured_edge_id_mutation_changes_the_independent_source_projection() {
-        let rows = [
-            crate::io::parse_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))")
-                .expect("first overlapping row"),
-            crate::io::parse_wkt("POLYGON ((1 0.5, 3 0.5, 3 1.5, 1 1.5, 1 0.5))")
-                .expect("second overlapping row"),
-            crate::io::parse_wkt("POLYGON ((10 0, 11 0, 11 1, 10 1, 10 0))")
-                .expect("disjoint clean row"),
-        ];
-        let mut analysis = analyze(&rows, 0.0);
-        let shapes = analysis
-            .invalid_source_shapes(&mut crate::work::Unmetered)
-            .expect("typed source edges project");
-        assert!(shapes.get(2).expect("clean row exists").is_empty());
-        let clean_edge = analysis
-            .topology
-            .sources
-            .edges
-            .iter()
-            .find(|edge| edge.row.0 == 2)
-            .expect("clean row has source edges")
-            .id;
-        let corrupted_source_edge = analysis
-            .invalid_source_owners
-            .first()
-            .expect("overlap has a captured source edge")
-            .source_edge;
-        for owner in analysis
-            .invalid_source_owners
-            .iter_mut()
-            .filter(|owner| owner.source_edge == corrupted_source_edge)
-        {
-            owner.source_edge = clean_edge;
-        }
-
         assert!(
             analysis
-                .invalid_source_shapes(&mut crate::work::Unmetered)
-                .is_err(),
-            "a source-edge crosswire is rejected before row scatter",
-        );
-    }
-
-    #[test]
-    fn omitted_invalid_source_owners_cannot_project_as_clean_rows() {
-        let rows = [
-            crate::io::parse_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))")
-                .expect("first overlapping row"),
-            crate::io::parse_wkt("POLYGON ((1 0.5, 3 0.5, 3 1.5, 1 1.5, 1 0.5))")
-                .expect("second overlapping row"),
-        ];
-        let mut analysis = analyze(&rows, 0.0);
-        assert!(
-            !analysis.invalid_source_owners.is_empty(),
-            "the overlap has captured source-edge owners before the omission",
-        );
-        analysis.invalid_source_owners.clear();
-
-        assert!(
-            analysis
-                .invalid_source_shapes(&mut crate::work::Unmetered)
-                .is_err(),
-            "missing captured owners must not turn invalid rows into empty output",
-        );
-    }
-
-    #[test]
-    fn captured_owner_rows_preserve_present_row_ordinals() {
-        let rows = [
-            crate::io::parse_wkt("POLYGON ((10 0, 11 0, 11 1, 10 1, 10 0))")
-                .expect("disjoint clean row"),
-            crate::io::parse_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))")
-                .expect("first overlapping row"),
-            crate::io::parse_wkt("POLYGON ((1 0.5, 3 0.5, 3 1.5, 1 1.5, 1 0.5))")
-                .expect("second overlapping row"),
-        ];
-        let analysis = analyze(&rows, 0.0);
-        let mut invalid_rows = analysis
-            .invalid_source_owners
-            .iter()
-            .map(|owner| {
-                analysis
-                    .topology
-                    .sources
-                    .edges
-                    .get(owner.source_edge.0 as usize)
-                    .expect("captured edge is in topology")
-                    .row
-                    .0
-            })
-            .collect::<Vec<_>>();
-        invalid_rows.sort_unstable();
-        invalid_rows.dedup();
-
-        assert_eq!(invalid_rows, [1, 2]);
-        assert!(
-            analysis
-                .invalid_source_owners
+                .invalid_source_edge_flags
                 .iter()
-                .all(|owner| owner.source_edge.0 < analysis.topology.sources.edges.len() as u32),
+                .all(|&invalid| invalid)
+        );
+        let shapes = analysis.invalid_source_shapes(&mut Unmetered).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert!(shapes.iter().all(|shape| !shape.is_empty()));
+    }
+
+    #[test]
+    fn invalid_edge_rows_preserve_present_source_ordinals() {
+        let rows = [
+            crate::io::parse_wkt("POLYGON ((10 0, 11 0, 11 1, 10 1, 10 0))").unwrap(),
+            crate::io::parse_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))").unwrap(),
+            crate::io::parse_wkt("POLYGON ((1 0.5, 3 0.5, 3 1.5, 1 1.5, 1 0.5))").unwrap(),
+        ];
+        let shapes = analyze(&rows, 0.0)
+            .invalid_source_shapes(&mut Unmetered)
+            .unwrap();
+        assert!(shapes[0].is_empty());
+        assert!(!shapes[1].is_empty());
+        assert!(!shapes[2].is_empty());
+    }
+
+    #[test]
+    fn invalid_edges_follow_native_routed_sites_instead_of_original_chords() {
+        let m = 4_503_599_627_370_496.0;
+        let unit = crate::geographic::AngularFactor::try_new(
+            "large native angular unit",
+            std::f64::consts::PI / (180.0 * m),
+        )
+        .unwrap();
+        let frame = GeographicFrame::try_new(unit, unit, 0.0).unwrap();
+        let polygon = |xy: &[(f64, f64)]| {
+            Shape::Polygon(Polygon::new(
+                Ring::try_from_closed(
+                    CoordSeq::try_from_points(
+                        &xy.iter()
+                            .map(|&(x, y)| crate::geometry::Point::new_raw_xy(x, y))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                Vec::new(),
+            ))
+        };
+        let rows = [
+            polygon(&[(m, 0.0), (m + 1.0, 3.0), (m + 1.0, 4.0), (m, 0.0)]),
+            polygon(&[
+                (m - 1.0, 0.0),
+                (m + 1.0, 0.0),
+                (m + 1.0, 1.0),
+                (m - 1.0, 1.0),
+                (m - 1.0, 0.0),
+            ]),
+        ];
+        let analysis =
+            super::super::analyze_geographic_coverage(&rows, frame, "coverage_invalid_edges")
+                .unwrap();
+        let shapes = analysis.invalid_source_shapes(&mut Unmetered).unwrap();
+        assert!(
+            shapes[0]
+                .points_vec()
+                .unwrap()
+                .iter()
+                .any(|&point| crate::geometry::same_point(point, crate::geometry::XY::new(m, 1.0)))
         );
     }
 }

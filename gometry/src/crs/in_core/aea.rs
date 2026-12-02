@@ -2,13 +2,14 @@
 
 use crate::crs::in_core::adjlon;
 use crate::crs::in_core::kernel::{
-    Authalic, EPS10, Ellipsoid, ProjectionKernel, eccentricity_squared, msfn,
+    Authalic, EPS10, Ellipsoid, ProjectionKernel, eccentricity_squared, is_literal_pole, msfn,
 };
 use crate::crs::in_core::params::{
     FrameSpec, MethodSpec, OperationSpec, ParamUnit, Projected, Requirement, admit_projection,
     epsg, param_field, set_finite,
 };
 use crate::error::Result;
+use crate::geographic::GeodeticPole;
 use crate::geometry::GeometryErrorKind;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -36,6 +37,22 @@ pub(in crate::crs) struct Setup {
 // evaluated rather than classified as a pole.
 const DOMAIN_ROUNDING: f64 = 16.0 * f64::EPSILON;
 
+impl Setup {
+    /// The actual fixed analytic-q cone, preserving its inverse endpoint policy.
+    pub(super) fn domain_profile(self) -> Option<super::bounds::equal_area_cone::EqualAreaCone> {
+        use super::bounds::equal_area_cone::{EqualAreaCone, InverseRule};
+        Some(EqualAreaCone {
+            latitude: self.auth.domain_latitude()?,
+            parameters: [self.n, self.c, self.dd, self.rho0],
+            q_factors: [self.n, self.auth.qp],
+            plane_scale: self.a,
+            inverse: InverseRule::Fixed {
+                tolerance: DOMAIN_ROUNDING,
+            },
+        })
+    }
+}
+
 const fn set_lat_0(p: &mut AeaParams, v: f64) -> bool {
     set_finite(&mut p.lat_0, v)
 }
@@ -50,6 +67,7 @@ fn finalize(p: AeaParams) -> Option<AeaParams> {
 }
 
 impl ProjectionKernel for Aea {
+    const PERIODIC_LONGITUDE: bool = true;
     type Setup = Setup;
     type MethodParams = AeaParams;
     const SPECS: &'static [OperationSpec<AeaParams>] = &[OperationSpec {
@@ -107,7 +125,7 @@ impl ProjectionKernel for Aea {
             ));
         }
         let es = eccentricity_squared(e);
-        let (s1, c1) = if p.lat_1.abs() == 90.0 {
+        let (s1, c1) = if GeodeticPole::at_degrees(p.lat_1).is_some() {
             (p.lat_1.signum(), 0.0)
         } else {
             p1.sin_cos()
@@ -116,7 +134,7 @@ impl ProjectionKernel for Aea {
         let m1_squared = m1 * m1;
         let q1 = auth.q(s1);
         let n = if (p1 - p2).abs() >= EPS10 {
-            let (s2, c2) = if p.lat_2.abs() == 90.0 {
+            let (s2, c2) = if GeodeticPole::at_degrees(p.lat_2).is_some() {
                 (p.lat_2.signum(), 0.0)
             } else {
                 p2.sin_cos()
@@ -137,7 +155,7 @@ impl ProjectionKernel for Aea {
         let dd = 1.0 / n;
         let q0 = if p.lat_0 == p.lat_1 {
             q1
-        } else if p.lat_0.abs() == 90.0 {
+        } else if GeodeticPole::at_degrees(p.lat_0).is_some() {
             auth.q(p.lat_0.signum())
         } else {
             auth.q(p0.sin())
@@ -157,16 +175,12 @@ impl ProjectionKernel for Aea {
             a: e.a,
         })
     }
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact polar latitude has an analytic authalic ordinate"
-    )]
     fn forward_unframed(s: &Setup, lam: f64, phi: f64) -> Result<(f64, f64)> {
         // At the exact +/-180 degree cone seam, equivalent longitude spellings
         // can round onto opposite signed sides before `adjlon`. The point is far
         // outside every admitted CRS area of use; preserve the raw arithmetic
         // instead of imposing an arbitrary canonical seam side.
-        let sin_phi = if phi.abs() == std::f64::consts::FRAC_PI_2 {
+        let sin_phi = if is_literal_pole(phi) {
             phi.signum()
         } else {
             phi.sin()

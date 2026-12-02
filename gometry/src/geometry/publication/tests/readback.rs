@@ -6,16 +6,15 @@ use super::super::receipt::{
 };
 use super::super::routes::snap_drawing_receipt;
 use super::point_literal_layout;
-use crate::Frame;
 use crate::array::StreamingShapes;
 use crate::crs::frame::crs_arc_static;
-use crate::dispatch::kernels::{unary_convex_hull, unary_minimum_rotated_rectangle};
 use crate::geometry::embedding_completion::literals::{
     LiteralAddress, LiteralPolygon, LiteralRowLayout, LiteralSequence, ShapeLiteralLayout,
     ShapeStructure,
 };
 use crate::geometry::embedding_completion::storage::FrozenLiteralBuffers;
 use crate::geometry::embedding_search::account::EvaluationBudget;
+use crate::geometry::space::Space;
 use crate::geometry::storage::ValidityMask;
 use crate::geometry::{
     CoordinateAxes, Coordinates as _, GeometryKind, LineSeq, Point, Polygon, Ring, Shape,
@@ -104,6 +103,10 @@ fn producer_line_shape_layout(
             .into());
         },
         Shape::Empty(GeometryKind::LineString | GeometryKind::MultiLineString, _) => Vec::new(),
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+        Shape::Empty(crate::geometry::extended_kind!(), _) => {
+            unreachable!("test fixtures hold simple features only")
+        },
     };
     Ok(LiteralRowLayout {
         operation: 0,
@@ -183,7 +186,7 @@ fn finish_producer_point(
     stored: Point,
     expected: Point,
 ) -> PublicationOutcome {
-    let frame = Frame::default();
+    let frame = Space::default();
     let mut work = Unmetered;
     super::super::finish::finish_geographic(
         PublicationCall::new(
@@ -236,11 +239,11 @@ fn producer_triangle_receipt(stored: &[Point; 4], expected: &[Point; 4]) -> Prod
                 polygons: vec![LiteralPolygon {
                     output: 0,
                     axes: CoordinateAxes::XY,
-                    shell: LiteralSequence {
+                    shell: Some(LiteralSequence {
                         output: 0,
                         axes: CoordinateAxes::XY,
                         images: images.clone(),
-                    },
+                    }),
                     holes: Vec::new(),
                 }],
             },
@@ -307,7 +310,7 @@ fn producer_drawing_rejects_final_storage_readback_mismatch() {
                 "omitting the producer-drawn binder must not publish changed coordinates"
             );
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("producer-drawn storage returns its own rejection family")
         },
     }
@@ -316,11 +319,16 @@ fn producer_drawing_rejects_final_storage_readback_mismatch() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn minimum_clearance_line_receipt_omission_fails_final_readback() {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let shape = crate::io::parse_wkt("MULTIPOINT ((0 0), (1 0))").unwrap();
     let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let output =
-        crate::broadcast::metric_minimum_clearance_line(&model, Some("OGC:CRS84"), &shape).unwrap();
+    let output = crate::broadcast::metric_minimum_clearance_line(
+        &crate::crs::ResolvedMetric::from_model(&model).unwrap(),
+        crate::geometry::TopologyDomain::Cartesian,
+        &shape,
+        &crate::geometry::SourceArcContext::cartesian(),
+    )
+    .unwrap();
     let mut receipt = ProducerDrawingReceipt::line(output).unwrap();
     let omitted = receipt.literals.remove(0);
     let mut work = Unmetered;
@@ -337,7 +345,7 @@ fn minimum_clearance_line_receipt_omission_fails_final_readback() {
         PublicationOutcome::Pass(_) => {
             panic!("minimum-clearance line literal omission must fail final scalar readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("minimum-clearance line omission returns producer-drawing rejection");
         },
     }
@@ -346,7 +354,7 @@ fn minimum_clearance_line_receipt_omission_fails_final_readback() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn nearest_points_receipt_omission_fails_final_readback() {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
     let resolved = crate::crs::ResolvedMetric::from_model(&model).unwrap();
     let left = crate::geometry::PreparedPlan::new(Shape::Point(Point::new_raw_xy(0.0, 0.0)));
@@ -357,6 +365,7 @@ fn nearest_points_receipt_omission_fails_final_readback() {
         &crate::geometry::FrameDependentCaches::default(),
         &right,
         &crate::geometry::FrameDependentCaches::default(),
+        crate::geometry::TopologyDomain::Cartesian,
         None,
     )
     .unwrap()
@@ -378,7 +387,7 @@ fn nearest_points_receipt_omission_fails_final_readback() {
         PublicationOutcome::Pass(_) => {
             panic!("nearest-point literal omission must fail final scalar readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("nearest-point omission returns producer-drawing rejection");
         },
     }
@@ -397,7 +406,7 @@ fn nearest_point_columns_reject_a_shortened_missing_mask() {
         ]
         .into_iter(),
         missing.as_ref(),
-        TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+        TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
     );
 
     match result {
@@ -412,7 +421,7 @@ fn nearest_point_columns_reject_a_shortened_missing_mask() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn shortest_line_receipt_omission_fails_final_readback() {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
     let resolved = crate::crs::ResolvedMetric::from_model(&model).unwrap();
     let left = crate::geometry::PreparedPlan::new(Shape::Point(Point::new_raw_xy(0.0, 0.0)));
@@ -428,7 +437,7 @@ fn shortest_line_receipt_omission_fails_final_readback() {
             right: &right_cache,
         }),
         &right,
-        TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+        TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
         &source_context,
     )
     .unwrap();
@@ -448,7 +457,7 @@ fn shortest_line_receipt_omission_fails_final_readback() {
         PublicationOutcome::Pass(_) => {
             panic!("shortest-line literal omission must fail final scalar readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("shortest-line omission returns producer-drawing rejection");
         },
     }
@@ -456,7 +465,7 @@ fn shortest_line_receipt_omission_fails_final_readback() {
 
 #[test]
 fn split_groups_receipt_omission_fails_final_readback() {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let source = crate::io::parse_wkt("LINESTRING (0 0, 2 0)").unwrap();
     let splitter = crate::io::parse_wkt("POINT (1 0)").unwrap();
     let parts = source.split(&splitter, 0.0).unwrap();
@@ -513,101 +522,28 @@ fn split_groups_receipt_omission_fails_final_readback() {
         PublicationOutcome::Pass(_) => {
             panic!("split group literal omission must fail final Groups readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("split omission returns producer-drawing rejection");
         },
     }
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn convex_hull_receipt_omission_fails_final_readback() {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
-    let shape = crate::io::parse_wkt("MULTIPOINT ((0 0), (2 0), (1 2))").unwrap();
-    let mut scratch = crate::dispatch::MetricScratch::default();
-    let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-        .resolve_topology_ctx(&frame, &mut scratch)
-        .unwrap();
-    let data = crate::geometry::PreparedPlan::new(shape);
-    let context = crate::dispatch::MetricRowContext {
-        frame: &frame,
-        domain,
-        metric,
-        lane: crate::dispatch::Lane::Scalar,
-        frame_caches: None,
-    };
-    let output = unary_convex_hull(&data, &context).unwrap();
-    let mut receipt = ProducerDrawingReceipt::point_selection(output).unwrap();
-    let omitted = receipt.literals.remove(0);
-    let mut work = Unmetered;
-
-    match super::super::finish::finish_geographic(
-        PublicationCall::new(ProducerReceipt::ProducerDrawing(receipt), frame, &mut work),
-        StorageTarget::Scalar,
-    )
-    .unwrap()
-    {
-        PublicationOutcome::Reject(PublicationRejection::ProducerDrawing(images)) => {
-            assert_eq!(images, [omitted.image]);
-        },
-        PublicationOutcome::Pass(_) => {
-            panic!("convex-hull literal omission must fail final scalar readback");
-        },
-        PublicationOutcome::Reject(_) => {
-            panic!("convex-hull omission returns producer-drawing rejection");
-        },
-    }
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn degenerate_minimum_rectangle_receipt_omission_fails_final_readback() {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
-    let shape = crate::io::parse_wkt("LINESTRING (0 0, 1 1)").unwrap();
-    let mut scratch = crate::dispatch::MetricScratch::default();
-    let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-        .resolve_topology_ctx(&frame, &mut scratch)
-        .unwrap();
-    let data = crate::geometry::PreparedPlan::new(shape);
-    let context = crate::dispatch::MetricRowContext {
-        frame: &frame,
-        domain,
-        metric,
-        lane: crate::dispatch::Lane::Scalar,
-        frame_caches: None,
-    };
-    let output = unary_minimum_rotated_rectangle(&data, &context).unwrap();
-    let mut receipt = ProducerDrawingReceipt::point_selection(output).unwrap();
-    let omitted = receipt.literals.remove(0);
-    let mut work = Unmetered;
-
-    match super::super::finish::finish_geographic(
-        PublicationCall::new(ProducerReceipt::ProducerDrawing(receipt), frame, &mut work),
-        StorageTarget::Scalar,
-    )
-    .unwrap()
-    {
-        PublicationOutcome::Reject(PublicationRejection::ProducerDrawing(images)) => {
-            assert_eq!(images, [omitted.image]);
-        },
-        PublicationOutcome::Pass(_) => {
-            panic!("degenerate rectangle literal omission must fail final scalar readback");
-        },
-        PublicationOutcome::Reject(_) => {
-            panic!("rectangle omission returns producer-drawing rejection");
-        },
-    }
-}
-
-#[test]
 fn snap_receipt_omission_fails_final_readback() {
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let source = crate::io::parse_wkt("LINESTRING (0 0, 2 0)").unwrap();
     let reference = crate::io::parse_wkt("POINT (1 0.5)").unwrap();
     let geographic = crate::geographic::GeographicFrame::crs84();
     let context: crate::geometry::SourceArcContext<'_, '_, crate::crs::GeodesicMetric> =
-        crate::geometry::SourceArcContext::new(TopologyDomain::Geographic(geographic), None);
-    let output = source.snap_with_context(&reference, 0.5, &context).unwrap();
+        crate::geometry::SourceArcContext::new(TopologyDomain::Chart(geographic), None);
+    let output = source
+        .snap_proximity(
+            &reference,
+            0.5,
+            &crate::crs::ResolvedMetric::COORDINATE,
+            &context,
+        )
+        .unwrap();
     let mut receipt = snap_drawing_receipt(output).unwrap();
     let omitted = receipt.literals.remove(0);
     let mut work = Unmetered;
@@ -624,7 +560,7 @@ fn snap_receipt_omission_fails_final_readback() {
         PublicationOutcome::Pass(_) => {
             panic!("snap literal omission must fail final scalar readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("snap omission returns producer-drawing rejection");
         },
     }
@@ -641,7 +577,7 @@ fn coverage_invalid_edge_binder_omission_fails_on_final_readback() {
     let (analysis, expected) = crate::geometry::coverage_invalid_edges_geographic_analysis(
         &input,
         crate::geographic::GeographicFrame::crs84(),
-        0.0,
+        None,
         "coverage_invalid_edges",
     )
     .unwrap();
@@ -710,7 +646,7 @@ fn coverage_invalid_edge_binder_omission_fails_on_final_readback() {
     match super::super::finish::finish_geographic(
         PublicationCall::new(
             ProducerReceipt::ProducerDrawing(receipt),
-            Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap(),
+            Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap(),
             &mut work,
         ),
         StorageTarget::Array,
@@ -737,7 +673,7 @@ fn coverage_invalid_edge_binder_omission_fails_on_final_readback() {
                 );
             }
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("coverage diagnostics return the producer-drawn rejection family")
         },
     }
@@ -749,8 +685,7 @@ fn geographic_coverage_clean_receipt() -> crate::error::Result<ProducerDrawingRe
         crate::io::parse_wkt("POLYGON ((175 0, -160 0, -160 10, 175 10, 175 0))")?,
     ];
     let frame = crate::geographic::GeographicFrame::crs84();
-    let analysis =
-        crate::geometry::analyze_geographic_coverage(&input, frame, 0.0, "coverage_clean")?;
+    let analysis = crate::geometry::analyze_geographic_coverage(&input, frame, "coverage_clean")?;
     let areas = input.iter().map(Shape::area).collect::<Vec<_>>();
     let mut work = EvaluationBudget::new("coverage_clean", 0)?;
     let assignment = analysis.assign_cleaning_faces(
@@ -761,10 +696,7 @@ fn geographic_coverage_clean_receipt() -> crate::error::Result<ProducerDrawingRe
         &mut work,
     )?;
     let context: crate::geometry::SourceArcContext<'_, '_, crate::crs::GeodesicMetric> =
-        crate::geometry::SourceArcContext::new(
-            crate::geometry::TopologyDomain::Geographic(frame),
-            None,
-        );
+        crate::geometry::SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), None);
     analysis.coverage_drawing_receipt(
         &assignment,
         &input.iter().map(Shape::axes).collect::<Vec<_>>(),
@@ -841,20 +773,23 @@ fn producer_polygon_shape_layout(
             )
             .into());
         },
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+        Shape::Empty(crate::geometry::extended_kind!(), _) => {
+            unreachable!("test fixtures hold simple features only")
+        },
     };
     let mut literal_polygons = Vec::with_capacity(polygons.len());
     for (output, polygon) in polygons.iter().enumerate() {
         let output =
             u32::try_from(output).map_err(|_| crate::error::ResourceError::SizeOverflow)?;
-        let shell = producer_polygon_ring_layout(
-            &polygon.shell,
-            logical_row,
-            output,
-            literals,
-            literal_cursor,
-        )?;
-        let mut holes = Vec::with_capacity(polygon.holes.len());
-        for hole in polygon.holes.iter() {
+        let shell = polygon
+            .shell()
+            .map(|ring| {
+                producer_polygon_ring_layout(ring, logical_row, output, literals, literal_cursor)
+            })
+            .transpose()?;
+        let mut holes = Vec::with_capacity(polygon.holes().len());
+        for hole in polygon.holes() {
             holes.push(producer_polygon_ring_layout(
                 hole,
                 logical_row,
@@ -891,7 +826,7 @@ fn geographic_coverage_clean_producer_receipt_binds_all_output_rows() {
     match super::super::finish::finish_geographic(
         PublicationCall::new(
             ProducerReceipt::ProducerDrawing(receipt),
-            Frame::None,
+            Space::default(),
             &mut work,
         ),
         StorageTarget::Array,
@@ -905,7 +840,7 @@ fn geographic_coverage_clean_producer_receipt_binds_all_output_rows() {
         PublicationOutcome::Reject(PublicationRejection::ProducerDrawing(_)) => {
             panic!("matching coverage clean storage must pass final readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("coverage clean must use the producer-drawing rejection family");
         },
     }
@@ -921,7 +856,7 @@ fn geographic_coverage_clean_rejects_corrupted_final_storage() {
     ];
     let context: crate::geometry::SourceArcContext<'_, '_, crate::crs::GeodesicMetric> =
         crate::geometry::SourceArcContext::new(
-            crate::geometry::TopologyDomain::Geographic(crate::geographic::GeographicFrame::crs84()),
+            crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
             None,
         );
     let expected = crate::geometry::coverage_clean(
@@ -989,7 +924,7 @@ fn geographic_coverage_clean_rejects_corrupted_final_storage() {
     match super::super::finish::finish_geographic(
         PublicationCall::new(
             ProducerReceipt::ProducerDrawing(receipt),
-            Frame::None,
+            Space::default(),
             &mut work,
         ),
         StorageTarget::Array,
@@ -1011,7 +946,7 @@ fn geographic_coverage_clean_rejects_corrupted_final_storage() {
             };
             assert_ne!(actual, expected[corrupted_row]);
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("corrupted coverage storage returns producer-drawing rejection");
         },
     }
@@ -1030,7 +965,7 @@ fn geographic_coverage_clean_rejects_an_omitted_producer_literal() {
     match super::super::finish::finish_geographic(
         PublicationCall::new(
             ProducerReceipt::ProducerDrawing(receipt),
-            Frame::None,
+            Space::default(),
             &mut work,
         ),
         StorageTarget::Array,
@@ -1043,14 +978,14 @@ fn geographic_coverage_clean_rejects_an_omitted_producer_literal() {
         PublicationOutcome::Pass(_) => {
             panic!("final coverage storage must reject an omitted producer literal");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("omitted coverage literals return producer-drawing rejection");
         },
     }
 }
 
 #[test]
-fn coverage_duplicate_reversed_edges_merge_as_one_cycle() {
+fn coverage_duplicate_reversed_edges_report_invalid_source_support() {
     let input = [
         crate::io::parse_wkt(
             "POLYGON ZM ((0 0 0 0, 2 0 20 200, 2 2 22 220, 2 0 24 240, 0 0 2 20, 0 -2 4 40, -2 -2 6 60, 0 0 0 0))",
@@ -1087,20 +1022,68 @@ fn coverage_duplicate_reversed_edges_merge_as_one_cycle() {
     let (_, shapes) = crate::geometry::coverage_invalid_edges_geographic_analysis(
         &input,
         crate::geographic::GeographicFrame::crs84(),
-        0.0,
+        None,
         "coverage_invalid_edges",
     )
     .unwrap();
-    let [Shape::LineString(line), _] = shapes.as_slice() else {
-        panic!("the repeated source edges merge into one diagnostic cycle");
+    let [shape, other] = shapes.as_slice() else {
+        panic!("one diagnostic per source row: {shapes:?}");
     };
-    let source_start = Point::new_raw_xy(0.0, 0.0);
-    let source_end = Point::new_raw_xy(2.0, 0.0);
-    assert_eq!(line.iter().collect::<Vec<_>>(), [
-        source_start,
-        source_end,
-        source_start
-    ]);
+    assert!(other.is_empty());
+    let lines: Vec<&LineSeq> = match shape {
+        Shape::LineString(line) => vec![line],
+        Shape::MultiLineString(lines) => lines.as_slice().iter().collect(),
+        Shape::Point(_)
+        | Shape::MultiPoint(_)
+        | Shape::Polygon(_)
+        | Shape::MultiPolygon(_)
+        | Shape::GeometryCollection(_)
+        | Shape::Empty(..) => panic!("expected diagnostic linework: {shape:?}"),
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+    };
+    // Compare geometric support, not line ordering, cycle starts, or inserted sites.
+    let expected = [
+        ((0.0, 0.0), (2.0, 0.0)),
+        ((2.0, 0.0), (2.0, 2.0)),
+        ((0.0, 0.0), (0.0, -2.0)),
+        ((0.0, -2.0), (-2.0, -2.0)),
+        ((-2.0, -2.0), (0.0, 0.0)),
+    ];
+    let mut covered = vec![Vec::<(f64, f64)>::new(); expected.len()];
+    for line in lines {
+        let points = line.iter().collect::<Vec<_>>();
+        for pair @ &[start, end] in points.array_windows::<2>() {
+            let mut found = false;
+            for (index, &((x, y), (end_x, end_y))) in expected.iter().enumerate() {
+                let dx = end_x - x;
+                let dy = end_y - y;
+                let parameter = |point: Point| {
+                    let px = point.x - x;
+                    let py = point.y - y;
+                    let along_segment = px * dx + py * dy;
+                    let length_squared = dx * dx + dy * dy;
+                    let t = along_segment / length_squared;
+                    ((px * dy - py * dx).abs() < 1e-12 && (-1e-12..=1.0 + 1e-12).contains(&t))
+                        .then_some(t)
+                };
+                if let (Some(a), Some(b)) = (parameter(start), parameter(end)) {
+                    covered[index].push((a.min(b), a.max(b)));
+                    found = true;
+                    break;
+                }
+            }
+            assert!(found, "unexpected diagnostic segment: {pair:?}");
+        }
+    }
+    for (edge, intervals) in expected.iter().zip(&mut covered) {
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut end: f64 = 0.0;
+        for &(start, stop) in intervals.iter() {
+            assert!(start <= end + 1e-12, "gap in {edge:?}: {intervals:?}");
+            end = end.max(stop);
+        }
+        assert!(end >= 1.0 - 1e-12, "missing {edge:?}: {intervals:?}");
+    }
 }
 
 #[test]
@@ -1111,7 +1094,7 @@ fn producer_drawing_rejects_corrupted_cdt_triangle_readback() {
     let expected = [first, second, third, first];
     let corrupted = [first, Point::new_raw_xy(2.0, 0.0), third, first];
     let receipt = producer_triangle_receipt(&corrupted, &expected);
-    let frame = Frame::default();
+    let frame = Space::default();
     let mut work = Unmetered;
 
     match super::super::finish::finish_geographic(
@@ -1142,7 +1125,7 @@ fn producer_drawing_rejects_corrupted_cdt_triangle_readback() {
                 "omitting the CDT producer binder must not publish changed coordinates"
             );
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("CDT triangle storage returns the producer-drawing rejection family")
         },
     }
@@ -1161,7 +1144,7 @@ fn producer_drawing_rejects_omitted_cdt_triangle_literal_on_readback() {
     match super::super::finish::finish_geographic(
         PublicationCall::new(
             ProducerReceipt::ProducerDrawing(receipt),
-            Frame::default(),
+            Space::default(),
             &mut work,
         ),
         StorageTarget::Array,
@@ -1174,7 +1157,7 @@ fn producer_drawing_rejects_omitted_cdt_triangle_literal_on_readback() {
         PublicationOutcome::Pass(_) => {
             panic!("an omitted CDT triangle literal must fail its storage readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("CDT triangle omission returns the producer-drawing rejection")
         },
     }
@@ -1200,7 +1183,8 @@ fn mesh_receipt_omission_is_rejected_by_final_storage_readback() {
     let mut published =
         crate::geometry::PublishedTriangleVertices::uniform(mesh.take_points()).unwrap();
     published.mesh_publication = Some(mesh);
-    let mut receipt = crate::geometry::mesh_publication_array_receipt(published).unwrap();
+    let mut receipt =
+        crate::geometry::mesh_publication_array_receipt(published, &Space::default()).unwrap();
     assert_eq!(receipt.literals.len(), 4);
     receipt.literals.remove(0);
 
@@ -1208,7 +1192,7 @@ fn mesh_receipt_omission_is_rejected_by_final_storage_readback() {
     match super::super::finish::finish_geographic(
         PublicationCall::new(
             ProducerReceipt::ProducerDrawing(receipt),
-            Frame::default(),
+            Space::default(),
             &mut work,
         ),
         StorageTarget::Array,
@@ -1221,7 +1205,7 @@ fn mesh_receipt_omission_is_rejected_by_final_storage_readback() {
         PublicationOutcome::Pass(_) => {
             panic!("a mesh literal omitted from the receipt must fail its storage readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("mesh literal omission returns the producer-drawing rejection")
         },
     }
@@ -1237,7 +1221,7 @@ fn producer_drawing_rejects_omitted_literal_at_final_storage_readback() -> crate
     match super::super::finish::finish_geographic(
         PublicationCall::new(
             ProducerReceipt::ProducerDrawing(receipt),
-            Frame::default(),
+            Space::default(),
             &mut work,
         ),
         StorageTarget::Array,
@@ -1256,7 +1240,7 @@ fn producer_drawing_rejects_omitted_literal_at_final_storage_readback() -> crate
             )
             .into());
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             return Err(crate::geometry::GeometryErrorKind::Invalid(
                 "omitted producer literals returned another rejection family".into(),
             )

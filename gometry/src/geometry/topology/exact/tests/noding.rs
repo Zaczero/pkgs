@@ -76,7 +76,7 @@ fn seam_contacts_keep_exact_parameters_and_distinct_quotient_nodes() {
         .unwrap(),
     );
     let crossing_port = find_chart_port(&chart.ports, &crossing).unwrap();
-    let crossing_node = chart.ports[crossing_port.0 as usize].node;
+    let crossing_node = chart.port(crossing_port).node;
     assert!(source_uses_node(&chart, first_source, crossing_node));
     assert!(source_uses_node(&chart, second_source, crossing_node));
     assert_eq!(budget.used(), 7);
@@ -158,7 +158,7 @@ fn proper_multiway_crossings_share_one_exact_node() {
     let chart = inventory.node(&mut budget).unwrap();
     let center = ExactChartPoint::from_xy(XY::new(2.0, 2.0));
     let center_port = find_chart_port(&chart.ports, &center).unwrap();
-    let center_node = chart.ports[center_port.0 as usize].node;
+    let center_node = chart.port(center_port).node;
     let incident_sources = chart
         .atoms
         .iter()
@@ -431,7 +431,7 @@ fn endpoint_contact_splits_the_interior_span_and_keeps_both_owners() {
     let chart = inventory.node(&mut budget).unwrap();
     let contact = ExactChartPoint::from_xy(XY::new(2.0, 0.0));
     let contact_port = find_chart_port(&chart.ports, &contact).unwrap();
-    let contact_node = chart.ports[contact_port.0 as usize].node;
+    let contact_node = chart.port(contact_port).node;
     let mut ranges = chart
         .atoms
         .iter()

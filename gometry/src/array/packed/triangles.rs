@@ -1,7 +1,10 @@
 use super::{
-    Arc, CoordSeq, CsrOffsetBuilder, CsrOffsetColumn, Frame, GeometryArrayStorage, PackedStorage,
-    Point, PolygonLevel, PyGeometryArray, RingLevel, RowSelection, storage,
+    Arc, CoordSeq, CsrOffsetBuilder, CsrOffsetColumn, GeometryArrayStorage, PackedStorage, Point,
+    PolygonLevel, PyGeometryArray, RingLevel, RowSelection, Space, storage,
 };
+use crate::geometry::space::GeometryModel;
+use crate::geometry::storage::areal::PolygonRegions;
+use crate::geometry::types::SurfaceSide;
 
 impl PyGeometryArray {
     /// Build a packed `Polygons` array straight from a flat triangle vertex
@@ -10,7 +13,7 @@ impl PyGeometryArray {
     /// arithmetic ranges (ring `t` is `4t..4t+4`, polygon `t` is ring `t`), so
     /// the whole triangulation lands in ONE coords column with no per-triangle
     /// `Polygon`/`CoordSeq` materialization or re-pack.
-    pub(crate) fn packed_triangles(vertices: &[Point], frame: Frame) -> crate::error::Result<Self> {
+    pub(crate) fn packed_triangles(vertices: &[Point], frame: Space) -> crate::error::Result<Self> {
         let len = vertices.len();
         if !len.is_multiple_of(4) {
             return Err(crate::geometry::GeometryErrorKind::message(format!(
@@ -38,6 +41,7 @@ impl PyGeometryArray {
                 coords: Arc::new(CoordSeq::try_from_points(vertices)?),
                 ring_offsets,
                 polygon_offsets,
+                regions: PolygonRegions::directed_output(frame.model()),
                 row_map: RowSelection::Identity,
             }),
             frame,
@@ -47,7 +51,8 @@ impl PyGeometryArray {
     pub(crate) fn packed_triangles_with_ring_ends(
         vertices: &[Point],
         ring_ends: &[usize],
-        frame: Frame,
+        surface_sides: Vec<SurfaceSide>,
+        frame: Space,
     ) -> crate::error::Result<Self> {
         storage::admit_packed_coord_count(vertices.len())?;
         storage::admit_packed_coord_count(ring_ends.len())?;
@@ -73,11 +78,26 @@ impl PyGeometryArray {
                 crate::geometry::GeometryErrorKind::MalformedCsrOffsets,
             ));
         }
+        let ring_offsets = rings.finish(vertices.len())?.cast_level::<RingLevel>();
+        let polygon_offsets = polygons.finish(count)?.cast_level::<PolygonLevel>();
+        let coords = Arc::new(CoordSeq::try_from_points(vertices)?);
+        let regions = if frame.model() == GeometryModel::Planar {
+            PolygonRegions::Planar
+        } else {
+            PolygonRegions::try_surface(
+                vec![false; count],
+                surface_sides,
+                coords.axes(),
+                &ring_offsets,
+                &polygon_offsets,
+            )?
+        };
         Self::from_storage(
             GeometryArrayStorage::Packed(PackedStorage::Polygons {
-                coords: Arc::new(CoordSeq::try_from_points(vertices)?),
-                ring_offsets: rings.finish(vertices.len())?.cast_level::<RingLevel>(),
-                polygon_offsets: polygons.finish(count)?.cast_level::<PolygonLevel>(),
+                coords,
+                ring_offsets,
+                polygon_offsets,
+                regions,
                 row_map: RowSelection::Identity,
             }),
             frame,

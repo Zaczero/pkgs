@@ -64,24 +64,22 @@ macro_rules! grid_cell_common_pymethods {
                 cell_reduce(self.cell, py, $unpickle)
             }
 
-            /// Cell center as a WGS84 Point (lon/lat).
+            /// Cell center as a longitude/latitude Point in the grid's
+            /// complete WGS84 Space.
             ///
             /// Returns
             /// -------
             /// Point
             #[getter]
-            fn center(&self) -> Typed {
+            fn center(&self) -> PyResult<Typed> {
                 cell_center(self.cell)
             }
 
             /// The cell as a filled WGS84 Polygon (lon/lat).
             ///
-            /// H3 and S2 emit **planar chord proxies** for the true spherical
-            /// cell boundary (great-circle / geodesic edges). Prefer
-            /// cell-algebra methods (``contains``, ``parent``, set ops,
-            /// ``grid_disk``) for exact hierarchical work — do not treat this
-            /// polygon as a densified spherical boundary. Geohash and tile
-            /// cells are exact lon/lat rectangles (no chord proxy).
+            /// H3 and S2 boundaries use Spherical Space with great-circle
+            /// edges. Geohash and tile cells use Chart Space with straight
+            /// meridian and parallel edges.
             ///
             /// Returns
             /// -------
@@ -93,15 +91,14 @@ macro_rules! grid_cell_common_pymethods {
 
             /// Area of the cell in square meters.
             ///
-            /// H3 and S2 use an authalic-sphere model; geohash and tile use
-            /// the WGS 84 ellipsoidal area of their lon/lat rectangle.
+            /// Uses the WGS 84 ellipsoid and the same boundary as ``polygon``.
             ///
             /// Returns
             /// -------
             /// float
             #[getter]
-            fn area(&self) -> f64 {
-                GridCell::area_m2(self.cell)
+            fn area(&self) -> PyResult<f64> {
+                Ok(crate::py::cells::cell_ops::cell_area(self.cell)?)
             }
 
             #[doc = concat!("Parent cell at a coarser ", $depth_name, ".")]

@@ -1,6 +1,6 @@
 use crate::geometry::{
     CoordSeq, GeometryErrorKind, GeometryKind, LineSeq, MultiLineString, MultiMember, MultiPolygon,
-    Polygon, Ring, Shape, ShapeCountQuery,
+    Shape, ShapeCountQuery,
 };
 
 impl Shape {
@@ -83,7 +83,7 @@ impl Shape {
                 }
                 Self::MultiLineString(MultiLineString::try_new(axes, members)?)
             },
-            Self::Polygon(polygon) => map_polygon(polygon, map)?.map_or_else(
+            Self::Polygon(polygon) => polygon.try_map_coordinate_sequences(map)?.map_or_else(
                 || Self::typed_empty(GeometryKind::Polygon, axes),
                 Self::Polygon,
             ),
@@ -92,7 +92,8 @@ impl Shape {
                 for member in polygons.members_with_values() {
                     members.push(match member {
                         MultiMember::Empty => MultiMember::Empty,
-                        MultiMember::Value(polygon) => map_polygon(polygon, map)?
+                        MultiMember::Value(polygon) => polygon
+                            .try_map_coordinate_sequences(map)?
                             .map_or(MultiMember::Empty, MultiMember::Value),
                     });
                 }
@@ -102,36 +103,24 @@ impl Shape {
                 parts.try_map_members(|part| part.try_map_coordinate_sequences(map))?,
             ),
             Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    crate::geometry::ExtendedShape::from_coords(extended.kind(), map(coords)?)
+                        .map_err(E::from)?
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    let mut mapped = Vec::with_capacity(members.len());
+                    for member in members {
+                        mapped.push(member.try_map_coordinate_sequences(map)?);
+                    }
+                    crate::geometry::ExtendedShape::from_members(
+                        extended.kind(),
+                        extended.axes(),
+                        mapped,
+                    )
+                    .map_err(E::from)?
+                },
+            },
         })
-    }
-}
-
-fn map_polygon<E>(
-    polygon: &Polygon,
-    map: &mut impl FnMut(&CoordSeq) -> Result<CoordSeq, E>,
-) -> Result<Option<Polygon>, E>
-where
-    E: From<crate::error::Error>,
-{
-    let shell = map(polygon.shell.coords())?;
-    let shell = if shell.is_empty() {
-        None
-    } else {
-        Some(Ring::closed_coordseq(shell)?)
-    };
-    let mut holes = Vec::with_capacity(polygon.holes.len());
-    for hole in polygon.holes.iter() {
-        let coords = map(hole.coords())?;
-        if !coords.is_empty() {
-            holes.push(Ring::closed_coordseq(coords)?);
-        }
-    }
-    match shell {
-        Some(shell) => Ok(Some(Polygon::new(shell, holes))),
-        None if holes.is_empty() => Ok(None),
-        None => Err(GeometryErrorKind::message(
-            "mapped polygon has nonempty holes but an empty shell",
-        )
-        .into()),
     }
 }

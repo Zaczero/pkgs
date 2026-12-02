@@ -2,9 +2,6 @@
 //! ear-cut polygon triangles, Voronoi polygons/edges, and linework
 //! polygonization.
 
-use std::ops::Deref;
-use std::sync::Arc;
-
 mod circumcenter;
 mod delaunay;
 pub(crate) use delaunay::exact_delaunay::{EMPTY, Triangulation, next_halfedge, prev_halfedge};
@@ -13,18 +10,27 @@ mod earcut;
 mod earcut_bridges;
 mod earcut_sweep;
 pub(in crate::geometry) mod exact;
+mod full_surface;
 mod mesh_publication;
 mod prepared_mesh;
 mod sampling;
 mod shape;
+pub(crate) mod spherical_sites;
+mod spherical_voronoi;
+pub(crate) use spherical_voronoi::ArcTarget as VoronoiArcTarget;
 mod voronoi;
 mod voronoi_dcel;
-mod voronoi_publication;
 mod voronoi_receipt;
 pub(crate) use cdt_publication::{
-    CdtGroupsDrawingWriter, PreparedCdtDrawing, prepare_geographic_cdt_drawing, publish_cdt_array,
+    CdtGroupsDrawingWriter, PreparedCdtDrawing, prepare_geographic_subdivision_drawing,
+    prepare_physical_cdt_drawing, publish_cdt_array,
 };
-pub(crate) use delaunay::{ConstrainedMeshPlan, publish_constrained_plan};
+pub(in crate::geometry) use delaunay::subdivide_chart_region;
+pub(crate) use delaunay::{
+    ConstrainedMeshPlan, SelectedSphericalHullMesh, SphericalConformingHullMesh,
+    constrained_spherical_hull_mesh, original_spherical_subdivision_mesh,
+    prepare_known_constraint_plan, spherical_conforming_hull_mesh,
+};
 #[cfg(test)]
 pub(in crate::geometry) use mesh_publication::mesh_publication_array_receipt;
 pub(crate) use mesh_publication::{finish_mesh_publication_array, finish_mesh_publication_groups};
@@ -33,52 +39,48 @@ pub(crate) use prepared_mesh::{
     PreparedMeshFace, PreparedMeshPublication, PreparedMeshSite,
 };
 pub(in crate::geometry) use voronoi_receipt::{
-    VoronoiAssignmentReceipt, VoronoiCellReceipt, VoronoiDartReceipt, VoronoiDiagramReceipt,
-    VoronoiDirectedEdgeUse, VoronoiEdgeOrigin, VoronoiEdgeReceipt, VoronoiFrameSide,
-    VoronoiProducer, VoronoiRingEdgeRole, VoronoiSeparatorReceipt, VoronoiSiteReceipt,
-    VoronoiSourceSiteDecision, VoronoiSourceSiteReceipt, VoronoiVertexOrigin, VoronoiVertexReceipt,
+    VoronoiCellReceipt, VoronoiDiagramReceipt, VoronoiRingEdgeRole, VoronoiSiteReceipt,
 };
 
-pub(crate) struct VoronoiPolygonOutput {
-    pub(crate) polygon: crate::geometry::Polygon,
-    pub(in crate::geometry) owner: Option<u32>,
-    pub(in crate::geometry) edge_roles: Vec<Vec<VoronoiRingEdgeRole>>,
+/// A constrained mesh halfedge's source span and its direction on that span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectedSourceSpan {
+    /// Ordinal in the source owner that supplied this mesh constraint.
+    pub(crate) span: usize,
+    /// Whether traversal follows that span's canonical direction.
+    pub(crate) forward: bool,
 }
 
-pub(crate) struct VoronoiPolygonOutputs {
-    pub(crate) outputs: Vec<VoronoiPolygonOutput>,
-    pub(in crate::geometry) receipt: Arc<VoronoiDiagramReceipt>,
-}
-
-pub(crate) struct VoronoiEdgeColumn {
-    pub(crate) coordinates: crate::geometry::CoordSeq,
-    pub(crate) offsets: crate::geometry::CsrOffsetColumn,
-    pub(in crate::geometry) receipt: Arc<VoronoiDiagramReceipt>,
-}
-
-impl Deref for VoronoiPolygonOutputs {
-    type Target = [VoronoiPolygonOutput];
-
-    fn deref(&self) -> &Self::Target {
-        &self.outputs
+impl DirectedSourceSpan {
+    /// Keep the source identity while lending it to the opposite halfedge.
+    pub(crate) const fn reversed(self) -> Self {
+        Self {
+            span: self.span,
+            forward: !self.forward,
+        }
     }
-}
 
-impl IntoIterator for VoronoiPolygonOutputs {
-    type Item = VoronoiPolygonOutput;
-    type IntoIter = std::vec::IntoIter<Self::Item>;
+    /// Assign the complete binding once; later nominations must agree with it.
+    pub(crate) fn bind(self, edges: &mut [Option<Self>], edge: usize) -> crate::error::Result<()> {
+        use crate::geometry::GeometryErrorKind;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.outputs.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a VoronoiPolygonOutputs {
-    type Item = &'a VoronoiPolygonOutput;
-    type IntoIter = std::slice::Iter<'a, VoronoiPolygonOutput>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.outputs.iter()
+        let slot = edges.get_mut(edge).ok_or_else(|| {
+            GeometryErrorKind::triangulation("source span names an absent mesh halfedge")
+        })?;
+        if let Some(previous) = *slot {
+            if previous.span != self.span {
+                return Err(GeometryErrorKind::triangulation(
+                    "mesh halfedge has conflicting source-span ancestry",
+                ));
+            }
+            if previous.forward != self.forward {
+                return Err(GeometryErrorKind::triangulation(
+                    "mesh halfedge has conflicting source directions",
+                ));
+            }
+        }
+        *slot = Some(self);
+        Ok(())
     }
 }
 
@@ -95,14 +97,6 @@ impl RingOwner {
 
     const fn is_shell(self) -> bool {
         self.ring == 0
-    }
-
-    pub(crate) const fn polygon(self) -> usize {
-        self.polygon
-    }
-
-    pub(crate) const fn ring(self) -> usize {
-        self.ring
     }
 }
 
@@ -147,7 +141,7 @@ pub(super) fn overlapping_rings_error(left: RingOwner, right: RingOwner) -> crat
     })
 }
 
-pub(crate) use delaunay::{CdtRefinement, delaunay_triangulation};
+pub(crate) use delaunay::CdtRefinement;
 use delaunay::{CertifiedDelaunay, CertifiedPrimalEdge, Site, certified_delaunay};
 pub(crate) use earcut::{
     EarcutCornerId, EarcutOccurrenceId, EarcutSiteId, EarcutTriangle, earcut_polygon_with,
@@ -155,10 +149,11 @@ pub(crate) use earcut::{
 };
 pub(crate) use sampling::{
     GeographicSampleSegment, PreparedSampling, SampleDraw, SampleOccurrenceId, SampleRecipe,
-    SampleSupport, collect_sample_atoms, collect_sample_triangles, publish_sampling_array,
-    publish_sampling_groups, row_sample_seed, sample_weighted, uniform_f64, weight_scale,
+    SampleSupport, SamplingMetric, collect_sample_atoms, collect_sample_triangles,
+    publish_sampling_array, publish_sampling_groups, row_sample_seed, sample_weighted, uniform_f64,
+    weight_scale,
 };
-use voronoi::{DelaunayComplex, delaunay_complex, snap_sites};
+use voronoi::{DelaunayComplex, delaunay_complex};
 
 #[cfg(test)]
 #[path = "tessellation/tests/support.rs"]

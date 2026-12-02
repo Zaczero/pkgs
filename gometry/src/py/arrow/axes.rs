@@ -29,5 +29,6 @@ pub(crate) fn accumulate_geometry_axes(shape: &Shape, axes: &mut Option<Coordina
         // A typed empty declares real axes; fold them so a `POINT Z EMPTY`
         // column exports at Z dimension instead of collapsing to XY.
         Shape::Empty(_, empty_axes) => fold(axes, *empty_axes),
+        crate::geometry::Shape::Extended(extended) => fold(axes, extended.axes()),
     }
 }

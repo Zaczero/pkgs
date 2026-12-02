@@ -5,8 +5,8 @@ use pyo3::types::PyString;
 
 use crate::py::crs;
 use crate::py::support::{
-    Bound, Crs, Frame, FromPyObject, GeometryError, PyAny, PyAnyMethods as _, PyErr, PyResult,
-    PyStringMethods as _, coordinate_epoch_option, wgs84_crs,
+    Bound, Crs, FromPyObject, GeometryError, PyAny, PyAnyMethods as _, PyErr, PyResult,
+    PyStringMethods as _, Space, wgs84_crs,
 };
 
 /// Borrow ``value`` as UTF-8 text when it is a Python ``str``.
@@ -84,19 +84,7 @@ pub(crate) fn deserialized_epoch(epoch: Option<f64>, crs: Option<&str>) -> PyRes
 }
 
 /// Ask the frame owner to validate an epoch at an untrusted Python ingress
-/// before internal mutations that use [`Frame::new`].
+/// before internal mutations that use [`Space::new`].
 pub(crate) fn guard_epoch_frame(epoch: Option<f64>, crs: Option<&Crs>) -> crate::error::Result<()> {
-    Frame::new(crs.cloned(), epoch).map(|_| ())
-}
-
-/// Parse the shared constructor `crs=`/`epoch=` arguments into a validated
-/// [`Frame`], enforcing geometry epoch admission at the shared frame boundary.
-/// The epoch is canonicalized (`-0.0 → 0.0`) by [`coordinate_epoch_option`].
-pub(crate) fn parse_crs_epoch(
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Frame> {
-    let crs = parse_crs(crs)?;
-    let epoch = coordinate_epoch_option("epoch", epoch)?;
-    Ok(Frame::new(crs, epoch)?)
+    Space::new_planar(crs.cloned(), epoch).map(|_| ())
 }

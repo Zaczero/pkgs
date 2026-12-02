@@ -6,39 +6,14 @@ pub(in crate::geometry) fn publish_polygon_with_edge_roles(
     frame: GeographicFrame,
     budget: &mut ExpansionBudget,
 ) -> Result<Polygon> {
-    publish_polygon_with_edge_roles_inner(polygon, computed_edges, frame, budget, None)
-}
-
-pub(crate) fn publish_polygon_with_edge_roles_and_context(
-    polygon: &Polygon,
-    computed_edges: &[Vec<bool>],
-    frame: GeographicFrame,
-    source_context: &SourceArcContext<'_, '_, crate::crs::GeodesicMetric>,
-    budget: &mut ExpansionBudget,
-) -> Result<Polygon> {
-    publish_polygon_with_edge_roles_inner(
-        polygon,
-        computed_edges,
-        frame,
-        budget,
-        Some(source_context),
-    )
-}
-
-fn publish_polygon_with_edge_roles_inner(
-    polygon: &Polygon,
-    computed_edges: &[Vec<bool>],
-    frame: GeographicFrame,
-    budget: &mut ExpansionBudget,
-    source_context: Option<&SourceArcContext<'_, '_, crate::crs::GeodesicMetric>>,
-) -> Result<Polygon> {
     if polygon.rings().count() != computed_edges.len() {
         return Err(GeometryErrorKind::message(
             "computed edge roles do not match the polygon rings",
         ));
     }
-    let mut published_rings = Vec::with_capacity(computed_edges.len());
-    for (ring, computed_edges) in polygon.rings().zip(computed_edges) {
+    let mut roles = computed_edges.iter();
+    polygon.try_map_stored_rings(|ring, _| {
+        let computed_edges = roles.next().expect("roles match the original ring count");
         let points = ring.coords();
         if computed_edges.len() != points.coord_count().saturating_sub(1) {
             return Err(GeometryErrorKind::message(
@@ -46,8 +21,7 @@ fn publish_polygon_with_edge_roles_inner(
             ));
         }
         if computed_edges.is_empty() {
-            published_rings.push(ring.clone());
-            continue;
+            return Ok((ring.clone(), false));
         }
         let edge_count = computed_edges.len();
         let intent = |index, start: crate::geometry::Point, end: crate::geometry::Point| {
@@ -83,35 +57,20 @@ fn publish_polygon_with_edge_roles_inner(
                 ComputedVertexIntent::Canonical
             }
         };
-        let published = match source_context {
-            Some(source_context) => publish_native_computed_chain(
-                frame,
-                points,
-                true,
-                budget,
-                source_context,
-                intent,
-                vertex_intent,
-            )?,
-            None => publish_computed_chain_with_vertex_intents(
-                frame,
-                points,
-                true,
-                budget,
-                intent,
-                vertex_intent,
-            )?,
-        };
-        published_rings.push(match published {
+        let published = publish_computed_chain_with_vertex_intents(
+            frame,
+            points,
+            true,
+            budget,
+            intent,
+            vertex_intent,
+        )?;
+        let ring = match published {
             Some(points) => Ring::try_from_closed(CoordSeq::try_from_points(&points)?)?,
             None => ring.clone(),
-        });
-    }
-    let mut rings = published_rings.into_iter();
-    let shell = rings
-        .next()
-        .ok_or_else(|| GeometryErrorKind::message("a polygon has an exterior ring"))?;
-    Ok(Polygon::new(shell, rings.collect()))
+        };
+        Ok((ring, false))
+    })
 }
 
 pub(crate) fn publish_polygon_parts_with_edge_roles(

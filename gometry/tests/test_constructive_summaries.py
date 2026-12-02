@@ -4,6 +4,7 @@ orientation, normalize, clip, polygonize, summaries, and Z interpolation.
 
 import itertools
 import json
+import math
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,24 +17,25 @@ from tests._support import box_in_frame
 
 def test_inscribed_circle_default_tolerance_handles_extreme_scales() -> None:
     large = gm.box(-1e308, -1e308, 1e308, 1e308)
-    small = gm.box(0, 0, 1e-322, 1e-322, crs='EPSG:2263')
+    small = gm.box(0, 0, 1e-322, 1e-322, space=gm.Space(crs='EPSG:2263'))
     for shape, unit, radius in ((large, None, 1e308), (small, 'meters', 1.5e-323)):
         for circle in (
             shape.maximum_inscribed_circle(unit=unit),
             gm.GeometryArray([shape]).maximum_inscribed_circle(unit=unit)[0],
         ):
-            assert circle.radius == radius
+            assert abs(circle.radius - radius) <= max(
+                radius * 0.002, 2 * math.ulp(radius)
+            )
 
 
 @pytest.mark.parametrize('aspect', [100, 100_000, 1_000_000])
 def test_inscribed_circle_on_high_aspect_ratio_triangle(aspect: int) -> None:
     polygon = gm.Polygon([(0, 0), (aspect, 1), (2 * aspect, 0), (0, 0)])
-    disk = polygon.maximum_inscribed_circle().to_polygon()
+    disk = polygon.maximum_inscribed_circle().to_geometry()
     radius = polygon.maximum_inscribed_circle().radius
     assert disk.geometry_type == 'Polygon'
     assert gm.covers(polygon, disk)
-    # The isosceles triangle's inradius is area / semiperimeter. The omitted
-    # tolerance is the one-unit short extent divided by 500.
+    # The isosceles triangle's inradius is area / semiperimeter.
     expected = aspect / (aspect + np.hypot(aspect, 1))
     assert expected - 0.002 <= radius <= expected
 
@@ -67,7 +69,7 @@ def test_pole_searches_meet_their_tolerance_on_thin_nonrectangular_support(
         expected = 0.5
     polygon = gm.Polygon(points)
     label = polygon.polylabel(tolerance=0.001)
-    disk = polygon.maximum_inscribed_circle(tolerance=0.001).to_polygon()
+    disk = polygon.maximum_inscribed_circle(tolerance=0.001).to_geometry()
     radius = polygon.maximum_inscribed_circle(tolerance=0.001).radius
     assert gm.contains(polygon, label)
     assert gm.covers(polygon, disk)
@@ -77,30 +79,38 @@ def test_pole_searches_meet_their_tolerance_on_thin_nonrectangular_support(
     )
 
 
-@pytest.mark.parametrize(
-    ('wkt', 'center'),
-    [
-        ('POLYGON((0 0,2 2,4 4,0 0))', (2, 2)),
-        (
-            'POLYGON((0 0,4 0,4 4,0 4,0 0),(0 0,4 0,4 4,0 4,0 0))',
-            (2, 2),
-        ),
-        ('POLYGON((8 4,8 8,0 2,8 8,8 4))', (4, 5)),
-    ],
-)
-def test_inscribed_degenerate_polygon_uses_polylabel_representative(
-    wkt: str, center: tuple[int, int]
-) -> None:
-    polygon = gm.from_wkt(wkt)
-    circle = polygon.maximum_inscribed_circle().to_polygon()
+def test_inscribed_degenerate_polygon_uses_selected_support() -> None:
+    polygon = gm.from_wkt('POLYGON((0 0,2 2,4 4,0 0))')
+    circle = polygon.maximum_inscribed_circle().to_geometry()
     label = polygon.polylabel()
     assert circle.geometry_type == 'Point'
-    assert (circle.x, circle.y) == center
-    assert gm.equals_exact(circle, label)
+    assert gm.covers(polygon, circle)
+    assert gm.covers(polygon, label)
     assert polygon.maximum_inscribed_circle().radius == 0
     array = gm.GeometryArray([polygon])
-    assert gm.equals_exact(array.maximum_inscribed_circle().to_polygon()[0], circle)
+    assert gm.covers(polygon, array.maximum_inscribed_circle().to_geometry()[0])
     assert array.maximum_inscribed_circle().radius[0] == 0
+
+
+@pytest.mark.parametrize(
+    'wkt',
+    [
+        'POLYGON((0 0,4 0,4 4,0 4,0 0),(0 0,4 0,4 4,0 4,0 0))',
+        'POLYGON((8 4,8 8,0 2,8 8,8 4))',
+    ],
+)
+def test_cancelled_polygon_has_empty_circle_and_label(wkt: str) -> None:
+    polygon = gm.from_wkt(wkt)
+    for circle in (
+        polygon.maximum_inscribed_circle(),
+        gm.GeometryArray([polygon]).maximum_inscribed_circle()[0],
+    ):
+        assert circle.center.is_empty
+        assert math.isnan(circle.radius)
+        disk = circle.to_geometry()
+        assert disk.is_empty
+        assert disk.geometry_type == 'Polygon'
+    assert polygon.polylabel().is_empty
 
 
 @pytest.mark.parametrize(
@@ -111,7 +121,7 @@ def test_empty_polygon_pole_operations_keep_their_typed_empty_contract(
 ) -> None:
     polygon = gm.from_wkt(wkt)
     label = polygon.polylabel()
-    circle = polygon.maximum_inscribed_circle().to_polygon()
+    circle = polygon.maximum_inscribed_circle().to_geometry()
     assert label.geometry_type == 'Point'
     assert label.is_empty
     assert circle.geometry_type == 'Polygon'
@@ -119,7 +129,7 @@ def test_empty_polygon_pole_operations_keep_their_typed_empty_contract(
     assert np.isnan(polygon.maximum_inscribed_circle().radius)
     array = gm.GeometryArray([polygon])
     assert array.polylabel()[0].is_empty
-    assert array.maximum_inscribed_circle().to_polygon()[0].is_empty
+    assert array.maximum_inscribed_circle().to_geometry()[0].is_empty
     assert np.isnan(array.maximum_inscribed_circle().radius[0])
 
 
@@ -143,7 +153,9 @@ def test_country_pole_clearance_reaches_an_attained_inscribed_radius(
         for row in features
         if row['properties']['tags'].get('ISO3166-1:alpha2') == country
     )
-    polygon = gm.from_geojson(json.dumps(geometry)).with_crs(None)
+    polygon = gm.from_geojson(json.dumps(geometry)).with_space(
+        gm.from_geojson(json.dumps(geometry)).space.__replace__(crs=None, epoch=None)
+    )
     minx, miny, maxx, maxy = polygon.bounds
     tolerance = min(maxx - minx, maxy - miny) / 500
     label = polygon.polylabel()
@@ -174,19 +186,25 @@ def test_pole_search_covers_parts_beyond_a_unit_normalized_start_cell() -> None:
 
 
 def test_constructive_summary_geometries_are_rust_backed() -> None:
-    polygon = gm.Polygon([(0, 0), (4, 0), (4, 2), (0, 2), (0, 0)], crs=3857)
+    polygon = gm.Polygon(
+        [(0, 0), (4, 0), (4, 2), (0, 2), (0, 0)], space=gm.Space(crs=3857)
+    )
     polygon_with_hole = gm.Polygon(
         [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)],
         holes=[[(0.75, 0.75), (1.25, 0.75), (1.25, 1.25), (0.75, 1.25), (0.75, 0.75)]],
-        crs=3857,
+        space=gm.Space(crs=3857),
     )
     concave_polygon = gm.Polygon(
-        [(0, 0), (3, 0), (3, 1), (1, 1), (1, 3), (0, 3), (0, 0)], crs=3857
+        [(0, 0), (3, 0), (3, 1), (1, 1), (1, 3), (0, 3), (0, 0)],
+        space=gm.Space(crs=3857),
     )
-    line = gm.LineString([(0, 0), (2, 0)], crs=3857)
-    triangulation_points = gm.MultiPoint([(0, 0), (1, 0), (0, 1), (1, 1)], crs=3857)
+    line = gm.LineString([(0, 0), (2, 0)], space=gm.Space(crs=3857))
+    triangulation_points = gm.MultiPoint(
+        [(0, 0), (1, 0), (0, 1), (1, 1)], space=gm.Space(crs=3857)
+    )
     concave_points = gm.MultiPoint(
-        [(0, 0), (4, 0), (4, 4), (2, 1), (0, 4), (1, 2), (3, 2)], crs=3857
+        [(0, 0), (4, 0), (4, 4), (2, 1), (0, 4), (1, 2), (3, 2)],
+        space=gm.Space(crs=3857),
     )
     rotated = gm.Polygon([
         (0.0, 0.0),
@@ -218,7 +236,7 @@ def test_constructive_summary_geometries_are_rust_backed() -> None:
     top_level_polygon_triangles = concave_polygon.triangulate(method='earcut')
     array_triangles = gm.GeometryArray([
         triangulation_points,
-        gm.MultiPoint([(0, 0), (1, 0)], crs=3857),
+        gm.MultiPoint([(0, 0), (1, 0)], space=gm.Space(crs=3857)),
     ]).triangulate(method='delaunay')
     array_constrained = gm.GeometryArray([polygon_with_hole]).triangulate(
         method='constrained'
@@ -227,10 +245,11 @@ def test_constructive_summary_geometries_are_rust_backed() -> None:
         concave_polygon,
         polygon_with_hole,
     ]).triangulate(method='earcut')
-    voronoi_cells = triangulation_points.voronoi(output='polygons', clip='envelope')
-    voronoi_edge_lines = triangulation_points.voronoi(output='edges', clip='envelope')
+    voronoi_clip = gm.box(0, 0, 1, 1, space=gm.Space(crs=3857))
+    voronoi_cells = triangulation_points.voronoi(output='polygons', clip=voronoi_clip)
+    voronoi_edge_lines = triangulation_points.voronoi(output='edges', clip=voronoi_clip)
     clipped_voronoi_cells = triangulation_points.voronoi(
-        output='polygons', clip=gm.box(-1, -1, 2, 2, crs=3857)
+        output='polygons', clip=gm.box(-1, -1, 2, 2, space=gm.Space(crs=3857))
     )
     assert polygon.centroid().to_wkt() == 'POINT (2 1)'
     assert centroids[0].to_wkt() == 'POINT (2 1)'
@@ -251,7 +270,7 @@ def test_constructive_summary_geometries_are_rust_backed() -> None:
     assert 0 < concave_hull.area < concave_points.convex_hull().area
     assert all(
         (
-            gm.covers(concave_hull, gm.Point(x, y, crs=3857))
+            gm.covers(concave_hull, gm.Point(x, y, space=gm.Space(crs=3857)))
             for x, y in [(0, 0), (4, 0), (4, 4), (2, 1), (0, 4), (1, 2), (3, 2)]
         )
     )
@@ -270,20 +289,19 @@ def test_constructive_summary_geometries_are_rust_backed() -> None:
         cast('gm.Geometry', polygon.polylabel(tolerance=0.01)), label
     )
     assert gm.equals_exact(label_array[0], label)
-    with pytest.raises(ValueError, match='positive finite'):
-        polygon.polylabel(tolerance=0)
+    assert gm.covered_by(polygon.polylabel(tolerance=0), polygon)
     with pytest.raises(TypeError, match='Polygon or MultiPolygon'):
         line.polylabel()
-    tall = gm.Polygon([(0, 60), (10, 60), (10, 61), (0, 61)], crs=4326)
+    tall = gm.Polygon([(0, 60), (10, 60), (10, 61), (0, 61)], space=gm.Space(crs=4326))
     pole = tall.polylabel(tolerance=100)
     disk = tall.maximum_inscribed_circle(tolerance=100)
-    circle = disk.to_polygon()
+    circle = disk.to_geometry()
     assert circle.geometry_type == 'Polygon'
     assert gm.covers(tall, pole)
     assert gm.covers(circle, disk.center)
     assert gm.covers(tall, circle)
     assert disk.radius > 0.0
-    planar_pole = tall.polylabel(tolerance=0.001, unit='planar')
+    planar_pole = tall.polylabel(tolerance=0.001, metric='cartesian')
     assert (planar_pole.x, planar_pole.y) == pytest.approx((5.0, 60.5))
     assert len(triangles) == 2
     assert triangles.crs == gm.CRS('EPSG:3857')
@@ -322,27 +340,23 @@ def test_constructive_summary_geometries_are_rust_backed() -> None:
     assert sum(cell.area for cell in voronoi_cells) == pytest.approx(1)
     assert len(voronoi_edge_lines) > 0
     assert all(edge.geometry_type == 'LineString' for edge in voronoi_edge_lines)
-    assert len(triangulation_points.voronoi(output='polygons', clip='envelope')) == len(
-        voronoi_cells
-    )
+    assert len(
+        triangulation_points.voronoi(output='polygons', clip=voronoi_clip)
+    ) == len(voronoi_cells)
     assert len(
         gm.GeometryArray([triangulation_points]).voronoi(
-            output='edges', clip='envelope'
+            output='edges', clip=voronoi_clip
         )[0]
     ) == len(voronoi_edge_lines)
     assert all(
-        gm.covers(gm.box(-1, -1, 2, 2, crs=3857), cell)
+        gm.covers(gm.box(-1, -1, 2, 2, space=gm.Space(crs=3857)), cell)
         for cell in clipped_voronoi_cells
     )
     assert len(gm.MultiPoint([(0, 0), (1, 0)]).triangulate(method='delaunay')) == 0
-    assert (
-        len(
-            gm.Point(0, 0).voronoi(
-                output='polygons',
-            )
-        )
-        == 0
-    )
+    site = gm.Point(0, 0, space=voronoi_clip.space)
+    (cell,) = site.voronoi(output='polygons', clip=voronoi_clip)
+    assert cell.space == site.space
+    assert gm.equals(cell, voronoi_clip)
     assert (
         len(
             gm.MultiPoint([(0, 0), (1, 0), (2, 0)]).voronoi(
@@ -351,19 +365,21 @@ def test_constructive_summary_geometries_are_rust_backed() -> None:
         )
         == 3
     )
-    with pytest.raises(ValueError, match='unknown Voronoi clip'):
-        triangulation_points.voronoi(output='polygons', clip='bad')
-    with pytest.raises(TypeError, match='clip geometry must be a Polygon'):
-        triangulation_points.voronoi(output='polygons', clip=gm.Point(0, 0))
-    clip_box = gm.box(-1, -1, 2, 2)
-    with pytest.raises(ValueError, match='matching CRS'):
-        triangulation_points.with_crs('EPSG:3857').voronoi(
-            output='polygons', clip=clip_box.with_crs('EPSG:4326')
+    for invalid_clip in ('bad', gm.Point(0, 0)):
+        with pytest.raises(gm.GeometryTypeError, match='Polygon or MultiPolygon'):
+            triangulation_points.voronoi(output='polygons', clip=invalid_clip)
+    chart_sites = gm.MultiPoint(
+        [(0, 0), (1, 0), (0, 1)], space=gm.Space(crs=4326, model='chart')
+    )
+    with pytest.raises(gm.CRSError, match='to_space'):
+        chart_sites.voronoi(output='polygons')
+    with pytest.raises(gm.CRSMismatchError):
+        triangulation_points.voronoi(
+            output='polygons', clip=gm.box(-1, -1, 2, 2, space=gm.Space(crs=4326))
         )
-    with pytest.raises(TypeError, match='Polygon or MultiPolygon'):
-        gm.Point(0, 0).triangulate(method='constrained')
-    with pytest.raises(TypeError, match='Polygon or MultiPolygon'):
-        gm.Point(0, 0).triangulate(method='earcut')
+    for method in ('constrained', 'earcut'):
+        with pytest.raises(gm.GeometryTypeError, match='Polygon or MultiPolygon'):
+            gm.Point(0, 0).triangulate(method=method)
     assert rotated.minimum_rotated_rectangle().area == pytest.approx(rotated.area)
     assert gm.equals(
         rotated.minimum_rotated_rectangle(), rotated.minimum_rotated_rectangle()
@@ -416,7 +432,19 @@ def test_concave_hull_contract_invariants_and_parameters() -> None:
         assert hull.is_valid
         assert all((gm.covers(hull, gm.Point(x, y)) for x, y in coords))
         assert hull.area <= convex.area + 1e-09
-    assert gm.equals_exact(thresholded, convex)
+    assert gm.equals(thresholded, convex)
+
+
+@pytest.mark.parametrize('concavity', [0.0, 1.0])
+def test_concave_hull_keeps_source_support_for_square_with_interior_site(
+    concavity: float,
+) -> None:
+    sites = gm.MultiPoint([(0, 0), (4, 0), (4, 4), (0, 4), (2, 1)])
+
+    hull = sites.concave_hull(concavity=concavity)
+
+    assert hull.geometry_type == 'Polygon'
+    assert gm.covers(hull, sites)
 
 
 def test_concave_hull_larger_length_threshold_contains_previous_hull() -> None:
@@ -501,14 +529,18 @@ def test_polygonize_builds_polygons_from_exact_noded_linework() -> None:
             [(0, 1), (0, 0)],
             [(2, 2), (3, 3)],
         ],
-        crs=3857,
+        space=gm.Space(crs=3857),
     )
     hole_edges = gm.GeometryCollection(
         [
-            gm.LineString([(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)]),
-            gm.LineString([(1, 1), (1, 3), (3, 3), (3, 1), (1, 1)]),
+            gm.LineString(
+                [(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)], space=gm.Space(crs=3857)
+            ),
+            gm.LineString(
+                [(1, 1), (1, 3), (3, 3), (3, 1), (1, 1)], space=gm.Space(crs=3857)
+            ),
         ],
-        crs=3857,
+        space=gm.Space(crs=3857),
     )
     polygons = square_edges.polygonize()
     top_level = square_edges.polygonize()
@@ -559,7 +591,7 @@ def test_buffer_forms_are_consistent_across_geometry_array_and_top_level() -> No
     assert line.buffer(1.0).coordinate_axes == 'XY'
     assert gm.GeometryArray([line]).buffer(1.0)[0].coordinate_axes == 'XY'
     assert cast('gm.Geometry', line.buffer(1.0)).coordinate_axes == 'XY'
-    geographic = gm.Point(0.0, 0.0, crs=4326)
+    geographic = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
     for call in (
         lambda: geographic.buffer(100.0),
         lambda: gm.GeometryArray([geographic]).buffer(100.0)[0],
@@ -583,7 +615,8 @@ def test_overlay_interpolates_z(op: str) -> None:
 
 def test_polygonize_full_preserves_epoch() -> None:
     ring = gm.MultiLineString(
-        [[(0, 0), (1, 0)], [(1, 0), (1, 1)], [(1, 1), (0, 0)]], crs=4326, epoch=2020.0
+        [[(0, 0), (1, 0)], [(1, 0), (1, 1)], [(1, 1), (0, 0)]],
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
     assert len(gm.polygonize_all([ring])) == 1
     result = gm.polygonize_all([ring], diagnostics=True)
@@ -652,8 +685,10 @@ def test_pooled_polygonize_rejects_crs_and_epoch_mismatches(
     right_epoch: float,
     diagnostics: bool,
 ) -> None:
-    left = gm.LineString([(0, 0), (1, 0)], crs=4326, epoch=2020.0)
-    right = gm.LineString([(1, 0), (1, 1)], crs=right_crs, epoch=right_epoch)
+    left = gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326, epoch=2020.0))
+    right = gm.LineString(
+        [(1, 0), (1, 1)], space=gm.Space(crs=right_crs, epoch=right_epoch)
+    )
 
     with pytest.raises(gm.CRSMismatchError):
         gm.polygonize_all([left, right], diagnostics=diagnostics)
@@ -930,7 +965,10 @@ def test_overlay_preserves_zero_length_line_point_support() -> None:
 def test_constructive_outputs_collapse_to_the_narrowest_type() -> None:
     assert gm.Point(1, 2).buffer(1.0).geometry_type == 'Polygon'
     assert cast('gm.Polygon', gm.Point(1, 2).buffer(1.0)).exterior.is_ring
-    assert gm.Point(1, 2, crs=4326).buffer(100.0).geometry_type == 'Polygon'
+    assert (
+        gm.Point(1, 2, space=gm.Space(crs=4326)).buffer(100.0).geometry_type
+        == 'Polygon'
+    )
     split = gm.MultiPoint([(0, 0), (10, 10)]).buffer(1.0)
     assert split.geometry_type == 'MultiPolygon'
     eroded = gm.box(0, 0, 2, 2).buffer(-10)

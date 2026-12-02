@@ -51,10 +51,10 @@ def test_minimum_width_uses_complete_support_and_ignores_holes() -> None:
 
 def test_minimum_width_array_units_empty_and_missing() -> None:
     source = gm.GeometryArray([
-        gm.box(0, 0, 10, 4, crs=2263),
+        gm.box(0, 0, 10, 4, space=gm.Space(crs=2263)),
         None,
-        gm.Polygon(crs=2263),
-        gm.Point(1, 2, crs=2263),
+        gm.Polygon(space=gm.Space(crs=2263)),
+        gm.Point(1, 2, space=gm.Space(crs=2263)),
     ])
     assert_allclose(source.minimum_width(), [4, np.nan, np.nan, 0])
     assert_allclose(
@@ -81,13 +81,21 @@ def test_minimum_width_preserves_translated_hull_supports() -> None:
     assert source.minimum_width() == pytest.approx(8192 / math.sqrt(17))
 
 
-def test_minimum_width_geographic_frame_is_metric_and_planar_is_explicit() -> None:
-    source = gm.box(2.9, 39, 3.1, 39.2, crs=4326)
-    local = source.estimate_local_crs()
-    assert source.minimum_width() == pytest.approx(
-        source.to_crs(local).minimum_width(),
-        rel=1e-5,
-    )
-    assert source.minimum_width(unit='planar') == pytest.approx(0.2)
+def test_minimum_width_does_not_infer_a_geographic_working_plane() -> None:
+    source = gm.box(2.9, 39, 3.1, 39.2, space=gm.Space(crs=4326))
+    array = gm.GeometryArray([source, None])
+    for geometry in (source, array):
+        with pytest.raises(gm.GeometryError, match='cartesian metric'):
+            geometry.minimum_width()
+        with pytest.raises(TypeError):
+            geometry.minimum_width(metric=gm.Sphere())  # type: ignore[arg-type]
+    assert source.minimum_width(metric='cartesian') == pytest.approx(0.2)
+    assert_allclose(array.minimum_width(metric='cartesian'), [0.2, np.nan])
+    with pytest.raises(gm.GeometryError):
+        source.minimum_width(metric='cartesian', unit='meters')
+    with pytest.raises(gm.GeometryError, match='requires a planar Space'):
+        source.with_space(gm.Space(crs=4326, model='chart')).minimum_width(
+            metric='cartesian'
+        )
     with pytest.raises(gm.GeometryError):
         gm.box(0, 0, 4, 2).minimum_width(unit='meters')

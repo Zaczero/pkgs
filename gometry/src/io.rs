@@ -7,21 +7,14 @@ use thiserror::Error;
 
 use crate::collections::FastHashMap;
 use crate::crs;
+use crate::crs::frame::FrameError;
 use crate::error::{Error as CrateError, ParseFormat, Result};
+/// The serialization readers use the same admission limit as `Shape`.
+pub(crate) use crate::geometry::MAX_NESTING;
 use crate::geometry::{
     CoordSeq, CoordinateAxes, Coordinates, GeometryErrorKind, GeometryKind, LineSeq, Point,
     Polygon, Ring, Shape, ShapeCountQuery, ShapeOwnerKey, SharedShapeOwners,
 };
-
-const WKB_Z_OFFSET: u32 = 1000;
-const WKB_M_OFFSET: u32 = 2000;
-const WKB_ZM_OFFSET: u32 = 3000;
-const EWKB_Z_FLAG: u32 = 0x8000_0000;
-const EWKB_M_FLAG: u32 = 0x4000_0000;
-const EWKB_SRID_FLAG: u32 = 0x2000_0000;
-
-/// The serialization readers use the same admission limit as `Shape`.
-pub(crate) use crate::geometry::MAX_NESTING;
 
 /// A parse failure for serialized geometry input. Surfaces as
 /// `gometry.ParseError`. Constructors return the crate-wide
@@ -135,7 +128,7 @@ impl IoError {
 /// conventional integer SRID on the EWKB/EWKT wire. Deliberately **not**
 /// general PROJ equivalence — only these two canonical OGC lon/lat spellings.
 ///
-/// Round-trip identity loss is intentional: `from_wkb(crs84.to_wkb(include_srid=True)).crs`
+/// Round-trip identity loss is intentional: `from_wkb(crs84.to_wkb(srid="auto")).crs`
 /// is `EPSG:4326`. Documented as a PostGIS serialization alias, not universal
 /// CRS identity (GDAL is more conservative).
 const fn wire_srid_alias(crs: &str) -> Option<u32> {
@@ -153,40 +146,92 @@ pub(crate) fn is_wire_alias_restore(explicit: &str, embedded: &str) -> bool {
     wire_srid_alias(explicit).is_some_and(|code| crs::parse_epsg(embedded) == Some(code))
 }
 
-/// Resolve the integer SRID for an extended text/binary format, or `None` when
-/// `include_srid` is false.
+/// Public SRID choice for coordinate writers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SridSelection {
+    /// Omit an identifier, writing ordinary WKB/WKT.
+    Omit,
+    /// Use the value's explicit EPSG authority or exact PostGIS wire alias.
+    Auto,
+    /// Emit this destination-namespace identifier verbatim.
+    Explicit(u32),
+}
+
+/// Resolve an automatic SRID for an extended text/binary format.
 ///
 /// EWKT/EWKB carry integer SRIDs: EPSG-authority codes plus the two exact
 /// PostGIS wire aliases (`OGC:CRS84` → 4326, `OGC:CRS84h` → 4979). No SRID is
 /// inferred from general CRS equivalence.
 ///
-/// `include_srid=True` is never a silent no-op: a CRS-free geometry and a CRS
-/// outside that table both raise (callers must clear the flag or attach an
-/// EPSG/alias CRS).
+/// Automatic selection is never a silent no-op: a CRS-free geometry and a CRS
+/// outside that table both raise.
 pub(crate) fn extended_srid_code(
     crs: Option<&str>,
-    include_srid: bool,
     format_label: &'static str,
 ) -> Result<Option<u32>> {
-    if !include_srid {
-        return Ok(None);
-    }
     let Some(crs) = crs else {
         return Err(crs::CrsError::message(format!(
-            "{format_label} include_srid=True requires an EPSG-authority CRS, but the geometry is \
-             CRS-free; set include_srid=False or attach an EPSG CRS"
+            "{format_label} srid='auto' requires an EPSG-authority CRS, but the geometry is \
+             CRS-free"
         )));
     };
-    if let Some(code) = crs::parse_epsg(crs) {
-        return Ok(Some(code));
-    }
-    if let Some(code) = wire_srid_alias(crs) {
+    if let Some(code) = automatic_srid_code(Some(crs)) {
         return Ok(Some(code));
     }
     Err(crs::CrsError::message(format!(
         "{format_label} SRID requires an EPSG-authority CRS, but {crs:?} has no EPSG code; \
-         set include_srid=False or reproject to an EPSG CRS"
+         use srid=None or reproject to an EPSG CRS"
     )))
+}
+
+/// Return an encodable authority or wire alias without inferring CRS equivalence.
+pub(crate) fn automatic_srid_code(crs: Option<&str>) -> Option<u32> {
+    crs.and_then(|crs| crs::parse_epsg(crs).or_else(|| wire_srid_alias(crs)))
+}
+
+pub(crate) fn resolve_srid_selection(
+    crs: Option<&str>,
+    selection: SridSelection,
+    format_label: &'static str,
+) -> Result<Option<u32>> {
+    match selection {
+        SridSelection::Omit => Ok(None),
+        SridSelection::Auto => extended_srid_code(crs, format_label),
+        SridSelection::Explicit(code) => Ok(Some(code)),
+    }
+}
+
+/// Resolve a writer's SRID choice and, when a destination namespace is
+/// supplied, verify that the emitted identifier names the input CRS.
+pub(crate) fn resolve_output_srid(
+    crs: Option<&str>,
+    selection: SridSelection,
+    namespace: Option<&DestinationCrs>,
+    format_label: &'static str,
+) -> Result<Option<u32>> {
+    let srid = resolve_srid_selection(crs, selection, format_label)?;
+    let Some(code) = srid.and_then(NonZeroU32::new) else {
+        return Ok(srid);
+    };
+    let Some(namespace) = namespace else {
+        return Ok(srid);
+    };
+    let Some(source) = crs else {
+        return Err(crs::CrsError::message(format!(
+            "{format_label} cannot validate SRID {} against a CRS-free geometry",
+            code.get()
+        )));
+    };
+    let destination = &namespace.0;
+    if !crs::frame::crs_labels_operationally_equal(source, destination.as_str())? {
+        return Err(FrameError::OutputSridConflict {
+            srid: code.get(),
+            source: source.into(),
+            destination: destination.clone(),
+        }
+        .into());
+    }
+    Ok(srid)
 }
 
 /// Untrusted polygon-ring admission shared by WKT, WKB, pickle, and GeoArrow.
@@ -205,7 +250,8 @@ enum BoundedCount {
     Exceeds,
 }
 
-const WKT_MIN_KEYWORD_BYTES: usize = 5;
+/// The shortest WKT type keyword, `TIN`.
+const WKT_MIN_KEYWORD_BYTES: usize = 3;
 const WKT_MIN_XY_POSITION_BYTES: usize = 3;
 const WKT_AXIS_TAG_MAX_BYTES: usize = 3;
 pub(crate) const GEOJSON_POSITION_UPPER_BYTES: usize = 80;
@@ -419,6 +465,25 @@ fn text_shape_summary(shape: &Shape, codec: TextCodec) -> TextShapeSummary {
             }
             return summary;
         }
+        if let Shape::Extended(extended) = shape {
+            let wkt = extended_wkt_summary(extended);
+            return TextShapeSummary {
+                shapes: wkt.map_or(BoundedCount::Exceeds, |(shapes, _)| {
+                    BoundedCount::Within(shapes)
+                }),
+                coordinates: ShapeCountQuery::default()
+                    .coordinate_count(shape)
+                    .filter(|count| isize::try_from(*count).is_ok())
+                    .map_or(BoundedCount::Exceeds, BoundedCount::Within),
+                structures: BoundedCount::Within(1),
+                wkt_extra: match codec {
+                    TextCodec::Wkt => wkt
+                        .and_then(|(_, extra)| isize::try_from(extra).is_ok().then_some(extra))
+                        .map_or(BoundedCount::Exceeds, BoundedCount::Within),
+                    TextCodec::GeoJson => BoundedCount::Within(0),
+                },
+            };
+        }
         TextShapeSummary {
             shapes: BoundedCount::Within(1),
             coordinates: ShapeCountQuery::default()
@@ -452,15 +517,17 @@ fn text_structure_count_hint(shape: &Shape) -> Option<usize> {
     match shape {
         Shape::MultiPoint(points) => points.member_count().checked_add(1),
         Shape::MultiLineString(lines) => lines.member_count().checked_add(1),
-        Shape::Polygon(polygon) => polygon.holes.len().checked_add(2),
+        Shape::Polygon(polygon) => polygon.rings().len().checked_add(1),
         Shape::MultiPolygon(polygons) => {
             let mut total = polygons.member_count().checked_add(1)?;
             for polygon in polygons.iter() {
-                total = total.checked_add(polygon.holes.len().checked_add(1)?)?;
+                total = total.checked_add(polygon.rings().len())?;
             }
             Some(total)
         },
-        Shape::GeometryCollection(_) => unreachable!("collections are summarized recursively"),
+        Shape::GeometryCollection(_) | Shape::Extended(_) => {
+            unreachable!("collections, curves and surfaces are summarized recursively")
+        },
         Shape::Point(_) | Shape::LineString(_) | Shape::Empty(..) => Some(1),
     }
 }
@@ -512,6 +579,7 @@ fn text_wkt_shape_extra(shape: &Shape) -> Option<usize> {
             }
             Some(extra)
         },
+        Shape::Polygon(polygon) if polygon.is_full() => type_extra.checked_add(5),
         Shape::Polygon(polygon) => polygon_wkt_ring_extra(polygon)
             .and_then(|rings| type_extra.checked_add(3)?.checked_add(rings)),
         Shape::MultiPolygon(polygons) => {
@@ -521,6 +589,7 @@ fn text_wkt_shape_extra(shape: &Shape) -> Option<usize> {
             for member in polygons.members_with_values() {
                 extra = extra.checked_add(match member {
                     crate::geometry::MultiMember::Empty => 5,
+                    crate::geometry::MultiMember::Value(polygon) if polygon.is_full() => 4,
                     crate::geometry::MultiMember::Value(polygon) => {
                         2_usize.checked_add(polygon_wkt_ring_extra(polygon)?)?
                     },
@@ -528,14 +597,84 @@ fn text_wkt_shape_extra(shape: &Shape) -> Option<usize> {
             }
             Some(extra)
         },
-        Shape::GeometryCollection(_) => unreachable!("collections are summarized recursively"),
+        Shape::GeometryCollection(_) | Shape::Extended(_) => {
+            unreachable!("collections, curves and surfaces are summarized recursively")
+        },
         Shape::Empty(..) => type_extra.checked_add(6),
     }
 }
 
+/// Whether a composite member is written without its keyword, as PostGIS writes line
+/// strings, polygons and a TIN's triangles.
+pub(crate) fn wkt_member_is_bare(container: GeometryKind, member: GeometryKind) -> bool {
+    matches!(member, GeometryKind::LineString | GeometryKind::Polygon)
+        || (container == GeometryKind::Tin && member == GeometryKind::Triangle)
+}
+
+/// Typed keywords written for a curve or surface (itself and its typed members) and its exact
+/// WKT syntax beyond those keywords, axis tags and coordinate text.
+fn extended_wkt_summary(extended: &crate::geometry::ExtendedShape) -> Option<(usize, usize)> {
+    let kind = extended.kind();
+    let mut shapes = 1_usize;
+    let mut extra = kind
+        .geometry_type()
+        .len()
+        .checked_sub(WKT_MIN_KEYWORD_BYTES)?
+        .checked_add(3)?;
+    match extended.parts() {
+        crate::geometry::ExtendedParts::Coords(coords) => {
+            extra = extra.checked_add(coords.len().saturating_sub(1).checked_mul(2)?)?;
+            if kind == GeometryKind::Triangle {
+                extra = extra.checked_add(2)?;
+            }
+        },
+        crate::geometry::ExtendedParts::Members(members) => {
+            extra = extra.checked_add(members.len().saturating_sub(1).checked_mul(2)?)?;
+            for member in members {
+                if wkt_member_is_bare(kind, GeometryKind::of(member)) {
+                    extra = extra.checked_add(bare_member_wkt_extra(member)?)?;
+                } else {
+                    let (member_shapes, member_extra) = if let Shape::Extended(nested) = member {
+                        extended_wkt_summary(nested)?
+                    } else {
+                        (1, text_wkt_shape_extra(member)?)
+                    };
+                    shapes = shapes.checked_add(member_shapes)?;
+                    extra = extra.checked_add(member_extra)?;
+                }
+            }
+        },
+    }
+    Some((shapes, extra))
+}
+
+fn bare_member_wkt_extra(member: &Shape) -> Option<usize> {
+    match member {
+        Shape::Empty(..) => Some(5),
+        Shape::LineString(line) => {
+            2_usize.checked_add(line.len().saturating_sub(1).checked_mul(2)?)
+        },
+        Shape::Polygon(polygon) if polygon.is_full() => Some(4),
+        Shape::Polygon(polygon) => 2_usize.checked_add(polygon_wkt_ring_extra(polygon)?),
+        Shape::Extended(triangle) => match triangle.parts() {
+            crate::geometry::ExtendedParts::Coords(coords) => {
+                4_usize.checked_add(coords.len().saturating_sub(1).checked_mul(2)?)
+            },
+            crate::geometry::ExtendedParts::Members(_) => None,
+        },
+        Shape::Point(_)
+        | Shape::MultiPoint(_)
+        | Shape::MultiLineString(_)
+        | Shape::MultiPolygon(_)
+        | Shape::GeometryCollection(_) => None,
+    }
+}
+
 fn polygon_wkt_ring_extra(polygon: &Polygon) -> Option<usize> {
-    let mut extra = 2_usize.checked_add(polygon.shell.len().saturating_sub(1).checked_mul(2)?)?;
-    for hole in polygon.holes.iter() {
+    let mut rings = polygon.rings();
+    let shell = rings.next()?;
+    let mut extra = 2_usize.checked_add(shell.len().saturating_sub(1).checked_mul(2)?)?;
+    for hole in rings {
         extra = extra
             .checked_add(4_usize.checked_add(hole.len().saturating_sub(1).checked_mul(2)?)?)?;
     }
@@ -619,17 +758,43 @@ impl fmt::Write for CheckedText {
 /// Reject polygon layouts that would invent missing Z/M under a union axes
 /// header when admitting or writing a multipart geometry.
 pub(crate) fn require_serializable_axes(shape: &Shape) -> Result<()> {
-    require_serializable_axes_inner(shape, &mut SharedShapeOwners::for_collections())
+    require_serializable_axes_inner(shape, &mut SharedShapeOwners::for_collections(), None)
 }
 
-fn require_serializable_axes_inner(shape: &Shape, owners: &mut SharedShapeOwners) -> Result<()> {
+/// Admit common coordinate-encoding invariants without altering stored values.
+///
+/// Ring axes must be representable and coordinate-free Full must not be
+/// encoded as Empty. Format-specific ordinate and capacity rules remain at
+/// their encoder. Display and owning formats use their own admission.
+pub(crate) fn require_coordinate_encoding(shape: &Shape, format: &'static str) -> Result<()> {
+    require_serializable_axes_inner(
+        shape,
+        &mut SharedShapeOwners::for_collections(),
+        Some(format),
+    )
+}
+
+fn require_serializable_axes_inner(
+    shape: &Shape,
+    owners: &mut SharedShapeOwners,
+    coordinate_format: Option<&'static str>,
+) -> Result<()> {
+    let admit_polygon = |polygon: &Polygon| -> Result<()> {
+        if let Some(format) = coordinate_format
+            && polygon.is_full()
+        {
+            return Err(GeometryErrorKind::UnsupportedFullEncoding { format }.into());
+        }
+        polygon_output_axes(polygon)?;
+        Ok(())
+    };
     match shape {
         Shape::Polygon(polygon) => {
-            polygon_output_axes(polygon)?;
+            admit_polygon(polygon)?;
         },
         Shape::MultiPolygon(polygons) => {
             for polygon in polygons {
-                polygon_output_axes(polygon)?;
+                admit_polygon(polygon)?;
             }
         },
         Shape::GeometryCollection(members) => {
@@ -637,14 +802,15 @@ fn require_serializable_axes_inner(shape: &Shape, owners: &mut SharedShapeOwners
                 return Ok(());
             }
             for member in members {
-                require_serializable_axes_inner(member, owners)?;
+                require_serializable_axes_inner(member, owners, coordinate_format)?;
             }
         },
         Shape::Point(_)
         | Shape::MultiPoint(_)
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
-        | Shape::Empty(..) => {},
+        | Shape::Empty(..)
+        | Shape::Extended(_) => {},
     }
     Ok(())
 }
@@ -706,6 +872,10 @@ pub(crate) fn crs_from_srid(code: NonZeroU32) -> Result<smol_str::SmolStr> {
     crs::definition(&format!("EPSG:{}", code.get()))
 }
 
+/// Effective destination frame selected from the application namespace before encoding.
+#[derive(Clone, Debug)]
+pub(crate) struct DestinationCrs(pub(crate) smol_str::SmolStr);
+
 /// Resolve an optional normalized EWKB/EWKT SRID (`None` = CRS-free).
 pub(crate) fn crs_from_optional_srid(
     srid: Option<NonZeroU32>,
@@ -713,42 +883,22 @@ pub(crate) fn crs_from_optional_srid(
     srid.map(crs_from_srid).transpose()
 }
 
-/// Reuse the most recently resolved nonzero EWKB/EWKT SRID.
-///
-/// Per-row explicit/storage CRS checks reuse the cached result for adjacent
-/// repeated codes. Without those checks, a uniform batch resolves its shared
-/// SRID once when the frame is finished. A non-adjacent repeat is resolved
-/// again after another code replaces this one-slot cache.
-#[derive(Default)]
-pub(crate) struct SridCrsCache {
-    /// Uniform explicit-CRS WKB uses 2.06× more instructions without this cache.
-    last: Option<(NonZeroU32, smol_str::SmolStr)>,
-}
+/// Distinct nonzero wire identifiers and the first nested member path for each.
+pub(crate) type WkbNamespaceSrids = Vec<(NonZeroU32, String)>;
 
-impl SridCrsCache {
-    /// Resolve a nonzero `srid` through [`crs_from_srid`], reusing the previous
-    /// result when the code repeats.
-    pub(crate) fn resolve(&mut self, code: NonZeroU32) -> Result<smol_str::SmolStr> {
-        if let Some((cached, crs)) = &self.last
-            && *cached == code
-        {
-            return Ok(crs.clone());
-        }
-        let crs = crs_from_srid(code)?;
-        self.last = Some((code, crs.clone()));
-        Ok(crs)
-    }
-}
-
-/// Decoded WKB/EWKB payload: shape plus the normalized embedded SRID.
+/// Decoded WKB/EWKB payload and its wire-level spatial reference declarations.
 ///
 /// `srid` is `None` for plain WKB and for PostGIS SRID 0 (unknown). Nonzero
 /// codes stay numeric until a consumer resolves them through [`crs_from_srid`];
 /// bulk admission defers resolution until a fallback check or final frame
-/// resolution needs the definition.
+/// resolution needs the definition. `namespace_srids` is present only for
+/// database-local admission and preserves first-seen identifier order.
 pub(crate) struct WkbGeometry {
     pub shape: Shape,
     pub srid: Option<NonZeroU32>,
+    /// Distinct nonzero identifiers and their first member paths, collected
+    /// only when a caller will resolve a database-local namespace.
+    pub namespace_srids: Option<WkbNamespaceSrids>,
 }
 
 fn parse_content(format: ParseFormat, error: CrateError) -> CrateError {
@@ -757,7 +907,9 @@ fn parse_content(format: ParseFormat, error: CrateError) -> CrateError {
         crate::error::ErrorKind::Crs(_)
         | crate::error::ErrorKind::Io(_)
         | crate::error::ErrorKind::Frame(_)
-        | crate::error::ErrorKind::Resource(_) => error,
+        | crate::error::ErrorKind::Resource(_)
+        | crate::error::ErrorKind::IntegrationIncomplete { .. }
+        | crate::error::ErrorKind::SelectionPolicyChanged => error,
     }
 }
 
@@ -767,13 +919,12 @@ mod wkt;
 
 #[cfg(test)]
 pub(crate) use geojson::parse_geojson;
-#[cfg(test)]
-pub(crate) use geojson::to_geojson_string;
 pub(crate) use geojson::{
     DefiningMembers, GEOJSON_M_ERROR, GeoJsonCrs, GeoJsonMemberKind, LegacyGeoJsonCrsPolicy,
-    geojson_interface_error, parse_geojson_at, reject_rfc7946_cross_type_members,
-    reject_rfc7946_value_object, to_geojson_string_with_metric, validate_geojson_bbox,
-    validate_geojson_bbox_member, validate_geojson_feature_id, validate_geojson_feature_members,
+    geojson_domain_for_shape, geojson_domain_for_space, parse_geojson_at,
+    reject_rfc7946_cross_type_members, reject_rfc7946_value_object, to_geojson_string,
+    to_geojson_string_for_space, validate_geojson_bbox, validate_geojson_bbox_member,
+    validate_geojson_feature_id, validate_geojson_feature_members,
     validate_geojson_feature_properties,
 };
 #[expect(
@@ -784,11 +935,16 @@ pub(crate) use geojson::{
     parse_geojson_bytes_streaming, parse_geojson_bytes_streaming_with_legacy_crs,
     parse_geojson_str_streaming,
 };
-pub(crate) use wkb::{parse_wkb, to_wkb, wkb_len, write_wkb_to_srid};
-pub(crate) use wkt::{
-    WktNumberFormat, classify_wkt_type_token, parse_wkt, to_wkt, to_wkt_display, to_wkt_preview,
-    to_wkt_with_srid,
+pub(crate) use wkb::{
+    parse_wkb, parse_wkb_with_namespace, to_wkb, to_wkb_with_srid_selection, wkb_len,
+    write_wkb_to_srid,
 };
+pub(crate) use wkt::{
+    WktNumberFormat, classify_wkt_type_token, parse_wkt, to_wkt_display, to_wkt_preview,
+    to_wkt_with_srid_code, to_wkt_with_srid_selection, to_wkt_with_srid_selection_and_code,
+};
+#[cfg(test)]
+pub(crate) use wkt::{to_wkt, to_wkt_with_srid};
 
 #[cfg(test)]
 mod tests {

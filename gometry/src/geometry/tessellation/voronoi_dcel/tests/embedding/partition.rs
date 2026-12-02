@@ -116,45 +116,33 @@ fn coincident_frame_separator_seeds_inside_owner_without_nearest_tie() {
     clippy::float_cmp,
     reason = "certified Voronoi topology classifies exact frame and vertex identity before rounding"
 )]
-fn coincident_frame_separator_emits_one_packed_chain_and_excludes_frame_only() {
+fn coincident_frame_separator_and_frame_only_support_are_not_emitted() {
     let (sites, polygon) = coincident_frame_fixture();
     let mut budget = ExpansionBudget::new("test", "coincident packed");
-    let lines = build_edges(
+    let lines = build_planar_region_product(
         &sites,
-        VoronoiBoundary::Polygon(&polygon),
+        Some(std::slice::from_ref(&polygon)),
         &mut budget,
-        true,
         &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Edges,
     )
     .unwrap()
+    .into_edges()
     .into_line_seqs()
     .unwrap();
-    let bottom = [XY::new(-1.0, 0.0), XY::new(0.5, 0.0)];
-    let matching = lines
-        .iter()
-        .filter(|line| {
-            (0..line.len().saturating_sub(1)).any(|index| {
+    assert!(
+        lines
+            .iter()
+            .all(|line| (0..line.len().saturating_sub(1)).all(|index| {
                 let a = line.point_at(index).xy();
                 let b = line.point_at(index + 1).xy();
-                a == bottom[0] && b == bottom[1] || a == bottom[1] && b == bottom[0]
-            })
-        })
-        .count();
-    assert_eq!(matching, 1);
-    let frame_only = lines.iter().any(|line| {
-        (0..line.len()).all(|index| {
-            let xy = line.point_at(index).xy();
-            (xy.x == -1.0 || xy.x == 0.5 || xy.y == 0.0 || xy.y == 2.0)
-                && !(xy == bottom[0]
-                    || xy == bottom[1]
-                    || (xy.y == 0.0 && xy.x > -1.0 && xy.x < 0.5))
-        }) && (0..line.len().saturating_sub(1)).all(|index| {
-            let a = line.point_at(index).xy();
-            let b = line.point_at(index + 1).xy();
-            !(a == bottom[0] && b == bottom[1] || a == bottom[1] && b == bottom[0])
-        })
-    });
-    assert!(!frame_only, "frame-only support appeared as a packed chain");
+                !(a.y == 0.0 && b.y == 0.0
+                    || a.y == 2.0 && b.y == 2.0
+                    || a.x == -1.0 && b.x == -1.0
+                    || a.x == 0.5 && b.x == 0.5)
+            })),
+        "clip frame support must not be emitted as a separator"
+    );
 }
 
 #[test]
@@ -177,14 +165,15 @@ fn edges_only_embedding_publishes_certified_chains_with_colliding_nearest_vertic
         Vec::new(),
     );
     let mut budget = ExpansionBudget::new("test", "edges-only collision");
-    let lines = build_edges(
+    let lines = build_planar_region_product(
         &sites,
-        VoronoiBoundary::Polygon(&clip),
+        Some(std::slice::from_ref(&clip)),
         &mut budget,
-        true,
         &certified_delaunay(&sites).unwrap(),
+        VoronoiProduct::Edges,
     )
     .expect("the emitted separator chains have a certified binary64 embedding")
+    .into_edges()
     .into_line_seqs()
     .unwrap();
     assert_eq!(lines.len(), 7);
@@ -220,18 +209,20 @@ fn assert_separator_chains_covered_by_cells(
 
     let mut polygon_vertices = Vec::new();
     for cell in cells {
-        let Shape::Polygon(polygon) = cell else {
-            panic!("Voronoi polygon output contains only polygons");
+        let polygons: &[Polygon] = match cell {
+            Shape::Polygon(polygon) => std::slice::from_ref(polygon),
+            Shape::MultiPolygon(polygons) => polygons,
+            Shape::Empty(..) => &[],
+            Shape::Point(_) | Shape::MultiPoint(_) | Shape::LineString(_) | Shape::MultiLineString(_) | Shape::GeometryCollection(_) => panic!("Voronoi cells are polygonal or empty"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         };
-        polygon_vertices.extend(polygon.shell.iter().map(|point| {
-            let point = point.xy();
-            (point.x.to_bits(), point.y.to_bits())
-        }));
-        for hole in polygon.holes.iter() {
-            polygon_vertices.extend(hole.iter().map(|point| {
-                let point = point.xy();
-                (point.x.to_bits(), point.y.to_bits())
-            }));
+        for polygon in polygons {
+            for ring in polygon.rings() {
+                polygon_vertices.extend(ring.iter().map(|point| {
+                    let point = point.xy();
+                    (point.x.to_bits(), point.y.to_bits())
+                }));
+            }
         }
     }
     for index in 0..coordinates.len() {
@@ -395,37 +386,67 @@ fn clip_trace_binds_source_atoms_to_rings_and_rejects_out_of_range_ids() {
 fn assigned_clip_from_cells(sites: &[Site], source: &Polygon, cells: &[Shape]) -> Polygon {
     let subdivision = grafted_clip_subdivision(sites, source);
     let parts = assemble_cells(&subdivision).unwrap();
-    assert_eq!(parts.len(), cells.len());
+    assert_eq!(cells.len(), sites.len());
+    let mut used = vec![Vec::<usize>::new(); cells.len()];
     let mut coordinates = vec![None; subdivision.vertices.len()];
     for part in &parts {
-        let mut matches = cells
+        let site = &sites[part.owner.0 as usize];
+        let row = site.source_ordinal;
+        let polygons: &[Polygon] = match &cells[row] {
+            Shape::Polygon(polygon) => std::slice::from_ref(polygon),
+            Shape::MultiPolygon(polygons) => polygons,
+            Shape::Empty(..) => &[],
+            Shape::Point(_) | Shape::MultiPoint(_) | Shape::LineString(_) | Shape::MultiLineString(_) | Shape::GeometryCollection(_) => panic!("Voronoi cells are polygonal or empty"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+        };
+        let matches: Vec<_> = polygons
             .iter()
-            .map(|cell| {
-                let Shape::Polygon(polygon) = cell else {
-                    panic!("Voronoi cells are polygons");
-                };
-                polygon
-            })
-            .filter(|polygon| {
-                polygon.shell.len() == part.shell.vertices.len()
-                    && polygon.holes.len() == part.holes.len()
+            .enumerate()
+            .filter(|(index, polygon)| {
+                !used[row].contains(index)
+                    && polygon.shell().unwrap().len() == part.shell.vertices.len()
+                    && polygon.holes().len() == part.holes.len()
                     && part
                         .shell
                         .vertices
                         .iter()
                         .filter_map(|&node| subdivision.vertex(node).fixed_xy)
-                        .all(|fixed| polygon.shell.iter().any(|point| point.xy() == fixed))
-            });
-        let polygon = matches
-            .next()
-            .expect("the exact part's stored anchors identify its published cell");
-        assert!(matches.next().is_none());
+                        .all(|fixed| {
+                            polygon
+                                .shell()
+                                .unwrap()
+                                .iter()
+                                .any(|point| point.xy() == fixed)
+                        })
+            })
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "exact part must identify one polygon in its source site row"
+        );
+        let (index, polygon) = matches[0];
+        used[row].push(index);
         for (exact, published) in std::iter::once(&part.shell)
             .chain(&part.holes)
-            .zip(std::iter::once(&polygon.shell).chain(polygon.holes.iter()))
+            .zip(polygon.rings())
         {
             assign_published_ring(&subdivision, exact, published, &mut coordinates);
         }
+    }
+    for (row, cell) in cells.iter().enumerate() {
+        let count = match cell {
+            Shape::Polygon(_) => 1,
+            Shape::MultiPolygon(polygons) => polygons.len(),
+            Shape::Empty(..) => 0,
+            Shape::Point(_) | Shape::MultiPoint(_) | Shape::LineString(_) | Shape::MultiLineString(_) | Shape::GeometryCollection(_) => panic!("Voronoi cells are polygonal or empty"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+        };
+        assert_eq!(
+            used[row].len(),
+            count,
+            "every published part has an exact owner"
+        );
     }
     for (vertex, assigned) in subdivision.vertices.iter().zip(&coordinates) {
         let Some(assigned) = assigned else { continue };
@@ -480,12 +501,7 @@ fn assigned_clip_from_cells(sites: &[Site], source: &Polygon, cells: &[Shape]) -
 
 fn assert_cells_cover_clip(cells: &[Shape], clip: &Polygon) {
     assert!(!cells.is_empty());
-    assert!(cells.iter().all(|cell| {
-        let Shape::Polygon(polygon) = cell else {
-            return false;
-        };
-        polygon_is_valid(polygon).unwrap()
-    }));
+    assert!(cells.iter().all(|cell| cell.validate().unwrap().is_none()));
     let union = Shape::union_all(cells, Strictness::Lenient).unwrap();
     let clip_shape = Shape::Polygon(clip.clone());
     assert!(
@@ -515,11 +531,9 @@ fn assert_cells_cover_clip(cells: &[Shape], clip: &Polygon) {
 }
 
 fn assert_one_cell_equals_clip(cells: &[Shape], clip: &Polygon) {
-    assert_eq!(cells.len(), 1);
-    let Shape::Polygon(_) = &cells[0] else {
-        panic!("Voronoi cells are polygons");
-    };
-    let cell = &cells[0];
+    let mut nonempty = cells.iter().filter(|cell| !cell.is_empty());
+    let cell = nonempty.next().expect("one site owns the clip");
+    assert!(nonempty.next().is_none());
     let clip_shape = Shape::Polygon(clip.clone());
     assert!(
         clip_shape
@@ -547,15 +561,16 @@ fn public_noncollinear_one_owner_keeps_interior_holes_and_clip_support() {
     let mut budget = ExpansionBudget::new("test", "noncollinear one-owner holes");
     assembly::reset_owner_local_work();
     let cells = source
-        .voronoi_cells_budgeted(0.0, VoronoiBoundary::Polygon(&clip), &mut budget)
+        .planar_voronoi_cells(Some(&Shape::Polygon(clip.clone())), &mut budget)
         .unwrap();
     let work = assembly::owner_local_work();
 
-    assert_eq!(cells.len(), 1);
-    let Shape::Polygon(cell) = &cells[0] else {
+    assert_eq!(cells.len(), 3);
+    let cell = cells.iter().find(|cell| !cell.is_empty()).unwrap();
+    let Shape::Polygon(cell) = cell else {
         panic!("Voronoi polygon output contains only polygons");
     };
-    assert_eq!(cell.holes.len(), 8);
+    assert_eq!(cell.holes().len(), 8);
     assert_eq!(
         polygon_ring_keys(cell),
         polygon_ring_keys(&clip),
@@ -574,15 +589,23 @@ fn noncollinear_tangent_holes_keep_the_crossed_separator_and_uncrossed_holes() {
     let mut budget = ExpansionBudget::new("test", "tangent holes across the left separator");
     assembly::reset_owner_local_work();
     let cells = source
-        .voronoi_cells_budgeted(0.0, VoronoiBoundary::Polygon(&clip), &mut budget)
+        .planar_voronoi_cells(Some(&Shape::Polygon(clip)), &mut budget)
         .unwrap();
     let work = assembly::owner_local_work();
     let mut hole_count = 0;
     for cell in &cells {
-        let Shape::Polygon(polygon) = cell else {
-            panic!("Voronoi polygon output contains only polygons");
-        };
-        hole_count += polygon.holes.len();
+        match cell {
+            Shape::Polygon(polygon) => hole_count += polygon.holes().len(),
+            Shape::MultiPolygon(polygons) => {
+                hole_count += polygons
+                    .iter()
+                    .map(|polygon| polygon.holes().len())
+                    .sum::<usize>();
+            },
+            Shape::Empty(..) => {},
+            Shape::Point(_) | Shape::MultiPoint(_) | Shape::LineString(_) | Shape::MultiLineString(_) | Shape::GeometryCollection(_) => panic!("Voronoi cells are polygonal"),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+        }
     }
 
     eprintln!(
@@ -600,7 +623,7 @@ fn noncollinear_tangent_holes_keep_the_crossed_separator_and_uncrossed_holes() {
         work.ray_hits,
         work.ring_side_checks,
     );
-    assert_eq!(cells.len(), 4);
+    assert_eq!(cells.len(), 3);
     assert_eq!(hole_count, 5);
     assert_eq!(work.owner_ring_edges, 36);
     assert_eq!(work.global_edge_slot_visits, 76);
@@ -620,7 +643,10 @@ fn diamond_clip_in_square_aabb_covers_clip_with_no_separator_through_contacts() 
     );
     let sites = [(10.0, 0.0), (12.0, 0.0), (11.0, 1.0)];
     let cells = site_shape(&sites)
-        .voronoi_cells(0.0, VoronoiBoundary::Polygon(&diamond))
+        .planar_voronoi_cells(
+            Some(&Shape::Polygon(diamond.clone())),
+            &mut ExpansionBudget::new("voronoi", "test output"),
+        )
         .unwrap();
     assert_one_cell_equals_clip(&cells, &diamond);
 }
@@ -633,7 +659,10 @@ fn partial_collinear_frame_overlap_covers_clip() {
     );
     let sites = [(2.0, 1.0), (1.2, 1.4), (2.4, 1.5)];
     let cells = site_shape(&sites)
-        .voronoi_cells(0.0, VoronoiBoundary::Polygon(&clip))
+        .planar_voronoi_cells(
+            Some(&Shape::Polygon(clip.clone())),
+            &mut ExpansionBudget::new("voronoi", "test output"),
+        )
         .unwrap();
     assert_cells_cover_clip(&cells, &clip);
 }
@@ -646,7 +675,10 @@ fn cyclically_rotated_rectangle_clip_covers_clip() {
     );
     let sites = [(0.5, 0.5), (1.5, 0.5), (1.0, 1.5)];
     let cells = site_shape(&sites)
-        .voronoi_cells(0.0, VoronoiBoundary::Polygon(&clip))
+        .planar_voronoi_cells(
+            Some(&Shape::Polygon(clip.clone())),
+            &mut ExpansionBudget::new("voronoi", "test output"),
+        )
         .unwrap();
     assert_cells_cover_clip(&cells, &clip);
 }
@@ -664,13 +696,17 @@ fn holed_diamond_clip_covers_shell_minus_hole() {
     );
     let sites = [(10.0, 0.0), (12.0, 0.0), (11.0, 1.0)];
     let cells = site_shape(&sites)
-        .voronoi_cells(0.0, VoronoiBoundary::Polygon(&clip))
+        .planar_voronoi_cells(
+            Some(&Shape::Polygon(clip.clone())),
+            &mut ExpansionBudget::new("voronoi", "test output"),
+        )
         .unwrap();
     assert_one_cell_equals_clip(&cells, &clip);
-    let Shape::Polygon(cell) = &cells[0] else {
+    let cell = cells.iter().find(|cell| !cell.is_empty()).unwrap();
+    let Shape::Polygon(cell) = cell else {
         panic!("Voronoi cells are polygons");
     };
-    assert_eq!(cell.holes.len(), 1);
+    assert_eq!(cell.holes().len(), 1);
 }
 
 #[test]

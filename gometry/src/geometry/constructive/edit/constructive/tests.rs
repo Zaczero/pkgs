@@ -1,9 +1,7 @@
-use std::num::NonZeroU32;
-
 use super::*;
-use crate::geometry::Ring;
-use crate::geometry::constructive::WalkJoinRule;
 use crate::geometry::constructive::offset::offset_curve_points;
+use crate::geometry::constructive::{PlanarGrid, WalkJoinRule};
+use crate::geometry::{GeometryKind, Polygon, Ring};
 
 #[cfg(test)]
 mod consecutive_dedup_tests {
@@ -44,21 +42,35 @@ mod consecutive_dedup_tests {
             point(1.0, 0.0),
         ])
         .unwrap();
-        assert!(offset_source(&line).is_some());
-        let mut budget = ExpansionBudget::new("offset_curve", "quadrant_segments");
+        assert!(offset_source(&line).unwrap().is_some());
+        let mut budget = ExpansionBudget::new("offset_curve", "tolerance");
         assert!(
-            offset_curve_points(
-                &line,
-                1.0,
-                WalkJoinRule::Arc,
-                NonZeroU32::new(8).unwrap(),
-                &mut budget,
-            )
-            .unwrap()
-            .is_some()
+            offset_curve_points(&line, 1.0, WalkJoinRule::Arc, None, &mut budget,)
+                .unwrap()
+                .is_some()
         );
         let collapsed = CoordSeq::try_from_points(&[point(0.0, 0.0), point(0.0, 0.0)]).unwrap();
-        assert!(offset_source(&collapsed).is_none());
+        assert!(offset_source(&collapsed).unwrap().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::nan_x(f64::NAN, 0.0)]
+    #[case::infinite_x(f64::INFINITY, 0.0)]
+    #[case::infinite_y(1.0, f64::NEG_INFINITY)]
+    fn offset_source_rejects_nonfinite_records_without_reconnecting(
+        #[case] x: f64,
+        #[case] y: f64,
+    ) {
+        let line = [point(0.0, 0.0), Point::new_raw_xy(x, y), point(2.0, 0.0)];
+        let Err(error) = offset_source(line.as_slice()) else {
+            panic!("nonfinite source records must not be silently removed");
+        };
+        assert!(matches!(
+            error.kind(),
+            crate::error::ErrorKind::Geometry(
+                crate::geometry::GeometryErrorKind::NonFiniteCoordinate
+            )
+        ));
     }
 
     #[test]
@@ -73,12 +85,14 @@ mod consecutive_dedup_tests {
         ]))
         .unwrap();
         let polygon = Shape::Polygon(Polygon::new(ring, Vec::new()));
-        let cleaned = polygon.snap_to_grid((1.0, 1.0), (0.0, 0.0)).unwrap();
+        let cleaned = polygon
+            .snap_to_grid(PlanarGrid::new((1.0, 1.0), (0.0, 0.0)))
+            .unwrap();
         let Shape::Polygon(polygon) = cleaned else {
             panic!("expected polygon");
         };
-        assert_eq!(polygon.shell.coords().len(), 5);
-        let shell = polygon.shell.coords();
+        assert_eq!(polygon.shell().unwrap().coords().len(), 5);
+        let shell = polygon.shell().unwrap().coords();
         let first = shell.first().expect("closure");
         let last = shell.last().expect("closure");
         assert_eq!(first.x, last.x);
@@ -101,7 +115,9 @@ mod consecutive_dedup_tests {
 
         assert_eq!(polygon.unique_points().unwrap().axes(), CoordinateAxes::XYZ);
         assert_eq!(
-            polygon.snap_to_grid((1.0, 1.0), (0.0, 0.0)).unwrap(),
+            polygon
+                .snap_to_grid(PlanarGrid::new((1.0, 1.0), (0.0, 0.0)))
+                .unwrap(),
             Shape::typed_empty(GeometryKind::Polygon, CoordinateAxes::XYZ)
         );
         assert_eq!(
@@ -184,8 +200,8 @@ mod consecutive_dedup_tests {
         let Shape::Polygon(out) = polygon.simplify_vw(0.0, false).unwrap() else {
             panic!("three-corner shell must remain a polygon");
         };
-        assert_eq!(out.holes.len(), 0);
-        assert_eq!(out.shell.xs(), &[0.0, 4.0, 0.0, 0.0]);
-        assert_eq!(out.shell.ys(), &[0.0, 0.0, 4.0, 0.0]);
+        assert_eq!(out.holes().len(), 0);
+        assert_eq!(out.shell().unwrap().xs(), &[0.0, 4.0, 0.0, 0.0]);
+        assert_eq!(out.shell().unwrap().ys(), &[0.0, 0.0, 4.0, 0.0]);
     }
 }

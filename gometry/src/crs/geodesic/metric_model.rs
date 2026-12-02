@@ -10,6 +10,7 @@ use crate::crs::geodesic::{
 use crate::crs::{RuntimeState, info_with_state};
 use crate::geographic::GeographicFrame;
 use crate::geometry::Shape;
+use crate::geometry::numerics::product::ExactSign;
 #[cfg(test)]
 use crate::test_support::linear_reference_counters;
 use crate::text::str_contains_ignore_ascii_case;
@@ -33,6 +34,11 @@ impl PositiveFiniteScale {
     pub(crate) const fn get(self) -> f64 {
         self.0
     }
+
+    /// Restore a scale emitted by an already-admitted retained value.
+    pub(crate) const fn from_retained(value: f64) -> Self {
+        Self(value)
+    }
 }
 
 fn ensure_positive_finite_linear_unit(
@@ -40,6 +46,84 @@ fn ensure_positive_finite_linear_unit(
     error: impl FnOnce(&str) -> crate::error::Error,
 ) -> Result<PositiveFiniteScale> {
     PositiveFiniteScale::try_new(unit, error)
+}
+
+/// A selected measuring sphere before its radius has been resolved.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SelectedSphere {
+    /// Derive the authalic radius from the original CRS ellipsoid.
+    Authalic,
+    /// Use the caller's positive finite radius in metres.
+    Radius(crate::crs::SphereRadius),
+}
+
+impl SelectedSphere {
+    /// Resolve the measuring radius using the captured CRS runtime state.
+    pub(crate) fn resolve(
+        self,
+        crs: &str,
+        state: &RuntimeState,
+    ) -> Result<crate::crs::SphereRadius> {
+        match self {
+            Self::Radius(radius) => Ok(radius),
+            Self::Authalic => {
+                let info = info_with_state(crs, state)?;
+                let ellipsoid = info.ellipsoid.as_ref().ok_or_else(|| {
+                    CrsError::invalid(format!(
+                        "{crs} does not expose an ellipsoid for authalic measurement"
+                    ))
+                })?;
+                let radius =
+                    authalic_radius(ellipsoid.semi_major_metre, ellipsoid.semi_minor_metre)?;
+                crate::crs::SphereRadius::new(radius).ok_or_else(|| {
+                    CrsError::invalid("the CRS authalic radius is not positive and finite")
+                })
+            },
+        }
+    }
+}
+
+/// Authalic radius from finite positive ellipsoid axes, without squared axes.
+///
+/// The oblate and prolate formulas are homogeneous in the axes. Near a
+/// sphere their normalized eccentricity tends to zero and the ratio tends
+/// to one; extreme axis ratios use logarithms or an axis geometric mean.
+fn authalic_radius(a: f64, b: f64) -> Result<f64> {
+    if !(a.is_finite() && a > 0.0 && b.is_finite() && b > 0.0) {
+        return Err(CrsError::invalid(
+            "authalic measurement requires finite positive ellipsoid axes",
+        ));
+    }
+    if a.to_bits() == b.to_bits() {
+        return Ok(a);
+    }
+    if b < a {
+        let ratio = b / a;
+        let eccentricity = ((1.0 - ratio) * (1.0 + ratio)).sqrt();
+        let correction = if eccentricity.to_bits() == 0.0_f64.to_bits() {
+            1.0
+        } else if ratio.to_bits() == 0.0_f64.to_bits() {
+            0.0
+        } else {
+            let inverse = if eccentricity < 1.0 {
+                eccentricity.atanh() / eccentricity
+            } else {
+                std::f64::consts::LN_2 - ratio.ln()
+            };
+            ratio * ratio * inverse
+        };
+        return Ok(a * f64::midpoint(1.0, correction).sqrt());
+    }
+    let ratio = a / b;
+    let eccentricity = ((1.0 - ratio) * (1.0 + ratio)).sqrt();
+    let factor = if eccentricity.to_bits() == 0.0_f64.to_bits() {
+        1.0
+    } else {
+        eccentricity.atan2(ratio) / eccentricity
+    };
+    let equatorial = a * std::f64::consts::FRAC_1_SQRT_2;
+    let polar = (a.sqrt() * (factor * 0.5).sqrt()) * b.sqrt();
+    Ok(equatorial.hypot(polar))
 }
 
 /// The single source of truth for CRS-aware metric selection: geographic
@@ -64,6 +148,8 @@ pub(crate) enum MetricModel {
         crs: Arc<String>,
         frame: GeographicFrame,
         state: Arc<crate::crs::RuntimeState>,
+        /// A selected sphere, or None for the CRS ellipsoid.
+        sphere: Option<SelectedSphere>,
     },
 }
 
@@ -112,28 +198,326 @@ pub(crate) struct GeodesicMetric {
     pub(crate) authalic_series: AuthalicSeries,
     pub(crate) frame: GeographicFrame,
     pub(crate) state: Arc<crate::crs::RuntimeState>,
+    /// Selected sphere; source ordinate interpolation still uses the CRS ellipsoid.
+    pub(crate) sphere: Option<crate::crs::SphereRadius>,
 }
 
 impl GeodesicMetric {
+    /// Same measuring surface and native frame with semi-major axis one.
+    ///
+    /// Length and area rankings are invariant under this common positive scale.
+    /// Physical lengths are `a` times the returned metric's lengths. This is a
+    /// measurement-only normalization, never a source-ordinate interpolation law.
+    pub(crate) fn unit_surface(&self) -> Self {
+        let geodesic = Box::new(Geodesic::new(1.0, self.geodesic.f));
+        let authalic_series = AuthalicSeries::new(&geodesic);
+        let sphere = self
+            .sphere
+            .map(|_| crate::crs::SphereRadius::new(1.0).expect("positive unit radius"));
+        Self {
+            crs: Arc::clone(&self.crs),
+            geodesic,
+            authalic_series,
+            frame: self.frame,
+            state: Arc::clone(&self.state),
+            sphere,
+        }
+    }
+
+    /// Use the same surface shape with a finite positive Circle search axis.
+    ///
+    /// Coordinate framing and the captured CRS runtime remain unchanged.
+    /// Sphere selection remains explicit so source ordinates still use the
+    /// original CRS ellipsoid rather than the measuring sphere.
+    pub(crate) fn scaled_surface(&self, axis: f64) -> Self {
+        debug_assert!(axis.is_finite() && axis > 0.0);
+        let geodesic = Geodesic::new(axis, self.geodesic.f);
+        let crs = Arc::clone(&self.crs);
+        let authalic_series = AuthalicSeries::new(&geodesic);
+        Self {
+            crs,
+            geodesic: Box::new(geodesic),
+            authalic_series,
+            frame: self.frame,
+            state: Arc::clone(&self.state),
+            sphere: self.sphere.map(|_| {
+                crate::crs::SphereRadius::new(axis)
+                    .expect("circle search axis is positive and finite")
+            }),
+        }
+    }
+
+    /// Restore an already-selected surface and angular frame from retained data.
+    ///
+    /// The stored axes were admitted before serialization and determine the
+    /// geodesic; no CRS lookup or authalic selection is repeated. The runtime
+    /// snapshot only owns later cache use.
+    pub(crate) fn from_retained(
+        crs: &str,
+        frame: GeographicFrame,
+        semi_major: f64,
+        flattening: f64,
+        sphere: Option<crate::crs::SphereRadius>,
+    ) -> Result<Self> {
+        let geodesic = Geodesic::new(semi_major, flattening);
+        let crs = Arc::new(crs.to_owned());
+        let authalic_series = AuthalicSeries::new(&geodesic);
+        Ok(Self {
+            crs,
+            geodesic: Box::new(geodesic),
+            authalic_series,
+            frame,
+            state: crate::crs::runtime_state_snapshot()?,
+            sphere,
+        })
+    }
+
+    /// Resolve a model whose ellipsoid is the selected measuring surface.
+    pub(crate) fn from_selected_model(model: &MetricModel) -> Result<Self> {
+        let metric = Self::from_model(model)?;
+        metric.ensure_measuring_surface()?;
+        Ok(metric)
+    }
+
+    /// Admit this resolved surface for physical measurement.
+    ///
+    /// Source-ordinate transport may use a CRS ellipsoid without selecting
+    /// that ellipsoid as the measurement surface.
+    pub(crate) fn ensure_measuring_surface(&self) -> Result<()> {
+        ensure_measuring_geodesic(&self.geodesic)
+    }
+
+    /// Measuring radius when this metric's spheroid is spherical.
+    pub(crate) fn spherical_radius(&self) -> Option<crate::crs::SphereRadius> {
+        self.sphere
+            .or_else(|| crate::crs::SphereRadius::from_geodesic(&self.geodesic))
+    }
+
+    /// Numerical policy for the point-distance kernel selected by this surface.
+    ///
+    /// The zero-flattening path uses wide native spherical positions whether
+    /// the sphere was explicitly selected or came from the CRS.
+    pub(crate) fn point_distance_policy(
+        &self,
+        distance: f64,
+    ) -> crate::geometry::GeodesicNumericalPolicy {
+        if crate::crs::SphereRadius::from_geodesic(&self.geodesic).is_some() {
+            crate::geometry::GeodesicNumericalPolicy::local_sphere(distance)
+        } else {
+            crate::geometry::GeodesicNumericalPolicy::new(self.geodesic.a)
+        }
+    }
+
+    /// Resolve the original CRS ellipsoid when this operation measures on a sphere.
+    pub(crate) fn source_ordinate_metric(&self) -> Result<Option<Self>> {
+        if self.sphere.is_none() {
+            return Ok(None);
+        }
+        let source = MetricModel::Geodesic {
+            crs: Arc::clone(&self.crs),
+            frame: self.frame,
+            state: Arc::clone(&self.state),
+            sphere: None,
+        };
+        Self::from_model(&source).map(Some)
+    }
+
+    /// Lend the original CRS ellipsoid to source-field resolution.
+    ///
+    /// A selected sphere changes measurement but not source-curve ordinate
+    /// interpolation. Its source ellipsoid is resolved only if requested.
+    pub(crate) fn with_original_source_context<T>(
+        &self,
+        domain: crate::geometry::TopologyDomain,
+        publish: impl FnOnce(&crate::geometry::SourceArcContext<'_, '_, Self>) -> T,
+    ) -> T {
+        let source = std::sync::OnceLock::new();
+        let access = || {
+            if self.sphere.is_none() {
+                Ok(self)
+            } else {
+                source.get_or_try_init(|| {
+                    Ok(self
+                        .source_ordinate_metric()?
+                        .expect("a selected sphere resolves its source ellipsoid"))
+                })
+            }
+        };
+        publish(&crate::geometry::SourceArcContext::new(
+            domain,
+            Some(&access),
+        ))
+    }
+
     pub(crate) fn from_model(model: &MetricModel) -> Result<Self> {
-        let MetricModel::Geodesic { crs, frame, state } = model else {
+        let MetricModel::Geodesic {
+            crs,
+            frame,
+            state,
+            sphere,
+        } = model
+        else {
             return Err(CrsError::invalid("expected a geodesic metric model"));
         };
         ensure_geodesic_lonlat_crs_at(crs, state)?;
-        let (geodesic, authalic_series) = with_geodesic_chart_cache_at(
-            crs,
-            state,
-            |error| error,
-            |geodesic, series| Ok((Box::new(*geodesic), *series)),
-        )?;
+        let sphere = sphere
+            .map(|sphere| sphere.resolve(crs, state))
+            .transpose()?;
+        let (geodesic, authalic_series) = if let Some(radius) = sphere {
+            let geodesic = Geodesic::new(radius.get(), 0.0);
+            let series = AuthalicSeries::new(&geodesic);
+            (Box::new(geodesic), series)
+        } else {
+            with_geodesic_chart_cache_at(
+                crs,
+                state,
+                |error| error,
+                |geodesic, series| Ok((Box::new(*geodesic), *series)),
+            )?
+        };
         Ok(Self {
             crs: Arc::clone(crs),
             geodesic,
             authalic_series,
             frame: *frame,
             state: Arc::clone(state),
+            sphere,
         })
     }
+
+    /// Global bound on the ellipsoid's principal radii of curvature.
+    ///
+    /// Oblate surfaces attain the larger bound at the poles; prolate surfaces
+    /// attain it at the equator. Geographic construction tolerances use this
+    /// bound when converting an angular step into a physical displacement.
+    pub(crate) fn maximum_principal_radius(&self) -> f64 {
+        let semi_major = self.geodesic.a;
+        let flattening = self.geodesic.f;
+        if flattening >= 0.0 {
+            semi_major / (1.0 - flattening)
+        } else {
+            let axis_ratio = 1.0 - flattening;
+            semi_major * axis_ratio * axis_ratio
+        }
+    }
+
+    /// Physical cover of a nonnegative normal-sphere angular displacement.
+    ///
+    /// The measuring surface has already been admitted as spherical or oblate.
+    /// Scale the angle before the axis, so an overflowing curvature radius
+    /// cannot spoil an otherwise finite displacement bound.
+    pub(crate) fn normal_displacement_upper(&self, angle: f64) -> f64 {
+        if angle == 0.0 {
+            return 0.0;
+        }
+        let ratio = (1.0 - self.geodesic.f).next_down();
+        let scaled_angle = (angle / ratio).next_up();
+        (self.geodesic.a * scaled_angle).next_up()
+    }
+
+    /// Bound a nonnegative exact angular displacement after surface scaling.
+    ///
+    /// Sub-binary64 angles remain exact until scaling; ordinary angular
+    /// magnitudes use the existing floating-point cover.
+    pub(crate) fn exact_normal_displacement_upper(
+        &self,
+        angle: &crate::geometry::ExactRational,
+    ) -> Result<f64> {
+        use crate::geometry::ExactRational;
+
+        if angle.sign() == ExactSign::Zero {
+            return Ok(0.0);
+        }
+        let rounded_angle = angle.round()?;
+        if rounded_angle.is_normal() {
+            return Ok(self.normal_displacement_upper(rounded_angle.next_up()));
+        }
+        let ratio = (1.0 - self.geodesic.f).next_down();
+        let physical = angle
+            .try_product(&ExactRational::from_f64(self.geodesic.a))?
+            .try_quotient(&ExactRational::from_f64(ratio))?;
+        match physical.round() {
+            Ok(value) if value.is_finite() => {
+                let represented = ExactRational::from_f64(value);
+                Ok(if represented.try_cmp(&physical)?.is_lt() {
+                    value.next_up()
+                } else {
+                    value
+                })
+            },
+            Ok(_) => Ok(f64::INFINITY),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    crate::error::ErrorKind::Geometry(
+                        crate::geometry::GeometryErrorKind::ExactCoordinateOutOfRange
+                    )
+                ) =>
+            {
+                Ok(f64::INFINITY)
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Practical spherical allowance for publishing a geographic position.
+    ///
+    /// Compare the intended geographic point with its native-frame roundtrip,
+    /// then scale an angular ULP budget before narrowing to a physical distance.
+    pub(crate) fn spherical_roundtrip_allowance(
+        &self,
+        geographic: crate::geometry::Point,
+        native: crate::geometry::Point,
+    ) -> Result<f64> {
+        use crate::geometry::ExactDyadic;
+
+        let radius = self
+            .spherical_radius()
+            .expect("spherical allowance requires a spherical metric");
+        let round_trip = self
+            .frame
+            .to_geodesic_point(native)
+            .map_err(|error| crate::geometry::GeometryErrorKind::message(error.to_string()))?;
+        let displacement =
+            if crate::geometry::same_topological_coordinate(geographic.x, round_trip.x)
+                && crate::geometry::same_topological_coordinate(geographic.y, round_trip.y)
+            {
+                ExactDyadic::zero()
+            } else {
+                crate::crs::spherical_point_distance_wide(
+                    GeographicFrame::crs84(),
+                    radius,
+                    geographic,
+                    round_trip,
+                )?
+            };
+        let ulp = |value: f64| {
+            (value.next_up() - value)
+                .abs()
+                .max((value - value.next_down()).abs())
+        };
+        let angular = ExactDyadic::from_f64(ulp(geographic.x))
+            .try_add(ExactDyadic::from_f64(ulp(geographic.y)))?
+            .try_product(&ExactDyadic::from_f64(64.0 * std::f64::consts::PI / 180.0))?
+            .try_product(&ExactDyadic::from_f64(radius.get()))?;
+        let allowance =
+            crate::geometry::round_nonnegative_distance(displacement.try_add(angular)?)?;
+        Ok(if allowance.is_finite() {
+            allowance.next_up()
+        } else {
+            allowance
+        })
+    }
+}
+
+/// Admit a geodesic only when it is selected as a physical measuring surface.
+pub(crate) fn ensure_measuring_geodesic(geodesic: &Geodesic) -> Result<()> {
+    if geodesic.f < 0.0 {
+        return Err(CrsError::invalid(
+            "physical measurements require a spherical or oblate ellipsoid",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn with_geographic_metric_erased_at<T, E>(
@@ -162,6 +546,27 @@ pub(crate) enum ResolvedMetric {
 }
 
 impl ResolvedMetric {
+    /// Restore a retained planar scale without reinterpreting its CRS.
+    pub(crate) const fn retained_planar(scale: f64) -> Self {
+        Self::Planar {
+            to_metre: PositiveFiniteScale::from_retained(scale),
+        }
+    }
+
+    /// Resolve and admit a selected physical measuring model.
+    pub(crate) fn from_selected_model(model: &MetricModel) -> Result<Self> {
+        let metric = Self::from_model(model)?;
+        if let Self::Geodesic(metric) = &metric {
+            metric.ensure_measuring_surface()?;
+        }
+        Ok(metric)
+    }
+
+    /// Raw coordinate units for geometry-internal callers with an explicit grid.
+    pub(crate) const COORDINATE: Self = Self::Planar {
+        to_metre: PositiveFiniteScale::ONE,
+    };
+
     /// Resolve a model once. The geodesic arm runs the batch-invariant CRS
     /// resolution a single time; per-shape lon/lat domain validation is NOT done
     /// here (the per-pair kernel validates each operand it actually measures).
@@ -288,6 +693,7 @@ pub(crate) fn metric_model_for_at(
             crs,
             frame,
             state: Arc::new(state.clone()),
+            sphere: None,
         },
         // Validate the axes, then discard the scale: the CRS-natural default
         // reports native linear units, not metres.
@@ -318,6 +724,7 @@ pub(crate) fn metric_model_meters_at(
             crs,
             frame,
             state: Arc::new(state.clone()),
+            sphere: None,
         },
         // Same walk as the CRS-natural resolver; here the axis factor is kept
         // so outputs scale to SI metres.
@@ -413,7 +820,7 @@ pub(crate) fn ensure_3d_metric_at(
     let crs_info = info_with_state(crs, state)?;
     let Some(factors) = metric_axis_factors_at(&crs_info, state)? else {
         return Err(fail(
-            "axes are angular (geographic); reproject to a projected CRS with to_crs",
+            "axes are angular (geographic); convert to a projected Space with to_space",
         ));
     };
     let unit = ensure_positive_finite_linear_unit(factors.first, fail)?;
@@ -520,9 +927,48 @@ pub(crate) fn is_angular_unit(unit: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::metric_axis_factors_at;
+    use super::{authalic_radius, metric_axis_factors_at};
     use crate::crs::{RUNTIME_STATE_TEST_LOCK, info_with_state, runtime_state_snapshot};
     use crate::error::{ErrorKind, Result};
+
+    #[test]
+    fn authalic_radius_preserves_axis_scale_and_prolate_geometry() {
+        let b = 0.9_f64;
+        let eccentricity = (1.0 - b * b).sqrt();
+        let oblate = 1.0_f64
+            .midpoint(b * b * eccentricity.atanh() / eccentricity)
+            .sqrt();
+        for scale in [1e-200, 1.0, 1e200] {
+            let actual = authalic_radius(scale, b * scale).unwrap();
+            assert!((actual / scale - oblate).abs() < 2e-15);
+        }
+        let prolate = 1.0_f64
+            .midpoint(4.0 * std::f64::consts::PI / (3.0 * 3.0_f64.sqrt()))
+            .sqrt();
+        assert!((authalic_radius(1.0, 2.0).unwrap() - prolate).abs() < 2e-15);
+        let narrow = authalic_radius(1e200, 1e-200).unwrap();
+        assert!((narrow / 1e200 - std::f64::consts::FRAC_1_SQRT_2).abs() < 2e-15);
+        let tall = authalic_radius(1e-200, 1e200).unwrap();
+        assert!((tall - (std::f64::consts::PI / 4.0).sqrt()).abs() < 2e-15);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn authalic_sphere_does_not_require_ellipsoidal_inverse_domain() {
+        let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
+        let state = runtime_state_snapshot().unwrap();
+        let mut model =
+            super::metric_model_at(Some("+proj=longlat +a=6378137 +f=0.1 +type=crs"), &state)
+                .unwrap();
+        let super::MetricModel::Geodesic { sphere, .. } = &mut model else {
+            panic!("the geographic CRS must resolve to a geodesic model");
+        };
+        *sphere = Some(super::SelectedSphere::Authalic);
+        let metric = super::GeodesicMetric::from_model(&model).unwrap();
+        let expected = authalic_radius(6_378_137.0, 6_378_137.0 * 0.9).unwrap();
+        let actual = metric.spherical_radius().unwrap().get();
+        assert!((actual / expected - 1.0).abs() < 2e-15);
+    }
 
     #[test]
     #[expect(

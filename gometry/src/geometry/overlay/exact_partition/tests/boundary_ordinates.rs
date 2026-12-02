@@ -12,9 +12,319 @@ fn boundary_of_polygonal_support(wkt: &str) -> String {
             &partition,
             shape.axes(),
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .expect("boundary cells emit");
     crate::io::to_wkt(&boundary).expect("boundary WKT writes")
+}
+
+fn original_ordinates_at(sources: &[Shape], xy: XY) -> (Option<f64>, Option<f64>) {
+    let inventory = ExactSourceInventory::from_shapes(sources).unwrap();
+    let mut budget = ExpansionBudget::new("source records", "exact partition");
+    let partition = inventory.partition(&mut budget).unwrap();
+    let node = (0..partition.node_count())
+        .map(|node| NodeId(u32::try_from(node).unwrap()))
+        .find(|&node| partition.nearest_xy(node) == xy)
+        .expect("fixture has its selected original location");
+    let axes = sources
+        .iter()
+        .fold(CoordinateAxes::XY, |axes, source| axes.union(source.axes()));
+    let mut records = super::ordinates::SourceRecordScratch::new(&inventory, &partition, axes);
+    let (z, m) = inventory
+        .resolve_node_ordinates(
+            &partition,
+            &embedding::Embedding::nearest(&partition),
+            node,
+            axes,
+            &SourceArcContext::<crate::crs::GeodesicMetric>::cartesian(),
+            None,
+            &mut records,
+        )
+        .unwrap();
+    (z.0, m.0)
+}
+
+#[test]
+fn routed_site_samples_incident_sources_with_recipient_scope() {
+    let xy = XY::new(0.5, 1.0 / 6.0);
+    let sources = [
+        crate::io::parse_wkt("LINESTRING ZM (0 0 0 0, 3 1 180 180)").unwrap(),
+        crate::io::parse_wkt("LINESTRING (1 -1, 1 1)").unwrap(),
+        Shape::Point(Point::new_raw_axes(
+            xy.x,
+            xy.y,
+            ZOrdinate(Some(90.0)),
+            MOrdinate(Some(100.0)),
+        )),
+    ];
+    let inventory = ExactSourceInventory::from_shapes(&sources).unwrap();
+    let mut budget = ExpansionBudget::new("source records", "retained drawing");
+    let partition = inventory.partition(&mut budget).unwrap();
+    let isolated = partition.point_nodes[0];
+    let (topology, edges) = partition.local_topology().unwrap();
+    let faces = partition.global_faces(&topology, &edges).unwrap();
+    let mut cells = ArealCells {
+        faces: vec![false; faces.count as usize],
+        spans: vec![true; partition.spans.len()],
+        nodes: vec![false; partition.node_count()],
+    };
+    cells.nodes[isolated.0 as usize] = true;
+    let plan = cells
+        .emission_plan(&partition, &topology, &edges, &faces)
+        .unwrap();
+    let emission = plan.emission(&topology, &edges);
+    let embedding = partition
+        .embed(&[&emission], "source records", &mut budget)
+        .unwrap();
+    assert!(embedding.retained.is_some());
+    let parts = embedding
+        .node_parts(&partition, &plan, &topology, &edges, &emission)
+        .unwrap();
+    assert!(
+        parts.points.is_empty(),
+        "the actual drawing absorbs the point into linework"
+    );
+    assert!(
+        parts
+            .lines
+            .iter()
+            .flatten()
+            .any(|&node| embedding.xy(node) == xy)
+    );
+    let axes = sources[0].axes();
+    let context = SourceArcContext::<crate::crs::GeodesicMetric>::cartesian();
+    let mut scratch = super::ordinates::SourceRecordScratch::new(&inventory, &partition, axes);
+    for (scope, expected) in [
+        (Some(0), (Some(30.0), Some(30.0))),
+        (Some(2), (Some(90.0), Some(100.0))),
+        (None, (Some(60.0), None)),
+    ] {
+        let (z, m) = inventory
+            .resolve_node_ordinates(
+                &partition,
+                &embedding,
+                isolated,
+                axes,
+                &context,
+                scope,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!((z.0, m.0), expected, "source scope {scope:?}");
+    }
+    // The original isolated point is not on the exact sloping source edge.
+    // Routing adds that edge as a working-site contributor only.
+    let (z, m) = inventory
+        .resolve_source_arrangement_ordinates(
+            &partition,
+            isolated,
+            axes,
+            &context,
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+    assert_eq!((z.0, m.0), (Some(90.0), Some(100.0)));
+}
+
+#[test]
+fn original_vertex_votes_once_across_adjacent_edges_but_distinct_paths_vote_separately() {
+    let line = crate::io::parse_wkt("LINESTRING Z (0 0 0, 1 0 30, 2 0 60)").unwrap();
+    let point = crate::io::parse_wkt("POINT Z (1 0 90)").unwrap();
+    assert_eq!(
+        original_ordinates_at(&[line.clone(), point.clone()], XY::new(1.0, 0.0)).0,
+        Some(60.0),
+    );
+    let separately_stored = Shape::geometry_collection(vec![line.clone(), line, point]).unwrap();
+    assert_eq!(
+        original_ordinates_at(&[separately_stored], XY::new(1.0, 0.0)).0,
+        Some(50.0),
+    );
+}
+
+#[test]
+fn closed_line_endpoints_remain_separate_original_records() {
+    let line = crate::io::parse_wkt("LINESTRING Z (0 0 0, 1 0 50, 0 0 100)").unwrap();
+    let point = crate::io::parse_wkt("POINT Z (0 0 50)").unwrap();
+    assert_eq!(
+        original_ordinates_at(&[line, point], XY::new(0.0, 0.0)).0,
+        Some(50.0),
+    );
+}
+
+#[test]
+fn ring_closing_storage_keeps_the_first_original_vertex_spelling() {
+    let polygon = crate::io::parse_wkt("POLYGON ZM ((0 0 -0 -0,2 0 1 1,0 2 2 2,0 0 0 0))").unwrap();
+    let (z, m) = original_ordinates_at(&[polygon], XY::new(0.0, 0.0));
+    assert_eq!(z.unwrap().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(m.unwrap().to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn collapsed_line_does_not_duplicate_original_vertices_as_isolated_votes() {
+    let line = crate::io::parse_wkt("LINESTRING Z (0 0 0, 0 0 30, 0 0 90)").unwrap();
+    assert_eq!(
+        original_ordinates_at(&[line], XY::new(0.0, 0.0)).0,
+        Some(40.0),
+    );
+}
+
+#[test]
+fn shared_collection_source_weights_exceed_machine_integers_without_expansion() {
+    let mut zero = crate::io::parse_wkt("POINT Z (0 0 0)").unwrap();
+    let mut ninety = crate::io::parse_wkt("POINT Z (0 0 90)").unwrap();
+    for _ in 0..65 {
+        zero = Shape::geometry_collection(vec![zero.clone(), zero]).unwrap();
+    }
+    for _ in 0..64 {
+        ninety = Shape::geometry_collection(vec![ninety.clone(), ninety]).unwrap();
+    }
+    let sources = Shape::geometry_collection(vec![zero, ninety]).unwrap();
+    assert_eq!(
+        original_ordinates_at(&[sources], XY::new(0.0, 0.0)).0,
+        Some(30.0),
+    );
+}
+
+#[test]
+fn compact_source_weights_preserve_first_occurrence_geometry_order() {
+    let first = crate::io::parse_wkt("LINESTRING Z (10 0 30, 11 0 40)").unwrap();
+    let second = crate::io::parse_wkt("LINESTRING Z (20 0 50, 21 0 60)").unwrap();
+    let shared_child = Shape::geometry_collection(vec![first.clone()]).unwrap();
+    let shared = Shape::geometry_collection(vec![
+        shared_child.clone(),
+        Shape::geometry_collection(vec![second.clone()]).unwrap(),
+        shared_child,
+    ])
+    .unwrap();
+    let expanded = Shape::geometry_collection(vec![
+        Shape::geometry_collection(vec![first.clone()]).unwrap(),
+        Shape::geometry_collection(vec![second]).unwrap(),
+        Shape::geometry_collection(vec![first]).unwrap(),
+    ])
+    .unwrap();
+    for shape in [shared, expanded] {
+        let inventory = ExactSourceInventory::from_shapes(&[shape]).unwrap();
+        let starts: Vec<_> = inventory
+            .unique
+            .iter()
+            .map(|segment| segment.start.x)
+            .collect();
+        assert_eq!(starts, [10.0, 20.0]);
+    }
+}
+
+#[test]
+fn compact_zero_mean_matches_expansion_but_a_sole_record_keeps_its_spelling() {
+    let point = crate::io::parse_wkt("POINT Z (0 0 -0)").unwrap();
+    assert_eq!(
+        original_ordinates_at(std::slice::from_ref(&point), XY::new(0.0, 0.0))
+            .0
+            .map(f64::to_bits),
+        Some((-0.0_f64).to_bits()),
+    );
+    let child = Shape::geometry_collection(vec![point]).unwrap();
+    let shared = Shape::geometry_collection(vec![child.clone(), child]).unwrap();
+    let expanded = crate::io::parse_wkt("MULTIPOINT Z ((0 0 -0), (0 0 -0))").unwrap();
+    for source in [shared, expanded] {
+        assert_eq!(
+            original_ordinates_at(&[source], XY::new(0.0, 0.0))
+                .0
+                .map(f64::to_bits),
+            Some(0.0_f64.to_bits()),
+        );
+    }
+}
+
+#[test]
+fn xy_support_staging_keeps_curve_owners_without_attribute_weights() {
+    let line = crate::io::parse_wkt("LINESTRING ZM (0 0 30 100, 1 0 40 200)").unwrap();
+    let point = crate::io::parse_wkt("POINT ZM (2 0 90 300)").unwrap();
+    let child = Shape::geometry_collection(vec![line, point]).unwrap();
+    let shared = Shape::geometry_collection(vec![child.clone(), child]).unwrap();
+    let inventory = ExactSourceInventory::from_shapes_xy(&[shared]).unwrap();
+    assert!(inventory.source_metric_states.is_none());
+    assert!(
+        inventory
+            .source_catalog
+            .paths
+            .iter()
+            .all(|path| path.weight.is_none())
+    );
+    assert_eq!(inventory.unique.len(), 1);
+    assert_eq!(inventory.isolated.len(), 1);
+}
+
+#[test]
+fn original_measures_require_one_common_resolution_neighborhood() {
+    let first = 20.0_f64;
+    let adjacent = first.next_up();
+    let touching = adjacent.next_up();
+    let separated = touching.next_up();
+    let point = |m| {
+        Shape::Point(Point::new_raw_axes(
+            0.0,
+            0.0,
+            ZOrdinate(None),
+            MOrdinate(Some(m)),
+        ))
+    };
+    for measures in [[first, adjacent, touching], [touching, adjacent, first], [
+        adjacent, first, touching,
+    ]] {
+        let sources = measures.map(point);
+        assert_eq!(
+            original_ordinates_at(&sources, XY::new(0.0, 0.0)).1,
+            Some(first)
+        );
+    }
+    // Every consecutive pair agrees, but the complete set has no common value.
+    let sources = [first, adjacent, touching, separated].map(point);
+    assert_eq!(original_ordinates_at(&sources, XY::new(0.0, 0.0)).1, None);
+}
+
+#[test]
+fn original_measure_literals_precede_evaluations_and_keep_a_sole_zero_spelling() {
+    let evaluated = 20.0_f64;
+    let literal = evaluated.next_up();
+    let line = Shape::LineString(
+        crate::geometry::LineSeq::try_new(
+            crate::geometry::CoordSeq::try_from_points(&[
+                Point::new_raw_axes(-1.0, 0.0, ZOrdinate(None), MOrdinate(Some(10.0))),
+                Point::new_raw_axes(1.0, 0.0, ZOrdinate(None), MOrdinate(Some(30.0))),
+            ])
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let point = |m| {
+        Shape::Point(Point::new_raw_axes(
+            0.0,
+            0.0,
+            ZOrdinate(None),
+            MOrdinate(Some(m)),
+        ))
+    };
+    for sources in [[line.clone(), point(literal)], [point(literal), line]] {
+        assert_eq!(
+            original_ordinates_at(&sources, XY::new(0.0, 0.0)).1,
+            Some(literal)
+        );
+    }
+    assert_eq!(
+        original_ordinates_at(&[point(-0.0)], XY::new(0.0, 0.0))
+            .1
+            .map(f64::to_bits),
+        Some((-0.0_f64).to_bits()),
+    );
+    for sources in [[point(-0.0), point(0.0)], [point(0.0), point(-0.0)]] {
+        assert_eq!(
+            original_ordinates_at(&sources, XY::new(0.0, 0.0))
+                .1
+                .map(f64::to_bits),
+            Some(0.0_f64.to_bits()),
+        );
+    }
 }
 
 #[rstest::rstest]
@@ -48,7 +358,9 @@ fn boundary_cells_publish_the_outline_of_occupied_area(
     #[case] input: &'static str,
     #[case] expected: &'static str,
 ) {
-    assert_eq!(boundary_of_polygonal_support(input), expected, "{name}");
+    let actual = crate::io::parse_wkt(&boundary_of_polygonal_support(input)).unwrap();
+    let expected = crate::io::parse_wkt(expected).unwrap();
+    assert!(actual.equals(&expected).unwrap(), "{name}: {actual:?}");
 }
 
 #[test]
@@ -86,7 +398,7 @@ fn boundary_emission_preserves_source_zm_for_area_and_residual_points() {
 }
 
 #[test]
-fn boundary_node_serializer_uses_accepted_embedding_for_line_and_residual_zm_point() {
+fn boundary_node_serializer_keeps_source_fields_when_crossings_round_together() {
     use crate::geometry::numerics::product::exact_power_of_two;
     let source_point = |xy: XY| {
         Point::new_axes(xy.x, xy.y, ZOrdinate(Some(17.25)), MOrdinate(Some(73.5))).unwrap()
@@ -128,18 +440,18 @@ fn boundary_node_serializer_uses_accepted_embedding_for_line_and_residual_zm_poi
     let line_node = *line_node;
 
     let emission = partition.span_emission(0..u32::try_from(partition.spans.len()).unwrap());
-    let accepted = partition.embed(&[&emission], "boundary").unwrap();
+    let accepted = partition
+        .embed(
+            &[&emission],
+            "boundary",
+            &mut ExpansionBudget::for_input("boundary", "test publication"),
+        )
+        .unwrap();
     let xy_bits = |point: XY| (point.x.to_bits(), point.y.to_bits());
     let nearest = partition.nearest_xy(line_node);
     assert_eq!(
         xy_bits(nearest),
         xy_bits(partition.nearest_xy(residual_node))
-    );
-    assert_ne!(xy_bits(accepted.xy(line_node)), xy_bits(nearest));
-    assert_ne!(xy_bits(accepted.xy(residual_node)), xy_bits(nearest));
-    assert_ne!(
-        xy_bits(accepted.xy(line_node)),
-        xy_bits(accepted.xy(residual_node))
     );
 
     let line_nodes = emission
@@ -151,12 +463,12 @@ fn boundary_node_serializer_uses_accepted_embedding_for_line_and_residual_zm_poi
                 && *start != residual_node
                 && *end != residual_node
         })
-        .expect("the repaired line node has a segment away from the residual node");
+        .expect("the line node has a segment away from the residual node");
     let [line_start, line_end] = line_nodes;
     let line_crossing = line_nodes
         .iter()
         .position(|&node| node == line_node)
-        .expect("selected line contains the repaired node");
+        .expect("selected line contains the crossing node");
     let nodes = [residual_node, line_start, line_end];
     let axes = CoordinateAxes::XYZM;
     let accepted_nodes = inventory
@@ -202,11 +514,11 @@ fn boundary_node_serializer_uses_accepted_embedding_for_line_and_residual_zm_poi
         *accepted_line
             .xs()
             .get(line_crossing)
-            .expect("line retains the repaired crossing"),
+            .expect("line retains the crossing"),
         *accepted_line
             .ys()
             .get(line_crossing)
-            .expect("line retains the repaired crossing"),
+            .expect("line retains the crossing"),
     );
     let accepted_residual_xy = XY::new(
         *accepted_points
@@ -223,8 +535,6 @@ fn boundary_node_serializer_uses_accepted_embedding_for_line_and_residual_zm_poi
         xy_bits(accepted_residual_xy),
         xy_bits(accepted.xy(residual_node))
     );
-    assert_ne!(xy_bits(accepted_line_xy), xy_bits(nearest));
-    assert_ne!(xy_bits(accepted_residual_xy), xy_bits(nearest));
     let line_z = accepted_line.zs().expect("line carries source Z");
     let line_m = accepted_line.ms().expect("line carries source M");
     assert_eq!(line_z.len(), 2);
@@ -247,72 +557,6 @@ fn boundary_node_serializer_uses_accepted_embedding_for_line_and_residual_zm_poi
         ),
         (Some(17.25_f64.to_bits()), Some(73.5_f64.to_bits()))
     );
-
-    let nearest_embedding = embedding::Embedding::nearest(&partition);
-    let nearest_nodes = inventory
-        .resolve_node_points::<crate::crs::GeodesicMetric, _>(
-            &partition,
-            &nearest_embedding,
-            nodes.iter().copied(),
-            axes,
-            &crate::geometry::SourceArcContext::cartesian(),
-            None,
-        )
-        .unwrap();
-    let nearest_shape = inventory
-        .boundary_node_parts_to_shape_resolved(
-            NodeParts {
-                points: vec![residual_node],
-                lines: vec![vec![line_start, line_end]],
-                polygons: Vec::new(),
-            },
-            &nearest_nodes,
-            axes,
-            true,
-            true,
-            true,
-        )
-        .unwrap();
-    let Shape::GeometryCollection(nearest_parts) = &nearest_shape else {
-        panic!("the negative control keeps the same output structure");
-    };
-    let Shape::LineString(nearest_line) = nearest_parts
-        .first()
-        .expect("the negative-control line is first")
-    else {
-        panic!("the negative-control area boundary component is one line");
-    };
-    let Shape::MultiPoint(nearest_points) = nearest_parts
-        .get(1)
-        .expect("the negative-control point follows the line")
-    else {
-        panic!("the negative-control residual is a MultiPoint");
-    };
-    let nearest_line_xy = XY::new(
-        *nearest_line
-            .xs()
-            .get(line_crossing)
-            .expect("negative-control line retains its crossing"),
-        *nearest_line
-            .ys()
-            .get(line_crossing)
-            .expect("negative-control line retains its crossing"),
-    );
-    let nearest_residual_xy = XY::new(
-        *nearest_points
-            .xs()
-            .first()
-            .expect("negative-control MultiPoint retains its node"),
-        *nearest_points
-            .ys()
-            .first()
-            .expect("negative-control MultiPoint retains its node"),
-    );
-    assert_eq!(xy_bits(nearest_line_xy), xy_bits(nearest));
-    assert_eq!(xy_bits(nearest_residual_xy), xy_bits(nearest));
-    assert_eq!(xy_bits(nearest_line_xy), xy_bits(nearest_residual_xy));
-    assert_ne!(xy_bits(nearest_line_xy), xy_bits(accepted_line_xy));
-    assert_ne!(xy_bits(nearest_residual_xy), xy_bits(accepted_residual_xy));
 }
 
 #[test]
@@ -324,13 +568,20 @@ fn mixed_source_order_keeps_absent_and_interpolated_ordinates_distinct() {
         let mut budget = ExpansionBudget::new("node", "source ordinates");
         let partition = inventory.partition(&mut budget).unwrap();
         let crossing = *partition.crossings().first().unwrap();
+        let mut records = super::ordinates::SourceRecordScratch::new(
+            &inventory,
+            &partition,
+            CoordinateAxes::XYZM,
+        );
         let (z, m) = inventory
             .resolve_node_ordinates::<crate::crs::GeodesicMetric>(
                 &partition,
+                &embedding::Embedding::nearest(&partition),
                 crossing,
                 crate::geometry::CoordinateAxes::XYZM,
                 &crate::geometry::SourceArcContext::cartesian(),
                 None,
+                &mut records,
             )
             .unwrap();
         assert_eq!((z.0, m.0), (Some(20.0), Some(200.0)));
@@ -338,10 +589,12 @@ fn mixed_source_order_keeps_absent_and_interpolated_ordinates_distinct() {
         let (z, m) = inventory
             .resolve_node_ordinates::<crate::crs::GeodesicMetric>(
                 &partition,
+                &embedding::Embedding::nearest(&partition),
                 endpoint,
                 crate::geometry::CoordinateAxes::XYZM,
                 &crate::geometry::SourceArcContext::cartesian(),
                 None,
+                &mut records,
             )
             .unwrap();
         assert_eq!((z.0, m.0), (None, None));
@@ -428,6 +681,7 @@ fn xy_node_parts_serialize_the_certified_embedding() {
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..)) => panic!("expected one line, got {other:?}"),
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
 }
 
@@ -465,13 +719,21 @@ fn coverage_xy_parts_serialize_the_certified_embedding() {
 
     match result {
         Shape::Polygon(polygon) => {
-            assert_eq!(polygon.shell.coords().xs(), [0.0, 4.0, 5.0, 0.0, 0.0]);
-            assert_eq!(polygon.shell.coords().ys(), [0.0, 0.0, 5.0, 4.0, 0.0]);
+            assert_eq!(polygon.shell().unwrap().coords().xs(), [
+                0.0, 4.0, 5.0, 0.0, 0.0
+            ]);
+            assert_eq!(polygon.shell().unwrap().coords().ys(), [
+                0.0, 0.0, 5.0, 4.0, 0.0
+            ]);
         },
         Shape::MultiPolygon(polygons) => {
             assert_eq!(polygons.len(), 1);
-            assert_eq!(polygons[0].shell.coords().xs(), [0.0, 4.0, 5.0, 0.0, 0.0]);
-            assert_eq!(polygons[0].shell.coords().ys(), [0.0, 0.0, 5.0, 4.0, 0.0]);
+            assert_eq!(polygons[0].shell().unwrap().coords().xs(), [
+                0.0, 4.0, 5.0, 0.0, 0.0
+            ]);
+            assert_eq!(polygons[0].shell().unwrap().coords().ys(), [
+                0.0, 0.0, 5.0, 4.0, 0.0
+            ]);
         },
         other @ (Shape::Point(_)
         | Shape::MultiPoint(_)
@@ -479,6 +741,7 @@ fn coverage_xy_parts_serialize_the_certified_embedding() {
         | Shape::MultiLineString(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..)) => panic!("expected one polygon, got {other:?}"),
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
 }
 
@@ -733,19 +996,25 @@ fn square_boundary_contraction_preserves_ordered_chain_and_point(
     );
 
     let (points, lines, polygons) = plan
-        .emit_xy_parts(&partition, &topology, &edges, "union")
+        .emit_xy_parts(
+            &partition,
+            &topology,
+            &edges,
+            "union",
+            &mut ExpansionBudget::for_input("union", "test publication"),
+        )
         .unwrap();
     assert!(points.is_empty(), "{name}");
     assert!(lines.is_empty(), "{name}");
     assert_eq!(polygons.len(), 1, "{name}");
-    assert!(polygons[0].holes.is_empty(), "{name}");
+    assert_eq!(polygons[0].holes().len(), 0, "{name}");
     assert_eq!(
-        polygons[0].shell.coords().xs(),
+        polygons[0].shell().unwrap().coords().xs(),
         expected_xs,
         "{name}: emitted x-coordinate buffer"
     );
     assert_eq!(
-        polygons[0].shell.coords().ys(),
+        polygons[0].shell().unwrap().coords().ys(),
         expected_ys,
         "{name}: emitted y-coordinate buffer"
     );
@@ -804,6 +1073,7 @@ fn areal_boundary_contraction_merges_radial_multi_joins() {
             &context.topology,
             &context.edges,
             "union",
+            &mut ExpansionBudget::for_input("union", "test publication"),
         )
         .unwrap();
     assert!(points.is_empty());
@@ -871,6 +1141,7 @@ fn explicit_point_and_residual_line_preserve_forward_join_paths() {
             &context.topology,
             &context.edges,
             "union",
+            &mut ExpansionBudget::for_input("union", "test publication"),
         )
         .unwrap();
     assert!(points.is_empty());

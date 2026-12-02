@@ -449,6 +449,36 @@ impl VoronoiProblem<'_, '_> {
         self.embedding
             .separator_preserved(chord, |vertex| Ok(self.local_xy(vertex, class, assigned)))
     }
+
+    /// A constructed contact can slide along an axis-aligned clip edge, but
+    /// cannot change its constant ordinate. Nearest rounding already preserves
+    /// that ordinate exactly because it comes from a stored clip endpoint.
+    fn clip_fixed_axes(&self, node: VertexId) -> Result<[bool; 2]> {
+        let embedding = self.embedding;
+        let mut fixed = [false; 2];
+        for &chord in embedding
+            .incident_chords
+            .get(node.0 as usize)
+            .expect("contact belongs to the embedding vertex table")
+        {
+            let edge = embedding.subdivision.edge(
+                *embedding
+                    .live_edges
+                    .get(chord)
+                    .expect("incident chord is live"),
+            );
+            if edge.clip_sources.is_empty() {
+                continue;
+            }
+            let [start, end] = edge
+                .endpoints
+                .map(|id| &embedding.subdivision.vertex(id).point);
+            let [fixed_x, fixed_y] = &mut fixed;
+            *fixed_x |= start.compare_x(end)?.is_eq();
+            *fixed_y |= start.compare_y(end)?.is_eq();
+        }
+        Ok(fixed)
+    }
 }
 
 impl Problem for VoronoiProblem<'_, '_> {
@@ -456,7 +486,6 @@ impl Problem for VoronoiProblem<'_, '_> {
     type Candidate = XY;
     type Key = PointKey;
     type ClassState = VoronoiClassState;
-    type Output = ();
 
     fn classes(&self) -> &[Vec<Self::Node>] {
         &self.classes
@@ -512,14 +541,27 @@ impl Problem for VoronoiProblem<'_, '_> {
         let nearest = self.embedding.xy(node, self.embedding.coordinates)?;
         let x_values = [nearest.x.next_down(), nearest.x, nearest.x.next_up()];
         let y_values = [nearest.y.next_down(), nearest.y, nearest.y.next_up()];
+        let [fixed_x, fixed_y] = self.clip_fixed_axes(node)?;
+        let (x_values, y_values) = (
+            if fixed_x {
+                std::slice::from_ref(&nearest.x)
+            } else {
+                &x_values
+            },
+            if fixed_y {
+                std::slice::from_ref(&nearest.y)
+            } else {
+                &y_values
+            },
+        );
         let candidate_count = x_values
             .len()
             .checked_mul(y_values.len())
             .expect("three candidate coordinates per axis fit in usize");
         work.charge_product_into_error(candidate_count, 1)?;
         candidates.reserve(candidate_count);
-        for &x in &x_values {
-            for &y in &y_values {
+        for &x in x_values {
+            for &y in y_values {
                 let candidate = XY::new(x, y);
                 if candidate.x.is_finite() && candidate.y.is_finite() {
                     candidates.push(candidate);
@@ -648,7 +690,7 @@ impl Problem for VoronoiProblem<'_, '_> {
         &mut self,
         assignments: &[ClassAssignment<'_, Self::Node, Self::Candidate>],
         account: &mut A,
-    ) -> Result<GlobalCheck<Self::Output>> {
+    ) -> Result<GlobalCheck> {
         let mut coordinates = self.embedding.coordinates.to_vec();
         for assignment in assignments {
             for (&node, &candidate) in assignment.variables.iter().zip(assignment.values) {
@@ -786,7 +828,7 @@ impl Problem for VoronoiProblem<'_, '_> {
         Ok(if rejected {
             GlobalCheck::Reject(classes)
         } else {
-            GlobalCheck::Pass(())
+            GlobalCheck::Pass
         })
     }
 

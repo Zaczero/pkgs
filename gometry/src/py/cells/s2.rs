@@ -9,7 +9,7 @@ mod parse;
 mod register;
 mod types;
 
-pub(crate) use cell::{s2_cell_from_xy, s2_cell_id, *};
+pub(crate) use cell::*;
 pub(super) use functions::s2_dissolve;
 pub(super) use parse::parse_s2_min_level_value;
 pub(crate) use parse::{

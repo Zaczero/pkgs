@@ -7,6 +7,7 @@ use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::types::PyList;
 
 use crate::crs::frame;
+use crate::geometry::space::Space;
 use crate::geometry::{LineSeq, Point, Polygon, Ring, Shape, storage};
 use crate::py::arrow::ArrowEncoding;
 use crate::py::arrow_c::capsule_lifecycle::stream_from_export;
@@ -41,8 +42,7 @@ fn release_schema_twice(mut schema: Box<ArrowSchema>) {
 fn exported(geometry: &PyGeometry) -> ExportedArray {
     crate::test_support::initialize_python();
     let shapes = vec![geometry.shape.shape().clone()];
-    let plan =
-        plan_shapes(&shapes, geometry.crs_str(), geometry.epoch()).expect("test export plan");
+    let plan = plan_shapes(&shapes, geometry.frame.clone()).expect("test export plan");
     Python::attach(|py| {
         materialize_export_plan(py, prepare_export_plan(plan).expect("test export schema"))
             .expect("test export")
@@ -55,8 +55,7 @@ fn exported(geometry: &PyGeometry) -> ExportedArray {
 )]
 fn exported_schema(geometry: &PyGeometry) -> Box<ArrowSchema> {
     let shapes = vec![geometry.shape.shape().clone()];
-    let plan =
-        plan_shapes(&shapes, geometry.crs_str(), geometry.epoch()).expect("test schema plan");
+    let plan = plan_shapes(&shapes, geometry.frame.clone()).expect("test schema plan");
     materialize_schema_plan(&prepare_export_plan(plan).expect("test schema"))
         .expect("test schema")
         .into_box()
@@ -178,7 +177,7 @@ fn install_embedded_gometry_module(py: Python<'_>) -> PyResult<()> {
     crate::lib(&native)?;
 
     let package = PyModule::new(py, "gometry")?;
-    let package_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("python/gometry");
+    let package_path = crate::test_support::package_root().join("python/gometry");
     let package_path = package_path.to_str().expect("gometry source path is UTF-8");
     package.setattr("__path__", PyList::new(py, [package_path])?)?;
     package.setattr("__package__", "gometry")?;
@@ -420,10 +419,7 @@ fn requested_schema_metadata_compares_contents_independently_of_order() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn release_callbacks_are_idempotent_for_native_exports() {
-    let point = PyGeometry::with_frame(
-        Shape::Point(Point::new_raw_xy(1.0, 2.0)),
-        frame::Frame::None,
-    );
+    let point = PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(1.0, 2.0)), Space::default());
     release_twice(exported(&point));
 
     let line = PyGeometry::with_frame(
@@ -437,7 +433,7 @@ fn release_callbacks_are_idempotent_for_native_exports() {
             )
             .expect("test line is valid"),
         ),
-        frame::Frame::None,
+        Space::default(),
     );
     release_twice(exported(&line));
 
@@ -450,7 +446,7 @@ fn release_callbacks_are_idempotent_for_native_exports() {
     .unwrap();
     let polygon = PyGeometry::with_frame(
         Shape::Polygon(Polygon::new(ring, Vec::new())),
-        frame::Frame::None,
+        Space::default(),
     );
     release_twice(exported(&polygon));
 }
@@ -482,10 +478,7 @@ fn moved_native_array_retains_tree_after_source_drop() {
 
 #[test]
 fn schema_only_export_releases_without_array_export() {
-    let point = PyGeometry::with_frame(
-        Shape::Point(Point::new_raw_xy(1.0, 2.0)),
-        frame::Frame::None,
-    );
+    let point = PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(1.0, 2.0)), Space::default());
     reset_schema_release_callbacks();
     release_schema_twice(exported_schema(&point));
     assert_eq!(schema_release_callbacks(), 3);
@@ -495,7 +488,7 @@ fn schema_only_export_releases_without_array_export() {
             crate::geometry::GeometryKind::GeometryCollection,
             crate::geometry::CoordinateAxes::XY,
         ),
-        frame::Frame::None,
+        Space::default(),
     );
     reset_schema_release_callbacks();
     release_schema_twice(exported_schema(&collection));
@@ -516,7 +509,7 @@ fn schema_only_uses_borrowed_description_without_payload_work() {
                 Shape::Point(Point::new_raw_xy(1.0, 2.0)),
                 Shape::Point(Point::new_raw_xy(3.0, 4.0)),
             ],
-            frame::Frame::None,
+            Space::default(),
         )?;
         let mask =
             storage::ValidityMask::from_vec(3, vec![false, true, false]).expect("one missing row");
@@ -524,26 +517,26 @@ fn schema_only_uses_borrowed_description_without_payload_work() {
         let gathered = nullable.gather_logical_rows(&[2, 1, 0])?;
         let line = PyGeometryArray::from_shapes(
             vec![crate::io::parse_wkt("LINESTRING ZM (0 0 1 2, 1 1 3 4)")?],
-            frame::Frame::None,
+            Space::default(),
         )?;
         let polygon = PyGeometryArray::from_shapes(
             vec![crate::io::parse_wkt("POLYGON ((0 0, 1 0, 0 1, 0 0))")?],
-            frame::Frame::None,
+            Space::default(),
         )?;
         let mixed_wkb = PyGeometryArray::from_shapes(
             vec![
                 Shape::Point(Point::new_raw_xy(5.0, 6.0)),
                 crate::io::parse_wkt("POINT Z (7 8 9)")?,
             ],
-            frame::Frame::None,
+            Space::default(),
         )?;
         let empty_wkb = PyGeometryArray::from_shapes(
             vec![crate::io::parse_wkt("LINESTRING ZM EMPTY")?],
-            frame::Frame::None,
+            Space::default(),
         )?;
         let framed = PyGeometryArray::from_shapes(
             vec![Shape::Point(Point::new_raw_xy(9.0, 10.0))],
-            frame::Frame::new(Some(frame::crs_arc_static("EPSG:4326")), None)?,
+            Space::new_planar(Some(frame::crs_arc_static("EPSG:4326")), None)?,
         )?;
 
         for array in [&gathered, &line, &polygon, &mixed_wkb, &empty_wkb, &framed] {
@@ -587,10 +580,7 @@ fn schema_snapshot_node_count(snapshot: &SchemaSnapshot) -> usize {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn stream_export_release_is_idempotent_after_batch_move() {
-    let point = PyGeometry::with_frame(
-        Shape::Point(Point::new_raw_xy(1.0, 2.0)),
-        frame::Frame::None,
-    );
+    let point = PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(1.0, 2.0)), Space::default());
     let mut stream = stream_from_export(exported(&point));
     let mut array = empty_array();
 
@@ -608,6 +598,8 @@ fn stream_export_release_is_idempotent_after_batch_move() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn stream_import_checks_native_pending_interrupt_before_exhaustion() {
+    use crate::py::arrow::ArrowSourceContext;
+
     let _test_lock = NATIVE_SIGNAL_STREAM_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -615,16 +607,22 @@ fn stream_import_checks_native_pending_interrupt_before_exhaustion() {
     crate::test_support::initialize_python();
     Python::attach(|py| -> PyResult<()> {
         let _signal_guard = crate::test_support::PythonSignalTestGuard::new(py);
-        let point = PyGeometry::with_frame(
-            Shape::Point(Point::new_raw_xy(1.0, 2.0)),
-            frame::Frame::None,
-        );
+        let point =
+            PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(1.0, 2.0)), Space::default());
         let batch_count = 65;
         let (mut stream, remaining_at_release, released) =
             native_signal_stream(&point, batch_count, 63);
         let stream_ptr = std::ptr::from_mut::<ArrowArrayStream>(stream.as_mut());
-        // SAFETY: `stream` is a live test stream owned by this frame.
-        let result = unsafe { super::import::import_stream(py, stream_ptr, None, None) };
+        let context = ArrowSourceContext::Hints {
+            crs: None,
+            epoch: None,
+            model: None,
+            interior: None,
+        };
+        // SAFETY: this frame exclusively owns the writable stream shell.
+        // Its callbacks export independent Arrow shells; import moves the
+        // stream's release obligation and leaves the original shell inert.
+        let result = unsafe { super::import::import_stream(py, stream_ptr, context, None) };
         let late_signal = py.check_signals().err();
         let Err(error) = result else {
             panic!(

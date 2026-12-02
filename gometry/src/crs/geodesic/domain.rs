@@ -2,7 +2,7 @@ use crate::crs::RuntimeState;
 use crate::crs::geodesic::geographic_metric_frame_at;
 use crate::error::Result;
 use crate::geographic::lonlat::invalid_lonlat_error;
-use crate::geographic::{GeographicFrame, ScalarGeographicView, lonlat as geographic};
+use crate::geographic::{GeographicFrame, admit_coordinates, lonlat as geographic};
 use crate::geometry::storage::{PackedRow, ShapeRow};
 use crate::geometry::{CoordSeq, Coordinates as _, Shape};
 
@@ -29,8 +29,7 @@ pub(crate) fn ensure_geographic_domain_in_frame(
     frame: GeographicFrame,
     shape: &Shape,
 ) -> Result<()> {
-    ScalarGeographicView::try_new(frame, shape)
-        .map(|_| ())
+    admit_coordinates(frame, shape)
         .map_err(|diagnostic| geographic::geographic_admission_error(&diagnostic))
 }
 
@@ -122,4 +121,41 @@ pub(crate) fn ensure_geographic_lonlat(lon: f64, lat: f64) -> Result<()> {
 
 pub(crate) fn ensure_geodesic_lonlat_crs_at(crs: &str, state: &RuntimeState) -> Result<()> {
     geographic_metric_frame_at(crs, state).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geographic::{GeographicError, ScalarGeographicView};
+
+    #[test]
+    fn physical_coordinate_admission_does_not_select_chart_ring_interpretation() {
+        let geometry = crate::io::parse_wkt("POLYGON ((0 -10, 120 10, 240 -10, 0 -10))").unwrap();
+        let frame = GeographicFrame::crs84();
+        let chart_error = ScalarGeographicView::try_new(frame, &geometry).unwrap_err();
+        assert!(matches!(
+            chart_error.source,
+            GeographicError::AmbiguousFullTurnRing { .. },
+        ));
+        ensure_geographic_domain_in_frame(frame, &geometry).unwrap();
+        ensure_geographic_row_in_frame(frame, ShapeRow::Shape(&geometry)).unwrap();
+    }
+
+    #[test]
+    fn coordinate_only_admission_keeps_nested_ring_error_locations() {
+        let geometry = crate::io::parse_wkt(
+            "GEOMETRYCOLLECTION (POINT (1 2), \
+             POLYGON ((0 -10, 120 10, 240 95, 0 -10)))",
+        )
+        .unwrap();
+        let error = admit_coordinates(GeographicFrame::crs84(), &geometry).unwrap_err();
+        assert!(matches!(
+            error.source,
+            GeographicError::LatitudeOutOfRange { .. },
+        ));
+        assert_eq!(error.location.members.as_slice(), &[1]);
+        assert_eq!(error.location.ring, Some(0));
+        assert_eq!(error.location.coordinate, 2);
+        assert_eq!(error.native.y, 95.0);
+    }
 }

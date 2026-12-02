@@ -73,6 +73,38 @@ fn compare_clip_results(
     }
 }
 
+#[test]
+fn monotone_line_rectangle_matches_full_partition_in_both_directions() {
+    let rect = Shape::Polygon(rectangle(0.0, 0.0, 10.0, 10.0));
+    for wkt in [
+        "LINESTRING (-1 -1,2 3,5 6,11 9)",
+        "LINESTRING (11 9,5 6,2 3,-1 -1)",
+        "LINESTRING (-1 11,3 7,5 4,11 -1)",
+        "LINESTRING (-1 1,0 0,1 -1)",
+        "LINESTRING (-1 1,3 6,2 4,11 8)",
+    ] {
+        let subject = crate::io::parse_wkt(wkt).unwrap();
+        let inputs = [&subject, &rect];
+        for mode in [Strictness::Strict, Strictness::Lenient] {
+            compare_clip_results(
+                wkt,
+                overlay_all(
+                    &inputs,
+                    crate::geometry::TopologyDomain::Cartesian,
+                    OverlayOp::Intersection,
+                    mode,
+                ),
+                super::nary::full_partition_cartesian_overlay(
+                    &inputs,
+                    OverlayOp::Intersection,
+                    mode,
+                ),
+                false,
+            );
+        }
+    }
+}
+
 fn assert_clip_matches_oracle(name: &str, subjects: &[Polygon], bounds: Bounds) {
     let subject = Shape::narrow_polygons(CoordinateAxes::XY, subjects.to_vec());
     let rectangle_polygon = rect_polygon(bounds).expect("clip rectangle polygon");
@@ -228,7 +260,7 @@ fn rectangle_linework_preserves_exact_contacts_and_ordinates(
     "GEOMETRYCOLLECTION (LINESTRING (-1 0, 2 0, 5 0), POINT (2 0))",
     "LINESTRING (0 0, 2 0, 4 0)"
 )]
-fn rectangle_line_emission_matches_ring_vertex_dissolution(
+fn rectangle_line_emission_preserves_clipped_support(
     #[case] name: &'static str,
     #[case] source: &'static str,
     #[case] expected: &'static str,
@@ -244,11 +276,11 @@ fn rectangle_line_emission_matches_ring_vertex_dissolution(
         Strictness::Lenient,
     )
     .unwrap();
-    assert_eq!(shape_wkb(&full), shape_wkb(&expected), "{name}");
+    assert!(full.equals(&expected).unwrap(), "{name}: {full:?}");
     let actual = subject
         .intersection(&rectangle, Strictness::Lenient)
         .unwrap();
-    assert_eq!(shape_wkb(&actual), shape_wkb(&expected), "{name}");
+    assert!(actual.equals(&expected).unwrap(), "{name}: {actual:?}");
 }
 
 #[test]

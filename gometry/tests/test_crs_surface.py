@@ -11,9 +11,13 @@ import pytest
 
 def test_crs_assignment_rejects_unknown_authority_metadata() -> None:
     with pytest.raises(ValueError, match='could not resolve CRS'):
-        gm.Point(1, 2, crs=999999)
+        gm.Point(1, 2, space=gm.Space(crs=999999))
     with pytest.raises(ValueError, match='could not resolve CRS'):
-        gm.Point(1, 2).with_crs('EPSG:999999')
+        gm.Point(1, 2).with_space(
+            gm.Point(1, 2).space.__replace__(
+                crs='EPSG:999999',
+            )
+        )
     with pytest.raises(ValueError, match='Invalid PROJ string syntax'):
         gm.CRS('not-a-crs')
 
@@ -40,6 +44,13 @@ def test_crs_epsg_parse_diagnostic_stays_distinct_from_lookup() -> None:
     with pytest.raises(gm.CRSError, match='could not resolve CRS'):
         gm.CRS('EPSG:999999')
     assert gm.CRS('epsg:4326').definition == 'EPSG:4326'
+
+
+def test_crs_compound_epsg_expression_reaches_native_admission() -> None:
+    compound = gm.CRS('EPSG:4326+3855')
+
+    assert compound.definition == 'EPSG:4326+3855'
+    assert compound.kind == 'compound'
 
 
 def test_crs_public_type_hints_resolve() -> None:
@@ -113,10 +124,10 @@ def test_crs_public_surface_stays_documented_and_native_registered() -> None:
     assert 'crs' not in gm.__all__
 
 
-def test_to_crs_transforms_estimated_local_crs_roundtrip() -> None:
-    geom = gm.Point(21.0, 52.0, z=9.0, m=10.0, crs=4326)
-    projected = geom.to_crs(geom.estimate_local_crs())
-    recovered = projected.to_crs(4326)
+def test_to_space_transforms_estimated_local_crs_roundtrip() -> None:
+    geom = gm.Point(21.0, 52.0, z=9.0, m=10.0, space=gm.Space(crs=4326))
+    projected = geom.to_space(gm.Space(crs=geom.estimate_local_crs(), model='planar'))
+    recovered = projected.to_space(gm.Space(crs=4326, model='planar'))
     assert projected.crs == gm.CRS('EPSG:32634')
     assert projected.coords.to_nested() == pytest.approx(
         [499999.999, 5761038.2, 9.0, 10.0], rel=1e-06
@@ -128,12 +139,22 @@ def test_to_crs_transforms_estimated_local_crs_roundtrip() -> None:
 
 
 def test_estimate_local_crs_is_extent_aware_and_fail_closed() -> None:
-    warsaw = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
+    warsaw = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326))
     assert warsaw.estimate_local_crs() == gm.CRS('EPSG:32634')
-    assert warsaw.to_crs(3857).estimate_local_crs() == warsaw.estimate_local_crs()
-    assert gm.Point(0.0, 89.0, crs=4326).estimate_local_crs().is_projected
-    assert gm.Point(0.0, -89.0, crs=4326).estimate_local_crs().is_projected
-    seam = gm.LineString([(179.8, 10.0), (-179.8, 10.0)], crs=4326)
+    assert (
+        warsaw.to_space(gm.Space(crs=3857, model='planar')).estimate_local_crs()
+        == warsaw.estimate_local_crs()
+    )
+    assert (
+        gm.Point(0.0, 89.0, space=gm.Space(crs=4326)).estimate_local_crs().is_projected
+    )
+    assert (
+        gm.Point(0.0, -89.0, space=gm.Space(crs=4326)).estimate_local_crs().is_projected
+    )
+    seam = gm.LineString(
+        [(179.8, 10.0), (-179.8, 10.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     seam_crs = seam.estimate_local_crs()
     assert seam_crs.is_projected
     for lon in (179.8, -179.8, 180.0):
@@ -142,48 +163,65 @@ def test_estimate_local_crs_is_extent_aware_and_fail_closed() -> None:
         assert abs(factors['parallel_scale'] - 1.0) <= 0.001
 
     with pytest.raises(gm.CRSError, match=r'0\.1%'):
-        gm.box(-20.0, -20.0, 20.0, 20.0, crs=4326).estimate_local_crs()
+        gm.box(-20.0, -20.0, 20.0, 20.0, space=gm.Space(crs=4326)).estimate_local_crs()
     with pytest.raises(gm.CRSError, match='CRS-tagged'):
         gm.Point(0.0, 0.0).estimate_local_crs()
     with pytest.raises(gm.CRSError, match='empty'):
-        gm.Point().with_crs(4326).estimate_local_crs()
+        gm.Point().with_space(
+            gm.Point().space.__replace__(
+                crs=4326,
+            )
+        ).estimate_local_crs()
 
 
 def test_geometry_array_estimate_local_crs_skips_missing_rows() -> None:
-    array = gm.GeometryArray([None, gm.Point(21.0, 52.0, crs=4326)])
+    array = gm.GeometryArray([None, gm.Point(21.0, 52.0, space=gm.Space(crs=4326))])
     assert array.estimate_local_crs() == gm.CRS('EPSG:32634')
     with pytest.raises(gm.CRSError, match='present, non-empty'):
-        gm.GeometryArray([None], crs=4326).estimate_local_crs()
+        gm.GeometryArray([None], space=gm.Space(crs=4326)).estimate_local_crs()
 
 
 def test_utm_wraps_longitudes_across_the_antimeridian_like_proj() -> None:
-    seam = gm.Point(-179.9, 0.0, crs=4326).to_crs(32660)
-    assert seam.coords.to_nested() == pytest.approx([845121.946, 0.0], abs=0.01)
-    assert seam.to_crs(4326).coords.to_nested() == pytest.approx(
-        [-179.9, 0.0], abs=1e-09
+    seam = gm.Point(-179.9, 0.0, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=32660, model='planar')
     )
-    east = gm.Point(180.0, 10.0, crs=4326).to_crs(32660)
-    west = gm.Point(-180.0, 10.0, crs=4326).to_crs(32660)
+    assert seam.coords.to_nested() == pytest.approx([845121.946, 0.0], abs=0.01)
+    assert seam.to_space(
+        gm.Space(crs=4326, model='planar')
+    ).coords.to_nested() == pytest.approx([-179.9, 0.0], abs=1e-09)
+    east = gm.Point(180.0, 10.0, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=32660, model='planar')
+    )
+    west = gm.Point(-180.0, 10.0, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=32660, model='planar')
+    )
     assert east.coords.to_nested() == pytest.approx(west.coords.to_nested())
-    far = gm.Point(0.0, 0.0, crs=4326).to_crs(32660)
+    far = gm.Point(0.0, 0.0, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=32660, model='planar')
+    )
     assert far.coords.to_nested() == pytest.approx([166021.443, 19995929.886], abs=0.01)
     with pytest.raises(gm.TransformError, match='transverse Mercator domain'):
-        gm.Point(-90.0, 0.0, crs=4326).to_crs(32660)
-    strip = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], crs=4326).buffer(
-        100.0, side='left'
-    )
+        gm.Point(-90.0, 0.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=32660, model='planar')
+        )
+    strip = gm.LineString(
+        [(179.9, 0.0), (-179.9, 0.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    ).buffer(100.0, side='left')
     assert not strip.is_empty
 
 
-def test_to_crs_uses_proj_for_authority_crs_outside_fast_path() -> None:
-    point = gm.Point(530000, 180000, z=42, m=7, crs=27700)
+def test_to_space_uses_proj_for_authority_crs_outside_fast_path() -> None:
+    point = gm.Point(530000, 180000, z=42, m=7, space=gm.Space(crs=27700))
     # PROJ lacks OSTN15, so British National Grid transforms degrade explicitly.
     with pytest.warns(gm.AccuracyWarning, match='uk_os_OSTN15_NTv2_OSGBtoETRS[.]tif'):
-        lonlat = point.to_crs(4326)
+        lonlat = point.to_space(gm.Space(crs=4326, model='planar'))
     with pytest.warns(gm.AccuracyWarning, match='uk_os_OSTN15_NTv2_OSGBtoETRS[.]tif'):
-        web = point.to_crs(3857)
+        web = point.to_space(gm.Space(crs=3857, model='planar'))
     with pytest.warns(gm.AccuracyWarning, match='uk_os_OSTN15_NTv2_OSGBtoETRS[.]tif'):
-        batch = gm.points([530000, 700000], [180000, 570000], crs=27700).to_crs(4326)
+        batch = gm.points(
+            [530000, 700000], [180000, 570000], space=gm.Space(crs=27700)
+        ).to_space(gm.Space(crs=4326, model='planar'))
     assert lonlat.crs == gm.CRS('EPSG:4326')
     assert lonlat.coordinate_axes == 'XYZM'
     assert lonlat.coords.to_nested() == pytest.approx([
@@ -211,7 +249,7 @@ def test_to_crs_uses_proj_for_authority_crs_outside_fast_path() -> None:
 
 
 def test_planar_metrics_reject_vertical_crs() -> None:
-    geom = gm.box(0, 0, 1, 1, crs=5703)
+    geom = gm.box(0, 0, 1, 1, space=gm.Space(crs=5703))
     with pytest.raises(ValueError, match='horizontal'):
         _ = geom.area
 
@@ -233,12 +271,18 @@ def test_crs_input_forms_are_accepted_across_representative_params() -> None:
             assert json.loads(definition) == projjson
         else:
             assert definition == 'EPSG:4326'
-        assert gm.Point(0, 0, crs=form).crs.definition == definition
-        assert gm.Point(0, 0).with_crs(form).crs.definition == definition
-        assert gm.points([0.0], [0.0], crs=form).crs.definition == definition
+        assert gm.Point(0, 0, space=gm.Space(crs=form)).crs.definition == definition
         assert (
-            gm.require(gm.Point(0, 0, crs=4326), crs=form).crs.definition == definition
+            gm.Point(0, 0).with_space(gm.Space(crs=form)).crs.definition == definition
         )
+        assert (
+            gm.points([0.0], [0.0], space=gm.Space(crs=form)).crs.definition
+            == definition
+        )
+        existing = gm.Point(0, 0, space=gm.Space(crs=4326))
+        validated = gm.require(existing, crs=form)
+        assert validated == existing
+        assert validated.crs.definition == existing.crs.definition
     planar = gm.crs_transform_bounds(pyproj_crs, gm.CRS(3857), (-1.0, 50.0, 1.0, 51.0))
     assert planar[0] == pytest.approx(-111319.4907932736)
 

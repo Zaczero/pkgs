@@ -27,15 +27,64 @@ fn ring_summary_uses_chart_turn_and_keeps_axis_bands() {
         RingTurn::None
     );
 
-    // D3: the closing 360→0 edge is an explicit reverse circle. It cancels the
-    // three short eastward edges, so this stored ring is chart-closed.
+    // The closing 360→0 alias has zero extent. Intermediate records retain
+    // the complete eastward lap instead of cancelling it at stored closure.
     let period_closed = ring(vec![0.0, 120.0, 240.0, 360.0], vec![60.0; 4]);
+    let admitted = admitted_ring_summary(degrees(), &period_closed);
     let period_closed =
         RingSummary::try_new(degrees(), &GeographicRing::from_ring(&period_closed)).unwrap();
-    assert_eq!(period_closed.chart_turn, 0);
-    assert_eq!(period_closed.turn(), RingTurn::None);
-    assert_eq!(period_closed.full_turn_pole(), None);
+    assert_eq!(period_closed, admitted);
+    assert_eq!(period_closed.chart_turn, 1);
+    assert_eq!(
+        period_closed.turn(),
+        RingTurn::Full(TurnDirection::Positive)
+    );
+    assert_eq!(
+        period_closed.full_turn_pole(),
+        Some(FullTurnPole::Bounded(ChartPole::North))
+    );
 }
+
+#[rstest::rstest]
+#[case::distinct_pole_incident_paths(
+    &[(0.0, 90.0), (180.0, 0.0), (90.0, 90.0), (0.0, 90.0)],
+    RingDomain::Ordinary
+)]
+#[case::meridian_retrace(
+    &[(-180.0, 90.0), (180.0, 0.0), (180.0, 90.0), (-180.0, 90.0)],
+    RingDomain::SeamOnly
+)]
+#[case::north_pole_gauge_out_and_back(
+    &[
+        (-180.0, 90.0), (180.0, 0.0), (180.0, 90.0),
+        (0.0, 90.0), (180.0, 90.0), (-180.0, 90.0),
+    ],
+    RingDomain::SeamOnly
+)]
+#[case::south_pole_gauge_out_and_back(
+    &[
+        (-180.0, -90.0), (180.0, 0.0), (180.0, -90.0),
+        (0.0, -90.0), (180.0, -90.0), (-180.0, -90.0),
+    ],
+    RingDomain::SeamOnly
+)]
+fn seam_only_summary_follows_retained_pole_incident_edges(
+    #[case] points: &[(f64, f64)],
+    #[case] expected: RingDomain,
+) {
+    let source = ring_from_points(points);
+    // Every input has only a seam vertex and one physical pole position.
+    // Pole gauges can nevertheless retain distinct nonmeridional curves.
+    let summary = RingSummary::try_new(degrees(), &GeographicRing::from_ring(&source)).unwrap();
+    assert_eq!(summary.domain, expected);
+    assert_eq!(summary.chart_turn, 0);
+    assert!(!summary.exact_axis_band);
+    let admitted = admitted_ring_summary(degrees(), &source);
+    assert_eq!(admitted.domain, expected);
+    assert_eq!(admitted.chart_turn, 0);
+    assert!(!admitted.exact_axis_band);
+}
+
 #[test]
 fn raw_bounds_certify_only_strictly_ordinary_nonpolar_chart_support() {
     let frame = degrees();
@@ -67,7 +116,7 @@ fn raw_bounds_certify_only_strictly_ordinary_nonpolar_chart_support() {
     assert!(!grads.longitude_bounds_certify_no_seam(199.0, 201.0));
 }
 #[test]
-fn explicit_period_edge_keeps_the_ambiguous_ring_admission_gate() {
+fn alias_period_edge_does_not_introduce_a_ring_turn() {
     use crate::geometry::{Polygon, Shape};
 
     let shape = Shape::Polygon(Polygon::new(
@@ -77,13 +126,7 @@ fn explicit_period_edge_keeps_the_ambiguous_ring_admission_gate() {
         Vec::new(),
     ));
 
-    let error = ScalarGeographicView::try_new(degrees(), &shape).unwrap_err();
-    assert_eq!(error.location.ring, Some(0));
-    assert_eq!(error.location.coordinate, 0);
-    assert!(matches!(
-        error.source,
-        GeographicError::AmbiguousFullTurnRing { .. }
-    ));
+    ScalarGeographicView::try_new(degrees(), &shape).unwrap();
 }
 #[test]
 fn every_ambiguous_nonzero_turn_is_rejected_in_both_directions() {
@@ -128,6 +171,52 @@ fn every_ambiguous_nonzero_turn_is_rejected_in_both_directions() {
         ));
     }
 }
+#[rstest::rstest]
+#[case::scalar(false)]
+#[case::multipart(true)]
+fn directed_surface_primitive_admission_keeps_pole_gauge_laps(#[case] multipart: bool) {
+    use crate::geometry::{CoordinateAxes, MultiMember, MultiPolygon, Polygon, Shape};
+
+    // Two meridians form a physical Jordan trace. The intervening south-pole
+    // walk adds a longitude lap without adding any physical extent.
+    let source = Polygon::new(
+        ring(
+            vec![0.0, 0.0, 90.0, 90.0, 180.0, 270.0, 360.0, 450.0, 0.0],
+            vec![-90.0, 90.0, 90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -90.0],
+        ),
+        Vec::new(),
+    )
+    .into_directed_surface();
+    let source = if multipart {
+        Shape::MultiPolygon(
+            MultiPolygon::try_new(CoordinateAxes::XY, vec![MultiMember::Value(source)]).unwrap(),
+        )
+    } else {
+        Shape::Polygon(source)
+    };
+    for shape in [source.clone(), source.reverse().unwrap()] {
+        ScalarGeographicView::try_new(degrees(), &shape).unwrap();
+        let mut summaries = Vec::new();
+        ScalarGeographicView::try_new_with_collection_owners_and_visit(
+            degrees(),
+            &shape,
+            &mut GeographicCollectionOwners::default(),
+            |_| {},
+            |event| {
+                if let view::GeographicAdmissionEvent::Ring { summary, .. } = event {
+                    summaries.push(summary);
+                }
+            },
+        )
+        .unwrap();
+        let [summary] = summaries.as_slice() else {
+            panic!("one source ring must retain its support summary");
+        };
+        assert_eq!(summary.chart_turn.abs(), 1);
+        assert_eq!(summary.full_turn_pole(), Some(FullTurnPole::Ambiguous));
+    }
+}
+
 #[test]
 fn full_turn_pole_uses_the_closed_hemisphere_rule_for_every_nonzero_turn() {
     let xs = vec![-180.0, -90.0, 0.0, 90.0, 180.0];

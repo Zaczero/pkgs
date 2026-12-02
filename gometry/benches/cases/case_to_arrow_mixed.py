@@ -19,11 +19,15 @@ EXPORTS = 20
 
 def mixed_rows(rows: int = ROWS) -> gm.GeometryArray:
     return gm.GeometryArray([
-        gm.Point(float(index), float(index % 97), crs=4326)
+        gm.Point(float(index), float(index % 97), space=gm.Space(crs=4326))
         if index % 3 == 0
-        else gm.LineString([(float(index), 0.0), (float(index) + 0.5, 1.0)], crs=4326)
+        else gm.LineString(
+            [(float(index), 0.0), (float(index) + 0.5, 1.0)], space=gm.Space(crs=4326)
+        )
         if index % 3 == 1
-        else gm.box(float(index), 0.0, float(index) + 0.25, 0.25, crs=4326)
+        else gm.box(
+            float(index), 0.0, float(index) + 0.25, 0.25, space=gm.Space(crs=4326)
+        )
         for index in range(rows)
     ])
 

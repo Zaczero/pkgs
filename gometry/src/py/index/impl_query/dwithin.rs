@@ -1,7 +1,7 @@
 use super::{
     BatchResult, Bounds, CsrBuilder, DwithinDistance, GeodesicPruner, IndexRowOperation, PointRows,
     PreparedIndexQuery, PreparedPlan, PySpatialIndex, QueryDomain, RowMatches, Shape, ShapeRow,
-    ValidityMask, crs, pair_dwithin_geodesic, pair_dwithin_planar, retain_row,
+    ValidityMask, crs, pair_dwithin_planar, retain_row,
 };
 use crate::array::ArrayRowOperation;
 
@@ -67,7 +67,7 @@ impl PySpatialIndex {
         };
         let mut products = self.rows.operation();
         retain_row(matches, row_start, |idx| {
-            let mut source = products.resolve_live(idx)?;
+            let mut source = products.resolve_exact(idx, "spatial index query")?;
             let data = source.prepared()?;
             pair_dwithin_planar(to_metre.get(), &data, &query, distance.get()).map_err(Into::into)
         })?;
@@ -105,16 +105,28 @@ impl PySpatialIndex {
         let query = query_rows.warm_prepared_at_with_seed(logical_row, row, seeded_bounds)?;
         let query_cache = query_rows.frame_cache(logical_row);
         let mut products = self.rows.operation();
+        let query_constraint = std::cell::OnceCell::new();
         retain_row(matches, row_start, |idx| {
-            let mut source = products.resolve_live(idx)?;
+            let mut source = products.resolve_exact(idx, "spatial index query")?;
+            let domain = plan.query_domain().pair_domain(
+                self,
+                || {
+                    (
+                        source.row().model_constraint(),
+                        *query_constraint.get_or_init(|| row.model_constraint()),
+                    )
+                },
+                "spatial index query",
+            )?;
             let data = source.prepared()?;
             let candidate_cache = source.frame_cache();
-            pair_dwithin_geodesic(
+            crate::broadcast::pair_dwithin_geodesic_in_domain(
                 metric,
                 &data,
                 &candidate_cache,
                 &query,
                 &query_cache,
+                domain,
                 distance.get(),
             )
             .map_err(Into::into)
@@ -128,6 +140,7 @@ impl PySpatialIndex {
         missing: Option<&ValidityMask>,
         distance: DwithinDistance,
         model: &crs::MetricModel,
+        resolved: Option<&crs::GeodesicMetric>,
         query_domain: QueryDomain,
         query_rows: &mut ArrayRowOperation<'_>,
         mut refine: impl FnMut(
@@ -140,16 +153,17 @@ impl PySpatialIndex {
         ) -> BatchResult<()>,
     ) -> BatchResult<RowMatches> {
         let coordinate_distance = model.coordinate_radius(distance.get());
-        let geodesic_pruner = match model {
-            crs::MetricModel::Geodesic { crs, frame, state }
-                if self.non_prunable_live == 0 && coordinate_distance.is_none() =>
+        let geodesic_pruner = match (model, resolved) {
+            (crs::MetricModel::Geodesic { .. }, Some(metric))
+                if self.non_prunable_live == 0
+                    && coordinate_distance.is_none()
+                    && metric.frame == crate::geographic::GeographicFrame::crs84() =>
             {
-                (*frame == crate::geographic::GeographicFrame::crs84()).then_some((crs, state))
+                Some(metric)
             },
-            crs::MetricModel::Planar { .. } | crs::MetricModel::Geodesic { .. } => None,
+            _ => None,
         };
         let mut builder = CsrBuilder::<usize>::with_capacity(0, points.len());
-        let mut bitmap_scratch = Vec::new();
         let mut products = self.rows.operation();
         for (row, point) in points.iter().enumerate() {
             if missing.is_some_and(|mask| mask.is_missing(row)) {
@@ -157,11 +171,7 @@ impl PySpatialIndex {
                 builder.push_end(end)?;
                 continue;
             }
-            query_domain.admit_shape(
-                &Shape::Point(point),
-                Some(Bounds::from_point(point)),
-                Some(row),
-            )?;
+            query_domain.admit_row(ShapeRow::Point(point), Some(model), Some(row))?;
             let row_start = builder.len();
             if distance.get() == f64::INFINITY {
                 self.append_live_handles(builder.values_mut());
@@ -171,8 +181,19 @@ impl PySpatialIndex {
                     radius * radius,
                     builder.values_mut(),
                 );
-            } else if let Some((crs, state)) = geodesic_pruner {
-                if let Some(windows) = GeodesicPruner::new_at(crs, point, state)
+            } else if let Some(metric) = geodesic_pruner {
+                let full_scan = self.metadata.as_ref().is_some_and(|space| {
+                    let shape = Shape::Point(point);
+                    super::super::planar_geographic_query_requires_full_scan(
+                        space,
+                        &shape,
+                        Bounds::from_point(point),
+                        metric.frame,
+                    )
+                });
+                if let Some(windows) = (!full_scan)
+                    .then(|| GeodesicPruner::new_resolved(metric, point))
+                    .flatten()
                     .and_then(|pruner| pruner.dwithin_windows(distance.get()))
                 {
                     for window in windows.iter() {
@@ -184,11 +205,7 @@ impl PySpatialIndex {
             } else {
                 self.append_live_handles(builder.values_mut());
             }
-            self.finish_candidates_with_scratch(
-                builder.values_mut(),
-                row_start,
-                &mut bitmap_scratch,
-            );
+            self.finish_candidates(builder.values_mut(), row_start);
             if builder.len() != row_start {
                 let query_bounds = crate::array::BoundsSeed::Value(Some(Bounds::from_point(point)));
                 let query = query_rows.warm_prepared_at_with_seed(

@@ -1,10 +1,10 @@
 //! Exact shared-grid rounding and hot-pixel routing.
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
 
 use rstar::{AABB, RTree, RTreeObject};
 
-use crate::collections::FastHashSet;
 #[cfg(test)]
 use crate::error::Error;
 use crate::error::{ResourceError, Result};
@@ -14,14 +14,23 @@ use crate::geometry::overlay::{clip_polygonal_rectangle_exact_paths, polygonize_
 use crate::geometry::segments::clip::SegmentParameter;
 use crate::geometry::segments::ordering::try_sort_by;
 use crate::geometry::{
-    CoordSeq, CoordinateAxes, ExactDyadic, ExactRational, GeometryErrorKind, LineSeq, Point,
-    Polygon, Ring, Shape, SharedSlice,
+    CoordSeq, CoordinateAxes, ExactDyadic, ExactRational, ExpansionBudget, GeometryErrorKind,
+    LineSeq, Point, Polygon, Ring, Shape, ShapeCountQuery,
 };
 
 mod coordinate;
+mod coverage;
 mod simplify;
+mod work;
 
 pub(in crate::geometry) use coordinate::{GridCoordinate, GridPoint};
+#[cfg(test)]
+pub(in crate::geometry) use coverage::GridCoverageRow;
+pub(in crate::geometry) use coverage::{
+    CoverageEligibilityPath, CoveragePolygonPaths, GridSourceEdge, GridSourceVisit,
+    RoutedGridGeometry,
+};
+pub(in crate::geometry) use work::GridFeatureBudgets;
 
 fn round_float(value: f64) -> Option<i64> {
     // The upper endpoint cannot be represented as f64, so exclude it.
@@ -99,7 +108,8 @@ pub(crate) fn floor_exact(value: &ExactRational) -> Result<ExactDyadic> {
     }
 }
 
-fn ceil_exact(value: &ExactRational) -> Result<ExactDyadic> {
+/// Smallest exact integer not less than the supplied rational.
+pub(crate) fn ceil_exact(value: &ExactRational) -> Result<ExactDyadic> {
     let floor = floor_exact(value)?;
     if ExactRational::from_dyadic(floor.clone()).try_cmp(value)? == Ordering::Equal {
         Ok(floor)
@@ -145,6 +155,30 @@ impl ExactPoint {
         };
         Ok([bounds(x)?, bounds(y)?])
     }
+}
+
+/// Complete bounds of represented rational path coordinates in their own frame.
+fn exact_path_bounds<'a>(
+    mut points: impl Iterator<Item = &'a ExactPoint>,
+) -> Result<Option<[ExactRational; 4]>> {
+    let Some(first) = points.next() else {
+        return Ok(None);
+    };
+    let mut minimum = first.0.clone();
+    let mut maximum = minimum.clone();
+    for point in points {
+        for ((value, minimum), maximum) in point.0.iter().zip(&mut minimum).zip(&mut maximum) {
+            if value.try_cmp(minimum)?.is_lt() {
+                *minimum = value.clone();
+            }
+            if value.try_cmp(maximum)?.is_gt() {
+                *maximum = value.clone();
+            }
+        }
+    }
+    let [minx, miny] = minimum;
+    let [maxx, maxy] = maximum;
+    Ok(Some([minx, miny, maxx, maxy]))
 }
 
 fn cross(a: &ExactPoint, b: &ExactPoint) -> Result<ExactRational> {
@@ -193,8 +227,8 @@ struct GridRectangle {
 struct ClippedSegment {
     start: ExactPoint,
     end: ExactPoint,
-    starts_at_source: bool,
-    ends_at_source: bool,
+    /// Exact fractions on the original input edge, in traversal order.
+    parameters: [ExactRational; 2],
 }
 
 fn interpolate(
@@ -268,28 +302,45 @@ fn clip_segment(
         } else {
             interpolate(a, &delta, &high)?
         },
-        starts_at_source,
-        ends_at_source,
+        parameters: [low, high],
     }))
 }
 
 fn clip_line_path(path: &[ExactPoint], rectangle: &GridRectangle) -> Result<Vec<Vec<ExactPoint>>> {
+    clip_line_path_with(path, rectangle, |_, _, _, _| Ok(()))
+}
+
+/// Clip while lending each output edge's original-edge fraction interval.
+fn clip_line_path_with(
+    path: &[ExactPoint],
+    rectangle: &GridRectangle,
+    mut visit: impl FnMut(usize, usize, usize, &[ExactRational; 2]) -> Result<()>,
+) -> Result<Vec<Vec<ExactPoint>>> {
     let mut result: Vec<Vec<ExactPoint>> = Vec::new();
     let mut previous_ended_at_source = false;
-    for [start, end] in path.array_windows::<2>() {
+    for (input_edge, [start, end]) in path.array_windows().enumerate() {
         let Some(clipped) = clip_segment(start, end, rectangle)? else {
             previous_ended_at_source = false;
             continue;
         };
-        if previous_ended_at_source && clipped.starts_at_source {
-            result
+        let output_edge = if previous_ended_at_source && clipped.parameters[0].is_zero() {
+            let output = result
                 .last_mut()
-                .expect("a continued path has a previous component")
-                .push(clipped.end);
+                .expect("a continued path has a previous component");
+            let edge = output.len().wrapping_sub(1);
+            output.push(clipped.end);
+            edge
         } else {
             result.push(vec![clipped.start, clipped.end]);
-        }
-        previous_ended_at_source = clipped.ends_at_source;
+            0
+        };
+        visit(
+            input_edge,
+            result.len().wrapping_sub(1),
+            output_edge,
+            &clipped.parameters,
+        )?;
+        previous_ended_at_source = clipped.parameters[1].is_one();
     }
     Ok(result)
 }
@@ -301,7 +352,7 @@ fn same_exact_point(left: &ExactPoint, right: &ExactPoint) -> Result<bool> {
 }
 
 fn ring_has_area_in_rectangle(ring: &[ExactPoint], rectangle: &GridRectangle) -> Result<bool> {
-    for [a, b] in ring.array_windows::<2>() {
+    for [a, b] in ring.array_windows() {
         if let Some(segment) = clip_segment(a, b, rectangle)?
             && !same_exact_point(&segment.start, &segment.end)?
         {
@@ -331,7 +382,7 @@ fn ring_has_area_in_rectangle(ring: &[ExactPoint], rectangle: &GridRectangle) ->
     let center = [minx.try_midpoint(maxx)?, miny.try_midpoint(maxy)?];
     let [cx, cy] = &center;
     let mut inside = false;
-    for [a, b] in ring.array_windows::<2>() {
+    for [a, b] in ring.array_windows() {
         let [ax, ay] = &a.0;
         let [bx, by] = &b.0;
         let above_a = ay.try_cmp(cy)? == Ordering::Greater;
@@ -366,6 +417,7 @@ fn exact_integer_point([x, y]: GridPoint) -> ExactPoint {
     ExactPoint([x.rational(), y.rational()])
 }
 
+#[cfg(test)]
 fn grid_lines(
     paths: &[Vec<ExactPoint>],
     extent: &ExactRational,
@@ -373,6 +425,52 @@ fn grid_lines(
     clip: bool,
     track_collapse: bool,
 ) -> Result<(Vec<Vec<GridPoint>>, bool)> {
+    let image = grid_lines_with::<false>(paths, extent, buffer, clip, track_collapse, |path| path)?;
+    Ok((image.paths, image.collapsed))
+}
+
+/// Routed linework with source eligibility at the surviving recipient sites.
+struct RoutedLinePaths {
+    paths: Vec<Vec<GridPoint>>,
+    collapsed: bool,
+    origins: Vec<Vec<coverage::GridSourceEdge>>,
+    visits: Vec<coverage::GridSourceVisit>,
+}
+
+/// Final publication liveness for one original line, across its input pieces.
+#[derive(Default)]
+struct LineMemberSupport {
+    /// This original participates in the caller's pre-cleanup visibility policy.
+    visible: bool,
+    /// At least one nondegenerate line survives this common final publication.
+    survived: bool,
+    /// Final pixel sites, collected only when original provenance is requested.
+    sites: Vec<GridPoint>,
+}
+
+/// One represented polygon component and its caller-owned member scope.
+struct PolygonPathGroup {
+    row: usize,
+    member: usize,
+    rings: usize,
+}
+
+/// Expanded fill paths and independent field candidates in one routing frame.
+struct PolygonPathInput {
+    groups: Vec<PolygonPathGroup>,
+    paths: Vec<Vec<ExactPoint>>,
+    eligibility: Vec<(usize, usize, Vec<ExactPoint>)>,
+}
+
+/// Ordinary line arithmetic with optional exact source-fraction transport.
+fn grid_lines_with<const SOURCES: bool>(
+    paths: &[Vec<ExactPoint>],
+    extent: &ExactRational,
+    buffer: &ExactRational,
+    clip: bool,
+    track_collapse: bool,
+    original_member: impl Fn(usize) -> usize,
+) -> Result<RoutedLinePaths> {
     let zero = integer(0)?;
     let minimum = zero.try_subtract(buffer)?;
     let maximum = extent.try_add(buffer)?;
@@ -392,15 +490,24 @@ fn grid_lines(
         vec![zero, extent.clone()]
     };
     let mut output = Vec::new();
-    let mut collapsed = false;
-    for path in paths {
+    let mut origins: Vec<Vec<coverage::GridSourceEdge>> = if SOURCES {
+        std::iter::repeat_with(Vec::new).take(paths.len()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut visits = Vec::new();
+    let mut members = BTreeMap::<usize, LineMemberSupport>::new();
+    let mut part_paths = Vec::new();
+    let mut all_anchored = Vec::new();
+    let mut all_anchored_origins = Vec::new();
+    for (path_index, path) in paths.iter().enumerate() {
         let originally_visible = if !track_collapse {
             false
         } else if clip {
             let visible = clip_line_path(path, &tile)?;
             let mut has_segment = false;
             for part in visible {
-                for [a, b] in part.array_windows::<2>() {
+                for [a, b] in part.array_windows() {
                     if !same_exact_point(a, b)? {
                         has_segment = true;
                         break;
@@ -414,46 +521,195 @@ fn grid_lines(
         } else {
             true
         };
+        if SOURCES || track_collapse {
+            members
+                .entry(original_member(path_index))
+                .or_default()
+                .visible |= originally_visible;
+        }
+        let mut work_origins: Vec<Vec<coverage::GridSourceEdge>> = Vec::new();
         let work_paths = if clip {
-            clip_line_path(path, &work)?
+            clip_line_path_with(path, &work, |input_edge, part, output_edge, parameters| {
+                if SOURCES {
+                    if part == work_origins.len() {
+                        work_origins.push(Vec::new());
+                    }
+                    let origins = work_origins
+                        .get_mut(part)
+                        .expect("current clipped component");
+                    debug_assert_eq!(output_edge, origins.len());
+                    origins.push(coverage::GridSourceEdge {
+                        input_edge,
+                        parameters: parameters.clone(),
+                    });
+                }
+                Ok(())
+            })?
         } else {
+            if SOURCES {
+                work_origins.push(
+                    path.windows(2)
+                        .enumerate()
+                        .map(|(input_edge, _)| coverage::GridSourceEdge {
+                            input_edge,
+                            parameters: [ExactRational::zero(), ExactRational::one()],
+                        })
+                        .collect(),
+                );
+            }
             vec![path.clone()]
         };
-        let anchored = insert_anchors(&work_paths, &boundaries, &boundaries)?;
-        let routed = route_paths(&anchored)?;
-        let before = output.len();
-        for part in routed {
-            let final_paths = if clip {
-                let exact = part
-                    .into_iter()
-                    .map(exact_integer_point)
-                    .collect::<Vec<_>>();
-                clip_line_path(&exact, &tile)?
-            } else {
-                vec![
-                    part.into_iter()
-                        .map(exact_integer_point)
-                        .collect::<Vec<_>>(),
-                ]
-            };
-            for final_path in final_paths {
-                let mut points = Vec::new();
-                for point in final_path {
-                    let point = integer_point(&point)?;
-                    if points.last() != Some(&point) {
-                        points.push(point);
-                    }
+        let mut anchored_origins: Vec<Vec<usize>> = if SOURCES {
+            std::iter::repeat_with(Vec::new)
+                .take(work_paths.len())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let anchored = insert_anchors_with(
+            &work_paths,
+            &boundaries,
+            &boundaries,
+            |part, input_edge, output_edge, parameters| {
+                if SOURCES {
+                    let source = work_origins
+                        .get(part)
+                        .expect("each work component has source bindings")
+                        .get(input_edge)
+                        .expect("each work edge has one original interval");
+                    let [start, end] = &source.parameters;
+                    let length = end.try_subtract(start)?;
+                    let parameter =
+                        |value: &ExactRational| start.try_add(&length.try_product(value)?);
+                    let origins = origins.get_mut(path_index).expect("original input path");
+                    let part_origins = anchored_origins
+                        .get_mut(part)
+                        .expect("anchored work component");
+                    debug_assert_eq!(output_edge, part_origins.len());
+                    part_origins.push(origins.len());
+                    origins.push(coverage::GridSourceEdge {
+                        input_edge: source.input_edge,
+                        parameters: [parameter(parameters[0])?, parameter(parameters[1])?],
+                    });
                 }
-                if points.len() >= 2 {
-                    output.push(points);
+                Ok(())
+            },
+        )?;
+        part_paths.extend(std::iter::repeat_n(path_index, anchored.len()));
+        all_anchored.extend(anchored);
+        all_anchored_origins.extend(anchored_origins);
+    }
+    // Every component nominates hot pixels before any original path is routed.
+    // Original-member liveness and path occurrences follow the shared pass.
+    let mut path_visits = Vec::new();
+    let routed = route_paths_with::<SOURCES>(&all_anchored, |part, edge, point, endpoints| {
+        if SOURCES {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the router issues component IDs from the same anchored paths that produced this row map"
+            )]
+            let path_index = part_paths[part];
+            let source_edge = *all_anchored_origins
+                .get(part)
+                .expect("routed component has source bindings")
+                .get(edge)
+                .expect("routed edge has an anchored source interval");
+            let carrier = all_anchored.get(part).expect("routed work component");
+            path_visits.push((part, coverage::GridSourceCandidate {
+                path: path_index,
+                edge: source_edge,
+                point: point.clone(),
+                endpoints,
+                carrier: [
+                    carrier.get(edge).expect("anchored edge start"),
+                    carrier
+                        .get(edge.wrapping_add(1))
+                        .expect("anchored edge end"),
+                ],
+                origin: origins
+                    .get(path_index)
+                    .expect("original input path")
+                    .get(source_edge)
+                    .expect("anchored original interval"),
+            }));
+        }
+        Ok(())
+    })?;
+    debug_assert_eq!(routed.len(), part_paths.len());
+    for (part, path_index) in routed.into_iter().zip(part_paths) {
+        let final_paths = if clip {
+            let exact = part
+                .into_iter()
+                .map(exact_integer_point)
+                .collect::<Vec<_>>();
+            clip_line_path(&exact, &tile)?
+        } else {
+            vec![
+                part.into_iter()
+                    .map(exact_integer_point)
+                    .collect::<Vec<_>>(),
+            ]
+        };
+        for final_path in final_paths {
+            let mut points = Vec::new();
+            for point in final_path {
+                let point = integer_point(&point)?;
+                if points.last() != Some(&point) {
+                    points.push(point);
                 }
             }
-        }
-        if originally_visible && output.len() == before {
-            collapsed = true;
+            if points.len() >= 2 {
+                if SOURCES || track_collapse {
+                    let support = members
+                        .get_mut(&original_member(path_index))
+                        .expect("each input path established its original member");
+                    support.survived = true;
+                    if SOURCES {
+                        support.sites.extend(points.iter().cloned());
+                    }
+                }
+                output.push(points);
+            }
         }
     }
-    Ok((output, collapsed))
+    let collapsed = members
+        .values()
+        .any(|member| member.visible && !member.survived);
+    if SOURCES {
+        for member in members.values_mut() {
+            member.sites.sort_unstable();
+            member.sites.dedup();
+        }
+        // Filter actual candidates against their own original member's surviving
+        // sites, preserving repeated source visits in traversal order.
+        for occurrence in path_visits.chunk_by(|(left_part, left), (right_part, right)| {
+            left_part == right_part && left.point == right.point
+        }) {
+            let point = &occurrence
+                .first()
+                .expect("a consecutive occurrence group is nonempty")
+                .1
+                .point;
+            let input = occurrence.first().expect("nonempty occurrence").1.path;
+            let support = members
+                .get(&original_member(input))
+                .expect("each source candidate retains its original member");
+            // Pieces share only their OWN original's final publication sites.
+            if support.sites.binary_search(point).is_err() {
+                continue;
+            }
+            for (_, candidate) in occurrence {
+                visits.push(candidate.finish()?);
+            }
+        }
+    }
+    drop(path_visits);
+    Ok(RoutedLinePaths {
+        paths: output,
+        collapsed,
+        origins,
+        visits,
+    })
 }
 
 struct PixelInterval {
@@ -532,18 +788,39 @@ fn intersects_pixel(a: &ExactPoint, b: &ExactPoint, pixel: &GridPoint) -> Result
     Ok(true)
 }
 
+#[cfg(test)]
 fn insert_anchors(
     paths: &[Vec<ExactPoint>],
     x_lines: &[ExactRational],
     y_lines: &[ExactRational],
 ) -> Result<Vec<Vec<ExactPoint>>> {
+    insert_anchors_with(paths, x_lines, y_lines, |_, _, _, _| Ok(()))
+}
+
+/// Insert grid/halo events while lending each resulting edge's input interval.
+///
+/// The visitor receives `(path, input_edge, output_edge, [start, end])`. Fractions
+/// belong to the original input edge, not its anchored proxy. Coverage callers
+/// retain these bindings so routing cannot nominate unrelated nearest sources.
+/// A failed visitor may have staged a prefix; its caller owns that staging.
+fn insert_anchors_with(
+    paths: &[Vec<ExactPoint>],
+    x_lines: &[ExactRational],
+    y_lines: &[ExactRational],
+    mut visit: impl FnMut(usize, usize, usize, [&ExactRational; 2]) -> Result<()>,
+) -> Result<Vec<Vec<ExactPoint>>> {
+    let zero = ExactRational::zero();
+    let one = ExactRational::one();
     let mut output = Vec::with_capacity(paths.len());
-    for path in paths {
+    for (path_index, path) in paths.iter().enumerate() {
         let mut anchored = Vec::new();
         if let Some(first) = path.first() {
             anchored.push(first.clone());
         }
-        for [a, b] in path.array_windows::<2>() {
+        for (input_edge, pair) in path.windows(2).enumerate() {
+            let [a, b] = pair else {
+                unreachable!("a two-point window has two entries");
+            };
             let delta = b.subtract(a)?;
             let mut parameters = Vec::new();
             for (((start, end), change), lines) in
@@ -570,9 +847,18 @@ fn insert_anchors(
                 {
                     continue;
                 }
-                anchored.push(interpolate(a, &delta, &parameter)?);
+                let point = interpolate(a, &delta, &parameter)?;
+                visit(path_index, input_edge, anchored.len().wrapping_sub(1), [
+                    previous.as_ref().unwrap_or(&zero),
+                    &parameter,
+                ])?;
+                anchored.push(point);
                 previous = Some(parameter);
             }
+            visit(path_index, input_edge, anchored.len().wrapping_sub(1), [
+                previous.as_ref().unwrap_or(&zero),
+                &one,
+            ])?;
             anchored.push(b.clone());
         }
         output.push(anchored);
@@ -609,14 +895,33 @@ fn segment_envelope(a: &ExactPoint, b: &ExactPoint) -> Result<AABB<[f64; 2]>> {
     ))
 }
 
+#[cfg(test)]
 fn route_paths(paths: &[Vec<ExactPoint>]) -> Result<Vec<Vec<GridPoint>>> {
-    let mut pixels = FastHashSet::default();
+    route_paths_with::<false>(paths, |_, _, _, _| Ok(()))
+}
+
+/// Route jointly while lending the actual input-edge eligibility of final sites.
+///
+/// The visitor receives `(path, input_edge, grid_point, endpoints)`
+/// for every traversed hot pixel. When `SOURCES` is enabled, `endpoints` identifies
+/// that input edge's actual endpoint pixel images. A vertex shared by consecutive
+/// edges is emitted once but visited for both, preserving contributor eligibility.
+/// No inverse map or nearest-source search is performed here. A failed visitor
+/// may have staged a prefix; its caller owns that staging.
+fn route_paths_with<const SOURCES: bool>(
+    paths: &[Vec<ExactPoint>],
+    mut visit: impl FnMut(usize, usize, &GridPoint, [bool; 2]) -> Result<()>,
+) -> Result<Vec<Vec<GridPoint>>> {
+    let mut pixels = HashSet::new();
     let mut segments = Vec::new();
     for path in paths {
         for point in path {
             pixels.insert(point.pixel()?);
         }
-        for [a, b] in path.array_windows::<2>() {
+        for pair in path.windows(2) {
+            let [a, b] = pair else {
+                unreachable!("a two-point window has two entries");
+            };
             segments.push((a, b));
         }
     }
@@ -660,9 +965,12 @@ fn route_paths(paths: &[Vec<ExactPoint>]) -> Result<Vec<Vec<GridPoint>>> {
     );
     let mut output = Vec::with_capacity(paths.len());
     let mut envelopes = envelopes.iter();
-    for path in paths {
+    for (path_index, path) in paths.iter().enumerate() {
         let mut routed = Vec::new();
-        for [a, b] in path.array_windows::<2>() {
+        for (input_edge, pair) in path.windows(2).enumerate() {
+            let [a, b] = pair else {
+                unreachable!("a two-point window has two entries");
+            };
             let mut visits = Vec::new();
             let envelope = envelopes
                 .next()
@@ -696,8 +1004,18 @@ fn route_paths(paths: &[Vec<ExactPoint>]) -> Result<Vec<Vec<GridPoint>>> {
                 let x = if reverse_x { rx.cmp(lx) } else { lx.cmp(rx) };
                 x.then_with(|| if reverse_y { ry.cmp(ly) } else { ly.cmp(ry) })
             });
+            let endpoints = if SOURCES {
+                Some([a.pixel()?, b.pixel()?])
+            } else {
+                None
+            };
             for point in visits {
-                if routed.last() != Some(point) {
+                let repeated = routed.last() == Some(point);
+                let endpoint_images = endpoints
+                    .as_ref()
+                    .map_or([false; 2], |ends| ends.each_ref().map(|end| end == point));
+                visit(path_index, input_edge, point, endpoint_images)?;
+                if !repeated {
                     routed.push(point.clone());
                 }
             }
@@ -761,6 +1079,32 @@ pub(crate) struct TileGrid {
 }
 
 impl TileGrid {
+    /// Pixel adapter for an image already in `(tile X, -tile Y)` coordinates.
+    ///
+    /// Preserve the requested extent and periodic pixel span. Both affine axes
+    /// are unit maps; the ordinary grid owner supplies the final Y reflection,
+    /// anchor insertion, hot-pixel routing and clipping.
+    pub(crate) fn publication_grid(&self) -> Self {
+        Self {
+            x: GridAxis::unit(),
+            y: GridAxis::unit(),
+            extent: self.extent.clone(),
+            world_span: self.world_span,
+        }
+    }
+
+    /// Outward coordinate bounds for the buffered clipping work rectangle.
+    ///
+    /// The extra grid unit is the same rounding halo used by integer-grid
+    /// preparation, so a pre-projection source restriction cannot remove a
+    /// point that the grid's rounding and closed clipping would retain.
+    pub(crate) fn projection_bounds(
+        &self,
+        buffer: &ExactRational,
+    ) -> Result<crate::geometry::Bounds> {
+        self.source_bounds(&self.work_rectangle(buffer)?)
+    }
+
     pub(crate) fn simplify_shape(
         &self,
         shape: Shape,
@@ -807,6 +1151,7 @@ impl TileGrid {
             tolerance,
             method,
             true,
+            &crate::crs::ResolvedMetric::COORDINATE,
             &crate::geometry::SourceArcContext::cartesian(),
             Some(&protected),
         )
@@ -868,10 +1213,49 @@ impl TileGrid {
     }
 
     fn exact_point(&self, x: &ExactRational, y: &ExactRational) -> Result<ExactPoint> {
-        Ok(ExactPoint([
+        self.position_exact(x, y).map(ExactPoint)
+    }
+
+    /// Apply the actual tile affine before narrowing constructed render geometry.
+    ///
+    /// Inputs are coordinates in this grid's render frame. Output uses continuous
+    /// tile units with downward-positive Y; it has not been rounded to pixels.
+    /// Original Cartesian partition events may therefore retain rational offsets
+    /// smaller than an absolute source-coordinate ULP.
+    pub(crate) fn position_exact(
+        &self,
+        x: &ExactRational,
+        y: &ExactRational,
+    ) -> Result<[ExactRational; 2]> {
+        Ok([
             self.x.position_exact(x)?,
             self.y.position_exact(&integer(0)?.try_subtract(y)?)?,
-        ]))
+        ])
+    }
+
+    /// Undo only the continuous grid adapter, not the held CRS operation.
+    pub(in crate::geometry) fn target_xy_exact(
+        &self,
+        tile: &[ExactRational; 2],
+    ) -> Result<[ExactRational; 2]> {
+        Ok([
+            self.x.source_coordinate(&tile[0])?,
+            ExactRational::zero().try_subtract(&self.y.source_coordinate(&tile[1])?)?,
+        ])
+    }
+
+    /// Transport nonnegative coordinate-lane spacing into continuous tile units.
+    ///
+    /// Origins and the Y reflection do not change magnitudes. This transports
+    /// supplied working resolution; it does not certify coordinate/kernel error.
+    pub(crate) fn transport_spacing(
+        &self,
+        spacing: &[ExactRational; 2],
+    ) -> Result<[ExactRational; 2]> {
+        Ok([
+            spacing[0].try_product(&self.x.scale)?,
+            spacing[1].try_product(&self.y.scale)?,
+        ])
     }
 
     fn work_rectangle(&self, buffer: &ExactRational) -> Result<GridRectangle> {
@@ -883,42 +1267,100 @@ impl TileGrid {
         })
     }
 
-    fn images(&self, shape: &Shape, buffer: &ExactRational, clip: bool) -> Result<Vec<Self>> {
-        let Some(span) = self.world_span.filter(|_| clip) else {
+    fn images(
+        &self,
+        shape: &Shape,
+        buffer: &ExactRational,
+        clip: bool,
+        budget: &mut ExpansionBudget,
+    ) -> Result<Vec<Self>> {
+        if self.world_span.is_none() || !clip {
             return Ok(vec![self.clone()]);
-        };
+        }
         let Some(bounds) = shape.bounds() else {
             return Ok(Vec::new());
+        };
+        let bounds = [
+            self.x.position(bounds.minx())?,
+            self.y.position(-bounds.maxy())?,
+            self.x.position(bounds.maxx())?,
+            self.y.position(-bounds.miny())?,
+        ];
+        let mut output = Vec::new();
+        let baseline = self.image_range(&bounds, &ExactRational::zero(), clip)?;
+        let points = ShapeCountQuery::default().coordinates(shape)?;
+        self.visit_image_shifts(
+            &bounds,
+            buffer,
+            clip,
+            |first, last| {
+                work::charge_image_growth(first, last, baseline.as_ref(), points, budget)
+                    .map(|_| ())
+            },
+            |shift| {
+                let mut grid = self.clone();
+                grid.x.origin = grid.x.origin.try_subtract(&shift)?;
+                if !shift.is_zero() {
+                    grid.x.local_origin = None;
+                }
+                output.push(grid);
+                Ok(())
+            },
+        )?;
+        Ok(output)
+    }
+
+    /// Enumerate periodic translations from complete represented tile-path bounds.
+    ///
+    /// Both scalar and rational path consumers use this working-halo range.
+    /// Source coordinates are never rounded to infer the image count.
+    fn visit_image_shifts(
+        &self,
+        bounds: &[ExactRational; 4],
+        buffer: &ExactRational,
+        clip: bool,
+        check: impl FnOnce(&ExactDyadic, &ExactDyadic) -> Result<()>,
+        mut visit: impl FnMut(ExactRational) -> Result<()>,
+    ) -> Result<()> {
+        let Some(span) = self.world_span.filter(|_| clip) else {
+            return visit(ExactRational::zero());
+        };
+        let Some([mut image, last]) = self.image_range(bounds, buffer, clip)? else {
+            return Ok(());
+        };
+        check(&image, &last)?;
+        let span = integer(i128::from(span))?;
+        while image.cmp(&last) != Ordering::Greater {
+            let shift = ExactRational::from_dyadic(image.clone()).try_product(&span)?;
+            visit(shift)?;
+            image = image.try_add(ExactDyadic::one())?;
+        }
+        Ok(())
+    }
+
+    /// Complete working-halo translations for represented bounds in tile units.
+    fn image_range(
+        &self,
+        bounds: &[ExactRational; 4],
+        buffer: &ExactRational,
+        clip: bool,
+    ) -> Result<Option<[ExactDyadic; 2]>> {
+        let Some(span) = self.world_span.filter(|_| clip) else {
+            return Ok(None);
         };
         let work = self.work_rectangle(buffer)?;
         let [xmin, ymin] = &work.minimum;
         let [xmax, ymax] = &work.maximum;
-        let shape_ymin = self.y.position(-bounds.maxy())?;
-        let shape_ymax = self.y.position(-bounds.miny())?;
-        if shape_ymax.try_cmp(ymin)? == Ordering::Less
-            || shape_ymin.try_cmp(ymax)? == Ordering::Greater
-        {
-            return Ok(Vec::new());
+        let [shape_xmin, shape_ymin, shape_xmax, shape_ymax] = bounds;
+        if shape_ymax.try_cmp(ymin)?.is_lt() || shape_ymin.try_cmp(ymax)?.is_gt() {
+            return Ok(None);
         }
-        let shape_xmin = self.x.position(bounds.minx())?;
-        let shape_xmax = self.x.position(bounds.maxx())?;
         let span = integer(i128::from(span))?;
-        let low = xmin.try_subtract(&shape_xmax)?.try_quotient(&span)?;
-        let high = xmax.try_subtract(&shape_xmin)?.try_quotient(&span)?;
-        let mut image = ceil_exact(&low)?;
+        let low = xmin.try_subtract(shape_xmax)?.try_quotient(&span)?;
+        let high = xmax.try_subtract(shape_xmin)?.try_quotient(&span)?;
+        let first = ceil_exact(&low)?;
         let last = floor_exact(&high)?;
-        let mut output = Vec::new();
-        while image.cmp(&last) != Ordering::Greater {
-            let mut grid = self.clone();
-            let shift = ExactRational::from_dyadic(image.clone()).try_product(&span)?;
-            grid.x.origin = grid.x.origin.try_subtract(&shift)?;
-            if !image.is_zero() {
-                grid.x.local_origin = None;
-            }
-            output.push(grid);
-            image = image.try_add(ExactDyadic::one())?;
-        }
-        Ok(output)
+        Ok((first.cmp(&last) != Ordering::Greater).then_some([first, last]))
     }
 
     fn source_bounds(&self, rectangle: &GridRectangle) -> Result<crate::geometry::Bounds> {
@@ -978,6 +1420,12 @@ impl TileGrid {
             Shape::GeometryCollection(_) => Err(GeometryErrorKind::message(
                 "tile preparation does not accept GeometryCollection",
             )),
+            crate::geometry::Shape::Extended(extended) => {
+                Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ))
+            },
         }
     }
 
@@ -987,6 +1435,23 @@ impl TileGrid {
         buffer: &ExactRational,
         clip: bool,
     ) -> Result<(Option<Shape>, bool)> {
+        let shape = self.prepare_point_pixels(
+            points.map(|point| self.pixel(point)),
+            buffer,
+            clip,
+            &mut ExpansionBudget::new("MVT", "buffer"),
+        )?;
+        Ok((shape, false))
+    }
+
+    /// Clip and route completed point images before scalar pixel publication.
+    fn prepare_point_pixels(
+        &self,
+        points: impl Iterator<Item = Result<GridPoint>>,
+        buffer: &ExactRational,
+        clip: bool,
+        budget: &mut ExpansionBudget,
+    ) -> Result<Option<Shape>> {
         let mut output = Vec::with_capacity(points.size_hint().0);
         let limits = if clip {
             Some((
@@ -996,53 +1461,79 @@ impl TileGrid {
         } else {
             None
         };
+        let period = self
+            .world_span
+            .filter(|_| clip)
+            .map(|span| integer(i128::from(span)))
+            .transpose()?;
+        let full_period = period
+            .as_ref()
+            .map(|span| self.extent.try_cmp(span).map(Ordering::is_eq))
+            .transpose()?
+            .unwrap_or(false);
         for point in points {
-            let [x, y] = self.pixel(point)?;
+            budget.add_input_baseline(1)?;
+            let [x, y] = point?;
+            let publish = |point: GridPoint, output: &mut Vec<Point>| -> Result<()> {
+                output.push(grid_point(point)?);
+                Ok(())
+            };
             let Some((lower, upper)) = &limits else {
-                output.push(grid_point([x, y])?);
+                publish([x, y], &mut output)?;
                 continue;
             };
             if y < *lower || y > *upper {
                 continue;
             }
-            if let Some(span) = self.world_span {
+            if let Some(span) = &period {
                 // Integer translations commute with grid rounding; clipping the
                 // pixels avoids transforming the same point for every world image.
-                let span = integer(i128::from(span))?;
                 let position = x.rational();
                 let mut image = ceil_exact(
                     &lower
                         .rational()
                         .try_subtract(&position)?
-                        .try_quotient(&span)?,
+                        .try_quotient(span)?,
                 )?;
                 let last = floor_exact(
                     &upper
                         .rational()
                         .try_subtract(&position)?
-                        .try_quotient(&span)?,
+                        .try_quotient(span)?,
                 )?;
+                // A point on the closed whole-period tile has two mandatory
+                // periodic endpoint images. Input-proportional publication must
+                // not consume optional buffer-amplification allowance.
+                let input_images = if full_period && position.try_quotient(span)?.is_integer() {
+                    budget.add_input_baseline(1)?;
+                    2
+                } else {
+                    1
+                };
+                let count = work::charge_image_copies(&image, &last, input_images, budget)?;
+                output.reserve(count);
                 while image.cmp(&last) != Ordering::Greater {
                     let shifted = position
-                        .try_add(&ExactRational::from_dyadic(image.clone()).try_product(&span)?)?;
-                    output.push(grid_point([
-                        GridCoordinate::from_exact(floor_exact(&shifted)?),
-                        y.clone(),
-                    ])?);
+                        .try_add(&ExactRational::from_dyadic(image.clone()).try_product(span)?)?;
+                    publish(
+                        [
+                            GridCoordinate::from_exact(floor_exact(&shifted)?),
+                            y.clone(),
+                        ],
+                        &mut output,
+                    )?;
                     image = image.try_add(ExactDyadic::one())?;
                 }
             } else if x >= *lower && x <= *upper {
-                output.push(grid_point([x, y])?);
+                publish([x, y], &mut output)?;
             }
         }
-        if output.is_empty() {
-            Ok((None, false))
+        let shape = if output.is_empty() {
+            None
         } else {
-            Ok((
-                Some(Shape::narrow_points(CoordinateAxes::XY, output)?),
-                false,
-            ))
-        }
+            Some(Shape::narrow_points(CoordinateAxes::XY, output)?)
+        };
+        Ok(shape)
     }
 
     fn prepare_line_images<'a>(
@@ -1052,32 +1543,29 @@ impl TileGrid {
         clip: bool,
         track_collapse: bool,
     ) -> Result<(Option<Shape>, bool)> {
-        let mut output = Vec::new();
-        let mut collapsed = false;
-        for line in lines {
-            if self.world_span.is_none() || !clip {
-                let (shape, line_collapsed) =
-                    self.prepare_lines(std::iter::once(line), buffer, clip, track_collapse)?;
-                collapsed |= line_collapsed;
-                collect_line_parts(shape, &mut output);
-                continue;
-            }
-            let source = Shape::LineString(line.clone());
-            for grid in self.images(&source, buffer, clip)? {
-                let (shape, image_collapsed) =
-                    grid.prepare_lines(std::iter::once(line), buffer, clip, track_collapse)?;
-                collapsed |= image_collapsed;
-                collect_line_parts(shape, &mut output);
-            }
-        }
-        if output.is_empty() {
-            Ok((None, collapsed))
-        } else {
-            Ok((
-                Some(Shape::narrow_lines(CoordinateAxes::XY, output)),
-                collapsed,
-            ))
-        }
+        let paths = lines
+            .enumerate()
+            .map(|(member, line)| {
+                let points = line
+                    .iter()
+                    .map(|point| self.point(point.x, point.y).map(|point| point.0))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((member, points))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut budget = ExpansionBudget::new("MVT", "buffer");
+        let image = self.prepare_line_members::<false>(
+            paths.into_iter(),
+            buffer,
+            clip,
+            track_collapse,
+            &mut budget,
+        )?;
+        Ok(image
+            .rows
+            .into_iter()
+            .next()
+            .expect("one feature's line image"))
     }
 
     fn prepare_polygon_images<'a>(
@@ -1088,13 +1576,14 @@ impl TileGrid {
         track_collapse: bool,
     ) -> Result<(Option<Shape>, bool)> {
         let mut inputs = Vec::new();
+        let mut budget = ExpansionBudget::new("MVT", "buffer");
         for polygon in polygons {
             if self.world_span.is_none() || !clip {
                 inputs.push((0, polygon.clone(), self.clone()));
                 continue;
             }
             let source = Shape::Polygon(polygon.clone());
-            for grid in self.images(&source, buffer, clip)? {
+            for grid in self.images(&source, buffer, clip, &mut budget)? {
                 inputs.push((0, polygon.clone(), grid));
             }
         }
@@ -1104,81 +1593,6 @@ impl TileGrid {
             .expect("one source row has one result"))
     }
 
-    pub(crate) fn prepare_coverage(
-        &self,
-        shapes: &[Shape],
-        buffer: &ExactRational,
-        clip: bool,
-        track_collapse: bool,
-    ) -> Result<Vec<(Option<Shape>, bool)>> {
-        let mut inputs = Vec::new();
-        for (row, shape) in shapes.iter().enumerate() {
-            let polygons: Vec<&Polygon> = match shape {
-                Shape::Polygon(polygon) => vec![polygon],
-                Shape::MultiPolygon(polygons) => polygons.iter().collect(),
-                Shape::Empty(..) => Vec::new(),
-                Shape::Point(_)
-                | Shape::MultiPoint(_)
-                | Shape::LineString(_)
-                | Shape::MultiLineString(_)
-                | Shape::GeometryCollection(_) => {
-                    return Err(GeometryErrorKind::message(
-                        "coverage requires polygonal geometry",
-                    ));
-                },
-            };
-            for polygon in polygons {
-                if self.world_span.is_none() || !clip {
-                    inputs.push((row, polygon.clone(), self.clone()));
-                } else {
-                    let source = Shape::Polygon(polygon.clone());
-                    for grid in self.images(&source, buffer, clip)? {
-                        inputs.push((row, polygon.clone(), grid));
-                    }
-                }
-            }
-        }
-        self.prepare_polygon_groups(&inputs, shapes.len(), buffer, clip, track_collapse)
-    }
-
-    fn prepare_lines<'a>(
-        &self,
-        lines: impl Iterator<Item = &'a LineSeq>,
-        buffer: &ExactRational,
-        clip: bool,
-        track_collapse: bool,
-    ) -> Result<(Option<Shape>, bool)> {
-        let mut paths = Vec::new();
-        for line in lines {
-            paths.push(
-                line.iter()
-                    .map(|point| self.point(point.x, point.y))
-                    .collect::<Result<Vec<_>>>()?,
-            );
-        }
-        let (paths, collapsed) = grid_lines(&paths, &self.extent, buffer, clip, track_collapse)?;
-        let mut lines = Vec::with_capacity(paths.len());
-        for path in paths {
-            let points = path
-                .into_iter()
-                .map(grid_point)
-                .collect::<Result<Vec<_>>>()?;
-            lines.push(LineSeq::try_new(CoordSeq::try_from_points(&points)?)?);
-        }
-        if lines.is_empty() {
-            Ok((None, collapsed))
-        } else {
-            Ok((
-                Some(Shape::narrow_lines(CoordinateAxes::XY, lines)),
-                collapsed,
-            ))
-        }
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "axis indices are 0 or 1; polygon and visibility rows are allocated from the input row count"
-    )]
     fn prepare_polygon_groups(
         &self,
         polygons: &[(usize, Polygon, Self)],
@@ -1189,7 +1603,7 @@ impl TileGrid {
     ) -> Result<Vec<(Option<Shape>, bool)>> {
         let mut groups = Vec::new();
         let mut paths = Vec::new();
-        for (row, polygon, grid) in polygons {
+        for (member, (row, polygon, grid)) in polygons.iter().enumerate() {
             let clipping_bounds = if clip {
                 let bounds = grid.source_bounds(&grid.work_rectangle(buffer)?)?;
                 let inside = polygon.rings().all(|ring| {
@@ -1229,7 +1643,11 @@ impl TileGrid {
                 ]
             };
             for polygon in source {
-                groups.push((*row, polygon.len()));
+                groups.push(PolygonPathGroup {
+                    row: *row,
+                    member,
+                    rings: polygon.len(),
+                });
                 for ring in polygon {
                     paths.push(
                         ring.into_iter()
@@ -1239,6 +1657,40 @@ impl TileGrid {
                 }
             }
         }
+        self.prepare_polygon_paths::<false>(
+            PolygonPathInput {
+                groups,
+                paths,
+                eligibility: Vec::new(),
+            },
+            row_count,
+            buffer,
+            clip,
+            track_collapse,
+            false,
+        )
+        .map(|geometry| geometry.rows)
+    }
+
+    /// Route original-bound continuous paths without emitted-Shape staging.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "axis indices are 0 or 1; polygon, provenance and visibility rows are allocated from admitted input counts"
+    )]
+    fn prepare_polygon_paths<const SOURCES: bool>(
+        &self,
+        input: PolygonPathInput,
+        row_count: usize,
+        buffer: &ExactRational,
+        clip: bool,
+        track_collapse: bool,
+        prove_open: bool,
+    ) -> Result<RoutedGridGeometry> {
+        let PolygonPathInput {
+            groups,
+            mut paths,
+            eligibility,
+        } = input;
         let zero = integer(0)?;
         let boundaries = if clip {
             vec![
@@ -1251,9 +1703,38 @@ impl TileGrid {
             vec![zero, self.extent.clone()]
         };
         if paths.is_empty() {
-            return Ok(vec![(None, false); row_count]);
+            return Ok(RoutedGridGeometry {
+                rows: vec![(None, false); row_count],
+                origins: Vec::new(),
+                visits: Vec::new(),
+                no_open_links: None,
+            });
         }
-        let mut anchored = insert_anchors(&paths, &boundaries, &boundaries)?;
+        let mut extra_recipients = Vec::with_capacity(eligibility.len());
+        for (row, member, points) in eligibility {
+            extra_recipients.push((row, member));
+            paths.push(points);
+        }
+        let mut origins = if SOURCES {
+            std::iter::repeat_with(Vec::new).take(paths.len()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut anchored = insert_anchors_with(
+            &paths,
+            &boundaries,
+            &boundaries,
+            |path, input_edge, output_edge, parameters| {
+                if SOURCES {
+                    debug_assert_eq!(output_edge, origins[path].len());
+                    origins[path].push(coverage::GridSourceEdge {
+                        input_edge,
+                        parameters: parameters.map(Clone::clone),
+                    });
+                }
+                Ok(())
+            },
+        )?;
         if clip {
             let lower = integer(0)?.try_subtract(buffer)?;
             let upper = self.extent.try_add(buffer)?;
@@ -1301,8 +1782,143 @@ impl TileGrid {
                 ExactPoint([left, bottom]),
             ]);
         }
-        let mut routed = route_paths(&anchored)?;
+        let mut candidates = Vec::new();
+        let mut routed = route_paths_with::<SOURCES>(&anchored, |path, edge, point, endpoints| {
+            if SOURCES && path < origins.len() {
+                candidates.push(coverage::GridSourceCandidate {
+                    path,
+                    edge,
+                    point: point.clone(),
+                    endpoints,
+                    carrier: [&anchored[path][edge], &anchored[path][edge.wrapping_add(1)]],
+                    origin: &origins[path][edge],
+                });
+            }
+            Ok(())
+        })?;
         let rectangle = clip.then(|| routed.pop().expect("the clipping rectangle was routed"));
+        // The actual routed clip cycle owns its extent. Its closed enclosing
+        // rectangle is sufficient for exclusion only; contact with positive
+        // length never grants absence or establishes an extracted wall.
+        let mut no_open_links: Option<Vec<Vec<Option<coverage::GridOpenExclusion>>>> = if SOURCES
+            && prove_open
+            && self.world_span.is_none()
+        {
+            if let Some(rectangle) = rectangle.as_ref().filter(|rect| !rect.is_empty()) {
+                let bounds = std::array::from_fn::<_, 2, _>(|axis| {
+                    let lo = rectangle
+                        .iter()
+                        .map(|p| &p[axis])
+                        .min()
+                        .expect("nonempty cycle");
+                    let hi = rectangle
+                        .iter()
+                        .map(|p| &p[axis])
+                        .max()
+                        .expect("nonempty cycle");
+                    (lo.rational(), hi.rational())
+                });
+                let [(x0, x1), (y0, y1)] = bounds;
+                let bounds = GridRectangle {
+                    minimum: [x0, y0],
+                    maximum: [x1, y1],
+                };
+                // Visits are ordered per anchored edge, including repeats before
+                // path deduplication. Index through its actual input-edge binding.
+                let mut proofs = paths
+                    .iter()
+                    .map(|p| vec![(false, true, [false; 2]); p.len().saturating_sub(1)])
+                    .collect::<Vec<_>>();
+                let mut previous = None::<&coverage::GridSourceCandidate<'_>>;
+                for next in &candidates {
+                    let proof = &mut proofs[next.path][next.origin.input_edge];
+                    proof.0 = true;
+                    if proof.1
+                        && let Some(first) = previous
+                        && (first.path, first.edge) == (next.path, next.edge)
+                        && first.point != next.point
+                        && let Some(clipped) = clip_segment(
+                            &ExactPoint(
+                                first
+                                    .point
+                                    .each_ref()
+                                    .map(coordinate::GridCoordinate::rational),
+                            ),
+                            &ExactPoint(
+                                next.point
+                                    .each_ref()
+                                    .map(coordinate::GridCoordinate::rational),
+                            ),
+                            &bounds,
+                        )?
+                        && !same_exact_point(&clipped.start, &clipped.end)?
+                    {
+                        proof.1 = false;
+                    }
+                    previous = Some(next);
+                }
+                // A missing anchored edge is unknown, not an empty path.
+                let mut seen_anchors = origins
+                    .iter()
+                    .map(|p| vec![[false; 2]; p.len()])
+                    .collect::<Vec<_>>();
+                for candidate in &candidates {
+                    let mut outside = false;
+                    for (axis, coordinate) in candidate.point.iter().enumerate() {
+                        let at = coordinate.rational();
+                        outside |= at.try_cmp(&bounds.minimum[axis])?.is_lt()
+                            || at.try_cmp(&bounds.maximum[axis])?.is_gt();
+                    }
+                    if outside {
+                        let excluded = &mut proofs[candidate.path][candidate.origin.input_edge].2;
+                        for (image, parameter) in candidate
+                            .endpoints
+                            .into_iter()
+                            .zip(&candidate.origin.parameters)
+                        {
+                            if image && parameter.is_zero() {
+                                excluded[0] = true;
+                            }
+                            if image && parameter.is_one() {
+                                excluded[1] = true;
+                            }
+                        }
+                    }
+                    for (seen, reached) in seen_anchors[candidate.path][candidate.edge]
+                        .iter_mut()
+                        .zip(candidate.endpoints)
+                    {
+                        *seen |= reached;
+                    }
+                }
+                for ((origins, seen), proof) in origins.iter().zip(seen_anchors).zip(&mut proofs) {
+                    for (origin, seen) in origins.iter().zip(seen) {
+                        if seen != [true; 2] {
+                            proof[origin.input_edge].1 = false;
+                        }
+                    }
+                }
+                Some(
+                    proofs
+                        .into_iter()
+                        .map(|path| {
+                            path.into_iter()
+                                .map(|(seen, excluded, excluded_ends)| {
+                                    (seen && excluded).then_some(coverage::GridOpenExclusion {
+                                        surviving_visits: 0,
+                                        excluded_ends,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut routed = routed.into_iter();
         let mut original = paths.iter();
         let visible = if clip && track_collapse {
@@ -1317,7 +1933,22 @@ impl TileGrid {
         };
         let mut polygons = vec![Vec::new(); row_count];
         let mut visibility = vec![Vec::new(); row_count];
-        for (row, count) in groups {
+        let mut member_scopes = if SOURCES {
+            vec![Vec::new(); row_count]
+        } else {
+            Vec::new()
+        };
+        let mut path_recipients = Vec::with_capacity(if SOURCES { paths.len() } else { 0 });
+        for PolygonPathGroup {
+            row,
+            member,
+            rings: count,
+        } in groups
+        {
+            if SOURCES {
+                path_recipients.extend(std::iter::repeat_n((row, member), count));
+                member_scopes[row].push(member);
+            }
             let mut rings = Vec::with_capacity(count);
             for _ in 0..count {
                 let path = routed
@@ -1338,15 +1969,36 @@ impl TileGrid {
             }
             polygons[row].push(rings);
         }
-        polygons
+        if SOURCES {
+            path_recipients.extend(extra_recipients);
+        }
+        let mut live = if SOURCES {
+            std::iter::repeat_with(coverage::GridRecipientSupport::default)
+                .take(row_count)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let rows = polygons
             .into_iter()
             .zip(visibility)
-            .map(|(polygons, visibility)| {
+            .enumerate()
+            .map(|(row, (polygons, visibility))| {
                 if polygons.is_empty() {
                     return Ok((None, false));
                 }
-                let (polygons, occupied) =
-                    polygonize_grid(&polygons, rectangle.as_ref(), track_collapse)?;
+                let (polygons, occupied, members) =
+                    polygonize_grid::<SOURCES>(&polygons, rectangle.as_ref(), track_collapse)?;
+                if SOURCES {
+                    live[row].members.extend(
+                        members
+                            .into_iter()
+                            .zip(&member_scopes[row])
+                            .filter_map(|(occupied, &member)| occupied.then_some(member)),
+                    );
+                    live[row].members.sort_unstable();
+                    live[row].members.dedup();
+                }
                 let collapsed = visibility
                     .into_iter()
                     .zip(occupied)
@@ -1357,19 +2009,20 @@ impl TileGrid {
                     let Some(shell) = rings.next() else {
                         continue;
                     };
-                    let convert = |points: Vec<GridPoint>| -> Result<Ring> {
+                    let mut convert = |points: Vec<GridPoint>| -> Result<Ring> {
+                        if SOURCES {
+                            live[row].sites.extend(points.iter().cloned());
+                        }
                         let points = points
                             .into_iter()
                             .map(grid_point)
                             .collect::<Result<Vec<_>>>()?;
                         Ring::try_from_closed(CoordSeq::try_from_points(&points)?)
                     };
-                    output.push(Polygon {
-                        shell: convert(shell)?,
-                        holes: SharedSlice::from_vec(
-                            rings.map(convert).collect::<Result<Vec<_>>>()?,
-                        ),
-                    });
+                    output.push(Polygon::new(
+                        convert(shell)?,
+                        rings.map(convert).collect::<Result<Vec<_>>>()?,
+                    ));
                 }
                 Ok(if output.is_empty() {
                     (None, collapsed)
@@ -1380,7 +2033,41 @@ impl TileGrid {
                     )
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if SOURCES {
+            for recipient in &mut live {
+                recipient.sites.sort_unstable();
+                recipient.sites.dedup();
+            }
+        }
+        // Source-free rectangle candidates were excluded at routing. Complete
+        // only actual recipient/member sites before original-Z evaluation.
+        let visits = candidates
+            .into_iter()
+            .filter(|candidate| {
+                let (row, member) = path_recipients[candidate.path];
+                let recipient = &live[row];
+                recipient.members.binary_search(&member).is_ok()
+                    && recipient.sites.binary_search(&candidate.point).is_ok()
+            })
+            .map(|candidate| candidate.finish())
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(proofs) = &mut no_open_links {
+            for visit in &visits {
+                if let Some(proof) =
+                    &mut proofs[visit.path][origins[visit.path][visit.edge].input_edge]
+                {
+                    // Each increment accounts for one entry in this fixed visit roster.
+                    proof.surviving_visits = proof.surviving_visits.wrapping_add(1);
+                }
+            }
+        }
+        Ok(RoutedGridGeometry {
+            rows,
+            origins,
+            visits,
+            no_open_links,
+        })
     }
 }
 
@@ -1393,19 +2080,23 @@ fn rectangle_polygon(bounds: crate::geometry::Bounds) -> Result<Polygon> {
         Point::new_raw_xy(minx, maxy),
         Point::new_raw_xy(minx, miny),
     ];
-    Ok(Polygon {
-        shell: Ring::try_from_closed(CoordSeq::try_from_points(&points)?)?,
-        holes: SharedSlice::from_vec(Vec::new()),
-    })
+    Ok(Polygon::new(
+        Ring::try_from_closed(CoordSeq::try_from_points(&points)?)?,
+        Vec::new(),
+    ))
 }
 
-fn collect_line_parts(shape: Option<Shape>, output: &mut Vec<LineSeq>) {
-    match shape {
-        Some(Shape::LineString(line)) => output.push(line),
-        Some(Shape::MultiLineString(lines)) => output.extend(lines.iter().cloned()),
-        None => {},
-        _ => unreachable!("line preparation returns lineal geometry"),
+/// Publish only completed integer line paths, after clipping and routing.
+fn finish_grid_lines(paths: Vec<Vec<GridPoint>>) -> Result<Option<Shape>> {
+    let mut lines = Vec::with_capacity(paths.len());
+    for path in paths {
+        let points = path
+            .into_iter()
+            .map(grid_point)
+            .collect::<Result<Vec<_>>>()?;
+        lines.push(LineSeq::try_new(CoordSeq::try_from_points(&points)?)?);
     }
+    Ok((!lines.is_empty()).then(|| Shape::narrow_lines(CoordinateAxes::XY, lines)))
 }
 
 pub(crate) fn buffer_from_bytes(bytes: &[u8]) -> Result<ExactRational> {
@@ -1436,6 +2127,19 @@ fn grid_point([x, y]: GridPoint) -> Result<Point> {
 }
 
 impl GridAxis {
+    /// One continuous publication unit is one pixel before integer rounding.
+    const fn unit() -> Self {
+        Self {
+            source_lower: 0.0,
+            source_upper: 1.0,
+            grid_span: 1,
+            local_origin: Some(0),
+            lower: ExactRational::zero(),
+            scale: ExactRational::one(),
+            origin: ExactRational::zero(),
+        }
+    }
+
     fn new(lower: f64, upper: f64, grid_span: i64, local_origin: i64) -> Result<Self> {
         if !lower.is_finite() || !upper.is_finite() || lower >= upper || grid_span <= 0 {
             return Err(GeometryErrorKind::InvalidRectangle.into());
@@ -1559,6 +2263,67 @@ mod tests {
     }
 
     #[test]
+    fn routing_preserves_actual_edge_intervals_at_shared_final_sites() {
+        let point = |x, y| ExactPoint([ExactRational::from_f64(x), ExactRational::from_f64(y)]);
+        let paths = vec![vec![point(-1.25, 0.0), point(1.25, 0.0)], vec![
+            point(0.0, -1.25),
+            point(0.0, 1.25),
+        ]];
+        let lines = [ExactRational::zero()];
+        let mut origins = [Vec::new(), Vec::new()];
+        let anchored = insert_anchors_with(
+            &paths,
+            &lines,
+            &lines,
+            |path, input_edge, output_edge, parameters| {
+                assert_eq!(input_edge, 0);
+                assert_eq!(output_edge, origins[path].len());
+                origins[path].push(parameters.map(Clone::clone));
+                Ok(())
+            },
+        )
+        .unwrap();
+        for intervals in origins {
+            assert_eq!(intervals.len(), 2);
+            for (actual, expected) in intervals.into_iter().zip([[0.0, 0.5], [0.5, 1.0]]) {
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    assert!(
+                        actual
+                            .try_cmp(&ExactRational::from_f64(expected))
+                            .unwrap()
+                            .is_eq()
+                    );
+                }
+            }
+        }
+        let mut center_origins = Vec::new();
+        let routed = route_paths_with::<true>(&anchored, |path, edge, pixel, endpoints| {
+            if small_point(pixel.clone()) == [0, 0] {
+                center_origins.push((path, edge, endpoints));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let routed = routed
+            .into_iter()
+            .map(|path| path.into_iter().map(small_point).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(routed, [vec![[-1, 0], [0, 0], [1, 0]], vec![
+            [0, -1],
+            [0, 0],
+            [0, 1]
+        ]],);
+        // Deduplication serializes one center per path but must retain BOTH
+        // incident edge candidates, in each original recipient's path scope.
+        assert_eq!(center_origins, [
+            (0, 0, [false, true]),
+            (0, 1, [true, false]),
+            (1, 0, [false, true]),
+            (1, 1, [true, false]),
+        ]);
+    }
+
+    #[test]
     fn grid_frames_map_exact_points_and_conservative_work_bounds() {
         let grid = TileGrid::custom([0.0, 0.0, 9.0, 9.0], 9).unwrap();
         let point = grid.point(3.0, 8.5).unwrap();
@@ -1567,8 +2332,7 @@ mod tests {
             .exact_point(&ExactRational::from_f64(3.0), &ExactRational::from_f64(8.5))
             .unwrap();
         assert_eq!(exact.pixel().unwrap(), point.pixel().unwrap());
-        let work = grid.work_rectangle(&integer(0).unwrap()).unwrap();
-        let bounds = grid.source_bounds(&work).unwrap();
+        let bounds = grid.projection_bounds(&integer(0).unwrap()).unwrap();
         assert_eq!(
             (bounds.minx(), bounds.miny(), bounds.maxx(), bounds.maxy()),
             (-1.0, -1.0, 10.0, 10.0)
@@ -1589,11 +2353,76 @@ mod tests {
     }
 
     #[test]
+    fn constructed_geometry_reaches_tile_affine_before_absolute_rounding() {
+        let origin = 1e15;
+        let grid = TileGrid::custom([origin, -1.0, origin + 1.0, 1.0], 256).unwrap();
+        // Intersection with Y=0 on (origin,-2e15)->(origin+1,1e15):
+        // source X is origin+2/3, so continuous tile X is exactly 512/3.
+        let offset = integer(2)
+            .unwrap()
+            .try_quotient(&integer(3).unwrap())
+            .unwrap();
+        let x = ExactRational::from_f64(origin).try_add(&offset).unwrap();
+        let point = grid.position_exact(&x, &ExactRational::zero()).unwrap();
+        let expected = integer(512)
+            .unwrap()
+            .try_quotient(&integer(3).unwrap())
+            .unwrap();
+        assert!(point[0].try_cmp(&expected).unwrap().is_eq());
+        assert_eq!(small_point(ExactPoint(point).pixel().unwrap()), [171, 128]);
+        // The distinct lossy path demonstrates that this exercises conditioning.
+        assert_eq!(
+            small_point(
+                grid.point(x.round().unwrap(), 0.0)
+                    .unwrap()
+                    .pixel()
+                    .unwrap()
+            ),
+            [160, 128]
+        );
+    }
+
+    #[test]
+    fn polygon_periodic_copies_spend_the_same_feature_allowance() {
+        let grid = TileGrid::xyz(0, 0, 0, 4).unwrap().publication_grid();
+        let shape =
+            crate::io::parse_wkt("POLYGON((0.25 -1,3.75 -1,3.75 -3,0.25 -3,0.25 -1))").unwrap();
+        let mut budget = ExpansionBudget::new("MVT", "buffer");
+        budget
+            .add(budget.remaining().checked_sub(10).unwrap())
+            .unwrap();
+        let images = grid
+            .images(&shape, &integer(4).unwrap(), true, &mut budget)
+            .unwrap();
+        assert_eq!(images.len(), 5);
+        assert_eq!(
+            budget.remaining(),
+            0,
+            "two buffer copies materialize five stored points each"
+        );
+        let error = grid
+            .images(&shape, &integer(4).unwrap(), true, &mut budget)
+            .err()
+            .expect("another member must not reset the feature account");
+        assert!(matches!(
+            error.kind(),
+            crate::error::ErrorKind::Geometry(GeometryErrorKind::GeneratedOutputTooLarge { .. })
+        ));
+    }
+
+    #[test]
     fn xyz_periodic_images_use_exact_translation_even_for_large_source_x() {
         let grid = TileGrid::xyz(1, 0, 0, 4096).unwrap();
         let world = std::f64::consts::PI * 6_378_137.0;
         let shape = Shape::Point(Point::new_raw_xy(world - 10_000.0, 0.0));
-        let images = grid.images(&shape, &integer(64).unwrap(), true).unwrap();
+        let images = grid
+            .images(
+                &shape,
+                &integer(64).unwrap(),
+                true,
+                &mut ExpansionBudget::new("MVT", "buffer"),
+            )
+            .unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(
             small_point(
@@ -1610,7 +2439,14 @@ mod tests {
 
         let world_tile = TileGrid::xyz(0, 0, 0, 4096).unwrap();
         let far = Shape::Point(Point::new_raw_xy(1e300, 0.0));
-        let images = world_tile.images(&far, &integer(0).unwrap(), true).unwrap();
+        let images = world_tile
+            .images(
+                &far,
+                &integer(0).unwrap(),
+                true,
+                &mut ExpansionBudget::new("MVT", "buffer"),
+            )
+            .unwrap();
         assert!(!images.is_empty());
         let [x, _] = images
             .first()

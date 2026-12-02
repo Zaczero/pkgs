@@ -3,16 +3,15 @@
 //!
 //! `PackedRow` owns selected CSR and coordinate windows; `SegmentedRuns`
 //! retains its separate ordered length-reduction contract.
-use std::num::NonZeroU32;
 
 use super::builder::PackedColumnBuilder;
 use super::packed_columns::{
     LineColumns, PackedColumnOutput, PackedColumns, PointColumns, PolygonColumns, SegmentedRuns,
     XyColumns, batch_err, row_err,
 };
-use crate::crs;
 use crate::error::{BatchError, BatchResult, Result};
 use crate::geometry::access::scaled_line_length_columns;
+use crate::geometry::constructive::metric_disk::PreparedPlanarDisk;
 use crate::geometry::storage::columns::{packed_line_row_pivot, packed_polygon_row_pivot};
 use crate::geometry::storage::{
     PackedRow, RowSelectionRef, ValidityMask, column_window, packed_line_row,
@@ -38,88 +37,50 @@ macro_rules! validate_geographic_columns {
     }};
 }
 
-/// Emit one round buffer polygon per packed point without per-row shapes.
+/// Emit prepared metric disks directly into packed XY and CSR columns.
 ///
-/// The scalar point kernel builds the same inscribed circle, but repeats its
-/// step-angle trigonometry and allocates a `Shape` graph for every row. All
-/// rows here share the unit-circle table and are written into one XY column;
-/// CSR offsets retain one polygon shell per present row and zero shells for
-/// masked rows.
+/// Each original present row has its own generation account. Admitted row
+/// images establish the exact final XY reservation before column publication.
 pub(crate) fn buffer_point_columns(
     points: &PointColumns<'_>,
-    distance: f64,
-    quadrant_segments: NonZeroU32,
-    missing: Option<&ValidityMask>,
-) -> BatchResult<Option<PackedColumnOutput>> {
+    disk: &PreparedPlanarDisk,
+) -> BatchResult<PackedColumnOutput> {
     let rows = points.len();
-    if missing.is_some_and(|mask| mask.len() != rows) {
-        return Ok(None);
-    }
-    let steps = crate::geometry::ExpansionBudget::product(
-        "buffer",
-        "quadrant_segments",
-        4,
-        quadrant_segments.get() as usize,
-    )
-    .map_err(batch_err)?;
-    let vertices_per_row = steps
-        .checked_add(1)
-        .expect("buffer expansion steps are bounded before addition");
     let point_rows = points.rows();
     let present_rows = point_rows.present_count();
-    let total = present_rows.checked_mul(vertices_per_row).ok_or_else(|| {
-        batch_err(crate::geometry::GeometryErrorKind::OffsetCapacityExceeded.into())
-    })?;
-    storage::admit_packed_coord_count(total).map_err(batch_err)?;
-
-    let mut unit_x = Vec::with_capacity(steps);
-    let mut unit_y = Vec::with_capacity(steps);
-    let (sin_step, cos_step) = (std::f64::consts::TAU / steps as f64).sin_cos();
-    let (mut sin_theta, mut cos_theta) = (0.0_f64, 1.0_f64);
-    for step in 0..steps {
-        if step > 0 {
-            (cos_theta, sin_theta) = (
-                cos_theta * cos_step - sin_theta * sin_step,
-                sin_theta * cos_step + cos_theta * sin_step,
-            );
+    let mut images = Vec::with_capacity(present_rows);
+    let mut total = 0_usize;
+    for (row, physical) in point_rows.cursor() {
+        if let Some(physical) = physical {
+            let (center_x, center_y) = points.physical_xy_at(physical);
+            let mut budget = crate::geometry::ExpansionBudget::new("buffer", "tolerance");
+            let image = disk
+                .at(
+                    Point::new_raw_xy(center_x, center_y),
+                    budget.proposal_capacity(0),
+                )
+                .map_err(|error| row_err(row, error))?;
+            total = total
+                .checked_add(image.len())
+                .ok_or_else(|| row_err(row, crate::error::ResourceError::SizeOverflow.into()))?;
+            storage::admit_packed_coord_count(total).map_err(|error| row_err(row, error))?;
+            budget
+                .add(image.len())
+                .map_err(|error| row_err(row, error))?;
+            images.push(image);
         }
-        unit_x.push(cos_theta);
-        unit_y.push(sin_theta);
     }
-
-    let first_unit_x = *unit_x
-        .first()
-        .expect("nonzero expansion has a first vertex");
-    let first_unit_y = *unit_y
-        .first()
-        .expect("nonzero expansion has a first vertex");
     let mut xs = Vec::with_capacity(total);
     let mut ys = Vec::with_capacity(total);
     let mut ring_offsets = CsrOffsetBuilder::with_capacity(present_rows);
     let mut polygon_offsets = CsrOffsetBuilder::with_capacity(rows);
-    for (_row, physical) in point_rows.cursor() {
-        if let Some(physical) = physical {
-            let (center_x, center_y) = points.physical_xy_at(physical);
-            let first = (
-                center_x + distance * first_unit_x,
-                center_y + distance * first_unit_y,
-            );
-            if !first.0.is_finite() || !first.1.is_finite() {
-                return Ok(None);
-            }
-            xs.push(first.0);
-            ys.push(first.1);
-            for (&unit_x, &unit_y) in unit_x.iter().skip(1).zip(unit_y.iter().skip(1)) {
-                let x = center_x + distance * unit_x;
-                let y = center_y + distance * unit_y;
-                if !x.is_finite() || !y.is_finite() {
-                    return Ok(None);
-                }
-                xs.push(x);
-                ys.push(y);
-            }
-            xs.push(first.0);
-            ys.push(first.1);
+    let mut images = images.into_iter();
+    for (_, physical) in point_rows.cursor() {
+        if physical.is_some() {
+            images
+                .next()
+                .expect("each present row has one admitted disk image")
+                .append(&mut xs, &mut ys);
             ring_offsets
                 .push_end(xs.len(), i32::MAX as usize)
                 .map_err(batch_err)?;
@@ -135,11 +96,12 @@ pub(crate) fn buffer_point_columns(
         .finish(ring_count)
         .map_err(batch_err)?
         .cast_level();
-    Ok(Some(PackedColumnOutput::Polygons {
+    Ok(PackedColumnOutput::Polygons {
         coords,
         ring_offsets,
         polygon_offsets,
-    }))
+        regions: super::areal::PolygonRegions::Planar,
+    })
 }
 
 /// Private crossover: a leaf/run with this many *segments* (verts − 1) or more
@@ -666,8 +628,7 @@ where
 pub(crate) fn geodesic_polygon_measure(
     columns: &PolygonColumns<'_>,
     frame: crate::geographic::GeographicFrame,
-    metric: &impl crate::geometry::ChartMetric,
-    cached_bounds: Option<&[Option<Bounds>]>,
+    mut measure: impl FnMut(usize, std::ops::Range<usize>) -> crate::error::Result<f64>,
 ) -> BatchResult<Vec<f64>> {
     let coords = columns.coords();
     let xs = coords.xs();
@@ -699,15 +660,8 @@ pub(crate) fn geodesic_polygon_measure(
         let row_xs = column_window(xs, &vertices);
         let row_ys = column_window(ys, &vertices);
         validate_geographic_columns!(frame, longitude, row_xs, row_ys)?;
-        let bounds = cached_bounds
-            .and_then(|bounds| bounds.get(logical))
-            .copied()
-            .flatten();
         output.push(
-            crate::geometry::geographic_packed_polygonal_perimeter(
-                metric, columns, logical, frame, bounds,
-            )
-            .map_err(|error| row_err(logical, error))?,
+            measure(logical, rings_start..rings_end).map_err(|error| row_err(logical, error))?,
         );
     }
     Ok(output)
@@ -734,44 +688,6 @@ pub(crate) fn ensure_geographic_columns_present(
         }
         Ok(())
     })
-}
-
-/// Transform the present-only payload of nullable packed points. Array
-/// publication restores the logical mask after the transformed column returns.
-pub(crate) fn map_masked_point_columns_to_crs(
-    transformer: &crs::TransformPlan,
-    points: &PointColumns<'_>,
-) -> std::result::Result<CoordSeq, crate::crs::TransformFailure> {
-    let coords = points.coords();
-    let rows = points.rows();
-    let present_count = rows.present_count();
-    storage::admit_packed_coord_count(present_count).map_err(crate::crs::TransformFailure::from)?;
-    let mut xs = Vec::with_capacity(present_count);
-    let mut ys = Vec::with_capacity(present_count);
-    let mut zs = coords.zs().map(|_| Vec::with_capacity(present_count));
-    let mut ms = coords.ms().map(|_| Vec::with_capacity(present_count));
-    for (_, physical) in rows.cursor() {
-        let Some(physical) = physical else {
-            continue;
-        };
-        let point = coords.point_at(physical);
-        xs.push(point.x);
-        ys.push(point.y);
-        if let Some(output) = zs.as_mut() {
-            output.push(point.z().expect("Z output preserves the source axis"));
-        }
-        if let Some(output) = ms.as_mut() {
-            output.push(point.m().expect("M output preserves the source axis"));
-        }
-    }
-    let zt = zs.as_mut().map_or(crate::Zt::None, |values| {
-        crate::Zt::Z(values.as_mut_slice())
-    });
-    if !xs.is_empty() {
-        transformer.transform_coordinates_indexed(&mut xs, &mut ys, zt)?;
-    }
-
-    Ok(CoordSeq::try_from_vecs(xs, ys, zs, ms)?)
 }
 
 /// Dispatch a packed-column reduce over line or polygon storage only — the
@@ -1178,9 +1094,11 @@ pub(crate) fn subdivide_polygon_columns(
         .map_err(BatchError::Batch)?;
     let mut builder = PackedColumnBuilder::like(coords, selected_len, rings);
     let mut polygon_builder = CsrOffsetBuilder::with_capacity(columns.rows());
+    let mut regions = super::areal::PolygonRegionsBuilder::new(columns.rows(), rings);
     let mut output_rings = 0;
     for row in 0..columns.rows() {
         if columns.is_missing(row) {
+            regions.push(super::areal::PolygonRegionRow::Empty, row);
             polygon_builder
                 .push_end(output_rings, i32::MAX as usize)
                 .map_err(|error| BatchError::Row { row, error })?;
@@ -1188,6 +1106,12 @@ pub(crate) fn subdivide_polygon_columns(
         }
         let mut budget = crate::geometry::ExpansionBudget::new(operation, parameter);
         let packed_row = columns.packed_row(row);
+        regions.push(
+            packed_row
+                .polygon_region()
+                .expect("polygon columns retain interpretation"),
+            row,
+        );
         let row_rings = packed_row
             .polygon_rings()
             .expect("packed polygon row has a ring range");
@@ -1206,13 +1130,19 @@ pub(crate) fn subdivide_polygon_columns(
     }
     let cap = builder.vertex_len();
     let (out_coords, out_ring_offsets) = builder.finish(cap).map_err(BatchError::Batch)?;
+    let ring_offsets = out_ring_offsets.cast_level::<RingLevel>();
+    let polygon_offsets = polygon_builder
+        .finish(output_rings)
+        .map_err(BatchError::Batch)?
+        .cast_level();
+    let regions = regions
+        .finish(out_coords.axes(), &ring_offsets, &polygon_offsets)
+        .map_err(BatchError::Batch)?;
     Ok(PackedColumnOutput::Polygons {
         coords: out_coords,
-        ring_offsets: out_ring_offsets.cast_level::<RingLevel>(),
-        polygon_offsets: polygon_builder
-            .finish(output_rings)
-            .map_err(BatchError::Batch)?
-            .cast_level(),
+        ring_offsets,
+        polygon_offsets,
+        regions,
     })
 }
 
@@ -1311,15 +1241,23 @@ pub(crate) fn packed_per_row_self_origin_affine_columns(
             let (capacity, rings) = polygon_columns.materialized_present_sizes()?;
             let mut builder = PackedColumnBuilder::like(coords, capacity, rings);
             let mut output_polygons = CsrOffsetBuilder::with_capacity(rows);
+            let mut regions = super::areal::PolygonRegionsBuilder::new(rows, rings);
             let mut output_rings = 0;
             for row in 0..rows {
                 if polygon_columns.is_missing(row) {
+                    regions.push(super::areal::PolygonRegionRow::Empty, row);
                     output_polygons
                         .push_end(output_rings, i32::MAX as usize)
                         .map_err(batch_err)?;
                     continue;
                 }
                 let packed_row = polygon_columns.packed_row(row);
+                regions.push(
+                    packed_row
+                        .polygon_region()
+                        .expect("polygon columns retain interpretation"),
+                    row,
+                );
                 let row_rings = packed_row
                     .polygon_rings()
                     .expect("packed polygon row has a ring range");
@@ -1341,13 +1279,19 @@ pub(crate) fn packed_per_row_self_origin_affine_columns(
             }
             let vertex_len = builder.vertex_len();
             let (out_coords, out_ring_offsets) = builder.finish(vertex_len).map_err(batch_err)?;
+            let ring_offsets = out_ring_offsets.cast_level();
+            let polygon_offsets = output_polygons
+                .finish(output_rings)
+                .map_err(batch_err)?
+                .cast_level();
+            let regions = regions
+                .finish(out_coords.axes(), &ring_offsets, &polygon_offsets)
+                .map_err(batch_err)?;
             Ok(PackedColumnOutput::Polygons {
                 coords: out_coords,
-                ring_offsets: out_ring_offsets.cast_level(),
-                polygon_offsets: output_polygons
-                    .finish(output_rings)
-                    .map_err(batch_err)?
-                    .cast_level(),
+                ring_offsets,
+                polygon_offsets,
+                regions,
             })
         },
     }

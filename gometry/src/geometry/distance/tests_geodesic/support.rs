@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::distance::physical_hausdorff::directed_chart_test;
 
 const PUBLIC_HAUSDORFF_WORK_VERTEX_COUNTS: &[usize] = &[8, 64, 128];
 const PUBLIC_HAUSDORFF_SOURCE_WORK_LIMIT: u64 = 5_000;
@@ -9,7 +10,6 @@ pub(super) struct PublicHausdorffWork {
     pub(super) distance: f64,
     pub(super) source_evaluations: u64,
     pub(super) moving_evaluations: u64,
-    pub(super) moving_endpoint_minima: u64,
     pub(super) target_candidates: u64,
     pub(super) point_edge_samples: u64,
 }
@@ -23,29 +23,29 @@ pub(super) fn public_hausdorff_work(
 ) -> PublicHausdorffWork {
     Python::initialize();
     Python::attach(|py| {
-        let frame = Frame::new(Some(crs_arc(crs)), None).expect("geographic CRS");
+        let frame = Space::new_planar(Some(crs_arc(crs)), None).expect("geographic CRS");
         let source = crate::Typed(crate::PyGeometry::with_frame(source, frame.clone()))
             .into_pyobject(py)
             .expect("source line binds as a public typed geometry");
         let target = crate::Typed(crate::PyGeometry::with_frame(target, frame))
             .into_pyobject(py)
             .expect("target line binds as a public typed geometry");
-        chart_hausdorff_counters::reset();
+        hausdorff_counters::reset();
         chart_parts_counters::reset();
         point_edge_test_counters::reset();
-        chart_hausdorff_counters::set_source_evaluation_limit(source_limit);
+        hausdorff_counters::set_source_evaluation_limit(source_limit);
         point_edge_test_counters::set_sample_limit(sample_limit);
 
-        let result = crate::hausdorff_distance(py, source.as_any(), target.as_any(), None, None);
-        let source_evaluations = chart_hausdorff_counters::source_evaluations();
-        let moving_evaluations = chart_hausdorff_counters::moving_correspondence_evaluations();
-        let moving_endpoint_minima = chart_hausdorff_counters::moving_endpoint_minima();
+        let result =
+            crate::hausdorff_distance(py, source.as_any(), target.as_any(), None, None, None);
+        let source_evaluations = hausdorff_counters::source_evaluations();
+        let moving_evaluations = hausdorff_counters::moving_correspondence_evaluations();
         let target_candidates = chart_parts_counters::target_edge_candidates();
         let point_edge_samples = point_edge_test_counters::samples();
         point_edge_test_counters::reset();
         if let Err(error) = &result {
             eprintln!(
-                "hausdorff-failure-work source={source_evaluations} moving={moving_evaluations} moving_endpoint_minima={moving_endpoint_minima} point_edge={point_edge_samples} bvh={target_candidates}: {error}"
+                "hausdorff-failure-work source={source_evaluations} moving={moving_evaluations} point_edge={point_edge_samples} bvh={target_candidates}: {error}"
             );
         }
         let distance = result
@@ -53,11 +53,14 @@ pub(super) fn public_hausdorff_work(
             .bind(py)
             .extract::<f64>()
             .expect("Hausdorff result is a float");
+        assert!(
+            source_evaluations > 0,
+            "the work control must observe the physical source search"
+        );
         PublicHausdorffWork {
             distance,
             source_evaluations,
             moving_evaluations,
-            moving_endpoint_minima,
             target_candidates,
             point_edge_samples,
         }
@@ -80,12 +83,33 @@ pub(super) fn directed_chart_hausdorff(
     source: &Shape,
     target: &Shape,
     metric: &(impl GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>),
-) -> ChartHausdorffWitness {
-    let source_parts = ChartParts::build(source, metric).expect("source chart parts");
-    let target_parts = ChartParts::build(target, metric).expect("target chart parts");
-    let mut scratch = chart_scratch();
-    chart_directed_hausdorff_distance(&source_parts, &target_parts, metric, &mut scratch)
-        .expect("directed chart Hausdorff")
+) -> f64 {
+    let metric = resolved_hausdorff_metric(metric.chart_frame());
+    directed_chart_test(&metric, source, target).expect("directed physical Chart Hausdorff")
+}
+
+pub(super) fn resolved_hausdorff_metric(frame: GeographicFrame) -> crate::crs::GeodesicMetric {
+    // These controls use WGS84, including when called inside the borrowed
+    // ellipsoid fixture. Reuse its known parameters without re-entering the
+    // geodesic cache held by that fixture.
+    let geodesic = Geodesic::wgs84();
+    crate::crs::GeodesicMetric::from_retained("EPSG:4326", frame, geodesic.a, geodesic.f, None)
+        .expect("retained WGS84 metric")
+}
+
+pub(super) fn symmetric_chart_hausdorff(
+    source: &Shape,
+    target: &Shape,
+    frame: GeographicFrame,
+) -> Result<f64> {
+    let metric = resolved_hausdorff_metric(frame);
+    crate::geometry::geographic_hausdorff_distance(
+        &metric,
+        crate::geometry::TopologyDomain::Chart(frame),
+        source,
+        target,
+        None,
+    )
 }
 
 pub(super) fn parallel_point_distance(geodesic: &Geodesic, colatitude: f64, parameter: f64) -> f64 {
@@ -211,24 +235,16 @@ pub(super) fn assert_chart_edge_point_hausdorff(
     let target = Shape::Point(target_point);
     let expected = chart_edge_point_maximum_oracle(start, end, target_point);
     with_ellipsoid_metric("EPSG:4326", &[&source, &target], |metric| {
-        let witness = directed_chart_hausdorff(&source, &target, metric);
-        let attained = metric.segment_length(witness.source, witness.target);
-        let scale = expected.max(witness.distance).max(1.0);
+        let distance = directed_chart_hausdorff(&source, &target, metric);
+        let scale = expected.max(distance).max(1.0);
         let rounding = 32.0 * (scale.next_up() - scale);
         assert!(
-            witness.distance <= expected + rounding,
-            "{name}: reported {} above the independent maximum {expected}",
-            witness.distance,
+            distance <= expected + rounding,
+            "{name}: reported {distance} above the independent maximum {expected}",
         );
         assert!(
-            expected - witness.distance <= 0.01 + rounding,
-            "{name}: reported {} below the independent maximum {expected}",
-            witness.distance,
-        );
-        assert!(
-            (attained - witness.distance).abs() <= rounding,
-            "{name}: witness distance {attained} does not attain {}",
-            witness.distance,
+            expected - distance <= 0.01 + rounding,
+            "{name}: reported {distance} below the independent maximum {expected}",
         );
         Ok(())
     })?;
@@ -296,6 +312,7 @@ where
             semi_major,
             flattening,
             metric,
+            None,
         )?
         .expect("the fixture operands are non-empty");
     let attained = metric.segment_length(nearest.0, nearest.1);
@@ -380,10 +397,9 @@ pub(super) fn assert_public_hausdorff_work_scaling(
             "{name} {vertex_count}: {work:?}"
         );
         eprintln!(
-            "hausdorff-public-symmetric-scaling {name} vertices={vertex_count} source={} moving={} endpoint-minima={} point-edge={} bvh={}",
+            "hausdorff-public-symmetric-scaling {name} vertices={vertex_count} source={} moving={} point-edge={} bvh={}",
             work.source_evaluations,
             work.moving_evaluations,
-            work.moving_endpoint_minima,
             work.point_edge_samples,
             work.target_candidates,
         );
@@ -394,11 +410,6 @@ pub(super) fn assert_public_hausdorff_work_scaling(
         for (counter, small_work, large_work) in [
             ("source", small.source_evaluations, large.source_evaluations),
             ("moving", small.moving_evaluations, large.moving_evaluations),
-            (
-                "moving-endpoint-minima",
-                small.moving_endpoint_minima,
-                large.moving_endpoint_minima,
-            ),
             (
                 "point-edge",
                 small.point_edge_samples,

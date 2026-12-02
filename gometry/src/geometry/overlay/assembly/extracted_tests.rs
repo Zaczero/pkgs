@@ -1,8 +1,6 @@
 use super::super::test_support::{chain_coords, chains_coordinate_bits};
 use crate::geometry::overlay::{Strictness, merge_chains};
-use crate::geometry::{
-    CoordSeq, CoordinateAxes, GeometryErrorKind, MOrdinate, Point, Shape, ZOrdinate,
-};
+use crate::geometry::{CoordSeq, CoordinateAxes, GeometryErrorKind, MOrdinate, Point, ZOrdinate};
 
 #[test]
 fn merge_chains_discards_empty_and_xy_coincident_sequences() {
@@ -191,26 +189,33 @@ fn merge_chains_preserves_coordinate_axis_mismatch_error() {
     ));
 }
 
-/// Every overlay lane leaves through one builder, so a node on a straight
-/// run never survives to the output, whichever lane produced the ring.
 #[test]
-fn overlay_output_rings_carry_no_collinear_nodes() {
+fn overlay_output_rings_preserve_selected_support() {
     let shape = |wkt: &str| crate::io::parse_wkt(wkt).unwrap();
-    let wkt = |shape: &Shape| crate::io::to_wkt(shape).unwrap();
     let holed = shape("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))");
     let plain = shape("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))");
     let partner = shape("POLYGON ((1 1, 3 1, 3 4, 1 4, 1 1))");
     let strict = Strictness::Strict;
-    assert_eq!(
-        wkt(&plain.union(&partner, strict).unwrap()),
-        "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))"
+    assert!(
+        plain
+            .union(&partner, strict)
+            .unwrap()
+            .equals(&plain)
+            .unwrap()
     );
-    assert_eq!(
-        wkt(&holed.union(&partner, strict).unwrap()),
-        "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))"
+    assert!(
+        holed
+            .union(&partner, strict)
+            .unwrap()
+            .equals(&plain)
+            .unwrap()
     );
-    assert_eq!(
-        wkt(&holed.difference(&partner, strict).unwrap()),
-        "POLYGON ((0 0, 4 0, 4 4, 3 4, 3 1, 1 1, 1 4, 0 4, 0 0))"
+    let expected = shape("POLYGON ((0 0, 4 0, 4 4, 3 4, 3 1, 1 1, 1 4, 0 4, 0 0))");
+    assert!(
+        holed
+            .difference(&partner, strict)
+            .unwrap()
+            .equals(&expected)
+            .unwrap()
     );
 }

@@ -15,19 +15,25 @@ fn rectangle(minx: f64, miny: f64, maxx: f64, maxy: f64) -> Polygon {
     )
 }
 fn donut() -> Polygon {
-    Polygon::new(rectangle(0.0, 0.0, 10.0, 10.0).shell, vec![
-        Ring::from_closed(
-            CoordSeq::try_from_points(&[
-                Point::new_raw_xy(3.0, 3.0),
-                Point::new_raw_xy(7.0, 3.0),
-                Point::new_raw_xy(7.0, 7.0),
-                Point::new_raw_xy(3.0, 7.0),
-                Point::new_raw_xy(3.0, 3.0),
-            ])
+    Polygon::new(
+        rectangle(0.0, 0.0, 10.0, 10.0)
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .clone(),
+        vec![
+            Ring::from_closed(
+                CoordSeq::try_from_points(&[
+                    Point::new_raw_xy(3.0, 3.0),
+                    Point::new_raw_xy(7.0, 3.0),
+                    Point::new_raw_xy(7.0, 7.0),
+                    Point::new_raw_xy(3.0, 7.0),
+                    Point::new_raw_xy(3.0, 3.0),
+                ])
+                .unwrap(),
+            )
             .unwrap(),
-        )
-        .unwrap(),
-    ])
+        ],
+    )
 }
 fn prepared_q_topology(
     shape: &Shape,

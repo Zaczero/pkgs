@@ -3,6 +3,7 @@ use super::{
     CoordSeq, CoordinateAxes, FastHashMap, HasM, HasZ, Hash, Point, Shape, ShapeOwnerKey,
     SharedShapeOwners, column_minmax,
 };
+use crate::work::{Unmetered, Work, WorkResult};
 
 #[derive(Clone, Copy)]
 enum Ordinate {
@@ -104,6 +105,16 @@ impl OrdinateExtremaMemo {
             ),
             Shape::GeometryCollection(_) => unreachable!("handled above"),
             Shape::Empty(..) => None,
+            crate::geometry::Shape::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    self.run_extrema(coords, ordinate)
+                },
+                crate::geometry::ExtendedParts::Members(members) => merge_ordinate_extrema(
+                    members
+                        .iter()
+                        .filter_map(|member| self.shape_extrema(member, ordinate)),
+                ),
+            },
         }
     }
 }
@@ -127,6 +138,11 @@ impl Shape {
     /// The axes carried by this geometry's coordinates (the union over all
     /// vertices). The single source of truth for dimensionality.
     pub fn axes(&self) -> CoordinateAxes {
+        self.axes_with_work(&mut Unmetered).expect("unmetered axes")
+    }
+
+    /// Read declared axes, charging structural inspections, not vertices.
+    pub(crate) fn axes_with_work<W: Work>(&self, work: &mut W) -> WorkResult<W, CoordinateAxes> {
         // Coordinate sequences store ordinate presence in column flags, and
         // multipart payloads retain their validated common axes. Polygon rings
         // and geometry collections still use the structural scans below.
@@ -136,13 +152,21 @@ impl Shape {
             &mut has_z,
             &mut has_m,
             &mut SharedShapeOwners::for_collections(),
-        );
-        CoordinateAxes::new(HasZ(has_z), HasM(has_m))
+            work,
+        )?;
+        Ok(CoordinateAxes::new(HasZ(has_z), HasM(has_m)))
     }
 
-    fn fold_axes(&self, has_z: &mut bool, has_m: &mut bool, owners: &mut SharedShapeOwners) {
+    fn fold_axes<W: Work>(
+        &self,
+        has_z: &mut bool,
+        has_m: &mut bool,
+        owners: &mut SharedShapeOwners,
+        work: &mut W,
+    ) -> WorkResult<W, ()> {
+        work.charge(1)?;
         if *has_z && *has_m {
-            return;
+            return Ok(());
         }
         match self {
             Self::Point(point) => {
@@ -162,7 +186,9 @@ impl Shape {
                 *has_m |= lines.axes().has_m();
             },
             Self::Polygon(polygon) => {
-                for ring in polygon.rings() {
+                let rings = polygon.rings();
+                work.charge_product(rings.len(), 1)?;
+                for ring in rings {
                     *has_z |= ring.zs().is_some();
                     *has_m |= ring.ms().is_some();
                 }
@@ -174,17 +200,22 @@ impl Shape {
             Self::GeometryCollection(geometries) => {
                 if !owners.first_collection(geometries.as_slice(), geometries.members_are_shared())
                 {
-                    return;
+                    return Ok(());
                 }
                 for geometry in geometries {
-                    geometry.fold_axes(has_z, has_m, owners);
+                    geometry.fold_axes(has_z, has_m, owners, work)?;
                 }
             },
             Self::Empty(_, axes) => {
                 *has_z |= axes.has_z();
                 *has_m |= axes.has_m();
             },
+            Self::Extended(extended) => {
+                *has_z |= extended.axes().has_z();
+                *has_m |= extended.axes().has_m();
+            },
         }
+        Ok(())
     }
 
     pub fn coordinate_axes(&self) -> &'static str {
@@ -197,7 +228,9 @@ impl Shape {
             &mut has_z,
             &mut has_m,
             &mut SharedShapeOwners::for_collections(),
-        );
+            &mut Unmetered,
+        )
+        .expect("unmetered axes");
         has_z
     }
 
@@ -214,7 +247,9 @@ impl Shape {
             &mut has_z,
             &mut has_m,
             &mut SharedShapeOwners::for_collections(),
-        );
+            &mut Unmetered,
+        )
+        .expect("unmetered axes");
         has_m
     }
 
@@ -296,7 +331,7 @@ impl Shape {
                     }
                 }
             },
-            Self::GeometryCollection(_) => {
+            Self::GeometryCollection(_) | Self::Extended(_) => {
                 merge_ord_extremes(
                     extremes,
                     OrdinateExtremaMemo::for_shape(self).shape_extrema(self, ordinate),
@@ -344,6 +379,12 @@ where
                 || parts
                     .iter()
                     .all(|part| shape_axes_all_ord(part, seq_ord, point_ord, owners))
+        },
+        crate::geometry::Shape::Extended(extended) => match extended.parts() {
+            crate::geometry::ExtendedParts::Coords(coords) => seq_ord(coords).is_some(),
+            crate::geometry::ExtendedParts::Members(members) => members
+                .iter()
+                .all(|member| shape_axes_all_ord(member, seq_ord, point_ord, owners)),
         },
     }
 }

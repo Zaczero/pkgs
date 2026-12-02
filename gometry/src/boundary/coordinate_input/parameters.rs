@@ -137,36 +137,6 @@ impl<'a, 'py> FromPyObject<'a, 'py> for DefaultedF64Input {
     }
 }
 
-/// Integer counterpart of [`DefaultedF64Input`] for broadcastable integer
-/// kwargs (e.g. ``smooth(iterations=2)``).
-pub enum DefaultedI64Input {
-    Default(i64),
-    Supplied(Py<PyAny>),
-}
-
-impl DefaultedI64Input {
-    /// Resolve to [`I64Param`] after the unary/array receiver length is known.
-    pub(crate) fn resolve(self, py: Python<'_>, name: &str, len: usize) -> PyResult<I64Param> {
-        match self {
-            Self::Default(value) => Ok(I64Param::Scalar(value)),
-            Self::Supplied(value) => I64Param::parse(value.bind(py), name, len),
-        }
-    }
-}
-
-impl<'a, 'py> FromPyObject<'a, 'py> for DefaultedI64Input {
-    type Error = PyErr;
-
-    fn extract(value: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        if value.is_none() {
-            return Err(PyTypeError::new_err(
-                "parameter cannot be None; omit it to use the default",
-            ));
-        }
-        Ok(Self::Supplied(value.as_any().clone().unbind()))
-    }
-}
-
 /// A finite-`f64` transform argument that is EITHER one value broadcast to
 /// every row of a `GeometryArray`, OR a per-row sequence (`list`/`tuple`/
 /// `ndarray`/buffer/iterable) of length equal to the array. The scalar is the

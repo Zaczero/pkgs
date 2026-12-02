@@ -1,8 +1,10 @@
+use super::super::axis_groups::{AxisParts, OutputAxesGroups};
 use super::{
     CoordSeq, CoordinateAxes, ExactLineSource, ExactPartition, ExactSourceInventory,
     ExpansionBudget, GeometryErrorKind, GeometryKind, LineSeq, NodeId, NodeParts, Point, Polygon,
     ResolvedNodePoints, ResourceError, Result, Ring, Segment, Shape, XY, embedding,
 };
+use crate::geometry::graph::CellTopology as _;
 
 #[derive(Debug)]
 pub(in crate::geometry) struct ExactLineEmission<'p> {
@@ -43,8 +45,9 @@ impl ExactSourceInventory {
         &self,
         partition: &'p ExactPartition<'_>,
         operation: &'static str,
+        budget: &mut ExpansionBudget,
     ) -> Result<ExactLineEmission<'p>> {
-        partition.emit_lines(&self.source_operands, operation)
+        partition.emit_lines(&self.source_operands, operation, budget)
     }
 
     pub(super) fn coordinates_from_nodes(
@@ -192,6 +195,73 @@ impl ExactSourceInventory {
             );
         }
 
+        if let (Some(components), None) = (by_node.components(), &polygon_publication) {
+            debug_assert_eq!(parts.points.len(), components.points.len());
+            debug_assert_eq!(parts.lines.len(), components.lines.len());
+            debug_assert_eq!(parts.polygons.len(), components.polygons.len());
+            let xy = by_node.coordinates();
+            let mut groups = OutputAxesGroups::default();
+            for (node, requested) in parts.points.into_iter().zip(&components.points) {
+                let requested = requested.union(components.point_demand(node));
+                let axes =
+                    component_axes([node], by_node, declared_axes, requested, strict, operation)?;
+                groups.for_axes(axes).points.push(with_axes(
+                    by_node.point(node, embedding::Embedding::xy_at(xy, node)),
+                    axes,
+                ));
+            }
+            for (line, &requested) in parts.lines.into_iter().zip(&components.lines) {
+                let axes = component_axes(
+                    line.iter().copied(),
+                    by_node,
+                    declared_axes,
+                    requested,
+                    strict,
+                    operation,
+                )?;
+                groups
+                    .for_axes(axes)
+                    .lines
+                    .push(self.coordinates_from_nodes(&line, by_node, axes)?);
+            }
+            for (polygon, &requested) in parts.polygons.into_iter().zip(&components.polygons) {
+                let axes = component_axes(
+                    polygon.iter().flatten().copied(),
+                    by_node,
+                    declared_axes,
+                    requested,
+                    strict,
+                    operation,
+                )?;
+                let mut rings = polygon.iter().map(|ring| {
+                    Ring::try_from_closed(self.coordinates_from_nodes(ring, by_node, axes)?)
+                });
+                let shell = rings.next().expect("polygon has a shell")?;
+                groups
+                    .for_axes(axes)
+                    .polygons
+                    .push(Polygon::new(shell, rings.collect::<Result<Vec<_>>>()?));
+            }
+            let mut output = Vec::new();
+            for (
+                axes,
+                AxisParts {
+                    points,
+                    lines,
+                    polygons,
+                },
+            ) in groups.into_nonempty()
+            {
+                output.push(assemble_node_parts(
+                    points, lines, polygons, axes, axes, axes,
+                )?);
+            }
+            return match <[Shape; 1]>::try_from(output) {
+                Ok([shape]) => Ok(shape),
+                Err(parts) => Shape::geometry_collection(parts),
+            };
+        }
+
         let point_axes = bucket_axes(
             parts.points.iter().copied(),
             by_node,
@@ -327,6 +397,17 @@ pub(super) fn bucket_axes<I: IntoIterator<Item = NodeId>>(
     strict: bool,
     operation: &str,
 ) -> Result<crate::geometry::CoordinateAxes> {
+    component_axes(nodes, points, declared, declared, strict, operation)
+}
+
+fn component_axes<I: IntoIterator<Item = NodeId>>(
+    nodes: I,
+    points: &ResolvedNodePoints,
+    declared: CoordinateAxes,
+    requested: CoordinateAxes,
+    strict: bool,
+    operation: &str,
+) -> Result<CoordinateAxes> {
     if !declared.has_z() && !declared.has_m() {
         return Ok(crate::geometry::CoordinateAxes::XY);
     }
@@ -347,7 +428,7 @@ pub(super) fn bucket_axes<I: IntoIterator<Item = NodeId>>(
         crate::geometry::HasZ(has_z),
         crate::geometry::HasM(has_m),
     );
-    if strict && axes != declared {
+    if strict && axes.intersection(requested) != requested {
         return Err(GeometryErrorKind::ordinate_dropped(operation));
     }
     Ok(axes)
@@ -432,31 +513,42 @@ impl ExactPartition<'_> {
         &self,
         source_operands: &[u32],
         operation: &'static str,
+        budget: &mut ExpansionBudget,
     ) -> Result<ExactLineEmission<'_>> {
-        let spans = (0..self.spans.len()).map(|span| span as u32);
-        let emission = self.span_emission(spans);
-        let emissions = [&emission];
-        let embedding = self.embed(&emissions, operation)?;
-
+        let retained = super::retained::RetainedDrawing::build(self, operation, budget)?;
+        let line_count = retained.cells.span_count();
         let mut offsets = Vec::new();
-        let offset_capacity = self
-            .spans
-            .len()
+        let offset_capacity = line_count
             .checked_add(1)
             .ok_or(ResourceError::SizeOverflow)?;
         offsets.reserve(offset_capacity);
         offsets.push(0);
         let mut owners = Vec::new();
-        for span_index in 0..self.spans.len() {
+        let append = |owners: &mut Vec<ExactLineSource>, span_index: usize, flip: bool| {
             for &(source, reversed) in self.owners(span_index) {
                 let operand = source_operands[source as usize];
-                owners.push(ExactLineSource { operand, reversed });
+                owners.push(ExactLineSource {
+                    operand,
+                    reversed: reversed ^ flip,
+                });
+            }
+        };
+        let mut items = Vec::with_capacity(line_count);
+        for (atom, nodes) in retained.atomic_lines() {
+            items.push(nodes);
+            for source in retained
+                .cells
+                .graph
+                .atom_uses(&retained.cells.graph.atoms[atom])
+            {
+                append(&mut owners, source.input, source.reversed);
             }
             offsets.push(u32::try_from(owners.len()).map_err(|_| ResourceError::SizeOverflow)?);
         }
+        let embedding = embedding::Embedding::from_retained(self, retained);
         Ok(ExactLineEmission {
             embedding,
-            items: emission.items,
+            items,
             owners,
             offsets,
         })
@@ -513,7 +605,12 @@ mod tests {
         assert_eq!(axes, CoordinateAxes::XY);
         let published = polygons.first().expect("one polygon was published");
         assert_eq!(published.axes(), CoordinateAxes::XY);
-        let coordinates = published.shell.coords().iter().collect::<Vec<_>>();
+        let coordinates = published
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords()
+            .iter()
+            .collect::<Vec<_>>();
         assert!(coordinates.contains(&Point::new_raw_xy(0.0, 0.0)));
         assert!(coordinates.contains(&Point::new_raw_xy(0.0, 10.0)));
     }

@@ -27,6 +27,11 @@ from _bench_public_cases import (
     PublicCase,
     _case,
     _compare_areal_result,
+    build_spherical_contains,
+    build_spherical_country_contains,
+    build_spherical_distance,
+    build_spherical_line_length,
+    build_viewport_refine_workflow,
     exact_mask,
     normalized_index_pairs,
     normalized_tile_set,
@@ -56,7 +61,7 @@ def _candidate_case(operation: ScalingOperation) -> PublicCase:
             origin_y,
             origin_x + index * spacing + 1.0,
             origin_y + 1.0,
-            crs=32634,
+            space=gm.Space(crs=32634),
         )
         for index in range(index_count)
     ])
@@ -81,11 +86,11 @@ def _candidate_case(operation: ScalingOperation) -> PublicCase:
         tree = shapely.STRtree(boxes_sh[:point])
         queries_gm = gm.GeometryArray([
             gm.box(
-                origin_x + (index % point) * spacing + 0.1,
+                origin_x + index % point * spacing + 0.1,
                 origin_y + 0.1,
-                origin_x + (index % point) * spacing + 0.2,
+                origin_x + index % point * spacing + 0.2,
                 origin_y + 0.2,
-                crs=32634,
+                space=gm.Space(crs=32634),
             )
             for index in range(1_000)
         ])
@@ -109,15 +114,11 @@ def _candidate_case(operation: ScalingOperation) -> PublicCase:
                 origin_y + 0.1,
                 origin_x + index * spacing + 0.2,
                 origin_y + 0.2,
-                crs=32634,
+                space=gm.Space(crs=32634),
             )
             if index < matching
             else gm.box(
-                1_000_000.0,
-                1_000_000.0,
-                1_000_001.0,
-                1_000_001.0,
-                crs=32634,
+                1000000.0, 1000000.0, 1000001.0, 1000001.0, space=gm.Space(crs=32634)
             )
             for index in range(1_000)
         ])
@@ -147,7 +148,7 @@ def _candidate_case(operation: ScalingOperation) -> PublicCase:
             origin_y - 0.5,
             origin_x + point * spacing - 0.5,
             origin_y + 1.5,
-            crs=32634,
+            space=gm.Space(crs=32634),
         )
         query_sh = shapely.box(
             origin_x - 0.5,
@@ -349,6 +350,16 @@ def _point_in_polygon_case(operation: ScalingOperation) -> PublicCase:
 
 
 def _builder_for(operation: ScalingOperation) -> Callable[[], PublicCase]:
+    if operation.curve_id == 'spherical-country-query-rows':
+        return lambda: build_spherical_country_contains(count=int(operation.point))
+    if operation.curve_id == 'viewport-refinement-tolerance':
+        return lambda: build_viewport_refine_workflow(float(operation.point))
+    if operation.curve_id == 'spherical-line-vertices':
+        return lambda: build_spherical_line_length(int(operation.point))
+    if operation.curve_id == 'spherical-prepared-query-rows':
+        return lambda: build_spherical_contains(count=int(operation.point))
+    if operation.curve_id == 'spherical-distance-rows':
+        return lambda: build_spherical_distance(int(operation.point))
     if operation.curve_id.startswith('spatial-index-'):
         return lambda: _candidate_case(operation)
     if operation.curve_id == 'overlay-input-count':

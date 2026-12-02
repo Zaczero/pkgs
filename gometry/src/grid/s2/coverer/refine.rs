@@ -1,5 +1,5 @@
 use super::{
-    BinaryHeap, Candidate, CellClass, CellId, CoverBudgetExceeded, CoverContext, CoverError,
+    BinaryHeap, Candidate, CellClass, CellClassifier, CellId, CoverBudgetExceeded, CoverError,
     CoverRule, CoverStats, Coverer, Face, MAX_LEVEL, Reverse, admit_visible_candidate,
     classify_one, cover_total, debug_assert_budget, ensure_cover_budget, is_visible,
     productive_state, retain_productive, stage_children_at,
@@ -9,7 +9,7 @@ impl Coverer {
     /// Classify the six face roots into the phase-1 DFS stack or phase-2 queue.
     pub(super) fn seed_faces(
         self,
-        ctx: &CoverContext<'_>,
+        ctx: &mut impl CellClassifier,
         rule: CoverRule,
         cells: &mut Vec<(CellId, bool)>,
         dfs: &mut Vec<Candidate>,
@@ -82,7 +82,7 @@ impl Coverer {
     /// charged (same class as R11 B2, applied at the min_level queue entry).
     pub(super) fn force_min_level(
         self,
-        ctx: &CoverContext<'_>,
+        ctx: &mut impl CellClassifier,
         rule: CoverRule,
         cells: &mut Vec<(CellId, bool)>,
         dfs: &mut Vec<Candidate>,
@@ -178,7 +178,7 @@ impl Coverer {
     /// adaptive `target_cells` guide.
     pub(super) fn adaptive_emit(
         self,
-        ctx: &CoverContext<'_>,
+        ctx: &mut impl CellClassifier,
         rule: CoverRule,
         cells: &mut Vec<(CellId, bool)>,
         queue: &mut BinaryHeap<(Reverse<u8>, CellId, Candidate)>,
@@ -207,7 +207,7 @@ impl Coverer {
     /// becomes a second result-sized frontier.
     pub(super) fn drain_invisible(
         self,
-        ctx: &CoverContext<'_>,
+        ctx: &mut impl CellClassifier,
         rule: CoverRule,
         cells: &mut Vec<(CellId, bool)>,
         queue: &mut BinaryHeap<(Reverse<u8>, CellId, Candidate)>,
@@ -228,7 +228,7 @@ impl Coverer {
     /// not classify the finite fan a second time.
     fn process_adaptive_candidate(
         self,
-        ctx: &CoverContext<'_>,
+        ctx: &mut impl CellClassifier,
         rule: CoverRule,
         cells: &mut Vec<(CellId, bool)>,
         queue: &mut BinaryHeap<(Reverse<u8>, CellId, Candidate)>,

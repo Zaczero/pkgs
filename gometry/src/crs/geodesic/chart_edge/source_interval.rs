@@ -1,3 +1,5 @@
+//! Retained Chart interval evaluation and original-sheet publication.
+
 use super::ChartEdge;
 use crate::error::Result;
 use crate::geographic::retained_exact::edges::{
@@ -8,18 +10,59 @@ use crate::geometry::segments::projection::segment_projection;
 use crate::geometry::{GeometryErrorKind, Point, Segment, SegmentProjection, XY};
 
 impl ChartEdge {
+    /// Evaluate an admitted `[0, 1]` source parameter before narrowing its
+    /// retained native position.
+    pub(crate) fn exact_chart_position(
+        &self,
+        parameter: &crate::geometry::ExactDyadic,
+    ) -> Result<[crate::geometry::ExactDyadic; 2]> {
+        use crate::geometry::ExactDyadic;
+
+        let longitude = self.retained_displacement();
+        let [start, end] = longitude.endpoints();
+        let start = ExactDyadic::from_f64(start.get());
+        let delta = ExactDyadic::from_f64(end.get())
+            .try_subtract(start.clone())?
+            .try_add(
+                ExactDyadic::from_f64(self.frame.longitude().period())
+                    .try_product(&ExactDyadic::from_i64(longitude.periods()))?,
+            )?;
+        let latitude = ExactDyadic::from_f64(self.latitude.start());
+        let latitude_delta =
+            ExactDyadic::from_f64(self.latitude.end()).try_subtract(latitude.clone())?;
+        Ok([
+            start.try_add(delta.try_product(parameter)?)?,
+            latitude.try_add(latitude_delta.try_product(parameter)?)?,
+        ])
+    }
+
     /// Intended position on the chart edge before canonical point emission.
     pub(crate) fn chart_position(&self, t: f64) -> Result<crate::geometry::Point> {
         let axis = self.frame.longitude();
-        let longitude = self.retained_longitude();
+        let longitude = self.retained_displacement();
         let site: crate::geographic::RetainedLongitudeSite = axis.native_site_at(&longitude, t)?;
         let longitude = axis.lifted_site_longitude(site)?;
         let latitude = crate::geometry::interpolate_subdivision_ordinate(
-            self.start_latitude,
-            self.end_latitude,
+            self.latitude.start(),
+            self.latitude.end(),
             t,
         );
         Ok(crate::geometry::Point::new_raw_xy(longitude, latitude))
+    }
+
+    /// Sample XY in the authored source sheet, including literal endpoint spellings.
+    #[expect(
+        clippy::float_cmp,
+        reason = "zero and one select the authored endpoint records without chart evaluation"
+    )]
+    pub(crate) fn source_xy_at(&self, [start, end]: [Point; 2], parameter: f64) -> Result<Point> {
+        if parameter == 0.0 {
+            return Ok(start.to_xy());
+        }
+        if parameter == 1.0 {
+            return Ok(end.to_xy());
+        }
+        self.source_sheet_point(start, end, parameter, self.chart_position(parameter)?)
     }
 
     /// Publish one point in the original source sheet while keeping the
@@ -41,7 +84,7 @@ impl ChartEdge {
         if parameter == 1.0 {
             return Ok(source_end);
         }
-        let retained = self.retained_longitude();
+        let retained = self.retained_displacement();
         let longitude = if source_start.x == source_end.x && retained.periods() == 0 {
             source_start.x
         } else {
@@ -63,9 +106,9 @@ impl ChartEdge {
             .chart_step(start.x, end.x)
             .map_err(|error| GeometryErrorKind::Invalid(error.to_string().into()))?;
         retained_source_interval_reads_as(
-            self.retained_longitude(),
+            self.retained_displacement(),
             self.frame,
-            [self.start_latitude, self.end_latitude],
+            [self.latitude.start(), self.latitude.end()],
             from_parameter,
             to_parameter,
             readback,
@@ -76,7 +119,7 @@ impl ChartEdge {
 
     pub(crate) fn source_interval_initial_piece_count(&self, from: f64, to: f64) -> Result<usize> {
         retained_source_interval_initial_piece_count(
-            self.retained_longitude(),
+            self.retained_displacement(),
             self.frame.longitude(),
             from,
             to,
@@ -134,7 +177,7 @@ impl ChartEdge {
         }
         if previous.x == end.x {
             let axis = self.frame.longitude();
-            let retained = self.retained_longitude();
+            let retained = self.retained_displacement();
             let start_site = retained_source_sheet_site(source_start.x, retained, axis, from)?;
             let end_site = retained_source_sheet_site(source_start.x, retained, axis, to)?;
             // RN is monotone over the exact affine source longitude. When both
@@ -238,7 +281,7 @@ impl ChartEdge {
         let axis = self.frame.longitude();
         // The start alias folds a full-turn edge onto one endpoint. The stored
         // chart-step delta makes the midpoint the reference for its full lifted span.
-        let longitude = self.retained_longitude();
+        let longitude = self.retained_displacement();
         let midpoint: crate::geographic::RetainedLongitudeSite = axis
             .native_site_at(&longitude, 0.5)
             .map_err(|error| crate::crs::CrsError::message(error.to_string()))?;
@@ -248,7 +291,7 @@ impl ChartEdge {
         let lifted_longitude = axis
             .nearest_longitude_alias(midpoint_longitude, point.x)
             .map_err(|error| crate::crs::CrsError::message(error.to_string()))?;
-        let scale = if self.latitude_delta.is_finite() {
+        let scale = if self.latitude.delta().is_finite() {
             1.0
         } else {
             0.25
@@ -257,13 +300,13 @@ impl ChartEdge {
             start: XY::new(0.0, 0.0),
             end: XY::new(
                 self.longitude_delta_native * scale,
-                self.end_latitude * scale - self.start_latitude * scale,
+                self.latitude.end() * scale - self.latitude.start() * scale,
             ),
         };
         let start_longitude = self.longitude.endpoints()[0].get();
         let query = XY::new(
             lifted_longitude * scale - start_longitude * scale,
-            point.y * scale - self.start_latitude * scale,
+            point.y * scale - self.latitude.start() * scale,
         );
         Ok((segment_projection(query, segment)?, query, segment))
     }

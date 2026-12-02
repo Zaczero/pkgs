@@ -146,24 +146,24 @@ def test_linear_referencing_edge_positions() -> None:
 
 
 def test_geodesic_point_operations_at_poles_and_antimeridian() -> None:
-    pole = gm.Point(0.0, 90.0, crs=4326)
+    pole = gm.Point(0.0, 90.0, space=gm.Space(crs=4326))
     south_a = pole.destination(0.0, 1000.0)
     south_b = pole.destination(90.0, 1000.0)
     assert south_a.y == pytest.approx(south_b.y, abs=1e-09)
-    start = gm.Point(170.0, 10.0, crs=4326)
+    start = gm.Point(170.0, 10.0, space=gm.Space(crs=4326))
     out = start.destination(90.0, 2000000.0)
     bearing_back = gm.bearing(out, start)
     home = out.destination(bearing_back, gm.distance(out, start))
     assert gm.distance(home, start) < 0.001
-    a = gm.Point(179.0, 5.0, crs=4326)
-    b = gm.Point(-179.0, 5.0, crs=4326)
+    a = gm.Point(179.0, 5.0, space=gm.Space(crs=4326))
+    b = gm.Point(-179.0, 5.0, space=gm.Space(crs=4326))
     mid = gm.point_between(a, b, 0.5, normalized=True)
     assert gm.distance(mid, a) == pytest.approx(gm.distance(mid, b), rel=1e-09)
 
 
 def test_epoch_survives_geometry_rebuilding_operations() -> None:
-    a = gm.box(0, 0, 2, 2, crs=4326, epoch=2020.0)
-    b = gm.box(1, 1, 3, 3, crs=4326, epoch=2020.0)
+    a = gm.box(0, 0, 2, 2, space=gm.Space(crs=4326, epoch=2020.0))
+    b = gm.box(1, 1, 3, 3, space=gm.Space(crs=4326, epoch=2020.0))
     rebuilt = [
         a.buffer(0.5),
         a.simplify(0.01),

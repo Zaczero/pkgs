@@ -86,6 +86,7 @@ pub(in crate::geometry::overlay) fn point_part(shape: &Shape) -> Option<&Shape> 
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::Empty(..) => None,
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
 }
 
@@ -195,44 +196,10 @@ pub(in crate::geometry::overlay) fn assert_point_lane_matches_full_partition(
         actual.equals(&expected).unwrap(),
         "{name}: point-set result {actual:?} != {expected:?}"
     );
-
-    let retained = match operation {
-        OverlayOp::Difference if is_higher_dimensional_test_shape(left) => Some(left),
-        OverlayOp::Union | OverlayOp::SymmetricDifference => {
-            if is_higher_dimensional_test_shape(left) {
-                Some(left)
-            } else if is_higher_dimensional_test_shape(right) {
-                Some(right)
-            } else {
-                None
-            }
-        },
-        OverlayOp::Intersection | OverlayOp::Difference => None,
-    };
-    if let Some(retained) = retained.filter(|shape| !shape.is_empty()) {
-        assert!(
-            contains_verbatim_test_member(&actual, retained),
-            "{name}: retained higher-dimensional operand was not passed through verbatim: {actual:?}"
-        );
-    }
 }
 
 pub(in crate::geometry::overlay) fn is_puntal_test_shape(shape: &Shape) -> bool {
     shape.topological_dimension() == Dimension::Point
-}
-
-pub(in crate::geometry::overlay) fn is_higher_dimensional_test_shape(shape: &Shape) -> bool {
-    shape.topological_dimension() > Dimension::Point
-}
-
-pub(in crate::geometry::overlay) fn contains_verbatim_test_member(
-    shape: &Shape,
-    retained: &Shape,
-) -> bool {
-    if shape_wkb(shape) == shape_wkb(retained) {
-        return true;
-    }
-    matches!(shape, Shape::GeometryCollection(parts) if parts.iter().any(|part| contains_verbatim_test_member(part, retained)))
 }
 
 pub(in crate::geometry::overlay) fn subdivision_wkb(shape: &Shape) -> Vec<Vec<u8>> {

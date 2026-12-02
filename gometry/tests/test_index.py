@@ -6,7 +6,7 @@ import copy
 import math
 import operator
 import sys
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import gometry as gm
 import numpy as np
@@ -18,6 +18,88 @@ from tests._support import floats, ids, pair_rows
 
 def match_rows(matches: gm.ListArray) -> list[list[int] | None]:
     return [None if row is None else row.tolist() for row in matches]
+
+
+def test_curve_candidates_keep_true_bounds_and_gathered_handles() -> None:
+    # Neither curve stores the north extremum (0, 5) as a control point.
+    arc = gm.CircularString([(5, 0), (3, 4), (-5, 0)])
+    disc = gm.CurvePolygon(gm.CircularString([(-5, 0), (5, 0), (-5, 0)]))
+    far = gm.Point(80, 80)
+    rows = gm.GeometryArray([disc, None, far, arc])[[3, 1, 0, 3, 2]]
+    index = gm.SpatialIndex(rows)
+
+    assert list(index) == [0, 2, 3, 4]
+    assert index[0] == index[3] == arc
+    assert index[2] == disc
+    assert ids(index.candidates(gm.Point(0, 5))) == [0, 2, 3]
+    assert ids(index.candidates(gm.Point(0, -5))) == [2]
+    assert ids(index.candidates(gm.Point(0, 6), distance=1)) == [0, 2, 3]
+    assert index.candidates(rows).to_list() == [
+        [0, 2, 3],
+        None,
+        [0, 2, 3],
+        [0, 2, 3],
+        [4],
+    ]
+    assert ids(gm.SpatialIndex(gm.points([0, 80], [5, 80])).candidates(arc)) == [0]
+
+
+def test_index_requires_linearization_only_when_exact_refinement_needs_it() -> None:
+    arc = gm.CircularString([(5, 0), (3, 4), (-5, 0)])
+    disc = gm.CurvePolygon(gm.CircularString([(-5, 0), (5, 0), (-5, 0)]))
+    apex = gm.Point(0, 5)
+    far = gm.Point(80, 80)
+    # Nested extended values also need the ordinary GeometryTypeError, not
+    # a panic, a silent no-match from dwithin, or a bogus nearest distance.
+    collection = gm.GeometryCollection([far, arc])
+    rows = gm.GeometryArray([collection, None, disc])
+    index = gm.SpatialIndex(rows)
+    points = gm.points([0, 80], [5, 80])
+    lines = gm.GeometryArray([gm.LineString([(-1, 5), (1, 5)]), None])
+
+    for query in (apex, points, lines):
+        with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+            index.query(query)
+        with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+            index.query(query, predicate='dwithin', distance=0.1)
+        with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+            index.join(query)
+        with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+            index.nearest(query)
+    with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+        index.self_join()
+    with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+        index.self_join(predicate='dwithin', distance=0.1)
+    with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+        gm.join(points, rows, predicate='dwithin', distance=0.1)
+
+    mixed = gm.SpatialIndex([arc, None, far])
+    assert ids(mixed.query(far)) == [2]
+    assert ids(mixed.nearest(far)) == [2]
+    assert pair_rows(mixed.self_join()) == []
+    # Even a disjoint curved query operand is not an exact predicate input.
+    simple = gm.SpatialIndex(far)
+    for query in (arc, gm.GeometryArray([None, arc])):
+        with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+            simple.query(query)
+        with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+            gm.nearest(query, [far])
+    assert ids(
+        gm.SpatialIndex(arc.linearize()).query(apex, predicate='dwithin', distance=0.01)
+    ) == [0]
+
+
+def test_index_rejects_curves_in_geodesic_refinement() -> None:
+    space = gm.Space(crs=4326, model='planar')
+    arc = gm.CircularString([(5, 0), (3, 4), (-5, 0)], space=space)
+    apex = gm.Point(0, 5, space=space)
+    far = gm.Point(80, 80, space=space)
+    index = gm.SpatialIndex([arc, None, far])
+    assert 0 in ids(index.candidates(apex, distance=1))
+    with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+        index.query(apex, predicate='dwithin', distance=1)
+    with pytest.raises(gm.GeometryTypeError, match=r'linearize\(\)'):
+        index.nearest(apex, return_distance=True)
 
 
 def test_sparse_index_releases_historical_search_structure() -> None:
@@ -105,8 +187,10 @@ def test_index_queries_and_joins_normalize_nullable_iterable_rows() -> None:
 
 @pytest.mark.parametrize('predicate', ['crosses', 'overlaps'])
 def test_geographic_index_windows_reject_invalid_query_coordinates(predicate):
-    index = gm.SpatialIndex([gm.LineString([(0, 0), (1, 0)], crs=4326)])
-    query = gm.Point(0, 91, crs=4326)
+    index = gm.SpatialIndex([
+        gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326, model='chart'))
+    ])
+    query = gm.Point(0, 91, space=gm.Space(crs=4326, model='chart'))
     with pytest.raises(
         gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 91\)'
     ):
@@ -117,15 +201,31 @@ def test_geographic_index_windows_reject_invalid_query_coordinates(predicate):
         index.query(gm.GeometryArray([query]), predicate=predicate)
 
 
-def test_empty_unframed_index_still_validates_dwithin_queries() -> None:
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_empty_unframed_index_still_validates_dwithin_queries(
+    model: Literal['planar', 'chart', 'spherical'],
+) -> None:
     index = gm.SpatialIndex()
-    geographic_query = gm.Point(0, 91, crs=4326)
+    geographic_query = gm.Point(0, 91, space=gm.Space(crs=4326, model=model))
 
     for query in (geographic_query, gm.GeometryArray([geographic_query])):
         with pytest.raises(
             gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 91\)'
         ):
             index.query(query, predicate='dwithin', distance=0.0)
+        with pytest.raises(gm.InvalidGeometryError):
+            index.candidates(query, distance=math.inf)
+        with pytest.raises(gm.InvalidGeometryError):
+            index.nearest(query)
+        with pytest.raises(gm.InvalidGeometryError):
+            index.join(query, predicate='dwithin', distance=0.0)
+
+    assert index.space is None
+    if model == 'planar':
+        # Geographic coordinates remain literal in the plane until a physical
+        # metric is requested.
+        assert ids(index.query(geographic_query)) == []
+        assert ids(index.candidates(geographic_query)) == []
 
     for query in (gm.Point(0, 0), gm.GeometryArray([gm.Point(0, 0)])):
         with pytest.raises(gm.GeometryError, match='non-negative finite number'):
@@ -138,12 +238,12 @@ def geodesic_box_boundary(
     minx, miny, maxx, maxy = bounds
     return gm.LineString(
         [(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy), (minx, miny)],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
 
 
 def test_index_and_prepared_geometry_reveal_held_geometry_frame() -> None:
-    geometry = gm.box(0, 0, 1, 1, crs=4326, epoch=2020.0)
+    geometry = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326, epoch=2020.0))
     index = gm.SpatialIndex([geometry])
     assert index.crs == geometry.crs
     assert index.epoch == geometry.epoch
@@ -153,20 +253,244 @@ def test_index_and_prepared_geometry_reveal_held_geometry_frame() -> None:
     indexed = index.get(0)
     assert indexed is not None
     cold_size = indexed.__sizeof__()
-    assert gm.contains(indexed, gm.Point(0.5, 0.5, crs=4326, epoch=2020.0))
+    assert gm.contains(
+        indexed, gm.Point(0.5, 0.5, space=gm.Space(crs=4326, epoch=2020.0))
+    )
     assert indexed.__sizeof__() > cold_size
 
 
+@pytest.mark.parametrize('operation', ['query', 'candidates', 'nearest', 'join'])
+@pytest.mark.parametrize('as_array', [False, True])
+def test_index_query_paths_accept_neutral_geographic_points(
+    operation: str,
+    as_array: bool,
+) -> None:
+    indexed = gm.LineString(
+        [(0.0, 0.0), (1.0, 0.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
+    query = gm.Point(0.5, 0.0, space=gm.Space(crs=4326, model='spherical'))
+    queries = gm.GeometryArray([query]) if as_array else query
+    index = gm.SpatialIndex([indexed])
+    handles_before = index.query(indexed)
+
+    result = getattr(index, operation)(queries)
+    if operation == 'join':
+        assert pair_rows(result) == [(0, 0)]
+    elif as_array:
+        assert match_rows(result) == [[0]]
+    else:
+        assert ids(result) == [0]
+
+    assert index.query(indexed).tolist() == handles_before.tolist() == [0]
+
+
+def test_index_query_space_check_preserves_crs_and_epoch_behavior() -> None:
+    indexed = gm.Point(
+        0.0,
+        0.0,
+        space=gm.Space(crs=4326, model='chart'),
+    )
+    index = gm.SpatialIndex([indexed])
+    axis_order_alias = gm.Point(
+        0.0,
+        0.0,
+        space=gm.Space(crs='OGC:CRS84', model='chart'),
+    )
+    assert index.query(axis_order_alias).tolist() == [0]
+
+    epoch_index = gm.SpatialIndex([
+        gm.Point(
+            0.0,
+            0.0,
+            space=gm.Space(crs=4326, epoch=2020.0, model='chart'),
+        )
+    ])
+    wrong_epoch = gm.Point(
+        0.0,
+        0.0,
+        space=gm.Space(crs=4326, epoch=2021.0, model='chart'),
+    )
+    with pytest.raises(gm.CRSMismatchError, match='coordinate epoch') as excinfo:
+        epoch_index.query(wrong_epoch)
+    assert excinfo.value.field == 'epoch'
+
+
+def test_packed_spherical_line_index_uses_arc_bounds_in_both_query_directions() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.LineString([(-45.0, 30.0), (45.0, 30.0)], space=space)
+    midpoint_latitude = math.degrees(
+        math.atan2(
+            math.sin(math.radians(30.0)),
+            math.cos(math.radians(30.0)) * math.cos(math.radians(45.0)),
+        )
+    )
+    midpoint = gm.Point(0.0, midpoint_latitude, space=space)
+    packed_line = gm.GeometryArray([source], space=space)
+    line_index = gm.SpatialIndex(packed_line)
+
+    assert ids(line_index.candidates(midpoint)) == [0]
+    assert ids(
+        line_index.query(midpoint, predicate='dwithin', distance=100.0, unit='meters')
+    ) == [0]
+
+    point_index = gm.SpatialIndex(gm.GeometryArray([midpoint], space=space))
+    assert ids(point_index.candidates(source)) == [0]
+    assert ids(
+        point_index.query(source, predicate='dwithin', distance=100.0, unit='meters')
+    ) == [0]
+
+
+def test_planar_geographic_index_refines_literal_point_line_distance() -> None:
+    space = gm.Space(crs='OGC:CRS84', model='planar')
+    line = gm.LineString([(170, 0), (-170, 0)], space=space)
+    point = gm.Point(0, 0, space=space)
+    line_index = gm.SpatialIndex([line])
+    point_index = gm.SpatialIndex([point])
+
+    assert ids(line_index.query(point, predicate='dwithin', distance=0.0)) == [0]
+    assert ids(point_index.query(line, predicate='dwithin', distance=0.0)) == [0]
+    assert ids(line_index.nearest(point)) == [0]
+    assert ids(point_index.nearest(line)) == [0]
+
+
+def test_index_queries_use_curve_model_with_neutral_geographic_points() -> None:
+    chart = gm.Space(crs='OGC:CRS84', model='chart')
+    spherical = gm.Space(crs='OGC:CRS84', model='spherical')
+    line = gm.LineString([(0, 0), (90, 0)], space=spherical)
+    point = gm.Point(45, 0, space=chart)
+    for indexed, query in ((line, point), (point, line)):
+        index = gm.SpatialIndex([indexed])
+        assert ids(index.nearest(query)) == [0]
+        assert ids(index.query(query, predicate='dwithin', distance=0.0)) == [0]
+        assert ids(index.query(query, predicate='intersects')) == [0]
+        queries = gm.GeometryArray([query], space=query.space)
+        assert match_rows(index.nearest(queries)) == [[0]]
+        assert match_rows(index.query(queries, predicate='dwithin', distance=0.0)) == [
+            [0]
+        ]
+
+    chart_line = gm.LineString([(0, 0), (90, 0)], space=chart)
+    mixed = gm.SpatialIndex([point, chart_line])
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        mixed.query(line, predicate='dwithin', distance=0.0)
+
+
+def test_spherical_index_query_covers_arc_apex_and_full() -> None:
+    space = gm.Space(crs='OGC:CRS84', model='spherical')
+    apex_latitude = math.degrees(
+        math.atan2(
+            math.sin(math.radians(60)),
+            math.cos(math.radians(60)) * math.cos(math.radians(45)),
+        )
+    )
+    point = gm.Point(0, apex_latitude, space=space)
+    line = gm.LineString([(-45, 60), (45, 60)], space=space)
+    full = gm.Polygon.full(space=space)
+    sphere = gm.Sphere(1.0)
+
+    for indexed, query in ((line, point), (point, line)):
+        index = gm.SpatialIndex([indexed])
+        assert ids(index.candidates(query, distance=0.001, metric=sphere)) == [0]
+        assert ids(
+            index.query(query, predicate='dwithin', distance=0.001, metric=sphere)
+        ) == [0]
+        queries = gm.GeometryArray([query], space=space)
+        assert match_rows(index.candidates(queries, distance=0.001, metric=sphere)) == [
+            [0]
+        ]
+        assert match_rows(
+            index.query(queries, predicate='dwithin', distance=0.001, metric=sphere)
+        ) == [[0]]
+    assert pair_rows(
+        gm.SpatialIndex([point, line]).self_join(
+            predicate='dwithin', distance=0.001, metric=sphere
+        )
+    ) == [(0, 1)]
+
+    for indexed, query in ((point, full), (full, point)):
+        index = gm.SpatialIndex([indexed])
+        assert ids(index.nearest(query, metric=sphere)) == [0]
+        assert ids(index.candidates(query, distance=math.inf, metric=sphere)) == [0]
+        assert ids(
+            index.query(query, predicate='dwithin', distance=math.inf, metric=sphere)
+        ) == [0]
+        queries = gm.GeometryArray([query], space=space)
+        assert match_rows(
+            index.candidates(queries, distance=math.inf, metric=sphere)
+        ) == [[0]]
+        assert match_rows(
+            index.query(queries, predicate='dwithin', distance=math.inf, metric=sphere)
+        ) == [[0]]
+    assert pair_rows(
+        gm.SpatialIndex([point, full]).self_join(
+            predicate='dwithin', distance=math.inf, metric=sphere
+        )
+    ) == [(0, 1)]
+
+
+def test_empty_index_keeps_space_unbound_until_first_insert() -> None:
+    query = gm.Point(0.5, 0.0, space=gm.Space(crs=4326, model='spherical'))
+    index = gm.SpatialIndex()
+
+    assert index.space is None
+    assert index.query(query).tolist() == []
+    assert index.space is None
+
+    assert index.insert(query) == 0
+    assert index.space == query.space
+    assert index.query(query).tolist() == [0]
+
+
+def test_bound_empty_index_retains_space_and_accepts_neutral_points() -> None:
+    chart_space = gm.Space(crs=4326, model='chart')
+    spherical = gm.Point(0.5, 0.0, space=gm.Space(crs=4326, model='spherical'))
+    index = gm.SpatialIndex(space=chart_space)
+
+    assert index.space == chart_space
+    assert index.query(spherical).tolist() == []
+    planar = gm.Point(0.5, 0.0, space=gm.Space(crs=4326, model='planar'))
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        index.query(planar)
+
+    indexed = gm.LineString([(0.0, 0.0), (1.0, 0.0)], space=chart_space)
+    mutable = gm.SpatialIndex([indexed])
+    assert mutable.remove(0)
+    assert len(mutable) == 0
+    assert mutable.space == chart_space
+    assert mutable.candidates(spherical).tolist() == []
+
+
+def test_index_insert_rejects_model_mismatch_without_mutation() -> None:
+    indexed = gm.LineString(
+        [(0.0, 0.0), (1.0, 0.0)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
+    spherical = gm.Point(0.5, 0.0, space=gm.Space(crs=4326, model='spherical'))
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        gm.SpatialIndex([indexed, spherical])
+
+    index = gm.SpatialIndex([indexed])
+
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        index.insert(spherical)
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        index.insert(gm.GeometryArray([spherical]))
+
+    assert len(index) == 1
+    assert index.get(0) == indexed
+
+
 def test_index_get_preserves_warmed_row_frame_cache() -> None:
-    line = gm.LineString([(0, 0), (1, 0)], crs=4326)
+    line = gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326))
     index = gm.SpatialIndex([line])
     extracted = index.get(0)
     assert extracted is not None
     # Warm only the shared shape-derived plan before the index builds its
     # frame-dependent geodesic product.
-    assert gm.intersects(extracted, gm.Point(0.5, 0, crs=4326))
+    assert gm.intersects(extracted, gm.Point(0.5, 0, space=gm.Space(crs=4326)))
     before = index.get(0).__sizeof__()
-    index.nearest(gm.Point(0.5, 1, crs=4326))
+    index.nearest(gm.Point(0.5, 1, space=gm.Space(crs=4326)))
     assert index.get(0).__sizeof__() > before
 
 
@@ -549,8 +873,8 @@ def test_mutable_index_clones_own_geodesic_caps_cache() -> None:
     # Build the left clone's lazy cap table, then query the divergent clone.
     # A shared cache used to return handle 17 here although handle 38 is over
     # 1,700 km closer.
-    left.nearest(gm.Point(-170.0, -70.0, crs=4326))
-    query = gm.Point(-170.0, -70.0, crs=4326)
+    left.nearest(gm.Point(-170.0, -70.0, space=gm.Space(crs=4326)))
+    query = gm.Point(-170.0, -70.0, space=gm.Space(crs=4326))
     actual = int(right.nearest(query)[0])
     distances = [gm.distance(query, row, unit='meters') for row in right_rows]
     expected = min(
@@ -599,8 +923,8 @@ def test_index_predicate_controls_are_keyword_only() -> None:
 
 
 def test_spatial_index_refines_extreme_scaled_dwithin() -> None:
-    left = gm.Point(-1e308, 0.0, crs=2263)
-    right = gm.Point(1e308, 0.0, crs=2263)
+    left = gm.Point(-1e308, 0.0, space=gm.Space(crs=2263))
+    right = gm.Point(1e308, 0.0, space=gm.Space(crs=2263))
     index = gm.SpatialIndex([right])
     assert (
         ids(index.query(left, predicate='dwithin', distance=5.5e307, unit='meters'))
@@ -611,8 +935,8 @@ def test_spatial_index_refines_extreme_scaled_dwithin() -> None:
     ) == [0]
 
     crs = '+proj=utm +zone=32 +datum=WGS84 +to_meter=1e200 +type=crs'
-    point = gm.Point(0.5, 0.0, crs=crs)
-    line = gm.LineString([(0.0, 0.0), (1.0, math.ulp(0.0))], crs=crs)
+    point = gm.Point(0.5, 0.0, space=gm.Space(crs=crs))
+    line = gm.LineString([(0.0, 0.0), (1.0, math.ulp(0.0))], space=gm.Space(crs=crs))
     index = gm.SpatialIndex([line])
     assert (
         ids(index.query(point, predicate='dwithin', distance=1e-124, unit='meters'))
@@ -646,15 +970,17 @@ def test_spatial_index_refines_dwithin_queries() -> None:
         idx.query(query, predicate='dwithin', distance=-1)
     with pytest.raises(ValueError, match="only valid with predicate='dwithin'"):
         idx.query(query, distance=5.0)
-    lonlat = gm.points([21.0, 22.0], [52.0, 52.0], crs=4326)
+    lonlat = gm.points([21.0, 22.0], [52.0, 52.0], space=gm.Space(crs=4326))
     lonlat_index = gm.SpatialIndex(lonlat)
-    lonlat_query = gm.Point(21.5, 52.0, crs=4326)
+    lonlat_query = gm.Point(21.5, 52.0, space=gm.Space(crs=4326))
     assert ids(
         lonlat_index.query(
-            lonlat_query, predicate='dwithin', distance=1.0, unit='planar'
+            lonlat_query, predicate='dwithin', distance=1.0, metric='cartesian'
         )
     ) == [0, 1]
-    assert ids(lonlat_index.candidates(lonlat_query, distance=1.0, unit='planar')) == [
+    assert ids(
+        lonlat_index.candidates(lonlat_query, distance=1.0, metric='cartesian')
+    ) == [
         0,
         1,
     ]
@@ -673,18 +999,203 @@ def test_spatial_index_refines_dwithin_queries() -> None:
     np.testing.assert_allclose(
         ids(lonlat_index.candidates(lonlat_query, distance=100000.0)), [0, 1]
     )
-    with pytest.raises(ValueError, match="expected 'planar' or 'meters'"):
+    with pytest.raises(ValueError, match='unit'):
         lonlat_index.query(
             lonlat_query, predicate='dwithin', distance=1.0, unit=cast('Any', 'km')
         )
+    with pytest.raises(gm.GeometryError, match="only valid with predicate='dwithin'"):
+        lonlat_index.query(lonlat_query, metric='cartesian')
+    with pytest.raises(ValueError, match='unit'):
+        lonlat_index.query(lonlat_query, unit='planar')
+    with pytest.raises(ValueError, match='unit'):
+        lonlat_index.query(
+            lonlat_query,
+            predicate='dwithin',
+            distance=1.0,
+            unit='planar',
+        )
+    with pytest.raises(gm.GeometryError, match='explicit candidate distance'):
+        lonlat_index.candidates(lonlat_query, metric='cartesian')
+    with pytest.raises(ValueError, match='unit'):
+        lonlat_index.candidates(lonlat_query, unit='planar')
+    with pytest.raises(ValueError, match='unit'):
+        lonlat_index.candidates(lonlat_query, distance=1.0, unit='planar')
+
+
+def test_selected_sphere_shape_query_bounds_match_dwithin_and_nearest() -> None:
+    space = gm.Space(crs=4326, model='planar')
+    query = gm.LineString([(0, 0), (0.01, 0)], space=space)
+    remote = gm.Point(90, 0, space=space)
+    index = gm.SpatialIndex([remote])
+    metric = gm.Sphere(radius=1_000)
+    query_rows = gm.GeometryArray([query], space=space)
+
+    assert ids(index.candidates(query, distance=2_000, metric=metric)) == [0]
+    assert ids(
+        index.query(
+            query,
+            predicate='dwithin',
+            distance=2_000,
+            metric=metric,
+        )
+    ) == [0]
+    nearest, distances = index.nearest(
+        query,
+        max_distance=2_000,
+        return_distance=True,
+        metric=metric,
+    )
+    assert ids(nearest) == [0]
+    assert distances[0] < 2_000
+    left, right = index.join(
+        query_rows,
+        predicate='dwithin',
+        distance=2_000,
+        metric=metric,
+    )
+    assert (left.tolist(), right.tolist()) == ([0], [0])
+    left, right = gm.join(
+        query_rows,
+        [remote],
+        predicate='dwithin',
+        distance=2_000,
+        metric=metric,
+    )
+    assert (left.tolist(), right.tolist()) == ([0], [0])
+    assert ids(gm.nearest(query, [remote], max_distance=2_000, metric=metric)) == [0]
+
+    self_index = gm.SpatialIndex([gm.Point(0, 0, space=space), remote])
+    left, right = self_index.self_join(
+        predicate='dwithin',
+        distance=2_000,
+        metric=metric,
+    )
+    assert (left.tolist(), right.tolist()) == ([0], [1])
+
+    assert ids(index.candidates(query, distance=2_000)) == []
+    assert ids(index.query(query, predicate='dwithin', distance=2_000)) == []
+    assert ids(index.nearest(query, max_distance=2_000)) == []
+
+
+@pytest.mark.parametrize('query_kind', ['point', 'line'])
+def test_authalic_sphere_index_queries_do_not_require_inverse_domain(
+    query_kind,
+) -> None:
+    space = gm.Space(crs='+proj=longlat +a=6378137 +f=0.1 +type=crs', model='planar')
+    remote = gm.Point(90, 0, space=space)
+    query = (
+        gm.Point(0, 0, space=space)
+        if query_kind == 'point'
+        else gm.LineString([(-1, 0), (0, 0)], space=space)
+    )
+    eccentricity = math.sqrt(1.0 - 0.9**2)
+    radius = 6_378_137.0 * math.sqrt(
+        (1.0 + 0.9**2 * math.atanh(eccentricity) / eccentricity) / 2.0
+    )
+    expected = math.pi * radius / 2.0
+    index = gm.SpatialIndex([remote])
+    metric = gm.Sphere()
+
+    assert ids(index.candidates(query, distance=expected * 1.01, metric=metric)) == [0]
+    assert ids(
+        index.query(
+            query,
+            predicate='dwithin',
+            distance=expected * 1.01,
+            metric=metric,
+        )
+    ) == [0]
+    nearest, distances = index.nearest(
+        query,
+        max_distance=expected * 1.01,
+        return_distance=True,
+        metric=metric,
+    )
+    assert ids(nearest) == [0]
+    # The nearest endpoint is exactly a quarter of the selected great circle.
+    np.testing.assert_allclose(distances, [expected], rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('surface', ['default', 'sphere'])
+def test_planar_geographic_longitude_aliases_survive_index_pruning(surface) -> None:
+    space = gm.Space(crs=4326, model='planar')
+    origin = gm.Point(0, 0, space=space)
+    alias = gm.Point(360, 0, space=space)
+    metric = None if surface == 'default' else gm.Sphere(radius=1_000)
+    metric_options = {} if metric is None else {'metric': metric}
+
+    assert gm.distance(alias, origin, **metric_options) == pytest.approx(0.0)
+    assert gm.distance(alias, origin, metric='cartesian') == 360.0
+    assert not gm.equals(alias, origin)
+
+    packed = gm.points([360], [0], space=space)
+    indexes = [
+        gm.SpatialIndex([alias]),
+        gm.SpatialIndex(packed),
+    ]
+    inserted = gm.SpatialIndex(space=space)
+    assert inserted.insert(alias) == 0
+    indexes.append(inserted)
+
+    array_query = gm.GeometryArray([origin], space=space)
+    for index in indexes:
+        assert ids(index.candidates(origin, distance=0, **metric_options)) == [0]
+        assert ids(
+            index.query(origin, predicate='dwithin', distance=0, **metric_options)
+        ) == [0]
+        assert (
+            ids(
+                index.query(origin, predicate='dwithin', distance=0, metric='cartesian')
+            )
+            == []
+        )
+        assert ids(index.nearest(origin, **metric_options)) == [0]
+        assert match_rows(
+            index.candidates(array_query, distance=0, **metric_options)
+        ) == [[0]]
+        assert match_rows(
+            index.query(array_query, predicate='dwithin', distance=0, **metric_options)
+        ) == [[0]]
+        left, right = index.join(
+            array_query,
+            predicate='dwithin',
+            distance=0,
+            **metric_options,
+        )
+        assert (left.tolist(), right.tolist()) == ([0], [0])
+
+    canonical_index = gm.SpatialIndex([origin])
+    assert ids(
+        canonical_index.query(alias, predicate='dwithin', distance=0, **metric_options)
+    ) == [0]
+    assert ids(canonical_index.nearest(alias, **metric_options)) == [0]
+
+    left, right = gm.join(
+        origin,
+        [alias],
+        predicate='dwithin',
+        distance=0,
+        **metric_options,
+    )
+    assert (left.tolist(), right.tolist()) == ([0], [0])
+
+    self_index = gm.SpatialIndex([origin, alias])
+    left, right = self_index.self_join(
+        predicate='dwithin',
+        distance=0,
+        **metric_options,
+    )
+    assert (left.tolist(), right.tolist()) == ([0], [1])
+    assert ids(self_index.query(origin, predicate='intersects')) == [0]
 
 
 @pytest.mark.parametrize(
-    ('crs', 'unit', 'row_xs', 'row_ys', 'query_xs', 'query_ys'),
+    ('crs', 'metric', 'unit', 'row_xs', 'row_ys', 'query_xs', 'query_ys'),
     [
         pytest.param(
             None,
-            'planar',
+            'cartesian',
+            None,
             [3.0, -1e8],
             [4.0, 1e8],
             [0.0, 20.0],
@@ -693,6 +1204,7 @@ def test_spatial_index_refines_dwithin_queries() -> None:
         ),
         pytest.param(
             4326,
+            None,
             'meters',
             [3.0, -170.0],
             [4.0, 70.0],
@@ -703,47 +1215,48 @@ def test_spatial_index_refines_dwithin_queries() -> None:
     ],
 )
 def test_index_dwithin_positive_infinity_matches_all_non_empty_rows(
-    crs, unit, row_xs, row_ys, query_xs, query_ys
+    crs, metric, unit, row_xs, row_ys, query_xs, query_ys
 ) -> None:
-    rows = gm.points(row_xs, row_ys, crs=crs)
+    rows = gm.points(row_xs, row_ys, space=gm.Space(crs=crs))
     index = gm.SpatialIndex(rows)
-    query = gm.Point(0.0, 0.0, crs=crs)
+    query = gm.Point(0.0, 0.0, space=gm.Space(crs=crs))
     expected = [0, 1]
+    measurement = {'metric': metric} if metric is not None else {'unit': unit}
 
-    assert gm.dwithin(query, rows[0], math.inf, unit=unit)
+    assert gm.dwithin(query, rows[0], math.inf, **measurement)
     assert (
-        ids(index.query(query, predicate='dwithin', distance=math.inf, unit=unit))
+        ids(index.query(query, predicate='dwithin', distance=math.inf, **measurement))
         == expected
     )
-    assert ids(index.candidates(query, distance=math.inf, unit=unit)) == expected
+    assert ids(index.candidates(query, distance=math.inf, **measurement)) == expected
 
     queries = gm.GeometryArray(
         [
-            gm.Point(query_xs[0], query_ys[0], crs=crs),
-            gm.Point(query_xs[1], query_ys[1], crs=crs),
-            gm.Point(crs=crs),
+            gm.Point(query_xs[0], query_ys[0], space=gm.Space(crs=crs)),
+            gm.Point(query_xs[1], query_ys[1], space=gm.Space(crs=crs)),
+            gm.Point(space=gm.Space(crs=crs)),
             None,
         ],
-        crs=crs,
+        space=gm.Space(crs=crs),
     )
     expected_groups = [expected, expected, [], None]
     assert (
         match_rows(
-            index.query(queries, predicate='dwithin', distance=math.inf, unit=unit)
+            index.query(queries, predicate='dwithin', distance=math.inf, **measurement)
         )
         == expected_groups
     )
-    assert match_rows(index.candidates(queries, distance=math.inf, unit=unit)) == [
+    assert match_rows(index.candidates(queries, distance=math.inf, **measurement)) == [
         expected,
         expected,
         [],
         None,
     ]
 
-    left, right = index.self_join(predicate='dwithin', distance=math.inf, unit=unit)
+    left, right = index.self_join(predicate='dwithin', distance=math.inf, **measurement)
     assert (left.tolist(), right.tolist()) == ([0], [1])
     left, right = gm.join(
-        [query], rows, predicate='dwithin', distance=math.inf, unit=unit
+        [query], rows, predicate='dwithin', distance=math.inf, **measurement
     )
     assert (left.tolist(), right.tolist()) == ([0, 0], expected)
 
@@ -787,9 +1300,13 @@ def test_index_candidates_and_query_return_handles_in_ascending_source_order() -
 
 
 def test_join_returns_exact_refined_index_pairs() -> None:
-    points = gm.points([0.0, 2.0, 5.0], [0.0, 0.0, 0.0], crs=4326)
+    points = gm.points([0.0, 2.0, 5.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326))
     polygons = gm.GeometryArray(
-        [gm.box(-1, -1, 1, 1, crs=4326), gm.box(1, -1, 3, 1, crs=4326)], crs=4326
+        [
+            gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)),
+            gm.box(1, -1, 3, 1, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
     )
     pairs = gm.join(points, polygons, predicate='within')
     assert isinstance(pairs, tuple)
@@ -838,20 +1355,20 @@ def test_join_supports_dwithin_and_scalar_inputs() -> None:
     assert pair_rows(
         gm.join(gm.Point(0, 0), gm.Point(0.5, 0), predicate='dwithin', distance=1)
     ) == [(0, 0)]
-    lonlat = gm.points([21.0, 22.0], [52.0, 52.0], crs=4326)
+    lonlat = gm.points([21.0, 22.0], [52.0, 52.0], space=gm.Space(crs=4326))
     assert pair_rows(
         gm.join(
-            gm.Point(21.5, 52.0, crs=4326),
+            gm.Point(21.5, 52.0, space=gm.Space(crs=4326)),
             lonlat,
             predicate='dwithin',
             distance=1.0,
-            unit='planar',
+            metric='cartesian',
         )
     ) == [(0, 0), (0, 1)]
     assert (
         pair_rows(
             gm.join(
-                gm.Point(21.5, 52.0, crs=4326),
+                gm.Point(21.5, 52.0, space=gm.Space(crs=4326)),
                 lonlat,
                 predicate='dwithin',
                 distance=1.0,
@@ -859,6 +1376,21 @@ def test_join_supports_dwithin_and_scalar_inputs() -> None:
         )
         == []
     )
+    with pytest.raises(ValueError, match='unit'):
+        gm.join(
+            gm.Point(21.5, 52.0, space=gm.Space(crs=4326)),
+            lonlat,
+            predicate='dwithin',
+            distance=1.0,
+            unit='planar',
+        )
+    with pytest.raises(ValueError, match='unit'):
+        gm.SpatialIndex(lonlat).join(
+            gm.Point(21.5, 52.0, space=gm.Space(crs=4326)),
+            predicate='dwithin',
+            distance=1.0,
+            unit='planar',
+        )
     with pytest.raises(ValueError, match='requires a non-negative distance'):
         gm.join(left, right, predicate='dwithin')
     with pytest.raises(ValueError, match='unknown predicate'):
@@ -910,8 +1442,8 @@ def test_spatial_index_contains_refine_rejects_concave_false_positive() -> None:
 
 
 def test_geometry_array_prepared_contains_and_index() -> None:
-    values = gm.points([0, 2, 0.5, 1], [0, 0, 0.5, 0], crs=4326)
-    polygon = gm.box(-1, -1, 1, 1, crs=4326)
+    values = gm.points([0, 2, 0.5, 1], [0, 0, 0.5, 0], space=gm.Space(crs=4326))
+    polygon = gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326))
     assert len(values) == 4
     assert values.total_bounds == (0.0, 0.0, 2.0, 0.5)
     np.testing.assert_array_equal(
@@ -945,7 +1477,8 @@ def test_geometry_array_prepared_contains_and_index() -> None:
         gm.disjoint(polygon, values), [False, True, False, False]
     )
     np.testing.assert_array_equal(
-        gm.equals(gm.Point(0, 0, crs=4326), values), [True, False, False, False]
+        gm.equals(gm.Point(0, 0, space=gm.Space(crs=4326)), values),
+        [True, False, False, False],
     )
     np.testing.assert_array_equal(
         gm.contains(polygon, values), [True, False, True, False]
@@ -964,10 +1497,10 @@ def test_geometry_array_prepared_contains_and_index() -> None:
         'equals',
     )
     probes = [
-        gm.box(-2, -2, 0, 0, crs=4326),
-        gm.box(-0.5, -0.5, 0.5, 0.5, crs=4326),
-        gm.Point(0, 0, crs=4326),
-        gm.LineString([(-1, -1), (1, 1)], crs=4326),
+        gm.box(-2, -2, 0, 0, space=gm.Space(crs=4326)),
+        gm.box(-0.5, -0.5, 0.5, 0.5, space=gm.Space(crs=4326)),
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.LineString([(-1, -1), (1, 1)], space=gm.Space(crs=4326)),
         polygon,
     ]
     for predicate in family:
@@ -986,11 +1519,19 @@ def test_geometry_array_prepared_contains_and_index() -> None:
                 polygon, probe
             ), (predicate, (probe).to_wkt())
     assert gm.dwithin(
-        polygon, gm.Point(2, 0, crs=4326), 1.5, unit='planar'
-    ) == gm.dwithin(polygon, gm.Point(2, 0, crs=4326), 1.5, unit='planar')
+        polygon,
+        gm.Point(2, 0, space=gm.Space(crs=4326, model='planar')),
+        1.5,
+        metric='cartesian',
+    ) == gm.dwithin(
+        polygon,
+        gm.Point(2, 0, space=gm.Space(crs=4326, model='planar')),
+        1.5,
+        metric='cartesian',
+    )
     np.testing.assert_array_equal(
-        gm.dwithin(polygon, values, 0.0, unit='planar'),
-        [gm.dwithin(polygon, item, 0.0, unit='planar') for item in list(values)],
+        gm.dwithin(polygon, values, 0.0, metric='cartesian'),
+        [gm.dwithin(polygon, item, 0.0, metric='cartesian') for item in list(values)],
     )
     assert ids(gm.SpatialIndex(values).query(polygon, predicate='contains')) == [0, 2]
     assert ids(gm.SpatialIndex(values).query(polygon, predicate='covers')) == [0, 2, 3]
@@ -1001,12 +1542,14 @@ def test_geometry_array_prepared_contains_and_index() -> None:
         gm.SpatialIndex([polygon]).query(list(values)[3], predicate='covered_by')
     ) == [0]
     assert ids(
-        gm.SpatialIndex([polygon, gm.box(2, 2, 3, 3, crs=4326)]).query(
+        gm.SpatialIndex([polygon, gm.box(2, 2, 3, 3, space=gm.Space(crs=4326))]).query(
             polygon, predicate='equals'
         )
     ) == [0]
     assert ids(
-        gm.SpatialIndex(values).nearest(gm.Point(1.8, 0, crs=4326), k=2, unit='planar')
+        gm.SpatialIndex(values).nearest(
+            gm.Point(1.8, 0, space=gm.Space(crs=4326)), k=2, metric='cartesian'
+        )
     ) == [1, 3]
 
 
@@ -1134,20 +1677,88 @@ def test_spatial_index_nearest_refines_exact_planar_distance() -> None:
     assert ids(idx.nearest(query, k=0)) == []
 
 
+def test_nearest_bounds_integer_count_by_live_population() -> None:
+    class IndexValue:
+        def __index__(self) -> int:
+            return 1 << 100
+
+    class BrokenIndex:
+        def __index__(self) -> int:
+            raise RuntimeError('count provider failed')
+
+    values = gm.GeometryArray([gm.Point(0, 0), None, gm.Point(2, 0), gm.Point(8, 0)])
+    queries = gm.GeometryArray([gm.Point(1, 0), None, gm.Point(7, 0)])
+    query = gm.Point(1, 0)
+    index = gm.SpatialIndex(values)
+    assert index.remove(3)
+    baseline = index.nearest(query, k=len(index), return_distance=True)
+    batch_baseline = index.nearest(queries, k=len(index), return_distance=True)
+    for k in [len(index) + 1, 1 << 100, IndexValue()]:
+        got = index.nearest(query, k=k, return_distance=True)
+        np.testing.assert_array_equal(got[0], baseline[0])
+        np.testing.assert_array_equal(got[1], baseline[1])
+        batch = index.nearest(queries, k=k, return_distance=True)
+        assert ids(batch[0]) == ids(batch_baseline[0])
+        np.testing.assert_array_equal(batch[1], batch_baseline[1])
+        assert ids(index.nearest(query, k=k, max_distance=1.0)) == ids(
+            index.nearest(query, k=len(index), max_distance=1.0)
+        )
+        assert ids(index.nearest(query, k=k, ties=True)) == ids(
+            index.nearest(query, k=len(index), ties=True)
+        )
+        assert ids(index.nearest(gm.Point(0, 0), k=k, exclusive=True)) == [2]
+    assert ids(index.nearest(query, k=0)) == []
+    assert ids(gm.nearest(query, values, k=0)) == []
+    assert ids(gm.SpatialIndex([]).nearest(query, k=1 << 100)) == []
+    empty = gm.SpatialIndex()
+    invalid = gm.Point(0, 91, space=gm.Space(crs=4326, model='chart'))
+    for k in [1, 1 << 100]:
+        for invalid_query in [invalid, gm.GeometryArray([invalid])]:
+            with pytest.raises(gm.InvalidGeometryError):
+                empty.nearest(invalid_query, k=k)
+
+    expected = gm.nearest(queries, values, k=3, return_distance=True)
+    actual = gm.nearest(queries, values, k=1 << 100, return_distance=True)
+    assert ids(actual[0]) == ids(expected[0])
+    np.testing.assert_array_equal(actual[1], expected[1])
+    assert ids(gm.nearest(query, values, k=1 << 100)) == ids(
+        gm.nearest(query, values, k=3)
+    )
+    for k in [-1, -(1 << 100)]:
+        with pytest.raises(gm.GeometryError):
+            index.nearest(query, k=k)
+        with pytest.raises(gm.GeometryError):
+            gm.nearest(query, values, k=k)
+    for k in [True, 'bad']:
+        with pytest.raises(TypeError):
+            index.nearest(query, k=k)
+        with pytest.raises(TypeError):
+            gm.nearest(query, values, k=k)
+    with pytest.raises(RuntimeError, match='count provider failed'):
+        index.nearest(query, k=BrokenIndex())
+    with pytest.raises(RuntimeError, match='count provider failed'):
+        gm.nearest(query, values, k=BrokenIndex())
+
+
 def test_nearest_can_use_geodesic_meter_units_for_points() -> None:
-    values = gm.points([0, 10], [82, 80], crs=4326)
-    query = gm.Point(0, 80, crs=4326)
-    queries = gm.points([0, 0], [80, 82], crs=4326)
-    assert ids(gm.nearest(query, values, unit='planar')) == [0]
+    values = gm.points([0, 10], [82, 80], space=gm.Space(crs=4326))
+    query = gm.Point(0, 80, space=gm.Space(crs=4326))
+    queries = gm.points([0, 0], [80, 82], space=gm.Space(crs=4326))
+    assert ids(gm.nearest(query, values, metric='cartesian')) == [0]
     assert ids(gm.nearest(query, values, unit='meters')) == [1]
-    assert ids(gm.SpatialIndex(values).nearest(query, unit='meters')) == [1]
+    index = gm.SpatialIndex(values)
+    assert ids(index.nearest(query, unit='meters')) == [1]
+    with pytest.raises(ValueError, match='unit'):
+        gm.nearest(query, values, unit='planar')
+    with pytest.raises(ValueError, match='unit'):
+        index.nearest(query, unit='planar')
     assert ids(gm.nearest(queries, values, unit='meters')) == [[1], [0]]
     assert ids(gm.nearest(query, values)) == [1]
     assert ids(gm.SpatialIndex(values).nearest(query)) == [1]
     assert ids(
         gm.nearest(query, [geodesic_box_boundary((0, 0, 1, 1))], unit='meters')
     ) == [0]
-    with pytest.raises(ValueError, match="expected 'planar' or 'meters'"):
+    with pytest.raises(ValueError, match='unit'):
         gm.nearest(query, values, unit=cast('Any', 'km'))
 
 
@@ -1163,10 +1774,54 @@ def test_spatial_index_mutable_insert_and_remove() -> None:
     assert 1 in index.query(gm.box(4, 4, 7, 7))
     assert index.remove(0) is False
     assert index.remove(999) is False
-    with pytest.raises(ValueError, match='spatial index handle must be non-negative'):
-        index.remove(-1)
-    with pytest.raises(ValueError, match='spatial index handle is too large'):
-        index.remove(2**80)
+    assert index.remove(-1) is False
+    assert index.remove(2**80) is False
+
+
+def test_spatial_index_integer_lookup_treats_out_of_range_as_absent() -> None:
+    class IndexValue:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        def __index__(self) -> int:
+            return self.value
+
+    class BrokenIndex:
+        def __index__(self) -> int:
+            raise RuntimeError('index provider failed')
+
+    index = gm.SpatialIndex([gm.Point(0, 0), gm.Point(1, 1)])
+    assert IndexValue(0) in index
+    assert index[IndexValue(0)] == gm.Point(0, 0)
+    assert index.remove(1)
+    marker = object()
+    for key in [1, -1, 1 << 100, IndexValue(-1), IndexValue(1 << 100)]:
+        assert key not in index
+        assert index.get(key, marker) is marker
+        assert index.remove(key) is False
+        with pytest.raises(KeyError) as error:
+            _ = index[key]
+        assert error.value.args[0] is key
+    assert list(index) == [0]
+    assert index[0] == gm.Point(0, 0)
+    assert True not in index
+    assert 'bad' not in index
+    for key in [True, 'bad']:
+        with pytest.raises(TypeError):
+            index.get(key)
+        with pytest.raises(TypeError):
+            index.remove(key)
+        with pytest.raises(TypeError):
+            _ = index[key]
+    broken = BrokenIndex()
+    with pytest.raises(RuntimeError, match='index provider failed'):
+        _ = broken in index
+    with pytest.raises(RuntimeError, match='index provider failed'):
+        index.get(broken)
+    with pytest.raises(RuntimeError, match='index provider failed'):
+        index.remove(broken)
+    with pytest.raises(RuntimeError, match='index provider failed'):
+        _ = index[broken]
 
 
 def test_spatial_index_read_only_mapping_views_and_lazy_iterator() -> None:
@@ -1253,9 +1908,9 @@ def test_spatial_index_pickle_preserves_mutated_live_rows(
 ) -> None:
     import pickle
 
-    point_zero = gm.Point(0.0, 0.0, crs=4326)
-    point_one = gm.Point(2.0, 2.0, crs=4326)
-    point_two = gm.Point(4.0, 4.0, crs=4326)
+    point_zero = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
+    point_one = gm.Point(2.0, 2.0, space=gm.Space(crs=4326))
+    point_two = gm.Point(4.0, 4.0, space=gm.Space(crs=4326))
     if compact_nullable:
         source = gm.GeometryArray([None, point_zero, None, point_one])
         removed_base = 1
@@ -1264,7 +1919,7 @@ def test_spatial_index_pickle_preserves_mutated_live_rows(
         expected_insert = 4
         expected_next = 5
     else:
-        box = gm.box(2.0, 2.0, 3.0, 3.0, crs=4326)
+        box = gm.box(2.0, 2.0, 3.0, 3.0, space=gm.Space(crs=4326))
         source = [point_zero, box, point_two]
         removed_base = 0
         survivor = 1
@@ -1298,10 +1953,12 @@ def test_spatial_index_pickle_preserves_mutated_live_rows(
         restored[removed_base]
     assert restored.get(inserted) is None
 
-    next_handle = restored.insert(gm.Point(6.0, 6.0, crs=4326))
+    next_handle = restored.insert(gm.Point(6.0, 6.0, space=gm.Space(crs=4326)))
     assert next_handle == expected_next
     assert restored[next_handle].to_wkt() == 'POINT (6 6)'
-    assert ids(restored.query(gm.Point(6.0, 6.0, crs=4326))) == [expected_next]
+    assert ids(restored.query(gm.Point(6.0, 6.0, space=gm.Space(crs=4326)))) == [
+        expected_next
+    ]
 
 
 def test_spatial_index_pickle_keeps_high_sparse_handles() -> None:
@@ -1347,18 +2004,23 @@ def test_spatial_index_pickle_keeps_high_sparse_handles() -> None:
     assert next_handle == large_next
     assert list(restored) == [63, 65_537, large_next]
 
-    framed = gm.GeometryArray([gm.Point(1.0, 2.0, crs=4326, epoch=2020.0)])
+    framed = gm.GeometryArray([
+        gm.Point(1.0, 2.0, space=gm.Space(crs=4326, epoch=2020.0))
+    ])
     empty = _lib._unpickle_spatial_index_v1(framed[:0], (), large_next, True)
     empty_roundtrip = pickle.loads(pickle.dumps(empty))
     assert list(empty_roundtrip) == []
     assert empty_roundtrip.crs == gm.CRS('EPSG:4326')
     assert empty_roundtrip.epoch == 2020.0
     assert (
-        empty_roundtrip.insert(gm.Point(5.0, 6.0, crs=4326, epoch=2020.0)) == large_next
+        empty_roundtrip.insert(
+            gm.Point(5.0, 6.0, space=gm.Space(crs=4326, epoch=2020.0))
+        )
+        == large_next
     )
     exhausted = _lib._unpickle_spatial_index_v1(framed[:0], (), sys.maxsize, True)
     with pytest.raises(OverflowError):
-        exhausted.insert(gm.Point(5.0, 6.0, crs=4326, epoch=2020.0))
+        exhausted.insert(gm.Point(5.0, 6.0, space=gm.Space(crs=4326, epoch=2020.0)))
     assert len(exhausted) == 0
 
 
@@ -1370,7 +2032,7 @@ def test_spatial_index_pickle_preserves_empty_live_set_and_frame(
 ) -> None:
     import pickle
 
-    point = gm.Point(1.0, 1.0, crs=4326, epoch=2020.0)
+    point = gm.Point(1.0, 1.0, space=gm.Space(crs=4326, epoch=2020.0))
     source = gm.GeometryArray([None, point, None]) if compact_nullable else [point]
     index = gm.SpatialIndex(source)
     for handle in list(index):
@@ -1381,52 +2043,62 @@ def test_spatial_index_pickle_preserves_empty_live_set_and_frame(
     assert list(restored) == []
     assert restored.crs == index.crs
     assert restored.epoch == index.epoch
-    assert restored.insert(gm.Point(5.0, 5.0, crs=4326, epoch=2020.0)) == len(source)
+    assert restored.insert(
+        gm.Point(5.0, 5.0, space=gm.Space(crs=4326, epoch=2020.0))
+    ) == len(source)
 
 
-def test_spatial_index_all_missing_compact_owner_stays_unframed_until_append() -> None:
-    source = gm.GeometryArray([gm.Point(1.0, 2.0, crs=4326), None])
+def test_spatial_index_all_missing_compact_owner_retains_declared_space() -> None:
+    space = gm.Space(crs=4326, model='chart', epoch=2020.0)
+    source = gm.GeometryArray([gm.Point(1.0, 2.0, space=space), None])
     all_missing = source[[1, 1, 1]]
     index = gm.SpatialIndex(all_missing)
 
     assert len(index) == 0
-    assert index.crs is None
-    assert index.epoch is None
+    assert index.space == source.space == space
     assert list(index) == []
 
-    assert index.insert(gm.Point(9.0, 10.0, crs=3857)) == 3
-    assert index.crs == gm.CRS('EPSG:3857')
-    assert ids(index.query(gm.Point(9.0, 10.0, crs=3857))) == [3]
+    with pytest.raises(gm.GeometryError):
+        index.insert(gm.Point(9.0, 10.0, space=gm.Space(crs=3857)))
+    assert index.space == space
+    assert len(index) == 0
+    point = gm.Point(9.0, 10.0, space=space)
+    assert index.insert(point) == 3
+    assert ids(index.query(point)) == [3]
 
 
 def test_polygon_build_preserves_dense_and_sparse_handles_through_mutation() -> None:
     packed = gm.GeometryArray([
-        gm.box(30, 30, 31, 31, crs=32634),
-        gm.box(40, 40, 41, 41, crs=32634),
+        gm.box(30, 30, 31, 31, space=gm.Space(crs=32634)),
+        gm.box(40, 40, 41, 41, space=gm.Space(crs=32634)),
     ])
     packed_index = gm.SpatialIndex(packed)
     assert list(packed_index) == [0, 1]
-    assert ids(packed_index.candidates(gm.box(29, 29, 32, 32, crs=32634))) == [0]
+    assert ids(
+        packed_index.candidates(gm.box(29, 29, 32, 32, space=gm.Space(crs=32634)))
+    ) == [0]
 
     values = gm.GeometryArray([
-        gm.box(0, 0, 1, 1, crs=32634),
+        gm.box(0, 0, 1, 1, space=gm.Space(crs=32634)),
         None,
         gm.from_wkt('POLYGON EMPTY', crs=32634),
-        gm.box(10, 10, 11, 11, crs=32634),
+        gm.box(10, 10, 11, 11, space=gm.Space(crs=32634)),
     ])
     index = gm.SpatialIndex(values)
 
     assert len(index) == 2
     assert list(index) == [0, 3]
-    assert ids(index.candidates(gm.box(-1, -1, 2, 2, crs=32634))) == [0]
-    assert ids(index.candidates(gm.box(9, 9, 12, 12, crs=32634))) == [3]
+    assert ids(index.candidates(gm.box(-1, -1, 2, 2, space=gm.Space(crs=32634)))) == [0]
+    assert ids(index.candidates(gm.box(9, 9, 12, 12, space=gm.Space(crs=32634)))) == [3]
 
     assert index.remove(0)
     assert list(index) == [3]
-    inserted = index.insert(gm.Point(20, 20, crs=32634))
+    inserted = index.insert(gm.Point(20, 20, space=gm.Space(crs=32634)))
     assert inserted == 4
     assert list(index) == [3, 4]
-    assert ids(index.candidates(gm.box(19, 19, 21, 21, crs=32634))) == [4]
+    assert ids(index.candidates(gm.box(19, 19, 21, 21, space=gm.Space(crs=32634)))) == [
+        4
+    ]
 
 
 def test_spatial_index_iterator_size_tracks_retained_index() -> None:
@@ -1466,27 +2138,51 @@ def test_spatial_index_insert_array_matches_insert_loop() -> None:
     )
 
 
+def test_packed_batches_survive_mixed_edits_and_pickle() -> None:
+    import copy
+    import pickle
+
+    index = gm.SpatialIndex(gm.points([0.0, 1.0], [0.0, 0.0]))
+    assert index.insert(gm.points([2.0, 3.0], [0.0, 0.0])).tolist() == [2, 3]
+    assert index.insert(gm.Point(4.0, 0.0)) == 4
+    assert index.insert(gm.points([5.0, 6.0], [0.0, 0.0])).tolist() == [5, 6]
+    assert index.remove(0)
+    assert index.remove(1)
+    assert index.remove(3)
+    assert index.remove(5)
+    assert list(index) == [2, 4, 6]
+    assert [index[handle].to_wkt() for handle in index] == [
+        'POINT (2 0)',
+        'POINT (4 0)',
+        'POINT (6 0)',
+    ]
+    assert ids(index.query(gm.Point(2, 0), predicate='intersects')) == [2]
+    assert ids(index.nearest(gm.Point(5.9, 0))) == [6]
+    assert pair_rows(index.join([gm.Point(4, 0)], predicate='intersects')) == [(0, 4)]
+    for restored in (copy.copy(index), pickle.loads(pickle.dumps(index))):
+        assert list(restored) == [2, 4, 6]
+        assert ids(restored.query(gm.Point(2, 0), predicate='intersects')) == [2]
+        assert ids(restored.nearest(gm.Point(5.9, 0))) == [6]
+        assert restored.insert(gm.Point(7, 0)) == 7
+        assert restored.remove(6)
+        assert list(restored) == [2, 4, 7]
+
+
 def test_spatial_index_insert_rejects_frame_mismatch() -> None:
-    idx = gm.SpatialIndex(gm.points([0.0], [0.0], crs=4326))
-    before = ids(idx.query(gm.box(-1, -1, 1, 1, crs=4326)))
+    idx = gm.SpatialIndex(gm.points([0.0], [0.0], space=gm.Space(crs=4326)))
+    before = ids(idx.query(gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326))))
     with pytest.raises(gm.CRSMismatchError, match='requires matching CRS metadata'):
-        idx.insert(gm.points([0.0, 1.0], [0.0, 1.0], crs=3857))
-    assert ids(idx.query(gm.box(-1, -1, 1, 1, crs=4326))) == before
+        idx.insert(gm.points([0.0, 1.0], [0.0, 1.0], space=gm.Space(crs=3857)))
+    assert ids(idx.query(gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)))) == before
 
 
 def test_insert_array_antimeridian_crossing_row_is_self_join_visible() -> None:
-    box175 = gm.box(174.0, -5.0, 176.0, 5.0, crs=4326)
+    box175 = gm.box(174.0, -5.0, 176.0, 5.0, space=gm.Space(crs=4326, model='chart'))
     idx = gm.SpatialIndex(gm.GeometryArray([box175]))
     crossing = gm.GeometryArray([
         gm.Polygon(
-            [
-                (170.0, -6.0),
-                (-170.0, -6.0),
-                (-170.0, 6.0),
-                (170.0, 6.0),
-                (170.0, -6.0),
-            ],
-            crs=4326,
+            [(170.0, -6.0), (-170.0, -6.0), (-170.0, 6.0), (170.0, 6.0), (170.0, -6.0)],
+            space=gm.Space(crs=4326, model='chart'),
         )
     ])
     assert idx.insert(crossing) == [1]
@@ -1496,11 +2192,11 @@ def test_insert_array_antimeridian_crossing_row_is_self_join_visible() -> None:
 def test_insert_iterable_path_widens_antimeridian_crossing() -> None:
     # The Python-list (iterable) path must widen crossing envelopes just like the
     # packed-array path, or self_join silently misses the inserted pair.
-    box175 = gm.box(174.0, -5.0, 176.0, 5.0, crs=4326)
+    box175 = gm.box(174.0, -5.0, 176.0, 5.0, space=gm.Space(crs=4326, model='chart'))
     idx = gm.SpatialIndex(gm.GeometryArray([box175]))
     crossing = gm.Polygon(
         [(170.0, -6.0), (-170.0, -6.0), (-170.0, 6.0), (170.0, 6.0), (170.0, -6.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     assert idx.insert([crossing]) == [1]
     assert pair_rows(idx.self_join(predicate='intersects')) == [(0, 1)]
@@ -1538,10 +2234,12 @@ def test_scalar_insert_of_empty_into_fresh_index_does_not_frame_lock() -> None:
     # A failed empty scalar insert must NOT adopt/lock a frameless index's frame:
     # the envelope (which rejects the empty geometry) is built BEFORE the frame is
     # adopted, so a later valid insert in a different CRS still succeeds.
-    idx = gm.SpatialIndex(gm.GeometryArray([]))
+    idx = gm.SpatialIndex()
     with pytest.raises(gm.GeometryError, match='cannot index empty geometry'):
         idx.insert(gm.from_wkt('POLYGON EMPTY', crs=4326))
-    assert idx.insert(gm.Point(1.0, 1.0, crs=3857)) == 0  # not frame-locked to 4326
+    assert (
+        idx.insert(gm.Point(1.0, 1.0, space=gm.Space(crs=3857))) == 0
+    )  # not frame-locked to 4326
 
 
 def test_packed_array_index_mutates_like_a_boxed_one() -> None:
@@ -1564,7 +2262,9 @@ def test_packed_array_index_mutates_like_a_boxed_one() -> None:
         (0, 3),
         (1, 3),
     ]
-    geographic = gm.SpatialIndex(gm.points([10.0, 11.0], [50.0, 50.5], crs=4326))
+    geographic = gm.SpatialIndex(
+        gm.points([10.0, 11.0], [50.0, 50.5], space=gm.Space(crs=4326))
+    )
     with pytest.raises(gm.CRSMismatchError, match='requires matching CRS metadata'):
         geographic.query(gm.Point(10.0, 50.1))
 
@@ -1615,15 +2315,15 @@ def test_geodesic_nearest_pruning_matches_brute_force_on_adversarial_points() ->
         (-135.0, 45.0),
     ]
     points = micro + polar + seam + global_points
-    values = gm.points(*zip(*points, strict=True), crs=4326)
+    values = gm.points(*zip(*points, strict=True), space=gm.Space(crs=4326))
     idx = gm.SpatialIndex(values)
     items = list(values)
     queries = [
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(0.0, 1e-05, crs=4326),
-        gm.Point(179.9999, -10.0, crs=4326),
-        gm.Point(-90.0, 89.999, crs=4326),
-        gm.Point(45.0, -45.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 1e-05, space=gm.Space(crs=4326)),
+        gm.Point(179.9999, -10.0, space=gm.Space(crs=4326)),
+        gm.Point(-90.0, 89.999, space=gm.Space(crs=4326)),
+        gm.Point(45.0, -45.0, space=gm.Space(crs=4326)),
     ]
     for query in queries:
         got_ids, got_distances = idx.nearest(query, k=5, return_distance=True)
@@ -1663,14 +2363,14 @@ def test_geodesic_dwithin_window_matches_global_scan() -> None:
         (-60, -31),
         (-70, -30),
     ]
-    values = gm.points(*zip(*points, strict=True), crs=4326)
+    values = gm.points(*zip(*points, strict=True), space=gm.Space(crs=4326))
     idx = gm.SpatialIndex(values)
     items = list(values)
     for query, radius, expected_count in [
-        (gm.Point(0.0, 0.0, crs=4326), 500000.0, 4),
-        (gm.Point(179.5, 40.0, crs=4326), 800000.0, 5),
-        (gm.Point(10.0, 89.5, crs=4326), 300000.0, 4),
-        (gm.Point(-60.0, -30.0, crs=4326), 50000.0, 3),
+        (gm.Point(0.0, 0.0, space=gm.Space(crs=4326)), 500000.0, 4),
+        (gm.Point(179.5, 40.0, space=gm.Space(crs=4326)), 800000.0, 5),
+        (gm.Point(10.0, 89.5, space=gm.Space(crs=4326)), 300000.0, 4),
+        (gm.Point(-60.0, -30.0, space=gm.Space(crs=4326)), 50000.0, 3),
     ]:
         got = idx.query(query, predicate='dwithin', distance=radius)
         brute = [
@@ -1681,9 +2381,11 @@ def test_geodesic_dwithin_window_matches_global_scan() -> None:
 
 
 def test_nearest_exclusive_skips_structurally_equal_geometries() -> None:
-    pts = gm.points([0.0, 0.0, 1.0, 2.0], [0.0, 0.0, 0.0, 0.0], crs=4326)
+    pts = gm.points(
+        [0.0, 0.0, 1.0, 2.0], [0.0, 0.0, 0.0, 0.0], space=gm.Space(crs=4326)
+    )
     idx = gm.SpatialIndex(pts)
-    probe = gm.Point(0.0, 0.0, crs=4326)
+    probe = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
     assert ids(idx.nearest(probe, k=3)) == [0, 1, 2]
     assert ids(idx.nearest(probe, k=3, exclusive=True)) == [2, 3]
     assert ids(idx.nearest(probe, k=2, exclusive=True)) == [2, 3]
@@ -1831,9 +2533,9 @@ def test_geodesic_pruning_keeps_points_at_exactly_the_threshold() -> None:
     On short meridional arcs at the equator the auxiliary-sphere bound is
     tight and can round above the distance the backend reports.
     """
-    query = gm.Point(0.0, 0.0, crs=4326)
+    query = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
     for step in range(1, 400, 7):
-        point = gm.Point(0.0, step * 1e-13, crs=4326)
+        point = gm.Point(0.0, step * 1e-13, space=gm.Space(crs=4326))
         distance = gm.distance(query, point)
         index = gm.SpatialIndex(gm.GeometryArray([point]))
         assert gm.dwithin(query, point, distance)
@@ -1844,8 +2546,8 @@ def test_geodesic_pruning_keeps_points_at_exactly_the_threshold() -> None:
 
 
 def test_geodesic_dwithin_window_covers_the_antimeridian_seam() -> None:
-    query = gm.Point(-180.0, 0.0, crs=4326)
-    entry = gm.Point(180.0, 0.0, crs=4326)
+    query = gm.Point(-180.0, 0.0, space=gm.Space(crs=4326))
+    entry = gm.Point(180.0, 0.0, space=gm.Space(crs=4326))
     assert gm.dwithin(query, entry, 0.0)
     np.testing.assert_allclose(
         ids(gm.SpatialIndex([entry]).query(query, predicate='dwithin', distance=0.0)),
@@ -1854,8 +2556,8 @@ def test_geodesic_dwithin_window_covers_the_antimeridian_seam() -> None:
 
 
 def test_geodesic_index_paths_raise_the_same_domain_errors_as_scalars() -> None:
-    idx = gm.SpatialIndex(gm.points([0.0], [0.0], crs=4326))
-    bad_query = gm.Point(0.0, 95.0, crs=4326)
+    idx = gm.SpatialIndex(gm.points([0.0], [0.0], space=gm.Space(crs=4326)))
+    bad_query = gm.Point(0.0, 95.0, space=gm.Space(crs=4326))
     with pytest.raises(
         gm.InvalidGeometryError,
         match=r'invalid longitude/latitude \(0, 95\); coordinates are \(x, y\) = \(lon, lat\) — use swap_xy\(\) for latitude-first data',
@@ -1870,7 +2572,7 @@ def test_geodesic_index_paths_raise_the_same_domain_errors_as_scalars() -> None:
         gm.InvalidGeometryError,
         match=r'invalid longitude/latitude \(0, 95\)',
     ):
-        gm.SpatialIndex([gm.Point(0.0, 95.0, crs=4326)])
+        gm.SpatialIndex([gm.Point(0.0, 95.0, space=gm.Space(crs=4326, model='chart'))])
 
 
 def test_exact_query_and_join_reject_a_stray_distance_argument() -> None:
@@ -1903,15 +2605,18 @@ def test_packed_point_query_lane_matches_per_row_queries() -> None:
         (10, 10),
     ]
     xs, ys = zip(*values, strict=True)
-    packed = gm.points(xs, ys, crs=4326)
+    packed = gm.points(xs, ys, space=gm.Space(crs=4326))
     mixed = gm.from_wkt([(point).to_wkt() for point in packed], crs=packed.crs)
     idx = gm.SpatialIndex(
-        gm.GeometryArray([gm.box(0, 0, 4, 4, crs=4326), gm.box(3, 3, 9, 9, crs=4326)])
+        gm.GeometryArray([
+            gm.box(0, 0, 4, 4, space=gm.Space(crs=4326)),
+            gm.box(3, 3, 9, 9, space=gm.Space(crs=4326)),
+        ])
     )
     assert idx.query(packed, predicate='within') == idx.query(mixed, predicate='within')
     assert idx.query(packed) == idx.query(mixed)
     assert idx.candidates(packed) == idx.candidates(mixed)
-    geo_idx = gm.SpatialIndex(gm.points(xs, ys, crs=4326))
+    geo_idx = gm.SpatialIndex(gm.points(xs, ys, space=gm.Space(crs=4326)))
     assert geo_idx.query(
         packed, predicate='dwithin', distance=100000.0
     ) == geo_idx.query(mixed, predicate='dwithin', distance=100000.0)
@@ -1928,12 +2633,12 @@ def test_empty_index_answers_every_method_gracefully() -> None:
     assert ids(idx.nearest(probe)) == []
     assert ids(idx.candidates(probe)) == []
     assert pair_rows(idx.self_join()) == []
-    assert ids(idx.query(gm.Point(0, 0, crs=3857))) == []
+    assert ids(idx.query(gm.Point(0, 0, space=gm.Space(crs=3857)))) == []
     unframed_probe = gm.Point(0, 95)
     assert ids(idx.query(unframed_probe)) == []
     assert ids(idx.candidates(unframed_probe)) == []
     assert ids(idx.nearest(unframed_probe)) == []
-    geographic_probe = gm.Point(10, 20, crs=4326)
+    geographic_probe = gm.Point(10, 20, space=gm.Space(crs=4326))
     assert ids(idx.query(geographic_probe)) == []
     assert ids(idx.candidates(geographic_probe)) == []
     assert ids(idx.nearest(geographic_probe)) == []
@@ -1943,9 +2648,13 @@ def test_empty_index_answers_every_method_gracefully() -> None:
     ]
 
 
-def test_unframed_empty_index_validates_geographic_query_coordinates() -> None:
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_unframed_empty_index_validates_geographic_query_coordinates(
+    model: Literal['chart', 'spherical'],
+) -> None:
     idx = gm.SpatialIndex()
-    invalid = gm.Point(0, 95, crs=4326)
+    space = gm.Space(crs=4326, model=model)
+    invalid = gm.Point(0, 95, space=space)
     with pytest.raises(
         gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 95\)'
     ):
@@ -1964,7 +2673,7 @@ def test_unframed_empty_index_validates_geographic_query_coordinates() -> None:
         idx.join(invalid)
 
     queries = gm.GeometryArray([
-        gm.Point(0, 0, crs=4326),
+        gm.Point(0, 0, space=space),
         None,
         invalid,
     ])
@@ -1993,9 +2702,9 @@ def test_unframed_empty_index_validates_geographic_query_coordinates() -> None:
     assert error.value.__notes__ == ['while processing array element 2']
 
     line_queries = gm.GeometryArray([
-        gm.LineString([(0, 0), (1, 0)], crs=4326),
+        gm.LineString([(0, 0), (1, 0)], space=space),
         None,
-        gm.LineString([(0, 95), (1, 95)], crs=4326),
+        gm.LineString([(0, 95), (1, 95)], space=space),
     ])
     with pytest.raises(
         gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 95\)'
@@ -2012,7 +2721,7 @@ def test_unframed_empty_index_validates_geographic_query_coordinates() -> None:
 
 def test_empty_index_query_parameters_precede_geographic_admission() -> None:
     idx = gm.SpatialIndex()
-    invalid = gm.Point(0, 95, crs=4326)
+    invalid = gm.Point(0, 95, space=gm.Space(crs=4326))
     with pytest.raises(
         gm.GeometryError,
         match="predicate 'dwithin' requires a non-negative distance",
@@ -2041,8 +2750,8 @@ def test_nearest_edge_parameters() -> None:
 def test_insert_of_linework_disables_geodesic_pruning_without_changing_results() -> (
     None
 ):
-    idx = gm.SpatialIndex(gm.points([0.0, 10.0], [0.0, 0.0], crs=4326))
-    probe = gm.Point(1.0, 0.0, crs=4326)
+    idx = gm.SpatialIndex(gm.points([0.0, 10.0], [0.0, 0.0], space=gm.Space(crs=4326)))
+    probe = gm.Point(1.0, 0.0, space=gm.Space(crs=4326))
     before = idx.nearest(probe, k=2, return_distance=True)
     idx.insert(geodesic_box_boundary((50, 50, 51, 51)))
     after = idx.nearest(probe, k=2, return_distance=True)
@@ -2054,10 +2763,10 @@ def test_insert_of_linework_disables_geodesic_pruning_without_changing_results()
 
 
 def test_remove_restores_geodesic_pruning_after_non_point_removed() -> None:
-    idx = gm.SpatialIndex(gm.points([0.0, 10.0], [0.0, 0.0], crs=4326))
-    probe = gm.Point(0.5, 0.0, crs=4326)
+    idx = gm.SpatialIndex(gm.points([0.0, 10.0], [0.0, 0.0], space=gm.Space(crs=4326)))
+    probe = gm.Point(0.5, 0.0, space=gm.Space(crs=4326))
     assert len(idx.candidates(probe, distance=10_000_000.0)) == 2
-    poly_handle = idx.insert(gm.box(50, 50, 51, 51, crs=4326))
+    poly_handle = idx.insert(gm.box(50, 50, 51, 51, space=gm.Space(crs=4326)))
     assert len(idx.candidates(probe, distance=10_000_000.0)) == 3
     assert idx.remove(poly_handle)
     assert len(idx.candidates(probe, distance=10_000_000.0)) == 2
@@ -2065,21 +2774,23 @@ def test_remove_restores_geodesic_pruning_after_non_point_removed() -> None:
 
 def test_remove_bulk_non_point_restores_geodesic_pruning() -> None:
     idx = gm.SpatialIndex([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.box(50.0, 50.0, 51.0, 51.0, crs=4326),
-        gm.Point(10.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.box(50.0, 50.0, 51.0, 51.0, space=gm.Space(crs=4326)),
+        gm.Point(10.0, 0.0, space=gm.Space(crs=4326)),
     ])
-    probe = gm.Point(0.5, 0.0, crs=4326)
+    probe = gm.Point(0.5, 0.0, space=gm.Space(crs=4326))
     assert len(idx.candidates(probe, distance=10_000_000.0)) == 3
     assert idx.remove(1)
     assert len(idx.candidates(probe, distance=10_000_000.0)) == 2
 
 
 def test_remove_restores_pruning_only_after_every_non_point_is_gone() -> None:
-    idx = gm.SpatialIndex(gm.points([0.0, 10.0], [0.0, 0.0], crs=4326))
-    first = idx.insert(gm.box(20.0, 20.0, 21.0, 21.0, crs=4326))
-    second = idx.insert(gm.LineString([(30.0, 30.0), (31.0, 31.0)], crs=4326))
-    probe = gm.Point(0.5, 0.0, crs=4326)
+    idx = gm.SpatialIndex(gm.points([0.0, 10.0], [0.0, 0.0], space=gm.Space(crs=4326)))
+    first = idx.insert(gm.box(20.0, 20.0, 21.0, 21.0, space=gm.Space(crs=4326)))
+    second = idx.insert(
+        gm.LineString([(30.0, 30.0), (31.0, 31.0)], space=gm.Space(crs=4326))
+    )
+    probe = gm.Point(0.5, 0.0, space=gm.Space(crs=4326))
     assert len(idx.candidates(probe, distance=10_000_000.0)) == 4
     assert idx.remove(first)
     assert len(idx.candidates(probe, distance=10_000_000.0)) == 3
@@ -2088,8 +2799,10 @@ def test_remove_restores_pruning_only_after_every_non_point_is_gone() -> None:
 
 
 def test_geodesic_nearest_max_distance_interacts_with_pruning() -> None:
-    idx = gm.SpatialIndex(gm.points([0.0, 1.0, 50.0], [0.0, 0.0, 0.0], crs=4326))
-    probe = gm.Point(0.5, 0.0, crs=4326)
+    idx = gm.SpatialIndex(
+        gm.points([0.0, 1.0, 50.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326))
+    )
+    probe = gm.Point(0.5, 0.0, space=gm.Space(crs=4326))
     np.testing.assert_allclose(
         ids(idx.nearest(probe, k=3, max_distance=200000.0)), [0, 1]
     )
@@ -2097,35 +2810,75 @@ def test_geodesic_nearest_max_distance_interacts_with_pruning() -> None:
 
 
 def test_self_join_supports_geodesic_dwithin() -> None:
-    idx = gm.SpatialIndex(gm.points([0.0, 1.0, 50.0], [0.0, 0.0, 0.0], crs=4326))
+    idx = gm.SpatialIndex(
+        gm.points([0.0, 1.0, 50.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326))
+    )
     np.testing.assert_allclose(
         pair_rows(idx.self_join(predicate='dwithin', distance=150000.0)), [(0, 1)]
     )
+    with pytest.raises(ValueError, match='unit'):
+        idx.self_join(predicate='dwithin', distance=150000.0, unit='planar')
 
 
 def test_index_entries_at_domain_corners_stay_searchable() -> None:
-    corners = gm.points([-180.0, 180.0, 0.0, 0.0], [0.0, 0.0, 90.0, -90.0], crs=4326)
+    corners = gm.points(
+        [-180.0, 180.0, 0.0, 0.0], [0.0, 0.0, 90.0, -90.0], space=gm.Space(crs=4326)
+    )
     idx = gm.SpatialIndex(corners)
     for item in list(corners):
         np.testing.assert_allclose(
             floats(idx.nearest(item, k=1, return_distance=True)[1]), [0.0]
         )
     seam_ids, seam_distances = idx.nearest(
-        gm.Point(-180.0, 0.0, crs=4326), k=2, return_distance=True
+        gm.Point(-180.0, 0.0, space=gm.Space(crs=4326)), k=2, return_distance=True
     )
     assert ids(seam_ids) == [0, 1]
     np.testing.assert_allclose(floats(seam_distances), [0.0, 0.0])
-    assert ids(idx.nearest(gm.Point(45.0, 90.0, crs=4326), k=1)) == [2]
-    assert ids(idx.nearest(gm.Point(45.0, 89.0, crs=4326), k=1)) == [2]
+    assert ids(idx.nearest(gm.Point(45.0, 90.0, space=gm.Space(crs=4326)), k=1)) == [2]
+    assert ids(idx.nearest(gm.Point(45.0, 89.0, space=gm.Space(crs=4326)), k=1)) == [2]
+
+
+def test_spherical_point_index_keeps_periodic_longitude_aliases() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    rows = gm.GeometryArray(
+        [gm.Point(181.0, 0.0, space=space), gm.Point(-179.0, 0.0, space=space)],
+        space=space,
+    )
+    index = gm.SpatialIndex(rows)
+    query = gm.Point(-179.0, 0.0, space=space)
+
+    assert ids(index.candidates(query)) == [0, 1]
+    assert ids(index.query(query, predicate='dwithin', distance=0.0)) == [0, 1]
+
+
+def test_spherical_nearest_query_keeps_great_circle_latitude_extrema() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    query = gm.LineString([(-45.0, 60.0), (45.0, 60.0)], space=space)
+    near_endpoint_path = gm.Point(-20.0, 60.0, space=space)
+    arc_midpoint = gm.Point(
+        0.0,
+        math.degrees(
+            math.atan(math.tan(math.radians(60.0)) / math.cos(math.radians(45.0)))
+        ),
+        space=space,
+    )
+    index = gm.SpatialIndex(
+        gm.GeometryArray([near_endpoint_path, arc_midpoint], space=space)
+    )
+
+    assert ids(index.nearest(query, k=1)) == [1]
 
 
 @pytest.mark.parametrize(
     'longitude', [180.0, -180.0], ids=['positive-seam', 'negative-seam']
 )
 def test_geographic_index_keeps_linework_at_seam_aliases(longitude: float) -> None:
-    line = gm.LineString([(179.5, 9.5), (180.0, 9.5), (180.0, 10.5)], crs=4326)
+    line = gm.LineString(
+        [(179.5, 9.5), (180.0, 9.5), (180.0, 10.5)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     index = gm.SpatialIndex([line])
-    query = gm.Point(longitude, 10.0, crs=4326)
+    query = gm.Point(longitude, 10.0, space=gm.Space(crs=4326, model='chart'))
     assert gm.intersects(query, line)
     assert gm.distance(query, line) == 0.0
     assert gm.dwithin(query, line, 0.0)
@@ -2136,22 +2889,37 @@ def test_geographic_index_keeps_linework_at_seam_aliases(longitude: float) -> No
 
 def test_seam_alias_candidates_survive_dense_sparse_and_gathered_rows() -> None:
     canonical = [(179.5, 9.5), (180.0, 9.5), (180.0, 10.5)]
-    far = gm.LineString([(-40.0, -10.0), (-39.0, -10.0)], crs=4326)
+    far = gm.LineString(
+        [(-40.0, -10.0), (-39.0, -10.0)], space=gm.Space(crs=4326, model='chart')
+    )
 
-    dense_target = gm.LineString(canonical[::-1], crs=4326)
+    dense_target = gm.LineString(
+        canonical[::-1], space=gm.Space(crs=4326, model='chart')
+    )
     dense_rows = [
-        gm.LineString([(-160.0 + index, -30.0), (-159.5 + index, -30.0)], crs=4326)
+        gm.LineString(
+            [(-160.0 + index, -30.0), (-159.5 + index, -30.0)],
+            space=gm.Space(crs=4326, model='chart'),
+        )
         for index in range(64)
     ]
     dense_rows.append(dense_target)
     dense_index = gm.SpatialIndex(dense_rows)
 
-    shifted_positive = gm.LineString([(x + 360.0, y) for x, y in canonical], crs=4326)
-    sparse_rows = gm.GeometryArray([None, shifted_positive, far, None], crs=4326)
+    shifted_positive = gm.LineString(
+        [(x + 360.0, y) for x, y in canonical], space=gm.Space(crs=4326, model='chart')
+    )
+    sparse_rows = gm.GeometryArray(
+        [None, shifted_positive, far, None], space=gm.Space(crs=4326, model='chart')
+    )
     sparse_index = gm.SpatialIndex(sparse_rows)
 
-    shifted_negative = gm.LineString([(x - 360.0, y) for x, y in canonical], crs=4326)
-    gathered_source = gm.GeometryArray([far, shifted_negative, far], crs=4326)
+    shifted_negative = gm.LineString(
+        [(x - 360.0, y) for x, y in canonical], space=gm.Space(crs=4326, model='chart')
+    )
+    gathered_source = gm.GeometryArray(
+        [far, shifted_negative, far], space=gm.Space(crs=4326, model='chart')
+    )
     gathered_index = gm.SpatialIndex(gathered_source[[1, 0, 1]])
 
     cases = (
@@ -2161,7 +2929,7 @@ def test_seam_alias_candidates_survive_dense_sparse_and_gathered_rows() -> None:
     )
     for name, index, line, expected in cases:
         for longitude in (180.0, -180.0):
-            query = gm.Point(longitude, 10.0, crs=4326)
+            query = gm.Point(longitude, 10.0, space=gm.Space(crs=4326, model='chart'))
             assert gm.intersects(query, line), name
             assert gm.distance(query, line) == 0.0, name
             assert gm.dwithin(query, line, 0.0), name
@@ -2175,18 +2943,18 @@ def test_seam_alias_candidates_survive_dense_sparse_and_gathered_rows() -> None:
 def test_geodesic_nearest_mixed_shapes_match_brute_force() -> None:
     items = gm.GeometryArray(
         [
-            gm.LineString([(179.0, 10.0), (-179.0, 10.0)], crs=4326),
+            gm.LineString([(179.0, 10.0), (-179.0, 10.0)], space=gm.Space(crs=4326)),
             geodesic_box_boundary((179.5, 9.5, 180.0, 10.5)),
-            gm.Point(0.0, 0.0, crs=4326),
+            gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     idx = gm.SpatialIndex(items)
     rows = list(items)
     queries = (
-        gm.Point(180.0, 10.0, crs=4326),
-        gm.Point(170.0, 12.0, crs=4326),
-        gm.box(178.0, 9.8, 179.5, 10.2, crs=4326),
+        gm.Point(180.0, 10.0, space=gm.Space(crs=4326)),
+        gm.Point(170.0, 12.0, space=gm.Space(crs=4326)),
+        gm.box(178.0, 9.8, 179.5, 10.2, space=gm.Space(crs=4326)),
     )
     for query in queries:
         exact_intersections = ids(idx.query(query, predicate='intersects'))
@@ -2221,7 +2989,7 @@ def test_sparse_geodesic_chart_bounds_scale_with_live_lines_through_mutation_and
         [(179.0, 0.5), (179.1, 0.6)],
         [(-179.2, -0.5), (-179.1, -0.4)],
     ]
-    query = gm.Point(180.0, 0.0, crs=4326)
+    query = gm.Point(180.0, 0.0, space=gm.Space(crs=4326))
     radius = 300_000.0
 
     def sparse_index(history: int) -> tuple[gm.SpatialIndex, tuple[int, ...]]:
@@ -2229,15 +2997,15 @@ def test_sparse_geodesic_chart_bounds_scale_with_live_lines_through_mutation_and
         rows = [
             gm.LineString(
                 [
-                    (-120.0 + position * 0.015, -70.0 + (position % 100) * 0.1),
-                    (-119.99 + position * 0.015, -69.98 + (position % 100) * 0.1),
+                    (-120.0 + position * 0.015, -70.0 + position % 100 * 0.1),
+                    (-119.99 + position * 0.015, -69.98 + position % 100 * 0.1),
                 ],
-                crs=4326,
+                space=gm.Space(crs=4326),
             )
             for position in range(history)
         ]
         for handle, coordinates in zip(handles, live_coordinates, strict=True):
-            rows[handle] = gm.LineString(coordinates, crs=4326)
+            rows[handle] = gm.LineString(coordinates, space=gm.Space(crs=4326))
 
         candidate = gm.SpatialIndex(rows)
         live = set(handles)
@@ -2316,7 +3084,9 @@ def test_sparse_geodesic_chart_bounds_scale_with_live_lines_through_mutation_and
 
     seam_handle = large_handles[1]
     assert large.remove(seam_handle)
-    inserted = large.insert(gm.LineString([(179.95, -0.05), (-179.95, 0.05)], crs=4326))
+    inserted = large.insert(
+        gm.LineString([(179.95, -0.05), (-179.95, 0.05)], space=gm.Space(crs=4326))
+    )
     assert inserted == large_history
     changed_handles = (
         large_handles[0],
@@ -2331,7 +3101,7 @@ def test_sparse_geodesic_chart_bounds_scale_with_live_lines_through_mutation_and
     check_nearest(large_clone, large_handles, large_clone_distances)
     check_dwithin(large_clone, large_clone_within)
 
-    bad_query = gm.Point(0.0, 95.0, crs=4326)
+    bad_query = gm.Point(0.0, 95.0, space=gm.Space(crs=4326))
     domain_error = (
         r'invalid longitude/latitude \(0, 95\); coordinates are \(x, y\) = '
         r'\(lon, lat\) — use swap_xy\(\) for latitude-first data'
@@ -2368,10 +3138,12 @@ def test_mutation_keeps_handles_stable_through_self_join() -> None:
 
 
 def test_mixed_storage_geodesic_array_queries_take_the_per_row_path() -> None:
-    idx = gm.SpatialIndex(gm.points([0.0, 0.2, 10.0], [0.0, 0.0, 0.0], crs=4326))
+    idx = gm.SpatialIndex(
+        gm.points([0.0, 0.2, 10.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326))
+    )
     queries = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.LineString([(0.0, 0.0), (0.1, 0.0)], crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.LineString([(0.0, 0.0), (0.1, 0.0)], space=gm.Space(crs=4326)),
     ])
     assert ids(idx.query(queries, predicate='dwithin', distance=15000.0)) == [
         [0],
@@ -2380,23 +3152,31 @@ def test_mixed_storage_geodesic_array_queries_take_the_per_row_path() -> None:
 
 
 def test_geodesic_nearest_handles_arrays_and_ties_deterministically() -> None:
-    values = gm.points([0.0, 1.0, 50.0], [0.0, 0.0, 0.0], crs=4326)
+    values = gm.points([0.0, 1.0, 50.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326))
     idx = gm.SpatialIndex(values)
     assert ids(
-        idx.nearest(gm.points([0.4, 49.5], [0.0, 0.0], crs=4326), k=2, unit='meters')
+        idx.nearest(
+            gm.points([0.4, 49.5], [0.0, 0.0], space=gm.Space(crs=4326)),
+            k=2,
+            unit='meters',
+        )
     ) == [[0, 1], [2, 1]]
-    tie = gm.SpatialIndex(gm.points([-1.0, 1.0, 10.0], [0.0, 0.0, 0.0], crs=4326))
-    assert ids(tie.nearest(gm.Point(0.0, 0.0, crs=4326), k=2, unit='meters')) == [0, 1]
+    tie = gm.SpatialIndex(
+        gm.points([-1.0, 1.0, 10.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326))
+    )
+    assert ids(
+        tie.nearest(gm.Point(0.0, 0.0, space=gm.Space(crs=4326)), k=2, unit='meters')
+    ) == [0, 1]
 
 
 def test_insert_enforces_the_index_frame_and_never_reuses_handles() -> None:
-    idx = gm.SpatialIndex([gm.Point(0, 0, crs=4326, epoch=2020.0)])
+    idx = gm.SpatialIndex([gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.0))])
     with pytest.raises(gm.CRSMismatchError, match='requires matching CRS metadata'):
-        idx.insert(gm.Point(0, 0, crs=3857, epoch=2020.0))
+        idx.insert(gm.Point(0, 0, space=gm.Space(crs=3857, epoch=2020.0)))
     with pytest.raises(ValueError, match='coordinate epoch'):
-        idx.insert(gm.Point(1, 1, crs=4326, epoch=2021.0))
+        idx.insert(gm.Point(1, 1, space=gm.Space(crs=4326, epoch=2021.0)))
     assert idx.remove(0) is True
-    assert idx.insert(gm.Point(2, 0, crs=4326, epoch=2020.0)) == 1
+    assert idx.insert(gm.Point(2, 0, space=gm.Space(crs=4326, epoch=2020.0))) == 1
 
 
 def test_self_join_finds_an_inserted_antimeridian_crossing_pair() -> None:
@@ -2406,11 +3186,11 @@ def test_self_join_finds_an_inserted_antimeridian_crossing_pair() -> None:
     crossing row's planar false-middle box (``j > i`` blocks the reverse emit).
     ``remove`` mirrors the same envelope so the entry round-trips.
     """
-    box175 = gm.box(174.0, -5.0, 176.0, 5.0, crs=4326)
+    box175 = gm.box(174.0, -5.0, 176.0, 5.0, space=gm.Space(crs=4326, model='chart'))
     idx = gm.SpatialIndex(gm.GeometryArray([box175]))
     crossing = gm.Polygon(
         [(170.0, -6.0), (-170.0, -6.0), (-170.0, 6.0), (170.0, 6.0), (170.0, -6.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     assert gm.intersects(box175, crossing)  # ground truth
     assert idx.insert(crossing) == 1
@@ -2421,17 +3201,20 @@ def test_self_join_finds_an_inserted_antimeridian_crossing_pair() -> None:
 
 def test_compaction_removing_antimeridian_row_preserves_live_handles() -> None:
     index = gm.SpatialIndex()
-    points = [gm.Point(174.0 + i * 0.02, 0.0, crs=4326) for i in range(256)]
+    points = [
+        gm.Point(174.0 + i * 0.02, 0.0, space=gm.Space(crs=4326, model='chart'))
+        for i in range(256)
+    ]
     crossing = gm.Polygon(
         [(170.0, -6.0), (-170.0, -6.0), (-170.0, 6.0), (170.0, 6.0), (170.0, -6.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     handles = np.asarray(index.insert([*points, crossing]), dtype=np.int64).tolist()
     assert handles == list(range(257))
     crossing_handle = handles[-1]
 
-    east = gm.box(174.0, -1.0, 180.0, 1.0, crs=4326)
-    west = gm.box(-180.0, -1.0, -170.0, 1.0, crs=4326)
+    east = gm.box(174.0, -1.0, 180.0, 1.0, space=gm.Space(crs=4326, model='chart'))
+    west = gm.box(-180.0, -1.0, -170.0, 1.0, space=gm.Space(crs=4326, model='chart'))
     assert ids(index.candidates(east)) == list(range(257))
     assert ids(index.candidates(west)) == [crossing_handle]
 
@@ -2443,7 +3226,9 @@ def test_compaction_removing_antimeridian_row_preserves_live_handles() -> None:
     # single-entry tombstones.
     assert index.remove(crossing_handle)
     assert len(index) == 128
-    east_candidates = gm.box(173.0, -1.0, 180.0, 1.0, crs=4326)
+    east_candidates = gm.box(
+        173.0, -1.0, 180.0, 1.0, space=gm.Space(crs=4326, model='chart')
+    )
     assert ids(index.candidates(east_candidates)) == list(range(128, 256))
 
     # A second compaction checks that the first rebuild retained exact live
@@ -2486,24 +3271,38 @@ def test_array_dwithin_query_widens_an_antimeridian_crossing_row() -> None:
     bounds (like the scalar lane and the self-join), or candidates across the
     seam are missed.
     """
-    idx = gm.SpatialIndex(gm.points([175.5], [0.0], crs=4326))
+    idx = gm.SpatialIndex(
+        gm.points([175.5], [0.0], space=gm.Space(crs=4326, model='chart'))
+    )
     crossing_line = gm.GeometryArray([
-        gm.LineString([(170.0, 0.0), (-170.0, 0.0)], crs=4326)
+        gm.LineString(
+            [(170.0, 0.0), (-170.0, 0.0)], space=gm.Space(crs=4326, model='chart')
+        )
     ])
     matches = idx.query(crossing_line, predicate='dwithin', distance=100000.0)
     assert match_rows(matches) == [[0]]
 
 
 def test_packed_point_dwithin_deduplicates_geographic_aliases() -> None:
-    seam_line = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], crs=4326)
-    seam_point = gm.Point(180.0, 0.0, crs=4326)
-    pole_line = gm.LineString([(-10.0, 80.0), (10.0, 90.0)], crs=4326)
+    seam_line = gm.LineString(
+        [(170.0, 0.0), (-170.0, 0.0)], space=gm.Space(crs=4326, model='chart')
+    )
+    seam_point = gm.Point(180.0, 0.0, space=gm.Space(crs=4326, model='chart'))
+    pole_line = gm.LineString(
+        [(-10.0, 80.0), (10.0, 90.0)], space=gm.Space(crs=4326, model='chart')
+    )
     rows = [seam_line, seam_point, pole_line]
     index = gm.SpatialIndex(rows)
-    tombstone = index.insert(gm.Point(0.0, 0.0, crs=4326))
+    tombstone = index.insert(
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326, model='chart'))
+    )
     assert index.remove(tombstone)
 
-    queries = gm.points([180.0, -180.0, 0.0, 0.0], [0.0, 0.0, 90.0, 0.0], crs=4326)
+    queries = gm.points(
+        [180.0, -180.0, 0.0, 0.0],
+        [0.0, 0.0, 90.0, 0.0],
+        space=gm.Space(crs=4326, model='chart'),
+    )
     assert match_rows(index.query(queries, predicate='dwithin', distance=0.0)) == [
         [0, 1],
         [0, 1],
@@ -2573,13 +3372,17 @@ def test_index_skips_empty_geometries() -> None:
 
     idx = gm.SpatialIndex(
         gm.GeometryArray([
-            gm.Point(1, 1, crs=4326),
+            gm.Point(1, 1, space=gm.Space(crs=4326)),
             gm.from_wkt('POINT EMPTY', crs=4326),
-            gm.Point(2, 2, crs=4326),
+            gm.Point(2, 2, space=gm.Space(crs=4326)),
         ])
     )
-    assert sorted(idx.query(gm.Point(2, 2, crs=4326), predicate='intersects')) == [2]
-    assert sorted(idx.query(gm.box(0, 0, 3, 3, crs=4326), predicate='intersects')) == [
+    assert sorted(
+        idx.query(gm.Point(2, 2, space=gm.Space(crs=4326)), predicate='intersects')
+    ) == [2]
+    assert sorted(
+        idx.query(gm.box(0, 0, 3, 3, space=gm.Space(crs=4326)), predicate='intersects')
+    ) == [
         0,
         2,
     ]

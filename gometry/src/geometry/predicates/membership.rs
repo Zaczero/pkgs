@@ -195,12 +195,11 @@ pub(in crate::geometry) fn polygon_rings_issue_with_contacts(
     path: &str,
     mut contacts: Option<&mut Vec<PolygonContact>>,
 ) -> crate::error::Result<Option<ValidationIssue>> {
-    // A Vec's admitted length is below usize::MAX, so adding the shell remains exact.
-    let ring_count = polygon.holes.len().wrapping_add(1);
+    let ring_count = polygon.rings().len();
     let mut chains = LineworkChains::default();
     let mut source_edges = Vec::new();
     let mut source_offsets = Vec::new();
-    for ring in std::iter::once(&polygon.shell).chain(polygon.holes.iter()) {
+    for ring in polygon.rings() {
         if contacts.is_some() {
             source_offsets.push(source_edges.len());
             if chains
@@ -275,7 +274,7 @@ pub(in crate::geometry) fn polygon_rings_issue_with_contacts(
     {
         return Ok(Some(issue.with_path_prefix(path)));
     }
-    if polygon.holes.is_empty() {
+    if polygon.holes().next().is_none() {
         return Ok(None); // nothing to contain, nothing to nest
     }
 
@@ -284,11 +283,14 @@ pub(in crate::geometry) fn polygon_rings_issue_with_contacts(
     // point per hole decides each relation. Shell containment is O(H);
     // hole–hole nesting visits only OVERLAPPING bounds pairs via the shared
     // sweep (never all-pairs compares of provably disjoint holes).
-    let mut hole_bounds: Vec<Bounds> = Vec::with_capacity(polygon.holes.len());
-    let mut probes: Vec<Point> = Vec::with_capacity(polygon.holes.len());
-    for (index, hole) in polygon.holes.iter().enumerate() {
-        let probe = ring_probe_point(hole.coords(), polygon.shell.coords());
-        if ring_classify_point(polygon.shell.coords(), probe) != RingClass::Interior {
+    let shell = polygon
+        .shell()
+        .expect("a polygon with stored holes has a stored shell");
+    let mut hole_bounds: Vec<Bounds> = Vec::with_capacity(polygon.holes().len());
+    let mut probes: Vec<Point> = Vec::with_capacity(polygon.holes().len());
+    for (index, hole) in polygon.holes().enumerate() {
+        let probe = ring_probe_point(hole.coords(), shell.coords());
+        if ring_classify_point(shell.coords(), probe) != RingClass::Interior {
             return Ok(Some(ValidationIssue::new(
                 "hole_outside_shell",
                 format!(
@@ -314,12 +316,12 @@ pub(in crate::geometry) fn polygon_rings_issue_with_contacts(
     let mut nest_issue: Option<ValidationIssue> = None;
     let _hole_pairs = for_each_overlapping_bounds_pair(&hole_bounds, |index, other_index| {
         let hole = polygon
-            .holes
-            .get(index)
+            .holes()
+            .nth(index)
             .expect("hole bounds retain their polygon ring ordinals");
         let other = polygon
-            .holes
-            .get(other_index)
+            .holes()
+            .nth(other_index)
             .expect("hole bounds retain their polygon ring ordinals");
         let mut probe = *probes
             .get(index)
@@ -378,6 +380,12 @@ pub(in crate::geometry) fn multi_polygon_members_issue(
 ) -> crate::error::Result<Option<ValidationIssue>> {
     let overlap =
         |a: usize, b: usize| format!("polygons at indices {} and {} overlap", a.min(b), b.max(a));
+    if let Some(full) = polygons.iter().position(Polygon::is_full) {
+        return Ok((polygons.len() > 1).then(|| {
+            let other = usize::from(full == 0);
+            ValidationIssue::new("polygon_overlap", overlap(full, other), None, path)
+        }));
+    }
     // Chains stage per RING (the kernel's monotone-run identities); the
     // classification reads per MEMBER, so candidate views remap their
     // line id through `member_of` (with adjacency disabled — same-member
@@ -390,9 +398,7 @@ pub(in crate::geometry) fn multi_polygon_members_issue(
     })?;
     let mut member_of = Vec::with_capacity(ring_count);
     for (member, polygon) in polygons.iter().enumerate() {
-        for ring in
-            std::iter::once(polygon.shell.coords()).chain(polygon.holes.iter().map(Ring::coords))
-        {
+        for ring in polygon.rings().map(Ring::coords) {
             if chains.push_line(ring)?.is_none() {
                 return Ok(None);
             }
@@ -429,7 +435,13 @@ pub(in crate::geometry) fn multi_polygon_members_issue(
     // compare that paid even for provably disjoint multipolygon parts.
     let mut member_bounds = Vec::with_capacity(polygons.len());
     for polygon in polygons {
-        let bounds = Bounds::from_coords(polygon.shell.coords()).unwrap_or_else(|| {
+        let bounds = Bounds::from_coords(
+            polygon
+                .shell()
+                .expect("Full members were handled before bounded indexing")
+                .coords(),
+        )
+        .unwrap_or_else(|| {
             Bounds::new_raw(
                 f64::INFINITY,
                 f64::INFINITY,
@@ -477,11 +489,14 @@ pub(in crate::geometry) fn multi_polygon_members_issue(
     Ok(nest_issue)
 }
 
-/// A representative point of `member` that avoids every ring of `other`
+/// A representative point of a stored-shell `member` avoiding every ring of `other`
 /// — vertex-first, with [`face_interior_point`] as the all-vertices-touch
 /// fallback (finitely many touches make it unreachable in practice).
-pub(crate) fn member_probe_point(member: &Polygon, other: &Polygon) -> Point {
-    if let Some(vertex) = member.shell.iter().find(|&vertex| {
+fn member_probe_point(member: &Polygon, other: &Polygon) -> Point {
+    let shell = member
+        .shell()
+        .expect("Full members do not need a stored-shell probe");
+    if let Some(vertex) = shell.iter().find(|&vertex| {
         other
             .rings()
             .all(|ring| ring_classify_point(&ring, vertex) != RingClass::Boundary)
@@ -489,7 +504,7 @@ pub(crate) fn member_probe_point(member: &Polygon, other: &Polygon) -> Point {
         return vertex;
     }
     face_interior_point(
-        &orient_ring(member.shell.coords(), false)
+        &orient_ring(shell.coords(), false)
             .iter()
             .map(Point::xy)
             .collect::<Vec<_>>(),

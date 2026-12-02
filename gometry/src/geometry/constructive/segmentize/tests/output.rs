@@ -25,31 +25,6 @@ fn subdivision_rejects_coordinate_width_before_reserving_columns() {
     ));
 }
 #[test]
-fn one_piece_counts_return_the_shared_source_without_allocating() {
-    use crate::test_support::allocation_count;
-
-    let points =
-        CoordSeq::try_from_xy(&[XY::new(0.0, 0.0), XY::new(0.1, 0.0), XY::new(0.2, 0.0)]).unwrap();
-    let counts = [NonZeroUsize::MIN, NonZeroUsize::MIN];
-    let geodesic = geographiclib_rs::Geodesic::new(6_378_137.0, 1.0 / 298.257_223_563);
-    let mut budget = ExpansionBudget::new("buffer", "quadrant_segments");
-
-    let (refined, allocations) = allocation_count(|| {
-        segmentize_points_with_piece_counts_budgeted(
-            &points,
-            &counts,
-            &SegmentPlacement::Chart(&geodesic, GeographicFrame::crs84()),
-            &mut budget,
-        )
-        .unwrap()
-    });
-
-    assert_eq!(allocations, 0);
-    assert_eq!(refined.xs(), points.xs());
-    assert_eq!(refined.ys(), points.ys());
-    assert_eq!(budget.used(), 0);
-}
-#[test]
 fn no_op_plans_allocate_only_dense_steps_and_keep_no_route_solutions() {
     use crate::test_support::allocation_count;
 
@@ -81,6 +56,7 @@ fn no_op_geographic_plans_keep_no_route_solutions() {
         &Chart {
             geodesic: &geodesic,
             frame,
+            source_geodesic: None,
         },
         &geographic,
         Target::MaxLength(1.0),
@@ -91,6 +67,11 @@ fn no_op_geographic_plans_keep_no_route_solutions() {
         &GeodesicRoute {
             geodesic: &geodesic,
             frame,
+            source: RouteSource {
+                domain: crate::geometry::TopologyDomain::Chart(frame),
+                measuring: &geodesic,
+                original: None,
+            },
         },
         &geographic,
         Target::MaxLength(1.0),
@@ -98,11 +79,21 @@ fn no_op_geographic_plans_keep_no_route_solutions() {
     )
     .unwrap();
     let state = crate::crs::runtime_state_snapshot().unwrap();
+    let metric = crate::crs::GeodesicMetric::from_model(&crate::crs::MetricModel::Geodesic {
+        crs: std::sync::Arc::new("EPSG:4326".to_owned()),
+        frame,
+        state,
+        sphere: None,
+    })
+    .unwrap();
     let rhumb_plan = plan(
         &Rhumb {
-            crs: "EPSG:4326",
-            state: &state,
-            frame,
+            metric: &metric,
+            source: RouteSource {
+                domain: crate::geometry::TopologyDomain::Chart(frame),
+                measuring: &geodesic,
+                original: None,
+            },
         },
         &geographic,
         Target::MaxLength(1.0),

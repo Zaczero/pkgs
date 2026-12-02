@@ -11,6 +11,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
+use crate::geometry::space::GeometryModel;
 use crate::py::arrow::WkbOffsetWidth;
 use crate::py::arrow_c::import::schema_metadata_pairs_owned;
 use crate::py::arrow_c::native::buffers::checked_byte_span;
@@ -27,6 +28,8 @@ pub(crate) struct ClassifiedGeometrySchema {
     pub(crate) wkb_offset_width: WkbOffsetWidth,
     pub(crate) crs: Option<String>,
     pub(crate) epoch: Option<f64>,
+    pub(crate) model: GeometryModel,
+    pub(crate) model_declared: bool,
     /// The geometry child when the root is a table/record-batch struct.
     pub(crate) struct_child: Option<usize>,
 }
@@ -608,48 +611,24 @@ fn classify_stream_geometry_schema_admitted(
     let extension = schema.extension_name()?;
     let format = schema.format();
 
-    // Geometry array first.
+    // Geometry array first, even when its storage is a struct.
     if extension.is_some() || matches!(format, "z" | "Z" | "vz") {
-        let (encoding, width, crs, epoch) = classify_admitted_geometry_array(schema)?;
-        return Ok(ClassifiedGeometrySchema {
-            encoding,
-            wkb_offset_width: width,
-            crs,
-            epoch,
-            struct_child: None,
-        });
+        return classify_admitted_geometry_array(schema);
     }
 
     if format == "+s" {
         let (child, index) = select_admitted_geometry_child(schema)?;
-        let (encoding, width, crs, epoch) = classify_admitted_geometry_array(child)?;
-        return Ok(ClassifiedGeometrySchema {
-            encoding,
-            wkb_offset_width: width,
-            crs,
-            epoch,
-            struct_child: Some(index),
-        });
+        let mut classified = classify_admitted_geometry_array(child)?;
+        classified.struct_child = Some(index);
+        return Ok(classified);
     }
 
-    let (encoding, width, crs, epoch) = classify_admitted_geometry_array(schema)?;
-    Ok(ClassifiedGeometrySchema {
-        encoding,
-        wkb_offset_width: width,
-        crs,
-        epoch,
-        struct_child: None,
-    })
+    classify_admitted_geometry_array(schema)
 }
 
 fn classify_admitted_geometry_array(
     schema: &AdmittedArrowSchema,
-) -> PyResult<(
-    GeometryEncoding,
-    WkbOffsetWidth,
-    Option<String>,
-    Option<f64>,
-)> {
+) -> PyResult<ClassifiedGeometrySchema> {
     if schema.has_dictionary() {
         return Err(PyTypeError::new_err(
             "Arrow dictionary-encoded arrays are not supported for geometry import",
@@ -660,14 +639,23 @@ fn classify_admitted_geometry_array(
         let encoding = GeometryEncoding::from_extension_name(&name)
             .ok_or_else(|| PyTypeError::new_err(GeometryEncoding::EXPECTED_EXTENSION))?;
         let metadata = schema.extension_metadata_bytes();
-        let (crs, epoch) = arrow::parse_geoarrow_extension_metadata_for(&metadata, Some(encoding))?;
+        let (crs, epoch, model, model_declared) =
+            arrow::parse_geoarrow_extension_metadata_with_model_declaration(&metadata)?;
         validate_admitted_encoding_storage(schema, encoding)?;
         let width = if matches!(encoding, GeometryEncoding::Wkb) {
             wkb_width_from_format(format)?
         } else {
             WkbOffsetWidth::Int32
         };
-        return Ok((encoding, width, crs, epoch));
+        return Ok(ClassifiedGeometrySchema {
+            encoding,
+            wkb_offset_width: width,
+            crs,
+            epoch,
+            model,
+            model_declared,
+            struct_child: None,
+        });
     }
     if matches!(format, "z" | "Z" | "vz") {
         if !schema.children.is_empty() {
@@ -675,12 +663,15 @@ fn classify_admitted_geometry_array(
                 "Arrow binary schema requires 0 children",
             ));
         }
-        return Ok((
-            GeometryEncoding::Wkb,
-            wkb_width_from_format(format)?,
-            None,
-            None,
-        ));
+        return Ok(ClassifiedGeometrySchema {
+            encoding: GeometryEncoding::Wkb,
+            wkb_offset_width: wkb_width_from_format(format)?,
+            crs: None,
+            epoch: None,
+            model: GeometryModel::Planar,
+            model_declared: false,
+            struct_child: None,
+        });
     }
     Err(PyTypeError::new_err(
         "expected a geoarrow point, multipoint, linestring, multilinestring, polygon, multipolygon, WKB, binary, or large_binary Arrow array",

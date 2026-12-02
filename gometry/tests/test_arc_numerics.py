@@ -1,0 +1,69 @@
+"""Analytic arc evaluation in a chord-local frame."""
+
+import math
+
+import gometry as gm
+import pytest
+
+
+def _segment(arc: gm.CircularString) -> gm.CurvePolygon:
+    start, *_, end = arc.coords
+    return gm.CurvePolygon(gm.CompoundCurve([arc, [end, start]]))
+
+
+@pytest.mark.parametrize('height', [1e-10, 1e-18, 1e-160])
+def test_shallow_segment_retains_its_local_geometry(height: float) -> None:
+    # For this span the circle differs from its osculating parabola by less
+    # than binary64 precision, including the arc's and segment's centroids.
+    arc = gm.CircularString([(0, 0), (50, height), (100, 0)])
+    segment = _segment(arc)
+    assert arc.length == pytest.approx(100.0, rel=2e-15)
+    bounds = arc.bounds
+    assert bounds is not None
+    assert bounds[:3] == (0.0, 0.0, 100.0)
+    # The computed extremum may round outward by one ULP but must not
+    # exclude the stored apex.
+    assert height <= bounds[3] <= math.nextafter(height, math.inf)
+    center = arc.centroid()
+    assert center.x == pytest.approx(50.0, rel=2e-15)
+    assert center.y == pytest.approx(2.0 * height / 3.0, rel=3e-15, abs=0.0)
+    assert segment.area == pytest.approx(200.0 * height / 3.0, rel=3e-15, abs=0.0)
+    assert segment.centroid().y == pytest.approx(0.4 * height, rel=3e-4, abs=0.0)
+    chorded = arc.linearize(max_deviation=height / 10)
+    assert len(chorded.coords) == 5
+    for (x, y), fraction in zip(
+        chorded.coords, [0.0, 0.25, 0.5, 0.75, 1.0], strict=True
+    ):
+        assert x == pytest.approx(100 * fraction)
+        assert y == pytest.approx(
+            4 * height * fraction * (1.0 - fraction), rel=3e-15, abs=0.0
+        )
+
+
+def test_nearly_collinear_diagonal_uses_the_stored_determinant() -> None:
+    top = math.nextafter(6.0, math.inf)
+    # The exact cross product is 3*(top - 6); the two rounded products of
+    # rounded differences give a residual 4*(top - 6), 33% larger.
+    arc = gm.CircularString([(0, 0), (3, 3), (6, top)])
+    assert _segment(arc).area == pytest.approx(2 * (top - 6), rel=1e-14, abs=0.0)
+
+
+@pytest.mark.parametrize('scale', [1e-150, 1e150])
+def test_semicircle_does_not_square_or_cube_the_source_scale(scale: float) -> None:
+    arc = gm.CircularString([(0, 0), (scale, scale), (2 * scale, 0)])
+    assert arc.bounds == (0.0, 0.0, 2 * scale, scale)
+    assert arc.length == pytest.approx(math.pi * scale, rel=2e-15, abs=0.0)
+    assert _segment(arc).area == pytest.approx(
+        (math.pi / 2) * scale**2, rel=2e-15, abs=0.0
+    )
+
+
+def test_major_arc_moments_and_unstored_extrema() -> None:
+    arc = gm.CircularString([(5, 0), (0, 5), (0, -5)])
+    assert arc.bounds == pytest.approx((-5, -5, 5, 5), rel=2e-15)
+    assert arc.length == pytest.approx(7.5 * math.pi, rel=2e-15)
+    center = arc.centroid()
+    assert (center.x, center.y) == pytest.approx(
+        (-10 / (3 * math.pi), 10 / (3 * math.pi)), rel=3e-15
+    )
+    assert _segment(arc).area == pytest.approx(12.5 * (1.5 * math.pi + 1), rel=2e-15)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -114,10 +115,10 @@ def _is_producer_input_path(relative: str, root: Path = ROOT) -> bool:
 
 def _producer_input_paths(root: Path) -> dict[str, Path]:
     repo = root.parent
-    source_files, native_files = _source_input_records(root)
+    package_files, native_files = _source_input_records(root)
     files = {
         path.relative_to(repo).as_posix(): path
-        for _, path in (*source_files, *native_files)
+        for _, path in (*package_files, *native_files)
         if not path.relative_to(repo).as_posix().startswith(f'{_LIBTIFF_GITLINK}/')
     }
     manifests = [root / 'native']
@@ -353,8 +354,17 @@ def _root_sdist_files(root: Path) -> dict[str, Path]:
 
 def _include_root_sdist_files(sdist: Path, root: Path = ROOT) -> None:
     """Add root-owned non-Cargo inputs that Maturin cannot include from a parent path."""
-    extras = _root_sdist_files(root)
-    if not extras:
+    _rewrite_sdist(sdist, _root_sdist_files(root))
+
+
+def _rewrite_sdist(
+    sdist: Path,
+    extras: Mapping[str, Path],
+    *,
+    manifest: bytes | None = None,
+) -> None:
+    """Atomically add root-owned files or replace the standalone Cargo manifest."""
+    if not extras and manifest is None:
         return
     archive_root = (
         f'gometry-{sdist.name.removeprefix("gometry-").removesuffix(".tar.gz")}'
@@ -369,6 +379,12 @@ def _include_root_sdist_files(sdist: Path, root: Path = ROOT) -> None:
     with tarfile.open(sdist, 'r:gz') as source:
         members = source.getmembers()
         names = {member.name for member in members}
+        manifest_name = f'{archive_root}/Cargo.toml'
+        if manifest is not None and (
+            sum(member.name == manifest_name for member in members) != 1
+            or not source.getmember(manifest_name).isfile()
+        ):
+            raise AssertionError('sdist has no unique workspace manifest')
         duplicates = names & additions.keys()
         if duplicates:
             raise AssertionError(
@@ -386,6 +402,10 @@ def _include_root_sdist_files(sdist: Path, root: Path = ROOT) -> None:
                 temporary_path, 'w:gz', format=tarfile.PAX_FORMAT
             ) as output:
                 for member in members:
+                    if manifest is not None and member.name == manifest_name:
+                        member.size = len(manifest)
+                        output.addfile(member, io.BytesIO(manifest))
+                        continue
                     stream = source.extractfile(member) if member.isfile() else None
                     if member.isfile() and stream is None:
                         raise AssertionError(
@@ -407,6 +427,48 @@ def _include_root_sdist_files(sdist: Path, root: Path = ROOT) -> None:
         except BaseException:
             temporary_path.unlink(missing_ok=True)
             raise
+
+
+def _without_unused_workspace_patch(
+    payload: bytes, normalized_lock: bytes
+) -> bytes | None:
+    """Remove the inherited Tokio patch only if Cargo proved this revision unused."""
+    name = 'parking_lot_core'
+    text = payload.decode('utf-8')
+    original = tomllib.loads(text)
+    patches = original.get('patch', {}).get('crates-io', {})
+    patch = patches.get(name)
+    if not isinstance(patch, dict) or not {'git', 'rev'} <= patch.keys():
+        return None
+    lock = tomllib.loads(normalized_lock.decode('utf-8'))
+    source = f'git+{patch["git"]}?rev={patch["rev"]}#{patch["rev"]}'
+    if not any(
+        entry['name'] == name and entry.get('source') == source
+        for entry in lock.get('patch', {}).get('unused', ())
+    ):
+        return None
+
+    # Maturin preserves the workspace's inline patch declarations. Prove that
+    # the localized edit removes exactly the unused entry after parsing.
+    section = re.search(r'(?ms)^\[patch\.crates-io\][^\S\n]*\n.*?(?=^\[|\Z)', text)
+    if section is None:
+        raise AssertionError('cannot locate the standalone Cargo patch table')
+    if len(patches) == 1:
+        replacement = ''
+        del original['patch']['crates-io']
+        if not original['patch']:
+            del original['patch']
+    else:
+        replacement, count = re.subn(
+            rf'(?m)^{name}\s*=\s*\{{[^\n]*\}}[^\n]*\n', '', section[0]
+        )
+        if count != 1:
+            raise AssertionError('cannot locate the inline unused Cargo patch')
+        del patches[name]
+    updated = text[: section.start()] + replacement + text[section.end() :]
+    if tomllib.loads(updated) != original:
+        raise AssertionError('pruning the unused patch changed other Cargo settings')
+    return updated.encode('utf-8')
 
 
 def _prepare_source_outputs(root: Path = ROOT) -> dict[str, str]:
@@ -568,6 +630,33 @@ def stage_sdist(out_dir: Path) -> Path:
                     'sdist source-tool identity differs from staging input'
                 )
             evidence = _verify_extracted_sdist(source_root)
+            cargo_manifest = source_root / 'Cargo.toml'
+            standalone = _without_unused_workspace_patch(
+                cargo_manifest.read_bytes(), evidence['normalized_lock_bytes']
+            )
+            if standalone is not None:
+                cargo_manifest.write_bytes(standalone)
+                # Preserve the archived dependency preimage. Only Cargo's
+                # standalone normalization may drop unrelated lock entries.
+                (source_root / 'Cargo.lock').write_bytes(
+                    evidence['preimage_lock_bytes']
+                )
+                updated = _verify_extracted_sdist(source_root)
+                previous_lock = tomllib.loads(
+                    evidence['normalized_lock_bytes'].decode()
+                )
+                current_lock = tomllib.loads(updated['normalized_lock_bytes'].decode())
+                previous_lock.pop('patch', None)
+                current_lock.pop('patch', None)
+                if (
+                    previous_lock != current_lock
+                    or updated['required_sources'] != evidence['required_sources']
+                ):
+                    raise AssertionError(
+                        'removing an unused patch changed the standalone graph'
+                    )
+                _rewrite_sdist(sdist, {}, manifest=standalone)
+                evidence = updated
             _verify_locked_sdist(
                 source_root, expected_lock=evidence['normalized_lock_bytes']
             )
@@ -1036,6 +1125,7 @@ def required_source_records(
             None,
         ),
         ('gometry-libtiff-sys', '0.1.0', None, (), 'native/libtiff-sys'),
+        ('gometry-spherical-sys', '0.1.0', None, (), 'native/spherical-sys'),
         ('cmake-flags', '0.1.0', None, (), 'native/cmake-flags'),
     )
     records: list[dict[str, Any]] = []

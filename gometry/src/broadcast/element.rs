@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::array::StreamingShapes;
-use crate::crs::frame::Frame;
+use crate::geometry::space::Space;
 use crate::geometry::storage::{ArrayRows, ValidityMask};
 use crate::geometry::{Bounds, Shape};
 use crate::py::numpy::{bool_array, bounds_array, float64_array};
@@ -14,10 +14,10 @@ use crate::{PyGeometry, PyGeometryArray, Typed};
 /// `GeometryArray`; grid cells become a `CellArray`.
 pub(crate) trait BulkElement: Sized + pyo3::marker::Ungil {
     /// Scalar lane: one element to its natural Python container.
-    fn into_py(self, py: Python<'_>, frame: &Frame) -> PyResult<Py<PyAny>>;
+    fn into_py(self, py: Python<'_>, frame: &Space) -> PyResult<Py<PyAny>>;
 
     /// Array lane: row results to the natural Python container.
-    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, frame: &Frame) -> PyResult<Py<PyAny>>;
+    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, frame: &Space) -> PyResult<Py<PyAny>>;
 
     /// The value a missing input row yields WITHOUT running the kernel:
     /// predicates ``false``, measures ``NaN``, geometry results the missing
@@ -30,7 +30,7 @@ pub(crate) trait BulkElement: Sized + pyo3::marker::Ungil {
     fn bulk_into_py_masked(
         values: Vec<Self>,
         py: Python<'_>,
-        frame: &Frame,
+        frame: &Space,
         missing: Option<&ValidityMask>,
     ) -> PyResult<Py<PyAny>> {
         let _ = missing;
@@ -43,14 +43,14 @@ impl BulkElement for Option<Bounds> {
         None
     }
 
-    fn into_py(self, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn into_py(self, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         match self {
             Some(bounds) => Ok(bounds.into_tuple().into_pyobject(py)?.unbind().into()),
             None => Ok(py.None()),
         }
     }
 
-    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         let mut flat = Vec::with_capacity(values.len().wrapping_mul(4));
         for bounds in values {
             match bounds {
@@ -67,11 +67,11 @@ impl BulkElement for Option<Bounds> {
 }
 
 impl BulkElement for f64 {
-    fn into_py(self, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn into_py(self, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         self.into_py_any(py)
     }
 
-    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         float64_array(py, values)
     }
 
@@ -81,11 +81,11 @@ impl BulkElement for f64 {
 }
 
 impl BulkElement for bool {
-    fn into_py(self, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn into_py(self, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         self.into_py_any(py)
     }
 
-    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         bool_array(py, values)
     }
 
@@ -95,11 +95,11 @@ impl BulkElement for bool {
 }
 
 impl BulkElement for String {
-    fn into_py(self, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn into_py(self, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         self.into_py_any(py)
     }
 
-    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, _frame: &Space) -> PyResult<Py<PyAny>> {
         values.into_py_any(py)
     }
 
@@ -110,7 +110,7 @@ impl BulkElement for String {
     fn bulk_into_py_masked(
         values: Vec<Self>,
         py: Python<'_>,
-        _frame: &Frame,
+        _frame: &Space,
         missing: Option<&ValidityMask>,
     ) -> PyResult<Py<PyAny>> {
         let Some(mask) = missing else {
@@ -129,13 +129,13 @@ impl BulkElement for String {
 }
 
 impl BulkElement for Shape {
-    fn into_py(self, py: Python<'_>, frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn into_py(self, py: Python<'_>, frame: &Space) -> PyResult<Py<PyAny>> {
         Ok(Typed(PyGeometry::with_frame(self, frame.clone()))
             .into_pyobject(py)?
             .unbind())
     }
 
-    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, frame: &Frame) -> PyResult<Py<PyAny>> {
+    fn bulk_into_py(values: Vec<Self>, py: Python<'_>, frame: &Space) -> PyResult<Py<PyAny>> {
         Ok(shape_results_array(values, frame, None)?
             .into_pyobject(py)?
             .unbind()
@@ -149,7 +149,7 @@ impl BulkElement for Shape {
     fn bulk_into_py_masked(
         values: Vec<Self>,
         py: Python<'_>,
-        frame: &Frame,
+        frame: &Space,
         missing: Option<&ValidityMask>,
     ) -> PyResult<Py<PyAny>> {
         Ok(shape_results_array(values, frame, missing)?
@@ -161,7 +161,7 @@ impl BulkElement for Shape {
 
 fn shape_results_array(
     values: Vec<Shape>,
-    frame: &Frame,
+    frame: &Space,
     missing: Option<&ValidityMask>,
 ) -> crate::error::Result<PyGeometryArray> {
     let mut rows = StreamingShapes::with_capacity(0, values.len());
@@ -173,7 +173,7 @@ fn shape_results_array(
 mod shape_streaming_tests {
     use super::{BulkElement, shape_results_array};
     use crate::array::LogicalRow;
-    use crate::crs::frame::Frame;
+    use crate::geometry::space::Space;
     use crate::geometry::storage::{GeometryArrayStorage, PackedStorage, ValidityMask};
     use crate::geometry::{CoordinateAxes, GeometryKind, Shape};
 
@@ -186,7 +186,7 @@ mod shape_streaming_tests {
         let missing = ValidityMask::from_vec(3, vec![false, true, false]).expect("mask");
         let array = shape_results_array(
             vec![first, <Shape as BulkElement>::missing_value(), second],
-            &Frame::None,
+            &Space::default(),
             Some(&missing),
         )
         .expect("shape rows publish");
@@ -208,7 +208,7 @@ mod shape_streaming_tests {
         let missing = ValidityMask::from_vec(2, vec![false, true]).expect("mask");
         let array = shape_results_array(
             vec![empty.clone(), <Shape as BulkElement>::missing_value()],
-            &Frame::None,
+            &Space::default(),
             Some(&missing),
         )
         .expect("empty polygon remains present");

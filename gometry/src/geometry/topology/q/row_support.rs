@@ -2,14 +2,20 @@ use super::{
     ChartSpan, ExactGeographicChartInventory, GeometryErrorKind, QuotientFaces, ResourceError,
     Result, SourceEdgeKind, SourceRowId,
 };
+use crate::geometry::segments::ordering::try_sort_with_work;
+use crate::work::{Unmetered, Work};
 
 pub(in crate::geometry::topology::q) fn build_span_line_rows(
     sources: &ExactGeographicChartInventory,
     spans: &[ChartSpan],
+    work: &mut impl Work,
 ) -> Result<GlobalSpanRowSupport> {
+    work.charge_product_into_error(sources.edges.len(), 1)?;
     let mut memberships = Vec::with_capacity(sources.edges.len());
     for (span_index, span) in spans.iter().enumerate() {
+        work.charge_into_error(1)?;
         for owner in &span.owners {
+            work.charge_into_error(1)?;
             let edge = sources
                 .edges
                 .get(owner.source_edge.0 as usize)
@@ -21,15 +27,25 @@ pub(in crate::geometry::topology::q) fn build_span_line_rows(
             }
         }
     }
-    GlobalSpanRowSupport::build(spans.len(), &mut memberships)
+    GlobalSpanRowSupport::build_with_work(spans.len(), &mut memberships, work)
 }
 
 pub(in crate::geometry::topology::q) fn build_node_line_boundary_rows(
     sources: &ExactGeographicChartInventory,
     topology: &QuotientFaces,
 ) -> Result<GlobalNodeRowSupport> {
+    build_node_line_boundary_rows_with_work(sources, topology, &mut Unmetered)
+}
+
+pub(in crate::geometry::topology::q) fn build_node_line_boundary_rows_with_work(
+    sources: &ExactGeographicChartInventory,
+    topology: &QuotientFaces,
+    work: &mut impl Work,
+) -> Result<GlobalNodeRowSupport> {
+    work.charge_product_into_error(sources.line_boundaries.len(), 1)?;
     let mut memberships = Vec::with_capacity(sources.line_boundaries.len());
     for boundary in &sources.line_boundaries {
+        work.charge_into_error(1)?;
         let endpoints = topology
             .source_edge_ports
             .get(boundary.edge.0 as usize)
@@ -53,7 +69,8 @@ pub(in crate::geometry::topology::q) fn build_node_line_boundary_rows(
             .node;
         memberships.push((node.0 as usize, boundary.row));
     }
-    memberships.sort_unstable();
+    try_sort_with_work(&mut memberships, work)?;
+    work.charge_product_into_error(memberships.len(), 1)?;
     let mut odd_memberships = Vec::with_capacity(memberships.len());
     for run in memberships.chunk_by(|left, right| left == right) {
         if !run.len().is_multiple_of(2)
@@ -62,7 +79,7 @@ pub(in crate::geometry::topology::q) fn build_node_line_boundary_rows(
             odd_memberships.push(membership);
         }
     }
-    GlobalNodeRowSupport::build(topology.nodes.len(), &mut odd_memberships)
+    GlobalNodeRowSupport::build_with_work(topology.nodes.len(), &mut odd_memberships, work)
 }
 
 #[derive(Debug)]
@@ -76,11 +93,22 @@ impl<T: Copy + Ord> QRowCsr<T> {
         row_count: usize,
         memberships: &mut Vec<(usize, T)>,
     ) -> Result<Self> {
-        memberships.sort_unstable();
+        Self::build_with_work(row_count, memberships, &mut Unmetered)
+    }
+
+    pub(in crate::geometry::topology::q) fn build_with_work(
+        row_count: usize,
+        memberships: &mut Vec<(usize, T)>,
+        work: &mut impl Work,
+    ) -> Result<Self> {
+        try_sort_with_work(memberships, work)?;
+        work.charge_product_into_error(memberships.len(), 1)?;
         memberships.dedup();
         let offset_count = row_count
             .checked_add(1)
             .ok_or(ResourceError::SizeOverflow)?;
+        work.charge_product_into_error(offset_count, 2)?;
+        work.charge_product_into_error(memberships.len(), 2)?;
         let mut offsets = vec![0_usize; offset_count];
         for &(row, _) in memberships.iter() {
             let offset = row.checked_add(1).ok_or(ResourceError::SizeOverflow)?;

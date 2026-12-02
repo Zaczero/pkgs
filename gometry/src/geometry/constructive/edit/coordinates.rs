@@ -1,9 +1,10 @@
 use super::{
-    CoordSeq, CoordinateAxes, GeometryErrorKind, HasM, HasZ, OrdinateAxis, OriginAffine,
+    CoordSeq, CoordinateAxes, GeometryErrorKind, HasM, HasZ, OrdinateAxis, OriginAffine, Point,
     ReduceSimd, Result, Shape, affine_ordinate_simd, affine_x_row_identity, affine_y_row_identity,
     column_all_finite, quantize_column, set_point_ordinate, simd_xy_map_f64, simd_xy_map_one_f64,
-    snap_column_simd, stable_affine_xy,
+    stable_affine_xy,
 };
+use crate::geometry::constructive::PlanarGrid;
 
 impl CoordSeq {
     /// `op` over every `(x, y)` pair, Z/M columns carried through untouched —
@@ -180,18 +181,14 @@ impl CoordSeq {
     /// carried — the SIMD column kernel behind `snap_to_grid` (the
     /// closure-based `map_xy_with` it replaced compiled to a scalar
     /// `divsd`/`roundsd` loop).
-    pub fn try_snap_to_grid(
+    pub(in crate::geometry::constructive) fn try_snap_to_grid(
         &self,
-        size: (f64, f64),
-        origin: (f64, f64),
-    ) -> Result<Self, crate::error::Error> {
+        grid: PlanarGrid,
+    ) -> Result<Self> {
+        let [xs, ys] = grid.snap_columns(self.xs(), self.ys())?;
         Self::from_shared_columns(
-            crate::geometry::SharedSlice::from_vec(
-                snap_column_simd(self.xs(), origin.0, size.0)?.into_vec(),
-            ),
-            crate::geometry::SharedSlice::from_vec(
-                snap_column_simd(self.ys(), origin.1, size.1)?.into_vec(),
-            ),
+            crate::geometry::SharedSlice::from_vec(xs.into_vec()),
+            crate::geometry::SharedSlice::from_vec(ys.into_vec()),
             self.carried_zs(),
             self.carried_ms(),
         )
@@ -317,6 +314,24 @@ impl Shape {
                 geometries.try_map_members(|geometry| geometry.quantize(precision))?,
             ),
             Self::Empty(..) => self.clone(),
+            Self::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    crate::geometry::ExtendedShape::from_coords(
+                        extended.kind(),
+                        coords.quantize(precision)?,
+                    )?
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    crate::geometry::ExtendedShape::from_members(
+                        extended.kind(),
+                        extended.axes(),
+                        members
+                            .iter()
+                            .map(|member| member.quantize(precision))
+                            .collect::<Result<Vec<_>>>()?,
+                    )?
+                },
+            },
         })
     }
 
@@ -334,32 +349,68 @@ impl Shape {
         self.set_ordinate(OrdinateAxis::M, value, overwrite)
     }
 
-    /// The same-kind empty retagged to `axes`, or `None` when `self` is not a
-    /// canonical empty representation. The ordinate verbs route empties here
-    /// so declared axes are real state on emptiness (`replace_z` on
-    /// `MULTIPOLYGON EMPTY` yields `MULTIPOLYGON Z EMPTY`). A non-canonical
-    /// empty (e.g. a collection OF empties) is `None` — its members retag
-    /// individually through the recursive verb.
-    const fn retag_empty_axes(&self, axes: CoordinateAxes) -> Option<Self> {
-        match self {
-            Self::Empty(kind, _) => Some(Self::typed_empty(*kind, axes)),
-            Self::Point(_)
-            | Self::MultiPoint(_)
-            | Self::LineString(_)
-            | Self::MultiLineString(_)
-            | Self::Polygon(_)
-            | Self::MultiPolygon(_)
-            | Self::GeometryCollection(_) => None,
-        }
+    /// Map ordinate columns without changing their declared axes.
+    pub(crate) fn try_map_coordseqs<E>(
+        &self,
+        seq_fn: impl Fn(&CoordSeq) -> Result<CoordSeq, E> + Copy,
+        point_fn: impl Fn(&Point) -> Result<Point, E> + Copy,
+    ) -> Result<Self, E>
+    where
+        E: From<crate::error::Error>,
+    {
+        self.try_map_coordinate_axes(std::convert::identity, seq_fn, point_fn)
     }
 
-    /// The declared axes after setting/clearing one ordinate axis.
-    fn axes_with_ordinate(&self, axis: OrdinateAxis, present: bool) -> CoordinateAxes {
-        let axes = self.axes();
-        match axis {
-            OrdinateAxis::Z => CoordinateAxes::new(HasZ(present), HasM(axes.has_m())),
-            OrdinateAxis::M => CoordinateAxes::new(HasZ(axes.has_z()), HasM(present)),
-        }
+    /// Rewrite coordinates and the axes of their containing geometry in one traversal.
+    /// A member with no vertices still has axes. Apply the same mapping there before
+    /// admitting its parent, rather than trying to repair a mixed-axis result later.
+    pub(crate) fn try_map_coordinate_axes<E>(
+        &self,
+        axes_fn: impl Fn(CoordinateAxes) -> CoordinateAxes + Copy,
+        seq_fn: impl Fn(&CoordSeq) -> Result<CoordSeq, E> + Copy,
+        point_fn: impl Fn(&Point) -> Result<Point, E> + Copy,
+    ) -> Result<Self, E>
+    where
+        E: From<crate::error::Error>,
+    {
+        use crate::geometry::{ExtendedParts, ExtendedShape, LineSeq};
+        let map_member = |member: &Self| member.try_map_coordinate_axes(axes_fn, seq_fn, point_fn);
+        Ok(match self {
+            Self::Point(p) => Self::Point(point_fn(p)?),
+            Self::MultiPoint(points) => Self::MultiPoint(points.with_coords(seq_fn(points)?)),
+            Self::LineString(line) => {
+                Self::LineString(LineSeq::try_new(seq_fn(line)?).map_err(E::from)?)
+            },
+            Self::MultiLineString(lines) => {
+                Self::MultiLineString(lines.try_map_values(axes_fn(lines.axes()), |line| {
+                    LineSeq::try_new(seq_fn(line)?).map_err(E::from)
+                })?)
+            },
+            Self::Polygon(polygon) => Self::Polygon(polygon.try_map_ring_seqs(seq_fn)?),
+            Self::MultiPolygon(polygons) => Self::MultiPolygon(
+                polygons.try_map_values(axes_fn(polygons.axes()), |polygon| {
+                    polygon.try_map_ring_seqs(seq_fn)
+                })?,
+            ),
+            Self::GeometryCollection(items) => {
+                Self::GeometryCollection(items.try_map_members(map_member)?)
+            },
+            Self::Empty(kind, axes) => Self::typed_empty(*kind, axes_fn(*axes)),
+            Self::Extended(extended) => match extended.parts() {
+                ExtendedParts::Coords(coords) => {
+                    ExtendedShape::from_coords(extended.kind(), seq_fn(coords)?).map_err(E::from)?
+                },
+                ExtendedParts::Members(members) => ExtendedShape::composite(
+                    extended.kind(),
+                    axes_fn(extended.axes()),
+                    members
+                        .iter()
+                        .map(map_member)
+                        .collect::<Result<Vec<_>, E>>()?,
+                )
+                .map_err(E::from)?,
+            },
+        })
     }
 
     /// The single engine behind [`Shape::replace_z`]/[`Shape::replace_m`]: per-vertex
@@ -373,31 +424,11 @@ impl Shape {
         value: Option<f64>,
         overwrite: bool,
     ) -> Result<Self> {
-        if let Some(empty) = self.retag_empty_axes(self.axes_with_ordinate(axis, value.is_some())) {
-            return Ok(empty);
-        }
-        let axes = self.axes_with_ordinate(axis, value.is_some());
-        if let Self::MultiPoint(points) = self
-            && points.is_empty()
-        {
-            return Ok(Self::MultiPoint(points.with_axes(axes)));
-        }
-        if let Self::MultiLineString(lines) = self
-            && lines.is_empty()
-        {
-            return Ok(Self::MultiLineString(lines.with_axes(axes)));
-        }
-        if let Self::MultiPolygon(polygons) = self
-            && polygons.is_empty()
-        {
-            return Ok(Self::MultiPolygon(polygons.with_axes(axes)));
-        }
-        if let Self::GeometryCollection(geometries) = self {
-            return Ok(Self::GeometryCollection(geometries.try_map_members(
-                |geometry| geometry.set_ordinate(axis, value, overwrite),
-            )?));
-        }
-        self.try_map_coordseqs(
+        self.try_map_coordinate_axes(
+            |axes| match axis {
+                OrdinateAxis::Z => CoordinateAxes::new(HasZ(value.is_some()), HasM(axes.has_m())),
+                OrdinateAxis::M => CoordinateAxes::new(HasZ(axes.has_z()), HasM(value.is_some())),
+            },
             |seq| seq.set_ordinate(axis, value, overwrite),
             |point| Ok(set_point_ordinate(*point, axis, value, overwrite)),
         )
@@ -426,6 +457,24 @@ impl Shape {
             // A dimensional empty flattens to the canonical XY empty of its
             // kind (`POINT Z EMPTY` → `POINT EMPTY`).
             Self::Empty(kind, _) => Self::typed_empty(*kind, CoordinateAxes::XY),
+            Self::Extended(extended) => match extended.parts() {
+                crate::geometry::ExtendedParts::Coords(coords) => {
+                    crate::geometry::ExtendedShape::from_coords(
+                        extended.kind(),
+                        coords.force_2d()?,
+                    )?
+                },
+                crate::geometry::ExtendedParts::Members(members) => {
+                    crate::geometry::ExtendedShape::from_members(
+                        extended.kind(),
+                        CoordinateAxes::XY,
+                        members
+                            .iter()
+                            .map(Self::force_2d)
+                            .collect::<Result<Vec<_>>>()?,
+                    )?
+                },
+            },
         })
     }
 }

@@ -25,11 +25,13 @@ def test_packed_num_geometries_matches_per_row_scalar() -> None:
     holey = gm.Polygon(
         [(0, 0), (4, 0), (4, 4), (0, 4)],
         holes=[[(1, 1), (3, 1), (3, 3), (1, 3)]],
-        crs=3857,
+        space=gm.Space(crs=3857),
     )
     array = gm.GeometryArray([holey])
     assert ints(array.num_geometries) == [holey.num_geometries] == [1]
-    multi = gm.MultiLineString([[(0, 0), (1, 1)], [(2, 2), (3, 3)]], crs=3857)
+    multi = gm.MultiLineString(
+        [[(0, 0), (1, 1)], [(2, 2), (3, 3)]], space=gm.Space(crs=3857)
+    )
     mixed = gm.from_wkt([(multi).to_wkt()], crs=3857)
     assert ints(mixed.num_geometries) == [2]
     assert mixed[0].num_geometries == 2

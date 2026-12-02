@@ -126,12 +126,12 @@ mod frame_cache_tests {
         );
         let measured_parts = Arc::new(
             ChartParts::measured_route(
-                [
+                &[CoordSeq::try_from_points(&[
                     Point::new_raw_xy(0.0, 0.0),
                     Point::new_raw_xy(1.0, 1.0),
                     Point::new_raw_xy(2.0, 0.0),
-                ]
-                .into_iter(),
+                ])
+                .unwrap()],
                 &metric,
             )
             .unwrap(),
@@ -139,7 +139,7 @@ mod frame_cache_tests {
         cache
             .merge(key.clone(), |entry| {
                 entry.chart_parts = Some(Arc::clone(&chart_parts));
-                entry.line_index = Some(Arc::clone(&line_index));
+                entry.line_index = Some(GeographicLineIndex::Chart(Arc::clone(&line_index)));
                 entry.measured_chart_parts = Some(Arc::clone(&measured_parts));
             })
             .unwrap();
@@ -268,6 +268,63 @@ mod frame_cache_tests {
         assert_eq!(interpolation.x.to_bits(), 1.5_f64.to_bits());
         assert_eq!(interpolation.y.to_bits(), 0.5_f64.to_bits());
         assert_eq!(interpolation.m().unwrap().to_bits(), 1.5_f64.to_bits());
+    }
+
+    #[test]
+    fn measured_multipart_keeps_component_gaps_and_substring_pieces() {
+        use crate::geometry::{GeometryKind, MeasureRange, MultiLineString};
+
+        let line = |xs: Vec<f64>, measures: Vec<f64>| {
+            LineSeq::try_new(
+                CoordSeq::try_from_vecs(xs, vec![0.0, 0.0], None, Some(measures)).unwrap(),
+            )
+            .unwrap()
+        };
+        let shape = PreparedPlan::new(Shape::MultiLineString(
+            MultiLineString::from_dense(vec![
+                line(vec![0.0, 1.0], vec![0.0, 1.0]),
+                line(vec![10.0, 11.0], vec![3.0, 4.0]),
+            ])
+            .unwrap(),
+        ));
+        assert!(matches!(
+            shape
+                .line_interpolate_point_m_with(2.0, &PlanarMetric)
+                .unwrap(),
+            Shape::Empty(GeometryKind::Point, _)
+        ));
+        assert!(matches!(
+            shape
+                .line_substring_m_with(
+                    MeasureRange::substring_measure(1.0, 3.0).unwrap(),
+                    &PlanarMetric
+                )
+                .unwrap(),
+            Shape::MultiPoint(_)
+        ));
+        assert!(matches!(
+            shape
+                .line_substring_m_with(
+                    MeasureRange::substring_measure(1.0, 3.5).unwrap(),
+                    &PlanarMetric
+                )
+                .unwrap(),
+            Shape::GeometryCollection(_)
+        ));
+        assert!(matches!(
+            shape
+                .line_substring_m_with(
+                    MeasureRange::substring_measure(0.5, 3.5).unwrap(),
+                    &PlanarMetric
+                )
+                .unwrap(),
+            Shape::MultiLineString(_)
+        ));
+        // A query in the gap must not project onto an invented connector.
+        assert_eq!(
+            cached_measured_locate(&shape, Point::new_raw_xy(5.0, 0.0)).unwrap(),
+            1.0
+        );
     }
 
     #[test]

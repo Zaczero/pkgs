@@ -29,11 +29,19 @@ pub(crate) fn coordinate_column_values_from_buffer(
     buffer: &PyBuffer<f64>,
     item_count: usize,
 ) -> PyResult<Vec<f64>> {
-    if buffer.is_c_contiguous() {
-        return buffer_to_column_f64(py, buffer, item_count);
-    }
-    // Strided 1-D (or flattened multi-D): fill the column via a strided walk.
-    strided_buffer_to_column_f64(py, buffer, item_count)
+    let values = if buffer.is_c_contiguous() {
+        buffer_to_column_f64(py, buffer, item_count)?
+    } else {
+        // Strided 1-D (or flattened multi-D): fill the column via a strided walk.
+        strided_buffer_to_column_f64(py, buffer, item_count)?
+    };
+    #[cfg(test)]
+    crate::test_support::import_transfer(|counts| {
+        counts.coordinate_columns = counts
+            .coordinate_columns
+            .saturating_add(values.len().saturating_mul(std::mem::size_of::<f64>()));
+    });
+    Ok(values)
 }
 
 /// Capture a non-contiguous buffer in an owned column.
@@ -120,6 +128,12 @@ fn coordseq_from_copied_nd_buffer(
     m: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<CoordSeqBuffer> {
     let flat = buffer_to_vec_f64(py, buffer, item_count)?;
+    #[cfg(test)]
+    crate::test_support::import_transfer(|counts| {
+        counts.coordinate_staging = counts
+            .coordinate_staging
+            .saturating_add(flat.len().saturating_mul(std::mem::size_of::<f64>()));
+    });
     let mut xs = Vec::with_capacity(point_count);
     let mut ys = Vec::with_capacity(point_count);
     let mut zs_col = (d >= 3).then(|| Vec::with_capacity(point_count));
@@ -141,6 +155,12 @@ fn coordseq_from_copied_nd_buffer(
             ms.push(ordinates.next().expect("four-axis rows carry M"));
         }
     }
+    #[cfg(test)]
+    crate::test_support::import_transfer(|counts| {
+        counts.coordinate_columns = counts
+            .coordinate_columns
+            .saturating_add(flat.len().saturating_mul(std::mem::size_of::<f64>()));
+    });
     let mut zs = zs_col;
     let mut ms = ms_col;
     if let Some(z_col) = z {
@@ -277,6 +297,12 @@ pub(crate) fn try_coordseq_from_nd_buffer(
                     ms.push(fourth_ordinate);
                 }
             }
+            #[cfg(test)]
+            crate::test_support::import_transfer(|counts| {
+                counts.coordinate_columns = counts
+                    .coordinate_columns
+                    .saturating_add(coordinates.len().saturating_mul(std::mem::size_of::<f64>()));
+            });
         } else if point_count > 0 {
             return coordseq_from_copied_nd_buffer(
                 value.py(),
@@ -353,6 +379,12 @@ pub(crate) fn try_coordseq_from_nd_buffer(
             }
             *value = ordinate;
         }
+        #[cfg(test)]
+        crate::test_support::import_transfer(|counts| {
+            counts.coordinate_columns = counts
+                .coordinate_columns
+                .saturating_add(values.len().saturating_mul(std::mem::size_of::<f64>()));
+        });
         values
     };
 
@@ -479,4 +511,73 @@ pub(crate) fn optional_coordinate_column_values_from_buffer(
         )));
     }
     coordinate_column_values_from_buffer(py, buffer, got).map(Some)
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "CPython buffer protocol")]
+    fn reversed_coordinate_buffer_counts_successful_column_writes() {
+        crate::test_support::initialize_python();
+        Python::attach(|py| {
+            let array = py.import("array").unwrap();
+            let values = array
+                .getattr("array")
+                .unwrap()
+                .call1(("d", vec![1.0, 2.0, 3.0, 4.0]))
+                .unwrap();
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("values", values).unwrap();
+            let reversed = py
+                .eval(c"memoryview(values)[::-1]", None, Some(&locals))
+                .unwrap();
+            let (column, counts) = crate::test_support::import_transfer_stats(|| {
+                coordinate_column_values(py, &reversed, "x").unwrap()
+            });
+            assert_eq!(column, [4.0, 3.0, 2.0, 1.0]);
+            assert_eq!(counts.coordinate_columns, 4 * std::mem::size_of::<f64>());
+            assert_eq!(counts.coordinate_staging, 0);
+            let empty = py
+                .eval(c"memoryview(values)[:0]", None, Some(&locals))
+                .unwrap();
+            let (column, counts) = crate::test_support::import_transfer_stats(|| {
+                coordinate_column_values(py, &empty, "x").unwrap()
+            });
+            assert!(column.is_empty());
+            assert_eq!(counts.coordinate_columns, 0);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "NumPy and CPython buffer protocol")]
+    fn noncontiguous_coordinate_array_counts_staging_and_columns() {
+        crate::test_support::initialize_python();
+        Python::attach(|py| {
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("np", py.import("numpy").unwrap()).unwrap();
+            let matrix = py
+                .eval(
+                    c"np.arange(8, dtype=np.float64).reshape(2, 2, 2)[:, ::-1, :]",
+                    None,
+                    Some(&locals),
+                )
+                .unwrap();
+            let (result, counts) = crate::test_support::import_transfer_stats(|| {
+                try_coordseq_from_nd_buffer(
+                    &matrix,
+                    None,
+                    None,
+                    CoordSeqBufferMode::GeometryArray(CoordSeqStructure::Sequence),
+                )
+                .unwrap()
+                .expect("the typed matrix is captured")
+            });
+            assert_eq!(result.coordinates.xs(), &[2.0, 0.0, 6.0, 4.0]);
+            assert_eq!(result.coordinates.ys(), &[3.0, 1.0, 7.0, 5.0]);
+            assert_eq!(counts.coordinate_staging, 8 * std::mem::size_of::<f64>());
+            assert_eq!(counts.coordinate_columns, 8 * std::mem::size_of::<f64>());
+        });
+    }
 }

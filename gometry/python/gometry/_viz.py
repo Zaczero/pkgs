@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from gometry._lib import Geometry, GeometryArray, GeometryError
+from gometry._lib import Geometry, GeometryArray, GeometryError, Space
 from gometry._optional import missing_optional_dependency
 from gometry._types import mapping_as_dict
 
@@ -89,9 +89,10 @@ def _array_for_map(
 ) -> GeometryArray[Geometry | None]:
     crs = arr.crs
     assert crs is not None
-    if crs.to_epsg() == 4326:
+    target = Space(crs=4326, model='planar')
+    if arr.space == target:
         return arr
-    return arr.to_crs(4326)
+    return arr.to_space(target)
 
 
 def _attribute_table(

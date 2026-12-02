@@ -3,8 +3,8 @@ use super::derivatives::{chart_edge_differential, chart_edge_differential_bounds
 use crate::error::Result;
 use crate::geographic::GeographicFrame;
 use crate::geometry::{
-    ChartBox, ChartEdgeDifferential, ChartEdgeDifferentialBounds, ChartMetric,
-    ChartPointDistanceSample, GeographicAreaDensity, Point, PointEdgeQuery, PointEdgeQueryResult,
+    ChartBox, ChartMetric, ChartPointDistanceSample, GeographicAreaDensity, MetricEstimate, Point,
+    PointEdgeQuery, PointEdgeQueryResult, SourceCurveDifferential, SourceCurveDifferentialBounds,
 };
 use crate::work::Work;
 
@@ -13,6 +13,76 @@ impl ChartMetric for super::GeodesicMetric {
 
     fn chart_frame(&self) -> GeographicFrame {
         self.frame
+    }
+
+    fn chart_surface_area(&self) -> f64 {
+        self.geodesic.area()
+    }
+
+    fn literal_path_length(
+        &self,
+        path: crate::geographic::PlanarGeographicPath<'_>,
+    ) -> Result<crate::geometry::ExactDyadic> {
+        super::super::literal_length::measure(path, &self.geodesic)
+    }
+
+    fn literal_path_tangent_at(
+        &self,
+        path: crate::geographic::PlanarGeographicPath<'_>,
+        parameter: &crate::geometry::ExactRational,
+    ) -> Result<Option<[f64; 2]>> {
+        super::super::literal_length::tangent_at(path, parameter, &self.geodesic)
+    }
+
+    fn normal_sphere_radius(&self) -> Option<crate::crs::SphereRadius> {
+        self.spherical_radius()
+    }
+
+    fn normal_arc_length(
+        &self,
+        arc: &crate::geographic::NormalArc,
+    ) -> Result<crate::geometry::ExactDyadic> {
+        super::super::normal_length::measure(arc, &self.geodesic)
+    }
+
+    fn normal_arc_differential(
+        &self,
+        arc: &crate::geographic::NormalArc,
+        parameter: f64,
+    ) -> Result<SourceCurveDifferential> {
+        super::super::normal_length::normal_arc_differential(arc, &self.geodesic, parameter)
+    }
+
+    fn normal_arc_arclength_ratio_with_work<W: Work>(
+        &self,
+        arc: &crate::geographic::NormalArc,
+        parameter: f64,
+        from_end: bool,
+        work: &mut W,
+    ) -> Result<f64> {
+        super::super::normal_length::fraction_ratio_with_work(
+            arc,
+            &self.geodesic,
+            parameter,
+            from_end,
+            work,
+        )
+    }
+
+    fn normal_arc_arclength_ratio_estimate<W: Work>(
+        &self,
+        arc: &crate::geographic::NormalArc,
+        parameter: f64,
+        from_end: bool,
+        work: &mut W,
+    ) -> Result<MetricEstimate> {
+        super::super::normal_length::fraction_ratio_estimate(
+            arc,
+            &self.geodesic,
+            parameter,
+            from_end,
+            work,
+        )
     }
 
     fn chart_edge(&self, start: Point, end: Point) -> Result<ChartEdge> {
@@ -31,6 +101,7 @@ impl ChartMetric for super::GeodesicMetric {
         edge.arclength(parameter, &self.geodesic)
     }
 
+    #[cfg(test)]
     fn chart_edge_arclength_fraction(
         &self,
         edge: &ChartEdge,
@@ -40,14 +111,32 @@ impl ChartMetric for super::GeodesicMetric {
         edge.arclength_fraction(parameter, total_length, &self.geodesic)
     }
 
-    fn chart_edge_arclength_fraction_with_work<W: Work>(
+    fn chart_edge_arclength_fraction_with_work<const FROM_END: bool, W: Work>(
         &self,
         edge: &ChartEdge,
         parameter: f64,
         total_length: Option<f64>,
         work: &mut W,
     ) -> Result<f64> {
-        edge.arclength_fraction_with_work(parameter, total_length, &self.geodesic, work)
+        edge.arclength_fraction_with_work::<FROM_END>(parameter, total_length, &self.geodesic, work)
+    }
+
+    fn chart_edge_arclength_ratio_with_work<const FROM_END: bool, W: Work>(
+        &self,
+        edge: &ChartEdge,
+        parameter: f64,
+        work: &mut W,
+    ) -> Result<f64> {
+        edge.arclength_ratio::<FROM_END>(parameter, &self.geodesic, work)
+    }
+
+    fn chart_edge_arclength_ratio_estimate_with_work<const FROM_END: bool, W: Work>(
+        &self,
+        edge: &ChartEdge,
+        parameter: f64,
+        work: &mut W,
+    ) -> Result<MetricEstimate> {
+        edge.arclength_ratio_estimate::<FROM_END>(parameter, &self.geodesic, work)
     }
 
     fn chart_edge_locate_t(&self, edge: &ChartEdge, distance: f64, length: f64) -> Result<f64> {
@@ -66,14 +155,20 @@ impl ChartMetric for super::GeodesicMetric {
         parameter: f64,
         length: Option<f64>,
     ) -> Result<Point> {
-        edge.witness(start, end, parameter, length, self)
+        let needs_source = (start.z().is_some() && end.z().is_some())
+            || (start.m().is_some() && end.m().is_some());
+        if needs_source && let Some(source) = self.source_ordinate_metric()? {
+            edge.witness(start, end, parameter, None, &source)
+        } else {
+            edge.witness(start, end, parameter, length, self)
+        }
     }
 
-    fn chart_edge_differential(&self, edge: &ChartEdge, parameter: f64) -> ChartEdgeDifferential {
+    fn chart_edge_differential(&self, edge: &ChartEdge, parameter: f64) -> SourceCurveDifferential {
         chart_edge_differential(edge, &self.geodesic, parameter)
     }
 
-    fn chart_edge_differential_bounds(&self, edge: &ChartEdge) -> ChartEdgeDifferentialBounds {
+    fn chart_edge_differential_bounds(&self, edge: &ChartEdge) -> SourceCurveDifferentialBounds {
         chart_edge_differential_bounds(edge, &self.geodesic)
     }
 
@@ -107,6 +202,23 @@ impl ChartMetric for super::GeodesicMetric {
         edge.pole_distance_upper_bound(&self.geodesic, self.frame, source_interval, target)
     }
 
+    fn chart_parallel_target_variation_upper(
+        &self,
+        edge: &ChartEdge,
+        interval: [f64; 2],
+        target: Point,
+    ) -> Option<f64> {
+        edge.parallel_target_variation_upper(interval, target, &self.geodesic)
+    }
+
+    fn chart_parallel_target_differential_bounds(
+        &self,
+        edge: &ChartEdge,
+        target: Point,
+    ) -> Option<SourceCurveDifferentialBounds> {
+        edge.parallel_target_differential_bounds(target, &self.geodesic)
+    }
+
     fn point_edge_query(
         &self,
         point: Point,
@@ -121,6 +233,23 @@ impl ChartMetric for super::GeodesicMetric {
             point,
             edge,
             envelope_lower,
+            query,
+            crate::geometry::GeodesicNumericalPolicy::new(self.geodesic.a),
+            scratch,
+        )
+    }
+
+    fn point_normal_arc_query(
+        &self,
+        point: Point,
+        curve: &super::edge_distance::NormalDistanceCurve,
+        query: PointEdgeQuery,
+        scratch: &mut Self::PointEdgeScratch,
+    ) -> Result<PointEdgeQueryResult> {
+        super::edge_distance::point_normal_arc_query(
+            &self.geodesic,
+            point,
+            curve,
             query,
             crate::geometry::GeodesicNumericalPolicy::new(self.geodesic.a),
             scratch,

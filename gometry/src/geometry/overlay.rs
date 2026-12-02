@@ -2,6 +2,7 @@
 //! all-input variants) and linework set-ops (`line_merge`/`shared_paths`) on
 //! `Shape`, plus the shared noding/assembly kernel behind them.
 
+use crate::geometry::topology::spherical_overlay;
 use crate::geometry::{CoordinateAxes, Shape, TopologyDomain};
 
 pub(crate) type ChainOrigins = Vec<Vec<(usize, usize)>>;
@@ -39,6 +40,21 @@ pub(crate) enum OverlayOp {
 }
 
 impl OverlayOp {
+    /// Boolean selection from relatively open cell membership of original rows.
+    pub(in crate::geometry) const fn select_count(
+        self,
+        count: usize,
+        first: bool,
+        rows: usize,
+    ) -> bool {
+        match self {
+            Self::Union => count != 0,
+            Self::Intersection => count == rows,
+            Self::Difference => first && count == 1,
+            Self::SymmetricDifference => !count.is_multiple_of(2),
+        }
+    }
+
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Intersection => "intersection",
@@ -46,6 +62,26 @@ impl OverlayOp {
             Self::Difference => "difference",
             Self::SymmetricDifference => "symmetric_difference",
         }
+    }
+
+    pub(crate) const fn aggregate_name(self) -> &'static str {
+        match self {
+            Self::Union => "union_all",
+            Self::Intersection => "intersection_all",
+            Self::SymmetricDifference => "symmetric_difference_all",
+            Self::Difference => "difference",
+        }
+    }
+
+    /// Reject a lenient aggregate with no present operands, not an Empty geometry.
+    pub(crate) fn require_aggregate_operand(self, count: usize) -> crate::error::Result<()> {
+        if count != 0 {
+            return Ok(());
+        }
+        Err(crate::geometry::GeometryErrorKind::EmptyGeometrySequence {
+            operation: self.aggregate_name(),
+        }
+        .into())
     }
 
     #[cfg(test)]
@@ -75,7 +111,7 @@ pub(crate) fn occupied_support_shape(
 ) -> crate::error::Result<Shape> {
     match domain {
         TopologyDomain::Cartesian => occupied_cartesian_support(shape),
-        TopologyDomain::Geographic(frame) => {
+        TopologyDomain::Chart(frame) => {
             let support = shape.force_2d()?;
             if matches!(&support, Shape::Polygon(_) | Shape::MultiPolygon(_))
                 && crate::geometry::validate_shape_in_frame(&support, domain)?.is_none()
@@ -88,6 +124,12 @@ pub(crate) fn occupied_support_shape(
             }
             nary::occupied_geographic_support(&support, frame)
         },
+        TopologyDomain::Spherical(_) => spherical_overlay(
+            &[shape.force_2d()?],
+            OverlayOp::Union,
+            false,
+            &crate::geometry::SourceArcContext::<crate::crs::GeodesicMetric>::new(domain, None),
+        ),
     }
 }
 
@@ -107,12 +149,17 @@ pub(crate) fn overlay_declared_axes(inputs: &[&Shape], op: OverlayOp) -> Coordin
 
 mod areal;
 mod assembly;
+mod axis_groups;
+pub(crate) mod cartesian_grid;
 mod clip;
 mod exact_partition;
+pub(crate) mod operation_rows;
+pub(in crate::geometry) use exact_partition::{DerivedPlanarDrawing, SourcePlanarDrawing};
 mod line_merge;
-pub(in crate::geometry) use exact_partition::EmbeddingDomain;
 pub(in crate::geometry) use exact_partition::grid::polygonize_grid;
+pub(in crate::geometry) use exact_partition::{FrozenPlanarComplex, SelectedPlanarComplex};
 mod nary;
+pub(in crate::geometry) use nary::empty_nary_overlay_shape;
 mod noding;
 mod rect;
 mod shape;
@@ -120,17 +167,18 @@ mod shape;
 #[cfg(test)]
 pub(in crate::geometry) use areal::binary_areal_overlay;
 pub(in crate::geometry) use areal::ray_crossing;
-pub(crate) use assembly::{merge_chains, merge_chains_with_origins};
-pub(in crate::geometry) use assembly::{merge_directed_geographic_chains, merge_line_chains};
+pub(crate) use assembly::merge_chains;
+pub(in crate::geometry) use assembly::{merge_geographic_chains, merge_line_chains};
 pub(crate) use clip::intersect_rectangle;
 pub(super) use clip::polygon_parts_to_shape;
 pub(in crate::geometry) use exact_partition::model::{
-    ExactChainView, ExactMetricSpan, ExactMetricSupport, ExactPartition, ExactSourceInventory,
-    NodeId, StagedExactSources, StagedRelationItem, StagedSourceComponent,
+    ExactChainView, ExactMetricNode, ExactMetricSpan, ExactMetricSupport, ExactPartition,
+    ExactSourceInventory, NodeId, StagedExactSources, StagedRelationItem, StagedSourceComponent,
 };
 pub(in crate::geometry) use exact_partition::operations::{
     clip_non_areal_rectangle, clip_polygonal_rectangle, clip_polygonal_rectangle_exact_paths,
 };
+pub(in crate::geometry) use exact_partition::ordinates::SourceRecordScratch;
 pub(in crate::geometry) use exact_partition::serialize::ExactLineEmission;
 pub(in crate::geometry) use exact_partition::subdivision::{
     SubdivisionPart, SubdivisionRootCatalog, SubdivisionTraceRequest,
@@ -142,9 +190,8 @@ pub(crate) use exact_partition::support_queries::{
 };
 pub(in crate::geometry) use exact_partition::winding::homogeneous_midpoint;
 pub(in crate::geometry) use exact_partition::{
-    AreaLocationStrategy, ExactPointForest, OverlayNodeReceipt, OverlayPolygonPartWithSources,
-    OverlaySourceEdgeUse, emitted_pair_preserves_incidence, segments_within_chebyshev,
-    walk_is_shell_with_work,
+    AreaLocationStrategy, ExactPointForest, OverlayPolygonPartWithSources,
+    emitted_pair_preserves_incidence, segments_within_chebyshev,
 };
 #[cfg(test)]
 pub(in crate::geometry) use exact_partition::{
@@ -154,13 +201,11 @@ pub(in crate::geometry) use exact_partition::{
 pub(crate) use exact_partition::{partition_calls, reset_partition_calls};
 #[cfg(test)]
 pub(crate) use exact_partition::{
-    reset_source_span_view_order_counts, reset_subdivision_root_xy_position_calls,
-    source_span_view_order_counts, subdivision_root_xy_position_calls,
+    reset_source_span_view_order_counts, source_span_view_order_counts,
 };
 pub(in crate::geometry) use nary::{
     binary_cartesian_difference_without_partition_budget,
-    binary_cartesian_intersection_with_edge_roles, overlay_all_geographic_chart_with_sources,
-    overlay_all_geographic_from_with_metric, overlay_view_error,
+    overlay_all_geographic_chart_with_sources, overlay_view_error,
 };
 pub(crate) use nary::{
     overlay_all, overlay_all_geographic_chart, overlay_all_geographic_output_with_metric_and_frame,

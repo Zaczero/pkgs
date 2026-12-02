@@ -14,7 +14,7 @@ pub(crate) fn arrow_classification(
         None => None,
     };
     let from_extension_type = type_source.is_some() && extension_name_present(&value_type)?;
-    if let Some((extension_name, metadata)) =
+    if let Some((extension_name, metadata, model_declared)) =
         reconcile_extension_sources(type_source, field_source)?
     {
         // Present extension name must classify or error — never fall through.
@@ -43,12 +43,15 @@ pub(crate) fn arrow_classification(
         } else {
             WkbOffsetWidth::Int32
         };
-        let (crs, epoch) = parse_geoarrow_extension_metadata_for(&metadata, Some(encoding))?;
-        return Ok(NativeArrowClassification::new(
+        let (crs, epoch, model, _) =
+            parse_geoarrow_extension_metadata_with_model_declaration(&metadata)?;
+        return Ok(NativeArrowClassification::new_with_model_declaration(
             encoding,
             wkb_offset_width,
             crs,
             epoch,
+            model,
+            model_declared,
         ));
     }
 
@@ -64,6 +67,7 @@ pub(crate) fn arrow_classification(
             wkb_offset_width(is_large_binary, is_binary_view),
             None,
             None,
+            GeometryModel::Planar,
         ));
     }
     Err(PyTypeError::new_err(

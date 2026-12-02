@@ -7,7 +7,7 @@ use super::{
 use crate::array::RingLevel;
 use crate::geometry::storage::{RowSelection, ValidityMask};
 use crate::geometry::{LineSeq, PolygonLevel, Ring, SharedSlice, storage};
-use crate::{Frame, PyGeometryArray};
+use crate::{PyGeometryArray, Space};
 
 mod support;
 

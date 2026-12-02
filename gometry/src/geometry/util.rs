@@ -9,6 +9,7 @@ use std::simd::Select as _;
 use std::simd::cmp::{SimdPartialEq as _, SimdPartialOrd as _};
 use std::simd::num::SimdFloat as _;
 
+use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{
     Borrow, Bounds, CoordSeq, CoordinateAxes, Coordinates, GeometryKind, LineSeq, Point, PointKey,
     Polygon, REDUCE_LANES, ReduceSimd, Ring, RunIdentity, Shape, XY, rect_polygon,
@@ -46,13 +47,36 @@ pub(crate) fn geographic_bounds_to_shape(
     frame: crate::geographic::GeographicFrame,
 ) -> crate::error::Result<Shape> {
     let shape = geographic_bounds_chart(bounds, frame)?;
+    if matches!(&shape, Shape::Polygon(polygon) if polygon.is_full()) {
+        return Ok(shape);
+    }
     crate::geometry::publish_stored_computed_shape(&shape, frame, "geographic bounds")
+}
+
+/// The selected physical side of the coordinate-CCW rectangle traversal.
+pub(crate) const fn geographic_rectangle_side(
+    frame: crate::geographic::GeographicFrame,
+) -> SurfaceSide {
+    let orientation = frame.orientation();
+    if orientation.longitude_east() == orientation.latitude_north() {
+        SurfaceSide::Left
+    } else {
+        SurfaceSide::Right
+    }
 }
 
 pub(crate) fn geographic_bounds_chart(
     bounds: Bounds,
     frame: crate::geographic::GeographicFrame,
 ) -> crate::error::Result<Shape> {
+    let half_period = frame.longitude().half_period();
+    if bounds.minx().total_cmp(&-half_period).is_eq()
+        && bounds.maxx().total_cmp(&half_period).is_eq()
+        && bounds.miny().total_cmp(&-frame.pole()).is_eq()
+        && bounds.maxy().total_cmp(&frame.pole()).is_eq()
+    {
+        return Ok(Shape::Polygon(Polygon::full()));
+    }
     if same_topological_coordinate(bounds.minx(), bounds.maxx()) {
         return bounds_to_shape(bounds);
     }
@@ -92,8 +116,9 @@ pub(crate) fn geographic_bounds_chart(
     }
     points.push(Point::new_raw_xy(bounds.minx(), bounds.maxy()));
     points.push(Point::new_raw_xy(bounds.minx(), bounds.miny()));
-    Ok(Shape::Polygon(Polygon::new(
-        Ring::try_from_closed(CoordSeq::try_from_points(&points)?)?,
+    let ring = Ring::try_from_closed(CoordSeq::try_from_points(&points)?)?;
+    Ok(Shape::Polygon(Polygon::surface(
+        SurfaceRing::new(ring, geographic_rectangle_side(frame)),
         Vec::new(),
     )))
 }
@@ -535,6 +560,61 @@ mod cyclic_and_nearness_tests {
                 expected,
                 "{name} at position {position}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod geographic_bounds_surface_tests {
+    use super::*;
+    use crate::geographic::{AngularFactor, GeographicAxisOrientation, GeographicFrame};
+
+    fn frame(longitude_east: bool, latitude_north: bool) -> GeographicFrame {
+        let degree = AngularFactor::try_new("degree", std::f64::consts::PI / 180.0).unwrap();
+        GeographicFrame::try_new_with_orientation(
+            degree,
+            degree,
+            0.0,
+            GeographicAxisOrientation::from_axis_directions(longitude_east, latitude_north),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn chart_bounds_select_the_coordinate_rectangle_under_axis_handedness() {
+        for (longitude_east, latitude_north, expected_side) in [
+            (true, true, SurfaceSide::Left),
+            (false, true, SurfaceSide::Right),
+            (true, false, SurfaceSide::Right),
+            (false, false, SurfaceSide::Left),
+        ] {
+            let frame = frame(longitude_east, latitude_north);
+            let bounds = Bounds::new_geographic(frame, 10.0, 10.0, 20.0, 20.0).unwrap();
+            let Shape::Polygon(polygon) = geographic_bounds_to_shape(bounds, frame).unwrap() else {
+                panic!("positive-area geographic bounds produce a polygon");
+            };
+            assert_eq!(polygon.ring_interior(0), Some(expected_side));
+        }
+    }
+
+    #[test]
+    fn complete_geographic_bounds_remain_full_without_a_synthetic_ring() {
+        for (longitude_east, latitude_north) in
+            [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let frame = frame(longitude_east, latitude_north);
+            let bounds = Bounds::new_geographic(
+                frame,
+                -frame.longitude().half_period(),
+                -frame.pole(),
+                frame.longitude().half_period(),
+                frame.pole(),
+            )
+            .unwrap();
+            assert!(matches!(
+                geographic_bounds_to_shape(bounds, frame).unwrap(),
+                Shape::Polygon(polygon) if polygon.is_full()
+            ));
         }
     }
 }

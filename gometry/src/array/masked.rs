@@ -110,8 +110,8 @@ mod tests {
     use pyo3::prelude::*;
 
     use super::*;
-    use crate::crs::frame::Frame;
     use crate::geometry::Point;
+    use crate::geometry::space::Space;
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
@@ -119,7 +119,7 @@ mod tests {
         Python::initialize();
         let array = PyGeometryArray::from_shapes(
             vec![Shape::Point(Point::new_raw_xy(0.0, 0.0)); 3],
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
         .with_missing_mask(ValidityMask::from_sparse(3, &[1]))
@@ -157,7 +157,7 @@ mod tests {
                 Shape::Point(Point::new_raw_xy(0.0, 0.0)),
                 Shape::Point(Point::new_raw_xy(1.0, 1.0)),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         Python::attach(|py| {

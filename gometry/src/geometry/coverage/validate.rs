@@ -1,5 +1,12 @@
+//! Cartesian coverage admission and model-owned validation/diagnostic dispatch.
+//!
+//! Prepared Cartesian rows retain boundary extraction and spatial nomination.
+//! Geographic consumers delegate incidence to their existing native owners;
+//! selected measurement and original-source ordinate carry stay independent.
+
 use std::cmp::Ordering;
 
+use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, Envelope as _};
 
 use crate::collections::{try_hash_map, try_hash_map_with_capacity, try_hash_set_with_capacity};
@@ -9,14 +16,46 @@ use crate::geometry::publication::{
     FinishedGeometry, ProducerReceipt, PublicationCall, PublicationOutcome, PublicationRejection,
     StorageTarget, finish_geographic,
 };
+use crate::geometry::space::Space;
 use crate::geometry::storage::ValidityMask;
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 use crate::geometry::{
-    Bounds, Contact, CoordinateAxes, ExactPoint, GeometryErrorKind, GeometryKind, LineSeq,
-    PointKey, Polygon, PreparedPlan, Segment, Shape, canonical_f64_bits, line_segments,
-    point_segment_distance_squared_exact, same_point, segment_contact_exact,
-    undirected_segment_edge_key,
+    Bounds, BulkRTree, Contact, CoordinateAxes, ExactPoint, GeometryErrorKind, GeometryKind,
+    LineSeq, PointKey, Polygon, PreparedPlan, Segment, Shape, XY, canonical_f64_bits,
+    line_segments, point_segment_distance_squared_exact, same_point, segment_contact_exact,
+    topology, undirected_segment_edge_key,
 };
+
+/// Exact planar threshold with an outward spatial nomination radius.
+///
+/// Unit conversion can overflow or underflow its binary64 approximation while
+/// the comparison remains meaningful. Only the index uses that approximation.
+enum PlanarGapWidth {
+    Disabled,
+    Positive { radius: f64, squared: ExactRational },
+}
+
+impl PlanarGapWidth {
+    fn new(width: f64, scale: f64) -> Result<Self> {
+        validate_gap_width(width)?;
+        if width == 0.0 {
+            return Ok(Self::Disabled);
+        }
+        let native =
+            ExactRational::from_f64(width).try_quotient(&ExactRational::from_f64(scale))?;
+        Ok(Self::Positive {
+            radius: (width / scale).next_up(),
+            squared: native.try_square()?,
+        })
+    }
+
+    const fn radius(&self) -> f64 {
+        match self {
+            Self::Disabled => 0.0,
+            Self::Positive { radius, .. } => *radius,
+        }
+    }
+}
 
 /// One row's boundary segments plus its envelope and lazily prepared locator.
 ///
@@ -29,170 +68,11 @@ pub(crate) struct CoverageRow<'a> {
     pub(crate) bounds: Option<Bounds>,
 }
 
-/// Compact flat 2D STR tree over coverage row envelopes (fan-out 16).
-/// Replaces `rstar::BulkRTree` (recursive `select_nth_unstable_by` + boxed
-/// nodes) with one global x-sort, per-strip y-sorts, and flat level arrays.
-const STR_NODE_CAP: usize = 16;
-
-#[derive(Clone, Copy)]
-struct StrLeafEntry {
-    bounds: Bounds,
-    row: usize,
-}
-
-#[derive(Clone, Copy)]
-struct StrNode {
-    bounds: Bounds,
-    start: u32,
-    end: u32,
-}
-
-pub(crate) struct CoverageRowIndex {
-    entries: Vec<StrLeafEntry>,
-    levels: Vec<Vec<StrNode>>,
-    root_bounds: Option<Bounds>,
-}
-
-impl CoverageRowIndex {
-    pub(crate) fn build(
-        bounds_iter: impl Iterator<Item = (usize, Bounds)>,
-        cap_hint: usize,
-    ) -> Self {
-        let mut entries = Vec::with_capacity(cap_hint);
-        for (row, bounds) in bounds_iter {
-            entries.push(StrLeafEntry { bounds, row });
-        }
-        let count = entries.len();
-        if count == 0 {
-            return Self {
-                entries,
-                levels: Vec::new(),
-                root_bounds: None,
-            };
-        }
-        let leaf_count = count.div_ceil(STR_NODE_CAP);
-        let root = leaf_count.isqrt();
-        let strips = root.wrapping_add(usize::from(root.wrapping_mul(root) != leaf_count));
-        let strip_len = count.div_ceil(strips).max(STR_NODE_CAP);
-        entries.sort_unstable_by(|a, b| {
-            (a.bounds.minx() + a.bounds.maxx()).total_cmp(&(b.bounds.minx() + b.bounds.maxx()))
-        });
-        for strip in entries.chunks_mut(strip_len) {
-            strip.sort_unstable_by(|a, b| {
-                (a.bounds.miny() + a.bounds.maxy()).total_cmp(&(b.bounds.miny() + b.bounds.maxy()))
-            });
-        }
-        let merge = |a: Bounds, b: Bounds| {
-            Bounds::new_raw(
-                a.minx().min(b.minx()),
-                a.miny().min(b.miny()),
-                a.maxx().max(b.maxx()),
-                a.maxy().max(b.maxy()),
-            )
-        };
-        let mut level = Vec::with_capacity(leaf_count);
-        for (node_idx, chunk) in entries.chunks(STR_NODE_CAP).enumerate() {
-            let bounds = chunk
-                .iter()
-                .map(|entry| entry.bounds)
-                .reduce(merge)
-                .expect("non-empty STR chunk");
-            let start = node_idx.wrapping_mul(STR_NODE_CAP) as u32;
-            let end = start.wrapping_add(chunk.len() as u32);
-            level.push(StrNode { bounds, start, end });
-        }
-        let mut levels = Vec::new();
-        while level.len() > STR_NODE_CAP {
-            let mut next = Vec::with_capacity(level.len().div_ceil(STR_NODE_CAP));
-            for (node_idx, chunk) in level.chunks(STR_NODE_CAP).enumerate() {
-                let bounds = chunk
-                    .iter()
-                    .map(|node| node.bounds)
-                    .reduce(merge)
-                    .expect("non-empty STR node chunk");
-                let start = node_idx.wrapping_mul(STR_NODE_CAP) as u32;
-                let end = start.wrapping_add(chunk.len() as u32);
-                next.push(StrNode { bounds, start, end });
-            }
-            levels.push(level);
-            level = next;
-        }
-        let root_bounds = level.iter().map(|node| node.bounds).reduce(merge);
-        levels.push(level);
-        Self {
-            entries,
-            levels,
-            root_bounds,
-        }
-    }
-
-    pub(crate) fn for_each_intersecting<E>(
-        &self,
-        query: Bounds,
-        mut visit: impl FnMut(usize, Bounds) -> std::result::Result<std::ops::ControlFlow<()>, E>,
-    ) -> std::result::Result<std::ops::ControlFlow<()>, E> {
-        let Some(root_bounds) = self.root_bounds else {
-            return Ok(std::ops::ControlFlow::Continue(()));
-        };
-        if !root_bounds.intersects(query) {
-            return Ok(std::ops::ControlFlow::Continue(()));
-        }
-        let root_level = self.levels.len().wrapping_sub(1);
-        let roots = self.levels.get(root_level).map_or(&[][..], Vec::as_slice);
-        for root in roots {
-            if root.bounds.intersects(query)
-                && self
-                    .visit_node(root_level, *root, query, &mut visit)?
-                    .is_break()
-            {
-                return Ok(std::ops::ControlFlow::Break(()));
-            }
-        }
-        Ok(std::ops::ControlFlow::Continue(()))
-    }
-
-    fn visit_node<E>(
-        &self,
-        level: usize,
-        node: StrNode,
-        query: Bounds,
-        visit: &mut impl FnMut(usize, Bounds) -> std::result::Result<std::ops::ControlFlow<()>, E>,
-    ) -> std::result::Result<std::ops::ControlFlow<()>, E> {
-        if level == 0 {
-            let entries = self
-                .entries
-                .get(node.start as usize..node.end as usize)
-                .expect("admitted STR leaf range");
-            for entry in entries {
-                if entry.bounds.intersects(query) && visit(entry.row, entry.bounds)?.is_break() {
-                    return Ok(std::ops::ControlFlow::Break(()));
-                }
-            }
-            return Ok(std::ops::ControlFlow::Continue(()));
-        }
-        let child_level = level.wrapping_sub(1);
-        let children = self
-            .levels
-            .get(child_level)
-            .expect("non-leaf STR level")
-            .get(node.start as usize..node.end as usize)
-            .expect("admitted STR child range");
-        for child in children {
-            if child.bounds.intersects(query)
-                && self
-                    .visit_node(child_level, *child, query, visit)?
-                    .is_break()
-            {
-                return Ok(std::ops::ControlFlow::Break(()));
-            }
-        }
-        Ok(std::ops::ControlFlow::Continue(()))
-    }
-}
+type CoverageRowIndex = BulkRTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
 
 pub(crate) struct PreparedCoverage<'a> {
     pub(crate) rows: Vec<CoverageRow<'a>>,
-    index: Option<CoverageRowIndex>,
+    index: Option<Box<CoverageRowIndex>>,
 }
 
 // Bulk loading costs more instructions than scanning through 64 rows. Keep
@@ -202,11 +82,6 @@ const ROW_INDEX_MIN_ROWS: usize = 65;
 #[cfg(test)]
 thread_local! {
     static ROW_CANDIDATE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn record_row_candidate_work() {
-    ROW_CANDIDATE_WORK.with(|work| work.set(work.get().saturating_add(1)));
 }
 
 /// Collect each row's boundary segments (every ring of every polygon part).
@@ -241,6 +116,12 @@ pub(crate) fn coverage_rows<S: std::borrow::Borrow<Shape>>(
                 | GeometryKind::GeometryCollection,
                 _,
             ) => return Err(GeometryErrorKind::CoveragePolygonalRequired.into()),
+            other @ (Shape::Extended(_) | Shape::Empty(crate::geometry::extended_kind!(), _)) => {
+                return Err(GeometryErrorKind::curve_or_surface(
+                    "coverage operations",
+                    GeometryKind::of(other),
+                ));
+            },
         }
         prepared.push(CoverageRow {
             shape,
@@ -250,13 +131,22 @@ pub(crate) fn coverage_rows<S: std::borrow::Borrow<Shape>>(
         });
     }
     let index = (prepared.len() >= ROW_INDEX_MIN_ROWS).then(|| {
-        CoverageRowIndex::build(
-            prepared
-                .iter()
-                .enumerate()
-                .filter_map(|(index, row)| row.bounds.map(|bounds| (index, bounds))),
-            prepared.len(),
-        )
+        let entries = prepared
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                row.bounds.map(|bounds| {
+                    GeomWithData::new(
+                        Rectangle::from_corners([bounds.minx(), bounds.miny()], [
+                            bounds.maxx(),
+                            bounds.maxy(),
+                        ]),
+                        index,
+                    )
+                })
+            })
+            .collect();
+        Box::new(BulkRTree::bulk_load_with_params(entries))
     });
     Ok(PreparedCoverage {
         rows: prepared,
@@ -264,7 +154,7 @@ pub(crate) fn coverage_rows<S: std::borrow::Borrow<Shape>>(
     })
 }
 
-fn validate_gap_width(gap_width: f64) -> Result<()> {
+pub(super) fn validate_gap_width(gap_width: f64) -> Result<()> {
     if !(gap_width.is_finite() && gap_width >= 0.0) {
         return Err(GeometryErrorKind::NonNegativeFinite("gap_width", gap_width).into());
     }
@@ -290,6 +180,12 @@ pub(crate) fn validate_polygonal_rows<S: std::borrow::Borrow<Shape>>(rows: &[S])
                 | GeometryKind::GeometryCollection,
                 _,
             ) => return Err(GeometryErrorKind::CoveragePolygonalRequired.into()),
+            other @ (Shape::Extended(_) | Shape::Empty(crate::geometry::extended_kind!(), _)) => {
+                return Err(GeometryErrorKind::curve_or_surface(
+                    "coverage operations",
+                    GeometryKind::of(other),
+                ));
+            },
         }
     }
     Ok(())
@@ -333,11 +229,19 @@ pub(crate) fn edge_row_occurrences(
     Ok(map)
 }
 
-/// Successful validation product for check-and-do ops: prepared rows plus the
-/// raw edge incidence map dissolve consumes (occurrence==1 = exterior).
+/// Raw edge incidence recorded while admitting a valid coverage.
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeIncidence {
+    pub(crate) segment: Segment,
+    pub(crate) count: usize,
+    pub(crate) owner_row: usize,
+}
+
+/// Individually valid rows and inter-row coverage admission, with the raw
+/// edge incidence map dissolve consumes (occurrence==1 = exterior).
 pub(crate) struct ValidCoverage<'a> {
     pub(crate) rows: Vec<CoverageRow<'a>>,
-    pub(crate) edge_incidences: HashMap<(PointKey, PointKey), (Segment, usize, usize)>,
+    pub(crate) edge_incidences: HashMap<(PointKey, PointKey), EdgeIncidence>,
 }
 
 /// Per-row invalid boundary segments (empty everywhere on a valid coverage).
@@ -347,6 +251,7 @@ pub(crate) struct ValidCoverage<'a> {
 /// in (or on the boundary of) that row, it properly crosses that row's
 /// boundary, or — with `gap_width > 0` — it faces another row's unmatched
 /// boundary across a gap narrower than `gap_width`.
+#[cfg(test)]
 pub(crate) fn coverage_invalid_segments<S: std::borrow::Borrow<Shape>>(
     rows: &[S],
     gap_width: f64,
@@ -371,6 +276,14 @@ pub(crate) fn visit_invalid_segments(
     gap_width: f64,
     report_invalid: impl FnMut(usize, Segment) -> bool,
 ) -> Result<bool> {
+    visit_invalid_segments_with_width(rows, &PlanarGapWidth::new(gap_width, 1.0)?, report_invalid)
+}
+
+fn visit_invalid_segments_with_width(
+    rows: &PreparedCoverage<'_>,
+    gap_width: &PlanarGapWidth,
+    report_invalid: impl FnMut(usize, Segment) -> bool,
+) -> Result<bool> {
     let occurrences = edge_row_occurrences(&rows.rows)?;
     coverage_invalid_with_count(
         rows,
@@ -391,12 +304,106 @@ pub(crate) fn visit_invalid_segments(
 /// offending segment was found.
 fn coverage_invalid_with_count(
     prepared: &PreparedCoverage<'_>,
-    mut count_of: impl FnMut((PointKey, PointKey)) -> usize,
-    gap_width: f64,
-    mut report_invalid: impl FnMut(usize, Segment) -> bool,
+    count_of: impl FnMut((PointKey, PointKey)) -> usize,
+    gap_width: &PlanarGapWidth,
+    report_invalid: impl FnMut(usize, Segment) -> bool,
 ) -> Result<bool> {
     let rows = &prepared.rows;
-    let coincident = mark_coincident_rows(rows)?;
+    if let Some(index) = &prepared.index {
+        coverage_invalid_with_candidates(rows, count_of, gap_width, report_invalid, |query| {
+            index.locate_in_envelope_intersecting(query).map(|entry| {
+                (
+                    entry.data,
+                    rows.get(entry.data)
+                        .expect("coverage index entries retain their source row"),
+                )
+            })
+        })
+    } else {
+        coverage_invalid_with_candidates(rows, count_of, gap_width, report_invalid, |_| {
+            rows.iter().enumerate()
+        })
+    }
+}
+
+fn coverage_invalid_with_candidates<'a, 'b, I>(
+    rows: &'a [CoverageRow<'b>],
+    mut count_of: impl FnMut((PointKey, PointKey)) -> usize,
+    gap_width: &PlanarGapWidth,
+    mut report_invalid: impl FnMut(usize, Segment) -> bool,
+    mut candidates: impl FnMut(AABB<[f64; 2]>) -> I,
+) -> Result<bool>
+where
+    I: Iterator<Item = (usize, &'a CoverageRow<'b>)>,
+{
+    // Two coincident polygon rows are an overlap, not a valid shared
+    // interface. Their edges occur exactly twice, which otherwise looks just
+    // like two adjacent polygons and would take the fast shared-edge path
+    // below. Coincident pairs always share exact bounds, so group by bit-exact
+    // bounds instead of an all-row geometry comparison — unique-bounds
+    // coverages (parcels) pay one HashMap insert each and never call `equals`.
+    let mut coincident = vec![false; rows.len()];
+    // Group by canonical bounds bits so +0.0/−0.0 land in one bucket
+    // (`f64::to_bits` alone splits them and misses coincident duplicates —
+    // edges then all look like shared interfaces and coverage_union_all empties).
+    let mut by_bounds = try_hash_map_with_capacity(rows.len())?;
+    let mut duplicate_bounds = try_hash_map()?;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(bounds) = row.bounds else { continue };
+        let key = [
+            canonical_f64_bits(bounds.minx()),
+            canonical_f64_bits(bounds.miny()),
+            canonical_f64_bits(bounds.maxx()),
+            canonical_f64_bits(bounds.maxy()),
+        ];
+        match by_bounds.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(index);
+            },
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let existing = *entry.get();
+                match duplicate_bounds.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(vec![existing, index]);
+                    },
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(index);
+                    },
+                }
+            },
+        }
+    }
+    drop(by_bounds);
+    // Within a bounds bucket, fingerprint each row by its sorted undirected
+    // edge multiset (PointKey already canonicalizes ±0). Identical fingerprints
+    // are coincident without O(g²) `equals` scans.
+    for group in duplicate_bounds.into_values() {
+        let mut by_edges = try_hash_map_with_capacity(group.len())?;
+        for index in group {
+            let mut edges: Vec<_> = rows
+                .get(index)
+                .expect("duplicate-bounds row index is within the coverage")
+                .segments
+                .iter()
+                .copied()
+                .map(undirected_segment_edge_key)
+                .collect();
+            edges.sort_unstable();
+            match by_edges.entry(edges) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(index);
+                },
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    *coincident
+                        .get_mut(*entry.get())
+                        .expect("duplicate edge row index is within the coverage") = true;
+                    *coincident
+                        .get_mut(index)
+                        .expect("duplicate-bounds row index is within the coverage") = true;
+                },
+            }
+        }
+    }
     let mut any_invalid = false;
     for (index, row) in rows.iter().enumerate() {
         if *coincident
@@ -415,7 +422,30 @@ fn coverage_invalid_with_count(
             if count_of(undirected_segment_edge_key(segment)) == 2 {
                 continue; // exactly shared interface — the valid case
             }
-            if segment_offends_prepared(prepared, index, segment, gap_width)? {
+            let query_min_x = (segment.start.x.min(segment.end.x) - gap_width.radius()).next_down();
+            let query_min_y = (segment.start.y.min(segment.end.y) - gap_width.radius()).next_down();
+            let query_max_x = (segment.start.x.max(segment.end.x) + gap_width.radius()).next_up();
+            let query_max_y = (segment.start.y.max(segment.end.y) + gap_width.radius()).next_up();
+            let mut offending = false;
+            let query = AABB::from_bounds([query_min_x, query_min_y], [query_max_x, query_max_y]);
+            for (candidate_row, candidate) in candidates(query) {
+                #[cfg(test)]
+                ROW_CANDIDATE_WORK.with(|work| work.set(work.get().saturating_add(1)));
+                let Some(bounds) = candidate.bounds else {
+                    continue;
+                };
+                if candidate_row != index
+                    && bounds.maxx() >= query_min_x
+                    && bounds.minx() <= query_max_x
+                    && bounds.maxy() >= query_min_y
+                    && bounds.miny() <= query_max_y
+                    && segment_offends_row_with_width(segment, candidate, gap_width)?
+                {
+                    offending = true;
+                    break;
+                }
+            }
+            if offending {
                 any_invalid = true;
                 if !report_invalid(index, segment) {
                     return Ok(true);
@@ -426,62 +456,114 @@ fn coverage_invalid_with_count(
     Ok(any_invalid)
 }
 
-fn segment_offends_prepared(
-    prepared: &PreparedCoverage<'_>,
-    index: usize,
-    segment: Segment,
-    gap_width: f64,
-) -> Result<bool> {
-    let rows = &prepared.rows;
-    let query = Bounds::new_raw(
-        segment.start.x.min(segment.end.x) - gap_width,
-        segment.start.y.min(segment.end.y) - gap_width,
-        segment.start.x.max(segment.end.x) + gap_width,
-        segment.start.y.max(segment.end.y) + gap_width,
-    );
-    if let Some(row_index) = &prepared.index {
-        let flow = row_index.for_each_intersecting(query, |candidate_row, _bounds| {
-            #[cfg(test)]
-            ROW_CANDIDATE_WORK.with(|work| work.set(work.get().saturating_add(1)));
-            if candidate_row != index {
-                let candidate = rows
-                    .get(candidate_row)
-                    .expect("coverage index entries retain their source row");
-                if segment_offends_row(segment, candidate, gap_width)? {
-                    return Ok(std::ops::ControlFlow::Break(()));
+/// Prepare and require a valid coverage for a public check-and-do operation.
+///
+/// Each row is admitted in the supplied model once. On success the edge
+/// incidence map is retained so dissolve can consume the same prepared
+/// boundary product without rewalking polygons.
+pub(crate) fn valid_coverage_rows<'a, S: std::borrow::Borrow<Shape>>(
+    rows: &'a [S],
+    operation: &'static str,
+    domain: crate::geometry::TopologyDomain,
+) -> Result<ValidCoverage<'a>> {
+    validate_gap_width(0.0)?;
+    let mut prepared_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let shape = row.borrow();
+        let mut segments = Vec::new();
+        match shape {
+            Shape::Polygon(polygon) => collect_polygon_segments(polygon, &mut segments),
+            Shape::MultiPolygon(polygons) => {
+                for polygon in polygons {
+                    collect_polygon_segments(polygon, &mut segments);
                 }
-            }
-            Ok::<_, crate::error::Error>(std::ops::ControlFlow::Continue(()))
-        })?;
-        return Ok(flow.is_break());
+            },
+            Shape::Empty(GeometryKind::Polygon | GeometryKind::MultiPolygon, _) => {},
+            Shape::Point(_)
+            | Shape::MultiPoint(_)
+            | Shape::LineString(_)
+            | Shape::MultiLineString(_)
+            | Shape::GeometryCollection(_)
+            | Shape::Empty(
+                GeometryKind::Point
+                | GeometryKind::MultiPoint
+                | GeometryKind::LineString
+                | GeometryKind::MultiLineString
+                | GeometryKind::GeometryCollection,
+                _,
+            ) => return Err(GeometryErrorKind::CoveragePolygonalRequired.into()),
+            other @ (Shape::Extended(_) | Shape::Empty(crate::geometry::extended_kind!(), _)) => {
+                return Err(GeometryErrorKind::curve_or_surface(
+                    "coverage operations",
+                    GeometryKind::of(other),
+                ));
+            },
+        }
+        prepared_rows.push(CoverageRow {
+            shape,
+            plan: std::sync::OnceLock::new(),
+            segments,
+            bounds: shape.bounds(),
+        });
     }
-    for (candidate_row, candidate) in rows.iter().enumerate() {
-        #[cfg(test)]
-        ROW_CANDIDATE_WORK.with(|work| work.set(work.get().saturating_add(1)));
-        let Some(bounds) = candidate.bounds else {
-            continue;
-        };
-        if candidate_row != index
-            && bounds.intersects(query)
-            && segment_offends_row(segment, candidate, gap_width)?
-        {
-            return Ok(true);
+    if matches!(domain, crate::geometry::TopologyDomain::Cartesian) {
+        for row in &prepared_rows {
+            if row.shape.validate()?.is_some() {
+                return Err(GeometryErrorKind::InvalidCoverage { operation }.into());
+            }
+        }
+    } else {
+        for row in &prepared_rows {
+            let plan = row.plan.get_or_init(|| PreparedPlan::transient(row.shape));
+            if crate::geometry::validate_data_in_frame(plan, domain)?.is_some() {
+                return Err(GeometryErrorKind::InvalidCoverage { operation }.into());
+            }
         }
     }
-    Ok(false)
+    // One raw incidence map serves both roles on the check-and-do path:
+    // count==2 is the matched interface (same as distinct-row count on any
+    // valid simple coverage), and count==1 survivors
+    // feed XOR dissolve. The is_valid path keeps the lighter distinct-row
+    // map via `edge_row_occurrences` (no dissolve product needed).
+    let segment_capacity = prepared_rows.iter().map(|row| row.segments.len()).sum();
+    let mut incidences: HashMap<(PointKey, PointKey), EdgeIncidence> =
+        try_hash_map_with_capacity(segment_capacity)?;
+    for (row_index, row) in prepared_rows.iter().enumerate() {
+        for &segment in &row.segments {
+            let key = undirected_segment_edge_key(segment);
+            match incidences.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(EdgeIncidence {
+                        segment,
+                        count: 1,
+                        owner_row: row_index,
+                    });
+                },
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let count = &mut entry.get_mut().count;
+                    *count = count.wrapping_add(1);
+                },
+            }
+        }
+    }
+    if valid_coverage_has_invalid(&prepared_rows, &incidences)? {
+        return Err(GeometryErrorKind::InvalidCoverage { operation }.into());
+    }
+    Ok(ValidCoverage {
+        rows: prepared_rows,
+        edge_incidences: incidences,
+    })
 }
 
-/// Identify rows that are edge-for-edge coincident with another row in `rows`.
-///
-/// Two coincident polygon rows are an overlap, not a valid shared interface.
-/// Their edges occur twice, which otherwise looks just like two adjacent
-/// polygons and would skip the unmatched-segment check. Coincident pairs share
-/// exact canonical bounds, so unique-bounds coverages pay one HashMap insert
-/// per row and never call `equals`.
-fn mark_coincident_rows(rows: &[CoverageRow<'_>]) -> Result<Vec<bool>> {
-    let mut coincident = vec![false; rows.len()];
+/// Fast check-and-do coverage validator that checks coincident bounds once and
+/// then runs an x-interval sweep over unmatched (`count == 1`) segments against
+/// row bounds, avoiding an eager `BulkRTree` build over all rows.
+fn valid_coverage_has_invalid(
+    rows: &[CoverageRow<'_>],
+    incidences: &HashMap<(PointKey, PointKey), EdgeIncidence>,
+) -> Result<bool> {
     let mut by_bounds = try_hash_map_with_capacity(rows.len())?;
-    let mut duplicate_bounds = try_hash_map()?;
+    let mut duplicate_bounds: HashMap<[u64; 4], Vec<usize>> = try_hash_map()?;
     for (index, row) in rows.iter().enumerate() {
         let Some(bounds) = row.bounds else { continue };
         let key = [
@@ -520,112 +602,156 @@ fn mark_coincident_rows(rows: &[CoverageRow<'_>]) -> Result<Vec<bool>> {
                 .map(undirected_segment_edge_key)
                 .collect();
             edges.sort_unstable();
-            match by_edges.entry(edges) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(index);
-                },
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    *coincident
-                        .get_mut(*entry.get())
-                        .expect("duplicate edge row index is within the coverage") = true;
-                    *coincident
-                        .get_mut(index)
-                        .expect("duplicate-bounds row index is within the coverage") = true;
-                },
+            if by_edges.insert(edges, index).is_some() {
+                return Ok(true);
             }
         }
     }
-    Ok(coincident)
-}
 
-#[expect(
-    clippy::iter_over_hash_type,
-    reason = "order-independent boolean validity check returning InvalidCoverage on any offending edge"
-)]
-fn coverage_any_invalid_from_incidences(
-    prepared: &PreparedCoverage<'_>,
-    incidences: &HashMap<(PointKey, PointKey), (Segment, usize, usize)>,
-) -> Result<bool> {
-    let rows = &prepared.rows;
-    if mark_coincident_rows(rows)?.into_iter().any(|flag| flag) {
-        return Ok(true);
+    #[expect(
+        clippy::items_after_statements,
+        reason = "query record is local to this unmatched-segment sweep"
+    )]
+    struct UnmatchedQuery {
+        minx: f64,
+        maxx: f64,
+        miny: f64,
+        maxy: f64,
+        segment: Segment,
+        owner_row: usize,
     }
-    for &(segment, count, owner_row) in incidences.values() {
+    #[expect(
+        clippy::items_after_statements,
+        reason = "row-box record is local to this x-interval sweep"
+    )]
+    #[derive(Clone, Copy)]
+    struct RowBox {
+        minx: f64,
+        maxx: f64,
+        miny: f64,
+        maxy: f64,
+        row_index: usize,
+    }
+    let mut unmatched = Vec::new();
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "boolean invalidity verdict is independent of edge visit order and unmatched queries are sorted by minx below"
+    )]
+    for &EdgeIncidence {
+        segment,
+        count,
+        owner_row,
+    } in incidences.values()
+    {
         if count == 2 {
             continue;
         }
-        if segment_offends_prepared(prepared, owner_row, segment, 0.0)? {
+        if count > 2 {
+            // Three or more rows share this segment (or a row repeats it): an
+            // unmatched or multiply-shared interface is invalid on a valid simple coverage.
             return Ok(true);
+        }
+        unmatched.push(UnmatchedQuery {
+            minx: segment.start.x.min(segment.end.x).next_down(),
+            maxx: segment.start.x.max(segment.end.x).next_up(),
+            miny: segment.start.y.min(segment.end.y).next_down(),
+            maxy: segment.start.y.max(segment.end.y).next_up(),
+            segment,
+            owner_row,
+        });
+    }
+    if unmatched.is_empty() {
+        return Ok(false);
+    }
+
+    if rows.len() < ROW_INDEX_MIN_ROWS {
+        for q in &unmatched {
+            for (candidate_row, candidate) in rows.iter().enumerate() {
+                #[cfg(test)]
+                ROW_CANDIDATE_WORK.with(|work| work.set(work.get().saturating_add(1)));
+                let Some(bounds) = candidate.bounds else {
+                    continue;
+                };
+                if candidate_row != q.owner_row
+                    && bounds.maxx() >= q.minx
+                    && bounds.minx() <= q.maxx
+                    && bounds.maxy() >= q.miny
+                    && bounds.miny() <= q.maxy
+                    && segment_offends_row_with_width(
+                        q.segment,
+                        candidate,
+                        &PlanarGapWidth::Disabled,
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+
+    // 1-pass x-interval sweep: sort bounded rows by `minx` and unmatched
+    // segments by `minx`, maintaining active rows with `maxx >= current minx`.
+    let mut row_boxes = Vec::with_capacity(rows.len());
+    for (row_index, row) in rows.iter().enumerate() {
+        if let Some(bounds) = row.bounds {
+            row_boxes.push(RowBox {
+                minx: bounds.minx(),
+                maxx: bounds.maxx(),
+                miny: bounds.miny(),
+                maxy: bounds.maxy(),
+                row_index,
+            });
+        }
+    }
+    row_boxes.sort_unstable_by(|a, b| a.minx.total_cmp(&b.minx));
+    unmatched.sort_unstable_by(|a, b| a.minx.total_cmp(&b.minx));
+
+    let mut active: Vec<RowBox> = Vec::with_capacity(64);
+    let mut cursor = 0_usize;
+    for q in &unmatched {
+        active.retain(|row| row.maxx >= q.minx);
+        while let Some(&row) = row_boxes.get(cursor) {
+            if row.minx > q.maxx {
+                break;
+            }
+            if row.maxx >= q.minx {
+                active.push(row);
+            }
+            cursor = cursor.wrapping_add(1);
+        }
+        for row in &active {
+            #[cfg(test)]
+            ROW_CANDIDATE_WORK.with(|work| work.set(work.get().saturating_add(1)));
+            if row.row_index != q.owner_row
+                && row.minx <= q.maxx
+                && row.maxy >= q.miny
+                && row.miny <= q.maxy
+            {
+                let candidate = rows
+                    .get(row.row_index)
+                    .expect("sweep row index is within the coverage");
+                if segment_offends_row_with_width(q.segment, candidate, &PlanarGapWidth::Disabled)?
+                {
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)
 }
 
-/// Prepare and require a valid coverage for a public check-and-do operation.
-///
-/// On success the edge incidence map is retained so dissolve can consume the
-/// same prepared boundary product without rewalking polygons.
-pub(crate) fn valid_coverage_rows<'a, S: std::borrow::Borrow<Shape>>(
-    rows: &'a [S],
-    operation: &'static str,
-) -> Result<ValidCoverage<'a>> {
-    let prepared = coverage_rows(rows, 0.0)?;
-    // One raw incidence map serves both roles on the check-and-do path:
-    // count==2 is the matched interface (same as distinct-row count on any
-    // valid simple coverage; a within-row duplicate also lands at 2 and is a
-    // safe skip — the edge cancels in dissolve too), and count==1 survivors
-    // feed XOR dissolve. The is_valid path keeps the lighter distinct-row
-    // map via `edge_row_occurrences` (no dissolve product needed).
-    let segment_capacity: usize = prepared.rows.iter().map(|row| row.segments.len()).sum();
-    let mut incidences: HashMap<(PointKey, PointKey), (Segment, usize, usize)> =
-        try_hash_map_with_capacity((segment_capacity / 2).max(64))?;
-    for (row_index, row) in prepared.rows.iter().enumerate() {
-        for &segment in &row.segments {
-            let key = undirected_segment_edge_key(segment);
-            incidences
-                .entry(key)
-                .and_modify(|entry| entry.1 = entry.1.wrapping_add(1))
-                .or_insert((segment, 1, row_index));
-        }
-    }
-    if coverage_any_invalid_from_incidences(&prepared, &incidences)? {
-        return Err(GeometryErrorKind::InvalidCoverage { operation }.into());
-    }
-    Ok(ValidCoverage {
-        rows: prepared.rows,
-        edge_incidences: incidences,
-    })
-}
-
-pub(super) fn segment_crosses_any(segment: Segment, other_segments: &[Segment]) -> bool {
-    let envelope = AABB::from_corners([segment.start.x, segment.start.y], [
-        segment.end.x,
-        segment.end.y,
-    ]);
-    other_segments.iter().any(|&other_seg| {
-        if !envelope.intersects(&AABB::from_corners(
-            [other_seg.start.x, other_seg.start.y],
-            [other_seg.end.x, other_seg.end.y],
-        )) {
-            return false;
-        }
-        match segment_contact_exact(segment, other_seg) {
-            Contact::Cross => true,
-            Contact::Touch(endpoint) => {
-                let point = endpoint.point(segment, other_seg);
-                !same_point(point, segment.start) && !same_point(point, segment.end)
-            },
-            Contact::Disjoint | Contact::Collinear => false,
-        }
-    })
-}
-
 /// Whether an unmatched boundary segment interacts with `other`'s area or
 /// boundary in a way a valid coverage forbids.
-pub(crate) fn segment_offends_row(
+#[cfg(test)]
+fn segment_offends_row(segment: Segment, other: &CoverageRow<'_>, gap_width: f64) -> Result<bool> {
+    segment_offends_row_with_width(segment, other, &PlanarGapWidth::new(gap_width, 1.0)?)
+}
+
+fn segment_offends_row_with_width(
     segment: Segment,
     other: &CoverageRow<'_>,
-    gap_width: f64,
+    gap_width: &PlanarGapWidth,
 ) -> Result<bool> {
     let midpoint = exact_segment_midpoint(segment)?;
     // Overlap or inexact contact: the midpoint of a matched interface would
@@ -641,19 +767,43 @@ pub(crate) fn segment_offends_row(
     // THIS segment: a shared corner vertex is legal, and a neighbor vertex
     // landing mid-segment (the T-join) is each side's own interior contact,
     // so both rows flag symmetrically.
-    if segment_crosses_any(segment, &other.segments) {
+    let envelope = AABB::from_corners([segment.start.x, segment.start.y], [
+        segment.end.x,
+        segment.end.y,
+    ]);
+    let crossing = other.segments.iter().any(|&other_seg| {
+        if !envelope.intersects(&AABB::from_corners(
+            [other_seg.start.x, other_seg.start.y],
+            [other_seg.end.x, other_seg.end.y],
+        )) {
+            return false;
+        }
+        match segment_contact_exact(segment, other_seg) {
+            // A proper crossing is interior to both segments.
+            Contact::Cross => true,
+            Contact::Touch(endpoint) => {
+                let point = endpoint.point(segment, other_seg);
+                !same_point(point, segment.start) && !same_point(point, segment.end)
+            },
+            Contact::Disjoint | Contact::Collinear => false,
+        }
+    });
+    if crossing {
         return Ok(true);
     }
     // Narrow gap: the segment faces another row's unmatched boundary closer
     // than gap_width without touching it.
-    if gap_width > 0.0 {
+    if let PlanarGapWidth::Positive {
+        squared: gap_squared,
+        ..
+    } = gap_width
+    {
         let midpoint_point = ExactPoint::from_homogeneous_ref(&midpoint)?;
-        let gap_squared = ExactRational::from_f64(gap_width).try_square()?;
         let near = |point: &ExactPoint| -> Result<bool> {
             for &candidate in &other.segments {
                 let distance_squared = point_segment_distance_squared_exact(point, candidate)?;
                 if !distance_squared.is_zero()
-                    && distance_squared.try_cmp(&gap_squared)? == Ordering::Less
+                    && distance_squared.try_cmp(gap_squared)? == Ordering::Less
                 {
                     return Ok(true);
                 }
@@ -670,7 +820,7 @@ pub(crate) fn segment_offends_row(
     Ok(false)
 }
 
-pub(super) fn exact_segment_midpoint(segment: Segment) -> Result<[ExactDyadic; 3]> {
+fn exact_segment_midpoint(segment: Segment) -> Result<[ExactDyadic; 3]> {
     Ok([
         ExactDyadic::from_f64(segment.start.x).try_add(ExactDyadic::from_f64(segment.end.x))?,
         ExactDyadic::from_f64(segment.start.y).try_add(ExactDyadic::from_f64(segment.end.y))?,
@@ -684,31 +834,243 @@ pub(crate) fn coverage_is_valid<S: std::borrow::Borrow<Shape>>(
     gap_width: f64,
 ) -> Result<bool> {
     let rows = coverage_rows(rows, gap_width)?;
+    for row in &rows.rows {
+        if row.shape.validate()?.is_some() {
+            return Ok(false);
+        }
+    }
     Ok(!visit_invalid_segments(&rows, gap_width, |_, _| false)?)
 }
 
 pub(crate) fn coverage_is_valid_with_domain<S: std::borrow::Borrow<Shape>>(
     rows: &[S],
-    gap_width: f64,
     domain: crate::geometry::TopologyDomain,
+    proximity: Option<(f64, &crate::geometry::CoverageMetricAccess<'_>)>,
 ) -> Result<bool> {
+    if let Some((width, _)) = proximity {
+        validate_gap_width(width)?;
+    }
+    let proximity = proximity.filter(|(width, _)| *width > 0.0);
     match domain {
-        crate::geometry::TopologyDomain::Cartesian => coverage_is_valid(rows, gap_width),
-        crate::geometry::TopologyDomain::Geographic(frame) => {
-            validate_gap_width(gap_width)?;
+        crate::geometry::TopologyDomain::Cartesian => {
+            if let Some((width, measurement)) = proximity {
+                Ok(measured_cartesian_segments(rows, width, measurement)?.valid)
+            } else {
+                coverage_is_valid(rows, 0.0)
+            }
+        },
+        crate::geometry::TopologyDomain::Chart(frame) => {
             validate_polygonal_rows(rows)?;
             let mut budget = EvaluationBudget::new("coverage_is_valid", 0)?;
             let mut work = EvaluationOnly::new(&mut budget);
-            Ok(crate::geometry::analyze_geographic_coverage_with_work(
+            let mut analysis = crate::geometry::analyze_geographic_coverage_with_work(
                 rows,
                 frame,
-                gap_width,
                 "coverage_is_valid",
                 &mut work,
-            )?
-            .is_valid())
+            )?;
+            if !analysis.is_valid() {
+                return Ok(false);
+            }
+            if let Some((width, measurement)) = proximity {
+                analysis.check_proximity(width, measurement, &mut work)?;
+            }
+            Ok(analysis.is_valid())
+        },
+        crate::geometry::TopologyDomain::Spherical(_) => {
+            if proximity.is_none() {
+                return topology::spherical_coverage_is_valid(rows, domain);
+            }
+            let mut coverage = crate::geometry::SphericalCoverage::build(rows, domain)?;
+            // A geometric violation already decides the boolean. Proximity
+            // can add diagnostics, but cannot make this coverage valid.
+            if !coverage.is_valid() {
+                return Ok(false);
+            }
+            if let Some((width, measurement)) = proximity {
+                coverage.check_proximity(width, measurement)?;
+            }
+            Ok(coverage.is_valid())
         },
     }
+}
+
+/// Row-preserving diagnostics under the selected measure and original source law.
+pub(crate) fn coverage_invalid_edges_measured<S: std::borrow::Borrow<Shape>>(
+    rows: &[S],
+    gap_width: f64,
+    domain: crate::geometry::TopologyDomain,
+    measurement: &crate::geometry::CoverageMetricAccess<'_>,
+    context: &crate::geometry::SourceArcContext<'_, '_>,
+) -> Result<Vec<Shape>> {
+    validate_gap_width(gap_width)?;
+    match domain {
+        crate::geometry::TopologyDomain::Spherical(_) => {
+            if gap_width == 0.0 {
+                return topology::spherical_coverage_invalid_edges(rows, domain, context);
+            }
+            let mut coverage = crate::geometry::SphericalCoverage::build(rows, domain)?;
+            coverage.check_proximity(gap_width, measurement)?;
+            coverage.invalid_edges(context)
+        },
+        crate::geometry::TopologyDomain::Cartesian => {
+            let diagnostics = measured_cartesian_segments(rows, gap_width, measurement)?;
+            coverage_invalid_edge_shapes(diagnostics.invalid)?
+                .into_iter()
+                .zip(rows)
+                .map(|(edges, row)| {
+                    crate::geometry::carry_overlay_ordinates(
+                        edges,
+                        &[row.borrow()],
+                        crate::geometry::OverlayOp::Union,
+                        false,
+                        context,
+                    )
+                })
+                .collect()
+        },
+        crate::geometry::TopologyDomain::Chart(frame) => {
+            let mut budget = EvaluationBudget::new("coverage_invalid_edges", 0)?;
+            let mut work = EvaluationOnly::new(&mut budget);
+            let mut analysis =
+                analyze_geographic_invalid_edges(rows, frame, "coverage_invalid_edges", &mut work)?;
+            analysis.check_proximity(gap_width, measurement, &mut work)?;
+            analysis.invalid_source_shapes(&mut work)
+        },
+    }
+}
+
+/// Diagnostic absence alone cannot establish individual validity or resolve a
+/// numerical proximity interval.
+struct CartesianDiagnostics {
+    invalid: Vec<Vec<Segment>>,
+    valid: bool,
+}
+
+impl CartesianDiagnostics {
+    fn new(mut invalid: Vec<Vec<Segment>>, individually_valid: bool, unresolved: bool) -> Self {
+        for segments in &mut invalid {
+            segments.sort_unstable_by_key(|&segment| undirected_segment_edge_key(segment));
+            segments.dedup_by_key(|segment| undirected_segment_edge_key(*segment));
+        }
+        let valid = individually_valid && !unresolved && invalid.iter().all(Vec::is_empty);
+        Self { invalid, valid }
+    }
+}
+
+/// Record an invalid segment against the original row issued by the coverage visit.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the segment visitor retains the issuing row census"
+)]
+fn mark_cartesian_segment(invalid: &mut [Vec<Segment>], row: usize, segment: Segment) {
+    invalid[row].push(segment);
+}
+
+/// Geometric diagnostics and selected-metric proximity share the prepared rows.
+fn measured_cartesian_segments<S: std::borrow::Borrow<Shape>>(
+    rows: &[S],
+    gap_width: f64,
+    measurement: &crate::geometry::CoverageMetricAccess<'_>,
+) -> Result<CartesianDiagnostics> {
+    use crate::geometry::distance::{
+        BoundaryProximity, CoverageLinearBoundary, CoverageLinearCurve, boundary_proximity,
+    };
+    let prepared = coverage_rows(rows, gap_width)?;
+    let mut invalid = vec![Vec::new(); rows.len()];
+    let mut individually_valid = true;
+    for (row, diagnostics) in prepared.rows.iter().zip(&mut invalid) {
+        if row.shape.validate()?.is_some() {
+            individually_valid = false;
+            diagnostics.extend_from_slice(&row.segments);
+        }
+    }
+    if gap_width == 0.0 {
+        visit_invalid_segments(&prepared, 0.0, |row, segment| {
+            mark_cartesian_segment(&mut invalid, row, segment);
+            true
+        })?;
+        return Ok(CartesianDiagnostics::new(
+            invalid,
+            individually_valid,
+            false,
+        ));
+    }
+    let occurrences = edge_row_occurrences(&prepared.rows)?;
+    let unmatched = prepared
+        .rows
+        .iter()
+        .map(|row| {
+            row.segments
+                .iter()
+                .copied()
+                .filter(|segment| {
+                    occurrences.get(&undirected_segment_edge_key(*segment)) != Some(&2)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let needs_proximity = unmatched.iter().filter(|row| !row.is_empty()).count() >= 2;
+    let selected = if needs_proximity {
+        Some(measurement()?)
+    } else {
+        None
+    };
+    let cartesian_width = match selected {
+        Some(crate::crs::ResolvedMetric::Planar { to_metre }) => {
+            PlanarGapWidth::new(gap_width, to_metre.get())?
+        },
+        None | Some(crate::crs::ResolvedMetric::Geodesic(_)) => PlanarGapWidth::Disabled,
+    };
+    visit_invalid_segments_with_width(&prepared, &cartesian_width, |row, segment| {
+        mark_cartesian_segment(&mut invalid, row, segment);
+        true
+    })?;
+    let mut unresolved = false;
+    if let Some(crate::crs::ResolvedMetric::Geodesic(selected)) = selected {
+        selected.ensure_measuring_surface()?;
+        for row in rows {
+            crate::crs::ensure_geographic_domain_in_frame(selected.frame, row.borrow())?;
+        }
+        let metric = selected.unit_surface();
+        let mut nodes = try_hash_map()?;
+        let curves = unmatched
+            .iter()
+            .map(|segments| {
+                segments
+                    .iter()
+                    .map(|segment| {
+                        let endpoints = [segment.start, segment.end];
+                        let ids = endpoints.map(|point| {
+                            let next = nodes.len();
+                            *nodes.entry(PointKey::new(point)).or_insert(next)
+                        });
+                        CoverageLinearBoundary {
+                            curve: CoverageLinearCurve::Literal(endpoints.map(XY::point)),
+                            nodes: ids,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let proximity = boundary_proximity(&curves, gap_width / selected.geodesic.a, &metric)?;
+        for ((segments, outcomes), diagnostics) in
+            unmatched.into_iter().zip(proximity).zip(&mut invalid)
+        {
+            for (segment, outcome) in segments.into_iter().zip(outcomes) {
+                match outcome {
+                    BoundaryProximity::Near => diagnostics.push(segment),
+                    BoundaryProximity::Unresolved => unresolved = true,
+                    BoundaryProximity::Clear => {},
+                }
+            }
+        }
+    }
+    Ok(CartesianDiagnostics::new(
+        invalid,
+        individually_valid,
+        unresolved,
+    ))
 }
 
 /// Per-row invalid boundary linework: the row's offending segments merged
@@ -722,23 +1084,20 @@ pub(crate) fn coverage_invalid_edges<S: std::borrow::Borrow<Shape>>(
     coverage_invalid_edge_shapes(invalid)
 }
 
-pub(crate) fn coverage_invalid_edges_cartesian<S: std::borrow::Borrow<Shape>>(
-    rows: &[S],
-    gap_width: f64,
-) -> Result<Vec<Shape>> {
-    coverage_invalid_edge_shapes(coverage_invalid_segments(rows, gap_width)?)
-}
-
 #[cfg(test)]
 pub(crate) fn coverage_invalid_edges_geographic_analysis<S: std::borrow::Borrow<Shape>>(
     rows: &[S],
     frame: crate::geographic::GeographicFrame,
-    gap_width: f64,
+    proximity: Option<(f64, &crate::geometry::CoverageMetricAccess<'_>)>,
     operation: &'static str,
 ) -> Result<(crate::geometry::GeographicCoverageAnalysis, Vec<Shape>)> {
     let mut budget = EvaluationBudget::new(operation, 0)?;
     let mut work = EvaluationOnly::new(&mut budget);
-    let analysis = analyze_geographic_invalid_edges(rows, frame, gap_width, operation, &mut work)?;
+    let mut analysis = analyze_geographic_invalid_edges(rows, frame, operation, &mut work)?;
+    if let Some((width, measurement)) = proximity {
+        validate_gap_width(width)?;
+        analysis.check_proximity(width, measurement, &mut work)?;
+    }
     let shapes = analysis.invalid_source_shapes(&mut work)?;
     Ok((analysis, shapes))
 }
@@ -748,12 +1107,15 @@ pub(crate) fn coverage_invalid_edges_geographic_finished<S: std::borrow::Borrow<
     frame: crate::geographic::GeographicFrame,
     gap_width: f64,
     operation: &'static str,
-    output_frame: crate::Frame,
+    output_frame: Space,
     missing: Option<ValidityMask>,
+    measurement: &crate::geometry::CoverageMetricAccess<'_>,
 ) -> Result<FinishedGeometry> {
     let mut budget = EvaluationBudget::new(operation, 0)?;
     let mut work = EvaluationOnly::new(&mut budget);
-    let analysis = analyze_geographic_invalid_edges(rows, frame, gap_width, operation, &mut work)?;
+    validate_gap_width(gap_width)?;
+    let mut analysis = analyze_geographic_invalid_edges(rows, frame, operation, &mut work)?;
+    analysis.check_proximity(gap_width, measurement, &mut work)?;
     let receipt = analysis.invalid_edges_drawing_receipt(missing, &mut work)?;
     match finish_geographic(
         PublicationCall::new(
@@ -784,17 +1146,11 @@ pub(crate) fn coverage_invalid_edges_geographic_finished<S: std::borrow::Borrow<
 fn analyze_geographic_invalid_edges<S: std::borrow::Borrow<Shape>>(
     rows: &[S],
     frame: crate::geographic::GeographicFrame,
-    gap_width: f64,
     operation: &'static str,
     work: &mut impl crate::work::Work,
 ) -> Result<crate::geometry::GeographicCoverageAnalysis> {
-    validate_gap_width(gap_width)?;
     validate_polygonal_rows(rows)?;
-    let mut analysis = crate::geometry::analyze_geographic_coverage_with_work(
-        rows, frame, gap_width, operation, work,
-    )?;
-    analysis.capture_invalid_source_owners(work)?;
-    Ok(analysis)
+    crate::geometry::analyze_geographic_coverage_with_work(rows, frame, operation, work)
 }
 
 fn coverage_invalid_edge_shapes(invalid: Vec<Vec<Segment>>) -> Result<Vec<Shape>> {
@@ -913,6 +1269,21 @@ mod tests {
             1.0
         );
         assert!(segment_offends_row(edge, &prepared.rows[0], 1.0).unwrap());
+    }
+
+    #[test]
+    fn converted_gap_radius_overflow_does_not_replace_the_exact_threshold() {
+        let neighbor = [rectangle(f64::MAX / 2.0, 0.0, f64::MAX, 1.0)];
+        let prepared = coverage_rows(&neighbor, 0.0).unwrap();
+        let edge = Segment {
+            start: XY::new(-f64::MAX, 0.0),
+            end: XY::new(-f64::MAX, 1.0),
+        };
+        // The native threshold is 2e308, above binary64's finite range but
+        // below the 1.5*MAX separation. An infinite nomination window must not
+        // turn that finite physical threshold into an unconditional hit.
+        let width = super::PlanarGapWidth::new(1.0, 5e-309).unwrap();
+        assert!(!super::segment_offends_row_with_width(edge, &prepared.rows[0], &width).unwrap());
     }
 
     #[rstest::rstest]

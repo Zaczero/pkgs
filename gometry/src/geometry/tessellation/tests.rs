@@ -24,7 +24,7 @@ use crate::geometry::{
 };
 
 include!("tests/exact_incidence.rs");
-include!("tests/voronoi_snap.rs");
+include!("tests/planar_voronoi.rs");
 include!("tests/public_triangulation.rs");
 include!("tests/constrained_triangulation.rs");
 include!("tests/retained_mesh.rs");

@@ -9,7 +9,7 @@ def test_simplification_keeps_nonconsecutive_retraces(method: str) -> None:
     line = gm.LineString([(2, 14), (6, 14), (2, 14), (6, 14)])
     layer = gm.mvt_prepare(
         gm.Features([line]),
-        frame=gm.TileBounds((0, 0, 16, 16), crs=None),
+        frame=gm.TileBounds((0, 0, 16, 16)),
         extent=16,
         buffer=0,
         tolerance=100,

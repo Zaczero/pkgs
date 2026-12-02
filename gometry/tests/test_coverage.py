@@ -3,6 +3,7 @@ and cleaning (the GEOS/PostGIS coverage model over a GeometryArray).
 """
 
 import math
+from typing import Literal
 
 import gometry as gm
 import numpy as np
@@ -43,8 +44,8 @@ def test_coverage_is_valid_verdicts() -> None:
     assert len(gm.coverage_simplify(gm.box(0, 0, 1, 1), 0.0)) == 1
     assert gm.coverage_union_all(gm.box(0, 0, 1, 1)).geometry_type == 'Polygon'
     edges = gm.coverage_invalid_edges([
-        gm.box(0, 0, 1.1, 1, crs=3857),
-        gm.box(1, 0, 2, 1, crs=3857),
+        gm.box(0, 0, 1.1, 1, space=gm.Space(crs=3857)),
+        gm.box(1, 0, 2, 1, space=gm.Space(crs=3857)),
     ])
     assert edges.crs == gm.CRS('EPSG:3857')
     with pytest.raises(gm.GeometryTypeError, match='Polygon or MultiPolygon'):
@@ -54,14 +55,9 @@ def test_coverage_is_valid_verdicts() -> None:
 
 
 def test_geographic_disjoint_rows_are_valid_without_invalid_edges() -> None:
-    seam = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
-        crs='OGC:CRS84',
-    )
-    greenwich = gm.Polygon(
-        [(-5, 2), (5, 2), (5, 8), (-5, 8)],
-        crs='OGC:CRS84',
-    )
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    seam = gm.Polygon([(170, 0), (-170, 0), (-170, 10), (170, 10)], space=space)
+    greenwich = gm.Polygon([(-5, 2), (5, 2), (5, 8), (-5, 8)], space=space)
     rows = [seam, greenwich]
 
     assert gm.coverage_is_valid(rows)
@@ -70,8 +66,8 @@ def test_geographic_disjoint_rows_are_valid_without_invalid_edges() -> None:
 
 def test_geographic_overlap_is_invalid_and_reports_source_edges() -> None:
     rows = [
-        gm.box(0, 0, 2, 2, crs='OGC:CRS84'),
-        gm.box(1, 0.5, 3, 1.5, crs='OGC:CRS84'),
+        gm.box(0, 0, 2, 2, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(1, 0.5, 3, 1.5, space=gm.Space(crs='OGC:CRS84')),
     ]
 
     assert not gm.coverage_is_valid(rows)
@@ -80,12 +76,12 @@ def test_geographic_overlap_is_invalid_and_reports_source_edges() -> None:
 
 def test_geographic_max_area_overlap_uses_ellipsoidal_area() -> None:
     rows = [
-        gm.box(0, 60, 10, 85, crs='OGC:CRS84'),
-        gm.box(0, 50, 10, 70, crs='OGC:CRS84'),
+        gm.box(0, 60, 10, 85, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(0, 50, 10, 70, space=gm.Space(crs='OGC:CRS84')),
     ]
 
     cleaned = gm.coverage_clean(rows, grid_size=0, overlap_rule='max_area')
-    overlap = gm.Point(5, 65, crs='OGC:CRS84')
+    overlap = gm.Point(5, 65, space=gm.Space(crs='OGC:CRS84'))
 
     assert not gm.covers(cleaned[0], overlap)
     assert gm.covers(cleaned[1], overlap)
@@ -93,12 +89,12 @@ def test_geographic_max_area_overlap_uses_ellipsoidal_area() -> None:
 
 def test_geographic_min_area_overlap_uses_ellipsoidal_area() -> None:
     rows = [
-        gm.box(0, 60, 10, 85, crs='OGC:CRS84'),
-        gm.box(0, 50, 10, 70, crs='OGC:CRS84'),
+        gm.box(0, 60, 10, 85, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(0, 50, 10, 70, space=gm.Space(crs='OGC:CRS84')),
     ]
 
     cleaned = gm.coverage_clean(rows, grid_size=0, overlap_rule='min_area')
-    overlap = gm.Point(5, 65, crs='OGC:CRS84')
+    overlap = gm.Point(5, 65, space=gm.Space(crs='OGC:CRS84'))
 
     assert gm.covers(cleaned[0], overlap)
     assert not gm.covers(cleaned[1], overlap)
@@ -106,12 +102,12 @@ def test_geographic_min_area_overlap_uses_ellipsoidal_area() -> None:
 
 def test_geographic_longest_border_uses_ellipsoidal_chart_edge_length() -> None:
     rows = [
-        gm.box(0, 60, 10, 80, crs='OGC:CRS84'),
-        gm.box(0, 70, 10, 90, crs='OGC:CRS84'),
+        gm.box(0, 60, 10, 80, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(0, 70, 10, 90, space=gm.Space(crs='OGC:CRS84')),
     ]
 
     cleaned = gm.coverage_clean(rows, grid_size=0, overlap_rule='longest_border')
-    overlap = gm.Point(5, 75, crs='OGC:CRS84')
+    overlap = gm.Point(5, 75, space=gm.Space(crs='OGC:CRS84'))
 
     # The rows share equal chart-length borders with the overlap, but the
     # border at 70 degrees is longer on the ellipsoid than the one at 80.
@@ -121,7 +117,7 @@ def test_geographic_longest_border_uses_ellipsoidal_chart_edge_length() -> None:
 
 def test_geographic_t_junction_is_invalid_and_reports_source_edges() -> None:
     rows = [
-        gm.box(0, 0, 1, 2, crs='OGC:CRS84'),
+        gm.box(0, 0, 1, 2, space=gm.Space(crs='OGC:CRS84')),
         gm.from_wkt(
             'POLYGON ((1 0, 2 0, 2 1, 1 1, 1 0))',
             crs='OGC:CRS84',
@@ -136,48 +132,272 @@ def test_geographic_t_junction_is_invalid_and_reports_source_edges() -> None:
     assert any(not edge.is_empty for edge in gm.coverage_invalid_edges(rows))
 
 
-def test_geographic_gap_width_uses_native_coordinate_units() -> None:
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_shared_interface_requires_matching_original_midpoint_records(
+    model: str, reverse: bool
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
+    left = gm.Polygon([(0, 0), (2, 0), (2, 1), (0, 1)], space=space)
+    right = gm.Polygon([(2, 0), (3, 0), (3, 1), (2, 1)], space=space)
+    assert gm.coverage_is_valid([left, right])
+
+    split_right = gm.Polygon([(2, 0), (3, 0), (3, 1), (2, 1), (2, 0.5)], space=space)
+    rows = [left, split_right]
+    if reverse:
+        rows.reverse()
+    assert not gm.coverage_is_valid(rows)
+    invalid = gm.coverage_invalid_edges(rows)
+    midpoint = gm.Point(2, 0.5, space=space)
+    assert len(invalid) == 2
+    assert all(gm.covers(edge, midpoint) for edge in invalid)
+
+
+def test_geographic_gap_width_uses_physical_units_and_explicit_cartesian() -> None:
     rows = [
-        gm.box(0, 0, 1, 1, crs='OGC:CRS84'),
-        gm.box(1.005, 0, 2, 1, crs='OGC:CRS84'),
+        gm.box(0, 0, 1, 1, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(1.005, 0, 2, 1, space=gm.Space(crs='OGC:CRS84')),
     ]
 
     assert gm.coverage_is_valid(rows)
-    assert not gm.coverage_is_valid(rows, gap_width=0.01)
+    assert gm.coverage_is_valid(rows, gap_width=100)
+    assert not gm.coverage_is_valid(rows, gap_width=1_000)
     assert any(
-        not edge.is_empty for edge in gm.coverage_invalid_edges(rows, gap_width=0.01)
+        not edge.is_empty for edge in gm.coverage_invalid_edges(rows, gap_width=1_000)
     )
+    assert not gm.coverage_is_valid(rows, gap_width=0.01, metric='cartesian')
 
 
 def test_geographic_gap_merges_into_ellipsoidally_longest_border_neighbor() -> None:
     rows = [
-        gm.box(0, 78, 100, 79, crs='OGC:CRS84'),
-        gm.box(-0.1, 79, 0, 79.1, crs='OGC:CRS84'),
-        gm.box(100, 79, 100.1, 79.1, crs='OGC:CRS84'),
-        gm.box(0, 79.1, 100, 80, crs='OGC:CRS84'),
+        gm.box(0, 78, 100, 79, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(-0.1, 79, 0, 79.1, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(100, 79, 100.1, 79.1, space=gm.Space(crs='OGC:CRS84')),
+        gm.box(0, 79.1, 100, 80, space=gm.Space(crs='OGC:CRS84')),
     ]
 
     cleaned = gm.coverage_clean(
         rows,
         grid_size=0,
-        gap_width=0.2,
+        gap_width=20_000,
         overlap_rule='min_index',
     )
-    gap = gm.Point(50, 79.05, crs='OGC:CRS84')
+    gap = gm.Point(50, 79.05, space=gm.Space(crs='OGC:CRS84'))
 
     assert gm.covers(cleaned[0], gap)
     assert not gm.covers(cleaned[3], gap)
 
 
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+@pytest.mark.parametrize(('radius', 'filled'), [(1.0, True), (2.0, False)])
+def test_whole_gap_measurement_selects_sphere_and_preserves_nullable_rows(
+    model: Literal['planar', 'chart', 'spherical'], radius: float, filled: bool
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
+    source = gm.Polygon(
+        [(-5, -5), (5, -5), (5, 5), (-5, 5)],
+        holes=[[(0, 0), (0, 1), (1, 1), (1, 0)]],
+        space=space,
+    )
+    rows = gm.GeometryArray([None, source, None])
+    output = gm.coverage_clean(
+        rows, gap_width=0.025, overlap_rule='min_index', metric=gm.Sphere(radius)
+    )
+    assert len(output) == 3
+    assert output[0] is None
+    assert output[2] is None
+    assert output.space == space
+    row = output[1]
+    assert row is not None
+    # The one-degree hole has diameter below .018 on a unit sphere. Its
+    # center's clearance exceeds .008 radians, so radius two cannot fill it
+    # at diameter .025. This is independent of the coverage implementation.
+    assert bool(gm.covers(row, gm.Point(0.5, 0.5, space=space))) is filled
+    assert gm.coverage_is_valid(output)
+
+
+@pytest.mark.parametrize(('width', 'filled'), [(1.5, False), (2.0, True)])
+def test_cartesian_gap_width_is_inscribed_diameter(width: float, filled: bool) -> None:
+    row = gm.Polygon(
+        [(-5, -5), (5, -5), (5, 5), (-5, 5)],
+        holes=[[(-1, -1), (-1, 1), (1, 1), (1, -1)]],
+    )
+    output = gm.coverage_clean([row], gap_width=width, metric='cartesian')
+    # The square's inscribed diameter is exactly two, whereas 2*area/perimeter
+    # is one and would incorrectly fill the first case.
+    assert bool(gm.covers(output[0], gm.Point(0, 0))) is filled
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+@pytest.mark.parametrize(('radius', 'valid'), [(1.0, False), (2.0, True)])
+def test_proximity_and_diagnostics_share_selected_sphere(
+    model: Literal['planar', 'chart', 'spherical'], radius: float, valid: bool
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
+    rows = [
+        gm.Polygon([(0, 0), (1, 0), (1, 1), (0, 1)], space=space),
+        gm.Polygon([(1.1, 0), (2.1, 0), (2.1, 1), (1.1, 1)], space=space),
+    ]
+    # The .1-degree separation is about .00175 on radius one and .00349 on
+    # radius two, on opposite sides of the requested .002 threshold.
+    metric = gm.Sphere(radius)
+    assert gm.coverage_is_valid(rows, gap_width=0.002, metric=metric) is valid
+    diagnostics = gm.coverage_invalid_edges(rows, gap_width=0.002, metric=metric)
+    assert all(row.is_empty for row in diagnostics) is valid
+    assert diagnostics.space == space
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+@pytest.mark.parametrize('reverse_rows', [False, True])
+@pytest.mark.parametrize('reverse_members', [False, True])
+def test_proximity_contact_exempts_only_incident_boundary_pairs(
+    model: Literal['planar', 'chart', 'spherical'],
+    reverse_rows: bool,
+    reverse_members: bool,
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
+    # Literal rings give exact corner contact. On the sphere, box() expands
+    # its latitude bounds to enclose parallels and would instead share an arc.
+    left = gm.Polygon([(0, 0), (2, 0), (2, 2), (0, 2)], space=space)
+    members = [
+        gm.Polygon([(2, -1), (3, -1), (3, 0), (2, 0)], space=space),
+        gm.Polygon([(2.01, 0.5), (4, 0.5), (4, 1.5), (2.01, 1.5)], space=space),
+    ]
+    if reverse_members:
+        members.reverse()
+    right = gm.MultiPolygon(members, space=space)
+    rows = gm.GeometryArray(
+        [right, None, left] if reverse_rows else [left, None, right]
+    )
+    metric = gm.Sphere(1)
+    # The corner at (2, 0) is legal. The unrelated component's .01-degree
+    # gap is about .000175 on the selected unit sphere, below .0002.
+    assert gm.coverage_is_valid(rows, gap_width=0.0, metric=metric)
+    assert not gm.coverage_is_valid(rows, gap_width=0.0002, metric=metric)
+    edges = gm.coverage_invalid_edges(rows, gap_width=0.0002, metric=metric)
+    assert edges.space == space
+    assert edges.is_missing.tolist() == [False, True, False]
+    left_edges, right_edges = (
+        (edges[2], edges[0]) if reverse_rows else (edges[0], edges[2])
+    )
+    assert left_edges is not None
+    assert right_edges is not None
+    # Transverse probes distinguish the two facing boundaries from diagnostics
+    # confined to the legal corner or to the other multipart component.
+    assert gm.intersects(
+        left_edges, gm.LineString([(1.999, 1), (2.001, 1)], space=space)
+    )
+    assert gm.intersects(
+        right_edges, gm.LineString([(2.009, 1), (2.011, 1)], space=space)
+    )
+
+
+def test_spherical_proximity_does_not_refine_an_invalid_coverage_predicate() -> None:
+    space = gm.Space(crs='OGC:CRS84', model='spherical')
+    # Spherical boxes enclose their parallel bounds. The padded meridian
+    # intervals overlap without matching endpoints, already invalid at zero.
+    rows = gm.GeometryArray([
+        gm.box(0, 0, 2, 2, space=space),
+        None,
+        gm.box(2, -1, 3, 0, space=space),
+    ])
+    assert not gm.coverage_is_valid(rows)
+    assert not gm.coverage_is_valid(rows, gap_width=0.0002, metric=gm.Sphere(1))
+
+
+def test_spherical_proximity_diagnostics_keep_gaps_after_interface_violations() -> None:
+    space = gm.Space(crs='OGC:CRS84', model='spherical')
+    left = gm.box(0, 0, 2, 2, space=space)
+    contact = gm.box(2, -1, 3, 0, space=space)
+    near = gm.box(2.01, 0.5, 4, 1.5, space=space)
+    rows = gm.GeometryArray([left, None, gm.MultiPolygon([contact, near], space=space)])
+    metric = gm.Sphere(1)
+    incident = gm.LineString([(1.999, 0), (2.001, 0)], space=space)
+    separated = gm.LineString([(2.009, 1), (2.011, 1)], space=space)
+    for width, detects_gap in [(0.0, False), (0.00015, False), (0.0002, True)]:
+        edges = gm.coverage_invalid_edges(rows, gap_width=width, metric=metric)
+        assert edges.space == space
+        assert edges.is_missing.tolist() == [False, True, False]
+        assert gm.intersects(edges[0], incident) and gm.intersects(edges[2], incident)
+        assert gm.intersects(edges[2], separated) is detects_gap
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+@pytest.mark.parametrize(
+    ('include_near', 'width'),
+    [(False, 0.0002), (True, 0.0)],
+    ids=['contact-only', 'zero-width'],
+)
+def test_proximity_preserves_legal_contact_and_zero_width(
+    model: Literal['planar', 'chart', 'spherical'], include_near: bool, width: float
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
+    members = [gm.Polygon([(2, -1), (3, -1), (3, 0), (2, 0)], space=space)]
+    if include_near:
+        members.append(
+            gm.Polygon([(2.01, 0.5), (4, 0.5), (4, 1.5), (2.01, 1.5)], space=space)
+        )
+    rows = [
+        gm.Polygon([(0, 0), (2, 0), (2, 2), (0, 2)], space=space),
+        gm.MultiPolygon(members, space=space),
+    ]
+    metric = gm.Sphere(1)
+    assert gm.coverage_is_valid(rows, gap_width=width, metric=metric)
+    assert all(
+        edge.is_empty
+        for edge in gm.coverage_invalid_edges(rows, gap_width=width, metric=metric)
+    )
+
+
+def test_projected_proximity_converts_requested_metres() -> None:
+    space = gm.Space(crs=2263)
+    rows = [gm.box(0, 0, 1, 1, space=space), gm.box(2, 0, 3, 1, space=space)]
+    # EPSG:2263 uses US survey feet: a one-foot gap exceeds .5 native units,
+    # but is below .5 metres.
+    assert gm.coverage_is_valid(rows, gap_width=0.5)
+    assert not gm.coverage_is_valid(rows, gap_width=0.5, unit='meters')
+    assert any(
+        not edge.is_empty
+        for edge in gm.coverage_invalid_edges(rows, gap_width=0.5, unit='meters')
+    )
+
+
+def test_planar_physical_gap_keeps_its_own_other_sheet_boundary_images() -> None:
+    space = gm.Space(crs='OGC:CRS84', model='planar')
+    gap = [
+        (0, -20),
+        (40, -20),
+        (40, -1),
+        (380, -1),
+        (380, -20),
+        (420, -20),
+        (420, 20),
+        (380, 20),
+        (380, 1),
+        (40, 1),
+        (40, 20),
+        (0, 20),
+    ]
+    row = gm.Polygon(
+        [(-10, -30), (430, -30), (430, 30), (-10, 30)],
+        holes=[gap],
+        space=space,
+    )
+    result = gm.coverage_clean([row], gap_width=math.radians(30), metric=gm.Sphere(1))
+    # Physical boundary images include meridians at 0,20,40,60 degrees.
+    # Every lobe point can reach one within 10 longitudinal degrees, plus at
+    # most one latitude degree around the channel. Diameter is therefore at
+    # most 22 degrees. A unique footprint instead contains a 20-degree-radius
+    # disk and would reject this 30-degree diameter threshold.
+    assert gm.covers(result[0], gm.Point(10, 0, space=space))
+    assert gm.covers(result[0], gm.Point(400, 0, space=space))
+    assert gm.covers(result[0], gm.Point(200, 0, space=space))
+
+
 def test_geographic_disjoint_coverage_preserves_nullable_rows() -> None:
-    seam = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
-        crs='OGC:CRS84',
-    )
-    greenwich = gm.Polygon(
-        [(-5, 2), (5, 2), (5, 8), (-5, 8)],
-        crs='OGC:CRS84',
-    )
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    seam = gm.Polygon([(170, 0), (-170, 0), (-170, 10), (170, 10)], space=space)
+    greenwich = gm.Polygon([(-5, 2), (5, 2), (5, 8), (-5, 8)], space=space)
     rows = gm.GeometryArray([seam, None, greenwich])
 
     assert gm.coverage_is_valid(rows)
@@ -187,19 +407,30 @@ def test_geographic_disjoint_coverage_preserves_nullable_rows() -> None:
     assert edges[2].is_empty
 
 
-def test_geographic_clean_keeps_valid_disjoint_rows_as_identity() -> None:
+def test_geographic_clean_preserves_valid_disjoint_row_support_and_fields() -> None:
+    space = gm.Space(crs='OGC:CRS84', model='chart')
     seam = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
-        crs='OGC:CRS84',
-    )
+        [(170, 0), (-170, 0), (-170, 10), (170, 10)], space=space
+    ).with_coordinates(z=10, m=100)
     greenwich = gm.Polygon(
-        [(-5, 2), (5, 2), (5, 8), (-5, 8)],
-        crs='OGC:CRS84',
-    )
-    rows = gm.GeometryArray([seam, greenwich])
+        [(-5, 2), (5, 2), (5, 8), (-5, 8)], space=space
+    ).with_coordinates(z=20, m=200)
+    rows = gm.GeometryArray([seam, None, greenwich])
+    original_wkb = rows.to_wkb()
 
     cleaned = gm.coverage_clean(rows)
-    assert cleaned.to_wkt() == rows.to_wkt()
+    assert cleaned.space == space
+    assert cleaned.is_missing.tolist() == [False, True, False]
+    assert rows.to_wkb() == original_wkb
+    for original, result, expected_z, expected_m in [
+        (seam, cleaned[0], 10.0, 100.0),
+        (greenwich, cleaned[2], 20.0, 200.0),
+    ]:
+        assert gm.equals(result, original)
+        assert result.coordinate_axes == 'XYZM'
+        assert all(z == expected_z for z in result.coords.z)
+        assert all(m == expected_m for m in result.coords.m)
+    assert gm.equals(gm.coverage_union_all(cleaned), gm.coverage_union_all(rows))
     assert gm.coverage_is_valid(cleaned)
 
 
@@ -216,7 +447,7 @@ def test_geographic_grid_coverage_preserves_source_identity(
                 (x, y + 1, 5.0, 7.0),
                 (x, y, 5.0, 7.0),
             ],
-            crs='OGC:CRS84',
+            space=gm.Space(crs='OGC:CRS84'),
         )
         for y in range(16)
         for x in range(32)
@@ -241,26 +472,45 @@ def test_geographic_grid_coverage_preserves_source_identity(
     assert all(edge.is_empty for edge in edges if edge is not None)
 
 
-def test_geographic_clean_never_collapses_a_rational_sliver() -> None:
+@pytest.mark.parametrize('model', ['planar', 'chart'])
+@pytest.mark.parametrize(
+    ('slope', 'survives'),
+    [(2**-52, False), (2**-49, True)],
+    ids=['one-ulp-erased', 'eight-ulp-survives'],
+)
+def test_geographic_clean_respects_working_precision_at_sliver(
+    model: Literal['planar', 'chart'], slope: float, survives: bool
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
     rows = [
-        gm.Polygon([(1, 0), (2, 0), (2, 1), (1 + 2**-52, 1)], crs='OGC:CRS84'),
+        gm.Polygon(
+            [(1, 0), (2, 0), (2, 1), (1 + slope, 1)],
+            space=space,
+        ),
         gm.Polygon(
             [(1, 0.25), (1.5, 0.25), (1.5, 0.5), (1, 0.5)],
-            crs='OGC:CRS84',
+            space=space,
         ),
     ]
-    try:
-        outcome: gm.GeometryArray | OverflowError = gm.coverage_clean(
-            rows, grid_size=0, gap_width=0, overlap_rule='min_index'
-        )
-    except OverflowError as error:
-        outcome = error
-    if isinstance(outcome, OverflowError):
-        assert outcome.code == 'output_unrepresentable'
+    originals = [row.to_wkb() for row in rows]
+    outcome = gm.coverage_clean(
+        [rows[0], None, rows[1]], grid_size=0, gap_width=0, overlap_rule='min_index'
+    )
+    assert outcome.space == space
+    assert outcome.is_missing.tolist() == [False, True, False]
+    assert [row.to_wkb() for row in rows] == originals
+    assert not outcome[0].is_empty
+    assert outcome[2].is_valid
+    assert gm.coverage_is_valid(outcome)
+    if survives:
+        # At the two clipping latitudes the eight-ULP source displacement is
+        # respectively two and four ULPs, leaving an encoded interior.
+        assert not outcome[2].is_empty
+        assert outcome[2].area > 0
+        assert gm.contains(outcome[2], gm.Point(1 + 2**-52, 0.375, space=space))
     else:
-        assert not outcome[1].is_empty
-        assert outcome[1].area > 0
-        assert outcome[1].is_valid
+        # Both one-ULP intersections round to x=1; no distinct face remains.
+        assert outcome[2].is_empty
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -271,7 +521,7 @@ def test_geographic_clean_keeps_occurrence_local_zm(
     rows = [
         gm.Polygon(
             [(lo, 0, z, 7), (hi, 0, z, 7), (hi, 1, z, 7), (lo, 1, z, 7)],
-            crs='OGC:CRS84',
+            space=gm.Space(crs='OGC:CRS84'),
         )
         for lo, hi, z in [(0, 1, 10), (1, 2, 20), (10, 12, 30), (11, 13, 30)]
     ]
@@ -291,10 +541,14 @@ def test_geographic_clean_keeps_occurrence_local_zm(
 
 
 @pytest.mark.parametrize('empty_axes', ['XYZM', 'XYM'])
-def test_geographic_clean_empty_row_keeps_source_axes(empty_axes: str) -> None:
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_geographic_clean_empty_row_keeps_source_axes(
+    empty_axes: str, model: Literal['planar', 'chart', 'spherical']
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
     row = gm.Polygon(
         [(0, 0, 10, 7), (1, 0, 10, 7), (1, 1, 10, 7), (0, 1, 10, 7)],
-        crs='OGC:CRS84',
+        space=space,
     )
     second = (
         row
@@ -302,18 +556,22 @@ def test_geographic_clean_empty_row_keeps_source_axes(empty_axes: str) -> None:
         else gm.from_wkt(
             'POLYGON M ((0 0 7, 1 0 7, 1 1 7, 0 1 7, 0 0 7))',
             crs='OGC:CRS84',
+            model=model,
         )
     )
     cleaned = gm.coverage_clean(
-        [row, second], grid_size=0, gap_width=0, overlap_rule='min_index'
+        [row, None, second], grid_size=0, gap_width=0, overlap_rule='min_index'
     )
-    assert cleaned[1].is_empty
-    assert cleaned[1].has_z == (empty_axes == 'XYZM')
-    assert cleaned[1].has_m
+    assert cleaned.is_missing.tolist() == [False, True, False]
+    assert cleaned.space == space
+    assert cleaned[2].is_empty
+    assert cleaned[2].has_z == (empty_axes == 'XYZM')
+    assert cleaned[2].has_m
 
 
 def test_geographic_nonidentity_clean_assigns_seam_overlap_to_input_owner() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
     first = gm.Polygon(
         [
             (170, 0, 1, 10),
@@ -322,11 +580,10 @@ def test_geographic_nonidentity_clean_assigns_seam_overlap_to_input_owner() -> N
             (170, 10, 31, 160),
             (170, 0, 1, 10),
         ],
-        crs=crs,
+        space=space,
     )
     second = gm.Polygon(
-        [(175, 0), (-160, 0), (-160, 10), (175, 10), (175, 0)],
-        crs=crs,
+        [(175, 0), (-160, 0), (-160, 10), (175, 10), (175, 0)], space=space
     )
 
     cleaned = gm.coverage_clean(
@@ -339,11 +596,11 @@ def test_geographic_nonidentity_clean_assigns_seam_overlap_to_input_owner() -> N
     # and [175, 200]. The overlap belongs to row zero, leaving row one only
     # [195, 200].
     probes = [
-        gm.Point(172.5, 5, crs=crs),
-        gm.Point(177, 5, crs=crs),
-        gm.Point(-172, 5, crs=crs),
-        gm.Point(-162.5, 5, crs=crs),
-        gm.Point(0, 5, crs=crs),
+        gm.Point(172.5, 5, space=space),
+        gm.Point(177, 5, space=space),
+        gm.Point(-172, 5, space=space),
+        gm.Point(-162.5, 5, space=space),
+        gm.Point(0, 5, space=space),
     ]
     assert [[gm.covers(row, point) for row in cleaned] for point in probes] == [
         [True, False],
@@ -374,6 +631,7 @@ def test_geographic_nonidentity_clean_scatters_nullable_rows_after_publication()
     None
 ):
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
     first = gm.Polygon(
         [
             (170, 0, 1, 10),
@@ -382,11 +640,10 @@ def test_geographic_nonidentity_clean_scatters_nullable_rows_after_publication()
             (170, 10, 31, 160),
             (170, 0, 1, 10),
         ],
-        crs=crs,
+        space=space,
     )
     second = gm.Polygon(
-        [(175, 0), (-160, 0), (-160, 10), (175, 10), (175, 0)],
-        crs=crs,
+        [(175, 0), (-160, 0), (-160, 10), (175, 10), (175, 0)], space=space
     )
     rows = gm.GeometryArray([first, None, second])
 
@@ -395,14 +652,15 @@ def test_geographic_nonidentity_clean_scatters_nullable_rows_after_publication()
     assert cleaned.is_missing.tolist() == [False, True, False]
     assert cleaned.crs == gm.CRS(crs)
     assert cleaned[1] is None
-    assert gm.covers(cleaned[0], gm.Point(177, 5, crs=crs))
-    assert not gm.covers(cleaned[2], gm.Point(177, 5, crs=crs))
-    assert gm.covers(cleaned[2], gm.Point(-162.5, 5, crs=crs))
+    assert gm.covers(cleaned[0], gm.Point(177, 5, space=space))
+    assert not gm.covers(cleaned[2], gm.Point(177, 5, space=space))
+    assert gm.covers(cleaned[2], gm.Point(-162.5, 5, space=space))
     assert gm.coverage_is_valid(cleaned)
 
 
 def test_geographic_nonidentity_clean_assigns_polar_overlap_to_input_owner() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
 
     def polar_cap(latitude: float, offset: float) -> gm.Polygon:
         return gm.Polygon(
@@ -413,15 +671,15 @@ def test_geographic_nonidentity_clean_assigns_polar_overlap_to_input_owner() -> 
                 (270, latitude, offset + 30, 400 + offset),
                 (0, latitude, offset, 100 + offset),
             ],
-            crs=crs,
+            space=space,
         )
 
     outer = polar_cap(80, 1)
     inner = polar_cap(85, 10)
     polar_probes = [
-        gm.Point(0, 89, crs=crs),
-        gm.Point(45, 82, crs=crs),
-        gm.Point(45, 79, crs=crs),
+        gm.Point(0, 89, space=space),
+        gm.Point(45, 82, space=space),
+        gm.Point(45, 79, space=space),
     ]
     polar_cleaned = gm.coverage_clean(
         [outer, inner],
@@ -450,33 +708,26 @@ def test_geographic_nonidentity_clean_assigns_polar_overlap_to_input_owner() -> 
 
 
 def test_geographic_coverage_simplify_rebuilds_an_unshared_polar_cap() -> None:
-    polar = gm.Polygon(
-        [(0, 80), (90, 80), (180, 80), (270, 80)],
-        crs='OGC:CRS84',
-    )
-    equator = gm.box(-5, -5, 5, 5, crs='OGC:CRS84')
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    polar = gm.Polygon([(0, 80), (90, 80), (180, 80), (270, 80)], space=space)
+    equator = gm.box(-5, -5, 5, 5, space=space)
     rows = gm.GeometryArray([polar, equator])
     assert gm.coverage_is_valid(rows)
 
     simplified = gm.coverage_simplify(rows, 1.0, method='dp')
 
     assert gm.coverage_is_valid(simplified)
-    assert gm.covers(simplified[0], gm.Point(0, 89, crs='OGC:CRS84'))
-    assert not gm.covers(simplified[0], gm.Point(45, 70, crs='OGC:CRS84'))
-    assert gm.covers(simplified[1], gm.Point(0, 0, crs='OGC:CRS84'))
+    assert gm.covers(simplified[0], gm.Point(0, 89, space=space))
+    assert not gm.covers(simplified[0], gm.Point(45, 70, space=space))
+    assert gm.covers(simplified[1], gm.Point(0, 0, space=space))
 
 
 def test_geographic_zero_tolerance_simplify_keeps_valid_disjoint_rows_as_identity() -> (
     None
 ):
-    seam = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
-        crs='OGC:CRS84',
-    )
-    greenwich = gm.Polygon(
-        [(-5, 2), (5, 2), (5, 8), (-5, 8)],
-        crs='OGC:CRS84',
-    )
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    seam = gm.Polygon([(170, 0), (-170, 0), (-170, 10), (170, 10)], space=space)
+    greenwich = gm.Polygon([(-5, 2), (5, 2), (5, 8), (-5, 8)], space=space)
     rows = gm.GeometryArray([seam, greenwich])
 
     simplified = gm.coverage_simplify(rows, 0.0)
@@ -485,35 +736,26 @@ def test_geographic_zero_tolerance_simplify_keeps_valid_disjoint_rows_as_identit
 
 
 def test_nonzero_geographic_simplify_keeps_disjoint_chart_support() -> None:
-    seam = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
-        crs='OGC:CRS84',
-    )
-    greenwich = gm.Polygon(
-        [(-5, -1), (5, -1), (5, 1), (-5, 1)],
-        crs='OGC:CRS84',
-    )
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    seam = gm.Polygon([(170, 0), (-170, 0), (-170, 10), (170, 10)], space=space)
+    greenwich = gm.Polygon([(-5, -1), (5, -1), (5, 1), (-5, 1)], space=space)
 
     simplified = gm.coverage_simplify([seam, greenwich], 0.5)
 
     assert gm.coverage_is_valid(simplified)
-    assert gm.covers(simplified[0], gm.Point(175, 5, crs='OGC:CRS84'))
-    assert not gm.covers(simplified[0], gm.Point(0, 0, crs='OGC:CRS84'))
-    assert gm.covers(simplified[1], gm.Point(0, 0, crs='OGC:CRS84'))
-    assert not gm.covers(simplified[1], gm.Point(175, 5, crs='OGC:CRS84'))
+    assert gm.covers(simplified[0], gm.Point(175, 5, space=space))
+    assert not gm.covers(simplified[0], gm.Point(0, 0, space=space))
+    assert gm.covers(simplified[1], gm.Point(0, 0, space=space))
+    assert not gm.covers(simplified[1], gm.Point(175, 5, space=space))
 
 
 def test_nonzero_geographic_simplify_reduces_disjoint_row_boundary() -> None:
-    seam = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
-        crs='OGC:CRS84',
-    )
-    central = gm.Polygon(
-        [(-5, -1), (5, -1), (5, 1), (0, 1.2), (-5, 1)],
-        crs='OGC:CRS84',
-    )
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    seam = gm.Polygon([(170, 0), (-170, 0), (-170, 10), (170, 10)], space=space)
+    central = gm.Polygon([(-5, -1), (5, -1), (5, 1), (0, 1.2), (-5, 1)], space=space)
 
-    simplified = gm.coverage_simplify([seam, central], 0.5, method='dp')
+    # Geographic coverage simplification uses metres by default.
+    simplified = gm.coverage_simplify([seam, central], 50_000.0, method='dp')
 
     assert len(simplified[1].exterior.coords) < len(central.exterior.coords)
     assert gm.coverage_is_valid(simplified)
@@ -532,8 +774,8 @@ def test_nonzero_geographic_simplify_preserves_measured_disjoint_rows() -> None:
         (0.0, 55.0, 45.0, 600.0),
         (0.0, 45.0, 35.25, 551.0),
     ]
-    source = gm.Polygon(ring, crs=crs)
-    separate = gm.box(-5, -80, -1, -75, crs=crs)
+    source = gm.Polygon(ring, space=gm.Space(crs=crs))
+    separate = gm.box(-5, -80, -1, -75, space=gm.Space(crs=crs))
 
     simplified = gm.coverage_simplify([source, separate], 0.1, method='vw')
 
@@ -552,11 +794,11 @@ def test_nonzero_geographic_simplify_preserves_measured_disjoint_rows() -> None:
 def test_nonzero_geographic_shared_seam_simplify_keeps_the_interface() -> None:
     west = gm.Polygon(
         [(170, 0), (180, 0), (180, 5), (180, 10), (170, 10)],
-        crs='OGC:CRS84',
+        space=gm.Space(crs='OGC:CRS84'),
     )
     east = gm.Polygon(
         [(-180, 0), (-170, 0), (-170, 10), (-180, 10), (-180, 6)],
-        crs='OGC:CRS84',
+        space=gm.Space(crs='OGC:CRS84'),
     )
 
     simplified = gm.coverage_simplify([west, east], 2.0, method='dp')
@@ -564,52 +806,54 @@ def test_nonzero_geographic_shared_seam_simplify_keeps_the_interface() -> None:
     assert gm.coverage_is_valid(simplified)
     assert gm.covers(
         simplified[0].boundary(),
-        gm.Point(180, 5, crs='OGC:CRS84'),
+        gm.Point(180, 5, space=gm.Space(crs='OGC:CRS84')),
     )
     assert gm.covers(
         simplified[1].boundary(),
-        gm.Point(-180, 5, crs='OGC:CRS84'),
+        gm.Point(-180, 5, space=gm.Space(crs='OGC:CRS84')),
     )
-    assert gm.covers(simplified[0], gm.Point(175, 5, crs='OGC:CRS84'))
-    assert gm.covers(simplified[1], gm.Point(-175, 5, crs='OGC:CRS84'))
+    assert gm.covers(simplified[0], gm.Point(175, 5, space=gm.Space(crs='OGC:CRS84')))
+    assert gm.covers(simplified[1], gm.Point(-175, 5, space=gm.Space(crs='OGC:CRS84')))
 
 
 def test_nonzero_geographic_shared_seam_simplify_replays_reversed_zm_owners() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
     west = gm.Polygon(
         [
             (170, 0, 1, 10),
             (180, 0, 2, 20),
             (180, 4, 3, 30),
             (180, 6, 4, 40),
+            (180, 7, 4.5, 45),
             (180, 10, 5, 50),
             (170, 10, 6, 60),
             (170, 0, 1, 10),
         ],
-        crs=crs,
+        space=space,
     )
     east = gm.Polygon(
         [
-            (-180, 0, 2, 20),
+            (-180, 0, 102, 120),
             (-170, 0, 7, 70),
             (-170, 10, 8, 80),
-            (-180, 10, 5, 50),
-            (-180, 7, 4.5, 45),
-            (-180, 6, 4, 40),
-            (-180, 4, 3, 30),
-            (-180, 0, 2, 20),
+            (-180, 10, 105, 150),
+            (-180, 7, 104.5, 145),
+            (-180, 6, 104, 140),
+            (-180, 4, 103, 130),
+            (-180, 0, 102, 120),
         ],
-        crs=crs,
+        space=space,
     )
 
     simplified = gm.coverage_simplify([west, east], 2.0, method='dp')
 
     probes = [
-        gm.Point(175, 5, crs=crs),
-        gm.Point(-175, 5, crs=crs),
-        gm.Point(180, 5, crs=crs),
-        gm.Point(-180, 5, crs=crs),
-        gm.Point(0, 5, crs=crs),
+        gm.Point(175, 5, space=space),
+        gm.Point(-175, 5, space=space),
+        gm.Point(180, 5, space=space),
+        gm.Point(-180, 5, space=space),
+        gm.Point(0, 5, space=space),
     ]
     assert [[gm.covers(row, point) for row in simplified] for point in probes] == [
         [True, False],
@@ -618,26 +862,43 @@ def test_nonzero_geographic_shared_seam_simplify_replays_reversed_zm_owners() ->
         [True, True],
         [False, False],
     ]
-    assert [len(row.exterior.coords) for row in simplified] == [5, 5]
     assert [row.coordinate_axes for row in simplified] == ['XYZM', 'XYZM']
     assert gm.coverage_is_valid(simplified)
+    expected = [
+        {
+            0.0: (2.0, 20.0),
+            4.0: (3.0, 30.0),
+            6.0: (4.0, 40.0),
+            7.0: (4.5, 45.0),
+            10.0: (5.0, 50.0),
+        },
+        {
+            0.0: (102.0, 120.0),
+            4.0: (103.0, 130.0),
+            6.0: (104.0, 140.0),
+            7.0: (104.5, 145.0),
+            10.0: (105.0, 150.0),
+        },
+    ]
+    for row, source_values in zip(simplified, expected, strict=True):
+        seam = {y: (z, m) for x, y, z, m in row.exterior.coords if abs(x) == 180.0}
+        assert {0.0, 10.0} <= seam.keys()
+        assert not {4.0, 6.0, 7.0} <= seam.keys()
+        for latitude, values in seam.items():
+            assert values == source_values[latitude]
 
 
 def test_geographic_disjoint_coverage_union_preserves_selected_regions() -> None:
-    seam = gm.Polygon(
-        [(170, 0), (-170, 0), (-170, 10), (170, 10)],
-        crs='OGC:CRS84',
-    )
-    greenwich = gm.Polygon(
-        [(-5, 2), (5, 2), (5, 8), (-5, 8)],
-        crs='OGC:CRS84',
-    )
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    seam = gm.Polygon([(170, 0), (-170, 0), (-170, 10), (170, 10)], space=space)
+    greenwich = gm.Polygon([(-5, 2), (5, 2), (5, 8), (-5, 8)], space=space)
 
     expected = gm.from_wkt(
         'MULTIPOLYGON (((-180 0, -170 0, -170 10, -180 10, -180 0)), '
         '((180 10, 170 10, 170 0, 180 0, 180 10)), '
         '((-5 2, 5 2, 5 8, -5 8, -5 2)))',
         crs='OGC:CRS84',
+        model='chart',
     )
     merged = gm.coverage_union_all([seam, greenwich])
     assert gm.equals(merged, expected)
@@ -647,12 +908,10 @@ def test_geographic_disjoint_coverage_union_preserves_selected_regions() -> None
 
 def test_geographic_seam_coverage_union_preserves_selected_region() -> None:
     west = gm.Polygon(
-        [(170, 0), (180, 0), (180, 10), (170, 10)],
-        crs='OGC:CRS84',
+        [(170, 0), (180, 0), (180, 10), (170, 10)], space=gm.Space(crs='OGC:CRS84')
     )
     east = gm.Polygon(
-        [(-180, 0), (-170, 0), (-170, 10), (-180, 10)],
-        crs='OGC:CRS84',
+        [(-180, 0), (-170, 0), (-170, 10), (-180, 10)], space=gm.Space(crs='OGC:CRS84')
     )
 
     expected = gm.from_wkt(
@@ -670,17 +929,21 @@ def test_geographic_coverage_union_keeps_presplit_original_zm_arclength() -> Non
     from math import cos, hypot, radians, sin, sqrt
 
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
     crossing = gm.Polygon(
         [
             (165, -40, 10, 100),
-            (-175, 20, 70, 700),
-            (-170, 20, 80, 800),
             (-170, -30, 90, 900),
+            (-170, 20, 80, 800),
+            (-175, 20, 70, 700),
             (165, -40, 10, 100),
         ],
-        crs=crs,
+        space=space,
     )
-    separate = gm.box(20, 0, 21, 1, crs=crs).with_coordinates(z=200, m=2000)
+    separate = gm.box(20, 0, 21, 1, space=space).with_coordinates(z=200, m=2000)
+    # Raw ring order selects the small Chart region, not its complement.
+    assert gm.covers(crossing, gm.Point(180, 0, space=space))
+    assert not gm.covers(crossing, gm.Point(20.5, 0.5, space=space))
     assert gm.coverage_is_valid([crossing, separate])
 
     semi_major = 7_000_000.0
@@ -712,9 +975,20 @@ def test_geographic_coverage_union_keeps_presplit_original_zm_arclength() -> Non
     source_fraction = chart_edge_length(0.0, 0.75) / chart_edge_length(0.0, 1.0)
     expected_z = 10.0 + 60.0 * source_fraction
     expected_m = 100.0 + 600.0 * source_fraction
+    assert abs(source_fraction - 0.75) > 1e-6
 
     for rows in ([crossing, separate], [separate, crossing]):
         union = gm.coverage_union_all(rows)
+        records = {
+            tuple(float(value) for value in coordinate)
+            for polygon in union.parts
+            for coordinate in polygon.exterior.coords
+        }
+        assert {
+            (165.0, -40.0, 10.0, 100.0),
+            (-175.0, 20.0, 70.0, 700.0),
+            (20.0, 0.0, 200.0, 2000.0),
+        } <= records
         seam_records = {
             tuple(float(value) for value in coordinate)
             for polygon in union.parts
@@ -725,28 +999,28 @@ def test_geographic_coverage_union_keeps_presplit_original_zm_arclength() -> Non
         assert all(abs(record[0]) == 180.0 for record in seam_records)
         assert all(record[1] == 5.0 for record in seam_records)
         assert all(
-            record[2:] == pytest.approx((expected_z, expected_m), abs=2e-9)
+            record[2:] == pytest.approx((expected_z, expected_m), rel=0.0, abs=2e-9)
             for record in seam_records
         )
         assert union.coordinate_axes == 'XYZM'
-        assert gm.covers(union, gm.Point(180, 0, crs=crs))
-        assert gm.covers(union, gm.Point(20.5, 0.5, crs=crs))
-        assert not gm.covers(union, gm.Point(0, 0, crs=crs))
+        assert gm.covers(union, gm.Point(180, 0, space=space))
+        assert gm.covers(union, gm.Point(20.5, 0.5, space=space))
+        assert not gm.covers(union, gm.Point(0, 0, space=space))
 
 
 def test_geographic_coverage_union_keeps_original_roots_after_seam_dissolve() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='chart')
     first_start = (165, -20, 1, 10)
     first_lower_end = (-165, -10, 11, 110)
     shared_end = (-165, 30, 21, 210)
     second_upper_end = (165, 20, 31, 310)
     first = gm.Polygon(
-        [first_start, first_lower_end, shared_end, first_start],
-        crs=crs,
+        [first_start, first_lower_end, shared_end, first_start], space=space
     )
     second = gm.Polygon(
         [first_start, shared_end, second_upper_end, first_start],
-        crs=crs,
+        space=space,
     )
     assert gm.coverage_is_valid([first, second])
 
@@ -797,9 +1071,9 @@ def test_geographic_coverage_union_keeps_original_roots_after_seam_dissolve() ->
             record[2:] == pytest.approx((expected_z, expected_m), abs=2e-9)
             for record in seam_records
         )
-        assert gm.covers(union, gm.Point(179, 0, crs=crs))
-        assert gm.covers(union, gm.Point(-179, 0, crs=crs))
-        assert not gm.covers(union, gm.Point(0, 0, crs=crs))
+        assert gm.covers(union, gm.Point(179, 0, space=space))
+        assert gm.covers(union, gm.Point(-179, 0, space=space))
+        assert not gm.covers(union, gm.Point(0, 0, space=space))
 
 
 def test_geographic_coverage_union_keeps_oblique_source_ordinates() -> None:
@@ -816,7 +1090,7 @@ def test_geographic_coverage_union_keeps_oblique_source_ordinates() -> None:
             (0.0, 40.0, 20.0),
             (0.0, 10.0, 10.0),
         ],
-        crs=crs,
+        space=gm.Space(crs=crs),
     )
     right = gm.Polygon(
         [
@@ -826,7 +1100,7 @@ def test_geographic_coverage_union_keeps_oblique_source_ordinates() -> None:
             (60.0, 70.0, 220.0),
             (60.0, 40.0, 210.0),
         ],
-        crs=crs,
+        space=gm.Space(crs=crs),
     )
     assert gm.coverage_is_valid([left, right])
 
@@ -859,7 +1133,7 @@ def test_geographic_coverage_union_keeps_oblique_xyz_at_inserted_seam_vertices()
             (120.0, 20.0, 20.0),
             (120.0, 10.0, 10.0),
         ],
-        crs=crs,
+        space=gm.Space(crs=crs, model='chart'),
     )
     fraction = oblique_chart_arclength_fraction((120.0, 10.0), (240.0, 70.0), 0.5)
     expected_z = 10.0 + 200.0 * fraction
@@ -929,13 +1203,16 @@ def test_coverage_union_dissolves_shared_edges() -> None:
     disjoint = gm.coverage_union_all([gm.box(0, 0, 1, 1), gm.box(5, 5, 6, 6)])
     assert disjoint.geometry_type == 'MultiPolygon'
     assert disjoint.area == pytest.approx(2.0)
-    assert gm.coverage_union_all([gm.box(0, 0, 1, 1, crs=3857)]).crs == gm.CRS(
-        'EPSG:3857'
-    )
+    assert gm.coverage_union_all([
+        gm.box(0, 0, 1, 1, space=gm.Space(crs=3857))
+    ]).crs == gm.CRS('EPSG:3857')
     with pytest.raises(gm.GeometryTypeError, match='Polygon or MultiPolygon'):
         gm.coverage_union_all([gm.Point(0, 0)])
+    empty = gm.coverage_union_all([])
+    assert empty.geometry_type == 'Polygon'
+    assert empty.is_empty
     with pytest.raises(gm.InvalidGeometryError):
-        gm.coverage_union_all([])
+        gm.coverage_union_all([gm.box(0, 0, 2, 2), gm.box(1, 1, 3, 3)])
 
 
 def test_coverage_union_keeps_point_touching_parts_separate() -> None:
@@ -1088,14 +1365,53 @@ def test_coverage_union_all_empty_members_use_declared_union_axes() -> None:
             assert result.area == 0.0
 
 
-def test_coverage_union_uses_exact_closed_support_for_invalid_polygon_rows() -> None:
-    """Exact coverage dissolve uses a polygon's closed shell support."""
-    bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 0 2, 2 0, 0 0))')
-    disjoint = gm.box(5, 0, 6, 1)
-    assert gm.coverage_is_valid([bowtie, disjoint])
-    result = gm.coverage_union_all([bowtie, disjoint])
-    assert result.geometry_type == 'MultiPolygon'
-    assert result.area == pytest.approx(3.0)
+@pytest.mark.parametrize('model', ['planar', 'chart'])
+def test_coverage_operations_reject_individually_invalid_polygon_rows(
+    model: Literal['planar', 'chart'],
+) -> None:
+    space = gm.Space(crs='OGC:CRS84', model=model)
+    bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 0 2, 2 0, 0 0))', space=space)
+    disjoint = gm.box(5, 0, 6, 1, space=space)
+    shared_edge = gm.Polygon([(0, 0), (2, 2), (3, 0)], space=space)
+    for rows in ([bowtie], [bowtie, disjoint], [bowtie, shared_edge]):
+        assert not gm.coverage_is_valid(rows)
+        with pytest.raises(gm.InvalidGeometryError):
+            gm.coverage_union_all(rows)
+        for tolerance in (0.0, 0.5):
+            with pytest.raises(gm.InvalidGeometryError):
+                gm.coverage_simplify(rows, tolerance)
+        with pytest.raises(gm.InvalidGeometryError):
+            gm.coverage_clean(rows, grid_size=0, gap_width=0)
+
+
+def test_coverage_clean_rejects_retraced_spur() -> None:
+    import shapely
+
+    row = gm.from_wkt('POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0, -2 0, 0 0))')
+    assert not shapely.is_valid(shapely.from_wkt(row.to_wkt()))
+    with pytest.raises(gm.InvalidGeometryError, match='individually valid'):
+        gm.coverage_clean([row, gm.box(2, 0, 6, 4)], grid_size=0)
+
+
+def test_geographic_invalid_edges_preserve_retraced_source_support() -> None:
+    import shapely
+
+    space = gm.Space(crs='OGC:CRS84', model='chart')
+    row = gm.from_wkt(
+        'POLYGON ZM ((0 0 0 0, 2 0 20 200, 2 2 22 220, '
+        '2 0 24 240, 0 0 2 20, 0 -2 4 40, -2 -2 6 60, 0 0 0 0))',
+        space=space,
+    )
+    overlap = gm.from_wkt(
+        'POLYGON ((0.5 -0.5, 1.5 -0.5, 1.5 0.5, 0.5 0.5, 0.5 -0.5))',
+        space=space,
+    )
+    edges = gm.coverage_invalid_edges([row, overlap])
+    expected = shapely.from_wkt(
+        'MULTILINESTRING ((0 0, 2 0, 2 2), (0 0, 0 -2, -2 -2, 0 0))',
+    )
+    assert shapely.equals(shapely.from_wkt(edges[0].to_wkt()), expected)
+    assert edges[1].is_empty
 
 
 def test_coverage_union_matches_shapely_oracle() -> None:
@@ -1261,7 +1577,7 @@ def test_coverage_simplify_walks_open_exterior_chains(
         'POLYGON ((1 0, 2 0, 2 1, 1 1, 1 0))',
         crs=3857,
     )
-    rows = gm.GeometryArray([left, right], crs=3857)
+    rows = gm.GeometryArray([left, right], space=gm.Space(crs=3857))
 
     assert [geometry.is_valid for geometry in rows] == [True, True]
     assert gm.coverage_is_valid(rows)
@@ -1277,7 +1593,10 @@ def test_coverage_simplify_walks_open_exterior_chains(
     assert simplified.crs == gm.CRS('EPSG:3857')
     assert gm.coverage_is_valid(simplified)
     expected = (
-        [gm.box(0, 0, 1, 1, crs=3857), gm.box(1, 0, 2, 1, crs=3857)]
+        [
+            gm.box(0, 0, 1, 1, space=gm.Space(crs=3857)),
+            gm.box(1, 0, 2, 1, space=gm.Space(crs=3857)),
+        ]
         if simplify_boundary
         else [left, right]
     )
@@ -1289,10 +1608,12 @@ def test_coverage_simplify_walks_open_exterior_chains(
     ]
 
 
-def test_geographic_coverage_simplifier_carries_inserted_zm_by_ellipsoidal_arclength() -> (
-    None
-):
+@pytest.mark.parametrize('with_m', [False, True], ids=['xyz', 'xyzm'])
+def test_planar_geographic_simplify_then_cut_uses_coordinate_fraction(
+    with_m: bool,
+) -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='planar')
     ring = [
         (0.0, 45.0, 35.25, 551.0),
         (90.0, 54.0, 40.0, 600.0),
@@ -1304,62 +1625,58 @@ def test_geographic_coverage_simplifier_carries_inserted_zm_by_ellipsoidal_arcle
         (0.0, 55.0, 45.0, 600.0),
         (0.0, 45.0, 35.25, 551.0),
     ]
-    source = gm.Polygon(ring, crs=crs)
-
+    records = [coordinate if with_m else coordinate[:3] for coordinate in ring]
+    source = gm.Polygon(records, space=space)
     simplified = gm.coverage_simplify(source, 0.1, method='vw')
     coordinates = list(simplified[0].exterior.coords)
-    sample = next(
-        coordinate for coordinate in coordinates if coordinate[:2] == (137.5, 58.75)
-    )
-    fraction = oblique_chart_arclength_fraction((0.0, 45.0), (275.0, 72.5), 0.5)
-    assert fraction - 0.5 > 0.09
-    assert math.isclose(sample[2], 35.25 + 14.25 * fraction, abs_tol=2.0e-8)
-    assert math.isclose(sample[3], 551.0 + 175.0 * fraction, abs_tol=2.0e-7)
-    assert not math.isclose(sample[2], 42.375, abs_tol=1.0e-6)
-    assert not math.isclose(sample[3], 638.5, abs_tol=1.0e-6)
-    assert coordinates[0] == (0.0, 45.0, 35.25, 551.0)
+    assert simplified[0].space == space
+    assert simplified[0].coordinate_axes == ('XYZM' if with_m else 'XYZ')
     assert coordinates[-1] == coordinates[0]
+    assert len(coordinates) < len(records)
+    assert records[0] in coordinates
+    assert records[3] in coordinates
+    assert all(
+        coordinate[:2] not in {(90.0, 54.0), (180.0, 63.0)}
+        for coordinate in coordinates
+    )
 
-    xy_source = gm.Polygon([(x, y) for x, y, *_ in ring], crs=crs)
+    xy_source = gm.Polygon([(x, y) for x, y, *_ in ring], space=space)
     xy_simplified = gm.coverage_simplify(xy_source, 0.1, method='vw')
     assert [(x, y) for x, y, *_ in coordinates] == list(
         xy_simplified[0].exterior.coords
     )
-
-
-def test_geographic_coverage_simplifier_keeps_oblique_xyz_chord_ordinates() -> None:
-    crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
-    ring = [
-        (0.0, 45.0, 35.25),
-        (90.0, 54.0, 40.0),
-        (180.0, 63.0, 45.0),
-        (275.0, 72.5, 49.5),
-        (275.0, 82.5, 60.0),
-        (180.0, 73.0, 55.0),
-        (90.0, 64.0, 50.0),
-        (0.0, 55.0, 45.0),
-        (0.0, 45.0, 35.25),
-    ]
-    simplified = gm.coverage_simplify(gm.Polygon(ring, crs=crs), 0.1, method='vw')
-    coordinates = list(simplified[0].exterior.coords)
-    sample = next(
-        coordinate for coordinate in coordinates if coordinate[:2] == (137.5, 58.75)
+    cutter = gm.box(0.0, 0.0, 137.5, 90.0, space=space)
+    clipped = gm.intersection(simplified[0], cutter)
+    xy_clipped = gm.intersection(xy_simplified[0], cutter)
+    assert clipped.coordinate_axes == ('XYZM' if with_m else 'XYZ')
+    assert [(x, y) for x, y, *_ in clipped.exterior.coords] == list(
+        xy_clipped.exterior.coords
     )
-    fraction = oblique_chart_arclength_fraction((0.0, 45.0), (275.0, 72.5), 0.5)
-
-    assert simplified[0].coordinate_axes == 'XYZ'
-    assert sample[2] == pytest.approx(35.25 + 14.25 * fraction, rel=0.0, abs=2e-8)
-    assert abs(sample[2] - 42.375) > 1.0
+    sample = next(
+        coordinate
+        for coordinate in clipped.exterior.coords
+        if coordinate[:2] == (137.5, 58.75)
+    )
+    parameter = 137.5 / 275.0
+    assert sample[2] == pytest.approx(
+        35.25 + (49.5 - 35.25) * parameter, rel=0.0, abs=2e-8
+    )
+    if with_m:
+        assert sample[3] == pytest.approx(
+            551.0 + (726.0 - 551.0) * parameter, rel=0.0, abs=2e-7
+        )
 
 
 def test_coverage_simplify_preserves_topology() -> None:
     left = gm.from_wkt(
-        'POLYGON ((0 0, 1 0, 1.05 0.25, 0.95 0.5, 1.05 0.75, 1 1, 0 1, 0 0))'
+        'POLYGON ((0 0, 1 0, 1.05 0.25, 0.95 0.5, 1.05 0.75, 1 1, 0 1, 0 0))',
+        space=gm.Space(crs=3857),
     )
     right = gm.from_wkt(
-        'POLYGON ((1 0, 2 0, 2 1, 1 1, 1.05 0.75, 0.95 0.5, 1.05 0.25, 1 0))'
+        'POLYGON ((1 0, 2 0, 2 1, 1 1, 1.05 0.75, 0.95 0.5, 1.05 0.25, 1 0))',
+        space=gm.Space(crs=3857),
     )
-    arr = gm.GeometryArray([left, right], crs=3857)
+    arr = gm.GeometryArray([left, right], space=gm.Space(crs=3857))
     assert gm.coverage_is_valid(arr)
     out = gm.coverage_simplify(arr, 0.5)
     assert gm.coverage_is_valid(out)

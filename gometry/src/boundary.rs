@@ -10,9 +10,9 @@ pub(crate) use buffer_endian::buffer_to_vec_u64;
 pub(crate) use convert::{coordinates_object, json_text_to_py, json_to_py, point_tuple};
 pub(crate) use coordinate_input::{
     CoordSeqBuffer, CoordSeqBufferMode, CoordSeqStructure, CoordinateInput, CrsCoordinateArgs,
-    DefaultedF64Input, DefaultedI64Input, F64Param, FloatInput, I64Param,
-    broadcast_coordinate_group, broadcast_coordinate_input, broadcast_crs_coordinate_inputs,
-    coordinate_column_values, coordinate_column_values_exact, coordinate_column_values_from_buffer,
+    DefaultedF64Input, F64Param, FloatInput, I64Param, broadcast_coordinate_group,
+    broadcast_coordinate_input, broadcast_crs_coordinate_inputs, coordinate_column_values,
+    coordinate_column_values_exact, coordinate_column_values_from_buffer,
     coordinate_input_with_expected, coordinate_inputs_are_scalar, coordinate_sequence_len_hint,
     float_values, float_values_at_most, float_values_exact, optional_coordinate_column_values,
     optional_coordinate_column_values_from_buffer, optional_coordinate_input_with_expected,
@@ -22,17 +22,17 @@ pub(crate) use coordinate_input::{
 pub(crate) use input::{
     GridOrigin, TransformOptionArgs, angle_radians, cdt_refinement_values, coordinate_epoch_option,
     f64_required, f64_scalar_named, finite_coordinate_required, finite_f64_required,
-    non_negative_int, parse_affine_matrix, parse_area, parse_cdt_refinement, parse_grid_size,
-    parse_sample_count, parse_sample_seed, positive_int, py_i64_required, py_index_check,
+    non_negative_int, parse_affine_matrix, parse_area, parse_cdt_refinement, parse_sample_count,
+    parse_sample_seed, parse_snap_grid, positive_int, py_i64_required, py_index_check,
     py_index_object, py_isize_required, py_u64_if_index, py_u64_required, strict_i32,
     strict_i32_overflow, strict_i64, strict_i64_overflow, strict_i128, strict_optional_i64,
     strict_u64, validate_subdivide_max_vertices,
 };
 pub(crate) use reserve::{
-    check_detached_python_signals, check_python_signals, collect_bool_mask, collect_bytes_rows,
-    collect_i64_sequence, collect_py_iter, collect_py_iter_at_most_from_iter,
-    collect_py_iter_exact, collect_py_iter_exact_from_iter, collect_py_iter_from_iter,
-    collect_py_strings, collect_sequence_items, collect_u64_sequence, copy_one_byte_buffer,
-    has_iter_protocol, is_one_byte_buffer, optional_len, py_iter_or_error, py_iter_or_none,
-    reserve_from_py_len, visit_py_iter_from_iter, with_one_byte_buffer,
+    check_detached_python_signals, check_python_signals, collect_bool_mask, collect_i64_sequence,
+    collect_py_iter, collect_py_iter_at_most_from_iter, collect_py_iter_exact,
+    collect_py_iter_exact_from_iter, collect_py_iter_from_iter, collect_py_strings,
+    collect_sequence_items, collect_u64_sequence, copy_one_byte_buffer, has_iter_protocol,
+    is_one_byte_buffer, optional_len, py_iter_or_error, py_iter_or_none, reserve_from_py_len,
+    visit_py_iter_from_iter, with_one_byte_buffer,
 };

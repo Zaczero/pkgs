@@ -12,17 +12,29 @@ import pytest
 
 from tests._support import oblique_chart_arclength_fraction
 
+CRS84_CHART = gm.Space(crs='OGC:CRS84', model='chart')
+
+
+def test_spherical_overlay_preserves_a_seam_crossing_normal_arc() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    arc = gm.LineString([(170, 30), (-170, 30)], space=gm.Space(crs=4326)).with_space(
+        space
+    )
+    meridian = gm.LineString(
+        [(180, 20), (180, 40)], space=gm.Space(crs=4326)
+    ).with_space(space)
+
+    crossing = gm.intersection(arc, meridian)
+    expected_latitude = math.degrees(
+        math.atan(math.tan(math.radians(30)) / math.cos(math.radians(10)))
+    )
+    assert crossing.y == pytest.approx(expected_latitude, abs=1e-10)
+
 
 def _thin_seam_polygon(west: float, east: float, height: float) -> gm.Polygon:
     return gm.Polygon(
-        [
-            (west, 0.0),
-            (east, 0.0),
-            (east, height),
-            (west, height),
-            (west, 0.0),
-        ],
-        crs=4326,
+        [(west, 0.0), (east, 0.0), (east, height), (west, height), (west, 0.0)],
+        space=gm.Space(crs=4326, model='chart'),
     )
 
 
@@ -59,20 +71,22 @@ def _noded_geographic_linework(crs: str) -> gm.GeometryCollection:
     return gm.GeometryCollection(
         [
             gm.from_wkt(
-                'LINESTRING ZM (0 -30 7 101, 0 70 47 101)',
-                crs=crs,
+                'LINESTRING ZM (0 -30 7 101, 0 70 47 101)', crs=crs, model='chart'
             ),
-            gm.from_wkt('LINESTRING ZM (0 -30 7 101, 2 -30 7 101)', crs=crs),
             gm.from_wkt(
-                'LINESTRING ZM '
-                f'(2 -30 7 101, 2 -5 {cut_z} 101, '
-                f'2 20 {right_z} 101, 2 70 47 101)',
-                crs=crs,
+                'LINESTRING ZM (0 -30 7 101, 2 -30 7 101)', crs=crs, model='chart'
             ),
-            gm.from_wkt('LINESTRING ZM (2 70 47 101, 0 70 47 101)', crs=crs),
-            gm.from_wkt('LINESTRING (0 -5, 2 -5)', crs=crs),
+            gm.from_wkt(
+                f'LINESTRING ZM (2 -30 7 101, 2 -5 {cut_z} 101, 2 20 {right_z} 101, 2 70 47 101)',
+                crs=crs,
+                model='chart',
+            ),
+            gm.from_wkt(
+                'LINESTRING ZM (2 70 47 101, 0 70 47 101)', crs=crs, model='chart'
+            ),
+            gm.from_wkt('LINESTRING (0 -5, 2 -5)', crs=crs, model='chart'),
         ],
-        crs=crs,
+        space=gm.Space(crs=crs, model='chart'),
     )
 
 
@@ -81,8 +95,9 @@ def test_q_intersection_carries_zm_by_actual_non_wgs_meridian_arclength() -> Non
     source = gm.from_wkt(
         'LINESTRING ZM (179 -10 10 100, 179 20 70 700)',
         crs=crs,
+        model='chart',
     )
-    seam_crossing = gm.from_wkt('LINESTRING (170 0, -170 0)', crs=crs)
+    seam_crossing = gm.from_wkt('LINESTRING (170 0, -170 0)', crs=crs, model='chart')
 
     result = gm.intersection(source, seam_crossing)
 
@@ -165,8 +180,8 @@ def test_ordinary_geographic_intersection_carries_zm_by_source_arclength(
     fraction: float,
 ) -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
-    source = gm.from_wkt(source_wkt, crs=crs)
-    crossing = gm.from_wkt('LINESTRING (-1 -5, 1 -5)', crs=crs)
+    source = gm.from_wkt(source_wkt, crs=crs, model='chart')
+    crossing = gm.from_wkt('LINESTRING (-1 -5, 1 -5)', crs=crs, model='chart')
     operands = (source, crossing) if source_first else (crossing, source)
 
     result = gm.intersection(*operands)
@@ -187,47 +202,35 @@ def test_ordinary_geographic_intersection_carries_zm_by_source_arclength(
     )
 
 
-def test_ordinary_geographic_node_uses_the_operation_metric_for_interior_sources() -> (
-    None
-):
-    crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
-    fraction = _meridian_arc_length(-30.0, -5.0) / _meridian_arc_length(-30.0, 70.0)
-    # A point adds the intended XY cut without contributing unsourced line
-    # endpoints that would reduce the noded output axes to XY.
-    sources = gm.GeometryCollection(
-        [
-            gm.LineString([(0, -30, 7, 101), (0, 70, 47, 701)], crs=crs),
-            gm.Point(0, -5, crs=crs),
-        ],
-        crs=crs,
-    )
+def test_chart_node_carries_original_meridian_fields_through_degree_two_site() -> None:
+    space = gm.Space(crs='+proj=longlat +a=7000000 +rf=150 +type=crs', model='chart')
+    source = gm.LineString([(0, -30, 7, 101), (0, 70, 47, 701)], space=space)
+    cut = gm.Point(0, -5, space=space)
+    result = gm.GeometryCollection([source, cut], space=space).node()
 
-    result = sources.node()
-
-    assert result.geometry_type == 'MultiLineString'
+    assert isinstance(result, gm.MultiLineString)
+    assert result.space == space
     assert result.coordinate_axes == 'XYZM'
-    crossing = [
-        row
-        for row in np.asarray(result.coords, dtype=np.float64).tolist()
-        if row[:2] == [0.0, -5.0]
-    ]
-    carried = [
-        row for row in crossing if math.isfinite(row[2]) and math.isfinite(row[3])
-    ]
-    assert len(carried) == 2
-    expected_z = 7.0 + (47.0 - 7.0) * fraction
-    expected_m = 101.0 + (701.0 - 101.0) * fraction
-    for _, _, z, m in carried:
-        assert z == pytest.approx(expected_z, rel=0.0, abs=2.0e-9)
-        assert m == pytest.approx(expected_m, rel=0.0, abs=2.0e-8)
+    assert result.num_geometries == 1  # The point splits the source, not the line part.
+    coordinates = list(result.parts[0].coords)
+    if coordinates[0][1] > coordinates[-1][1]:
+        coordinates.reverse()
+    assert [row[:2] for row in coordinates] == [(0.0, -30.0), (0.0, -5.0), (0.0, 70.0)]
+    assert coordinates[0][2:] == (7.0, 101.0)
+    assert coordinates[-1][2:] == (47.0, 701.0)
+    fraction = _meridian_arc_length(-30.0, -5.0) / _meridian_arc_length(-30.0, 70.0)
+    assert abs(fraction - 0.25) > 1e-5  # Latitude fraction is not source arclength.
+    z, m = coordinates[1][2:]
+    assert z == pytest.approx(7.0 + 40.0 * fraction, rel=0.0, abs=2e-9)
+    assert m == pytest.approx(101.0 + 600.0 * fraction, rel=0.0, abs=2e-8)
 
 
 def test_geographic_node_uses_the_seam_junction_not_greenwich() -> None:
     seam = gm.MultiLineString(
-        [[(170, 0), (-170, 0)], [(180, -1), (180, 1)]], crs='OGC:CRS84'
+        [[(170, 0), (-170, 0)], [(180, -1), (180, 1)]], space=CRS84_CHART
     )
     greenwich = gm.MultiLineString(
-        [[(170, 0), (-170, 0)], [(0, -1), (0, 1)]], crs='OGC:CRS84'
+        [[(170, 0), (-170, 0)], [(0, -1), (0, 1)]], space=CRS84_CHART
     )
 
     seam_nodes = seam.node()
@@ -252,17 +255,17 @@ def test_geographic_polygonize_closes_six_rows_across_the_longitude_alias() -> N
         [(180, 10), (170, 10)],
         [(170, 10), (170, 0)],
     ]
-    linework = [gm.LineString(part, crs='OGC:CRS84') for part in parts]
+    linework = [gm.LineString(part, space=CRS84_CHART) for part in parts]
 
     polygons = gm.polygonize_all(linework)
     groups = gm.GeometryArray([
-        gm.GeometryCollection(linework, crs='OGC:CRS84'),
-        gm.LineString([], crs='OGC:CRS84'),
+        gm.GeometryCollection(linework, space=CRS84_CHART),
+        gm.LineString([], space=CRS84_CHART),
     ]).polygonize()
 
     assert len(polygons) == 1
-    assert gm.covers(polygons[0], gm.Point(179, 5, crs='OGC:CRS84'))
-    assert not gm.covers(polygons[0], gm.Point(0, 5, crs='OGC:CRS84'))
+    assert gm.covers(polygons[0], gm.Point(179, 5, space=CRS84_CHART))
+    assert not gm.covers(polygons[0], gm.Point(0, 5, space=CRS84_CHART))
     assert len(groups) == 2
     assert len(groups[0]) == 1
     assert len(groups[1]) == 0
@@ -272,7 +275,7 @@ def test_geographic_polygonize_closes_six_rows_across_the_longitude_alias() -> N
 def test_geographic_build_area_selects_the_cap_named_by_its_winding() -> None:
     linework = gm.LineString(
         [(-135, 80), (-45, 80), (45, 80), (135, 80), (-135, 80)],
-        crs='OGC:CRS84',
+        space=CRS84_CHART,
     )
 
     area = linework.build_area()
@@ -280,8 +283,8 @@ def test_geographic_build_area_selects_the_cap_named_by_its_winding() -> None:
 
     assert area.crs == linework.crs
     assert array_area.crs == linework.crs
-    assert gm.covers(area, gm.Point(0, 85, crs='OGC:CRS84'))
-    assert not gm.covers(area, gm.Point(0, 0, crs='OGC:CRS84'))
+    assert gm.covers(area, gm.Point(0, 85, space=CRS84_CHART))
+    assert not gm.covers(area, gm.Point(0, 0, space=CRS84_CHART))
     assert array_area.to_wkb() == area.to_wkb()
 
 
@@ -301,7 +304,7 @@ def test_ordinary_geographic_single_cut_subdivide_carries_source_arclength_zm() 
             (0, 70, 47, 701),
             (0, -30, 7, 101),
         ],
-        crs=crs,
+        space=gm.Space(crs=crs, model='chart'),
     )
 
     parts = polygon.subdivide(max_vertices=8)
@@ -354,8 +357,9 @@ def test_ordinary_geographic_shared_paths_keeps_arclength_zm_at_overlap_start() 
     source = gm.from_wkt(
         'LINESTRING ZM (0 -30 7 101, 0 70 47 701)',
         crs=crs,
+        model='chart',
     )
-    overlap = gm.from_wkt('LINESTRING (0 -5, 0 70)', crs=crs)
+    overlap = gm.from_wkt('LINESTRING (0 -5, 0 70)', crs=crs, model='chart')
 
     same, opposite = gm.shared_paths(source, overlap).parts
 
@@ -378,8 +382,9 @@ def test_ordinary_geographic_nullable_shared_paths_array_uses_source_arclength()
     source = gm.from_wkt(
         'LINESTRING ZM (0 -30 7 101, 0 70 47 701)',
         crs=crs,
+        model='chart',
     )
-    overlap = gm.from_wkt('LINESTRING (0 -5, 0 70)', crs=crs)
+    overlap = gm.from_wkt('LINESTRING (0 -5, 0 70)', crs=crs, model='chart')
     rows = gm.GeometryArray([source, None, source])
 
     shared = gm.shared_paths(rows, overlap)
@@ -408,6 +413,7 @@ def test_ordinary_geographic_line_merge_reconciles_a_split_source_vertex_by_arcl
         f'(0 -30 7 101, 0 -5 {cut_z} 101), '
         f'(0 -5 {cut_z} 101, 0 70 47 101))',
         crs=crs,
+        model='chart',
     )
 
     merged = lines.line_merge()
@@ -426,8 +432,8 @@ def test_ordinary_geographic_line_merge_reconciles_a_split_source_vertex_by_arcl
 
 def test_geographic_line_merge_keeps_an_oblique_retained_source_occurrence() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
-    source = gm.from_wkt('LINESTRING Z (0 10 10, 120 70 210)', crs=crs)
-    partial = gm.from_wkt('LINESTRING (0 10, 60 40)', crs=crs)
+    source = gm.from_wkt('LINESTRING Z (0 10 10, 120 70 210)', crs=crs, model='chart')
+    partial = gm.from_wkt('LINESTRING (0 10, 60 40)', crs=crs, model='chart')
     sample = source.line_interpolate(partial.length)
     fraction = oblique_chart_arclength_fraction((0.0, 10.0), (120.0, 70.0), 0.5)
     expected_z = 10.0 + 200.0 * fraction
@@ -442,7 +448,7 @@ def test_geographic_line_merge_keeps_an_oblique_retained_source_occurrence() -> 
             [(179.0, 0.0, 30.0), (180.0, 0.0, 31.0)],
             [(-180.0, 0.0, 99.0), (-179.0, 0.0, 98.0)],
         ],
-        crs=crs,
+        space=gm.Space(crs=crs, model='chart'),
     )
     merged = lines.line_merge()
 
@@ -465,22 +471,23 @@ def test_geographic_line_merge_keeps_an_oblique_retained_source_occurrence() -> 
         for coordinate in part.coords
         if abs(coordinate[0]) == 180.0 and coordinate[1] == 0.0
     ]
-    assert {(coordinate[0], coordinate[2]) for coordinate in seam_records} == {
-        (180.0, 31.0),
-        (-180.0, 99.0),
-    }
+    assert {coordinate[2] for coordinate in seam_records} == {65.0}
+    seam_parts = [
+        part for part in merged.parts if any(abs(x) == 180 for x, _, _ in part.coords)
+    ]
+    assert len(seam_parts) == 1
 
 
 @pytest.mark.parametrize(
     ('conflict_axis', 'reverse_input_order', 'expected_axes'),
     [
-        pytest.param('z', False, 'XYM', id='z-conflict'),
+        pytest.param('z', False, 'XYZM', id='z-conflict'),
         pytest.param('m', False, 'XYZ', id='m-conflict'),
-        pytest.param('z', True, 'XYM', id='z-conflict-reversed'),
+        pytest.param('z', True, 'XYZM', id='z-conflict-reversed'),
         pytest.param('m', True, 'XYZ', id='m-conflict-reversed'),
     ],
 )
-def test_ordinary_geographic_line_merge_detects_only_conflicting_source_axis(
+def test_ordinary_geographic_line_merge_resolves_z_and_m_independently(
     conflict_axis: str,
     reverse_input_order: bool,
     expected_axes: str,
@@ -496,7 +503,9 @@ def test_ordinary_geographic_line_merge_detects_only_conflicting_source_axis(
     ]
     if reverse_input_order:
         members.reverse()
-    lines = gm.from_wkt(f'MULTILINESTRING ZM ({", ".join(members)})', crs=crs)
+    lines = gm.from_wkt(
+        f'MULTILINESTRING ZM ({", ".join(members)})', crs=crs, model='chart'
+    )
 
     merged = lines.line_merge()
 
@@ -507,37 +516,40 @@ def test_ordinary_geographic_line_merge_detects_only_conflicting_source_axis(
         if row[:2] == [0.0, -5.0]
     ]
     assert cut_nodes
+    # Two original vertex records and one evaluated interior contribute to Z.
+    assert all(
+        row[2] == pytest.approx((2 * wrong_z + cut_z) / 3, rel=0.0, abs=2.0e-9)
+        for row in cut_nodes
+    )
     if conflict_axis == 'z':
-        assert all(row[2] == 101.0 for row in cut_nodes)
-    else:
-        assert all(
-            row[2] == pytest.approx(cut_z, rel=0.0, abs=2.0e-9) for row in cut_nodes
-        )
+        assert all(row[3] == 101.0 for row in cut_nodes)
 
 
-def test_geographic_shared_paths_conflicting_signed_zero_is_order_independent() -> None:
-    crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
-    positive = gm.LineString(
-        [(0.0, -30.0, 0.0, 101.0), (0.0, 70.0, 47.0, 701.0)],
-        crs=crs,
-    )
-    negative = gm.LineString(
-        [(0.0, -30.0, -0.0, 101.0), (0.0, 70.0, 47.0, 701.0)],
-        crs=crs,
-    )
+@pytest.mark.parametrize(
+    'conflict', [False, True], ids=['signed-zero-tie', 'material-m-conflict']
+)
+def test_chart_shared_paths_resolve_z_and_m_independently(conflict: bool) -> None:
+    space = gm.Space(crs='+proj=longlat +a=7000000 +rf=150 +type=crs', model='chart')
+    first = gm.LineString([(0, -30, 0.0, 0.0), (0, 70, 47, 701)], space=space)
+    z, m = (9.0, 110.0) if conflict else (-0.0, -0.0)
+    second = gm.LineString([(0, -30, z, m), (0, 70, 47, 701)], space=space)
 
-    for left, right in ((positive, negative), (negative, positive)):
+    for left, right in ((first, second), (second, first)):
         same, opposite = gm.shared_paths(left, right).parts
-
-        assert same.coordinate_axes == 'XYM'
+        assert isinstance(same, gm.MultiLineString)
+        assert same.space == space
+        assert same.num_geometries == 1
         assert opposite.is_empty
-        start = [
-            row
-            for row in np.asarray(same.coords, dtype=np.float64).tolist()
-            if row[:2] == [0.0, -30.0]
-        ]
-        assert start
-        assert all(row[2] == 101.0 for row in start)
+        assert same.coordinate_axes == ('XYZ' if conflict else 'XYZM')
+        start, end = map(tuple, same.parts[0].coords)
+        assert (start[:2], end[:2]) == ((0.0, -30.0), (0.0, 70.0))
+        if conflict:
+            assert start[2:] == (4.5,)  # Both stored Z records contribute.
+            assert end[2:] == (47.0,)
+        else:
+            assert start[2:] == (0.0, 0.0)
+            assert math.copysign(1.0, start[3]) == 1.0  # M tie selects positive zero.
+            assert end[2:] == (47.0, 701.0)
 
 
 def test_ordinary_geographic_polygonize_and_full_use_source_arclength_before_axes() -> (
@@ -616,6 +628,7 @@ def test_ordinary_geographic_repair_uses_source_arclength_at_a_self_crossing() -
         f'(0 -30 7 101, 0 70 47 101, 2 20 {cut_z} 101, '
         f'-2 -30 {cut_z} 101, 0 -30 7 101))',
         crs=crs,
+        model='chart',
     )
 
     repaired = crossing.make_valid()
@@ -641,6 +654,7 @@ def test_ordinary_geographic_nullable_repair_array_uses_source_arclength() -> No
         f'(0 -30 7 101, 0 70 47 101, 2 20 {cut_z} 101, '
         f'-2 -30 {cut_z} 101, 0 -30 7 101))',
         crs=crs,
+        model='chart',
     )
 
     repaired = gm.GeometryArray([crossing, None, crossing]).make_valid()
@@ -669,8 +683,11 @@ def test_ordinary_geographic_coverage_clean_keeps_source_arclength_at_shared_nod
         'POLYGON ZM ((0 -30 7 101, 2 -30 7 101, 2 70 47 701, '
         '0 70 47 701, 0 -30 7 101))',
         crs=crs,
+        model='chart',
     )
-    inner = gm.from_wkt('POLYGON ((0 -5, 1 -5, 1 20, 0 20, 0 -5))', crs=crs)
+    inner = gm.from_wkt(
+        'POLYGON ((0 -5, 1 -5, 1 20, 0 20, 0 -5))', crs=crs, model='chart'
+    )
 
     cleaned = gm.coverage_clean(
         [outer, inner],
@@ -701,6 +718,7 @@ def test_ordinary_geographic_nullable_line_merge_array_carries_source_arclength(
         f'(0 -30 7 101, 0 -5 {cut_z} 101), '
         f'(0 -5 {cut_z} 101, 0 70 47 101))',
         crs=crs,
+        model='chart',
     )
     rows = gm.GeometryArray([lines, None, lines])
 
@@ -736,10 +754,12 @@ def test_q_intersection_keeps_the_authentic_source_endpoint_record(
     source = gm.from_wkt(
         'LINESTRING ZM (179 -10 10 100, 179 20 70 700)',
         crs=crs,
+        model='chart',
     )
     seam_crossing = gm.from_wkt(
         f'LINESTRING (170 {seam_latitude}, -170 {seam_latitude})',
         crs=crs,
+        model='chart',
     )
 
     result = gm.intersection(source, seam_crossing)
@@ -766,85 +786,84 @@ def test_thin_seam_faces_keep_source_support_below_probe_step(
 
     assert union.bounds == polygon.bounds
     for longitude in ((west + 180.0) / 2.0, (east - 180.0) / 2.0):
-        assert gm.contains(union, gm.Point(longitude, height / 2.0, crs=4326))
-    assert not gm.contains(union, gm.Point(0.0, height / 2.0, crs=4326))
+        assert gm.contains(
+            union,
+            gm.Point(longitude, height / 2.0, space=gm.Space(crs=4326, model='chart')),
+        )
+    assert not gm.contains(
+        union, gm.Point(0.0, height / 2.0, space=gm.Space(crs=4326, model='chart'))
+    )
 
 
 def test_thin_seam_union_keeps_exclusions_and_disjoint_area() -> None:
     thin = _thin_seam_polygon(170.0, -170.0, 1e-6)
-    far = gm.box(0.0, 40.0, 1.0, 41.0, crs=4326)
+    far = gm.box(0.0, 40.0, 1.0, 41.0, space=gm.Space(crs=4326, model='chart'))
     union = gm.union_all([thin, far])
 
-    assert gm.contains(union, gm.Point(175.0, 0.5e-6, crs=4326))
-    assert gm.contains(union, gm.Point(-175.0, 0.5e-6, crs=4326))
-    assert not gm.contains(union, gm.Point(0.5, 0.5, crs=4326))
+    assert union.is_valid
+    assert union.area == pytest.approx(thin.area + far.area, rel=1e-12)
+    assert gm.contains(union, gm.Point(0.5, 40.5, space=thin.space))
+
+    assert gm.contains(
+        union, gm.Point(175.0, 5e-07, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert gm.contains(
+        union, gm.Point(-175.0, 5e-07, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        union, gm.Point(0.5, 0.5, space=gm.Space(crs=4326, model='chart'))
+    )
 
     holed = gm.Polygon(
-        [
-            (170.0, -1.0),
-            (-170.0, -1.0),
-            (-170.0, 1.0),
-            (170.0, 1.0),
-            (170.0, -1.0),
-        ],
+        [(170.0, -1.0), (-170.0, -1.0), (-170.0, 1.0), (170.0, 1.0), (170.0, -1.0)],
+        # Chart holes exclude the right side of the directed boundary.
         holes=[
-            [
-                (175.0, -0.5),
-                (-175.0, -0.5),
-                (-175.0, 0.5),
-                (175.0, 0.5),
-                (175.0, -0.5),
-            ]
+            [(175.0, -0.5), (175.0, 0.5), (-175.0, 0.5), (-175.0, -0.5), (175.0, -0.5)]
         ],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
+    assert holed.is_valid
     holed_union = gm.union_all([holed])
-    assert gm.contains(holed_union, gm.Point(179.0, 0.75, crs=4326))
-    assert not gm.contains(holed_union, gm.Point(179.0, 0.0, crs=4326))
+    assert holed_union.is_valid
+    assert holed_union.area == pytest.approx(holed.area, rel=1e-12)
+    assert gm.contains(
+        holed_union, gm.Point(179.0, 0.75, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        holed_union, gm.Point(179.0, 0.0, space=gm.Space(crs=4326, model='chart'))
+    )
 
     degenerate = gm.Polygon(
         [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (1.0, 0.0), (0.0, 0.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     assert gm.union_all([degenerate]).area == 0.0
 
     ordinary = gm.Polygon(
-        [(0.0, 0.0), (2.0, 0.0), (2.0, 1e-8), (0.0, 1e-8), (0.0, 0.0)],
-        crs=4326,
+        [(0.0, 0.0), (2.0, 0.0), (2.0, 1e-08), (0.0, 1e-08), (0.0, 0.0)],
+        space=gm.Space(crs=4326, model='chart'),
     )
-    assert gm.GeometryCollection([ordinary], crs=4326).area == pytest.approx(
-        ordinary.area
-    )
+    assert gm.GeometryCollection(
+        [ordinary], space=gm.Space(crs=4326, model='chart')
+    ).area == pytest.approx(ordinary.area)
 
 
 def _native_seam_overlap_pair() -> tuple[gm.Polygon, gm.Polygon]:
     return (
         gm.Polygon(
-            [
-                (170.0, -1.0),
-                (-170.0, -1.0),
-                (-170.0, 2.0),
-                (170.0, 2.0),
-                (170.0, -1.0),
-            ],
-            crs=4326,
+            [(170.0, -1.0), (-170.0, -1.0), (-170.0, 2.0), (170.0, 2.0), (170.0, -1.0)],
+            space=gm.Space(crs=4326, model='chart'),
         ),
         gm.Polygon(
-            [
-                (177.0, 0.0),
-                (-174.0, 1.0),
-                (-174.0, 3.0),
-                (177.0, 2.0),
-                (177.0, 0.0),
-            ],
-            crs=4326,
+            [(177.0, 0.0), (-174.0, 1.0), (-174.0, 3.0), (177.0, 2.0), (177.0, 0.0)],
+            space=gm.Space(crs=4326, model='chart'),
         ),
     )
 
 
 def test_native_overlap_seam_union_keeps_both_selected_regions() -> None:
     left, right = _native_seam_overlap_pair()
-    overlap = gm.Point(179.0, 1.0, crs=4326)
+    overlap = gm.Point(179.0, 1.0, space=gm.Space(crs=4326, model='chart'))
     assert gm.contains(left, overlap)
     assert gm.contains(right, overlap)
 
@@ -852,8 +871,12 @@ def test_native_overlap_seam_union_keeps_both_selected_regions() -> None:
 
     assert union.is_valid
     assert gm.contains(union, overlap)
-    assert gm.contains(union, gm.Point(-176.0, 2.5, crs=4326))
-    assert not gm.contains(union, gm.Point(0.0, 1.0, crs=4326))
+    assert gm.contains(
+        union, gm.Point(-176.0, 2.5, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        union, gm.Point(0.0, 1.0, space=gm.Space(crs=4326, model='chart'))
+    )
 
 
 def test_native_q_cut_uses_the_nearest_even_binary64_image() -> None:
@@ -869,43 +892,61 @@ def test_native_q_cut_uses_the_nearest_even_binary64_image() -> None:
             (180.0, 80.0),
             (-180.0, 80.0),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     left, right = _native_seam_overlap_pair()
 
     union = gm.union_all([polar_shell, left, right])
 
     assert union.is_valid
-    assert gm.covers(union, gm.Point(0.0, 85.0, crs=4326))
-    assert not gm.covers(union, gm.Point(0.0, 75.0, crs=4326))
-    assert gm.contains(union, gm.Point(179.0, 1.0, crs=4326))
-    assert not gm.covers(union, gm.Point(0.0, 0.0, crs=4326))
+    assert gm.covers(
+        union, gm.Point(0.0, 85.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.covers(
+        union, gm.Point(0.0, 75.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert gm.contains(
+        union, gm.Point(179.0, 1.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.covers(
+        union, gm.Point(0.0, 0.0, space=gm.Space(crs=4326, model='chart'))
+    )
 
 
 def test_native_union_closes_multiple_west_seam_walls() -> None:
     left, right = _native_seam_overlap_pair()
     higher_west = gm.Polygon(
         [(-180.0, 60.0), (-179.0, 61.0), (-180.0, 62.0), (-180.0, 60.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     west = gm.Polygon(
         [(-180.0, 50.0), (-179.0, 51.0), (-180.0, 52.0), (-180.0, 50.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     operands = [left, right, higher_west, west]
 
-    overlap = gm.Point(179.0, 1.0, crs=4326)
+    overlap = gm.Point(179.0, 1.0, space=gm.Space(crs=4326, model='chart'))
     assert gm.contains(left, overlap)
     assert gm.contains(right, overlap)
     union = gm.union_all(operands)
 
     assert union.is_valid
     assert gm.contains(union, overlap)
-    assert gm.contains(union, gm.Point(-176.0, 1.5, crs=4326))
-    assert gm.contains(union, gm.Point(-179.95, 61.0, crs=4326))
-    assert gm.contains(union, gm.Point(-179.95, 51.0, crs=4326))
-    assert not gm.contains(union, gm.Point(-179.95, 56.0, crs=4326))
-    assert not gm.contains(union, gm.Point(0.0, 1.0, crs=4326))
+    assert gm.contains(
+        union, gm.Point(-176.0, 1.5, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert gm.contains(
+        union, gm.Point(-179.95, 61.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert gm.contains(
+        union, gm.Point(-179.95, 51.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        union, gm.Point(-179.95, 56.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        union, gm.Point(0.0, 1.0, space=gm.Space(crs=4326, model='chart'))
+    )
     output_parts = [union] if union.geometry_type == 'Polygon' else list(union.parts)
     emitted = {
         (float(coordinate[0]), float(coordinate[1]))
@@ -926,21 +967,25 @@ def test_native_union_closes_an_upward_east_seam_wall() -> None:
     left, right = _native_seam_overlap_pair()
     east = gm.Polygon(
         [(180.0, 60.0), (180.0, 62.0), (179.0, 61.0), (180.0, 60.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     union = gm.union_all([left, right, east])
 
     assert union.is_valid
-    assert gm.contains(union, gm.Point(179.95, 61.0, crs=4326))
-    output_parts = [union] if union.geometry_type == 'Polygon' else list(union.parts)
-    emitted = {
-        (float(coordinate[0]), float(coordinate[1]))
-        for polygon in output_parts
-        for ring in (polygon.exterior, *polygon.interiors)
-        for coordinate in ring.coords
-    }
-    assert {(180.0, 60.0), (180.0, 62.0)} <= emitted
+    assert union.area == pytest.approx(
+        gm.union(left, right).area + east.area, rel=1e-12
+    )
+    assert gm.contains(
+        union, gm.Point(179.95, 61.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.covers(union, gm.Point(-179.95, 61.0, space=east.space))
+    # Both spellings name the same physical wall. A redundant seam port is
+    # not required in the serialized ring.
+    boundary = union.boundary()
+    for longitude in (-180.0, 180.0):
+        for latitude in (60.0, 61.0, 62.0):
+            assert gm.covers(boundary, gm.Point(longitude, latitude, space=east.space))
 
 
 def test_native_union_preserves_a_seam_touching_hole() -> None:
@@ -948,16 +993,24 @@ def test_native_union_preserves_a_seam_touching_hole() -> None:
     holed = gm.Polygon(
         [(170.0, 70.0), (-170.0, 70.0), (-170.0, 74.0), (170.0, 74.0), (170.0, 70.0)],
         holes=[[(-180.0, 71.0), (-180.0, 73.0), (-179.0, 72.0), (-180.0, 71.0)]],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    assert gm.contains(holed, gm.Point(-179.95, 70.5, crs=4326))
-    assert not gm.contains(holed, gm.Point(-179.95, 72.0, crs=4326))
+    assert gm.contains(
+        holed, gm.Point(-179.95, 70.5, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        holed, gm.Point(-179.95, 72.0, space=gm.Space(crs=4326, model='chart'))
+    )
 
     union = gm.union_all([left, right, holed])
 
     assert union.is_valid
-    assert gm.contains(union, gm.Point(-179.95, 70.5, crs=4326))
-    assert not gm.contains(union, gm.Point(-179.95, 72.0, crs=4326))
+    assert gm.contains(
+        union, gm.Point(-179.95, 70.5, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        union, gm.Point(-179.95, 72.0, space=gm.Space(crs=4326, model='chart'))
+    )
     output_parts = [union] if union.geometry_type == 'Polygon' else list(union.parts)
     emitted = {
         (float(coordinate[0]), float(coordinate[1]))
@@ -988,12 +1041,14 @@ _URUGUAY_CLIP = (
 
 
 def test_dissolve_keeps_sliver_faces_without_representable_interior() -> None:
-    argentina = gm.from_wkt(_ARGENTINA_CLIP).with_crs(4326)
-    uruguay = gm.from_wkt(_URUGUAY_CLIP).with_crs(4326)
+    argentina = gm.from_wkt(_ARGENTINA_CLIP, crs=4326, model='chart')
+    uruguay = gm.from_wkt(_URUGUAY_CLIP, crs=4326, model='chart')
     # A disjoint seam member needs membership probes for faces it does not bound.
     seam = _thin_seam_polygon(179.0, -179.0, 1.0)
 
-    dissolved = gm.GeometryCollection([seam, argentina, uruguay], crs=4326).area
+    dissolved = gm.GeometryCollection(
+        [seam, argentina, uruguay], space=gm.Space(crs=4326, model='chart')
+    ).area
 
     assert dissolved == pytest.approx(
         gm.union_all([argentina, uruguay]).area + gm.union_all([seam]).area,
@@ -1030,7 +1085,7 @@ def test_minimized_country_shared_border_intersection_keeps_its_source_interval(
             (-179.8683419985996, 69.94636166206753),
             (-179.5551997, 70.0996777),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     norway = gm.Polygon(
         [
@@ -1039,29 +1094,48 @@ def test_minimized_country_shared_border_intersection_keeps_its_source_interval(
             (-179.86921630140046, 69.94816043793249),
             (179.8176414, 69.7948444),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
 
     intersection = _assert_geographic_overlay_area_identity(russia, norway)
 
     assert intersection.area == pytest.approx(0.0, abs=1e-3)
-    assert gm.covers(intersection, gm.Point(179.8176414, 69.7948444, crs=4326))
-
-
-def test_synthetic_seam_shared_edge_intersection_is_valid() -> None:
-    left = gm.Polygon(
-        [(179.0, 0.0), (-179.0, 0.0), (-179.8, -1.0), (179.0, 0.0)],
-        crs=4326,
-    )
-    right = gm.Polygon(
-        [(-179.0, 0.0), (179.0, 0.0), (179.8, 1.0), (-179.0, 0.0)],
-        crs=4326,
+    assert gm.covers(
+        intersection,
+        gm.Point(179.8176414, 69.7948444, space=gm.Space(crs=4326, model='chart')),
     )
 
-    intersection = _assert_geographic_overlay_area_identity(left, right)
 
-    assert intersection.area == pytest.approx(0.0, abs=1e-3)
-    assert gm.covers(intersection, gm.Point(179.0, 0.0, crs=4326))
+@pytest.mark.parametrize('complement', [False, True], ids=['bounded', 'complements'])
+def test_synthetic_seam_shared_edge_intersection_is_valid(complement: bool) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    south_ring = [(179.0, 0.0), (-179.8, -1.0), (-179.0, 0.0), (179.0, 0.0)]
+    north_ring = [(-179.0, 0.0), (179.8, 1.0), (179.0, 0.0), (-179.0, 0.0)]
+    if complement:
+        south_ring.reverse()
+        north_ring.reverse()
+    south = gm.Polygon(south_ring, space=space)
+    north = gm.Polygon(north_ring, space=space)
+    south_probe = gm.Point(179.8, -0.3, space=space)
+    north_probe = gm.Point(-179.8, 0.3, space=space)
+    far = gm.Point(0.0, 0.0, space=space)
+    assert gm.contains(south, south_probe) is not complement
+    assert gm.contains(north, north_probe) is not complement
+    assert gm.contains(south, north_probe) is complement
+    assert gm.contains(north, south_probe) is complement
+
+    intersection = _assert_geographic_overlay_area_identity(south, north)
+
+    assert not gm.covers(intersection, south_probe)
+    assert not gm.covers(intersection, north_probe)
+    assert gm.contains(intersection, far) is complement
+    if complement:
+        assert intersection.area > 1e14
+    else:
+        assert intersection.geometry_type == 'LineString'
+        assert intersection.area == 0.0
+    for longitude in (179.0, 180.0, -180.0, -179.0):
+        assert gm.covers(intersection, gm.Point(longitude, 0.0, space=space))
 
 
 def test_russia_norway_intersection_emits_the_shared_country_border() -> None:
@@ -1073,6 +1147,7 @@ def test_russia_norway_intersection_emits_the_shared_country_border() -> None:
         for feature in source['features']
         if feature['properties']['tags'].get('ISO3166-1:alpha2') in wanted
     }
+    space = gm.Space(crs=4326, model='chart')
     collection = gm.from_geojson(
         json.dumps({
             'type': 'FeatureCollection',
@@ -1081,11 +1156,30 @@ def test_russia_norway_intersection_emits_the_shared_country_border() -> None:
         crs=4326,
     )
     assert isinstance(collection, gm.Features)
-    countries = dict(zip(('RU', 'NO'), collection.geometries, strict=True))
+    # GeoJSON imports literal Planar edges. This test uses the authored
+    # country boundaries on the longitude quotient instead.
+    countries = dict(
+        zip(('RU', 'NO'), collection.geometries.with_space(space), strict=True)
+    )
+
+    for country, other, interior in [
+        ('RU', 'NO', (37.62, 55.75)),
+        ('NO', 'RU', (10.75, 59.91)),
+    ]:
+        point = gm.Point(*interior, space=space)
+        assert gm.contains(countries[country], point)
+        assert not gm.covers(countries[other], point)
 
     intersection = _assert_geographic_overlay_area_identity(
         countries['RU'], countries['NO']
     )
 
-    assert intersection.area == pytest.approx(0.0, abs=1e-3)
-    assert gm.covers(intersection, gm.Point(31.4448003, 70.0996777, crs=4326))
+    # This segment occurs in both authored rows, with opposite traversal.
+    border = gm.LineString(
+        [(30.8176414, 69.7948444), (31.4448003, 70.0996777)], space=space
+    )
+    assert gm.covers(countries['RU'].boundary(), border)
+    assert gm.covers(countries['NO'].boundary(), border)
+    assert intersection.geometry_type in ('LineString', 'MultiLineString')
+    assert intersection.area == 0.0
+    assert gm.covers(intersection, border)

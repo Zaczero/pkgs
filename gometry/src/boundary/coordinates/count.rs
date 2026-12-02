@@ -178,6 +178,7 @@ pub(super) fn packed_range_count_and_axes(
             ring_offsets,
             polygon_offsets,
             row_map,
+            ..
         } => {
             let rings = ring_offsets.as_slice();
             let polygons = polygon_offsets.as_slice();
@@ -356,6 +357,16 @@ fn shape_measure<'py>(
             Ok(measure)
         },
         Shape::Empty(_, axes) => Ok(CoordinateMeasure::ZERO.with_shape_axes(*axes)),
+        Shape::Extended(extended) => match extended.parts() {
+            crate::geometry::ExtendedParts::Coords(coords) => Ok(sequence_measure(coords)),
+            crate::geometry::ExtendedParts::Members(members) => {
+                let mut measure = CoordinateMeasure::ZERO;
+                for member in members {
+                    measure = measure.add(py, &shape_measure(py, member, collections)?)?;
+                }
+                Ok(measure.with_shape_axes(extended.axes()))
+            },
+        },
     }
 }
 

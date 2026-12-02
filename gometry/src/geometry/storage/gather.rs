@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::areal::{PolygonRegions, PolygonRegionsBuilder};
 use super::builder::{PackedColumnBuilder, PointColumnBuilder};
 use super::packed_columns::batch_err;
 use crate::error::{BatchResult, Result};
@@ -42,20 +43,24 @@ pub(crate) fn gather_polygon_columns(
     coords: &CoordSeq,
     ring_offsets: &[i32],
     polygon_offsets: &[i32],
+    regions: &PolygonRegions,
     map: &[usize],
 ) -> Result<(
     CoordSeq,
     CsrOffsetColumn<RingLevel>,
     CsrOffsetColumn<PolygonLevel>,
+    PolygonRegions,
 )> {
     let selection = RowSelectionRef::Gather(map);
     let (vertices, rings) =
         materialized_packed_polygons_len(ring_offsets, polygon_offsets, selection)?;
     let mut builder = PackedColumnBuilder::like(coords, vertices, rings);
     let mut polygon_builder = CsrOffsetBuilder::with_capacity(map.len());
+    let mut region_builder = PolygonRegionsBuilder::new(map.len(), rings);
     let mut ring_index = 0_usize;
-    for &physical in map {
+    for (output, &physical) in map.iter().enumerate() {
         let rings = RowSelectionRef::Identity.csr_window(polygon_offsets, physical);
+        region_builder.push(regions.row(physical, rings.clone()), output);
         for ring in rings.clone() {
             let window = RowSelectionRef::Identity.csr_window(ring_offsets, ring);
             builder.push_window_admitted(coords, window)?;
@@ -69,7 +74,14 @@ pub(crate) fn gather_polygon_columns(
     let out_polygon_offsets = polygon_builder
         .finish(out_ring_offsets.len().saturating_sub(1))?
         .cast_level::<PolygonLevel>();
-    Ok((out_coords, out_ring_offsets, out_polygon_offsets))
+    let out_regions =
+        region_builder.finish(out_coords.axes(), &out_ring_offsets, &out_polygon_offsets)?;
+    Ok((
+        out_coords,
+        out_ring_offsets,
+        out_polygon_offsets,
+        out_regions,
+    ))
 }
 
 /// Copy the logical rows of a storage owner into detached packed columns.
@@ -113,22 +125,25 @@ pub(crate) fn materialized_storage(storage: &GeometryArrayStorage) -> Result<Geo
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map,
         } => {
             let selection = row_map.as_deref();
             let map = (0..selection.len(polygon_offsets.len().saturating_sub(1)))
                 .map(|row| selection.physical(row))
                 .collect::<Vec<_>>();
-            let (coords, ring_offsets, polygon_offsets) = gather_polygon_columns(
+            let (coords, ring_offsets, polygon_offsets, regions) = gather_polygon_columns(
                 coords,
                 ring_offsets.as_slice(),
                 polygon_offsets.as_slice(),
+                regions,
                 &map,
             )?;
             PackedStorage::Polygons {
                 coords: Arc::new(coords),
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map: RowSelection::Identity,
             }
         },
@@ -180,20 +195,24 @@ fn materialize_gather(storage: &PackedStorage) -> BatchResult<Option<PackedStora
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map,
         } => match row_map.as_deref() {
             RowSelectionRef::Gather(map) => {
-                let (out_coords, out_ring_offsets, out_polygon_offsets) = gather_polygon_columns(
-                    coords,
-                    ring_offsets.as_slice(),
-                    polygon_offsets.as_slice(),
-                    map,
-                )
-                .map_err(batch_err)?;
+                let (out_coords, out_ring_offsets, out_polygon_offsets, out_regions) =
+                    gather_polygon_columns(
+                        coords,
+                        ring_offsets.as_slice(),
+                        polygon_offsets.as_slice(),
+                        regions,
+                        map,
+                    )
+                    .map_err(batch_err)?;
                 Some(PackedStorage::Polygons {
                     coords: Arc::new(out_coords),
                     ring_offsets: out_ring_offsets,
                     polygon_offsets: out_polygon_offsets,
+                    regions: out_regions,
                     row_map: RowSelection::Identity,
                 })
             },

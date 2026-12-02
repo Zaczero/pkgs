@@ -1,17 +1,17 @@
+//! Stored-shape derived operations and their dimensional fallback rules.
+
+use crate::NonNegative;
 use crate::error::Result;
 use crate::geometry::derived::{
-    areal_centroid, areal_centroid_with_bounds, canonicalize_concave_hull_points,
-    centroid_is_empty, collection_surface_point, lineal_centroid, lineal_surface_point,
-    minimum_area_rectangle, monotone_chain_hull, multipoint_surface_point,
-    native_concave_hull_scaled, point_centroid, point_on_surface_line_columns,
-    polygonal_surface_point, polylabel_point, scale_aware_default_tolerance, shape_from_open_hull,
-    shape_from_selected_hull,
+    areal_centroid, centroid_is_empty, collection_surface_point, lineal_centroid,
+    lineal_surface_point, minimum_area_rectangle, monotone_chain_hull, multipoint_surface_point,
+    point_centroid, point_on_surface_line_columns, polygonal_surface_point, polylabel_point,
+    shape_from_open_hull, shape_from_selected_hull,
 };
 use crate::geometry::{
-    Bounds, DirectedOptimizationResult, GeometryErrorKind, LineSeq, Point, Polygon, Ring, Shape,
-    bounds_to_shape, carry_ordinates, directed_inradius_scaled,
+    DirectedOptimizationResult, GeometryErrorKind, LineSeq, Point, Polygon, Ring, Shape,
+    bounds_to_shape, carry_ordinates, circular_arc, directed_inradius_scaled,
 };
-use crate::{NonNegative, Positive};
 
 impl Shape {
     #[expect(
@@ -49,6 +49,11 @@ impl Shape {
     }
 
     pub fn centroid(&self) -> Result<Self> {
+        if matches!(self, Self::Polygon(polygon) if polygon.is_full()) {
+            // Full has zero spatial moment on the supported measuring
+            // surfaces. Use the geographic zero-direction convention.
+            return Ok(Self::Point(Point::new_raw_xy(0.0, 0.0)));
+        }
         // The centroid is always a point; an empty geometry has the empty point
         // as its centroid. The highest nonzero dimension present wins: areal
         // (polygons) over lineal (lines and polygon boundaries) over points.
@@ -67,6 +72,11 @@ impl Shape {
         if is_empty {
             return Ok(Self::empty_point());
         }
+        // Curves and surfaces, alone or in a collection, take closed-form moments over the
+        // same dimension cascade.
+        if self.extended_kind().is_some() {
+            return circular_arc::centroid(self);
+        }
         if let Some((x, y)) = areal_centroid(self)? {
             return Ok(Self::Point(Point::new(x, y)?));
         }
@@ -77,29 +87,6 @@ impl Shape {
             return Ok(Self::Point(Point::new(x, y)?));
         }
         Ok(Self::empty_point())
-    }
-
-    /// Polygon centroids return the raw extrema accumulated by the areal
-    /// centroid pass. Geographic dispatch can use them to skip a second seam
-    /// traversal when the entire row lies in one open chart.
-    pub(crate) fn centroid_with_bounds(&self) -> Result<(Self, Option<Bounds>)> {
-        if !matches!(self, Self::Polygon(_) | Self::MultiPolygon(_)) {
-            return self.centroid().map(|centroid| (centroid, None));
-        }
-        if self.is_empty() {
-            return Ok((Self::empty_point(), None));
-        }
-        let (areal, bounds) = areal_centroid_with_bounds(self);
-        if let Some((x, y)) = areal {
-            return Ok((Self::Point(Point::new(x, y)?), bounds));
-        }
-        if let Some((x, y)) = lineal_centroid(self)? {
-            return Ok((Self::Point(Point::new(x, y)?), bounds));
-        }
-        if let Some((x, y)) = point_centroid(self)? {
-            return Ok((Self::Point(Point::new(x, y)?), bounds));
-        }
-        Ok((Self::empty_point(), bounds))
     }
 
     /// A representative point guaranteed to lie on the geometry. Polygonal
@@ -123,6 +110,12 @@ impl Shape {
             | Self::MultiLineString(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => None,
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         };
         if let Some(point) = polygonal {
             return Ok(Self::Point(point));
@@ -150,6 +143,12 @@ impl Shape {
                 collection_surface_point(self)?
             },
             Self::Empty(..) => None,
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         };
         Ok(native.map_or_else(Self::empty_point, Self::Point))
     }
@@ -187,6 +186,12 @@ impl Shape {
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
             | Self::Empty(..) => None,
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         };
         if let Some(coords) = columns
             && let Some((&x, &y)) = coords.xs().first().zip(coords.ys().first())
@@ -233,30 +238,13 @@ impl Shape {
         self.concave_hull_scaled(concavity, length_threshold, 1.0)
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "native_concave_hull returns source ordinals into this sorted point vector"
-    )]
     pub(crate) fn concave_hull_scaled(
         &self,
         concavity: f64,
         length_threshold: f64,
         scale: f64,
     ) -> Result<Self> {
-        let concavity = NonNegative::try_new("concavity", concavity)?.get();
-        let length_threshold = NonNegative::try_new("length_threshold", length_threshold)?.get();
-        let mut points = self.first_seen_xy_vertices()?;
-        if points.is_empty() {
-            return Ok(Self::empty_polygon());
-        }
-        canonicalize_concave_hull_points(&mut points);
-        let hull_indices = native_concave_hull_scaled(&points, concavity, length_threshold, scale)?;
-        let hull: Vec<Point> = hull_indices
-            .into_iter()
-            .map(|index| points[index])
-            .collect();
-        drop(points);
-        shape_from_selected_hull(&hull, Self::empty_polygon)
+        crate::geometry::planar_concave_hull_scaled(self, concavity, length_threshold, scale)
     }
 
     /// The west/south/east/north extreme vertices `[west, south, east,
@@ -282,13 +270,9 @@ impl Shape {
         found
     }
 
-    pub fn polylabel(&self, tolerance: Option<f64>) -> Result<Self> {
-        self.polylabel_scaled(tolerance, 1.0)
-    }
-
     pub(crate) fn polylabel_scaled(&self, tolerance: Option<f64>, scale: f64) -> Result<Self> {
         let tolerance = tolerance
-            .map(|value| Positive::try_new("tolerance", value).map(Positive::get))
+            .map(|value| NonNegative::try_new("tolerance", value).map(NonNegative::get))
             .transpose()?
             .map(|value| value / scale);
         self.polygonal().ok_or(GeometryErrorKind::PolygonRequired)?;
@@ -297,7 +281,7 @@ impl Shape {
         if self.is_empty() {
             return Ok(Self::empty_point());
         }
-        Ok(Self::Point(polylabel_point(self, tolerance)?))
+        Ok(polylabel_point(self, tolerance)?.map_or_else(Self::empty_point, Self::Point))
     }
 
     pub(crate) fn certified_inradius(
@@ -319,9 +303,6 @@ impl Shape {
         if !finite {
             return Err(GeometryErrorKind::unrepresentable_output(operation));
         }
-        let tolerance = tolerance.unwrap_or_else(|| {
-            (scale_aware_default_tolerance(self) * scale).clamp(f64::from_bits(1), f64::MAX)
-        });
         directed_inradius_scaled(self, tolerance, scale)
     }
 }

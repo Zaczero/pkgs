@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "grid.rs"]
+mod grid;
+
 pub(super) const MINIMUM_PROJ_VERSION: &str = "9.9.0";
 
 fn replace_pinned_source(
@@ -68,6 +71,153 @@ fn remove_pinned_source_section(
 pub(super) fn apply_pinned_semantic_patches(
     source_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Identical unit scales must retain the supplied ordinate. Multiplying an
+    // epoch by seconds-per-year and dividing by that same factor can move an
+    // exact event time across a native grid's strict activation boundary.
+    // Remove once upstream preserves identical unit scales.
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/common.cpp",
+        r#"double Measure::convertToUnit(const UnitOfMeasure &otherUnit) PROJ_PURE_DEFN {
+    return getSIValue() / otherUnit.conversionToSI();
+}"#,
+        r#"double Measure::convertToUnit(const UnitOfMeasure &otherUnit) PROJ_PURE_DEFN {
+    const double factor = otherUnit.conversionToSI();
+    if (factor != 0.0 && std::isfinite(factor) &&
+        unit().conversionToSI() == factor)
+        return value();
+    return getSIValue() / factor;
+}"#,
+    )?;
+    // PROJ 9.9.0 snaps a nonzero inverse radius to its center and loses the
+    // complementary angle at large radii. Its constructor also treats nearby
+    // origins as exact equator/poles. Remove when upstream preserves those
+    // origins and computes the inverse without those losses.
+    replace_pinned_source_section(
+        source_dir,
+        "src/projections/gnom.cpp",
+        "static PJ_LP gnom_s_inverse(",
+        "static PJ_XY gnom_e_forward(",
+        r#"static PJ_LP gnom_s_inverse(PJ_XY xy, PJ *P) {
+    const auto *Q = static_cast<const struct pj_gnom_data *>(P->opaque);
+    if (xy.x == 0.0 && xy.y == 0.0)
+        return PJ_LP{0.0, P->phi0};
+
+    // Scale before rotation and hypot: even two finite near-maximum inputs
+    // can overflow their norm or an unscaled rotated component.
+    const double scale = fmax(1.0, fmax(fabs(xy.x), fabs(xy.y)));
+    const double x = xy.x / scale;
+    const double y = xy.y / scale;
+    const double origin = 1.0 / scale;
+    double sinphi0, cosphi0;
+    switch (Q->mode) {
+    case pj_gnom_ns::EQUIT:
+        sinphi0 = 0.0;
+        cosphi0 = 1.0;
+        break;
+    case pj_gnom_ns::N_POLE:
+        sinphi0 = 1.0;
+        cosphi0 = 0.0;
+        break;
+    case pj_gnom_ns::S_POLE:
+        sinphi0 = -1.0;
+        cosphi0 = 0.0;
+        break;
+    case pj_gnom_ns::OBLIQ:
+        sinphi0 = Q->sinph0;
+        cosphi0 = Q->cosph0;
+        break;
+    }
+    const double qx = origin * cosphi0 - y * sinphi0;
+    const double qz = origin * sinphi0 + y * cosphi0;
+    return PJ_LP{atan2(x, qx), atan2(qz, hypot(qx, x))};
+}
+
+"#,
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/projections/gnom.cpp",
+        "if (fabs(fabs(P->phi0) - M_HALFPI) < EPS10)",
+        "if (fabs(P->phi0) == M_HALFPI)",
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/projections/gnom.cpp",
+        "else if (fabs(P->phi0) < EPS10)",
+        "else if (P->phi0 == 0.0)",
+    )?;
+    // PROJ 9.9.0 drops the bound endpoint epochs while adding visualization
+    // axis swaps and treats a bound target epoch as requiring an input time.
+    // Remove when upstream normalization retains both bindings and the query
+    // agrees with native instantiation.
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/operation/singleoperation.cpp",
+        "    return d->requiresPerCoordinateInputTime_ &&\n           !d->sourceCoordinateEpoch_->has_value();",
+        "    return d->requiresPerCoordinateInputTime_ &&\n           !d->sourceCoordinateEpoch_->has_value() &&\n           !d->targetCoordinateEpoch_->has_value();",
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/operation/singleoperation.cpp",
+        "    return ConcatenatedOperation::create(properties, flattenOps,\n                                         coordinateOperationAccuracies());",
+        "    auto normalized = ConcatenatedOperation::create(\n        properties, flattenOps, coordinateOperationAccuracies());\n    normalized->setSourceCoordinateEpoch(sourceCoordinateEpoch());\n    normalized->setTargetCoordinateEpoch(targetCoordinateEpoch());\n    return normalized;",
+    )?;
+    // Zero is a valid decimal year, not an absence sentinel. PROJ's formatters
+    // must use the optional epoch bindings when emitting their time steps.
+    for (relative, indent) in [
+        ("src/iso19111/operation/concatenatedoperation.cpp", "    "),
+        ("src/iso19111/operation/singleoperation.cpp", "        "),
+        ("src/iso19111/operation/singleoperation.cpp", "            "),
+    ] {
+        let before = format!(
+            "\n{indent}if (sourceYear > 0 && targetYear == 0)\n\
+             {indent}    targetYear = sourceYear;\n\
+             {indent}else if (targetYear > 0 && sourceYear == 0)\n\
+             {indent}    sourceYear = targetYear;\n\
+             {indent}if (sourceYear > 0) {{"
+        );
+        let after = format!(
+            "\n{indent}if (sourceCoordinateEpoch().has_value() && !targetCoordinateEpoch().has_value())\n\
+             {indent}    targetYear = sourceYear;\n\
+             {indent}else if (targetCoordinateEpoch().has_value() && !sourceCoordinateEpoch().has_value())\n\
+             {indent}    sourceYear = targetYear;\n\
+             {indent}if (sourceCoordinateEpoch().has_value() || targetCoordinateEpoch().has_value()) {{"
+        );
+        replace_pinned_source(source_dir, relative, &before, &after)?;
+        replace_pinned_source(
+            source_dir,
+            relative,
+            &format!("\n{indent}if (targetYear > 0) {{\n{indent}    formatter->addStep(\"set\");"),
+            &format!(
+                "\n{indent}if (sourceCoordinateEpoch().has_value() || targetCoordinateEpoch().has_value()) {{\n{indent}    formatter->addStep(\"set\");"
+            ),
+        )?;
+    }
+
+    // PROJ 9.9.0 can enter a child grid while parent interpolation still
+    // succeeds. Reselect at each inverse iterate and retain the target on
+    // the iterate's longitude branch. Remove when upstream provides the fix.
+    replace_pinned_source(
+        source_dir,
+        "src/transformations/gridshift.cpp",
+        "        PJ_XY diff;\n        do {\n            shift = grid_interpolate(ctx, type, guess, grid,",
+        r#"        PJ_XY diff;
+        do {
+            const PJ_XYZ location{guess.x, guess.y, 0};
+            auto selectedGridSet = gridset;
+            const auto selectedGrid = findGrid(type, location, selectedGridSet);
+            if (selectedGrid && selectedGrid != grid &&
+                !selectedGrid->isNullGrid()) {
+                grid = selectedGrid;
+                gridset = selectedGridSet;
+                const auto normalizedGuess = normalizeX(grid, location, extent);
+                normalized_in.x += normalizedGuess.x - guess.x;
+                guess = normalizedGuess;
+            }
+            shift = grid_interpolate(ctx, type, guess, grid,"#,
+    )?;
+
     for (before, after) in [
         (
             "    double Zb;     /* Radius vector in polar coord. systems  */",
@@ -100,7 +250,7 @@ pub(super) fn apply_pinned_semantic_patches(
         source_dir,
         "src/proj_internal.h",
         "    bool forceOver = false;\n    int epsg_file_exists = -1;",
-        "    bool forceOver = false;\n    bool gometryDefaultAngularUnits = false;\n    int epsg_file_exists = -1;",
+        "    bool forceOver = false;\n    bool gometryDefaultAngularUnits = false;\n    void *gometryMapObserver = nullptr;\n    int epsg_file_exists = -1;",
     )?;
     replace_pinned_source(
         source_dir,
@@ -165,6 +315,39 @@ PJ_COORD proj_trans(PJ *P, PJ_DIRECTION direction, PJ_COORD coord) {"#,
         "src/trans.cpp",
         "    if (P->inverted)\n        direction = pj_opposite_direction(direction);\n\n    if (P->iso_obj != nullptr && !P->iso_obj_is_coordinate_operation) {",
         "    if (P->inverted)\n        direction = pj_opposite_direction(direction);\n    if (P->gometryIdentityPhase) {\n        const double sign = direction == PJ_FWD ? 1.0 : -1.0;\n        coord.xyzt.x = gometry_add_phase(\n            coord.xyzt.x, sign * P->gometryIdentityPhaseHigh,\n            sign * P->gometryIdentityPhaseLow);\n    }\n\n    if (P->iso_obj != nullptr && !P->iso_obj_is_coordinate_operation) {",
+    )?;
+    // A dispatcher has no iso_obj, so its public time-requirement query cannot
+    // describe the selected alternative. Check only after a candidate succeeds:
+    // failed grid candidates must retain PROJ's normal retry and fallback path.
+    replace_pinned_source(
+        source_dir,
+        "src/trans.cpp",
+        "            PJ_COORD res = coord;\n            if (alt.pj->hasCoordinateEpoch)\n                coord.xyzt.t = alt.pj->coordinateEpoch;",
+        "            PJ_COORD res = coord;\n            if (alt.pj->hasCoordinateEpoch)\n                res.xyzt.t = alt.pj->coordinateEpoch;",
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/trans.cpp",
+        "            if (proj_errno(alt.pj) == PROJ_ERR_OTHER_NETWORK_ERROR) {",
+        "            if (proj_errno(alt.pj) == PROJ_ERR_COORD_TRANSFM_MISSING_TIME) {\n                proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);\n                return proj_coord_error();\n            }\n            if (proj_errno(alt.pj) == PROJ_ERR_OTHER_NETWORK_ERROR) {",
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/trans.cpp",
+        "            if (res.xyzt.x != HUGE_VAL) {\n                return res;",
+        "            if (res.xyzt.x != HUGE_VAL) {\n                if (coord.xyzt.t == HUGE_VAL && !alt.pj->hasCoordinateEpoch &&\n                    proj_coordoperation_requires_per_coordinate_input_time(P->ctx, alt.pj)) {\n                    proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);\n                    return proj_coord_error();\n                }\n                return res;",
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/trans.cpp",
+        "                    if (direction == PJ_FWD) {\n                        pj_fwd4d(coord, alt.pj);\n                    } else {\n                        pj_inv4d(coord, alt.pj);\n                    }\n                    return coord;",
+        "                    PJ_COORD res = coord;\n                    if (alt.pj->hasCoordinateEpoch)\n                        res.xyzt.t = alt.pj->coordinateEpoch;\n                    if (direction == PJ_FWD) {\n                        pj_fwd4d(res, alt.pj);\n                    } else {\n                        pj_inv4d(res, alt.pj);\n                    }\n                    if (res.xyzt.x != HUGE_VAL && coord.xyzt.t == HUGE_VAL &&\n                        !alt.pj->hasCoordinateEpoch &&\n                        proj_coordoperation_requires_per_coordinate_input_time(P->ctx, alt.pj)) {\n                        proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);\n                        return proj_coord_error();\n                    }\n                    return res;",
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/trans.cpp",
+        "        if (nt > 1) {\n            *t = coord.xyzt.t;\n            t = reinterpret_cast<double *>((reinterpret_cast<char *>(t) + st));\n        }\n    }\n\n    /* Last time around,",
+        "        if (nt > 1) {\n            *t = coord.xyzt.t;\n            t = reinterpret_cast<double *>((reinterpret_cast<char *>(t) + st));\n        }\n        if (coord.xyzt.x == HUGE_VAL &&\n            proj_errno(P) == PROJ_ERR_COORD_TRANSFM_MISSING_TIME) {\n            ++i;\n            break;\n        }\n    }\n\n    /* Last time around,",
     )?;
     replace_pinned_source(
         source_dir,
@@ -1003,5 +1186,6 @@ PJ *PJ_CONVERSION(unitconvert, 0) {"#,
         "\n    }\n}",
         "    } else {\n        Print(internal::toString(dfVal, 17));",
     )?;
+    grid::apply(source_dir)?;
     Ok(())
 }

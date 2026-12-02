@@ -8,6 +8,7 @@ a hard failure (never a silent skip on a dead scratch path).
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import gometry as gm
@@ -61,10 +62,6 @@ def test_erosion_corpus_matches_baseline_geometry():
         (-0.5148763260552798, 48.44262919300455),
     ]
     notched = gm.Polygon(notched_coords)
-    holed = gm.Polygon(
-        [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)],
-        [[(4, 4), (6, 4), (6, 6), (4, 6), (4, 4)]],
-    )
     specs = {
         'box_d1': (box, -1.0, {}),
         'box_d6_empty': (box, -6.0, {}),
@@ -75,8 +72,6 @@ def test_erosion_corpus_matches_baseline_geometry():
         'l_bevel_gone': (l, -(4 / 3 + 1e-9), {'join_style': 'bevel'}),
         'notched_annihilate': (notched, -3.9380952651070875, {'join_style': 'round'}),
         'box_d0': (box, 0.0, {}),
-        'box_pos': (box, 1.0, {}),
-        'holed': (holed, -0.5, {}),
     }
     assert set(baseline) == set(specs), 'baseline keys drifted from corpus'
     for name, (geom, d, kw) in specs.items():
@@ -94,6 +89,47 @@ def test_erosion_corpus_matches_baseline_geometry():
         # via mutual covers for non-empty results.
         ref = gm.from_wkb(bytes.fromhex(base['wkb_hex']))
         assert gm.covers(out, ref) and gm.covers(ref, out), name
+
+
+def _rounded_box_bounds(min_xy: float, max_xy: float, radius: float, tolerance: float):
+    """Polygon bounds on a square's exact round offset and its inward allowance."""
+    directions = 128
+    angles = [math.tau * i / directions for i in range(directions)]
+
+    def hull_at(sample_radius):
+        return gm.MultiPoint([
+            (x + sample_radius * math.cos(angle), y + sample_radius * math.sin(angle))
+            for x in (min_xy, max_xy)
+            for y in (min_xy, max_xy)
+            for angle in angles
+        ]).convex_hull()
+
+    # The inner reference's vertices lie in the allowed inward offset. The
+    # outer reference is circumscribed: every chord is at least r from its center.
+    return hull_at(radius - tolerance), hull_at(radius / math.cos(math.pi / directions))
+
+
+@pytest.mark.parametrize('tolerance', [None, 0.005])
+def test_square_expansion_and_rounded_hole_erosion_meet_positional_target(tolerance):
+    box = gm.box(0, 0, 10, 10)
+    hole = gm.box(4, 4, 6, 6)
+    holed = gm.Polygon(list(box.exterior.coords), [list(hole.exterior.coords)])
+    # The automatic policy uses the sagitta of a 32-chord circle. It
+    # bounds positional error, not the published number of chords.
+    relative = 1 - math.cos(math.pi / 32)
+    outer_allowance = relative if tolerance is None else tolerance
+    hole_allowance = 0.5 * relative if tolerance is None else tolerance
+
+    inside, outside = _rounded_box_bounds(0, 10, 1, outer_allowance)
+    expanded = box.buffer(1, tolerance=tolerance)
+    assert gm.covers(expanded, inside)
+    assert gm.covers(outside, expanded)
+
+    inset = gm.box(0.5, 0.5, 9.5, 9.5)
+    smaller_hole, larger_hole = _rounded_box_bounds(4, 6, 0.5, hole_allowance)
+    eroded = holed.buffer(-0.5, tolerance=tolerance)
+    assert gm.covers(eroded, gm.difference(inset, larger_hole))
+    assert gm.covers(gm.difference(inset, smaller_hole), eroded)
 
 
 def test_perimeter_holes_missing_byte_identical():

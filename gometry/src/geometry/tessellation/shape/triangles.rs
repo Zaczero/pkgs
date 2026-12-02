@@ -1,7 +1,6 @@
 use super::{
-    CdtRefinement, CoordSeq, CoordinateAxes, ExpansionBudget, GeometryErrorKind, Point,
-    PointSelectionChart, Polygon, Polygonal, Result, Ring, RingOwner, Shape, TopologyDomain,
-    earcut_polygon_with, try_triangle_shape,
+    CdtRefinement, CoordSeq, CoordinateAxes, ExpansionBudget, GeometryErrorKind, Point, Polygon,
+    Polygonal, Result, Ring, RingOwner, Shape, earcut_polygon_with, try_triangle_shape,
 };
 
 /// The ear-cut emitter owns the admission-before-allocation invariant: every
@@ -168,34 +167,36 @@ impl Shape {
             crate::geometry::TopologyDomain::Cartesian => {
                 super::super::delaunay::prepare_raw_delaunay_publication(&source_points, budget)?
             },
-            crate::geometry::TopologyDomain::Geographic(frame) => {
+            crate::geometry::TopologyDomain::Chart(frame) => {
                 super::super::delaunay::prepare_retained_delaunay_publication(
                     frame,
                     &source_points,
                     budget,
                 )?
             },
+            crate::geometry::TopologyDomain::Spherical(frame) => {
+                super::super::spherical_sites::prepare_publication(frame, &source_points, budget)?
+            },
         };
         Ok(publication)
     }
 
-    pub(crate) fn constrained_delaunay_triangles_in_domain(
+    /// Coordinate-space CDT. Geographic regions use the selected-region owner,
+    /// which also requires the operation's physical metric and source context.
+    pub(crate) fn constrained_delaunay_triangles(
         &self,
         refinement: CdtRefinement,
-        domain: TopologyDomain,
     ) -> Result<Vec<Self>> {
         let mut budget = crate::geometry::ExpansionBudget::new("triangulate", "min_angle/max_area");
-        self.constrained_delaunay_triangles_in_domain_budgeted(refinement, domain, &mut budget)
+        self.constrained_delaunay_triangles_budgeted(refinement, &mut budget)
     }
 
-    pub(crate) fn constrained_delaunay_triangles_in_domain_budgeted(
+    pub(crate) fn constrained_delaunay_triangles_budgeted(
         &self,
         refinement: CdtRefinement,
-        domain: TopologyDomain,
         budget: &mut crate::geometry::ExpansionBudget,
     ) -> Result<Vec<Self>> {
-        let vertices =
-            self.constrained_delaunay_vertices_in_domain_budgeted(refinement, domain, budget)?;
+        let vertices = self.constrained_delaunay_vertices_budgeted(refinement, budget)?;
         Self::triangle_shapes_from_vertices(&vertices)
     }
 
@@ -203,7 +204,6 @@ impl Shape {
     /// vertex stream. Each ring is emitted from the shared mesh plan: inactive
     /// refinement preserves selected source-site axes, while active refinement
     /// emits uniform XY.
-    #[cfg(test)]
     pub(crate) fn constrained_delaunay_vertices(
         &self,
         refinement: CdtRefinement,
@@ -212,53 +212,23 @@ impl Shape {
         self.constrained_delaunay_vertices_budgeted(refinement, &mut budget)
     }
 
-    pub(crate) fn constrained_delaunay_vertices_in_domain(
-        &self,
-        refinement: CdtRefinement,
-        domain: TopologyDomain,
-    ) -> Result<Vec<Point>> {
-        let mut budget = crate::geometry::ExpansionBudget::new("triangulate", "min_angle/max_area");
-        self.constrained_delaunay_vertices_in_domain_budgeted(refinement, domain, &mut budget)
-    }
-
-    #[cfg(test)]
     pub(crate) fn constrained_delaunay_vertices_budgeted(
         &self,
         refinement: CdtRefinement,
         budget: &mut crate::geometry::ExpansionBudget,
     ) -> Result<Vec<Point>> {
-        self.constrained_delaunay_vertices_in_domain_budgeted(
-            refinement,
-            TopologyDomain::Cartesian,
-            budget,
-        )
-    }
-
-    pub(crate) fn constrained_delaunay_vertices_in_domain_budgeted(
-        &self,
-        refinement: CdtRefinement,
-        domain: TopologyDomain,
-        budget: &mut crate::geometry::ExpansionBudget,
-    ) -> Result<Vec<Point>> {
-        let Some(plan) = self.prepare_constrained_delaunay_plan_in_domain(refinement, domain)?
-        else {
+        let Some(plan) = self.prepare_constrained_delaunay_plan(refinement, budget)? else {
             return Ok(Vec::new());
         };
         super::super::delaunay::publish_constrained_plan(&plan, budget)
     }
 
-    pub(crate) fn prepare_constrained_delaunay_plan_in_domain(
+    pub(crate) fn prepare_constrained_delaunay_plan(
         &self,
         refinement: CdtRefinement,
-        domain: TopologyDomain,
+        budget: &ExpansionBudget,
     ) -> Result<Option<super::super::delaunay::ConstrainedMeshPlan>> {
         let polygonal = self.polygonal().ok_or(GeometryErrorKind::PolygonRequired)?;
-        let chart = match domain {
-            TopologyDomain::Cartesian => None,
-            TopologyDomain::Geographic(frame) => {
-                PointSelectionChart::try_from_shape(frame, self, self.bounds())?
-            },
-        };
         match polygonal {
             Polygonal::Polygon(polygon) => Ok(Some(
                 super::super::delaunay::prepare_constrained_triangle_plan(
@@ -268,8 +238,7 @@ impl Shape {
                         .map(|(ring, value)| (RingOwner::new(0, ring), value)),
                     self.area(),
                     refinement,
-                    domain,
-                    chart.as_ref(),
+                    budget.remaining(),
                 )?,
             )),
             Polygonal::MultiPolygon(polygons) => Ok(Some(
@@ -282,8 +251,7 @@ impl Shape {
                     }),
                     self.area(),
                     refinement,
-                    domain,
-                    chart.as_ref(),
+                    budget.remaining(),
                 )?,
             )),
             Polygonal::Empty => Ok(None),
@@ -339,7 +307,8 @@ impl Shape {
             | Self::LineString(_)
             | Self::MultiLineString(_)
             | Self::GeometryCollection(_)
-            | Self::Empty(..) => None,
+            | Self::Empty(..)
+            | Self::Extended(_) => None,
         }
     }
 
@@ -357,6 +326,7 @@ impl Shape {
         Ok(sink.into_vertices())
     }
 
+    #[cfg(test)]
     pub(crate) fn earcut_mesh_publication_budgeted(
         &self,
         budget: &mut crate::geometry::ExpansionBudget,

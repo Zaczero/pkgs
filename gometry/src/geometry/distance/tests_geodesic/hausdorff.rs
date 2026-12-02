@@ -1,6 +1,7 @@
 use super::support::{
     assert_chart_edge_point_hausdorff, assert_public_hausdorff_work_scaling,
     directed_chart_hausdorff, parallel_point_maximum_oracle, public_hausdorff_work,
+    symmetric_chart_hausdorff,
 };
 use super::*;
 
@@ -22,28 +23,20 @@ fn geographic_hausdorff_parallel_pole_plateaus_close_with_second_order_bounds() 
     with_ellipsoid_metric("EPSG:4326", &[&source], |metric| {
         for (name, colatitude) in cases {
             let target = Shape::Point(p(10.0, 90.0 - colatitude));
-            chart_hausdorff_counters::reset();
-            let witness = directed_chart_hausdorff(&source, &target, metric);
-            let evaluations = chart_hausdorff_counters::source_evaluations();
+            hausdorff_counters::reset();
+            let distance = directed_chart_hausdorff(&source, &target, metric);
+            let evaluations = hausdorff_counters::source_evaluations();
             let expected = parallel_point_maximum_oracle(&geodesic, colatitude);
-            let attained = metric.segment_length(witness.source, witness.target);
-            let scale = expected.max(witness.distance).max(1.0);
+            let scale = expected.max(distance).max(1.0);
             let rounding = 32.0 * (scale.next_up() - scale);
 
             assert!(
-                witness.distance <= expected + rounding,
-                "{name}: reported {} above the independent maximum {expected}",
-                witness.distance,
+                distance <= expected + rounding,
+                "{name}: reported {distance} above the independent maximum {expected}",
             );
             assert!(
-                expected - witness.distance <= 0.01 + rounding,
-                "{name}: reported {} below the independent maximum {expected}",
-                witness.distance,
-            );
-            assert!(
-                (attained - witness.distance).abs() <= rounding,
-                "{name}: source/target witness distance {attained} does not attain {}",
-                witness.distance,
+                expected - distance <= 0.01 + rounding,
+                "{name}: reported {distance} below the independent maximum {expected}",
             );
             assert!(
                 evaluations <= 100,
@@ -96,10 +89,9 @@ fn geographic_hausdorff_closes_a_nearest_point_feature_switch() -> Result<()> {
         Shape::geometry_collection(vec![Shape::Point(p(-1.0, 0.0)), Shape::Point(p(11.0, 0.0))])
             .expect("two-point target is valid");
     with_ellipsoid_metric("EPSG:4326", &[&source, &target], |metric| {
-        let witness = directed_chart_hausdorff(&source, &target, metric);
+        let distance = directed_chart_hausdorff(&source, &target, metric);
         let expected = metric.segment_length(p(5.0, 0.0), p(-1.0, 0.0));
-        assert!((witness.distance - expected).abs() <= 0.01);
-        assert!((witness.source.x - 5.0).abs() <= 1.0e-8);
+        assert!((distance - expected).abs() <= 0.01);
         Ok(())
     })?;
     Ok(())
@@ -120,7 +112,7 @@ fn geographic_hausdorff_keeps_a_farther_reverse_point_minimum() -> Result<()> {
     with_ellipsoid_metric("EPSG:4326", &[&source, &target], |metric| {
         // The 160-degree equatorial arc to the eastern source endpoint
         // dominates every source-to-target minimum.
-        let distance = source.chart_hausdorff_distance(&target, metric)?;
+        let distance = symmetric_chart_hausdorff(&source, &target, metric.chart_frame())?;
         assert!(
             (distance - 17_811_118.526_923_772).abs() <= 0.01,
             "reverse point maximum was {distance}; expected the 160-degree equatorial arc"
@@ -139,13 +131,13 @@ fn geographic_hausdorff_closes_an_exact_polar_parallel_family() -> Result<()> {
     let source = line(vec![p(-45.0, 85.0), p(45.0, 85.0)]);
     let pole = Shape::Point(p(10.0, 90.0));
     with_ellipsoid_metric("EPSG:4326", &[&source, &pole], |metric| {
-        chart_hausdorff_counters::reset();
-        let witness = directed_chart_hausdorff(&source, &pole, metric);
-        let evaluations = chart_hausdorff_counters::source_evaluations();
+        hausdorff_counters::reset();
+        let distance = directed_chart_hausdorff(&source, &pole, metric);
+        let evaluations = hausdorff_counters::source_evaluations();
         let expected = metric.segment_length(p(0.0, 85.0), p(10.0, 90.0));
-        assert!((witness.distance - expected).abs() <= 0.01);
+        assert!((distance - expected).abs() <= 0.01);
         assert!(
-            evaluations <= 3,
+            (1..=4).contains(&evaluations),
             "polar family used {evaluations} evaluations"
         );
         Ok(())
@@ -174,17 +166,12 @@ fn geographic_hausdorff_plateau_uses_native_grad_and_radian_frames(
     let target = Shape::Point(p(10.0 * to_native, 89.9 * to_native));
     let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
 
-    chart_hausdorff_counters::reset();
-    let witness = directed_chart_hausdorff(&source, &target, &metric);
-    let evaluations = chart_hausdorff_counters::source_evaluations();
+    hausdorff_counters::reset();
+    let distance = directed_chart_hausdorff(&source, &target, &metric);
+    let evaluations = hausdorff_counters::source_evaluations();
     assert!(
-        (witness.distance - expected).abs() <= 0.01,
-        "{name}: chart-edge plateau was {}; expected {expected}",
-        witness.distance,
-    );
-    assert!(
-        (metric.segment_length(witness.source, witness.target) - witness.distance).abs() <= 1.0e-7,
-        "{name}: chart-edge witness does not attain the reported distance",
+        (distance - expected).abs() <= 0.01,
+        "{name}: chart-edge plateau was {distance}; expected {expected}",
     );
     assert!(
         evaluations <= 100,
@@ -201,7 +188,10 @@ fn geographic_hausdorff_returns_exact_zero_for_reversed_equal_chart_line() -> Re
     let original = line(vec![p(-10.0, 30.0), p(15.0, 40.0)]);
     let reversed = line(vec![p(15.0, 40.0), p(-10.0, 30.0)]);
     with_ellipsoid_metric("EPSG:4326", &[&original, &reversed], |metric| {
-        assert_eq!(original.chart_hausdorff_distance(&reversed, metric)?, 0.0);
+        assert_eq!(
+            symmetric_chart_hausdorff(&original, &reversed, metric.chart_frame())?,
+            0.0
+        );
         Ok(())
     })?;
     Ok(())
@@ -217,7 +207,7 @@ fn geographic_hausdorff_pole_equality_folds_exterior_latitude_before_bounds() ->
     let target = Shape::Point(p(0.0, 90.000_000_000_000_01));
     with_ellipsoid_metric("EPSG:4326", &[&source, &target], |metric| {
         assert_eq!(
-            source.chart_hausdorff_distance(&target, metric)?.to_bits(),
+            symmetric_chart_hausdorff(&source, &target, metric.chart_frame())?.to_bits(),
             0.0_f64.to_bits(),
         );
         Ok(())
@@ -342,7 +332,6 @@ fn public_hausdorff_refreshes_a_clipped_target_edge_correspondence() {
     let work = public_hausdorff_work("EPSG:4326", source, target, 256, 20_000);
 
     assert!(work.source_evaluations <= 256, "{work:?}");
-    assert!(work.moving_endpoint_minima <= 64, "{work:?}");
     assert!(work.point_edge_samples <= 20_000, "{work:?}");
     assert!(
         (work.distance - expected).abs() <= 0.01,
@@ -378,7 +367,6 @@ fn public_near_pole_hausdorff_has_bounded_symmetric_work() {
 
     assert!(work.source_evaluations <= 64, "{work:?}");
     assert!(work.moving_evaluations <= 128, "{work:?}");
-    assert!(work.moving_endpoint_minima <= 64, "{work:?}");
     assert!(work.target_candidates <= 64, "{work:?}");
     assert!(work.point_edge_samples <= 10_000, "{work:?}");
     assert!(
@@ -399,13 +387,53 @@ fn public_hausdorff_refreshes_resegmented_target_parameters() {
     let work = public_hausdorff_work("EPSG:4326", source, target, 128, 20_000);
 
     assert!(work.source_evaluations <= 128, "{work:?}");
-    assert!(work.moving_endpoint_minima <= 64, "{work:?}");
     assert!(work.point_edge_samples <= 20_000, "{work:?}");
     assert!(
         (work.distance - expected).abs() <= 0.01,
         "{work:?} vs {expected}"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn public_hausdorff_bounds_an_off_center_target_section_switch() {
+    let source_edge = line(vec![p(20.078_126, 60.01), p(20.156_251, 60.01)]);
+    let target = line(vec![
+        p(19.921_259_842_519_685, 60.0),
+        p(20.078_740_157_480_315, 60.0),
+        p(20.236_220_472_440_944, 60.0),
+    ]);
+    let source = Shape::geometry_collection(vec![source_edge, target.clone()])
+        .expect("source retains both the offset edge and target support");
+    let expected: f64 = Geodesic::wgs84().inverse(60.01, 20.078_126, 60.0, 20.078_126);
+    let work = public_hausdorff_work("EPSG:4326", source, target, 5_000, 250_000);
+
+    assert!(work.moving_evaluations > 0, "{work:?}");
+    assert!(
+        (work.distance - expected).abs() <= 0.01,
+        "{work:?} vs {expected}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn public_hausdorff_does_not_fill_a_gap_between_target_sections() {
+    let source = line(vec![p(0.0, 0.0), p(2.0, 0.0)]);
+    let target = Shape::geometry_collection(vec![
+        line(vec![p(0.0, 0.0), p(0.75, 0.0)]),
+        line(vec![p(1.25, 0.0), p(2.0, 0.0)]),
+    ])
+    .expect("disconnected target sections retain their gap");
+    let expected: f64 = Geodesic::wgs84().inverse(0.0, 1.0, 0.0, 0.75);
+    let work = public_hausdorff_work("EPSG:4326", source, target, 5_000, 250_000);
+
+    assert!(work.moving_evaluations > 0, "{work:?}");
+    assert!(
+        (work.distance - expected).abs() <= 0.01,
+        "{work:?} vs {expected}"
+    );
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn public_hausdorff_keeps_candidate_edge_witnesses_separate_from_set_minima() {

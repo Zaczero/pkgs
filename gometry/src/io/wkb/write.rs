@@ -1,18 +1,40 @@
-use crate::collections::FastHashMap;
+//! WKB/EWKB sizing and coordinate serialization from one preflighted layout.
+//!
+//! Selected geographic rings are written with their interior on the left.
+//! Coordinate-free Full is rejected before any output bytes are appended.
+
+use ::wkb::WITH_SRID_LEN as WKB_HEADER_WITH_SRID;
+
+use crate::collections::{HashMap, HashMapExt as _};
+use crate::geometry::types::SurfaceSide;
 use crate::geometry::{
-    CoordinateAxes, MultiLineString, MultiMember, MultiPoint, MultiPolygon, ShapeOwnerKey,
+    CoordSeq, CoordinateAxes, ExtendedParts, MultiLineString, MultiMember, MultiPoint,
+    MultiPolygon, ShapeOwnerKey,
 };
 use crate::io::wkb::{
-    Coordinates, EWKB_SRID_FLAG, GeometryKind, IoError, LineSeq, Point, Polygon, Result, Shape,
-    WKB_COUNT, WKB_HEADER_BASE, extended_srid_code, wkb_dimension, wkb_type,
+    Coordinates, GeometryKind, IoError, LineSeq, Point, Polygon, Result, Shape, WKB_COUNT,
+    WKB_HEADER_BASE, wire_kind, wkb_dimension,
 };
-
-const WKB_HEADER_WITH_SRID: usize = WKB_HEADER_BASE + size_of::<u32>();
+use crate::io::{DestinationCrs, SridSelection, resolve_output_srid};
 
 pub(crate) fn to_wkb(shape: &Shape, crs: Option<&str>, include_srid: bool) -> Result<Vec<u8>> {
+    let selection = if include_srid {
+        SridSelection::Auto
+    } else {
+        SridSelection::Omit
+    };
+    to_wkb_with_srid_selection(shape, crs, selection, None)
+}
+
+pub(crate) fn to_wkb_with_srid_selection(
+    shape: &Shape,
+    crs: Option<&str>,
+    selection: SridSelection,
+    namespace: Option<&DestinationCrs>,
+) -> Result<Vec<u8>> {
     // Resolve the SRID once and thread it through length + header so the
     // wire-alias table (CRS84→4326) cannot diverge between the two.
-    let srid = extended_srid_code(crs, include_srid, "EWKB")?;
+    let srid = resolve_output_srid(crs, selection, namespace, "EWKB")?;
     let preflight = preflight_wkb(shape, srid.is_some(), 0)?;
     let mut out = Vec::with_capacity(preflight.length);
     preflight.write(&mut out, srid);
@@ -43,7 +65,7 @@ impl WkbPreflight<'_> {
 }
 
 fn preflight_wkb(shape: &Shape, srid: bool, existing_len: usize) -> Result<WkbPreflight<'_>> {
-    crate::io::require_serializable_axes(shape)?;
+    crate::io::require_coordinate_encoding(shape, if srid { "EWKB" } else { "WKB" })?;
     let geometry = WkbShape::classify(shape);
     let mut memo = WkbLengthMemo::default();
     let length = geometry.encoded_len(srid, &mut memo)?.into_usize()?;
@@ -56,6 +78,94 @@ fn preflight_wkb(shape: &Shape, srid: bool, existing_len: usize) -> Result<WkbPr
     Ok(WkbPreflight { geometry, length })
 }
 
+fn write_xy_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64]) {
+    let mut buf = [[0_u8; 16]; 64];
+    let (x_chunks, x_rem) = xs.as_chunks::<64>();
+    let (y_chunks, y_rem) = ys.as_chunks::<64>();
+    for (xc, yc) in std::iter::zip(x_chunks, y_chunks) {
+        for (slot, (&x, &y)) in std::iter::zip(&mut buf, std::iter::zip(xc, yc)) {
+            let (lo, hi) = slot.split_at_mut(8);
+            lo.copy_from_slice(&x.to_le_bytes());
+            hi.copy_from_slice(&y.to_le_bytes());
+        }
+        out.extend_from_slice(buf.as_flattened());
+    }
+    for (&x, &y) in std::iter::zip(x_rem, y_rem) {
+        let mut slot = [0_u8; 16];
+        let (lo, hi) = slot.split_at_mut(8);
+        lo.copy_from_slice(&x.to_le_bytes());
+        hi.copy_from_slice(&y.to_le_bytes());
+        out.extend_from_slice(&slot);
+    }
+}
+
+fn write_xyz_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], third: &[f64]) {
+    let mut buf = [[0_u8; 24]; 32];
+    let (x_chunks, x_rem) = xs.as_chunks::<32>();
+    let (y_chunks, y_rem) = ys.as_chunks::<32>();
+    let (t_chunks, t_rem) = third.as_chunks::<32>();
+    for ((xc, yc), tc) in std::iter::zip(std::iter::zip(x_chunks, y_chunks), t_chunks) {
+        for (slot, ((&x, &y), &t)) in
+            std::iter::zip(&mut buf, std::iter::zip(std::iter::zip(xc, yc), tc))
+        {
+            let (lo, rest) = slot.split_at_mut(8);
+            let (mid, hi) = rest.split_at_mut(8);
+            lo.copy_from_slice(&x.to_le_bytes());
+            mid.copy_from_slice(&y.to_le_bytes());
+            hi.copy_from_slice(&t.to_le_bytes());
+        }
+        out.extend_from_slice(buf.as_flattened());
+    }
+    for ((&x, &y), &t) in std::iter::zip(std::iter::zip(x_rem, y_rem), t_rem) {
+        let mut slot = [0_u8; 24];
+        let (lo, rest) = slot.split_at_mut(8);
+        let (mid, hi) = rest.split_at_mut(8);
+        lo.copy_from_slice(&x.to_le_bytes());
+        mid.copy_from_slice(&y.to_le_bytes());
+        hi.copy_from_slice(&t.to_le_bytes());
+        out.extend_from_slice(&slot);
+    }
+}
+
+fn write_xyzm_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], zs: &[f64], ms: &[f64]) {
+    let mut buf = [[0_u8; 32]; 32];
+    let (x_chunks, x_rem) = xs.as_chunks::<32>();
+    let (y_chunks, y_rem) = ys.as_chunks::<32>();
+    let (z_chunks, z_rem) = zs.as_chunks::<32>();
+    let (m_chunks, m_rem) = ms.as_chunks::<32>();
+    for (((xc, yc), zc), mc) in std::iter::zip(
+        std::iter::zip(std::iter::zip(x_chunks, y_chunks), z_chunks),
+        m_chunks,
+    ) {
+        for (slot, (((&x, &y), &z), &m)) in std::iter::zip(
+            &mut buf,
+            std::iter::zip(std::iter::zip(std::iter::zip(xc, yc), zc), mc),
+        ) {
+            let (x_dst, rest) = slot.split_at_mut(8);
+            let (y_dst, rest) = rest.split_at_mut(8);
+            let (z_dst, m_dst) = rest.split_at_mut(8);
+            x_dst.copy_from_slice(&x.to_le_bytes());
+            y_dst.copy_from_slice(&y.to_le_bytes());
+            z_dst.copy_from_slice(&z.to_le_bytes());
+            m_dst.copy_from_slice(&m.to_le_bytes());
+        }
+        out.extend_from_slice(buf.as_flattened());
+    }
+    for (((&x, &y), &z), &m) in
+        std::iter::zip(std::iter::zip(std::iter::zip(x_rem, y_rem), z_rem), m_rem)
+    {
+        let mut slot = [0_u8; 32];
+        let (x_dst, rest) = slot.split_at_mut(8);
+        let (y_dst, rest) = rest.split_at_mut(8);
+        let (z_dst, m_dst) = rest.split_at_mut(8);
+        x_dst.copy_from_slice(&x.to_le_bytes());
+        y_dst.copy_from_slice(&y.to_le_bytes());
+        z_dst.copy_from_slice(&z.to_le_bytes());
+        m_dst.copy_from_slice(&m.to_le_bytes());
+        out.extend_from_slice(&slot);
+    }
+}
+
 fn write_columns(
     out: &mut Vec<u8>,
     xs: &[f64],
@@ -64,82 +174,25 @@ fn write_columns(
     ms: Option<&[f64]>,
 ) {
     let count = xs.len();
-    assert_eq!(ys.len(), count);
-    assert!(zs.is_none_or(|z| z.len() == count));
-    assert!(ms.is_none_or(|m| m.len() == count));
+    debug_assert_eq!(ys.len(), count);
+    debug_assert!(zs.is_none_or(|z| z.len() == count));
+    debug_assert!(ms.is_none_or(|m| m.len() == count));
     let dimension = match (zs.is_some(), ms.is_some()) {
         (false, false) => 2,
         (true, false) | (false, true) => 3,
         (true, true) => 4,
     };
-    let byte_len = count
-        .checked_mul(dimension)
-        .and_then(|n| n.checked_mul(size_of::<f64>()))
-        .expect("WKB coordinate byte length fits in usize");
-    if byte_len == 0 {
-        return;
-    }
-    let old_len = out.len();
-    // Preflight already reserved the full WKB length; `reserve` is a single
-    // predicted-not-taken check that makes the spare-capacity slice locally sound.
-    out.reserve(byte_len);
-    let spare = out.spare_capacity_mut();
-    // SAFETY: `out.reserve(byte_len)` guarantees `spare.len() >= byte_len`.
-    let dst = unsafe { spare.get_unchecked_mut(..byte_len) };
+    // Preflight has already checked and reserved the complete output.
+    let byte_len = count.wrapping_mul(dimension).wrapping_mul(size_of::<f64>());
+    let expected_end = out.len().wrapping_add(byte_len);
+    debug_assert!(out.capacity().saturating_sub(out.len()) >= byte_len);
     match (zs, ms) {
-        (None, None) => {
-            let (chunks, rem) = dst.as_chunks_mut::<16>();
-            debug_assert!(rem.is_empty());
-            for (slot, (&x, &y)) in std::iter::zip(chunks, std::iter::zip(xs, ys)) {
-                slot.write_copy_of_slice([x.to_le_bytes(), y.to_le_bytes()].as_flattened());
-            }
-        },
-        (Some(zs), None) => {
-            let (chunks, rem) = dst.as_chunks_mut::<24>();
-            debug_assert!(rem.is_empty());
-            for (slot, ((&x, &y), &z)) in
-                std::iter::zip(chunks, std::iter::zip(std::iter::zip(xs, ys), zs))
-            {
-                slot.write_copy_of_slice(
-                    [x.to_le_bytes(), y.to_le_bytes(), z.to_le_bytes()].as_flattened(),
-                );
-            }
-        },
-        (None, Some(ms)) => {
-            let (chunks, rem) = dst.as_chunks_mut::<24>();
-            debug_assert!(rem.is_empty());
-            for (slot, ((&x, &y), &m)) in
-                std::iter::zip(chunks, std::iter::zip(std::iter::zip(xs, ys), ms))
-            {
-                slot.write_copy_of_slice(
-                    [x.to_le_bytes(), y.to_le_bytes(), m.to_le_bytes()].as_flattened(),
-                );
-            }
-        },
-        (Some(zs), Some(ms)) => {
-            let (chunks, rem) = dst.as_chunks_mut::<32>();
-            debug_assert!(rem.is_empty());
-            for (slot, (((&x, &y), &z), &m)) in std::iter::zip(
-                chunks,
-                std::iter::zip(std::iter::zip(std::iter::zip(xs, ys), zs), ms),
-            ) {
-                slot.write_copy_of_slice(
-                    [
-                        x.to_le_bytes(),
-                        y.to_le_bytes(),
-                        z.to_le_bytes(),
-                        m.to_le_bytes(),
-                    ]
-                    .as_flattened(),
-                );
-            }
-        },
+        (None, None) => write_xy_columns(out, xs, ys),
+        (Some(zs), None) => write_xyz_columns(out, xs, ys, zs),
+        (None, Some(ms)) => write_xyz_columns(out, xs, ys, ms),
+        (Some(zs), Some(ms)) => write_xyzm_columns(out, xs, ys, zs, ms),
     }
-    // SAFETY: Every active column has length `count = byte_len / (dimension * 8)`,
-    // so the zipped chunk loop initialized all `byte_len` bytes of `dst`.
-    unsafe {
-        out.set_len(old_len.wrapping_add(byte_len));
-    }
+    debug_assert_eq!(out.len(), expected_end);
 }
 
 /// One geometry's complete WKB classification. Size calculation and writing
@@ -161,6 +214,10 @@ enum WkbBody<'a> {
     Polygon(&'a Polygon),
     MultiPolygon(&'a MultiPolygon),
     GeometryCollection(&'a [Shape], bool),
+    /// A `CircularString`: counted control points.
+    Sequence(&'a CoordSeq),
+    /// A `Triangle`: one counted ring.
+    Ring(&'a CoordSeq),
     EmptyPoint,
     EmptyMultiPoint,
     EmptyLineString,
@@ -240,6 +297,49 @@ impl<'a> WkbShape<'a> {
                         axes,
                         body: WkbBody::GeometryCollection(&[], false),
                     },
+                    GeometryKind::CircularString => Self {
+                        kind: GeometryKind::CircularString,
+                        axes,
+                        body: WkbBody::EmptyLineString,
+                    },
+                    GeometryKind::Triangle => Self {
+                        kind: GeometryKind::Triangle,
+                        axes,
+                        body: WkbBody::EmptyPolygon,
+                    },
+                    kind @ (GeometryKind::CompoundCurve
+                    | GeometryKind::CurvePolygon
+                    | GeometryKind::MultiCurve
+                    | GeometryKind::MultiSurface
+                    | GeometryKind::PolyhedralSurface
+                    | GeometryKind::Tin) => Self {
+                        kind: *kind,
+                        axes,
+                        body: WkbBody::GeometryCollection(&[], false),
+                    },
+                }
+            },
+            Shape::Extended(extended) => {
+                let kind = extended.kind();
+                let axes = extended.axes();
+                match extended.parts() {
+                    ExtendedParts::Coords(coords) if kind == GeometryKind::Triangle => Self {
+                        kind,
+                        axes,
+                        body: WkbBody::Ring(coords),
+                    },
+                    ExtendedParts::Coords(coords) => Self {
+                        kind,
+                        axes,
+                        body: WkbBody::Sequence(coords),
+                    },
+                    // Composite curves and surfaces nest complete member geometries, as a
+                    // collection does.
+                    ExtendedParts::Members(members) => Self {
+                        kind,
+                        axes,
+                        body: WkbBody::GeometryCollection(members, false),
+                    },
                 }
             },
         }
@@ -293,6 +393,10 @@ impl WkbBody<'_> {
                 Ok(child.checked_mul(points.member_count()))
             }),
             Self::LineString(line) => wkb_sequence_len(line.len(), axes),
+            Self::Sequence(coords) => wkb_sequence_len(coords.len(), axes),
+            Self::Ring(coords) => {
+                Ok(WkbWidth::Exact(WKB_COUNT).checked_add(wkb_sequence_len(coords.len(), axes)?))
+            },
             // Admitted homogeneous multipart members share the parent's axes,
             // so each child header and body is sized against that one layout.
             Self::MultiLineString(lines) => wkb_counted_body_len(lines.member_count(), || {
@@ -341,7 +445,7 @@ impl WkbBody<'_> {
                 })?;
                 if let Some(owner) = owner {
                     memo.collections
-                        .get_or_insert_with(FastHashMap::default)
+                        .get_or_insert_with(HashMap::new)
                         .insert(owner, length);
                 }
                 Ok(length)
@@ -378,6 +482,11 @@ impl WkbBody<'_> {
                 }
             },
             Self::LineString(line) => write_wkb_sequence(out, line, axes),
+            Self::Sequence(coords) => write_wkb_sequence(out, coords, axes),
+            Self::Ring(coords) => {
+                write_count(out, 1);
+                write_wkb_sequence(out, coords, axes);
+            },
             Self::MultiLineString(lines) => {
                 write_count(out, lines.member_count());
                 for member in lines.members_with_values() {
@@ -467,7 +576,7 @@ impl WkbWidth {
 
 #[derive(Default)]
 struct WkbLengthMemo {
-    collections: Option<FastHashMap<ShapeOwnerKey, WkbWidth>>,
+    collections: Option<HashMap<ShapeOwnerKey, WkbWidth>>,
 }
 
 const fn wkb_coords_len(count: usize, axes: CoordinateAxes) -> WkbWidth {
@@ -490,14 +599,10 @@ where
 }
 
 fn wkb_polygon_body_len(polygon: &Polygon, axes: CoordinateAxes) -> Result<WkbWidth> {
-    let ring_count = polygon
-        .holes
-        .len()
-        .checked_add(1)
-        .ok_or_else(|| IoError::wkb("geometry is too large for WKB"))?;
+    let ring_count = polygon.rings().len();
     wkb_counted_body_len(ring_count, || {
         let mut total = WkbWidth::Exact(0);
-        for ring in std::iter::once(&polygon.shell).chain(polygon.holes.iter()) {
+        for ring in polygon.rings() {
             total = total.checked_add(wkb_sequence_len(ring.coord_count(), axes)?);
         }
         Ok(total)
@@ -517,30 +622,24 @@ fn write_wkb_header(
     axes: CoordinateAxes,
     srid: Option<u32>,
 ) {
-    out.push(1);
-    // `srid` is the already-resolved integer from `extended_srid_code` —
-    // never re-parse the CRS string here (wire aliases live only in that
-    // single resolver).
-    let mut geometry_type = wkb_type(kind, axes, srid.is_some());
-    if srid.is_some() {
-        geometry_type |= EWKB_SRID_FLAG;
+    ::wkb::Prefix {
+        order: ::wkb::ByteOrder::LittleEndian,
+        ty: ::wkb::TypeWord::new(wire_kind(kind), axes.has_z(), axes.has_m(), srid.is_some()),
     }
-    write_u32(out, geometry_type);
-    if let Some(srid) = srid {
-        write_u32(out, srid);
-    }
+    .write(out, srid);
 }
 
 fn write_wkb_polygon(out: &mut Vec<u8>, polygon: &Polygon, axes: CoordinateAxes) {
-    let ring_count = polygon
-        .holes
-        .len()
-        .checked_add(1)
-        .expect("WKB ring count was checked during preflight");
-    write_count(out, ring_count);
-    write_wkb_sequence(out, &polygon.shell, axes);
-    for hole in polygon.holes.iter() {
-        write_wkb_sequence(out, hole, axes);
+    write_count(out, polygon.rings().len());
+    for (index, ring) in polygon.rings().enumerate() {
+        if polygon.ring_interior(index) == Some(SurfaceSide::Right) {
+            write_count(out, ring.coord_count());
+            for point in ring.coords().iter().rev() {
+                write_point(out, point, axes);
+            }
+        } else {
+            write_wkb_sequence(out, ring, axes);
+        }
     }
 }
 
@@ -586,10 +685,73 @@ fn checked_len(value: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::{MOrdinate, ZOrdinate};
+    use crate::geometry::types::SurfaceRing;
+    use crate::geometry::{GeometryErrorKind, MOrdinate, Ring, ZOrdinate};
     use crate::io::parse_wkb;
-    use crate::{CoordSeq, Ring};
 
+    #[test]
+    fn wkb_directs_selected_rings_without_changing_ordinate_records() {
+        let ring = Ring::closed(vec![
+            Point::new_raw_axes(-0.0, 0.0, ZOrdinate(Some(5.0)), MOrdinate(Some(7.0))),
+            Point::new_raw_axes(2.0, 0.0, ZOrdinate(Some(11.0)), MOrdinate(Some(13.0))),
+            Point::new_raw_axes(0.0, 2.0, ZOrdinate(Some(17.0)), MOrdinate(Some(19.0))),
+        ])
+        .unwrap();
+        let original = ring.coords().clone();
+        let source = Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(ring, SurfaceSide::Right),
+            Vec::new(),
+        ));
+        let encoded = to_wkb(&source, None, false).unwrap();
+        assert_eq!(encoded.len(), wkb_len(&source, false).unwrap());
+        let Shape::Polygon(decoded) = crate::io::parse_wkb(&encoded).unwrap().shape else {
+            panic!("polygon coordinate encoding");
+        };
+        let coordinates = decoded.shell().unwrap().coords();
+        assert_eq!(
+            coordinates
+                .xs()
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            [-0.0_f64, 0.0, 2.0, -0.0].map(f64::to_bits)
+        );
+        assert_eq!(coordinates.ys(), &[0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(coordinates.zs().unwrap(), &[5.0, 17.0, 11.0, 5.0]);
+        assert_eq!(coordinates.ms().unwrap(), &[7.0, 19.0, 13.0, 7.0]);
+        let Shape::Polygon(source) = source else {
+            unreachable!()
+        };
+        assert_eq!(source.shell().unwrap().coords(), &original);
+        assert_eq!(source.ring_interior(0), Some(SurfaceSide::Right));
+    }
+
+    #[test]
+    fn wkb_rejects_full_before_writing_but_retains_typed_empty() {
+        let full = Shape::Polygon(Polygon::full());
+        let nested = Shape::geometry_collection(vec![
+            Shape::Point(Point::new_raw_xy(3.0, 7.0)),
+            full.clone(),
+        ])
+        .unwrap();
+        let multipart = Shape::multi_polygon(CoordinateAxes::XY, vec![Polygon::full()]);
+        for source in [full, nested, multipart] {
+            let error = wkb_len(&source, false).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                crate::error::ErrorKind::Geometry(GeometryErrorKind::UnsupportedFullEncoding {
+                    format: "WKB"
+                })
+            ));
+            let mut output = vec![0x5A];
+            assert!(write_wkb_to_srid(&mut output, &source, None).is_err());
+            assert_eq!(output, [0x5A]);
+        }
+        let empty = Shape::typed_empty(GeometryKind::Polygon, CoordinateAxes::XY);
+        assert_eq!(to_wkb(&empty, None, false).unwrap(), [
+            1, 3, 0, 0, 0, 0, 0, 0, 0
+        ]);
+    }
     fn xy(x: f64, y: f64) -> Point {
         Point::new_raw_xy(x, y)
     }

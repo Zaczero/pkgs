@@ -5,8 +5,7 @@ description: gometry runtime, platform, optional-integration, and semantic-versi
 # Compatibility & deprecation policy
 
 gometry supports CPython 3.11–3.15 and free-threaded CPython 3.14t and 3.15t.
-[NumPy](https://numpy.org/) is required; system [GEOS](https://libgeos.org/),
-[GDAL](https://gdal.org/), and [PROJ](https://proj.org/) installations are not.
+NumPy is required; system GEOS, GDAL, and PROJ installations are not.
 
 ## Runtime and platform matrix
 
@@ -37,13 +36,13 @@ require those extras.
 
 | Boundary | Extra and minimum dependency | Supported entry points | Important boundary behavior |
 | --- | --- | --- | --- |
-| Arrow / [GeoArrow](https://geoarrow.org/) | `gometry[arrow]`, [`pyarrow>=24.0.0`](https://arrow.apache.org/docs/python/) for PyArrow objects | [`to_arrow`][gometry.Geometry.to_arrow], [`from_arrow`][gometry.from_arrow], [`from_arrow_batches`][gometry.from_arrow_batches] | Geometry uses GeoArrow capsules; cell arrays export primitive IDs or geohash tokens without PyArrow. C providers are trusted ABI participants and their buffer contents are validated. |
-| [pandas](https://pandas.pydata.org/) | `gometry[pandas]`, `pandas>=3.0.3`; `gometry[arrow]` for GeoArrow-backed `ArrowDtype` | [`GeometryArray.to_pandas`][gometry.GeometryArray.to_pandas], [`Features.to_pandas`][gometry.Features.to_pandas], [`from_pandas`][gometry.from_pandas] | Extension storage is shared; object Series rows and GeoArrow-backed Arrow columns are imported, and missing values become missing rows. |
-| [Polars](https://pola.rs/) | `gometry[polars]`, `polars>=1.42.0` | [`GeometryArray.to_polars`][gometry.GeometryArray.to_polars], [`Features.to_polars`][gometry.Features.to_polars], [`from_polars`][gometry.from_polars] | Uses WKB/EWKB binary storage; non-EPSG CRS and coordinate epochs need explicit restoration or loss acknowledgement. |
-| [GeoPandas](https://geopandas.org/) | `gometry[geopandas]`, `geopandas>=1.1.4` | [`GeometryArray.to_geopandas`][gometry.GeometryArray.to_geopandas], [`Features.to_geopandas`][gometry.Features.to_geopandas], [`from_geopandas`][gometry.from_geopandas] | Converts through the GeoPandas/[Shapely](https://shapely.readthedocs.io/) boundary; coordinate epochs require explicit loss acknowledgement on export. |
-| [GeoParquet](https://geoparquet.org/) | `gometry[arrow]` | [`Geometry.to_geoparquet`][gometry.Geometry.to_geoparquet], [`GeometryArray.to_geoparquet`][gometry.GeometryArray.to_geoparquet], [`Features.to_geoparquet`][gometry.Features.to_geoparquet], [`from_geoparquet`][gometry.from_geoparquet] | Uses PyArrow and GeoParquet column metadata; see [Arrow & storage](../ecosystem/arrow.md) for CRS and epoch portability. |
-| [lonboard](https://developmentseed.org/lonboard/) maps | `gometry[viz]`, `lonboard>=0.16.0` plus its map runtime | [`explore`][gometry.explore] (geometries, features, cells), `GeometryArray._repr_html_` | Reprojects toward WGS 84 for display and falls back to SVG when unavailable; built-in notebook previews need no extras. |
-| NumPy | Core dependency (`numpy>=1.26` on Python 3.11–3.14; `numpy>=2.5` on Python 3.15+) | Coordinate views and dense result arrays | Numeric results are read-only NumPy arrays; input buffer capture requires a quiescent producer and copies into native storage. gometry is not a Python Array API provider. See [NumPy arrays & coordinates](../ecosystem/numpy.md). |
+| Arrow / GeoArrow | `gometry[arrow]`, `pyarrow>=24.0.0` for PyArrow objects | [`to_arrow`][gometry.Geometry.to_arrow], [`from_arrow`][gometry.from_arrow] | Geometry uses GeoArrow capsules; cell arrays export primitive IDs or geohash tokens without PyArrow. C providers are trusted ABI participants and their buffer contents are validated. |
+| pandas | `gometry[pandas]`, `pandas>=3.0.3`; `gometry[arrow]` for GeoArrow-backed `ArrowDtype` | [`to_pandas`][gometry.GeometryArray.to_pandas], [`from_pandas`][gometry.from_pandas] | Extension storage is shared; object Series rows and GeoArrow-backed Arrow columns are imported, and missing values become missing rows. |
+| Polars | `gometry[polars]`, `polars>=1.42.0` | [`to_polars`][gometry.GeometryArray.to_polars], [`from_polars`][gometry.from_polars] | WKB/EWKB retains coordinate records and encodable identifiers, not the curve model or coordinate epoch. Supply the original Space on import when that interpretation matters. |
+| GeoPandas | `gometry[geopandas]`, `geopandas>=1.1.4` | [`to_geopandas`][gometry.GeometryArray.to_geopandas], [`from_geopandas`][gometry.from_geopandas] | Accepts planar geometry; explicitly convert non-planar geometry before export. GeoPandas retains supported CRS metadata, not the coordinate epoch. |
+| GeoParquet | `gometry[arrow]` | [`to_geoparquet`][gometry.GeometryArray.to_geoparquet], [`from_geoparquet`][gometry.from_geoparquet] | Uses PyArrow and GeoParquet column metadata; see [Arrow & storage](../ecosystem/arrow.md) for CRS and epoch portability. |
+| lonboard maps | `gometry[viz]`, `lonboard>=0.16.0` plus its map runtime | [`explore`][gometry.explore], notebook HTML preview | Prepare a planar WGS 84 display copy without changing the source geometry. |
+| NumPy | Core dependency `numpy>=1.26` | Coordinate views and dense result arrays | Numeric results are read-only NumPy arrays; input buffer capture requires a quiescent producer and copies into native storage. Gometry is not a Python Array API provider. See [NumPy arrays & coordinates](../ecosystem/numpy.md). |
 
 For protocol-level details, see [Ecosystem & interoperability](../ecosystem/index.md),
 [Arrow & storage](../ecosystem/arrow.md), and [Text & binary formats](../ecosystem/text-formats.md).
@@ -71,7 +70,7 @@ merely because they arrived as GeoJSON text.
 ## No legacy aliases
 
 The [migration guide](../migrating/index.md) maps source-library names to
-gometry's [API conventions](../api/conventions.md). Compatibility aliases are not provided.
+gometry's [API conventions](design.md). Compatibility aliases are not provided.
 
 ## See also
 

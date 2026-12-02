@@ -37,6 +37,25 @@ impl Interval {
         self.upper
     }
 
+    /// Whether both represented endpoints agree exactly. Signed zeros agree;
+    /// equal infinities also agree, so this is not a finiteness certificate.
+    #[expect(
+        clippy::float_cmp,
+        reason = "a narrow interval must not be mistaken for equal represented endpoints"
+    )]
+    pub(crate) const fn has_equal_bounds(self) -> bool {
+        self.lower == self.upper
+    }
+
+    /// The represented value of a finite point interval, if this is one.
+    pub(crate) const fn finite_singleton(self) -> Option<f64> {
+        if self.lower.is_finite() && self.has_equal_bounds() {
+            Some(self.lower)
+        } else {
+            None
+        }
+    }
+
     pub(crate) const fn contains_zero(self) -> bool {
         self.lower <= 0.0 && self.upper >= 0.0
     }
@@ -172,6 +191,24 @@ impl Interval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_interval_keeps_exact_bounds_and_distinguishes_finiteness() {
+        let zero = Interval::from_bounds(-0.0, 0.0);
+        assert!(zero.has_equal_bounds());
+        assert_eq!(
+            zero.finite_singleton().map(f64::to_bits),
+            Some((-0.0_f64).to_bits())
+        );
+        let infinity = Interval::exact(f64::INFINITY);
+        assert!(infinity.has_equal_bounds());
+        assert_eq!(infinity.finite_singleton(), None);
+        assert!(!Interval::exact(f64::NAN).has_equal_bounds());
+        assert_eq!(
+            Interval::from_bounds(1.0, 1.0_f64.next_up()).finite_singleton(),
+            None
+        );
+    }
 
     #[test]
     fn exact_zero_arithmetic_preserves_exact_interval_identities() {

@@ -88,9 +88,8 @@ pub(super) fn tile_cover(
     geom: &Bound<'_, PyAny>,
     zoom: &Bound<'_, PyAny>,
     cell_rule: CellRule,
-    #[pyo3(from_py_with = crate::strict_optional_i64)] max_cells: Option<i64>,
+    #[pyo3(from_py_with = parse_max_cells)] max_cells: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
-    let max_cells = parse_max_cells(max_cells)?;
     let zoom = parse_tile_zoom(zoom)?;
     grid_cover_dispatch(
         py,
@@ -98,13 +97,21 @@ pub(super) fn tile_cover(
         GridKind::Tile,
         max_cells,
         |geometry, effective_max_cells| {
-            let cover_shape = coverage_factory_shapes(geometry, "Tile")?;
-            if let Err(lat) = ensure_cover_shape_in_tile_domain(&cover_shape) {
+            if geometry.shape.is_empty() {
+                return Err(GridCoverError::Empty("Tile"));
+            }
+            if let Err(lat) = ensure_cover_shape_in_tile_domain(&geometry.shape) {
                 return Err(GridCoverError::TileLatitude(lat));
             }
+            let bbox_shape = (cell_rule == CellRule::Bbox)
+                .then(|| coverage_factory_shapes(geometry, "Tile"))
+                .transpose()?;
+            let cover_shape = bbox_shape
+                .as_ref()
+                .unwrap_or_else(|| geometry.shape.as_ref());
             build_rect_coverage_ids::<TileCoverSpec>(
                 geometry,
-                &cover_shape,
+                cover_shape,
                 zoom,
                 cell_rule,
                 effective_max_cells,

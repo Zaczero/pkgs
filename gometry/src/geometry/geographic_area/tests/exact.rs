@@ -210,6 +210,22 @@ fn exact_factorial_contraction_retains_scaled_terms_below_binary64_factors() {
 }
 
 #[test]
+fn surface_offset_cancels_before_physical_area_rounding() {
+    let area =
+        ExactFactorialArea::from_derivatives(&[ExactDyadic::from_i64(2)], &[ExactDyadic::one()])
+            .unwrap();
+    let scale = ExactDyadic::try_from_u128(false, 1, 1024).unwrap();
+    let offset = scale.clone().neg().try_add(ExactDyadic::one()).unwrap();
+
+    assert_eq!(
+        area.scaled_round_with_offset(&scale, &offset)
+            .unwrap()
+            .to_bits(),
+        1.0_f64.to_bits()
+    );
+}
+
+#[test]
 fn exact_publication_handles_scale_overflow_underflow_and_subnormal_quantization() {
     use crate::geometry::numerics::product::exact_power_of_two;
     let mut coefficients = [0.0; MAX_AUTHALIC_HARMONICS];

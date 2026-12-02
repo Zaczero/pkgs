@@ -1,8 +1,9 @@
-use super::{
-    EMPTY, Point, Result, Site, Triangulation, certified_delaunay, exact_delaunay, next_halfedge,
-};
+use super::{EMPTY, Result, exact_delaunay, next_halfedge};
+#[cfg(test)]
+use super::{Point, Site, Triangulation, certified_delaunay};
 use crate::geometry::numerics::product::ExactSign;
 
+#[cfg(test)]
 pub(crate) fn delaunay_triangulation(points: &[Point]) -> Result<Triangulation> {
     let mut sites = Vec::with_capacity(points.len());
     for (id, &point) in points.iter().enumerate() {

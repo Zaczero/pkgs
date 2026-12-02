@@ -1,9 +1,16 @@
+//! Planned native joins and budgeted offset/stroke emission.
+//!
+//! Plans own geometric joins; sinks share coordinate coalescing and mandatory
+//! reservations. Offset receipts bind emitted spans to original carriers or
+//! corners so attribute consumers need not reinterpret a rendered chord.
+
+use std::borrow::Cow;
+
 use crate::geometry::constructive::offset::{MiterConstruction, miter_join};
 use crate::geometry::constructive::{Result, emit_arc, unit_right_normal};
-use crate::geometry::overlay::ExactSourceInventory;
 use crate::geometry::segments::projection::segment_projection;
 use crate::geometry::{
-    BufferCapStyle, BufferJoinStyle, ExpansionBudget, Ordering, Orientation, Point, Polygon,
+    BufferCapStyle, BufferJoinStyle, ExpansionBudget, Orientation, Point, ProposalCapacity,
     Segment, SegmentProjection, XY, orientation, segment_cross_point, segments_intersect,
     wrap_index,
 };
@@ -131,7 +138,7 @@ pub(crate) fn convex_miter(
 /// walk before emission lets miters be demoted wherever inversion consumes
 /// an entire edge — the cancellation a greedy single-pass emitter breaks.
 pub(crate) struct WalkPlan<'a> {
-    points: &'a [Point],
+    points: Cow<'a, [Point]>,
     normals: Vec<(f64, f64)>,
     pub(crate) joins: Vec<WalkJoin>,
     cyclic: bool,
@@ -159,16 +166,91 @@ pub(crate) fn walk_plan_construction_count() -> usize {
 /// owns the duplicate rule, so every destination — count-only preflight,
 /// budgeted growth, and materialized columns — sees the identical sequence.
 pub(crate) trait WalkSink {
+    /// Accepted events; coordinate sinks coalesce adjacent duplicate sites.
+    fn len(&self) -> usize;
     fn push(&mut self, x: f64, y: f64, source: u32) -> Result<()>;
+
+    /// End an original offset carrier; the following joins keep corner origin.
+    fn push_carrier(&mut self, x: f64, y: f64, corner: u32, _: u32) -> Result<()> {
+        self.push(x, y, corner)
+    }
+
+    /// Optional arc samples leave slots for the remaining mandatory vertices.
+    fn optional_capacity(&self) -> usize {
+        0
+    }
+
+    fn push_optional(&mut self, x: f64, y: f64, source: u32) -> Result<()> {
+        self.push(x, y, source)
+    }
+
+    /// A round reversal belongs to the footprint, while a requested raw side
+    /// retains its straight reversal bridge. Joint sinks can retain that
+    /// distinction without resampling their common ordinary joins.
+    fn reversal_arc(
+        &mut self,
+        center: Point,
+        normal: (f64, f64),
+        distance: f64,
+        tolerance: Option<f64>,
+        source: u32,
+    ) -> Result<()> {
+        emit_reversal_arc(
+            center, normal.0, normal.1, distance, tolerance, source, self,
+        )
+    }
 }
 
-/// Materialized XY columns for a planned walk.  `sources` is present only on
-/// the offset-curve path, where generated vertices inherit their corner's
-/// Z/M ordinates.
+/// Original construction supporting the span arriving at one emitted site.
+#[derive(Clone, Copy)]
+pub(crate) enum WalkSpanSource {
+    /// Untrimmed offset carrier of this original walk edge.
+    Carrier(u32),
+    /// Join or excursion of this original walk corner.
+    Corner(u32),
+}
+
+/// One genuine corner image and the preceding span's original construction.
+pub(crate) struct WalkVertexSource {
+    /// Original walk corner whose genuine image produced this site.
+    pub(crate) corner: u32,
+    /// Construction preceding the site, before any emitted-chord noding.
+    pub(crate) incoming: WalkSpanSource,
+}
+
+/// Original construction receipts, separate from emitted chord fractions.
+pub(crate) struct WalkSources {
+    /// One receipt per accepted XY site, in the same column order.
+    pub(crate) vertices: Vec<WalkVertexSource>,
+    /// Additional genuine corner images coalesced at one output site.
+    coincident: Vec<(usize, u32)>,
+}
+
+impl WalkSources {
+    /// Every original corner represented by one accepted emitted site.
+    pub(crate) fn corners(&self, vertex: usize) -> impl Iterator<Item = u32> + '_ {
+        let start = self.coincident.partition_point(|&(site, _)| site < vertex);
+        std::iter::once(
+            self.vertices
+                .get(vertex)
+                .expect("source site belongs to the walk")
+                .corner,
+        )
+        .chain(
+            self.coincident
+                .iter()
+                .skip(start)
+                .take_while(move |&&(site, _)| site == vertex)
+                .map(|&(_, corner)| corner),
+        )
+    }
+}
+
+/// Materialized XY columns and optional original-construction receipts.
 pub(crate) struct WalkColumns {
     xs: Vec<f64>,
     ys: Vec<f64>,
-    sources: Option<Vec<u32>>,
+    sources: Option<WalkSources>,
 }
 
 impl WalkColumns {
@@ -176,11 +258,14 @@ impl WalkColumns {
         Self {
             xs: Vec::with_capacity(capacity),
             ys: Vec::with_capacity(capacity),
-            sources: track_sources.then(|| Vec::with_capacity(capacity)),
+            sources: track_sources.then(|| WalkSources {
+                vertices: Vec::with_capacity(capacity),
+                coincident: Vec::new(),
+            }),
         }
     }
 
-    pub(crate) fn into_columns(self) -> (Vec<f64>, Vec<f64>, Option<Vec<u32>>) {
+    pub(crate) fn into_columns(self) -> (Vec<f64>, Vec<f64>, Option<WalkSources>) {
         (self.xs, self.ys, self.sources)
     }
 
@@ -195,59 +280,75 @@ impl WalkColumns {
                 .is_some_and(|last| last.to_bits() == y.to_bits()))
     }
 
-    pub(crate) const fn len(&self) -> usize {
-        self.xs.len()
-    }
-}
-
-impl WalkSink for WalkColumns {
-    fn push(&mut self, x: f64, y: f64, source: u32) -> Result<()> {
-        // Exact adjacent duplicates (collinear runs or joins meeting edge
-        // offsets bit-for-bit) never reach the loop: every duplicate here is
-        // a zero-length noding segment downstream.
+    fn push_source(&mut self, x: f64, y: f64, corner: u32, incoming: WalkSpanSource) {
         if !self.needs_push(x, y) {
-            return Ok(());
+            let vertex = self.len().wrapping_sub(1);
+            if let Some(sources) = &mut self.sources
+                && sources
+                    .vertices
+                    .get(vertex)
+                    .expect("duplicate has a preceding site")
+                    .corner
+                    != corner
+                && sources.coincident.last() != Some(&(vertex, corner))
+            {
+                // Preserve the first nonzero incoming span. This duplicate is
+                // another corner image, not another segment or record weight.
+                sources.coincident.push((vertex, corner));
+            }
+            return;
         }
         self.xs.push(x);
         self.ys.push(y);
         if let Some(sources) = &mut self.sources {
-            sources.push(source);
+            sources.vertices.push(WalkVertexSource { corner, incoming });
         }
+    }
+}
+
+impl WalkSink for WalkColumns {
+    fn len(&self) -> usize {
+        self.xs.len()
+    }
+
+    fn push(&mut self, x: f64, y: f64, source: u32) -> Result<()> {
+        self.push_source(x, y, source, WalkSpanSource::Corner(source));
+        Ok(())
+    }
+
+    fn push_carrier(&mut self, x: f64, y: f64, corner: u32, edge: u32) -> Result<()> {
+        self.push_source(x, y, corner, WalkSpanSource::Carrier(edge));
         Ok(())
     }
 }
 
 /// Count-only companion to [`WalkColumns`].  It retains only the previous
 /// vertex because duplicate suppression is part of the emitted-work count.
-pub(crate) struct WalkCount<'a> {
+struct WalkCount {
     len: usize,
     previous: Option<(u64, u64)>,
     all_finite: bool,
-    budget: &'a ExpansionBudget,
 }
 
-impl WalkCount<'_> {
-    pub(crate) const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) const fn all_finite(&self) -> bool {
-        self.all_finite
-    }
-}
-
-impl<'a> WalkCount<'a> {
-    pub(crate) const fn budgeted(budget: &'a ExpansionBudget) -> Self {
+impl WalkCount {
+    const fn new() -> Self {
         Self {
             len: 0,
             previous: None,
             all_finite: true,
-            budget,
         }
+    }
+
+    const fn all_finite(&self) -> bool {
+        self.all_finite
     }
 }
 
-impl WalkSink for WalkCount<'_> {
+impl WalkSink for WalkCount {
+    fn len(&self) -> usize {
+        self.len
+    }
+
     fn push(&mut self, x: f64, y: f64, _: u32) -> Result<()> {
         let point = (x.to_bits(), y.to_bits());
         if self.previous == Some(point) {
@@ -255,28 +356,130 @@ impl WalkSink for WalkCount<'_> {
         }
         self.previous = Some(point);
         let next = self.len.wrapping_add(1);
-        self.budget.check_additional(next)?;
         self.len = next;
         self.all_finite &= x.is_finite() && y.is_finite();
         Ok(())
     }
 }
 
-/// Count the sole walk emitter, admit that exact count, then materialize it
-/// with an exact final allocation.  The preflight and output are deliberately
-/// the same [`WalkPlan::emit_into`] traversal, so arc, crossing, cap, and
-/// duplicate rules cannot drift into a second estimate.
-pub(crate) fn materialize_walk(
-    plan: &WalkPlan<'_>,
-    step_angle: f64,
+/// Count a pending proposal inside its borrowed observation-capacity view.
+struct BoundedWalkCount<'budget> {
+    count: WalkCount,
+    capacity: ProposalCapacity<'budget>,
+}
+
+impl WalkSink for BoundedWalkCount<'_> {
+    fn len(&self) -> usize {
+        self.count.len()
+    }
+
+    fn push(&mut self, x: f64, y: f64, source: u32) -> Result<()> {
+        self.count.push(x, y, source)?;
+        self.capacity.check_additional(self.count.len())
+    }
+
+    fn optional_capacity(&self) -> usize {
+        self.capacity.remaining().saturating_sub(self.count.len())
+    }
+}
+
+/// Count mandatory emission events independently of optional arc subdivision.
+///
+/// Duplicates still reserve one event: an intervening optional sample can make
+/// two identical mandatory records nonadjacent. This is a holdback, not spend
+/// or a precondition that rejects an otherwise affordable deduplicated walk.
+#[derive(Default)]
+struct MandatoryWalk {
+    events: usize,
+}
+
+impl WalkSink for MandatoryWalk {
+    fn len(&self) -> usize {
+        self.events
+    }
+
+    fn push(&mut self, _: f64, _: f64, _: u32) -> Result<()> {
+        self.events = self.events.wrapping_add(1);
+        Ok(())
+    }
+}
+
+/// Reserve later mandatory events while one deterministic emitter runs.
+struct ReservedWalk<'sink> {
+    sink: &'sink mut dyn WalkSink,
+    limit: usize,
+    mandatory: usize,
+}
+
+impl WalkSink for ReservedWalk<'_> {
+    fn len(&self) -> usize {
+        self.sink.len()
+    }
+
+    fn push(&mut self, x: f64, y: f64, source: u32) -> Result<()> {
+        self.mandatory = self.mandatory.saturating_sub(1);
+        self.sink.push(x, y, source)
+    }
+
+    fn push_carrier(&mut self, x: f64, y: f64, corner: u32, edge: u32) -> Result<()> {
+        self.mandatory = self.mandatory.saturating_sub(1);
+        self.sink.push_carrier(x, y, corner, edge)
+    }
+
+    fn optional_capacity(&self) -> usize {
+        self.limit
+            .saturating_sub(self.len())
+            .saturating_sub(self.mandatory)
+    }
+
+    fn push_optional(&mut self, x: f64, y: f64, source: u32) -> Result<()> {
+        self.sink.push_optional(x, y, source)
+    }
+}
+
+/// Materialize one complete walk, reserving later mandatory vertices before
+/// optional arc refinement. Both passes use the same original capacity and
+/// event reservation, so exact output allocation cannot change the sampling.
+pub(crate) fn materialize_emission<T>(
+    emit: impl FnMut(&mut dyn WalkSink) -> Result<T>,
     track_sources: bool,
     budget: &mut ExpansionBudget,
     reject_nonfinite: bool,
-) -> Result<Option<WalkColumns>> {
+) -> Result<Option<(WalkColumns, T)>> {
+    let output = propose_emission(
+        emit,
+        track_sources,
+        budget.proposal_capacity(0),
+        reject_nonfinite,
+    )?;
+    if let Some((columns, _)) = &output {
+        budget.add(columns.len())?;
+    }
+    Ok(output)
+}
+
+/// Prepare a complete source-labelled candidate without spending publication.
+/// Its count fits the borrowed observation capacity, including row holdbacks.
+pub(in crate::geometry::constructive) fn propose_emission<T>(
+    mut emit: impl FnMut(&mut dyn WalkSink) -> Result<T>,
+    track_sources: bool,
+    capacity: ProposalCapacity<'_>,
+    reject_nonfinite: bool,
+) -> Result<Option<(WalkColumns, T)>> {
+    let mut mandatory = MandatoryWalk::default();
+    emit(&mut mandatory)?;
+    let limit = capacity.remaining();
     let count_len = {
-        let mut count = WalkCount::budgeted(budget);
-        plan.emit_into(step_angle, &mut count)?;
-        if !count.all_finite() {
+        let mut count = BoundedWalkCount {
+            count: WalkCount::new(),
+            capacity,
+        };
+        emit(&mut ReservedWalk {
+            sink: &mut count,
+            limit,
+            mandatory: mandatory.events,
+        })?;
+        if !count.count.all_finite() {
             if reject_nonfinite {
                 return Err(crate::geometry::GeometryErrorKind::message(
                     "buffer calculation produced non-finite coordinates",
@@ -286,11 +489,58 @@ pub(crate) fn materialize_walk(
         }
         count.len()
     };
-    budget.add(count_len)?;
     let mut columns = WalkColumns::new(count_len, track_sources);
-    plan.emit_into(step_angle, &mut columns)?;
-    debug_assert_eq!(columns.xs.len(), count_len);
-    Ok(Some(columns))
+    let value = emit(&mut ReservedWalk {
+        sink: &mut columns,
+        limit,
+        mandatory: mandatory.events,
+    })?;
+    debug_assert_eq!(columns.len(), count_len);
+    Ok(Some((columns, value)))
+}
+
+/// Count the sole walk emitter, admit that exact count, then materialize it
+/// with an exact final allocation.  The preflight and output are deliberately
+/// the same [`WalkPlan::emit_into`] traversal, so arc, crossing, cap, and
+/// duplicate rules cannot drift into a second estimate.
+pub(crate) fn materialize_walk(
+    plan: &WalkPlan<'_>,
+    tolerance: Option<f64>,
+    track_sources: bool,
+    budget: &mut ExpansionBudget,
+    reject_nonfinite: bool,
+) -> Result<Option<WalkColumns>> {
+    materialize_emission(
+        |sink| plan.emit_into(tolerance, sink),
+        track_sources,
+        budget,
+        reject_nonfinite,
+    )
+    .map(|output| output.map(|(columns, ())| columns))
+}
+
+/// Prepare an offset candidate whose accepted visible result is charged later.
+pub(in crate::geometry::constructive) fn propose_walk(
+    plan: &WalkPlan<'_>,
+    tolerance: Option<f64>,
+    capacity: ProposalCapacity<'_>,
+) -> Result<Option<WalkColumns>> {
+    propose_emission(
+        |sink| plan.emit_into(tolerance, sink),
+        true,
+        capacity,
+        false,
+    )
+    .map(|output| output.map(|(columns, ())| columns))
+}
+
+/// Count a complete emitter with optional interiors disabled.
+pub(in crate::geometry::constructive) fn minimum_emission<T>(
+    emit: impl FnOnce(&mut dyn WalkSink) -> Result<T>,
+) -> Result<usize> {
+    let mut count = WalkCount::new();
+    emit(&mut count)?;
+    Ok(count.len())
 }
 
 /// Close a materialized XY loop at the only point where the duplicate closing
@@ -315,6 +565,60 @@ pub(crate) fn close_xy_loop(
 }
 
 impl<'a> WalkPlan<'a> {
+    /// Retain a prepared source across whole-row reservation and emission.
+    ///
+    /// Planning borrows during validation; the resulting normals and joins own
+    /// no references into that borrow, so the source can then move into the plan.
+    pub(crate) fn from_owned(
+        points: Vec<Point>,
+        cyclic: bool,
+        distance: f64,
+        rule: WalkJoinRule,
+    ) -> Result<Option<WalkPlan<'static>>> {
+        Self::owned_plan(points, cyclic, distance, rule, false)
+    }
+
+    /// Retain a buffer-side source, including its styled reversal joins.
+    pub(crate) fn from_owned_stroke(
+        points: Vec<Point>,
+        cyclic: bool,
+        distance: f64,
+        rule: WalkJoinRule,
+    ) -> Result<Option<WalkPlan<'static>>> {
+        Self::owned_plan(points, cyclic, distance, rule, true)
+    }
+
+    fn owned_plan(
+        points: Vec<Point>,
+        cyclic: bool,
+        distance: f64,
+        rule: WalkJoinRule,
+        style_reversals: bool,
+    ) -> Result<Option<WalkPlan<'static>>> {
+        let (normals, joins) = {
+            let Some(plan) = WalkPlan::plan(&points, cyclic, distance, rule, style_reversals)?
+            else {
+                return Ok(None);
+            };
+            (plan.normals, plan.joins)
+        };
+        Ok(Some(WalkPlan {
+            points: Cow::Owned(points),
+            normals,
+            joins,
+            cyclic,
+            distance,
+        }))
+    }
+
+    /// End geometric planning while retaining its source-corner attributes.
+    ///
+    /// Owned plans transfer their source allocation; borrowed plans retain their
+    /// original borrow. Normals and joins are released at this phase boundary.
+    pub(crate) fn into_source(self) -> Cow<'a, [Point]> {
+        self.points
+    }
+
     /// Plan and validate one walk. `None` when an edge degenerates or its
     /// offset cannot be represented. A numerically ambiguous near-fold is
     /// emitted as an excursion inside this walk rather than switching to a
@@ -330,6 +634,7 @@ impl<'a> WalkPlan<'a> {
 
     /// Plan a buffer walk, where exact 180-degree reversals use the requested
     /// join style just like other interior vertices.
+    #[cfg(test)]
     pub(crate) fn new_stroke(
         points: &'a [Point],
         cyclic: bool,
@@ -422,7 +727,7 @@ impl<'a> WalkPlan<'a> {
             joins.push(planned);
         }
         let mut plan = Self {
-            points,
+            points: Cow::Borrowed(points),
             normals,
             joins,
             cyclic,
@@ -441,12 +746,32 @@ impl<'a> WalkPlan<'a> {
             .expect("a walk plan has at least one edge")
     }
 
-    pub(crate) const fn source_len(&self) -> usize {
+    pub(crate) fn source_len(&self) -> usize {
         self.points.len()
     }
 
+    /// Literal endpoint at the start of this planned source traversal.
+    pub(crate) fn first_point(&self) -> Point {
+        *self.points.first().expect("a walk has source endpoints")
+    }
+
+    /// Literal endpoint at the end of this planned source traversal.
+    pub(crate) fn last_point(&self) -> Point {
+        *self.points.last().expect("a walk has source endpoints")
+    }
+
+    /// Native construction radius shared by every edge of this walk.
+    pub(crate) const fn distance(&self) -> f64 {
+        self.distance
+    }
+
+    /// The admitted source traversal, before any displacement or tessellation.
+    pub(crate) fn source_points(&self) -> &[Point] {
+        &self.points
+    }
+
     /// Demote any inside crossing clipping an edge to a BACKWARDS
-    /// traversal — entry parameter (the previous join's `t_out`) at or
+    /// traversal — entry parameter (the previous join's `t_out`) strictly
     /// past the exit (its own join's `t_in`), the signature of an edge
     /// consumed by inversion. The through-vertex excursion is the
     /// always-correct fallback: its lobe cancels in the winding
@@ -459,6 +784,9 @@ impl<'a> WalkPlan<'a> {
     /// the corresponding endpoint, which can only widen that edge's usable
     /// parameter interval. Therefore an already-scanned edge cannot become
     /// backwards later, and one source-ordered scan is the complete fixpoint.
+    /// Equal entry and exit retain a genuine collapsed contact. A missing
+    /// crossing leaves the corresponding source endpoint, so one crossing
+    /// alone cannot reverse its edge.
     fn validate(&mut self) -> crate::error::Result<()> {
         let joins = self.joins.len();
         if joins == 0 {
@@ -502,11 +830,10 @@ impl<'a> WalkPlan<'a> {
                     | WalkJoin::Straight => None,
                 }
             });
-            let backwards = match (entry, exit) {
-                (Some(entry), Some(exit)) => entry.cmp_along(exit)? != Ordering::Less,
-                (Some(entry), None) => entry.is_end(),
-                (None, Some(exit)) => exit.is_start(),
-                (None, None) => false,
+            let backwards = if let (Some(entry), Some(exit)) = (entry, exit) {
+                entry.cmp_along(exit)?.is_gt()
+            } else {
+                false
             };
             if backwards {
                 for join in [entry_join, exit_join].into_iter().flatten() {
@@ -528,6 +855,29 @@ impl<'a> WalkPlan<'a> {
         Ok(())
     }
 
+    /// Count the actual lowest-fidelity sites needed by a later complete walk.
+    ///
+    /// Optional arc interiors are disabled, while required reversal midpoints
+    /// and adjacent-site coalescing use the ordinary emitter. This reserves
+    /// publication, rather than rejecting on the larger mandatory event census.
+    pub(crate) fn mandatory_vertex_count(
+        &self,
+        tolerance: Option<f64>,
+        budget: &ExpansionBudget,
+    ) -> Result<usize> {
+        let count = self.mandatory_observation_count(tolerance)?;
+        budget.check_additional(count)?;
+        Ok(count)
+    }
+
+    /// Count mandatory input-proportional observations without publication admission.
+    pub(in crate::geometry::constructive) fn mandatory_observation_count(
+        &self,
+        tolerance: Option<f64>,
+    ) -> Result<usize> {
+        minimum_emission(|sink| self.emit_into(tolerance, sink))
+    }
+
     /// Append the walk's offset points: per-edge offsets stitched by the
     /// planned joins. Crossings and miters replace BOTH the incoming
     /// edge's end and the outgoing edge's start; on cyclic walks a wrap
@@ -537,7 +887,11 @@ impl<'a> WalkPlan<'a> {
     /// Emit into one materialized or count-only sink.  There is deliberately
     /// one branch sequence for dry-run planning and realized output: keeping
     /// two similar emitters was the source of the former undercount.
-    pub(crate) fn emit_into<S: WalkSink>(&self, step_angle: f64, sink: &mut S) -> Result<()> {
+    pub(crate) fn emit_into<S: WalkSink + ?Sized>(
+        &self,
+        tolerance: Option<f64>,
+        sink: &mut S,
+    ) -> Result<()> {
         let count = self.points.len();
         for (edge, &(nx, ny)) in self.normals.iter().enumerate() {
             let previous = if edge == 0 {
@@ -569,20 +923,25 @@ impl<'a> WalkPlan<'a> {
                 .expect("walk destination belongs to the source vertices");
             match self.joins.get(edge) {
                 Some(WalkJoin::Cross { point, .. } | WalkJoin::Miter { point }) => {
-                    sink.push(point.x, point.y, source)?;
+                    sink.push_carrier(point.x, point.y, source, edge as u32)?;
                 },
                 Some(WalkJoin::MiterCut { entry, exit }) => {
-                    sink.push(entry.x, entry.y, source)?;
+                    sink.push_carrier(entry.x, entry.y, source, edge as u32)?;
                     sink.push(exit.x, exit.y, source)?;
                 },
                 Some(WalkJoin::Arc { from_angle, sweep }) => {
-                    sink.push(w.x + self.distance * nx, w.y + self.distance * ny, source)?;
+                    sink.push_carrier(
+                        w.x + self.distance * nx,
+                        w.y + self.distance * ny,
+                        source,
+                        edge as u32,
+                    )?;
                     emit_arc(
                         w,
                         *from_angle,
                         *sweep,
                         self.distance,
-                        step_angle,
+                        tolerance,
                         source,
                         sink,
                     )?;
@@ -590,23 +949,30 @@ impl<'a> WalkPlan<'a> {
                 Some(WalkJoin::ReversalArc {
                     normal: (normal_x, normal_y),
                 }) => {
-                    sink.push(w.x + self.distance * nx, w.y + self.distance * ny, source)?;
-                    emit_reversal_arc(
-                        w,
-                        *normal_x,
-                        *normal_y,
-                        self.distance,
-                        step_angle,
+                    sink.push_carrier(
+                        w.x + self.distance * nx,
+                        w.y + self.distance * ny,
                         source,
-                        sink,
+                        edge as u32,
                     )?;
+                    sink.reversal_arc(w, (*normal_x, *normal_y), self.distance, tolerance, source)?;
                 },
                 Some(WalkJoin::Excursion) => {
-                    sink.push(w.x + self.distance * nx, w.y + self.distance * ny, source)?;
+                    sink.push_carrier(
+                        w.x + self.distance * nx,
+                        w.y + self.distance * ny,
+                        source,
+                        edge as u32,
+                    )?;
                     sink.push(w.x, w.y, source)?;
                 },
                 Some(WalkJoin::Straight) | None => {
-                    sink.push(w.x + self.distance * nx, w.y + self.distance * ny, source)?;
+                    sink.push_carrier(
+                        w.x + self.distance * nx,
+                        w.y + self.distance * ny,
+                        source,
+                        edge as u32,
+                    )?;
                 },
             }
         }
@@ -614,44 +980,35 @@ impl<'a> WalkPlan<'a> {
     }
 }
 
-fn emit_reversal_arc<S: WalkSink>(
+fn emit_reversal_arc<S: WalkSink + ?Sized>(
     center: Point,
     nx: f64,
     ny: f64,
     distance: f64,
-    step_angle: f64,
+    tolerance: Option<f64>,
     source: u32,
     sink: &mut S,
 ) -> crate::error::Result<()> {
-    let half_steps = (std::f64::consts::FRAC_PI_2 / step_angle).ceil() as usize;
-    let step = std::f64::consts::FRAC_PI_2 / half_steps as f64;
-    let (sin_step, cos_step) = step.sin_cos();
-    let (mut cos_theta, mut sin_theta) = (nx, ny);
-    for index in 1..=half_steps {
-        (cos_theta, sin_theta) = (
-            cos_theta * cos_step - sin_theta * sin_step,
-            sin_theta * cos_step + cos_theta * sin_step,
-        );
-        if index == half_steps {
-            (cos_theta, sin_theta) = (-ny, nx);
-        }
-        sink.push(
-            center.x + distance * cos_theta,
-            center.y + distance * sin_theta,
-            source,
-        )?;
-    }
-    for _ in 1..half_steps {
-        (cos_theta, sin_theta) = (
-            cos_theta * cos_step - sin_theta * sin_step,
-            sin_theta * cos_step + cos_theta * sin_step,
-        );
-        sink.push(
-            center.x + distance * cos_theta,
-            center.y + distance * sin_theta,
-            source,
-        )?;
-    }
+    let from = ny.atan2(nx);
+    emit_arc(
+        center,
+        from,
+        std::f64::consts::FRAC_PI_2,
+        distance,
+        tolerance,
+        source,
+        sink,
+    )?;
+    sink.push(center.x - distance * ny, center.y + distance * nx, source)?;
+    emit_arc(
+        center,
+        from + std::f64::consts::FRAC_PI_2,
+        std::f64::consts::FRAC_PI_2,
+        distance,
+        tolerance,
+        source,
+        sink,
+    )?;
     Ok(())
 }
 
@@ -659,13 +1016,13 @@ fn emit_reversal_arc<S: WalkSink>(
 /// arriving side's normal at the tip): round sweeps pi; flat connects
 /// directly (no points — the sides' endpoints already join); square adds
 /// the two extended corners.
-pub(crate) fn emit_cap<S: WalkSink>(
+pub(crate) fn emit_cap<S: WalkSink + ?Sized>(
     tip: Point,
     nx: f64,
     ny: f64,
     distance: f64,
     cap_style: BufferCapStyle,
-    step_angle: f64,
+    tolerance: Option<f64>,
     source: u32,
     sink: &mut S,
 ) -> Result<()> {
@@ -676,7 +1033,7 @@ pub(crate) fn emit_cap<S: WalkSink>(
                 ny.atan2(nx),
                 std::f64::consts::PI,
                 distance,
-                step_angle,
+                tolerance,
                 source,
                 sink,
             )?;
@@ -699,42 +1056,6 @@ pub(crate) fn emit_cap<S: WalkSink>(
         },
     }
     Ok(())
-}
-
-/// Clean one raw offset loop in its own arrangement and append its
-/// surviving `winding <= -1` pieces to `loops` — oriented CW (each piece
-/// arrives as a CCW shell from the polygonizer; reversing its open vertices
-/// keeps the subtracting orientation the final pass expects). Under erosion the
-/// pieces ARE the shrunk-shell lobes and stay in the same CW form.
-pub(crate) fn extend_cleaned(
-    loops: &mut Vec<(Vec<f64>, Vec<f64>)>,
-    raw: &(Vec<f64>, Vec<f64>),
-) -> Result<()> {
-    for piece in winding_region(std::slice::from_ref(raw), |winding| winding <= -1)? {
-        // Shrinking a simply-connected region cannot create nested
-        // structure — each surviving piece is a bare shell.
-        debug_assert!(piece.holes.is_empty());
-        let shell = piece.shell.coords();
-        let xs = shell.xs().iter().rev().skip(1).copied().collect();
-        let ys = shell.ys().iter().rev().skip(1).copied().collect();
-        loops.push((xs, ys));
-    }
-    Ok(())
-}
-
-/// Faces of the noded arrangement of the directed column `loops` whose
-/// winding number passes `keep`, re-assembled into nested polygons — the
-/// shared region engine behind both of the buffer's winding selections,
-/// running on the exact source partition: directed multiplicities give every
-/// face's winding from one traversal over the connected exact embedding.
-pub(in crate::geometry) fn winding_region(
-    loops: &[(Vec<f64>, Vec<f64>)],
-    keep: impl Fn(i32) -> bool,
-) -> Result<Vec<Polygon>> {
-    let inventory = ExactSourceInventory::from_raw_loops(loops)?;
-    let mut budget = crate::geometry::ExpansionBudget::new("winding_region", "exact partition");
-    let partition = inventory.partition(&mut budget)?;
-    inventory.winding_polygons(&partition, |winding| keep(winding as i32))
 }
 
 #[cfg(test)]
@@ -766,7 +1087,7 @@ mod tests {
         let mut budget = ExpansionBudget::new("test", "count");
         budget.add(GENERATED_ITEM_LIMIT).unwrap();
 
-        assert!(materialize_walk(&plan, 0.1, false, &mut budget, false).is_err());
+        assert!(materialize_walk(&plan, Some(0.1), false, &mut budget, false).is_err());
     }
 }
 

@@ -150,7 +150,10 @@ pub(crate) fn point_centroid(shape: &Shape) -> CoreResult<Option<(f64, f64)>> {
 }
 
 pub(super) fn polygon_rings(polygon: &Polygon) -> impl Iterator<Item = (&Ring, bool)> {
-    std::iter::once((&polygon.shell, false)).chain(polygon.holes.iter().map(|hole| (hole, true)))
+    polygon
+        .rings()
+        .enumerate()
+        .map(|(index, ring)| (ring, index != 0))
 }
 
 pub(super) fn anchor_vertex(xs: &[f64], ys: &[f64], visit: &mut impl FnMut(f64, f64)) {

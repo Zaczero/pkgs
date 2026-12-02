@@ -1,17 +1,28 @@
+//! Lossless index admission and bulk-tree construction.
+//!
+//! Stored values share exact Space identity. Declared empty columns bind that
+//! context without acquiring coordinate products; envelope admission precedes
+//! installation of persistent prepared plans.
+
+use std::collections::BTreeMap;
+
 use super::live_handles::LiveHandles;
-use crate::boundary::metadata;
 use crate::error::Result;
 use crate::geometry::{GeometryErrorKind, TopologyDomain, storage};
 use crate::py::index::{
-    Bound, BoxedRows, Frame, GeometryArrayStorage, IndexEntry, IndexRows, PackedRowAddressing,
+    Bound, BoxedRows, GeometryArrayStorage, IndexEntry, IndexRows, PackedRowAddressing,
     PackedStore, PyAny, PyAnyMethods as _, PyGeometry, PyGeometryArray, PyResult, PySpatialIndex,
-    Python, ShapeData, StaticStrForest, StaticStrTree, bounds_envelope, checked_index_handle_end,
-    cover_count_exceptions, exact_geometry, exact_geometry_array, geodesic_domain_invalid,
-    index_envelopes,
+    Python, ShapeData, Space, StaticStrForest, StaticStrTree, bounds_envelope,
+    checked_index_handle_end, cover_count_exceptions, exact_geometry, exact_geometry_array,
+    geodesic_pruning_requires_full_scan, index_bounds, index_envelopes, index_geographic_frame,
 };
+use crate::py::space::declared_space;
 
-pub(crate) fn spatial_index(mut items: Vec<PyGeometry>) -> Result<PySpatialIndex> {
-    let metadata = index_metadata(&items)?;
+pub(crate) fn spatial_index(
+    mut items: Vec<PyGeometry>,
+    declared: Option<Space>,
+) -> Result<PySpatialIndex> {
+    let metadata = bind_index_space(declared, index_metadata(&items)?)?;
     let scan = scan_spatial_index_rows(items.iter().map(Some), metadata.as_ref())?;
     for item in &mut items {
         *item = item.with_prepared_plan(item.prepared_plan());
@@ -25,14 +36,13 @@ struct IndexScan {
     entries: Vec<IndexEntry>,
     live_handles: LiveHandles,
     non_prunable_live: usize,
-    domain: TopologyDomain,
 }
 
 /// Build over sparse input rows. ``None`` rows consume an input handle without
 /// entering the live-handle directory, so later rows retain their original ids.
 fn spatial_index_rows(
     items: Vec<Option<PyGeometry>>,
-    metadata: Option<Frame>,
+    metadata: Option<Space>,
 ) -> Result<PySpatialIndex> {
     let scan = scan_spatial_index_rows(items.iter().map(Option::as_ref), metadata.as_ref())?;
     let rows = items
@@ -45,13 +55,13 @@ fn spatial_index_rows(
 
 fn scan_spatial_index_rows<'a>(
     items: impl ExactSizeIterator<Item = Option<&'a PyGeometry>>,
-    metadata: Option<&Frame>,
+    metadata: Option<&Space>,
 ) -> Result<IndexScan> {
     let total_rows = checked_index_handle_end(0, items.len())?;
-    let domain = metadata
-        .map(crate::geometry::topology_domain)
-        .transpose()?
-        .unwrap_or(TopologyDomain::Cartesian);
+    // Binding empty input is metadata-only. Resolve the coordinate products
+    // only when a row actually contributes an envelope, then retain them.
+    let domain = std::cell::OnceCell::new();
+    let geographic_frame = std::cell::OnceCell::new();
     let mut entries = Vec::new();
     let mut live_handles = LiveHandles::default();
     let mut non_prunable_live = 0_usize;
@@ -59,7 +69,20 @@ fn scan_spatial_index_rows<'a>(
         let Some(item) = item else {
             continue;
         };
-        let Some(bounds) = item.shape.bounds() else {
+        let coordinate_bounds = item.shape.bounds();
+        if coordinate_bounds.is_none() && item.shape.shape().is_empty() {
+            continue;
+        }
+        let domain = *domain.get_or_try_init(|| {
+            metadata
+                .map(crate::geometry::topology_domain)
+                .transpose()
+                .map(|domain| domain.unwrap_or(TopologyDomain::Cartesian))
+        })?;
+        let geographic_frame = *geographic_frame.get_or_try_init(|| {
+            metadata.map_or(Ok(None), |space| index_geographic_frame(space, domain))
+        })?;
+        let Some(bounds) = index_bounds(item.shape.shape(), coordinate_bounds, domain)? else {
             continue;
         };
         let cover = index_envelopes(item.shape.shape(), bounds, domain)?;
@@ -67,25 +90,26 @@ fn scan_spatial_index_rows<'a>(
             entries.push(IndexEntry { idx, envelope });
         }
         live_handles.insert(idx);
-        if matches!(domain, TopologyDomain::Geographic(_)) {
-            non_prunable_live = non_prunable_live.wrapping_add(usize::from(
-                geodesic_domain_invalid(item.shape.shape(), domain),
-            ));
-        }
+        non_prunable_live =
+            non_prunable_live.wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
+                Some(item.shape.shape()),
+                coordinate_bounds,
+                domain,
+                geographic_frame,
+            )));
     }
     Ok(IndexScan {
         total_rows,
         entries,
         live_handles,
         non_prunable_live,
-        domain,
     })
 }
 
 fn finish_spatial_index(
     boxed: BoxedRows,
     scan: IndexScan,
-    metadata: Option<Frame>,
+    metadata: Option<Space>,
 ) -> Result<PySpatialIndex> {
     // Skipped empty rows consume handles, so the initial tree boundary remains
     // the complete input length even though the directory contains only live rows.
@@ -93,7 +117,7 @@ fn finish_spatial_index(
     let cover_counts = cover_count_exceptions(&scan.entries);
     Ok(PySpatialIndex {
         rows: IndexRows {
-            packed: None,
+            packed: BTreeMap::new(),
             boxed,
             next_handle: total_rows,
             live_handles: scan.live_handles,
@@ -104,16 +128,14 @@ fn finish_spatial_index(
         overflow: StaticStrForest::new(),
         mutation_gen: 0,
         metadata,
-        cached_domain: scan.domain,
         non_prunable_live: scan.non_prunable_live,
     })
 }
 
 /// Build packed entries directly from the retained array owner. Empty and
 /// missing rows consume their logical handles without becoming live.
-fn packed_index_payload(
+pub(super) fn packed_index_payload(
     array: &PyGeometryArray,
-    domain: TopologyDomain,
 ) -> Result<(Vec<IndexEntry>, LiveHandles, usize, PackedRowAddressing)> {
     let present_count = array
         .missing()
@@ -121,6 +143,8 @@ fn packed_index_payload(
     let mut entries = Vec::with_capacity(present_count);
     let mut live_handles = LiveHandles::default();
     let mut non_prunable_live = 0_usize;
+    let domain = std::cell::OnceCell::new();
+    let geographic_frame = std::cell::OnceCell::new();
     let mut present_ordinals = (array.missing().is_some()
         && matches!(
             array.storage(),
@@ -148,31 +172,59 @@ fn packed_index_payload(
             .as_ref()
             .and_then(|bounds| bounds.get(logical).copied().flatten())
             .or_else(|| shape_row.quick_bounds());
+        if bounds.is_none() && shape_row.is_empty() {
+            continue;
+        }
+        let domain = *domain.get_or_try_init(|| crate::geometry::topology_domain(&array.frame))?;
+        let geographic_frame =
+            *geographic_frame.get_or_try_init(|| index_geographic_frame(&array.frame, domain))?;
+        let bounds = match (domain, bounds) {
+            (TopologyDomain::Spherical(_), cached) => {
+                shape_row.with_shape(|shape| index_bounds(shape, cached, domain))??
+            },
+            (_, Some(bounds)) => Some(bounds),
+            (_, None) => shape_row.with_shape(|shape| index_bounds(shape, None, domain))??,
+        };
         let Some(bounds) = bounds else {
             continue;
         };
-        let mut row_non_prunable = false;
-        match domain {
+        let row_non_prunable = match domain {
             TopologyDomain::Cartesian => {
                 entries.push(IndexEntry {
                     idx: logical,
                     envelope: bounds_envelope(bounds),
                 });
+                geographic_frame == Some(crate::geographic::GeographicFrame::crs84())
+                    && shape_row.with_shape(|shape| {
+                        geodesic_pruning_requires_full_scan(
+                            Some(shape),
+                            Some(bounds),
+                            domain,
+                            geographic_frame,
+                        )
+                    })?
             },
-            TopologyDomain::Geographic(_) => shape_row.try_with_shape(|shape| {
-                let cover = index_envelopes(shape, bounds, domain)?;
-                entries.extend(cover.entries().iter().map(|&envelope| IndexEntry {
-                    idx: logical,
-                    envelope,
-                }));
-                row_non_prunable = geodesic_domain_invalid(shape, domain);
-                Ok::<_, crate::error::Error>(())
-            })?,
-        }
+            TopologyDomain::Chart(_) | TopologyDomain::Spherical(_) => {
+                let mut non_prunable = false;
+                shape_row.try_with_shape(|shape| {
+                    let cover = index_envelopes(shape, bounds, domain)?;
+                    entries.extend(cover.entries().iter().map(|&envelope| IndexEntry {
+                        idx: logical,
+                        envelope,
+                    }));
+                    non_prunable = geodesic_pruning_requires_full_scan(
+                        Some(shape),
+                        Some(bounds),
+                        domain,
+                        geographic_frame,
+                    );
+                    Ok::<_, crate::error::Error>(())
+                })?;
+                non_prunable
+            },
+        };
         live_handles.insert(logical);
-        if matches!(domain, TopologyDomain::Geographic(_)) {
-            non_prunable_live = non_prunable_live.wrapping_add(usize::from(row_non_prunable));
-        }
+        non_prunable_live = non_prunable_live.wrapping_add(usize::from(row_non_prunable));
     }
     let addressing = present_ordinals.map_or(PackedRowAddressing::Logical, |handles| {
         debug_assert_eq!(handles.len(), present_count);
@@ -183,28 +235,26 @@ fn packed_index_payload(
 }
 
 pub(crate) fn packed_spatial_index(array: &PyGeometryArray) -> Result<Option<PySpatialIndex>> {
-    if array.len() == 0 {
+    if !matches!(array.storage(), GeometryArrayStorage::Packed(_)) {
         return Ok(None);
     }
     let total_rows = checked_index_handle_end(0, array.len())?;
-    let metadata = array
-        .missing()
-        .is_none_or(|missing| missing.present_count() != 0)
-        .then(|| array.frame.clone());
-    let domain = metadata
-        .as_ref()
-        .map(crate::geometry::topology_domain)
-        .transpose()?
-        .unwrap_or(TopologyDomain::Cartesian);
-    let (entries, live_handles, non_prunable_live, addressing) =
-        packed_index_payload(array, domain)?;
+    let metadata = Some(array.frame.clone());
+    let (entries, live_handles, non_prunable_live, addressing) = packed_index_payload(array)?;
     let cover_counts = cover_count_exceptions(&entries);
     Ok(Some(PySpatialIndex {
         rows: IndexRows {
-            packed: Some(PackedStore {
-                source: array.clone(),
-                addressing,
-            }),
+            packed: if live_handles.is_empty() {
+                BTreeMap::new()
+            } else {
+                std::iter::once((0, PackedStore {
+                    end: total_rows,
+                    live: live_handles.len(),
+                    source: array.clone(),
+                    addressing,
+                }))
+                .collect()
+            },
             boxed: BoxedRows::default(),
             next_handle: total_rows,
             live_handles,
@@ -215,7 +265,6 @@ pub(crate) fn packed_spatial_index(array: &PyGeometryArray) -> Result<Option<PyS
         overflow: StaticStrForest::new(),
         mutation_gen: 0,
         metadata,
-        cached_domain: domain,
         non_prunable_live,
     }))
 }
@@ -225,9 +274,11 @@ pub(crate) fn packed_spatial_index(array: &PyGeometryArray) -> Result<Option<PyS
 pub(crate) fn build_spatial_index(
     py: Python<'_>,
     values: &Bound<'_, PyAny>,
+    selected: Option<&Space>,
 ) -> PyResult<PySpatialIndex> {
+    let declared = bind_index_space(selected.cloned(), declared_space(values).cloned())?;
     if let Some(geometry) = exact_geometry(values) {
-        return Ok(py.detach(|| spatial_index(vec![geometry.clone()]))?);
+        return Ok(py.detach(|| spatial_index(vec![geometry.clone()], declared))?);
     }
     if let Some(array) = exact_geometry_array(values) {
         return Ok(py.detach(|| spatial_index_array(array))?);
@@ -239,20 +290,22 @@ pub(crate) fn build_spatial_index(
             raw_items.iter(),
             true,
             crate::io::LegacyGeoJsonCrsPolicy::Adopt(None),
+            declared.as_ref(),
         )?;
-        return Ok(py.detach(move || spatial_index(items))?);
+        return Ok(py.detach(move || spatial_index(items, declared))?);
     }
     let present = crate::coerce_present_geometry_items(
         raw_items.iter().filter(|item| !item.is_none()),
         true,
         crate::io::LegacyGeoJsonCrsPolicy::Adopt(None),
+        declared.as_ref(),
     )?;
     let missing: Vec<_> = raw_items
         .iter()
         .map(pyo3::types::PyAnyMethods::is_none)
         .collect();
     Ok(py.detach(move || {
-        let metadata = index_metadata(&present)?;
+        let metadata = bind_index_space(declared, index_metadata(&present)?)?;
         let mut present = present.into_iter();
         let rows = missing
             .into_iter()
@@ -286,11 +339,8 @@ fn spatial_index_array(array: &PyGeometryArray) -> Result<PySpatialIndex> {
             },
         })
         .collect::<Result<Vec<_>>>()?;
-    // Missing rows do not establish a frame for later insertions.
-    let metadata = rows
-        .iter()
-        .any(Option::is_some)
-        .then(|| array.frame.clone());
+    // The source column declares its interpretation independently of liveness.
+    let metadata = Some(array.frame.clone());
     spatial_index_rows(rows, metadata)
 }
 
@@ -326,11 +376,62 @@ pub(crate) fn restore_spatial_index(
     }
 
     let metadata = (has_metadata || !handles.is_empty()).then(|| values.frame.clone());
+    if matches!(values.storage(), GeometryArrayStorage::Packed(_)) {
+        let (mut entries, live, non_prunable_live, _) = packed_index_payload(values)?;
+        if live.len() != handles.len() {
+            return Err(GeometryErrorKind::message(
+                "spatial index pickle payload marks an empty geometry as live",
+            ));
+        }
+        for entry in &mut entries {
+            // Packed entries name logical rows of the same restored payload.
+            entry.idx = handles.get(entry.idx).copied().ok_or_else(|| {
+                GeometryErrorKind::message("spatial index pickle entry has no restored handle")
+            })?;
+        }
+        let cover_counts = cover_count_exceptions(&entries);
+        let packed = if let (Some(&start), Some(&last)) = (handles.first(), handles.last()) {
+            std::iter::once((start, PackedStore {
+                // Restored handles are strictly less than `total_rows`.
+                end: last.wrapping_add(1),
+                live: handles.len(),
+                source: values.clone(),
+                addressing: PackedRowAddressing::Handles(std::sync::Arc::from(handles)),
+            }))
+            .collect()
+        } else {
+            BTreeMap::new()
+        };
+        return Ok(PySpatialIndex {
+            rows: IndexRows {
+                packed,
+                boxed: BoxedRows::default(),
+                next_handle: total_rows,
+                live_handles: LiveHandles::from_sorted(handles.iter().copied()),
+            },
+            bulk: StaticStrTree::build(entries, total_rows)?,
+            bulk_dead_entries: 0,
+            cover_counts,
+            overflow: StaticStrForest::new(),
+            mutation_gen: 0,
+            metadata,
+            non_prunable_live,
+        });
+    }
     let domain = metadata
         .as_ref()
         .map(crate::geometry::topology_domain)
         .transpose()?
         .unwrap_or(TopologyDomain::Cartesian);
+    let geographic_frame = if handles.is_empty() {
+        None
+    } else {
+        metadata
+            .as_ref()
+            .map(|space| index_geographic_frame(space, domain))
+            .transpose()?
+            .flatten()
+    };
     let mut entries = Vec::with_capacity(values.len());
     let mut rows = Vec::with_capacity(values.len());
     let mut non_prunable_live = 0_usize;
@@ -343,7 +444,8 @@ pub(crate) fn restore_spatial_index(
             row.row().with_shape(std::clone::Clone::clone)?,
         )));
         let geometry = PyGeometry::from_prepared_plan(&plan, values.frame.clone());
-        let Some(bounds) = geometry.shape.bounds() else {
+        let Some(bounds) = index_bounds(geometry.shape.shape(), geometry.shape.bounds(), domain)?
+        else {
             return Err(GeometryErrorKind::message(format!(
                 "spatial index pickle payload marks empty handle {handle} as live"
             )));
@@ -355,11 +457,13 @@ pub(crate) fn restore_spatial_index(
                 envelope,
             });
         }
-        if matches!(domain, TopologyDomain::Geographic(_)) {
-            non_prunable_live = non_prunable_live.wrapping_add(usize::from(
-                geodesic_domain_invalid(geometry.shape.shape(), domain),
-            ));
-        }
+        non_prunable_live =
+            non_prunable_live.wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
+                Some(geometry.shape.shape()),
+                geometry.shape.bounds(),
+                domain,
+                geographic_frame,
+            )));
         rows.push(geometry);
     }
 
@@ -368,7 +472,7 @@ pub(crate) fn restore_spatial_index(
     let cover_counts = cover_count_exceptions(&entries);
     Ok(PySpatialIndex {
         rows: IndexRows {
-            packed: None,
+            packed: BTreeMap::new(),
             boxed,
             next_handle: total_rows,
             live_handles,
@@ -379,19 +483,34 @@ pub(crate) fn restore_spatial_index(
         overflow: StaticStrForest::new(),
         mutation_gen: 0,
         metadata,
-        cached_domain: domain,
         non_prunable_live,
     })
 }
 
-/// The CRS + coordinate epoch shared by every item, or `None` for an empty
-/// index. Errors if items disagree — an index over mixed frames is meaningless.
-pub(crate) fn index_metadata(items: &[PyGeometry]) -> Result<Option<Frame>> {
-    if items.is_empty() {
+/// Exact retained Space of every stored item, or no binding for anonymous
+/// empty input. Computational equivalence cannot preserve lossless readback.
+pub(crate) fn index_metadata(items: &[PyGeometry]) -> Result<Option<Space>> {
+    let Some(first) = items.first() else {
         return Ok(None);
+    };
+    for item in items.iter().skip(1) {
+        first
+            .frame
+            .check_stored_identity(&item.frame, "spatial index")?;
     }
-    // The canonical shared-frame gate: per-axis CRSMismatchError messages.
-    Ok(Some(metadata::common_frame(items, "spatial index")?))
+    Ok(Some(first.frame.clone()))
+}
+
+/// Bind explicit/source-declared context without relabelling stored values.
+fn bind_index_space(selected: Option<Space>, inferred: Option<Space>) -> Result<Option<Space>> {
+    match (selected, inferred) {
+        (Some(selected), Some(inferred)) => {
+            selected.check_stored_identity(&inferred, "spatial index")?;
+            Ok(Some(selected))
+        },
+        (Some(space), None) | (None, Some(space)) => Ok(Some(space)),
+        (None, None) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +522,8 @@ mod ownership_tests {
     use super::*;
     use crate::HeapSize;
     use crate::crs::frame;
+    use crate::geometry::space::GeometryModel;
+    use crate::geometry::storage::areal::PolygonRegions;
     use crate::geometry::{
         Bounds, CoordSeq, CsrOffsetColumn, LineSeq, Point, PolygonLevel, RingLevel, Shape,
         SharedSlice,
@@ -411,7 +532,7 @@ mod ownership_tests {
     fn points() -> PyGeometryArray {
         PyGeometryArray::packed_points(
             CoordSeq::try_from_vecs(vec![0.0, 10.0], vec![0.0, 10.0], None, None).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -421,7 +542,7 @@ mod ownership_tests {
             CoordSeq::try_from_vecs((0..34).map(f64::from).collect(), vec![0.0; 34], None, None)
                 .unwrap(),
             CsrOffsetColumn::try_new(vec![0, 34], 34).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -437,7 +558,8 @@ mod ownership_tests {
             .unwrap(),
             CsrOffsetColumn::<RingLevel>::try_new(vec![0, 5], 5).unwrap(),
             CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1], 1).unwrap(),
-            Frame::None,
+            PolygonRegions::Planar,
+            Space::default(),
         )
         .unwrap()
     }
@@ -452,7 +574,7 @@ mod ownership_tests {
                 None,
             )
             .unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let missing = storage::ValidityMask::from_vec(missing.len(), missing)
@@ -480,7 +602,7 @@ mod ownership_tests {
         let source = PyGeometryArray::packed_points(
             CoordSeq::try_from_vecs(vec![10.0, 20.0, 30.0], vec![1.0, 2.0, 3.0], None, None)
                 .unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         PyGeometryArray::scatter_present_rows(&source, mask).unwrap()
@@ -490,7 +612,7 @@ mod ownership_tests {
         let source = PyGeometryArray::packed_lines(
             CoordSeq::try_from_vecs(vec![0.0, 1.0, 10.0, 11.0], vec![0.0; 4], None, None).unwrap(),
             CsrOffsetColumn::try_new(vec![0, 2, 4], 4).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let missing = storage::ValidityMask::from_vec(3, vec![false, true, false])
@@ -499,9 +621,124 @@ mod ownership_tests {
     }
 
     #[test]
+    fn empty_and_missing_columns_keep_their_binding_and_handle_domain() {
+        let space = Space::planar(frame::Frame::Crs("EPSG:3857".into()));
+        let packed_empty = points()
+            .gather_logical_rows(&[])
+            .unwrap()
+            .retag_frame(space.clone());
+        let packed_missing = compact_points(vec![true, true]).retag_frame(space.clone());
+        let mixed_empty = PyGeometryArray::mixed_shapes(Vec::new(), space.clone()).unwrap();
+        let mask = storage::ValidityMask::from_vec(2, vec![true, true]).unwrap();
+        let mixed_missing = PyGeometryArray::mixed_shapes(
+            vec![Shape::empty_point(), Shape::empty_point()],
+            space.clone(),
+        )
+        .unwrap()
+        .with_missing_mask(Some(mask))
+        .unwrap();
+        for source in [packed_empty, packed_missing, mixed_empty, mixed_missing] {
+            let mut index = spatial_index_array(&source).unwrap();
+            assert_eq!(index.metadata.as_ref(), Some(&space));
+            assert!(index.rows.live_handles.is_empty());
+            assert_eq!(index.rows.next_handle, source.len());
+            let rejected =
+                PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(2.0, 3.0)), Space::default());
+            index.insert_one(&rejected).unwrap_err();
+            assert_eq!(index.rows.next_handle, source.len());
+            assert_eq!(index.metadata.as_ref(), Some(&space));
+            let accepted =
+                PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(2.0, 3.0)), space.clone());
+            let handle = index.insert_one(&accepted).unwrap();
+            assert_eq!(handle, source.len());
+            assert!(index.remove_handle(handle).unwrap());
+            assert_eq!(index.metadata.as_ref(), Some(&space));
+            assert_eq!(index.rows.next_handle, source.len().wrapping_add(1));
+        }
+    }
+
+    #[test]
+    fn explicit_empty_binding_is_distinct_from_an_unbound_index() {
+        let anonymous = spatial_index(Vec::new(), None).unwrap();
+        let declared = spatial_index(Vec::new(), Some(Space::default())).unwrap();
+        assert!(anonymous.metadata.is_none());
+        assert_eq!(declared.metadata.as_ref(), Some(&Space::default()));
+        assert_eq!(anonymous.rows.next_handle, 0);
+        assert_eq!(declared.rows.next_handle, 0);
+    }
+
+    #[test]
+    fn coordinate_free_full_stays_live_across_index_owners() {
+        let space =
+            Space::new(frame::Frame::Crs("EPSG:4326".into()), GeometryModel::Chart).unwrap();
+        let shape = Shape::Polygon(crate::geometry::Polygon::full());
+        assert!(shape.bounds().is_none());
+        assert!(!shape.is_empty());
+        let full = PyGeometry::with_frame(shape.clone(), space.clone());
+        let packed = PyGeometryArray::from_shapes(vec![shape.clone()], space.clone()).unwrap();
+        let mixed = PyGeometryArray::mixed_shapes(vec![shape], space.clone()).unwrap();
+        let query =
+            PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(100.0, 40.0)), space.clone());
+        let indexes = [
+            spatial_index(vec![full.clone()], None).unwrap(),
+            spatial_index_array(&packed).unwrap(),
+            spatial_index_array(&mixed).unwrap(),
+            restore_spatial_index(&packed, &[0], 7, true).unwrap(),
+        ];
+        for mut index in indexes {
+            assert_eq!(index.metadata.as_ref(), Some(&space));
+            assert_eq!(index.rows.live_handles.iter().collect::<Vec<_>>(), [0]);
+            let default_metric = crate::crs::MetricSelection::Default;
+            assert_eq!(
+                index
+                    .candidate_ids_sorted(&query, None, default_metric, None)
+                    .unwrap(),
+                [0]
+            );
+            assert_eq!(
+                index
+                    .candidate_ids_sorted(&full, None, default_metric, None)
+                    .unwrap(),
+                [0]
+            );
+            assert!(
+                index
+                    .geometry_at_handle(0)
+                    .unwrap()
+                    .shape
+                    .bounds()
+                    .is_none()
+            );
+
+            let next = index.rows.next_handle;
+            assert_eq!(index.insert_one(&full).unwrap(), next);
+            assert_eq!(
+                index
+                    .candidate_ids_sorted(&query, None, default_metric, None)
+                    .unwrap(),
+                [0, next]
+            );
+            assert_eq!(index.insert_items(vec![full.clone()]).unwrap(), [next + 1]);
+            assert_eq!(index.insert_array(&packed).unwrap(), [next + 2]);
+            assert_eq!(
+                index
+                    .candidate_ids_sorted(&query, None, default_metric, None)
+                    .unwrap(),
+                [0, next, next + 1, next + 2]
+            );
+            assert_eq!(
+                index
+                    .candidate_ids_sorted(&full, None, default_metric, None)
+                    .unwrap(),
+                [0, next, next + 1, next + 2]
+            );
+        }
+    }
+
+    #[test]
     fn packed_sources_are_indexed_without_build_time_boxes() {
         let point_index = packed_spatial_index(&points()).unwrap().unwrap();
-        assert!(point_index.rows.packed.is_some());
+        assert_eq!(point_index.rows.packed.len(), 1);
         assert!(point_index.rows.boxed.is_empty());
         let (point_bounds, point_allocations) = crate::test_support::allocation_count(|| {
             point_index
@@ -515,7 +752,7 @@ mod ownership_tests {
         assert!(point_bounds.is_some());
 
         let line_index = packed_spatial_index(&long_lines()).unwrap().unwrap();
-        assert!(line_index.rows.packed.is_some());
+        assert_eq!(line_index.rows.packed.len(), 1);
         assert!(line_index.rows.boxed.is_empty());
         let (_, line_allocations) = crate::test_support::allocation_count(|| {
             line_index
@@ -528,7 +765,7 @@ mod ownership_tests {
         assert_eq!(line_allocations, 0);
 
         let polygon_index = packed_spatial_index(&polygons()).unwrap().unwrap();
-        assert!(polygon_index.rows.packed.is_some());
+        assert_eq!(polygon_index.rows.packed.len(), 1);
         assert!(polygon_index.rows.boxed.is_empty());
         let (_, polygon_allocations) = crate::test_support::allocation_count(|| {
             polygon_index
@@ -542,10 +779,103 @@ mod ownership_tests {
 
         let source = points();
         let mut index = packed_spatial_index(&source).unwrap().unwrap();
-        let inserted = index.rows.packed.as_ref().unwrap().source.clone();
+        let inserted = index.rows.packed[&0].source.clone();
         let handles = index.insert_array(&inserted).unwrap();
         assert_eq!(handles, [2, 3]);
-        assert_eq!(index.rows.boxed.len(), 2);
+        assert!(index.rows.boxed.is_empty());
+        assert_eq!(index.rows.packed.len(), 2);
+    }
+
+    #[test]
+    fn packed_batches_release_independently_without_reusing_handles() {
+        let first = points();
+        let second = points();
+        let first_owner = first.row_products.owner_weak();
+        let second_owner = second.row_products.owner_weak();
+        let coordinates = |array: &PyGeometryArray| match array.storage() {
+            GeometryArrayStorage::Packed(storage::PackedStorage::Points { coords, .. }) => {
+                Arc::downgrade(coords)
+            },
+            GeometryArrayStorage::Mixed(_) | GeometryArrayStorage::Packed(_) => {
+                panic!("fixture has packed points")
+            },
+        };
+        let first_coordinates = coordinates(&first);
+        let second_coordinates = coordinates(&second);
+        let mut index = packed_spatial_index(&first).unwrap().unwrap();
+        assert_eq!(index.insert_array(&second).unwrap(), [2, 3]);
+        let scalar = PyGeometry::with_frame(
+            ShapeData::new(Shape::Point(Point::new_raw_xy(25.0, 30.0))),
+            Space::default(),
+        );
+        assert_eq!(index.insert_one(&scalar).unwrap(), 4);
+        assert_eq!(index.insert_array(&second).unwrap(), [5, 6]);
+        drop(first);
+        drop(second);
+        assert!(index.remove_handle(0).unwrap());
+        assert!(first_owner.upgrade().is_some());
+        assert!(index.remove_handle(1).unwrap());
+        assert!(first_owner.upgrade().is_none());
+        assert!(first_coordinates.upgrade().is_none());
+        assert!(index.remove_handle(2).unwrap());
+        assert!(index.remove_handle(3).unwrap());
+        assert!(second_owner.upgrade().is_some());
+        assert_eq!(
+            index.geometry_at_handle(4).unwrap().shape.shape(),
+            scalar.shape.shape()
+        );
+        assert!(index.remove_handle(5).unwrap());
+        assert!(index.remove_handle(6).unwrap());
+        assert!(second_owner.upgrade().is_none());
+        assert!(second_coordinates.upgrade().is_none());
+        assert_eq!(index.insert_one(&scalar).unwrap(), 7);
+        assert_eq!(index.live_handles_sorted(), [4, 7]);
+    }
+
+    #[test]
+    fn packed_restore_preserves_sparse_handles_and_retirement() {
+        let source = points();
+        let owner = source.row_products.owner_weak();
+        let mut index = restore_spatial_index(&source, &[2, 9], 12, true).unwrap();
+        assert_eq!(index.rows.packed.len(), 1);
+        assert_eq!(index.live_handles_sorted(), [2, 9]);
+        assert_eq!(
+            index.geometry_at_handle(9).unwrap().shape.shape(),
+            &Shape::Point(Point::new_raw_xy(10.0, 10.0))
+        );
+        drop(source);
+        assert!(index.remove_handle(2).unwrap());
+        assert!(owner.upgrade().is_some());
+        assert!(index.remove_handle(9).unwrap());
+        assert!(owner.upgrade().is_none());
+        let point = PyGeometry::with_frame(
+            ShapeData::new(Shape::Point(Point::new_raw_xy(1.0, 1.0))),
+            Space::default(),
+        );
+        assert_eq!(index.insert_one(&point).unwrap(), 12);
+    }
+
+    #[test]
+    fn packed_line_pickle_rows_share_the_selected_source() {
+        let source = long_lines();
+        let index = packed_spatial_index(&source).unwrap().unwrap();
+        let (rows, handles) = index.rows.pickle_live_rows(Space::default()).unwrap();
+        assert_eq!(handles, [0]);
+        let coords = |array: &PyGeometryArray| match array.storage() {
+            GeometryArrayStorage::Packed(storage::PackedStorage::Lines { coords, .. }) => {
+                Arc::clone(coords)
+            },
+            GeometryArrayStorage::Mixed(_) | GeometryArrayStorage::Packed(_) => {
+                panic!("expected packed lines")
+            },
+        };
+        assert!(Arc::ptr_eq(&coords(&source), &coords(&rows)));
+        let restored = restore_spatial_index(&rows, &handles, 1, true).unwrap();
+        assert_eq!(restored.rows.packed.len(), 1);
+        assert_eq!(
+            restored.geometry_at_handle(0).unwrap().shape.shape(),
+            source.geometry_at(0).unwrap().shape.shape()
+        );
     }
 
     #[test]
@@ -567,12 +897,12 @@ mod ownership_tests {
     fn dense_boxed_rows_keep_vector_lookup_and_release_removed_copies() {
         let first = PyGeometry::with_frame(
             ShapeData::new(Shape::Point(Point::new_raw_xy(-3.0, 2.0))),
-            Frame::None,
+            Space::default(),
         );
         let first_shape = Arc::downgrade(&first.shape);
         let second = PyGeometry::with_frame(
             ShapeData::new(Shape::Point(Point::new_raw_xy(1.0, 2.0))),
-            Frame::None,
+            Space::default(),
         );
         let second_shape = Arc::downgrade(&second.shape);
         let rows = [first, second]
@@ -580,12 +910,12 @@ mod ownership_tests {
             .chain((2..8).map(|row| {
                 PyGeometry::with_frame(
                     ShapeData::new(Shape::Point(Point::new_raw_xy(f64::from(row), 2.0))),
-                    Frame::None,
+                    Space::default(),
                 )
             }))
             .collect();
-        let mut index = spatial_index(rows).expect("dense boxed index");
-        assert!(matches!(&index.rows.boxed, BoxedRows::Dense(_)));
+        let mut index = spatial_index(rows, None).expect("dense boxed index");
+        assert!(matches!(&index.rows.boxed, BoxedRows::Dense { .. }));
 
         let (bounds, allocations) = crate::test_support::allocation_count(|| {
             index
@@ -622,16 +952,20 @@ mod ownership_tests {
 
         assert_eq!(index.rows.live_handles.iter().collect::<Vec<_>>(), [1, 3]);
         assert_eq!(index.live_handles_sorted(), [1, 3]);
-        assert!(index.rows.packed.is_some());
+        assert_eq!(index.rows.packed.len(), 1);
         assert!(index.rows.boxed.is_empty());
-        let directory = match &index.rows.packed.as_ref().unwrap().addressing {
+        let directory = match &index.rows.packed[&0].addressing {
             PackedRowAddressing::PresentOrdinals(handles) => Arc::clone(handles),
-            PackedRowAddressing::Logical => panic!("compact nullable points need ordinals"),
+            PackedRowAddressing::Logical | PackedRowAddressing::Handles(_) => {
+                panic!("compact nullable points need ordinals")
+            },
         };
         let copy = index.clone();
-        let copy_directory = match &copy.rows.packed.as_ref().unwrap().addressing {
+        let copy_directory = match &copy.rows.packed[&0].addressing {
             PackedRowAddressing::PresentOrdinals(handles) => Arc::clone(handles),
-            PackedRowAddressing::Logical => panic!("compact nullable point copy needs ordinals"),
+            PackedRowAddressing::Logical | PackedRowAddressing::Handles(_) => {
+                panic!("compact nullable point copy needs ordinals")
+            },
         };
         assert!(Arc::ptr_eq(&directory, &copy_directory));
         assert_eq!(&*directory, [1, 3]);
@@ -660,7 +994,7 @@ mod ownership_tests {
         let present = PyGeometryArray::packed_points(
             CoordSeq::try_from_vecs(vec![f64::NAN, 30.0], vec![f64::NAN, 40.0], None, None)
                 .unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let source = PyGeometryArray::scatter_present_rows(
@@ -672,15 +1006,33 @@ mod ownership_tests {
         assert_eq!(source.missing().unwrap().present_count(), 2);
 
         let index = packed_spatial_index(&source).unwrap().unwrap();
-        let handles = match &index.rows.packed.as_ref().unwrap().addressing {
+        let handles = match &index.rows.packed[&0].addressing {
             PackedRowAddressing::PresentOrdinals(handles) => handles,
-            PackedRowAddressing::Logical => panic!("compact nullable points need ordinals"),
+            PackedRowAddressing::Logical | PackedRowAddressing::Handles(_) => {
+                panic!("compact nullable points need ordinals")
+            },
         };
         assert_eq!(&**handles, [0, 2]);
         assert_eq!(index.live_handles_sorted(), [2]);
         assert!(!index.rows.is_live(0));
         assert_eq!(
             index
+                .rows
+                .operation()
+                .row(2)
+                .unwrap()
+                .quick_bounds()
+                .unwrap()
+                .minx(),
+            30.0
+        );
+        let (payload, handles) = index.rows.pickle_live_rows(Space::default()).unwrap();
+        assert_eq!(handles, [2]);
+        assert_eq!(payload.len(), 1);
+        let restored = restore_spatial_index(&payload, &handles, 3, false).unwrap();
+        assert_eq!(restored.live_handles_sorted(), [2]);
+        assert_eq!(
+            restored
                 .rows
                 .operation()
                 .row(2)
@@ -699,7 +1051,7 @@ mod ownership_tests {
 
         assert_eq!(index.rows.live_handles.iter().collect::<Vec<_>>(), [0, 2]);
         assert_eq!(index.live_handles_sorted(), [0, 2]);
-        assert!(index.rows.packed.is_some());
+        assert_eq!(index.rows.packed.len(), 1);
         assert!(index.rows.boxed.is_empty());
         let mut rows = index.rows.operation();
         assert_eq!(
@@ -777,8 +1129,8 @@ mod ownership_tests {
         pyo3::Python::initialize();
         let shape = crate::io::parse_wkt("POLYGON ((0 0,2 0,2 2,0 2,0 0,0 2,2 2,2 0,0 0))")
             .expect("test WKT admits");
-        let item = PyGeometry::with_frame(ShapeData::new(shape), Frame::None);
-        let index = spatial_index(vec![item]).unwrap();
+        let item = PyGeometry::with_frame(ShapeData::new(shape), Space::default());
+        let index = spatial_index(vec![item], None).unwrap();
         assert_eq!(index.live_handles_sorted(), [0]);
 
         let array = PyGeometryArray::packed_polygons(
@@ -791,7 +1143,8 @@ mod ownership_tests {
             .unwrap(),
             CsrOffsetColumn::<RingLevel>::try_new(vec![0, 9], 9).unwrap(),
             CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1], 1).unwrap(),
-            Frame::None,
+            PolygonRegions::Planar,
+            Space::default(),
         )
         .unwrap();
         let index = packed_spatial_index(&array).unwrap().unwrap();
@@ -828,20 +1181,19 @@ mod ownership_tests {
     }
 
     #[test]
-    fn restore_rebuilds_sparse_payloads_under_original_handles() {
+    fn restore_retains_sparse_original_handles() {
         let values = PyGeometryArray::from_shapes(
             vec![
                 Shape::Point(Point::new_raw_xy(7.0, 1.0)),
                 Shape::Point(Point::new_raw_xy(63.0, 2.0)),
                 Shape::Point(Point::new_raw_xy(f64::from(0x0001_0001_u32), 3.0)),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let mut index =
             restore_spatial_index(&values, &[7, 63, 0x0001_0001], 70_000, false).unwrap();
 
-        assert!(matches!(&index.rows.boxed, BoxedRows::Sparse(_)));
         assert_eq!(index.rows.next_handle, 70_000);
         assert_eq!(index.live_handles_sorted(), [7, 63, 0x0001_0001]);
         let mut rows = index.rows.operation();
@@ -860,7 +1212,7 @@ mod ownership_tests {
             index
                 .insert_one(&PyGeometry::with_frame(
                     ShapeData::new(Shape::Point(Point::new_raw_xy(70_000.0, 4.0))),
-                    Frame::None,
+                    Space::default(),
                 ))
                 .unwrap(),
             70_000
@@ -874,11 +1226,11 @@ mod ownership_tests {
     #[test]
     fn exhausted_handle_domain_rejects_insert_without_state_change() {
         let maximum = isize::MAX as usize;
-        let values = PyGeometryArray::from_shapes(Vec::new(), Frame::None).unwrap();
+        let values = PyGeometryArray::from_shapes(Vec::new(), Space::default()).unwrap();
         let mut index = restore_spatial_index(&values, &[], maximum, false).unwrap();
         let geometry = PyGeometry::with_frame(
             ShapeData::new(Shape::Point(Point::new_raw_xy(4.0, 5.0))),
-            Frame::None,
+            Space::default(),
         );
 
         let error = index
@@ -902,7 +1254,7 @@ mod ownership_tests {
                 Shape::Point(Point::new_raw_xy(63.0, 2.0)),
                 Shape::Point(Point::new_raw_xy(f64::from(0x0001_0001_u32), 3.0)),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let handles = [7, 63, 0x0001_0001];
@@ -951,14 +1303,15 @@ mod ownership_tests {
             crate::test_support::allocation_count(|| {
                 small
                     .rows
-                    .pickle_live_rows(Frame::None)
+                    .pickle_live_rows(Space::default())
                     .expect("compact small pickle rows")
             });
         assert_eq!(
-            LiveHandles::membership_check_count(),
-            handles.len(),
-            "pickle resolves each live row without probing the historical handle span"
+            LiveHandles::iterated_handle_count(),
+            2 * handles.len(),
+            "pickle traverses live handles without probing the historical handle span"
         );
+        assert_eq!(LiveHandles::membership_check_count(), 0);
         LiveHandles::reset_visit_counts();
         let large_ids: Vec<_> = large.rows.live_handles.iter().collect();
         let large_iteration_visits = LiveHandles::iterated_handle_count();
@@ -967,10 +1320,11 @@ mod ownership_tests {
             crate::test_support::allocation_count(|| {
                 large
                     .rows
-                    .pickle_live_rows(Frame::None)
+                    .pickle_live_rows(Space::default())
                     .expect("compact large pickle rows")
             });
-        assert_eq!(LiveHandles::membership_check_count(), handles.len());
+        assert_eq!(LiveHandles::iterated_handle_count(), 2 * handles.len());
+        assert_eq!(LiveHandles::membership_check_count(), 0);
         assert_eq!(small_ids, handles);
         assert_eq!(large_ids, handles);
         assert_eq!(small_pickle.1, large_pickle.1);
@@ -980,8 +1334,8 @@ mod ownership_tests {
 
     #[test]
     fn cover_count_exceptions_follow_live_periodic_handles() {
-        let frame =
-            Frame::new(Some(frame::crs_arc_static("EPSG:4326")), None).expect("geographic frame");
+        let frame = Space::new(frame::Frame::Crs("EPSG:4326".into()), GeometryModel::Chart)
+            .expect("geographic frame");
         let point = PyGeometry::with_frame(
             ShapeData::new(Shape::Point(Point::new_raw_xy(10.0, 0.0))),
             frame.clone(),
@@ -995,7 +1349,7 @@ mod ownership_tests {
             )),
             frame.clone(),
         );
-        let mut index = spatial_index(vec![point, empty, crossing]).expect("spatial index");
+        let mut index = spatial_index(vec![point, empty, crossing], None).expect("spatial index");
         assert_eq!(index.cover_counts, [(2, 2)].into());
         assert_eq!(index.live_handles_sorted(), [0, 2]);
 
@@ -1024,5 +1378,21 @@ mod ownership_tests {
             3
         );
         assert_eq!(index.live_handles_sorted(), [3]);
+    }
+
+    #[test]
+    fn planar_longitude_crossing_does_not_create_periodic_covers() {
+        let frame = Space::new_planar(Some(frame::crs_arc_static("EPSG:4326")), None)
+            .expect("geographic CRS with planar model");
+        let coordinates = CoordSeq::try_from_vecs(vec![170.0, -170.0], vec![0.0, 0.0], None, None)
+            .expect("crossing coordinates");
+        let line = PyGeometry::with_frame(
+            ShapeData::new(Shape::LineString(LineSeq::try_new(coordinates).unwrap())),
+            frame,
+        );
+        let index = spatial_index(vec![line], None).expect("planar index");
+        assert_eq!(index.live_handles_sorted(), [0]);
+        assert!(index.cover_counts.is_empty());
+        assert_eq!(index.bulk.entry_count(), 1);
     }
 }

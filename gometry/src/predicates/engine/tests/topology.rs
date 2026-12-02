@@ -1,3 +1,5 @@
+use crate::geometry::space::DirectedRegionAdmission;
+
 #[rstest::rstest]
 #[case::enabled(true)]
 #[case::disabled(false)]
@@ -14,11 +16,97 @@ fn scalar_rows_relate_from_fixed_graphs_in_both_cartesian_orders(#[case] scalar_
             .map(|(index, shape)| (index, Some(ShapeRow::Shape(shape)))),
         scalar_is_left,
         None,
-        TopologyDomain::Cartesian,
+        |_| Ok(TopologyDomain::Cartesian),
         &cache,
     )
     .expect("fixture admits");
     assert_eq!(actual, [true, false]);
+}
+
+#[test]
+fn fixed_chart_rectangle_respects_selected_side_and_boundary_contact() {
+    let frame = degrees();
+    let rows = [line((1.0,1.0),(2.0,2.0)),line((-1.0,-1.0),(0.0,0.0)),line((6.0,1.0),(7.0,2.0)),line((179.0,1.0),(-179.0,1.0))];
+    for (wkt, expected) in [
+        ("POLYGON ((0 0,4 0,4 4,0 4,0 0))", [true,true,false,false]),
+        ("POLYGON ((0 0,0 4,4 4,4 0,0 0))", [false,true,true,true]),
+    ] {
+        let polygon = DirectedRegionAdmission::default().admit(&crate::io::parse_wkt(wkt).unwrap()).unwrap();
+        let plan = PreparedPlan::new(polygon);
+        let cache = crate::geometry::FrameDependentCaches::default();
+        for (predicate, left, expected) in [(Predicate::Intersects,false,expected),(Predicate::Disjoint,true,expected.map(|hit| !hit))] {
+            let actual = scalar_vs_shapes(&predicate.spec(), &plan, rows.iter().enumerate().map(|(i,r)| (i,Some(ShapeRow::Shape(r)))),left,None, |_| Ok(TopologyDomain::Chart(frame)), &cache).unwrap();
+            assert_eq!(actual,expected);
+        }
+    }
+}
+
+#[test]
+fn fixed_spherical_points_distinguish_carrier_interior_endpoints_and_misses() {
+    let scalar = PreparedPlan::new(line((37.0, 0.0), (37.0, 60.0)));
+    let rows = [
+        "POINT(37 30)",
+        "POINT(37.00000000000001 30)",
+        "POINT(37 60)",
+        "POINT(397 30)",
+    ]
+    .map(|wkt| crate::io::parse_wkt(wkt).unwrap());
+    let cache = crate::geometry::FrameDependentCaches::default();
+    for (predicate, scalar_is_left, expected) in [
+        (Predicate::Contains, true, [true, false, false, true]),
+        (Predicate::Covers, true, [true, false, true, true]),
+        (Predicate::Within, false, [true, false, false, true]),
+        (Predicate::Disjoint, false, [false, true, false, false]),
+    ] {
+        let actual = scalar_vs_shapes(
+            &predicate.spec(),
+            &scalar,
+            rows.iter()
+                .enumerate()
+                .map(|(index, shape)| (index, Some(ShapeRow::Shape(shape)))),
+            scalar_is_left,
+            None,
+            |_| Ok(TopologyDomain::Spherical(degrees())),
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn scalar_spherical_point_predicates_match_original_relation() {
+    let target = crate::io::parse_wkt("POLYGON((0 0,90 0,0 90,0 0))").unwrap();
+    let target = PreparedPlan::new(
+        DirectedRegionAdmission::default()
+            .admit(&target)
+            .unwrap(),
+    );
+    for wkt in [
+        "POINT(30 30)",
+        "POINT(360 30)",
+        "POINT(0 90)",
+        "POINT(120 30)",
+        "POINT EMPTY",
+    ] {
+        let query = PreparedPlan::new(crate::io::parse_wkt(wkt).unwrap());
+        for (left, right) in [(&target, &query), (&query, &target)] {
+            let pair = PreparedTopologyPair::Spherical {
+                left,
+                right,
+                frame: degrees(),
+            };
+            let matrix = pair.relate().unwrap();
+            for predicate in Predicate::ALL {
+                let spec = predicate.spec();
+                assert_eq!(
+                    topology_scalar_pair(&spec, &pair).unwrap(),
+                    predicate_matrix_value(&spec, matrix),
+                    "{predicate:?}: {wkt}",
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -36,7 +124,7 @@ fn refuted_scalar_rows_do_not_admit_topology() {
                 .map(|(index, shape)| (index, Some(ShapeRow::Shape(shape)))),
             true,
             None,
-            TopologyDomain::Cartesian,
+            |_| Ok(TopologyDomain::Cartesian),
             &cartesian_cache,
         )
         .expect("fixture admits"),
@@ -53,7 +141,7 @@ fn refuted_scalar_rows_do_not_admit_topology() {
                 .map(|(index, shape)| (index, Some(ShapeRow::Shape(shape)))),
             true,
             None,
-            TopologyDomain::Geographic(degrees()),
+            |_| Ok(TopologyDomain::Chart(degrees())),
             &geographic_cache,
         )
         .expect("fixture admits"),
@@ -77,7 +165,7 @@ fn admitted_scalar_rows_use_exact_membership() {
                 .map(|(index, shape)| (index, Some(ShapeRow::Shape(shape)))),
             true,
             None,
-            TopologyDomain::Cartesian,
+            |_| Ok(TopologyDomain::Cartesian),
             &cartesian_cache,
         )
         .expect("fixture admits"),
@@ -96,7 +184,7 @@ fn admitted_scalar_rows_use_exact_membership() {
                     .map(|(index, shape)| (index, Some(ShapeRow::Shape(shape)))),
                 scalar_is_left,
                 None,
-                TopologyDomain::Cartesian,
+                |_| Ok(TopologyDomain::Cartesian),
                 &crate::geometry::FrameDependentCaches::default(),
             )
             .expect("fixture admits"),
@@ -114,7 +202,7 @@ fn admitted_scalar_rows_use_exact_membership() {
                 .map(|(index, shape)| (index, Some(ShapeRow::Shape(shape)))),
             true,
             None,
-            TopologyDomain::Geographic(degrees()),
+            |_| Ok(TopologyDomain::Chart(degrees())),
             &geographic_cache,
         )
         .expect("fixture admits"),
@@ -147,7 +235,7 @@ fn geographic_line_scalar_does_not_enter_cartesian_direct_relation() {
             [(0, Some(ShapeRow::Shape(&polygon)))].into_iter(),
             true,
             None,
-            TopologyDomain::Geographic(degrees()),
+            |_| Ok(TopologyDomain::Chart(degrees())),
             &crate::geometry::FrameDependentCaches::default(),
         )
         .expect("fixture admits"),
@@ -160,7 +248,7 @@ fn scalar_rows_relate_prepared_array_rows_from_fixed_graphs() {
     let scalar = PreparedPlan::new(rectangle(0.0, 0.0, 2.0, 2.0));
     let array = PyGeometryArray::mixed_shapes(
         vec![line((-1.0, 1.0), (3.0, 1.0)), line((3.0, 3.0), (4.0, 4.0))],
-        Frame::None,
+        Space::default(),
     )
     .unwrap();
     let cache = crate::geometry::FrameDependentCaches::default();
@@ -176,7 +264,7 @@ fn scalar_rows_relate_prepared_array_rows_from_fixed_graphs() {
             }),
         false,
         Some(&array),
-        TopologyDomain::Cartesian,
+        |_| Ok(TopologyDomain::Cartesian),
         &cache,
     )
     .expect("fixture admits");
@@ -215,7 +303,7 @@ fn geographic_scalar_rows_cover_sound_and_unsound_operands_in_both_orders(
             [(0, Some(ShapeRow::Shape(row)))].into_iter(),
             scalar_is_left,
             None,
-            TopologyDomain::Geographic(degrees()),
+            |_| Ok(TopologyDomain::Chart(degrees())),
             &cache,
         )
         .expect("fixture admits");
@@ -228,7 +316,7 @@ fn geographic_scalar_rows_cover_sound_and_unsound_operands_in_both_orders(
 fn geographic_scalar_rows_relate_prepared_unsound_array_rows() {
     let scalar = PreparedPlan::new(rectangle(172.0, 42.0, 178.0, 48.0));
     let array =
-        PyGeometryArray::mixed_shapes(vec![rectangle(170.0, 40.0, -170.0, 50.0)], Frame::None)
+        PyGeometryArray::mixed_shapes(vec![rectangle(170.0, 40.0, -170.0, 50.0)], Space::default())
             .unwrap();
     let cache = crate::geometry::FrameDependentCaches::default();
     let actual = scalar_vs_shapes(
@@ -243,7 +331,7 @@ fn geographic_scalar_rows_relate_prepared_unsound_array_rows() {
             }),
         false,
         Some(&array),
-        TopologyDomain::Geographic(degrees()),
+        |_| Ok(TopologyDomain::Chart(degrees())),
         &cache,
     )
     .expect("fixture admits");
@@ -262,7 +350,7 @@ fn geographic_try_for_domain_rejects_invalid_right_latitude() {
         &left_cache,
         &right,
         &right_cache,
-        TopologyDomain::Geographic(degrees()),
+        TopologyDomain::Chart(degrees()),
     ) else {
         panic!("invalid latitude must fail admission")
     };

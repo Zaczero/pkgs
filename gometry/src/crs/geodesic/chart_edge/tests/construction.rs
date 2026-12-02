@@ -12,8 +12,26 @@ fn chart_edge_colatitude_uses_native_subtraction_before_conversion(#[case] frame
     )
     .unwrap();
     let expected = (frame.pole() - latitude.abs()) * frame.latitude_radians_per_unit();
-    let actual = (edge.chart_pole - edge.start_latitude.abs()) * edge.latitude_unit.abs();
+    let actual =
+        (edge.latitude.pole() - edge.latitude.start().abs()) * edge.latitude.signed_unit().abs();
     assert_eq!(actual.to_bits(), expected.to_bits());
+}
+
+#[test]
+fn chart_carrier_reports_longitude_admission_failure() {
+    use crate::error::ErrorKind;
+
+    let error = ChartEdge::new(
+        Point::new_raw_xy(0.0, 0.0),
+        Point::new_raw_xy(f64::INFINITY, 0.0),
+        degrees(),
+    )
+    .expect_err("an unadmitted longitude cannot define a chart branch");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Geometry(GeometryErrorKind::Invalid(_))
+    ));
+    assert!(error.to_string().contains("longitude"));
 }
 
 #[test]
@@ -25,7 +43,7 @@ fn chart_pole_degeneracy_uses_native_axis_magnitude_on_reversed_latitude_axis() 
         frame,
     )
     .unwrap();
-    assert_eq!(edge.chart_pole, 90.0);
+    assert_eq!(edge.latitude.pole(), 90.0);
     assert!(edge.is_degenerate());
     assert_eq!(edge.geodetic_position(0.5).unwrap().y, -90.0);
 }
@@ -41,7 +59,7 @@ fn equator_to_pole_sincos_uses_the_destination_hemisphere() {
                     frame,
                 )
                 .unwrap();
-                let (sin, cos) = edge.latitude_sincos(1.0);
+                let (sin, cos) = edge.latitude.sincos::<false>(1.0);
                 assert_eq!(sin, latitude.signum() * frame.latitude_orientation_sign());
                 assert_eq!(cos, 0.0);
             }
@@ -66,24 +84,42 @@ fn reversed_native_latitude_uses_the_same_physical_meridian_measure() {
 #[case::degrees(degrees())]
 #[case::grads(grads())]
 #[case::radians(radians())]
-fn chart_edge_rejects_exact_half_periods_with_an_actionable_geometry_error(
+#[case::south_axis_degrees(south_axis_degrees())]
+fn chart_edge_measures_exact_half_periods_on_the_input_selected_branch(
     #[case] frame: GeographicFrame,
 ) {
-    let error = ChartEdge::new(
-        Point::new_raw_xy(0.0, 10.0),
-        Point::new_raw_xy(frame.longitude().half_period(), 10.0),
-        frame,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            error.kind(),
-            crate::error::ErrorKind::Geometry(
-                GeometryErrorKind::Parameter { message, .. }
-            ) if message.as_ref() == "edge spans exactly half the longitude period; add a vertex"
-        ),
-        "{error}"
-    );
+    let axis = frame.longitude();
+    let half = axis.half_period();
+    let geodesic = Geodesic::new(1.0, 0.0);
+    for (from, to, midpoint) in [
+        (0.0, half, half / 2.0),
+        (0.0, -half, -half / 2.0),
+        (-half, 0.0, -half / 2.0),
+    ] {
+        for (from, to) in [(from, to), (to, from)] {
+            let edge = ChartEdge::new(
+                Point::new_raw_xy(from, 0.0),
+                Point::new_raw_xy(to, 0.0),
+                frame,
+            )
+            .unwrap();
+            assert_eq!(
+                axis.canonicalize(edge.chart_position(0.5).unwrap().x)
+                    .unwrap()
+                    .get(),
+                midpoint,
+            );
+            assert_eq!(edge.chart_position(0.5).unwrap().y, 0.0);
+            // An equatorial half-circle on the unit sphere has length π.
+            // Allow rounding in angular-unit conversion and the length product.
+            approx::assert_relative_eq!(
+                edge.length(&geodesic).unwrap(),
+                std::f64::consts::PI,
+                epsilon = 0.0,
+                max_relative = 8.0 * f64::EPSILON,
+            );
+        }
+    }
 }
 
 #[rstest::rstest]
@@ -125,18 +161,6 @@ fn assert_topology_delta(frame: GeographicFrame, from: f64, to: f64) {
     let axis = frame.longitude();
     let step = axis.chart_step(from, to).unwrap();
     let delta = step.delta(axis);
-    if matches!(step, ChartStep::Shortest(EdgeDirection::HalfTurn(_))) {
-        assert!(
-            ChartEdge::new(
-                Point::new_raw_xy(from, 0.0),
-                Point::new_raw_xy(to, 0.0),
-                frame
-            )
-            .is_err(),
-            "half-period edge was accepted: frame={frame:?}, from={from:?}, to={to:?}"
-        );
-        return;
-    }
     let edge = ChartEdge::new(
         Point::new_raw_xy(from, 0.0),
         Point::new_raw_xy(to, 0.0),

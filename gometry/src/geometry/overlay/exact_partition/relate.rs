@@ -4,9 +4,10 @@
 //! each cell records which operands occupy it and which spans bound it, so
 //! interior, boundary and exterior intersections follow from the cell facts.
 
+use super::model::SourceCellOwner;
 use super::{
-    ArealCells, BoundarySelection, CellFacts, ExactPartition, ExactSourceInventory, NodeId,
-    PolygonOccupancy, node_source_range, ring_occupied, rings_occupied, select_operation,
+    ArealCells, CellFacts, ExactPartition, ExactSourceInventory, NodeId, PolygonOccupancy,
+    ring_occupied, rings_occupied, select_operation,
 };
 use crate::error::ResourceError;
 #[cfg(test)]
@@ -19,6 +20,9 @@ use crate::geometry::tessellation::exact::ExactDyadic;
 #[cfg(test)]
 use crate::geometry::{De9im, Dimension};
 use crate::geometry::{HashMap, Loc, Result, RingKind};
+
+mod collapsed_points;
+use collapsed_points::PointShells;
 
 #[cfg(test)]
 type RelationLocationSample = ([ExactDyadic; 3], [SourcePointLocation; 2]);
@@ -222,57 +226,17 @@ impl ExactSourceInventory {
         let mut shell_support = Vec::new();
         let mut hole_support = Vec::new();
         if needs_raw {
-            shell_support.reserve(self.polygon_count);
-            hole_support.reserve(self.polygon_count);
-            shell_support.resize(self.polygon_count, false);
-            hole_support.resize(self.polygon_count, false);
+            shell_support.reserve(self.polygon_count());
+            hole_support.reserve(self.polygon_count());
+            shell_support.resize(self.polygon_count(), false);
+            hole_support.resize(self.polygon_count(), false);
         }
         let mut touched_polygons = if needs_raw {
             Vec::with_capacity(partition.spans.len())
         } else {
             Vec::new()
         };
-        let mut point_sources_by_node = Vec::with_capacity(partition.point_sources.len());
-        point_sources_by_node.extend_from_slice(&partition.point_sources);
-        point_sources_by_node.sort_unstable_by_key(|(node, _)| node.0);
-        let mut point_polygon_index =
-            HashMap::with_hasher(crate::collections::collection_hash_state()?.clone());
-        point_polygon_index.reserve(partition.point_sources.len());
-        let mut point_polygon_states = Vec::with_capacity(partition.point_sources.len());
-        let mut point_shell_faces = Vec::new();
-        for &(node, source) in &partition.point_sources {
-            let source_index = source as usize;
-            let Some(ring) = self.source_rings[source_index] else {
-                continue;
-            };
-            if self.ring_holes[ring as usize]
-                || self.ring_kinds[ring as usize] != RingKind::Collapsed
-            {
-                continue;
-            }
-            let polygon = self.ring_polygons[ring as usize];
-            let state = if let Some(&state) = point_polygon_index.get(&(node, polygon)) {
-                state
-            } else {
-                let state = u32::try_from(point_polygon_states.len())
-                    .map_err(|_| ResourceError::SizeOverflow)?;
-                point_polygon_index.insert((node, polygon), state);
-                point_polygon_states.push((node, polygon, false));
-                state
-            };
-            let range = topology.starts[node.0 as usize] as usize
-                ..topology.starts[node.0 as usize + 1] as usize;
-            if range.is_empty() {
-                let component = topology.component_of[node.0 as usize] as usize;
-                point_shell_faces.push((global.component_hosts[component], state));
-            } else {
-                for slot in range {
-                    point_shell_faces
-                        .push((global.walk_faces[topology.face_of[slot] as usize], state));
-                }
-            }
-        }
-        point_shell_faces.sort_unstable_by_key(|(face, _)| *face);
+        let mut point_shells = PointShells::prepare(self, partition, topology, edges, global)?;
         let mut occupancy = PolygonOccupancy::new(self, odd);
         if let Some((_, seed)) = &partition.winding_seed {
             occupancy.seed(seed)?;
@@ -282,7 +246,7 @@ impl ExactSourceInventory {
             edges,
             global,
             winding_rings,
-            self.ring_count,
+            self.ring_count(),
             &mut occupancy,
             |winding, ring, direction, occupancy| {
                 occupancy.cross(winding, ring, direction);
@@ -301,36 +265,7 @@ impl ExactSourceInventory {
                     );
                     facts.face_membership[face * operands + operand] = occupied;
                 }
-                let requested_face = face as u32;
-                let first =
-                    point_shell_faces.partition_point(|&(requested, _)| requested < requested_face);
-                let end = first.wrapping_add(
-                    point_shell_faces[first..]
-                        .partition_point(|&(requested, _)| requested == requested_face),
-                );
-                for &(_, state_index) in &point_shell_faces[first..end] {
-                    let state = &mut point_polygon_states[state_index as usize];
-                    let node = state.0;
-                    let polygon = state.1 as usize;
-                    let hole = self.polygon_ring_ranges[polygon]
-                        .clone()
-                        .skip(1)
-                        .any(|hole| {
-                            if self.ring_kinds[hole] == RingKind::Winding {
-                                ring_occupied(winding[hole], odd)
-                            } else {
-                                self.collapsed_ring_at_node(
-                                    partition,
-                                    topology,
-                                    edges,
-                                    &point_sources_by_node,
-                                    node,
-                                    hole,
-                                )
-                            }
-                        });
-                    state.2 |= hole;
-                }
+                point_shells.observe_face(face as u32, winding, odd);
                 if !needs_raw {
                     return Ok(());
                 }
@@ -352,7 +287,7 @@ impl ExactSourceInventory {
                         if !occupied {
                             continue;
                         }
-                        let polygon = self.ring_polygons[ring as usize] as usize;
+                        let polygon = self.polygon_for_ring(ring as usize) as usize;
                         if !shell_support[polygon] && !hole_support[polygon] {
                             touched_polygons.push(polygon as u32);
                         }
@@ -379,20 +314,16 @@ impl ExactSourceInventory {
                 Ok(())
             },
         )?;
-        for (node, polygon, hole) in point_polygon_states {
-            if !hole {
-                let operand = self.polygon_operands[polygon as usize] as usize;
-                facts.point_membership[node.0 as usize * operands + operand] = true;
-            }
+        for (node, polygon) in point_shells.occupied() {
+            let operand = self.polygon_operands[polygon as usize] as usize;
+            facts.point_membership[node.0 as usize * operands + operand] = true;
         }
         for (node, _, operand) in self.isolated_point_occurrences(partition) {
             let operand = operand as usize;
             facts.point_membership[node.0 as usize * operands + operand] = true;
         }
         for &(node, source) in &partition.point_sources {
-            let source = source as usize;
-            if self.source_rings[source].is_none() {
-                let operand = self.source_operands[source] as usize;
+            if let SourceCellOwner::Line(operand) = self.cell_owner(source as usize) {
                 facts.point_membership[node.0 as usize * operands + operand] = true;
             }
         }
@@ -408,9 +339,8 @@ impl ExactSourceInventory {
             let [left, right] = *faces;
             let (left, right) = (left as usize, right as usize);
             for &(source, _) in partition.owners(span) {
-                let source = source as usize;
-                if self.source_rings[source].is_none() {
-                    curve_row[self.source_operands[source] as usize] = true;
+                if let SourceCellOwner::Line(operand) = self.cell_owner(source as usize) {
+                    curve_row[operand] = true;
                 }
             }
             for (operand, ((curve, support), raw)) in curve_row
@@ -487,49 +417,13 @@ impl ExactSourceInventory {
         let mut faces = vec![[u32::MAX; 2]; partition.spans.len()];
         for (slot, &walk) in topology.face_of.iter().enumerate() {
             let span = edges[slot] as usize;
-            let face = global.walk_faces[walk as usize];
-            let twin = topology.twins[slot] as usize;
-            let other = global.walk_faces[topology.face_of[twin] as usize];
-            let pair = &mut faces[span];
-            if pair[0] == u32::MAX {
-                *pair = [face, other];
+            let [first, other] = &mut faces[span];
+            if *first == u32::MAX {
+                *first = global.walk_faces[walk as usize];
+                *other = global.walk_faces[topology.opposite_face(slot) as usize];
             }
         }
         faces
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "node, dart, source, and ring IDs are admitted by this partition's topology and provenance"
-    )]
-    pub(super) fn collapsed_ring_at_node(
-        &self,
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edges: &[u32],
-        point_sources_by_node: &[(NodeId, u32)],
-        node: NodeId,
-        ring: usize,
-    ) -> bool {
-        if self.ring_kinds[ring] != RingKind::Collapsed {
-            return false;
-        }
-        let ring = ring as u32;
-        let mut range = topology.starts[node.0 as usize] as usize
-            ..topology.starts[node.0 as usize + 1] as usize;
-        if range.any(|slot| {
-            partition
-                .owners(edges[slot] as usize)
-                .iter()
-                .any(|&(source, _)| self.source_rings[source as usize] == Some(ring))
-        }) {
-            return true;
-        }
-        let mut range = node_source_range(point_sources_by_node, node);
-        range.any(|index| {
-            let source = point_sources_by_node[index].1 as usize;
-            self.source_rings[source] == Some(ring)
-        })
     }
 
     #[expect(
@@ -619,8 +513,7 @@ impl ExactSourceInventory {
         point_membership: &[bool],
     ) -> SourcePointLocation {
         let operands = self.operand_count();
-        let range = topology.starts[node.0 as usize] as usize
-            ..topology.starts[node.0 as usize + 1] as usize;
+        let range = topology.node_slots(node.0 as usize);
         let (any_area, all_area) = if range.is_empty() {
             let component = topology.component_of[node.0 as usize] as usize;
             let face = global.component_hosts[component] as usize;
@@ -715,52 +608,6 @@ impl ExactSourceInventory {
         let facts =
             self.build_cell_facts(partition, topology, edges, global, winding_rings, odd)?;
         Ok(self.select_cells_from_facts(partition, topology, global, operation, &facts))
-    }
-
-    pub(super) fn boundary_cells(
-        &self,
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edges: &[u32],
-        global: &GlobalFaces,
-    ) -> Result<BoundarySelection> {
-        let winding_rings = self.winding_source_rings();
-        let facts =
-            self.build_cell_facts(partition, topology, edges, global, &winding_rings, false)?;
-        let cells = self.select_cells_from_facts(
-            partition,
-            topology,
-            global,
-            crate::geometry::OverlayOp::Union,
-            &facts,
-        );
-        let line_boundaries = self.node_source_flags(partition, facts.point_membership.len())?;
-        let mut boundary_nodes = Vec::new();
-        for node in 0..partition.node_count() {
-            let node = NodeId(node as u32);
-            if self
-                .node_location_and_area_from_facts(
-                    0,
-                    node,
-                    topology,
-                    edges,
-                    global,
-                    &facts,
-                    &line_boundaries,
-                    &facts.point_membership,
-                )
-                .location
-                == crate::geometry::Loc::Boundary
-            {
-                boundary_nodes.push(node);
-            }
-        }
-        Ok(BoundarySelection {
-            cells,
-            boundary_nodes,
-            has_curve_support: facts.span_support.iter().any(|&support| support),
-            has_point_support: facts.point_membership.iter().any(|&support| support),
-        })
     }
 
     #[expect(

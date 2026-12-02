@@ -2,13 +2,17 @@
 # `root` roots are copied into the standalone sdist by source_artifact.py.
 cargo native/cmake-flags
 cargo native/libtiff-sys
+cargo native/spherical-sys
 cargo pyo3-extra
 cargo vendor/cmake-rs/cmake
 cargo vendor/h3o
 cargo vendor/pyo3/pyo3
 cargo vendor/proj-sys
 cargo vendor/rust-numpy
+cargo wkb
 root patches/proj
+root vendor/abseil-cpp
 root vendor/libtiff
 root vendor/nlohmann-json
 root vendor/proj
+root vendor/s2geometry

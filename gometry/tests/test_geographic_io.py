@@ -30,10 +30,7 @@ def _line(axes: str, variant: int = 0) -> gm.LineString:
     if 'M' in axes:
         ordinates['m'] = _M[variant]
     return gm.LineString(
-        _XY[variant],
-        **ordinates,
-        crs=_CRS,
-        epoch=_EPOCH,
+        _XY[variant], **ordinates, space=gm.Space(crs=_CRS, epoch=_EPOCH)
     )
 
 
@@ -89,22 +86,24 @@ def test_geographic_wkb_and_arrow_preserve_scalar_and_array_bits(
         crs=_CRS,
         epoch=_EPOCH,
     )
-    rows = gm.GeometryArray([source, None, empty], crs=_CRS, epoch=_EPOCH)
+    rows = gm.GeometryArray(
+        [source, None, empty], space=gm.Space(crs=_CRS, epoch=_EPOCH)
+    )
 
-    for include_srid in (False, True):
+    for srid in (None, 'auto'):
         read_options: dict[str, Any] = {'epoch': _EPOCH}
-        if not include_srid:
+        if srid is None:
             read_options['crs'] = _CRS
 
         scalar = gm.from_wkb(
-            source.to_wkb(include_srid=include_srid, drop_epoch=True),
+            source.to_wkb(srid=srid),
             **read_options,
         )
         _assert_line(scalar, expected_bits, axes)
         assert scalar.crs == gm.CRS(_CRS)
         assert scalar.epoch == _EPOCH
 
-        encoded = rows.to_wkb(include_srid=include_srid, drop_epoch=True)
+        encoded = rows.to_wkb(srid=srid)
         restored = gm.from_wkb(encoded, **read_options)
         assert restored.is_missing.tolist() == [False, True, False]
         _assert_frame(restored)
@@ -112,9 +111,7 @@ def test_geographic_wkb_and_arrow_preserve_scalar_and_array_bits(
         assert restored[1] is None
         assert restored[2].is_empty
         assert restored[2].coordinate_axes == axes
-        assert (
-            restored[0].to_wkb(include_srid=include_srid, drop_epoch=True) == encoded[0]
-        )
+        assert restored[0].to_wkb(srid=srid) == encoded[0]
 
     for encoding in ('auto', 'wkb'):
         arrow = rows.to_arrow(encoding=encoding)
@@ -142,8 +139,7 @@ def test_geographic_wkb_and_arrow_preserve_scalar_and_array_bits(
 
         padded = gm.GeometryArray(
             [_line(axes, 1), source, None, empty, _line(axes, 1)],
-            crs=_CRS,
-            epoch=_EPOCH,
+            space=gm.Space(crs=_CRS, epoch=_EPOCH),
         ).to_arrow(encoding=encoding)
         sliced = padded.slice(1, 3)
         assert sliced.offset == 1
@@ -156,7 +152,9 @@ def test_geographic_wkb_and_arrow_preserve_scalar_and_array_bits(
 
     native_line = _line(axes, 1)
     native_line_bits = _coordinate_bits(native_line)
-    native_rows = gm.GeometryArray([source, None, native_line], crs=_CRS, epoch=_EPOCH)
+    native_rows = gm.GeometryArray(
+        [source, None, native_line], space=gm.Space(crs=_CRS, epoch=_EPOCH)
+    )
     native_arrow = native_rows.to_arrow()
     assert native_arrow.type.extension_name == 'geoarrow.linestring'
     assert native_arrow.storage.offsets.to_pylist() == [0, 3, 3, 6]
@@ -172,8 +170,7 @@ def test_geographic_wkb_and_arrow_preserve_scalar_and_array_bits(
         gm
         .GeometryArray(
             [_line(axes, 1), source, _line(axes, 1)],
-            crs=_CRS,
-            epoch=_EPOCH,
+            space=gm.Space(crs=_CRS, epoch=_EPOCH),
         )
         .to_arrow()
         .slice(1, 1)
@@ -206,13 +203,15 @@ def test_geographic_grouped_arrow_offsets_and_values_are_preserved(
     lines = (_line(axes, 0), _line(axes, 1))
     expected_bits = tuple(_coordinate_bits(line) for line in lines)
     _assert_negative_zero_sentinels(expected_bits[0], axes)
-    grouped = gm.MultiLineString(lines, crs=_CRS, epoch=_EPOCH)
+    grouped = gm.MultiLineString(lines, space=gm.Space(crs=_CRS, epoch=_EPOCH))
     empty = gm.from_wkt(
         f'MULTILINESTRING{_AXIS_TAGS[axes]} EMPTY',
         crs=_CRS,
         epoch=_EPOCH,
     )
-    values = gm.GeometryArray([grouped, None, empty], crs=_CRS, epoch=_EPOCH)
+    values = gm.GeometryArray(
+        [grouped, None, empty], space=gm.Space(crs=_CRS, epoch=_EPOCH)
+    )
 
     parts = values.parts
     assert parts.offsets.tolist() == [0, 2, 2, 2]
@@ -226,7 +225,7 @@ def test_geographic_grouped_arrow_offsets_and_values_are_preserved(
         _assert_line(actual, line_bits, axes)
 
     grouped_wkb = gm.from_wkb(
-        grouped_values.to_wkb(include_srid=True, drop_epoch=True),
+        grouped_values.to_wkb(srid='auto'),
         epoch=_EPOCH,
     )
     assert grouped_wkb.crs == gm.CRS(_CRS)
@@ -259,14 +258,17 @@ def test_geographic_grouped_arrow_offsets_and_values_are_preserved(
 
         padded = gm.GeometryArray(
             [
-                gm.MultiLineString([_line(axes, 1)], crs=_CRS, epoch=_EPOCH),
+                gm.MultiLineString(
+                    [_line(axes, 1)], space=gm.Space(crs=_CRS, epoch=_EPOCH)
+                ),
                 grouped,
                 None,
                 empty,
-                gm.MultiLineString([_line(axes, 1)], crs=_CRS, epoch=_EPOCH),
+                gm.MultiLineString(
+                    [_line(axes, 1)], space=gm.Space(crs=_CRS, epoch=_EPOCH)
+                ),
             ],
-            crs=_CRS,
-            epoch=_EPOCH,
+            space=gm.Space(crs=_CRS, epoch=_EPOCH),
         ).to_arrow(encoding=encoding)
         sliced = padded.slice(1, 3)
         assert sliced.offset == 1
@@ -277,8 +279,10 @@ def test_geographic_grouped_arrow_offsets_and_values_are_preserved(
         assert sliced_restored[2].is_empty
         assert sliced_restored[2].coordinate_axes == axes
 
-    other = gm.MultiLineString([lines[1]], crs=_CRS, epoch=_EPOCH)
-    native_values = gm.GeometryArray([grouped, other], crs=_CRS, epoch=_EPOCH)
+    other = gm.MultiLineString([lines[1]], space=gm.Space(crs=_CRS, epoch=_EPOCH))
+    native_values = gm.GeometryArray(
+        [grouped, other], space=gm.Space(crs=_CRS, epoch=_EPOCH)
+    )
     native_arrow = native_values.to_arrow()
     assert native_arrow.type.extension_name == 'geoarrow.multilinestring'
     assert native_arrow.storage.offsets.to_pylist() == [0, 2, 3]
@@ -290,11 +294,7 @@ def test_geographic_grouped_arrow_offsets_and_values_are_preserved(
 
     native_sliced = (
         gm
-        .GeometryArray(
-            [other, grouped, other],
-            crs=_CRS,
-            epoch=_EPOCH,
-        )
+        .GeometryArray([other, grouped, other], space=gm.Space(crs=_CRS, epoch=_EPOCH))
         .to_arrow()
         .slice(1, 1)
     )
@@ -307,30 +307,11 @@ def test_geographic_grouped_arrow_offsets_and_values_are_preserved(
     assert tuple(_coordinate_bits(line) for line in values[0].parts) == expected_bits
 
 
-def _multiline_coordinate_bits(
-    geometry: gm.Geometry,
-) -> tuple[tuple[tuple[int, ...], ...], ...]:
-    return tuple(_coordinate_bits(part) for part in geometry.parts)
-
-
-def test_geojson_split_writers_share_the_metric_aware_drawing() -> None:
+def test_geojson_writers_preserve_planar_source_coordinates() -> None:
     source = gm.LineString(
-        [(144.0, -40.0), (-144.0, 60.0)],
-        z=[20.0, 120.0],
-        crs=_CRS84,
+        [(144.0, -40.0), (-144.0, 60.0)], z=[20.0, 120.0], space=gm.Space(crs=_CRS84)
     )
-    expected = source.split_antimeridian()
-    expected_parts = _multiline_coordinate_bits(expected)
-    seam_z = [
-        coordinate[2]
-        for part in expected.parts
-        for coordinate in part.coords
-        if abs(coordinate[0]) == 180.0
-    ]
-    assert len(seam_z) == 2
-    assert abs(seam_z[0] - 70.0) > 1.0e-3
-
-    rows = gm.GeometryArray([source, None], crs=_CRS84)
+    rows = gm.GeometryArray([source, None], space=gm.Space(crs=_CRS84))
     array_text = rows.to_geojson()
     feature = gm.Feature(source).__geo_interface__
     feature_collection = gm.Features([source]).__geo_interface__
@@ -391,28 +372,33 @@ def test_geojson_split_writers_share_the_metric_aware_drawing() -> None:
     for writer, geometry, mapping in serialized:
         assert geometry.crs == gm.CRS(_CRS84), writer
         assert geometry.coordinate_axes == 'XYZ', writer
-        assert _multiline_coordinate_bits(geometry) == expected_parts, writer
+        assert geometry.geometry_type == 'LineString', writer
+        assert _coordinate_bits(geometry) == _coordinate_bits(source), writer
         assert mapping == scalar_json, writer
 
 
 def test_geojson_feature_collection_keeps_crs84_and_rejects_m() -> None:
     measured = gm.LineString(
-        [(1.0, 2.0), (3.0, 4.0)],
-        m=[5.0, 6.0],
-        crs=_CRS84,
+        [(1.0, 2.0), (3.0, 4.0)], m=[5.0, 6.0], space=gm.Space(crs=_CRS84)
     )
     with pytest.raises(gm.InvalidGeometryError, match='GeoJSON cannot represent M'):
         gm.Feature(measured).to_geojson()
-    for values in ([measured], gm.GeometryArray([measured], crs=_CRS84)):
+    for values in (
+        [measured],
+        gm.GeometryArray([measured], space=gm.Space(crs=_CRS84)),
+    ):
         with pytest.raises(
             gm.InvalidGeometryError,
             match='GeoJSON cannot represent M',
         ):
             gm.Features(values).to_geojson()
 
-    projected = gm.Point(1.0, 2.0, crs=3857)
+    projected = gm.Point(1.0, 2.0, space=gm.Space(crs=3857))
     with pytest.raises(gm.CRSError):
         gm.Feature(projected).to_geojson()
-    for values in ([projected], gm.GeometryArray([projected], crs=3857)):
+    for values in (
+        [projected],
+        gm.GeometryArray([projected], space=gm.Space(crs=3857)),
+    ):
         with pytest.raises(gm.CRSError):
             gm.Features(values).to_geojson()

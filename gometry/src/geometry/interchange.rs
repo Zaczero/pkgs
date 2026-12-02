@@ -3,6 +3,7 @@
 use crate::error::{ResourceError, Result};
 use crate::geographic::retained_exact::sites::round_native_longitude_with_work;
 use crate::geographic::{ChartStep, EdgeDirection, GeographicFrame, Latitude};
+use crate::geometry::space::Space;
 use crate::geometry::types::ensure_coordseq_vertex_capacity;
 use crate::geometry::{
     ChartMetric, CoordSeq, CoordSeqBuilder, Coordinates as _, ExactDyadic, ExactRational,
@@ -39,7 +40,7 @@ pub(crate) fn geographic_interchange_drawing<M: ChartMetric>(
         return Ok(shape.clone());
     }
     let drawing = shape.interchange_drawing_in_frame(frame, metric_access)?;
-    let (drawing, _) = drawing.finish_scalar(crate::Frame::None)?.into_scalar()?;
+    let (drawing, _) = drawing.finish_scalar(Space::default())?.into_scalar()?;
     drawing.map_xy_with(|x, y| canonical_xy(x, y, frame))
 }
 
@@ -201,5 +202,10 @@ fn admit_literal_shape_with_budget(
                 .try_map_members(|shape| admit_literal_shape_with_budget(shape, frame, budget))?,
         ),
         Shape::Empty(..) => shape.clone(),
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::planar_only(
+                extended.kind(),
+            ));
+        },
     })
 }

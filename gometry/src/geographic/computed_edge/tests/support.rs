@@ -31,7 +31,7 @@ pub(super) fn publish_in(
     let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
     let metric_access = || Ok(&metric);
     let context = crate::geometry::SourceArcContext::new(
-        crate::geometry::TopologyDomain::Geographic(frame),
+        crate::geometry::TopologyDomain::Chart(frame),
         Some(&metric_access),
     );
     crate::geometry::publish_native_computed_chain(

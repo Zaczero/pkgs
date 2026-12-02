@@ -186,14 +186,8 @@ pub(super) fn collect_h3_index_ids<I: H3Index>(
     ids: &Bound<'_, PyAny>,
     parse: impl Fn(&Bound<'_, PyAny>) -> PyResult<I>,
 ) -> PyResult<Vec<u64>> {
-    if ids.is_instance_of::<pyo3::types::PyBytes>()
-        || ids.is_instance_of::<pyo3::types::PyByteArray>()
-        || (ids.is_instance_of::<pyo3::types::PyMemoryView>()
-            && matches!(
-                ids.getattr("format")?.extract::<String>()?.as_str(),
-                "B" | "b" | "c"
-            ))
-    {
+    use crate::py::cells::is_byte_payload;
+    if is_byte_payload(ids)? {
         return Err(PyTypeError::new_err(
             "byte payloads are not H3 collections; use payload.decode() for one textual token or a list/uint64 array for numeric ids",
         ));

@@ -55,17 +55,11 @@ def test_native_pyclass_type_objects_are_immutable() -> None:
 
 
 def test_registered_sequence_types_keep_their_pattern_matching_flags() -> None:
-    """Multipart ABC registration does not opt geometry objects into sequence patterns."""
+    """Sequence ABC registration does not opt geometry objects into sequence patterns."""
     sequence_flag = 1 << 5  # CPython's Py_TPFLAGS_SEQUENCE.
-    multipart_types = {
-        gm.MultiPoint,
-        gm.MultiLineString,
-        gm.MultiPolygon,
-        gm.GeometryCollection,
-    }
     for native_type in gm._NATIVE_SEQUENCE_TYPES:
         has_sequence_flag = bool(native_type.__flags__ & sequence_flag)
-        assert has_sequence_flag is (native_type not in multipart_types), (
+        assert has_sequence_flag is not issubclass(native_type, gm.Geometry), (
             native_type.__name__
         )
 
@@ -116,15 +110,21 @@ def test_match_class_patterns_narrow_all_leaves() -> None:
 
 @pytest.mark.skipif(not hasattr(copy, 'replace'), reason='requires Python 3.13+')
 def test_copy_replace_point_and_geometry() -> None:
-    pt = gm.Point(1, 2, z=3, crs=4326, epoch=2020.0)
+    source = gm.Space(crs=4326, model='chart', epoch=2020.0)
+    pt = gm.Point(1, 2, z=3, space=source)
     replaced = copy.replace(pt, x=9)
-    assert replaced.x == 9 and replaced.y == 2 and replaced.z == 3
-    assert replaced.crs == gm.CRS(4326) and replaced.epoch == 2020.0
-    cleared = copy.replace(pt, crs=None, epoch=None)
-    assert cleared.crs is None and cleared.epoch is None
-    line = gm.LineString([(0, 0), (1, 1)], crs=4326)
-    relabeled = copy.replace(line, crs=3857)
-    assert relabeled.crs == gm.CRS(3857) and relabeled.to_wkt() == line.to_wkt()
+    assert (replaced.x, replaced.y, replaced.z) == (9, 2, 3)
+    assert replaced.space == source
+    cleared = copy.replace(pt, space=gm.Space())
+    assert cleared.space == gm.Space()
+    assert cleared.to_wkt() == pt.to_wkt() == 'POINT Z (1 2 3)'
+    assert pt.space == source
+
+    line = gm.LineString([(0, 0), (1, 1)], space=source)
+    target = gm.Space(crs=3857)
+    relabeled = copy.replace(line, space=target)
+    assert relabeled.space == target and relabeled.to_wkt() == line.to_wkt()
+    assert line.space == source
 
 
 @pytest.mark.skipif(not hasattr(copy, 'replace'), reason='requires Python 3.13+')
@@ -201,14 +201,14 @@ def test_match_sequence_pattern_on_geometry_array() -> None:
 
 
 def test_match_cells_coverages_reports_and_features() -> None:
-    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=4)
+    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=4)
     match coverage:
         case gm.CellArray() as cells:
             assert cells == coverage
     match coverage[0]:
         case gm.H3Cell(cell_id):
             assert cell_id == int(coverage[0])
-    s2 = gm.s2_cover(gm.box(0, 0, 1, 1, crs=4326), target_cells=4)
+    s2 = gm.s2_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), target_cells=4)
     match s2[0]:
         case gm.S2Cell(cell_id):
             assert cell_id == int(s2[0])
@@ -236,7 +236,10 @@ def test_match_cells_coverages_reports_and_features() -> None:
 
 
 def test_overlay_operators_equal_named_methods() -> None:
-    a, b = (gm.box(0, 0, 2, 2, crs=3857), gm.box(1, 1, 3, 3, crs=3857))
+    a, b = (
+        gm.box(0, 0, 2, 2, space=gm.Space(crs=3857)),
+        gm.box(1, 1, 3, 3, space=gm.Space(crs=3857)),
+    )
     assert a & b == gm.intersection(a, b)
     assert a | b == gm.union(a, b)
     assert a - b == gm.difference(a, b)
@@ -256,7 +259,7 @@ def test_overlay_operators_equal_named_methods() -> None:
     with pytest.raises(TypeError, match='unsupported operand'):
         _ = 5 | a
     with pytest.raises(ValueError, match='matching CRS'):
-        _ = a & gm.box(0, 0, 1, 1, crs=4326)
+        _ = a & gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
 
 
 @pytest.mark.parametrize(
@@ -336,7 +339,7 @@ def test_mixed_scalar_array_infix_overlay_still_broadcasts() -> None:
 
 
 def test_str_is_wkt_and_repr_keeps_the_frame() -> None:
-    point = gm.Point(1.205, 5.0, crs=4326)
+    point = gm.Point(1.205, 5.0, space=gm.Space(crs=4326))
     assert str(point) == point.to_wkt() == 'POINT (1.205 5)'
     assert repr(point) == '<POINT (1.205 5) EPSG:4326>'
     assert f'{point}' == 'POINT (1.205 5)'
@@ -371,17 +374,23 @@ def test_bool_is_not_empty() -> None:
 
 
 def test_geometry_array_value_equality_and_hash() -> None:
-    pts = [gm.Point(0, 0), gm.Point(1, 1)]
-    left, right = (gm.GeometryArray(pts, crs=4326), gm.GeometryArray(pts, crs=4326))
+    pts = [
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 1, space=gm.Space(crs=4326)),
+    ]
+    left, right = (
+        gm.GeometryArray(pts, space=gm.Space(crs=4326)),
+        gm.GeometryArray(pts, space=gm.Space(crs=4326)),
+    )
     assert left == right and left is not right
     assert hash(left) == hash(right)
     assert {left: 'cached'}[right] == 'cached'
     packed = gm.points([0.0, 1.0], [0.0, 1.0])
     mixed = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)])
     assert packed == mixed and hash(packed) == hash(mixed)
-    assert left != gm.GeometryArray(pts)
-    assert left != gm.GeometryArray(list(reversed(pts)), crs=4326)
-    assert left != gm.GeometryArray(pts[:1], crs=4326)
+    assert left != gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)])
+    assert left != gm.GeometryArray(list(reversed(pts)), space=gm.Space(crs=4326))
+    assert left != gm.GeometryArray(pts[:1], space=gm.Space(crs=4326))
 
 
 def test_eq_defers_to_the_other_operand_with_notimplemented() -> None:
@@ -400,13 +409,16 @@ def test_eq_defers_to_the_other_operand_with_notimplemented() -> None:
 
 
 def test_sequence_protocol_in_index_count_reversed() -> None:
-    a, b = (gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=4326))
-    arr = gm.GeometryArray([a, b, a], crs=4326)
-    assert a in arr and gm.Point(9, 9, crs=4326) not in arr
+    a, b = (
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 1, space=gm.Space(crs=4326)),
+    )
+    arr = gm.GeometryArray([a, b, a], space=gm.Space(crs=4326))
+    assert a in arr and gm.Point(9, 9, space=gm.Space(crs=4326)) not in arr
     assert 'not a geometry' not in arr
     assert arr.index(b) == 1 and arr.count(a) == 2
     with pytest.raises(ValueError, match='not in array'):
-        arr.index(gm.Point(9, 9, crs=4326))
+        arr.index(gm.Point(9, 9, space=gm.Space(crs=4326)))
     assert gm.Point(0, 0) not in arr and arr.count(gm.Point(0, 0)) == 0
     assert [g.to_wkt() for g in reversed(arr)] == [g.to_wkt() for g in list(arr)[::-1]]
 
@@ -414,10 +426,10 @@ def test_sequence_protocol_in_index_count_reversed() -> None:
 def test_all_declared_native_sequences_are_registered_and_matchable() -> None:
     cell = gm.H3Cell(13.4, 52.5, resolution=7)
     coverages = (
-        gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=3),
-        gm.s2_cover(gm.box(0, 0, 1, 1, crs=4326), target_cells=8),
-        gm.geohash_cover(gm.box(0, 0, 1, 1, crs=4326), precision=3),
-        gm.tile_cover(gm.box(0, 0, 1, 1, crs=4326), zoom=5),
+        gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=3),
+        gm.s2_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), target_cells=8),
+        gm.geohash_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), precision=3),
+        gm.tile_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), zoom=5),
     )
     groups = _lib._unpickle_int64_groups_v1([1, 2, 1, 2], [0, 2, 4])
     values = (
@@ -505,10 +517,10 @@ def test_sequence_index_count_windows_across_native_views() -> None:
         parts.index(gm.Point(9, 9))
 
     for coverage in (
-        gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=3),
-        gm.s2_cover(gm.box(0, 0, 1, 1, crs=4326), target_cells=8),
-        gm.geohash_cover(gm.box(0, 0, 1, 1, crs=4326), precision=3),
-        gm.tile_cover(gm.box(0, 0, 1, 1, crs=4326), zoom=5),
+        gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=3),
+        gm.s2_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), target_cells=8),
+        gm.geohash_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), precision=3),
+        gm.tile_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), zoom=5),
     ):
         first = coverage[0]
         assert coverage.index(first) == 0 and coverage.count(first) == 1
@@ -684,7 +696,14 @@ def test_geometry_groups_range_and_strided_views_preserve_value_semantics() -> N
     ]
     assert strided.nbytes == strided.values.nbytes + strided.offsets.nbytes
 
-    framed = _lib._unpickle_geometry_groups_v1(values.with_crs(4326), [0, 2, 3, 6, 8])
+    framed = _lib._unpickle_geometry_groups_v1(
+        values.with_space(
+            values.space.__replace__(
+                crs=4326,
+            )
+        ),
+        [0, 2, 3, 6, 8],
+    )
     assert groups != framed
     assert groups[0] not in framed
 
@@ -739,10 +758,10 @@ def test_reversed_edge_cases_for_geometry_cell_and_coverage_sequences() -> None:
     assert list(reversed(cells)) == list(cells)[::-1]
     assert list(reversed(gm.h3_cells([], [], resolution=1))) == []
 
-    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=3)
+    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=3)
     assert list(reversed(coverage)) == list(coverage)[::-1]
     empty_coverage = gm.h3_cover(
-        gm.Point(0, 0, crs=4326), resolution=3, cell_rule='within'
+        gm.Point(0, 0, space=gm.Space(crs=4326)), resolution=3, cell_rule='within'
     )
     assert list(reversed(empty_coverage)) == []
 
@@ -767,7 +786,7 @@ def test_multipart_and_coverage_support_slicing() -> None:
     assert [p.to_wkt() for p in reverse_parts] == [
         p.to_wkt() for p in list(parts)[::-1]
     ]
-    box = gm.box(0, 0, 4, 4, crs=4326)
+    box = gm.box(0, 0, 4, 4, space=gm.Space(crs=4326))
     for cov in (
         gm.h3_cover(box, resolution=3),
         gm.s2_cover(box, target_cells=8),
@@ -783,13 +802,13 @@ def test_multipart_and_coverage_support_slicing() -> None:
 
 
 def test_cells_sort_by_id_and_reject_foreign_comparisons() -> None:
-    h3_cells = gm.h3_cover(gm.box(0, 0, 2, 2, crs=4326), resolution=3)
+    h3_cells = gm.h3_cover(gm.box(0, 0, 2, 2, space=gm.Space(crs=4326)), resolution=3)
     assert sorted(h3_cells) == sorted(h3_cells, key=int)
     assert h3_cells.count(gm.H3Cell(80.0, 80.0, resolution=3)) == 0
     assert h3_cells.count(None) == 0
     with pytest.raises(ValueError, match='None is not in array'):
         h3_cells.index(None)
-    s2_cells = gm.s2_cover(gm.box(0, 0, 2, 2, crs=4326), target_cells=8)
+    s2_cells = gm.s2_cover(gm.box(0, 0, 2, 2, space=gm.Space(crs=4326)), target_cells=8)
     assert sorted(s2_cells) == sorted(s2_cells, key=int)
     # FURB192 would rewrite the right-hand side to min() as well, which is
     # the one thing this line cannot say: that the two agree.
@@ -829,22 +848,26 @@ def test_weakref_support_on_data_types() -> None:
     del point, arr, crs
     gc.collect()
     assert [ref() for ref in refs] == [None, None, None]
-    cell = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=4)[0]
+    cell = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=4)[0]
     with pytest.raises(TypeError, match='weak reference'):
         weakref.ref(cell)
 
 
 @pytest.mark.parametrize('protocol', range(2, pickle.HIGHEST_PROTOCOL + 1))
 def test_pickle_round_trips_across_protocols(protocol: int) -> None:
-    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=4)
+    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=4)
     values = [
-        gm.Point(1, 2, z=3, m=4, crs=4326),
+        gm.Point(1, 2, z=3, m=4, space=gm.Space(crs=4326)),
         gm.from_wkt('SRID=3857;LINESTRING (0 0, 1 1)'),
-        gm.points([0.0, 1.0], [0.0, 1.0]).with_crs(4326),
+        gm.points([0.0, 1.0], [0.0, 1.0]).with_space(
+            gm.points([0.0, 1.0], [0.0, 1.0]).space.__replace__(
+                crs=4326,
+            )
+        ),
         gm.GeometryArray([gm.Point(0, 0), gm.box(0, 0, 1, 1)]),
         gm.CRS(4326),
         coverage[0],
-        gm.s2_cover(gm.box(0, 0, 1, 1, crs=4326), target_cells=4)[0],
+        gm.s2_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), target_cells=4)[0],
         gm.from_geojson(
             {
                 'type': 'Feature',
@@ -908,7 +931,7 @@ def test_coordinate_iteration_is_linear_and_hinted() -> None:
     assert operator.length_hint(reverse_coords) == 100
     assert next(reverse_coords) == (99.0, 0.0)
     assert operator.length_hint(reverse_coords) == 99
-    cov = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=4)
+    cov = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=4)
     assert list(cov[0:2]) == list(cov)[:2]
     assert list(reversed(cov)) == list(cov[::-1])
 
@@ -935,7 +958,7 @@ def test_array_getitem_error_messages_share_one_template() -> None:
 
 @pytest.mark.parametrize('kind', ['geometry', 'cells', 'edges', 'vertices'])
 def test_numpy_boolean_masks_accept_noncanonical_true_bytes(kind: str) -> None:
-    cell = gm.H3Cell(gm.Point(10, 50, crs=4326), resolution=7)
+    cell = gm.H3Cell(gm.Point(10, 50, space=gm.Space(crs=4326)), resolution=7)
     containers = {
         'geometry': gm.points([3, 7, 11], [5, 13, 17]),
         'cells': gm.h3_cells([0.0, 1.0, 2.0], [0.0, 1.0, 2.0], resolution=4),
@@ -979,8 +1002,8 @@ def test_supports_index_selects_scalar_rows_across_array_families() -> None:
 
     index = RowIndex()
     points = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)])
-    first = gm.H3Cell(gm.Point(10, 50, crs=4326), resolution=7)
-    second = gm.H3Cell(gm.Point(11, 50, crs=4326), resolution=7)
+    first = gm.H3Cell(gm.Point(10, 50, space=gm.Space(crs=4326)), resolution=7)
+    second = gm.H3Cell(gm.Point(11, 50, space=gm.Space(crs=4326)), resolution=7)
     cells = gm.CellArray([first, second])
     vertices = first.vertices
     edges = first.edges
@@ -992,9 +1015,9 @@ def test_supports_index_selects_scalar_rows_across_array_families() -> None:
 
 
 def test_copy_returns_self_for_immutable_values() -> None:
-    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=4)
+    coverage = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=4)
     values = [
-        gm.Point(1, 2, crs=4326),
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
         gm.points([0.0, 1.0], [0.0, 1.0]),
         gm.CRS(4326),
         coverage[0],
@@ -1022,7 +1045,7 @@ def test_iterator_length_hint() -> None:
 
 
 def test_engine_copy_and_pickle_contracts() -> None:
-    geom = gm.box(0, 0, 1, 1, crs=4326)
+    geom = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))
     # Iterators are transient cursors: neither picklable nor copyable.
     iterator = iter(gm.GeometryArray([geom]))
     with pytest.raises(TypeError, match='cannot pickle'):
@@ -1032,17 +1055,26 @@ def test_engine_copy_and_pickle_contracts() -> None:
     # SpatialIndex handles are public identities; copies and pickle preserve
     # tombstones instead of compactly renumbering surviving rows.
     idx = gm.SpatialIndex(
-        gm.GeometryArray([geom, geom.centroid(), gm.Point(9, 9, crs=4326)])
+        gm.GeometryArray([
+            geom,
+            geom.centroid(),
+            gm.Point(9, 9, space=gm.Space(crs=4326)),
+        ])
     )
     assert idx.remove(0)
     expected_query = idx.query(geom).tolist()
-    expected_nearest = idx.nearest(gm.Point(8.9, 9.1, crs=4326)).tolist()
+    expected_nearest = idx.nearest(
+        gm.Point(8.9, 9.1, space=gm.Space(crs=4326))
+    ).tolist()
     assert expected_query == [1]
     assert expected_nearest == [2]
     for clone in (copy.copy(idx), copy.deepcopy(idx), pickle.loads(pickle.dumps(idx))):
         assert len(clone) == 2
         assert clone.query(geom).tolist() == expected_query
-        assert clone.nearest(gm.Point(8.9, 9.1, crs=4326)).tolist() == expected_nearest
+        assert (
+            clone.nearest(gm.Point(8.9, 9.1, space=gm.Space(crs=4326))).tolist()
+            == expected_nearest
+        )
         assert list(clone) == [1, 2]
         assert 0 not in clone and 1 in clone and '1' not in clone
         handle = clone.query(geom)[0]
@@ -1392,7 +1424,7 @@ def test_remaining_heap_retaining_types_report_sizeof_and_nbytes() -> None:
     line.line_interpolate(12.5)
     assert sys.getsizeof(line) > line_cold_size
 
-    area = gm.box(13.2, 52.4, 13.6, 52.6, crs=4326)
+    area = gm.box(13.2, 52.4, 13.6, 52.6, space=gm.Space(crs=4326))
     coverages = (
         gm.h3_cover(area, resolution=6),
         gm.s2_cover(area, level=10, max_cells=32),
@@ -1530,7 +1562,7 @@ def test_linestring_and_nearestpoints_structural_match() -> None:
 
 
 def _h3_family() -> tuple[object, ...]:
-    cell = gm.H3Cell(gm.Point(10, 50, crs=4326), resolution=7)
+    cell = gm.H3Cell(gm.Point(10, 50, space=gm.Space(crs=4326)), resolution=7)
     vertices, edges = cell.vertices, cell.edges
     return cell, vertices, edges, vertices[0], edges[0]
 
@@ -1563,7 +1595,7 @@ def test_h3_vertices_and_edges_as_sequences() -> None:
 
 def test_cell_membership_answers_like_a_list() -> None:
     cell, vertices, edges, vertex, edge = _h3_family()
-    s2 = gm.S2Cell(gm.Point(10, 50, crs=4326), level=10)
+    s2 = gm.S2Cell(gm.Point(10, 50, space=gm.Space(crs=4326)), level=10)
 
     class RaisingIndex:
         def __index__(self) -> int:
@@ -1619,5 +1651,5 @@ def test_untested_accessors_report_their_values() -> None:
     assert sys.getsizeof(report) > 0
     # Morton interleaves x into the even bits and y into the odd ones:
     # x = 0b100, y = 0b010 gives 0b11000.
-    tile = gm.Tile(gm.Point(10, 50, crs=4326), zoom=3)
+    tile = gm.Tile(gm.Point(10, 50, space=gm.Space(crs=4326)), zoom=3)
     assert (tile.x, tile.y, tile.morton) == (4, 2, 24)

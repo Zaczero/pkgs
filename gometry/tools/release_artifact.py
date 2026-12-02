@@ -660,9 +660,9 @@ optional = {'pyarrow', 'pandas', 'polars', 'geopandas', 'lonboard'}
 loaded_optional = sorted(optional & set(sys.modules))
 assert loaded_optional == [], loaded_optional
 
-point = gm.Point(21.0, 52.0, crs=4326)
-other = gm.Point(22.0, 52.0, crs=4326)
-projected = point.to_crs(3857)
+point = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
+other = gm.Point(22.0, 52.0, space=gm.Space(crs=4326))
+projected = point.to_space(gm.Space(crs=3857, model='planar'))
 assert projected.crs == gm.CRS('EPSG:3857')
 assert point.buffer(1000.0).area > 0
 assert gm.distance(point, other) > 0
@@ -672,7 +672,7 @@ assert gm.crs_grid('null')['available'] is True
 transformed = gm.crs_transform(4326, 3857, 21.0, 52.0)
 assert np.all(np.isfinite(transformed))
 
-wkb = point.to_wkb(include_srid=True)
+wkb = point.to_wkb(srid='auto')
 assert gm.from_wkb(wkb).crs == gm.CRS('EPSG:4326')
 assert gm.from_wkt(point.to_wkt(), crs=4326).crs == gm.CRS('EPSG:4326')
 geojson = json.loads(point.to_geojson())

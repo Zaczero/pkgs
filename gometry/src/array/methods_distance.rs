@@ -1,10 +1,10 @@
 use crate::array::{
-    Arc, BoundsSeed, ComputedCaches, CoordSeq, CoordinateAxes, Frame, GeometryKind, Point,
-    PolygonLevel, PyGeometryArray, PyResult, Python, Result, RingLevel, Shape, StorageLayout,
+    Arc, BoundsSeed, ComputedCaches, CoordSeq, CoordinateAxes, GeometryKind, Point, PolygonLevel,
+    PyGeometryArray, PyResult, Python, Result, RingLevel, Shape, Space, StorageLayout,
 };
 use crate::error::{BatchError, BatchResult};
-use crate::geographic::PointSelectionChart;
-use crate::geographic::chart::point_set_convex_hull_shape;
+use crate::geometry::space::GeometryModel;
+use crate::geometry::storage::areal::PolygonRegions;
 use crate::geometry::storage::builder::PointColumnBuilder;
 use crate::geometry::storage::packed_columns::{PackedColumnOutput, PackedColumns, XyColumns};
 use crate::geometry::storage::{
@@ -12,6 +12,24 @@ use crate::geometry::storage::{
     packed_centroid_xy, packed_polygon_bounds, packed_surface_point,
 };
 use crate::geometry::{CoordWindow, DerivedPointStrategy, LineSeq, storage};
+
+/// The coordinate models supported by the packed planar-derived point kernels.
+#[derive(Clone, Copy)]
+enum PackedPointDomain {
+    /// Ordinary coordinate-plane kernels.
+    Cartesian,
+    /// Geographic chart kernels with seam handling.
+    Chart(crate::geographic::GeographicFrame),
+}
+
+impl PackedPointDomain {
+    const fn topology(self) -> crate::geometry::TopologyDomain {
+        match self {
+            Self::Cartesian => crate::geometry::TopologyDomain::Cartesian,
+            Self::Chart(frame) => crate::geometry::TopologyDomain::Chart(frame),
+        }
+    }
+}
 
 fn point_from_unary_shape(shape: &Shape) -> Point {
     match shape {
@@ -23,7 +41,8 @@ fn point_from_unary_shape(shape: &Shape) -> Point {
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
-        | Shape::Empty(..) => {
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => {
             unreachable!("centroid/point_on_surface yield Point or POINT EMPTY")
         },
     }
@@ -32,7 +51,7 @@ fn point_from_unary_shape(shape: &Shape) -> Point {
 fn packed_point_row(
     crosses_antimeridian: bool,
     shape: impl FnOnce() -> Result<Shape>,
-    domain: crate::geometry::TopologyDomain,
+    domain: PackedPointDomain,
     strategy: DerivedPointStrategy,
     op: fn(&Shape) -> Result<Shape>,
     column_point: impl FnOnce() -> Result<Point>,
@@ -40,7 +59,7 @@ fn packed_point_row(
     if crosses_antimeridian {
         let shape = shape()?;
         Ok(point_from_unary_shape(
-            &crate::geometry::unary_antimeridian_derived(&shape, domain, strategy, op)?,
+            &crate::geometry::unary_antimeridian_derived(&shape, domain.topology(), strategy, op)?,
         ))
     } else {
         column_point()
@@ -49,25 +68,23 @@ fn packed_point_row(
 
 fn packed_polygon_crossing_point(
     row: PackedRow<'_>,
-    domain: crate::geometry::TopologyDomain,
+    domain: PackedPointDomain,
     strategy: DerivedPointStrategy,
     op: fn(&Shape) -> Result<Shape>,
 ) -> Result<Point> {
     let shape = row.to_shape()?;
     Ok(point_from_unary_shape(
-        &crate::geometry::unary_antimeridian_derived(&shape, domain, strategy, op)?,
+        &crate::geometry::unary_antimeridian_derived(&shape, domain.topology(), strategy, op)?,
     ))
 }
 
 fn packed_bounds_certify_ordinary(
     bounds: crate::geometry::Bounds,
-    domain: crate::geometry::TopologyDomain,
+    domain: PackedPointDomain,
 ) -> bool {
     match domain {
-        crate::geometry::TopologyDomain::Cartesian => true,
-        crate::geometry::TopologyDomain::Geographic(frame) => {
-            frame.bounds_certify_ordinary_support(bounds)
-        },
+        PackedPointDomain::Cartesian => true,
+        PackedPointDomain::Chart(frame) => frame.bounds_certify_ordinary_support(bounds),
     }
 }
 
@@ -75,7 +92,7 @@ fn packed_polygon_row_point(
     row: PackedRow<'_>,
     cached_bounds: BoundsSeed,
     may_cross_antimeridian: bool,
-    domain: crate::geometry::TopologyDomain,
+    domain: PackedPointDomain,
     strategy: DerivedPointStrategy,
     op: fn(&Shape) -> Result<Shape>,
     polygon_point: impl FnOnce() -> Result<(Point, Option<crate::geometry::Bounds>)>,
@@ -108,21 +125,18 @@ fn packed_polygon_row_point(
 fn line_window_crosses_antimeridian(
     coords: &CoordSeq,
     window: std::ops::Range<usize>,
-    domain: crate::geometry::TopologyDomain,
+    domain: PackedPointDomain,
 ) -> bool {
     let view = coords.view(CoordWindow::from_range(window, coords.len()));
     match domain {
-        crate::geometry::TopologyDomain::Cartesian => false,
-        crate::geometry::TopologyDomain::Geographic(frame) => {
+        PackedPointDomain::Cartesian => false,
+        PackedPointDomain::Chart(frame) => {
             crate::geometry::chain_crosses_antimeridian(&view, frame)
         },
     }
 }
 
-fn polygon_row_crosses_antimeridian(
-    row: PackedRow<'_>,
-    domain: crate::geometry::TopologyDomain,
-) -> bool {
+fn polygon_row_crosses_antimeridian(row: PackedRow<'_>, domain: PackedPointDomain) -> bool {
     let crate::geometry::storage::PackedRow::Polygons { coords, .. } = row else {
         unreachable!("antimeridian ring traversal requires a packed polygon row")
     };
@@ -148,10 +162,10 @@ fn longitude_span_cannot_cross_antimeridian(
 
 fn packed_rows_may_cross_antimeridian(
     xs: &[f64],
-    domain: crate::geometry::TopologyDomain,
+    domain: PackedPointDomain,
     element_bounds: Option<&[Option<crate::geometry::Bounds>]>,
 ) -> bool {
-    let crate::geometry::TopologyDomain::Geographic(frame) = domain else {
+    let PackedPointDomain::Chart(frame) = domain else {
         return false;
     };
     element_bounds.map_or_else(
@@ -168,7 +182,7 @@ fn packed_rows_may_cross_antimeridian(
 fn packed_point_unary<L, P>(
     array: &PyGeometryArray,
     py: Python<'_>,
-    frame: Frame,
+    frame: Space,
     domain: crate::geometry::TopologyDomain,
     strategy: DerivedPointStrategy,
     op: fn(&Shape) -> Result<Shape>,
@@ -185,6 +199,11 @@ where
         ) -> Result<(Point, Option<crate::geometry::Bounds>)>
         + pyo3::marker::Ungil,
 {
+    let domain = match domain {
+        crate::geometry::TopologyDomain::Cartesian => PackedPointDomain::Cartesian,
+        crate::geometry::TopologyDomain::Chart(frame) => PackedPointDomain::Chart(frame),
+        crate::geometry::TopologyDomain::Spherical(_) => return Ok(None),
+    };
     let has_missing = array.has_missing();
     let element_bounds = array.existing_element_bounds();
     let element_bounds = element_bounds.as_deref().map(Vec::as_slice);
@@ -208,12 +227,10 @@ where
                     BoundsSeed::Value(bounds.get(row_index).copied().flatten())
                 });
                 let row_certified = match (domain, cached_bounds) {
-                    (
-                        crate::geometry::TopologyDomain::Geographic(frame),
-                        BoundsSeed::Value(Some(bounds)),
-                    ) => frame.longitude_bounds_certify_no_seam(bounds.minx(), bounds.maxx()),
-                    (_, BoundsSeed::Value(None))
-                    | (crate::geometry::TopologyDomain::Cartesian, _) => true,
+                    (PackedPointDomain::Chart(frame), BoundsSeed::Value(Some(bounds))) => {
+                        frame.longitude_bounds_certify_no_seam(bounds.minx(), bounds.maxx())
+                    },
+                    (_, BoundsSeed::Value(None)) | (PackedPointDomain::Cartesian, _) => true,
                     (_, BoundsSeed::Unset) => false,
                 };
                 let crosses = may_cross_antimeridian
@@ -251,14 +268,12 @@ where
         PackedColumns::Polygons(polygon_columns) => {
             let XyColumns { xs, ys } = polygon_columns.physical_xy();
             let may_cross_antimeridian = match domain {
-                crate::geometry::TopologyDomain::Cartesian => false,
-                crate::geometry::TopologyDomain::Geographic(frame) => {
-                    element_bounds.is_none_or(|bounds| {
-                        bounds.iter().flatten().any(|bounds| {
-                            !frame.longitude_bounds_certify_no_seam(bounds.minx(), bounds.maxx())
-                        })
+                PackedPointDomain::Cartesian => false,
+                PackedPointDomain::Chart(frame) => element_bounds.is_none_or(|bounds| {
+                    bounds.iter().flatten().any(|bounds| {
+                        !frame.longitude_bounds_certify_no_seam(bounds.minx(), bounds.maxx())
                     })
-                },
+                }),
             };
             storage::admit_packed_coord_count(columns.row_count()).map_err(BatchError::Batch)?;
             let mut builder =
@@ -302,13 +317,26 @@ where
 }
 
 impl PyGeometryArray {
-    pub(crate) fn centroid_unary_packed(&self, py: Python<'_>) -> PyResult<Self> {
+    pub(crate) fn centroid_unary_packed(
+        &self,
+        py: Python<'_>,
+        resolver: crate::dispatch::MetricResolver,
+    ) -> PyResult<Self> {
+        let domain = crate::geometry::topology_domain(&self.frame)?;
+        let mut scratch = crate::dispatch::MetricScratch::default();
+        let context = resolver.resolve_ctx(&self.frame, &mut scratch)?;
+        if let crate::crs::ResolvedMetric::Geodesic(metric) =
+            context.require_resolved(crate::dispatch::MetricOp::Centroid)?
+        {
+            return self.map_shapes_detached(py, |shape| {
+                crate::crs::physical_centroid(metric, shape, domain)
+            });
+        }
         // A point is its own centroid; packed rows skip the per-row map.
         if let Some(points) = self.packed_points_xy()? {
             return Ok(points);
         }
         let frame = self.frame.clone();
-        let domain = crate::geometry::topology_domain(&self.frame)?;
         if let Some(points) = packed_point_unary(
             self,
             py,
@@ -338,17 +366,20 @@ impl PyGeometryArray {
         )? {
             return Ok(points);
         }
-        self.map_shapes_detached(py, |shape| {
-            crate::geometry::unary_antimeridian_centroid(shape, domain)
-        })
+        self.map_shapes_detached(py, Shape::centroid)
     }
 
     pub(crate) fn point_on_surface_unary_packed(&self, py: Python<'_>) -> PyResult<Self> {
         if let Some(points) = self.packed_points_xy()? {
             return Ok(points);
         }
-        let frame = self.frame.clone();
         let domain = crate::geometry::topology_domain(&self.frame)?;
+        if matches!(domain, crate::geometry::TopologyDomain::Spherical(_)) {
+            return self.map_shapes_detached(py, |shape| {
+                crate::geometry::point_on_surface_in_domain(shape, domain)
+            });
+        }
+        let frame = self.frame.clone();
         if let Some(points) = packed_point_unary(
             self,
             py,
@@ -394,19 +425,21 @@ impl PyGeometryArray {
             return Ok(points);
         }
         self.map_shapes_detached(py, |shape| {
-            crate::geometry::unary_antimeridian_derived(
-                shape,
-                domain,
-                DerivedPointStrategy::Interior,
-                Shape::point_on_surface,
-            )
+            crate::geometry::point_on_surface_in_domain(shape, domain)
         })
     }
 
-    pub(crate) fn envelope_unary_packed(&self) -> crate::error::BatchResult<Self> {
-        if let crate::geometry::TopologyDomain::Geographic(frame) =
-            crate::geometry::topology_domain(&self.frame)?
-        {
+    /// Decline Spherical rows, whose enclosures require the curve-aware kernel.
+    pub(crate) fn try_envelope_unary_packed(&self) -> Option<crate::error::BatchResult<Self>> {
+        if self.frame.model() == GeometryModel::Spherical {
+            return None;
+        }
+        Some(self.coordinate_envelope_unary_packed())
+    }
+
+    fn coordinate_envelope_unary_packed(&self) -> crate::error::BatchResult<Self> {
+        let domain = crate::geometry::topology_domain(&self.frame)?;
+        if let crate::geometry::TopologyDomain::Chart(frame) = domain {
             return self.map_shapes_native_indexed(|shape, _| {
                 crate::geographic::GeographicSupportEnvelope::try_from_shape_with_bounds(
                     frame,
@@ -461,6 +494,7 @@ impl PyGeometryArray {
                     coords: Arc::new(CoordSeq::try_from_vecs(xs, ys, None, None)?),
                     ring_offsets,
                     polygon_offsets,
+                    regions: PolygonRegions::directed_output(self.frame.model()),
                     row_map: RowSelection::Identity,
                 })),
                 self.frame.clone(),
@@ -495,11 +529,13 @@ impl PyGeometryArray {
         py: Python<'_>,
         resolver: crate::dispatch::MetricResolver,
     ) -> PyResult<Self> {
-        if let Some(identity) = self.packed_points_identity() {
-            return Ok(identity);
-        }
         let mut metric_scratch = crate::dispatch::MetricScratch::default();
         let (domain, metric) = resolver.resolve_topology_ctx(&self.frame, &mut metric_scratch)?;
+        if !matches!(domain, crate::geometry::TopologyDomain::Chart(_))
+            && let Some(identity) = self.packed_points_identity()
+        {
+            return Ok(identity);
+        }
         let source_crs = self.frame.crs_owned();
         self.map_shapes_detached(py, move |shape| {
             let metric_access = || {
@@ -523,24 +559,16 @@ impl PyGeometryArray {
             } else {
                 crate::geometry::SourceArcCapture::none()
             };
-            if let crate::geometry::TopologyDomain::Geographic(frame) = domain
-                && !matches!(shape, Shape::Point(_) | Shape::Empty(..))
-                && PointSelectionChart::accepts_point_set(shape)
-                && let Some(hull) =
-                    point_set_convex_hull_shape(shape, frame, shape.bounds(), &source_capture)?
-            {
-                return Ok(hull);
-            }
-            let hull = shape.convex_hull()?;
             match domain {
-                crate::geometry::TopologyDomain::Cartesian => Ok(hull),
-                crate::geometry::TopologyDomain::Geographic(frame) =>
-                    crate::geometry::publish_raw_computed_shape_with_capture(
-                        &hull,
-                        frame,
-                        "convex_hull",
-                        &source_capture,
-                    ),
+                crate::geometry::TopologyDomain::Cartesian => shape.convex_hull(),
+                crate::geometry::TopologyDomain::Chart(_) => {
+                    unreachable!("Chart hull admission is rejected")
+                },
+                crate::geometry::TopologyDomain::Spherical(frame) => {
+                    let fallback = crate::geometry::SourceArcContext::new(domain, None);
+                    let context = source_capture.context().unwrap_or(&fallback);
+                    crate::geometry::spherical_hull(shape, frame, context, shape.axes())
+                },
             }
         })
     }
@@ -549,7 +577,7 @@ impl PyGeometryArray {
 #[cfg(test)]
 mod root_capture_tests {
     use super::*;
-    use crate::crs::frame::crs_arc_static;
+    use crate::crs::frame::{Frame, crs_arc_static};
     use crate::geometry::Ring;
 
     #[test]
@@ -557,7 +585,7 @@ mod root_capture_tests {
     fn geographic_xy_hull_and_mrr_skip_source_root_capture() {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         Python::initialize();
-        let frame = Frame::Crs(crs_arc_static("OGC:CRS84"));
+        let frame = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
         let line = Shape::LineString(
             LineSeq::try_new(
                 CoordSeq::try_from_points(&[

@@ -6,6 +6,7 @@ use super::{
     RingLevel, RowSelectionRef, Shape, ShapeRow, line_logical_len, point_logical_len,
     polygon_logical_len,
 };
+use crate::geometry::storage::areal::PolygonRegions;
 
 #[cfg(test)]
 std::thread_local! {
@@ -70,6 +71,7 @@ enum PhysicalRowsIter<'a> {
         coords: &'a CoordSeq,
         ring_offsets: &'a CsrOffsetColumn<RingLevel>,
         polygon_offsets: &'a CsrOffsetColumn<PolygonLevel>,
+        regions: &'a PolygonRegions,
         row_map: RowSelectionRef<'a>,
         index: usize,
         len: usize,
@@ -107,6 +109,7 @@ impl<'a> PhysicalRowsIter<'a> {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => {
                 let row_map = row_map.as_deref();
@@ -114,6 +117,7 @@ impl<'a> PhysicalRowsIter<'a> {
                     coords,
                     ring_offsets,
                     polygon_offsets,
+                    regions,
                     row_map,
                     index: 0,
                     len: polygon_logical_len(polygon_offsets.as_slice(), row_map),
@@ -171,6 +175,7 @@ impl<'a> Iterator for PhysicalRowsIter<'a> {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
                 index,
                 len,
@@ -178,8 +183,14 @@ impl<'a> Iterator for PhysicalRowsIter<'a> {
                 if *index >= *len {
                     return None;
                 }
-                let row =
-                    PackedRow::polygon(*index, coords, ring_offsets, polygon_offsets, *row_map);
+                let row = PackedRow::polygon(
+                    *index,
+                    coords,
+                    ring_offsets,
+                    polygon_offsets,
+                    regions,
+                    *row_map,
+                );
                 *index = (*index).wrapping_add(1);
                 Some(PhysicalRow::Packed(row))
             },

@@ -1,8 +1,9 @@
-use std::num::NonZeroU32;
+//! Packed point-buffer admission and publication through resolved row columns.
 
 use crate::array::{PyGeometryArray, PyResult, Python};
 use crate::crs::MetricModel;
 use crate::geometry::BufferSide;
+use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::kernels::buffer_point_columns;
 use crate::geometry::storage::packed_columns::PackedColumns;
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage};
@@ -11,22 +12,24 @@ use crate::{DistanceUnit, F64Param};
 impl PyGeometryArray {
     /// Direct packed point buffering for the common planar scalar case.
     ///
-    /// The general buffer lane owns geographic projection, per-element
-    /// distances, and sided lineal semantics. Point buffers need none of that:
-    /// every row is one identical circle topology, so the output can be emitted
-    /// directly into polygon columns.
+    /// The selected scalar spine owns geographic construction, per-element
+    /// distances, and sided lineal semantics. Plane points share one contour
+    /// preparation while their row cursor owns missing and gathered placement.
     pub(crate) fn buffer_points_unary_packed(
         &self,
         py: Python<'_>,
         distance: &F64Param,
-        quadrant_segments: NonZeroU32,
+        tolerance: Option<f64>,
         side: BufferSide,
+        selection: crate::crs::MetricSelection,
         unit: Option<DistanceUnit>,
     ) -> PyResult<Option<Self>> {
-        if self.is_compact_nullable() {
-            return Ok(None);
-        }
+        use crate::geometry::constructive::metric_disk::{
+            DiskAccuracy, DiskPolicy, DiskRadius, PreparedPlanarDisk,
+        };
+
         if side != BufferSide::Both
+            || !matches!(self.frame.model(), GeometryModel::Planar)
             || !matches!(
                 self.storage(),
                 GeometryArrayStorage::Packed(PackedStorage::Points { .. })
@@ -40,31 +43,29 @@ impl PyGeometryArray {
         if !distance.is_finite() || distance <= 0.0 {
             return Ok(None);
         }
-        let model = crate::broadcast::resolve_metric(
-            self.crs_str(),
+        let model = crate::broadcast::resolve_selected_metric_at(
+            &self.frame,
+            selection,
             unit,
             crate::dispatch::MetricOp::Buffer,
+            None,
         )?;
         let MetricModel::Planar { to_metre } = model else {
             return Ok(None);
         };
-        let distance = distance / to_metre.get();
-        let missing = self.missing().cloned();
-        let missing_for_kernel = missing.clone();
-        let output =
-            self.try_map_packed_columns_detached(py, self.frame.clone(), move |columns| {
-                match columns {
-                    PackedColumns::Points(points) => buffer_point_columns(
-                        &points,
-                        distance,
-                        quadrant_segments,
-                        missing_for_kernel.as_ref(),
-                    ),
-                    PackedColumns::Lines(_) | PackedColumns::Polygons(_) => Ok(None),
-                }
-            })?;
-        Ok(output
-            .map(|array| array.with_missing_mask(missing))
-            .transpose()?)
+        let radius = DiskRadius::from_ratio(distance, to_metre.get(), DiskPolicy::Inscribed)?;
+        let Some(disk) = PreparedPlanarDisk::new(
+            radius,
+            DiskAccuracy::new(tolerance, false)?,
+            to_metre.get(),
+            crate::geometry::ExpansionBudget::new("buffer", "tolerance").proposal_capacity(0),
+        )?
+        else {
+            return Ok(None);
+        };
+        self.try_map_packed_columns_detached(py, self.frame.clone(), move |columns| match columns {
+            PackedColumns::Points(points) => buffer_point_columns(&points, &disk).map(Some),
+            PackedColumns::Lines(_) | PackedColumns::Polygons(_) => Ok(None),
+        })
     }
 }

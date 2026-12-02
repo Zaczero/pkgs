@@ -17,33 +17,6 @@ pub(super) struct ExactVertex {
 
 #[expect(
     clippy::indexing_slicing,
-    reason = "union-find nodes and parent links are dense indices from the same initialized parent column"
-)]
-pub(super) const fn uf_root(parents: &mut [usize], mut node: usize) -> usize {
-    while parents[node] != node {
-        parents[node] = parents[parents[node]];
-        node = parents[node];
-    }
-    node
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "both roots are returned by uf_root over this same admitted parent column"
-)]
-pub(super) const fn uf_union(parents: &mut [usize], left: usize, right: usize) -> bool {
-    let left = uf_root(parents, left);
-    let right = uf_root(parents, right);
-    if left == right {
-        false
-    } else {
-        parents[right] = left;
-        true
-    }
-}
-
-#[expect(
-    clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     reason = "admit_counts bounds the vertex, slot, and terminal-offset widths; scatter IDs come from the admitted endpoint columns, and insertion-sort predecessors stay inside the admitted row"
 )]

@@ -4,9 +4,8 @@ use super::{
     ResourceError, Segment, emitted_pair_preserves_incidence, for_each_candidate_pair,
     single_chain,
 };
-use super::{ExactPartition, NodeId, Ordering, Result};
-use crate::geometry::graph::RayAxis as Axis;
-use crate::geometry::numerics::product::ExactSign;
+#[cfg(test)]
+use super::{NodeId, Result};
 
 /// Certify a rounded embedding whose endpoint identities were decided by a
 /// different exact construction (currently Voronoi). ExactPartition owns the
@@ -71,43 +70,4 @@ pub(in crate::geometry) fn certify_emitted_incidence(items: &[([u32; 2], Segment
         return Err(GeometryErrorKind::ExactUnexpectedContact { first, second }.into());
     }
     Ok(())
-}
-
-pub(super) fn cycle_contains_node(
-    partition: &ExactPartition<'_>,
-    cycle: &[NodeId],
-    query: NodeId,
-) -> Result<bool> {
-    let mut inside = false;
-    for (&a, &b) in cycle
-        .iter()
-        .zip(cycle.iter().skip(1).chain(cycle.iter().take(1)))
-    {
-        let y_a = partition.compare_axis(a, query, Axis::Y)?;
-        let y_b = partition.compare_axis(b, query, Axis::Y)?;
-        let a_is_below = y_a != Ordering::Greater;
-        let b_is_below = y_b != Ordering::Greater;
-        // The orientation decides only an edge that straddles the ray or
-        // whose extent could hold the query.
-        let may_hold = y_a != Ordering::Greater
-            && y_b != Ordering::Less
-            && partition.compare_axis(query, a, Axis::X)? != Ordering::Less
-            && partition.compare_axis(query, b, Axis::X)? != Ordering::Greater;
-        if a_is_below == b_is_below && !may_hold {
-            continue;
-        }
-        let orientation = partition.orientation(a, b, query)?;
-        if may_hold && orientation == ExactSign::Zero {
-            return Ok(false);
-        }
-        if a_is_below == b_is_below {
-            continue;
-        }
-        let crosses_left = (a_is_below && orientation == ExactSign::Negative)
-            || (b_is_below && orientation == ExactSign::Positive);
-        if crosses_left {
-            inside = !inside;
-        }
-    }
-    Ok(inside)
 }

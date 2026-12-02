@@ -1,9 +1,13 @@
 mod bounds;
+mod occurrences;
 mod ordinates;
 mod owners;
 mod parts;
 mod points;
 mod runs;
+pub(crate) use occurrences::{
+    for_each_parity_leaf_with_work, for_each_weighted_leaf, for_each_weighted_leaf_with_work,
+};
 pub(crate) use ordinates::shape_axes_all_z;
 pub(crate) use owners::{RunIdentity, SharedShapeOwners, SupportRunKind};
 pub(crate) use points::PointSet;
@@ -27,6 +31,30 @@ use crate::geometry::{
 };
 
 impl Shape {
+    /// Whether an explicit Full polygon occurs in this value's union support.
+    ///
+    /// Shared collection owners are visited once. A union may also cover the
+    /// whole surface without containing an explicit Full member.
+    pub(crate) fn has_full_polygon(&self) -> bool {
+        fn visit(shape: &Shape, owners: &mut SharedShapeOwners) -> bool {
+            match shape {
+                Shape::Polygon(polygon) => polygon.is_full(),
+                Shape::MultiPolygon(polygons) => polygons.iter().any(Polygon::is_full),
+                Shape::GeometryCollection(parts) => {
+                    owners.first_collection(parts.as_slice(), parts.members_are_shared())
+                        && parts.iter().any(|part| visit(part, owners))
+                },
+                Shape::Point(_)
+                | Shape::MultiPoint(_)
+                | Shape::LineString(_)
+                | Shape::MultiLineString(_)
+                | Shape::Empty(..)
+                | crate::geometry::Shape::Extended(_) => false,
+            }
+        }
+        visit(self, &mut SharedShapeOwners::for_collections())
+    }
+
     pub(crate) fn scaled_length<const HAS_Z: bool>(&self, scale: f64) -> f64 {
         let mut total = 0.0;
         self.for_each_segment_chain(|chain| {
@@ -44,6 +72,10 @@ impl Shape {
         total
     }
 
+    /// Sum stored rings in an admitted coordinate-plane interpretation.
+    ///
+    /// The caller must have admitted Planar Space; this reducer does not
+    /// interpret selected geographic surface sides or coordinate-free Full.
     pub fn area(&self) -> f64 {
         canonicalize_zero(match self {
             Self::Polygon(polygon) => polygon.area(),
@@ -54,6 +86,7 @@ impl Shape {
             | Self::LineString(_)
             | Self::MultiLineString(_)
             | Self::Empty(..) => 0.0,
+            Self::Extended(extended) => extended.area(),
         })
     }
 
@@ -65,6 +98,7 @@ impl Shape {
             Self::Polygon(polygon) => polygon.length(),
             Self::MultiPolygon(polygons) => polygons.iter().map(Polygon::length).sum(),
             Self::GeometryCollection(geometries) => geometries.iter().map(Self::length).sum(),
+            Self::Extended(extended) => extended.length(),
         })
     }
 
@@ -84,6 +118,12 @@ impl Shape {
                 .map(|ring| line_length_3d(&ring))
                 .sum(),
             Self::GeometryCollection(geometries) => geometries.iter().map(Self::length_3d).sum(),
+            Self::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         }
         .map(canonicalize_zero)
     }

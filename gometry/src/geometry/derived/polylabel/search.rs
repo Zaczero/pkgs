@@ -111,7 +111,7 @@ pub(super) fn polylabel_search(
     bounds: Bounds,
     frame: Option<AxisFrame>,
     tolerance: f64,
-) -> Result<Point> {
+) -> Result<Option<Point>> {
     let center = degenerate_polygon_center(bounds);
     // Midpoint rounding can make the two sides differ by an ulp. Cover
     // both extrema rather than assuming a perfectly centered rectangle.
@@ -141,16 +141,16 @@ pub(super) fn polylabel_search(
     if root.distance > best.distance {
         best = root;
     }
-    if upper - best.distance <= tolerance {
-        return Ok(best.center);
-    }
     if best.distance <= 0.0 {
         let mut budget = ExpansionBudget::new("polylabel", "tolerance");
-        if PreparedSupport::from_shape_with_boundary(shape, &mut budget)?
-            .is_none_or(|source| !source.has_positive_area())
-        {
-            return Ok(center);
+        match PreparedSupport::from_shape_with_boundary(shape, &mut budget)? {
+            None => return Ok(None),
+            Some(source) if !source.has_positive_area() => return source.selected_point(),
+            Some(_) => {},
         }
+    }
+    if upper - best.distance <= tolerance {
+        return Ok(Some(best.center));
     }
     if world_x > 2.0 * world_y || world_y > 2.0 * world_x {
         let dx = frame.map_or(upper, |frame| upper * frame.scale_x());
@@ -186,7 +186,7 @@ pub(super) fn polylabel_search(
         }
     }
     if field.upper - best.distance <= tolerance {
-        return Ok(best.center);
+        return Ok(Some(best.center));
     }
     let mut budget = ExpansionBudget::new("polylabel", "tolerance");
     let mut cells = BinaryHeap::new();
@@ -219,7 +219,11 @@ pub(super) fn polylabel_search(
         if hx <= 0.0 || hy <= 0.0 {
             continue;
         }
-        budget.add(if split_both { 4 } else { 2 })?;
+        let generated = if split_both { 4 } else { 2 };
+        if generated > budget.remaining() {
+            break;
+        }
+        budget.add(generated)?;
         for sx in [-1.0, 1.0] {
             let dx = if split_x || split_both { sx * hx } else { 0.0 };
             for sy in [-1.0, 1.0] {
@@ -239,5 +243,5 @@ pub(super) fn polylabel_search(
             }
         }
     }
-    Ok(best.center)
+    Ok(Some(best.center))
 }

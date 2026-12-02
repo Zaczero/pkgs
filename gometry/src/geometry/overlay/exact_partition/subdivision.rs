@@ -1,8 +1,12 @@
 //! Preserve source-root traces while exact partitions emit subdivision children.
 
 use super::*;
-use crate::geometry::graph::GlobalFaces;
+use crate::geometry::graph::CellSelection;
+use crate::geometry::topology::TraceParameter;
 use crate::work::{Unmetered, Work};
+
+mod lineage;
+use lineage::SubdivisionLineage;
 
 #[derive(Clone, Copy)]
 enum LineSource<'a> {
@@ -20,7 +24,8 @@ impl<'a> LineSource<'a> {
             | Shape::Polygon(_)
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
-            | Shape::Empty(..) => None,
+            | Shape::Empty(..)
+            | crate::geometry::Shape::Extended(_) => None,
         }
     }
 
@@ -72,6 +77,12 @@ fn polygon_source_ring_ranges(shape: &Shape) -> Result<Vec<Range<usize>>> {
             )
             .into());
         },
+        crate::geometry::Shape::Extended(extended) => {
+            return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                "this operation",
+                extended.kind(),
+            ));
+        },
     };
     let mut ranges = Vec::new();
     let mut offset = 0_usize;
@@ -100,7 +111,8 @@ fn collect_polygon_parts<'a>(shape: &'a Shape, polygons: &mut Vec<&'a Polygon>) 
         | Shape::MultiPoint(_)
         | Shape::LineString(_)
         | Shape::MultiLineString(_)
-        | Shape::Empty(..) => {},
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => {},
     }
 }
 
@@ -123,11 +135,10 @@ fn same_published_polygon_xy(frame: GeographicFrame, left: XY, right: XY) -> Res
 pub(in crate::geometry) struct SubdivisionRootCatalog {
     inventory: ExactSourceInventory,
     frame: GeographicFrame,
-    root_xy_positions_needed: bool,
 }
 
 impl SubdivisionRootCatalog {
-    pub(in crate::geometry) fn needs_root_xy_positions(
+    pub(in crate::geometry) fn needs_chart_vertex_cuts(
         shape: &Shape,
         bounds: Option<Bounds>,
         frame: GeographicFrame,
@@ -156,7 +167,6 @@ impl SubdivisionRootCatalog {
     pub(in crate::geometry) fn from_line_shape(
         shape: &Shape,
         frame: GeographicFrame,
-        root_xy_positions_needed: bool,
     ) -> Result<(Self, Vec<SourceTrace>)> {
         let source = LineSource::from_shape(shape).ok_or_else(|| {
             GeometryErrorKind::Invalid(
@@ -206,19 +216,11 @@ impl SubdivisionRootCatalog {
             )
             .into());
         }
-        Ok((
-            Self {
-                inventory,
-                frame,
-                root_xy_positions_needed,
-            },
-            line_traces,
-        ))
+        Ok((Self { inventory, frame }, line_traces))
     }
     pub(in crate::geometry) fn from_polygon_shape(
         shape: &Shape,
         frame: GeographicFrame,
-        root_xy_positions_needed: bool,
     ) -> Result<(Self, Vec<SourceTrace>)> {
         let ring_ranges = polygon_source_ring_ranges(shape)?;
         let inventory = ExactSourceInventory::from_shapes(&[shape])?;
@@ -258,32 +260,14 @@ impl SubdivisionRootCatalog {
             }
             traces.push(SourceTrace::from_edge_rows(edge_rows, &mut work)?);
         }
-        Ok((
-            Self {
-                inventory,
-                frame,
-                root_xy_positions_needed,
-            },
-            traces,
-        ))
-    }
-
-    pub(in crate::geometry) const fn root_xy_positions_needed(&self) -> bool {
-        self.root_xy_positions_needed
+        Ok((Self { inventory, frame }, traces))
     }
 
     fn source_pair(&self, root: RootId) -> Result<[Point; 2]> {
-        if let Some(points) = self.inventory.source_points.as_ref() {
-            return points
-                .get(root.index())
-                .map(|record| record.points)
-                .ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "ordinary subdivision trace references an unknown original source edge"
-                            .into(),
-                    )
-                    .into()
-                });
+        if let Some(RootSourceData::PlanarEdge(points)) =
+            RootCatalog::source_root(&self.inventory.source_catalog, root)
+        {
+            return Ok(points);
         }
         let segment = self
             .inventory
@@ -334,35 +318,6 @@ impl SubdivisionRootCatalog {
         Ok(Some(XY::new(x, y)))
     }
 
-    fn source_node_position(
-        &self,
-        root: RootId,
-        parameter: &ExactRational,
-        work: &mut impl Work,
-    ) -> Result<Option<XY>> {
-        #[cfg(test)]
-        SUBDIVISION_ROOT_XY_POSITION_CALLS.with(|calls| {
-            calls.set(calls.get().saturating_add(1));
-        });
-        if parameter.is_zero() || parameter.is_one() {
-            return Ok(None);
-        }
-        let source = self.source_pair(root)?;
-        if self
-            .frame
-            .longitude()
-            .ordinary_chart_edge(source[0].x, source[1].x)
-        {
-            return Ok(None);
-        }
-        let raw_delta = source[1].x - source[0].x;
-        let (_, delta) = self.source_displacement(&source)?;
-        if delta.to_bits() == raw_delta.to_bits() {
-            return Ok(None);
-        }
-        self.source_position(root, parameter, work)
-    }
-
     fn seam_parameter(&self, root: RootId, work: &mut impl Work) -> Result<Option<ExactRational>> {
         let source = self.source_pair(root)?;
         let start = source[0].x;
@@ -397,28 +352,55 @@ impl SubdivisionRootCatalog {
 }
 
 impl RootCatalog for SubdivisionRootCatalog {
-    fn frame(&self) -> GeographicFrame {
-        self.frame
+    fn source_root(&self, root: RootId) -> Option<RootSourceData<'_>> {
+        match RootCatalog::source_root(&self.inventory.source_catalog, root) {
+            Some(RootSourceData::PlanarEdge(points))
+                if points
+                    .iter()
+                    .any(|point| point.z().is_some() || point.m().is_some()) =>
+            {
+                Some(RootSourceData::ChartEdge {
+                    frame: &self.frame,
+                    points,
+                    longitude: None,
+                })
+            },
+            _ => self
+                .inventory
+                .source_segments
+                .get(root.index())
+                .map(|segment| RootSourceData::Point(segment.start.point())),
+        }
     }
 
-    fn source_root(&self, root: RootId) -> Option<RootSourceData<'_>> {
-        let Some(points) = self.inventory.source_points.as_ref() else {
-            let segment = self.inventory.source_segments.get(root.index())?;
-            return Some(RootSourceData::Point(segment.start.point()));
-        };
-        let points = &points.get(root.index())?.points;
-        Some(RootSourceData::Edge {
-            points,
-            longitude: None,
-        })
+    fn source_record(&self, root: RootId) -> usize {
+        if RootCatalog::source_root(&self.inventory.source_catalog, root).is_some() {
+            RootCatalog::source_record(&self.inventory.source_catalog, root)
+        } else {
+            root.index()
+        }
+    }
+
+    fn source_edge(&self, root: RootId) -> usize {
+        root.index()
+    }
+
+    fn source_vertex(&self, root: RootId, end: bool) -> usize {
+        if RootCatalog::source_root(&self.inventory.source_catalog, root).is_some() {
+            RootCatalog::source_vertex(&self.inventory.source_catalog, root, end)
+        } else {
+            usize::from(end)
+        }
+    }
+
+    fn source_weight(&self, record: usize) -> Option<&ExactDyadic> {
+        RootCatalog::source_weight(&self.inventory.source_catalog, record)
     }
 }
 
 struct SourceSpanTraceView {
     span: u32,
     reversed: bool,
-    source_start: ExactRational,
-    source_end: ExactRational,
 }
 
 struct SourceLineTraceViews {
@@ -430,82 +412,28 @@ pub(in crate::geometry) struct SubdivisionTraceRequest<'a, 'access, 'metric, M: 
     pub(in crate::geometry) source_shape: &'a Shape,
     pub(in crate::geometry) source_traces: Option<&'a [SourceTrace]>,
     pub(in crate::geometry) roots: &'a C,
-    pub(in crate::geometry) root_positions: Option<&'a SubdivisionRootCatalog>,
     pub(in crate::geometry) declared_axes: CoordinateAxes,
     pub(in crate::geometry) strict: bool,
     pub(in crate::geometry) clip_operands: [usize; 2],
     pub(in crate::geometry) context: &'a SourceArcContext<'access, 'metric, M>,
-    pub(in crate::geometry) fallback_inventory: Option<&'a ExactSourceInventory>,
-    pub(in crate::geometry) reuse_existing_source_vertices: bool,
-}
-
-struct PolygonNodeRootRequests {
-    by_node: Vec<Vec<RootRequest>>,
-    root_xy_nodes: Option<Vec<bool>>,
 }
 
 struct SourceLineSeamCut {
     parameter: ExactRational,
     coordinate: XY,
-    requests: Vec<RootRequest>,
-}
-
-struct SourceLineSeamSample {
-    coordinate: XY,
-    requests: Vec<RootRequest>,
-}
-
-#[derive(Clone, Copy)]
-enum TracedSourceLineVertex {
-    Node(NodeId),
-    Seam(usize),
-}
-
-struct TracedSourceLineRun {
-    member: usize,
-    vertices: Vec<TracedSourceLineVertex>,
-    trace_slices: Vec<(usize, ExactRational, ExactRational)>,
-}
-
-fn mapped_root_ranges_between_requests<W: Work>(
-    start_requests: &[RootRequest],
-    end_requests: &[RootRequest],
-    work: &mut W,
-) -> Result<Vec<RootRange>> {
-    let zero = ExactRational::zero();
-    let one = ExactRational::one();
-    let mut ranges = Vec::new();
-    for start in start_requests {
-        work.charge_into_error(1)?;
-        let Some(end) = end_requests
-            .iter()
-            .find(|request| request.root() == start.root())
-        else {
-            continue;
-        };
-        ranges.push(RootRange::from_mapped_with_work(
-            start.root(),
-            start.parameter().clone(),
-            end.parameter().clone(),
-            zero.clone(),
-            one.clone(),
-            work,
-        )?);
-    }
-    Ok(ranges)
 }
 
 struct SourceLineRun {
     member: usize,
     nodes: Vec<NodeId>,
-    trace_slices: Vec<(usize, ExactRational, ExactRational)>,
+    trace_slices: Vec<(usize, TraceParameter, TraceParameter)>,
 }
 
 fn push_source_line_run<W: Work + ?Sized>(
     runs: &mut Vec<SourceLineRun>,
     member: usize,
     nodes: &mut Vec<NodeId>,
-    trace_slices: &mut Vec<(usize, ExactRational, ExactRational)>,
+    trace_slices: &mut Vec<(usize, TraceParameter, TraceParameter)>,
     traced: bool,
     work: &mut W,
 ) -> Result<()> {
@@ -551,133 +479,35 @@ fn resolve_traced_node_requests<'e, 'p, M: ChartMetric, C: RootCatalog, W: Work,
     nodes: &[NodeId],
     mut requests_by_node: Vec<Vec<RootRequest>>,
     request: &SubdivisionTraceRequest<'_, '_, '_, M, C>,
-    root_xy_nodes: Option<&[bool]>,
     work: &mut W,
     resolve_rows: &mut F,
 ) -> Result<ResolvedNodePoints<'e, 'p>>
 where
     F: FnMut(&[RequestRowInput], &mut W) -> Result<Vec<NodeOrdinates>>,
 {
-    if request.root_positions.is_some() != root_xy_nodes.is_some() {
-        return Err(GeometryErrorKind::Invalid(
-            "subdivision root positions and node selection disagree".into(),
-        )
-        .into());
-    }
-    let has_root_xy_nodes = if let Some(root_xy_nodes) = root_xy_nodes {
-        if root_xy_nodes.len() != partition.node_count() {
-            return Err(GeometryErrorKind::Invalid(
-                "subdivision root-position node selection has the wrong length".into(),
-            )
-            .into());
-        }
-        let mut any = false;
-        for &node in nodes {
-            any |= *root_xy_nodes.get(node.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid(
-                    "subdivision root-position node is outside its partition".into(),
-                )
-            })?;
-        }
-        any
-    } else {
-        false
-    };
-    if !request.declared_axes.has_z() && !request.declared_axes.has_m() && !has_root_xy_nodes {
+    if !request.declared_axes.has_z() && !request.declared_axes.has_m() {
         return Ok(ResolvedNodePoints::from_embedding(embedding, None));
     }
     work.charge_into_error(
         u64::try_from(partition.node_count()).map_err(|_| ResourceError::SizeOverflow)?,
     )?;
-    let rooted_xy = if let Some(root_positions) = request.root_positions
-        && has_root_xy_nodes
-    {
-        let root_xy_nodes = root_xy_nodes.ok_or_else(|| {
-            GeometryErrorKind::Invalid("subdivision root-position node selection is missing".into())
-        })?;
-        let mut rooted_xy = vec![None; partition.node_count()];
-        for &node in nodes {
-            if !root_xy_nodes.get(node.0 as usize).copied().ok_or_else(|| {
-                GeometryErrorKind::Invalid(
-                    "subdivision root-position node is outside its partition".into(),
-                )
-            })? {
-                continue;
-            }
-            let requests = requests_by_node.get(node.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid("subdivision emission node is unknown".into())
-            })?;
-            let mut position = None;
-            let mut agrees = true;
-            for request in requests {
-                let Some(candidate) = root_positions.source_node_position(
-                    request.root(),
-                    request.parameter(),
-                    work,
-                )?
-                else {
-                    continue;
-                };
-                if position.is_some_and(|previous| !same_point(previous, candidate)) {
-                    agrees = false;
-                    break;
-                }
-                position = Some(candidate);
-            }
-            if agrees {
-                let slot = rooted_xy.get_mut(node.0 as usize).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "subdivision source position node is outside its partition".into(),
-                    )
-                })?;
-                *slot = position;
-            }
-        }
-        Some(rooted_xy)
-    } else {
-        None
-    };
-    if !request.declared_axes.has_z() && !request.declared_axes.has_m() {
-        return Ok(rooted_xy.map_or_else(
-            || ResolvedNodePoints::from_embedding(embedding, None),
-            |rooted_xy| ResolvedNodePoints::from_embedding_with_xy(embedding, None, rooted_xy),
-        ));
-    }
     let mut by_node = vec![None; partition.node_count()];
-    let mut fallback_nodes = Vec::new();
     let mut request_rows = Vec::with_capacity(nodes.len());
     let mut request_row_nodes = Vec::with_capacity(nodes.len());
     for &node in nodes {
         work.charge_into_error(1)?;
-        if request.reuse_existing_source_vertices
-            && let Some(fallback_inventory) = request.fallback_inventory
-            && let Some(ordinates) = fallback_inventory.existing_source_vertex_ordinates(
-                partition,
-                node,
-                request.declared_axes,
-                0,
-            )?
-            && (!request.declared_axes.has_z() || ordinates.z.value().is_some())
-            && (!request.declared_axes.has_m() || ordinates.m.value().is_some())
-        {
-            let slot = by_node.get_mut(node.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid(
-                    "existing subdivision vertex is outside the partition".into(),
-                )
-            })?;
-            *slot = Some((
-                ZOrdinate(ordinates.z.value()),
-                MOrdinate(ordinates.m.value()),
-            ));
-            continue;
-        }
         let requests = requests_by_node.get_mut(node.0 as usize).ok_or_else(|| {
             GeometryErrorKind::Invalid("subdivision emission node is unknown".into())
         })?;
         if requests.is_empty() {
-            if request.fallback_inventory.is_some() {
-                fallback_nodes.push(node);
-            }
+            // A cut-only site still owns a geometric output position. Only
+            // nodes outside the live selection lack an entry in this table.
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "live nodes are issued by the partition that allocated the ordinate bank"
+            )]
+            let slot = &mut by_node[node.0 as usize];
+            *slot = Some((ZOrdinate(None), MOrdinate(None)));
             continue;
         }
         request_rows.push(RequestRowInput {
@@ -699,143 +529,10 @@ where
         })?;
         *slot = Some((ZOrdinate(ordinate.z.value()), MOrdinate(ordinate.m.value())));
     }
-    if let Some(fallback_inventory) = request.fallback_inventory
-        && !fallback_nodes.is_empty()
-    {
-        work.charge_into_error(
-            u64::try_from(fallback_nodes.len()).map_err(|_| ResourceError::SizeOverflow)?,
-        )?;
-        let fallback = fallback_inventory.resolve_node_points(
-            partition,
-            embedding,
-            fallback_nodes.iter().copied(),
-            request.declared_axes,
-            request.context,
-            None,
-        )?;
-        for node in fallback_nodes {
-            if let Some(ordinates) = fallback.ordinates(node) {
-                let slot = by_node.get_mut(node.0 as usize).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "fallback subdivision node is outside the partition".into(),
-                    )
-                })?;
-                *slot = Some(ordinates);
-            }
-        }
-    }
-    Ok(match rooted_xy {
-        Some(rooted_xy) => {
-            ResolvedNodePoints::from_embedding_with_xy(embedding, Some(by_node), rooted_xy)
-        },
-        None => ResolvedNodePoints::from_embedding(embedding, Some(by_node)),
-    })
-}
-
-fn mark_root_xy_node(
-    root_xy_nodes: &mut [bool],
-    node: NodeId,
-    local_parameter: &ExactRational,
-    appended_requests: usize,
-) -> Result<()> {
-    if appended_requests == 0 || local_parameter.is_zero() || local_parameter.is_one() {
-        return Ok(());
-    }
-    let slot = root_xy_nodes.get_mut(node.0 as usize).ok_or_else(|| {
-        GeometryErrorKind::Invalid("subdivision root-position node is outside its partition".into())
-    })?;
-    *slot = true;
-    Ok(())
+    Ok(ResolvedNodePoints::from_embedding(embedding, Some(by_node)))
 }
 
 impl ExactSourceInventory {
-    fn existing_source_vertex_ordinates(
-        &self,
-        partition: &ExactPartition<'_>,
-        node: NodeId,
-        axes: CoordinateAxes,
-        source_scope: u32,
-    ) -> Result<Option<NodeOrdinates>> {
-        if !axes.has_z() && !axes.has_m() {
-            return Ok(None);
-        }
-        let Some(node_key) = partition.points.stored_key(node.0) else {
-            return Ok(None);
-        };
-        let mut ordinates = NodeOrdinates::default();
-        let mut found = false;
-        for &unique in self.node_bindings(node, partition) {
-            for &(source, _) in self.provenance.owners(unique as usize) {
-                if self.source_operands.get(source as usize).copied() != Some(source_scope) {
-                    continue;
-                }
-                let Some(points) = self.source_ordinate_points(source)? else {
-                    continue;
-                };
-                let [first, _] = points;
-                if axes.has_z() && !first.axes().has_z() || axes.has_m() && !first.axes().has_m() {
-                    continue;
-                }
-                for point in points {
-                    if PointKey::new(*point) != node_key {
-                        continue;
-                    }
-                    found = true;
-                    if axes.has_z() {
-                        ordinates.z.observe(point.z());
-                    }
-                    if axes.has_m() {
-                        ordinates.m.observe(point.m());
-                    }
-                }
-            }
-        }
-        for &(bound, source) in &partition.point_sources {
-            if bound != node
-                || self.source_operands.get(source as usize).copied() != Some(source_scope)
-            {
-                continue;
-            }
-            let Some(points) = self.source_ordinate_points(source)? else {
-                continue;
-            };
-            let [first, _] = points;
-            if axes.has_z() && !first.axes().has_z() || axes.has_m() && !first.axes().has_m() {
-                continue;
-            }
-            for point in points {
-                if PointKey::new(*point) != node_key {
-                    continue;
-                }
-                found = true;
-                if axes.has_z() {
-                    ordinates.z.observe(point.z());
-                }
-                if axes.has_m() {
-                    ordinates.m.observe(point.m());
-                }
-            }
-        }
-        for (bound, point, operand) in self.isolated_point_occurrences(partition) {
-            if bound != node
-                || operand != source_scope
-                || PointKey::new(point) != node_key
-                || axes.has_z() && !point.axes().has_z()
-                || axes.has_m() && !point.axes().has_m()
-            {
-                continue;
-            }
-            found = true;
-            if axes.has_z() {
-                ordinates.z.observe(point.z());
-            }
-            if axes.has_m() {
-                ordinates.m.observe(point.m());
-            }
-        }
-        Ok(found.then_some(ordinates))
-    }
-
     pub(in crate::geometry) fn subdivision_parts<M: ChartMetric>(
         &self,
         partition: &ExactPartition<'_>,
@@ -846,9 +543,13 @@ impl ExactSourceInventory {
         budget: &mut ExpansionBudget,
         context: &SourceArcContext<'_, '_, M>,
     ) -> Result<[Shape; 2]> {
-        let geographic_frame = match context.domain() {
-            crate::geometry::TopologyDomain::Cartesian => None,
-            crate::geometry::TopologyDomain::Geographic(frame) => Some(frame),
+        use crate::geometry::graph::selected_layout;
+
+        // Publication follows this partition's computational coordinates.
+        // SourceArcContext independently retains the original curve/CRS field.
+        let geographic_frame = match partition.embedding_domain {
+            super::embedding::EmbeddingDomain::Plane => None,
+            super::embedding::EmbeddingDomain::Geographic(frame) => Some(frame),
         };
         let source_operand = 0;
         let operands = self.operand_count();
@@ -862,25 +563,17 @@ impl ExactSourceInventory {
             .into());
         }
 
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        let winding_rings = self.winding_source_rings();
-        let facts =
-            self.build_cell_facts(partition, &topology, &edges, &global, &winding_rings, false)?;
         if let Some(line_source) = LineSource::from_shape(source_shape) {
             return self.subdivision_line_parts(
                 partition,
                 line_source,
-                &topology,
-                &global,
-                &facts,
                 declared_axes,
                 strict,
                 clip_operands,
                 context,
+                budget,
             );
         }
-        let ordinate_protected = self.ordinate_protected_nodes(partition, declared_axes)?;
         let preserved_spans = geographic_frame.is_some().then(|| {
             let mut roles = Vec::with_capacity(partition.spans.len());
             for span in 0..partition.spans.len() {
@@ -898,55 +591,31 @@ impl ExactSourceInventory {
             roles
         });
 
-        let mut plans = Vec::with_capacity(clip_operands.len());
+        let drawing = super::retained::RetainedDrawing::build(partition, "subdivide", budget)?;
+        let support = drawing.row_support(self, partition, false, &mut Unmetered)?;
+        let mut node_parts = Vec::with_capacity(clip_operands.len());
         for &clip_operand in &clip_operands {
-            let cells = self.select_subdivision_cells(
-                partition,
-                &topology,
-                &global,
-                &facts,
-                source_operand,
-                clip_operand,
-            );
-            plans.push(cells.emission_plan_with_protected(
-                partition,
-                &topology,
-                &edges,
-                &global,
-                ordinate_protected.as_deref(),
-                preserved_spans.as_deref(),
-            )?);
+            node_parts.push(drawing.node_parts(selected_layout(
+                &drawing.cells,
+                &CellSelection::intersection_pair(&support, [source_operand, clip_operand]),
+            ))?);
         }
+        drop(support);
         let polygon_edge_roles = preserved_spans
             .as_ref()
             .map(|preserved_spans| {
-                plans
+                node_parts
                     .iter()
-                    .map(|plan| {
-                        plan.polygon_edge_roles(partition, &topology, &edges, preserved_spans)
-                    })
+                    .map(|parts| drawing.polygon_edge_roles(parts, preserved_spans))
                     .collect::<Result<Vec<_>>>()
             })
             .transpose()?;
-
-        let emissions: Vec<_> = plans
-            .iter()
-            .map(|plan| plan.emission(&topology, &edges))
-            .collect();
-        let emission_refs: Vec<_> = emissions.iter().collect();
-        let embedding = partition.embed(&emission_refs, "subdivide")?;
-
-        let mut node_parts = Vec::with_capacity(plans.len());
-        for (plan, emission) in plans.iter().zip(&emissions) {
-            node_parts.push(plan.build_node_parts(partition, &topology, emission)?);
-        }
+        let embedding = embedding::Embedding::from_retained(partition, drawing);
 
         let by_node = self.resolve_node_points(
             partition,
             &embedding,
-            emissions
-                .iter()
-                .flat_map(|emission| emission.items.iter().flatten().copied()),
+            node_parts.iter().flat_map(NodeParts::nodes),
             declared_axes,
             context,
             None,
@@ -1039,6 +708,8 @@ impl ExactSourceInventory {
         trace_work: &mut Unmetered,
         resolve_rows: &mut F,
     ) -> Result<[SubdivisionPart; 2]> {
+        use crate::geometry::graph::selected_layout;
+
         let source_shape = request.source_shape;
         let source_traces = request.source_traces.ok_or_else(|| {
             GeometryErrorKind::Invalid("polygon subdivision source traces are missing".into())
@@ -1073,12 +744,6 @@ impl ExactSourceInventory {
             .into());
         }
 
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        let winding_rings = self.winding_source_rings();
-        let facts =
-            self.build_cell_facts(partition, &topology, &edges, &global, &winding_rings, false)?;
-        let protected = self.ordinate_protected_nodes(partition, declared_axes)?;
         let preserved_spans = {
             let mut roles = Vec::with_capacity(partition.spans.len());
             for span in 0..partition.spans.len() {
@@ -1094,94 +759,66 @@ impl ExactSourceInventory {
             }
             roles
         };
-        let mut plans = Vec::with_capacity(clip_operands.len());
+        let drawing = super::retained::RetainedDrawing::build(partition, "subdivide", budget)?;
+        let support = drawing.row_support(self, partition, false, trace_work)?;
+        let mut node_parts = Vec::with_capacity(clip_operands.len());
         for &clip_operand in &clip_operands {
-            let cells = self.select_subdivision_cells(
-                partition,
-                &topology,
-                &global,
-                &facts,
-                0,
-                clip_operand,
-            );
-            plans.push(cells.emission_plan_with_protected(
-                partition,
-                &topology,
-                &edges,
-                &global,
-                protected.as_deref(),
-                Some(&preserved_spans),
-            )?);
+            node_parts.push(drawing.node_parts(selected_layout(
+                &drawing.cells,
+                &CellSelection::intersection_pair(&support, [0, clip_operand]),
+            ))?);
         }
-        let polygon_edge_roles = plans
+        drop(support);
+        let polygon_edge_roles = node_parts
             .iter()
-            .map(|plan| plan.polygon_edge_roles(partition, &topology, &edges, &preserved_spans))
+            .map(|parts| drawing.polygon_edge_roles(parts, &preserved_spans))
             .collect::<Result<Vec<_>>>()?;
-        let emissions: Vec<_> = plans
-            .iter()
-            .map(|plan| plan.emission(&topology, &edges))
-            .collect();
-        let emission_refs: Vec<_> = emissions.iter().collect();
-        let embedding = partition.embed(&emission_refs, "subdivide")?;
-        let mut node_parts = Vec::with_capacity(plans.len());
-        for (plan, emission) in plans.iter().zip(&emissions) {
-            node_parts.push(plan.build_node_parts(partition, &topology, emission)?);
-        }
         trace_work.charge_into_error(
             u64::try_from(partition.node_count()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut nodes = Vec::new();
         let mut seen = vec![false; partition.node_count()];
-        for emission in &emissions {
-            for &[start, end] in &emission.items {
-                for node in [start, end] {
-                    trace_work.charge_into_error(1)?;
-                    let admitted = seen.get_mut(node.0 as usize).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "subdivision emission references an unknown node".into(),
-                        )
-                    })?;
-                    if !*admitted {
-                        *admitted = true;
-                        nodes.push(node);
-                    }
+        for parts in &node_parts {
+            for node in parts.nodes() {
+                trace_work.charge_into_error(1)?;
+                let admitted = seen.get_mut(node.0 as usize).ok_or_else(|| {
+                    GeometryErrorKind::Invalid(
+                        "subdivision emission references an unknown node".into(),
+                    )
+                })?;
+                if !*admitted {
+                    *admitted = true;
+                    nodes.push(node);
                 }
             }
         }
         let views = self.source_line_trace_views(partition, trace_work)?;
-        let root_positions = request.root_positions;
-        let polygon_requests = self.polygon_node_root_requests(
+        let lineage =
+            SubdivisionLineage::new(self, &ring_ranges, &views.source_ids, source_traces)?;
+        let polygon_requests = lineage.node_requests(partition, &drawing, &nodes, trace_work)?;
+        let polygon_traces = lineage.polygon_traces(
             partition,
-            &nodes,
-            &ring_ranges,
-            source_traces,
-            &views,
-            root_positions.is_some(),
+            &drawing,
+            &node_parts,
+            &polygon_edge_roles,
+            &polygon_requests,
             trace_work,
         )?;
-        let mut polygon_traces = Vec::with_capacity(plans.len());
-        for (parts, roles) in node_parts.iter().zip(&polygon_edge_roles) {
-            polygon_traces.push(self.polygon_ring_traces_from_nodes(
-                &parts.polygons,
-                roles,
-                &polygon_requests.by_node,
-                trace_work,
-            )?);
-        }
+        let mut polygon_traces = polygon_traces.into_iter();
+        let embedding = embedding::Embedding::from_retained(partition, drawing);
         let by_node = resolve_traced_node_requests(
             partition,
             &embedding,
             &nodes,
-            polygon_requests.by_node,
+            polygon_requests,
             request,
-            polygon_requests.root_xy_nodes.as_deref(),
             trace_work,
             resolve_rows,
         )?;
         let old_polygon_xy = node_parts
             .iter()
-            .map(|parts| self.polygon_node_xy(&parts.polygons, &by_node))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|parts| Self::polygon_node_xy(&parts.polygons, embedding.coordinates()))
+            .collect::<Vec<_>>();
         let first_old_polygon_xy = old_polygon_xy.first().ok_or_else(|| {
             GeometryErrorKind::Invalid("first subdivision polygon trace is unknown".into())
         })?;
@@ -1209,7 +846,9 @@ impl ExactSourceInventory {
             &first,
             first_old_polygon_xy,
             &first_roles,
-            polygon_traces.remove(0),
+            polygon_traces.next().ok_or_else(|| {
+                GeometryErrorKind::Invalid("first polygon trace recipient is missing".into())
+            })?,
             roots,
             roots.frame,
             trace_work,
@@ -1234,7 +873,9 @@ impl ExactSourceInventory {
             &second,
             second_old_polygon_xy,
             &second_roles,
-            polygon_traces.remove(0),
+            polygon_traces.next().ok_or_else(|| {
+                GeometryErrorKind::Invalid("second polygon trace recipient is missing".into())
+            })?,
             roots,
             roots.frame,
             trace_work,
@@ -1299,6 +940,14 @@ impl ExactSourceInventory {
             )
             .into());
         }
+        for (trace, range) in source_traces.iter().zip(&ranges) {
+            if trace.edge_count() != range.len() {
+                return Err(GeometryErrorKind::Invalid(
+                    "source trace edge count differs from its line member".into(),
+                )
+                .into());
+            }
+        }
         let operands = self.operand_count();
         if request
             .clip_operands
@@ -1310,90 +959,76 @@ impl ExactSourceInventory {
             )
             .into());
         }
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        let winding_rings = self.winding_source_rings();
-        let facts =
-            self.build_cell_facts(partition, &topology, &edges, &global, &winding_rings, false)?;
+        let drawing = super::retained::RetainedDrawing::build(partition, "subdivide", budget)?;
+        let support = drawing.row_support(self, partition, false, trace_work)?;
         let mut selected = Vec::with_capacity(request.clip_operands.len());
         for &clip_operand in &request.clip_operands {
-            let cells = self.select_subdivision_cells(
-                partition,
-                &topology,
-                &global,
-                &facts,
+            selected.push(CellSelection::intersection_pair(&support, [
                 0,
                 clip_operand,
-            );
-            selected.push(cells.spans);
+            ]));
         }
-        let emissions: Vec<_> = selected
-            .iter()
-            .map(|spans| {
-                partition.span_emission(
-                    spans
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(span, &keep)| keep.then_some(span as u32)),
-                )
-            })
-            .collect();
-        let emission_refs: Vec<_> = emissions.iter().collect();
+        drop(support);
         trace_work.charge_into_error(
             u64::try_from(partition.node_count()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
-        let mut nodes = Vec::new();
-        let mut seen = vec![false; partition.node_count()];
-        for emission in &emissions {
-            for &[start, end] in &emission.items {
-                for node in [start, end] {
-                    trace_work.charge_into_error(1)?;
-                    let admitted = seen.get_mut(node.0 as usize).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "subdivision emission references an unknown node".into(),
-                        )
-                    })?;
-                    if !*admitted {
-                        *admitted = true;
-                        nodes.push(node);
-                    }
-                }
-            }
-        }
-        let embedding = partition.embed(&emission_refs, "subdivide")?;
+        let embedding = embedding::Embedding::from_retained(partition, drawing);
         let views = self.source_line_trace_views(partition, trace_work)?;
         let mut run_plans = Vec::with_capacity(selected.len());
         for spans in &selected {
             run_plans.push(self.source_line_runs(
-                partition,
-                &ranges,
-                &views,
-                spans,
-                source_traces,
-                trace_work,
+                partition, &embedding, &ranges, &views, spans, true, trace_work,
             )?);
         }
-        let by_node = self.resolve_traced_source_line_points(
+        let mut nodes = Vec::new();
+        let mut seen = vec![false; partition.node_count()];
+        for node in run_plans
+            .iter()
+            .flatten()
+            .flat_map(|run| run.nodes.iter().copied())
+        {
+            trace_work.charge_into_error(1)?;
+            let admitted = seen.get_mut(node.0 as usize).ok_or_else(|| {
+                GeometryErrorKind::Invalid("subdivision route references an unknown node".into())
+            })?;
+            if !*admitted {
+                *admitted = true;
+                nodes.push(node);
+            }
+        }
+        let lineage = SubdivisionLineage::new(self, &ranges, &views.source_ids, source_traces)?;
+        let requests = lineage.node_requests(
+            partition,
+            embedding
+                .retained
+                .as_ref()
+                .expect("traced lines use encoded incidence"),
+            &nodes,
+            trace_work,
+        )?;
+        let traces = lineage.line_traces(&run_plans, &requests, trace_work)?;
+        let by_node = resolve_traced_node_requests(
             partition,
             &embedding,
             &nodes,
-            &run_plans,
-            source_traces,
+            requests,
             request,
             trace_work,
             resolve_rows,
         )?;
         let mut parts = Vec::with_capacity(run_plans.len());
-        for runs in run_plans {
-            parts.push(self.emit_traced_source_line_shape(
-                source.kind(),
-                runs,
-                source_traces,
-                &by_node,
-                request,
-                trace_work,
-                resolve_rows,
-            )?);
+        for (runs, traces) in run_plans.into_iter().zip(traces) {
+            parts.push(SubdivisionPart {
+                shape: self.emit_source_line_shape(
+                    source.kind(),
+                    runs,
+                    &by_node,
+                    request.declared_axes,
+                    request.strict,
+                )?,
+                traces: Some(traces),
+                polygon_traces: None,
+            });
         }
         let mut parts = parts.into_iter();
         Ok([
@@ -1429,208 +1064,7 @@ impl ExactSourceInventory {
         Ok(SourceLineTraceViews { source_ids, views })
     }
 
-    fn polygon_node_root_requests<W: Work>(
-        &self,
-        partition: &ExactPartition<'_>,
-        nodes: &[NodeId],
-        ring_ranges: &[Range<usize>],
-        ring_traces: &[SourceTrace],
-        views: &SourceLineTraceViews,
-        track_root_xy_nodes: bool,
-        work: &mut W,
-    ) -> Result<PolygonNodeRootRequests> {
-        if ring_ranges.len() != ring_traces.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "polygon source ring ranges do not match their root traces".into(),
-            )
-            .into());
-        }
-        let edge_count = ring_ranges.iter().try_fold(0_usize, |count, range| {
-            count
-                .checked_add(range.len())
-                .ok_or(ResourceError::SizeOverflow)
-        })?;
-        if edge_count != views.source_ids.len() || views.source_ids.len() != views.views.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "polygon operand-0 source rows do not match the ring trace inventory".into(),
-            )
-            .into());
-        }
-        let mut ring_of_source = vec![None; self.source_segments.len()];
-        for (ring, range) in ring_ranges.iter().enumerate() {
-            for source in range.clone() {
-                let slot = ring_of_source.get_mut(source).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "polygon ring ranges are outside the source segment inventory".into(),
-                    )
-                })?;
-                *slot = Some((
-                    ring,
-                    source
-                        .checked_sub(range.start)
-                        .ok_or(ResourceError::SizeOverflow)?,
-                ));
-            }
-        }
-        let mut visible_nodes = vec![false; partition.node_count()];
-        for &node in nodes {
-            let slot = visible_nodes.get_mut(node.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid("polygon emission node is unknown".into())
-            })?;
-            *slot = true;
-        }
-        let mut requests_by_node = Vec::new();
-        requests_by_node.resize_with(partition.node_count(), Vec::new);
-        let mut root_xy_nodes = track_root_xy_nodes.then(|| vec![false; partition.node_count()]);
-        for (&full_source, source_views) in views.source_ids.iter().zip(&views.views) {
-            work.charge_into_error(1)?;
-            if self.source_operands.get(full_source).copied() != Some(0) {
-                return Err(GeometryErrorKind::Invalid(
-                    "polygon trace remap includes a clip-operand source".into(),
-                )
-                .into());
-            }
-            let (ring, edge) = ring_of_source
-                .get(full_source)
-                .copied()
-                .flatten()
-                .ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "polygon source remap has no shell or hole trace".into(),
-                    )
-                })?;
-            let trace = ring_traces.get(ring).ok_or_else(|| {
-                GeometryErrorKind::Invalid("polygon source ring trace is unknown".into())
-            })?;
-            let ring_range = ring_ranges.get(ring).ok_or_else(|| {
-                GeometryErrorKind::Invalid("polygon ring source range is unknown".into())
-            })?;
-            if trace.edge_count() != ring_range.len() {
-                return Err(GeometryErrorKind::Invalid(
-                    "polygon source trace edge count differs from its ring".into(),
-                )
-                .into());
-            }
-            for view in source_views {
-                work.charge_into_error(1)?;
-                let span = *partition.spans.get(view.span as usize).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("polygon source trace span is unknown".into())
-                })?;
-                let endpoints = if view.reversed {
-                    [
-                        (span.start, &view.source_end),
-                        (span.end, &view.source_start),
-                    ]
-                } else {
-                    [
-                        (span.start, &view.source_start),
-                        (span.end, &view.source_end),
-                    ]
-                };
-                for (node, parameter) in endpoints {
-                    if !visible_nodes.get(node.0 as usize).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let row = requests_by_node.get_mut(node.0 as usize).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "polygon source trace node is outside the partition".into(),
-                        )
-                    })?;
-                    let added = trace.append_requests_at(edge, parameter, row, work)?;
-                    work.charge_into_error(
-                        u64::try_from(added).map_err(|_| ResourceError::SizeOverflow)?,
-                    )?;
-                    if let Some(root_xy_nodes) = root_xy_nodes.as_mut() {
-                        mark_root_xy_node(root_xy_nodes, node, parameter, added)?;
-                    }
-                }
-            }
-        }
-        Ok(PolygonNodeRootRequests {
-            by_node: requests_by_node,
-            root_xy_nodes,
-        })
-    }
-
-    fn polygon_ring_traces_from_nodes<W: Work>(
-        &self,
-        polygons: &[Vec<Vec<NodeId>>],
-        computed_edges: &[Vec<Vec<bool>>],
-        requests_by_node: &[Vec<RootRequest>],
-        work: &mut W,
-    ) -> Result<Vec<SourceTrace>> {
-        if polygons.len() != computed_edges.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "polygon ring traces do not match the emitted polygon parts".into(),
-            )
-            .into());
-        }
-        let ring_count = polygons.iter().try_fold(0_usize, |count, polygon| {
-            count
-                .checked_add(polygon.len())
-                .ok_or(ResourceError::SizeOverflow)
-        })?;
-        let mut traces = Vec::with_capacity(ring_count);
-        for (polygon_index, polygon) in polygons.iter().enumerate() {
-            let roles = computed_edges.get(polygon_index).ok_or_else(|| {
-                GeometryErrorKind::Invalid("polygon edge-role part is unknown".into())
-            })?;
-            if roles.len() != polygon.len() {
-                return Err(GeometryErrorKind::Invalid(
-                    "polygon edge roles do not match shell and hole rings".into(),
-                )
-                .into());
-            }
-            for (ring, roles) in polygon.iter().zip(roles) {
-                let edge_count = ring.len().saturating_sub(1);
-                if roles.len() != edge_count {
-                    return Err(GeometryErrorKind::Invalid(
-                        "polygon edge roles do not match a closed ring".into(),
-                    )
-                    .into());
-                }
-                let mut edge_rows = Vec::with_capacity(edge_count);
-                for (edge, &computed) in roles.iter().enumerate() {
-                    work.charge_into_error(1)?;
-                    if computed {
-                        edge_rows.push(Vec::new());
-                        continue;
-                    }
-                    let start = *ring.get(edge).ok_or_else(|| {
-                        GeometryErrorKind::Invalid("polygon trace start node is unknown".into())
-                    })?;
-                    let end = *ring.get(edge.wrapping_add(1)).ok_or_else(|| {
-                        GeometryErrorKind::Invalid("polygon trace end node is unknown".into())
-                    })?;
-                    let start_requests =
-                        requests_by_node.get(start.0 as usize).ok_or_else(|| {
-                            GeometryErrorKind::Invalid(
-                                "polygon trace start node has no source request row".into(),
-                            )
-                        })?;
-                    let end_requests = requests_by_node.get(end.0 as usize).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "polygon trace end node has no source request row".into(),
-                        )
-                    })?;
-                    edge_rows.push(mapped_root_ranges_between_requests(
-                        start_requests,
-                        end_requests,
-                        work,
-                    )?);
-                }
-                traces.push(SourceTrace::from_edge_rows(edge_rows, work)?);
-            }
-        }
-        Ok(traces)
-    }
-
-    fn polygon_node_xy(
-        &self,
-        polygons: &[Vec<Vec<NodeId>>],
-        by_node: &ResolvedNodePoints<'_, '_>,
-    ) -> Result<Vec<Vec<Vec<XY>>>> {
-        let coordinates = by_node.coordinates();
+    fn polygon_node_xy(polygons: &[Vec<Vec<NodeId>>], coordinates: &[XY]) -> Vec<Vec<Vec<XY>>> {
         polygons
             .iter()
             .map(|polygon| {
@@ -1638,11 +1072,7 @@ impl ExactSourceInventory {
                     .iter()
                     .map(|ring| {
                         ring.iter()
-                            .map(|&node| {
-                                Ok(by_node
-                                    .point(node, embedding::Embedding::xy_at(coordinates, node))
-                                    .xy())
-                            })
+                            .map(|&node| embedding::Embedding::xy_at(coordinates, node))
                             .collect()
                     })
                     .collect()
@@ -1823,102 +1253,6 @@ impl ExactSourceInventory {
         Ok(traces)
     }
 
-    fn resolve_traced_source_line_points<
-        'e,
-        'p,
-        M: ChartMetric,
-        C: RootCatalog,
-        W: Work,
-        F: FnMut(&[RequestRowInput], &mut W) -> Result<Vec<NodeOrdinates>>,
-    >(
-        &self,
-        partition: &'p ExactPartition<'_>,
-        embedding: &'e embedding::Embedding<'p>,
-        nodes: &[NodeId],
-        run_plans: &[Vec<SourceLineRun>],
-        source_traces: &[SourceTrace],
-        request: &SubdivisionTraceRequest<'_, '_, '_, M, C>,
-        work: &mut W,
-        resolve_rows: &mut F,
-    ) -> Result<ResolvedNodePoints<'e, 'p>> {
-        if !request.declared_axes.has_z()
-            && !request.declared_axes.has_m()
-            && request.root_positions.is_none()
-        {
-            return Ok(ResolvedNodePoints::from_embedding(embedding, None));
-        }
-        work.charge_into_error(
-            u64::try_from(partition.node_count()).map_err(|_| ResourceError::SizeOverflow)?,
-        )?;
-        let mut requests_by_node = Vec::new();
-        requests_by_node.resize_with(partition.node_count(), Vec::new);
-        let mut root_xy_nodes = request
-            .root_positions
-            .map(|_| vec![false; partition.node_count()]);
-        for runs in run_plans {
-            for run in runs {
-                if run.nodes.len() != run.trace_slices.len().saturating_add(1) {
-                    return Err(GeometryErrorKind::Invalid(
-                        "traced source line run vertices do not match its edge slices".into(),
-                    )
-                    .into());
-                }
-                let trace = source_traces.get(run.member).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("source line trace member is unknown".into())
-                })?;
-                for (edge_index, (source_edge, start, end)) in run.trace_slices.iter().enumerate() {
-                    let start_node = *run.nodes.get(edge_index).ok_or_else(|| {
-                        GeometryErrorKind::Invalid("source line trace start node is unknown".into())
-                    })?;
-                    let end_node = *run.nodes.get(edge_index.wrapping_add(1)).ok_or_else(|| {
-                        GeometryErrorKind::Invalid("source line trace end node is unknown".into())
-                    })?;
-                    let start_row =
-                        requests_by_node
-                            .get_mut(start_node.0 as usize)
-                            .ok_or_else(|| {
-                                GeometryErrorKind::Invalid(
-                                    "source line trace start node is outside the partition".into(),
-                                )
-                            })?;
-                    let start_added =
-                        trace.append_requests_at(*source_edge, start, start_row, work)?;
-                    work.charge_into_error(
-                        u64::try_from(start_added).map_err(|_| ResourceError::SizeOverflow)?,
-                    )?;
-                    if let Some(root_xy_nodes) = root_xy_nodes.as_mut() {
-                        mark_root_xy_node(root_xy_nodes, start_node, start, start_added)?;
-                    }
-                    let end_row =
-                        requests_by_node
-                            .get_mut(end_node.0 as usize)
-                            .ok_or_else(|| {
-                                GeometryErrorKind::Invalid(
-                                    "source line trace end node is outside the partition".into(),
-                                )
-                            })?;
-                    let end_added = trace.append_requests_at(*source_edge, end, end_row, work)?;
-                    work.charge_into_error(
-                        u64::try_from(end_added).map_err(|_| ResourceError::SizeOverflow)?,
-                    )?;
-                    if let Some(root_xy_nodes) = root_xy_nodes.as_mut() {
-                        mark_root_xy_node(root_xy_nodes, end_node, end, end_added)?;
-                    }
-                }
-            }
-        }
-        resolve_traced_node_requests(
-            partition,
-            embedding,
-            nodes,
-            requests_by_node,
-            request,
-            root_xy_nodes.as_deref(),
-            work,
-            resolve_rows,
-        )
-    }
-
     fn source_line_seam_cuts<W: Work>(
         &self,
         trace: &SourceTrace,
@@ -1928,6 +1262,9 @@ impl ExactSourceInventory {
         roots: &SubdivisionRootCatalog,
         work: &mut W,
     ) -> Result<Vec<SourceLineSeamCut>> {
+        if start.try_cmp_with_work(end, work)?.is_eq() {
+            return Ok(Vec::new());
+        }
         let start_requests = trace.requests_at(source_edge, start, work)?;
         let end_requests = trace.requests_at(source_edge, end, work)?;
         let mut cuts = Vec::<SourceLineSeamCut>::new();
@@ -1985,7 +1322,6 @@ impl ExactSourceInventory {
                 )
                 .into());
             };
-            let requests = trace.requests_at(source_edge, &parameter, work)?;
             let mut insert_at = cuts.len();
             let mut duplicate = false;
             for (index, existing) in cuts.iter().enumerate() {
@@ -2005,7 +1341,6 @@ impl ExactSourceInventory {
                 cuts.insert(insert_at, SourceLineSeamCut {
                     parameter,
                     coordinate,
-                    requests,
                 });
             }
         }
@@ -2016,54 +1351,52 @@ impl ExactSourceInventory {
         &self,
         partition: &ExactPartition<'_>,
         source: LineSource<'_>,
-        topology: &IndexedTopology,
-        global: &GlobalFaces,
-        facts: &CellFacts,
         declared_axes: crate::geometry::CoordinateAxes,
         strict: bool,
         clip_operands: [usize; 2],
         context: &SourceArcContext<'_, '_, M>,
+        budget: &mut ExpansionBudget,
     ) -> Result<[Shape; 2]> {
+        let drawing = super::retained::RetainedDrawing::build(partition, "subdivide", budget)?;
+        let support = drawing.row_support(self, partition, false, &mut Unmetered)?;
         let mut selected = Vec::with_capacity(clip_operands.len());
         for &clip_operand in &clip_operands {
-            let cells =
-                self.select_subdivision_cells(partition, topology, global, facts, 0, clip_operand);
-            selected.push(cells.spans);
+            selected.push(CellSelection::intersection_pair(&support, [
+                0,
+                clip_operand,
+            ]));
         }
-
-        let emissions: Vec<_> = selected
-            .iter()
-            .map(|spans| {
-                partition.span_emission(
-                    spans
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(span, &selected)| selected.then_some(span as u32)),
-                )
-            })
-            .collect();
-        let emission_refs: Vec<_> = emissions.iter().collect();
-        let embedding = partition.embed(&emission_refs, "subdivide")?;
+        drop(support);
+        let embedding = embedding::Embedding::from_retained(partition, drawing);
+        let views = self.source_line_trace_views(partition, &mut Unmetered)?;
+        let ranges = source_line_ranges(source)?;
+        let mut runs = Vec::with_capacity(selected.len());
+        for selection in &selected {
+            runs.push(self.source_line_runs(
+                partition,
+                &embedding,
+                &ranges,
+                &views,
+                selection,
+                false,
+                &mut Unmetered,
+            )?);
+        }
         let by_node = self.resolve_node_points(
             partition,
             &embedding,
-            emissions
-                .iter()
-                .flat_map(|emission| emission.items.iter().flatten().copied()),
+            runs.iter()
+                .flatten()
+                .flat_map(|run| run.nodes.iter().copied()),
             declared_axes,
             context,
-            None,
+            Some(0),
         )?;
-        let views = partition.source_span_views(&self.source_segments)?;
-        let ranges = source_line_ranges(source)?;
-        let mut outputs = Vec::with_capacity(selected.len());
-        for spans in selected {
+        let mut outputs = Vec::with_capacity(runs.len());
+        for runs in runs {
             outputs.push(self.emit_source_line_shape(
-                partition,
                 source.kind(),
-                &ranges,
-                &views,
-                &spans,
+                runs,
                 &by_node,
                 declared_axes,
                 strict,
@@ -2079,22 +1412,21 @@ impl ExactSourceInventory {
     fn source_line_runs<W: Work + ?Sized>(
         &self,
         partition: &ExactPartition<'_>,
+        embedding: &embedding::Embedding<'_>,
         ranges: &[Range<usize>],
         views: &SourceLineTraceViews,
-        selected: &[bool],
-        source_traces: &[SourceTrace],
+        selected: &CellSelection,
+        traced: bool,
         work: &mut W,
     ) -> Result<Vec<SourceLineRun>> {
         #[cfg(test)]
         SOURCE_LINE_RUNS_CALLS.with(|calls| {
             calls.set(calls.get().saturating_add(1));
         });
-        if source_traces.len() != ranges.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "source trace rows do not match the line members".into(),
-            )
-            .into());
-        }
+        let drawing = embedding
+            .retained
+            .as_ref()
+            .expect("source runs use encoded incidence");
         if views.source_ids.len() != views.views.len() {
             return Err(GeometryErrorKind::Invalid(
                 "exact subdivision line view remap does not match its source rows".into(),
@@ -2102,9 +1434,10 @@ impl ExactSourceInventory {
             .into());
         }
         work.charge_into_error(
-            u64::try_from(selected.len()).map_err(|_| ResourceError::SizeOverflow)?,
+            u64::try_from(selected.spans.len()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut runs = Vec::new();
+        let mut path = Vec::new();
         let mut source_offset = 0_usize;
         for (member, range) in ranges.iter().enumerate() {
             work.charge_into_error(1)?;
@@ -2115,15 +1448,6 @@ impl ExactSourceInventory {
                 .into());
             }
             source_offset = range.end;
-            let trace = source_traces.get(member).ok_or_else(|| {
-                GeometryErrorKind::Invalid("source trace member is unknown".into())
-            })?;
-            if trace.edge_count() != range.len() {
-                return Err(GeometryErrorKind::Invalid(
-                    "source trace edge count differs from its line member".into(),
-                )
-                .into());
-            }
             let mut run = Vec::new();
             let mut trace_slices = Vec::new();
             for source in range.clone() {
@@ -2139,60 +1463,136 @@ impl ExactSourceInventory {
                     )
                     .into());
                 }
+                let segment = *self
+                    .source_segments
+                    .get(full_source)
+                    .expect("line remap belongs to the staged segment columns");
+                if source_views.is_empty() && same_point(segment.start, segment.end) {
+                    let site = drawing.original_site(segment.start)?;
+                    let node = NodeId(drawing.cells.graph.representative(site));
+                    let node_selected = selected.node_selected(site as usize);
+                    if !node_selected || run.last().is_some_and(|&last| last != node) {
+                        push_source_line_run(
+                            &mut runs,
+                            member,
+                            &mut run,
+                            &mut trace_slices,
+                            traced,
+                            work,
+                        )?;
+                    }
+                    if node_selected && run.is_empty() {
+                        run.extend([node, node]);
+                        if traced {
+                            trace_slices.push((
+                                source.wrapping_sub(range.start),
+                                TraceParameter::Retained(ExactRational::zero()),
+                                TraceParameter::Retained(ExactRational::one()),
+                            ));
+                        }
+                    }
+                }
                 for view in source_views {
                     work.charge_into_error(1)?;
-                    let is_selected = *selected.get(view.span as usize).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "source trace span is outside the selected span table".into(),
-                        )
-                    })?;
-                    if !is_selected {
-                        push_source_line_run(
-                            &mut runs,
-                            member,
-                            &mut run,
-                            &mut trace_slices,
-                            true,
-                            work,
-                        )?;
-                        continue;
+                    path.clear();
+                    path.extend(drawing.source_span_atoms(view.span as usize));
+                    if view.reversed {
+                        path.reverse();
+                        for (_, nodes) in &mut path {
+                            nodes.reverse();
+                        }
                     }
-                    let span = *partition.spans.get(view.span as usize).ok_or_else(|| {
-                        GeometryErrorKind::Invalid("source trace span is unknown".into())
-                    })?;
-                    let (start, end) = if view.reversed {
-                        (span.end, span.start)
-                    } else {
-                        (span.start, span.end)
+                    let source_edge = source
+                        .checked_sub(range.start)
+                        .ok_or(ResourceError::SizeOverflow)?;
+                    let parameter = |node| -> Result<TraceParameter> {
+                        let known = drawing.endpoint_images(partition, node, segment)?;
+                        if known[0] {
+                            return Ok(TraceParameter::Retained(ExactRational::zero()));
+                        }
+                        if known[1] {
+                            return Ok(TraceParameter::Retained(ExactRational::one()));
+                        }
+                        Ok(TraceParameter::Projected(drawing.source_parameter(
+                            partition,
+                            node,
+                            segment,
+                            drawing.source_spans_at(node).filter(|&span| {
+                                partition
+                                    .owners(span)
+                                    .iter()
+                                    .any(|&(owner, _)| owner as usize == full_source)
+                            }),
+                        )?))
                     };
-                    if run.last().is_some_and(|&last| last != start) {
-                        push_source_line_run(
-                            &mut runs,
-                            member,
-                            &mut run,
-                            &mut trace_slices,
-                            true,
-                            work,
-                        )?;
-                    }
-                    if run.is_empty() {
-                        run.reserve(2);
-                        run.push(start);
-                    }
-                    if run.last().copied() != Some(end) {
-                        run.push(end);
-                        work.charge_into_error(1)?;
-                        trace_slices.push((
-                            source
-                                .checked_sub(range.start)
-                                .ok_or(ResourceError::SizeOverflow)?,
-                            view.source_start.clone(),
-                            view.source_end.clone(),
-                        ));
+                    for &(atom, [start, end]) in &path {
+                        if !drawing.atom_selected(atom, selected) {
+                            for (position, node) in [start, end].into_iter().enumerate() {
+                                if position == 1 {
+                                    push_source_line_run(
+                                        &mut runs,
+                                        member,
+                                        &mut run,
+                                        &mut trace_slices,
+                                        traced,
+                                        work,
+                                    )?;
+                                }
+                                let site = drawing.cells.graph.node_image(node.0);
+                                if selected.node_selected(site as usize) {
+                                    if run.last().is_some_and(|&last| last != node) {
+                                        push_source_line_run(
+                                            &mut runs,
+                                            member,
+                                            &mut run,
+                                            &mut trace_slices,
+                                            traced,
+                                            work,
+                                        )?;
+                                    }
+                                    if run.is_empty() {
+                                        run.extend([node, node]);
+                                        if traced {
+                                            let point = parameter(node)?;
+                                            trace_slices.push((source_edge, point.clone(), point));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if run.last().is_some_and(|&last| last != start) {
+                            push_source_line_run(
+                                &mut runs,
+                                member,
+                                &mut run,
+                                &mut trace_slices,
+                                traced,
+                                work,
+                            )?;
+                        }
+                        if start != end && matches!(run.as_slice(), [first, last] if first == last)
+                        {
+                            run.truncate(1);
+                            trace_slices.clear();
+                        }
+                        if run.is_empty() {
+                            run.push(start);
+                        }
+                        if run.last().copied() != Some(end) || run.len() == 1 {
+                            run.push(end);
+                            if traced {
+                                trace_slices.push((
+                                    source_edge,
+                                    parameter(start)?,
+                                    parameter(end)?,
+                                ));
+                            }
+                        }
                     }
                 }
             }
-            push_source_line_run(&mut runs, member, &mut run, &mut trace_slices, true, work)?;
+            push_source_line_run(&mut runs, member, &mut run, &mut trace_slices, traced, work)?;
         }
         if source_offset != views.source_ids.len() {
             return Err(GeometryErrorKind::Invalid(
@@ -2203,311 +1603,15 @@ impl ExactSourceInventory {
         Ok(runs)
     }
 
-    fn emit_traced_source_line_shape<
-        M: ChartMetric,
-        C: RootCatalog,
-        F: FnMut(&[RequestRowInput], &mut Unmetered) -> Result<Vec<NodeOrdinates>>,
-    >(
+    fn emit_source_line_shape(
         &self,
         source_kind: GeometryKind,
         runs: Vec<SourceLineRun>,
-        source_traces: &[SourceTrace],
-        by_node: &ResolvedNodePoints,
-        request: &SubdivisionTraceRequest<'_, '_, '_, M, C>,
-        work: &mut Unmetered,
-        resolve_rows: &mut F,
-    ) -> Result<SubdivisionPart> {
-        let root_positions = request.root_positions;
-        let declared_axes = request.declared_axes;
-        let strict = request.strict;
-        if root_positions.is_none() {
-            let node_count = runs.iter().try_fold(0_usize, |count, run| {
-                count
-                    .checked_add(run.nodes.len())
-                    .ok_or(ResourceError::SizeOverflow)
-            })?;
-            work.charge_into_error(
-                u64::try_from(node_count).map_err(|_| ResourceError::SizeOverflow)?,
-            )?;
-            let mut line_nodes = Vec::with_capacity(node_count);
-            for run in &runs {
-                line_nodes.extend(run.nodes.iter().copied());
-            }
-            let line_axes = bucket_axes(
-                line_nodes.iter().copied(),
-                by_node,
-                declared_axes,
-                strict,
-                "subdivide",
-            )?;
-            let coordinates = by_node.coordinates();
-            let mut lines = Vec::with_capacity(runs.len());
-            for run in &runs {
-                let mut points = Vec::with_capacity(run.nodes.len());
-                for &node in &run.nodes {
-                    work.charge_into_error(1)?;
-                    points.push(with_axes(
-                        by_node.point(node, embedding::Embedding::xy_at(coordinates, node)),
-                        line_axes,
-                    ));
-                }
-                lines.push(LineSeq::from_proven(CoordSeq::try_from_points(&points)?));
-            }
-            if lines.is_empty() {
-                return Ok(SubdivisionPart {
-                    shape: Shape::typed_empty(source_kind, declared_axes),
-                    traces: Some(Vec::new()),
-                    polygon_traces: None,
-                });
-            }
-            work.charge_into_error(
-                u64::try_from(runs.len()).map_err(|_| ResourceError::SizeOverflow)?,
-            )?;
-            let mut traces = Vec::with_capacity(runs.len());
-            for run in runs {
-                let source_trace = source_traces.get(run.member).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("source line trace member is unknown".into())
-                })?;
-                traces.push(source_trace.compose_edges(&run.trace_slices, work)?);
-            }
-            return Ok(SubdivisionPart {
-                shape: Shape::narrow_lines(line_axes, lines),
-                traces: Some(traces),
-                polygon_traces: None,
-            });
-        }
-
-        let root_positions = root_positions.expect("ordinary trace path has its root catalog");
-        let mut seam_samples = Vec::new();
-        let mut traced_runs = Vec::with_capacity(runs.len());
-        for run in runs {
-            if run.nodes.len() != run.trace_slices.len().saturating_add(1) {
-                return Err(GeometryErrorKind::Invalid(
-                    "traced source line run vertices do not match its edge slices".into(),
-                )
-                .into());
-            }
-            let trace = source_traces.get(run.member).ok_or_else(|| {
-                GeometryErrorKind::Invalid("source line trace member is unknown".into())
-            })?;
-            let mut vertices =
-                Vec::with_capacity(run.nodes.len().saturating_add(run.trace_slices.len()));
-            let first = *run.nodes.first().ok_or_else(|| {
-                GeometryErrorKind::Invalid("traced source line run has no first vertex".into())
-            })?;
-            vertices.push(TracedSourceLineVertex::Node(first));
-            let mut trace_slices = Vec::new();
-            for (edge_index, (source_edge, start, end)) in run.trace_slices.iter().enumerate() {
-                let cuts = self.source_line_seam_cuts(
-                    trace,
-                    *source_edge,
-                    start,
-                    end,
-                    root_positions,
-                    work,
-                )?;
-                let mut slice_start = start.clone();
-                for cut in cuts {
-                    trace_slices.push((
-                        *source_edge,
-                        slice_start,
-                        cut.parameter.try_clone_with_work(work)?,
-                    ));
-                    let sample_index = seam_samples.len();
-                    seam_samples.push(SourceLineSeamSample {
-                        coordinate: cut.coordinate,
-                        requests: cut.requests,
-                    });
-                    vertices.push(TracedSourceLineVertex::Seam(sample_index));
-                    slice_start = cut.parameter;
-                }
-                trace_slices.push((*source_edge, slice_start, end.clone()));
-                let node = *run.nodes.get(edge_index.wrapping_add(1)).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("source line trace end node is unknown".into())
-                })?;
-                vertices.push(TracedSourceLineVertex::Node(node));
-            }
-            traced_runs.push(TracedSourceLineRun {
-                member: run.member,
-                vertices,
-                trace_slices,
-            });
-        }
-
-        let seam_ordinates = if declared_axes.has_z() || declared_axes.has_m() {
-            let mut request_rows = Vec::with_capacity(seam_samples.len());
-            for sample in &mut seam_samples {
-                request_rows.push(RequestRowInput {
-                    axes: declared_axes,
-                    requests: std::mem::take(&mut sample.requests),
-                });
-            }
-            resolve_rows(&request_rows, work)?
-        } else {
-            vec![NodeOrdinates::default(); seam_samples.len()]
-        };
-        if seam_ordinates.len() != seam_samples.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "original-root seam resolution returned incomplete source ordinates".into(),
-            )
-            .into());
-        }
-        let node_count = traced_runs.iter().try_fold(0_usize, |count, run| {
-            count
-                .checked_add(
-                    run.vertices
-                        .iter()
-                        .filter(|vertex| matches!(vertex, TracedSourceLineVertex::Node(_)))
-                        .count(),
-                )
-                .ok_or(ResourceError::SizeOverflow)
-        })?;
-        work.charge_into_error(
-            u64::try_from(node_count).map_err(|_| ResourceError::SizeOverflow)?,
-        )?;
-        let mut line_nodes = Vec::with_capacity(node_count);
-        for run in &traced_runs {
-            for vertex in &run.vertices {
-                if let TracedSourceLineVertex::Node(node) = vertex {
-                    line_nodes.push(*node);
-                }
-            }
-        }
-        let mut line_axes = bucket_axes(
-            line_nodes.iter().copied(),
-            by_node,
-            declared_axes,
-            strict,
-            "subdivide",
-        )?;
-        let mut has_z = line_axes.has_z();
-        let mut has_m = line_axes.has_m();
-        for ordinates in &seam_ordinates {
-            has_z &= ordinates.z.value().is_some();
-            has_m &= ordinates.m.value().is_some();
-        }
-        if strict && (has_z != declared_axes.has_z() || has_m != declared_axes.has_m()) {
-            return Err(GeometryErrorKind::ordinate_dropped("subdivide"));
-        }
-        line_axes = CoordinateAxes::new(crate::geometry::HasZ(has_z), crate::geometry::HasM(has_m));
-
-        let coordinates = by_node.coordinates();
-        let mut lines = Vec::with_capacity(traced_runs.len());
-        for run in &traced_runs {
-            let mut points = Vec::with_capacity(run.vertices.len());
-            for vertex in &run.vertices {
-                work.charge_into_error(1)?;
-                points.push(match *vertex {
-                    TracedSourceLineVertex::Node(node) => with_axes(
-                        by_node.point(node, embedding::Embedding::xy_at(coordinates, node)),
-                        line_axes,
-                    ),
-                    TracedSourceLineVertex::Seam(sample_index) => {
-                        let sample = seam_samples.get(sample_index).ok_or_else(|| {
-                            GeometryErrorKind::Invalid("source seam sample is unknown".into())
-                        })?;
-                        let ordinates =
-                            seam_ordinates.get(sample_index).copied().ok_or_else(|| {
-                                GeometryErrorKind::Invalid(
-                                    "source seam ordinate row is unknown".into(),
-                                )
-                            })?;
-                        Point::new_raw_axes(
-                            sample.coordinate.x,
-                            sample.coordinate.y,
-                            crate::geometry::ZOrdinate(
-                                line_axes.has_z().then(|| ordinates.z.value()).flatten(),
-                            ),
-                            crate::geometry::MOrdinate(
-                                line_axes.has_m().then(|| ordinates.m.value()).flatten(),
-                            ),
-                        )
-                    },
-                });
-            }
-            lines.push(LineSeq::from_proven(CoordSeq::try_from_points(&points)?));
-        }
-        if lines.is_empty() {
-            return Ok(SubdivisionPart {
-                shape: Shape::typed_empty(source_kind, declared_axes),
-                traces: Some(Vec::new()),
-                polygon_traces: None,
-            });
-        }
-        work.charge_into_error(
-            u64::try_from(traced_runs.len()).map_err(|_| ResourceError::SizeOverflow)?,
-        )?;
-        let mut traces = Vec::with_capacity(traced_runs.len());
-        for run in traced_runs {
-            let source_trace = source_traces.get(run.member).ok_or_else(|| {
-                GeometryErrorKind::Invalid("source line trace member is unknown".into())
-            })?;
-            traces.push(source_trace.compose_edges(&run.trace_slices, work)?);
-        }
-        Ok(SubdivisionPart {
-            shape: Shape::narrow_lines(line_axes, lines),
-            traces: Some(traces),
-            polygon_traces: None,
-        })
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "span IDs and their selection bits are produced from the same ExactPartition, so both indexed columns share its span domain"
-    )]
-    fn emit_source_line_shape(
-        &self,
-        partition: &ExactPartition<'_>,
-        source_kind: GeometryKind,
-        ranges: &[Range<usize>],
-        views: &[Vec<(u32, bool)>],
-        selected: &[bool],
         by_node: &ResolvedNodePoints,
         declared_axes: crate::geometry::CoordinateAxes,
         strict: bool,
     ) -> Result<Shape> {
-        let mut node_runs = Vec::with_capacity(selected.len());
-        let mut source_offset = 0;
-        for range in ranges {
-            debug_assert_eq!(range.start, source_offset);
-            source_offset = range.end;
-            let mut run = Vec::new();
-            for source in range.clone() {
-                for &(span_id, reversed) in views.get(source).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "exact subdivision line provenance lost a source segment".into(),
-                    )
-                })? {
-                    if !selected[span_id as usize] {
-                        if run.len() >= 2 {
-                            node_runs.push(std::mem::take(&mut run));
-                        } else {
-                            run.clear();
-                        }
-                        continue;
-                    }
-                    let span = partition.spans[span_id as usize];
-                    let (start, end) = if reversed {
-                        (span.end, span.start)
-                    } else {
-                        (span.start, span.end)
-                    };
-                    if run.last().copied() != Some(start) && run.len() >= 2 {
-                        node_runs.push(std::mem::take(&mut run));
-                    }
-                    if run.is_empty() {
-                        run.reserve(2);
-                        run.push(start);
-                    }
-                    if run.last().copied() != Some(end) {
-                        run.push(end);
-                    }
-                }
-            }
-            if run.len() >= 2 {
-                node_runs.push(run);
-            }
-        }
+        let node_runs = runs.into_iter().map(|run| run.nodes).collect::<Vec<_>>();
 
         let line_axes = bucket_axes(
             node_runs.iter().flatten().copied(),
@@ -2533,116 +1637,40 @@ impl ExactSourceInventory {
         }
         Ok(Shape::narrow_lines(line_axes, lines))
     }
-
-    /// Select both closed children from one exact arrangement.
-    ///
-    /// The cut rectangles are separate polygon operands, but their seam and
-    /// source crossings share node recipes, topology, rounding, and ordinates.
-    /// The embedding pins the exactly representable cut ordinate, so dissolving
-    /// a straight seam cannot move a vertex retained by the other child.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "topology IDs and CSR rows come from this partition; CellFacts admission checks row-major products and operand IDs are validated before selection"
-    )]
-    pub(super) fn select_subdivision_cells(
-        &self,
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        global: &GlobalFaces,
-        facts: &CellFacts,
-        source_operand: usize,
-        clip_operand: usize,
-    ) -> ArealCells {
-        let operands = self.operand_count();
-        let mut cells = ArealCells {
-            faces: Vec::new(),
-            spans: Vec::new(),
-            nodes: Vec::new(),
-        };
-        cells.faces.reserve(global.count as usize);
-        let source_faces = facts
-            .face_membership
-            .iter()
-            .skip(source_operand)
-            .step_by(operands);
-        let clip_faces = facts
-            .face_membership
-            .iter()
-            .skip(clip_operand)
-            .step_by(operands);
-        cells.faces.extend(
-            source_faces
-                .zip(clip_faces)
-                .map(|(&source, &clip)| source && clip),
-        );
-        cells.spans.reserve(partition.spans.len());
-        let source_spans = facts
-            .span_support
-            .iter()
-            .skip(source_operand)
-            .step_by(operands);
-        let clip_spans = facts
-            .span_support
-            .iter()
-            .skip(clip_operand)
-            .step_by(operands);
-        cells.spans.extend(
-            source_spans
-                .zip(clip_spans)
-                .map(|(&source, &clip)| source && clip),
-        );
-        cells.nodes.reserve(partition.node_count());
-        cells.nodes.resize(partition.node_count(), false);
-        for (span, &selected) in partition.spans.iter().zip(&cells.spans) {
-            if selected {
-                cells.nodes[span.start.0 as usize] = true;
-                cells.nodes[span.end.0 as usize] = true;
-            }
-        }
-
-        let source_points = facts
-            .point_membership
-            .iter()
-            .skip(source_operand)
-            .step_by(operands);
-        let clip_points = facts
-            .point_membership
-            .iter()
-            .skip(clip_operand)
-            .step_by(operands);
-        let face_membership = |face: u32, operand: usize| {
-            let offset = (face as usize).wrapping_mul(operands).wrapping_add(operand);
-            facts.face_membership[offset]
-        };
-        for (((selected, starts), &component), (&source_point, &clip_point)) in cells
-            .nodes
-            .iter_mut()
-            .zip(topology.starts.array_windows::<2>())
-            .zip(&topology.component_of)
-            .zip(source_points.zip(clip_points))
-        {
-            let &[start, end] = starts;
-            let range = start as usize..end as usize;
-            let memberships = |operand: usize, point_membership: bool| {
-                let face_membership = if range.is_empty() {
-                    let host = global.component_hosts[component as usize];
-                    face_membership(host, operand)
-                } else {
-                    range.clone().any(|slot| {
-                        let face = global.walk_faces[topology.face_of[slot] as usize];
-                        face_membership(face, operand)
-                    })
-                };
-                face_membership || point_membership
-            };
-            *selected |=
-                memberships(source_operand, source_point) && memberships(clip_operand, clip_point);
-        }
-        cells
-    }
 }
 
 impl ExactPartition<'_> {
+    /// Resolve clocks along a nondegenerate original carrier. Only stored-site
+    /// identity proves an endpoint; a rounded crossing at the same XY does not.
+    pub(super) fn source_parameter(
+        &self,
+        segment: Segment,
+    ) -> impl Fn(NodeId) -> Result<ExactRational> + '_ {
+        let source_start = PointKey::new(segment.start);
+        let source_end = PointKey::new(segment.end);
+        move |node: NodeId| -> Result<ExactRational> {
+            if let Some(key) = self.stored_key(node.0 as usize) {
+                if key == source_start {
+                    #[cfg(test)]
+                    SOURCE_SPAN_ENDPOINT_PARAMETERS
+                        .with(|count| count.set(count.get().saturating_add(1)));
+                    return Ok(ExactRational::zero());
+                }
+                if key == source_end {
+                    #[cfg(test)]
+                    SOURCE_SPAN_ENDPOINT_PARAMETERS
+                        .with(|count| count.set(count.get().saturating_add(1)));
+                    return Ok(ExactRational::one());
+                }
+            }
+            #[cfg(test)]
+            SOURCE_SPAN_INTERIOR_PARAMETERS.with(|count| count.set(count.get().saturating_add(1)));
+            let point = self.exact(node)?;
+            let [numerator, denominator] = parameter_along(segment, &point)?;
+            ExactRational::new(numerator, denominator)
+        }
+    }
+
     fn source_span_trace_views<W: Work + ?Sized>(
         &self,
         source_segments: &[Segment],
@@ -2666,30 +1694,7 @@ impl ExactPartition<'_> {
             let segment = *source_segments.get(source).ok_or_else(|| {
                 GeometryErrorKind::Invalid("source span trace row is unknown".into())
             })?;
-            let source_start = PointKey::new(segment.start);
-            let source_end = PointKey::new(segment.end);
-            let source_parameter = |node: NodeId| -> Result<ExactRational> {
-                if let Some(key) = self.stored_key(node.0 as usize) {
-                    if key == source_start {
-                        #[cfg(test)]
-                        SOURCE_SPAN_ENDPOINT_PARAMETERS
-                            .with(|count| count.set(count.get().saturating_add(1)));
-                        return Ok(ExactRational::zero());
-                    }
-                    if key == source_end {
-                        #[cfg(test)]
-                        SOURCE_SPAN_ENDPOINT_PARAMETERS
-                            .with(|count| count.set(count.get().saturating_add(1)));
-                        return Ok(ExactRational::one());
-                    }
-                }
-                #[cfg(test)]
-                SOURCE_SPAN_INTERIOR_PARAMETERS
-                    .with(|count| count.set(count.get().saturating_add(1)));
-                let point = self.exact(node)?;
-                let [numerator, denominator] = parameter_along(segment, &point)?;
-                ExactRational::new(numerator, denominator)
-            };
+            let source_parameter = self.source_parameter(segment);
             let row = views.get(source).ok_or_else(|| {
                 GeometryErrorKind::Invalid("source span view row is unknown".into())
             })?;
@@ -2714,12 +1719,7 @@ impl ExactPartition<'_> {
                     )
                     .into());
                 }
-                output.push(SourceSpanTraceView {
-                    span,
-                    reversed,
-                    source_start: start_parameter,
-                    source_end: end_parameter,
-                });
+                output.push(SourceSpanTraceView { span, reversed });
             }
             traced.push(output);
         }

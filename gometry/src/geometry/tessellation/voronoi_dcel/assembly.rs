@@ -10,8 +10,8 @@ use std::cmp::Ordering;
 use super::{
     BoundaryFaceId, EdgeId, ExactSign, ExactSubdivision, ExactVertex, NodedExactCycle,
     OwnerCycleContainment, OwnerShellPosition, Result, SiteId, VertexId, XY, exact,
-    selected_cell_label, subdivision, try_sort_by, uf_union, validate_assembled_exact_cycles,
-    validate_owner_cycle_facts, voronoi_error, walk_label,
+    selected_cell_label, try_sort_by, validate_assembled_exact_cycles, validate_owner_cycle_facts,
+    voronoi_error, walk_label,
 };
 use crate::geometry::arrangement::{IndexedTopology, IndexedTopologyScratch};
 use crate::geometry::graph::{RayAxis, RayPoints};

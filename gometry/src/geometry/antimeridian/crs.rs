@@ -2,8 +2,9 @@ use std::simd::cmp::SimdPartialOrd as _;
 use std::simd::num::SimdFloat as _;
 
 use crate::crs::CrsError;
-use crate::crs::frame::Frame;
 use crate::geographic::{GeographicFrame, ScalarGeographicView, SeamIdentity};
+use crate::geometry::space::{GeometryModel, Space};
+use crate::geometry::types::PolygonRegion;
 use crate::geometry::{
     Coordinates, Point, REDUCE_LANES, ReduceSimd, Shape, TopologyDomain, canonical_f64_bits,
     shape_has_polar_ring_in_frame,
@@ -30,8 +31,12 @@ impl GeographicTopologyRoute {
 ///
 /// Cartesian topology can use stored longitude/latitude coordinates only when
 /// they name one open chart: canonical ordinary vertices, no seam-crossing
-/// edges, and no full-longitude ring. Seam and pole topology remains Q-owned.
+/// edges, and no full-longitude ring. A retained surface selection also needs Q:
+/// coordinate bounds do not establish which side its boundaries occupy.
 pub(crate) fn classify_geographic_chart(view: ScalarGeographicView<'_>) -> GeographicTopologyRoute {
+    if view.shape().has_surface_regions() {
+        return GeographicTopologyRoute::Quotient;
+    }
     let frame = view.frame();
     let has_noncanonical_coordinate = view.any_first_xy_coordinate(|coordinate| {
         coordinate.identity(frame) != SeamIdentity::Ordinary
@@ -57,17 +62,21 @@ pub(crate) fn classify_geographic_validity_chart(
         Shape::LineString(line) => {
             faithful_geographic_chain(line.as_coords().xs(), line.as_coords().ys(), view.frame())
         },
-        Shape::Polygon(polygon) if polygon.holes.is_empty() => faithful_geographic_chain(
-            polygon.shell.coords().xs(),
-            polygon.shell.coords().ys(),
+        Shape::Polygon(crate::geometry::Polygon {
+            region: PolygonRegion::Planar { shell, holes },
+        }) if holes.is_empty() => faithful_geographic_chain(
+            shell.coords().xs(),
+            shell.coords().ys(),
             view.frame(),
         ),
         Shape::MultiPolygon(polygons)
-            if polygons.iter().all(|polygon| polygon.holes.is_empty()) =>
+            if polygons.iter().all(|polygon| {
+                matches!(&polygon.region, PolygonRegion::Planar { holes, .. } if holes.is_empty())
+            }) =>
         {
             faithful_geographic_chains(
-                polygons.iter().map(|polygon| {
-                    let coords = polygon.shell.coords();
+                polygons.iter().filter_map(|polygon| polygon.shell()).map(|shell| {
+                    let coords = shell.coords();
                     (coords.xs(), coords.ys())
                 }),
                 view.frame(),
@@ -79,7 +88,8 @@ pub(crate) fn classify_geographic_validity_chart(
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
-        | Shape::Empty(..) => false,
+        | Shape::Empty(..)
+        | crate::geometry::Shape::Extended(_) => false,
     };
     if faithful {
         GeographicTopologyRoute::Cartesian
@@ -156,60 +166,142 @@ pub(crate) fn geographic_topology_route<'a>(
     GeographicTopologyRoute::Cartesian
 }
 
-/// Resolve the complete topology domain from CRS metadata. WGS84 uses the
-/// constant native frame; other CRSs hit the lock-free generation-tagged
-/// thread-local cache before falling back to a runtime snapshot and PROJ.
-pub(crate) fn topology_domain(frame: &Frame) -> crate::error::Result<TopologyDomain> {
-    if let Some(domain) = frame.cached_topology_domain() {
-        return Ok(domain);
+/// Resolve topology from the value's admitted model, never from its CRS alone.
+pub(crate) fn topology_domain(frame: &Space) -> crate::error::Result<TopologyDomain> {
+    if frame.model() == GeometryModel::Planar {
+        return Ok(TopologyDomain::Cartesian);
     }
-    let state = crate::crs::runtime_state_snapshot()?;
-    topology_domain_at(frame, Some(&state))
+    let state = frame
+        .crs_str()
+        .filter(|crs| !crate::crs::is_wgs84_lonlat(crs))
+        .map(|_| crate::crs::runtime_state_snapshot())
+        .transpose()?;
+    topology_domain_at(frame, state.as_deref())
 }
 
 pub(crate) fn topology_domain_at(
-    frame: &Frame,
+    frame: &Space,
     state: Option<&crate::crs::RuntimeState>,
 ) -> crate::error::Result<TopologyDomain> {
     #[cfg(test)]
     boundary_probe::record("topology domain");
-    Ok(match frame.crs_str() {
-        Some(crs) if crate::crs::is_wgs84_lonlat(crs) => {
-            TopologyDomain::Geographic(GeographicFrame::crs84())
-        },
+    if frame.model() == GeometryModel::Planar {
+        return Ok(TopologyDomain::Cartesian);
+    }
+    let geographic = match frame.crs_str() {
+        Some(crs) if crate::crs::is_wgs84_lonlat(crs) => GeographicFrame::crs84(),
         Some(crs) => {
             let state = state.ok_or_else(|| {
                 crate::crs::CrsError::invalid(
                     "a non-WGS84 topology frame requires its CRS runtime snapshot",
                 )
             })?;
-            if let Some(domain) = crate::crs::cached_topology_domain(crs, state.generation) {
-                return Ok(domain);
-            }
-            let domain = crate::crs::info_with_state(crs, state)?
+            crate::crs::info_with_state(crs, state)?
                 .geographic_frame()
-                .map_or(TopologyDomain::Cartesian, TopologyDomain::Geographic);
-            crate::crs::cache_topology_domain(crs, domain, state);
-            domain
+                .ok_or_else(|| {
+                    CrsError::invalid(
+                        "the current CRS runtime does not resolve this geographic Space to a geographic frame",
+                    )
+                })?
         },
-        None => TopologyDomain::Cartesian,
+        None => unreachable!("geographic Space always has a CRS"),
+    };
+    Ok(match frame.model() {
+        GeometryModel::Planar => unreachable!("handled above"),
+        GeometryModel::Chart => TopologyDomain::Chart(geographic),
+        GeometryModel::Spherical => TopologyDomain::Spherical(geographic),
     })
 }
 
-/// The longitude frame of an antimeridian operation: a geographic CRS's own,
-/// or CRS84 for CRS-free lon/lat. A projected CRS has no antimeridian.
-pub(crate) fn antimeridian_frame(
-    frame: &Frame,
+/// Resolve the CRS longitude frame for a model-aware seam query.
+pub(crate) fn antimeridian_query_frame(
+    space: &Space,
     domain: TopologyDomain,
-    op: &str,
 ) -> crate::error::Result<GeographicFrame> {
     match domain {
-        TopologyDomain::Geographic(frame) => Ok(frame),
-        TopologyDomain::Cartesian if frame.crs_ref().is_none() => Ok(GeographicFrame::crs84()),
-        TopologyDomain::Cartesian => Err(CrsError::invalid(format!(
-            "{op} requires a geographic CRS; use with_crs(...) or to_crs(...) to attach one"
-        ))),
+        TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => Ok(frame),
+        TopologyDomain::Cartesian => space
+            .crs_str()
+            .map(crate::crs::info)
+            .transpose()?
+            .and_then(|info| info.geographic_frame())
+            .ok_or_else(|| {
+                CrsError::invalid(
+                    "crosses_antimeridian requires a geographic CRS; use with_space(...) to attach one",
+                )
+            }),
     }
+}
+
+/// Whether the represented paths or positions touch the antimeridian.
+#[expect(
+    clippy::float_cmp,
+    reason = "seam and pole contacts use exact admitted coordinates"
+)]
+pub(crate) fn represented_crosses_antimeridian(
+    shape: &Shape,
+    frame: GeographicFrame,
+    domain: TopologyDomain,
+) -> crate::error::Result<bool> {
+    crate::crs::ensure_geographic_domain_in_frame(frame, shape)?;
+    let axis = frame.longitude();
+    let half = axis.half_period();
+    let geographic = !matches!(domain, TopologyDomain::Cartesian);
+    let point_touches = |point: Point| {
+        if geographic {
+            frame.is_pole_latitude(point.y)
+                || axis
+                    .canonicalize(point.x)
+                    .expect("geographic point was admitted")
+                    .identity(axis)
+                    == crate::geographic::SeamIdentity::Seam
+        } else {
+            point.x == -half || point.x == half
+        }
+    };
+    if matches!(
+        shape.try_for_each_first_point_run(|point| {
+            if point_touches(point) {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        }),
+        std::ops::ControlFlow::Break(())
+    ) {
+        return Ok(true);
+    }
+    Ok(matches!(
+        shape.for_each_first_xy_segment_chain(|chain| {
+            for [start, end] in chain.segment_pairs() {
+                let touches = match domain {
+                    TopologyDomain::Cartesian => {
+                        let low = start.x.min(end.x);
+                        let high = start.x.max(end.x);
+                        (low <= -half && -half <= high) || (low <= half && half <= high)
+                    },
+                    TopologyDomain::Chart(_) | TopologyDomain::Spherical(_) => {
+                        let connection = axis
+                            .chart_connection(start.x, end.x)
+                            .expect("geographic points were admitted");
+                        connection.seam_transit() != 0
+                            || (matches!(domain, TopologyDomain::Spherical(_))
+                                && matches!(
+                                    connection.step,
+                                    crate::geographic::ChartStep::Shortest(
+                                        crate::geographic::EdgeDirection::HalfTurn(_)
+                                    )
+                                ))
+                    },
+                };
+                if touches {
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        }),
+        std::ops::ControlFlow::Break(())
+    ))
 }
 
 /// Whether any chain of `shape` crosses the seam of `frame`
@@ -217,7 +309,8 @@ pub(crate) fn antimeridian_frame(
 pub(crate) fn crosses_antimeridian_in_frame(shape: &Shape, frame: GeographicFrame) -> bool {
     match shape {
         Shape::LineString(chain) => chain_crosses_antimeridian(chain, frame),
-        Shape::Point(_) | Shape::MultiPoint(_) | Shape::Empty(..) => false,
+        // Curves are planar only and never carry a geographic seam.
+        Shape::Point(_) | Shape::MultiPoint(_) | Shape::Empty(..) | Shape::Extended(_) => false,
         Shape::MultiLineString(_)
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
@@ -283,8 +376,9 @@ pub(crate) fn chain_crosses_antimeridian<C: Coordinates + ?Sized>(
             return crosses;
         }
         for (&[x0, x1], &[y0, y1]) in xs.array_windows::<2>().zip(ys.array_windows::<2>()) {
-            if inspect_seam_segment(Point::new_raw_xy(x0, y0), Point::new_raw_xy(x1, y1), axis)
-                .is_some_and(|segment| segment.crosses)
+            if axis.edge_exceeds_half_period(x0, x1)
+                || inspect_seam_segment(Point::new_raw_xy(x0, y0), Point::new_raw_xy(x1, y1), axis)
+                    .is_some_and(|segment| segment.crosses)
             {
                 return true;
             }
@@ -292,7 +386,8 @@ pub(crate) fn chain_crosses_antimeridian<C: Coordinates + ?Sized>(
         return false;
     }
     chain.segment_pairs().any(|[start, end]| {
-        inspect_seam_segment(start, end, axis).is_some_and(|segment| segment.crosses)
+        axis.edge_exceeds_half_period(start.x, end.x)
+            || inspect_seam_segment(start, end, axis).is_some_and(|segment| segment.crosses)
     })
 }
 
@@ -482,7 +577,8 @@ fn canonical_chart_crossing(xs: &[f64], limit: f64) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::geometry::test_support::{line, polygon};
-    use crate::geometry::{CoordSeq, LineSeq};
+    use crate::geometry::types::{SurfaceRing, SurfaceSide};
+    use crate::geometry::{CoordSeq, LineSeq, Polygon};
 
     #[test]
     fn canonical_crossing_scan_checks_every_shifted_pair_and_the_entire_chart() {
@@ -499,6 +595,32 @@ mod tests {
             *xs.last_mut().unwrap() = alias;
             assert_eq!(canonical_chart_crossing(&xs, 180.0), None);
         }
+    }
+
+    #[test]
+    fn represented_seam_contact_follows_the_input_model() {
+        let frame = GeographicFrame::crs84();
+        let planar = TopologyDomain::Cartesian;
+        let chart = TopologyDomain::Chart(frame);
+        let spherical = TopologyDomain::Spherical(frame);
+        let long_chord = line(&[(170.0, 0.0), (-170.0, 0.0)]);
+        assert!(!represented_crosses_antimeridian(&long_chord, frame, planar).unwrap());
+        assert!(represented_crosses_antimeridian(&long_chord, frame, chart).unwrap());
+        assert!(represented_crosses_antimeridian(&long_chord, frame, spherical).unwrap());
+
+        let alias = line(&[(0.0, 0.0), (360.0, 0.0)]);
+        assert!(represented_crosses_antimeridian(&alias, frame, planar).unwrap());
+        assert!(!represented_crosses_antimeridian(&alias, frame, chart).unwrap());
+        assert!(!represented_crosses_antimeridian(&alias, frame, spherical).unwrap());
+
+        let pole = Shape::Point(Point::new_raw_xy(0.0, 90.0));
+        assert!(!represented_crosses_antimeridian(&pole, frame, planar).unwrap());
+        assert!(represented_crosses_antimeridian(&pole, frame, chart).unwrap());
+        assert!(represented_crosses_antimeridian(&pole, frame, spherical).unwrap());
+        assert!(
+            !represented_crosses_antimeridian(&Shape::Polygon(Polygon::full()), frame, spherical)
+                .unwrap()
+        );
     }
 
     fn route(shape: &Shape) -> GeographicTopologyRoute {
@@ -527,6 +649,92 @@ mod tests {
             geographic_topology_route([view, view]),
             GeographicTopologyRoute::Cartesian
         );
+    }
+
+    #[rstest::rstest]
+    #[case::left_clockwise(SurfaceSide::Left)]
+    #[case::right_counterclockwise(SurfaceSide::Right)]
+    fn large_surface_selection_cannot_use_its_boundary_box(#[case] interior: SurfaceSide) {
+        let Shape::Polygon(planar) = polygon(&[
+            (-10.0, -10.0),
+            (10.0, -10.0),
+            (10.0, 10.0),
+            (-10.0, 10.0),
+            (-10.0, -10.0),
+        ]) else {
+            unreachable!()
+        };
+        let shell = planar.shell().unwrap();
+        let shell = match interior {
+            SurfaceSide::Left => shell.reversed().unwrap(),
+            SurfaceSide::Right => shell.clone(),
+        };
+        let selected = Shape::Polygon(crate::geometry::Polygon::surface(
+            SurfaceRing::new(shell, interior),
+            Vec::new(),
+        ));
+        let frame = GeographicFrame::crs84();
+        let view = ScalarGeographicView::try_new(frame, &selected).unwrap();
+        assert_eq!(
+            classify_geographic_chart(view),
+            GeographicTopologyRoute::Quotient
+        );
+        assert_eq!(
+            classify_geographic_validity_chart(view),
+            GeographicTopologyRoute::Quotient
+        );
+        assert!(!crate::geometry::raw_coordinate_bounds_are_sound_in_frame(
+            Some(&selected),
+            selected.bounds().unwrap(),
+            frame,
+        ));
+    }
+
+    #[test]
+    fn coordinate_free_full_is_not_an_empty_cartesian_chart() {
+        let frame = GeographicFrame::crs84();
+        let full = Shape::Polygon(crate::geometry::Polygon::full());
+        let view = ScalarGeographicView::try_new(frame, &full).unwrap();
+        assert_eq!(
+            classify_geographic_chart(view),
+            GeographicTopologyRoute::Quotient
+        );
+        assert_eq!(
+            classify_geographic_validity_chart(view),
+            GeographicTopologyRoute::Quotient
+        );
+        let empty = Shape::Empty(
+            crate::geometry::GeometryKind::Polygon,
+            crate::geometry::CoordinateAxes::XY,
+        );
+        assert_eq!(route(&empty), GeographicTopologyRoute::Cartesian);
+    }
+
+    #[test]
+    fn shared_collection_bounds_do_not_hide_a_full_member() {
+        let frame = GeographicFrame::crs84();
+        let mut points = Shape::Point(Point::new_raw_xy(23.0, 17.0));
+        for _ in 0..8 {
+            points = Shape::geometry_collection(vec![points.clone(), points]).unwrap();
+        }
+        assert_eq!(route(&points), GeographicTopologyRoute::Cartesian);
+        assert!(crate::geometry::raw_coordinate_bounds_are_sound_in_frame(
+            Some(&points),
+            points.bounds().unwrap(),
+            frame,
+        ));
+        let collection = Shape::geometry_collection(vec![
+            points.clone(),
+            points,
+            Shape::Polygon(crate::geometry::Polygon::full()),
+        ])
+        .unwrap();
+        assert_eq!(route(&collection), GeographicTopologyRoute::Quotient);
+        assert!(!crate::geometry::raw_coordinate_bounds_are_sound_in_frame(
+            Some(&collection),
+            collection.bounds().unwrap(),
+            frame,
+        ));
     }
 
     #[test]
@@ -705,16 +913,16 @@ mod tests {
     }
 
     #[test]
-    fn explicit_period_circle_is_an_antimeridian_crossing() {
+    fn period_alias_cannot_use_the_raw_planar_shortcut() {
         let frame = GeographicFrame::crs84();
-        let circle = line(&[(0.0, 0.0), (360.0, 0.0)]);
-        let Shape::LineString(circle_line) = &circle else {
+        let alias = line(&[(0.0, 0.0), (360.0, 0.0)]);
+        let Shape::LineString(alias_line) = &alias else {
             unreachable!("line helper constructs a LineString");
         };
-        assert!(chain_crosses_antimeridian(circle_line, frame,));
+        assert!(chain_crosses_antimeridian(alias_line, frame,));
         assert_eq!(
             classify_geographic_chart(
-                crate::geographic::ScalarGeographicView::try_new(frame, &circle).unwrap()
+                crate::geographic::ScalarGeographicView::try_new(frame, &alias).unwrap()
             ),
             GeographicTopologyRoute::Quotient
         );
@@ -763,21 +971,5 @@ mod tests {
             !frame.bounds_certify_ordinary_support(shape.bounds().unwrap()),
             "a two-degree raw span may still cross the canonical seam"
         );
-
-        let domain = TopologyDomain::Geographic(frame);
-        let Shape::Point(centroid) =
-            crate::geometry::unary_antimeridian_centroid(&shape, domain).unwrap()
-        else {
-            panic!("a rectangle has a point centroid");
-        };
-        assert!((-180.0..180.0).contains(&centroid.x));
-        // The symmetric rectangle is centred on the seam, allowing the short
-        // planar centroid reduction's roundoff in degree units.
-        approx::assert_abs_diff_eq!(
-            centroid.x.abs(),
-            180.0,
-            epsilon = 128.0 * f64::EPSILON * 180.0
-        );
-        approx::assert_abs_diff_eq!(centroid.y, 0.0, epsilon = 128.0 * f64::EPSILON * 10.0);
     }
 }

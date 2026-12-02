@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 
-use super::{CanonicalLongitude, PeriodicAxis};
-#[cfg(test)]
-use super::{ChartConnection, ChartStep, EdgeDirection, TurnDirection};
+use super::{
+    CanonicalLongitude, ChartConnection, ChartStep, EdgeDirection, PeriodicAxis, TurnDirection,
+};
 use crate::geometry::numerics::product_sum::ExactSum;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,10 +27,8 @@ impl CircularInterval {
         Self::Arc { start, end }
     }
 
-    #[cfg(test)]
     pub(crate) const fn from_chart_connection(connection: ChartConnection) -> Self {
         let reverse = match connection.step {
-            ChartStep::Circle(_) => return Self::Full,
             ChartStep::Shortest(EdgeDirection::Minor(delta)) => delta.is_sign_negative(),
             ChartStep::Shortest(EdgeDirection::HalfTurn(TurnDirection::Negative)) => true,
             ChartStep::Shortest(EdgeDirection::HalfTurn(TurnDirection::Positive)) => false,

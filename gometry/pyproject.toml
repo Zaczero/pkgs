@@ -63,6 +63,7 @@ viz = ["arro3-core", "lonboard>=0.16.0"]
 
 [dependency-groups]
 pgo = ["pyarrow>=26.0.0"]
+benchmark = ["spherely>=0.1.1"]
 dev = [
   { include-group = "freethreaded" },
   "geopandas>=1.2.0",
@@ -109,6 +110,7 @@ freethreaded = [
   "s2sphere",
   "scikit-learn",
   "shapely>=2.2.0",
+  "tifffile",
 ]
 
 [build-system]
@@ -129,14 +131,25 @@ test-groups = ["freethreaded"]
 [tool.cibuildwheel]
 test-command = """python -c "import gometry as gm; \
   import numpy as np; \
+  import sys, sysconfig; \
+  assert not sysconfig.get_config_var('Py_GIL_DISABLED') or not sys._is_gil_enabled(), 'gometry re-enabled the GIL'; \
   assert hasattr(gm.GeometryArray, 'to_wkb_column'), 'gometry 2 requires the Space EWKB column codec'; \
-  p = gm.Point(21, 52, crs=4326); \
-  assert p.to_crs(3857).crs == gm.CRS(3857); \
+  p = gm.Point(21, 52, space=gm.Space(crs=4326, model='planar')); \
+  assert p.to_space(gm.Space(crs=3857, model='planar')).crs == gm.CRS(3857); \
   assert p.buffer(1000).area > 0; \
-  assert gm.from_wkb(p.to_wkb(include_srid=True)).crs == p.crs; \
+  assert gm.from_wkb(p.to_wkb(srid='auto')).crs == p.crs; \
   assert gm.GeometryArray([p, None]).is_missing.tolist() == [False, True]; \
   assert np.asarray(p.coords).shape == (1, 2); \
-  assert len(gm.h3_cells([p], resolution=9)) == 1"
+  assert len(gm.h3_cells([p], resolution=9)) == 1; \
+  sphere = gm.Space(crs=4326, model='spherical'); \
+  points = gm.GeometryArray([gm.Point(21, 52, space=sphere), None]); \
+  packed = points.to_wkb_column(srid=4326, srids={4326: p.crs}, convention='postgis_geography'); \
+  restored = gm.from_wkb(packed, srids={4326: p.crs}, convention='postgis_geography'); \
+  assert restored[0].space == sphere and restored[0].x == 21 and restored[1] is None; \
+  a = gm.LineString([(-1, 0), (1, 0)], space=sphere); \
+  b = gm.LineString([(0, -1), (0, 1)], space=sphere); \
+  crossing = gm.intersection(a, b); \
+  assert isinstance(crossing, gm.Point) and abs(crossing.x) < 1e-10 and abs(crossing.y) < 1e-10"
 """
 
 [tool.coverage.run]
@@ -271,6 +284,7 @@ cache-keys = [
   { file = "native/source_roots.txt" },
   { file = "../native/**/*" },
   { file = "../pyo3-extra/**/*" },
+  { file = "../wkb/**/*" },
   { file = "../vendor/**/*" },
   { file = "../patches/proj/**/*" },
   { file = "python/gometry/**/*.py" },

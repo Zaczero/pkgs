@@ -8,14 +8,20 @@ use crate::geometry::graph::RayAxis as Axis;
 use crate::geometry::numerics::product::ExactSign;
 
 impl ExactSourceInventory {
+    /// Keep the ring ordinal only when the source contributes areal winding.
+    /// Raw winding loops can contribute without belonging to a polygon.
     #[expect(
         clippy::indexing_slicing,
         reason = "each staged source ring ID indexes the admitted ring-kind table"
     )]
+    pub(super) fn winding_ring(&self, ring: Option<u32>) -> Option<u32> {
+        ring.filter(|&ring| self.ring_kinds[ring as usize] == RingKind::Winding)
+    }
+
     pub(super) fn winding_source_rings(&self) -> Vec<Option<u32>> {
         self.source_rings
             .iter()
-            .map(|&ring| ring.filter(|&ring| self.ring_kinds[ring as usize] == RingKind::Winding))
+            .map(|&ring| self.winding_ring(ring))
             .collect()
     }
 }
@@ -147,16 +153,16 @@ pub(super) const fn exact_sign_i8(sign: ExactSign) -> i8 {
 /// polygons. A face then reads each operand in O(1) instead of rescanning
 /// every polygon.
 pub(super) struct PolygonOccupancy<'source> {
-    pub(super) odd: bool,
+    odd: bool,
     /// Admitted source identity remains authoritative even when operand staging
     /// order differs from operand order.
-    pub(super) ring_polygons: &'source [u32],
-    pub(super) ring_holes: &'source [bool],
-    pub(super) polygon_operands: &'source [u32],
-    pub(super) ring_count: usize,
-    pub(super) shell_filled: Vec<bool>,
-    pub(super) filled_holes: Vec<u32>,
-    pub(super) occupied: Vec<u32>,
+    ring_polygons: &'source [u32],
+    ring_holes: &'source [bool],
+    polygon_operands: &'source [u32],
+    ring_count: usize,
+    shell_filled: Vec<bool>,
+    filled_holes: Vec<u32>,
+    occupied: Vec<u32>,
 }
 
 impl<'source> PolygonOccupancy<'source> {
@@ -171,7 +177,7 @@ impl<'source> PolygonOccupancy<'source> {
             ring_polygons: &source.ring_polygons,
             ring_holes: &source.ring_holes,
             polygon_operands: &source.polygon_operands,
-            ring_count: source.ring_count,
+            ring_count: source.ring_count(),
             shell_filled,
             filled_holes,
             occupied,
@@ -200,10 +206,15 @@ impl<'source> PolygonOccupancy<'source> {
                 self.filled_holes[polygon] = self.filled_holes[polygon].wrapping_add(1);
             }
         }
-        for (polygon, &filled_shell) in self.shell_filled.iter().enumerate() {
-            if filled_shell && self.filled_holes[polygon] == 0 {
-                let operand = self.polygon_operands[polygon] as usize;
-                self.occupied[operand] = self.occupied[operand].wrapping_add(1);
+        for ((&filled_shell, &filled_holes), &operand) in self
+            .shell_filled
+            .iter()
+            .zip(&self.filled_holes)
+            .zip(self.polygon_operands)
+        {
+            if filled_shell && filled_holes == 0 {
+                let count = &mut self.occupied[operand as usize];
+                *count = count.wrapping_add(1);
             }
         }
         Ok(())
@@ -215,9 +226,10 @@ impl<'source> PolygonOccupancy<'source> {
     )]
     pub(super) fn cross(&mut self, winding: &mut [i64], ring: u32, direction: i64) {
         let ring = ring as usize;
-        let before = ring_occupied(winding[ring], self.odd);
-        winding[ring] = winding[ring].wrapping_add(direction);
-        let after = ring_occupied(winding[ring], self.odd);
+        let current = &mut winding[ring];
+        let before = ring_occupied(*current, self.odd);
+        *current = current.wrapping_add(direction);
+        let after = ring_occupied(*current, self.odd);
         if before == after {
             return;
         }
@@ -251,6 +263,15 @@ impl<'source> PolygonOccupancy<'source> {
     )]
     pub(super) fn operand_occupied(&self, operand: usize) -> bool {
         self.occupied[operand] != 0
+    }
+
+    /// Whether the current open face belongs to one original polygon member.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "polygon IDs are admitted by the source inventory used to construct occupancy"
+    )]
+    pub(super) fn polygon_occupied(&self, polygon: usize) -> bool {
+        self.shell_filled[polygon] && self.filled_holes[polygon] == 0
     }
 
     #[expect(

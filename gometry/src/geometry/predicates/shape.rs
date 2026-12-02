@@ -108,23 +108,25 @@ impl Shape {
                     )
                 }) && line.first().is_some_and(&mut *predicate)
             }),
-            Self::Polygon(polygon) => {
+            Self::Polygon(polygon) => polygon.shell().is_some_and(|shell| {
                 owners.as_mut().is_none_or(|owners| {
                     owners.first_support_run(
-                        polygon.shell.coords(),
+                        shell.coords(),
                         RunIdentity::Full,
                         SupportRunKind::SegmentChain,
                     )
-                }) && polygon.shell.first().is_some_and(&mut *predicate)
-            },
+                }) && shell.first().is_some_and(&mut *predicate)
+            }),
             Self::MultiPolygon(polygons) => polygons.iter().any(|polygon| {
-                owners.as_mut().is_none_or(|owners| {
-                    owners.first_support_run(
-                        polygon.shell.coords(),
-                        RunIdentity::Full,
-                        SupportRunKind::SegmentChain,
-                    )
-                }) && polygon.shell.first().is_some_and(&mut *predicate)
+                polygon.shell().is_some_and(|shell| {
+                    owners.as_mut().is_none_or(|owners| {
+                        owners.first_support_run(
+                            shell.coords(),
+                            RunIdentity::Full,
+                            SupportRunKind::SegmentChain,
+                        )
+                    }) && shell.first().is_some_and(&mut *predicate)
+                })
             }),
             Self::GeometryCollection(geometries) => {
                 owners.as_mut().is_none_or(|owners| {
@@ -133,7 +135,7 @@ impl Shape {
                     .iter()
                     .any(|geometry| geometry.any_component_representative_inner(owners, predicate))
             },
-            Self::Empty(..) => false,
+            Self::Empty(..) | Self::Extended(_) => false,
         }
     }
 
@@ -158,7 +160,8 @@ impl Shape {
             | Self::MultiPoint(_)
             | Self::LineString(_)
             | Self::MultiLineString(_)
-            | Self::Empty(..) => false,
+            | Self::Empty(..)
+            | Self::Extended(_) => false,
         }
     }
 

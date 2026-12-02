@@ -15,7 +15,7 @@ use crate::array::{
 };
 use crate::boundary::coordinates::measure_storage_payload_bytes;
 use crate::geometry::storage::{ValidityMask, validity as missing};
-use crate::py::numpy::{false_bool_array, reject_masked_array};
+use crate::py::numpy::{bool_array, false_bool_array, reject_masked_array};
 use crate::py::row::{RowContainer, RowGetItemContainer, array_getitem, slice_row_indices};
 use crate::py::sizeof::python_sizeof;
 
@@ -386,12 +386,7 @@ impl PyGeometryArray {
         }
         let rows = self.rows.drop_missing()?;
         let source_rows = self.rows.present_logical_indices();
-        Ok(Self::from_selected_rows(
-            self,
-            rows,
-            self.frame.clone(),
-            source_rows,
-        ))
+        Ok(Self::from_selected_rows(self, rows, source_rows))
     }
 }
 
@@ -668,13 +663,9 @@ impl PyGeometryArray {
         self.missing().map_or_else(
             || false_bool_array(py, self.len()),
             |mask| {
-                let array = numpy::PyArray1::<bool>::zeros(py, self.len(), false);
-                let mut write = array.try_readwrite()?;
-                for (output, missing) in write.as_slice_mut()?.iter_mut().zip(mask.iter()) {
-                    *output = missing;
-                }
-                write.make_nonwriteable();
-                Ok(array.into_any().unbind())
+                let mut values = Vec::with_capacity(self.len());
+                values.extend(mask.iter());
+                bool_array(py, values)
             },
         )
     }
@@ -688,6 +679,8 @@ impl PyGeometryArray {
     ///
     /// The array's row count determines the expected mask length. The mask's
     /// length hint is ignored; its iterator supplies the values.
+    // The pandas bridge calls this private helper to attach a validity mask without rebuilding
+    // storage.
     pub fn _with_missing(&self, mask: &Bound<'_, PyAny>) -> PyResult<Self> {
         let expected = self.len();
         let mask = crate::collect_bool_mask(mask, expected)?;
@@ -1095,7 +1088,7 @@ mod fancy_index_tests {
 mod replacement_tests {
     use super::*;
     use crate::PyGeometry;
-    use crate::crs::frame::Frame;
+    use crate::geometry::space::Space;
     use crate::geometry::{Point, ShapeData};
 
     #[test]
@@ -1108,7 +1101,7 @@ mod replacement_tests {
                 Shape::Point(Point::new_raw_xy(0.0, 0.0)),
                 Shape::Point(Point::new_raw_xy(1.0, 1.0)),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let source_plan = source
@@ -1135,7 +1128,7 @@ mod replacement_tests {
         let result = Python::attach(|py| {
             let replacement = Typed(PyGeometry::with_frame(
                 Shape::Point(Point::new_raw_xy(9.0, 9.0)),
-                Frame::None,
+                Space::default(),
             ))
             .into_py_any(py)?;
             let positions = pyo3::types::PyList::new(py, [0_isize])?;

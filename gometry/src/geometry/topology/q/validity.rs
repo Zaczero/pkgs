@@ -1,3 +1,8 @@
+//! Original-row validity and self-contact on canonical quotient incidence.
+//!
+//! Source contacts and the occupancy sweep's polygon evidence share one issue
+//! ordering. Shape arguments supply diagnostic paths, not rebuilt membership.
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -5,7 +10,7 @@ use super::super::exact::{
     ExactChartPoint, ExactQuotientKey, SourceEdgeId, SourceEdgeKind, SourceLineId, SourcePolygonId,
     SourceRingId,
 };
-use super::{ChartSpan, ExactGeographicTopology, QNodeId, QNodeKey, QSpanOwner};
+use super::{ChartSpan, ExactGeographicTopology, QNodeId, QNodeKey, QSpanOwner, TraceContact};
 use crate::error::Result;
 use crate::geographic::{GeographicFrame, SeamIdentity};
 use crate::geometry::predicates::collect_duplicate_points;
@@ -72,6 +77,18 @@ struct Candidate {
     witness: ExactChartPoint,
 }
 
+/// One preferred issue per original row; cross-row contacts are not individual invalidity.
+struct RowIssues {
+    candidates: Vec<RowIssue>,
+}
+
+enum RowIssue {
+    /// Source rejection precedes support-dependent validity categories.
+    SourceRejected(Candidate),
+    /// Best ordinary candidate among the admitted row's original polygons.
+    Selected(Option<Candidate>),
+}
+
 pub(super) fn issue(
     topology: &ExactGeographicTopology,
     shape: &Shape,
@@ -83,7 +100,60 @@ pub(super) fn issue(
         .into());
     }
 
-    let mut best = None;
+    row_issues(topology, std::slice::from_ref(shape))?
+        .pop()
+        .ok_or_else(|| {
+            GeometryErrorKind::Invalid("validity has no original source row".into()).into()
+        })
+}
+
+/// Apply the existing issue ordering separately to each original source row.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "source polygon and row IDs index their own inventory and equally sized issue column"
+)]
+pub(super) fn row_issues<S: std::borrow::Borrow<Shape>>(
+    topology: &ExactGeographicTopology,
+    shapes: &[S],
+) -> Result<Vec<Option<ValidationIssue>>> {
+    if shapes.len() != topology.sources.row_count {
+        return Err(
+            GeometryErrorKind::Invalid("validity rows do not match source rows".into()).into(),
+        );
+    }
+    let mut best = RowIssues {
+        candidates: std::iter::repeat_with(|| RowIssue::Selected(None))
+            .take(shapes.len())
+            .collect(),
+    };
+    for source in topology.q.support.rejections() {
+        let ring = topology.sources.active_ring(source.ring);
+        let row = topology.sources.polygons[ring.polygon.0 as usize].row.0 as usize;
+        if matches!(best.candidates[row], RowIssue::SourceRejected(_)) {
+            continue;
+        }
+        best.candidates[row] = RowIssue::SourceRejected(Candidate {
+            kind: IssueKind::SelfIntersection,
+            polygon: ring.polygon,
+            other_polygon: None,
+            rings: Some((ring.id, None)),
+            witness: trace_contact_witness(topology, source.contact)?,
+        });
+    }
+    for &ring in &topology.q.support.validity().collapsed_rings {
+        let ring = topology.sources.active_ring(ring);
+        offer(
+            &mut best,
+            Candidate {
+                kind: IssueKind::RingCollapsed,
+                polygon: ring.polygon,
+                other_polygon: None,
+                rings: Some((ring.id, None)),
+                witness: ring_witness(topology, ring.id)?,
+            },
+            &topology.sources,
+        )?;
+    }
     let rules = ring_rules(topology)?;
     for (index, rule) in rules.iter().enumerate() {
         if rule.null_edges.iter().all(|&is_null| is_null) {
@@ -107,11 +177,90 @@ pub(super) fn issue(
     shared_span_issues(topology, &rules, &mut best)?;
     incidence_issues(topology, &rules, &mut best)?;
     crossing_issues(topology, &mut best)?;
-    connectivity_issues(topology, &rules, &mut best)?;
     face_issues(topology, &mut best)?;
+    connectivity_issues(topology, &mut best)?;
 
-    best.map(|candidate| make_issue(topology, shape, &candidate))
-        .transpose()
+    best.candidates
+        .into_iter()
+        .zip(shapes)
+        .map(|(candidate, shape)| {
+            let candidate = match candidate {
+                RowIssue::SourceRejected(candidate) => Some(candidate),
+                RowIssue::Selected(candidate) => candidate,
+            };
+            candidate
+                .map(|candidate| make_issue(topology, shape.borrow(), &candidate))
+                .transpose()
+        })
+        .collect()
+}
+
+fn trace_contact_witness(
+    topology: &ExactGeographicTopology,
+    contact: TraceContact,
+) -> Result<ExactChartPoint> {
+    match contact {
+        TraceContact::Node(node) => node_witness(topology, node),
+        TraceContact::Span(span) => {
+            let span = topology
+                .q
+                .spans
+                .get(span.0 as usize)
+                .expect("trace contacts belong to the quotient");
+            span_interior_witness(topology, span)
+        },
+    }
+}
+
+/// An interior chart point retains incident curve gauges through its ports,
+/// rather than interpolating arbitrary coordinates of welded pole nodes.
+fn span_interior_witness(
+    topology: &ExactGeographicTopology,
+    span: &ChartSpan,
+) -> Result<ExactChartPoint> {
+    let [start, end] = span.ports.map(|port| {
+        &topology
+            .q
+            .ports
+            .get(port.0 as usize)
+            .expect("span ports belong to the quotient")
+            .point
+    });
+    Ok(ExactChartPoint::from_rationals(
+        start.x.try_midpoint(&end.x)?,
+        start.y.try_midpoint(&end.y)?,
+    ))
+}
+
+/// Native rings have already passed source-region admission. Only their
+/// noncancelled physical transitions are boundaries for cross-ring validity.
+/// Planar rings retain stored-trace validation, including retraces.
+fn span_boundary_rings(
+    topology: &ExactGeographicTopology,
+    span: &ChartSpan,
+    rings: &mut Vec<SourceRingId>,
+) -> Result<()> {
+    rings.clear();
+    super::for_each_span_ring_transition(&span.owners, &mut |transition| {
+        rings.push(transition.ring);
+        Ok(())
+    })?;
+    for owner in &span.owners {
+        if let SourceEdgeKind::Ring { ring, .. } = source_edge(topology, owner.source_edge)?.kind
+            && topology
+                .sources
+                .rings
+                .get(ring.0 as usize)
+                .expect("source edge rings belong to the inventory")
+                .interior
+                .is_none()
+        {
+            rings.push(ring);
+        }
+    }
+    rings.sort_unstable();
+    rings.dedup();
+    Ok(())
 }
 
 pub(super) fn self_intersection_points(
@@ -447,9 +596,10 @@ fn line_vertex_classes(
                     GeometryErrorKind::Invalid("Q source line has an invalid edge range".into())
                 })?;
                 let [start, end] = source_edge_nodes(topology, edge.id)?;
+                let [source_start, _] = topology.sources.source_edge_points(edge.id);
                 let collapsed_longitude = super::super::exact::local_longitude_edge(
                     topology.sources.frame,
-                    edge.source[0].x,
+                    source_start.x,
                     edge.retained_longitude(),
                 )
                 .delta_x(topology.sources.frame.longitude().period())?
@@ -573,9 +723,10 @@ fn ring_rules(topology: &ExactGeographicTopology) -> Result<Vec<RingRules>> {
         let mut null_edges = Vec::with_capacity(edges.len());
         for edge in edges {
             let [start_node, end_node] = source_edge_nodes(topology, edge.id)?;
+            let [source_start, _] = topology.sources.source_edge_points(edge.id);
             let delta = super::super::exact::local_longitude_edge(
                 frame,
-                edge.source[0].x,
+                source_start.x,
                 edge.retained_longitude(),
             )
             .delta_x(frame.longitude().period())?;
@@ -589,7 +740,11 @@ fn ring_rules(topology: &ExactGeographicTopology) -> Result<Vec<RingRules>> {
             null_edges.push(collapsed);
         }
         let mut excursion_pairs = BTreeSet::new();
-        if edges.len() >= 3 {
+        // A directed Surface source cannot discard a nonconstant excursion.
+        // The two seam spellings give a zero-extent pole connector, so the
+        // overlapping meridians remain retraces in both the physical trace
+        // and the original longitude lift.
+        if ring.interior.is_none() && edges.len() >= 3 {
             let edge_count = edges.len();
             for start in 0..edges.len() {
                 let middle = start
@@ -605,7 +760,7 @@ fn ring_rules(topology: &ExactGeographicTopology) -> Result<Vec<RingRules>> {
                 } else {
                     end
                 };
-                if pole_pair_excursion(edges, start, middle, end, frame) {
+                if pole_pair_excursion(&topology.sources, edges, start, middle, end, frame) {
                     for edge in [start, middle, end] {
                         *null_edges.get_mut(edge).ok_or_else(|| {
                             GeometryErrorKind::Invalid(
@@ -642,6 +797,7 @@ fn ring_rules(topology: &ExactGeographicTopology) -> Result<Vec<RingRules>> {
 }
 
 fn pole_pair_excursion(
+    sources: &super::super::exact::ExactGeographicChartInventory,
     edges: &[super::super::exact::ExactSourceEdge],
     first: usize,
     middle: usize,
@@ -657,9 +813,9 @@ fn pole_pair_excursion(
     let Some(last_edge) = edges.get(last) else {
         return false;
     };
-    let [up_start, up_end] = first_edge.source;
-    let [pair_start, pair_end] = pair_edge.source;
-    let [down_start, down_end] = last_edge.source;
+    let [up_start, up_end] = sources.source_edge_points(first_edge.id);
+    let [pair_start, pair_end] = sources.source_edge_points(pair_edge.id);
+    let [down_start, down_end] = sources.source_edge_points(last_edge.id);
     let pole = frame.pole();
     let axis = frame.longitude();
     let seam = |x: f64| {
@@ -781,11 +937,25 @@ fn ring_node_incidence(
     })
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "candidate source IDs originate in this inventory and issue rows share its admitted count"
+)]
 fn offer(
-    best: &mut Option<Candidate>,
+    best: &mut RowIssues,
     candidate: Candidate,
     sources: &super::super::exact::ExactGeographicChartInventory,
 ) -> Result<()> {
+    let row = sources.polygons[candidate.polygon.0 as usize].row;
+    if candidate
+        .other_polygon
+        .is_some_and(|polygon| sources.polygons[polygon.0 as usize].row != row)
+    {
+        return Ok(());
+    }
+    let RowIssue::Selected(best) = &mut best.candidates[row.0 as usize] else {
+        return Ok(());
+    };
     if let Some(previous) = best {
         if compare_candidates(&candidate, previous, sources)?.is_lt() {
             *previous = candidate;
@@ -874,10 +1044,10 @@ fn compare_witness(left: &ExactChartPoint, right: &ExactChartPoint) -> Result<Or
 }
 
 fn node_witness(topology: &ExactGeographicTopology, node: QNodeId) -> Result<ExactChartPoint> {
-    let q_node = topology.q.nodes.get(node.0 as usize).ok_or_else(|| {
+    let key = topology.q.node_keys.get(node.0 as usize).ok_or_else(|| {
         GeometryErrorKind::Invalid("validity witness has an unknown Q node".into())
     })?;
-    match &q_node.key {
+    match key {
         QNodeKey::Cut(latitude) => Ok(ExactChartPoint::from_rationals(
             topology.q.cut.clone(),
             latitude.clone(),
@@ -969,6 +1139,15 @@ fn make_issue(
     shape: &Shape,
     candidate: &Candidate,
 ) -> Result<ValidationIssue> {
+    let row = topology.sources.polygon_row(candidate.polygon);
+    let first = topology
+        .sources
+        .polygons
+        .partition_point(|polygon| polygon.row < row);
+    let polygon_index = (candidate.polygon.0 as usize).wrapping_sub(first);
+    let other_polygon_index = candidate
+        .other_polygon
+        .map(|polygon| (polygon.0 as usize).wrapping_sub(first));
     let detail = match candidate.kind {
         IssueKind::RingCollapsed => "ring collapses to one geographic quotient location".into(),
         IssueKind::SelfIntersection => format!(
@@ -980,11 +1159,8 @@ fn make_issue(
         ),
         IssueKind::RingIntersection if candidate.other_polygon.is_some() => format!(
             "polygons at indices {} and {} overlap",
-            candidate.polygon.0,
-            candidate
-                .other_polygon
-                .expect("cross-polygon issue has a second polygon")
-                .0
+            polygon_index,
+            other_polygon_index.expect("cross-polygon issue has a second polygon")
         ),
         IssueKind::RingIntersection => {
             let (left, right) = candidate.rings.expect("ring issue has two rings");
@@ -999,11 +1175,8 @@ fn make_issue(
         },
         IssueKind::SharedLinework if candidate.other_polygon.is_some() => format!(
             "polygons at indices {} and {} share linework",
-            candidate.polygon.0,
-            candidate
-                .other_polygon
-                .expect("cross-polygon issue has a second polygon")
-                .0
+            polygon_index,
+            other_polygon_index.expect("cross-polygon issue has a second polygon")
         ),
         IssueKind::SharedLinework => {
             let (left, right) = candidate.rings.expect("shared linework has two rings");
@@ -1039,17 +1212,14 @@ fn make_issue(
         },
         IssueKind::PolygonOverlap => format!(
             "polygons at indices {} and {} overlap",
-            candidate.polygon.0,
-            candidate
-                .other_polygon
-                .expect("polygon overlap has a second polygon")
-                .0
+            polygon_index,
+            other_polygon_index.expect("polygon overlap has a second polygon")
         ),
     };
     let path = if candidate.other_polygon.is_some() {
         "$".to_owned()
     } else {
-        polygon_path(shape, candidate.polygon)?
+        polygon_path(shape, polygon_index)?
     };
     Ok(ValidationIssue::new(
         candidate.kind.code(),
@@ -1096,7 +1266,7 @@ fn ring_ordinal(
         })
 }
 
-fn polygon_path(shape: &Shape, target: SourcePolygonId) -> Result<String> {
+fn polygon_path(shape: &Shape, target: usize) -> Result<String> {
     fn visit(shape: &Shape, path: &str, target: usize, next: &mut usize) -> Result<Option<String>> {
         match shape {
             Shape::Polygon(_) => {
@@ -1107,7 +1277,10 @@ fn polygon_path(shape: &Shape, target: SourcePolygonId) -> Result<String> {
                 Ok((ordinal == target).then(|| path.to_owned()))
             },
             Shape::MultiPolygon(polygons) => {
-                for (index, _) in polygons.iter().enumerate() {
+                for (index, member) in polygons.members().enumerate() {
+                    if matches!(member, crate::geometry::MultiMember::Empty) {
+                        continue;
+                    }
                     let ordinal = *next;
                     *next = (*next)
                         .checked_add(1)
@@ -1131,10 +1304,16 @@ fn polygon_path(shape: &Shape, target: SourcePolygonId) -> Result<String> {
             | Shape::LineString(_)
             | Shape::MultiLineString(_)
             | Shape::Empty(..) => Ok(None),
+            crate::geometry::Shape::Extended(extended) => {
+                Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ))
+            },
         }
     }
     let mut next = 0;
-    visit(shape, "$", target.0 as usize, &mut next)?.ok_or_else(|| {
+    visit(shape, "$", target, &mut next)?.ok_or_else(|| {
         GeometryErrorKind::Invalid("validity issue has no source polygon path".into()).into()
     })
 }

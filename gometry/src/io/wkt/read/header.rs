@@ -111,6 +111,14 @@ pub(super) fn parse_wkt_type_keyword_upper(
         b"MULTILINESTRING" => GeometryKind::MultiLineString,
         b"MULTIPOLYGON" => GeometryKind::MultiPolygon,
         b"GEOMETRYCOLLECTION" => GeometryKind::GeometryCollection,
+        b"CIRCULARSTRING" => GeometryKind::CircularString,
+        b"COMPOUNDCURVE" => GeometryKind::CompoundCurve,
+        b"CURVEPOLYGON" => GeometryKind::CurvePolygon,
+        b"MULTICURVE" => GeometryKind::MultiCurve,
+        b"MULTISURFACE" => GeometryKind::MultiSurface,
+        b"POLYHEDRALSURFACE" => GeometryKind::PolyhedralSurface,
+        b"TIN" => GeometryKind::Tin,
+        b"TRIANGLE" => GeometryKind::Triangle,
         _ => return None,
     };
     Some((geometry_type, compact_axes))

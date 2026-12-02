@@ -20,6 +20,10 @@ pub(super) trait Query {
     ) -> Option<PointMembershipQuery<Self::Output>>;
     fn cells(&self) -> CellMask;
     fn needs_dimensions(&self) -> bool;
+    /// Whether duplicate component occurrences can be removed before staging.
+    fn observes_closed_support(&self) -> bool {
+        false
+    }
     fn intersection_result(&self, _intersects: bool) -> Option<Self::Output> {
         None
     }
@@ -86,6 +90,13 @@ pub(super) struct PredicateQuery(pub(super) Predicate);
 
 impl Query for PredicateQuery {
     type Output = bool;
+
+    fn observes_closed_support(&self) -> bool {
+        matches!(
+            self.0,
+            Predicate::Intersects | Predicate::Disjoint | Predicate::Equals
+        )
+    }
 
     fn intersection_result(&self, intersects: bool) -> Option<Self::Output> {
         match self.0 {

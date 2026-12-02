@@ -440,6 +440,45 @@ def test_root_source_inputs_are_added_without_copying_cargo_path_packages(
             assert stream is not None and stream.read() == source.read_bytes()
 
 
+def test_standalone_manifest_drops_only_the_resolved_unused_patch(
+    tmp_path: Path,
+) -> None:
+    revision = 'a' * 40
+    url = 'https://example.invalid/parking_lot'
+    header = b'[workspace]\nmembers = ["gometry"]\n\n[patch.crates-io]\n'
+    unrelated = f'parking_lot_core = {{ git = "{url}", rev = "{revision}" }}\n'.encode()
+    required = b'other = { path = "vendor/other" }\n'
+    payload = header + unrelated + required
+    lock_entry = (
+        f'name = "parking_lot_core"\nversion = "0.9.12"\n'
+        f'source = "git+{url}?rev={revision}#{revision}"\n'
+    ).encode()
+    unused = b'version = 4\n\n[[patch.unused]]\n' + lock_entry
+    active = b'version = 4\n\n[[package]]\n' + lock_entry
+
+    assert source_artifact._without_unused_workspace_patch(payload, active) is None
+    assert (
+        source_artifact._without_unused_workspace_patch(
+            payload, unused.replace(revision.encode(), b'b' * 40)
+        )
+        is None
+    )
+    standalone = source_artifact._without_unused_workspace_patch(payload, unused)
+    assert standalone == header + required
+
+    sdist = tmp_path / 'gometry-1.0.0.tar.gz'
+    name = 'gometry-1.0.0/Cargo.toml'
+    with tarfile.open(sdist, 'w:gz') as archive:
+        member = tarfile.TarInfo(name)
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    source_artifact._rewrite_sdist(sdist, {}, manifest=standalone)
+    with tarfile.open(sdist) as archive:
+        assert archive.getnames() == [name]
+        stream = archive.extractfile(name)
+        assert stream is not None and stream.read() == header + required
+
+
 def test_sdist_python_member_identity_uses_maturin_package_root(
     tmp_path: Path,
 ) -> None:

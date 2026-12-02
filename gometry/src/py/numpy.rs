@@ -4,21 +4,52 @@
 //! objects. Keep the conversions here so call sites state their domain result
 //! shape rather than each spelling out rust-numpy mechanics.
 
-use numpy::ndarray::{Array2, ArrayView1};
-use numpy::npyffi::_PyArray_GET_ITEM_DATA;
-use numpy::npyffi::flags::NPY_ARRAY_WRITEABLE;
-use numpy::{Element, IntoPyArray as _, PyArray1, PyArrayDescr, PyUntypedArrayMethods as _};
+use numpy::ndarray::{Array1, Array2, ArrayView1};
+use numpy::{Element, IntoPyArray as _, PyArray1, PyArrayDescr};
 use pyo3::PyClass;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyType;
+use pyo3::types::{PyString, PyTuple, PyType};
 
 pub(crate) fn numpy_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     static NUMPY: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
     NUMPY
         .get_or_try_init(py, || py.import("numpy").map(Bound::unbind))
         .map(|module| module.bind(py))
+}
+
+/// Parse a non-`None` NumPy dtype specification through NumPy's C API
+/// (`PyArray_DescrConverter2`) so callers can inspect `kind`, `itemsize`, and
+/// byte order without Python attribute lookups or temporary `String`s.
+pub(crate) fn parse_numpy_dtype<'py>(
+    dtype: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDescr>> {
+    debug_assert!(!dtype.is_none());
+    PyArrayDescr::new(dtype.py(), dtype)
+}
+
+/// Check whether `value` is a concrete `numpy.ndarray` without importing NumPy.
+pub(crate) fn is_numpy_ndarray(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = value.py();
+    let value_type = value.get_type();
+    if value_type.name()? != "ndarray" {
+        return Ok(false);
+    }
+    let module = value_type.getattr(pyo3::intern!(py, "__module__"))?;
+    Ok(module
+        .cast::<PyString>()
+        .ok()
+        .and_then(|name| name.to_str().ok())
+        == Some("numpy"))
+}
+
+pub(crate) fn object_array(py: Python<'_>, values: Vec<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+    Ok(
+        PyArray1::try_from_owned_object_array_readonly(py, Array1::from_vec(values))?
+            .into_any()
+            .unbind(),
+    )
 }
 
 /// Normalize an admitted NumPy numeric dtype to native byte order and aligned
@@ -28,12 +59,24 @@ pub(crate) fn numpy_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
 pub(crate) fn require_aligned_numpy<'py, T: Element>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    static REQUIREMENTS: PyOnceLock<Py<PyTuple>> = PyOnceLock::new();
     let py = value.py();
     // A subclass's copy hook may return its original unaligned storage.
-    let kwargs = pyo3_extra::dict!(py, {
-        "dtype" => T::get_dtype(py),
-        "requirements" => ["A", "E"],
-    });
+    let requirements = REQUIREMENTS
+        .get_or_try_init(py, || PyTuple::new(py, ["A", "E"]).map(Bound::unbind))?
+        .bind(py);
+    let dtype = T::get_dtype(py);
+    let kwargs = pyo3::types::PyDict::from_borrowed_items(
+        py,
+        &[
+            pyo3::BoundObject::into_any(pyo3::intern!(py, "dtype").as_borrowed()),
+            pyo3::BoundObject::into_any(pyo3::intern!(py, "requirements").as_borrowed()),
+        ],
+        &[
+            pyo3::BoundObject::into_any(dtype.as_borrowed()),
+            pyo3::BoundObject::into_any(requirements.as_borrowed()),
+        ],
+    )?;
     numpy_module(py)?
         .getattr(pyo3::intern!(py, "require"))?
         .call((value,), Some(&kwargs))
@@ -62,32 +105,12 @@ pub(crate) fn reject_masked_array(value: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
-/// Mark a freshly created, unaliased NumPy array read-only without going
-/// through `rust-numpy`'s global borrow-tracking map.
-fn freeze<T, D>(array: &Bound<'_, numpy::PyArray<T, D>>)
-where
-    T: numpy::Element,
-    D: numpy::ndarray::Dimension,
-{
-    // SAFETY: every caller passes a newly constructed `PyArray` that has not
-    // yet been returned to Python or borrowed via `rust-numpy`, so no live
-    // mutable borrow exists and clearing `NPY_ARRAY_WRITEABLE` on its NumPy
-    // header flags is race-free and matches `PyReadwriteArray::make_nonwriteable`.
-    unsafe {
-        (*_PyArray_GET_ITEM_DATA(array.as_array_ptr())).flags &= !NPY_ARRAY_WRITEABLE;
-    }
-}
-
 pub(crate) fn float64_array(py: Python<'_>, values: Vec<f64>) -> PyResult<Py<PyAny>> {
-    let array = values.try_into_pyarray(py)?;
-    freeze(&array);
-    Ok(array.into_any().unbind())
+    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
 }
 
 pub(crate) fn bool_array(py: Python<'_>, values: Vec<bool>) -> PyResult<Py<PyAny>> {
-    let array = values.try_into_pyarray(py)?;
-    freeze(&array);
-    Ok(array.into_any().unbind())
+    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
 }
 
 #[expect(
@@ -95,27 +118,17 @@ pub(crate) fn bool_array(py: Python<'_>, values: Vec<bool>) -> PyResult<Py<PyAny
     reason = "matches the PyResult signature shared by the sibling array return helpers"
 )]
 pub(crate) fn false_bool_array(py: Python<'_>, len: usize) -> PyResult<Py<PyAny>> {
-    let array = PyArray1::<bool>::zeros(py, len, false);
-    freeze(&array);
-    Ok(array.into_any().unbind())
+    Ok(PyArray1::<bool>::try_zeros_readonly(py, len, false)?
+        .into_any()
+        .unbind())
 }
 
 pub(crate) fn int64_array(py: Python<'_>, values: Vec<i64>) -> PyResult<Py<PyAny>> {
-    let array = values.try_into_pyarray(py)?;
-    freeze(&array);
-    Ok(array.into_any().unbind())
+    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
 }
 
 pub(crate) fn uint64_array(py: Python<'_>, values: Vec<u64>) -> PyResult<Py<PyAny>> {
-    let array = values.try_into_pyarray(py)?;
-    freeze(&array);
-    Ok(array.into_any().unbind())
-}
-
-pub(crate) fn object_array(py: Python<'_>, values: Vec<Py<PyAny>>) -> Py<PyAny> {
-    let array = PyArray1::from_owned_object_array(py, numpy::ndarray::Array1::from_vec(values));
-    freeze(&array);
-    array.into_any().unbind()
+    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
 }
 
 /// Resolve an explicit NumPy dtype. Omission and Python `None` leave the
@@ -134,8 +147,8 @@ pub(crate) fn astype_readonly(
     array: &Bound<'_, PyAny>,
     dtype: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
-    let cast = array.call_method1("astype", (dtype,))?;
-    cast.call_method1("setflags", (false,))?;
+    let cast = array.call_method1(pyo3::intern!(array.py(), "astype"), (dtype,))?;
+    cast.call_method1(pyo3::intern!(array.py(), "setflags"), (false,))?;
     Ok(cast.unbind())
 }
 
@@ -160,8 +173,7 @@ pub(crate) fn float64_matrix(
 ) -> PyResult<Py<PyAny>> {
     let array = Array2::from_shape_vec((rows, columns), values)
         .map_err(|_| PyValueError::new_err("matrix values do not match shape"))?
-        .into_pyarray(py);
-    freeze(&array);
+        .try_into_pyarray_readonly(py)?;
     Ok(array.into_any().unbind())
 }
 
@@ -215,8 +227,7 @@ where
             // SAFETY: `ImmutableSliceOwner<E>` + frozen `PyClass` prove immutable
             // backing; `pick`'s higher-ranked lifetime ties the slice to `slf`;
             // `owner` pins that same object as the NumPy base.
-            let array = unsafe { PyArray1::borrow_from_array(&view, owner) };
-            freeze(&array);
+            let array = unsafe { PyArray1::try_borrow_from_array_readonly(&view, owner)? };
             Ok(array.into_any().unbind())
         },
         FrozenSliceOr::Owned(other) => {
@@ -246,3 +257,4 @@ where
         |_, never| match never {},
     )
 }
+

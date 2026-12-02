@@ -8,11 +8,11 @@ use super::super::receipt::{
     PublicationOutcome, PublicationRejection, StorageTarget,
 };
 use super::point_literal_layout;
-use crate::Frame;
 use crate::array::StreamingShapes;
 use crate::crs::frame::crs_arc_static;
 use crate::geometry::embedding_completion::literals::LiteralAddress;
 use crate::geometry::embedding_completion::storage::FrozenLiteralBuffers;
+use crate::geometry::space::Space;
 use crate::geometry::storage::ValidityMask;
 use crate::geometry::{Point, Shape, TopologyDomain};
 use crate::work::Unmetered;
@@ -59,7 +59,7 @@ fn selected_sampling_draws() -> Vec<Point> {
     .flat_map(|wkt| {
         crate::io::parse_wkt(wkt)
             .unwrap()
-            .sample_point_receipts_in_domain(2, 1, 0, TopologyDomain::Geographic(geographic))
+            .sample_point_receipts_in_domain(2, 1, 0, TopologyDomain::Chart(geographic))
             .unwrap()
             .draws
             .into_iter()
@@ -72,14 +72,19 @@ fn selected_sampling_draws() -> Vec<Point> {
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn geographic_scalar_sampling_publishes_prepared_draws_through_the_sink() {
     crate::test_support::initialize_python();
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let geometry = crate::PyGeometry::with_frame(Shape::Point(Point::new_raw_xy(4.0, -2.0)), frame);
 
     Python::attach(|py| {
         let count = PyInt::new(py, 3).into_any();
         let seed = PyInt::new(py, 0x1234).into_any();
         let output = geometry
-            .sample_points_impl(py, &count, Some(&seed), Some(crate::DistanceUnit::Planar))
+            .sample_points_impl(
+                py,
+                &count,
+                Some(&seed),
+                crate::crs::MetricSelection::Cartesian,
+            )
             .expect("geographic sampling publishes its prepared draw receipt");
         let output = Py::new(py, output).unwrap();
         let wkts = output
@@ -100,7 +105,7 @@ fn sampling_array_rejects_a_draw_without_its_selected_support() {
         .unwrap();
     prepared.draws.first_mut().unwrap().selected_element = prepared.support_elements.len();
 
-    match crate::geometry::publish_sampling_array(prepared, Frame::default()) {
+    match crate::geometry::publish_sampling_array(prepared, Space::default()) {
         Err(_) => {},
         Ok(_) => {
             panic!(
@@ -117,7 +122,7 @@ fn sampling_groups_reject_a_draw_owned_by_another_logical_row() {
         .sample_point_receipts_in_domain(1, 1, 1, TopologyDomain::Cartesian)
         .unwrap();
 
-    match crate::geometry::publish_sampling_groups(vec![Some(prepared)], Frame::default(), None) {
+    match crate::geometry::publish_sampling_groups(vec![Some(prepared)], Space::default(), None) {
         Err(_) => {},
         Ok(_) => {
             panic!(
@@ -139,7 +144,7 @@ fn sampling_array_readback_rejects_an_omitted_line_area_or_atom_literal() {
     let mut receipt = sampling_array_receipt(&expected, &expected);
     let omitted = receipt.literals.remove(2);
     let mut work = Unmetered;
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
 
     match super::super::finish::finish_geographic(
         PublicationCall::new(ProducerReceipt::ProducerDrawing(receipt), frame, &mut work),
@@ -153,7 +158,7 @@ fn sampling_array_readback_rejects_an_omitted_line_area_or_atom_literal() {
         PublicationOutcome::Pass(_) => {
             panic!("a missing sampling output literal must fail final array readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("sampling literal omission returns the producer-drawing rejection")
         },
     }
@@ -172,7 +177,7 @@ fn sampling_array_readback_rejects_a_corrupted_area_draw() {
     *corrupted_slot = Point::new_raw_xy(corrupted_area_draw.x + 0.25, corrupted_area_draw.y);
     let receipt = sampling_array_receipt(&stored, &expected);
     let mut work = Unmetered;
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
 
     match super::super::finish::finish_geographic(
         PublicationCall::new(ProducerReceipt::ProducerDrawing(receipt), frame, &mut work),
@@ -186,7 +191,7 @@ fn sampling_array_readback_rejects_a_corrupted_area_draw() {
         PublicationOutcome::Pass(_) => {
             panic!("a corrupted sampling area draw must fail final array readback");
         },
-        PublicationOutcome::Reject(_) => {
+        PublicationOutcome::Reject(PublicationRejection::Batch(_)) => {
             panic!("sampling literal corruption returns the producer-drawing rejection")
         },
     }
@@ -196,7 +201,7 @@ fn sampling_array_readback_rejects_a_corrupted_area_draw() {
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
 fn geographic_array_sampling_preserves_line_area_atom_and_gathered_group_rows() {
     crate::test_support::initialize_python();
-    let frame = Frame::new(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
+    let frame = Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap();
     let shapes = vec![
         crate::io::parse_wkt("LINESTRING (0 0, 12 4)").unwrap(),
         crate::io::parse_wkt("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))").unwrap(),
@@ -226,7 +231,7 @@ fn geographic_array_sampling_preserves_line_area_atom_and_gathered_group_rows() 
                     2,
                     crate::geometry::row_sample_seed(seed, logical_row),
                     logical_row,
-                    TopologyDomain::Geographic(geographic),
+                    TopologyDomain::Chart(geographic),
                 )
                 .unwrap()
                 .draws
@@ -259,7 +264,7 @@ fn geographic_array_sampling_preserves_line_area_atom_and_gathered_group_rows() 
         let count = PyInt::new(py, 2).into_any();
         let seed = PyInt::new(py, seed).into_any();
         let groups = array
-            .sample_points_impl(&count, Some(&seed), Some(crate::DistanceUnit::Planar))
+            .sample_points_impl(&count, Some(&seed), crate::crs::MetricSelection::Cartesian)
             .expect("geographic array sampling publishes its prepared group receipts");
         let groups = Py::new(py, groups).unwrap();
         let groups = groups.bind(py);

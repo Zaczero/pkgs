@@ -14,7 +14,7 @@ pub(crate) struct Finite(f64);
 
 /// A finite non-negative `f64` (`>= 0.0`).
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub(crate) struct NonNegative(f64);
 
 /// A `dwithin` distance threshold: finite and non-negative, or positive
@@ -34,6 +34,8 @@ pub(crate) struct Positive(f64);
 pub(crate) struct AxisScale(f64);
 
 impl Finite {
+    pub(crate) const ZERO: Self = Self(0.0);
+
     pub(crate) fn try_new(name: &'static str, value: f64) -> Result<Self> {
         if value.is_finite() {
             Ok(Self(value))
@@ -110,9 +112,13 @@ impl AxisScale {
     /// both the framed value and the final residual are finite.  Subtracting
     /// in the scaled frame keeps that common case finite; the alternate form
     /// is retained for the genuinely overflowing subtraction case.
+    ///
+    /// A residual beyond binary64 range retains ordinary IEEE overflow. The
+    /// owning inverse or finalizer decides whether that intermediate yields a
+    /// valid saturated result or an error.
     pub(crate) fn unframe(self, value: f64, origin: f64) -> f64 {
         let scaled_origin = origin * self.0;
-        let result = if scaled_origin.is_finite() {
+        if scaled_origin.is_finite() {
             let delta = value - scaled_origin;
             if delta.is_finite() {
                 delta / self.0
@@ -121,12 +127,7 @@ impl AxisScale {
             }
         } else {
             value / self.0 - origin
-        };
-        debug_assert!(
-            result.is_finite(),
-            "finite framed coordinate residual must remain finite"
-        );
-        result
+        }
     }
 }
 
@@ -194,5 +195,12 @@ mod tests {
         let residual = scale.unframe(value * scale.0, origin);
         assert!(residual.is_finite());
         assert!(residual < 0.0);
+    }
+
+    #[test]
+    fn unframe_preserves_ieee_scale_overflow_of_finite_ordinates() {
+        let scale = AxisScale::from_unit_to_metre(1000.0).unwrap();
+        assert_eq!(scale.unframe(f64::MAX, 0.0), f64::INFINITY);
+        assert_eq!(scale.unframe(-f64::MAX, 0.0), f64::NEG_INFINITY);
     }
 }

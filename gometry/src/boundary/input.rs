@@ -11,10 +11,11 @@ use pyo3_extra::protocol::{has_float_slot, has_index};
 
 use crate::boundary::FloatInput;
 use crate::geometry::OriginSpec;
+use crate::geometry::constructive::PlanarGrid;
 use crate::py::errors;
 use crate::py::errors::{GeometryError, InvalidGeometryError};
 use crate::py::numpy::reject_masked_array;
-use crate::{Positive, crs, float_values_exact};
+use crate::{Finite, Positive, crs, float_values_exact};
 
 pub(crate) fn py_i64_required(name: &str, value: &Bound<'_, PyAny>) -> PyResult<i64> {
     // A non-int where an int is required is a plain `TypeError` (like the
@@ -243,53 +244,62 @@ fn grid_pair(value: &Bound<'_, PyAny>, name: &str, expected: &str) -> PyResult<(
     Ok((*x, *y))
 }
 
-/// Boundary parser for `snap_to_grid` grid_size: one positive finite float for
-/// a square grid, or an `(sx, sy)` pair.
-pub(crate) fn parse_grid_size(value: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
-    let pair = if let Some(size) = f64_scalar(value)? {
-        (size, size)
-    } else {
-        grid_pair(value, "grid_size", "a positive number or an (sx, sy) pair")?
-    };
-    let sx = Positive::try_new("grid_size", pair.0)?;
-    let sy = Positive::try_new("grid_size", pair.1)?;
-    Ok((sx.get(), sy.get()))
+/// Admit the standalone snap lattice: a positive finite scalar or XY pair.
+pub(crate) fn parse_snap_grid(
+    value: &Bound<'_, PyAny>,
+    origin: GridOrigin,
+) -> PyResult<PlanarGrid> {
+    let scalar = f64_scalar(value)?;
+    let spacing = positive_spacing(value, scalar)?;
+    Ok(PlanarGrid::from_admitted(spacing, origin.0))
 }
 
-/// Validate `snap_to_grid` origin: a finite `(x, y)` pair.
-pub(crate) fn validate_grid_origin(origin: (f64, f64)) -> PyResult<(f64, f64)> {
-    let (x, y) = origin;
-    if x.is_finite() && y.is_finite() {
-        Ok((x, y))
-    } else {
-        Err(errors::float_parameter_error(
-            format!("snap_to_grid origin must be finite, got ({x}, {y})"),
-            "origin",
-            if x.is_finite() { y } else { x },
-        ))
+/// Optional spacing for a named set operation; only a scalar zero disables the lattice.
+#[derive(Clone, Copy)]
+pub struct OverlaySpacing(Option<[Positive; 2]>);
+
+impl OverlaySpacing {
+    pub(crate) const DISABLED: Self = Self(None);
+
+    pub(crate) const fn lattice(self, origin: GridOrigin) -> Option<PlanarGrid> {
+        match self.0 {
+            None => None,
+            Some(spacing) => Some(PlanarGrid::from_admitted(spacing, origin.0)),
+        }
     }
 }
 
-/// Parse `snap_to_grid` origin from a scalar-or-pair lane.
-pub(crate) fn parse_grid_origin(value: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
-    validate_grid_origin(grid_pair(
-        value,
-        "origin",
-        "a finite (x, y) pair of numbers",
-    )?)
+impl<'a, 'py> FromPyObject<'a, 'py> for OverlaySpacing {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let scalar = f64_scalar(&value)?;
+        if scalar == Some(0.0) {
+            return Ok(Self::DISABLED);
+        }
+        positive_spacing(&value, scalar).map(|spacing| Self(Some(spacing)))
+    }
 }
 
-/// Non-optional `snap_to_grid` origin: Rust default ``(0.0, 0.0)``; explicit
-/// Python ``None`` is rejected by [`FromPyObject`].
+fn positive_spacing(value: &Bound<'_, PyAny>, scalar: Option<f64>) -> PyResult<[Positive; 2]> {
+    Ok(if let Some(size) = scalar {
+        let size = Positive::try_new("grid_size", size)?;
+        [size; 2]
+    } else {
+        let (sx, sy) = grid_pair(value, "grid_size", "a positive number or an (sx, sy) pair")?;
+        [
+            Positive::try_new("grid_size", sx)?,
+            Positive::try_new("grid_size", sy)?,
+        ]
+    })
+}
+
+/// Finite XY origin for precision lattices. Explicit Python None is invalid.
 #[derive(Clone, Copy)]
-pub struct GridOrigin(pub f64, pub f64);
+pub struct GridOrigin([Finite; 2]);
 
 impl GridOrigin {
-    pub(crate) const DEFAULT: Self = Self(0.0, 0.0);
-
-    pub(crate) const fn as_pair(self) -> (f64, f64) {
-        (self.0, self.1)
-    }
+    pub(crate) const DEFAULT: Self = Self([Finite::ZERO; 2]);
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for GridOrigin {
@@ -299,8 +309,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for GridOrigin {
         if value.is_none() {
             return Err(PyTypeError::new_err("origin cannot be None"));
         }
-        let (x, y) = parse_grid_origin(&value)?;
-        Ok(Self(x, y))
+        let (x, y) = grid_pair(&value, "origin", "a finite (x, y) pair of numbers")?;
+        let finite = |v| {
+            Finite::try_new("origin", v).map_err(|_| {
+                errors::float_parameter_error(
+                    format!("grid origin must be finite, got ({x}, {y})"),
+                    "origin",
+                    v,
+                )
+            })
+        };
+        Ok(Self([finite(x)?, finite(y)?]))
     }
 }
 
@@ -376,7 +395,7 @@ pub(crate) fn resolve_sample_seed<'py>(
     }
 }
 
-/// Python transform options shared by raw CRS operations and geometry `to_crs`.
+/// Python transform options shared by raw CRS operations and geometry `to_space`.
 /// Geometry callers leave both epoch inputs as `None`; the frame owner fills
 /// them from its source metadata and output epoch policy after this parse.
 pub(crate) struct TransformOptionArgs<'py> {
@@ -571,17 +590,18 @@ pub(crate) fn parse_cdt_refinement(
 
 /// Validate already-parsed constrained-mesh quality values. Array callers use
 /// this per row after `F64Param` has performed scalar/column broadcasting.
+// Exact zero disables angle refinement, including signed zero.
 pub(crate) fn cdt_refinement_values(
     min_angle: Option<f64>,
     max_area: Option<f64>,
 ) -> PyResult<crate::geometry::CdtRefinement> {
     use crate::geometry::CdtRefinement;
-    let min_angle = match min_angle {
+    let min_angle = match min_angle.filter(|&angle| angle != 0.0) {
         Some(angle) => {
             let angle = crate::Positive::try_new("min_angle", angle)?;
-            if angle.get() > 30.0 {
+            if angle.get() > 180.0 {
                 return Err(GeometryError::new_err(format!(
-                    "min_angle must be at most 30 degrees, got {}",
+                    "min_angle must be at most 180 degrees, got {}",
                     angle.get()
                 )));
             }

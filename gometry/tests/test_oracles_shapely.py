@@ -140,9 +140,8 @@ def test_predicates_and_overlay_match_shapely_oracle() -> None:
     assert sum(triangle.area for triangle in gometry_triangles) == pytest.approx(
         shapely_triangles.area
     )
-    gometry_voronoi = gm.MultiPoint([(0, 0), (1, 0), (0, 1), (1, 1)]).voronoi(
-        output='polygons', clip='envelope'
-    )
+    sites = gm.MultiPoint([(0, 0), (1, 0), (0, 1), (1, 1)])
+    gometry_voronoi = sites.voronoi(output='polygons', clip=gm.box(0, 0, 1, 1))
     shapely_voronoi = voronoi_diagram(
         from_wkt('MULTIPOINT ((0 0), (1 0), (0 1), (1 1))'),
         envelope=from_wkt('POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))'),
@@ -478,7 +477,7 @@ def test_mixed_point_line_polygon_overlay_matches_shapely_oracle() -> None:
                     else None
                 )
                 if expected is not None:
-                    assert got.to_wkt() == expected
+                    assert shapely.equals(from_wkt(got.to_wkt()), from_wkt(expected))
                     continue
                 assert shapely.equals(from_wkt(got.to_wkt()), want), (
                     name,
@@ -597,15 +596,17 @@ def test_densified_frechet_matches_shapely_oracle() -> None:
 
 
 def test_geographic_hausdorff_uses_geodesic_path() -> None:
-    geo_peak = gm.LineString([(0, 0), (0.01, 0)], crs=4326)
-    geo_far = gm.LineString([(0, 0.001), (0.005, 0.05), (0.01, 0.001)], crs=4326)
+    geo_peak = gm.LineString([(0, 0), (0.01, 0)], space=gm.Space(crs=4326))
+    geo_far = gm.LineString(
+        [(0, 0.001), (0.005, 0.05), (0.01, 0.001)], space=gm.Space(crs=4326)
+    )
     raw = gm.hausdorff_distance(geo_peak, geo_far)
     assert raw > 5000
     assert gm.hausdorff_distance(
         geo_peak,
         geo_far,
         max_error=1e-12,
-        unit='planar',
+        metric='cartesian',
     ) == pytest.approx(0.05)
 
 

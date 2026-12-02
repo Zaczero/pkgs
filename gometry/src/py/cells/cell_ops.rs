@@ -4,16 +4,48 @@ use pyo3::IntoPyObjectExt as _;
 use pyo3::basic::CompareOp;
 use pyo3::prelude::*;
 
+use crate::dispatch::kernels::area_in_domain;
+use crate::geometry::Shape;
 use crate::grid::cell::{CellPickleArg, GridCell};
-use crate::py::cells::{CellArrayError, GridKind, PyCellArray, lonlat_point_geometry};
+use crate::py::cells::{CellArrayError, GridKind, PyCellArray};
 use crate::{PyGeometry, Typed};
 
-pub(crate) fn cell_center<G: GridCell>(cell: G) -> Typed {
-    Typed(lonlat_point_geometry(cell.center_point()))
+/// The resolved model and measuring surface shared by a cell-area batch.
+pub(crate) struct CellAreaMetric {
+    domain: crate::geometry::TopologyDomain,
+    metric: crate::crs::ResolvedMetric,
+}
+
+impl CellAreaMetric {
+    pub(crate) fn new<G: GridCell>() -> crate::error::Result<Self> {
+        let space = G::geometry_space()?;
+        let state = crate::crs::runtime_state_snapshot()?;
+        let domain = crate::geometry::topology_domain_at(&space, Some(&state))?;
+        let model = crate::crs::metric_model_at(space.crs_str(), &state)?;
+        Ok(Self {
+            domain,
+            metric: crate::crs::ResolvedMetric::from_model(&model)?,
+        })
+    }
+
+    pub(crate) fn area<G: GridCell>(&self, cell: G) -> crate::error::Result<f64> {
+        area_in_domain(&cell.boundary_shape()?, self.domain, &self.metric)
+    }
+}
+
+pub(crate) fn cell_area<G: GridCell>(cell: G) -> crate::error::Result<f64> {
+    CellAreaMetric::new::<G>()?.area(cell)
+}
+
+pub(crate) fn cell_center<G: GridCell>(cell: G) -> PyResult<Typed> {
+    let point = Shape::Point(cell.center_point());
+    Ok(Typed(PyGeometry::with_frame(point, G::geometry_space()?)))
 }
 
 pub(crate) fn cell_boundary<G: GridCell>(cell: G) -> PyResult<Typed> {
-    Ok(Typed(PyGeometry::wgs84(cell.boundary_shape()?)))
+    let shape = cell.boundary_shape()?;
+    let space = G::geometry_space()?;
+    Ok(Typed(PyGeometry::with_frame(shape, space)))
 }
 
 pub(crate) fn parse_explicit_depth<P>(

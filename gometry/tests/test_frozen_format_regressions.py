@@ -1,4 +1,4 @@
-"""Regression coverage for v1 on-disk and cross-process formats."""
+"""Independent fixtures for retained and current owning formats."""
 
 from __future__ import annotations
 
@@ -11,8 +11,7 @@ import gometry as gm
 import pytest
 from numpy.testing import assert_array_equal
 
-# Protocol-4 reader fixtures for the intended first public wire format.
-# Revise these with an intentional format change while the package is unreleased.
+# Retained released protocol-4 bytes, including superseded geometry payloads.
 _V1_PICKLES = {
     'point': (
         '8004956b000000000000008c0c676f6d657472792e5f6c6962948c155f756e7069636b6c65'
@@ -73,12 +72,47 @@ _V1_PICKLES = {
 }
 
 
-def test_v1_geometry_pickle_preserves_frame_and_ordinates() -> None:
-    point = pickle.loads(bytes.fromhex(_V1_PICKLES['point']))
+def _geometry_fixture(kind: str):
+    """Ordinary parent values for readers whose own argument schema is unchanged."""
+    match kind:
+        case 'point':
+            return gm.from_wkt('POINT ZM (1 2 3 4)', crs=4326, epoch=2020.5)
+        case 'points':
+            return gm.from_wkt(
+                ['POINT ZM (1 2 3 4)', None, 'POINT ZM (5 6 7 8)'],
+                crs=4326,
+                epoch=2021.25,
+            )
+        case 'lines':
+            return gm.from_wkt(['LINESTRING (1 2, 3 4)', None])
+        case 'polygons':
+            return gm.from_wkt(['POLYGON ((1 2, 3 2, 3 4, 1 2))', None])
+        case 'mixed':
+            return gm.from_wkt(['POINT (1 2)', 'LINESTRING (3 4, 5 6)', None])
+        case _:
+            raise AssertionError(f'unknown geometry fixture: {kind}')
+
+
+@pytest.mark.parametrize(
+    'kind', ['point', 'points', 'lines', 'polygons', 'mixed', 'index']
+)
+def test_superseded_geometry_payloads_are_not_reinterpreted(kind: str) -> None:
+    with pytest.raises(AttributeError, match=r'_unpickle_.*_v1'):
+        pickle.loads(bytes.fromhex(_V1_PICKLES[kind]))
+
+
+def test_v2_geometry_snapshot_preserves_space_and_ordinates() -> None:
+    space = gm.Space._restore_v1(('EPSG:4326', 2020.5), 'spherical')
+    point = _restore(
+        'gometry._lib._unpickle_geometry_v2',
+        ((1, (1.0, 2.0, 3.0, 4.0)),),
+        space,
+    )
     assert type(point) is gm.Point
     assert (point.x, point.y, point.z, point.m) == (1, 2, 3, 4)
     assert point.crs == gm.CRS(4326)
     assert point.epoch == 2020.5
+    assert point.space == space
 
 
 @pytest.mark.parametrize(
@@ -90,9 +124,10 @@ def test_v1_geometry_pickle_preserves_frame_and_ordinates() -> None:
         ('mixed', ['POINT (1 2)', 'LINESTRING (3 4, 5 6)', None]),
     ],
 )
-def test_v1_array_pickles_preserve_rows(kind: str, expected: list) -> None:
-    values = pickle.loads(bytes.fromhex(_V1_PICKLES[kind]))
-    assert values.to_wkt(drop_epoch=True) == expected
+def test_current_array_pickles_preserve_rows(kind: str, expected: list) -> None:
+    source = _geometry_fixture(kind)
+    values = pickle.loads(pickle.dumps(source))
+    assert values.to_wkt() == expected
     if kind == 'points':
         assert values.crs == gm.CRS(4326)
         assert values.epoch == 2021.25
@@ -118,7 +153,13 @@ def test_v1_crs_and_cell_pickles_preserve_identity() -> None:
 
 
 def test_v1_index_pickle_preserves_removed_handles_and_next_handle() -> None:
-    index = pickle.loads(bytes.fromhex(_V1_PICKLES['index']))
+    index = _restore(
+        'gometry._lib._unpickle_spatial_index_v1',
+        gm.from_wkt(['POINT (1 2)', 'POINT (5 6)']),
+        (0, 2),
+        3,
+        True,
+    )
     assert list(index) == [0, 2]
     assert index[0] == gm.Point(1, 2)
     assert index[2] == gm.Point(5, 6)
@@ -141,7 +182,7 @@ def _restore(path: str, *args):
 
 
 def test_v1_coordinate_and_parts_views_rebuild_from_their_owner() -> None:
-    point = pickle.loads(bytes.fromhex(_V1_PICKLES['point']))
+    point = _geometry_fixture('point')
     coordinates = _restore('gometry._lib._unpickle_coordinates_v1', point, 'XY')
     assert_array_equal(coordinates, [[1, 2]])
     parts = _restore('builtins.getattr', point, 'parts')
@@ -179,7 +220,7 @@ def test_v1_h3_vertex_and_edge_arrays(reader, identifiers) -> None:
 @pytest.mark.parametrize('kind', ['int64', 'float64', 'geometry', 'cell'])
 def test_v1_groups_keep_missing_and_empty_groups(kind) -> None:
     if kind == 'geometry':
-        values = pickle.loads(bytes.fromhex(_V1_PICKLES['mixed']))
+        values = _geometry_fixture('mixed')
         offsets = [0, 1, 1, 3]
     elif kind == 'cell':
         values = pickle.loads(bytes.fromhex(_V1_PICKLES['cells']))
@@ -200,16 +241,6 @@ def test_v1_groups_keep_missing_and_empty_groups(kind) -> None:
 
 
 def test_v1_python_records_keep_field_meanings() -> None:
-    points = pickle.loads(bytes.fromhex(_V1_PICKLES['points']))
-    features = _restore(
-        'gometry._types._restore_features_v1',
-        points,
-        ({'name': 'first'}, None, {'name': 'last'}),
-        ('a', None, 23),
-    )
-    assert features.geometries == points
-    assert features.properties == ({'name': 'first'}, None, {'name': 'last'})
-    assert features.ids == ('a', None, 23)
     extremes = _restore('gometry._types._restore_extremes_v1', 1, 2, 3, 4)
     assert (extremes.west, extremes.south, extremes.east, extremes.north) == (
         1,
@@ -217,8 +248,8 @@ def test_v1_python_records_keep_field_meanings() -> None:
         3,
         4,
     )
-    polygons = pickle.loads(bytes.fromhex(_V1_PICKLES['polygons']))
-    lines = pickle.loads(bytes.fromhex(_V1_PICKLES['lines']))
+    polygons = _geometry_fixture('polygons')
+    lines = _geometry_fixture('lines')
     groups = _restore('gometry._lib._unpickle_geometry_groups_v1', lines, [0, 1, 2])
     result = _restore(
         'gometry._types._restore_polygonize_result_v1', polygons, groups, groups, groups
@@ -230,7 +261,7 @@ def test_v1_python_records_keep_field_meanings() -> None:
 
 
 def test_v1_validation_report_recomputes_the_verdict() -> None:
-    point = pickle.loads(bytes.fromhex(_V1_PICKLES['point']))
+    point = _geometry_fixture('point')
     report = _restore('gometry._lib._unpickle_validation_report_v1', point)
     assert report.is_valid
 
@@ -240,7 +271,7 @@ def test_v1_pandas_reader_preserves_shared_views_and_readonly_state() -> None:
     dtype = _restore('gometry._pandas._unpickle_geometry_dtype_v1')
     assert dtype.name == 'gometry.geometry'
     assert pickle.loads(pickle.dumps(dtype)) == dtype
-    points = pickle.loads(bytes.fromhex(_V1_PICKLES['points']))
+    points = _geometry_fixture('points')
     state = [points]
     left = _restore(
         'gometry._pandas._unpickle_geometry_extension_array_v1', state, False
@@ -271,43 +302,22 @@ def test_v1_arrow_reader_preserves_storage_and_frame() -> None:
     assert restored[0].y == 2
 
 
-def test_v1_protocol_five_buffers_preserve_fixed_width_columns() -> None:
+def test_v2_protocol_five_buffers_preserve_fixed_width_columns() -> None:
     # x=(1,5), y=(2,6), with one missing logical row between them.
     xs = bytes.fromhex('000000000000f03f0000000000001440')
     ys = bytes.fromhex('00000000000000400000000000001840')
     values = _restore(
-        'gometry._lib._unpickle_packed_array_v1',
+        'gometry._lib._unpickle_packed_array_v2',
         pickle.PickleBuffer(xs),
         pickle.PickleBuffer(ys),
         None,
         None,
         (),
         None,
-        None,
+        gm.Space(),
         b'\x00\x01\x00',
     )
     assert values.to_wkt() == ['POINT (1 2)', None, 'POINT (5 6)']
-
-
-def test_v1_circle_reader_preserves_the_exact_disk() -> None:
-    payload = (
-        b'{"frame":"planar","disk":{"kind":"bounding","components":'
-        b'[[false,[1],0],[false,[1],0],[false,[1],0],'
-        b'[false,[1],1],[false,[1],0]],"source_center":null},'
-        b'"scale":4607182418800017408,"crs":null,"metres":false,"geographic":false}'
-    )
-    circle = _restore('gometry._lib._unpickle_circle_v1', payload, None, None)
-    expected = gm.LineString([(0, 0), (2, 2)]).minimum_bounding_circle()
-    assert circle == expected
-    assert circle.to_polygon() == expected.to_polygon()
-    array = _restore(
-        'gometry._lib._unpickle_circle_array_v1',
-        b'[' + payload + b',null]',
-        None,
-        None,
-    )
-    assert array[0] == expected
-    assert array[1] is None
 
 
 @pytest.mark.parametrize(
@@ -316,93 +326,85 @@ def test_v1_circle_reader_preserves_the_exact_disk() -> None:
         ({'kind': 'empty'}, 'POINT EMPTY', math.nan),
         (
             {
-                'kind': 'source_point',
-                'point': [
+                'kind': 'disk',
+                'center': [
                     4607182418800017408,
                     4611686018427387904,
                     4619567317775286272,
                     4623507967449235456,
                 ],
+                'radius': {'significand': 0.0, 'exponent': 0},
+                'policy': 'enclosing',
             },
             'POINT ZM (1 2 7 13)',
             0.0,
         ),
-        ({'kind': 'zero', 'point': [0, 0, None, None]}, 'POINT (0 0)', 0.0),
         (
             {
-                'kind': 'inscribed',
+                'kind': 'disk',
                 'center': [
                     4607182418800017408,
                     4607182418800017408,
                     None,
                     None,
                 ],
-                'squared_radius': [[False, [1], 0], [False, [1], 0]],
+                'radius': {'significand': 1.0, 'exponent': 0},
+                'policy': 'inscribed',
             },
             'POINT (1 1)',
             1.0,
         ),
     ],
 )
-def test_v1_circle_solution_variants(disk, center, radius) -> None:
+def test_v2_circle_solution_variants(disk, center, radius) -> None:
     state = {
-        'frame': 'planar',
+        'context': {
+            'metric': {
+                'kind': 'planar',
+                'scale_bits': 4607182418800017408,
+                'metres': False,
+            }
+        },
         'disk': disk,
-        'scale': 4607182418800017408,
-        'crs': None,
-        'metres': False,
-        'geographic': False,
     }
     circle = _restore(
-        'gometry._lib._unpickle_circle_v1', json.dumps(state).encode(), None, None
+        'gometry._lib._unpickle_circle_v2', json.dumps(state).encode(), gm.Space()
     )
     assert circle.center.to_wkt() == center
     assert circle.radius.hex() == radius.hex()
+    assert circle.space == gm.Space()
+    assert circle.metric == 'cartesian'
+    assert circle.unit is None
 
 
-def test_v1_ellipsoidal_circle_frame() -> None:
+def test_v2_circle_array_reader_preserves_missing_and_empty_rows() -> None:
     state = {
-        'frame': 'ellipsoidal',
-        'center': [4607182418800017408, 4611686018427387904, None, None],
-        'radius': 4652007308841189376,
-        'crs': 'EPSG:4326',
+        'context': {
+            'metric': {
+                'kind': 'planar',
+                'scale_bits': 4607182418800017408,
+                'metres': False,
+            }
+        },
+        'disks': [
+            {
+                'kind': 'disk',
+                'center': [4607182418800017408, 4611686018427387904, None, None],
+                'radius': {'significand': 0.0, 'exponent': 0},
+                'policy': 'enclosing',
+            },
+            None,
+            {'kind': 'empty'},
+        ],
     }
-    circle = _restore(
-        'gometry._lib._unpickle_circle_v1',
-        json.dumps(state).encode(),
-        'EPSG:4326',
-        2020.5,
+    circles = _restore(
+        'gometry._lib._unpickle_circle_array_v2', json.dumps(state).encode(), gm.Space()
     )
-    assert circle.center == gm.Point(1, 2, crs=4326, epoch=2020.5)
-    assert circle.radius == 1000
-    assert circle.unit == 'meters'
-    assert circle.working_crs is None
-
-
-def test_v1_local_circle_retains_its_polar_working_frame() -> None:
-    working = (
-        '+proj=stere +lat_0=90 +lat_ts=90 +lon_0=0 +datum=WGS84 +units=m +type=crs'
-    )
-    state = {
-        'frame': 'local',
-        'crs': 'EPSG:4326',
-        'working_crs': working,
-        'disk': {'kind': 'zero', 'point': [0, 0, None, None]},
-        'custom': True,
-        'projected_pole': [0, 0],
-    }
-    circle = _restore(
-        'gometry._lib._unpickle_circle_v1',
-        json.dumps(state).encode(),
-        'EPSG:4326',
-        2020.5,
-    )
-    assert circle.center.y == 90
-    assert circle.center.epoch == 2020.5
-    assert circle.radius == 0
-    assert circle.unit == 'meters'
-    assert circle.working_crs == working
-    assert circle.to_polygon().y == 90
+    assert circles[0].center == gm.Point(1, 2)
+    assert circles[1] is None
+    assert circles[2].is_empty
+    assert circles.space == gm.Space()
+    assert circles.metric == 'cartesian'
 
 
 def test_nullable_homogeneous_ingress_stays_geoarrow_native() -> None:

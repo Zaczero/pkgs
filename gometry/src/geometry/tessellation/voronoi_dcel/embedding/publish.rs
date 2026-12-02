@@ -5,7 +5,7 @@ use super::super::{
     EmbeddedVertexId, EmbeddedVertices, EmbeddedVoronoi, EvaluationBudget, ExactCellPart,
     ExactEdgeChain, ExactSubdivision, ExpansionBudget, LiveVertices, NormalizedClip, Point,
     Polygon, Result, Ring, Search, Shape, Site, Strictness, VertexId, VoronoiEmbedding,
-    VoronoiProblem, VoronoiProducer, VoronoiProduct, admit_embedded_clip,
+    VoronoiProblem, VoronoiProduct, admit_embedded_clip,
     binary_cartesian_difference_without_partition_budget, coverage_is_valid, embedded_exact_ring,
     ensure_coordseq_vertex_capacity, exact, exact_diagram_receipt, exact_embedding_unrepresentable,
     pack_separator_chains, polygon_is_valid, polygon_output_count, receipt_ring_uses,
@@ -16,11 +16,10 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
     subdivision: &ExactSubdivision,
     parts: &[ExactCellPart],
     chains: &[ExactEdgeChain],
-    clip: &NormalizedClip<'_>,
+    clip: &NormalizedClip,
     sites: &[Site],
     product: VoronoiProduct,
     budget: &mut ExpansionBudget,
-    producer: VoronoiProducer,
 ) -> Result<EmbeddedVoronoi> {
     let mut live = LiveVertices::new(subdivision.vertices.len());
     let mut live_edges = Vec::new();
@@ -174,16 +173,7 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
         0
     };
     budget.add(published.saturating_sub(baseline))?;
-    let mut receipt = exact_diagram_receipt(
-        producer,
-        sites,
-        subdivision,
-        parts,
-        chains,
-        clip,
-        &exact_to_embedded,
-        &points,
-    )?;
+    let receipt = exact_diagram_receipt(sites, subdivision, parts, &exact_to_embedded, &points)?;
     let mut labelled = Vec::with_capacity(if product.includes_polygons() {
         parts.len()
     } else {
@@ -196,19 +186,16 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
         if !product.includes_polygons() {
             continue;
         }
-        let (shell, shell_roles, shell_vertices) =
-            embedded_exact_ring(subdivision, &part.shell, &exact_to_embedded, &points, clip)?;
+        let (shell, shell_roles) =
+            embedded_exact_ring(subdivision, &part.shell, &exact_to_embedded, &points)?;
         let mut holes = Vec::with_capacity(part.holes.len());
         let mut edge_roles = Vec::with_capacity(part.holes.len().saturating_add(1));
-        let mut producer_vertices = Vec::with_capacity(part.holes.len().saturating_add(1));
         edge_roles.push(shell_roles);
-        producer_vertices.push(shell_vertices);
         for hole in &part.holes {
-            let (ring, roles, vertices) =
-                embedded_exact_ring(subdivision, hole, &exact_to_embedded, &points, clip)?;
+            let (ring, roles) =
+                embedded_exact_ring(subdivision, hole, &exact_to_embedded, &points)?;
             holes.push(ring);
             edge_roles.push(roles);
-            producer_vertices.push(vertices);
         }
         let polygon = Polygon::new(shell, holes);
         if !polygon_is_valid(&polygon)? {
@@ -218,7 +205,6 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
             polygon,
             owner: Some(part.owner.0),
             edge_roles,
-            producer_vertices,
         }));
     }
     if product.includes_polygons() {
@@ -227,7 +213,7 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
                 "exact cell receipts do not match published polygon parts",
             ));
         }
-        for (cell, (owner, output)) in receipt.cells.iter_mut().zip(&labelled) {
+        for (cell, (owner, output)) in receipt.cells.iter().zip(&labelled) {
             if cell.owner != owner.0 || output.owner != Some(owner.0) {
                 return Err(voronoi_error(
                     "exact cell receipt lost its published site owner",
@@ -237,11 +223,10 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
                 .edge_roles
                 .split_first()
                 .ok_or_else(|| voronoi_error("published exact cell has no shell roles"))?;
-            cell.shell = receipt_ring_uses(shell)?;
-            cell.holes = holes
-                .iter()
-                .map(|ring| receipt_ring_uses(ring))
-                .collect::<Result<Vec<_>>>()?;
+            receipt_ring_uses(shell)?;
+            for ring in holes {
+                receipt_ring_uses(ring)?;
+            }
         }
     }
     if product.includes_polygons() {
@@ -265,34 +250,23 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
             coordinates.push(first);
             Ring::closed(coordinates)
         };
-        let (clip_shell, clip_holes) = clip
+        let comparison_rings = clip
             .rings
-            .split_first()
-            .expect("normalized Voronoi clips contain their outer ring");
-        let shell = embedded_ring(clip_shell)?;
-        let holes = clip_holes
             .iter()
             .map(|ring| embedded_ring(ring))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let comparison_polygon = Polygon::new(shell, holes);
-        admit_embedded_clip(&comparison_polygon)?;
-        let comparison_clip = Shape::Polygon(comparison_polygon);
-        if clip.source.is_some() {
-            let source = Shape::Polygon(
-                clip.geometry
-                    .as_ref()
-                    .expect("source clips retain their normalized chart geometry")
-                    .clone(),
-            );
+        let comparison_clip = clip.region_from_rings(comparison_rings)?;
+        admit_embedded_clip(&comparison_clip)?;
+        if let Some(source) = clip.geometry.as_ref() {
             let source_gap_empty = binary_cartesian_difference_without_partition_budget(
-                &source,
+                source,
                 &comparison_clip,
                 Strictness::Lenient,
             )?
             .is_empty();
             let source_spill = binary_cartesian_difference_without_partition_budget(
                 &comparison_clip,
-                &source,
+                source,
                 Strictness::Lenient,
             )?;
             if !source_gap_empty || !source_spill.is_empty() {
@@ -346,18 +320,17 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn embed(
                 return Err(exact_embedding_unrepresentable(operation, constructed));
             }
         }
-        // Exact vertices are rounded once and shared by every incident cell.  The
-        // certificates above preserve the subdivision topology, validity, and
-        // interior-disjointness, but binary64 overlay may still observe an ULP-scale
-        // gap between the rounded partition and the source clip.  That numerical
-        // equality is deliberately not part of the topological-snap contract.
+        // Exact vertices are rounded once and shared by every incident cell.
+        // Axis-aligned contacts stay on their source support. On oblique edges,
+        // binary64 overlay may still observe an ULP-scale gap between the rounded
+        // partition and the source clip; exact incidence is not generally possible.
     }
     let edge_data = if product.includes_edges() {
         pack_separator_chains(chains, edge_positions, |vertex| {
             exact_to_embedded.point(vertex, &points)
         })?
     } else {
-        EmbeddedEdgeData::Segments(Vec::new())
+        EmbeddedEdgeData::Empty
     };
     let polygons = labelled.into_iter().map(|(_, output)| output).collect();
     let receipt = std::sync::Arc::new(receipt);

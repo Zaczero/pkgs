@@ -168,6 +168,21 @@ impl FacetBvh {
         stack: &mut Vec<u32>,
         mut visit: impl FnMut(Segment) -> ControlFlow<B>,
     ) -> Option<B> {
+        self.for_each_segment_overlapping_with_ordinal(linework, probe, stack, |_, segment| {
+            visit(segment)
+        })
+    }
+
+    /// Nominate original segment ordinals through the same overlap traversal.
+    /// Ordinals include every source-chain occurrence and remain owned by
+    /// `linework`; consumers refine against those original sources.
+    pub(crate) fn for_each_segment_overlapping_with_ordinal<B>(
+        &self,
+        linework: &PreparedLinework,
+        probe: Segment,
+        stack: &mut Vec<u32>,
+        mut visit: impl FnMut(usize, Segment) -> ControlFlow<B>,
+    ) -> Option<B> {
         let probe_aabb = segment_aabb(probe);
         stack.clear();
         stack.push(0);
@@ -179,7 +194,10 @@ impl FacetBvh {
                 BvhNode::Leaf(facet_index) => {
                     let facet = facet_for_leaf(linework, facet_index);
                     for i in 0..facet.segment_count as usize {
-                        if let ControlFlow::Break(value) = visit(linework.segment(facet, i)) {
+                        if let ControlFlow::Break(value) = visit(
+                            linework.segment_ordinal(facet, i),
+                            linework.segment(facet, i),
+                        ) {
                             return Some(value);
                         }
                     }

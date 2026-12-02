@@ -11,8 +11,8 @@ use super::projection::{point_segment_distance_and_projection, segment_projectio
 use super::{
     DdInterval, ExactClassifiedSegmentProjection, ExactDistanceWitness, ExactDyadic,
     ExactSquaredDistance, PointSegmentMetric, PointSegmentSelection, PointSegmentWitnessKind,
-    Segment, SegmentProjection, SelectionProjectionSource, SourcePair, SquaredDistanceFilter,
-    SquaredDistanceKey, WitnessRole, XY, dd_strict_cmp,
+    Segment, SegmentProjection, SourcePair, SquaredDistanceFilter, SquaredDistanceKey, WitnessRole,
+    XY, dd_strict_cmp,
 };
 use crate::error::{ErrorKind, Result};
 use crate::geometry::numerics::product::two_sum;
@@ -935,13 +935,11 @@ pub(crate) fn point_segment_selection(
             measurement_squared,
             filter,
             witness_kind,
-            projection,
             ..
         } => PointSegmentSelection {
             distance: measurement_squared.sqrt(),
             filter,
             witness_kind,
-            projection,
         },
         PointSegmentMetric::Projection(projection) => {
             let distance = projection.continuum_distance(point, segment)?;
@@ -971,7 +969,6 @@ pub(crate) fn point_segment_selection(
                     SquaredDistanceFilter::unbounded()
                 },
                 witness_kind,
-                projection: SelectionProjectionSource::Ready(projection),
             }
         },
     })

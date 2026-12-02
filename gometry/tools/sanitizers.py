@@ -123,8 +123,8 @@ def _build_environment(python: Path, target_dir: Path) -> dict[str, str]:
 
 
 def _verify_bundled_archives(target_dir: Path) -> list[dict[str, str]]:
-    records = []
     build_root = target_dir / 'build'
+    archives: list[tuple[str, Path]] = []
     for name, package, filename in ARCHIVES:
         candidates = sorted(
             path
@@ -134,18 +134,45 @@ def _verify_bundled_archives(target_dir: Path) -> list[dict[str, str]]:
         )
         if not candidates:
             raise AssertionError(f'could not locate bundled {name} archive {filename}')
-        for archive in candidates:
-            symbols = _tool_output(['nm', '-u', str(archive)], cwd=ROOT)
-            if '__asan_' not in symbols:
-                raise AssertionError(
-                    f'bundled {name} archive lacks ASan references: {archive}'
-                )
-            records.append({
-                'name': name,
-                'path': str(archive.resolve()),
-                'sha256': sha256_file(archive),
-            })
-            print(f'ASan-instrumented bundled archive: {archive}', file=sys.stderr)
+        archives.extend((name, archive) for archive in candidates)
+    # The spherical build owns its transitive C++ graph, including Abseil.
+    # Verify the same installed manifest Cargo consumes rather than maintaining
+    # a second list of those implementation libraries here.
+    manifests = sorted(
+        path
+        for path in build_root.rglob('native-libraries.txt')
+        if (path.parent / 'lib').is_dir()
+        and any(
+            part == 'gometry-spherical-sys' or part.startswith('gometry-spherical-sys-')
+            for part in path.parts
+        )
+    )
+    if not manifests:
+        raise AssertionError('could not locate the bundled spherical link manifest')
+    for manifest in manifests:
+        libraries = manifest.read_text().splitlines()
+        if not libraries:
+            raise AssertionError(f'spherical link manifest is empty: {manifest}')
+        for library in libraries:
+            archive = manifest.parent / 'lib' / f'lib{library}.a'
+            if not archive.is_file():
+                raise AssertionError(f'spherical link archive is missing: {archive}')
+            archives.append((f'spherical/{library}', archive))
+    records = []
+    for name, archive in archives:
+        symbols = _tool_output(['nm', '-u', str(archive)], cwd=ROOT)
+        if '__asan_' not in symbols:
+            raise AssertionError(
+                f'bundled {name} archive lacks ASan references: {archive}'
+            )
+        records.append({
+            'name': name,
+            # Retain the install location: an archive can be a file symlink,
+            # while its link manifest belongs to the enclosing install tree.
+            'path': str(archive.absolute()),
+            'sha256': sha256_file(archive),
+        })
+        print(f'ASan-instrumented bundled archive: {archive}', file=sys.stderr)
     return records
 
 
@@ -208,7 +235,19 @@ def validate_sanitizer_producer_inputs(root: Path, receipt: Mapping[str, Any]) -
     if instrumentation.get('sanitizer') != 'address':
         raise AssertionError('ASan producer has a different instrumentation variant')
     records = instrumentation['archives']
-    if {record['name'] for record in records} != {name for name, _, _ in ARCHIVES}:
+    manifests = {
+        Path(record['path']).parent.parent / 'native-libraries.txt'
+        for record in records
+        if record['name'].startswith('spherical/')
+    }
+    if not manifests:
+        raise AssertionError('ASan producer lacks spherical archive evidence')
+    expected = {name for name, _, _ in ARCHIVES}
+    for manifest in manifests:
+        expected.update(
+            f'spherical/{library}' for library in manifest.read_text().splitlines()
+        )
+    if {record['name'] for record in records} != expected:
         raise AssertionError('ASan producer lacks bundled archive evidence')
     for record in [instrumentation['runtime'], *records]:
         if sha256_file(Path(record['path'])) != record['sha256']:
@@ -391,6 +430,14 @@ def main() -> int:
     python = args.python_path.absolute()
     if not python.is_file():
         parser.error(f'Python interpreter does not exist: {python}')
+    _run(
+        [
+            str(python),
+            '-c',
+            'import numpy, pyarrow, pytest, pytest_timeout, xdist',
+        ],
+        os.environ.copy(),
+    )
     target_dir = args.target_dir.resolve()
     runtime = _asan_runtime()
     receipt = prepare_sanitizer_runtime(python, target_dir, runtime)

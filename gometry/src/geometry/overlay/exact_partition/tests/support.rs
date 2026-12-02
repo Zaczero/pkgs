@@ -5,7 +5,11 @@ fn certify_plan(
     edge_of_slot: &[u32],
 ) -> crate::error::Result<(Vec<[NodeId; 2]>, Vec<Segment>)> {
     let emission = plan.emission(topology, edge_of_slot);
-    let embedding = partition.embed(&[&emission], "test")?;
+    let embedding = partition.embed(
+        &[&emission],
+        "test",
+        &mut ExpansionBudget::for_input("test", "publication"),
+    )?;
     let segments = emission
         .items
         .iter()

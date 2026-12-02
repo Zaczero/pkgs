@@ -1,9 +1,8 @@
+use std::sync::{Arc, OnceLock};
+
 use pyo3::IntoPyObjectExt as _;
 
-use super::adapters::{
-    geometry_point, input_crs_str, input_frame, is_missing, point_operand, reject_rhumb_unit,
-    require_geographic_model, row_zero,
-};
+use super::adapters::{geometry_point, is_missing, metric_state, point_operand, row_zero};
 use super::kernels::{
     bearing_degrees, distance_rhumb_points, interpolate_point, interpolate_point_on_geodesic,
     interpolate_point_planar, rhumb_bearing_points, rhumb_interpolate_point, to_geodesic_point,
@@ -16,49 +15,48 @@ use super::rows::{
     row_missing, uniform_point_binary_geometry_axes_dispatch, union_missing_masks,
 };
 use super::{
-    ArrayRows, Bound, CoordSeq, CoordSeqBuilder, CoordinateAxes, DistanceUnit, Frame,
-    GeometryInput, HasM, HasZ, MetricOp, NavigationPath, Point, Py, PyAny, PyGeometry,
-    PyGeometryArray, PyResult, Python, Shape, ValidityMask, classify_input, crs, ensure_same_len,
+    ArrayRows, Bound, CoordSeq, CoordSeqBuilder, CoordinateAxes, DistanceUnit, GeometryInput, HasM,
+    HasZ, MetricOp, NavigationPath, Point, Py, PyAny, PyGeometry, PyGeometryArray, PyResult,
+    Python, Shape, Space, ValidityMask, classify_input, crs, ensure_same_len,
     expected_geometry_or_array, float64_array, parameter_input_with_expected, pyfunction,
-    resolve_metric,
 };
 use crate::IntoPyObject as _;
+use crate::geometry::space::{ModelConstraint, SpaceUse};
+use crate::py::metric::parse_metric;
 
-fn point_bearing(geometry: &PyGeometry, other: &PyGeometry) -> PyResult<f64> {
-    let from = point_operand(geometry, MetricOp::Bearing)?;
-    let to = point_operand(other, MetricOp::Bearing)?;
-    geometry
-        .frame
-        .compatible(&other.frame, MetricOp::Bearing.name())?;
-    let model = resolve_metric(geometry.crs_str(), None, MetricOp::Bearing)?;
+fn point_bearing(
+    geometry: &PyGeometry,
+    other: &PyGeometry,
+    selection: crs::MetricSelection,
+    path: NavigationPath,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
+) -> PyResult<f64> {
+    let operation = match path {
+        NavigationPath::Geodesic => MetricOp::Bearing,
+        NavigationPath::Rhumb => MetricOp::RhumbBearing,
+    };
+    let from = point_operand(geometry, operation)?;
+    let to = point_operand(other, operation)?;
+    let model = crate::broadcast::resolve_selected_metric_at(
+        &geometry.frame,
+        selection,
+        None,
+        operation,
+        Some(metric_state(state)?),
+    )?;
+    if matches!(path, NavigationPath::Rhumb) && matches!(model, crs::MetricModel::Planar { .. }) {
+        return Err(crate::geometry::GeometryErrorKind::message(
+            "rhumb bearing requires a geographic measuring surface",
+        )
+        .into());
+    }
     let (Some(from), Some(to)) = (from, to) else {
         return Ok(f64::NAN);
     };
-    point_binary_f64_eval(BearingKernel, &model, from, to)
-}
-
-fn point_distance_rhumb(geometry: &PyGeometry, other: &PyGeometry) -> PyResult<f64> {
-    const OP: MetricOp = MetricOp::RhumbDistance;
-    let from = point_operand(geometry, OP)?;
-    let to = point_operand(other, OP)?;
-    geometry.frame.compatible(&other.frame, OP.name())?;
-    let model = require_geographic_model(geometry.crs_str(), OP)?;
-    let (Some(from), Some(to)) = (from, to) else {
-        return Ok(f64::INFINITY);
-    };
-    point_binary_f64_eval(RhumbDistanceKernel, &model, from, to)
-}
-
-fn point_rhumb_bearing(geometry: &PyGeometry, other: &PyGeometry) -> PyResult<f64> {
-    const OP: MetricOp = MetricOp::RhumbBearing;
-    let from = point_operand(geometry, OP)?;
-    let to = point_operand(other, OP)?;
-    geometry.frame.compatible(&other.frame, OP.name())?;
-    let model = require_geographic_model(geometry.crs_str(), OP)?;
-    let (Some(from), Some(to)) = (from, to) else {
-        return Ok(f64::NAN);
-    };
-    point_binary_f64_eval(RhumbBearingKernel, &model, from, to)
+    match path {
+        NavigationPath::Geodesic => point_binary_f64_eval(BearingKernel, &model, from, to),
+        NavigationPath::Rhumb => point_binary_f64_eval(RhumbBearingKernel, &model, from, to),
+    }
 }
 
 fn point_rhumb_between(
@@ -66,12 +64,26 @@ fn point_rhumb_between(
     other: &PyGeometry,
     distance: f64,
     normalized: bool,
+    unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
 ) -> PyResult<Shape> {
     const OP: MetricOp = MetricOp::PointBetweenRhumb;
     let from = point_operand(geometry, OP)?;
     let to = point_operand(other, OP)?;
-    geometry.frame.compatible(&other.frame, OP.name())?;
-    let model = require_geographic_model(geometry.crs_str(), OP)?;
+    let model = crate::broadcast::resolve_selected_metric_at(
+        &geometry.frame,
+        selection,
+        unit,
+        OP,
+        Some(metric_state(state)?),
+    )?;
+    if matches!(model, crs::MetricModel::Planar { .. }) {
+        return Err(crate::geometry::GeometryErrorKind::message(
+            "rhumb point construction requires a geographic measuring surface",
+        )
+        .into());
+    }
     let (Some(from), Some(to)) = (from, to) else {
         return Ok(Shape::empty_point());
     };
@@ -96,12 +108,19 @@ fn point_interpolate(
     distance: f64,
     normalized: bool,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
+    state: &OnceLock<Arc<crs::RuntimeState>>,
 ) -> PyResult<Shape> {
     const OP: MetricOp = MetricOp::PointBetween;
     let from = point_operand(geometry, OP)?;
     let to = point_operand(other, OP)?;
-    geometry.frame.compatible(&other.frame, OP.name())?;
-    let model = resolve_metric(geometry.crs_str(), unit, OP)?;
+    let model = crate::broadcast::resolve_selected_metric_at(
+        &geometry.frame,
+        selection,
+        unit,
+        OP,
+        Some(metric_state(state)?),
+    )?;
     let (Some(from), Some(to)) = (from, to) else {
         return Ok(Shape::empty_point());
     };
@@ -168,7 +187,7 @@ impl PointBinaryF64Kernel for RhumbDistanceKernel {
         left: Point,
         right: Point,
     ) -> PyResult<f64> {
-        distance_rhumb_points(&metric.crs, metric.frame, left, right, &metric.state)
+        distance_rhumb_points(metric, left, right)
     }
 }
 
@@ -186,7 +205,7 @@ impl PointBinaryF64Kernel for RhumbBearingKernel {
         left: Point,
         right: Point,
     ) -> PyResult<f64> {
-        rhumb_bearing_points(&metric.crs, metric.frame, left, right, &metric.state)
+        rhumb_bearing_points(metric, left, right)
     }
 }
 
@@ -224,15 +243,7 @@ impl PointBinaryGeometryKernel for RhumbInterpolatePointKernel<'_> {
         left: Point,
         right: Point,
     ) -> PyResult<Shape> {
-        rhumb_interpolate_point(
-            &metric.crs,
-            metric.frame,
-            left,
-            right,
-            row.distance,
-            self.normalized,
-            &metric.state,
-        )
+        rhumb_interpolate_point(metric, left, right, row.distance, self.normalized)
     }
 
     fn output_axes(self, left: Point, right: Point) -> CoordinateAxes {
@@ -337,8 +348,10 @@ struct PointBinaryPlan<'a> {
     left: GeometryInput<'a>,
     right: GeometryInput<'a>,
     execution: PointBinaryExecution<'a>,
-    output_frame: Frame,
+    output_frame: Space,
     missing: Option<ValidityMask>,
+    /// One provider snapshot shared by packed and fallback metric resolution.
+    state: OnceLock<Arc<crs::RuntimeState>>,
 }
 
 impl<'a> PointBinaryPlan<'a> {
@@ -346,6 +359,7 @@ impl<'a> PointBinaryPlan<'a> {
         left: &'a Bound<'_, PyAny>,
         right: &'a Bound<'_, PyAny>,
         operation: MetricOp,
+        purpose: SpaceUse,
     ) -> PyResult<Self> {
         let (Some(left), Some(right)) = (classify_input(left), classify_input(right)) else {
             return Err(expected_geometry_or_array());
@@ -364,13 +378,11 @@ impl<'a> PointBinaryPlan<'a> {
                 PointBinaryExecution::Rows(left.len())
             },
         };
-        let (left_crs, left_epoch) = input_frame(&left);
-        let (right_crs, right_epoch) = input_frame(&right);
-        let output_frame = Frame::compatible_parts(
-            left_crs,
-            left_epoch,
-            right_crs,
-            right_epoch,
+        let output_frame = left.space().resolve_pair(
+            ModelConstraint::Points,
+            right.space(),
+            ModelConstraint::Points,
+            purpose,
             operation.name(),
         )?;
         let missing = union_missing_masks([left, right]);
@@ -380,11 +392,8 @@ impl<'a> PointBinaryPlan<'a> {
             execution,
             output_frame,
             missing,
+            state: OnceLock::new(),
         })
-    }
-
-    fn crs_str(&self) -> Option<&str> {
-        input_crs_str(&self.left)
     }
 
     fn point_operands(&self) -> Option<(PointOperand<'a>, PointOperand<'a>)> {
@@ -540,27 +549,10 @@ where
     }
 }
 
-fn point_binary_f64(
-    py: Python<'_>,
-    left: &Bound<'_, PyAny>,
-    right: &Bound<'_, PyAny>,
-    operation: MetricOp,
-    setup: impl Fn(Option<&str>) -> PyResult<crs::MetricModel> + Copy + Send + Sync,
-    point_op: impl PointBinaryF64Kernel,
-    fallback: impl Fn(&PyGeometry, &PyGeometry) -> PyResult<f64>
-    + Copy
-    + Send
-    + Sync
-    + pyo3::marker::Ungil,
-) -> PyResult<Py<PyAny>> {
-    let plan = PointBinaryPlan::new(left, right, operation)?;
-    point_binary_numeric_sink(py, &plan, setup, point_op, fallback)
-}
-
 fn point_binary_numeric_sink(
     py: Python<'_>,
     plan: &PointBinaryPlan<'_>,
-    setup: impl Fn(Option<&str>) -> PyResult<crs::MetricModel> + Copy + Send + Sync,
+    setup: impl Fn(&Space) -> PyResult<crs::MetricModel> + Copy + Send + Sync,
     point_op: impl PointBinaryF64Kernel,
     fallback: impl Fn(&PyGeometry, &PyGeometry) -> PyResult<f64> + Copy + pyo3::marker::Ungil,
 ) -> PyResult<Py<PyAny>> {
@@ -568,7 +560,7 @@ fn point_binary_numeric_sink(
         PointBinaryExecution::Scalar { left, right } => {
             return match (geometry_point(left), geometry_point(right)) {
                 (Some(left_point), Some(right_point)) => {
-                    let model = setup(plan.crs_str())?;
+                    let model = setup(&plan.output_frame)?;
                     point_binary_f64_eval(point_op, &model, left_point, right_point)?
                         .into_py_any(py)
                 },
@@ -579,7 +571,7 @@ fn point_binary_numeric_sink(
     };
 
     if let Some((left, right)) = plan.point_operands() {
-        let model = setup(plan.crs_str()).map_err(row_zero)?;
+        let model = setup(&plan.output_frame).map_err(row_zero)?;
         return dispatch_point_pair_rows(left, right, PointBinaryNumericRowsSink {
             py,
             model,
@@ -610,7 +602,7 @@ fn point_binary_numeric_sink(
 fn point_binary_geometry_sink(
     py: Python<'_>,
     plan: &PointBinaryPlan<'_>,
-    setup: impl Fn(Option<&str>) -> PyResult<crs::MetricModel> + Copy + Send + Sync,
+    setup: impl Fn(&Space) -> PyResult<crs::MetricModel> + Copy + Send + Sync,
     point_op: impl PointBinaryGeometryKernel,
     fallback: impl Fn(&PyGeometry, &PyGeometry, DistanceRow) -> PyResult<Shape>
     + Copy
@@ -621,7 +613,7 @@ fn point_binary_geometry_sink(
             let shape = if let (Some(left_point), Some(right_point)) =
                 (geometry_point(left), geometry_point(right))
             {
-                let model = setup(plan.crs_str())?;
+                let model = setup(&plan.output_frame)?;
                 point_binary_geometry_eval(
                     point_op,
                     &model,
@@ -640,13 +632,17 @@ fn point_binary_geometry_sink(
                         .expect("scalar point-between input has one distance"),
                 )?
             };
-            return Ok(left.typed_shape(shape).into_pyobject(py)?.unbind());
+            return Ok(
+                crate::Typed(PyGeometry::with_frame(shape, plan.output_frame.clone()))
+                    .into_pyobject(py)?
+                    .unbind(),
+            );
         },
         PointBinaryExecution::Rows(len) => len,
     };
 
     if let Some((left, right)) = plan.point_operands() {
-        let model = setup(plan.crs_str()).map_err(row_zero)?;
+        let model = setup(&plan.output_frame).map_err(row_zero)?;
         return dispatch_point_pair_rows(left, right, PointBinaryGeometryRowsSink {
             py,
             plan,
@@ -703,8 +699,11 @@ fn point_binary_geometry_fallback(
 /// ----------
 /// left, right : Point or GeometryArray
 ///     Origin and destination; must share a CRS.
-/// path : {'geodesic', 'rhumb'}, default 'geodesic'
+/// path : {'geodesic', 'rhumb'}
 ///     Route model. Rhumb bearings require a geographic CRS.
+/// metric : {'cartesian'} or Sphere, optional
+///     Measuring surface. The default follows the CRS; Cartesian requires
+///     Planar Space and a Sphere requires a geographic CRS.
 ///
 /// Returns
 /// -------
@@ -715,6 +714,8 @@ fn point_binary_geometry_fallback(
 /// ------
 /// GeometryTypeError
 ///     If either operand is not a `Point`.
+/// GeometryError
+///     If the measuring surface is incompatible with the selected Space or path.
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// CRSError
@@ -727,33 +728,53 @@ fn point_binary_geometry_fallback(
 /// 90.0
 #[pyfunction]
 #[pyo3(
-    signature = (left, right, *, path = NavigationPath::Geodesic),
-    text_signature = "(left, right, *, path='geodesic')"
+    signature = (left, right, *, path = NavigationPath::Geodesic, metric = None),
+    text_signature = "(left, right, *, path='geodesic', metric=None)"
 )]
 pub(crate) fn bearing(
     py: Python<'_>,
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
     path: NavigationPath,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let selection = parse_metric(metric)?;
+    let operation = match path {
+        NavigationPath::Geodesic => MetricOp::Bearing,
+        NavigationPath::Rhumb => MetricOp::RhumbBearing,
+    };
+    let plan = PointBinaryPlan::new(left, right, operation, SpaceUse::Relationship)?;
+    let state = &plan.state;
+    let resolve = |space: &Space| {
+        let model = crate::broadcast::resolve_selected_metric_at(
+            space,
+            selection,
+            None,
+            operation,
+            Some(metric_state(state)?),
+        )?;
+        if matches!(path, NavigationPath::Rhumb) && matches!(model, crs::MetricModel::Planar { .. })
+        {
+            return Err(crate::geometry::GeometryErrorKind::message(
+                "rhumb bearing requires a geographic measuring surface",
+            ));
+        }
+        Ok(model)
+    };
     match path {
-        NavigationPath::Geodesic => point_binary_f64(
+        NavigationPath::Geodesic => point_binary_numeric_sink(
             py,
-            left,
-            right,
-            MetricOp::Bearing,
-            |crs| Ok(crs::metric_model(crs)?),
+            &plan,
+            |space| resolve(space).map_err(Into::into),
             BearingKernel,
-            point_bearing,
+            move |left, right| point_bearing(left, right, selection, path, state),
         ),
-        NavigationPath::Rhumb => point_binary_f64(
+        NavigationPath::Rhumb => point_binary_numeric_sink(
             py,
-            left,
-            right,
-            MetricOp::RhumbBearing,
-            |crs| require_geographic_model(crs, MetricOp::RhumbBearing),
+            &plan,
+            |space| resolve(space).map_err(Into::into),
             RhumbBearingKernel,
-            point_rhumb_bearing,
+            move |left, right| point_bearing(left, right, selection, path, state),
         ),
     }
 }
@@ -777,7 +798,10 @@ pub(crate) fn bearing(
 /// path : {'geodesic', 'rhumb'}, default 'geodesic'
 ///     Route model. Rhumb paths require a geographic CRS and use meters.
 #[doc = unit_parameter_doc!()]
-///     ``path='rhumb'`` uses meters and does not accept a unit override.
+///     Rhumb paths accept the default or an explicit metre unit.
+/// metric : {'cartesian'} or Sphere, optional
+///     Measuring surface. The default follows the CRS; Cartesian requires
+///     Planar Space and a Sphere requires a geographic CRS.
 ///
 /// Returns
 /// -------
@@ -791,7 +815,8 @@ pub(crate) fn bearing(
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// GeometryError
-///     If ``distance`` is non-finite.
+///     If ``distance`` is non-finite or the measuring surface is incompatible
+///     with the selected Space or path.
 ///
 /// Examples
 /// --------
@@ -800,8 +825,8 @@ pub(crate) fn bearing(
 /// 'POINT (0.5 0)'
 #[pyfunction]
 #[pyo3(
-    signature = (left, right, distance, *, normalized = false, path = NavigationPath::Geodesic, unit = None),
-    text_signature = "(left, right, distance, *, normalized=False, path='geodesic', unit=None)"
+    signature = (left, right, distance, *, normalized = false, path = NavigationPath::Geodesic, unit = None, metric = None),
+    text_signature = "(left, right, distance, *, normalized=False, path='geodesic', unit=None, metric=None)"
 )]
 pub(crate) fn point_between(
     py: Python<'_>,
@@ -811,8 +836,11 @@ pub(crate) fn point_between(
     normalized: bool,
     path: NavigationPath,
     unit: Option<DistanceUnit>,
+    metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let mut plan = PointBinaryPlan::new(left, right, MetricOp::PointBetween)?;
+    let selection = parse_metric(metric)?;
+    let mut plan =
+        PointBinaryPlan::new(left, right, MetricOp::PointBetween, SpaceUse::Construction)?;
     let receiver_len = match plan.execution {
         PointBinaryExecution::Scalar { .. } => None,
         PointBinaryExecution::Rows(len) => Some(len),
@@ -831,30 +859,68 @@ pub(crate) fn point_between(
         PointBinaryExecution::Scalar { .. } => {},
     }
     let distances = distance.values.as_slice();
+    let operation = match path {
+        NavigationPath::Geodesic => MetricOp::PointBetween,
+        NavigationPath::Rhumb => MetricOp::PointBetweenRhumb,
+    };
+    let state = &plan.state;
+    let resolve = |space: &Space| {
+        let model = crate::broadcast::resolve_selected_metric_at(
+            space,
+            selection,
+            unit,
+            operation,
+            Some(metric_state(state)?),
+        )?;
+        if matches!(path, NavigationPath::Rhumb) && matches!(model, crs::MetricModel::Planar { .. })
+        {
+            return Err(crate::geometry::GeometryErrorKind::message(
+                "rhumb point construction requires a geographic measuring surface",
+            ));
+        }
+        Ok(model)
+    };
     match path {
         NavigationPath::Geodesic => point_binary_geometry_sink(
             py,
             &plan,
-            move |crs| resolve_metric(crs, unit, MetricOp::PointBetween).map_err(Into::into),
+            |space| resolve(space).map_err(Into::into),
             InterpolatePointKernel {
                 distance: distances,
                 normalized,
             },
-            move |left, right, row| point_interpolate(left, right, row.distance, normalized, unit),
-        ),
-        NavigationPath::Rhumb => {
-            reject_rhumb_unit(unit, MetricOp::PointBetween)?;
-            point_binary_geometry_sink(
-                py,
-                &plan,
-                |crs| require_geographic_model(crs, MetricOp::PointBetweenRhumb),
-                RhumbInterpolatePointKernel {
-                    distance: distances,
+            move |left, right, row| {
+                point_interpolate(
+                    left,
+                    right,
+                    row.distance,
                     normalized,
-                },
-                move |left, right, row| point_rhumb_between(left, right, row.distance, normalized),
-            )
-        },
+                    unit,
+                    selection,
+                    state,
+                )
+            },
+        ),
+        NavigationPath::Rhumb => point_binary_geometry_sink(
+            py,
+            &plan,
+            |space| resolve(space).map_err(Into::into),
+            RhumbInterpolatePointKernel {
+                distance: distances,
+                normalized,
+            },
+            move |left, right, row| {
+                point_rhumb_between(
+                    left,
+                    right,
+                    row.distance,
+                    normalized,
+                    unit,
+                    selection,
+                    state,
+                )
+            },
+        ),
     }
 }
 
@@ -863,17 +929,45 @@ pub(crate) fn distance_rhumb(
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
     unit: Option<DistanceUnit>,
+    selection: crs::MetricSelection,
 ) -> PyResult<Py<PyAny>> {
-    reject_rhumb_unit(unit, MetricOp::RhumbDistance)?;
     let left = crate::normalize_geometry_batch(py, left)?;
     let right = crate::normalize_geometry_batch(py, right)?;
-    point_binary_f64(
-        py,
+    let plan = PointBinaryPlan::new(
         &left,
         &right,
         MetricOp::RhumbDistance,
-        |crs| require_geographic_model(crs, MetricOp::RhumbDistance),
+        SpaceUse::Relationship,
+    )?;
+    let state = &plan.state;
+    let resolve = |space: &Space| {
+        let model = crate::broadcast::resolve_selected_metric_at(
+            space,
+            selection,
+            unit,
+            MetricOp::RhumbDistance,
+            Some(metric_state(state)?),
+        )?;
+        if matches!(model, crs::MetricModel::Planar { .. }) {
+            return Err(crate::geometry::GeometryErrorKind::message(
+                "rhumb distance requires a geographic measuring surface",
+            ));
+        }
+        Ok(model)
+    };
+    point_binary_numeric_sink(
+        py,
+        &plan,
+        |space| resolve(space).map_err(Into::into),
         RhumbDistanceKernel,
-        point_distance_rhumb,
+        move |left, right| {
+            let from = point_operand(left, MetricOp::RhumbDistance)?;
+            let to = point_operand(right, MetricOp::RhumbDistance)?;
+            let model = resolve(&left.frame)?;
+            let (Some(from), Some(to)) = (from, to) else {
+                return Ok(f64::INFINITY);
+            };
+            point_binary_f64_eval(RhumbDistanceKernel, &model, from, to)
+        },
     )
 }

@@ -33,9 +33,9 @@ def test_scalar_array_metric_directions_preserve_missing_and_empty_rows() -> Non
 
 
 def test_three_d_no_fast_scalar_array_lane_preserves_direction_and_missing() -> None:
-    scalar = gm.Point(0.0, 0.0, z=0.0, crs=3857)
+    scalar = gm.Point(0.0, 0.0, z=0.0, space=gm.Space(crs=3857))
     values = gm.GeometryArray([
-        gm.Point(0.0, 0.0, z=3.0, crs=3857),
+        gm.Point(0.0, 0.0, z=3.0, space=gm.Space(crs=3857)),
         None,
     ])
 
@@ -128,8 +128,8 @@ def test_nullable_iterable_all_missing_keeps_logical_rows() -> None:
 
 def test_iterable_type_error_precedes_earlier_frame_mismatch() -> None:
     values = [
-        gm.Point(0.0, 0.0, crs=4326),
-        gm.Point(0.0, 0.0, crs=3857),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=3857)),
         object(),
     ]
     with pytest.raises(TypeError, match='iterable rows must be Geometry or None'):
@@ -177,8 +177,8 @@ def test_metric_batch_normalization_classifies_non_iterables(
 
 
 def test_geographic_filled_metric_results_are_order_independent() -> None:
-    polygon = gm.box(0.0, 0.0, 1.0, 1.0, crs=4326)
-    point = gm.Point(0.5, 0.5, crs=4326)
+    polygon = gm.box(0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=4326))
+    point = gm.Point(0.5, 0.5, space=gm.Space(crs=4326))
 
     distances = [
         gm.distance(*operands) for operands in ((polygon, point), (point, polygon))

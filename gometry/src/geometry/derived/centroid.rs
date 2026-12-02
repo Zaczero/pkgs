@@ -28,8 +28,7 @@ mod points;
 use self::area::areal_centroid_summary;
 use self::area::{AREAL_EXACT_MAX_COORD, polygon_ring_columns};
 pub(crate) use self::area::{
-    areal_centroid, areal_centroid_with_bounds, centroid_polygon_row_columns,
-    centroid_polygon_row_columns_with_bounds,
+    areal_centroid, centroid_polygon_row_columns, centroid_polygon_row_columns_with_bounds,
 };
 #[cfg(test)]
 use self::exact::exact_owner_centroid_with_work;

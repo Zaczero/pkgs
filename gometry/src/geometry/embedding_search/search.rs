@@ -198,6 +198,7 @@ pub(in crate::geometry) struct Search<P: Problem> {
 impl<P: Problem> Search<P> {
     /// `constructed` is the number of conflicting constructed vertices; it sizes
     /// the predicate budget and is retained in any search-limit error.
+    #[cfg(test)]
     pub(in crate::geometry) fn new(
         problem: P,
         operation: &'static str,
@@ -225,9 +226,7 @@ impl<P: Problem> Search<P> {
         Ok(search)
     }
 
-    pub(in crate::geometry) fn run(
-        mut self,
-    ) -> Result<SearchAssignment<P::Node, P::Candidate, P::Output>> {
+    pub(in crate::geometry) fn run(mut self) -> Result<SearchAssignment<P::Node, P::Candidate>> {
         self.budget
             .record_completed_evaluations(self.problem.initial_evaluations())?;
         let outcome = {
@@ -244,7 +243,7 @@ impl<P: Problem> Search<P> {
 pub(in crate::geometry) fn run_with_budget<P: Problem, A: SearchAccount>(
     problem: &mut P,
     account: &mut A,
-) -> SearchResult<P::Node, P::Candidate, P::Output> {
+) -> SearchResult<P::Node, P::Candidate> {
     let Some((prepared, class_positions)) = prepare_classes(problem, account)? else {
         return Ok(SearchOutcome::Exhausted);
     };
@@ -275,7 +274,7 @@ pub(in crate::geometry) fn run_with_budget<P: Problem, A: SearchAccount>(
             problem.check_global(&assignments, account)?
         };
         match global {
-            GlobalCheck::Pass(output) => {
+            GlobalCheck::Pass => {
                 account.charge_product_into_error(prepared.len(), 1)?;
                 let mut classes = Vec::with_capacity(prepared.len());
                 for (class, values) in prepared.into_iter().zip(current_solutions) {
@@ -287,7 +286,6 @@ pub(in crate::geometry) fn run_with_budget<P: Problem, A: SearchAccount>(
                 }
                 return Ok(SearchOutcome::Pass(SearchAssignment {
                     classes,
-                    output,
                     #[cfg(test)]
                     evaluations: account.budget_mut().evaluation_count(),
                 }));

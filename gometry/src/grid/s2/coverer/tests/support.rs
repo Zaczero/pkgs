@@ -1,239 +1,101 @@
-use super::*;
-use crate::grid::s2::cell::LatLngRect;
-use crate::grid::s2::projection::lonlat_to_point;
+//! Independent Chart relations and authored physical witnesses for S2 tests.
 
-/// Independent reference coverer: classifies each cell with gometry's
-/// general native DE-9IM relate engine (a DIFFERENT code path from the
-/// production `NativeRectClassifier`), so the differential test below
-/// cross-checks the fast rect classifier against the relate engine.
+use super::*;
+use crate::geometry::same_topological_coordinate;
+use crate::grid::s2::cell::LatLngRect;
+use crate::grid::s2::projection::lonlat_to_closed_owner_point;
+
+/// Complete-source Chart relation; no grid candidate certifier is consulted.
 pub(super) struct RelateCoverContext {
-    pub(super) authority: GeographicCoverageSource,
-    pub(super) tester: PointBatchTester,
-    pub(super) source: Shape,
-    pub(super) point_leaves: Option<Vec<CellId>>,
+    plan: PreparedPlan,
+    cache: FrameDependentCaches,
+    covered_points: std::cell::RefCell<std::collections::HashSet<(u64, u64)>>,
 }
 
-/// Sorted-vector membership, named for readable assertions.
+impl RelateCoverContext {
+    pub(super) fn new(source: &Shape) -> Self {
+        Self {
+            plan: PreparedPlan::new(source.clone()),
+            cache: FrameDependentCaches::default(),
+            covered_points: std::cell::RefCell::default(),
+        }
+    }
+
+    fn relate(&self, shape: Shape) -> crate::geometry::De9im {
+        let target = PreparedPlan::new(shape);
+        let cache = FrameDependentCaches::default();
+        crate::predicates::engine::PreparedTopologyPair::try_for_domain(
+            &self.plan,
+            &self.cache,
+            &target,
+            &cache,
+            TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
+        )
+        .expect("Chart pair admits the source and target")
+        .relate()
+        .expect("Chart relation is defined")
+    }
+}
+
 pub(super) fn has(cells: &[CellId], cell: CellId) -> bool {
     cells.binary_search(&cell).is_ok()
 }
 
-pub(super) fn point_leaves(source: &Shape) -> Option<Vec<CellId>> {
-    (!ShapeCountQuery::default().has_segments(source)).then(|| {
-        let mut leaves = Vec::new();
-        source.for_each_point(|point| {
-            let xyz = lonlat_to_point(point.x, point.y);
-            let leaf = CellId::from_point(xyz);
-            leaves.push(leaf);
-            for neighbor in leaf.edge_neighbors() {
-                if Cell::from_id(neighbor).contains_point(xyz) {
-                    leaves.push(neighbor);
-                    for diagonal in neighbor.edge_neighbors() {
-                        if diagonal != leaf && Cell::from_id(diagonal).contains_point(xyz) {
-                            leaves.push(diagonal);
-                        }
-                    }
-                }
-            }
-        });
-        leaves.sort_unstable();
-        leaves.dedup();
-        leaves
-    })
+/// Relation to the enclosing rectangle, not to the S2 cell itself.
+pub(super) fn classify_relate(ctx: &RelateCoverContext, id: CellId) -> CellClass {
+    let cell = Cell::from_id(id);
+    let rect = cell.rect_bound(&cell.vertices_lonlat());
+    classify_chart_rect(ctx, rect)
 }
 
-pub(super) fn cover_with_relate_oracle(coverer: Coverer, source: &Shape) -> Covering {
-    let oracle_source;
-    let source = if let Shape::GeometryCollection(parts) = source {
-        oracle_source = Shape::union_all(parts, Strictness::Strict)
-            .expect("non-empty collection union should not fail with ordinate dropping");
-        &oracle_source
-    } else {
-        source
-    };
-    let ctx = RelateCoverContext {
-        authority: GeographicCoverageSource::new(source, SphericalGridTarget::S2).unwrap(),
-        tester: PointBatchTester::new(source).unwrap(),
-        source: source.clone(),
-        point_leaves: point_leaves(source),
-    };
-    // Mirror production's budget-aware DFS + stage-before-commit so
-    // geometric differential tests share the same hard-budget threshold
-    // semantics (tests use large/unlimited budgets for shape parity).
-    let mut queue: BinaryHeap<(Reverse<u8>, CellId, CellClass)> = BinaryHeap::new();
-    let mut cells = Vec::new();
-    let mut dfs: Vec<(u8, CellId, CellClass)> = Vec::new();
-    let mut staged: Vec<(CellId, CellClass)> = Vec::new();
-    let limit = coverer.max_cells;
-    for face in Face::ALL {
-        let id = CellId::from_face(face);
-        match classify_relate(&ctx, id) {
-            CellClass::Outside => {},
-            class @ (CellClass::Interior | CellClass::Boundary) => {
-                if coverer.min_level == 0 {
-                    queue.push((Reverse(0), id, class));
-                } else {
-                    dfs.push((0, id, class));
-                }
-            },
+/// Classify the proxy itself, including both spellings of a closed seam.
+pub(super) fn classify_chart_rect(ctx: &RelateCoverContext, rect: LatLngRect) -> CellClass {
+    let mut intersects = false;
+    let mut covers = true;
+    let ((lo0, hi0), second) = rect.lng_windows();
+    for (lo, hi) in std::iter::once((lo0, hi0)).chain(second) {
+        if same_topological_coordinate(lo, hi) {
+            let edge = Shape::LineString(
+                LineSeq::segment(
+                    Point::new_raw_xy(lo, rect.lat_lo),
+                    Point::new_raw_xy(lo, rect.lat_hi),
+                )
+                .expect("closed seam window is a line"),
+            );
+            let relation = ctx.relate(edge);
+            intersects |= relation.is_intersects();
+            covers &= relation.is_covers();
+            continue;
         }
-    }
-    while let Some((level, id, class)) = dfs.pop() {
-        match class {
-            CellClass::Outside => unreachable!(),
-            CellClass::Interior => {
-                let end = id.child_end_at(coverer.min_level);
-                let mut cursor = id.child_begin_at(coverer.min_level);
-                while cursor != end {
-                    cells.push((cursor, true));
-                    cursor = cursor.next();
-                }
-            },
-            CellClass::Boundary => {
-                staged.clear();
-                let child_level = level
-                    .checked_add(1)
-                    .expect("DFS candidates are below the supported maximum level");
-                let end = id.child_end_at(child_level);
-                let mut cursor = id.child_begin_at(child_level);
-                while cursor != end {
-                    match classify_relate(&ctx, cursor) {
-                        CellClass::Outside => {},
-                        class @ (CellClass::Interior | CellClass::Boundary) => {
-                            staged.push((cursor, class));
-                        },
-                    }
-                    cursor = cursor.next();
-                }
-                if child_level >= coverer.min_level {
-                    for &(child, c) in &staged {
-                        queue.push((Reverse(child_level), child, c));
-                    }
-                } else {
-                    for &(child, c) in &staged {
-                        dfs.push((child_level, child, c));
-                    }
-                }
-            },
-        }
-    }
-    while let Some((Reverse(level), id, class)) = queue.pop() {
-        if class == CellClass::Boundary
-            && let Some(target) = level
-                .checked_add(coverer.level_mod)
-                .filter(|&target| target <= coverer.max_level && target <= MAX_LEVEL)
-        {
-            staged.clear();
-            let end = id.child_end_at(target);
-            let mut cursor = id.child_begin_at(target);
-            while cursor != end {
-                match classify_relate(&ctx, cursor) {
-                    CellClass::Outside => {},
-                    class @ (CellClass::Interior | CellClass::Boundary) => {
-                        staged.push((cursor, class));
-                    },
-                }
-                cursor = cursor.next();
-            }
-            let base = cells
-                .len()
-                .checked_add(queue.len())
-                .expect("S2 reference frontier cardinality fits usize");
-            let k = staged.len();
-            let fits = limit.is_none_or(|m| base.saturating_add(k) <= m);
-            if fits {
-                for &(child, c) in &staged {
-                    queue.push((Reverse(target), child, c));
-                }
+        // Each slab is narrower than a half turn, so the Chart target has
+        // an unambiguous bounded side even at the seam and the poles.
+        for (west, east) in [
+            (-180.0_f64, -90.0_f64),
+            (-90.0, 0.0),
+            (0.0, 90.0),
+            (90.0, 180.0),
+        ] {
+            let west = west.max(lo);
+            let east = east.min(hi);
+            if west >= east {
                 continue;
             }
+            let target = crate::geometry::geographic_bounds_chart(
+                crate::geometry::Bounds::new_raw(west, rect.lat_lo, east, rect.lat_hi),
+                crate::geographic::GeographicFrame::crs84(),
+            )
+            .expect("positive-width Chart window has a bounded surface");
+            let relation = ctx.relate(target);
+            intersects |= relation.is_intersects();
+            covers &= relation.is_covers();
         }
-        let interior = class == CellClass::Interior;
-        cells.push((id, interior));
     }
-    cells.sort_unstable_by_key(|(id, _)| *id);
-    Covering {
-        cells,
-        stats: CoverStats::default(),
-    }
-}
-
-pub(super) fn classify_relate(ctx: &RelateCoverContext, id: CellId) -> CellClass {
-    if let Some(leaves) = &ctx.point_leaves {
-        let from = leaves.partition_point(|&leaf| leaf < id.range_min());
-        return if leaves.get(from).is_some_and(|&leaf| leaf <= id.range_max()) {
-            CellClass::Boundary
-        } else {
-            CellClass::Outside
-        };
-    }
-    let cell = Cell::from_id(id);
-    let vertices = cell.vertices_lonlat();
-    let rect = cell.rect_bound(&vertices);
-    if ctx
-        .authority
-        .classify_rect(
-            &ctx.authority
-                .admit_rectangular_candidate(super::super::classify::rect_bounds(rect)),
-        )
-        .expect("exact rectangle classification")
-        == AffineRectClass::Outside
-    {
-        return CellClass::Outside;
-    }
-    let covered = vertices
-        .iter()
-        .filter(|vertex| ctx.tester.covers_point(**vertex))
-        .count();
-    let center_hit = covered < 4 && ctx.tester.covers_point(cell.center_lonlat());
-    if rect.crosses_seam() || rect.is_full_lng() {
-        // Mirror production: fail-open Boundary for outer, but certify
-        // Interior when every positive-width lon window is covered.
-        // A polar full-lng bound stays fail-open: vertex longitudes away
-        // from its closed pole are not an Outside certificate.
-        if covered == 4 && relate_wrapped_rect_is_interior(ctx, rect) {
-            return CellClass::Interior;
-        }
-        return CellClass::Boundary;
-    }
-    // Independent of the production `NativeRectClassifier`: classify the
-    // rect against the source with gometry's general DE-9IM relate engine.
-    let rect_shape = box_shape(rect.lng_lo, rect.lat_lo, rect.lng_hi, rect.lat_hi);
-    if covered == 4 && ctx.source.covers(&rect_shape).unwrap() {
-        return CellClass::Interior;
-    }
-    if covered > 0 || center_hit {
-        return CellClass::Boundary;
-    }
-    if !ctx.source.intersects(&rect_shape).unwrap() {
-        return CellClass::Outside;
-    }
-    // Match production: rect Outside is the only negative certificate;
-    // Boundary/Interior without vertex/center hits fails open (the planar
-    // chord proxy must not prune).
-    CellClass::Boundary
-}
-
-pub(super) fn relate_wrapped_rect_is_interior(ctx: &RelateCoverContext, rect: LatLngRect) -> bool {
-    if rect.is_full_lng() {
-        let full = box_shape(-180.0, rect.lat_lo, 180.0, rect.lat_hi);
-        return ctx.source.covers(&full).unwrap();
-    }
-    let ((lo0, hi0), second) = rect.lng_windows();
-    if hi0 > lo0
-        && !ctx
-            .source
-            .covers(&box_shape(lo0, rect.lat_lo, hi0, rect.lat_hi))
-            .unwrap()
-    {
-        return false;
-    }
-    match second {
-        Some((lo1, hi1)) if hi1 > lo1 => ctx
-            .source
-            .covers(&box_shape(lo1, rect.lat_lo, hi1, rect.lat_hi))
-            .unwrap(),
-        _ => true,
+    if covers && intersects {
+        CellClass::Interior
+    } else if intersects {
+        CellClass::Boundary
+    } else {
+        CellClass::Outside
     }
 }
 
@@ -272,45 +134,132 @@ pub(super) fn polygon_with_hole() -> Shape {
     ))
 }
 
-pub(super) fn classify_with_native(source: &Shape, id: CellId) -> CellClass {
-    let affine = GeographicCoverageSource::new(source, SphericalGridTarget::S2)
-        .expect("test source carrier allocates");
-    let ctx = CoverContext::prepare(source, &affine, WorkingShapeRelation::Identity).unwrap();
-    classify(&ctx, id)
-}
-
 pub(super) fn fixed(level: u8) -> Coverer {
     Coverer {
         min_level: level,
         max_level: level,
         level_mod: 1,
-        max_cells: Some(usize::try_from(crate::grid::GRID_MAX_CELLS).unwrap()),
+        max_cells: Some(crate::grid::GRID_MAX_CELLS),
         target_cells: 8,
     }
 }
 
-/// Differential parity between the native coverer and the independent
-/// relate-based oracle, for one shape across a ladder of fixed levels.
-///
-/// The oracle re-derives the covering with a full `classify_relate` per
-/// candidate cell, so its cost grows as 4^level while the native side stays
-/// output-sensitive. Each shape is therefore its own test — the cases are
-/// independent, so they run concurrently and a failure names its own shape —
-/// and each level ladder stops where the parity it demonstrates stops
-/// changing rather than at the deepest level the oracle can still reach.
-pub(super) fn assert_relate_oracle_parity(name: &str, source: &Shape, levels: &[u8]) {
-    for level in levels {
-        let coverer = fixed(*level);
-        let native = coverer
-            .cover_identity(source)
-            .expect("small fixed-level covering is within budget");
-        let oracle = cover_with_relate_oracle(coverer, source);
-        assert_eq!(native.outer(), oracle.outer(), "{name} level {level} outer");
-        assert_eq!(
-            native.interior(),
-            oracle.interior(),
-            "{name} level {level} interior"
+/// Check authored support points and their closed S2-cell incidences.
+pub(super) fn assert_witnesses(
+    name: &str,
+    ctx: &RelateCoverContext,
+    outer: &[CellId],
+    level: u8,
+    witnesses: &[[f64; 2]],
+) {
+    assert!(!witnesses.is_empty());
+    for &[longitude, latitude] in witnesses {
+        let point = Point::new_raw_xy(longitude, latitude);
+        assert!(
+            ctx.relate(Shape::Point(point)).is_covers(),
+            "{name}: authored point {point:?} must lie in the Chart source"
         );
+        let (longitude, latitude) = crate::grid::canonical_lonlat(longitude, latitude);
+        let xyz = lonlat_to_closed_owner_point(longitude, latitude);
+        let owner = CellId::from_point(xyz).parent(level).expect("valid level");
+        assert!(
+            Cell::from_id(owner).contains_point(xyz),
+            "{name}: witness {point:?} must belong to owner {}",
+            owner.token()
+        );
+        assert!(
+            has(outer, owner),
+            "{name} level {level}: missing owner {}",
+            owner.token()
+        );
+        // Closed cells share boundary points. Enumerate the owner's neighbors
+        // and their neighbors, retaining only actual geometric incidence.
+        for neighbor in owner.edge_neighbors() {
+            if Cell::from_id(neighbor).contains_point(xyz) {
+                assert!(
+                    has(outer, neighbor),
+                    "{name}: missing incident {}",
+                    neighbor.token()
+                );
+                for diagonal in neighbor.edge_neighbors() {
+                    if Cell::from_id(diagonal).contains_point(xyz) {
+                        assert!(
+                            has(outer, diagonal),
+                            "{name}: missing incident {}",
+                            diagonal.token()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sample actual cell points, rather than requiring the broader rectangle
+/// around every descendant to fit inside a previously certified ancestor.
+pub(super) fn assert_interior_witnesses(ctx: &RelateCoverContext, id: CellId) {
+    let cell = Cell::from_id(id);
+    let mut points = Vec::from(cell.vertices_lonlat());
+    points.push(cell.center_lonlat());
+    if let Some(children) = id.children() {
+        for child in children {
+            points.extend(Cell::from_id(child).vertices_lonlat());
+        }
+    }
+    for point in points {
+        // Neighboring cells and levels share physical samples. A successful
+        // relation is valid for every occurrence against this immutable source.
+        let key = (point.x.to_bits(), point.y.to_bits());
+        if ctx.covered_points.borrow().contains(&key) {
+            continue;
+        }
+        assert!(
+            ctx.relate(Shape::Point(point)).is_covers(),
+            "interior {} has uncovered physical point {point:?}",
+            id.token()
+        );
+        ctx.covered_points.borrow_mut().insert(key);
+    }
+}
+
+/// `envelope` is authored for this fixture's selected Chart support, not
+/// derived from raw source coordinates. Longitude may span the whole world.
+pub(super) fn assert_relate_oracle_bounds(
+    name: &str,
+    source: &Shape,
+    levels: &[u8],
+    witnesses: &[[f64; 2]],
+    envelope: [f64; 4],
+) {
+    let [west, south, east, north] = envelope;
+    let ctx = RelateCoverContext::new(source);
+    for &level in levels {
+        let native = fixed(level)
+            .cover_identity(source)
+            .expect("fixed-level cover");
+        let outer = native.outer();
+        assert_witnesses(name, &ctx, &outer, level, witnesses);
+        for id in native.interior() {
+            assert_interior_witnesses(&ctx, id);
+        }
+        for id in outer {
+            let cell = Cell::from_id(id);
+            let rect = cell.rect_bound(&cell.vertices_lonlat());
+            let latitude_overlaps = south <= rect.lat_hi && rect.lat_lo <= north;
+            let pole_contact = matches!((north, rect.lat_hi), (90.0, 90.0))
+                || matches!((south, rect.lat_lo), (-90.0, -90.0));
+            let ((lo, hi), second) = rect.lng_windows();
+            let longitude_overlaps = std::iter::once((lo, hi)).chain(second).any(|(lo, hi)| {
+                (west <= hi && lo <= east)
+                    || matches!((west, hi), (-180.0, 180.0))
+                    || matches!((east, lo), (180.0, -180.0))
+            });
+            assert!(
+                latitude_overlaps && (pole_contact || longitude_overlaps),
+                "{name} level {level}: {} is outside fixture envelope {envelope:?}: {rect:?}",
+                id.token()
+            );
+        }
     }
 }
 

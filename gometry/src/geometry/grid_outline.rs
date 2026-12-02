@@ -1,13 +1,13 @@
-use crate::Frame;
 use crate::error::Result;
 use crate::geometry::publication::{
     FinishedGeometry, ProducerDrawingReceipt, ProducerReceipt, PublicationCall, PublicationOutcome,
     PublicationRejection, StorageTarget, finish_geographic,
 };
+use crate::geometry::space::Space;
 use crate::geometry::{GeometryErrorKind, Shape};
 use crate::work::Unmetered;
 
-pub(crate) fn finish_grid_outline(shape: Shape, frame: Frame) -> Result<FinishedGeometry> {
+pub(crate) fn finish_grid_outline(shape: Shape, frame: Space) -> Result<FinishedGeometry> {
     if !matches!(&shape, Shape::Polygon(_) | Shape::MultiPolygon(_)) {
         return Err(GeometryErrorKind::Invalid(
             "grid outline producer returned a non-polygonal shape".into(),
@@ -41,7 +41,7 @@ pub(crate) fn finish_grid_outline(shape: Shape, frame: Frame) -> Result<Finished
 #[cfg(test)]
 mod tests {
     use super::finish_grid_outline;
-    use crate::Frame;
+    use crate::crs::frame::Frame;
     use crate::geometry::Shape;
     use crate::geometry::embedding_completion::literals::{FlatLiteralLayout, LiteralAddress};
     use crate::geometry::embedding_completion::storage::FrozenLiteralBuffers;
@@ -49,6 +49,7 @@ mod tests {
         ProducerDrawingReceipt, ProducerReceipt, PublicationCall, PublicationOutcome,
         PublicationRejection, StorageTarget, finish_geographic,
     };
+    use crate::geometry::space::Space;
     use crate::work::Unmetered;
 
     #[test]
@@ -76,7 +77,7 @@ mod tests {
         match finish_geographic(
             PublicationCall::new(
                 ProducerReceipt::ProducerDrawing(receipt),
-                Frame::Crs(crate::wgs84_crs()),
+                Space::planar(Frame::Crs(crate::wgs84_crs())),
                 &mut work,
             ),
             StorageTarget::Scalar,
@@ -102,11 +103,14 @@ mod tests {
     #[test]
     fn finish_grid_outline_reads_back_the_frozen_polygon() {
         let expected = crate::io::parse_wkt("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))").unwrap();
-        let finished =
-            finish_grid_outline(expected.clone(), Frame::Crs(crate::wgs84_crs())).unwrap();
+        let finished = finish_grid_outline(
+            expected.clone(),
+            Space::planar(Frame::Crs(crate::wgs84_crs())),
+        )
+        .unwrap();
         let (actual, frame) = finished.into_scalar().unwrap();
         assert_eq!(actual, expected);
-        assert_eq!(frame, Frame::Crs(crate::wgs84_crs()));
+        assert_eq!(frame, Space::planar(Frame::Crs(crate::wgs84_crs())));
         assert!(matches!(actual, Shape::Polygon(_)));
     }
 }

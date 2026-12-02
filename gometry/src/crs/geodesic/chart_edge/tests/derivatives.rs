@@ -1,3 +1,27 @@
+#[rstest::rstest]
+#[case::small_axis(1.0e-280)]
+#[case::unit_axis(1.0)]
+#[case::large_axis(1.0e300)]
+fn thin_oblate_equatorial_meridian_velocity_retains_axis_scaling(#[case] semi_major: f64) {
+    let axis_ratio = 2.0_f64.powi(-53);
+    let geodesic = Geodesic::new(semi_major, 1.0 - axis_ratio);
+    let meridian = ChartEdge::new(
+        Point::new_raw_xy(0.0, 0.0),
+        Point::new_raw_xy(0.0, 1.0),
+        degrees(),
+    )
+    .unwrap();
+    // The equatorial meridian radius is a * beta². The absolute allowance
+    // covers four subnormal rounding steps for the small-axis case.
+    let expected = (semi_major * 2.0_f64.powi(-106)) * ONE_DEGREE;
+    approx::assert_relative_eq!(
+        meridian.derivatives(0.0, &geodesic).speed,
+        expected,
+        epsilon = 4.0 * f64::from_bits(1),
+        max_relative = 8.0 * f64::EPSILON,
+    );
+}
+
 #[test]
 fn analytic_chart_differentials_contain_meridians_obliques_and_parallels() {
     let meridian_geodesic = wgs84();

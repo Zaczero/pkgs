@@ -2,6 +2,87 @@ use super::*;
 use crate::geometry::ordinates::take_source_arc_activity;
 
 #[test]
+fn spherical_subdivision_follows_the_original_arc() {
+    let source = CoordSeq::try_from_vecs(
+        vec![0.0, 90.0],
+        vec![30.0, 30.0],
+        Some(vec![0.0, 20.0]),
+        Some(vec![10.0, 30.0]),
+    )
+    .unwrap();
+    let sphere = geographiclib_rs::Geodesic::new(7.0, 0.0);
+    let mut budget = ExpansionBudget::new("segmentize", "fraction");
+    let output = densify_points_budgeted_with_placement(
+        &source,
+        0.5,
+        &SegmentPlacement::Spherical(&sphere, GeographicFrame::crs84(), None),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(output.len(), 3);
+    let midpoint = output.nth_coord(1);
+    approx::assert_abs_diff_eq!(midpoint.x, 45.0, epsilon = 1e-12);
+    approx::assert_abs_diff_eq!(
+        midpoint.y,
+        (2.0_f64 / 3.0).sqrt().atan().to_degrees(),
+        epsilon = 1e-12,
+    );
+    assert_eq!(midpoint.z(), Some(10.0));
+    assert_eq!(midpoint.m(), Some(20.0));
+}
+
+#[test]
+fn literal_geographic_subdivision_retains_full_longitude_travel() {
+    let source = CoordSeq::try_from_vecs(
+        vec![0.0, 720.0],
+        vec![0.0, 0.0],
+        None,
+        Some(vec![0.0, 100.0]),
+    )
+    .unwrap();
+    let sphere = geographiclib_rs::Geodesic::new(7.0, 0.0);
+    let mut budget = ExpansionBudget::new("segmentize", "fraction");
+    let output = densify_points_budgeted_with_placement(
+        &source,
+        0.5,
+        &SegmentPlacement::Literal(&sphere, GeographicFrame::crs84()),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(output.len(), 3);
+    let midpoint = output.nth_coord(1);
+    assert_eq!(midpoint.x, 360.0);
+    assert_eq!(midpoint.y, 0.0);
+    assert_eq!(midpoint.m(), Some(50.0));
+}
+
+#[test]
+fn literal_physical_subdivision_carries_affine_source_ordinates() {
+    let source = CoordSeq::try_from_vecs(
+        vec![0.0, 120.0],
+        vec![0.0, 60.0],
+        Some(vec![0.0, 100.0]),
+        Some(vec![0.0, 100.0]),
+    )
+    .unwrap();
+    let sphere = geographiclib_rs::Geodesic::new(7.0, 0.0);
+    let mut budget = ExpansionBudget::new("segmentize", "fraction");
+    let output = densify_points_budgeted_with_placement(
+        &source,
+        0.5,
+        &SegmentPlacement::Literal(&sphere, GeographicFrame::crs84()),
+        &mut budget,
+    )
+    .unwrap();
+    let midpoint = output.nth_coord(1);
+    let parameter = midpoint.x / 120.0;
+    assert!(parameter < 0.49);
+    approx::assert_abs_diff_eq!(midpoint.y, 60.0 * parameter, epsilon = 1e-12);
+    approx::assert_abs_diff_eq!(midpoint.z().unwrap(), 100.0 * parameter, epsilon = 1e-11);
+    approx::assert_abs_diff_eq!(midpoint.m().unwrap(), 100.0 * parameter, epsilon = 1e-11);
+}
+
+#[test]
 fn ordinary_chart_stations_keep_common_root_carry_without_remeasurement() {
     let source = CoordSeq::try_from_vecs(
         vec![0.0, 120.0],
@@ -13,11 +94,11 @@ fn ordinary_chart_stations_keep_common_root_carry_without_remeasurement() {
     let geodesic = geographiclib_rs::Geodesic::new(6_378_137.0, 1.0 / 298.257_223_563);
     crate::crs::reset_quadrature_test_progress();
     let _ = take_source_arc_activity();
-    let mut budget = ExpansionBudget::new("segmentize", "piece_counts");
-    let output = segmentize_points_with_piece_counts_budgeted(
+    let mut budget = ExpansionBudget::new("segmentize", "fraction");
+    let output = densify_points_budgeted_with_placement(
         &source,
-        &[NonZeroUsize::new(4).unwrap()],
-        &SegmentPlacement::Chart(&geodesic, GeographicFrame::crs84()),
+        0.25,
+        &SegmentPlacement::Chart(&geodesic, GeographicFrame::crs84(), None),
         &mut budget,
     )
     .unwrap();
@@ -29,93 +110,36 @@ fn ordinary_chart_stations_keep_common_root_carry_without_remeasurement() {
     assert_eq!(activity.root_resolutions, 3);
     assert_eq!(output.nth_coord(0), source.nth_coord(0));
     assert_eq!(output.nth_coord(4), source.nth_coord(1));
-}
-
-#[test]
-fn chart_station_refinements_measure_their_own_original_root_parameter() {
-    let source = CoordSeq::try_from_vecs(
-        vec![0.0, 360.0],
-        vec![80.0, 10.0],
-        Some(vec![7.0, 47.0]),
-        Some(vec![101.0, 701.0]),
-    )
-    .unwrap();
-    let geodesic = geographiclib_rs::Geodesic::new(6_378_137.0, 1.0 / 298.257_223_563);
-    let frame = GeographicFrame::crs84();
-    let edge = crate::crs::ChartEdge::new(source.nth_coord(0), source.nth_coord(1), frame).unwrap();
-    let length = edge.length(&geodesic).unwrap();
-    let station = edge.locate_t(length / 2.0, length, &geodesic).unwrap();
-    assert!(station.parameter() > 0.5);
-    crate::crs::reset_quadrature_test_progress();
-    let mut budget = ExpansionBudget::new("segmentize", "piece_counts");
-    let (output, ranges) = segmentize_chart_points_with_piece_counts_budgeted(
-        &source,
-        &[NonZeroUsize::new(2).unwrap()],
-        &geodesic,
-        frame,
-        &mut budget,
-    )
-    .unwrap();
-    let progress = crate::crs::quadrature_test_progress();
-    let refinement_count = output.len() - 3;
-    assert!(refinement_count > 0);
-    assert_eq!(ranges.parameters.len(), output.len());
-    for (index, &parameter) in ranges.parameters.iter().enumerate() {
-        let fraction = edge
-            .arclength_fraction(parameter, Some(length), &geodesic)
-            .unwrap();
-        let (z, m) = crate::geometry::source_ordinate_values_at_fraction(
-            source.nth_coord(0),
-            source.nth_coord(1),
-            source.axes(),
-            fraction,
-        );
-        let actual = output.nth_coord(index);
-        approx::assert_relative_eq!(
-            actual.z().unwrap(),
-            z.0.unwrap(),
-            max_relative = 64.0 * f64::EPSILON,
-        );
-        approx::assert_relative_eq!(
-            actual.m().unwrap(),
-            m.0.unwrap(),
-            max_relative = 64.0 * f64::EPSILON,
-        );
+    for (index, expected_z, expected_m) in [(1, 17.0, 251.0), (2, 27.0, 401.0), (3, 37.0, 551.0)] {
+        let point = output.nth_coord(index);
+        approx::assert_abs_diff_eq!(point.z().unwrap(), expected_z, epsilon = 1e-9);
+        approx::assert_abs_diff_eq!(point.m().unwrap(), expected_m, epsilon = 1e-9);
     }
-    assert_eq!(
-        usize::try_from(progress.fraction_measurements).unwrap(),
-        refinement_count,
-    );
-    assert_eq!(output.nth_coord(0), source.nth_coord(0));
-    assert_eq!(output.nth_coord(output.len() - 1), source.nth_coord(1));
 }
 
 #[test]
-fn chart_piece_counts_refine_only_requested_edges_and_preserve_ordinates() {
+fn chart_max_length_refines_long_edges_and_preserves_ordinates() {
     let line = CoordSeq::try_from_vecs(
-        vec![0.0, 1.0, 1.0, 2.0],
+        vec![0.0, 0.25, 0.25, 0.5],
         vec![0.0, 0.0, 1.0, 1.0],
         Some(vec![1.0, 2.0, 32.0, 33.0]),
         Some(vec![10.0, 20.0, 80.0, 90.0]),
     )
     .unwrap();
     let geodesic = geographiclib_rs::Geodesic::new(6_371_000.0, 0.0);
-    let counts = [
-        NonZeroUsize::new(1).unwrap(),
-        NonZeroUsize::new(3).unwrap(),
-        NonZeroUsize::new(1).unwrap(),
-    ];
-    let mut budget = ExpansionBudget::new("buffer", "quadrant_segments");
+    // Forty kilometres splits the one-degree meridian into three pieces,
+    // while both quarter-degree horizontal edges already fit the limit.
+    let mut budget = ExpansionBudget::new("segmentize", "max_segment_length");
     budget.add(7).unwrap();
-    let refined = segmentize_points_with_piece_counts_budgeted(
+    let refined = segmentize_points_budgeted(
         &line,
-        &counts,
-        &SegmentPlacement::Chart(&geodesic, GeographicFrame::crs84()),
+        40_000.0,
+        &SegmentPlacement::Chart(&geodesic, GeographicFrame::crs84(), None),
         &mut budget,
     )
     .unwrap();
 
-    assert_eq!(refined.xs(), &[0.0, 1.0, 1.0, 1.0, 1.0, 2.0]);
+    assert_eq!(refined.xs(), &[0.0, 0.25, 0.25, 0.25, 0.25, 0.5]);
     assert_eq!(refined.ys(), &[0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0]);
     for (actual, expected) in refined
         .zs()
@@ -144,11 +168,8 @@ fn chart_piece_counts_refine_only_requested_edges_and_preserve_ordinates() {
     assert_eq!(budget.used(), 9);
 }
 #[test]
-fn chart_support_parameters_compose_exact_partial_ranges_in_reversed_grad_frames() {
+fn chart_stations_preserve_source_fields_in_reversed_grad_frames() {
     use crate::geographic::{AngularFactor, GeographicAxisOrientation};
-    use crate::geometry::ExactRational;
-    use crate::geometry::ordinates::{RootId, RootRange};
-    use crate::geometry::segments::projection::segment_projection;
 
     let grad = AngularFactor::try_new("grad", std::f64::consts::TAU / 400.0).unwrap();
     let frame = GeographicFrame::try_new_with_orientation(
@@ -173,37 +194,16 @@ fn chart_support_parameters_compose_exact_partial_ranges_in_reversed_grad_frames
             crate::geometry::MOrdinate(Some(500.0)),
         ),
     ];
-    let piece_count = NonZeroUsize::new(4).unwrap();
-
     for points in [source, [source[1], source[0]]] {
         let coordinates = CoordSeq::try_from_points(&points).unwrap();
-        let mut budget = ExpansionBudget::new("minimum_clearance", "input_refinement");
-        let (refined, ranges) = segmentize_chart_points_with_piece_counts_budgeted(
+        let mut budget = ExpansionBudget::new("segmentize", "fraction");
+        let refined = densify_points_budgeted_with_placement(
             &coordinates,
-            &[piece_count],
-            &geodesic,
-            frame,
+            0.25,
+            &SegmentPlacement::Chart(&geodesic, frame, None),
             &mut budget,
         )
         .unwrap();
-
-        assert_eq!(ranges.edge_ends, [ranges.parameters.len()]);
-        assert_eq!(ranges.parameters.len(), refined.len());
-        assert_eq!(
-            ranges.parameters.first().unwrap().to_bits(),
-            0.0_f64.to_bits()
-        );
-        assert_eq!(
-            ranges.parameters.last().unwrap().to_bits(),
-            1.0_f64.to_bits()
-        );
-        for pair in ranges.parameters.windows(2) {
-            assert!(
-                pair.first()
-                    .zip(pair.get(1))
-                    .is_some_and(|(left, right)| left < right)
-            );
-        }
 
         let edge = crate::crs::ChartEdge::new(
             Point::new_raw_xy(points[0].x, points[0].y),
@@ -216,52 +216,23 @@ fn chart_support_parameters_compose_exact_partial_ranges_in_reversed_grad_frames
             .locate_t(length / 4.0, length, &geodesic)
             .unwrap()
             .parameter();
-        assert!(ranges.parameters.iter().any(|parameter| {
-            (*parameter - first_equal_arclength_parameter).abs() <= 8.0 * f64::EPSILON
-        }));
         assert_ne!(first_equal_arclength_parameter, 0.25);
-
-        let interval_index = 1;
-        let first_support_interval = ranges.parameters.windows(2).nth(interval_index).unwrap();
-        let first_interval = first_support_interval
-            .first()
-            .zip(first_support_interval.get(1))
-            .map(|(start, end)| (*start, *end))
+        let station = edge
+            .chart_position(first_equal_arclength_parameter)
             .unwrap();
-        assert!(first_interval.0 > 0.0);
-        assert!(first_interval.1 < 1.0);
-        let first_segment = Segment {
-            start: refined.nth_coord(interval_index).xy(),
-            end: refined.nth_coord(interval_index + 1).xy(),
-        };
-        let selected_xy = XY::new(
-            f64::midpoint(first_segment.start.x, first_segment.end.x),
-            f64::midpoint(first_segment.start.y, first_segment.end.y),
-        );
-        let local_parameter = segment_projection(selected_xy, first_segment)
-            .unwrap()
-            .exact_fraction()
-            .unwrap();
-        let source_start = ExactRational::from_f64(first_interval.0);
-        let source_end = ExactRational::from_f64(first_interval.1);
-        let range = RootRange::from_mapped(
-            RootId::from_index(0),
-            source_start.clone(),
-            source_end.clone(),
-            ExactRational::zero(),
-            ExactRational::one(),
-        )
-        .unwrap();
-        let request = range.request_at(&local_parameter).unwrap().unwrap();
-        let expected = source_start
-            .try_add(
-                &source_end
-                    .try_subtract(&source_start)
-                    .unwrap()
-                    .try_product(&local_parameter)
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(request.parameter(), &expected);
+        let point = refined
+            .iter()
+            .find(|point| {
+                (point.x - station.x).abs() < 1e-10 && (point.y - station.y).abs() < 1e-10
+            })
+            .expect("the first requested arclength station is emitted");
+        let expected_z =
+            points[0].z().unwrap() + 0.25 * (points[1].z().unwrap() - points[0].z().unwrap());
+        let expected_m =
+            points[0].m().unwrap() + 0.25 * (points[1].m().unwrap() - points[0].m().unwrap());
+        approx::assert_abs_diff_eq!(point.z().unwrap(), expected_z, epsilon = 1e-9);
+        approx::assert_abs_diff_eq!(point.m().unwrap(), expected_m, epsilon = 1e-9);
+        assert_eq!(refined.nth_coord(0), points[0]);
+        assert_eq!(refined.nth_coord(refined.len() - 1), points[1]);
     }
 }

@@ -23,13 +23,6 @@ pub(super) struct ArealCells {
     pub(super) nodes: Vec<bool>,
 }
 
-pub(super) struct BoundarySelection {
-    pub(super) cells: ArealCells,
-    pub(super) boundary_nodes: Vec<NodeId>,
-    pub(super) has_curve_support: bool,
-    pub(super) has_point_support: bool,
-}
-
 impl ArealCells {
     pub(super) fn emission_plan(
         &self,
@@ -55,8 +48,7 @@ impl ArealCells {
         selected.resize(self.spans.len(), false);
         for (slot, &span) in edges.iter().enumerate() {
             let left = global.walk_faces[topology.face_of[slot] as usize] as usize;
-            let twin = topology.twins[slot] as usize;
-            let right = global.walk_faces[topology.face_of[twin] as usize] as usize;
+            let right = global.walk_faces[topology.opposite_face(slot) as usize] as usize;
             if self.faces[left] && !self.faces[right] {
                 selected[span as usize] = true;
             }
@@ -93,6 +85,29 @@ impl ArealCells {
             plan.points.push((node, plan.face_quotient[host as usize]));
         }
         Ok(plan)
+    }
+
+    /// Retain selected edges unless they are absorbed on both sides by area.
+    /// This keeps both the areal boundary and residual linework.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "span, slot, and face IDs share one topology"
+    )]
+    pub(super) fn selected_feature_spans(
+        &self,
+        topology: &IndexedTopology,
+        edges: &[u32],
+        global: &GlobalFaces,
+    ) -> Vec<bool> {
+        let mut spans = self.spans.clone();
+        for (slot, &span) in edges.iter().enumerate() {
+            let left = global.walk_faces[topology.face_of[slot] as usize] as usize;
+            let right = global.walk_faces[topology.opposite_face(slot) as usize] as usize;
+            if self.faces[left] && self.faces[right] {
+                spans[span as usize] = false;
+            }
+        }
+        spans
     }
 
     #[expect(

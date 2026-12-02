@@ -7,9 +7,7 @@
 # ignore, but Pyright correctly sees no assignment error in a stub.
 # pyright: reportUnnecessaryTypeIgnoreComment=false
 # Runtime dunder declarations below are intentional protocol surface, even where
-# Ruff's generic stub heuristic considers them redundant.
-# Keep the builtin object class explicit: PYI055's combined form is rejected by mypy.
-# ruff: file-ignore[str-or-repr-defined-in-stub, unnecessary-type-union]
+# Ruff's current stub heuristics do not flag these declarations.
 # Native sequence methods keep their runtime-accurate signatures rather than
 # widening them to match collections.abc.Sequence's protocol declarations.
 # pyright: reportIncompatibleMethodOverride=false
@@ -111,7 +109,6 @@ from gometry._types import (
     NavigationPath,
     NestedCoordinates,
     Origin,
-    PandasIndex,
     PandasSeries,
     ParseFormat,
     PolarsSeries,
@@ -120,8 +117,6 @@ from gometry._types import (
     PyArrowCapsule,
     PyArrowChunkedArray,
     PyArrowNativeFile,
-    PyArrowRecordBatch,
-    PyArrowRecordBatchReader,
     PyArrowSchemaCapsule,
     PyArrowTable,
     RepairMethod,
@@ -130,12 +125,10 @@ from gometry._types import (
     SmoothMethod,
     SpatialCurve,
     SupportsArrowArray,
-    SupportsArrowStream,
     SupportsGeoInterface,
     SymmetricTopologicalPredicate,
     TopologicalPredicate,
     TransformDirection,
-    VoronoiClip,
     WktAxisRule,
     WktVersion,
     _EpochInput,
@@ -148,7 +141,7 @@ _GeometryOtherT = TypeVar('_GeometryOtherT', bound=Geometry)
 _GeometryRowT = TypeVar('_GeometryRowT', bound=Geometry | None)
 _GeometryBatch: TypeAlias = GeometryArray[_GeometryRowT] | Iterable[_GeometryRowT]
 # Dissolve group key element type (the `by` iterable's element type).
-_GroupKeyT = TypeVar('_GroupKeyT', bound=Hashable)
+_GroupKeyT = TypeVar('_GroupKeyT')
 _DefaultT = TypeVar('_DefaultT')
 # Element type of a `GeometryArray`, including `None` when the array is
 # nullable. Covariant so `GeometryArray[Point]` is a `GeometryArray[Geometry]`
@@ -162,7 +155,7 @@ _GeometryT_co = TypeVar(
 _CircleT_co = TypeVar(
     '_CircleT_co', bound=Circle | None, covariant=True, default=Circle
 )
-# One row of a `ListArray` sequence may be a flat payload or a missing source row.
+# One row of a `Groups` sequence may be a flat payload or a missing source row.
 _GroupRowT_co = TypeVar(
     '_GroupRowT_co',
     bound=np.ndarray[Any, Any] | GeometryArray[Any] | CellArray[Any] | None,
@@ -184,6 +177,7 @@ __version__: Final[str]
 
 __all__ = [
     'CRS',
+    'TIN',
     'AccuracyWarning',
     'ArrowValue',
     'CRSError',
@@ -193,8 +187,11 @@ __all__ = [
     'Circle',
     'CircleArray',
     'CircleArrayIterator',
+    'CircularString',
+    'CompoundCurve',
     'Coordinates',
     'CoordinatesIterator',
+    'CurvePolygon',
     'GeohashCell',
     'Geometry',
     'GeometryArray',
@@ -204,6 +201,8 @@ __all__ = [
     'GeometryParts',
     'GeometryPartsIterator',
     'GeometryTypeError',
+    'Groups',
+    'GroupsIterator',
     'H3Cell',
     'H3Edge',
     'H3EdgeArray',
@@ -213,26 +212,32 @@ __all__ = [
     'H3VertexArrayIterator',
     'InvalidGeometryError',
     'LineString',
-    'ListArray',
-    'ListArrayIterator',
+    'MultiCurve',
     'MultiLineString',
     'MultiPoint',
     'MultiPolygon',
+    'MultiSurface',
     'ParseError',
     'Point',
     'Polygon',
-    'RepresentabilityError',
+    'PolyhedralSurface',
     'ResourceLimitError',
     'S2Cell',
+    'Space',
     'SpatialIndex',
     'SpatialIndexIterator',
+    'Sphere',
     'Tile',
     'TransformError',
+    'Triangle',
     'ValidationReport',
     'area',
     'bearing',
     'box',
     'boxes',
+    'cell_difference',
+    'cell_intersection',
+    'cell_union',
     'contains',
     'contains_properly',
     'coverage_clean',
@@ -273,7 +278,6 @@ __all__ = [
     'equals_exact',
     'equals_identical',
     'frechet_distance',
-    'from_arrow',
     'from_geojson',
     'from_polyline',
     'from_wkb',
@@ -325,6 +329,8 @@ __all__ = [
     'tile_bounding_cell',
     'tile_cells',
     'tile_cover',
+    'to_feature',
+    'to_feature_collection',
     'touches',
     'union',
     'union_all',
@@ -388,28 +394,26 @@ _ArealLike: TypeAlias = (
     Polygon | MultiPolygon | Buffer | Mapping[str, Any] | SupportsGeoInterface
 )
 
-_ArrowInput: TypeAlias = (
-    SupportsArrowArray
-    | SupportsArrowStream
-    | PyArrowArray
-    | PyArrowChunkedArray
-    | PyArrowTable
-    | PyArrowRecordBatch
-    | PyArrowRecordBatchReader
-)
-
 class AccuracyWarning(UserWarning):
     """A CRS transform used a lower-accuracy fallback because a required grid is unavailable."""
 
 class GeometryError(ValueError):
-    """A geometry, parameter value, or metadata value is invalid."""
+    """A geometry, parameter, metadata value, or requested operation precision is incompatible."""
 
+    category: Literal['layout', 'metadata'] | None
+    """GeoParquet admission category, or ``None`` for other geometry errors."""
     code: str | None
     """Stable machine-readable reason code when the error has one (else ``None``)."""
+    operation: str | None
+    """Operation name for a structured operation error, including precision incompatibility."""
+    row: int | None
+    """Zero-based logical array row for a precision incompatibility, when applicable."""
+    group: int | None
+    """Zero-based dissolve group in first-present key order for a precision incompatibility."""
     param: str | None
-    """The offending parameter name for invalid-value errors (else ``None``)."""
+    """The offending parameter's name, for value-lane errors (else ``None``)."""
     value: float | None
-    """The offending numeric value for invalid-value errors (else ``None``)."""
+    """The offending numeric value, for value-lane errors (else ``None``)."""
 
 class InvalidGeometryError(GeometryError):
     """A geometry violates a structural or numeric rule."""
@@ -427,9 +431,8 @@ class InvalidGeometryError(GeometryError):
     location: tuple[float, float] | None
     """Coordinate witness for the validity issue (else ``None``).
 
-    For geographic topology issues, the location is a canonical coordinate of
-    the contact point or overlap, chosen deterministically by minimum latitude
-    then longitude.
+    For quotient-topology issues, the location is a canonical coordinate of the
+    issue's contact set, chosen deterministically by minimum latitude then longitude.
     """
 
 class GeometryTypeError(TypeError):
@@ -439,14 +442,6 @@ class GeometryTypeError(TypeError):
     """The expected geometry kind, for wrong-kind errors (else ``None``)."""
     got: str | None
     """The received geometry kind when known (else ``None``)."""
-
-class RepresentabilityError(OverflowError):
-    """An exact geometric result cannot be represented in binary64."""
-
-    code: str | None
-    """Stable machine-readable reason code when the error has one (else ``None``)."""
-    operation: str | None
-    """The operation whose result could not be represented (else ``None``)."""
 
 class ResourceLimitError(RuntimeError):
     """An operation exceeded its output or computation budget."""
@@ -466,7 +461,7 @@ class CRSError(GeometryError):
     """A CRS could not be created, identified, exported, or used."""
 
     crs: str | None
-    """The offending CRS when known (else ``None``)."""
+    """The offending CRS, for axis-unit-mismatch errors (else ``None``)."""
 
 class CRSMismatchError(CRSError):
     """Operands carry incompatible CRS or coordinate-epoch metadata."""
@@ -494,7 +489,7 @@ class ParseError(GeometryError):
     format: ParseFormat | None
     """Which codec rejected the input."""
     position: int | None
-    """Zero-based byte offset where WKT/EWKT, WKB, or polyline parsing detected the error; otherwise None when unavailable."""
+    """Zero-based UTF-8 byte offset where WKT/EWKT parsing detected the error; WKB reports a binary byte offset; otherwise None when unavailable."""
     path: str | None
     """JSONPath-like location of the malformed value, when available."""
 
@@ -512,7 +507,7 @@ class CoordinatesIterator:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
     def __iter__(self) -> Self:
         """Implement iter(self)."""
@@ -593,7 +588,7 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         """
     def __sizeof__(self) -> int:
         """``sys.getsizeof`` support: Python's allocation base plus the logical
-        native coordinate heap retained by this view (ordinate payload and
+        Rust-side coordinate heap retained by this view (ordinate payload and
         structural row metadata for array-backed views). Shared backing buffers
         are estimated from the visible view, not the full parent allocation.
         Parent geometry/array sidecars (prepared caches, coverage membership,
@@ -602,10 +597,8 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
-    def __repr__(self) -> str:
-        """Return the bounded representation of this coordinate view."""
     def __reduce__(self) -> tuple[Callable[..., Coordinates], tuple[Any, ...]]:
         """Restore a Coordinates view from its owning geometry or array and
         selected layout.
@@ -730,11 +723,6 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         Coordinates
             The same coordinates with the selected view layout.
 
-        Raises
-        ------
-        GeometryError
-            If ``axes`` is not one of ``'XY'``, ``'XYZ'``, ``'XYM'``, or ``'XYZM'``.
-
         Examples
         --------
         >>> import gometry as gm
@@ -827,12 +815,6 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         self, *, index: Literal[True]
     ) -> dict[
         str, npt.NDArray[np.float64] | np.ndarray[tuple[int], np.dtype[np.int64]]
-    ]: ...
-    @overload
-    def to_dict(
-        self, *, index: bool
-    ) -> dict[
-        str, npt.NDArray[np.float64] | np.ndarray[tuple[int], np.dtype[np.int64]]
     ]:
         """Return a dependency-free column dict — ``{'x': ndarray, 'y': ndarray, …}`` — ready
         for ``pandas``/``polars`` (``pd.DataFrame(coords.to_dict())``).
@@ -861,6 +843,145 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
 _CoordinatesInput: TypeAlias = Iterable[_Coordinate] | Coordinates
 _RingsInput: TypeAlias = Iterable[_CoordinatesInput]
 
+@final
+class Space:
+    """Coordinate reference frame and geometric interpretation.
+
+    Notes
+    -----
+    Space is immutable interpretation metadata. Constructing or replacing it
+    does not transform coordinates. Equality and hashing use retained CRS
+    identity, model and epoch, rather than operational CRS compatibility.
+    """
+
+    def __new__(
+        cls,
+        *,
+        crs: CrsInput | None = None,
+        model: Literal['planar', 'chart', 'spherical'] = 'planar',
+        epoch: _EpochInput | None = None,
+    ) -> Self:
+        """Construct the immutable interpretation to assign to coordinates.
+
+        Parameters
+        ----------
+        crs : CRS-like or None, default None
+            The reference frame. Omission means unreferenced coordinates.
+        model : {"planar", "chart", "spherical"}, default "planar"
+            Straight coordinate segments, periodic longitude/latitude segments,
+            or minor great-circle arcs. Chart and Spherical require a geographic CRS.
+        epoch : numeric scalar, 0-D numeric array, or None, default None
+            Finite coordinate epoch in decimal years, when the CRS admits one.
+
+        Returns
+        -------
+        Space
+            The coordinate reference frame, geometric model, and epoch to assign.
+
+        Raises
+        ------
+        CRSError
+            If the CRS cannot be resolved, does not admit the requested model
+            or epoch, or is missing when a coordinate epoch is supplied.
+        GeometryError
+            If the coordinate epoch is not finite or ``model`` is not one of
+            the supported names.
+        """
+    @property
+    def crs(self) -> CRS | None:
+        """The coordinate reference system associated with this Space.
+
+        Returns
+        -------
+        Crs or None
+            The retained CRS, or ``None`` for an unreferenced Space.
+        """
+    @property
+    def model(self) -> Literal['planar', 'chart', 'spherical']:
+        """The stored edge and point-domain interpretation.
+
+        Returns
+        -------
+        {"planar", "chart", "spherical"}
+            The model used to interpret positions and connect consecutive coordinates.
+        """
+    @property
+    def epoch(self) -> float | None:
+        """The coordinate epoch associated with this Space.
+
+        Returns
+        -------
+        float or None
+            The epoch in decimal years, or ``None`` when no epoch was assigned.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, _memo: object) -> Self: ...
+    def _validate_compatible(self, other: Space, operation: str) -> None:
+        """Validate operational compatibility without replacing either retained label."""
+    def __replace__(
+        self,
+        *,
+        crs: CrsInput | None = ...,
+        model: Literal['planar', 'chart', 'spherical'] = ...,
+        epoch: _EpochInput | None = ...,
+    ) -> Self:
+        """Return a complete Space with only the supplied fields replaced.
+
+        Replacement revalidates the complete interpretation. Changing a
+        spherical Space's CRS to a projected CRS therefore requires an explicit
+        planar model; no field is silently changed.
+        """
+
+@final
+class Sphere:
+    """Spherical measuring surface with an optional radius in metres.
+
+    Parameters
+    ----------
+    radius : float or None, default None
+        A positive, finite radius in metres. When omitted or ``None``,
+        the operation uses the geographic CRS's authalic radius.
+
+    Notes
+    -----
+    This changes measurement, not the geometry's stored coordinates or model.
+    """
+
+    def __new__(cls, radius: float | None = None) -> Self:
+        """Select a spherical measuring surface.
+
+        Parameters
+        ----------
+        radius : float or None, default None
+            Positive finite radius in metres. Omission uses the CRS authalic radius.
+
+        Returns
+        -------
+        Sphere
+            A spherical metric with the specified radius policy.
+
+        Raises
+        ------
+        GeometryError
+            If the explicit radius is not positive and finite.
+        """
+    @property
+    def radius(self) -> float | None:
+        """The radius specified on this measuring surface.
+
+        Returns
+        -------
+        float or None
+            The explicit radius in metres, or ``None`` to use the CRS
+            authalic radius at the point of measurement.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object) -> Self: ...
+
 @disjoint_base
 class Geometry:
     """An immutable geometry with optional CRS.
@@ -885,7 +1006,7 @@ class Geometry:
         """
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — geometries are immutable
-        values, so a copy is the original (like ``tuple``).
+        values, so a copy IS the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -1053,18 +1174,26 @@ class Geometry:
         or trailing-zero-trimmed (``g``); ``x``/``X`` → lower/uppercase hex
         ISO WKB. Display only — the geometry is unchanged.
         """
-    def __repr__(self) -> str:
-        """Return the bounded angle-bracket geometry representation."""
-    def __str__(self) -> str:
-        """Return the geometry's WKT representation."""
     def __sizeof__(self) -> int:
-        """Retained memory size in bytes for ``sys.getsizeof``.
+        """Python's allocation base plus the retained native cost of this geometry
+        for ``sys.getsizeof``.
 
-        Includes the Python object header, coordinate and container storage,
-        CRS metadata, and any already-initialized caches without triggering
-        lazy caches (so calling ``__sizeof__`` does not allocate). Unlike
-        ``nbytes``, which counts only coordinate values, container geometries
-        scale with part count even when members are empty.
+        Counts the Python object allocation base and the Arc-owned ``ShapeData`` block
+        (including the ``Shape`` payload — coordinate columns **and**
+        container allocations such as multipart ``Vec``s, polygon hole
+        ``Arc``s, and nested collection members), any attached
+        *already-initialized* ``PreparedPlan`` products, and the Arc-owned
+        frame-cache sidecar with any products already built on it. Spilled CRS
+        frame text is included; inline CRS text is already part of the struct.
+        Uninitialized lazy caches are not counted and this method never
+        builds them — so two cold ``__sizeof__`` reads report the same
+        size, and warming (``bounds``, ``prepare``, distance, …) can only
+        increase it. Container geometries therefore scale with part/member
+        count even when members carry no ordinate payload (e.g. empty
+        points in a ``GeometryCollection``).
+
+        ``nbytes`` remains the coordinate-only payload (numpy convention);
+        use ``__sizeof__`` when measuring object retention.
 
         Returns
         -------
@@ -1073,7 +1202,7 @@ class Geometry:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
     @property
     def nbytes(self) -> int:
@@ -1190,7 +1319,7 @@ class Geometry:
         """
     @property
     def num_geometries(self) -> int:
-        """Number of top-level parts: ``1`` for a single point/line/polygon,
+        """Number of top-level parts: ``1`` for a single-part geometry,
         including a typed empty; the member count for a multi/collection, and
         ``0`` for an empty multipart or collection. Explicit empty members
         still count in their multipart's member count.
@@ -1233,7 +1362,7 @@ class Geometry:
         Examples
         --------
         >>> import gometry as gm
-        >>> gm.Point(-122.4, 37.8, crs=4326).estimate_local_crs()
+        >>> gm.Point(-122.4, 37.8, space=gm.Space(crs=4326)).estimate_local_crs()
         CRS("EPSG:32610")
         """
     @property
@@ -1257,8 +1386,8 @@ class Geometry:
         """
     @property
     def is_ccw(self) -> bool:
-        """Whether a closed ``LineString`` winds counter-clockwise.
-        ``False`` for open lines and non-lineal geometry.
+        """Whether a closed ``LineString``, ``CircularString`` or ``CompoundCurve``
+        winds counter-clockwise. ``False`` for open curves and every other kind.
 
         Returns
         -------
@@ -1328,12 +1457,13 @@ class Geometry:
     def area(self) -> float:
         """Area in CRS-natural units for the geometry's CRS.
 
-        A geographic CRS gives ellipsoidal square meters for the region bounded
-        by edges straight in longitude/latitude;
-        a projected CRS gives squared native linear units; a CRS-free geometry
-        gives squared raw coordinate units. Use ``to_crs`` to
-        change frame. Geographic polygons measure their longitude/latitude chart
-        interior, including regions larger than half the ellipsoid.
+        A geographic CRS uses its ellipsoid by default, while the complete Space
+        still selects the represented paths and polygon interior: Planar keeps
+        coordinate-plane topology, Chart uses straight periodic longitude/
+        latitude edges, and Spherical uses great-circle arcs. Projected CRSs use
+        squared native linear units; CRS-free values use squared coordinate units.
+        Use ``to_space`` to transform coordinates or ``with_space`` to
+        deliberately reinterpret them.
 
         A ``GeometryCollection`` counts overlapping members once, as the area
         of their union. Parts of a valid ``MultiPolygon`` cannot overlap.
@@ -1356,12 +1486,12 @@ class Geometry:
     def length(self) -> float:
         """Length (curves) or perimeter (areal), measured for the geometry's CRS.
 
-        A geographic CRS gives ellipsoidal meters along edges straight in
-        longitude/latitude; a projected CRS gives native linear units; a CRS-free
-        geometry gives raw coordinate units. Use ``to_crs`` to change frame.
-
-        Geographic polygon perimeter measures straight chart edges and resolves
-        seam aliases in the CRS-native periodic longitude frame.
+        A geographic CRS uses its ellipsoid by default, while the complete Space
+        still selects the represented paths: Planar keeps coordinate-plane
+        edges, Chart uses straight periodic longitude/latitude edges, and
+        Spherical uses great-circle arcs. Projected CRSs use native linear units;
+        CRS-free values use raw coordinate units. Use ``to_space`` to transform
+        coordinates or ``with_space`` to deliberately reinterpret them.
 
         A ``GeometryCollection`` sums every member's length or perimeter,
         including overlapping members.
@@ -1567,136 +1697,110 @@ class Geometry:
             If the CRS is projected (a geographic CRS or CRS-free lon/lat is
             required).
         """
-    def __replace__(
-        self, *, crs: CrsInput | None = ..., epoch: _EpochInput | None = ...
-    ) -> Self:
-        """Return a copy with the given CRS/epoch metadata replaced.
+    def __replace__(self, *, space: Space | None = ...) -> Self:
+        """Return a copy with the complete Space replaced.
 
         Supports ``copy.replace`` on Python 3.13+; omitted keyword arguments
-        keep the current value. ``crs=None`` / ``epoch=None`` clear metadata.
+        keep the current value. Coordinates are not transformed.
 
         Parameters
         ----------
-        crs : CRS-like or None, optional
-            Replace or clear the CRS label.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Replace or clear the coordinate epoch.
+        space : Space, optional
+            Complete replacement interpretation.
 
         Returns
         -------
         Geometry
         """
-    def with_epoch(self, epoch: _EpochInput | None, *, overwrite: bool = False) -> Self:
-        """Declare (or clear) the coordinate epoch without moving coordinates.
-        The epoch is the decimal year the coordinate set was observed
-        (e.g. ``2020.0``). It supplies metadata to operations that use
-        coordinate epochs; the CRS frame must admit an epoch.
-        ``with_epoch(None)`` clears it. Changing a present epoch to a different
-        value requires ``overwrite=True`` (the silent-frame-change guard, like
-        ``with_crs``).
+    @property
+    def space(self) -> Space:
+        """Complete coordinate frame and geometry-model interpretation.
+
+        Returns
+        -------
+        Space
+        """
+    def with_space(self, space: Space, *, overwrite: bool = False) -> Self:
+        """Reinterpret stored coordinates in one complete Space.
+
+        Coordinates, axes and geometry kind are preserved. The new model changes
+        their geometric meaning; this does not promise whole-geometry validity.
+        Interpretation-dependent computational products are acquired afresh.
+        Planar polygon rings first entering a geographic model select their left
+        side. Existing geographic polygons retain their selected sides when
+        switching between Chart and Spherical edges. A Planar target drops
+        selected-side metadata only when each shell and hole selects its bounded
+        planar region; clockwise shells selecting their right side remain bounded.
 
         Parameters
         ----------
-        epoch : numeric scalar, 0-D numeric array, or None
-            Decimal year, or ``None`` to clear.
+        space : Space
+            Complete target interpretation, including CRS, model and epoch.
 
         overwrite : bool, default False
-            Allow replacing an existing, different epoch.
+            Allow replacing a present, different CRS or epoch. Attaching, clearing
+            and restating metadata, or changing only the model, need no flag.
 
         Returns
         -------
         Geometry
-            A copy carrying the new epoch (same coordinates and CRS).
+            A value in the requested Space, sharing its immutable coordinates.
 
         Raises
         ------
         CRSError
-            If the CRS frame cannot carry an epoch or a present epoch would
-            change without ``overwrite=True``.
+            If a present CRS or epoch would change without ``overwrite=True``.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> gm.Point(-122.4, 37.8, crs=4326).with_epoch(2020.0).epoch
-        2020.0
-        """
-
-    def with_crs(self, crs: CrsInput | None, *, overwrite: bool = False) -> Self:
-        """Attach or relabel the CRS *without* moving coordinates.
-        Declares what the coordinates already mean; to actually reproject them
-        use `to_crs`. Attaching to a CRS-free geometry, clearing with
-        ``None``, and identical re-tags are free; replacing one declared CRS
-        with a *different* one requires ``overwrite=True`` (it is almost always
-        a reprojection mistake).
-
-        Parameters
-        ----------
-        crs : CRS-like
-            Target CRS-like input, or ``None`` to clear.
-
-        overwrite : bool, default False
-            Allow replacing an existing, different CRS label.
-
-        Returns
-        -------
-        Geometry
-            A copy carrying the new CRS label.
-
-        Raises
-        ------
-        CRSError
-            If ``crs`` is not a recognized CRS, or it would silently replace a
-            different declared CRS without ``overwrite``.
+            If coordinates are outside the target geographic domain or a newly
+            spherical edge has antipodal endpoints without a waypoint, or Full
+            or a selected ring support cannot be represented by a bounded Planar
+            shell or hole.
 
         See Also
         --------
-        to_crs : Reproject coordinates to another CRS.
+        to_space_vertices : Transform stored vertices.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> gm.Point(1, 2).with_crs(4326).crs
+        >>> gm.Point(1, 2).with_space(gm.Space(crs=4326)).crs
         CRS("EPSG:4326")
         """
-    def to_crs(
+    def to_space(
         self,
-        crs: CrsInput,
+        space: Space,
         *,
         area_of_interest: CrsAreaInput | None = None,
-        epoch: _EpochInput | None = None,
         authority: str | None = None,
-        accuracy: float | None = None,
+        accuracy: _FloatScalarInput | None = None,
         allow_ballpark: bool | None = None,
         only_best: bool | None = None,
         force_over: bool = False,
-    ) -> Self:
-        """Reproject coordinates to a target CRS.
-        The source coordinate epoch is this geometry's own ``epoch`` metadata;
-        assign it with ``with_epoch`` when the coordinate operation needs one.
-        ``epoch`` here labels the *output* coordinate epoch.
+        tolerance: _FloatScalarInput | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Geometry:
+        """Transform the complete represented geometry into a target Space.
+
+        Curves are refined when the target cannot represent their coordinate
+        image directly. Polygon shell and hole ownership and selected interiors
+        are carried through the transformation. Geometry kind may change when
+        the image splits or collapses; a GeometryCollection retains its member
+        structure.
 
         Parameters
         ----------
-        crs : CRS-like
-            Target CRS-like input.
+        space : Space
+            Complete target interpretation, including CRS, model and epoch.
 
         area_of_interest : sequence of float, optional
-            Bounding ``(west, south, east, north)`` to pick the best transform.
-
-        epoch : numeric scalar or 0-D numeric array, optional
-            Output coordinate epoch (decimal year) to tag on the result. Omitted
-            keeps the source epoch when the CRS is unchanged or the target admits
-            geometry epochs; otherwise the output has no epoch.
+            Bounding ``(west, south, east, north)`` used to select a coordinate
+            operation.
 
         authority : str, optional
-            Restrict candidate coordinate operations to this authority
-            (e.g. ``'EPSG'``).
+            Restrict candidate coordinate operations to this authority.
 
         accuracy : float, optional
-            Maximum acceptable operation accuracy, in meters.
+            Maximum acceptable coordinate-operation accuracy, in meters.
 
         allow_ballpark : bool, optional
             Allow low-accuracy ballpark operations when no precise one exists.
@@ -1704,33 +1808,114 @@ class Geometry:
         only_best : bool, optional
             Use only the single best operation; no fallback.
 
-        force_over : bool, optional
-            Keep coordinates on the source side of the antimeridian instead of
-            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+        force_over : bool, default False
+            Preserve coordinates on the source side of the antimeridian instead
+            of wrapping them into ``[-180, 180]``.
+
+        tolerance : float, optional
+            Nonnegative target-space error target for representing transformed
+            curves. Omission selects the operation's default target.
+
+        unit : {"meters"} or None, default None
+            Interpret ``tolerance`` in meters. Without this option, the target
+            CRS's natural distance units apply.
 
         Returns
         -------
         Geometry
-            The geometry reprojected to ``crs`` (same geometry type).
+            The transformed geometry in the requested Space. Its kind may change.
 
         Raises
         ------
         CRSError
-            If a CRS is invalid or the source is missing.
+            If a nonempty geometry requires transformation but exactly one
+            endpoint lacks CRS metadata, or ``unit='meters'`` requires a target
+            CRS with a known length unit.
         TransformError
-            If no transform exists between the frames or it fails to apply.
+            If no coordinate operation exists or it fails, or the represented
+            path cannot be transformed continuously.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
+            If a transformed path or selected region cannot be represented in the
+            target model, ``tolerance`` is negative or nonfinite, or ``unit``
+            is unsupported.
+        """
+    def to_space_vertices(
+        self,
+        space: Space,
+        *,
+        area_of_interest: CrsAreaInput | None = None,
+        authority: str | None = None,
+        accuracy: _FloatScalarInput | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool | None = None,
+        force_over: bool = False,
+    ) -> Self:
+        """Transform stored vertices into a complete target Space.
 
-        See Also
-        --------
-        with_crs : Declare/relabel the CRS *without* moving coordinates.
+        Geometry kind and component layout are retained. Intervening curves are
+        reconnected between transformed vertices without approximation, so this
+        method does not claim shape preservation. Target-model admission still
+        checks geographic coordinates, spherical edges and selected polygon
+        regions.
 
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> round(gm.Point(1, 2, crs=4326).to_crs(3857).x, 2)
-        111319.49
+        Z follows the coordinate operation's computed output and remains an
+        ordinate when the target CRS is 2D. A 2D source CRS cannot feed a
+        geocentric target from a carried Z alone; the source Space must declare
+        a physical 3D CRS and the geometry must contain Z. Geocentric source Z
+        participates in transformed X/Y; a geocentric source without Z cannot
+        supply a 2D target.
+
+        Parameters
+        ----------
+        space : Space
+            Complete target interpretation, including CRS, model and epoch.
+
+        area_of_interest : sequence of float, optional
+            Bounding ``(west, south, east, north)`` used to select a coordinate
+            operation.
+
+        authority : str, optional
+            Restrict candidate coordinate operations to this authority.
+
+        accuracy : float, optional
+            Maximum acceptable coordinate-operation accuracy, in meters.
+
+        allow_ballpark : bool, optional
+            Allow low-accuracy ballpark operations when no precise one exists.
+
+        only_best : bool, optional
+            Use only the single best operation; no fallback.
+
+        force_over : bool, default False
+            Preserve coordinates on the source side of the antimeridian instead
+            of wrapping them into ``[-180, 180]``.
+
+        Returns
+        -------
+        Geometry
+            The transformed vertices in the requested Space.
+
+        Raises
+        ------
+        CRSError
+            If exactly one endpoint lacks CRS metadata.
+        TransformError
+            If no coordinate operation exists or it fails to apply.
+        GeometryError
+            If transformed coordinates or selected regions are inadmissible in
+            the target model.
+        """
+    def materialize(self) -> Self:
+        """Return an independently owned copy of this geometry.
+
+        The copy preserves its geometry kind, coordinates, axes, complete Space,
+        and selected polygon interior. It does not repair or normalize the
+        geometry, and it does not retain prepared products owned by this value.
+
+        Returns
+        -------
+        Geometry
+            A copy with coordinate storage independent of the source.
         """
     def to_arrow(self, *, encoding: ArrowEncoding = 'auto') -> PyArrowArray:
         """Export the geometry as a `GeoArrow` array.
@@ -1740,6 +1925,9 @@ class Geometry:
         remain; seam Z/M uses native source arclength and pole closures extend
         incident endpoint values. This is a finite drawing, not a lossless raw
         coordinate codec or a guarantee of identical source-point incidence.
+        The complete Space is retained in GeoArrow metadata. Planar and
+        Spherical values are supported; Chart values must first be converted to
+        a supported model.
 
         Parameters
         ----------
@@ -1750,17 +1938,6 @@ class Geometry:
         Returns
         -------
         object
-
-        Raises
-        ------
-        ModuleNotFoundError
-            If PyArrow is not installed.
-        GeometryError
-            If ``encoding`` is invalid.
-        CRSError
-            If CRS metadata cannot be serialized for Arrow export.
-        InvalidGeometryError
-            If a geographic geometry has coordinates outside its CRS domain.
 
         Examples
         --------
@@ -1780,48 +1957,7 @@ class Geometry:
         self, requested_schema: PyArrowSchemaCapsule | None = None
     ) -> PyArrowCapsule:
         """Export the geometry as a one-batch Arrow C stream capsule."""
-    def to_geoparquet(
-        self,
-        path: str | PathLike[str] | BinaryIO | PyArrowNativeFile,
-        *,
-        attributes: PyArrowTable | Mapping[str, Any] | None = None,
-        encoding: Literal['wkb', 'geoarrow', 'geometry'] = 'wkb',
-        **kwargs: Any,
-    ) -> None:
-        """Write this geometry as a single-row GeoParquet file.
-
-        Parameters
-        ----------
-        path : str, path-like, or binary stream
-            Output Parquet path or caller-owned binary writable stream. Text
-            streams are not supported; the writer leaves streams open.
-        attributes : pyarrow.Table or mapping, optional
-            Single-row attribute columns written beside the geometry column.
-        encoding : str, default "wkb"
-            ``'wkb'`` (portable default), ``'geoarrow'`` (separated coordinates),
-            or ``'geometry'`` (native Parquet GEOMETRY with GeoParquet 2.0
-            metadata, including M ordinates).
-        kwargs : mapping, optional
-            Additional options forwarded to ``pyarrow.parquet.write_table``.
-
-        Raises
-        ------
-        GeometryError
-            If the encoding is unknown, attributes clash with the geometry column
-            or mismatch the row count, or a GeoParquet 1.1 encoding carries M.
-        ModuleNotFoundError
-            If PyArrow is not installed.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> import tempfile, os
-        >>> path = tempfile.mktemp(suffix='.parquet')
-        >>> gm.Point(1, 2, crs=4326).to_geoparquet(path)
-        >>> os.path.getsize(path) > 0
-        True
-        """
-    def to_polyline(self, *, precision: int = 5, drop_epoch: bool = False) -> str:
+    def to_polyline(self, *, precision: int = 5) -> str:
         """Encode the ``LineString`` or ``Point`` as Google polyline text (see
         `from_polyline`).
         Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
@@ -1830,9 +1966,6 @@ class Geometry:
         ----------
         precision : int, default 5
             Decimal digits encoded per ordinate (``0`` to ``11``).
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which polyline cannot
-            encode.
 
         Returns
         -------
@@ -1849,8 +1982,7 @@ class Geometry:
             If the geometry carries Z/M, or a coordinate is outside the
             longitude/latitude domain. Flatten explicitly with ``force_2d()``.
         GeometryError
-            If ``precision`` is out of range, or the geometry carries a
-            coordinate epoch and ``drop_epoch`` is false.
+            If ``precision`` is out of range.
 
         See Also
         --------
@@ -1880,20 +2012,18 @@ class Geometry:
         end_m: _FloatScalarInput,
         *,
         overwrite: bool = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> Self:
-        """Interpolate an M ordinate along the line's arc length (CRS-aware). M runs
-        from ``start_m`` at the start to ``end_m`` at the end, continuously across
-        multipart linework (the PostGIS ``ST_AddMeasure`` shape). The stationing
-        uses ellipsoidal arclength along straight source-chart edges on geographic CRSs
-        and planar distance otherwise; ``unit='planar'`` always uses Cartesian
-        coordinate space. Coordinates are never moved. Geographic length, perimeter,
-        and LRS use the same chart-edge model with CRS-aware units.
+        """Assign M ordinates by cumulative length along the retained linework.
 
-        Z is preserved;
-        existing M requires ``overwrite=True``. Every stored vertex is retained; a
-        zero-length X/Y segment has equal M values at both ends. Empty linework returns
-        the same empty with an M axis.
+        M runs from ``start_m`` to ``end_m`` across all parts, with no distance
+        added between parts. The selected metric measures the source curves without
+        changing them or rescaling the supplied M range. It determines the stored
+        values, not how M is later evaluated between vertices.
+
+        Every vertex, its X/Y and Z, and the Space are preserved. Existing M requires
+        ``overwrite=True``. A zero-length X/Y segment has equal M values at both
+        ends. Empty linework stays empty and gains an M axis.
 
         Parameters
         ----------
@@ -1902,12 +2032,10 @@ class Geometry:
         overwrite : bool, default False
             Replace existing M ordinates instead of raising.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` uses the default metric for the Space. ``'cartesian'`` requires
+            Planar Space; ``Sphere()`` or ``Sphere(radius)`` selects a spherical
+            measuring surface for a geographic CRS.
 
         Returns
         -------
@@ -1942,38 +2070,40 @@ class Geometry:
         self,
         *,
         tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Point:
-        """Pole of inaccessibility: an approximate most-distant interior point
-        for label placement. Uses a floating-point cell search with ``tolerance`` as
-        its absolute stopping target. For a certified planar global-inradius gap,
-        use ``maximum_inscribed_circle(...).center`` instead.
-        Geographic line and ring boundaries may be refined in the local projection
-        before the search; ``tolerance`` controls the search, not the separate
-        input-refinement budget.
-        For a nonempty polygon with no filled interior, returns the midpoint of its
-        stored bounds with radius zero, including when its rings cancel the entire
-        support.
+        """Return an approximate most-distant point in a polygon for label placement.
+        The selected metric measures distance to the boundary of the filled support,
+        including holes. Geographic inputs retain their Space and use their source
+        curves rather than a local projected optimum.
         Empty geometries return ``POINT EMPTY``.
 
         See Also
         --------
-        maximum_inscribed_circle : Certified circle solution with direct center access.
+        maximum_inscribed_circle : Retained inscribed circle with direct center access.
         centroid : Area/length-weighted center (may fall outside).
         point_on_surface : A representative point guaranteed on the geometry.
 
         Parameters
         ----------
         tolerance : float, optional
-            Positive absolute stopping target for the approximate label search,
-            interpreted for the CRS (see ``unit``).
-            Omitted selects a scale-aware tolerance from the geometry's extent.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+            Nonnegative finite absolute stopping target for the approximate label search,
+            interpreted for the CRS (see ``unit``). Zero requests the highest useful
+            fidelity.
+            Omitted selects a scale-aware tolerance for the geometry.
+
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+            coordinates. The optional radius is in metres.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -1984,7 +2114,7 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If an explicit ``tolerance`` is not positive and finite.
+            If an explicit ``tolerance`` is not nonnegative and finite.
         InvalidGeometryError
             If the pole of inaccessibility cannot be computed.
 
@@ -1995,30 +2125,44 @@ class Geometry:
         'POINT (1 1)'
         """
 
-    def minimum_clearance_line(self, *, unit: DistanceUnit | None = None) -> LineString:
-        """Two-point line realizing `minimum_clearance`. The metric matches
-        minimum_clearance: on a geographic CRS, the witness is selected in the
-        geometry's best local projection and returned in source coordinates, so it is a
-        local-projection approximation rather than an exact ellipsoidal clearance
-        search. Original vertices remain clearance sites; inserted chart-edge support
-        samples do not become new sites, and an on-edge witness is interpolated on the
-        original source segment.
-        ``LINESTRING EMPTY`` when the clearance is infinite (fewer than two distinct
-        vertices).
+    def minimum_clearance_line(
+        self,
+        *,
+        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> LineString:
+        """Shortest connector realizing original-feature ``minimum_clearance``.
+        The metric measures the input Space's original curves; refinement creates no
+        new clearance sites. The connector uses the same representation, admission and
+        refinement as ``shortest_line`` and preserves the input Space. A physical
+        connector may contain more than two coordinates when the model's edges differ
+        from the metric geodesic.
+
+        No eligible pair gives an empty LineString; actual zero separation gives a
+        nonempty zero-length line. Missing rows remain missing. Endpoint fields use
+        the original source resolver. Chart and Spherical field stationing uses the
+        original CRS ellipsoid independently of the selected measuring surface.
+
+        A physical connector with a genuine planar longitude-branch, wrapping or pole
+        conflict raises GeometryError and requires explicit geographic conversion.
+        Numerical ``minimum_clearance`` remains available in that case.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : None, ``cartesian``, or Sphere, optional
+            Measuring metric; omitted follows the CRS. Cartesian requires planar input.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
         LineString
-            The two-point line realizing the minimum clearance.
+            The realizing connector, preserving the input Space and eligible fields.
 
         See Also
         --------
@@ -2031,26 +2175,23 @@ class Geometry:
         'LINESTRING (0 0, 0 2)'
         """
 
-    def to_geojson(self, *, drop_epoch: bool = False) -> str:
-        """Serialize to `GeoJSON` text. GeoJSON uses OGC:CRS84 longitude/latitude
-        order under RFC 7946 and carries no source CRS label. CRS-tagged input must use
-        the 2D WGS 84 geographic family
+    def to_geojson(self) -> str:
+        """Serialize Planar coordinates as `GeoJSON` text. GeoJSON uses OGC:CRS84
+        longitude/latitude order under RFC 7946 and carries no source CRS label.
+        CRS-tagged input must use the 2D WGS 84 geographic family
         (``EPSG:4326`` or ``OGC:CRS84``) or the 3D longitude/latitude/height family
         (``EPSG:4979`` or ``OGC:CRS84h``); reproject other CRS values first. CRS-free
-        input is explicitly assumed to already be WGS84 longitude/latitude:
-        coordinates outside longitude ``[-180, 180]`` or latitude ``[-90, 90]`` are
-        rejected, and antimeridian-crossing geometry is split according to RFC 7946.
-        If CRS-free coordinates have projected or other planar semantics, transform
-        them or choose another format.
+        input is explicitly assumed to already be WGS84 longitude/latitude. Coordinates
+        outside longitude ``[-180, 180]`` or latitude ``[-90, 90]`` are rejected.
+        Antimeridian-crossing Planar segments retain their stored endpoints; this
+        writer does not split or densify them. Convert Chart or Spherical values to
+        Planar Space before export.
 
         Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
 
         GeoJSON cannot represent M; drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
 
-        Parameters
-        ----------
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which GeoJSON cannot encode.
+        Coordinate epoch is not represented in GeoJSON.
 
         Returns
         -------
@@ -2064,7 +2205,7 @@ class Geometry:
         InvalidGeometryError
             If input carries M ordinates; drop them with ``with_coordinates(m=None)`` (or ``force_2d()``).
         GeometryError
-            If input carries a coordinate epoch and ``drop_epoch`` is false.
+            If coordinates cannot be represented in GeoJSON.";
 
         See Also
         --------
@@ -2109,7 +2250,7 @@ class Geometry:
             If a geographic coordinate read by boundary is outside its CRS domain.
         ResourceLimitError
             If exact work exceeds the generated-item or embedding-search budget.
-        RepresentabilityError
+        OverflowError
             If emitted cells cannot preserve the exact topology in binary64.
 
         Examples
@@ -2123,7 +2264,19 @@ class Geometry:
     def triangulate(
         self,
         *,
-        method: Literal['earcut', 'delaunay'],
+        method: Literal['earcut'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: None = None,
+        min_angle: None = None,
+        max_area: None = None,
+    ) -> GeometryArray[Polygon]: ...
+    @overload
+    def triangulate(
+        self,
+        *,
+        method: Literal['delaunay'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: _FloatScalarInput | None = None,
         min_angle: None = None,
         max_area: None = None,
     ) -> GeometryArray[Polygon]: ...
@@ -2132,17 +2285,18 @@ class Geometry:
         self,
         *,
         method: Literal['constrained'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: None = None,
         min_angle: _FloatScalarInput | None = None,
         max_area: _FloatScalarInput | None = None,
     ) -> GeometryArray[Polygon]:
         """Triangulate geometry with an explicit algorithm.
 
-        Geographic Delaunay and constrained triangulation use a CRS-native chart
-        for seam-crossing input without a preliminary split. Delaunay triangulates point
-        sites in that coordinate chart; it is not a spherical mesh. Constrained
-        triangulation preserves polygon boundaries and the pole selected by a polar
-        cap. Earcut follows polygon XY rings; call ``split_antimeridian`` first when a
-        geographic polygon crosses the seam or encloses a pole.
+        Point-site Delaunay uses the Planar coordinate plane or Spherical
+        great-circle model; Chart point sites must be converted to Planar or Spherical
+        Space. Region Earcut and constrained triangulation retain the source Space and
+        edge model. Selecting a Sphere for a geographic region does not reinterpret its
+        source edges or source ordinates.
 
         Parameters
         ----------
@@ -2152,15 +2306,30 @@ class Geometry:
             polygon boundaries. Delaunay methods resolve exact cocircular ties with
             a canonical rule keyed by lexicographic XY coordinates, independent of
             insertion order.
+        metric : {"cartesian"} or Sphere, optional
+            For point-site Delaunay, ``None`` follows the Space model: Planar uses
+            Cartesian and Spherical uses great-circle distance; Chart point sites are
+            unsupported. For region operations, ``None`` uses the CRS-native metric
+            while retaining the source model, including geographic-CRS Planar regions.
+            ``"cartesian"`` requires Planar Space. ``Sphere()`` or ``Sphere(radius)``
+            requires a geographic CRS and selects spherical physical measurements
+            without changing source edges or ordinates; point-site Delaunay also
+            requires Spherical Space. The default radius is authalic; an explicit radius
+            is in metres. Delaunay adjacency is radius-independent.
+        tolerance : float, optional
+            Nonnegative point-site accuracy target, in coordinate units for Planar
+            Space or metres for Spherical Space. Valid with ``method='delaunay'``.
+            Direct site triangles retain their original corners and use the source
+            predicates' full numerical precision for every target. Zero requests the
+            highest useful accuracy; a target never permits site snapping.
         min_angle : float, optional
-            Minimum triangle angle in degrees; positive finite values up to 30 are
-            valid with ``method='constrained'``.
+            Minimum triangle angle in degrees, finite from 0 through 180. Zero disables
+            the angle target. Valid with ``method='constrained'``.
 
         max_area : float, optional
-            Positive finite maximum triangle area in coordinate space. Geographic
-            CRSs use squared native angular units, projected CRSs use squared native
-            linear units, and CRS-free inputs use squared raw coordinate units. Valid
-            with ``method='constrained'``.
+            Positive finite maximum area in the selected metric. Cartesian uses squared
+            coordinate units; physical geographic metrics use square metres. Valid with
+            ``method='constrained'``.
 
             Setting either option enables
             refinement;
@@ -2168,15 +2337,10 @@ class Geometry:
             occurrence and triangle corners preserve the selected source ordinates.
             Refinement inserts Steiner vertices and therefore returns uniform XY.
 
-            Refinement processes the worst triangle first: angle violations by
-            circumradius-to-shortest-edge ratio, then by area when ``max_area`` is
-            also set; triangles meeting the angle target follow in descending area.
-            Equal priorities use sorted numeric XY corners. Refinement is independent
-            of insertion order and input ring rotation or reversal.
-
-            Each boundary Steiner vertex is the nearest binary64 coordinate pair to
-            its exact position on the source edge, so the triangles cover the source
-            polygon up to that rounding.
+            Area refinement makes progress independently of an unattainable angle
+            target. Targets are best effort: constrained boundaries and a complete
+            valid mesh remain mandatory. Boundary samples follow the retained source
+            curves, with shared edges using the same samples.
 
         Returns
         -------
@@ -2188,8 +2352,10 @@ class Geometry:
         ------
         GeometryError
             If a quality constraint is invalid or method-specific options are used
-            with the wrong algorithm.
-        RepresentabilityError
+            with the wrong algorithm, or the selected construction cannot be produced.
+        CRSError
+            If the Space model and selected construction metric are incompatible.
+        OverflowError
             If a boundary Steiner point cannot be represented at float resolution;
             ``operation`` is ``'triangulate'``.
         ResourceLimitError
@@ -2209,34 +2375,32 @@ class Geometry:
     def smooth(
         self,
         *,
-        iterations: _IntScalar = 2,
+        tolerance: _FloatScalarInput | None = None,
         method: SmoothMethod = 'chaikin',
         keep_endpoints: bool = True,
     ) -> Self:
         """Smooth line and polygon boundary linework (planar).
         Two algorithms, selected by ``method``:
 
-        - ``'chaikin'`` (the default) applies corner-cutting quadratic B-spline
-          refinement. Each iteration replaces every edge with points at
-          one-quarter and three-quarters along it (~doubling vertices). Open
-          lines honor ``keep_endpoints``; polygon rings are always treated as
-          cyclic.
-        - ``'catmull_rom'`` subdivides each segment with a centripetal Catmull-Rom
-          cubic that passes through every original vertex. ``iterations`` sets the
-          per-segment sample count as ``2**iterations`` (``0`` is identity).
-          It always interpolates endpoints, so ``keep_endpoints=False`` is rejected.
+        - ``'chaikin'`` (the default) samples quadratic spans between neighboring
+          edge midpoints. Open lines honor ``keep_endpoints``; polygon rings are
+          always treated as cyclic.
+        - ``'catmull_rom'`` samples a centripetal cubic through every original
+          vertex, regardless of ``keep_endpoints``.
 
         Parameters
         ----------
-        iterations : int
-            Smoothing strength; ``0`` returns the input unchanged.
+        tolerance : float, optional
+            Finite non-negative XY positional target in native coordinate units.
+            ``None`` selects an automatic local target; zero requests best-effort
+            refinement at the available numerical and work limits.
         method : {'chaikin', 'catmull_rom'}, default 'chaikin'
-            ``'chaikin'`` corner-cuts every edge; ``'catmull_rom'`` subdivides
-            with a centripetal interpolating cubic.
+            ``'chaikin'`` uses quadratic spans; ``'catmull_rom'`` uses a
+            centripetal interpolating cubic.
 
         keep_endpoints : bool, default True
             For open lines under ``'chaikin'``, hold the first and last vertices
-            fixed. Rings are cyclic; Catmull-Rom requires ``True``.
+            fixed. Rings are cyclic; Catmull-Rom always retains its control points.
 
         Returns
         -------
@@ -2247,15 +2411,13 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If ``iterations`` is negative.
-        ResourceLimitError
-            If smoothing would generate more coordinates than its output budget allows.
+            If ``tolerance`` is negative or non-finite, or the Space is nonplanar.
 
         Examples
         --------
         >>> import gometry as gm
         >>> square = gm.box(0, 0, 1, 1)
-        >>> square.smooth(iterations=1).area < square.area
+        >>> square.smooth().area < square.area
         True
         """
 
@@ -2347,6 +2509,7 @@ class Geometry:
         basis: Literal['m'],
         normalized: Literal[False] = False,
         unit: None = None,
+        metric: None = None,
     ) -> LineString | Point: ...
     @overload
     def line_substring(
@@ -2357,6 +2520,7 @@ class Geometry:
         basis: Literal['distance'] = 'distance',
         normalized: bool = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> LineString | Point:
         """Return the portion of linework from ``start`` through ``end``. Empty
         linework yields ``LINESTRING EMPTY``.
@@ -2366,10 +2530,9 @@ class Geometry:
         including consecutive vertices with identical X/Y. This applies to distance
         and M basis.
 
-        With CRS-aware units, geographic cut points are inverted by ellipsoidal
-        arclength along straight source-chart edges. New endpoints embedded in a
-        retained source edge keep that edge's continuous longitude spelling.
-        ``unit='planar'`` instead interpolates in the stored coordinate space.
+        Distance stations follow cumulative length on the retained source edges
+        under the selected metric. New endpoints embedded in a retained source edge
+        keep that edge's continuous longitude spelling.
 
         Parameters
         ----------
@@ -2379,20 +2542,24 @@ class Geometry:
 
         basis : {'distance', 'm'}
             Use CRS-aware distance, or the line's monotonic M ordinate. Distance forms
-            omit ``basis``; M stationing requires ``basis='m'``. Its M fraction selects
-            the same arclength fraction on each edge: ellipsoidal chart-edge arclength
-            on a geographic CRS, planar length otherwise.
+            omit ``basis``; M stationing requires ``basis='m'`` and inverts the
+            stored measure using the source edge's ordinate parameterization.
 
         normalized : bool, default False
             Interpret distance-basis positions as fractions of the route length under
-            the selected metric. Changing ``unit`` can change the cut points. Invalid
+            the selected metric. Changing ``metric`` can change the cut points. Invalid
             with ``basis='m'``.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+
+        metric : {'cartesian'}, Sphere, or None
+            Measuring surface for distance stationing. With ``None``, use the
+            geometry's default metric. An override is unavailable with ``basis='m'``.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -2433,22 +2600,24 @@ class Geometry:
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: _IntScalar = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: _FloatScalarInput = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Polygon | MultiPolygon:
-        """Buffer a geometry by ``distance``, returning the offset region (measured for
-        the CRS). Buffer boundaries are synthesized in XY; Z/M ordinates are not
-        fabricated.
+        """Construct an XY buffer region while preserving the complete input Space.
 
-        On a geographic CRS, stored source-chart edges are refined when their projected
-        curves cannot be certified within the local-frame input budget before the planar
-        kernel runs. This input-fidelity budget is separate from the 0.1% frame-fit
-        limit and from round-arc resolution, which ``quadrant_segments`` controls; it
-        does not promise an end-to-end ellipsoidal distance error.
-        For single-sided buffers, chord directions determine endpoint normals, so the
-        input-fidelity budget does not bound output endpoint displacement.
+        The ordinary positive round buffer is the closed metric neighborhood, including
+        selected source interiors. Negative distances erode areal support; a point or
+        line has an empty buffer at nonpositive distance. Empty remains empty, and a
+        full geographic surface remains full for every finite distance.
+
+        Geographic construction follows the retained Chart or Spherical source curves
+        on the selected measuring surface. Physical Planar geographic results stay on their
+        original longitude sheet; a pole-enclosing or full-period result requires
+        ``to_space()`` with a geographic Space. Cartesian construction requires Planar
+        Space. Every buffer synthesizes XY and preserves CRS and coordinate epoch.
 
         Parameters
         ----------
@@ -2466,8 +2635,11 @@ class Geometry:
             Interior corner style for both two-sided and sided line buffers, including
             180-degree reversals.
 
-        quadrant_segments : int, default 8
-            Segments used to approximate a quarter-circle join in either buffer mode.
+        tolerance : float or None, default None
+            Scalar nonnegative finite positional target in the active construction
+            units. Automatic quality uses the sagitta of a 32-chord circle at
+            ``abs(distance)``. Zero requests highest practical fidelity. This changes
+            boundary approximation, not the requested radius or source topology.
 
         miter_limit : float, default 5.0
             With ``join_style='miter'``: how far a mitered corner may reach, in
@@ -2477,21 +2649,29 @@ class Geometry:
         side : {'both', 'left', 'right'}, default 'both'
             Which side(s) of lineal input to buffer. ``'left'``/``'right'`` build
             the one-sided strip between the line and its offset curve, with flat ends.
-            These sides honor the join parameters: ``join_style``,
-            ``quadrant_segments``, and ``miter_limit``. The distance must be
+            These sides honor ``join_style``, ``tolerance``, and ``miter_limit``.
+            Their input must be lineal and the distance must be
             non-negative.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'}, Sphere, or None, default None
+            Measuring surface, independent of the retained source curves. The default
+            uses the CRS-natural metric. ``'cartesian'`` uses the Planar coordinate
+            plane without geographic clipping or wrapping; ``Sphere`` requires a geographic CRS. Geographic carried styles
+            require their supported local construction domain.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
         Polygon or MultiPolygon
-            The offset region.
+            The selected buffer region. Point buffers are Polygon-valued, including
+            Empty and geographic Full.
 
 
         Raises
@@ -2500,23 +2680,23 @@ class Geometry:
             If coordinates are non-finite or buffer arithmetic produces a non-finite
             derived coordinate.
         GeometryError
-            If ``distance``/``quadrant_segments``/style parameters are invalid, or
-            ``unit='meters'`` is requested for a CRS-free geometry.
+            If distance, tolerance, styles, metric or units are invalid, or the result
+            cannot be represented in its input Space. Geographic Planar branch errors
+            name ``to_space()``.
         ResourceLimitError
-            If generated output exceeds its budget.
+            If required output or generated construction work exceeds its budget.
         GeometryTypeError
             If ``side`` is ``'left'``/``'right'`` and the geometry is not lineal.
 
         See Also
         --------
-        offset_curve : One-sided raw parallel curve of a line.
+        offset_curve : Visible or raw signed source-corresponding line offsets.
 
         Examples
         --------
         >>> import gometry as gm
         >>> disc = gm.Point(0, 0).buffer(10)
-        >>> round(disc.area)  # ~ pi * 10²
-        312
+        >>> assert gm.covers(disc, gm.Point(0, 0))
         """
 
     def unique_points(self) -> MultiPoint | GeometryCollection:
@@ -2538,7 +2718,7 @@ class Geometry:
         A heterogeneous result follows ordinary ``GeometryCollection`` semantics:
         ``is_simple`` is false by convention and structural equality remains type-sensitive.
         Mixed-axis and collection exports use WKB for Arrow interchange; see
-        [Arrow & storage](../ecosystem/arrow.md).
+        [Arrow & storage](../../ecosystem/arrow.md).
 
         See Also
         --------
@@ -2558,6 +2738,7 @@ class Geometry:
         *,
         method: SimplifyMethod = 'vw',
         preserve_topology: bool = True,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Self:
         """Simplify a geometry, dropping vertices below a tolerance. Two
@@ -2568,40 +2749,43 @@ class Geometry:
           significant vertices first — the smallest effective triangle spanned
           with its two neighbors — for a smoother, more natural cartographic
           result. The effective-area threshold is ``tolerance**2 / 2``.
-        - ``'dp'`` (Douglas-Peucker) compares exact distances to the closed retained
-          chord against ``tolerance``. Equal maximum distances select the earliest
-          source vertex.
+        - ``'dp'`` (Douglas-Peucker) uses distance to a retained shortcut. In spherical
+          Space, each removal bounds the complete original normal-arc window,
+          including arcs whose intermediate vertices were removed earlier.
 
-        On geographic input, metre tolerances are conservatively converted to chart
-        units using the ellipsoid's global maximum principal radius and the angular
-        axes. This has no local-projection extent limit, but can retain extra detail,
-        especially near the poles. Selection still uses source-chart distances and
-        effective triangle areas, not geodesic replacement edges. VW is an effective-
-        area criterion, not a maximum-displacement guarantee. Original selected
-        vertices, including their Z/M ordinates, survive unchanged.
+        Geographic VW measures the smaller physical filling of each deviation cycle
+        on the selected surface, retaining literal Planar, periodic Chart, or spherical
+        normal-arc edges. Geographic Planar and Chart DP use conservative chart-unit
+        tolerance conversion. Conservative retention can keep extra vertices, especially
+        near the poles. VW is an effective-area criterion, not a maximum-displacement guarantee.
+        Retained vertices keep their qualified Z/M fields. Simplified spherical curves
+        use canonical native XY.
 
         Parameters
         ----------
         tolerance : float
-            Distance scale of removable detail: metres for geographic CRSs,
-            native linear units for projected CRSs, and
-            raw coordinate units when CRS-free.
+            Distance scale of removable detail in the selected metric's units. The
+            default uses metres for geographic CRSs, native linear units for projected
+            CRSs, and raw coordinate units when CRS-free.
         method : {'vw', 'dp'}, default 'vw'
             ``'vw'`` is area-based (Visvalingam-Whyatt); ``'dp'`` is distance-
             based (Douglas-Peucker).
 
         preserve_topology : bool, default True
-            Preserve topology within each geometry checked: valid polygonal components
-            stay valid and non-collapsed, and simple lineal components stay simple. A
-            ``GeometryCollection`` is checked child by child; relationships between
-            separate children are not preserved. The raw algorithm runs first (the
-            fast path); a guarded pass only runs when a component fails those checks.
-            ``False`` skips the guarded check; collapsed areal rings are still removed.
+            Preserve valid, non-collapsed components and their contacts, connectivity
+            and containment within each geometry, including nested collection and
+            point members. Extra vertices may be retained to preserve these relationships.
+            Separate array rows are simplified independently.
+            ``False`` permits topology changes.
 
-        unit : {'meters', 'planar'} or None, default None
-            Override the CRS-natural tolerance scale. ``'planar'`` uses native chart
-            units, including angular units on geographic input. ``'meters'`` requires
-            a CRS and converts projected linear units to metres.
+        metric : {'cartesian'} or Sphere or None, default None
+            Select the measuring surface without changing stored coordinates or Space.
+            Geographic CRSs use their ellipsoid by default; ``Sphere`` selects a
+            sphere. ``'cartesian'`` is available only in planar Space.
+
+        unit : {'meters'} or None, default None
+            Override the resolved metric's tolerance scale. ``'meters'`` requires
+            a CRS and expresses the tolerance in metres.
 
         Returns
         -------
@@ -2629,7 +2813,7 @@ class Geometry:
         'LINESTRING (0 0, 3 0)'
         """
 
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -2652,8 +2836,9 @@ class Geometry:
             are unioned. ``structure`` rebuilds each ring's nonzero-winding enclosed
             area and recombines it as shells minus holes.
 
-            Z/M are carried at vertices traceable to the input; a rebuild that needs
-            unsourceable vertices returns the mathematically natural XY result.
+            At rebuilt vertices, Z is the occurrence-weighted mean of eligible source
+            values; M is retained when eligible measures agree. Each axis is resolved
+            independently, and an unavailable axis is dropped from the affected result.
 
         Returns
         -------
@@ -2663,10 +2848,6 @@ class Geometry:
 
         Raises
         ------
-        RepresentabilityError
-            If no adjacent binary64 assignment preserves the exact repaired geometry.
-        ResourceLimitError
-            If the bounded embedding search is exhausted.
         InvalidGeometryError
             If the geometry cannot be repaired.
 
@@ -2679,7 +2860,7 @@ class Geometry:
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
-        >>> fixed = bowtie.make_valid()
+        >>> fixed = bowtie.repair()
         >>> (fixed.is_valid, fixed.geometry_type)
         (True, 'MultiPolygon')
         """
@@ -2691,6 +2872,7 @@ class Geometry:
         *,
         basis: Literal['distance'] = 'distance',
         normalized: bool = False,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> float: ...
     @overload
@@ -2700,6 +2882,7 @@ class Geometry:
         *,
         basis: Literal['distance'] = 'distance',
         normalized: bool = False,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> npt.NDArray[np.float64]: ...
     @overload
@@ -2709,6 +2892,7 @@ class Geometry:
         *,
         basis: Literal['m'],
         normalized: Literal[False] = False,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: None = None,
     ) -> float: ...
     @overload
@@ -2718,6 +2902,7 @@ class Geometry:
         *,
         basis: Literal['m'],
         normalized: Literal[False] = False,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: None = None,
     ) -> npt.NDArray[np.float64]:
         """Locate the position on linework nearest ``point``. Empty linework, or
@@ -2732,10 +2917,10 @@ class Geometry:
         exact geodesic minimum. With ``basis='m'``, the returned M is taken from the
         selected projection.
 
-        With CRS-aware units on a geographic CRS, locate minimizes geodesic distance to
-        the straight chart edges and returns cumulative ellipsoidal arclength to the
-        nearest point. ``unit='planar'`` instead uses Cartesian distance in the stored
-        coordinate space.
+        The Space defines the route: Planar segments retain their literal coordinate
+        paths, Chart segments follow the longitude/latitude chart, and Spherical
+        segments follow great-circle arcs. The selected metric measures that route
+        without changing it.
 
         Parameters
         ----------
@@ -2745,21 +2930,28 @@ class Geometry:
 
         basis : {'distance', 'm'}
             Return a CRS-aware distance, or the line's monotonic M ordinate. Distance
-            forms omit ``basis``; M stationing requires ``basis='m'``. M-based
-            projection follows the same chart-edge metric: ellipsoidal arclength on a
-            geographic CRS, planar length otherwise.
+            forms omit ``basis``; M stationing requires ``basis='m'``. The selected
+            metric chooses the nearest projection. Its source M is interpolated by
+            coordinate fraction in Planar Space, or original-CRS ellipsoidal arclength
+            in Chart/Spherical Space, independently of a selected Sphere.
 
         normalized : bool, default False
             Return a distance-basis fraction in [0, 1] under the selected metric.
-            Changing ``unit`` can change the nearest projection and returned fraction.
+            Changing ``metric`` can change the nearest projection and returned fraction.
             Invalid with ``basis='m'``.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` uses the CRS metric. ``'cartesian'`` requires Planar Space.
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere on a
+            geographic CRS. Available with either basis; it does not reinterpret the
+            route or change the source M field.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -2856,13 +3048,6 @@ class Geometry:
         Geometry
             The transformed geometry (same kind as the input).
 
-        Raises
-        ------
-        GeometryError
-            If ``x_offset`` or ``y_offset`` is non-finite.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
-
         Examples
         --------
         >>> import gometry as gm
@@ -2870,24 +3055,38 @@ class Geometry:
         'POINT (11 22)'
         """
 
-    def minimum_clearance(self, *, unit: DistanceUnit | None = None) -> float:
-        """Smallest distance by which a vertex could move to invalidate the geometry.
-        On a geographic CRS, the witness is selected in the geometry's best local
-        projection and then measured geodesically in source coordinates; this is a
-        local-projection approximation, not an exact ellipsoidal clearance search.
-        Original vertices remain clearance sites. Refined chart-edge samples improve
-        boundary support without becoming new sites; an on-edge witness is interpolated
-        on its original source segment.
-        Projected CRS and CRS-free geometries measure in the active planar units.
+    def minimum_clearance(
+        self,
+        *,
+        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> float:
+        """Minimum separation of original logical vertex sites and nonincident retained edges.
+        Original sites belong to the input's closed support, including its interior.
+        Duplicate model positions and an original edge's endpoint sites are excluded.
+        A vertex touching an edge interior has zero clearance. Refinement introduces
+        no sites. This feature separation is not a universal safe-edit radius.
+
+        The selected metric measures the input Space's original curves. Geographic
+        physical distances default to metres on the CRS ellipsoid. Cartesian projected
+        distances use native linear units; CRS-free distances use raw units. Explicit
+        Cartesian measurement of geographic Planar input uses native angular units.
+        No eligible pair gives infinity, including Empty, a bare Point, a duplicate-only
+        MultiPoint and boundary-free Full. One surviving original site can still pair
+        with nonincident retained edges whose endpoints are constructed.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : None, ``cartesian``, or Sphere, optional
+            Measuring metric, independent of the input Space. Cartesian requires a
+            planar Space; Sphere requires a geographic CRS. Omitted follows the CRS.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -2910,6 +3109,7 @@ class Geometry:
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> Point: ...
     @overload
     def line_interpolate(
@@ -2920,6 +3120,7 @@ class Geometry:
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def line_interpolate(
@@ -2930,6 +3131,18 @@ class Geometry:
         basis: Literal['distance'] = 'distance',
         normalized: Literal[False] = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> GeometryArray[Point]: ...
+    @overload
+    def line_interpolate(
+        self,
+        at: _FloatColumn1D,
+        *,
+        basis: Literal['m'],
+        count: None = None,
+        normalized: Literal[False] = False,
+        unit: None = None,
+        metric: None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def line_interpolate(
@@ -2940,17 +3153,8 @@ class Geometry:
         basis: Literal['m'],
         normalized: Literal[False] = False,
         unit: None = None,
-    ) -> Point: ...
-    @overload
-    def line_interpolate(
-        self,
-        at: _FloatColumn1D,
-        *,
-        basis: Literal['m'],
-        count: None = None,
-        normalized: Literal[False] = False,
-        unit: None = None,
-    ) -> GeometryArray[Point]:
+        metric: None = None,
+    ) -> Point:
         """Interpolate point locations along linework. Empty linework yields
         ``POINT EMPTY`` at every location.
 
@@ -2960,11 +3164,9 @@ class Geometry:
         vertices. M-basis interpolation follows the stored monotonic measure and keeps
         vertices whose active Z/M ordinates differ even when X/Y is equal.
 
-        With CRS-aware units (the default on a geographic CRS), each source edge is
-        straight in the CRS's longitude and latitude chart and distance is ellipsoidal
-        arclength along that edge. An independently interpolated point uses canonical
-        longitude; original endpoints retain their stored spelling. ``unit='planar'``
-        instead uses Cartesian distance in the stored coordinate space.
+        Distance stations follow cumulative length on the retained source edges
+        under the selected metric. An independently interpolated geographic point
+        uses canonical longitude; original endpoints retain their stored spelling.
 
         Parameters
         ----------
@@ -2973,38 +3175,41 @@ class Geometry:
             ``basis='m'``, pass one stored M value for a scalar result or a sequence of
             stored M values for one line; an array accepts one M value per row.
 
-            For an array, numeric ``ListArray`` supplies a separate sequence of explicit
+            For an array, numeric ``Groups`` supplies a separate sequence of explicit
             locations per route, for either basis. Group count must match array length.
 
             Empty station groups produce empty point groups; missing routes or station
             groups produce missing groups. Empty routes yield one empty point per station.
             A plain numeric sequence stays flat, including an empty sequence; only
-            ``ListArray`` selects per-route groups.
+            ``Groups`` selects per-route groups.
 
 
         count : int, optional
-            Number of evenly spaced distance-basis samples (``>= 1``) along the metric
-            selected by ``unit``. Mutually exclusive with ``at`` and unavailable with
+            Number of evenly spaced distance-basis samples (``>= 1``) under the
+            selected metric. Mutually exclusive with ``at`` and unavailable with
             ``basis='m'``; ``normalized=True`` is invalid because count already supplies
             fractional positions.
 
         basis : {'distance', 'm'}
             Use CRS-aware distance, or the line's monotonic M ordinate. Distance forms
-            omit ``basis``; M stationing requires ``basis='m'``. Its M fraction selects
-            the same arclength fraction on each edge: ellipsoidal chart-edge arclength
-            on a geographic CRS, planar length otherwise.
+            omit ``basis``; M stationing requires ``basis='m'`` and inverts the
+            stored measure using the source edge's ordinate parameterization.
 
         normalized : bool, default False
             Interpret distance-basis ``at`` values as fractions of the route length
-            under the selected metric. Changing ``unit`` can change their positions.
+            under the selected metric. Changing ``metric`` can change their positions.
             Invalid with ``basis='m'``.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'}, Sphere, or None
+            Measuring surface for distance stationing. With ``None``, use the
+            geometry's default metric. An override is unavailable with ``basis='m'``.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -3066,33 +3271,32 @@ class Geometry:
         self,
         *,
         tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Circle:
-        """Solve the largest circle inscribed in a polygonal geometry.
-        The returned Circle retains its center and radius independently of polygon
-        resolution. Read ``circle.center`` and ``circle.radius`` directly, or call
-        ``circle.to_polygon(quadrant_segments=16)`` for a contained polygonal realization.
-
-        Planar/projected input certifies the global inradius gap against ``tolerance``;
-        the radius is the downward-rounded clearance at the retained representable center.
-        Geographic metric input solves in one retained local projection: the guarantee
-        applies there, rather than to the ellipsoid or restored source-coordinate polygon.
-        The center is returned in the source CRS and retains the source coordinate epoch.
-
-        Empty input has an empty center and NaN radius. A nonempty polygon with no
-        filled interior has its stored-bounds midpoint and radius zero.
+        """Solve an inscribed circle of a polygonal geometry.
+        The selected metric measures boundary clearance within the filled source
+        support, including holes. The result retains the complete source Space.
+        Empty support has an empty center and NaN radius. Full geographic support
+        has an infinite radius and a deterministic center.
 
         Parameters
         ----------
         tolerance : float, optional
-            Positive absolute bound on the planar global-inradius gap, in the selected
-            units. Omitted selects a scale-aware tolerance from the working geometry.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+            Nonnegative finite absolute optimization target in the selected units.
+            Zero requests the highest useful fidelity; None selects a scale-aware target.
+
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+            coordinates. The optional radius is in metres.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -3107,11 +3311,7 @@ class Geometry:
         InvalidGeometryError
             If invalid polygonal topology prevents the circle calculation.
         GeometryError
-            If tolerance is not positive and finite, or meters are requested without a CRS.
-        RepresentabilityError
-            If the requested inradius accuracy has no representable center/radius result.
-        CRSError
-            If a geographic working frame cannot be prepared.
+            If tolerance is not finite and nonnegative or the metric is not admitted.
 
         See Also
         --------
@@ -3124,50 +3324,37 @@ class Geometry:
         >>> circle = gm.box(0, 0, 2, 2).maximum_inscribed_circle()
         >>> (circle.center.to_wkt(), circle.radius)
         ('POINT (1 1)', 1.0)
-        >>> circle.to_polygon().geometry_type
+        >>> circle.to_geometry().geometry_type
         'Polygon'
         """
 
     def minimum_bounding_circle(
         self,
         *,
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Circle:
-        """Solve the smallest circle enclosing the geometry.
-        Read ``circle.center`` and ``circle.radius`` without constructing a polygon.
-        ``circle.to_polygon(quadrant_segments=16)`` creates a circumscribed polygon
-        whose edges enclose the exact working-frame disk; a zero-radius disk yields
-        a Point and empty input yields POLYGON EMPTY.
-
-        For planar/projected input, the exact support disk is retained. Its center and
-        radius are rounded independently for numerical access; projected unit conversion
-        is applied before rounding. The polygon is certified against the exact disk,
-        not a reconstruction from those rounded values.
-
-        Geographic point sets with two distinct sites retain the midpoint of a shortest
-        ellipsoidal geodesic and half its inverse distance; a single site has radius zero.
-        This numerical solution remains available across global extents. Its polygon
-        uses the geographic Point.buffer local-projection approximation and may raise
-        CRSError when that realization exceeds the projection's accuracy domain.
-
-        Other geographic input uses one retained local-projection disk, an approximation
-        rather than an ellipsoidal optimum. Source-chart edges may be refined before
-        the projected support calculation.
-
-        Geographic radii are in meters; centers and
-        polygons are in the source CRS.
-        The center retains the source coordinate epoch. A zero-radius center selected
-        from an input site preserves the first source point's ordinates and spelling;
-        computed centers and positive-radius polygon realizations are XY.
+        """Solve a circle enclosing the complete represented geometry.
+        The selected metric measures distances to source points, curves and filled
+        regions. The retained center and realization preserve the complete source
+        Space. Empty support has an empty center and NaN radius.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        tolerance : float, optional
+            Nonnegative finite absolute optimization target in the selected units,
+            shared by all rows. Zero requests the highest useful fidelity.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a geographic measuring sphere.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -3178,12 +3365,8 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If meters are requested without a CRS.
-        CRSError
-            If a geographic local-projection solution cannot fit its accuracy domain.
-            One-/two-point ellipsoidal solutions do not require a local frame.
-        RepresentabilityError
-            If input coordinates cannot support a finite-coordinate circle calculation.
+            If the tolerance or measuring surface is invalid, or the physical disk
+            cannot be represented on a Planar geographic source branch.
 
         Examples
         --------
@@ -3195,6 +3378,7 @@ class Geometry:
     def minimum_width(
         self,
         *,
+        metric: Literal['cartesian'] | None = None,
         unit: DistanceUnit | None = None,
     ) -> float:
         """Width of the narrowest parallel strip enclosing the geometry.
@@ -3203,19 +3387,15 @@ class Geometry:
         the shorter side of the minimum-area rotated rectangle. A point or collinear
         support has width zero; empty input has width NaN.
 
-        Planar/projected input selects antipodal hull supports using exact squared-width
-        comparisons and rounds the final measurement after unit conversion. Geographic
-        metric input uses the prepared geometry in one local projection, an approximation
-        on the ellipsoid. Source-chart edge refinement precedes the hull calculation.
+        Requires a planar Space and measures XY in its coordinate plane.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'} or None, default None
+            Use ``'cartesian'`` explicitly when the planar Space has a geographic CRS.
+        unit : {'meters'} or None, default None
+            ``None`` returns native coordinate units. ``'meters'`` requires compatible
+            linear axes in the CRS.
 
         Returns
         -------
@@ -3226,10 +3406,11 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If meters are requested without a CRS.
+            If the Space is not planar, the measurement metric is not Cartesian,
+            or metres are requested without a compatible CRS.
         CRSError
-            If a geographic working frame cannot fit its accuracy domain.
-        RepresentabilityError
+            If CRS resolution fails.
+        OverflowError
             If non-finite coordinates prevent the support calculation.
 
         Examples
@@ -3244,50 +3425,61 @@ class Geometry:
         *,
         concavity: _FloatScalarInput = 2.0,
         length_threshold: _FloatScalarInput = 0.0,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
+        allow_holes: bool = False,
     ) -> Point | LineString | Polygon:
-        """Compute the concave hull of the geometry. CRS-aware via local projection
-        (approximate) and does not auto-split antimeridian-crossing geographic input;
-        call ``split_antimeridian`` first. Uses gometry's chi-shape kernel: Delaunay
-        boundary triangles are peeled from longest edge to shortest. The geometric XY
-        hull is independent of input point order. Hull vertices are copies of input
-        vertices, so X/Y/Z/M ordinates are preserved exactly. When several input vertices
-        share an XY position, the first in storage order is the survivor.
+        """Return one source-conforming concave hull of the complete represented
+        geometry, including retained linework and selected filled regions. Planar and
+        Spherical Spaces are supported; Chart Space must be converted with ``to_space``.
+        The selected metric scores complete retained edges without changing their source
+        model. Original source locations supply scores and ordinates; scaffold-only
+        corners are never treated as input sites. Z and M come from retained source
+        correspondences; an ordinate axis is omitted when any published boundary site
+        lacks it.
 
         Parameters
         ----------
         concavity : float, default 2.0
-            Sets the peel distance guard: a candidate triangle's opposite vertex must
-            lie within ``edge_length / concavity`` of its boundary edge. ``0`` disables
-            this guard. Must be finite and non-negative. Higher values typically keep
-            more area, but the greedy peel does not guarantee area monotonicity as
-            ``concavity`` increases.
+            Controls the distance guards on a candidate boundary edge of length ``L``.
+            For positive values, a source location must be no farther than
+            ``L / concavity`` from the complete edge and strictly closer than that
+            limit to at least one endpoint. ``0`` disables both ratio guards. Must be
+            finite and non-negative. The greedy result is not monotone in this value.
         length_threshold : float, default 0.0
-            Boundary edges at or below this length are kept; must be finite and
-            non-negative. For fixed input and
-            ``concavity``, a larger threshold always gives a hull that contains the
-            smaller-threshold hull, so area never decreases. Interpreted for the CRS
-            (see ``unit``). On a geographic CRS the threshold is evaluated in a local
-            projection, while the output vertices are emitted from the original input
-            coordinates.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+            Keep candidate edges at or below this selected-metric length. Must be finite
+            and non-negative, in the selected metric's units. For fixed input and
+            ``concavity``, increasing the threshold cannot shrink the published hull.
+            Planar geographic edges retain their literal source paths; Spherical edges
+            retain their spherical paths.
+        metric : {"cartesian"} or Sphere or None, default None
+            Select Cartesian measurement for Planar Space or a spherical measuring
+            surface for geographic Space. Omission uses the CRS-based default.
+        unit : {"meters"} or None, default None
+            Interpret ``length_threshold`` in meters. Without this option, Planar
+            measurements use the metric's native linear or coordinate units; geographic
+            physical measurements are in meters.
+        allow_holes : bool, default False
+            By default the hull has one connected complement component: bounded planar
+            gaps and all but the selected spherical exterior are filled. ``True``
+            permits holes but does not require them.
+
 
         Returns
         -------
         Point, LineString, or Polygon
-            The concave hull; degenerate inputs reduce dimension.
+            One hull enclosing the complete source support. Empty inputs return an empty
+            Polygon; lower-dimensional support may return a Point or LineString.
 
 
         Raises
         ------
         GeometryError
-            If parameters are non-finite or negative, or selected hull vertices have different
-            coordinate axis layouts.
+            If a parameter is non-finite or negative, Chart Space is used, or the
+            source-conforming hull cannot be represented as one connected Polygon.
+        CRSError
+            If the CRS cannot provide the selected metric or a physical geographic
+            coordinate is outside its longitude/latitude domain.
 
         See Also
         --------
@@ -3298,18 +3490,20 @@ class Geometry:
         >>> import gometry as gm
         >>> mp = gm.MultiPoint([(0, 0), (2, 0), (2, 2), (0, 2), (1, 0.2)])
         >>> hull = mp.concave_hull(concavity=1.0)
-        >>> (hull.geometry_type, round(hull.area, 2))
-        ('Polygon', 3.0)
+        >>> hull.geometry_type
+        'Polygon'
         """
 
     def point_on_surface(self) -> Point:
-        """Representative point guaranteed to lie on the geometry. Geographic (lon/lat)
-        input crossing the antimeridian is auto-split-normalized; no manual
-        ``split_antimeridian`` is required. The point lies inside or on the geometry,
-        unlike centroid. Polygonal scanline candidates are checked after rounding; an
-        uncovered candidate falls back to a source boundary point. The representative
-        is computed in XY and does not imply a source Z/M. On planar polygonal input,
-        the first polygon component wins when representative chords have equal width.
+        """Representative point guaranteed to lie on the geometry. Geographic input
+        crossing the antimeridian is interpreted in its declared Space. The point lies inside or on the geometry,
+        unlike centroid. Planar and Chart polygonal scanline candidates are checked
+        after rounding, with a source boundary point used when no candidate is covered.
+        Spherical Space uses spherical geometry rather than treating longitude and
+        latitude as planar coordinates. The representative is computed in XY and does
+        not imply source Z/M. On planar polygonal input, the first polygon component
+        wins when representative chords have equal width. A GeometryCollection uses
+        its highest-dimensional nonempty support.
 
         See Also
         --------
@@ -3339,8 +3533,9 @@ class Geometry:
     def subdivide(self, *, max_vertices: _IntScalar = 256) -> GeometryArray[Geometry]:
         """Split geometry into parts of bounded complexity. Recursively clips
         across the longer axis until every part has at most ``max_vertices``
-        coordinates (the PostGIS ``ST_Subdivide`` shape). Linework with no
-        representable rectangular cut is divided between source vertices. Parts cover
+        coordinates (the PostGIS ``ST_Subdivide`` shape). Spherical linework and Chart
+        linework whose admitted longitude branch cannot use a literal rectangular cut
+        are divided at source vertices, as is linework with no representable cut. Parts cover
         the input up to binary64 rounding at constructed cut vertices. Source
         ordinates are carried where meaningful; synthesized clip vertices use the
         operation's natural XY result. On geographic input, recursively generated cut
@@ -3363,11 +3558,10 @@ class Geometry:
         ------
         GeometryError
             If ``max_vertices`` is below ``8``.
-        RepresentabilityError
-            If exact partitioning cannot produce parts within the requested bound,
-            or no adjacent binary64 assignment preserves the exact subdivision.
+        OverflowError
+            If exact partitioning cannot produce parts within the requested bound.
         ResourceLimitError
-            If generated output or the bounded embedding search exceeds its budget.
+            If generated output exceeds its budget.
 
         Examples
         --------
@@ -3399,13 +3593,6 @@ class Geometry:
         -------
         Geometry
             The transformed geometry (same kind as the input).
-
-        Raises
-        ------
-        GeometryError
-            If ``x_factor``/``y_factor`` is non-finite or ``origin`` is invalid.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -3443,6 +3630,7 @@ class Geometry:
         *,
         fraction: None = None,
         path: None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Self: ...
     @overload
@@ -3453,6 +3641,18 @@ class Geometry:
         *,
         fraction: None = None,
         path: NavigationPath,
+        metric: Sphere | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> Self: ...
+    @overload
+    def segmentize(
+        self,
+        max_length: None = None,
+        /,
+        *,
+        fraction: _FloatScalarInput,
+        path: None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: None = None,
     ) -> Self: ...
     @overload
@@ -3462,19 +3662,16 @@ class Geometry:
         /,
         *,
         fraction: _FloatScalarInput,
-        path: NavigationPath | None = None,
+        path: NavigationPath,
+        metric: Sphere | None = None,
         unit: None = None,
     ) -> Self:
-        """Densify linework by inserting vertices so no segment exceeds
-        ``max_length`` (or a fraction of its length).
+        """Insert vertices along stored edges or explicitly selected routes.
 
-        By default, each geographic edge keeps its stored shape: the straight line
-        between its longitude/latitude vertices. ``max_length`` is measured along that
-        edge on the ellipsoid. ``path='geodesic'`` or ``path='rhumb'`` instead places
-        new vertices along the shortest ellipsoidal route or the constant-bearing route
-        between each pair of endpoints. The result remains a polyline with straight
-        longitude/latitude edges, so its length approaches the selected route length as
-        the pieces get shorter.
+        By default, subdivision follows the source Space's edges, measured under
+        ``metric``. ``path='geodesic'`` or ``path='rhumb'`` instead samples a route
+        between each pair of original vertices. The result reconnects those samples
+        using the source Space's edge model.
 
         Projected geometries use native linear units, and
         CRS-free geometries use raw coordinate units.
@@ -3496,19 +3693,24 @@ class Geometry:
             the subdivision is naturally relative rather than expressed in units.
         path : {'geodesic', 'rhumb'}, optional
             Route for inserted geographic vertices. ``None`` keeps each stored edge;
-            ``'geodesic'`` follows the shortest ellipsoidal route and is planar for
+            ``'geodesic'`` follows the shortest route on the measuring surface and is planar for
             projected or CRS-free inputs; ``'rhumb'`` follows a constant-bearing route
             and requires a geographic CRS. ``fraction`` is measured along the selected
             route.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+
+        metric : {'cartesian'} or Sphere, optional
+            Measuring surface. ``None`` uses the CRS metric; ``'cartesian'`` requires
+            Planar Space. ``Sphere()`` selects the CRS authalic sphere and
+            ``Sphere(radius)`` selects a positive finite radius in metres. An explicit
+            route cannot be combined with ``'cartesian'``.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             The override applies only to ``max_length``; ``fraction`` has no unit
-            and cannot be combined with ``unit``. ``path`` cannot be combined with
-            ``unit``; geographic route distances are meters.
+            and cannot be combined with ``unit``. Physical route distances are metres.
 
         Returns
         -------
@@ -3520,14 +3722,13 @@ class Geometry:
         ------
         CRSError
             If ``unit='meters'`` is requested and the CRS lacks linear axis units, or
-            ``path='rhumb'`` is requested without a geographic CRS, or the selected
-            geodesic route has multiple shortest paths.
+            ``path='rhumb'`` is requested without a geographic CRS.
         GeometryError
             If neither or both constraints are supplied, ``max_length`` is not a
             positive finite number, ``fraction`` is outside ``(0, 1]``, ``unit`` is
-            combined with ``fraction``, ``path`` is combined with ``unit``,
-            ``unit='meters'`` is requested for a CRS-free geometry.
-        RepresentabilityError
+            combined with ``fraction``, an explicit route uses ``metric='cartesian'``,
+            or ``unit='meters'`` is requested for a CRS-free geometry.
+        OverflowError
             If endpoint-preserving binary64 output cannot satisfy ``max_length``.
         ResourceLimitError
             If generated coordinates exceed the output budget.
@@ -3538,7 +3739,7 @@ class Geometry:
         >>> gm.LineString([(0, 0), (4, 0)]).segmentize(2).to_wkt()
         'LINESTRING (0 0, 2 0, 4 0)'
         >>> # On a geographic CRS the bound is meters along the ellipsoid.
-        >>> line = gm.LineString([(0, 0), (1, 0)], crs=4326)
+        >>> line = gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326))
         >>> len(list(line.segmentize(20_000).coords))
         7
         """
@@ -3548,28 +3749,30 @@ class Geometry:
         self,
         *,
         output: Literal['polygons'] = 'polygons',
-        tolerance: _FloatScalarInput = 0.0,
-        clip: VoronoiClip | Polygon = 'padded',
-    ) -> GeometryArray[Polygon]: ...
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        clip: Polygon | MultiPolygon | None = None,
+    ) -> GeometryArray[Polygon | MultiPolygon]: ...
     @overload
     def voronoi(
         self,
         *,
         output: Literal['edges'],
-        tolerance: _FloatScalarInput = 0.0,
-        clip: VoronoiClip | Polygon = 'padded',
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        clip: Polygon | MultiPolygon | None = None,
     ) -> GeometryArray[LineString]:
-        """Construct a Voronoi diagram from the geometry's vertices. Geographic
-        sites and a supplied clip polygon use a CRS-native chart for seam crossings;
-        publication retains chart cuts and polar-cap edge roles without a preliminary
-        ``split_antimeridian``. The construction is planar in longitude/latitude
-        coordinates, not a geodesic or spherical Voronoi diagram.
+        """Construct a Voronoi diagram from the geometry's vertices.
 
-        Collinear vertices
-        divide the clip region into strips at their
-        perpendicular bisectors, and a lone vertex owns the whole clip polygon; the
-        padded and envelope frames of a lone vertex, or the envelope of a horizontal
-        or vertical row, bound no cells.
+        Planar sites use Cartesian distance in their coordinate plane, including when
+        they have a geographic CRS. Spherical sites use great-circle distance over the
+        whole surface. Chart sites require conversion to a Planar or Spherical Space.
+        Outputs retain the sites' complete Space.
+
+        Distinct sites retain first-occurrence order. A clipped cell with no area
+        remains a typed empty cell in that position. One spherical site owns Full or
+        the supplied clip. Shared cell boundaries are published once and reused by
+        both adjacent cells.
 
         Parameters
         ----------
@@ -3577,30 +3780,37 @@ class Geometry:
             Return clipped Voronoi cells or the internal Voronoi edges. The polygon
             form omits ``output``; edge output requires ``output='edges'`` and excludes
             the clip polygon's exterior boundary.
-        tolerance : float, default 0.0
-            Finite non-negative coordinate-space tolerance: native angular units for
-            geographic CRSs, native linear units for projected CRSs, and raw coordinate
-            units when CRS-free.
-        clip : {'padded', 'envelope'} or Polygon, default 'padded'
-            How to bound the unbounded outer cells: a padded box, the input
-            envelope, or a `Polygon` to clip the diagram to.
-            Diagram vertices are synthesized and returned in XY. Rounded clip
-            incidences need not lie on the source polygon under overlay membership.
+        tolerance : float or None, optional
+            Finite nonnegative publication target in metres for Spherical sites.
+            None selects the automatic target of 0.1 metres; zero requests the highest
+            useful accuracy. The target guides refinement, not site snapping or
+            merging, and is not a guaranteed error bound. Planar diagrams already use
+            their fixed construction precision and do not require refinement.
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` selects the model-defined distance. ``'cartesian'`` requires
+            Planar Space; a Sphere requires Spherical Space. The sphere radius affects
+            metre-valued accuracy, not the ideal diagram.
+        clip : Polygon or MultiPolygon, optional
+            Restrict the diagram to this region in the same complete Space.
+            ``None`` selects the padded coordinate domain for Planar sites or the
+            complete surface for Spherical sites. A clip can disconnect or remove a
+            cell; its vertices do not become sites or source-field contributors.
 
         Returns
         -------
-        GeometryArray[Polygon] or GeometryArray[LineString]
+        GeometryArray[Polygon | MultiPolygon] or GeometryArray[LineString]
             The selected output for the scalar geometry's vertices.
 
         Raises
         ------
-        RepresentabilityError
-            If the output cannot be represented in binary64. ``operation`` is
-            ``'voronoi_cells'`` for polygon output and ``'voronoi_edge_lines'`` for edges.
+        OverflowError
+            If the output cannot be represented in binary64.
         ResourceLimitError
             If generated output or the embedding search exceeds its budget.
         InvalidGeometryError
-            If the clip polygon is invalid or exact Voronoi construction fails.
+            If the clip or constructed diagram cannot be admitted for publication.
+        GeometryError
+            If the input is in Chart Space or the selected metric does not match the model.
 
         Examples
         --------
@@ -3611,116 +3821,89 @@ class Geometry:
         >>> len(sites.voronoi(output='edges'))
         3
         """
-    def split_antimeridian(self) -> Geometry:
-        """Split at the antimeridian. CRS-free input is treated as CRS84; a tagged
-        geographic CRS supplies its own longitude frame and ellipsoid. Parts that cross
-        come back as multiple parts
-        whose edges follow the seam — each side keeping its own seam sign — so the
-        result remains a coordinate-planar longitude/latitude chart for topology.
-
-        Inserted seam vertices keep the affine chart crossing in X/Y; eligible Z/M
-        follow ellipsoidal arclength along the retained source edge. An authored
-        full-period edge is retained with quarter witnesses before its longitudes are
-        canonicalized. The two seam aliases and a displacement of multiple periods do
-        not imply a full-period edge.
-
-        When a seam split needs polar closure, it follows
-        the ring's enclosed pole; a pole-free band does not acquire a polar cap.
-
-        Geometries that do not cross are returned unchanged. A split
-        ``LineString`` becomes a ``MultiLineString`` and a split ``Polygon`` a
-        ``MultiPolygon``, like ``make_valid``. On a geographic CRS, the split subdivides
-        existing chart edges, so ellipsoidal area and perimeter are conserved to
-        rounding.
-
-        Returns
-        -------
-        Geometry
-            The seam-split geometry.
-
-
-        Raises
-        ------
-        CRSError
-            If the CRS is projected (CRS-free lon/lat and geographic CRS are
-            accepted), or a coordinate is outside the longitude/latitude domain.
-        InvalidGeometryError
-            If stitching fails, or pole closure would have to invent Z/M
-            ordinates.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> line = gm.LineString([(170, 0), (-170, 0)], crs=4326)
-        >>> split = line.split_antimeridian()
-        >>> (split.geometry_type, len(split.parts))
-        ('MultiLineString', 2)
-        """
-
     def offset_curve(
         self,
         distance: _FloatScalarInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: _IntScalar = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: _FloatScalarInput = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> LineString | MultiLineString | GeometryCollection:
-        """Compute a line offset to one side of a linestring by ``distance`` (measured
-        for the CRS).
+    ) -> Point | LineString | MultiPoint | MultiLineString | GeometryCollection:
+        """Construct a signed line offset, keeping its visible boundary pieces by default.
 
-        Geographic input uses the same local-frame admission and source-chart edge
-        refinement as ``buffer``. Its input-fidelity budget is separate from the 0.1%
-        frame-fit limit and round-join resolution, which ``quadrant_segments`` controls.
-        Chord directions determine endpoint normals, so the input-fidelity budget does
-        not bound output endpoint displacement.
+        Positive distance selects the source's left side; negative distance selects its
+        right side. Clean visibility uses the whole supplied lineal geometry's
+        two-sided styled buffer at ``abs(distance)``, with the same joins and miter
+        limit and round line-end caps. GeometryCollection member structure, including
+        emptied members, is retained. Array rows remain independent.
+
+        Both modes preserve Space, CRS, epoch and original-source Z/M. New cuts use
+        original source parameters; artificial subdivisions add no attribute weight.
+        Geographic source fields use the original CRS ellipsoid independently of a
+        selected Sphere. A zero offset preserves the admitted source value.
+        Available Z records are averaged at coalesced locations. M is retained only
+        when eligible measures numerically agree; conflicts drop M from the output
+        component independently of Z.
 
         Parameters
         ----------
         distance : float
             Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
             CRS, native linear units on a projected CRS, raw coordinate units when
-            CRS-free. The result is the raw parallel
-            curve: where the input folds back within ``distance`` the curve can
-            self-intersect; ``buffer(side=...)`` gives the trimmed area instead. Must
-            be finite.
+            CRS-free. Must be finite.
         join_style : {'round', 'miter', 'bevel'}, default 'round'
             Corner treatment at outside turns: ``'round'`` inscribes fillet arcs,
             ``'miter'`` extends the carriers to their crossing (clipped at
             ``miter_limit``), ``'bevel'`` connects the offsets directly.
 
-        quadrant_segments : int, default 8
-            Segments per quarter circle of every round join.
+        tolerance : float or None, default None
+            Scalar nonnegative finite positional target in the active construction
+            units. Automatic quality uses the sagitta of a 32-chord circle at
+            ``abs(distance)``; zero requests highest practical fidelity.
 
         miter_limit : float, default 5.0
             With ``join_style='miter'``: how far a mitered corner may reach, in
-            multiples of ``distance``, before it is clipped flat.
+            multiples of ``abs(distance)``, before it is clipped flat.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        mode : {'clean', 'raw'}
+            Omission selects ``'clean'``.
+            ``'clean'`` retains requested pieces on the owning geometry's styled buffer
+            boundary; close approaches can split or hide them. ``'raw'`` retains the
+            untrimmed construction, including reversals, excursions and self-intersections.
+            Visible collapsed support is returned as points rather than zero-length lines.
+
+        metric : {'cartesian'}, Sphere, or None, default None
+            Measuring surface. Cartesian offsets require Planar Space. Physical offsets
+            preserve the original Chart, Spherical or Planar geographic interpretation
+            and require the supported local carried-style domain. Global focal or
+            repeated-wrap continuation is not supported. An unrepresentable Planar
+            geographic branch names ``to_space()``.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
-        LineString, MultiLineString, or GeometryCollection
-            The raw offset curve, of the input's kind.
+        Geometry
+            Visible offset support, possibly multipart, mixed-dimensional or empty.
+            A single raw LineString yields a continuous LineString or a collapsed Point.
 
 
         Raises
         ------
         GeometryError
-            If ``distance``/``quadrant_segments``/style parameters are invalid, or
-            ``unit='meters'`` is requested for a CRS-free geometry.
-        GeometryTypeError
-            If the geometry is not lineal.
-        InvalidGeometryError
-            If coordinates are non-finite or offset arithmetic produces a non-finite
-            derived coordinate.
+            If distance, tolerance, styles, metric or units are invalid, or the requested
+            construction is outside its supported domain or cannot preserve its Space.
         ResourceLimitError
-            If generated output exceeds its budget.
+            If required output or generated construction work exceeds its budget.
 
         See Also
         --------
@@ -3730,10 +3913,56 @@ class Geometry:
         --------
         >>> import gometry as gm
         >>> path = gm.LineString([(0, 0), (4, 0)])
-        >>> (path.offset_curve(1)).to_wkt()
-        'LINESTRING (0 1, 4 1)'
+        >>> shifted = path.offset_curve(1)
+        >>> assert shifted.space == path.space
         """
 
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> Geometry:
+        """Replace curves and surfaces with simple features.
+
+        Each circular arc becomes equal-angle chords through both of its stored
+        endpoints, as PostGIS ``ST_CurveToLine`` produces, and Z and M vary linearly
+        along the arc through its middle control point. ``CircularString`` and
+        ``CompoundCurve`` become ``LineString``; ``CurvePolygon`` and ``Triangle``
+        become ``Polygon``; ``MultiCurve`` becomes ``MultiLineString``; and
+        ``MultiSurface``, ``PolyhedralSurface`` and ``TIN`` become ``MultiPolygon``.
+        Straight-edged surfaces convert exactly, and simple features return
+        unchanged. The Space and coordinate axes are preserved.
+
+        Parameters
+        ----------
+        quadrant_segments : int, optional
+            Chords per quarter circle, at least 1. The default is 32, as in PostGIS.
+        max_deviation : float, optional
+            Largest distance between an arc and its chords, in coordinate units. Pass
+            at most one of ``quadrant_segments`` and ``max_deviation``.
+
+        Returns
+        -------
+        Geometry
+            The geometry with every arc replaced by chords.
+
+        Raises
+        ------
+        GeometryError
+            If both parameters are given, or either is not positive.
+        ResourceLimitError
+            If the chords would exceed the generated-vertex limit.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> arc = gm.CircularString([(0, 0), (1, 1), (2, 0)])
+        >>> arc.linearize(quadrant_segments=1).to_wkt()
+        'LINESTRING (0 0, 1 1, 2 0)'
+        >>> len(arc.linearize().coords)
+        65
+        """
     def reverse(self) -> Self:
         """Reverse the vertex order of a geometry. Linework retains every stored
         vertex and its active Z/M ordinates, including equal-X/Y vertices, in reverse
@@ -3752,19 +3981,42 @@ class Geometry:
         'LINESTRING (2 2, 1 1, 0 0)'
         """
 
-    def envelope(self) -> Point | LineString | Polygon:
-        """Axis-aligned bounding-box polygon of the geometry, returned in XY.
+    def envelope(
+        self,
+        *,
+        tolerance: _FloatScalarInput | _FloatColumn1D | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> Point | LineString | Polygon | MultiPolygon:
+        """Return an XY enclosure in the input's complete Space. Planar and Chart
+        values keep their coordinate-aligned envelope. Spherical values use selected
+        support bounds and conservatively approximated spherical rectangle edges, so
+        curved source arcs and selected poles remain enclosed. Latitude-degenerate
+        point sets retain every source point on their parallel. Empty input returns a
+        typed empty Polygon; nonempty degenerate bounds keep their Point or LineString
+        dimension; Full remains Full.
+
+        Parameters
+        ----------
+        tolerance : float or sequence of float, optional
+            Non-negative positional accuracy target. A scalar applies to every row.
+            Omission selects a scale-aware target for Spherical approximation; exact
+            Planar and Chart envelopes need no refinement.
+        unit : {'meters'} or None, default None
+            Unit for the Spherical approximation tolerance. The output always preserves
+            the input's Space and epoch.
 
         Returns
         -------
-        Point, LineString, or Polygon
-            The axis-aligned bounding shape (degenerate inputs reduce dimension).
+        Point, LineString, Polygon, or MultiPolygon
+            The XY envelope, retaining the input's Space and its degenerate dimension.
 
 
         Raises
         ------
         InvalidGeometryError
-            If coordinates are non-finite.
+            If coordinates are non-finite or outside the spherical coordinate domain.
+        ResourceLimitError
+            If spherical boundary refinement exceeds its per-row generated-output budget.
 
         Examples
         --------
@@ -3778,36 +4030,38 @@ class Geometry:
         count: _IntScalar,
         *,
         seed: _IntScalar | np.random.Generator | None = None,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point]:
         """Random points on the geometry. The sample space is its highest
         dimension: area weighted for areal input, length
         weighted for lineal input, and equal weight across point atoms.
 
-        Geographic
-        lines follow each retained longitude branch, while geographic areas are split
-        into seam- and pole-aware chart parts before sampling. Geographic defaults are
-        uniform in ellipsoid surface area and arclength on the straight source-chart
-        edges, not in a local projection or along geodesic replacement edges.
+        Physical sampling is uniform in surface area or along the retained curve's
+        physical arclength. Planar keeps literal coordinate-plane paths and longitude
+        sheets, Chart keeps its lifted coordinate paths, and Spherical keeps its
+        great-circle arcs. Geographic coordinates default to the CRS ellipsoid.
 
-        ``unit='planar'`` instead uses native chart measure; for example, a
-        degree-based 170° to -170° line follows its retained +20° path, contributing
-        20° rather than the raw 340° chord. Seam-crossing polygons use their seam-split
-        chart area, not the complementary raw-coordinate span.
+        An explicit ``metric`` selects another measurement surface without changing
+        the source Space or its stored paths.
+        Sampling has no ``unit`` option: it has no distance-valued output or threshold,
+        so a constant unit rescaling cancels from its weights.
+
+        ``metric='cartesian'`` requires Planar Space and uses literal coordinate-plane
+        measure. For example, a horizontal Planar line from 170° to -170° contributes
+        340 coordinate units, not the 20° seam crossing of a Chart line.
 
         Each logical
         member contributes separately, so overlapping members retain their sampling
         multiplicity. A zero-area polygon falls back to its linework, and zero-length
         linework falls back to vertices, like centroid.
 
-        An integer ``seed`` reproduces
-        the same points for the same input and measure. Array rows draw distinct streams derived
-        from ``seed`` and the row index, and a scalar geometry is row 0 — so
-        ``arr.sample_points(n, seed=s)[0]`` and
-        ``arr[0].sample_points(n, seed=s)`` agree.
+        An integer ``seed`` reproduces the same points for the same input and measure.
+        A broadcast seed derives distinct streams by logical row index; row zero agrees
+        with a scalar call. An explicit seed for a row uses the scalar stream for that
+        seed.
 
         An empty geometry has nothing to sample and yields no points. Results retain
-        the input CRS and coordinate epoch. Sampled points are new XY locations, so
+        the input Space. Sampled points are new XY locations, so
         they have no source Z/M.
 
         Parameters
@@ -3817,10 +4071,11 @@ class Geometry:
         seed : int, numpy.random.Generator, or None, default None
             An integer reproduces the sample stream. A Generator advances once to
             seed the native stream. ``None`` uses fresh entropy.
-        unit : {'meters', 'planar'} or None, default None
-            ``None`` samples physical ellipsoid area or length on geographic input,
-            and coordinate area or length otherwise. ``'planar'`` samples the native
-            chart instead. ``'meters'`` requires a CRS and uses its metric measure.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+            coordinates. ``Sphere()`` uses the CRS authalic radius; an explicit
+            positive finite radius is in metres.
 
 
         Returns
@@ -3900,17 +4155,10 @@ class Geometry:
         Geometry
             The transformed geometry (same kind as the input).
 
-        Raises
-        ------
-        GeometryError
-            If ``angle`` is non-finite or ``origin`` is invalid.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> gm.Point(1, 0).rotate(90, origin=(0, 0)).to_wkt(precision=6)
+        >>> gm.Point(1, 0).rotate(90, origin=(0, 0)).quantize(6).to_wkt()
         'POINT (0 1)'
         """
 
@@ -3940,10 +4188,27 @@ class Geometry:
         'LINESTRING (1 1, 3 3)'
         """
 
-    def centroid(self) -> Point:
-        """Area/length-weighted center of the geometry. Geographic (lon/lat) input
-        crossing the antimeridian is auto-split-normalized; no manual
-        ``split_antimeridian`` is required. The computed center is an XY point.
+    def centroid(self, *, metric: Literal['cartesian'] | Sphere | None = None) -> Point:
+        """Center of mass on the selected measuring surface. Geographic input uses
+        the CRS ellipsoid by default; ``metric=Sphere()`` selects a sphere, with an
+        optional radius in metres. Regions contribute area, curves contribute length,
+        and points contribute equal mass; only the highest-dimensional mass contributes.
+        The result is projected radially onto that surface and returned as an XY point in
+        the source Space. Z and M do not contribute to mass. Empty input returns
+        ``POINT EMPTY``; a nonempty input with no net direction returns ``POINT (0 0)``.
+        ``metric='cartesian'`` selects coordinate-plane measurement and requires a
+        Planar Space. Geographic input crossing the antimeridian is handled in its
+        declared Space.
+
+        Parameters
+        ----------
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` uses the CRS metric; ``'cartesian'`` requires Planar Space.
+            ``Sphere()`` or ``Sphere(radius)`` selects a sphere for a geographic CRS.
+            ``Sphere()`` uses the CRS authalic radius; an explicit positive finite
+            radius is in metres. The selection changes measurement, not the source
+            Space.
+
 
         Returns
         -------
@@ -3957,8 +4222,11 @@ class Geometry:
 
         Raises
         ------
+        CRSError
+            If the selected metric is incompatible with the source CRS.
         InvalidGeometryError
-            If a finite centroid cannot be computed.
+            If geographic measurement encounters a latitude outside the source CRS's
+            pole limits.
 
         Examples
         --------
@@ -4052,8 +4320,8 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If ``grid_size`` or ``origin`` is invalid, or the grid is too fine for the
-            coordinate magnitude.
+            If ``grid_size`` or ``origin`` is invalid, or a nearest grid coordinate
+            cannot be represented as a finite float.
         InvalidGeometryError
             If ``repair=True`` and repair would have to invent Z/M ordinates, or
             the snap-repair loop cannot converge.
@@ -4136,10 +4404,6 @@ class Geometry:
 
         Raises
         ------
-        RepresentabilityError
-            If no adjacent binary64 assignment preserves the exact polygonized output.
-        ResourceLimitError
-            If the bounded embedding search is exhausted.
         InvalidGeometryError
             If polygons cannot be assembled from the linework.
 
@@ -4153,9 +4417,9 @@ class Geometry:
         """
 
     def convex_hull(self) -> Point | LineString | Polygon:
-        """Compute the convex hull of the geometry. Operates in planar lon/lat space and does NOT
-        auto-split antimeridian-crossing geographic input; call
-        ``split_antimeridian`` first. Source vertices retained by the hull keep their
+        """Compute the convex hull of the geometry in a Planar or Spherical Space.
+        Convert geographic input to a Planar Space with ``to_space`` when a cut chart is
+        needed. Source vertices retained by the hull keep their
         ordinates. Geographic hull construction can add chart-support vertices on
         producer root edges; see the geometry guide's ``Z/M under operations`` section
         for how their ordinates are carried. When several input vertices share an XY
@@ -4185,14 +4449,14 @@ class Geometry:
 
     def validate(self) -> ValidationReport:
         """Structured validity report in the geometry's coordinate frame.
-        Geographic validity evaluates exact geographic topology, so period aliases
-        and seam cuts do not depend on their stored longitude spelling. An
-        out-of-domain latitude is reported as ``latitude_out_of_range``; geographic
-        operations that require coordinate admission still raise.
+        Geographic validity reads exact quotient topology, so period aliases and seam
+        cuts do not depend on their stored longitude spelling. An out-of-domain
+        latitude is reported as ``latitude_out_of_range``; geographic operations that
+        require coordinate admission still raise.
 
-        For geographic topology issues, the location is a canonical coordinate of
-        the contact point or overlap, chosen deterministically by minimum latitude
-        then longitude.
+        For quotient-topology issues, the
+        location is a canonical coordinate of the issue's contact set, chosen
+        deterministically by minimum latitude then longitude.
 
         Projected and CRS-free geometry uses ordinary
         planar OGC validity. A nonempty LineString with fewer than two distinct XY
@@ -4203,22 +4467,17 @@ class Geometry:
         ValidationReport
             Truthy when valid.
 
-        Raises
-        ------
-        CRSError
-            If the declared CRS cannot be resolved to a topology frame.
-
         See Also
         --------
         is_valid : Boolean-only test.
-        make_valid : Fix what the report diagnoses.
+        repair : Fix what the report diagnoses.
 
         Examples
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
         >>> report = bowtie.validate()
-        >>> (report.is_valid, report.reason)
+        >>> (report.valid, report.reason)
         (False, 'exterior ring has a self-intersection')
         """
 
@@ -4234,10 +4493,6 @@ class Geometry:
 
         Raises
         ------
-        RepresentabilityError
-            If no adjacent binary64 assignment preserves the exact noded linework.
-        ResourceLimitError
-            If the bounded embedding search is exhausted.
         InvalidGeometryError
             If noding fails on the input linework.
 
@@ -4253,9 +4508,9 @@ class Geometry:
     def to_wkt(
         self,
         *,
-        include_srid: bool = False,
-        precision: _IntScalar | None = None,
-        drop_epoch: bool = False,
+        srid: Literal['auto'] | SupportsIndex | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
     ) -> str:
         """Serialize to Well-Known Text.
 
@@ -4263,17 +4518,23 @@ class Geometry:
 
         Parameters
         ----------
-        include_srid : bool, default False
-            Embed the EPSG code as an EWKT ``SRID=<code>;`` prefix. The PostGIS wire
-            aliases ``OGC:CRS84`` to SRID 4326 and ``OGC:CRS84h`` to SRID 4979;
-            decoding either alias yields that EPSG identity.
+        srid : None, 'auto', or int, default None
+            Omit the identifier, select the value's explicit EPSG or PostGIS wire-alias
+            code, or emit the supplied destination identifier (including zero).
 
-        precision : int, optional
-            Decimal places to round coordinates to (omit for full precision).
-            Uses ``quantize`` rounding, including negative precision and ties to even.
+        srids : mapping[int, CRS-like], optional
+            Validate an emitted nonzero identifier in this destination namespace
+            against the geometry CRS. Under ``postgis_geography``, mapping values
+            describe catalog CRSs whose effective payload axes are degrees. Supplying
+            a mapping does not change coordinates.
 
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which WKT cannot encode.
+        convention : {"left", "smaller", "postgis_geography"}, optional
+            Encode geographic polygon boundaries under a declared ring convention.
+            ``"left"`` preserves the selected region by orienting each boundary;
+            ``"smaller"`` rejects regions the reader would not recover; and
+            ``"postgis_geography"`` checks PostGIS's source convention and boundary
+            roles. Geographic conventions do not reinterpret Planar values.
+
 
         Returns
         -------
@@ -4284,10 +4545,21 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If a rounded coordinate overflows, or the geometry carries a coordinate epoch and
-            ``drop_epoch`` is false.
+            If the selected region cannot be represented by the requested convention,
+            a convention is unsupported or conflicts with the selected Space,
+            or the string value of ``srid`` is not ``'auto'``.
+        InvalidGeometryError
+            If ``convention="smaller"`` requires scoring an invalid geographic ring.
         CRSError
-            If ``include_srid`` is set and the CRS has no EPSG code.
+            If ``convention="postgis_geography"`` requires a non-degree or non-geographic
+            payload frame; if ``srid='auto'`` has no supported wire SRID; or if ``srids``
+            cannot resolve the emitted identifier or verify a CRS-free value.
+        CRSMismatchError
+            If the destination namespace maps the emitted identifier to a different CRS.
+        TypeError
+            If ``srids`` is not a mapping from integer identifiers to CRS values.
+        OverflowError
+            If ``srid`` is outside the unsigned 32-bit range.
 
         See Also
         --------
@@ -4305,9 +4577,9 @@ class Geometry:
     def to_wkb(
         self,
         *,
-        include_srid: bool = False,
-        precision: _IntScalar | None = None,
-        drop_epoch: bool = False,
+        srid: Literal['auto'] | SupportsIndex | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
     ) -> bytes:
         """Serialize to Well-Known Binary.
 
@@ -4315,17 +4587,23 @@ class Geometry:
 
         Parameters
         ----------
-        include_srid : bool, default False
-            Embed the EPSG code as an EWKB SRID. The PostGIS wire aliases
-            ``OGC:CRS84`` to SRID 4326 and ``OGC:CRS84h`` to SRID 4979; decoding
-            either alias yields that EPSG identity.
+        srid : None, 'auto', or int, default None
+            Omit the identifier, select the value's explicit EPSG or PostGIS wire-alias
+            code, or emit the supplied destination identifier (including zero).
 
-        precision : int, optional
-            Decimal places to round coordinates to (omit for full precision).
-            Uses ``quantize`` rounding, including negative precision and ties to even.
+        srids : mapping[int, CRS-like], optional
+            Validate an emitted nonzero identifier in this destination namespace
+            against the geometry CRS. Under ``postgis_geography``, mapping values
+            describe catalog CRSs whose effective payload axes are degrees. Supplying
+            a mapping does not change coordinates.
 
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which (E)WKB cannot encode.
+        convention : {"left", "smaller", "postgis_geography"}, optional
+            Encode geographic polygon boundaries under a declared ring convention.
+            ``"left"`` preserves the selected region by orienting each boundary;
+            ``"smaller"`` rejects regions the reader would not recover; and
+            ``"postgis_geography"`` checks PostGIS's source convention and boundary
+            roles. Geographic conventions do not reinterpret Planar values.
+
 
         Returns
         -------
@@ -4340,10 +4618,21 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If a rounded coordinate overflows, or the geometry carries a
-            coordinate epoch and ``drop_epoch`` is false.
+            If the selected region cannot be represented by the requested convention,
+            a convention is unsupported or conflicts with the selected Space,
+            or the string value of ``srid`` is not ``'auto'``.
+        InvalidGeometryError
+            If ``convention="smaller"`` requires scoring an invalid geographic ring.
         CRSError
-            If ``include_srid`` is set and the CRS has no EPSG code.
+            If ``convention="postgis_geography"`` requires a non-degree or non-geographic
+            payload frame; if ``srid='auto'`` has no supported wire SRID; or if ``srids``
+            cannot resolve the emitted identifier or verify a CRS-free value.
+        CRSMismatchError
+            If the destination namespace maps the emitted identifier to a different CRS.
+        TypeError
+            If ``srids`` is not a mapping from integer identifiers to CRS values.
+        OverflowError
+            If ``srid`` is outside the unsigned 32-bit range.
 
         See Also
         --------
@@ -4357,15 +4646,33 @@ class Geometry:
         True
         """
 
-    def remove_repeated_points(self, *, tolerance: _FloatScalarInput = 0.0) -> Self:
-        """Drop consecutive duplicate coordinates within ``tolerance``.
+    def remove_repeated_points(
+        self,
+        *,
+        tolerance: _FloatScalarInput = 0.0,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Self:
+        """Drop consecutive nearby coordinates while retaining the source path.
+
+        Candidates are measured from the last retained vertex. Deletion also checks the
+        complete original span against its retained shortcut, including removed detail.
+        Unresolved spans retain their vertices. Zero uses exact model positions; necessary
+        longitude laps, directed half-turn records and pole departures survive. Retained
+        vertices keep their own Z/M and selected polygon interiors are not reselected.
 
         Parameters
         ----------
         tolerance : float, default 0.0
-            Finite non-negative coordinate-space tolerance: native angular units for
-            geographic CRSs, native linear units for projected CRSs, and raw coordinate
-            units when CRS-free.
+            Finite non-negative distance scale in the selected metric. Geographic CRSs
+            default to metres even for Planar values; projected CRSs use native linear
+            units and CRS-free values use raw coordinate units.
+
+        metric : None, 'cartesian', or Sphere, optional
+            Measuring surface, independently of the curve model. Cartesian requires
+            Planar values.
+        unit : None or 'meters', optional
+            Override the tolerance's distance units.
 
 
         Returns
@@ -4415,17 +4722,10 @@ class Geometry:
         Geometry
             The transformed geometry (same kind as the input).
 
-        Raises
-        ------
-        GeometryError
-            If ``x_angle``/``y_angle`` is non-finite or ``origin`` is invalid.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> gm.Point(0, 2).skew(x_angle=45, origin=(0, 0)).to_wkt(precision=6)
+        >>> gm.Point(0, 2).skew(x_angle=45, origin=(0, 0)).quantize(6).to_wkt()
         'POINT (2 2)'
         """
 
@@ -4445,10 +4745,9 @@ class Point(Geometry):
         Z ordinate (adds a 3D dimension).
     m : float, optional
         M (measure) ordinate.
-    crs : CRS-like, optional
-        Coordinate reference system, attached as metadata (never transforms coordinates).
-    epoch : numeric scalar, 0-D numeric array, or None, optional
-        Coordinate epoch metadata; the CRS frame must admit geometry epochs.
+    space : Space, optional
+        Assign this Space to raw coordinates. An existing Point keeps its
+        Space and must match the supplied Space.
     """
 
     __match_args__: Final = ('x', 'y')
@@ -4473,6 +4772,7 @@ class Point(Geometry):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> Point: ...
     @overload
     def destination(
@@ -4482,6 +4782,7 @@ class Point(Geometry):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> Point: ...
     @overload
     def destination(
@@ -4491,6 +4792,7 @@ class Point(Geometry):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> Point: ...
     @overload
     def destination(
@@ -4500,6 +4802,7 @@ class Point(Geometry):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -4509,6 +4812,7 @@ class Point(Geometry):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -4518,6 +4822,7 @@ class Point(Geometry):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -4527,6 +4832,7 @@ class Point(Geometry):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> Point | GeometryArray[Point]: ...
     @overload
     def destination(
@@ -4535,7 +4841,8 @@ class Point(Geometry):
         distance: _FloatScalarInput,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> Point: ...
     @overload
     def destination(
@@ -4544,7 +4851,8 @@ class Point(Geometry):
         distance: ScalarFloatArray,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> Point: ...
     @overload
     def destination(
@@ -4553,7 +4861,8 @@ class Point(Geometry):
         distance: _FloatScalarInput,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> Point: ...
     @overload
     def destination(
@@ -4562,7 +4871,8 @@ class Point(Geometry):
         distance: _FloatScalarInput,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -4571,7 +4881,8 @@ class Point(Geometry):
         distance: _FloatColumn1D,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -4580,7 +4891,8 @@ class Point(Geometry):
         distance: _FloatColumn1D,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -4589,7 +4901,8 @@ class Point(Geometry):
         distance: FloatInput,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> Point | GeometryArray[Point]:
         """Walk from this point along a geodesic or rhumb path. An empty point
         stays ``POINT EMPTY``.
@@ -4604,13 +4917,17 @@ class Point(Geometry):
         path : {'geodesic', 'rhumb'}
             Route model. Geodesic forms omit ``path``; rhumb forms require
             ``path='rhumb'`` and a geographic CRS.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
-            ``path='rhumb'`` uses meters and does not accept a unit override.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
+            Rhumb paths accept the default or an explicit metre unit.
+        metric : None, "cartesian", or Sphere, optional
+            Measuring surface. Cartesian requires Planar Space; Sphere requires
+            a geographic CRS. The default follows the CRS.
 
         Returns
         -------
@@ -4629,8 +4946,8 @@ class Point(Geometry):
         Examples
         --------
         >>> import gometry as gm
-        >>> point = gm.Point(0, 0, crs=4326)
-        >>> point.destination(90, 1000).to_wkt(precision=5)
+        >>> point = gm.Point(0, 0, space=gm.Space(crs=4326))
+        >>> point.destination(90, 1000).quantize(5).to_wkt()
         'POINT (0.00898 0)'
         """
 
@@ -4642,8 +4959,7 @@ class Point(Geometry):
         *,
         z: None = None,
         m: None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -4653,8 +4969,7 @@ class Point(Geometry):
         *,
         z: _FloatScalarInput | None = None,
         m: _FloatScalarInput | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -4664,8 +4979,7 @@ class Point(Geometry):
         *,
         z: _FloatScalarInput | None = None,
         m: _FloatScalarInput | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self:
         """Create a ``Point`` geometry — ``XY``, ``XYZ``, ``XYM``, or ``XYZM``.
 
@@ -4688,11 +5002,10 @@ class Point(Geometry):
         m : float, optional
             M (measure) ordinate, producing an ``XYM`` or ``XYZM`` point.
 
-        crs : CRS-like, optional
-            Any supported CRS input. Declares the frame; does not transform coordinates.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Coordinate epoch (decimal year) for time-dependent frames.
+        space : Space, optional
+            Complete interpretation, assigned to raw coordinates and checked
+            against native inputs. Omission preserves native context or defaults
+            raw coordinates to unreferenced planar. Coordinates are not transformed.
 
         Returns
         -------
@@ -4703,10 +5016,10 @@ class Point(Geometry):
         ------
         InvalidGeometryError
             If any coordinate is not finite.
-        CRSError
-            If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        CRSMismatchError
+            If native input frames conflict with the selected Space.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
+            If native input models conflict with the selected Space.
 
         Examples
         --------
@@ -4719,7 +5032,7 @@ class Point(Geometry):
         'POINT M (1 2 9)'
         >>> gm.Point((1, 2, 3, 9)).to_wkt()
         'POINT ZM (1 2 3 9)'
-        >>> gm.Point(13.4, 52.5, crs=4326).crs
+        >>> gm.Point(13.4, 52.5, space=gm.Space(crs=4326)).crs
         CRS("EPSG:4326")
         >>> gm.Point().to_wkt()
         'POINT EMPTY'
@@ -4792,13 +5105,12 @@ class Point(Geometry):
         y: float = ...,
         z: float | None = ...,
         m: float | None = ...,
-        crs: CrsInput | None = ...,
-        epoch: _EpochInput | None = ...,
+        space: Space | None = ...,
     ) -> Self:
         """Return a copy with the given ordinates and metadata replaced.
 
         Supports ``copy.replace`` on Python 3.13+; omitted keyword arguments
-        keep the current value. ``crs=None`` / ``epoch=None`` clear metadata;
+        keep the current value. ``space=`` replaces the complete interpretation;
         ``z=None`` / ``m=None`` drop those ordinates.
 
         Parameters
@@ -4809,16 +5121,26 @@ class Point(Geometry):
         z, m : float or None, optional
             Replace or clear the Z/M ordinates.
 
-        crs : CRS-like or None, optional
-            Replace or clear the CRS label.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Replace or clear the coordinate epoch.
+        space : Space, optional
+            Replace interpretation without transforming coordinates.
 
         Returns
         -------
         Point
         """
+    def to_space(
+        self,
+        space: Space,
+        *,
+        area_of_interest: CrsAreaInput | None = None,
+        authority: str | None = None,
+        accuracy: _FloatScalarInput | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool | None = None,
+        force_over: bool = False,
+        tolerance: _FloatScalarInput | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Point: ...
     def boundary(
         self,
     ) -> GeometryCollection: ...
@@ -4828,18 +5150,16 @@ class Point(Geometry):
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: _IntScalar = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: _FloatScalarInput = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Polygon: ...
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
-    ) -> Point: ...
-    def split_antimeridian(
-        self,
     ) -> Point: ...
     def unique_points(
         self,
@@ -4849,6 +5169,9 @@ class Point(Geometry):
     ) -> Polygon | MultiPolygon: ...
     def envelope(
         self,
+        *,
+        tolerance: _FloatScalarInput | _FloatColumn1D | None = None,
+        unit: DistanceUnit | None = None,
     ) -> Point | Polygon: ...
     def snap_to_grid(
         self,
@@ -4995,10 +5318,9 @@ class MultiPoint(Geometry, Sequence[Point]):
         The member points; omitted builds an empty multipoint.
     x, y, z, m : sequence of float, optional
         Column form: parallel ordinate arrays, one entry per point.
-    crs : CRS-like, optional
-        Coordinate reference system, attached as metadata (never transforms coordinates).
-    epoch : numeric scalar, 0-D numeric array, or None, optional
-        Coordinate epoch metadata; the CRS frame must admit geometry epochs.
+    space : Space, optional
+        Assign this Space to raw coordinates. Existing points must share
+        the resulting Space.
     """
     @overload
     def __new__(
@@ -5009,8 +5331,7 @@ class MultiPoint(Geometry, Sequence[Point]):
         y: None = None,
         z: None = None,
         m: None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -5019,8 +5340,7 @@ class MultiPoint(Geometry, Sequence[Point]):
         *,
         z: None = None,
         m: None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -5029,8 +5349,7 @@ class MultiPoint(Geometry, Sequence[Point]):
         *,
         z: FloatColumn | None = None,
         m: FloatColumn | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -5041,8 +5360,7 @@ class MultiPoint(Geometry, Sequence[Point]):
         y: FloatColumn,
         z: FloatColumn | None = None,
         m: FloatColumn | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self:
         """Create a ``MultiPoint`` geometry from a coordinate sequence.
 
@@ -5059,11 +5377,10 @@ class MultiPoint(Geometry, Sequence[Point]):
         z, m : sequence of float, optional
             Per-point Z and M ordinates, as an alternative to inline tuples.
 
-        crs : CRS-like, optional
-            Any supported CRS input. Declares the frame; does not transform coordinates.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Coordinate epoch (decimal year) for time-dependent frames.
+        space : Space, optional
+            Complete interpretation, assigned to raw coordinates and checked
+            against native inputs. Omission infers native context or defaults
+            raw coordinates to unreferenced planar. Coordinates are not transformed.
 
         Returns
         -------
@@ -5074,10 +5391,10 @@ class MultiPoint(Geometry, Sequence[Point]):
         ------
         InvalidGeometryError
             If any coordinate is non-finite or has mixed dimensionality.
-        CRSError
-            If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        CRSMismatchError
+            If native members have conflicting coordinate frames.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
+            If models conflict or mixed geographic points lack a common Space.
 
         Examples
         --------
@@ -5191,13 +5508,10 @@ class MultiPoint(Geometry, Sequence[Point]):
     def boundary(
         self,
     ) -> GeometryCollection: ...
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
-    ) -> MultiPoint: ...
-    def split_antimeridian(
-        self,
     ) -> MultiPoint: ...
     def unique_points(
         self,
@@ -5358,10 +5672,8 @@ class LineString(Geometry):
         The vertices as ``(x, y[, z, m])`` tuples; omitted builds an empty line.
     x, y, z, m : sequence of float, optional
         Column form: parallel ordinate arrays, one entry per vertex.
-    crs : CRS-like, optional
-        Coordinate reference system, attached as metadata (never transforms coordinates).
-    epoch : numeric scalar, 0-D numeric array, or None, optional
-        Coordinate epoch metadata; the CRS frame must admit geometry epochs.
+    space : Space, optional
+        Interpret the coordinates in this Space. Omission uses unreferenced Planar Space.
     """
     @overload
     def __new__(
@@ -5372,8 +5684,7 @@ class LineString(Geometry):
         y: None = None,
         z: None = None,
         m: None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -5382,8 +5693,7 @@ class LineString(Geometry):
         *,
         z: FloatColumn | None = None,
         m: FloatColumn | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -5394,8 +5704,7 @@ class LineString(Geometry):
         y: FloatColumn,
         z: FloatColumn | None = None,
         m: FloatColumn | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self:
         """Create a LineString from an ordered coordinate sequence.
 
@@ -5413,11 +5722,9 @@ class LineString(Geometry):
         z, m : sequence of float, optional
             Per-vertex Z and M ordinates, as an alternative to inline tuples.
 
-        crs : CRS-like, optional
-            Any supported CRS input. Declares the frame; does not transform coordinates.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Coordinate epoch (decimal year) for time-dependent frames.
+        space : Space, optional
+            Complete interpretation assigned to the coordinate sequence. Omission
+            selects unreferenced planar. Coordinates are not transformed.
 
         Returns
         -------
@@ -5428,10 +5735,6 @@ class LineString(Geometry):
         ------
         InvalidGeometryError
             If coordinates are non-finite, ragged, or fewer than two vertices.
-        CRSError
-            If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
-        GeometryError
-            If ``epoch`` is not a finite decimal year.
 
         Examples
         --------
@@ -5459,23 +5762,35 @@ class LineString(Geometry):
     def boundary(
         self,
     ) -> MultiPoint: ...
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
     ) -> Point | LineString | MultiLineString: ...
-    def split_antimeridian(
-        self,
-    ) -> LineString | MultiLineString: ...
+    @overload
     def offset_curve(
         self,
         distance: _FloatScalarInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: _IntScalar = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: _FloatScalarInput = 5.0,
+        mode: Literal['raw'],
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> LineString: ...
+    ) -> Point | LineString: ...
+    @overload
+    def offset_curve(
+        self,
+        distance: _FloatScalarInput,
+        *,
+        join_style: JoinStyle = 'round',
+        tolerance: _FloatScalarInput | None = None,
+        miter_limit: _FloatScalarInput = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> Point | LineString | MultiPoint | MultiLineString | GeometryCollection: ...
     def line_merge(
         self,
         *,
@@ -5512,17 +5827,15 @@ class MultiLineString(Geometry, Sequence[LineString]):
     ----------
     lines : iterable of LineString or coordinate sequences, optional
         The member lines; omitted builds an empty multilinestring.
-    crs : CRS-like, optional
-        Coordinate reference system, attached as metadata (never transforms coordinates).
-    epoch : numeric scalar, 0-D numeric array, or None, optional
-        Coordinate epoch metadata; the CRS frame must admit geometry epochs.
+    space : Space, optional
+        Assign this Space to raw coordinate sequences. Existing lines must share
+        the resulting Space.
     """
     def __new__(
         cls,
         lines: Iterable[LineString | Iterable[Iterable[float]]] | None = None,
         *,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self:
         """Create a ``MultiLineString`` from a sequence of line coordinate sequences.
 
@@ -5532,11 +5845,10 @@ class MultiLineString(Geometry, Sequence[LineString]):
             Each member is an ordered coordinate sequence (a line) or an
             already-built ``LineString``. Omit for an empty multilinestring.
 
-        crs : CRS-like, optional
-            Any supported CRS input. Declares the frame; does not transform coordinates.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Coordinate epoch (decimal year) for time-dependent frames.
+        space : Space, optional
+            Complete interpretation, assigned to raw coordinates and checked
+            against native members. Omission infers native context or defaults
+            raw coordinates to unreferenced planar. Coordinates are not transformed.
 
         Returns
         -------
@@ -5547,10 +5859,10 @@ class MultiLineString(Geometry, Sequence[LineString]):
         ------
         InvalidGeometryError
             If a member line has fewer than two vertices or non-finite coordinates.
-        CRSError
-            If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        CRSMismatchError
+            If native members have conflicting coordinate frames.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
+            If native curve models conflict.
 
         Examples
         --------
@@ -5666,23 +5978,22 @@ class MultiLineString(Geometry, Sequence[LineString]):
     def boundary(
         self,
     ) -> MultiPoint: ...
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
     ) -> Point | MultiPoint | LineString | MultiLineString | GeometryCollection: ...
-    def split_antimeridian(
-        self,
-    ) -> MultiLineString: ...
     def offset_curve(
         self,
         distance: _FloatScalarInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: _IntScalar = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: _FloatScalarInput = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> MultiLineString: ...
+    ) -> MultiLineString | MultiPoint | GeometryCollection: ...
     def unique_points(
         self,
     ) -> MultiPoint: ...
@@ -5709,11 +6020,31 @@ class Polygon(Geometry):
         Interior rings, each a coordinate sequence.
     x, y, z, m : sequence of float, optional
         Column form for the exterior ring: parallel ordinate arrays.
-    crs : CRS-like, optional
-        Coordinate reference system, attached as metadata (never transforms coordinates).
-    epoch : numeric scalar, 0-D numeric array, or None, optional
-        Coordinate epoch metadata; the CRS frame must admit geometry epochs.
+    space : Space, optional
+        Interpret the ring coordinates in this Space. Omission uses unreferenced Planar Space.
     """
+    @classmethod
+    def full(cls, *, space: Space) -> Self:
+        """Create the entire geographic surface without stored coordinate records.
+
+        Full is nonempty, has XY axes and has no stored shell or holes. The
+        supplied Space, including its CRS and epoch, is retained.
+
+        Parameters
+        ----------
+        space : Space
+            Complete chart or spherical interpretation with a geographic CRS.
+
+        Returns
+        -------
+        Polygon
+            The full surface in the requested Space.
+
+        Raises
+        ------
+        CRSError
+            If the Space is planar or its CRS does not resolve to a geographic frame.
+        """
     @overload
     def __new__(
         cls,
@@ -5724,8 +6055,7 @@ class Polygon(Geometry):
         y: None = None,
         z: None = None,
         m: None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -5735,8 +6065,7 @@ class Polygon(Geometry):
         *,
         z: FloatColumn | None = None,
         m: FloatColumn | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -5748,8 +6077,7 @@ class Polygon(Geometry):
         y: FloatColumn,
         z: FloatColumn | None = None,
         m: FloatColumn | None = None,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self:
         """Create a ``Polygon`` from an exterior ring and optional holes.
 
@@ -5769,11 +6097,12 @@ class Polygon(Geometry):
         z, m : sequence of float, optional
             Per-vertex Z and M ordinates for the exterior ring.
 
-        crs : CRS-like, optional
-            Any supported CRS input. Declares the frame; does not transform coordinates.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Coordinate epoch (decimal year) for time-dependent frames.
+        space : Space, optional
+            Complete interpretation assigned to the coordinate rings. Omission
+            selects unreferenced planar. Coordinates are not transformed.
+            In chart or spherical Space, the polygon interior lies to the left
+            of each supplied ring; winding can select a region larger than a
+            hemisphere.
 
         Returns
         -------
@@ -5784,10 +6113,6 @@ class Polygon(Geometry):
         ------
         InvalidGeometryError
             If a ring has fewer than three corners or any coordinate is non-finite.
-        CRSError
-            If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
-        GeometryError
-            If ``epoch`` is not a finite decimal year.
 
         Examples
         --------
@@ -5837,13 +6162,10 @@ class Polygon(Geometry):
     def boundary(
         self,
     ) -> MultiPoint | LineString | MultiLineString | GeometryCollection: ...
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
-    ) -> Polygon | MultiPolygon: ...
-    def split_antimeridian(
-        self,
     ) -> Polygon | MultiPolygon: ...
     def unique_points(
         self,
@@ -5876,17 +6198,14 @@ class MultiPolygon(Geometry, Sequence[Polygon]):
     ----------
     polygons : iterable of Polygon or (shell, holes) pairs, optional
         The member polygons; omitted builds an empty multipolygon.
-    crs : CRS-like, optional
-        Coordinate reference system, attached as metadata (never transforms coordinates).
-    epoch : numeric scalar, 0-D numeric array, or None, optional
-        Coordinate epoch metadata; the CRS frame must admit geometry epochs.
+    space : Space, optional
+        Assign this Space to raw rings. Existing polygons must share the resulting Space.
     """
     def __new__(
         cls,
         polygons: Iterable[Polygon | _CoordinatesInput | _RingsInput] | None = None,
         *,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self:
         """Create a ``MultiPolygon`` from a sequence of polygons.
 
@@ -5896,11 +6215,10 @@ class MultiPolygon(Geometry, Sequence[Polygon]):
             Each member is ``[shell]`` or ``[shell, *holes]`` of coordinate rings,
             or an already-built ``Polygon``. Omit for an empty multipolygon.
 
-        crs : CRS-like, optional
-            Any supported CRS input. Declares the frame; does not transform coordinates.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Coordinate epoch (decimal year) for time-dependent frames.
+        space : Space, optional
+            Complete interpretation, assigned to raw coordinates and checked
+            against native members. Omission infers native context or defaults
+            raw coordinates to unreferenced planar. Coordinates are not transformed.
 
         Returns
         -------
@@ -5911,10 +6229,10 @@ class MultiPolygon(Geometry, Sequence[Polygon]):
         ------
         InvalidGeometryError
             If any ring has fewer than three corners or non-finite coordinates.
-        CRSError
-            If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        CRSMismatchError
+            If native members have conflicting coordinate frames.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
+            If native curve models conflict.
 
         Examples
         --------
@@ -6030,14 +6348,11 @@ class MultiPolygon(Geometry, Sequence[Polygon]):
     def boundary(
         self,
     ) -> MultiPoint | LineString | MultiLineString | GeometryCollection: ...
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
     ) -> Polygon | MultiPolygon: ...
-    def split_antimeridian(
-        self,
-    ) -> MultiPolygon: ...
     def unique_points(
         self,
     ) -> MultiPoint: ...
@@ -6069,17 +6384,15 @@ class GeometryCollection(Geometry, Sequence[Geometry]):
     ----------
     geometries : sequence of Geometry, optional
         The member geometries, of any types; omitted builds an empty collection.
-    crs : CRS-like, optional
-        Coordinate reference system, attached as metadata (never transforms coordinates).
-    epoch : numeric scalar, 0-D numeric array, or None, optional
-        Coordinate epoch metadata; the CRS frame must admit geometry epochs.
+    space : Space, optional
+        Require this Space for all existing members. When omitted, inherit their
+        common Space, or use unreferenced Planar Space for an empty collection.
     """
     def __new__(
         cls,
         geometries: Iterable[Geometry] | None = None,
         *,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self:
         """Create a ``GeometryCollection`` from a sequence of geometries.
 
@@ -6088,11 +6401,10 @@ class GeometryCollection(Geometry, Sequence[Geometry]):
         geometries : sequence of Geometry, optional
             Member geometries; may be of mixed types. Omit for an empty collection.
 
-        crs : CRS-like, optional
-            Any supported CRS input. Declares the frame; does not transform coordinates.
-
-        epoch : numeric scalar, 0-D numeric array, or None, optional
-            Coordinate epoch (decimal year) for time-dependent frames.
+        space : Space, optional
+            Complete interpretation checked against every native member.
+            Omission infers member context, or defaults an anonymous empty
+            collection to unreferenced planar.
 
         Returns
         -------
@@ -6103,12 +6415,10 @@ class GeometryCollection(Geometry, Sequence[Geometry]):
         ------
         TypeError
             If any member is not a Geometry.
-        CRSError
-            If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
         CRSMismatchError
             If members carry conflicting CRS/epoch metadata.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
+            If native curve models conflict or mixed points lack a common Space.
 
         Examples
         --------
@@ -6223,21 +6533,20 @@ class GeometryCollection(Geometry, Sequence[Geometry]):
     def boundary(
         self,
     ) -> GeometryCollection: ...
-    def make_valid(
+    def repair(
         self,
         *,
         method: RepairMethod = 'linework',
-    ) -> GeometryCollection: ...
-    def split_antimeridian(
-        self,
     ) -> GeometryCollection: ...
     def offset_curve(
         self,
         distance: _FloatScalarInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: _IntScalar = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: _FloatScalarInput = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryCollection: ...
     def snap_to_grid(
@@ -6247,6 +6556,1011 @@ class GeometryCollection(Geometry, Sequence[Geometry]):
         origin: GridOrigin = (0.0, 0.0),
         repair: bool = False,
     ) -> GeometryCollection: ...
+
+@final
+class CircularString(Geometry):
+    """A string of circular arcs.
+
+    Each arc passes through three control points and the next arc starts at its
+    last point, so a circular string stores an odd number of at least three
+    points. When an arc's first and last points coincide, it is the full circle
+    whose diameter joins them to the middle point.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    coordinates : iterable of coordinate tuples, optional
+        The control points as ``(x, y[, z, m])`` tuples; omitted builds an empty
+        circular string.
+    x, y, z, m : sequence of float, optional
+        Column form: parallel ordinate arrays, one entry per control point.
+    space : Space, optional
+        Interpret the coordinates in this planar Space. Omission uses unreferenced
+        Planar Space.
+    """
+    @overload
+    def __new__(
+        cls,
+        coordinates: None = None,
+        *,
+        x: None = None,
+        y: None = None,
+        z: None = None,
+        m: None = None,
+        space: Space | None = None,
+    ) -> Self: ...
+    @overload
+    def __new__(
+        cls,
+        coordinates: _CoordinatesInput,
+        *,
+        z: FloatColumn | None = None,
+        m: FloatColumn | None = None,
+        space: Space | None = None,
+    ) -> Self: ...
+    @overload
+    def __new__(
+        cls,
+        coordinates: None = None,
+        *,
+        x: FloatColumn,
+        y: FloatColumn,
+        z: FloatColumn | None = None,
+        m: FloatColumn | None = None,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``CircularString`` from its control points.
+
+        Each consecutive ``(start, mid, end)`` triple defines the circular arc through
+        those three points, and adjacent arcs share an endpoint. Three collinear points
+        define a straight segment.
+
+        Parameters
+        ----------
+        coordinates : iterable of coordinate tuples, optional
+            Ordered ``(x, y[, z[, m]])`` tuples, or an ``(N, 2..4)`` array, with an odd
+            number of at least three points. Mutually exclusive with the ``x``/``y``
+            column form. Omit all inputs for an empty circular string.
+
+        x, y : sequence of float, optional
+            Per-point X and Y ordinates as parallel columns, as an alternative to
+            ``coordinates``. Both are required together.
+
+        z, m : sequence of float, optional
+            Per-point Z and M ordinates, as an alternative to inline tuples.
+
+        space : Space, optional
+            Planar interpretation assigned to the coordinates. Omission selects
+            unreferenced planar. Coordinates are not transformed.
+
+        Returns
+        -------
+        CircularString
+            The circular string, or an empty one when no coordinates are given.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If the point count is not odd and at least 3, or ``space`` is not
+            planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> arc = gm.CircularString([(0, 0), (1, 1), (2, 0)])
+        >>> arc.to_wkt()
+        'CIRCULARSTRING (0 0, 1 1, 2 0)'
+        >>> round(arc.length, 12)
+        3.14159265359
+        """
+    __match_args__: Final = ('coords',)
+
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> LineString: ...
+
+@final
+class CompoundCurve(Geometry):
+    """A continuous curve of line and circular-arc sections.
+
+    Each ``LineString`` or ``CircularString`` section starts where the previous
+    one ends.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    curves : iterable of LineString, CircularString or coordinate sequences, optional
+        The sections in order; a coordinate sequence is a ``LineString`` section.
+        Omitted builds an empty compound curve.
+    space : Space, optional
+        Assign this planar Space to coordinate sequences. Existing members must
+        share the resulting Space; omission infers it from them or uses
+        unreferenced Planar Space.
+    """
+    def __new__(
+        cls,
+        curves: Iterable[LineString | CircularString | _CoordinatesInput] | None = None,
+        *,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``CompoundCurve`` from contiguous sections.
+
+        Parameters
+        ----------
+        curves : iterable of LineString, CircularString or coordinate sequences, optional
+            Sections in order; each starts where the previous one ends. A coordinate
+            sequence is a straight ``LineString`` section. Omit for an empty compound
+            curve.
+
+        space : Space, optional
+            Assign this planar Space to coordinate sequences. Existing members must
+            share the resulting Space; omission infers it from them or uses
+            unreferenced Planar Space.
+
+        Returns
+        -------
+        CompoundCurve
+            The compound curve, or an empty one when no sections are given.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If a section does not start where the previous one ends, a member
+            is not a line or circular string, or ``space`` is not planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> arc = gm.CircularString([(0, 0), (1, 1), (2, 0)])
+        >>> gm.CompoundCurve([arc, [(2, 0), (4, 0)]]).to_wkt()
+        'COMPOUNDCURVE (CIRCULARSTRING (0 0, 1 1, 2 0), (2 0, 4 0))'
+        """
+    __match_args__: Final = ('curves',)
+
+    @property
+    def curves(self) -> list[LineString | CircularString]:
+        """The sections in order, each a ``LineString`` or ``CircularString``.
+
+        Returns
+        -------
+        list of LineString or CircularString
+            A new list of the sections; an empty compound curve has none. Each
+            section retains the curve's Space.
+        """
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> LineString: ...
+
+@final
+class CurvePolygon(Geometry):
+    """A polygon whose rings may contain circular arcs.
+
+    Each ring is a closed ``LineString``, ``CircularString`` or ``CompoundCurve``.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    shell : LineString, CircularString, CompoundCurve or coordinate sequence, optional
+        The exterior ring. A coordinate sequence is closed as a ``Polygon`` shell
+        is. Omitted builds an empty curve polygon.
+    holes : iterable of rings, optional
+        Interior rings in the same forms as ``shell``.
+    space : Space, optional
+        Assign this planar Space to coordinate sequences. Existing members must
+        share the resulting Space; omission infers it from them or uses
+        unreferenced Planar Space.
+    """
+    def __new__(
+        cls,
+        shell: LineString
+        | CircularString
+        | CompoundCurve
+        | _CoordinatesInput
+        | None = None,
+        holes: Iterable[LineString | CircularString | CompoundCurve | _CoordinatesInput]
+        | None = None,
+        *,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``CurvePolygon`` from closed rings.
+
+        Parameters
+        ----------
+        shell : LineString, CircularString, CompoundCurve or coordinate sequence, optional
+            Closed exterior ring. Omit or pass an empty ring for an empty curve polygon.
+
+        holes : iterable of rings, optional
+            Closed interior rings of the same kinds as ``shell``. An empty shell
+            cannot have holes.
+
+        space : Space, optional
+            Assign this planar Space to coordinate sequences. Existing members must
+            share the resulting Space; omission infers it from them or uses
+            unreferenced Planar Space.
+
+        Returns
+        -------
+        CurvePolygon
+            The curve polygon, or an empty one retaining any empty shell's axes.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If a ring is not closed or not a curve, or ``space`` is not planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> circle = gm.CircularString([(0, 0), (2, 0), (0, 0)])
+        >>> disc = gm.CurvePolygon(circle)
+        >>> round(disc.area, 12)
+        3.14159265359
+        """
+    __match_args__: Final = ('exterior', 'interiors')
+
+    @property
+    def exterior(self) -> LineString | CircularString | CompoundCurve:
+        """The exterior ring: a closed ``LineString``, ``CircularString`` or
+        ``CompoundCurve``.
+
+        Returns
+        -------
+        LineString, CircularString or CompoundCurve
+            The first ring, or an empty ``LineString`` with the polygon's axes
+            for an empty curve polygon. The ring retains the polygon's Space.
+        """
+    @property
+    def interiors(self) -> list[LineString | CircularString | CompoundCurve]:
+        """The interior rings, in ring order.
+
+        Returns
+        -------
+        list of LineString, CircularString or CompoundCurve
+            A new list with one closed ring per hole. Each ring retains the
+            polygon's Space.
+        """
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> Polygon: ...
+
+@final
+class MultiCurve(Geometry, Sequence[LineString | CircularString | CompoundCurve]):
+    """A collection of ``LineString``, ``CircularString`` and ``CompoundCurve`` members.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    curves : iterable of LineString, CircularString, CompoundCurve or coordinate sequences, optional
+        The members; a coordinate sequence is a ``LineString``. Omitted builds an
+        empty multicurve.
+    space : Space, optional
+        Assign this planar Space to coordinate sequences. Existing members must
+        share the resulting Space; omission infers it from them or uses
+        unreferenced Planar Space.
+    """
+    def __new__(
+        cls,
+        curves: Iterable[
+            LineString | CircularString | CompoundCurve | _CoordinatesInput
+        ]
+        | None = None,
+        *,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``MultiCurve`` from curves or coordinate sequences.
+
+        Parameters
+        ----------
+        curves : iterable of LineString, CircularString, CompoundCurve or coordinate sequences, optional
+            Members in order. A coordinate sequence is a straight ``LineString``
+            member. Omit for an empty multicurve.
+
+        space : Space, optional
+            Assign this planar Space to coordinate sequences. Existing members must
+            share the resulting Space; omission infers it from them or uses
+            unreferenced Planar Space.
+
+        Returns
+        -------
+        MultiCurve
+            The multicurve, or an empty one when no members are given.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If a member is not a curve, or ``space`` is not planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> arc = gm.CircularString([(0, 0), (1, 1), (2, 0)])
+        >>> gm.MultiCurve([arc, [(5, 5), (6, 6)]]).to_wkt()
+        'MULTICURVE (CIRCULARSTRING (0 0, 1 1, 2 0), (5 5, 6 6))'
+        """
+    __match_args__: Final = ('parts',)
+
+    @property
+    def parts(self) -> GeometryParts[LineString | CircularString | CompoundCurve]:
+        """The component geometries.
+
+        Returns
+        -------
+        GeometryParts
+            A lazy view of immediate components in component order. It
+            retains the source geometry; each component has the type
+            declared by its owning geometry class. Scalar indexing and
+            iteration create one typed geometry at a time, while slices
+            return a list.
+        """
+    def __len__(self) -> int: ...
+    @overload
+    def __getitem__(
+        self, index: SupportsIndex, /
+    ) -> LineString | CircularString | CompoundCurve: ...
+    @overload
+    def __getitem__(
+        self, index: slice, /
+    ) -> list[LineString | CircularString | CompoundCurve]: ...
+    @overload
+    def __getitem__(
+        self, index: SupportsIndex | slice, /
+    ) -> (
+        LineString
+        | CircularString
+        | CompoundCurve
+        | list[LineString | CircularString | CompoundCurve]
+    ): ...
+    def __iter__(
+        self,
+    ) -> GeometryPartsIterator[LineString | CircularString | CompoundCurve]: ...
+    def __reversed__(
+        self,
+    ) -> GeometryPartsIterator[LineString | CircularString | CompoundCurve]:
+        """Iterate component geometries in reverse order.
+
+        Returns
+        -------
+        iterator of Geometry
+        """
+    def __contains__(self, item: object, /) -> bool: ...
+    def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
+        """First index of an equal part in ``[start, stop)``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to locate.
+        start : int, default 0
+            First position searched.
+        stop : int, optional
+            One past the last position searched.
+
+        Returns
+        -------
+        int
+            The first matching position.
+
+        Raises
+        ------
+        ValueError
+            If no part in the window equals ``value``.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> part = multi[0]
+        >>> multi.index(part)
+        0
+        """
+    def count(self, value: object) -> int:
+        """Number of parts equal to ``value``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to count.
+
+        Returns
+        -------
+        int
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> multi.count(multi[0])
+        1
+        """
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> MultiLineString: ...
+
+@final
+class MultiSurface(Geometry, Sequence[Polygon | CurvePolygon]):
+    """A collection of ``Polygon`` and ``CurvePolygon`` members.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    surfaces : iterable of Polygon, CurvePolygon or shell coordinate sequences, optional
+        The members; a coordinate sequence is a ``Polygon`` shell. Omitted builds
+        an empty multisurface.
+    space : Space, optional
+        Assign this planar Space to coordinate sequences. Existing members must
+        share the resulting Space; omission infers it from them or uses
+        unreferenced Planar Space.
+    """
+    def __new__(
+        cls,
+        surfaces: Iterable[Polygon | CurvePolygon | _CoordinatesInput] | None = None,
+        *,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``MultiSurface`` from surfaces or shell coordinate sequences.
+
+        Parameters
+        ----------
+        surfaces : iterable of Polygon, CurvePolygon or shell coordinate sequences, optional
+            Members in order. A coordinate sequence is the shell of a ``Polygon``
+            member. Omit for an empty multisurface.
+
+        space : Space, optional
+            Assign this planar Space to coordinate sequences. Existing members must
+            share the resulting Space; omission infers it from them or uses
+            unreferenced Planar Space.
+
+        Returns
+        -------
+        MultiSurface
+            The multisurface, or an empty one when no members are given.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If a member is not a ``Polygon`` or ``CurvePolygon``, or ``space`` is not
+            planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> disc = gm.CurvePolygon(gm.CircularString([(0, 0), (2, 0), (0, 0)]))
+        >>> len(gm.MultiSurface([disc, [(5, 5), (6, 5), (6, 6)]]))
+        2
+        """
+    __match_args__: Final = ('parts',)
+
+    @property
+    def parts(self) -> GeometryParts[Polygon | CurvePolygon]:
+        """The component geometries.
+
+        Returns
+        -------
+        GeometryParts
+            A lazy view of immediate components in component order. It
+            retains the source geometry; each component has the type
+            declared by its owning geometry class. Scalar indexing and
+            iteration create one typed geometry at a time, while slices
+            return a list.
+        """
+    def __len__(self) -> int: ...
+    @overload
+    def __getitem__(self, index: SupportsIndex, /) -> Polygon | CurvePolygon: ...
+    @overload
+    def __getitem__(self, index: slice, /) -> list[Polygon | CurvePolygon]: ...
+    @overload
+    def __getitem__(
+        self, index: SupportsIndex | slice, /
+    ) -> Polygon | CurvePolygon | list[Polygon | CurvePolygon]: ...
+    def __iter__(self) -> GeometryPartsIterator[Polygon | CurvePolygon]: ...
+    def __reversed__(self) -> GeometryPartsIterator[Polygon | CurvePolygon]:
+        """Iterate component geometries in reverse order.
+
+        Returns
+        -------
+        iterator of Geometry
+        """
+    def __contains__(self, item: object, /) -> bool: ...
+    def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
+        """First index of an equal part in ``[start, stop)``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to locate.
+        start : int, default 0
+            First position searched.
+        stop : int, optional
+            One past the last position searched.
+
+        Returns
+        -------
+        int
+            The first matching position.
+
+        Raises
+        ------
+        ValueError
+            If no part in the window equals ``value``.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> part = multi[0]
+        >>> multi.index(part)
+        0
+        """
+    def count(self, value: object) -> int:
+        """Number of parts equal to ``value``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to count.
+
+        Returns
+        -------
+        int
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> multi.count(multi[0])
+        1
+        """
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> MultiPolygon: ...
+
+@final
+class PolyhedralSurface(Geometry, Sequence[Polygon]):
+    """Polygon patches joined at shared edges, such as the faces of a solid.
+
+    ``is_closed`` reports whether every edge is shared by exactly two patches,
+    and ``area`` is the total patch area projected onto the XY plane.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    polygons : iterable of Polygon or shell coordinate sequences, optional
+        The patches; a coordinate sequence is a ``Polygon`` shell. Omitted builds
+        an empty polyhedral surface.
+    space : Space, optional
+        Assign this planar Space to coordinate sequences. Existing members must
+        share the resulting Space; omission infers it from them or uses
+        unreferenced Planar Space.
+    """
+    def __new__(
+        cls,
+        polygons: Iterable[Polygon | _CoordinatesInput] | None = None,
+        *,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``PolyhedralSurface`` from polygon patches.
+
+        Parameters
+        ----------
+        polygons : iterable of Polygon or shell coordinate sequences, optional
+            Patches in order. A coordinate sequence is the shell of a ``Polygon``
+            patch. Omit for an empty polyhedral surface.
+
+        space : Space, optional
+            Assign this planar Space to coordinate sequences. Existing members must
+            share the resulting Space; omission infers it from them or uses
+            unreferenced Planar Space.
+
+        Returns
+        -------
+        PolyhedralSurface
+            The polyhedral surface, or an empty one when no patches are given.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If a patch is not a ``Polygon``, or ``space`` is not planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> faces = gm.PolyhedralSurface([[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]])
+        >>> faces.area
+        1.0
+        """
+    __match_args__: Final = ('parts',)
+
+    @property
+    def parts(self) -> GeometryParts[Polygon]:
+        """The component geometries.
+
+        Returns
+        -------
+        GeometryParts
+            A lazy view of immediate components in component order. It
+            retains the source geometry; each component has the type
+            declared by its owning geometry class. Scalar indexing and
+            iteration create one typed geometry at a time, while slices
+            return a list.
+        """
+    def __len__(self) -> int: ...
+    @overload
+    def __getitem__(self, index: SupportsIndex, /) -> Polygon: ...
+    @overload
+    def __getitem__(self, index: slice, /) -> list[Polygon]: ...
+    @overload
+    def __getitem__(
+        self, index: SupportsIndex | slice, /
+    ) -> Polygon | list[Polygon]: ...
+    def __iter__(self) -> GeometryPartsIterator[Polygon]: ...
+    def __reversed__(self) -> GeometryPartsIterator[Polygon]:
+        """Iterate component geometries in reverse order.
+
+        Returns
+        -------
+        iterator of Geometry
+        """
+    def __contains__(self, item: object, /) -> bool: ...
+    def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
+        """First index of an equal part in ``[start, stop)``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to locate.
+        start : int, default 0
+            First position searched.
+        stop : int, optional
+            One past the last position searched.
+
+        Returns
+        -------
+        int
+            The first matching position.
+
+        Raises
+        ------
+        ValueError
+            If no part in the window equals ``value``.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> part = multi[0]
+        >>> multi.index(part)
+        0
+        """
+    def count(self, value: object) -> int:
+        """Number of parts equal to ``value``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to count.
+
+        Returns
+        -------
+        int
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> multi.count(multi[0])
+        1
+        """
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> MultiPolygon: ...
+
+@final
+class TIN(Geometry, Sequence[Triangle]):
+    """A triangulated irregular network: ``Triangle`` patches joined at shared edges.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    triangles : iterable of Triangle or three-vertex coordinate sequences, optional
+        The patches; a coordinate sequence of three points, or four with the
+        first repeated, is a ``Triangle``. Omitted builds an empty TIN.
+    space : Space, optional
+        Assign this planar Space to coordinate sequences. Existing members must
+        share the resulting Space; omission infers it from them or uses
+        unreferenced Planar Space.
+    """
+    def __new__(
+        cls,
+        triangles: Iterable[Triangle | _CoordinatesInput] | None = None,
+        *,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``TIN`` (triangulated irregular network) from triangle patches.
+
+        Parameters
+        ----------
+        triangles : iterable of Triangle or three-vertex coordinate sequences, optional
+            Patches in order. A coordinate sequence lists one triangle's three
+            vertices; the closing vertex may be repeated. Omit for an empty TIN.
+
+        space : Space, optional
+            Assign this planar Space to coordinate sequences. Existing members must
+            share the resulting Space; omission infers it from them or uses
+            unreferenced Planar Space.
+
+        Returns
+        -------
+        TIN
+            The TIN, or an empty one when no triangles are given.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If a patch is not a triangle, or ``space`` is not planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> tin = gm.TIN([[(0, 0), (1, 0), (1, 1)], [(0, 0), (1, 1), (0, 1)]])
+        >>> tin.to_wkt()
+        'TIN (((0 0, 1 0, 1 1, 0 0)), ((0 0, 1 1, 0 1, 0 0)))'
+        """
+    __match_args__: Final = ('parts',)
+
+    @property
+    def parts(self) -> GeometryParts[Triangle]:
+        """The component geometries.
+
+        Returns
+        -------
+        GeometryParts
+            A lazy view of immediate components in component order. It
+            retains the source geometry; each component has the type
+            declared by its owning geometry class. Scalar indexing and
+            iteration create one typed geometry at a time, while slices
+            return a list.
+        """
+    def __len__(self) -> int: ...
+    @overload
+    def __getitem__(self, index: SupportsIndex, /) -> Triangle: ...
+    @overload
+    def __getitem__(self, index: slice, /) -> list[Triangle]: ...
+    @overload
+    def __getitem__(
+        self, index: SupportsIndex | slice, /
+    ) -> Triangle | list[Triangle]: ...
+    def __iter__(self) -> GeometryPartsIterator[Triangle]: ...
+    def __reversed__(self) -> GeometryPartsIterator[Triangle]:
+        """Iterate component geometries in reverse order.
+
+        Returns
+        -------
+        iterator of Geometry
+        """
+    def __contains__(self, item: object, /) -> bool: ...
+    def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
+        """First index of an equal part in ``[start, stop)``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to locate.
+        start : int, default 0
+            First position searched.
+        stop : int, optional
+            One past the last position searched.
+
+        Returns
+        -------
+        int
+            The first matching position.
+
+        Raises
+        ------
+        ValueError
+            If no part in the window equals ``value``.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> part = multi[0]
+        >>> multi.index(part)
+        0
+        """
+    def count(self, value: object) -> int:
+        """Number of parts equal to ``value``.
+
+        Parameters
+        ----------
+        value : object
+            The geometry value to count.
+
+        Returns
+        -------
+        int
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> multi = gm.MultiPoint([(0, 0), (1, 1)])
+        >>> multi.count(multi[0])
+        1
+        """
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> MultiPolygon: ...
+
+@final
+class Triangle(Geometry):
+    """A polygon with exactly three vertices and no holes.
+
+    Curves and surfaces need a planar Space and round-trip exactly through WKB,
+    WKT, Arrow, pickle and PostGIS. ``length``, ``area``, ``bounds`` and
+    ``centroid`` follow the true arcs in coordinate units, and rotation,
+    reflection, translation and uniform scaling keep arcs circular. Other
+    operations raise ``GeometryTypeError`` until ``linearize()`` converts the
+    value to simple features.
+
+    Parameters
+    ----------
+    shell : iterable of coordinate tuples, optional
+        Three vertices, or four with the first repeated at the end. Omitted builds
+        an empty triangle.
+    x, y, z, m : sequence of float, optional
+        Column form for the vertices: parallel ordinate arrays.
+    space : Space, optional
+        Interpret the coordinates in this planar Space. Omission uses unreferenced
+        Planar Space.
+    """
+    @overload
+    def __new__(
+        cls,
+        shell: None = None,
+        *,
+        x: None = None,
+        y: None = None,
+        z: None = None,
+        m: None = None,
+        space: Space | None = None,
+    ) -> Self: ...
+    @overload
+    def __new__(
+        cls,
+        shell: _CoordinatesInput,
+        *,
+        z: FloatColumn | None = None,
+        m: FloatColumn | None = None,
+        space: Space | None = None,
+    ) -> Self: ...
+    @overload
+    def __new__(
+        cls,
+        shell: None = None,
+        *,
+        x: FloatColumn,
+        y: FloatColumn,
+        z: FloatColumn | None = None,
+        m: FloatColumn | None = None,
+        space: Space | None = None,
+    ) -> Self:
+        """Create a ``Triangle`` from three vertices.
+
+        Parameters
+        ----------
+        shell : iterable of coordinate tuples, optional
+            The three vertices as ``(x, y[, z[, m]])`` tuples or a ``(3, 2..4)``
+            array; the closing vertex may be repeated. Mutually exclusive with the
+            ``x``/``y`` column form. Omit all inputs for an empty triangle.
+
+        x, y : sequence of float, optional
+            Per-vertex X and Y ordinates as parallel columns, as an alternative to
+            ``shell``. Both are required together.
+
+        z, m : sequence of float, optional
+            Per-vertex Z and M ordinates, as an alternative to inline tuples.
+
+        space : Space, optional
+            Planar interpretation assigned to the coordinates. Omission selects
+            unreferenced planar. Coordinates are not transformed.
+
+        Returns
+        -------
+        Triangle
+            The triangle, or an empty one when no coordinates are given.
+
+        Raises
+        ------
+        InvalidGeometryError
+            If there are not exactly three vertices, or ``space`` is not planar.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> gm.Triangle([(0, 0), (4, 0), (0, 3)]).area
+        6.0
+        """
+    __match_args__: Final = ('exterior',)
+
+    @property
+    def exterior(self) -> LineString:
+        """The closed ring of four points, first and last equal.
+
+        Returns
+        -------
+        LineString
+            The ring, or an empty ``LineString`` with the triangle's axes for an
+            empty triangle. The ring retains the triangle's Space.
+        """
+    def linearize(
+        self,
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> Polygon: ...
 
 @final
 class GeometryPartsIterator(Generic[_GeometryT_co]):
@@ -6262,7 +7576,7 @@ class GeometryPartsIterator(Generic[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
 
     def __iter__(self) -> Self:
@@ -6283,6 +7597,14 @@ class GeometryParts(Sequence[_GeometryT_co], Generic[_GeometryT_co]):
     def __new__(cls, _nonconstructible: Never, /) -> Self:
         """Geometry parts are returned by ``geom.parts`` and cannot be constructed."""
     @property
+    def space(self) -> Space:
+        """The complete interpretation retained by this view, even when empty.
+
+        Returns
+        -------
+        Space
+        """
+    @property
     def nbytes(self) -> int:
         """Logical coordinate payload retained by the source geometry.
 
@@ -6298,10 +7620,8 @@ class GeometryParts(Sequence[_GeometryT_co], Generic[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
-    def __repr__(self) -> str:
-        """Return the bounded representation of this parts view."""
     def __len__(self) -> int:
         """Number of component parts.
 
@@ -6406,7 +7726,7 @@ class GeometryArrayIterator(Generic[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
 
     def __iter__(self) -> Self:
@@ -6420,97 +7740,97 @@ class _GeometryArrayPartsProjection(Protocol):
         self,
         instance: GeometryArray[Point],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Point]]: ...
+    ) -> Groups[GeometryArray[Point]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPoint],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Point]]: ...
+    ) -> Groups[GeometryArray[Point]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[LineString],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[LineString]]: ...
+    ) -> Groups[GeometryArray[LineString]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiLineString],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[LineString]]: ...
+    ) -> Groups[GeometryArray[LineString]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Polygon],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Polygon]]: ...
+    ) -> Groups[GeometryArray[Polygon]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPolygon],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Polygon]]: ...
+    ) -> Groups[GeometryArray[Polygon]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[GeometryCollection],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Geometry]]: ...
+    ) -> Groups[GeometryArray[Geometry]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Point | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Point] | None]: ...
+    ) -> Groups[GeometryArray[Point] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPoint | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Point] | None]: ...
+    ) -> Groups[GeometryArray[Point] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[LineString | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[LineString] | None]: ...
+    ) -> Groups[GeometryArray[LineString] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiLineString | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[LineString] | None]: ...
+    ) -> Groups[GeometryArray[LineString] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Polygon | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Polygon] | None]: ...
+    ) -> Groups[GeometryArray[Polygon] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPolygon | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Polygon] | None]: ...
+    ) -> Groups[GeometryArray[Polygon] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[GeometryCollection | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Geometry] | None]: ...
+    ) -> Groups[GeometryArray[Geometry] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Geometry],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Geometry]]: ...
+    ) -> Groups[GeometryArray[Geometry]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Geometry | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> ListArray[GeometryArray[Geometry] | None]: ...
+    ) -> Groups[GeometryArray[Geometry] | None]: ...
     @overload
     def __get__(
         self,
@@ -6548,6 +7868,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -6556,7 +7877,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         distance: float | FloatInput,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def destination(
@@ -6566,6 +7888,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         path: Literal['geodesic'] = 'geodesic',
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point | None]: ...
     @overload
     def destination(
@@ -6574,7 +7897,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         distance: float | FloatInput,
         *,
         path: Literal['rhumb'],
-        unit: None = None,
+        unit: DistanceUnit | None = None,
+        metric: Sphere | None = None,
     ) -> GeometryArray[Point | None]:
         """Walk each point along a geodesic or rhumb path. An empty point stays
         ``POINT EMPTY``.
@@ -6589,13 +7913,17 @@ class GeometryArray(Sequence[_GeometryT_co]):
         path : {'geodesic', 'rhumb'}
             Route model. Geodesic forms omit ``path``; rhumb forms require
             ``path='rhumb'`` and a geographic CRS.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
-            ``path='rhumb'`` uses meters and does not accept a unit override.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
+            Rhumb paths accept the default or an explicit metre unit.
+        metric : None, "cartesian", or Sphere, optional
+            Measuring surface. Cartesian requires Planar Space; Sphere requires
+            a geographic CRS. The default follows the CRS.
 
         Returns
         -------
@@ -6617,9 +7945,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         --------
         >>> import gometry as gm
         >>> points = gm.GeometryArray([
-        ...     gm.Point(0, 0, crs=4326), gm.Point(1, 1, crs=4326)
+        ...     gm.Point(0, 0, space=gm.Space(crs=4326)), gm.Point(1, 1, space=gm.Space(crs=4326))
         ... ])
-        >>> points.destination(90, 1000).to_wkt(precision=5)[0]
+        >>> points.destination(90, 1000).quantize(5).to_wkt()[0]
         'POINT (0.00898 0)'
         """
     def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
@@ -6632,11 +7960,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """Use protocol-5 out-of-band buffers for the encoded array payload when
         the pickler provides a buffer callback. The buffers are read-only.
         """
-    def __repr__(self) -> str:
-        """Return the bounded representation of this geometry array."""
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — a GeometryArray is an
-        immutable value, so a copy is the original (like ``tuple``).
+        immutable value, so a copy IS the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -7018,8 +8344,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
     # mypy does not treat `type[object | np.object_]` as accepting dtype=object.
     def __array__(
         self,
-        dtype: type[object]
-        | type[np.object_]
+        dtype: type[object | np.object_]
         | np.dtype[np.object_]
         | Literal['O', 'object'],
         copy: bool | None = None,
@@ -7064,9 +8389,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         iterator of Geometry or None
         """
     def __sizeof__(self) -> int:
-        """``sys.getsizeof`` support: Python's allocation base plus this array's
-        native heap — coordinate payload, offsets, row maps, missing mask,
-        materialized caches, CRS metadata, and prepared-geometry sidecars.
+        """`sys.getsizeof` support: Python's allocation base plus this array's logical
+        Rust-side heap — coordinate payload, CSR offsets, row maps, missing
+        mask, cache owners and their already-materialized contents, spilled CRS
+        frame text, and any already-materialized prepared-geometry / frame
+        sidecars.
         Lazy cache slots that have not been populated do not inflate the total.
         Shared backing buffers use the logical view estimate, not the whole
         shared parent allocation.
@@ -7074,7 +8401,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
     def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
         """First index of a structurally equal element in `[start, stop)`
@@ -7156,16 +8483,14 @@ class GeometryArray(Sequence[_GeometryT_co]):
         cls,
         values: Iterable[None],
         *,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> GeometryArray[Geometry | None]: ...
     @overload
     def __new__(
         cls,
         values: Iterable[_GeometryT_co],
         *,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
@@ -7174,16 +8499,15 @@ class GeometryArray(Sequence[_GeometryT_co]):
             _GeometryT_co | Buffer | Mapping[str, Any] | SupportsGeoInterface
         ],
         *,
-        crs: CrsInput | None = None,
-        epoch: _EpochInput | None = None,
+        space: Space | None = None,
     ) -> GeometryArray[Geometry | _GeometryT_co]:
         """Construct an immutable array from geometry-like rows.
 
         Iterable values are consumed once in input order. ``None`` creates a
         missing row. A single ``Geometry`` is not a row iterable; wrap it in a
         one-item sequence. Rows may be native geometries, WKB byte buffers,
-        GeoJSON mappings, or objects exposing ``__geo_interface__``. ``crs=``
-        attaches shared metadata and never transforms coordinates.
+        GeoJSON mappings, or objects exposing ``__geo_interface__``. ``space=``
+        assigns raw imports and validates native values without transforming them.
 
         Parameters
         ----------
@@ -7191,12 +8515,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             One native geometry, WKB buffer, GeoJSON mapping, or object exposing
             ``__geo_interface__`` per input position; ``None`` marks a missing
             row.
-        crs : CrsInput or None, optional, default None
-            Shared CRS label. CRS-free rows adopt it; existing CRS values must
-            be equivalent to it.
-        epoch : numeric scalar, 0-D numeric array, or None, optional, default None
-            Shared coordinate epoch for a CRS that admits geometry epochs.
-            Existing epochs must agree with it.
+        space : Space, optional
+            Complete shared interpretation. Omission infers from native values or
+            a declared column; an anonymous empty input defaults to unreferenced
+            planar. Native values must have compatible frames and domains, and
+            their curves must already use the selected model.
 
         Returns
         -------
@@ -7207,12 +8530,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         ------
         TypeError
             If ``values`` is a single geometry or contains an unsupported value.
-        CRSError
-            If ``crs`` cannot be resolved or an epoch is invalid for its CRS.
         CRSMismatchError
-            If input CRS or epoch metadata conflicts with the shared frame.
+            If a native or declared source frame conflicts with the shared Space.
         GeometryError
-            If ``epoch`` is non-finite.
+            If models conflict or mixed geographic points lack a common Space.
         ParseError
             If a WKB or GeoJSON row is malformed.
         """
@@ -7235,16 +8556,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         CRS
 
-        Raises
-        ------
-        CRSError
-            If the array is CRS-free, has no present non-empty geometries, or
-            cannot be covered by a local conformal CRS within the scale ceiling.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> arr = gm.GeometryArray([gm.Point(-122.4, 37.8, crs=4326)])
+        >>> arr = gm.GeometryArray([gm.Point(-122.4, 37.8, space=gm.Space(crs=4326))])
         >>> arr.estimate_local_crs()
         CRS("EPSG:32610")
         """
@@ -7344,19 +8659,19 @@ class GeometryArray(Sequence[_GeometryT_co]):
     parts: _GeometryArrayPartsProjection
     """Top-level parts grouped by source row.
 
-    Simple geometries form one-element groups, multipart and collection
-    geometries expose their immediate members, empty geometries form empty
-    groups, and missing source rows remain missing groups.
+    Single-part geometries form one-element groups, including typed empties.
+    Multipart and collection geometries expose their immediate members, so
+    an empty member list forms an empty group. Missing rows remain missing groups.
 
     Returns
     -------
-    ListArray
+    Groups
         One group per input row; missing rows yield `None`.
     """
     @property
     def num_geometries(self) -> np.ndarray[tuple[int], np.dtype[np.int64]]:
         """Per-geometry top-level part count (see `Geometry.num_geometries`):
-        ``1`` for a single point/line/polygon, including a typed empty; the
+        ``1`` for a single-part geometry, including a typed empty; the
         member count for a multi/collection, and ``0`` for an empty multipart
         or collection. Explicit empty members still count in their multipart's
         member count. Missing rows have count ``0``; use `.is_missing` to
@@ -7419,14 +8734,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         GeometryArray
 
-        Raises
-        ------
-        GeometryError
-            If matrix and column arguments are mixed, dimensions or lengths do
-            not match, or X/Y removal is requested.
-        InvalidGeometryError
-            If replacement coordinates are non-finite or violate ring closure.
-
         Examples
         --------
         >>> import gometry as gm
@@ -7437,11 +8744,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def segments(
         self: GeometryArray[Geometry],
-    ) -> ListArray[GeometryArray[LineString]]: ...
+    ) -> Groups[GeometryArray[LineString]]: ...
     @overload
     def segments(
         self: GeometryArray[Geometry | None],
-    ) -> ListArray[GeometryArray[LineString] | None]:
+    ) -> Groups[GeometryArray[LineString] | None]:
         """Consecutive vertex pairs per source geometry.
 
         Each group contains that row's line and ring segments, including closing
@@ -7450,7 +8757,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        ListArray[GeometryArray[LineString] | None]
+        Groups[GeometryArray[LineString] | None]
         """
     def map_coordinate_sequences(
         self, func: Callable[[npt.NDArray[np.float64]], npt.ArrayLike]
@@ -7491,13 +8798,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         GeometryArray
-
-        Raises
-        ------
-        GeometryError
-            If ``func`` does not return a matrix with matching shape.
-        InvalidGeometryError
-            If transformed coordinates are non-finite or violate ring closure.
 
         Examples
         --------
@@ -7582,10 +8882,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def area(self) -> npt.NDArray[np.float64]:
         """Per-row area, measured for the array's CRS.
 
-        A geographic CRS gives ellipsoidal square meters for the region bounded
-        by edges straight in longitude/latitude; a projected CRS gives squared
-        native linear units; a CRS-free array gives squared raw coordinate units.
-        Use ``to_crs`` to change frame.
+        A geographic CRS uses its ellipsoid by default, while the complete Space
+        still selects represented paths and polygon interiors: Planar keeps
+        coordinate-plane topology, Chart uses straight periodic longitude/
+        latitude edges, and Spherical uses great-circle arcs. Projected CRSs use
+        squared native linear units; CRS-free rows use squared coordinate units.
+        Use ``to_space`` to transform coordinates or ``with_space`` to
+        deliberately reinterpret them.
 
         Each ``GeometryCollection`` row counts overlapping members once, as
         the area of their union. Parts of a valid ``MultiPolygon`` cannot
@@ -7611,12 +8914,12 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """Per-row length (curves) or perimeter (areal), measured for the array's
         CRS.
 
-        A geographic CRS gives ellipsoidal meters along edges straight in
-        longitude/latitude; a projected CRS gives native linear units; a CRS-free
-        array gives raw coordinate units. Use ``to_crs`` to change frame.
-
-        Geographic polygon perimeter measures straight chart edges and resolves
-        seam aliases in the CRS-native periodic longitude frame.
+        A geographic CRS uses its ellipsoid by default, while the complete Space
+        still selects represented paths: Planar keeps coordinate-plane edges,
+        Chart uses straight periodic longitude/latitude edges, and Spherical
+        uses great-circle arcs. Projected CRSs use native linear units; CRS-free
+        rows use raw coordinate units. Use ``to_space`` to transform coordinates
+        or ``with_space`` to deliberately reinterpret them.
 
         Each ``GeometryCollection`` row sums every member's length or
         perimeter, including overlapping members.
@@ -7739,17 +9042,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         object
             A GeoArrow-compatible array.
 
-        Raises
-        ------
-        ModuleNotFoundError
-            If PyArrow is not installed.
-        GeometryError
-            If ``encoding`` is invalid.
-        CRSError
-            If CRS metadata cannot be serialized for Arrow export.
-        InvalidGeometryError
-            If a geographic geometry has coordinates outside its CRS domain.
-
         See Also
         --------
         from_arrow : Decode a GeoArrow array into a ``GeometryArray``.
@@ -7771,10 +9063,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
     ) -> PyArrowCapsule:
         """Export the array as a one-batch Arrow C stream capsule."""
     def to_pandas(
-        self,
-        *,
-        index: PandasIndex | Sequence[Hashable] | None = None,
-        name: Hashable | None = None,
+        self, *, index: Any | None = None, name: Hashable | None = None
     ) -> PandasSeries:
         """Build a pandas Series backed by gometry's concrete extension dtype.
 
@@ -7790,36 +9079,30 @@ class GeometryArray(Sequence[_GeometryT_co]):
         object
             A pandas Series sharing this geometry array.
 
-        Raises
-        ------
-        ModuleNotFoundError
-            If pandas is not installed.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> type(gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_pandas()).__name__
+        >>> type(gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_pandas()).__name__
         'Series'
         """
     def to_polars(
         self,
         *,
         name: str = 'geometry',
-        drop_epoch: bool = False,
-        drop_crs: bool = False,
+        srids: Mapping[int, CrsInput] | None = None,
     ) -> PolarsSeries:
         """Encode this array as a Polars binary (E)WKB Series.
+
+        Encodable EPSG and wire-alias identifiers are embedded; other CRSs,
+        coordinate epochs and curve models require explicit restoration.
 
         Parameters
         ----------
         name : str, default "geometry"
             Output Series name.
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which WKB cannot encode.
-        drop_crs : bool, default False
-            Permit losing a CRS that EWKB cannot embed (no EPSG authority
-            code); restore it via ``from_polars(..., crs=...)``. EPSG SRIDs
-            are always embedded when available.
+        srids : mapping[int, CRS-like], optional
+            Validate an emitted nonzero SRID in this destination namespace.
+            A missing identifier or incompatible CRS raises.
 
         Returns
         -------
@@ -7829,42 +9112,45 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If coordinate epoch metadata or a CRS that cannot be embedded as an
-            EWKB SRID would be lost without ``drop_epoch`` or ``drop_crs``.
+            If a selected region has no WKB representation.
+        CRSError
+            If ``srids`` does not resolve the emitted SRID or cannot be checked
+            against a CRS-free array.
+        CRSMismatchError
+            If the mapped destination CRS differs from the array CRS.
+        TypeError
+            If ``srids`` is not a mapping from integer identifiers to CRS values.
         ModuleNotFoundError
             If Polars is not installed.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> type(gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_polars()).__name__
+        >>> type(gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_polars()).__name__
         'Series'
         """
-    def to_geopandas(self, *, drop_epoch: bool = False) -> GeoPandasSeries:
+    def _wire_srid(self) -> int | None:
+        """Select the array's directly encodable wire identifier, if any."""
+    def to_geopandas(self) -> GeoPandasSeries:
         """Convert this array to a GeoPandas GeoSeries through vectorized WKB.
-
-        Parameters
-        ----------
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which GeoPandas cannot
-            represent.
 
         Returns
         -------
         object
-            A GeoPandas GeoSeries carrying this array's CRS.
+            A planar GeoPandas GeoSeries carrying this array's CRS.
 
         Raises
         ------
         GeometryError
-            If the array carries a coordinate epoch and ``drop_epoch`` is false.
+            If this array does not have Planar Space; GeoPandas cannot retain
+            gometry's spherical or chart curves and selected global regions.
         ModuleNotFoundError
             If GeoPandas is not installed.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> type(gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_geopandas()).__name__
+        >>> type(gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_geopandas()).__name__
         'GeoSeries'
         """
     def to_geoparquet(
@@ -7896,6 +9182,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         kwargs : mapping, optional
             Additional options forwarded to ``pyarrow.parquet.write_table``.
 
+        Returns
+        -------
+        None
+
         Raises
         ------
         GeometryError
@@ -7909,18 +9199,16 @@ class GeometryArray(Sequence[_GeometryT_co]):
         >>> import gometry as gm
         >>> import tempfile, os
         >>> path = tempfile.mktemp(suffix='.parquet')
-        >>> gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_geoparquet(path)
+        >>> gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_geoparquet(path)
         >>> os.path.getsize(path) > 0
         True
         """
     @overload
     def to_polyline(
-        self: GeometryArray[Geometry], *, precision: int = 5, drop_epoch: bool = False
+        self: GeometryArray[Geometry], *, precision: int = 5
     ) -> list[str]: ...
     @overload
-    def to_polyline(
-        self, *, precision: int = 5, drop_epoch: bool = False
-    ) -> list[str | None]:
+    def to_polyline(self, *, precision: int = 5) -> list[str | None]:
         """Encode every ``LineString`` or ``Point`` row as Google polyline text (see
         `Geometry.to_polyline`).
         Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
@@ -7929,9 +9217,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         ----------
         precision : int, default 5
             Decimal digits encoded per ordinate (``0`` to ``11``).
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which polyline cannot
-            encode.
 
         Returns
         -------
@@ -7948,8 +9233,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             If a row carries Z/M, or a coordinate is outside the
             longitude/latitude domain. Flatten explicitly with ``force_2d()``.
         GeometryError
-            If ``precision`` is out of range, or the array carries a coordinate
-            epoch and ``drop_epoch`` is false.
+            If ``precision`` is out of range.
 
         See Also
         --------
@@ -7961,52 +9245,33 @@ class GeometryArray(Sequence[_GeometryT_co]):
         >>> gm.GeometryArray([gm.LineString([(0, 0), (1, 1)])]).to_polyline()
         ['??_ibE_ibE']
         """
-    def with_epoch(self, epoch: _EpochInput | None, *, overwrite: bool = False) -> Self:
-        """Declare (or clear) the array's coordinate epoch (see
-        `Geometry.with_epoch`). The CRS frame must admit an epoch. ``None``
-        clears it; changing a present epoch needs ``overwrite=True``.
-
-        Parameters
-        ----------
-        epoch : numeric scalar, 0-D numeric array, or None
-            Decimal year, or ``None`` to clear.
-
-        overwrite : bool, default False
-            Allow replacing an existing, different epoch.
+    @property
+    def space(self) -> Space:
+        """Complete interpretation shared by every row, including missing rows.
 
         Returns
         -------
-        GeometryArray
-            A copy carrying the new epoch.
-
-        Raises
-        ------
-        CRSError
-            If the CRS frame cannot carry an epoch or a present epoch would
-            change without ``overwrite=True``.
-        GeometryError
-            If ``epoch`` is not a finite decimal year.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> arr = gm.GeometryArray([gm.Point(-122.4, 37.8, crs=4326)])
-        >>> arr.with_epoch(2015.0).epoch
-        2015.0
+        Space
         """
+    def with_space(self, space: Space, *, overwrite: bool = False) -> Self:
+        """Reinterpret every row in one complete Space without moving coordinates.
 
-    def with_crs(self, crs: CrsInput | None, *, overwrite: bool = False) -> Self:
-        """Relabel the CRS of all geometries without moving coordinates (see
-        `Geometry.with_crs`; replacing a different declared CRS requires
-        ``overwrite=True``).
+        Geometry kinds, axes, row order and missingness are preserved, including
+        on empty or all-missing columns. Changed interpretation acquires fresh
+        computational products while sharing immutable coordinate storage.
+        Planar polygon rings first entering a geographic model select their left
+        side. Existing geographic polygon sides survive Chart/Spherical changes.
+        A Planar target drops those sides only when each shell and hole selects
+        its bounded planar region.
 
         Parameters
         ----------
-        crs : CRS-like
-            Any supported CRS-like input.
+        space : Space
+            Complete target interpretation, including CRS, model and epoch.
 
         overwrite : bool, default False
-            Allow replacing an existing, different CRS label.
+            Allow replacing a present, different CRS or epoch. Attaching, clearing
+            and restating metadata, or changing only the model, need no flag.
 
         Returns
         -------
@@ -8015,51 +9280,96 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         CRSError
-            If ``crs`` is not a recognized CRS, or it would silently replace a
-            different declared CRS without ``overwrite``.
+            If a present CRS or epoch would change without ``overwrite=True``.
+        GeometryError
+            If a present row is outside the target geographic domain or contains
+            an undefined antipodal spherical edge, or has Full or an unrepresentable
+            selected ring support under a Planar target. The error identifies its row.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> gm.GeometryArray([gm.Point(1, 2)]).with_crs(4326).crs
+        >>> gm.GeometryArray([gm.Point(1, 2)]).with_space(gm.Space(crs=4326)).crs
         CRS("EPSG:4326")
         """
-    def to_crs(
-        self,
-        crs: CrsInput,
+    @overload
+    def to_space(
+        self: GeometryArray[Point],
+        space: Space,
         *,
         area_of_interest: CrsAreaInput | None = None,
-        epoch: _EpochInput | None = None,
         authority: str | None = None,
-        accuracy: float | None = None,
+        accuracy: _FloatScalarInput | None = None,
         allow_ballpark: bool | None = None,
         only_best: bool | None = None,
         force_over: bool = False,
-    ) -> Self:
-        """Reproject all geometries to a target CRS.
-        The source coordinate epoch is the array's own ``epoch`` metadata
-        (stamp it with ``with_epoch`` first when the operation needs one);
-        ``epoch`` here labels the *output* coordinate epoch.
+        tolerance: _FloatScalarInput | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> GeometryArray[Point]: ...
+    @overload
+    def to_space(
+        self: GeometryArray[Point | None],
+        space: Space,
+        *,
+        area_of_interest: CrsAreaInput | None = None,
+        authority: str | None = None,
+        accuracy: _FloatScalarInput | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool | None = None,
+        force_over: bool = False,
+        tolerance: _FloatScalarInput | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> GeometryArray[Point | None]: ...
+    @overload
+    def to_space(
+        self: GeometryArray[Geometry],
+        space: Space,
+        *,
+        area_of_interest: CrsAreaInput | None = None,
+        authority: str | None = None,
+        accuracy: _FloatScalarInput | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool | None = None,
+        force_over: bool = False,
+        tolerance: _FloatScalarInput | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> GeometryArray[Geometry]: ...
+    @overload
+    def to_space(
+        self: GeometryArray[Geometry | None],
+        space: Space,
+        *,
+        area_of_interest: CrsAreaInput | None = None,
+        authority: str | None = None,
+        accuracy: _FloatScalarInput | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool | None = None,
+        force_over: bool = False,
+        tolerance: _FloatScalarInput | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> GeometryArray[Geometry | None]:
+        """Transform every represented row into a target Space.
+
+        Curves are refined when the target cannot represent their coordinate
+        image directly. Polygon shell/hole ownership and selected interiors are
+        carried through the transformation. Present row kinds may change; row
+        order, missing rows and GeometryCollection member structure remain.
+        Empty and all-missing arrays retain the exact requested Space.
 
         Parameters
         ----------
-        crs : CRS-like
-            Any supported CRS-like input.
+        space : Space
+            Complete target interpretation, including CRS, model and epoch.
 
         area_of_interest : sequence of float, optional
-            Bounding ``(west, south, east, north)`` to pick the best transform.
-
-        epoch : numeric scalar or 0-D numeric array, optional
-            Output coordinate epoch (decimal year) to tag on the result. Omitted
-            keeps the source epoch when the CRS is unchanged or the target admits
-            geometry epochs; otherwise the output has no epoch.
+            Bounding ``(west, south, east, north)`` used to select a coordinate
+            operation.
 
         authority : str, optional
-            Restrict candidate coordinate operations to this authority
-            (e.g. ``'EPSG'``).
+            Restrict candidate coordinate operations to this authority.
 
         accuracy : float, optional
-            Maximum acceptable operation accuracy, in meters.
+            Maximum acceptable coordinate-operation accuracy, in meters.
 
         allow_ballpark : bool, optional
             Allow low-accuracy ballpark operations when no precise one exists.
@@ -8067,31 +9377,117 @@ class GeometryArray(Sequence[_GeometryT_co]):
         only_best : bool, optional
             Use only the single best operation; no fallback.
 
-        force_over : bool, optional
-            Keep coordinates on the source side of the antimeridian instead of
-            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-            ``only_best``, this also collapses operation selection to a single
-            candidate, so enumerating surfaces return exactly one operation.
+        force_over : bool, default False
+            Preserve coordinates on the source side of the antimeridian instead
+            of wrapping them into ``[-180, 180]``.
+
+        tolerance : float, optional
+            Nonnegative target-space error target for representing transformed
+            curves. Omission selects the operation's default target.
+
+        unit : {"meters"} or None, default None
+            Interpret ``tolerance`` in meters. Without this option, the target
+            CRS's natural distance units apply.
 
         Returns
         -------
         GeometryArray
+            The transformed rows in the requested Space. Present row kinds may
+            change; missing rows remain missing.
 
         Raises
         ------
-        TransformError
-            If no transform exists between the frames or it fails to apply.
         CRSError
-            If a CRS is invalid or the source is missing.
+            If present rows require transformation but exactly one endpoint lacks
+            CRS metadata, or ``unit='meters'`` requires a target CRS with a
+            known length unit.
+        TransformError
+            If no coordinate operation exists or a represented path cannot be
+            transformed continuously.
         GeometryError
-            If ``epoch`` is not a finite decimal year.
+            If a present row or selected region cannot be represented in the
+            target model, ``tolerance`` is negative or nonfinite, or ``unit``
+            is unsupported. Row errors identify the logical row.
+        """
+    def to_space_vertices(
+        self,
+        space: Space,
+        *,
+        area_of_interest: CrsAreaInput | None = None,
+        authority: str | None = None,
+        accuracy: _FloatScalarInput | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool | None = None,
+        force_over: bool = False,
+    ) -> Self:
+        """Transform stored vertices into a complete target Space.
 
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> arr = gm.GeometryArray([gm.Point(1, 2, crs=4326)])
-        >>> round(float(arr.to_crs(3857).coords.x[0]), 2)
-        111319.49
+        Geometry kind, component layout, row order and missingness are preserved.
+        Intervening curves are reconnected between transformed vertices without
+        approximation, so this method does not claim shape preservation. Target
+        model admission checks geographic coordinates, spherical edges and
+        selected polygon regions.
+
+        Z follows the coordinate operation's computed output and remains an
+        ordinate when the target CRS is 2D. A 2D source CRS cannot feed a
+        geocentric target from a carried Z alone; the source Space must declare
+        a physical 3D CRS and the geometry must contain Z. Geocentric source Z
+        participates in transformed X/Y; a geocentric source without Z cannot
+        supply a 2D target.
+
+        Parameters
+        ----------
+        space : Space
+            Complete target interpretation, including CRS, model and epoch.
+
+        area_of_interest : sequence of float, optional
+            Bounding ``(west, south, east, north)`` used to select a coordinate
+            operation.
+
+        authority : str, optional
+            Restrict candidate coordinate operations to this authority.
+
+        accuracy : float, optional
+            Maximum acceptable coordinate-operation accuracy, in meters.
+
+        allow_ballpark : bool, optional
+            Allow low-accuracy ballpark operations when no precise one exists.
+
+        only_best : bool, optional
+            Use only the single best operation; no fallback.
+
+        force_over : bool, default False
+            Preserve coordinates on the source side of the antimeridian instead
+            of wrapping them into ``[-180, 180]``.
+
+        Returns
+        -------
+        GeometryArray
+            The transformed rows in the requested Space.
+            Empty and all-missing arrays retain that exact target Space.
+
+        Raises
+        ------
+        CRSError
+            If present rows require transformation but exactly one endpoint lacks
+            CRS metadata.
+        TransformError
+            If no coordinate operation exists or it fails to apply.
+        GeometryError
+            If a present row is inadmissible in the target model. The error
+            identifies its logical row.
+        """
+    def materialize(self) -> Self:
+        """Return independently owned copies of the selected rows.
+
+        Row order, duplicates, missing values, geometry kinds, axes, complete
+        Space, and selected polygon interiors are preserved. The result does not
+        retain coordinate, validity, or prepared-product owners from the source array.
+
+        Returns
+        -------
+        GeometryArray
+            A compact array with storage independent of the source selection.
         """
     def sort_by_spatial_key(
         self,
@@ -8122,14 +9518,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
             A new array with the same rows in curve-key order; empty and
             missing rows sort last.
 
-        Raises
-        ------
-        GeometryError
-            If ``curve`` is unknown, ``level`` is outside ``1``-``32``, or
-            ``bounds`` is not a valid four-value finite rectangle.
-        TypeError
-            If ``level`` is not an integer or ``bounds`` is not iterable.
-
         Examples
         --------
         >>> import gometry as gm
@@ -8145,46 +9533,64 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         numpy.ndarray
         """
-    @overload
     def dissolve(
-        self: GeometryArray[_GeometryT], by: Iterable[_GroupKeyT]
-    ) -> tuple[GeometryArray[Geometry], list[_GroupKeyT]]: ...
-    @overload
-    def dissolve(
-        self: GeometryArray[_GeometryT | None], by: Iterable[_GroupKeyT]
-    ) -> tuple[GeometryArray[Geometry | None], list[_GroupKeyT]]:
+        self,
+        by: Iterable[_GroupKeyT],
+        *,
+        grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+        origin: GridOrigin = (0.0, 0.0),
+    ) -> tuple[GeometryArray[Geometry], list[_GroupKeyT]]:
         """Dissolve geometries into per-group unions.
+
+        Planar uses straight coordinate segments. Chart and Spherical use their
+        native geographic topology: periodic longitude/latitude segments and
+        minor great-circle arcs, respectively.
+
+        With a positive grid size, each group reconstructs its present members
+        jointly on one lattice before union, independently of other groups.
+        Only XY is quantized; Z and M, when present, follow source-ordinate
+        rules. Output retains its Space, including the coordinate epoch, but no
+        grid policy. Later grid-free operations may produce off-grid coordinates.
 
         Parameters
         ----------
         by : iterable
             One grouping key per row (same length as the array).
+        grid_size : float or pair of float, default 0.0
+            Zero disables the grid. A positive scalar sets both XY spacings; a pair
+            sets independent X and Y spacings, both strictly positive. Spacings
+            must be finite and are in Space coordinate units, not physical distances.
+        origin : pair of float, default (0.0, 0.0)
+            Finite X and Y offsets of the lattice in the same coordinate units.
+            The origin does not affect grid-free results.
 
         Returns
         -------
         tuple of (GeometryArray, list)
-            One union per distinct key plus the parallel keys in first-occurrence order.
+            One union per group and the parallel first-occurring key objects,
+            in order of first present row. Missing rows do not establish a group;
+            present empty geometries do. An all-missing array yields zero groups
+            and retains its Space.
 
         Raises
         ------
         GeometryError
-            If ``by`` does not provide one key per row.
-        CRSError
-            If the CRS cannot be resolved to a topology frame.
-        InvalidGeometryError
-            If a geometry has coordinates outside its geographic CRS domain.
-        RepresentabilityError
-            If no adjacent binary64 assignment preserves the exact union topology.
+            If the requested lattice cannot represent a required coordinate or edge
+            (``code='precision_incompatible'``). The ``group`` attribute is the zero-based
+            position of the failing group in first-present key order.
+            Also raised if the number of keys differs from the number of rows.
         ResourceLimitError
-            If the bounded embedding search is exhausted.
+            If geographic grid reconstruction exceeds its work limit.
 
         Examples
         --------
         >>> import gometry as gm
         >>> arr = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(1, 0, 2, 1)])
         >>> geoms, keys = arr.dissolve(by=[0, 0])
-        >>> geoms.to_wkt()
-        ['POLYGON ((0 0, 2 0, 2 1, 0 1, 0 0))']
+        >>> keys
+        [0]
+        >>> gm.equals(geoms[0], gm.box(0, 0, 2, 1))
+        True
         """
     @property
     def is_valid(self) -> npt.NDArray[np.bool_]:
@@ -8227,14 +9633,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         GeometryArray
-
-        Raises
-        ------
-        TypeError
-            If any argument is not a ``GeometryArray``.
-        CRSMismatchError
-            If any array's CRS or coordinate-epoch metadata differs from this
-            array's.
 
         Examples
         --------
@@ -8347,9 +9745,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         CRSMismatchError
             If ``value``'s CRS or coordinate-epoch metadata conflicts with the
             array's.
-        GeometryError
-            If an array fill value has a different length or contains missing
-            geometries at rows this array needs.
+        ValueError
+            If an array fill value has a different length.
 
         Examples
         --------
@@ -8413,20 +9810,18 @@ class GeometryArray(Sequence[_GeometryT_co]):
         end_m: FloatInput,
         *,
         overwrite: bool = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> Self:
-        """Interpolate an M ordinate along the line's arc length (CRS-aware). M runs
-        from ``start_m`` at the start to ``end_m`` at the end, continuously across
-        multipart linework (the PostGIS ``ST_AddMeasure`` shape). The stationing
-        uses ellipsoidal arclength along straight source-chart edges on geographic CRSs
-        and planar distance otherwise; ``unit='planar'`` always uses Cartesian
-        coordinate space. Coordinates are never moved. Geographic length, perimeter,
-        and LRS use the same chart-edge model with CRS-aware units.
+        """Assign M ordinates by cumulative length along the retained linework.
 
-        Z is preserved;
-        existing M requires ``overwrite=True``. Every stored vertex is retained; a
-        zero-length X/Y segment has equal M values at both ends. Empty linework returns
-        the same empty with an M axis.
+        M runs from ``start_m`` to ``end_m`` across all parts, with no distance
+        added between parts. The selected metric measures the source curves without
+        changing them or rescaling the supplied M range. It determines the stored
+        values, not how M is later evaluated between vertices.
+
+        Every vertex, its X/Y and Z, and the Space are preserved. Existing M requires
+        ``overwrite=True``. A zero-length X/Y segment has equal M values at both
+        ends. Empty linework stays empty and gains an M axis.
 
         Parameters
         ----------
@@ -8436,17 +9831,15 @@ class GeometryArray(Sequence[_GeometryT_co]):
         overwrite : bool, default False
             Replace existing M ordinates instead of raising.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` uses the default metric for the Space. ``'cartesian'`` requires
+            Planar Space; ``Sphere()`` or ``Sphere(radius)`` selects a spherical
+            measuring surface for a geographic CRS.
 
         Returns
         -------
         GeometryArray
-            One result per row (kinds preserved).
+            One result per row, preserving geometry kinds and missing rows.
 
 
         Raises
@@ -8477,6 +9870,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         self: GeometryArray[Geometry],
         *,
         tolerance: FloatInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
@@ -8484,39 +9878,40 @@ class GeometryArray(Sequence[_GeometryT_co]):
         self: GeometryArray[Geometry | None],
         *,
         tolerance: FloatInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Point | None]:
-        """Pole of inaccessibility: an approximate most-distant interior point
-        for label placement. Uses a floating-point cell search with ``tolerance`` as
-        its absolute stopping target. For a certified planar global-inradius gap,
-        use ``maximum_inscribed_circle(...).center`` instead.
-        Geographic line and ring boundaries may be refined in the local projection
-        before the search; ``tolerance`` controls the search, not the separate
-        input-refinement budget.
-        For a nonempty polygon with no filled interior, returns the midpoint of its
-        stored bounds with radius zero, including when its rings cancel the entire
-        support.
+        """Return an approximate most-distant point in a polygon for label placement.
+        The selected metric measures distance to the boundary of the filled support,
+        including holes. Geographic inputs retain their Space and use their source
+        curves rather than a local projected optimum.
         Empty geometries return ``POINT EMPTY``.
 
         See Also
         --------
-        maximum_inscribed_circle : Certified circle solution with direct center access.
+        maximum_inscribed_circle : Retained inscribed circle with direct center access.
         centroid : Area/length-weighted center (may fall outside).
         point_on_surface : A representative point guaranteed on the geometry.
 
         Parameters
         ----------
         tolerance : float or sequence of float, optional
-            Positive absolute stopping target for the approximate label search,
+            Nonnegative finite absolute stopping target for the approximate label search,
             interpreted for the CRS (see ``unit``) — a scalar applies to every geometry, or pass
-            one value per geometry.
+            one value per geometry. Zero requests the highest useful fidelity.
             Omitted selects a scale-aware tolerance independently for each geometry.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+            coordinates. The optional radius is in metres.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -8527,7 +9922,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If an explicit ``tolerance`` is not positive and finite.
+            If an explicit ``tolerance`` is not nonnegative and finite.
         InvalidGeometryError
             If the pole of inaccessibility cannot be computed.
 
@@ -8540,30 +9935,45 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
     @overload
     def minimum_clearance_line(
-        self: GeometryArray[Geometry], *, unit: DistanceUnit | None = None
+        self: GeometryArray[Geometry],
+        *,
+        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[LineString]: ...
     @overload
     def minimum_clearance_line(
-        self: GeometryArray[Geometry | None], *, unit: DistanceUnit | None = None
+        self: GeometryArray[Geometry | None],
+        *,
+        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[LineString | None]:
-        """Two-point line realizing `minimum_clearance`. The metric matches
-        minimum_clearance: on a geographic CRS, the witness is selected in the
-        geometry's best local projection and returned in source coordinates, so it is a
-        local-projection approximation rather than an exact ellipsoidal clearance
-        search. Original vertices remain clearance sites; inserted chart-edge support
-        samples do not become new sites, and an on-edge witness is interpolated on the
-        original source segment.
-        ``LINESTRING EMPTY`` when the clearance is infinite (fewer than two distinct
-        vertices).
+        """Shortest connector realizing original-feature ``minimum_clearance``.
+        The metric measures the input Space's original curves; refinement creates no
+        new clearance sites. The connector uses the same representation, admission and
+        refinement as ``shortest_line`` and preserves the input Space. A physical
+        connector may contain more than two coordinates when the model's edges differ
+        from the metric geodesic.
+
+        No eligible pair gives an empty LineString; actual zero separation gives a
+        nonempty zero-length line. Missing rows remain missing. Endpoint fields use
+        the original source resolver. Chart and Spherical field stationing uses the
+        original CRS ellipsoid independently of the selected measuring surface.
+
+        A physical connector with a genuine planar longitude-branch, wrapping or pole
+        conflict raises GeometryError and requires explicit geographic conversion.
+        Numerical ``minimum_clearance`` remains available in that case.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : None, ``cartesian``, or Sphere, optional
+            Measuring metric; omitted follows the CRS. Cartesian requires planar input.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -8582,30 +9992,25 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
 
     @overload
-    def to_geojson(
-        self: GeometryArray[Geometry], *, drop_epoch: bool = False
-    ) -> list[str]: ...
+    def to_geojson(self: GeometryArray[Geometry]) -> list[str]: ...
     @overload
-    def to_geojson(self, *, drop_epoch: bool = False) -> list[str | None]:
-        """Serialize to `GeoJSON` text. GeoJSON uses OGC:CRS84 longitude/latitude
-        order under RFC 7946 and carries no source CRS label. CRS-tagged input must use
-        the 2D WGS 84 geographic family
+    def to_geojson(self) -> list[str | None]:
+        """Serialize Planar coordinates as `GeoJSON` text. GeoJSON uses OGC:CRS84
+        longitude/latitude order under RFC 7946 and carries no source CRS label.
+        CRS-tagged input must use the 2D WGS 84 geographic family
         (``EPSG:4326`` or ``OGC:CRS84``) or the 3D longitude/latitude/height family
         (``EPSG:4979`` or ``OGC:CRS84h``); reproject other CRS values first. CRS-free
-        input is explicitly assumed to already be WGS84 longitude/latitude:
-        coordinates outside longitude ``[-180, 180]`` or latitude ``[-90, 90]`` are
-        rejected, and antimeridian-crossing geometry is split according to RFC 7946.
-        If CRS-free coordinates have projected or other planar semantics, transform
-        them or choose another format.
+        input is explicitly assumed to already be WGS84 longitude/latitude. Coordinates
+        outside longitude ``[-180, 180]`` or latitude ``[-90, 90]`` are rejected.
+        Antimeridian-crossing Planar segments retain their stored endpoints; this
+        writer does not split or densify them. Convert Chart or Spherical values to
+        Planar Space before export.
 
         Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
 
         GeoJSON cannot represent M; drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
 
-        Parameters
-        ----------
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which GeoJSON cannot encode.
+        Coordinate epoch is not represented in GeoJSON.
 
         Returns
         -------
@@ -8619,7 +10024,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         InvalidGeometryError
             If input carries M ordinates; drop them with ``with_coordinates(m=None)`` (or ``force_2d()``).
         GeometryError
-            If input carries a coordinate epoch and ``drop_epoch`` is false.
+            If coordinates cannot be represented in GeoJSON.";
 
         See Also
         --------
@@ -8693,7 +10098,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             If a geographic coordinate read by boundary is outside its CRS domain.
         ResourceLimitError
             If exact work exceeds the generated-item or embedding-search budget.
-        RepresentabilityError
+        OverflowError
             If emitted cells cannot preserve the exact topology in binary64.
 
         Examples
@@ -8707,42 +10112,69 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def triangulate(
         self: GeometryArray[Geometry],
         *,
-        method: Literal['earcut', 'delaunay'],
+        method: Literal['earcut'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: None = None,
         min_angle: None = None,
         max_area: None = None,
-    ) -> ListArray[GeometryArray[Polygon]]: ...
+    ) -> Groups[GeometryArray[Polygon]]: ...
     @overload
     def triangulate(
         self: GeometryArray[Geometry | None],
         *,
-        method: Literal['earcut', 'delaunay'],
+        method: Literal['earcut'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: None = None,
         min_angle: None = None,
         max_area: None = None,
-    ) -> ListArray[GeometryArray[Polygon] | None]: ...
+    ) -> Groups[GeometryArray[Polygon] | None]: ...
+    @overload
+    def triangulate(
+        self: GeometryArray[Geometry],
+        *,
+        method: Literal['delaunay'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: _FloatScalarInput | None = None,
+        min_angle: None = None,
+        max_area: None = None,
+    ) -> Groups[GeometryArray[Polygon]]: ...
+    @overload
+    def triangulate(
+        self: GeometryArray[Geometry | None],
+        *,
+        method: Literal['delaunay'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: _FloatScalarInput | None = None,
+        min_angle: None = None,
+        max_area: None = None,
+    ) -> Groups[GeometryArray[Polygon] | None]: ...
     @overload
     def triangulate(
         self: GeometryArray[Geometry],
         *,
         method: Literal['constrained'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: None = None,
         min_angle: FloatInput | None = None,
         max_area: FloatInput | None = None,
-    ) -> ListArray[GeometryArray[Polygon]]: ...
+    ) -> Groups[GeometryArray[Polygon]]: ...
     @overload
     def triangulate(
         self: GeometryArray[Geometry | None],
         *,
         method: Literal['constrained'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        tolerance: None = None,
         min_angle: FloatInput | None = None,
         max_area: FloatInput | None = None,
-    ) -> ListArray[GeometryArray[Polygon] | None]:
+    ) -> Groups[GeometryArray[Polygon] | None]:
         """Triangulate each geometry with an explicit algorithm.
 
-        Geographic Delaunay and constrained triangulation use a CRS-native chart
-        for seam-crossing input without a preliminary split. Delaunay triangulates point
-        sites in that coordinate chart; it is not a spherical mesh. Constrained
-        triangulation preserves polygon boundaries and the pole selected by a polar
-        cap. Earcut follows polygon XY rings; call ``split_antimeridian`` first when a
-        geographic polygon crosses the seam or encloses a pole.
+        Point-site Delaunay uses the Planar coordinate plane or Spherical
+        great-circle model; Chart point sites must be converted to Planar or Spherical
+        Space. Region Earcut and constrained triangulation retain the source Space and
+        edge model. Selecting a Sphere for a geographic region does not reinterpret its
+        source edges or source ordinates.
 
         Parameters
         ----------
@@ -8750,36 +10182,46 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Required triangulation algorithm. Delaunay methods resolve exact
             cocircular ties with a canonical rule keyed by lexicographic XY
             coordinates, independent of insertion order.
+        metric : {"cartesian"} or Sphere, optional
+            One selection applies to every row. For point-site Delaunay, ``None``
+            follows the Space model: Planar uses Cartesian and Spherical uses
+            great-circle distance; Chart point sites are unsupported. For region
+            operations, ``None`` uses the CRS-native metric while retaining the source
+            model, including geographic-CRS Planar regions. ``"cartesian"`` requires
+            Planar Space. ``Sphere()`` or ``Sphere(radius)`` requires a geographic CRS
+            and selects spherical physical measurements without changing source edges
+            or ordinates; point-site Delaunay also requires Spherical Space. The default
+            radius is authalic; an explicit radius is in metres. Delaunay adjacency is
+            radius-independent.
+        tolerance : float, optional
+            One nonnegative point-site accuracy target for every row, in coordinate
+            units for Planar Space or metres for Spherical Space. Valid with
+            ``method='delaunay'``. Original corners and the source predicates' full
+            numerical precision are retained for every target. Zero requests the
+            highest useful accuracy; distinct sites are never snapped.
         min_angle : float or sequence of float, optional
-            Minimum triangle angle in degrees; each value must be positive, finite,
-            and at most 30. Valid only with ``method='constrained'``.
+            Minimum triangle angle in degrees; each value must be finite and in
+            ``[0, 180]``. Zero disables the angle target. Valid only with
+            ``method='constrained'``.
 
         max_area : float or sequence of float, optional
-            Maximum triangle area in coordinate space; each value must be positive
-            and finite. Geographic CRSs use squared native angular units, projected
-            CRSs use squared native linear units, and CRS-free inputs use squared raw
-            coordinate units. Valid only with ``method='constrained'``.
+            Maximum area in the selected metric; each value must be positive and finite.
+            Cartesian uses squared coordinate units; physical geographic metrics use
+            square metres. Valid only with ``method='constrained'``.
 
             Setting
             either option enables refinement;
             inserted Steiner vertices return uniform XY.
 
-            Scalar and array rows use
-            quality-first refinement: angle violations by circumradius-to-shortest-edge
-            ratio, then area when both options are set; triangles meeting the angle
-            target follow in descending area. Equal priorities use sorted numeric XY
-            corners. Refinement is independent of insertion order and input ring
-            rotation or reversal. Scalar and array rows use
-            the same first-occurrence source-site and ordinate policy.
-
-            Each boundary
-            Steiner vertex is the nearest binary64 coordinate pair to its exact
-            position on the source edge, so the triangles cover the source polygon
-            up to that rounding.
+            Each row makes area progress independently of an unattainable angle
+            target, retaining a complete valid mesh and its constrained boundaries.
+            Targets are best effort. Boundary samples follow retained source curves;
+            shared edges use the same samples. Scalar and array rows use the same
+            first-occurrence source-site and ordinate policy.
 
         Returns
         -------
-        ListArray of GeometryArray[Polygon]
+        Groups of GeometryArray[Polygon]
             One ragged triangle group per input geometry. Delaunay methods return
             counter-clockwise triangles starting at their smallest XY corner,
             sorted by corner coordinates within each group.
@@ -8789,7 +10231,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryError
             If a quality constraint is invalid or method-specific options are used
             with the wrong algorithm.
-        RepresentabilityError
+        CRSError
+            If a row's Space model and selected construction metric are incompatible.
+        OverflowError
             If a boundary Steiner point cannot be represented at float resolution;
             ``operation`` is ``'triangulate'``.
         ResourceLimitError
@@ -8808,35 +10252,32 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def smooth(
         self,
         *,
-        iterations: _IntInput = 2,
+        tolerance: _FloatScalarInput | None = None,
         method: SmoothMethod = 'chaikin',
         keep_endpoints: bool = True,
     ) -> Self:
         """Smooth line and polygon boundary linework (planar).
         Two algorithms, selected by ``method``:
 
-        - ``'chaikin'`` (the default) applies corner-cutting quadratic B-spline
-          refinement. Each iteration replaces every edge with points at
-          one-quarter and three-quarters along it (~doubling vertices). Open
-          lines honor ``keep_endpoints``; polygon rings are always treated as
-          cyclic.
-        - ``'catmull_rom'`` subdivides each segment with a centripetal Catmull-Rom
-          cubic that passes through every original vertex. ``iterations`` sets the
-          per-segment sample count as ``2**iterations`` (``0`` is identity).
-          It always interpolates endpoints, so ``keep_endpoints=False`` is rejected.
+        - ``'chaikin'`` (the default) samples quadratic spans between neighboring
+          edge midpoints. Open lines honor ``keep_endpoints``; polygon rings are
+          always treated as cyclic.
+        - ``'catmull_rom'`` samples a centripetal cubic through every original
+          vertex, regardless of ``keep_endpoints``.
 
         Parameters
         ----------
-        iterations : int or sequence of int
-            Smoothing strength — a scalar applies to every geometry, or pass one
-            value per geometry. ``0`` returns the input unchanged.
+        tolerance : float, optional
+            One finite non-negative XY positional target in native coordinate units.
+            ``None`` selects an automatic target independently for each curve; zero
+            requests best-effort refinement.
         method : {'chaikin', 'catmull_rom'}, default 'chaikin'
-            ``'chaikin'`` corner-cuts every edge; ``'catmull_rom'`` subdivides
-            with a centripetal interpolating cubic.
+            ``'chaikin'`` uses quadratic spans; ``'catmull_rom'`` uses a
+            centripetal interpolating cubic.
 
         keep_endpoints : bool, default True
             For open lines under ``'chaikin'``, hold the first and last vertices
-            fixed. Rings are cyclic; Catmull-Rom requires ``True``.
+            fixed. Rings are cyclic; Catmull-Rom always retains its control points.
 
         Returns
         -------
@@ -8847,15 +10288,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If ``iterations`` is negative.
-        ResourceLimitError
-            If smoothing would generate more coordinates than its output budget allows.
+            If ``tolerance`` is negative or non-finite, or the Space is nonplanar.
 
         Examples
         --------
         >>> import gometry as gm
         >>> square = gm.box(0, 0, 1, 1)
-        >>> square.smooth(iterations=1).area < square.area
+        >>> square.smooth().area < square.area
         True
         """
 
@@ -8977,6 +10416,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['m'],
         normalized: Literal[False] = False,
         unit: None = None,
+        metric: None = None,
     ) -> GeometryArray[LineString | Point]: ...
     @overload
     def line_substring(
@@ -8987,6 +10427,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['m'],
         normalized: Literal[False] = False,
         unit: None = None,
+        metric: None = None,
     ) -> GeometryArray[LineString | Point | None]: ...
     @overload
     def line_substring(
@@ -8997,6 +10438,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['distance'] = 'distance',
         normalized: bool = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[LineString | Point]: ...
     @overload
     def line_substring(
@@ -9007,6 +10449,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['distance'] = 'distance',
         normalized: bool = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[LineString | Point | None]:
         """Return the portion of linework from ``start`` through ``end``. Empty
         linework yields ``LINESTRING EMPTY``.
@@ -9016,10 +10459,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         including consecutive vertices with identical X/Y. This applies to distance
         and M basis.
 
-        With CRS-aware units, geographic cut points are inverted by ellipsoidal
-        arclength along straight source-chart edges. New endpoints embedded in a
-        retained source edge keep that edge's continuous longitude spelling.
-        ``unit='planar'`` instead interpolates in the stored coordinate space.
+        Distance stations follow cumulative length on the retained source edges
+        under the selected metric. New endpoints embedded in a retained source edge
+        keep that edge's continuous longitude spelling.
 
         Parameters
         ----------
@@ -9029,20 +10471,24 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         basis : {'distance', 'm'}
             Use CRS-aware distance, or the line's monotonic M ordinate. Distance forms
-            omit ``basis``; M stationing requires ``basis='m'``. Its M fraction selects
-            the same arclength fraction on each edge: ellipsoidal chart-edge arclength
-            on a geographic CRS, planar length otherwise.
+            omit ``basis``; M stationing requires ``basis='m'`` and inverts the
+            stored measure using the source edge's ordinate parameterization.
 
         normalized : bool, default False
             Interpret distance-basis positions as fractions of the route length under
-            the selected metric. Changing ``unit`` can change the cut points. Invalid
+            the selected metric. Changing ``metric`` can change the cut points. Invalid
             with ``basis='m'``.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+
+        metric : {'cartesian'}, Sphere, or None
+            Measuring surface for distance stationing. With ``None``, use the
+            geometry's default metric. An override is unavailable with ``basis='m'``.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -9084,9 +10530,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Polygon]: ...
     @overload
@@ -9096,9 +10543,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Polygon | None]: ...
     @overload
@@ -9108,9 +10556,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Polygon | MultiPolygon]: ...
     @overload
@@ -9120,9 +10569,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Polygon | MultiPolygon | None]: ...
     @overload
@@ -9132,9 +10582,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Polygon | MultiPolygon]: ...
     @overload
@@ -9144,22 +10595,24 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         cap_style: CapStyle = 'round',
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
         side: BufferSide = 'both',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Polygon | MultiPolygon | None]:
-        """Buffer a geometry by ``distance``, returning the offset region (measured for
-        the CRS). Buffer boundaries are synthesized in XY; Z/M ordinates are not
-        fabricated.
+        """Construct an XY buffer region while preserving the complete input Space.
 
-        On a geographic CRS, stored source-chart edges are refined when their projected
-        curves cannot be certified within the local-frame input budget before the planar
-        kernel runs. This input-fidelity budget is separate from the 0.1% frame-fit
-        limit and from round-arc resolution, which ``quadrant_segments`` controls; it
-        does not promise an end-to-end ellipsoidal distance error.
-        For single-sided buffers, chord directions determine endpoint normals, so the
-        input-fidelity budget does not bound output endpoint displacement.
+        The ordinary positive round buffer is the closed metric neighborhood, including
+        selected source interiors. Negative distances erode areal support; a point or
+        line has an empty buffer at nonpositive distance. Empty remains empty, and a
+        full geographic surface remains full for every finite distance.
+
+        Geographic construction follows the retained Chart or Spherical source curves
+        on the selected measuring surface. Physical Planar geographic results stay on their
+        original longitude sheet; a pole-enclosing or full-period result requires
+        ``to_space()`` with a geographic Space. Cartesian construction requires Planar
+        Space. Every buffer synthesizes XY and preserves CRS and coordinate epoch.
 
         Parameters
         ----------
@@ -9178,8 +10631,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Interior corner style for both two-sided and sided line buffers, including
             180-degree reversals.
 
-        quadrant_segments : int, default 8
-            Segments used to approximate a quarter-circle join in either buffer mode.
+        tolerance : float or None, default None
+            Scalar nonnegative finite positional target in the active construction
+            units. Automatic quality uses the sagitta of a 32-chord circle at
+            ``abs(distance)``. Zero requests highest practical fidelity. This changes
+            boundary approximation, not the requested radius or source topology.
 
         miter_limit : float, default 5.0
             With ``join_style='miter'``: how far a mitered corner may reach, in
@@ -9189,21 +10645,29 @@ class GeometryArray(Sequence[_GeometryT_co]):
         side : {'both', 'left', 'right'}, default 'both'
             Which side(s) of lineal input to buffer. ``'left'``/``'right'`` build
             the one-sided strip between the line and its offset curve, with flat ends.
-            These sides honor the join parameters: ``join_style``,
-            ``quadrant_segments``, and ``miter_limit``. The distance must be
+            These sides honor ``join_style``, ``tolerance``, and ``miter_limit``.
+            Their input must be lineal and the distance must be
             non-negative.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'}, Sphere, or None, default None
+            Measuring surface, independent of the retained source curves. The default
+            uses the CRS-natural metric. ``'cartesian'`` uses the Planar coordinate
+            plane without geographic clipping or wrapping; ``Sphere`` requires a geographic CRS. Geographic carried styles
+            require their supported local construction domain.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
         GeometryArray
-            One offset region per row.
+            One buffer region per row, preserving missing rows. Each row has its own
+            generated-work allowance.
 
 
         Raises
@@ -9212,23 +10676,23 @@ class GeometryArray(Sequence[_GeometryT_co]):
             If coordinates are non-finite or buffer arithmetic produces a non-finite
             derived coordinate.
         GeometryError
-            If ``distance``/``quadrant_segments``/style parameters are invalid, or
-            ``unit='meters'`` is requested for a CRS-free geometry.
+            If distance, tolerance, styles, metric or units are invalid, or the result
+            cannot be represented in its input Space. Geographic Planar branch errors
+            name ``to_space()``.
         ResourceLimitError
-            If generated output exceeds its budget.
+            If required output or generated construction work exceeds its budget.
         GeometryTypeError
             If ``side`` is ``'left'``/``'right'`` and the geometry is not lineal.
 
         See Also
         --------
-        offset_curve : One-sided raw parallel curve of a line.
+        offset_curve : Visible or raw signed source-corresponding line offsets.
 
         Examples
         --------
         >>> import gometry as gm
         >>> disc = gm.Point(0, 0).buffer(10)
-        >>> round(disc.area)  # ~ pi * 10²
-        312
+        >>> assert gm.covers(disc, gm.Point(0, 0))
         """
 
     @overload
@@ -9273,7 +10737,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         A heterogeneous result follows ordinary ``GeometryCollection`` semantics:
         ``is_simple`` is false by convention and structural equality remains type-sensitive.
         Mixed-axis and collection exports use WKB for Arrow interchange; see
-        [Arrow & storage](../ecosystem/arrow.md).
+        [Arrow & storage](../../ecosystem/arrow.md).
 
         See Also
         --------
@@ -9293,6 +10757,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         method: SimplifyMethod = 'vw',
         preserve_topology: bool = True,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Self:
         """Simplify a geometry, dropping vertices below a tolerance. Two
@@ -9303,41 +10768,44 @@ class GeometryArray(Sequence[_GeometryT_co]):
           significant vertices first — the smallest effective triangle spanned
           with its two neighbors — for a smoother, more natural cartographic
           result. The effective-area threshold is ``tolerance**2 / 2``.
-        - ``'dp'`` (Douglas-Peucker) compares exact distances to the closed retained
-          chord against ``tolerance``. Equal maximum distances select the earliest
-          source vertex.
+        - ``'dp'`` (Douglas-Peucker) uses distance to a retained shortcut. In spherical
+          Space, each removal bounds the complete original normal-arc window,
+          including arcs whose intermediate vertices were removed earlier.
 
-        On geographic input, metre tolerances are conservatively converted to chart
-        units using the ellipsoid's global maximum principal radius and the angular
-        axes. This has no local-projection extent limit, but can retain extra detail,
-        especially near the poles. Selection still uses source-chart distances and
-        effective triangle areas, not geodesic replacement edges. VW is an effective-
-        area criterion, not a maximum-displacement guarantee. Original selected
-        vertices, including their Z/M ordinates, survive unchanged.
+        Geographic VW measures the smaller physical filling of each deviation cycle
+        on the selected surface, retaining literal Planar, periodic Chart, or spherical
+        normal-arc edges. Geographic Planar and Chart DP use conservative chart-unit
+        tolerance conversion. Conservative retention can keep extra vertices, especially
+        near the poles. VW is an effective-area criterion, not a maximum-displacement guarantee.
+        Retained vertices keep their qualified Z/M fields. Simplified spherical curves
+        use canonical native XY.
 
         Parameters
         ----------
         tolerance : float or sequence of float
-            Distance scale of removable detail — metres for geographic CRSs,
-            native linear units for projected CRSs, and raw
-            coordinate units when CRS-free. A scalar applies to every geometry, or
-            pass one value per geometry.
+            Distance scale of removable detail in the selected metric's units. The
+            default uses metres for geographic CRSs, native linear units for projected
+            CRSs, and raw coordinate units when CRS-free. A scalar applies to every
+            geometry, or pass one value per geometry.
         method : {'vw', 'dp'}, default 'vw'
             ``'vw'`` is area-based (Visvalingam-Whyatt); ``'dp'`` is distance-
             based (Douglas-Peucker).
 
         preserve_topology : bool, default True
-            Preserve topology within each geometry checked: valid polygonal components
-            stay valid and non-collapsed, and simple lineal components stay simple. A
-            ``GeometryCollection`` is checked child by child; relationships between
-            separate children are not preserved. The raw algorithm runs first (the
-            fast path); a guarded pass only runs when a component fails those checks.
-            ``False`` skips the guarded check; collapsed areal rings are still removed.
+            Preserve valid, non-collapsed components and their contacts, connectivity
+            and containment within each geometry, including nested collection and
+            point members. Extra vertices may be retained to preserve these relationships.
+            Separate array rows are simplified independently.
+            ``False`` permits topology changes.
 
-        unit : {'meters', 'planar'} or None, default None
-            Override the CRS-natural tolerance scale. ``'planar'`` uses native chart
-            units, including angular units on geographic input. ``'meters'`` requires
-            a CRS and converts projected linear units to metres.
+        metric : {'cartesian'} or Sphere or None, default None
+            Select the measuring surface without changing stored coordinates or Space.
+            Geographic CRSs use their ellipsoid by default; ``Sphere`` selects a
+            sphere. ``'cartesian'`` is available only in planar Space.
+
+        unit : {'meters'} or None, default None
+            Override the resolved metric's tolerance scale. ``'meters'`` requires
+            a CRS and expresses the tolerance in metres.
 
         Returns
         -------
@@ -9366,19 +10834,19 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
 
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[Point],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[MultiPoint],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[MultiPoint]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[MultiLineString],
         *,
         method: RepairMethod = 'linework',
@@ -9386,37 +10854,37 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Point | MultiPoint | LineString | MultiLineString | GeometryCollection
     ]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[GeometryCollection],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[GeometryCollection]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[LineString],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point | LineString | MultiLineString]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[Polygon | MultiPolygon],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Polygon | MultiPolygon]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[Point | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point | None]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[MultiPoint | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[MultiPoint | None]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[MultiLineString | None],
         *,
         method: RepairMethod = 'linework',
@@ -9424,31 +10892,31 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Point | MultiPoint | LineString | MultiLineString | GeometryCollection | None
     ]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[GeometryCollection | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[GeometryCollection | None]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[LineString | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point | LineString | MultiLineString | None]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[Polygon | MultiPolygon | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Polygon | MultiPolygon | None]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[Geometry],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Geometry]: ...
     @overload
-    def make_valid(
+    def repair(
         self: GeometryArray[Geometry | None],
         *,
         method: RepairMethod = 'linework',
@@ -9471,8 +10939,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
             are unioned. ``structure`` rebuilds each ring's nonzero-winding enclosed
             area and recombines it as shells minus holes.
 
-            Z/M are carried at vertices traceable to the input; a rebuild that needs
-            unsourceable vertices returns the mathematically natural XY result.
+            At rebuilt vertices, Z is the occurrence-weighted mean of eligible source
+            values; M is retained when eligible measures agree. Each axis is resolved
+            independently, and an unavailable axis is dropped from the affected result.
 
         Returns
         -------
@@ -9482,10 +10951,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Raises
         ------
-        RepresentabilityError
-            If no adjacent binary64 assignment preserves the exact repaired geometry.
-        ResourceLimitError
-            If the bounded embedding search is exhausted.
         InvalidGeometryError
             If the geometry cannot be repaired.
 
@@ -9498,7 +10963,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
-        >>> fixed = bowtie.make_valid()
+        >>> fixed = bowtie.repair()
         >>> (fixed.is_valid, fixed.geometry_type)
         (True, 'MultiPolygon')
         """
@@ -9510,6 +10975,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         basis: Literal['m'],
         normalized: Literal[False] = False,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: None = None,
     ) -> npt.NDArray[np.float64]: ...
     @overload
@@ -9519,6 +10985,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         basis: Literal['distance'] = 'distance',
         normalized: bool = False,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> npt.NDArray[np.float64]:
         """Locate the position on linework nearest ``point``. Empty linework, or
@@ -9533,10 +11000,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         exact geodesic minimum. With ``basis='m'``, the returned M is taken from the
         selected projection.
 
-        With CRS-aware units on a geographic CRS, locate minimizes geodesic distance to
-        the straight chart edges and returns cumulative ellipsoidal arclength to the
-        nearest point. ``unit='planar'`` instead uses Cartesian distance in the stored
-        coordinate space.
+        The Space defines the route: Planar segments retain their literal coordinate
+        paths, Chart segments follow the longitude/latitude chart, and Spherical
+        segments follow great-circle arcs. The selected metric measures that route
+        without changing it.
 
         Parameters
         ----------
@@ -9546,21 +11013,28 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         basis : {'distance', 'm'}
             Return a CRS-aware distance, or the line's monotonic M ordinate. Distance
-            forms omit ``basis``; M stationing requires ``basis='m'``. M-based
-            projection follows the same chart-edge metric: ellipsoidal arclength on a
-            geographic CRS, planar length otherwise.
+            forms omit ``basis``; M stationing requires ``basis='m'``. The selected
+            metric chooses the nearest projection. Its source M is interpolated by
+            coordinate fraction in Planar Space, or original-CRS ellipsoidal arclength
+            in Chart/Spherical Space, independently of a selected Sphere.
 
         normalized : bool, default False
             Return a distance-basis fraction in [0, 1] under the selected metric.
-            Changing ``unit`` can change the nearest projection and returned fraction.
+            Changing ``metric`` can change the nearest projection and returned fraction.
             Invalid with ``basis='m'``.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` uses the CRS metric. ``'cartesian'`` requires Planar Space.
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere on a
+            geographic CRS. Available with either basis; it does not reinterpret the
+            route or change the source M field.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -9621,11 +11095,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def self_intersections(
         self: GeometryArray[Geometry],
-    ) -> ListArray[GeometryArray[Point]]: ...
+    ) -> Groups[GeometryArray[Point]]: ...
     @overload
     def self_intersections(
         self: GeometryArray[Geometry | None],
-    ) -> ListArray[GeometryArray[Point] | None]:
+    ) -> Groups[GeometryArray[Point] | None]:
         """Return points where the geometry coincides with itself. Reports proper linework
         self-crossings, non-adjacent touches, the endpoints of collinear overlaps
         (spikes and backtracks), contact between distinct parts, and duplicate point
@@ -9638,7 +11112,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        ListArray
+        Groups
             One ``GeometryArray`` of distinct self-intersection points per
             element; missing rows yield ``None`` groups.
 
@@ -9663,13 +11137,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryArray
             One transformed geometry per row (kinds preserved).
 
-        Raises
-        ------
-        GeometryError
-            If ``x_offset`` or ``y_offset`` is non-finite.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
-
         Examples
         --------
         >>> import gometry as gm
@@ -9678,30 +11145,42 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
 
     def minimum_clearance(
-        self, *, unit: DistanceUnit | None = None
+        self,
+        *,
+        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> npt.NDArray[np.float64]:
-        """Smallest distance by which a vertex could move to invalidate the geometry.
-        On a geographic CRS, the witness is selected in the geometry's best local
-        projection and then measured geodesically in source coordinates; this is a
-        local-projection approximation, not an exact ellipsoidal clearance search.
-        Original vertices remain clearance sites. Refined chart-edge samples improve
-        boundary support without becoming new sites; an on-edge witness is interpolated
-        on its original source segment.
-        Projected CRS and CRS-free geometries measure in the active planar units.
+        """Minimum separation of original logical vertex sites and nonincident retained edges.
+        Original sites belong to the input's closed support, including its interior.
+        Duplicate model positions and an original edge's endpoint sites are excluded.
+        A vertex touching an edge interior has zero clearance. Refinement introduces
+        no sites. This feature separation is not a universal safe-edit radius.
+
+        The selected metric measures the input Space's original curves. Geographic
+        physical distances default to metres on the CRS ellipsoid. Cartesian projected
+        distances use native linear units; CRS-free distances use raw units. Explicit
+        Cartesian measurement of geographic Planar input uses native angular units.
+        No eligible pair gives infinity, including Empty, a bare Point, a duplicate-only
+        MultiPoint and boundary-free Full. One surviving original site can still pair
+        with nonincident retained edges whose endpoints are constructed.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : None, ``cartesian``, or Sphere, optional
+            Measuring metric, independent of the input Space. Cartesian requires a
+            planar Space; Sphere requires a geographic CRS. Omitted follows the CRS.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
         numpy.ndarray
-            One clearance distance per row.
+            One clearance distance per row; missing rows give NaN.
 
         Examples
         --------
@@ -9713,43 +11192,47 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
-        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
+        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
         *,
         basis: Literal['distance'] = 'distance',
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
-    ) -> ListArray[GeometryArray[Point]]: ...
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> Groups[GeometryArray[Point]]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry | None],
-        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
+        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
         *,
         basis: Literal['distance'] = 'distance',
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
-    ) -> ListArray[GeometryArray[Point] | None]: ...
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> Groups[GeometryArray[Point] | None]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
-        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
+        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
         *,
         basis: Literal['m'],
         count: None = None,
         normalized: Literal[False] = False,
         unit: None = None,
-    ) -> ListArray[GeometryArray[Point]]: ...
+        metric: None = None,
+    ) -> Groups[GeometryArray[Point]]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry | None],
-        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
+        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
         *,
         basis: Literal['m'],
         count: None = None,
         normalized: Literal[False] = False,
         unit: None = None,
-    ) -> ListArray[GeometryArray[Point] | None]: ...
+        metric: None = None,
+    ) -> Groups[GeometryArray[Point] | None]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
@@ -9759,6 +11242,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def line_interpolate(
@@ -9769,6 +11253,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[Point | None]: ...
     @overload
     def line_interpolate(
@@ -9779,7 +11264,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['distance'] = 'distance',
         normalized: Literal[False] = False,
         unit: DistanceUnit | None = None,
-    ) -> ListArray[GeometryArray[Point]]: ...
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> Groups[GeometryArray[Point]]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry | None],
@@ -9789,7 +11275,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['distance'] = 'distance',
         normalized: Literal[False] = False,
         unit: DistanceUnit | None = None,
-    ) -> ListArray[GeometryArray[Point] | None]: ...
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> Groups[GeometryArray[Point] | None]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
@@ -9799,6 +11286,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['m'],
         normalized: Literal[False] = False,
         unit: None = None,
+        metric: None = None,
     ) -> GeometryArray[Point]: ...
     @overload
     def line_interpolate(
@@ -9809,6 +11297,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['m'],
         normalized: Literal[False] = False,
         unit: None = None,
+        metric: None = None,
     ) -> GeometryArray[Point | None]:
         """Interpolate point locations along linework. Empty linework yields
         ``POINT EMPTY`` at every location.
@@ -9819,11 +11308,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         vertices. M-basis interpolation follows the stored monotonic measure and keeps
         vertices whose active Z/M ordinates differ even when X/Y is equal.
 
-        With CRS-aware units (the default on a geographic CRS), each source edge is
-        straight in the CRS's longitude and latitude chart and distance is ellipsoidal
-        arclength along that edge. An independently interpolated point uses canonical
-        longitude; original endpoints retain their stored spelling. ``unit='planar'``
-        instead uses Cartesian distance in the stored coordinate space.
+        Distance stations follow cumulative length on the retained source edges
+        under the selected metric. An independently interpolated geographic point
+        uses canonical longitude; original endpoints retain their stored spelling.
 
         Parameters
         ----------
@@ -9832,47 +11319,50 @@ class GeometryArray(Sequence[_GeometryT_co]):
             ``basis='m'``, pass one stored M value for a scalar result or a sequence of
             stored M values for one line; an array accepts one M value per row.
 
-            For an array, numeric ``ListArray`` supplies a separate sequence of explicit
+            For an array, numeric ``Groups`` supplies a separate sequence of explicit
             locations per route, for either basis. Group count must match array length.
 
             Empty station groups produce empty point groups; missing routes or station
             groups produce missing groups. Empty routes yield one empty point per station.
             A plain numeric sequence stays flat, including an empty sequence; only
-            ``ListArray`` selects per-route groups.
+            ``Groups`` selects per-route groups.
 
 
         count : int or iterable of int, optional
             Number of evenly spaced distance-basis samples per row (``>= 1``) along the
-            metric selected by ``unit``. A scalar broadcasts; otherwise pass one count
+            selected metric. A scalar broadcasts; otherwise pass one count
             per row. Mutually exclusive with ``at`` and unavailable with ``basis='m'``;
             ``normalized=True`` is invalid because count already supplies fractional
             positions.
 
         basis : {'distance', 'm'}
             Use CRS-aware distance, or the line's monotonic M ordinate. Distance forms
-            omit ``basis``; M stationing requires ``basis='m'``. Its M fraction selects
-            the same arclength fraction on each edge: ellipsoidal chart-edge arclength
-            on a geographic CRS, planar length otherwise.
+            omit ``basis``; M stationing requires ``basis='m'`` and inverts the
+            stored measure using the source edge's ordinate parameterization.
 
         normalized : bool, default False
             Interpret distance-basis ``at`` values as fractions of the route length
-            under the selected metric. Changing ``unit`` can change their positions.
+            under the selected metric. Changing ``metric`` can change their positions.
             Invalid with ``basis='m'``.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'}, Sphere, or None
+            Measuring surface for distance stationing. With ``None``, use the
+            geometry's default metric. An override is unavailable with ``basis='m'``.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
         Returns
         -------
-        GeometryArray[Point] or ListArray[GeometryArray[Point]]
+        GeometryArray[Point] or Groups[GeometryArray[Point]]
             One point per row for scalar or row-aligned ``at``; one point group per
-            row for ``count`` samples or numeric ``ListArray`` of explicit stations.
+            row for ``count`` samples or numeric ``Groups`` of explicit stations.
 
 
         Raises
@@ -9926,41 +11416,41 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def maximum_inscribed_circle(
         self: GeometryArray[Geometry],
         *,
-        tolerance: FloatInput | None = None,
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> CircleArray[Circle]: ...
     @overload
     def maximum_inscribed_circle(
         self: GeometryArray[Geometry | None],
         *,
-        tolerance: FloatInput | None = None,
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> CircleArray[Circle | None]:
-        """Solve the largest circle inscribed in a polygonal geometry.
-        The returned Circle retains its center and radius independently of polygon
-        resolution. Read ``circle.center`` and ``circle.radius`` directly, or call
-        ``circle.to_polygon(quadrant_segments=16)`` for a contained polygonal realization.
-
-        Planar/projected input certifies the global inradius gap against ``tolerance``;
-        the radius is the downward-rounded clearance at the retained representable center.
-        Geographic metric input solves in one retained local projection: the guarantee
-        applies there, rather than to the ellipsoid or restored source-coordinate polygon.
-        The center is returned in the source CRS and retains the source coordinate epoch.
-
-        Empty input has an empty center and NaN radius. A nonempty polygon with no
-        filled interior has its stored-bounds midpoint and radius zero.
+        """Solve an inscribed circle of a polygonal geometry.
+        The selected metric measures boundary clearance within the filled source
+        support, including holes. The result retains the complete source Space.
+        Empty support has an empty center and NaN radius. Full geographic support
+        has an infinite radius and a deterministic center.
 
         Parameters
         ----------
-        tolerance : float or sequence of float, optional
-            Positive absolute bound on the planar global-inradius gap, either shared
-            or one value per row. Omitted selects a scale-aware tolerance per row.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        tolerance : float, optional
+            Nonnegative finite absolute optimization target shared by all rows.
+            Zero requests the highest useful fidelity; None resolves per row.
+
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+            coordinates. The optional radius is in metres.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -9976,11 +11466,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         InvalidGeometryError
             If invalid polygonal topology prevents the circle calculation.
         GeometryError
-            If tolerance is not positive and finite, or meters are requested without a CRS.
-        RepresentabilityError
-            If the requested inradius accuracy has no representable center/radius result.
-        CRSError
-            If a geographic working frame cannot be prepared.
+            If tolerance is not finite and nonnegative or the metric is not admitted.
 
         See Also
         --------
@@ -9993,7 +11479,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         >>> circle = gm.box(0, 0, 2, 2).maximum_inscribed_circle()
         >>> (circle.center.to_wkt(), circle.radius)
         ('POINT (1 1)', 1.0)
-        >>> circle.to_polygon().geometry_type
+        >>> circle.to_geometry().geometry_type
         'Polygon'
         """
 
@@ -10001,49 +11487,38 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def minimum_bounding_circle(
         self: GeometryArray[Geometry],
         *,
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> CircleArray[Circle]: ...
     @overload
     def minimum_bounding_circle(
         self: GeometryArray[Geometry | None],
         *,
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> CircleArray[Circle | None]:
-        """Solve the smallest circle enclosing the geometry.
-        Read ``circle.center`` and ``circle.radius`` without constructing a polygon.
-        ``circle.to_polygon(quadrant_segments=16)`` creates a circumscribed polygon
-        whose edges enclose the exact working-frame disk; a zero-radius disk yields
-        a Point and empty input yields POLYGON EMPTY.
-
-        For planar/projected input, the exact support disk is retained. Its center and
-        radius are rounded independently for numerical access; projected unit conversion
-        is applied before rounding. The polygon is certified against the exact disk,
-        not a reconstruction from those rounded values.
-
-        Geographic point sets with two distinct sites retain the midpoint of a shortest
-        ellipsoidal geodesic and half its inverse distance; a single site has radius zero.
-        This numerical solution remains available across global extents. Its polygon
-        uses the geographic Point.buffer local-projection approximation and may raise
-        CRSError when that realization exceeds the projection's accuracy domain.
-
-        Other geographic input uses one retained local-projection disk, an approximation
-        rather than an ellipsoidal optimum. Source-chart edges may be refined before
-        the projected support calculation.
-
-        Geographic radii are in meters; centers and
-        polygons are in the source CRS.
-        The center retains the source coordinate epoch. A zero-radius center selected
-        from an input site preserves the first source point's ordinates and spelling;
-        computed centers and positive-radius polygon realizations are XY.
+        """Solve a circle enclosing the complete represented geometry.
+        The selected metric measures distances to source points, curves and filled
+        regions. The retained center and realization preserve the complete source
+        Space. Empty support has an empty center and NaN radius.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        tolerance : float, optional
+            Nonnegative finite absolute optimization target in the selected units,
+            shared by all rows. Zero requests the highest useful fidelity.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a geographic measuring sphere.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -10055,12 +11530,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If meters are requested without a CRS.
-        CRSError
-            If a geographic local-projection solution cannot fit its accuracy domain.
-            One-/two-point ellipsoidal solutions do not require a local frame.
-        RepresentabilityError
-            If input coordinates cannot support a finite-coordinate circle calculation.
+            If the tolerance or measuring surface is invalid, or the physical disk
+            cannot be represented on a Planar geographic source branch.
 
         Examples
         --------
@@ -10072,6 +11543,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def minimum_width(
         self,
         *,
+        metric: Literal['cartesian'] | None = None,
         unit: DistanceUnit | None = None,
     ) -> npt.NDArray[np.float64]:
         """Width of the narrowest parallel strip enclosing the geometry.
@@ -10080,19 +11552,15 @@ class GeometryArray(Sequence[_GeometryT_co]):
         the shorter side of the minimum-area rotated rectangle. A point or collinear
         support has width zero; empty input has width NaN.
 
-        Planar/projected input selects antipodal hull supports using exact squared-width
-        comparisons and rounds the final measurement after unit conversion. Geographic
-        metric input uses the prepared geometry in one local projection, an approximation
-        on the ellipsoid. Source-chart edge refinement precedes the hull calculation.
+        Requires a planar Space and measures XY in its coordinate plane.
 
         Parameters
         ----------
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {'cartesian'} or None, default None
+            Use ``'cartesian'`` explicitly when the planar Space has a geographic CRS.
+        unit : {'meters'} or None, default None
+            ``None`` returns native coordinate units. ``'meters'`` requires compatible
+            linear axes in the CRS.
 
         Returns
         -------
@@ -10103,10 +11571,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If meters are requested without a CRS.
+            If the Space is not planar, the measurement metric is not Cartesian,
+            or metres are requested without a compatible CRS.
         CRSError
-            If a geographic working frame cannot fit its accuracy domain.
-        RepresentabilityError
+            If CRS resolution fails.
+        OverflowError
             If non-finite coordinates prevent the support calculation.
 
         Examples
@@ -10122,7 +11591,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         concavity: FloatInput = 2.0,
         length_threshold: FloatInput = 0.0,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
+        allow_holes: bool = False,
     ) -> GeometryArray[Point | LineString | Polygon]: ...
     @overload
     def concave_hull(
@@ -10130,52 +11601,59 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         concavity: FloatInput = 2.0,
         length_threshold: FloatInput = 0.0,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
+        allow_holes: bool = False,
     ) -> GeometryArray[Point | LineString | Polygon | None]:
-        """Compute the concave hull of the geometry. CRS-aware via local projection
-        (approximate) and does not auto-split antimeridian-crossing geographic input;
-        call ``split_antimeridian`` first. Uses gometry's chi-shape kernel: Delaunay
-        boundary triangles are peeled from longest edge to shortest. The geometric XY
-        hull is independent of input point order. Hull vertices are copies of input
-        vertices, so X/Y/Z/M ordinates are preserved exactly. When several input vertices
-        share an XY position, the first in storage order is the survivor.
+        """Return one source-conforming concave hull of the complete represented
+        geometry, including retained linework and selected filled regions. Planar and
+        Spherical Spaces are supported; Chart Space must be converted with ``to_space``.
+        The selected metric scores complete retained edges without changing their source
+        model. Original source locations supply scores and ordinates; scaffold-only
+        corners are never treated as input sites. Z and M come from retained source
+        correspondences; an ordinate axis is omitted when any published boundary site
+        lacks it.
 
         Parameters
         ----------
         concavity : float or sequence of float, default 2.0
-            Sets the peel distance guard: a candidate triangle's opposite vertex must
-            lie within ``edge_length / concavity`` of its boundary edge. ``0`` disables
-            this guard. Higher values typically keep more area, but the greedy peel
-            does not guarantee area monotonicity as ``concavity`` increases — a scalar
-            applies to every geometry, or pass one value per geometry. Each value must
-            be finite and non-negative.
+            Controls the distance guards on candidate boundary edges. For positive
+            values, a source location must be no farther than ``L / concavity`` from
+            the complete edge of length ``L`` and strictly closer than that limit to at
+            least one endpoint. ``0`` disables both guards. A scalar applies to every
+            geometry, or pass one value per row. Values must be finite and non-negative.
         length_threshold : float or sequence of float, default 0.0
-            Boundary edges at or below this length are kept; each value must be finite
-            and non-negative. For fixed input and
-            ``concavity``, a larger threshold always gives a hull that contains the
-            smaller-threshold hull, so area never decreases. Interpreted for the CRS
-            (see ``unit``). On a geographic CRS the threshold is evaluated in a local
-            projection, while the output vertices are emitted from the original input
-            coordinates — a scalar applies to every geometry, or pass one value per
-            geometry.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+            Keep edges at or below this selected-metric length. A scalar applies to
+            every row, or pass one value per geometry. Values must be finite and
+            non-negative, in the selected metric's units. For fixed input and concavity,
+            a larger threshold cannot shrink the published hull.
+        metric : {"cartesian"} or Sphere or None, default None
+            Select Cartesian measurement for Planar Space or a spherical measuring
+            surface for geographic Space. Omission uses the CRS-based default.
+        unit : {"meters"} or None, default None
+            Interpret length thresholds in meters. Without this option, Planar
+            measurements use the metric's native linear or coordinate units; geographic
+            physical measurements use meters.
+        allow_holes : bool, default False
+            Whether the hull may retain holes. ``True`` permits but does not require
+            them; the scalar choice applies to every present row.
+
 
         Returns
         -------
         GeometryArray
-            One concave hull per row; degenerate inputs reduce dimension.
+            One hull per row, retaining missing rows. Each nonempty result encloses the
+            complete source support and is a Point, LineString, or Polygon.
 
 
         Raises
         ------
         GeometryError
-            If parameters are non-finite or negative, or selected hull vertices have different
-            coordinate axis layouts.
+            If a parameter is non-finite or negative, Chart Space is used, or the
+            source-conforming hull cannot be represented as one connected Polygon.
+        CRSError
+            If the CRS cannot provide the selected metric or a physical geographic
+            coordinate is outside its longitude/latitude domain.
 
         See Also
         --------
@@ -10186,8 +11664,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         >>> import gometry as gm
         >>> mp = gm.MultiPoint([(0, 0), (2, 0), (2, 2), (0, 2), (1, 0.2)])
         >>> hull = mp.concave_hull(concavity=1.0)
-        >>> (hull.geometry_type, round(hull.area, 2))
-        ('Polygon', 3.0)
+        >>> hull.geometry_type
+        'Polygon'
         """
 
     @overload
@@ -10196,13 +11674,15 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def point_on_surface(
         self: GeometryArray[Geometry | None],
     ) -> GeometryArray[Point | None]:
-        """Representative point guaranteed to lie on the geometry. Geographic (lon/lat)
-        input crossing the antimeridian is auto-split-normalized; no manual
-        ``split_antimeridian`` is required. The point lies inside or on the geometry,
-        unlike centroid. Polygonal scanline candidates are checked after rounding; an
-        uncovered candidate falls back to a source boundary point. The representative
-        is computed in XY and does not imply a source Z/M. On planar polygonal input,
-        the first polygon component wins when representative chords have equal width.
+        """Representative point guaranteed to lie on the geometry. Geographic input
+        crossing the antimeridian is interpreted in its declared Space. The point lies inside or on the geometry,
+        unlike centroid. Planar and Chart polygonal scanline candidates are checked
+        after rounding, with a source boundary point used when no candidate is covered.
+        Spherical Space uses spherical geometry rather than treating longitude and
+        latitude as planar coordinates. The representative is computed in XY and does
+        not imply source Z/M. On planar polygonal input, the first polygon component
+        wins when representative chords have equal width. A GeometryCollection uses
+        its highest-dimensional nonempty support.
 
         See Also
         --------
@@ -10232,15 +11712,16 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def subdivide(
         self: GeometryArray[Geometry], *, max_vertices: int = 256
-    ) -> ListArray[GeometryArray[Geometry]]: ...
+    ) -> Groups[GeometryArray[Geometry]]: ...
     @overload
     def subdivide(
         self: GeometryArray[Geometry | None], *, max_vertices: int = 256
-    ) -> ListArray[GeometryArray[Geometry] | None]:
+    ) -> Groups[GeometryArray[Geometry] | None]:
         """Split geometry into parts of bounded complexity. Recursively clips
         across the longer axis until every part has at most ``max_vertices``
-        coordinates (the PostGIS ``ST_Subdivide`` shape). Linework with no
-        representable rectangular cut is divided between source vertices. Parts cover
+        coordinates (the PostGIS ``ST_Subdivide`` shape). Spherical linework and Chart
+        linework whose admitted longitude branch cannot use a literal rectangular cut
+        are divided at source vertices, as is linework with no representable cut. Parts cover
         the input up to binary64 rounding at constructed cut vertices. Source
         ordinates are carried where meaningful; synthesized clip vertices use the
         operation's natural XY result. On geographic input, recursively generated cut
@@ -10255,7 +11736,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        ListArray of GeometryArray
+        Groups of GeometryArray
             One ragged group of parts per input geometry, in input order (row ``i``
             is ``self[i].subdivide(...)``).
 
@@ -10264,11 +11745,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         ------
         GeometryError
             If ``max_vertices`` is below ``8``.
-        RepresentabilityError
-            If exact partitioning cannot produce parts within the requested bound,
-            or no adjacent binary64 assignment preserves the exact subdivision.
+        OverflowError
+            If exact partitioning cannot produce parts within the requested bound.
         ResourceLimitError
-            If generated output or the bounded embedding search exceeds its budget.
+            If generated output exceeds its budget.
 
         Examples
         --------
@@ -10300,13 +11780,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         GeometryArray
             One transformed geometry per row (kinds preserved).
-
-        Raises
-        ------
-        GeometryError
-            If ``x_factor``/``y_factor`` is non-finite or ``origin`` is invalid.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -10349,6 +11822,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         fraction: None = None,
         path: None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> Self: ...
     @overload
@@ -10359,6 +11833,18 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         fraction: None = None,
         path: NavigationPath,
+        metric: Sphere | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> Self: ...
+    @overload
+    def segmentize(
+        self,
+        max_length: None = None,
+        /,
+        *,
+        fraction: FloatInput,
+        path: None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: None = None,
     ) -> Self: ...
     @overload
@@ -10368,19 +11854,16 @@ class GeometryArray(Sequence[_GeometryT_co]):
         /,
         *,
         fraction: FloatInput,
-        path: NavigationPath | None = None,
+        path: NavigationPath,
+        metric: Sphere | None = None,
         unit: None = None,
     ) -> Self:
-        """Densify linework by inserting vertices so no segment exceeds
-        ``max_length`` (or a fraction of its length).
+        """Insert vertices along stored edges or explicitly selected routes.
 
-        By default, each geographic edge keeps its stored shape: the straight line
-        between its longitude/latitude vertices. ``max_length`` is measured along that
-        edge on the ellipsoid. ``path='geodesic'`` or ``path='rhumb'`` instead places
-        new vertices along the shortest ellipsoidal route or the constant-bearing route
-        between each pair of endpoints. The result remains a polyline with straight
-        longitude/latitude edges, so its length approaches the selected route length as
-        the pieces get shorter.
+        By default, subdivision follows the source Space's edges, measured under
+        ``metric``. ``path='geodesic'`` or ``path='rhumb'`` instead samples a route
+        between each pair of original vertices. The result reconnects those samples
+        using the source Space's edge model.
 
         Projected geometries use native linear units, and
         CRS-free geometries use raw coordinate units.
@@ -10402,19 +11885,24 @@ class GeometryArray(Sequence[_GeometryT_co]):
             applies to every geometry, or pass one value per geometry.
         path : {'geodesic', 'rhumb'}, optional
             Route for inserted geographic vertices. ``None`` keeps each stored edge;
-            ``'geodesic'`` follows the shortest ellipsoidal route and is planar for
+            ``'geodesic'`` follows the shortest route on the measuring surface and is planar for
             projected or CRS-free inputs; ``'rhumb'`` follows a constant-bearing route
             and requires a geographic CRS. ``fraction`` is measured along the selected
             route.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+
+        metric : {'cartesian'} or Sphere, optional
+            Measuring surface. ``None`` uses the CRS metric; ``'cartesian'`` requires
+            Planar Space. ``Sphere()`` selects the CRS authalic sphere and
+            ``Sphere(radius)`` selects a positive finite radius in metres. An explicit
+            route cannot be combined with ``'cartesian'``.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
             The override applies only to ``max_length``; ``fraction`` has no unit
-            and cannot be combined with ``unit``. ``path`` cannot be combined with
-            ``unit``; geographic route distances are meters.
+            and cannot be combined with ``unit``. Physical route distances are metres.
 
         Returns
         -------
@@ -10426,14 +11914,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         ------
         CRSError
             If ``unit='meters'`` is requested and the CRS lacks linear axis units, or
-            ``path='rhumb'`` is requested without a geographic CRS, or the selected
-            geodesic route has multiple shortest paths.
+            ``path='rhumb'`` is requested without a geographic CRS.
         GeometryError
             If neither or both constraints are supplied, ``max_length`` is not a
             positive finite number, ``fraction`` is outside ``(0, 1]``, ``unit`` is
-            combined with ``fraction``, ``path`` is combined with ``unit``,
-            ``unit='meters'`` is requested for a CRS-free geometry.
-        RepresentabilityError
+            combined with ``fraction``, an explicit route uses ``metric='cartesian'``,
+            or ``unit='meters'`` is requested for a CRS-free geometry.
+        OverflowError
             If endpoint-preserving binary64 output cannot satisfy ``max_length``.
         ResourceLimitError
             If generated coordinates exceed the output budget.
@@ -10444,7 +11931,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         >>> gm.LineString([(0, 0), (4, 0)]).segmentize(2).to_wkt()
         'LINESTRING (0 0, 2 0, 4 0)'
         >>> # On a geographic CRS the bound is meters along the ellipsoid.
-        >>> line = gm.LineString([(0, 0), (1, 0)], crs=4326)
+        >>> line = gm.LineString([(0, 0), (1, 0)], space=gm.Space(crs=4326))
         >>> len(list(line.segmentize(20_000).coords))
         7
         """
@@ -10454,44 +11941,48 @@ class GeometryArray(Sequence[_GeometryT_co]):
         self: GeometryArray[Geometry],
         *,
         output: Literal['polygons'] = 'polygons',
-        tolerance: float = 0.0,
-        clip: VoronoiClip | Polygon = 'padded',
-    ) -> ListArray[GeometryArray[Polygon]]: ...
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        clip: Polygon | MultiPolygon | None = None,
+    ) -> Groups[GeometryArray[Polygon | MultiPolygon]]: ...
     @overload
     def voronoi(
         self: GeometryArray[Geometry | None],
         *,
         output: Literal['polygons'] = 'polygons',
-        tolerance: float = 0.0,
-        clip: VoronoiClip | Polygon = 'padded',
-    ) -> ListArray[GeometryArray[Polygon] | None]: ...
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        clip: Polygon | MultiPolygon | None = None,
+    ) -> Groups[GeometryArray[Polygon | MultiPolygon] | None]: ...
     @overload
     def voronoi(
         self: GeometryArray[Geometry],
         *,
         output: Literal['edges'],
-        tolerance: float = 0.0,
-        clip: VoronoiClip | Polygon = 'padded',
-    ) -> ListArray[GeometryArray[LineString]]: ...
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        clip: Polygon | MultiPolygon | None = None,
+    ) -> Groups[GeometryArray[LineString]]: ...
     @overload
     def voronoi(
         self: GeometryArray[Geometry | None],
         *,
         output: Literal['edges'],
-        tolerance: float = 0.0,
-        clip: VoronoiClip | Polygon = 'padded',
-    ) -> ListArray[GeometryArray[LineString] | None]:
-        """Construct a Voronoi diagram from the geometry's vertices. Geographic
-        sites and a supplied clip polygon use a CRS-native chart for seam crossings;
-        publication retains chart cuts and polar-cap edge roles without a preliminary
-        ``split_antimeridian``. The construction is planar in longitude/latitude
-        coordinates, not a geodesic or spherical Voronoi diagram.
+        tolerance: _FloatScalarInput | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        clip: Polygon | MultiPolygon | None = None,
+    ) -> Groups[GeometryArray[LineString] | None]:
+        """Construct a Voronoi diagram from the geometry's vertices.
 
-        Collinear vertices
-        divide the clip region into strips at their
-        perpendicular bisectors, and a lone vertex owns the whole clip polygon; the
-        padded and envelope frames of a lone vertex, or the envelope of a horizontal
-        or vertical row, bound no cells.
+        Planar sites use Cartesian distance in their coordinate plane, including when
+        they have a geographic CRS. Spherical sites use great-circle distance over the
+        whole surface. Chart sites require conversion to a Planar or Spherical Space.
+        Outputs retain the sites' complete Space.
+
+        Distinct sites retain first-occurrence order. A clipped cell with no area
+        remains a typed empty cell in that position. One spherical site owns Full or
+        the supplied clip. Shared cell boundaries are published once and reused by
+        both adjacent cells.
 
         Parameters
         ----------
@@ -10499,30 +11990,37 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Return clipped Voronoi cells or the internal Voronoi edges. The polygon
             form omits ``output``; edge output requires ``output='edges'`` and excludes
             the clip polygon's exterior boundary.
-        tolerance : float, default 0.0
-            Finite non-negative coordinate-space tolerance: native angular units for
-            geographic CRSs, native linear units for projected CRSs, and raw coordinate
-            units when CRS-free.
-        clip : {'padded', 'envelope'} or Polygon, default 'padded'
-            How to bound the unbounded outer cells: a padded box, the input
-            envelope, or a `Polygon` to clip the diagram to.
-            Diagram vertices are synthesized and returned in XY. Rounded clip
-            incidences need not lie on the source polygon under overlay membership.
+        tolerance : float or None, optional
+            Finite nonnegative publication target in metres for Spherical sites.
+            None selects the automatic target of 0.1 metres; zero requests the highest
+            useful accuracy. The target guides refinement, not site snapping or
+            merging, and is not a guaranteed error bound. Planar diagrams already use
+            their fixed construction precision and do not require refinement.
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` selects the model-defined distance. ``'cartesian'`` requires
+            Planar Space; a Sphere requires Spherical Space. The sphere radius affects
+            metre-valued accuracy, not the ideal diagram.
+        clip : Polygon or MultiPolygon, optional
+            Restrict the diagram to this region in the same complete Space.
+            ``None`` selects the padded coordinate domain for Planar sites or the
+            complete surface for Spherical sites. A clip can disconnect or remove a
+            cell; its vertices do not become sites or source-field contributors.
 
         Returns
         -------
-        ListArray[GeometryArray[Polygon]] or ListArray[GeometryArray[LineString]]
+        Groups[GeometryArray[Polygon | MultiPolygon]] or Groups[GeometryArray[LineString]]
             One ragged group of the selected output per input geometry, in input order.
 
         Raises
         ------
-        RepresentabilityError
-            If the output cannot be represented in binary64. ``operation`` is
-            ``'voronoi_cells'`` for polygon output and ``'voronoi_edge_lines'`` for edges.
+        OverflowError
+            If the output cannot be represented in binary64.
         ResourceLimitError
             If generated output or the embedding search exceeds its budget.
         InvalidGeometryError
-            If the clip polygon is invalid or exact Voronoi construction fails.
+            If the clip or constructed diagram cannot be admitted for publication.
+        GeometryError
+            If the input is in Chart Space or the selected metric does not match the model.
 
         Examples
         --------
@@ -10534,142 +12032,65 @@ class GeometryArray(Sequence[_GeometryT_co]):
         3
         """
     @overload
-    def split_antimeridian(
-        self: GeometryArray[Point],
-    ) -> GeometryArray[Point]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[MultiPoint],
-    ) -> GeometryArray[MultiPoint]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[MultiLineString],
-    ) -> GeometryArray[MultiLineString]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[MultiPolygon],
-    ) -> GeometryArray[MultiPolygon]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[GeometryCollection],
-    ) -> GeometryArray[GeometryCollection]: ...
-    @overload
-    def split_antimeridian(
+    def offset_curve(
         self: GeometryArray[LineString],
-    ) -> GeometryArray[LineString | MultiLineString]: ...
+        distance: FloatInput,
+        *,
+        join_style: JoinStyle = 'round',
+        tolerance: _FloatScalarInput | None = None,
+        miter_limit: float = 5.0,
+        mode: Literal['raw'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> GeometryArray[Point | LineString]: ...
     @overload
-    def split_antimeridian(
-        self: GeometryArray[Polygon],
-    ) -> GeometryArray[Polygon | MultiPolygon]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[Point | None],
-    ) -> GeometryArray[Point | None]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[MultiPoint | None],
-    ) -> GeometryArray[MultiPoint | None]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[MultiLineString | None],
-    ) -> GeometryArray[MultiLineString | None]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[MultiPolygon | None],
-    ) -> GeometryArray[MultiPolygon | None]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[GeometryCollection | None],
-    ) -> GeometryArray[GeometryCollection | None]: ...
-    @overload
-    def split_antimeridian(
+    def offset_curve(
         self: GeometryArray[LineString | None],
-    ) -> GeometryArray[LineString | MultiLineString | None]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[Polygon | None],
-    ) -> GeometryArray[Polygon | MultiPolygon | None]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[Geometry],
-    ) -> GeometryArray[Geometry]: ...
-    @overload
-    def split_antimeridian(
-        self: GeometryArray[Geometry | None],
-    ) -> GeometryArray[Geometry | None]:
-        """Split at the antimeridian. CRS-free input is treated as CRS84; a tagged
-        geographic CRS supplies its own longitude frame and ellipsoid. Parts that cross
-        come back as multiple parts
-        whose edges follow the seam — each side keeping its own seam sign — so the
-        result remains a coordinate-planar longitude/latitude chart for topology.
-
-        Inserted seam vertices keep the affine chart crossing in X/Y; eligible Z/M
-        follow ellipsoidal arclength along the retained source edge. An authored
-        full-period edge is retained with quarter witnesses before its longitudes are
-        canonicalized. The two seam aliases and a displacement of multiple periods do
-        not imply a full-period edge.
-
-        When a seam split needs polar closure, it follows
-        the ring's enclosed pole; a pole-free band does not acquire a polar cap.
-
-        Geometries that do not cross are returned unchanged. A split
-        ``LineString`` becomes a ``MultiLineString`` and a split ``Polygon`` a
-        ``MultiPolygon``, like ``make_valid``. On a geographic CRS, the split subdivides
-        existing chart edges, so ellipsoidal area and perimeter are conserved to
-        rounding.
-
-        Returns
-        -------
-        GeometryArray
-            One seam-split geometry per row.
-
-
-        Raises
-        ------
-        CRSError
-            If the CRS is projected (CRS-free lon/lat and geographic CRS are
-            accepted), or a coordinate is outside the longitude/latitude domain.
-        InvalidGeometryError
-            If stitching fails, or pole closure would have to invent Z/M
-            ordinates.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> line = gm.LineString([(170, 0), (-170, 0)], crs=4326)
-        >>> split = line.split_antimeridian()
-        >>> (split.geometry_type, len(split.parts))
-        ('MultiLineString', 2)
-        """
-
+        distance: FloatInput,
+        *,
+        join_style: JoinStyle = 'round',
+        tolerance: _FloatScalarInput | None = None,
+        miter_limit: float = 5.0,
+        mode: Literal['raw'],
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> GeometryArray[Point | LineString | None]: ...
     @overload
     def offset_curve(
         self: GeometryArray[LineString],
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> GeometryArray[LineString]: ...
+    ) -> GeometryArray[
+        Point | LineString | MultiPoint | MultiLineString | GeometryCollection
+    ]: ...
     @overload
     def offset_curve(
         self: GeometryArray[MultiLineString],
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> GeometryArray[MultiLineString]: ...
+    ) -> GeometryArray[MultiLineString | MultiPoint | GeometryCollection]: ...
     @overload
     def offset_curve(
         self: GeometryArray[GeometryCollection],
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[GeometryCollection]: ...
     @overload
@@ -10678,28 +12099,36 @@ class GeometryArray(Sequence[_GeometryT_co]):
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> GeometryArray[LineString | None]: ...
+    ) -> GeometryArray[
+        Point | LineString | MultiPoint | MultiLineString | GeometryCollection | None
+    ]: ...
     @overload
     def offset_curve(
         self: GeometryArray[MultiLineString | None],
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> GeometryArray[MultiLineString | None]: ...
+    ) -> GeometryArray[MultiLineString | MultiPoint | GeometryCollection | None]: ...
     @overload
     def offset_curve(
         self: GeometryArray[GeometryCollection | None],
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[GeometryCollection | None]: ...
     @overload
@@ -10708,76 +12137,100 @@ class GeometryArray(Sequence[_GeometryT_co]):
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> GeometryArray[LineString | MultiLineString | GeometryCollection]: ...
+    ) -> GeometryArray[
+        Point | LineString | MultiPoint | MultiLineString | GeometryCollection
+    ]: ...
     @overload
     def offset_curve(
         self: GeometryArray[Geometry | None],
         distance: FloatInput,
         *,
         join_style: JoinStyle = 'round',
-        quadrant_segments: int = 8,
+        tolerance: _FloatScalarInput | None = None,
         miter_limit: float = 5.0,
+        mode: Literal['clean', 'raw'] = 'clean',
+        metric: Literal['cartesian'] | Sphere | None = None,
         unit: DistanceUnit | None = None,
-    ) -> GeometryArray[LineString | MultiLineString | GeometryCollection | None]:
-        """Compute a line offset to one side of a linestring by ``distance`` (measured
-        for the CRS).
+    ) -> GeometryArray[
+        Point | LineString | MultiPoint | MultiLineString | GeometryCollection | None
+    ]:
+        """Construct a signed line offset, keeping its visible boundary pieces by default.
 
-        Geographic input uses the same local-frame admission and source-chart edge
-        refinement as ``buffer``. Its input-fidelity budget is separate from the 0.1%
-        frame-fit limit and round-join resolution, which ``quadrant_segments`` controls.
-        Chord directions determine endpoint normals, so the input-fidelity budget does
-        not bound output endpoint displacement.
+        Positive distance selects the source's left side; negative distance selects its
+        right side. Clean visibility uses the whole supplied lineal geometry's
+        two-sided styled buffer at ``abs(distance)``, with the same joins and miter
+        limit and round line-end caps. GeometryCollection member structure, including
+        emptied members, is retained. Array rows remain independent.
+
+        Both modes preserve Space, CRS, epoch and original-source Z/M. New cuts use
+        original source parameters; artificial subdivisions add no attribute weight.
+        Geographic source fields use the original CRS ellipsoid independently of a
+        selected Sphere. A zero offset preserves the admitted source value.
+        Available Z records are averaged at coalesced locations. M is retained only
+        when eligible measures numerically agree; conflicts drop M from the output
+        component independently of Z.
 
         Parameters
         ----------
         distance : float or sequence of float
             Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
             CRS, native linear units on a projected CRS, raw coordinate units when
-            CRS-free — a scalar applies to every
-            geometry, or pass one value per geometry. The result is the raw
-            parallel curve: where the input folds back within ``distance`` the
-            curve can self-intersect; ``buffer(side=...)`` gives the trimmed area
-            instead. Every distance must be finite.
+            CRS-free. A scalar applies to every geometry, or pass one value per geometry.
+            Every distance must be finite.
         join_style : {'round', 'miter', 'bevel'}, default 'round'
             Corner treatment at outside turns: ``'round'`` inscribes fillet arcs,
             ``'miter'`` extends the carriers to their crossing (clipped at
             ``miter_limit``), ``'bevel'`` connects the offsets directly.
 
-        quadrant_segments : int, default 8
-            Segments per quarter circle of every round join.
+        tolerance : float or None, default None
+            Scalar nonnegative finite positional target in the active construction
+            units. Automatic quality uses the sagitta of a 32-chord circle at
+            ``abs(distance)``; zero requests highest practical fidelity.
 
         miter_limit : float, default 5.0
             With ``join_style='miter'``: how far a mitered corner may reach, in
-            multiples of ``distance``, before it is clipped flat.
+            multiples of ``abs(distance)``, before it is clipped flat.
 
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        mode : {'clean', 'raw'}
+            Omission selects ``'clean'``.
+            ``'clean'`` retains requested pieces on the owning geometry's styled buffer
+            boundary; close approaches can split or hide them. ``'raw'`` retains the
+            untrimmed construction, including reversals, excursions and self-intersections.
+            Visible collapsed support is returned as points rather than zero-length lines.
+
+        metric : {'cartesian'}, Sphere, or None, default None
+            Measuring surface. Cartesian offsets require Planar Space. Physical offsets
+            preserve the original Chart, Spherical or Planar geographic interpretation
+            and require the supported local carried-style domain. Global focal or
+            repeated-wrap continuation is not supported. An unrepresentable Planar
+            geographic branch names ``to_space()``.
+
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
         GeometryArray
-            One offset curve per row.
+            One offset result per row, preserving missing rows and independent visibility.
 
 
         Raises
         ------
         GeometryError
-            If ``distance``/``quadrant_segments``/style parameters are invalid, or
-            ``unit='meters'`` is requested for a CRS-free geometry.
-        GeometryTypeError
-            If the geometry is not lineal.
-        InvalidGeometryError
-            If coordinates are non-finite or offset arithmetic produces a non-finite
-            derived coordinate.
+            If distance, tolerance, styles, metric or units are invalid, or the requested
+            construction is outside its supported domain or cannot preserve its Space.
         ResourceLimitError
-            If generated output exceeds its budget.
+            If required output or generated construction work exceeds its budget.
 
         See Also
         --------
@@ -10787,10 +12240,176 @@ class GeometryArray(Sequence[_GeometryT_co]):
         --------
         >>> import gometry as gm
         >>> path = gm.LineString([(0, 0), (4, 0)])
-        >>> (path.offset_curve(1)).to_wkt()
-        'LINESTRING (0 1, 4 1)'
+        >>> shifted = path.offset_curve(1)
+        >>> assert shifted.space == path.space
         """
 
+    @overload
+    def linearize(
+        self: GeometryArray[CircularString],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[LineString]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[CircularString | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[LineString | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[CompoundCurve],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[LineString]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[CompoundCurve | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[LineString | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[CurvePolygon],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[Polygon]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[CurvePolygon | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[Polygon | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[MultiCurve],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiLineString]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[MultiCurve | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiLineString | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[MultiSurface],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiPolygon]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[MultiSurface | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiPolygon | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[PolyhedralSurface],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiPolygon]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[PolyhedralSurface | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiPolygon | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[TIN],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiPolygon]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[TIN | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[MultiPolygon | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[Triangle],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[Polygon]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[Triangle | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[Polygon | None]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[_GeometryT],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[Geometry]: ...
+    @overload
+    def linearize(
+        self: GeometryArray[_GeometryT | None],
+        *,
+        quadrant_segments: int | None = None,
+        max_deviation: float | None = None,
+    ) -> GeometryArray[Geometry | None]:
+        """Replace curves and surfaces with simple features.
+
+        Each circular arc becomes equal-angle chords through both of its stored
+        endpoints, as PostGIS ``ST_CurveToLine`` produces, and Z and M vary linearly
+        along the arc through its middle control point. ``CircularString`` and
+        ``CompoundCurve`` become ``LineString``; ``CurvePolygon`` and ``Triangle``
+        become ``Polygon``; ``MultiCurve`` becomes ``MultiLineString``; and
+        ``MultiSurface``, ``PolyhedralSurface`` and ``TIN`` become ``MultiPolygon``.
+        Straight-edged surfaces convert exactly, and simple features return
+        unchanged. The Space and coordinate axes are preserved.
+
+        Parameters
+        ----------
+        quadrant_segments : int, optional
+            Chords per quarter circle, at least 1. The default is 32, as in PostGIS.
+        max_deviation : float, optional
+            Largest distance between an arc and its chords, in coordinate units. Pass
+            at most one of ``quadrant_segments`` and ``max_deviation``.
+
+        Returns
+        -------
+        GeometryArray
+            One geometry per row with every arc replaced by chords.
+
+        Raises
+        ------
+        GeometryError
+            If both parameters are given, or either is not positive.
+        ResourceLimitError
+            If the chords for a row would exceed the generated-vertex limit.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> arc = gm.CircularString([(0, 0), (1, 1), (2, 0)])
+        >>> arc.linearize(quadrant_segments=1).to_wkt()
+        'LINESTRING (0 0, 1 1, 2 0)'
+        >>> len(arc.linearize().coords)
+        65
+        """
     def reverse(self) -> Self:
         """Reverse the vertex order of a geometry. Linework retains every stored
         vertex and its active Z/M ordinates, including equal-X/Y vertices, in reverse
@@ -10812,31 +12431,61 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def envelope(
         self: GeometryArray[Point],
+        *,
+        tolerance: _FloatScalarInput | _FloatColumn1D | None = None,
+        unit: DistanceUnit | None = None,
     ) -> GeometryArray[Point | Polygon]: ...
     @overload
     def envelope(
         self: GeometryArray[Point | None],
+        *,
+        tolerance: _FloatScalarInput | _FloatColumn1D | None = None,
+        unit: DistanceUnit | None = None,
     ) -> GeometryArray[Point | Polygon | None]: ...
     @overload
     def envelope(
         self: GeometryArray[Geometry],
-    ) -> GeometryArray[Point | LineString | Polygon]: ...
+        *,
+        tolerance: _FloatScalarInput | _FloatColumn1D | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> GeometryArray[Point | LineString | Polygon | MultiPolygon]: ...
     @overload
     def envelope(
         self: GeometryArray[Geometry | None],
-    ) -> GeometryArray[Point | LineString | Polygon | None]:
-        """Axis-aligned bounding-box polygon of the geometry, returned in XY.
+        *,
+        tolerance: _FloatScalarInput | _FloatColumn1D | None = None,
+        unit: DistanceUnit | None = None,
+    ) -> GeometryArray[Point | LineString | Polygon | MultiPolygon | None]:
+        """Return an XY enclosure in the input's complete Space. Planar and Chart
+        values keep their coordinate-aligned envelope. Spherical values use selected
+        support bounds and conservatively approximated spherical rectangle edges, so
+        curved source arcs and selected poles remain enclosed. Latitude-degenerate
+        point sets retain every source point on their parallel. Empty input returns a
+        typed empty Polygon; nonempty degenerate bounds keep their Point or LineString
+        dimension; Full remains Full.
+
+        Parameters
+        ----------
+        tolerance : float or sequence of float, optional
+            Non-negative positional accuracy target. A scalar applies to every row.
+            Omission selects a scale-aware target for Spherical approximation; exact
+            Planar and Chart envelopes need no refinement.
+        unit : {'meters'} or None, default None
+            Unit for the Spherical approximation tolerance. The output always preserves
+            the input's Space and epoch.
 
         Returns
         -------
         GeometryArray
-            One envelope per row.
+            One XY envelope per row; missing rows remain missing.
 
 
         Raises
         ------
         InvalidGeometryError
-            If coordinates are non-finite.
+            If coordinates are non-finite or outside the spherical coordinate domain.
+        ResourceLimitError
+            If spherical boundary refinement exceeds its per-row generated-output budget.
 
         Examples
         --------
@@ -10851,44 +12500,46 @@ class GeometryArray(Sequence[_GeometryT_co]):
         count: _IntInput,
         *,
         seed: _IntInput | np.random.Generator | None = None,
-        unit: DistanceUnit | None = None,
-    ) -> ListArray[GeometryArray[Point]]: ...
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> Groups[GeometryArray[Point]]: ...
     @overload
     def sample_points(
         self: GeometryArray[Geometry | None],
         count: _IntInput,
         *,
         seed: _IntInput | np.random.Generator | None = None,
-        unit: DistanceUnit | None = None,
-    ) -> ListArray[GeometryArray[Point] | None]:
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> Groups[GeometryArray[Point] | None]:
         """Random points on the geometry. The sample space is its highest
         dimension: area weighted for areal input, length
         weighted for lineal input, and equal weight across point atoms.
 
-        Geographic
-        lines follow each retained longitude branch, while geographic areas are split
-        into seam- and pole-aware chart parts before sampling. Geographic defaults are
-        uniform in ellipsoid surface area and arclength on the straight source-chart
-        edges, not in a local projection or along geodesic replacement edges.
+        Physical sampling is uniform in surface area or along the retained curve's
+        physical arclength. Planar keeps literal coordinate-plane paths and longitude
+        sheets, Chart keeps its lifted coordinate paths, and Spherical keeps its
+        great-circle arcs. Geographic coordinates default to the CRS ellipsoid.
 
-        ``unit='planar'`` instead uses native chart measure; for example, a
-        degree-based 170° to -170° line follows its retained +20° path, contributing
-        20° rather than the raw 340° chord. Seam-crossing polygons use their seam-split
-        chart area, not the complementary raw-coordinate span.
+        An explicit ``metric`` selects another measurement surface without changing
+        the source Space or its stored paths.
+        Sampling has no ``unit`` option: it has no distance-valued output or threshold,
+        so a constant unit rescaling cancels from its weights.
+
+        ``metric='cartesian'`` requires Planar Space and uses literal coordinate-plane
+        measure. For example, a horizontal Planar line from 170° to -170° contributes
+        340 coordinate units, not the 20° seam crossing of a Chart line.
 
         Each logical
         member contributes separately, so overlapping members retain their sampling
         multiplicity. A zero-area polygon falls back to its linework, and zero-length
         linework falls back to vertices, like centroid.
 
-        An integer ``seed`` reproduces
-        the same points for the same input and measure. Array rows draw distinct streams derived
-        from ``seed`` and the row index, and a scalar geometry is row 0 — so
-        ``arr.sample_points(n, seed=s)[0]`` and
-        ``arr[0].sample_points(n, seed=s)`` agree.
+        An integer ``seed`` reproduces the same points for the same input and measure.
+        A broadcast seed derives distinct streams by logical row index; row zero agrees
+        with a scalar call. An explicit seed for a row uses the scalar stream for that
+        seed.
 
         An empty geometry has nothing to sample and yields no points. Results retain
-        the input CRS and coordinate epoch. Sampled points are new XY locations, so
+        the input Space. Sampled points are new XY locations, so
         they have no source Z/M.
 
         Parameters
@@ -10900,15 +12551,16 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Seed for the deterministic sample stream. A scalar derives a distinct
             stream for every row; otherwise pass one explicit seed per row. A Generator
             advances once per call. ``None`` uses fresh entropy.
-        unit : {'meters', 'planar'} or None, default None
-            ``None`` uses ellipsoidal area/length on geographic input and coordinate
-            measures otherwise. ``'planar'`` uses chart measures. ``'meters'`` requires
-            a CRS.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
+            coordinates. ``Sphere()`` uses the CRS authalic radius; an explicit
+            positive finite radius is in metres.
 
 
         Returns
         -------
-        ListArray
+        Groups
             One ``GeometryArray`` of ``count`` sampled points per row.
 
 
@@ -11025,17 +12677,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryArray
             One transformed geometry per row (kinds preserved).
 
-        Raises
-        ------
-        GeometryError
-            If ``angle`` is non-finite or ``origin`` is invalid.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> gm.Point(1, 0).rotate(90, origin=(0, 0)).to_wkt(precision=6)
+        >>> gm.Point(1, 0).rotate(90, origin=(0, 0)).quantize(6).to_wkt()
         'POINT (0 1)'
         """
 
@@ -11066,17 +12711,43 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
 
     @overload
-    def centroid(self: GeometryArray[Geometry]) -> GeometryArray[Point]: ...
+    def centroid(
+        self: GeometryArray[Geometry],
+        *,
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> GeometryArray[Point]: ...
     @overload
-    def centroid(self: GeometryArray[Geometry | None]) -> GeometryArray[Point | None]:
-        """Area/length-weighted center of the geometry. Geographic (lon/lat) input
-        crossing the antimeridian is auto-split-normalized; no manual
-        ``split_antimeridian`` is required. The computed center is an XY point.
+    def centroid(
+        self: GeometryArray[Geometry | None],
+        *,
+        metric: Literal['cartesian'] | Sphere | None = None,
+    ) -> GeometryArray[Point | None]:
+        """Center of mass on the selected measuring surface. Geographic input uses
+        the CRS ellipsoid by default; ``metric=Sphere()`` selects a sphere, with an
+        optional radius in metres. Regions contribute area, curves contribute length,
+        and points contribute equal mass; only the highest-dimensional mass contributes.
+        The result is projected radially onto that surface and returned as an XY point in
+        the source Space. Z and M do not contribute to mass. Empty input returns
+        ``POINT EMPTY``; a nonempty input with no net direction returns ``POINT (0 0)``.
+        ``metric='cartesian'`` selects coordinate-plane measurement and requires a
+        Planar Space. Geographic input crossing the antimeridian is handled in its
+        declared Space.
+
+        Parameters
+        ----------
+        metric : {'cartesian'} or Sphere, optional
+            ``None`` uses the CRS metric; ``'cartesian'`` requires Planar Space.
+            ``Sphere()`` or ``Sphere(radius)`` selects a sphere for a geographic CRS.
+            ``Sphere()`` uses the CRS authalic radius; an explicit positive finite
+            radius is in metres. The selection changes measurement, not the source
+            Space.
+
 
         Returns
         -------
         GeometryArray[Point]
-            One centroid per row (area/length-weighted; may lie outside).
+            One centroid per row; missing rows remain missing. Empty geometries produce
+            ``POINT EMPTY``.
 
         See Also
         --------
@@ -11085,8 +12756,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Raises
         ------
+        CRSError
+            If the selected metric is incompatible with the source CRS.
         InvalidGeometryError
-            If a finite centroid cannot be computed.
+            If geographic measurement encounters a latitude outside the source CRS's
+            pole limits.
 
         Examples
         --------
@@ -11291,8 +12965,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If ``grid_size`` or ``origin`` is invalid, or the grid is too fine for the
-            coordinate magnitude.
+            If ``grid_size`` or ``origin`` is invalid, or a nearest grid coordinate
+            cannot be represented as a finite float.
         InvalidGeometryError
             If ``repair=True`` and repair would have to invent Z/M ordinates, or
             the snap-repair loop cannot converge.
@@ -11379,13 +13053,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
 
     @overload
-    def polygonize(
-        self: GeometryArray[Geometry],
-    ) -> ListArray[GeometryArray[Polygon]]: ...
+    def polygonize(self: GeometryArray[Geometry]) -> Groups[GeometryArray[Polygon]]: ...
     @overload
     def polygonize(
         self: GeometryArray[Geometry | None],
-    ) -> ListArray[GeometryArray[Polygon] | None]:
+    ) -> Groups[GeometryArray[Polygon] | None]:
         """Build polygons from a geometry's own linework, automatically noding
         crossings and overlaps. Each geometry is polygonized in isolation; to reconstruct
         polygons from a pile of edges pooled across many geometries, use free function
@@ -11395,7 +13067,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        ListArray of GeometryArray
+        Groups of GeometryArray
             One ragged group of polygons per input geometry, in input order; missing
             rows yield ``None`` groups and present empty rows yield empty groups. Each
             input's OWN linework is polygonized independently (row ``i`` is
@@ -11409,10 +13081,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Raises
         ------
-        RepresentabilityError
-            If no adjacent binary64 assignment preserves the exact polygonized output.
-        ResourceLimitError
-            If the bounded embedding search is exhausted.
         InvalidGeometryError
             If polygons cannot be assembled from the linework.
 
@@ -11433,9 +13101,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def convex_hull(
         self: GeometryArray[Geometry | None],
     ) -> GeometryArray[Point | LineString | Polygon | None]:
-        """Compute the convex hull of the geometry. Operates in planar lon/lat space and does NOT
-        auto-split antimeridian-crossing geographic input; call
-        ``split_antimeridian`` first. Source vertices retained by the hull keep their
+        """Compute the convex hull of the geometry in a Planar or Spherical Space.
+        Convert geographic input to a Planar Space with ``to_space`` when a cut chart is
+        needed. Source vertices retained by the hull keep their
         ordinates. Geographic hull construction can add chart-support vertices on
         producer root edges; see the geometry guide's ``Z/M under operations`` section
         for how their ordinates are carried. When several input vertices share an XY
@@ -11468,14 +13136,14 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def validate(self: GeometryArray[Geometry | None]) -> list[ValidationReport | None]:
         """Structured validity report in the geometry's coordinate frame.
-        Geographic validity evaluates exact geographic topology, so period aliases
-        and seam cuts do not depend on their stored longitude spelling. An
-        out-of-domain latitude is reported as ``latitude_out_of_range``; geographic
-        operations that require coordinate admission still raise.
+        Geographic validity reads exact quotient topology, so period aliases and seam
+        cuts do not depend on their stored longitude spelling. An out-of-domain
+        latitude is reported as ``latitude_out_of_range``; geographic operations that
+        require coordinate admission still raise.
 
-        For geographic topology issues, the location is a canonical coordinate of
-        the contact point or overlap, chosen deterministically by minimum latitude
-        then longitude.
+        For quotient-topology issues, the
+        location is a canonical coordinate of the issue's contact set, chosen
+        deterministically by minimum latitude then longitude.
 
         Projected and CRS-free geometry uses ordinary
         planar OGC validity. A nonempty LineString with fewer than two distinct XY
@@ -11486,22 +13154,17 @@ class GeometryArray(Sequence[_GeometryT_co]):
         list of ValidationReport
             One report per row; missing rows are ``None``.
 
-        Raises
-        ------
-        CRSError
-            If the declared CRS cannot be resolved to a topology frame.
-
         See Also
         --------
         is_valid : Boolean-only test.
-        make_valid : Fix what the report diagnoses.
+        repair : Fix what the report diagnoses.
 
         Examples
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
         >>> report = bowtie.validate()
-        >>> (report.is_valid, report.reason)
+        >>> (report.valid, report.reason)
         (False, 'exterior ring has a self-intersection')
         """
 
@@ -11522,10 +13185,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Raises
         ------
-        RepresentabilityError
-            If no adjacent binary64 assignment preserves the exact noded linework.
-        ResourceLimitError
-            If the bounded embedding search is exhausted.
         InvalidGeometryError
             If noding fails on the input linework.
 
@@ -11542,17 +13201,17 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def to_wkt(
         self: GeometryArray[Geometry],
         *,
-        include_srid: bool = False,
-        precision: _IntScalar | None = None,
-        drop_epoch: bool = False,
+        srid: Literal['auto'] | SupportsIndex | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
     ) -> list[str]: ...
     @overload
     def to_wkt(
         self,
         *,
-        include_srid: bool = False,
-        precision: _IntScalar | None = None,
-        drop_epoch: bool = False,
+        srid: Literal['auto'] | SupportsIndex | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
     ) -> list[str | None]:
         """Serialize to Well-Known Text.
 
@@ -11560,17 +13219,23 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Parameters
         ----------
-        include_srid : bool, default False
-            Embed the EPSG code as an EWKT ``SRID=<code>;`` prefix. The PostGIS wire
-            aliases ``OGC:CRS84`` to SRID 4326 and ``OGC:CRS84h`` to SRID 4979;
-            decoding either alias yields that EPSG identity.
+        srid : None, 'auto', or int, default None
+            Omit the identifier, select the value's explicit EPSG or PostGIS wire-alias
+            code, or emit the supplied destination identifier (including zero).
 
-        precision : int, optional
-            Decimal places to round coordinates to (omit for full precision).
-            Uses ``quantize`` rounding, including negative precision and ties to even.
+        srids : mapping[int, CRS-like], optional
+            Validate an emitted nonzero identifier in this destination namespace
+            against the geometry CRS. Under ``postgis_geography``, mapping values
+            describe catalog CRSs whose effective payload axes are degrees. Supplying
+            a mapping does not change coordinates.
 
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which WKT cannot encode.
+        convention : {"left", "smaller", "postgis_geography"}, optional
+            Encode geographic polygon boundaries under a declared ring convention.
+            ``"left"`` preserves the selected region by orienting each boundary;
+            ``"smaller"`` rejects regions the reader would not recover; and
+            ``"postgis_geography"`` checks PostGIS's source convention and boundary
+            roles. Geographic conventions do not reinterpret Planar values.
+
 
         Returns
         -------
@@ -11581,10 +13246,21 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If a rounded coordinate overflows, or the geometry carries a coordinate epoch and
-            ``drop_epoch`` is false.
+            If the selected region cannot be represented by the requested convention,
+            a convention is unsupported or conflicts with the selected Space,
+            or the string value of ``srid`` is not ``'auto'``.
+        InvalidGeometryError
+            If ``convention="smaller"`` requires scoring an invalid geographic ring.
         CRSError
-            If ``include_srid`` is set and the CRS has no EPSG code.
+            If ``convention="postgis_geography"`` requires a non-degree or non-geographic
+            payload frame; if ``srid='auto'`` has no supported wire SRID; or if ``srids``
+            cannot resolve the emitted identifier or verify a CRS-free value.
+        CRSMismatchError
+            If the destination namespace maps the emitted identifier to a different CRS.
+        TypeError
+            If ``srids`` is not a mapping from integer identifiers to CRS values.
+        OverflowError
+            If ``srid`` is outside the unsigned 32-bit range.
 
         See Also
         --------
@@ -11603,17 +13279,17 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def to_wkb(
         self: GeometryArray[Geometry],
         *,
-        include_srid: bool = False,
-        precision: _IntScalar | None = None,
-        drop_epoch: bool = False,
+        srid: Literal['auto'] | SupportsIndex | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
     ) -> list[bytes]: ...
     @overload
     def to_wkb(
         self,
         *,
-        include_srid: bool = False,
-        precision: _IntScalar | None = None,
-        drop_epoch: bool = False,
+        srid: Literal['auto'] | SupportsIndex | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
     ) -> list[bytes | None]:
         """Serialize to Well-Known Binary.
 
@@ -11621,17 +13297,23 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Parameters
         ----------
-        include_srid : bool, default False
-            Embed the EPSG code as an EWKB SRID. The PostGIS wire aliases
-            ``OGC:CRS84`` to SRID 4326 and ``OGC:CRS84h`` to SRID 4979; decoding
-            either alias yields that EPSG identity.
+        srid : None, 'auto', or int, default None
+            Omit the identifier, select the value's explicit EPSG or PostGIS wire-alias
+            code, or emit the supplied destination identifier (including zero).
 
-        precision : int, optional
-            Decimal places to round coordinates to (omit for full precision).
-            Uses ``quantize`` rounding, including negative precision and ties to even.
+        srids : mapping[int, CRS-like], optional
+            Validate an emitted nonzero identifier in this destination namespace
+            against the geometry CRS. Under ``postgis_geography``, mapping values
+            describe catalog CRSs whose effective payload axes are degrees. Supplying
+            a mapping does not change coordinates.
 
-        drop_epoch : bool, default False
-            Permit losing coordinate-epoch metadata, which (E)WKB cannot encode.
+        convention : {"left", "smaller", "postgis_geography"}, optional
+            Encode geographic polygon boundaries under a declared ring convention.
+            ``"left"`` preserves the selected region by orienting each boundary;
+            ``"smaller"`` rejects regions the reader would not recover; and
+            ``"postgis_geography"`` checks PostGIS's source convention and boundary
+            roles. Geographic conventions do not reinterpret Planar values.
+
 
         Returns
         -------
@@ -11646,10 +13328,21 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If a rounded coordinate overflows, or the geometry carries a
-            coordinate epoch and ``drop_epoch`` is false.
+            If the selected region cannot be represented by the requested convention,
+            a convention is unsupported or conflicts with the selected Space,
+            or the string value of ``srid`` is not ``'auto'``.
+        InvalidGeometryError
+            If ``convention="smaller"`` requires scoring an invalid geographic ring.
         CRSError
-            If ``include_srid`` is set and the CRS has no EPSG code.
+            If ``convention="postgis_geography"`` requires a non-degree or non-geographic
+            payload frame; if ``srid='auto'`` has no supported wire SRID; or if ``srids``
+            cannot resolve the emitted identifier or verify a CRS-free value.
+        CRSMismatchError
+            If the destination namespace maps the emitted identifier to a different CRS.
+        TypeError
+            If ``srids`` is not a mapping from integer identifiers to CRS values.
+        OverflowError
+            If ``srid`` is outside the unsigned 32-bit range.
 
         See Also
         --------
@@ -11663,16 +13356,68 @@ class GeometryArray(Sequence[_GeometryT_co]):
         True
         """
 
-    def remove_repeated_points(self, *, tolerance: FloatInput = 0.0) -> Self:
-        """Drop consecutive duplicate coordinates within ``tolerance``.
+    def to_wkb_column(
+        self,
+        *,
+        srid: Literal['auto'] | SupportsIndex | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+    ) -> SupportsArrowArray:
+        """Encode an owning nullable Arrow large-binary column of WKB or EWKB.
+
+        Uses the same SRID and checked boundary convention as `to_wkb`, without
+        allocating Python bytes per row. Missing rows remain null, not empty geometries.
+
+        Parameters
+        ----------
+        srid : int, "auto", or None, optional
+            Embed an explicit identifier, select the encodable authority ID, or omit it.
+        srids : mapping[int, CRS-like], optional
+            Check the selected destination identifier against this database namespace.
+            No unused entries are resolved and no coordinates are transformed.
+        convention : {"left", "smaller", "postgis_geography"}, optional
+            Encode the selected ring region for the receiving system. Use
+            ``postgis_geography`` for a degree-based spherical geography column.
+
+        Returns
+        -------
+        object
+            An Arrow C array provider owning nullable large-binary WKB values.
+            The column has no GeoArrow extension label, Space, or epoch metadata.
+
+        See Also
+        --------
+        GeometryArray.to_wkb : Encode the same rows into a Python list.
+        """
+
+    def remove_repeated_points(
+        self,
+        *,
+        tolerance: FloatInput = 0.0,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Self:
+        """Drop consecutive nearby coordinates while retaining the source path.
+
+        Candidates are measured from the last retained vertex. Deletion also checks the
+        complete original span against its retained shortcut, including removed detail.
+        Unresolved spans retain their vertices. Zero uses exact model positions; necessary
+        longitude laps, directed half-turn records and pole departures survive. Retained
+        vertices keep their own Z/M and selected polygon interiors are not reselected.
 
         Parameters
         ----------
         tolerance : float or sequence of float, default 0.0
-            Finite non-negative coordinate-space tolerance — native angular units for
-            geographic CRSs, native linear units for projected CRSs, and raw coordinate
-            units when CRS-free. A scalar applies to every geometry, or pass one value
-            per geometry.
+            Finite non-negative distance scale in the selected metric. Geographic CRSs
+            default to metres even for Planar values; projected CRSs use native linear
+            units and CRS-free values use raw coordinate units. A scalar applies to every
+            geometry, or pass one value per geometry.
+
+        metric : None, 'cartesian', or Sphere, optional
+            Measuring surface, independently of the curve model. Cartesian requires
+            Planar values.
+        unit : None or 'meters', optional
+            Override the tolerance's distance units.
 
 
         Returns
@@ -11722,61 +13467,82 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryArray
             One transformed geometry per row (kinds preserved).
 
-        Raises
-        ------
-        GeometryError
-            If ``x_angle``/``y_angle`` is non-finite or ``origin`` is invalid.
-        InvalidGeometryError
-            If transformed coordinates overflow to non-finite values.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> gm.Point(0, 2).skew(x_angle=45, origin=(0, 0)).to_wkt(precision=6)
+        >>> gm.Point(0, 2).skew(x_angle=45, origin=(0, 0)).quantize(6).to_wkt()
         'POINT (2 2)'
         """
 
 @final
 class Circle:
-    """A solved circle with a source-CRS center and a radius in ``unit``.
+    """A solved circle with its source Space and resolved measurement context.
 
-    ``working_crs`` identifies the coordinate frame in which the disk is solved.
-    Geographic metric results with one or two distinct point sites retain an
-    ellipsoidal solution; other geographic circles use a local projection.
-    ``to_polygon`` realizes the retained disk without repeating its optimization;
-    polygon resolution does not change its center or radius.
+    ``to_geometry`` realizes the retained numerical disk without repeating its
+    optimization or changing its center, radius, metric or Space.
     """
     def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     @property
     def center(self) -> Point:
         """Circle center in the input CRS, retaining its coordinate epoch.
         Computed centers are XY; selected zero-radius source points retain Z/M.
-        Empty circles return ``POINT EMPTY``.
+
+        Returns
+        -------
+        Point
+            Center in the source CRS and epoch. Empty circles return POINT EMPTY.
         """
     @property
     def radius(self) -> float:
-        """Radius in the selected metric units; NaN for an empty circle."""
-    @property
-    def unit(self) -> Literal['meters', 'planar']:
-        """``'meters'`` for SI radii, or ``'planar'`` for native coordinate units."""
-    @property
-    def working_crs(self) -> str | None:
-        """Working CRS, or ``None`` when no CRS-based working frame is used."""
-    def to_polygon(self, *, quadrant_segments: int = 16) -> Polygon | Point:
-        """Realize the retained disk as a polygon, or a Point for a degenerate disk.
+        """Radius in the selected metric units; NaN for an empty circle.
 
-        In a Cartesian working frame, inscribed polygons lie inside their
-        certified disk and bounding polygons enclose their exact disk.
-        Ellipsoidal one-/two-point disks use the same local-projection
-        approximation as geographic Point.buffer. Geographic output is in the source CRS.
-        Empty circles return POLYGON EMPTY. Finite numeric solutions can exist
-        even when polygon coordinates cannot be represented, in which case this
-        method raises RepresentabilityError without invalidating the numerical solution.
+        Returns
+        -------
+        float
+            Radius in the selected units; NaN for an empty circle. A finite
+            radius can display as zero or infinity when unit conversion falls
+            outside the representable float range.
+        """
+    @property
+    def unit(self) -> Literal['meters'] | None:
+        """``meters`` for SI radii, or None for native coordinate units.
+
+        Returns
+        -------
+        str or None
+            Effective radius units.
+        """
+    @property
+    def space(self) -> Space:
+        """Complete source Space retained by this circle.
+
+        Returns
+        -------
+        Space
+            Coordinate reference system, geometry model and epoch.
+        """
+    @property
+    def metric(self) -> Literal['cartesian'] | Sphere | None:
+        """Selected measuring surface, with an authalic sphere resolved.
+
+        Returns
+        -------
+        str, Sphere, or None
+            The retained metric selection.
+        """
+    def to_geometry(
+        self, *, tolerance: _FloatScalarInput | None = None
+    ) -> Polygon | Point:
+        """Realize the retained disk as a polygon, or a Point for a zero radius.
+
+        The result preserves the retained Space and measuring surface. Empty
+        circles return POLYGON EMPTY; a Full disk returns a Full Polygon.
 
         Parameters
         ----------
-        quadrant_segments : int, default 16
-            Positive number of straight segments per quarter-circle.
+        tolerance : float, optional
+            Nonnegative positional target in the circle's radius units. Zero
+            requests the highest useful fidelity.
 
         Returns
         -------
@@ -11787,21 +13553,21 @@ class Circle:
         Raises
         ------
         GeometryError
-            If the segment count is not positive or cannot be represented.
-        RepresentabilityError
-            If the certified polygon cannot be represented with finite coordinates.
-        CRSError
-            If a geographic polygon cannot fit the local projection's accuracy domain.
-            Ellipsoidal center and radius remain available for widely separated sites.
+            If tolerance is invalid or the disk cannot be represented in its Space.
         """
     @property
     def is_empty(self) -> bool:
-        """Whether the circle has no points. A zero-radius circle is not empty."""
+        """Whether the circle has no points. A zero-radius circle is not empty.
+
+        Returns
+        -------
+        bool
+            True for an empty circle; false for a solved disk or source point.
+        """
     def __bool__(self) -> bool: ...
-    def __repr__(self) -> str: ...
     def __reduce__(
         self,
-    ) -> tuple[Callable[..., Self], tuple[bytes, str | None, float | None]]: ...
+    ) -> tuple[Callable[..., Self], tuple[bytes, Space]]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
     def __eq__(self, other: object, /) -> bool: ...
@@ -11830,7 +13596,8 @@ class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
     @property
     def radius(self) -> npt.NDArray[np.float64]:
         """Read-only float64 radii in each circle's selected units.
-        Empty and missing rows are NaN.
+        Empty and missing rows are NaN. Finite radii can display as zero or
+        infinity when conversion falls outside the representable float range.
 
         Returns
         -------
@@ -11847,39 +13614,47 @@ class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
             True for missing rows; false for present rows, including empty circles.
         """
     @property
-    def unit(self) -> list[Literal['meters', 'planar'] | None]:
-        """Effective radius units per row: meters or planar native coordinate units.
-        Missing rows are None.
+    def unit(self) -> Literal['meters'] | None:
+        """Shared radius unit: meters, or None for native coordinate units.
 
         Returns
         -------
-        list of str or None
-            Effective units per row.
+        str or None
+            The unit shared by all rows.
         """
     @property
-    def working_crs(self) -> list[str | None]:
-        """Working CRS definitions per row, or None where absent.
+    def space(self) -> Space:
+        """Complete source Space shared by all rows.
 
         Returns
         -------
-        list of str or None
-            Working CRS per row, or None where absent.
+        Space
+            Coordinate reference system, geometry model and epoch.
+        """
+    @property
+    def metric(self) -> Literal['cartesian'] | Sphere | None:
+        """Shared selected measuring surface, with an authalic sphere resolved.
+
+        Returns
+        -------
+        str, Sphere, or None
+            The retained metric shared by all rows.
         """
     @overload
-    def to_polygon(
-        self: CircleArray[Circle], *, quadrant_segments: int = 16
+    def to_geometry(
+        self: CircleArray[Circle], *, tolerance: _FloatScalarInput | None = None
     ) -> GeometryArray[Polygon | Point]: ...
     @overload
-    def to_polygon(
-        self: CircleArray[Circle | None], *, quadrant_segments: int = 16
+    def to_geometry(
+        self: CircleArray[Circle | None], *, tolerance: _FloatScalarInput | None = None
     ) -> GeometryArray[Polygon | Point | None]:
         """Realize each retained disk without repeating its optimization.
 
         Parameters
         ----------
-        quadrant_segments : int, default 16
-            Positive number of straight segments per quarter-circle, shared by
-            every row. Resolution does not change the solved centers or radii.
+        tolerance : float, optional
+            Nonnegative positional target in the shared radius units. Zero
+            requests the highest useful fidelity.
 
         Returns
         -------
@@ -11890,11 +13665,7 @@ class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
         Raises
         ------
         GeometryError
-            If the segment count is not positive or cannot be represented.
-        RepresentabilityError
-            If a certified polygon cannot be represented with finite coordinates.
-        CRSError
-            If a geographic realization exceeds the local-projection accuracy domain.
+            If tolerance is invalid or a disk cannot be represented in its Space.
         """
     @property
     def is_empty(self) -> npt.NDArray[np.bool_]:
@@ -11966,10 +13737,9 @@ class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
     def __iter__(self) -> CircleArrayIterator[_CircleT_co]: ...
     def __reversed__(self) -> CircleArrayIterator[_CircleT_co]: ...
     def __class_getitem__(cls, key: Any) -> types.GenericAlias: ...
-    def __repr__(self) -> str: ...
     def __reduce__(
         self,
-    ) -> tuple[Callable[..., Self], tuple[bytes, str | None, float | None]]: ...
+    ) -> tuple[Callable[..., Self], tuple[bytes, Space]]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
     def __eq__(self, other: object, /) -> bool: ...
@@ -12005,7 +13775,7 @@ class _CircleArrayCenterProjection(Protocol):
     def __set__(self, instance: CircleArray[Circle | None], value: Never) -> None: ...
 
 @final
-class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
+class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     """Shared CSR ragged container: one flat `values` payload plus row `offsets`.
     The values payload keeps its actual type (int64, float64, geometry array, or cell
     array). A contiguous values window may share backing; offsets for a window
@@ -12018,7 +13788,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         offsets: _IntArray1D | Iterable[_IntScalar],
         *,
         missing: None = None,
-    ) -> ListArray[_GroupValuesT]: ...
+    ) -> Groups[_GroupValuesT]: ...
     @overload
     def __new__(
         cls,
@@ -12026,7 +13796,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         offsets: _IntArray1D | Iterable[_IntScalar],
         *,
         missing: _BoolArray1D | Iterable[bool] | None,
-    ) -> ListArray[_GroupValuesT | None]:
+    ) -> Groups[_GroupValuesT | None]:
         """Group a flat typed values array using CSR row boundaries.
 
         The values kind is explicit even when empty. Numeric values are copied,
@@ -12044,17 +13814,8 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
 
         Returns
         -------
-        ListArray
+        Groups
             A row-grouped view over the supplied values and offsets.
-
-        Raises
-        ------
-        TypeError
-            If ``values`` is not an int64 or float64 ndarray, ``GeometryArray``,
-            or ``CellArray``, or if ``offsets`` / ``missing`` has the wrong type.
-        GeometryError
-            If ``offsets`` are not valid CSR boundaries or a missing row has a
-            non-empty values window.
         """
     values: _GroupsValuesProjection
     """The logical flat payload window (numeric ndarray, `GeometryArray`, or
@@ -12118,7 +13879,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
     def __class_getitem__(cls, key: Any) -> types.GenericAlias:
         """See PEP 585"""
@@ -12128,14 +13889,11 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     def __deepcopy__(self, memo: object) -> Self: ...
     def __contains__(self, value: object, /) -> bool: ...
     def __eq__(self, other: object, /) -> bool: ...
-    def __repr__(self) -> str: ...
-    def _repr_html_(self) -> str:
-        """Compact HTML summary card for Jupyter notebooks."""
     def __reduce__(self) -> tuple[Any, tuple[Any, ...]]: ...
     def __len__(self) -> int: ...
     def __bool__(self) -> bool: ...
-    def __iter__(self) -> ListArrayIterator[_GroupRowT_co]: ...
-    def __reversed__(self) -> ListArrayIterator[_GroupRowT_co]:
+    def __iter__(self) -> GroupsIterator[_GroupRowT_co]: ...
+    def __reversed__(self) -> GroupsIterator[_GroupRowT_co]:
         """Iterate row groups in reverse order.
 
         Returns
@@ -12147,7 +13905,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     @overload
     def __getitem__(self, index: slice, /) -> Self: ...
     def to_pairs(
-        self: ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        self: Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12156,7 +13914,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
 
         The right column is a zero-copy read-only view of the flat CSR values;
         only the repeated row-id column is materialized. Row ids are positions
-        in this logical ``ListArray`` object, so sliced groups start again at zero.
+        in this logical ``Groups`` object, so sliced groups start again at zero.
 
         Returns
         -------
@@ -12181,25 +13939,25 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         """
     @overload
     def to_list(
-        self: ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
+        self: Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
     ) -> list[list[int]]: ...
     @overload
     def to_list(
-        self: ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        self: Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
     ) -> list[list[int] | None]: ...
     @overload
     def to_list(
-        self: ListArray[GeometryArray[_GeometryT_co]],
+        self: Groups[GeometryArray[_GeometryT_co]],
     ) -> list[list[_GeometryT_co]]: ...
     @overload
     def to_list(
-        self: ListArray[GeometryArray[_GeometryT_co] | None],
+        self: Groups[GeometryArray[_GeometryT_co] | None],
     ) -> list[list[_GeometryT_co] | None]: ...
     @overload
-    def to_list(self: ListArray[CellArray[_CellT_co]]) -> list[list[_CellT_co]]: ...
+    def to_list(self: Groups[CellArray[_CellT_co]]) -> list[list[_CellT_co]]: ...
     @overload
     def to_list(
-        self: ListArray[CellArray[_CellT_co] | None],
+        self: Groups[CellArray[_CellT_co] | None],
     ) -> list[list[_CellT_co] | None]:
         """Copy into a plain nested Python list.
 
@@ -12251,8 +14009,8 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         """
 
 @final
-class ListArrayIterator(Iterator[_GroupRowT_co]):
-    """Lazy row iterator for [`ListArray`]."""
+class GroupsIterator(Iterator[_GroupRowT_co]):
+    """Lazy row iterator for [`Groups`]."""
     def __iter__(self) -> Self: ...
     def __next__(self) -> _GroupRowT_co: ...
     def __length_hint__(self) -> int:
@@ -12264,25 +14022,25 @@ class ListArrayIterator(Iterator[_GroupRowT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
 
 class _GroupsValuesProjection(Protocol):
     @overload
     def __get__(
         self,
-        instance: ListArray[_GroupPayloadT],
-        owner: type[ListArray[Any]] | None = None,
+        instance: Groups[_GroupPayloadT],
+        owner: type[Groups[Any]] | None = None,
     ) -> _GroupPayloadT: ...
     @overload
     def __get__(
         self,
-        instance: ListArray[_GroupPayloadT | None],
-        owner: type[ListArray[Any]] | None = None,
+        instance: Groups[_GroupPayloadT | None],
+        owner: type[Groups[Any]] | None = None,
     ) -> _GroupPayloadT: ...
     @overload
-    def __get__(self, instance: None, owner: type[ListArray[Any]]) -> Self: ...
-    def __set__(self, instance: ListArray[Any], value: Never) -> None: ...
+    def __get__(self, instance: None, owner: type[Groups[Any]]) -> Self: ...
+    def __set__(self, instance: Groups[Any], value: Never) -> None: ...
 
 @final
 class SpatialIndexIterator(Iterator[int]):
@@ -12299,32 +14057,45 @@ class SpatialIndexIterator(Iterator[int]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
 
 @final
 class SpatialIndex(Mapping[int, Geometry]):
-    """A packed STR-tree over geometries sharing one CRS/epoch frame.
+    """A packed STR-tree over geometries sharing one exact complete Space.
 
     Built by ``SpatialIndex(geoms)``: ask set questions against the indexed
     geometries — exact predicate matches (``idx.query(geom)``), bounding-box
     candidates (``idx.candidates(geom)``), proximity (``idx.nearest(geom)``),
     self-joins (``idx.self_join()``) — and mutate it incrementally with
-    ``insert``/``remove``. Distances follow the indexed CRS: meters on a
-    geographic frame, native linear units on a projected frame, raw coordinate
-    units when CRS-free.
+    ``insert``/``remove``. Queries use an operationally compatible CRS and
+    epoch; geographic points do not select a curve model. Distance-based methods use the CRS metric
+    by default and accept an explicit ``metric=`` selection when another
+    measuring surface is needed.
     """
 
+    @property
+    def space(self) -> Space | None:
+        """Complete stored interpretation, or ``None`` while the index is unbound.
+
+        Empty declared columns and explicit constructor Spaces bind the index.
+        Removing its final live entry preserves that binding.
+
+        Returns
+        -------
+        Space or None
+        """
+
     __hash__: ClassVar[None]  # type: ignore[assignment]
-    """A packed STR-tree over geometries sharing one CRS/epoch frame.
+    """A packed STR-tree over geometries sharing one exact complete Space.
 
     Built by ``SpatialIndex(geoms)``: ask set questions against the indexed
     geometries — exact predicate matches (``idx.query(geom)``), bounding-box
     candidates (``idx.candidates(geom)``), proximity (``idx.nearest(geom)``),
     self-joins (``idx.self_join()``) — and mutate it incrementally with
-    ``insert``/``remove``. Distances follow the indexed CRS: meters on a
-    geographic frame, native linear units on a projected frame, raw coordinate
-    units when CRS-free.
+    ``insert``/``remove``. Queries must use the same curve model and epoch and
+    an operationally equivalent CRS. Distance-based queries use the CRS metric
+    by default and accept an explicit ``metric=`` selection.
     """
     def __new__(
         cls,
@@ -12332,6 +14103,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         | GeometryArray[Geometry | None]
         | Iterable[_GeometryLike | None]
         | None = None,
+        *,
+        space: Space | None = None,
     ) -> Self:
         """Build a spatial index (STR-tree) over present geometries.
 
@@ -12341,12 +14114,20 @@ class SpatialIndex(Mapping[int, Geometry]):
             Geometries to index. Iterable rows may be native geometries, WKB
             buffers, GeoJSON mappings, or objects exposing
             ``__geo_interface__``. ``None`` builds an empty mutable index for
-            later ``insert`` calls. Every indexed geometry must share one CRS
-            and coordinate epoch. Missing rows are skipped but retain their
+            later ``insert`` calls. Every indexed geometry must share the same
+            complete Space, including the retained CRS label. Missing rows are skipped but retain their
             original positions as stable, non-live handles, so query and join
             results always refer to the input row ids. Packed arrays retain
             their immutable column storage; empty rows likewise have no live
             tree entry.
+
+        space : Space, optional
+            Bind the index to this complete interpretation, including when input
+            is empty or all missing. Native values must already have this exact
+            Space. Raw WKB and GeoJSON rows can complete absent source metadata
+            from it. Without a selection, a native column declares the binding
+            or the first admitted value supplies it; anonymous empty input leaves
+            the index unbound.
 
         Returns
         -------
@@ -12357,6 +14138,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         ------
         CRSMismatchError
             If items carry conflicting CRS or coordinate-epoch metadata.
+        GeometryError
+            If stored values or the requested Space have different models.
 
         See Also
         --------
@@ -12370,20 +14153,16 @@ class SpatialIndex(Mapping[int, Geometry]):
         [0]
         """
     def __sizeof__(self) -> int:
-        """``sys.getsizeof`` support: Python's allocation base plus the retained
-        native index payload — row geometry coordinates, the immutable STR
-        tree, overflow runs, and frame metadata. Shared buffers are reported as
-        this index's logical retained footprint.
+        """`sys.getsizeof` support: Python's allocation base plus the retained Rust-side
+        index payload — packed or boxed row geometry coordinates, the immutable
+        STR tree, overflow STR runs, and frame metadata. Shared buffers are
+        reported as this index's logical retained footprint.
 
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
-    def __repr__(self) -> str:
-        """Return the bounded representation of this spatial index."""
-    def _repr_html_(self) -> str:
-        """Compact HTML summary card for Jupyter notebooks."""
     @property
     def crs(self) -> CRS | None:
         """CRS shared by the indexed geometries, or ``None`` for an unframed index.
@@ -12498,9 +14277,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         Parameters
         ----------
         handle : SupportsIndex
-            A non-negative integer/index handle (positional-only; ``bool`` is
-            rejected). Invalid or negative handles raise instead of returning
-            ``default``.
+            An integer/index handle (positional-only; ``bool`` is rejected).
+            Negative, out-of-range and removed handles return ``default``.
 
         default : object, optional
             Value returned when the handle is not live.
@@ -12524,8 +14302,9 @@ class SpatialIndex(Mapping[int, Geometry]):
         geom: Geometry,
         *,
         predicate: Literal['dwithin'],
-        distance: _FloatScalarInput,
-        unit: DistanceUnit | None = None,
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
     ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
     @overload
     def query(
@@ -12533,18 +14312,20 @@ class SpatialIndex(Mapping[int, Geometry]):
         geom: _GeometryBatch[Geometry],
         *,
         predicate: Literal['dwithin'],
-        distance: _FloatScalarInput,
-        unit: DistanceUnit | None = None,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def query(
         self,
         geom: _GeometryBatch[Geometry | None],
         *,
         predicate: Literal['dwithin'],
-        distance: _FloatScalarInput,
-        unit: DistanceUnit | None = None,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
     @overload
     def query(
         self,
@@ -12552,6 +14333,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
+        metric: None = None,
         unit: None = None,
     ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
     @overload
@@ -12561,8 +14343,9 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
+        metric: None = None,
         unit: None = None,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def query(
         self,
@@ -12570,15 +14353,16 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
+        metric: None = None,
         unit: None = None,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]:
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]:
         """Return exact predicate-refined matches for a query geometry, array, or
         iterable of geometry rows.
 
         Topological predicates use `'intersects'` when `predicate` is omitted;
         `'dwithin'` requires an explicit predicate and distance. Use
         candidates for a bounding-box-only prefilter. A single geometry
-        returns an int64 ndarray; arrays and iterables return ListArray, with one
+        returns an int64 ndarray; arrays and iterables return Groups, with one
         id row per input row.
 
         Parameters
@@ -12593,22 +14377,32 @@ class SpatialIndex(Mapping[int, Geometry]):
             omit ``predicate`` to use ``'intersects'``; ``'dwithin'`` forms
             require an explicit predicate and distance.
         distance : float, optional
-            ``'dwithin'`` distance threshold, in ``unit``. A positive infinite
-            threshold is accepted; other values must be finite and
-            non-negative. Missing query rows remain missing result groups;
+            ``'dwithin'`` distance threshold in the selected metric's units,
+            converted by ``unit`` when supplied. A positive infinite threshold is
+            accepted; other values must be finite and non-negative. Missing rows
+            remain missing result groups;
             present empty query rows produce empty result groups.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+            geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+            explicit positive finite radius is in metres and does not change the
+            source Space. With an explicit metric, ``unit=None`` keeps that
+            metric's natural units.
+            Topological queries accept only ``None``.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
-        int64 numpy.ndarray or ListArray
+        int64 numpy.ndarray or Groups
             Matching index handles (row ids). A scalar query returns a read-only
-            ``int64`` ndarray of handles; an array query returns ``ListArray`` of
+            ``int64`` ndarray of handles; an array query returns ``Groups`` of
             handles, one row per query row. Missing queries yield ``None`` rows,
             while present queries with no matches yield empty groups. Each result
             is in ascending source-row order.
@@ -12616,10 +14410,11 @@ class SpatialIndex(Mapping[int, Geometry]):
         Raises
         ------
         CRSMismatchError
-            If the query does not share the index's CRS/epoch frame.
+            If the query CRS is not operationally equivalent to the index CRS,
+            or its coordinate epoch differs.
         GeometryError
-            If a query parameter is invalid, or ``unit='meters'`` is requested
-            for a CRS-free geometry.
+            If a refined pair has incompatible curve models, a query parameter
+            is invalid, or ``unit='meters'`` is requested for a CRS-free geometry.
         CRSError
             If geographic ``dwithin`` refinement cannot prove a result within
             the point-edge evaluation budget.
@@ -12639,8 +14434,9 @@ class SpatialIndex(Mapping[int, Geometry]):
         | Iterable[_GeometryLike | None],
         *,
         predicate: Literal['dwithin'],
-        distance: _FloatScalarInput,
-        unit: DistanceUnit | None = None,
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12654,6 +14450,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
+        metric: None = None,
         unit: None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12676,15 +14473,25 @@ class SpatialIndex(Mapping[int, Geometry]):
             omit ``predicate`` to use ``'intersects'``; ``'dwithin'`` forms
             require an explicit predicate and distance.
         distance : float, optional
-            Required when ``predicate='dwithin'``: the maximum separation in
-            CRS-natural units. Finite non-negative values and positive infinity
-            are accepted; missing query rows produce no pairs.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+            Required when ``predicate='dwithin'``: the maximum separation in the
+            selected metric's units, converted by ``unit`` when supplied.
+            Finite non-negative values and positive infinity are accepted;
+            missing query rows produce no pairs.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+            geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+            explicit positive finite radius is in metres and does not change the
+            source Space. With an explicit metric, ``unit=None`` keeps that
+            metric's natural units.
+            Topological joins accept only ``None``.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -12694,9 +14501,11 @@ class SpatialIndex(Mapping[int, Geometry]):
         Raises
         ------
         CRSMismatchError
-            If the query and index CRS/coordinate-epoch frames differ.
+            If the query CRS is not operationally equivalent to the index CRS,
+            or its coordinate epoch differs.
         GeometryError
-            If a predicate or distance option is invalid.
+            If a refined pair has incompatible curve models or a predicate or
+            distance option is invalid.
         CRSError
             If geographic ``dwithin`` refinement cannot prove a result within
             the point-edge evaluation budget.
@@ -12714,8 +14523,9 @@ class SpatialIndex(Mapping[int, Geometry]):
         self,
         *,
         predicate: Literal['dwithin'],
-        distance: _FloatScalarInput,
-        unit: DistanceUnit | None = None,
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12726,6 +14536,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: SymmetricTopologicalPredicate = 'intersects',
         distance: None = None,
+        metric: None = None,
         unit: None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12743,15 +14554,25 @@ class SpatialIndex(Mapping[int, Geometry]):
             rejected — unordered pairs would drop the reverse direction; use
             ``join(...)`` for directed relations.
         distance : float, optional
-            ``'dwithin'`` distance threshold, in ``unit``. Positive infinity is
-            accepted; other values must be finite and non-negative. Empty
-            geometries never produce a pair.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+            ``'dwithin'`` distance threshold in the selected metric's units,
+            converted by ``unit`` when supplied. Positive infinity is accepted;
+            other values must be finite and non-negative. Empty geometries never
+            produce a pair.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+            geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+            explicit positive finite radius is in metres and does not change the
+            source Space. With an explicit metric, ``unit=None`` keeps that
+            metric's natural units.
+            Topological self-joins accept only ``None``.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
@@ -12763,9 +14584,10 @@ class SpatialIndex(Mapping[int, Geometry]):
         CRSMismatchError
             If indexed items carry conflicting CRS/epoch frames.
         GeometryError
-            If ``predicate`` is unknown or directional, ``distance`` is missing
-            or invalid for ``predicate='dwithin'``, or ``unit='meters'`` is
-            requested for a CRS-free geometry.
+            If indexed items carry conflicting curve models, ``predicate`` is
+            unknown or directional, ``distance`` is missing or invalid for
+            ``predicate='dwithin'``, or ``unit='meters'`` is requested for a
+            CRS-free geometry.
         CRSError
             If geographic ``dwithin`` refinement cannot prove a result within
             the point-edge evaluation budget.
@@ -12783,42 +14605,85 @@ class SpatialIndex(Mapping[int, Geometry]):
         self,
         geom: Geometry,
         *,
-        distance: float | None = None,
-        unit: DistanceUnit | None = None,
+        distance: None = None,
+        metric: None = None,
+        unit: None = None,
+    ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
+    @overload
+    def candidates(
+        self,
+        geom: Geometry,
+        *,
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
     ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
     @overload
     def candidates(
         self,
         geom: _GeometryBatch[Geometry],
         *,
-        distance: float | None = None,
-        unit: DistanceUnit | None = None,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+        distance: None = None,
+        metric: None = None,
+        unit: None = None,
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+    @overload
+    def candidates(
+        self,
+        geom: _GeometryBatch[Geometry],
+        *,
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def candidates(
         self,
         geom: _GeometryBatch[Geometry | None],
         *,
-        distance: float | None = None,
-        unit: DistanceUnit | None = None,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+        distance: None = None,
+        metric: None = None,
+        unit: None = None,
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+    @overload
+    def candidates(
+        self,
+        geom: _GeometryBatch[Geometry | None],
+        *,
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
     @overload
     def candidates(
         self,
         geom: Geometry | _GeometryBatch[Geometry | None],
         *,
-        distance: float | None = None,
-        unit: DistanceUnit | None = None,
+        distance: None = None,
+        metric: None = None,
+        unit: None = None,
     ) -> (
         np.ndarray[tuple[int], np.dtype[np.int64]]
-        | ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
+        | Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
+    ): ...
+    @overload
+    def candidates(
+        self,
+        geom: Geometry | _GeometryBatch[Geometry | None],
+        *,
+        distance: float,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
+    ) -> (
+        np.ndarray[tuple[int], np.dtype[np.int64]]
+        | Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
     ):
         """Bounding-box candidate matches for a query geometry, array, or iterable (not
         exact). If you refine these candidates with a directional predicate,
         evaluate it as ``predicate(query_geometry, indexed_geometry)``.
 
         A single geometry returns an `int64` ndarray; arrays and iterables
-        return `ListArray` — one candidate row per input row.
+        return `Groups` — one candidate row per input row.
 
         Parameters
         ----------
@@ -12827,27 +14692,38 @@ class SpatialIndex(Mapping[int, Geometry]):
             produce ``None`` groups; present rows with no candidates produce
             empty groups.
         distance : float, optional
-            Expand the query envelope by this much, in ``unit``. Finite
-            non-negative expansions and positive infinity are accepted;
+            Expand the query envelope by this much in the selected metric's
+            units, converted by ``unit`` when supplied. Finite non-negative
+            expansions and positive infinity are accepted;
             infinity admits every live non-empty row for a query with bounds.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+            geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+            explicit positive finite radius is in metres and does not change the
+            source Space. With an explicit metric, ``unit=None`` keeps that
+            metric's natural units.
+            Without ``distance``, only ``None`` is accepted.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
 
         Returns
         -------
-        int64 numpy.ndarray or ListArray
+        int64 numpy.ndarray or Groups
             Source-row handles in ascending order.
 
         Raises
         ------
         CRSMismatchError
-            If the query does not share the index's CRS/epoch frame.
+            If the query CRS is not operationally equivalent to the index CRS,
+            or its coordinate epoch differs.
         GeometryError
-            If a query parameter is invalid, or ``unit='meters'`` is requested
+            If a query parameter is invalid or ``unit='meters'`` is requested
             for a CRS-free geometry.
 
         Examples
@@ -12865,7 +14741,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: Literal[False] = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
@@ -12877,7 +14754,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: Literal[True],
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> tuple[np.ndarray[tuple[int], np.dtype[np.int64]], npt.NDArray[np.float64]]: ...
@@ -12889,10 +14767,11 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: Literal[False] = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def nearest(
         self,
@@ -12901,10 +14780,11 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: Literal[False] = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
-    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
     @overload
     def nearest(
         self,
@@ -12913,11 +14793,12 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: Literal[True],
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> tuple[
-        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
+        Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
         npt.NDArray[np.float64],
     ]: ...
     @overload
@@ -12928,11 +14809,12 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: Literal[True],
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> tuple[
-        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
         npt.NDArray[np.float64],
     ]: ...
     @overload
@@ -12943,7 +14825,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: bool = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> (
@@ -12957,13 +14840,14 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: bool = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> (
-        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]
+        Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]
         | tuple[
-            ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
+            Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
             npt.NDArray[np.float64],
         ]
     ): ...
@@ -12975,12 +14859,13 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: bool = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> (
-        ListArray[npt.NDArray[np.int64] | None]
-        | tuple[ListArray[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
+        Groups[npt.NDArray[np.int64] | None]
+        | tuple[Groups[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
     ): ...
     @overload
     def nearest(
@@ -12990,15 +14875,16 @@ class SpatialIndex(Mapping[int, Geometry]):
         k: int = 1,
         max_distance: float | None = None,
         return_distance: bool = False,
-        unit: DistanceUnit | None = None,
+        metric: Literal['cartesian'] | Sphere | None = None,
+        unit: Literal['meters'] | None = None,
         exclusive: bool = False,
         ties: bool = False,
     ) -> (
         np.ndarray[tuple[int], np.dtype[np.int64]]
-        | ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
+        | Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
         | tuple[np.ndarray[tuple[int], np.dtype[np.int64]], npt.NDArray[np.float64]]
         | tuple[
-            ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+            Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
             npt.NDArray[np.float64],
         ]
     ):
@@ -13011,19 +14897,29 @@ class SpatialIndex(Mapping[int, Geometry]):
             produce ``None`` groups and retain their logical positions.
         k : int, default 1
             How many nearest neighbors to return; ``0`` returns no neighbors.
+            Requests larger than the live population return all eligible matches.
         max_distance : float, optional
-            Ignore matches farther than this, in ``unit``. Must be finite and
-            non-negative.
+            Ignore matches farther than this in the selected metric's units,
+            converted by ``unit`` when supplied. Must be finite and non-negative.
         return_distance : bool
             Return distances alongside handles — ``(indices, distances)`` for
             a scalar query, ``(matches, distances)`` for an array query. The
             distance-returning form requires ``return_distance=True``.
-        unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic operations use
-            ellipsoidal meters, projected operations use native linear units, and
-            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-            coordinate space (angular units on geographic inputs). ``'meters'`` forces
-            meters and requires a CRS.
+        metric : {"cartesian"} or Sphere, optional
+            ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+            ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+            geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
+            explicit positive finite radius is in metres and does not change the
+            source Space. With an explicit metric, ``unit=None`` keeps that
+            metric's natural units. The
+            selection governs ordering, filtering, ties, and returned distances.
+        unit : {'meters'} or None, default None
+            ``None`` uses the selected metric's natural units. ``'meters'`` requests
+            metre output when the CRS and metric have compatible axes; Sphere metrics
+            already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+            measurement.
+
+
         exclusive : bool, default False
             Skip an indexed geometry equal to the query (self-matches in
             joins over the indexed set itself).
@@ -13033,9 +14929,9 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Returns
         -------
-        int64 numpy.ndarray, ListArray, or tuple
+        int64 numpy.ndarray, Groups, or tuple
             The nearest handles — an `int64` ndarray for a scalar query,
-            CSR `ListArray` for an array query. With ``return_distance=True``,
+            CSR `Groups` for an array query. With ``return_distance=True``,
             plain tuple field order is ``(indices, distances)`` for a scalar
             query or ``(matches, distances)`` for an array query (distances
             parallel to ``matches.values``).
@@ -13043,10 +14939,12 @@ class SpatialIndex(Mapping[int, Geometry]):
         Raises
         ------
         CRSMismatchError
-            If the query does not share the index's CRS/epoch frame.
+            If the query CRS is not operationally equivalent to the index CRS,
+            or its coordinate epoch differs.
         GeometryError
-            If ``k`` or ``max_distance`` is invalid, or ``unit='meters'`` is
-            requested for a CRS-free geometry.
+            If a refined pair has incompatible curve models, ``k`` or
+            ``max_distance`` is invalid, or ``unit='meters'`` is requested for
+            a CRS-free geometry.
 
         Examples
         --------
@@ -13070,9 +14968,9 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         A single `Geometry` returns one ``int`` handle. A `GeometryArray` or
         generic iterable of geometries returns a read-only `int64` ndarray of
-        handles in input order. Batch inserts follow the same frame rules as
-        scalar insert: the first inserted row fixes an empty index's CRS/epoch
-        frame, and later inserts must match it. A GeometryArray containing a
+        handles in input order. Batch inserts follow the same Space rules as
+        scalar insert: the first inserted row fixes an empty index's Space,
+        and later inserts must match it. A GeometryArray containing a
         missing row is rejected. All input-validation failures leave the index
         unchanged; this is not a transaction guarantee for allocation or
         publication failures.
@@ -13080,8 +14978,9 @@ class SpatialIndex(Mapping[int, Geometry]):
         Parameters
         ----------
         values : Geometry or GeometryArray or iterable of Geometry
-            Values to append to the index; all must share the index's
-            CRS/epoch frame. Empty geometries and missing GeometryArray rows
+            Values to append to the index; all must share its exact complete
+            Space, including the retained CRS label.
+            Empty geometries and missing GeometryArray rows
             cannot be inserted.
 
         Returns
@@ -13093,11 +14992,11 @@ class SpatialIndex(Mapping[int, Geometry]):
         Raises
         ------
         CRSMismatchError
-            If the geometry or geometries do not share the index's CRS/epoch
-            frame.
+            If the geometry or geometries have a different retained CRS label
+            or coordinate epoch from the index.
         GeometryError
-            If any inserted geometry is empty, or a GeometryArray contains a
-            missing row.
+            If an inserted geometry has a different model, is empty, or a
+            GeometryArray contains a missing row.
 
         Examples
         --------
@@ -13114,19 +15013,12 @@ class SpatialIndex(Mapping[int, Geometry]):
         Parameters
         ----------
         handle : SupportsIndex
-            The handle returned by ``insert`` (or a position from building).
+            An integer handle. Unknown, removed or out-of-range handles are absent.
 
         Returns
         -------
         bool
             Whether a live geometry was removed.
-
-        Raises
-        ------
-        TypeError
-            If ``handle`` is not an integer (or is ``bool``).
-        GeometryError
-            If ``handle`` is negative or overflows the handle range.
 
         Examples
         --------
@@ -13143,8 +15035,8 @@ class CRS:
 
     A PROJ-backed CRS object: introspect it (``crs.is_geographic``,
     ``crs.ellipsoid``), serialize it (``crs.to_wkt()``, ``crs.to_epsg()``),
-    evaluate it (``crs.factors(...)``), assign it to geometries with
-    ``with_crs``, or transform coordinates with ``to_crs``. Accepts an authority
+    evaluate it (``crs.factors(...)``), assign its interpretation with
+    ``with_space``, or transform coordinates with ``to_space``. Accepts an authority
     string, EPSG code, authority tuple, PROJJSON/CF mapping, WKT/PROJ string,
     or another ``CRS``.
 
@@ -13156,18 +15048,15 @@ class CRS:
     hashable and can be used as mapping keys.
     """
     def __sizeof__(self) -> int:
-        """``sys.getsizeof`` support: Python's allocation base plus owned CRS
-        definition text and cached metadata retained by this object.
-        Process-global PROJ caches are not owned by the Python object and are
-        not counted.
+        """``sys.getsizeof`` support: Python's allocation base plus owned Rust-side CRS text
+        retained by this object. This includes the stored CRS definition when it
+        spills out of `SmolStr` inline storage and any heap strings/vectors in
+        the lazily cached `CrsInfo`. Opaque PROJ process-global caches are not
+        owned by the Python object and are not counted.
         """
-    def __str__(self) -> str:
-        """Return the stored CRS definition."""
-    def __repr__(self) -> str:
-        """Return the constructor-style CRS representation."""
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — a CRS is an immutable
-        value, so a copy is the original (like ``tuple``).
+        value, so a copy IS the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -13205,6 +15094,10 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         geographic (not root-kind only) — e.g. ``EPSG:9707`` (WGS 84 + height).
+
+        Returns
+        -------
+        bool
         """
     @property
     def is_projected(self) -> bool:
@@ -13212,6 +15105,10 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         projected (not root-kind only).
+
+        Returns
+        -------
+        bool
         """
     @property
     def is_vertical(self) -> bool:
@@ -13219,6 +15116,10 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         vertical (not root-kind only).
+
+        Returns
+        -------
+        bool
         """
     @property
     def is_geocentric(self) -> bool:
@@ -13226,70 +15127,167 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         geocentric (not root-kind only).
+
+        Returns
+        -------
+        bool
         """
     @property
     def is_compound(self) -> bool:
-        """Whether this CRS is compound (horizontal + vertical)."""
+        """Whether this CRS is compound (horizontal + vertical).
+
+        Returns
+        -------
+        bool
+        """
     @property
     def is_engineering(self) -> bool:
-        """Whether this CRS is engineering (local/non-geodetic)."""
+        """Whether this CRS is engineering (local/non-geodetic).
+
+        Returns
+        -------
+        bool
+        """
     @property
     def is_bound(self) -> bool:
-        """Whether this CRS is a bound CRS (carries a datum transform)."""
+        """Whether this CRS is a bound CRS (carries a datum transform).
+
+        Returns
+        -------
+        bool
+        """
     @property
     def is_deprecated(self) -> bool:
-        """Whether this CRS is flagged deprecated by its authority."""
+        """Whether this CRS is flagged deprecated by its authority.
+
+        Returns
+        -------
+        bool
+        """
     @property
     def is_derived(self) -> bool:
-        """Whether this CRS is derived from a base CRS."""
+        """Whether this CRS is derived from a base CRS.
+
+        Returns
+        -------
+        bool
+        """
     @property
     def kind(self) -> CrsKind:
         """CRS kind as a snake_case token (``"geographic_2d"``, ``"geographic_3d"``,
         ``"projected"``, ``"geocentric"``, ``"vertical"``, ``"compound"``,
         ``"bound"``, ``"other"``, ...).
+
+        Returns
+        -------
+        str
         """
     @property
     def name(self) -> str | None:
-        """Human-readable CRS name, if known."""
+        """Human-readable CRS name, if known.
+
+        Returns
+        -------
+        str or None
+        """
     @property
     def authority(self) -> str | None:
-        """Registry authority (e.g. ``"EPSG"``), if identified."""
+        """Registry authority (e.g. ``"EPSG"``), if identified.
+
+        Returns
+        -------
+        str or None
+        """
     @property
     def code(self) -> str | None:
-        """Authority code (e.g. ``"4326"``), if identified."""
+        """Authority code (e.g. ``"4326"``), if identified.
+
+        Returns
+        -------
+        str or None
+        """
     @property
     def definition(self) -> str:
-        """Stored definition string for this CRS."""
+        """Stored definition string for this CRS.
+
+        Returns
+        -------
+        str
+        """
     @property
     def axis_order(self) -> list[str]:
         """Axis roles in CRS order (lowercase, e.g. ``["lat", "lon"]`` for a
         lat/lon CRS; tokens ``"lat"``/``"lon"``/``"x"``/``"y"``/``"z"``/
         ``"height"``/``"other"``). For the raw PROJ abbreviations use ``axes``.
+
+        Returns
+        -------
+        list of str
         """
     @property
     def celestial_body(self) -> str | None:
-        """Name of the celestial body (usually ``"Earth"``), if known."""
+        """Name of the celestial body (usually ``"Earth"``), if known.
+
+        Returns
+        -------
+        str or None
+        """
     @property
     def axes(self) -> list[CrsAxisInfo]:
-        """Coordinate-system axes as a list of dicts."""
+        """Coordinate-system axes as a list of dicts.
+
+        Returns
+        -------
+        list of CrsAxisInfo
+        """
     @property
     def area_of_use(self) -> CrsAreaOfUse | None:
-        """Area of use as a ``{west, south, east, north, name}`` dict, or ``None``."""
+        """Area of use as a ``{west, south, east, north, name}`` dict, or ``None``.
+
+        Returns
+        -------
+        CrsAreaOfUse or None
+        """
     @property
     def ellipsoid(self) -> CrsEllipsoidInfo | None:
-        """Reference ellipsoid as a dict, or ``None``."""
+        """Reference ellipsoid as a dict, or ``None``.
+
+        Returns
+        -------
+        CrsEllipsoidInfo or None
+        """
     @property
     def datum(self) -> CrsDatumInfo | None:
-        """Geodetic datum as a dict, or ``None``."""
+        """Geodetic datum as a dict, or ``None``.
+
+        Returns
+        -------
+        CrsDatumInfo or None
+        """
     @property
     def prime_meridian(self) -> CrsPrimeMeridianInfo | None:
-        """Prime meridian as a dict, or ``None``."""
+        """Prime meridian as a dict, or ``None``.
+
+        Returns
+        -------
+        CrsPrimeMeridianInfo or None
+        """
     @property
     def geodetic_crs(self) -> CrsAuthorityObject | None:
-        """Underlying geodetic CRS as an authority-object dict, or ``None``."""
+        """Underlying geodetic CRS as an authority-object dict, or ``None``.
+
+        Returns
+        -------
+        CrsAuthorityObject or None
+        """
     @property
     def info(self) -> CrsInfo:
-        """Full raw PROJ description as a dict (escape hatch)."""
+        """Full raw PROJ description as a dict (escape hatch).
+
+        Returns
+        -------
+        CrsInfo
+        """
     def to_epsg(self, *, min_confidence: int = 70) -> int | None:
         """EPSG integer code, or ``None`` if it cannot be determined.
 
@@ -13525,11 +15523,6 @@ class CRS:
         -------
         CRS
 
-        Raises
-        ------
-        CRSError
-            If the CRS cannot be converted to a 2D form.
-
         Examples
         --------
         >>> import gometry as gm
@@ -13551,11 +15544,6 @@ class CRS:
         Returns
         -------
         CRS
-
-        Raises
-        ------
-        CRSError
-            If the CRS cannot be converted to a 3D form.
 
         Examples
         --------
@@ -13579,13 +15567,6 @@ class CRS:
         Returns
         -------
         bool
-
-        Raises
-        ------
-        CRSError
-            If ``other`` is not a recognized CRS.
-        GeometryError
-            If ``mode`` is not ``'ignore_axis_order'`` or ``'exact'``.
 
         Examples
         --------
@@ -13655,27 +15636,11 @@ class CRS:
     @overload
     def factors(
         self,
-        lon: _FloatColumn1D,
-        lat: FloatInput,
-        *,
-        radians: bool = False,
-    ) -> CrsProjectionFactorsBatch: ...
-    @overload
-    def factors(
-        self,
-        lon: FloatInput,
-        lat: _FloatColumn1D,
-        *,
-        radians: bool = False,
-    ) -> CrsProjectionFactorsBatch: ...
-    @overload
-    def factors(
-        self,
         lon: FloatInput,
         lat: FloatInput,
         *,
         radians: bool = False,
-    ) -> CrsProjectionFactors | CrsProjectionFactorsBatch:
+    ) -> CrsProjectionFactorsBatch:
         """Map-projection factors (scale, distortion, Tissot, …) at a lon/lat.
 
         For a **projected** CRS the evaluation point is geographic lon/lat on
@@ -13770,7 +15735,9 @@ class CRS:
 
         force_over : bool, optional
             Keep coordinates on the source side of the antimeridian instead of
-            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
+            ``only_best``, this also collapses operation selection to a single
+            candidate, so enumerating surfaces return exactly one operation.
 
         Returns
         -------
@@ -13783,12 +15750,7 @@ class CRS:
         Raises
         ------
         CRSError
-            If the CRS arguments or operation-selection options are invalid.
-        TransformError
-            If no coordinate operation exists (or ``only_best=True`` requires an
-            unavailable grid).
-        GeometryError
-            If ``at`` is not a 2-, 3-, or 4-tuple of finite coordinates.
+            If the CRS arguments are unrecognized.
 
         Examples
         --------
@@ -13851,14 +15813,6 @@ class CRS:
             faithfully by an executable PROJ string. Method, parameters, steps,
             grids, source, target, and epoch metadata remain available.
 
-        Raises
-        ------
-        CRSError
-            If the CRS arguments or operation-selection options are invalid.
-        TransformError
-            If candidate operations cannot be queried (or ``only_best=True``
-            requires an unavailable grid).
-
         Examples
         --------
         >>> import gometry as gm
@@ -13869,7 +15823,7 @@ class CRS:
 # Element type of a `CellArray`, including `None` when the array is nullable.
 # Covariant + PEP 696 default so a bare `CellArray` means `CellArray[Cell]`
 # (the public cell protocol, non-nullable). `_CellT` is its invariant twin for
-# self annotations (dense vs nullable, `ListArray[CellArray[...]]`), since a
+# self annotations (dense vs nullable, `Groups[CellArray[...]]`), since a
 # covariant variable cannot appear in an input position. Neither is
 # `bound=Cell`: the recursive `Cell` protocol (`neighbors`/`children` ->
 # `CellArray[Self]`) cannot prove `Self <: Cell` while `CellArray` demands it.
@@ -13907,13 +15861,13 @@ class _CellGroupsProjection(Protocol):
         self,
         instance: CellArray[_CellT],
         owner: type[CellArray[Cell | None]] | None = None,
-    ) -> ListArray[CellArray[_CellT]]: ...
+    ) -> Groups[CellArray[_CellT]]: ...
     @overload
     def __get__(
         self,
         instance: CellArray[_CellT | None],
         owner: type[CellArray[Cell | None]] | None = None,
-    ) -> ListArray[CellArray[_CellT] | None]: ...
+    ) -> Groups[CellArray[_CellT] | None]: ...
     @overload
     def __get__(
         self,
@@ -13963,7 +15917,7 @@ class CellArrayIterator(Generic[_CellT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
 
     def __iter__(self) -> Self:
@@ -14032,21 +15986,13 @@ class CellArray(Sequence[_CellT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
-        """
-    def __repr__(self) -> str:
-        """Return the bounded representation of this cell array."""
-    def _repr_html_(self) -> str:
-        """Bounded HTML preview of the cell array for Jupyter notebooks.
-
-        Renders an SVG thumbnail grid for the first 12 cells (without
-        materializing polygons for the rest of the array).
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
     def __reduce__(self) -> tuple[Any, tuple[list[int] | list[str], str, bytes | None]]:
         """Pickle support: public identities plus a mask (0=present, 1=missing)."""
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — a CellArray is an immutable
-        value, so a copy is the original (like ``tuple``).
+        value, so a copy IS the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -14144,17 +16090,12 @@ class CellArray(Sequence[_CellT_co]):
         numpy.ndarray
             One read-only boolean per row.
 
-        Raises
-        ------
-        GeometryError
-            If ``other`` has a different grid family or mismatched array length.
-        ParseError
-            If a scalar token or cell id is malformed.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> gm.CellArray([cell, neighbor]).contains(cell).tolist()
@@ -14194,17 +16135,12 @@ class CellArray(Sequence[_CellT_co]):
         numpy.ndarray
             One read-only boolean per row.
 
-        Raises
-        ------
-        GeometryError
-            If ``other`` has a different grid family or mismatched array length.
-        ParseError
-            If a scalar token or cell id is malformed.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> gm.CellArray([cell, neighbor]).intersects(cell).tolist()
@@ -14225,7 +16161,9 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> unique, counts = gm.CellArray([cell, cell]).value_counts()
         >>> counts.tolist()
         [2]
@@ -14245,7 +16183,9 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> codes, unique = gm.CellArray([cell, neighbor]).factorize()
@@ -14253,7 +16193,7 @@ class CellArray(Sequence[_CellT_co]):
         [0, 1]
         """
     center: _CellGeometryProjection[Point]
-    """Center points of every cell, as a packed WGS84 point array.
+    """Center points of every cell in the grid's complete WGS84 Space.
 
     Computes each center from its cell id and allocates a packed point
     coordinate column.
@@ -14261,7 +16201,7 @@ class CellArray(Sequence[_CellT_co]):
     Returns
     -------
     GeometryArray
-        Dense cells yield one ``Point`` (lon/lat, ``OGC:CRS84``) per row.
+        Dense cells yield one longitude/latitude ``Point`` per row.
         Missing rows in a nullable ``CellArray`` remain ``None``.
 
     Examples
@@ -14273,10 +16213,9 @@ class CellArray(Sequence[_CellT_co]):
     """
     @property
     def area(self) -> npt.NDArray[np.float64]:
-        """Cell areas in square meters, using each grid's area model.
+        """Cell areas in square meters on the WGS 84 ellipsoid.
 
-        H3 and S2 use an authalic-sphere model. Geohash and tile use the WGS 84
-        ellipsoidal area of their lon/lat rectangle.
+        Uses the same model-aware cell boundaries as ``polygon``.
 
         Returns
         -------
@@ -14310,14 +16249,14 @@ class CellArray(Sequence[_CellT_co]):
         Dense cells yield one polygon per row. Missing rows in a nullable
         ``CellArray`` remain ``None``.
     """
-    def children_count(self, depth: int | None = None, /) -> npt.NDArray[np.int64]:
+    def children_count(self, depth: int | None = None, /) -> npt.NDArray[np.float64]:
         """Number of descendant cells each cell has at ``depth``.
 
         The columnar mirror of the scalar ``children_count`` — the count only,
         without materializing the children (which ``children`` does, as ragged
-        rows). Present-row counts are exact 64-bit signed integers; missing rows
-        are represented by ``-1`` to preserve row alignment and stay distinct
-        from max-depth cells with ``0`` children.
+        rows). Present-row counts are integer-valued but are represented as
+        ``float64``; they are exact only when within float64's integer precision.
+        Missing rows are represented by ``NaN`` to preserve row alignment.
 
         Parameters
         ----------
@@ -14328,14 +16267,13 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``int64`` ``numpy.ndarray`` of shape ``(n,)``;
-            missing rows are ``-1``.
+            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``;
+            missing rows are ``NaN``.
 
         Raises
         ------
         GeometryError
-            If ``depth`` is out of range for the grid or coarser than any
-            present cell.
+            If ``depth`` is out of range for the grid.
 
         See Also
         --------
@@ -14344,12 +16282,14 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cells = gm.CellArray([cell, neighbor])
         >>> cells.children_count(9).tolist()
-        [49, 49]
+        [49.0, 49.0]
         """
     def parent(self, depth: int | None = None, /) -> CellArray[_CellT_co]:
         """Parent cell of every input cell.
@@ -14363,15 +16303,12 @@ class CellArray(Sequence[_CellT_co]):
         -------
         CellArray
 
-        Raises
-        ------
-        GeometryError
-            If ``depth`` is out of range or finer than any present cell.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cells = gm.CellArray([cell, neighbor])
@@ -14385,19 +16322,19 @@ class CellArray(Sequence[_CellT_co]):
 
     Returns
     -------
-    ListArray of CellArray
+    Groups of CellArray
         One row of neighbors per input cell, in input order. Neighbor
-        counts vary, so the result is a ListArray, not a rectangular
+        counts vary, so the result is a Groups, not a rectangular
         CellArray. Missing input rows yield ``None`` groups.
     """
     @overload
     def children(
         self: CellArray[_CellT], depth: int | None = None, /
-    ) -> ListArray[CellArray[_CellT]]: ...
+    ) -> Groups[CellArray[_CellT]]: ...
     @overload
     def children(
         self: CellArray[_CellT | None], depth: int | None = None, /
-    ) -> ListArray[CellArray[_CellT] | None]:
+    ) -> Groups[CellArray[_CellT] | None]:
         """Return the child cells of every cell at a finer depth, as ragged rows.
 
         Parameters
@@ -14408,25 +16345,16 @@ class CellArray(Sequence[_CellT_co]):
 
         Returns
         -------
-        ListArray of CellArray
+        Groups of CellArray
             One row of children per input cell, in input order. Missing input
             rows yield ``None`` groups.
-
-        Raises
-        ------
-        GeometryError
-            If ``depth`` is out of range for the grid or coarser than any
-            present cell.
-        TypeError
-            If ``depth`` is not an integer or ``None``.
-        ResourceLimitError
-            If the total number of generated child cells exceeds the output
-            budget.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> children = gm.CellArray([cell]).children(8)[0]
         >>> assert children is not None
         >>> len(children)
@@ -14449,15 +16377,12 @@ class CellArray(Sequence[_CellT_co]):
         -------
         CellArray
 
-        Raises
-        ------
-        GeometryError
-            If ``depth`` is out of range for the grid.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cells = gm.CellArray([cell, neighbor])
@@ -14479,149 +16404,20 @@ class CellArray(Sequence[_CellT_co]):
         -------
         CellArray
 
-        Raises
-        ------
-        GeometryError
-            If ``depth`` is out of range or coarser than any present cell.
-        OverflowError
-            If the uncompacted output size exceeds capacity.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> len(gm.CellArray([cell]).uncompact(8))
         7
         """
-    def union(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None]
-    ) -> CellArray[_CellT]:
-        """Hierarchy-aware set union with another same-grid ``CellArray``.
-
-        Contained cells are absorbed by their ancestors and complete sibling
-        groups merge into parents. Missing rows are skipped; the result is
-        returned in the grid's public identity order.
-
-        Parameters
-        ----------
-        other : CellArray
-            Same-grid cell array to union with.
-
-        Returns
-        -------
-        CellArray
-
-        Raises
-        ------
-        TypeError
-            If ``other`` is not a ``CellArray``.
-        GeometryError
-            If ``other`` belongs to a different grid system.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> a = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
-        >>> b = gm.CellArray([gm.Tile(x=1, y=0, zoom=1)])
-        >>> len(a.union(b))
-        2
-        """
-    def intersection(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None]
-    ) -> CellArray[_CellT]:
-        """Hierarchy-aware set intersection with another same-grid ``CellArray``.
-
-        Cells survive where the two sets overlap; ancestor/descendant overlap
-        keeps the finer cell. Missing rows are skipped; the result is returned
-        in the grid's public identity order.
-
-        Parameters
-        ----------
-        other : CellArray
-            Same-grid cell array to intersect with.
-
-        Returns
-        -------
-        CellArray
-
-        Raises
-        ------
-        TypeError
-            If ``other`` is not a ``CellArray``.
-        GeometryError
-            If ``other`` belongs to a different grid system.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> a = gm.CellArray([gm.Tile(x=0, y=0, zoom=0)])
-        >>> b = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
-        >>> a.intersection(b) == b
-        True
-        """
-    def difference(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None]
-    ) -> CellArray[_CellT]:
-        """Hierarchy-aware set difference removing ``other`` from this ``CellArray``.
-
-        Cells partially covered by ``other`` split into children until the
-        remainder is exact. Missing rows are skipped; the result is returned
-        in the grid's public identity order.
-
-        Parameters
-        ----------
-        other : CellArray
-            Same-grid cell array to subtract.
-
-        Returns
-        -------
-        CellArray
-
-        Raises
-        ------
-        TypeError
-            If ``other`` is not a ``CellArray``.
-        GeometryError
-            If ``other`` belongs to a different grid system.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> parent = gm.CellArray([gm.Tile(x=0, y=0, zoom=0)])
-        >>> child = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
-        >>> len(parent.difference(child))
-        3
-        """
-    def __or__(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
-    ) -> CellArray[_CellT]:
-        """Return self|value."""
-    def __ror__(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
-    ) -> CellArray[_CellT]:
-        """Return value|self."""
-    def __and__(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
-    ) -> CellArray[_CellT]:
-        """Return self&value."""
-    def __rand__(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
-    ) -> CellArray[_CellT]:
-        """Return value&self."""
-    def __sub__(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
-    ) -> CellArray[_CellT]:
-        """Return self-value."""
-    def __rsub__(
-        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
-    ) -> CellArray[_CellT]:
-        """Return value-self."""
     def to_polygon(self) -> Polygon | MultiPolygon:
-        """Dissolve this cell set into one WGS 84 longitude/latitude outline.
-        Missing rows are skipped; this is a set operation over present cells.
-        A seam-crossing outline preserves support on both sides of ±180° rather
-        than filling through the map's middle; the seam cut is not part of
-        the represented cell boundary.
+        """Dissolve this cell set into one WGS 84 outline in the grid's boundary
+        model. Missing rows are skipped; this is a set operation over present
+        cells. H3/S2 retain spherical arcs across ±180°. Chart-grid output keeps
+        both seam sides without treating its cut edge as a cell boundary.
 
         Returns
         -------
@@ -14630,7 +16426,9 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> gm.CellArray([cell]).to_polygon().geometry_type
         'Polygon'
         """
@@ -14894,7 +16692,9 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
+        >>> cell = gm.h3_cover(p, resolution=7)[0]
+        >>> assert cell is not None
         >>> type(gm.CellArray([cell]).to_numpy()).__name__
         'ndarray'
         """
@@ -14923,8 +16723,7 @@ class CellArray(Sequence[_CellT_co]):
     @overload
     def __array__(
         self: CellArray[_CellT | None],
-        dtype: type[object]
-        | type[np.object_]
+        dtype: type[object | np.object_]
         | np.dtype[np.object_]
         | Literal['O', 'object'],
         copy: bool | None = None,
@@ -14961,7 +16760,7 @@ class H3VertexArrayIterator:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
     def __iter__(self) -> Self:
         """Implement iter(self)."""
@@ -15048,11 +16847,17 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         GeometryArray
-            One ``Point`` (lon/lat, ``OGC:CRS84``) per vertex.
+            One longitude/latitude Point in the H3 grid's Spherical Space per
+            vertex.
         """
     @property
     def nbytes(self) -> int:
-        """Logical id payload in bytes (``len * 8``)."""
+        """Logical id payload in bytes (``len * 8``).
+
+        Returns
+        -------
+        int
+        """
     def to_numpy(self) -> npt.NDArray[np.uint64]:
         """Return a read-only ``uint64`` ndarray view of the id column.
 
@@ -15066,7 +16871,8 @@ class H3VertexArray(Sequence[H3Vertex]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> edges = cell.edges
         >>> type(edges.to_numpy()).__name__
         'ndarray'
@@ -15084,8 +16890,7 @@ class H3VertexArray(Sequence[H3Vertex]):
     @overload
     def __array__(
         self,
-        dtype: type[object]
-        | type[np.object_]
+        dtype: type[object | np.object_]
         | np.dtype[np.object_]
         | Literal['O', 'object'],
         copy: bool | None = None,
@@ -15121,7 +16926,8 @@ class H3VertexArray(Sequence[H3Vertex]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> edges = cell.edges
         >>> unique, counts = edges.value_counts()
         >>> counts.tolist()
@@ -15140,7 +16946,8 @@ class H3VertexArray(Sequence[H3Vertex]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> edges = cell.edges
         >>> codes, unique = edges.factorize()
         >>> len(codes) == len(edges)
@@ -15161,11 +16968,6 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         int
-
-        Raises
-        ------
-        ValueError
-            If ``value`` is not found in ``[start, stop)``.
         """
     def count(self, value: object) -> int:
         """Number of elements with the same id.
@@ -15180,7 +16982,6 @@ class H3VertexArray(Sequence[H3Vertex]):
         int
         """
     def __sizeof__(self) -> int: ...
-    def __repr__(self) -> str: ...
     def __reduce__(self) -> tuple[Any, tuple[list[int]]]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object) -> Self: ...
@@ -15276,7 +17077,7 @@ class H3EdgeArrayIterator:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
     def __iter__(self) -> Self:
         """Implement iter(self)."""
@@ -15384,7 +17185,8 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> edges = cell.edges
         >>> edges.reverse()[0].token
         '1672830829ffffff'
@@ -15396,11 +17198,12 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         GeometryArray
-            One ``LineString`` (lon/lat, ``OGC:CRS84``) per edge.
+            One longitude/latitude LineString in the H3 grid's Spherical Space
+            per edge.
         """
     @property
     def length(self) -> npt.NDArray[np.float64]:
-        """Length of every edge in meters (spherical, like `H3Cell.area`).
+        """Length of every H3 edge in meters, as defined by H3.
 
         Returns
         -------
@@ -15409,7 +17212,12 @@ class H3EdgeArray(Sequence[H3Edge]):
         """
     @property
     def nbytes(self) -> int:
-        """Logical id payload in bytes (``len * 8``)."""
+        """Logical id payload in bytes (``len * 8``).
+
+        Returns
+        -------
+        int
+        """
     def to_numpy(self) -> npt.NDArray[np.uint64]:
         """Return a read-only ``uint64`` ndarray view of the id column.
 
@@ -15423,7 +17231,8 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> edges = cell.edges
         >>> type(edges.to_numpy()).__name__
         'ndarray'
@@ -15441,8 +17250,7 @@ class H3EdgeArray(Sequence[H3Edge]):
     @overload
     def __array__(
         self,
-        dtype: type[object]
-        | type[np.object_]
+        dtype: type[object | np.object_]
         | np.dtype[np.object_]
         | Literal['O', 'object'],
         copy: bool | None = None,
@@ -15478,7 +17286,8 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> edges = cell.edges
         >>> unique, counts = edges.value_counts()
         >>> counts.tolist()
@@ -15497,7 +17306,8 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> edges = cell.edges
         >>> codes, unique = edges.factorize()
         >>> len(codes) == len(edges)
@@ -15518,11 +17328,6 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         int
-
-        Raises
-        ------
-        ValueError
-            If ``value`` is not found in ``[start, stop)``.
         """
     def count(self, value: object) -> int:
         """Number of elements with the same id.
@@ -15537,7 +17342,6 @@ class H3EdgeArray(Sequence[H3Edge]):
         int
         """
     def __sizeof__(self) -> int: ...
-    def __repr__(self) -> str: ...
     def __reduce__(self) -> tuple[Any, tuple[list[int]]]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object) -> Self: ...
@@ -15632,9 +17436,6 @@ class _Cell:
     def __sizeof__(self) -> int:
         """``sys.getsizeof`` support: scalar cells are heap-free value ids."""
     @property
-    def depth(self) -> int:
-        """Uniform hierarchy depth of this cell (resolution, level, precision, or zoom)."""
-    @property
     def token(self) -> str:
         """Cell token.
 
@@ -15642,17 +17443,9 @@ class _Cell:
         -------
         str
         """
-    def __str__(self) -> str:
-        """Return the canonical cell token."""
-    def __repr__(self) -> str:
-        """Return the angle-bracket cell display summary."""
-    def _repr_svg_(self) -> str:
-        """Standalone SVG preview of the cell's polygon footprint for Jupyter."""
-    def _repr_html_(self) -> str:
-        """HTML preview of the cell (repr header + SVG footprint) for Jupyter."""
     @property
     def center(self) -> Point:
-        """Cell center as a WGS84 ``Point`` (lon/lat).
+        """Cell center as a longitude/latitude ``Point`` in the grid's complete WGS 84 Space.
 
         Returns
         -------
@@ -15687,7 +17480,7 @@ class _Cell:
         """
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — cells are immutable
-        values, so a copy is the original (like ``tuple``).
+        values, so a copy IS the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -15718,9 +17511,9 @@ class _NumericCell(_Cell):
         -------
         int
         """
-    def contains(self, other: Self | _IntScalarInput | str) -> bool:
+    def contains(self, other: Self | int | str) -> bool:
         """Whether this cell contains another cell."""
-    def intersects(self, other: Self | _IntScalarInput | str) -> bool:
+    def intersects(self, other: Self | int | str) -> bool:
         """Whether this cell intersects another cell."""
     def __reduce__(self) -> tuple[object, tuple[int]]:
         """Pickle support: a cell is its identity value."""
@@ -15773,8 +17566,6 @@ class H3Vertex:
         TypeError
             If ``value`` is not an `H3Vertex`, int, or str.
         """
-    def __str__(self) -> str: ...
-    def __repr__(self) -> str: ...
     @property
     def id(self) -> int:
         """The vertex's 64-bit H3 index.
@@ -15798,7 +17589,7 @@ class H3Vertex:
         Returns
         -------
         Point
-            Longitude/latitude point tagged ``OGC:CRS84``.
+            Longitude/latitude point in the H3 grid's Spherical Space.
         """
     def __int__(self) -> int:
         """int(self)"""
@@ -15823,7 +17614,7 @@ class H3Vertex:
     __match_args__: Final = ('id',)
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — vertices are immutable
-        values, so a copy is the original (like ``tuple``).
+        values, so a copy IS the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -15873,8 +17664,6 @@ class H3Edge:
         TypeError
             If ``value`` is not an `H3Edge`, int, or str.
         """
-    def __str__(self) -> str: ...
-    def __repr__(self) -> str: ...
     @property
     def id(self) -> int:
         """The edge's 64-bit H3 index.
@@ -15917,7 +17706,8 @@ class H3Edge:
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> edge = cell.edge(neighbor)
@@ -15931,11 +17721,11 @@ class H3Edge:
         Returns
         -------
         LineString
-            Longitude/latitude line tagged ``OGC:CRS84``.
+            Longitude/latitude line in the H3 grid's Spherical Space.
         """
     @property
     def length(self) -> float:
-        """Length of the edge in meters (spherical, like `H3Cell.area`).
+        """Length of the H3 edge in meters, as defined by H3.
 
         Returns
         -------
@@ -15974,7 +17764,7 @@ class H3Edge:
     __match_args__: Final = ('id',)
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — edges are immutable values,
-        so a copy is the original (like ``tuple``).
+        so a copy IS the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -16065,7 +17855,8 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
+        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), precision=6)[0]
+        >>> assert cell is not None
         >>> cell.parent().token
         '9q8yy'
         """
@@ -16093,7 +17884,8 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
+        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), precision=6)[0]
+        >>> assert cell is not None
         >>> len(cell.children())
         32
         """
@@ -16120,7 +17912,8 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
+        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), precision=6)[0]
+        >>> assert cell is not None
         >>> cell.children_count()
         32
         """
@@ -16147,7 +17940,8 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
+        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), precision=6)[0]
+        >>> assert cell is not None
         >>> cell.contains(cell)
         True
         """
@@ -16174,7 +17968,8 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
+        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), precision=6)[0]
+        >>> assert cell is not None
         >>> cell.intersects(cell.parent())
         True
         """
@@ -16269,7 +18064,8 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> cell.parent(resolution=6).token
         '86283082fffffff'
         """
@@ -16297,7 +18093,8 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> len(cell.children(resolution=8))
         7
         """
@@ -16310,7 +18107,7 @@ class H3Cell(_NumericCell):
         -------
         int
         """
-    def is_neighbor(self, other: H3Cell | _IntScalarInput | str) -> bool:
+    def is_neighbor(self, other: H3Cell | int | str) -> bool:
         """Test whether ``other`` is an edge-adjacent neighbor of this cell.
 
         Parameters
@@ -16332,13 +18129,14 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cell.is_neighbor(neighbor)
         True
         """
-    def local_ij(self, origin: H3Cell | _IntScalarInput | str) -> tuple[int, int]:
+    def local_ij(self, origin: H3Cell | int | str) -> tuple[int, int]:
         """Local ``(i, j)`` coordinates of this cell relative to ``origin``
         (the H3 local-IJ indexing space, for grid algebra around an anchor).
 
@@ -16362,7 +18160,8 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> cell.local_ij(cell)
         (160, 88)
         """
@@ -16379,18 +18178,11 @@ class H3Cell(_NumericCell):
         -------
         H3Cell
 
-        Raises
-        ------
-        GeometryError
-            If ``(i, j)`` cannot be mapped back to a valid H3 cell from this
-            origin.
-        TypeError
-            If ``i`` or ``j`` is not an integer.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> cell.cell_from_local_ij(160, 88).token
         '872830828ffffff'
         """
@@ -16408,17 +18200,11 @@ class H3Cell(_NumericCell):
         -------
         int or None
 
-        Raises
-        ------
-        GeometryError
-            If ``resolution`` is out of range (``0``-``15``).
-        TypeError
-            If ``resolution`` is not an integer.
-
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> child = cell.children(resolution=8)[0]
         >>> assert child is not None
         >>> child.child_position(7)
@@ -16455,7 +18241,8 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> cell.children_count(resolution=8)
         7
         """
@@ -16481,7 +18268,8 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> cell.center_child(resolution=8).token
         '8828308281fffff'
         """
@@ -16514,7 +18302,8 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> cell.child_at(0, 8).token
         '8828308281fffff'
         """
@@ -16531,7 +18320,7 @@ class H3Cell(_NumericCell):
         H3VertexArray
             Five vertices for a pentagon, six for a hexagon.
         """
-    def edge(self, destination: H3Cell | _IntScalarInput | str) -> H3Edge:
+    def edge(self, destination: H3Cell | int | str) -> H3Edge:
         """Return the directed edge from this cell to a neighboring cell.
 
         Parameters
@@ -16569,9 +18358,10 @@ class H3Cell(_NumericCell):
         H3EdgeArray
         """
     def grid_disk(
-        self, k: int, *, max_cells: int | None = 1000000
+        self, k: SupportsIndex, *, max_cells: SupportsIndex | None = 1000000
     ) -> CellArray[H3Cell]:
         """Return cells within k grid steps (filled disk).
+        A radius beyond the graph's reach returns every cell at this resolution.
 
         Parameters
         ----------
@@ -16587,21 +18377,21 @@ class H3Cell(_NumericCell):
         Raises
         ------
         GeometryError
-            If ``k`` or ``max_cells`` is negative or out of range.
-        ResourceLimitError
-            If the result exceeds ``max_cells``.
+            If ``k`` is negative or the result exceeds ``max_cells``.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> len(cell.grid_disk(1))
         7
         """
     def grid_ring(
-        self, k: int, *, max_cells: int | None = 1000000
+        self, k: SupportsIndex, *, max_cells: SupportsIndex | None = 1000000
     ) -> CellArray[H3Cell]:
         """Return cells exactly ``k`` grid steps away (hollow ring).
+        A radius beyond the graph's reach returns an empty array.
 
         Parameters
         ----------
@@ -16617,19 +18407,21 @@ class H3Cell(_NumericCell):
         Raises
         ------
         GeometryError
-            If ``k`` or ``max_cells`` is negative or out of range.
-        ResourceLimitError
-            If the result exceeds ``max_cells``.
+            If ``k`` is negative or the result exceeds ``max_cells``.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> len(cell.grid_ring(1))
         6
         """
-    def grid_distance(self, other: H3Cell | _IntScalarInput | str) -> int:
+    def grid_distance(self, other: H3Cell | int | str) -> int:
         """Grid-step distance to another cell.
+
+        All base-cell pairs and pairs at most two hops apart are supported.
+        Other pairs require a successful local-coordinate traversal.
 
         Parameters
         ----------
@@ -16643,23 +18435,27 @@ class H3Cell(_NumericCell):
         Raises
         ------
         GeometryError
-            If the cells cannot be connected (different resolutions or too far apart).
+            If the cells have different resolutions or local traversal is unavailable.
         ParseError
             If ``other`` is not a valid H3 cell.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cell.grid_distance(neighbor)
         1
         """
     def grid_path(
-        self, other: H3Cell | _IntScalarInput | str, *, max_cells: int | None = 1000000
+        self, other: H3Cell | int | str, *, max_cells: SupportsIndex | None = 1000000
     ) -> CellArray[H3Cell]:
-        """Grid path of cells to another cell.
+        """Shortest edge-adjacent path, including both endpoint cells.
+
+        All base-cell pairs and pairs at most two hops apart are supported.
+        Other pairs require a successful local-coordinate traversal.
 
         Parameters
         ----------
@@ -16675,16 +18471,16 @@ class H3Cell(_NumericCell):
         Raises
         ------
         GeometryError
-            If the cells cannot be connected or ``max_cells`` is invalid.
-        ResourceLimitError
-            If the path exceeds ``max_cells``.
+            If resolutions differ, local traversal is unavailable, or the result
+            exceeds ``max_cells``.
         ParseError
             If ``other`` is not a valid H3 cell.
 
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7)[0]
+        >>> assert cell is not None
         >>> nbr = list(cell.neighbors)[0]
         >>> assert nbr is not None
         >>> len(cell.grid_path(nbr))
@@ -16772,7 +18568,8 @@ class S2Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
+        >>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), level=12)[0]
+        >>> assert cell is not None
         >>> cell.parent(10).token
         '808581'
         """
@@ -16800,7 +18597,8 @@ class S2Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
+        >>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), level=12)[0]
+        >>> assert cell is not None
         >>> len(cell.children(13))
         4
         """
@@ -16827,7 +18625,8 @@ class S2Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
+        >>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), level=12)[0]
+        >>> assert cell is not None
         >>> cell.children_count(13)
         4
         """
@@ -16841,8 +18640,8 @@ class Tile(_NumericCell):
     moves (``parent``/``children``/``neighbors``). The token is the Bing
     quadkey (empty at ``z0``); the 64-bit id packs ``(zoom, Morton x/y)``
     so sorted ids group spatial neighbors. Convert via ``Tile(value)``,
-    ``Tile(Point(...), zoom=...)``, ``Tile(lon, lat, zoom=...)``, or
-    ``Tile(x=..., y=..., zoom=...)``. Explicit tile coordinates are keyword-only.
+    ``Tile(Point(...), zoom=...)``, ``Tile(lon=..., lat=..., zoom=...)``, or
+    ``Tile(x=..., y=..., zoom=...)``. Coordinate frames are always named.
     Geographic point ownership follows the emitted binary64 tile boundaries,
     with longitude west-inclusive/east-exclusive and latitude
     north-inclusive/south-exclusive ties. This is a representational boundary
@@ -16853,7 +18652,12 @@ class Tile(_NumericCell):
 
     @property
     def zoom(self) -> int:
-        """Zoom level of this tile (``0``-``29``)."""
+        """Zoom level of this tile (``0``-``29``).
+
+        Returns
+        -------
+        int
+        """
     @overload
     def __new__(cls, value: Tile | _IntScalarInput | str, /) -> Tile: ...
     @overload
@@ -16861,10 +18665,10 @@ class Tile(_NumericCell):
     @overload
     def __new__(
         cls,
-        value: _FloatScalarInput,
         /,
-        lat: _FloatScalarInput,
         *,
+        lon: _FloatScalarInput,
+        lat: _FloatScalarInput,
         zoom: _IntScalar,
     ) -> Tile: ...
     @overload
@@ -16876,17 +18680,18 @@ class Tile(_NumericCell):
         y: _IntScalar,
         zoom: _IntScalar,
     ) -> Tile:
-        """One XYZ tile from a packed id, quadkey, lon/lat pair, point geometry,
+        """One XYZ tile from a packed id, quadkey, lon/lat keywords, point geometry,
         or explicit ``x=``/``y=`` tile coordinates.
 
         Parameters
         ----------
-        value : Tile, int, str, float, or Point, optional
-            An existing tile, id, quadkey, longitude of a ``lon, lat`` pair, or
-            a point geometry when paired with ``zoom``.
+        value : Tile, int, str, or Point, optional
+            A tile id/quadkey, or a point geometry when paired with ``zoom``.
 
-        lat : float, optional
-            Latitude when ``value`` is a scalar longitude.
+        lon, lat : float, optional
+            Geographic coordinates, supplied together with ``zoom``. They are
+            keyword-only because two bare numbers do not select a coordinate
+            frame.
 
         zoom : int, optional
             Zoom level (``0``-``29``); keyword-only, required for every
@@ -16897,6 +18702,10 @@ class Tile(_NumericCell):
             inferred from a positional pair, so lon/lat can't be misread as
             tile coordinates.
 
+        Returns
+        -------
+        Tile
+
         Raises
         ------
         ParseError
@@ -16904,16 +18713,8 @@ class Tile(_NumericCell):
         GeometryError
             If ``zoom`` is out of range, or ``x``/``y`` is outside
             ``[0, 2**zoom)``.
-        OverflowError
-            If ``x`` or ``y`` does not fit in a 64-bit signed integer.
         InvalidGeometryError
             If a scalar coordinate is non-finite or out of range.
-
-        Examples
-        --------
-        >>> import gometry as gm
-        >>> gm.Tile(13.4, 52.5, zoom=10).zoom
-        10
         """
     def parent(self, zoom: int | None = None) -> Tile:
         """Parent cell at a coarser zoom.
@@ -16937,7 +18738,8 @@ class Tile(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
+        >>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), zoom=10)[0]
+        >>> assert cell is not None
         >>> parent = cell.parent()
         >>> assert parent is not None
         >>> str(parent)
@@ -16967,7 +18769,8 @@ class Tile(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
+        >>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), zoom=10)[0]
+        >>> assert cell is not None
         >>> len(cell.children())
         4
         """
@@ -16994,19 +18797,35 @@ class Tile(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
+        >>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), zoom=10)[0]
+        >>> assert cell is not None
         >>> cell.children_count()
         4
         """
     @property
     def x(self) -> int:
-        """Tile column (west to east)."""
+        """Tile column (west to east).
+
+        Returns
+        -------
+        int
+        """
     @property
     def y(self) -> int:
-        """Tile row (north to south)."""
+        """Tile row (north to south).
+
+        Returns
+        -------
+        int
+        """
     @property
     def morton(self) -> int:
-        """The Morton (Z-order) index of ``x``/``y`` within this zoom."""
+        """The Morton (Z-order) index of ``x``/``y`` within this zoom.
+
+        Returns
+        -------
+        int
+        """
 
 @final
 class ValidationReport:
@@ -17017,6 +18836,7 @@ class ValidationReport:
     pinpoints it, ``report.path`` addresses the offending part, and
     ``report.code``/``report.detail`` provide stable machine-readable and
     human-readable issue data.
+    Validation reports describe invalid geometries and their reasons.
     """
     def __new__(cls, _nonconstructible: Never, /) -> Self:
         """Validation reports are returned by ``geom.validate()``."""
@@ -17031,10 +18851,8 @@ class ValidationReport:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's platform integer range.
+            If the reported size exceeds Python's ``Py_ssize_t`` range.
         """
-    def __repr__(self) -> str:
-        """Return the bounded representation of this validation report."""
     def __copy__(self) -> Self:
         """``copy.copy`` returns the report itself — it is an immutable value."""
     def __deepcopy__(self, memo: object) -> Self:
@@ -17047,32 +18865,61 @@ class ValidationReport:
         """Pickle support: serialize the geometry only; the verdict is recomputed
         on unpickle (never trusts derived state in the payload).
         """
-    __match_args__: Final = ('is_valid', 'reason', 'location', 'path', 'code', 'detail')
+    __match_args__: Final = ('valid', 'reason', 'location', 'path', 'code', 'detail')
     def __bool__(self) -> bool:
         """True if self else False"""
     @property
-    def is_valid(self) -> bool:
-        """Whether the geometry is valid (also the report's truth value)."""
+    def valid(self) -> bool:
+        """Whether the geometry is valid (also the report's truth value).
+
+        Returns
+        -------
+        bool
+        """
     @property
     def reason(self) -> str | None:
-        """Human-readable reason for the first validity problem, or ``None``."""
+        """Human-readable reason for the first validity problem, or ``None``.
+
+        Returns
+        -------
+        str or None
+        """
     @property
     def code(self) -> str | None:
-        """Stable machine-readable validity code, or ``None`` for a valid report."""
+        """Stable machine-readable validity code, or ``None`` for a valid report.
+
+        Returns
+        -------
+        str or None
+        """
     @property
     def detail(self) -> str | None:
-        """Detail for the first validity issue, or ``None`` for a valid report."""
+        """Detail for the first validity issue, or ``None`` for a valid report.
+
+        Returns
+        -------
+        str or None
+        """
     @property
     def location(self) -> tuple[float, float] | None:
         """``(x, y)`` location of the first problem, when known.
 
-        For geographic topology issues, the location is a canonical coordinate
-        of the contact point or overlap, chosen deterministically by minimum
-        latitude then longitude.
+        For quotient-topology issues, the location is a canonical coordinate of
+        the issue's contact set, chosen deterministically by minimum latitude
+        then longitude.
+
+        Returns
+        -------
+        tuple or None
         """
     @property
     def path(self) -> str | None:
-        """Structural path to the first problem (e.g. ``'$.shell'``), when known."""
+        """Structural path to the first problem (e.g. ``'$.shell'``), when known.
+
+        Returns
+        -------
+        str or None
+        """
 
 @overload
 def box(
@@ -17081,9 +18928,10 @@ def box(
     maxx: _FloatScalarInput,
     maxy: _FloatScalarInput,
     *,
-    crs: None = None,
-    ccw: bool = True,
-    epoch: _EpochInput | None = None,
+    space: None = None,
+    ccw: bool | None = None,
+    tolerance: _FloatScalarInput | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> Polygon: ...
 @overload
 def box(
@@ -17092,9 +18940,10 @@ def box(
     maxx: _FloatScalarInput,
     maxy: _FloatScalarInput,
     *,
-    crs: CrsInput,
-    ccw: bool = True,
-    epoch: _EpochInput | None = None,
+    space: Space,
+    ccw: bool | None = None,
+    tolerance: _FloatScalarInput | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> Polygon | MultiPolygon: ...
 @overload
 def box(
@@ -17103,32 +18952,34 @@ def box(
     maxx: _FloatScalarInput,
     maxy: _FloatScalarInput,
     *,
-    crs: CrsInput | None,
-    ccw: bool = True,
-    epoch: _EpochInput | None = None,
+    space: Space | None,
+    ccw: bool | None = None,
+    tolerance: _FloatScalarInput | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> Polygon | MultiPolygon:
     """Create a rectangular polygon from bounds ``(minx, miny, maxx, maxy)``.
 
     Parameters
     ----------
     minx, miny, maxx, maxy : float
-        Finite rectangle bounds. With a geographic CRS, ``minx > maxx`` selects
-        the interval crossing the frame's longitude seam.
+        Finite rectangle bounds.
 
-    crs : CRS-like, optional
-        CRS label (EPSG code, authority string, or WKT); attached as metadata,
-        coordinates are not transformed.
-        With a geographic CRS, bounds within the frame's native longitude and
-        latitude ranges use chart edges along parallels and meridians. A
-        seam-crossing interval returns a `MultiPolygon`; ``(-half_period,
-        half_period)`` selects the full longitude band. Ordered bounds outside
-        those ranges retain the corner-only, unwrapped construction.
+    space : Space, optional
+        Complete interpretation assigned to the rectangle. Coordinates are not
+        transformed. A geographic CRS alone does not enable wrapping. Chart and
+        Spherical bounds may use ``minx > maxx`` for a seam-crossing interval.
 
-    ccw : bool, default True
-        If ``True`` the ring is counter-clockwise; ``False`` makes it clockwise.
+    tolerance : float, optional
+        Positional tolerance in metres for Spherical refinement. Omission selects
+        a scale-aware default; zero requests the highest practical fidelity under
+        the construction budget.
 
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    unit : {'meters'} or None, default None
+        ``tolerance`` is a physical distance in metres.
+
+    ccw : bool or None, default None
+        Select ring winding for Planar bounds. ``None`` uses the ordinary
+        orientation; explicit values are not accepted for geographic models.
 
     Returns
     -------
@@ -17139,11 +18990,9 @@ def box(
     ------
     InvalidGeometryError
         If a bound is non-finite or south exceeds north.
-    CRSError
-        If ``epoch`` is set without ``crs``.
     GeometryError
-        If ``epoch`` is invalid, bounds are unordered outside a valid geographic
-        seam crossing, or seam-crossing bounds lie outside their CRS frame.
+        If Planar bounds are unordered, geographic bounds lie outside their
+        frame, or ``ccw`` is supplied for Chart/Spherical Space.
 
     Examples
     --------
@@ -17152,7 +19001,7 @@ def box(
     'POLYGON ((0 0, 2 0, 2 1, 0 1, 0 0))'
     >>> gm.box(0, 0, 2, 1, ccw=False).to_wkt()
     'POLYGON ((0 0, 0 1, 2 1, 2 0, 0 0))'
-    >>> gm.box(170, -10, -170, 10, crs=4326).bounds
+    >>> gm.box(170, -10, -170, 10, space=gm.Space(crs=4326, model='chart')).bounds
     (170.0, -10.0, -170.0, 10.0)
     """
 
@@ -17163,8 +19012,7 @@ def points(
     *,
     z: FloatInput | None = None,
     m: FloatInput | None = None,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    space: Space | None = None,
 ) -> GeometryArray[Point]: ...
 @overload
 def points(
@@ -17173,8 +19021,7 @@ def points(
     *,
     z: FloatInput | None = None,
     m: FloatInput | None = None,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    space: Space | None = None,
 ) -> GeometryArray[Point]:
     """Create a ``GeometryArray`` of points from parallel coordinate columns.
 
@@ -17192,12 +19039,11 @@ def points(
     z, m : float or sequence of float, optional
         Z and M ordinates, broadcast like ``x``/``y``.
 
-    crs : CRS-like, optional
-        CRS label (EPSG code, authority string, or WKT); attached as metadata,
-        coordinates are not transformed.
-
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    space : Space, optional
+        Complete interpretation assigned to raw coordinates and checked against
+        native points. Omission infers native context or defaults raw coordinates
+        to unreferenced planar. Mixed chart/spherical native points require an
+        explicit common Space. Coordinates are not transformed.
 
     Returns
     -------
@@ -17209,9 +19055,11 @@ def points(
     InvalidGeometryError
         If columns differ in length or are non-finite.
     CRSError
-        If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        If a native input CRS cannot be resolved.
+    CRSMismatchError
+        If native points have incompatible coordinate reference systems or epochs.
     GeometryError
-        If ``epoch`` is invalid.
+        If native point models require an explicit common Space.
 
     See Also
     --------
@@ -17235,9 +19083,10 @@ def boxes(
     maxx: FloatInput,
     maxy: FloatInput,
     *,
-    crs: None = None,
-    ccw: bool = True,
-    epoch: _EpochInput | None = None,
+    space: None = None,
+    ccw: bool | None = None,
+    tolerance: FloatInput | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[Polygon]: ...
 @overload
 def boxes(
@@ -17246,9 +19095,10 @@ def boxes(
     maxx: FloatInput,
     maxy: FloatInput,
     *,
-    crs: CrsInput,
-    ccw: bool = True,
-    epoch: _EpochInput | None = None,
+    space: Space,
+    ccw: bool | None = None,
+    tolerance: FloatInput | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[Polygon | MultiPolygon]: ...
 @overload
 def boxes(
@@ -17257,9 +19107,10 @@ def boxes(
     maxx: FloatInput,
     maxy: FloatInput,
     *,
-    crs: CrsInput | None,
-    ccw: bool = True,
-    epoch: _EpochInput | None = None,
+    space: Space | None,
+    ccw: bool | None = None,
+    tolerance: FloatInput | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[Polygon | MultiPolygon]:
     """Create a ``GeometryArray`` of rectangular polygons from bound columns.
 
@@ -17269,16 +19120,22 @@ def boxes(
         Rectangle bounds per row. Scalars broadcast numpy-style; four scalar
         bounds produce a one-row array.
 
-    crs : CRS-like, optional
-        CRS applied to every box. Geographic rows follow the same native-range
-        chart-edge and corner-only unwrapped rules as `box`; west > east selects
-        a seam-crossing interval.
+    space : Space, optional
+        Complete interpretation assigned to every box. A geographic CRS alone
+        does not enable wrapping. Chart and Spherical bounds may use ``minx >
+        maxx`` for a seam-crossing interval.
 
-    ccw : bool, default True
-        If ``True`` each ring is counter-clockwise; ``False`` makes it clockwise.
+    tolerance : float or sequence of float, optional
+        Positional tolerance in metres for Spherical refinement. Omission selects
+        a per-row scale-aware default; zero requests the highest practical fidelity
+        under each row's budget.
 
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    unit : {'meters'} or None, default None
+        ``tolerance`` is a physical distance in metres.
+
+    ccw : bool or None, default None
+        Select ring winding for Planar bounds. ``None`` uses the ordinary
+        orientation; explicit values are not accepted for geographic models.
 
     Returns
     -------
@@ -17289,26 +19146,23 @@ def boxes(
     ------
     InvalidGeometryError
         If a bound is non-finite or south exceeds north in any row.
-    CRSError
-        If ``epoch`` is set without ``crs``.
     GeometryError
-        If ``epoch`` is invalid, bounds are unordered outside a valid geographic
-        seam crossing, or seam-crossing bounds lie outside their CRS frame.
+        If Planar bounds are unordered, geographic bounds lie outside their
+        frame, or ``ccw`` is supplied for Chart/Spherical Space.
 
     Examples
     --------
     >>> import gometry as gm
     >>> gm.boxes(0, 0, [1, 2], [1, 2]).to_wkt()
     ['POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))', 'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))']
-    >>> gm.boxes([170], [-10], [-170], [10], crs=4326)[0].bounds
+    >>> gm.boxes([170], [-10], [-170], [10], space=gm.Space(crs=4326, model='chart'))[0].bounds
     (170.0, -10.0, -170.0, 10.0)
     """
 
 def line_strings(
     values: Iterable[LineString | _CoordinatesInput],
     *,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    space: Space | None = None,
 ) -> GeometryArray[LineString]:
     """Create a ``GeometryArray`` of linestrings from coordinate rows or Linestrings.
 
@@ -17318,11 +19172,11 @@ def line_strings(
         Each member is a ``LineString`` or a raw coordinate sequence accepted
         by `LineString`.
 
-    crs : CRS-like, optional
-        CRS applied to every linestring.
-
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    space : Space, optional
+        Complete interpretation assigned to raw rows and checked against native
+        rows. Omission infers native context or defaults raw coordinates to
+        unreferenced planar. Native curves must already use the selected model.
+        Coordinates are not transformed.
 
     Returns
     -------
@@ -17336,11 +19190,11 @@ def line_strings(
     TypeError
         If a geometry row is not a ``LineString``.
     CRSError
-        If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        If a native input CRS cannot be resolved.
     CRSMismatchError
-        If geometry rows do not share a CRS or coordinate epoch.
+        If native rows have incompatible coordinate reference systems or epochs.
     GeometryError
-        If ``epoch`` is not a finite decimal year.
+        If native models cannot be combined in the selected Space.
 
     Examples
     --------
@@ -17353,8 +19207,7 @@ def line_strings(
 def polygons(
     values: Iterable[Polygon | _CoordinatesInput | _RingsInput],
     *,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    space: Space | None = None,
 ) -> GeometryArray[Polygon]:
     """Create a ``GeometryArray`` of polygons from raw coordinates or Polygons.
 
@@ -17364,11 +19217,11 @@ def polygons(
         Each member is a ``Polygon``, a raw shell coordinate sequence, or
         ``[shell, *holes]``.
 
-    crs : CRS-like, optional
-        CRS applied to every polygon.
-
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    space : Space, optional
+        Complete interpretation assigned to raw rows and checked against native
+        rows. Omission infers native context or defaults raw coordinates to
+        unreferenced planar. Native curves must already use the selected model.
+        Coordinates are not transformed.
 
     Returns
     -------
@@ -17382,11 +19235,11 @@ def polygons(
     TypeError
         If a geometry row is not a ``Polygon``.
     CRSError
-        If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        If a native input CRS cannot be resolved.
     CRSMismatchError
-        If geometry rows do not share a CRS or coordinate epoch.
+        If native rows have incompatible coordinate reference systems or epochs.
     GeometryError
-        If ``epoch`` is not a finite decimal year.
+        If native models cannot be combined in the selected Space.
 
     Examples
     --------
@@ -17399,8 +19252,7 @@ def polygons(
 def multi_points(
     values: Iterable[MultiPoint | Iterable[Point | _Coordinate] | _CoordinatesInput],
     *,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    space: Space | None = None,
 ) -> GeometryArray[MultiPoint]:
     """Create a ``GeometryArray`` of multipoints from per-row inputs.
 
@@ -17410,11 +19262,11 @@ def multi_points(
         Each member is a ``MultiPoint`` or input accepted by `MultiPoint`,
         including ``Point`` members and raw coordinate values.
 
-    crs : CRS-like, optional
-        CRS applied to every multipoint.
-
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    space : Space, optional
+        Complete interpretation assigned to raw coordinates and checked against
+        native members. Omission infers native context or defaults raw coordinates
+        to unreferenced planar. Mixed chart/spherical native points require an
+        explicit common Space. Coordinates are not transformed.
 
     Returns
     -------
@@ -17429,11 +19281,11 @@ def multi_points(
         If a geometry row is not a ``MultiPoint``, or a member is not a
         ``Point``.
     CRSError
-        If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        If a native input CRS cannot be resolved.
     CRSMismatchError
         If geometry rows or multipart members do not share a CRS or epoch.
     GeometryError
-        If ``epoch`` is not a finite decimal year.
+        If native models cannot be combined in the selected Space.
 
     Examples
     --------
@@ -17445,8 +19297,7 @@ def multi_points(
 def multi_line_strings(
     values: Iterable[MultiLineString | Iterable[LineString | _CoordinatesInput]],
     *,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    space: Space | None = None,
 ) -> GeometryArray[MultiLineString]:
     """Create a ``GeometryArray`` of multilinestrings from per-row inputs.
 
@@ -17456,11 +19307,11 @@ def multi_line_strings(
         Each member is a ``MultiLineString`` or input accepted by
         `MultiLineString`, including ``LineString`` members.
 
-    crs : CRS-like, optional
-        CRS applied to every multilinestring.
-
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    space : Space, optional
+        Complete interpretation assigned to raw coordinates and checked against
+        native members. Omission infers native context or defaults raw coordinates
+        to unreferenced planar. Native curves must already use the selected model.
+        Coordinates are not transformed.
 
     Returns
     -------
@@ -17475,11 +19326,11 @@ def multi_line_strings(
         If a geometry row is not a ``MultiLineString``, or a member is not a
         ``LineString``.
     CRSError
-        If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        If a native input CRS cannot be resolved.
     CRSMismatchError
         If geometry rows or multipart members do not share a CRS or epoch.
     GeometryError
-        If ``epoch`` is not a finite decimal year.
+        If native models cannot be combined in the selected Space.
 
     Examples
     --------
@@ -17493,8 +19344,7 @@ def multi_polygons(
         MultiPolygon | Iterable[Polygon | _CoordinatesInput | _RingsInput]
     ],
     *,
-    crs: CrsInput | None = None,
-    epoch: _EpochInput | None = None,
+    space: Space | None = None,
 ) -> GeometryArray[MultiPolygon]:
     """Create a ``GeometryArray`` of multipolygons from per-row inputs.
 
@@ -17504,11 +19354,11 @@ def multi_polygons(
         Each member is a ``MultiPolygon`` or input accepted by `MultiPolygon`,
         including ``Polygon`` members and shell/ring coordinate shorthand.
 
-    crs : CRS-like, optional
-        CRS applied to every multipolygon.
-
-    epoch : numeric scalar or 0-D numeric array, optional
-        Coordinate epoch (decimal year) for time-dependent frames.
+    space : Space, optional
+        Complete interpretation assigned to raw coordinates and checked against
+        native members. Omission infers native context or defaults raw coordinates
+        to unreferenced planar. Native curves must already use the selected model.
+        Coordinates are not transformed.
 
     Returns
     -------
@@ -17523,11 +19373,11 @@ def multi_polygons(
         If a geometry row is not a ``MultiPolygon``, or a member is not a
         ``Polygon``.
     CRSError
-        If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        If a native input CRS cannot be resolved.
     CRSMismatchError
         If geometry rows or multipart members do not share a CRS or epoch.
     GeometryError
-        If ``epoch`` is not a finite decimal year.
+        If native models cannot be combined in the selected Space.
 
     Examples
     --------
@@ -17537,40 +19387,56 @@ def multi_polygons(
     """
 
 @overload
-def area(geom: Geometry, *, unit: DistanceUnit | None = None) -> float: ...
+def area(
+    geom: Geometry,
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+) -> float: ...
 @overload
 def area(
-    geom: _GeometryBatch[Geometry | None], *, unit: DistanceUnit | None = None
+    geom: _GeometryBatch[Geometry | None],
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def area(
-    geom: Iterable[_GeometryLike | None], *, unit: DistanceUnit | None = None
+    geom: Iterable[_GeometryLike | None],
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def area(
     geom: Geometry | _GeometryBatch[Geometry | None] | Iterable[_GeometryLike | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]:
     """Compute area in CRS-natural units or with a ``unit`` override.
 
     For a ``GeometryCollection``, overlapping members count once, as the area
     of their union. Parts of a valid ``MultiPolygon`` cannot overlap.
 
-    For geographic geometries, area is the ellipsoidal area of the region whose
-    edges are straight in longitude/latitude.
+    Geographic area follows the input Space's edges on the selected surface.
+    The default geographic surface is the CRS ellipsoid.
 
     Parameters
     ----------
     geom : Geometry, GeometryArray, or iterable of geometry-like values or None
         Input geometry, array, or iterable materialized as a row-preserving
         array. Missing rows return ``nan``.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic areas use ellipsoidal
-        square meters, projected areas use squared native linear units, and
-        CRS-free areas use squared raw coordinate units. ``'planar'`` uses
-        Cartesian coordinate space (squared angular units on geographic inputs).
-        ``'meters'`` forces square meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface. Cartesian requires a Planar Space; Sphere requires
+        a geographic CRS. The default follows the CRS.
 
     Returns
     -------
@@ -17586,57 +19452,81 @@ def area(
 
     See Also
     --------
-    Geometry.area : CRS-natural property form.
+    area : CRS-natural property form.
     length : Length/perimeter with the same ``unit`` override.
 
     Examples
     --------
     >>> import gometry as gm
-    >>> gm.area(gm.box(0, 0, 2, 2), unit='planar')
+    >>> gm.area(gm.box(0, 0, 2, 2), metric='cartesian')
     4.0
     """
 
 @overload
-def length(geom: Geometry, *, unit: DistanceUnit | None = None) -> float: ...
+def length(
+    geom: Geometry,
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+) -> float: ...
 @overload
 def length(
-    geom: _GeometryBatch[Geometry | None], *, unit: DistanceUnit | None = None
+    geom: _GeometryBatch[Geometry | None],
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def length(
-    geom: Iterable[_GeometryLike | None], *, unit: DistanceUnit | None = None
+    geom: Iterable[_GeometryLike | None],
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def length(
     geom: Geometry | _GeometryBatch[Geometry | None] | Iterable[_GeometryLike | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]:
     """Compute length in CRS-natural units or with a ``unit`` override.
 
     For a ``GeometryCollection``, length sums every member's length or
     perimeter, including overlapping members.
 
-    For geographic geometries, length and perimeter are measured along edges
-    straight in longitude/latitude on the CRS ellipsoid.
+    Geographic length and perimeter follow the input Space's edges on the
+    selected surface. The default geographic surface is the CRS ellipsoid.
 
-    For geographic polygons, artificial cut edges along the antimeridian seam
-    cancel out of the perimeter when opposite sides of the cut meet across the
-    seam (or when a single ring traces the same meridian in opposite directions
-    at wrapped longitudes). Genuine overlapping edges away from the seam remain
-    in the perimeter.
+    Chart polygon perimeter removes chart-cut copies only: within one
+    ring, antiparallel coincident arcs at different longitude lifts cancel;
+    on the canonical seam meridian, opposite-interior copies cancel across all
+    rings, including a ring with itself. Same-side seam duplicates, off-seam
+    same-lift retraces, and every other stored overlap remain in the perimeter.
+    This seam convention is tied to the canonical seam: rotating the longitude
+    origin can change which arcs are seam cuts.
+
+    Arc identity uses exact canonical longitudes and admitted latitudes; no
+    tolerance is applied. Between the two seam spellings, the longitude step is
+    degenerate; differing latitudes still trace a meridian arc. An explicit
+    one-period edge between non-seam longitudes follows the full circle. Planar
+    and projected perimeter rules are unchanged.
 
     Parameters
     ----------
     geom : Geometry, GeometryArray, or iterable of geometry-like values or None
         Input geometry, array, or iterable materialized as a row-preserving
         array. Missing rows return ``nan``.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface. Cartesian requires a Planar Space; Sphere requires
+        a geographic CRS. The default follows the CRS.
 
     Returns
     -------
@@ -17652,13 +19542,13 @@ def length(
 
     See Also
     --------
-    Geometry.length : CRS-natural property form.
+    length : CRS-natural property form.
     area : Area with the same ``unit`` override.
 
     Examples
     --------
     >>> import gometry as gm
-    >>> gm.length(gm.LineString([(0, 0), (3, 4)]), unit='planar')
+    >>> gm.length(gm.LineString([(0, 0), (3, 4)]), metric='cartesian')
     5.0
     """
 
@@ -17685,12 +19575,13 @@ def length_3d(
     geom : Geometry, GeometryArray, or iterable of geometry-like values or None
         Input geometry, array, or iterable materialized as a row-preserving
         array. Missing rows return ``nan``.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
         Geographic CRSs are not supported by 3D Euclidean metrics.
 
     Returns
@@ -17709,66 +19600,95 @@ def length_3d(
 
     See Also
     --------
-    Geometry.length_3d : CRS-natural property form.
+    length_3d : CRS-natural property form.
     length : The 2D sibling, with the same ``unit`` override.
     distance_3d : Pairwise 3D distance under the same metric.
 
     Examples
     --------
     >>> import gometry as gm
-    >>> gm.length_3d(gm.from_wkt('LINESTRING Z (0 0 0, 3 4 0)'), unit='planar')
+    >>> gm.length_3d(gm.from_wkt('LINESTRING Z (0 0 0, 3 4 0)'))
     5.0
     """
 
 @overload
-def snap(geom: _GeometryT, reference: Geometry, tolerance: float) -> _GeometryT: ...
+def snap(
+    geom: _GeometryT,
+    reference: Geometry,
+    tolerance: float,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
+) -> _GeometryT: ...
 @overload
 def snap(
     geom: MultiPoint,
     reference: _GeometryBatch[_GeometryOtherT],
     tolerance: FloatInput,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[MultiPoint]: ...
 @overload
 def snap(
     geom: MultiPoint,
     reference: _GeometryBatch[_GeometryOtherT | None],
     tolerance: FloatInput,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[MultiPoint | None]: ...
 @overload
 def snap(
     geom: _GeometryBatch[_GeometryT],
     reference: Geometry | _GeometryBatch[_GeometryOtherT],
     tolerance: FloatInput,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[_GeometryT]: ...
 @overload
 def snap(
     geom: _GeometryBatch[_GeometryT | None],
     reference: Geometry | _GeometryBatch[_GeometryOtherT | None],
     tolerance: FloatInput,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[_GeometryT | None]: ...
 @overload
 def snap(
     geom: _GeometryT,
     reference: _GeometryBatch[_GeometryOtherT],
     tolerance: FloatInput,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[_GeometryT]: ...
 @overload
 def snap(
     geom: _GeometryT,
     reference: _GeometryBatch[_GeometryOtherT | None],
     tolerance: FloatInput,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[_GeometryT | None]: ...
 @overload
 def snap(
     geom: Geometry | GeometryArray[Geometry | None],
     reference: Geometry | GeometryArray[Geometry | None],
     tolerance: FloatInput,
+    *,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> Geometry | GeometryArray[Geometry | None]:
     """Snap vertices of ``geom`` onto ``reference`` within ``tolerance``.
 
     Each source vertex snaps independently to its nearest reference vertex at
     or below ``tolerance``; if none is in range, it stays unchanged. An exact
-    computed-distance tie goes to the reference vertex with the smaller X,
+    model-position match takes precedence over physically coincident aliases.
+    Otherwise a computed-distance tie goes to the reference vertex with the smaller X,
     then Y, using IEEE total order. Multiple source vertices may snap to the
     same reference vertex.
 
@@ -17778,14 +19698,17 @@ def snap(
     inserted at its reference X/Y. Insertions follow segment order; equal
     projections are ordered by reference X/Y.
 
-    Snapped source vertices retain
-    their own Z/M. Inserted geographic vertices keep the reference X/Y and use
-    the source edge's ellipsoidal arclength at the exact projection parameter;
-    Cartesian vertices interpolate along the source segment.
+    Snapped source vertices retain their own Z/M. Insertions interpolate fields
+    at the original source parameter: affine fields on Planar edges and
+    source-ellipsoid arclength fields on Chart and Spherical edges. Selecting a
+    measuring sphere does not change that source-field ellipsoid. Reference Z/M
+    never contributes. Geographic aliases retain the source-side longitude or
+    pole spelling needed for their incident branches.
 
     Consecutive line
-    coordinates with identical X/Y are emitted once,
-    keeping the first. If that leaves only one coordinate, the snapped start
+    redundant source positions are emitted once, keeping the first. Necessary
+    Chart half-turn and pole-departure records survive. If only one coordinate
+    remains, the snapped start
     and end are retained as two endpoints, which may share X/Y. Closed rings
     are reclosed.
 
@@ -17800,9 +19723,18 @@ def snap(
     reference : Geometry, GeometryArray, or iterable of Geometry or None
         Target geometry to snap onto.
     tolerance : float or sequence of float
-        Maximum finite non-negative snap distance in coordinate space:
-        geographic CRSs use native angular units, projected CRSs use native
-        linear units, and CRS-free geometries use raw coordinate units.
+        Maximum finite non-negative proximity in the selected metric's units.
+        Geographic CRSs default to metres, including Planar values; projected
+        CRSs use native linear units and CRS-free values use coordinate units.
+        Zero uses exact model identity and incidence. Positive physical snapping
+        can copy another longitude sheet into a Planar value; its edges remain
+        literal Planar edges. This bounds vertex/projection proximity, not the
+        deviation of the resulting curves.
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface, independently of the input curve model. Cartesian
+        distance is available only for Planar values.
+    unit : None or "meters", optional
+        Override the tolerance's distance units.
 
     Returns
     -------
@@ -17828,28 +19760,64 @@ def bearing(
     left: Point,
     right: Point,
     *,
-    path: NavigationPath = 'geodesic',
+    path: Literal['geodesic'] = 'geodesic',
+    metric: Literal['cartesian'] | Sphere | None = None,
+) -> float: ...
+@overload
+def bearing(
+    left: Point,
+    right: Point,
+    *,
+    path: NavigationPath,
+    metric: Sphere | None = None,
 ) -> float: ...
 @overload
 def bearing(
     left: GeometryArray[Point | None],
     right: Point | GeometryArray[Point | None],
     *,
-    path: NavigationPath = 'geodesic',
+    path: Literal['geodesic'] = 'geodesic',
+    metric: Literal['cartesian'] | Sphere | None = None,
+) -> npt.NDArray[np.float64]: ...
+@overload
+def bearing(
+    left: GeometryArray[Point | None],
+    right: Point | GeometryArray[Point | None],
+    *,
+    path: NavigationPath,
+    metric: Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def bearing(
     left: Point,
     right: GeometryArray[Point | None],
     *,
-    path: NavigationPath = 'geodesic',
+    path: Literal['geodesic'] = 'geodesic',
+    metric: Literal['cartesian'] | Sphere | None = None,
+) -> npt.NDArray[np.float64]: ...
+@overload
+def bearing(
+    left: Point,
+    right: GeometryArray[Point | None],
+    *,
+    path: NavigationPath,
+    metric: Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def bearing(
     left: Point | GeometryArray[Point | None],
     right: Point | GeometryArray[Point | None],
     *,
-    path: NavigationPath = 'geodesic',
+    path: Literal['geodesic'] = 'geodesic',
+    metric: Literal['cartesian'] | Sphere | None = None,
+) -> float | npt.NDArray[np.float64]: ...
+@overload
+def bearing(
+    left: Point | GeometryArray[Point | None],
+    right: Point | GeometryArray[Point | None],
+    *,
+    path: NavigationPath,
+    metric: Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]:
     """Initial bearing from one point to another, in degrees clockwise from north
     (``0..360``).
@@ -17862,8 +19830,11 @@ def bearing(
     ----------
     left, right : Point or GeometryArray
         Origin and destination; must share a CRS.
-    path : {'geodesic', 'rhumb'}, default 'geodesic'
+    path : {'geodesic', 'rhumb'}
         Route model. Rhumb bearings require a geographic CRS.
+    metric : {'cartesian'} or Sphere, optional
+        Measuring surface. The default follows the CRS; Cartesian requires
+        Planar Space and a Sphere requires a geographic CRS.
 
     Returns
     -------
@@ -17874,6 +19845,8 @@ def bearing(
     ------
     GeometryTypeError
         If either operand is not a `Point`.
+    GeometryError
+        If the measuring surface is incompatible with the selected Space or path.
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
     CRSError
@@ -17887,43 +19860,61 @@ def bearing(
     """
 
 @overload
-def cross_track_distance(point: Point, start: Point, end: Point) -> float: ...
+def cross_track_distance(
+    point: Point,
+    start: Point,
+    end: Point,
+    *,
+    metric: Sphere | None = None,
+) -> float: ...
 @overload
 def cross_track_distance(
     point: GeometryArray[Point | None],
     start: Point | GeometryArray[Point | None],
     end: Point | GeometryArray[Point | None],
+    *,
+    metric: Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def cross_track_distance(
     point: Point,
     start: GeometryArray[Point | None],
     end: Point | GeometryArray[Point | None],
+    *,
+    metric: Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def cross_track_distance(
     point: Point,
     start: Point,
     end: GeometryArray[Point | None],
+    *,
+    metric: Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def cross_track_distance(
     point: Point | GeometryArray[Point | None],
     start: Point | GeometryArray[Point | None],
     end: Point | GeometryArray[Point | None],
+    *,
+    metric: Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]:
     """Signed distance from a point to the great circle through ``start`` and
     ``end``, in meters.
 
     Positive when the point lies left of the directed path ``start -> end``,
-    negative right, zero on it. Spherical on the CRS ellipsoid's mean radius.
-    Geographic CRS only. An empty point yields ``nan``.
+    negative right, zero on it. The reference is a normal-sphere great circle;
+    its distance is measured on the selected spheroid. Geographic CRS only.
+    An empty point yields ``nan``.
 
     Parameters
     ----------
     point, start, end : Point or GeometryArray
         The probe point and two distinct endpoints defining the directed path;
         all must share a CRS.
+    metric : Sphere, optional
+        Measuring surface. The default is the CRS ellipsoid. Cartesian metrics
+        do not define a physical cross-track distance.
 
     Returns
     -------
@@ -17936,8 +19927,10 @@ def cross_track_distance(
         If any operand is not a `Point`.
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
+    GeometryError
+        If the selected metric is Cartesian or the CRS is not geographic.
     CRSError
-        If the CRS is missing or not geographic.
+        If geographic coordinates or the CRS cannot be admitted.
     InvalidGeometryError
         If ``start`` and ``end`` are coincident or antipodal and therefore do
         not define a unique great circle.
@@ -17945,8 +19938,8 @@ def cross_track_distance(
     Examples
     --------
     >>> import gometry as gm
-    >>> a, b = gm.Point(0, 0, crs=4326), gm.Point(1, 0, crs=4326)
-    >>> probe = gm.Point(0.5, 0.1, crs=4326)
+    >>> a, b = gm.Point(0, 0, space=gm.Space(crs=4326)), gm.Point(1, 0, space=gm.Space(crs=4326))
+    >>> probe = gm.Point(0.5, 0.1, space=gm.Space(crs=4326))
     >>> round(gm.cross_track_distance(probe, a, b) / 1000, 1)
     11.1
     """
@@ -17960,6 +19953,7 @@ def point_between(
     normalized: bool = False,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> Point: ...
 @overload
 def point_between(
@@ -17970,6 +19964,7 @@ def point_between(
     normalized: bool = False,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> Point: ...
 @overload
 def point_between(
@@ -17980,6 +19975,7 @@ def point_between(
     normalized: bool = False,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[Point]: ...
 @overload
 def point_between(
@@ -17990,6 +19986,7 @@ def point_between(
     normalized: bool = False,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[Point]: ...
 @overload
 def point_between(
@@ -17999,7 +19996,8 @@ def point_between(
     *,
     normalized: bool = False,
     path: NavigationPath = 'geodesic',
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> Point: ...
 @overload
 def point_between(
@@ -18010,6 +20008,7 @@ def point_between(
     normalized: bool = False,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[Point]: ...
 @overload
 def point_between(
@@ -18019,7 +20018,8 @@ def point_between(
     *,
     normalized: bool = False,
     path: NavigationPath = 'geodesic',
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> Point: ...
 @overload
 def point_between(
@@ -18029,7 +20029,8 @@ def point_between(
     *,
     normalized: bool = False,
     path: NavigationPath = 'geodesic',
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> GeometryArray[Point]: ...
 @overload
 def point_between(
@@ -18039,7 +20040,8 @@ def point_between(
     *,
     normalized: bool = False,
     path: NavigationPath = 'geodesic',
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> GeometryArray[Point]: ...
 @overload
 def point_between(
@@ -18049,7 +20051,8 @@ def point_between(
     *,
     normalized: bool = False,
     path: NavigationPath = 'geodesic',
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> GeometryArray[Point]: ...
 @overload
 def point_between(
@@ -18060,6 +20063,7 @@ def point_between(
     normalized: bool = False,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[Point | None]: ...
 @overload
 def point_between(
@@ -18070,6 +20074,7 @@ def point_between(
     normalized: bool = False,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[Point | None]: ...
 @overload
 def point_between(
@@ -18079,7 +20084,8 @@ def point_between(
     *,
     normalized: bool = False,
     path: NavigationPath = 'geodesic',
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> GeometryArray[Point | None]: ...
 @overload
 def point_between(
@@ -18089,7 +20095,8 @@ def point_between(
     *,
     normalized: bool = False,
     path: NavigationPath = 'geodesic',
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> GeometryArray[Point | None]:
     """Return a point interpolated from ``left`` towards ``right``.
 
@@ -18109,13 +20116,17 @@ def point_between(
         Treat ``distance`` as a fraction of the total distance.
     path : {'geodesic', 'rhumb'}, default 'geodesic'
         Route model. Rhumb paths require a geographic CRS and use meters.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
-        ``path='rhumb'`` uses meters and does not accept a unit override.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+        Rhumb paths accept the default or an explicit metre unit.
+    metric : {'cartesian'} or Sphere, optional
+        Measuring surface. The default follows the CRS; Cartesian requires
+        Planar Space and a Sphere requires a geographic CRS.
 
     Returns
     -------
@@ -18129,7 +20140,8 @@ def point_between(
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
     GeometryError
-        If ``distance`` is non-finite.
+        If ``distance`` is non-finite or the measuring surface is incompatible
+        with the selected Space or path.
 
     Examples
     --------
@@ -18207,32 +20219,80 @@ def from_polyline(
     data: str,
     *,
     precision: int = 5,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
 ) -> Point | LineString: ...
 @overload
 def from_polyline(
     data: PandasSeries | PolarsSeries | PyArrowArray | PyArrowChunkedArray,
     *,
     precision: int = 5,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
 ) -> GeometryArray[Point | LineString | None]: ...
 @overload
 def from_polyline(
     data: Iterable[str],
     *,
     precision: int = 5,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+) -> GeometryArray[Point | LineString]: ...
+@overload
+def from_polyline(
+    data: str,
+    *,
+    precision: int = 5,
+    crs: None = ...,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
+) -> Point | LineString: ...
+@overload
+def from_polyline(
+    data: PandasSeries | PolarsSeries | PyArrowArray | PyArrowChunkedArray,
+    *,
+    precision: int = 5,
+    crs: None = ...,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
+) -> GeometryArray[Point | LineString | None]: ...
+@overload
+def from_polyline(
+    data: Iterable[str],
+    *,
+    precision: int = 5,
+    crs: None = ...,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
 ) -> GeometryArray[Point | LineString]: ...
 @overload
 def from_polyline(
     data: Iterable[str | None],
     *,
     precision: int = 5,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: None = ...,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
+) -> GeometryArray[Point | LineString | None]: ...
+@overload
+def from_polyline(
+    data: Iterable[str | None],
+    *,
+    precision: int = 5,
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
 ) -> GeometryArray[Point | LineString | None]:
     """Decode polyline text into ``LineString``/``Point`` geometries.
 
@@ -18252,11 +20312,17 @@ def from_polyline(
     precision : int, default 5
         Decimal digits encoded per ordinate (``0`` to ``11``); 5 is the
         classic default, 6 the high-resolution variant.
-    crs : CRS-like or None, default 'OGC:CRS84'
-        Frame for the decoded longitude/latitude coordinates. Only WGS84
-        longitude/latitude CRS are valid; pass ``None`` for CRS-free output.
+    crs : CRS-like or None
+        Space for the decoded longitude/latitude coordinates. Only WGS84
+        longitude/latitude CRS are valid. When neither ``crs`` nor ``space``
+        is supplied, use ``OGC:CRS84``. Pass ``crs=None`` for CRS-free output.
     epoch : numeric scalar or 0-D numeric array, optional
         Coordinate epoch (decimal year) to attach as frame metadata.
+    model : {"planar", "chart", "spherical"}, optional
+        Curve model for the decoded coordinates. Omission uses Planar.
+    space : Space, optional
+        Complete WGS84 coordinate interpretation. It cannot be combined with
+        separate ``crs``, ``epoch``, or ``model`` values.
 
     Returns
     -------
@@ -18269,9 +20335,14 @@ def from_polyline(
     ParseError
         If the text is not valid polyline data.
     GeometryError
-        If ``precision`` is out of range.
+        If ``precision`` is out of range or the curve model is incompatible
+        with the decoded coordinates.
     CRSError
-        If ``epoch`` is set without ``crs``, or ``crs`` is not recognized.
+        If ``epoch`` is set without ``crs``, ``crs`` is not a WGS84-family CRS,
+        or the selected Space cannot be constructed for the frame.
+    TypeError
+        If ``space`` is combined with non-None ``crs``, ``epoch``, or ``model``
+        values, or ``model`` is not supported.
 
     See Also
     --------
@@ -19098,7 +21169,7 @@ def equals_identical(
     >>> import gometry as gm
     >>> gm.equals_identical(gm.Point(1, 2), gm.Point(1, 2))
     True
-    >>> gm.equals_identical(gm.Point(1, 2), gm.Point(1, 2, crs=4326))
+    >>> gm.equals_identical(gm.Point(1, 2), gm.Point(1, 2, space=gm.Space(crs=4326)))
     False
     """
 
@@ -19183,7 +21254,8 @@ def distance(
     right: Point,
     *,
     path: Literal['rhumb'],
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> float: ...
 @overload
 def distance(
@@ -19191,7 +21263,8 @@ def distance(
     right: Point | _GeometryBatch[Point | None],
     *,
     path: Literal['rhumb'],
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def distance(
@@ -19199,7 +21272,8 @@ def distance(
     right: _GeometryBatch[Point | None],
     *,
     path: Literal['rhumb'],
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def distance(
@@ -19207,7 +21281,8 @@ def distance(
     right: Point | _GeometryBatch[Point | None],
     *,
     path: Literal['rhumb'],
-    unit: None = None,
+    unit: DistanceUnit | None = None,
+    metric: Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]: ...
 @overload
 def distance(
@@ -19216,6 +21291,7 @@ def distance(
     *,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float: ...
 @overload
 def distance(
@@ -19224,6 +21300,7 @@ def distance(
     *,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def distance(
@@ -19232,6 +21309,7 @@ def distance(
     *,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def distance(
@@ -19240,16 +21318,14 @@ def distance(
     *,
     path: Literal['geodesic'] = 'geodesic',
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]:
     """Compute the minimum distance between ``left`` and ``right``.
 
-    CRS-aware: geodesic meters on a geographic CRS, native linear units on a
-    projected CRS, raw coordinate units when CRS-free. On a geographic CRS,
-    point-to-point distances use ellipsoidal geodesics, and shape edges are
-    straight in the CRS's longitude/latitude chart with short-way longitude
-    across the antimeridian. Filled polygon interiors participate. For two
-    points, ``path='rhumb'`` measures the constant-bearing route in meters on a
-    geographic CRS.
+    The input Space defines shape edges, and the selected metric measures them.
+    Geographic point-to-point distances use geodesics on the selected surface;
+    filled polygon interiors participate. For two points, ``path='rhumb'``
+    measures the constant-bearing route in meters on a geographic surface.
 
     Parameters
     ----------
@@ -19259,12 +21335,16 @@ def distance(
     path : {'geodesic', 'rhumb'}, default varies by call form
         Route for point operands. Omit for geodesic distance; rhumb distance
         requires ``path='rhumb'`` and a geographic CRS and uses meters.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface. Cartesian requires a Planar Space; Sphere requires
+        a geographic CRS. Rhumb distance requires a geographic surface.
 
     Returns
     -------
@@ -19274,15 +21354,15 @@ def distance(
     Raises
     ------
     CRSError
-        If the CRS lacks linear axis units for a metric result, or if
-        ``path='rhumb'`` is used without a geographic CRS.
+        If the CRS lacks linear axis units for a metric result, or ``path='rhumb'``
+        is used without a geographic CRS.
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
     GeometryTypeError
         If ``path='rhumb'`` is used with non-point operands.
     GeometryError
-        If ``unit='meters'`` is requested for a CRS-free geometry or a unit
-        override is supplied with ``path='rhumb'``.
+        If ``unit='meters'`` is requested for a CRS-free geometry, or the
+        selected metric is incompatible with the input Space or path.
 
     See Also
     --------
@@ -19297,7 +21377,7 @@ def distance(
     >>> import gometry as gm
     >>> gm.distance(gm.Point(0, 0), gm.Point(3, 4))
     5.0
-    >>> a, b = gm.Point(13.0, 52.0, crs=4326), gm.Point(13.1, 52.0, crs=4326)
+    >>> a, b = gm.Point(13.0, 52.0, space=gm.Space(crs=4326)), gm.Point(13.1, 52.0, space=gm.Space(crs=4326))
     >>> round(gm.distance(a, b))  # meters
     6868
     """
@@ -19345,12 +21425,13 @@ def distance_3d(
     left, right : Geometry, GeometryArray, or iterable of Geometry or None
         Scalar and sequence operands broadcast pairwise; sequences must have
         equal length and compatible CRS/epoch frames.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
 
     Returns
     -------
@@ -19387,6 +21468,7 @@ def hausdorff_distance(
     *,
     max_error: float | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float: ...
 @overload
 def hausdorff_distance(
@@ -19395,6 +21477,7 @@ def hausdorff_distance(
     *,
     max_error: float | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def hausdorff_distance(
@@ -19403,6 +21486,7 @@ def hausdorff_distance(
     *,
     max_error: float | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def hausdorff_distance(
@@ -19411,16 +21495,15 @@ def hausdorff_distance(
     *,
     max_error: float | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]:
     """Compute the continuous Hausdorff (set-to-set) distance between ``left``
     and ``right``.
 
-    CRS-aware: geodesic meters on a geographic CRS, native linear units on a
-    projected CRS, raw coordinate units when CRS-free. Geographic Hausdorff
-    ranges continuously over straight chart edges and supports point and
-    linework operands only; filled polygon interiors require ``unit='planar'``
-    or a projected CRS. Planar results use a certified relative bound by
-    default or a caller-supplied absolute bound.
+    Compare complete selected support, including point, curve, filled-area,
+    collection and nonempty Full support. The source Space retains its literal
+    Planar paths, Chart branches or minor spherical arcs; the measuring surface
+    supplies distances without replacing those curves.
 
     Planar polygons are filled sets, including their interiors. For example,
     a square ``[-2, 2] by [-2, 2]`` and the same square with a diamond hole at
@@ -19434,16 +21517,22 @@ def hausdorff_distance(
         Scalar and sequence operands broadcast pairwise; sequences must have
         equal length and compatible CRS/epoch frames.
     max_error : float, optional
-        Positive finite scalar absolute error bound in final result units.
-        Planar results default to a certified relative error of at most
-        ``1e-9``. Omit it for geographic Hausdorff, which uses a fixed
-        radius-scaled algorithmic gap rather than a caller-requested bound.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+        Nonnegative finite scalar absolute accuracy target in final result units.
+        Physical measurements use a separation-aware automatic target when
+        omitted. Zero requests the highest useful accuracy at the numerical and
+        work limits; an unmet physical target alone does not invalidate a useful
+        estimate. Cartesian results default to a certified relative error of at
+        most ``1e-9``; zero requests binary64 relative resolution.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface. Cartesian requires Planar Space; Sphere requires a
+        geographic CRS. The default follows the CRS.
 
     Returns
     -------
@@ -19451,21 +21540,20 @@ def hausdorff_distance(
         One result per input pair. A planar result is zero exactly when the
         operands have equal closed support; unequal positive distances remain
         positive even when smaller than the effective error bound. An empty
-        operand yields ``inf``, as in ``distance``.
+        operand yields ``inf``, including two empty operands. Missing array rows
+        yield ``nan``. Full is nonempty and participates in physical measurements.
 
     Raises
     ------
     CRSError
-        If the CRS lacks linear axis units for a metric result, or a geographic
-        operand includes a filled polygon interior, or the geographic source
-        frontier cannot close its numerical gap before binary64 parameter
-        refinement stops.
+        If the CRS or selected measuring surface is outside its supported
+        physical numerical domain.
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
     GeometryError
-        If ``max_error`` is not a positive finite scalar or is supplied for a
-        geodesic result; if ``unit='meters'`` is requested for a CRS-free
-        geometry; or if a finite planar result cannot be certified within
+        If ``max_error`` is not a nonnegative finite scalar; if physical units
+        are requested without a compatible CRS; or if a finite Cartesian result
+        cannot be certified within
         representable output and the available generated-work or memory
         resources.
 
@@ -19493,6 +21581,7 @@ def frechet_distance(
     *,
     densify: float | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float: ...
 @overload
 def frechet_distance(
@@ -19501,6 +21590,7 @@ def frechet_distance(
     *,
     densify: FloatInput | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def frechet_distance(
@@ -19509,6 +21599,7 @@ def frechet_distance(
     *,
     densify: FloatInput | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.float64]: ...
 @overload
 def frechet_distance(
@@ -19517,27 +21608,36 @@ def frechet_distance(
     *,
     densify: FloatInput | None = None,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> float | npt.NDArray[np.float64]:
     """Discrete Fréchet distance between two linestrings.
 
-    Measured for the CRS like ``distance``: geodesic meters on a geographic
-    CRS, native linear units on a projected CRS, raw coordinate units when CRS-free.
+    Measures XY vertex pairs on the selected surface. ``densify`` subdivides
+    source curves defined by the input ``Space`` before those distances are
+    evaluated. Geographic source stationing uses the original CRS ellipsoid;
+    a selected Sphere changes only the distances between sampled XY vertices.
+    Empty line operands give infinity, and missing array pairs give NaN.
 
     Parameters
     ----------
     left, right : Geometry, GeometryArray, or iterable of Geometry or None
         The line operands; scalar and sequence inputs broadcast pairwise.
-    densify : float, optional
-        Subdivide every segment into pieces no longer than this
-        fraction of its length (in ``(0, 1]``) before measuring,
-        tightening the discrete vertex metric toward the continuous
-        one. Omitted measures vertices only.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    densify : float or array_like, optional
+        Subdivide source segments by this fraction (in ``(0, 1]``) before
+        measuring. Arrays may provide one fraction per pair. The source
+        parameterization comes from the input ``Space``; the selected metric
+        measures the resulting XY vertex pairs. Omitted measures input
+        vertices only.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Surface for XY vertex-pair distances. Cartesian requires Planar Space;
+        Sphere requires a geographic CRS. The default follows the CRS.
 
     Returns
     -------
@@ -19550,10 +21650,15 @@ def frechet_distance(
         If ``densify`` is outside ``(0, 1]``.
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
-    InvalidGeometryError
-        If the linework is empty.
+    CRSError
+        If the selected physical surface is unsupported by the CRS.
+    ResourceLimitError
+        If densification exceeds the generated pairwise-work budget.
     GeometryTypeError
         If either geometry is not a single line.
+    InvalidGeometryError
+        If geographic measurement encounters a latitude outside the source CRS's
+        pole limits.
 
     See Also
     --------
@@ -19574,7 +21679,11 @@ def frechet_distance(
 
 @overload
 def nearest_points(
-    left: Geometry, right: Geometry, *, unit: DistanceUnit | None = None
+    left: Geometry,
+    right: Geometry,
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> tuple[Point, Point]: ...
 @overload
 def nearest_points(
@@ -19582,6 +21691,7 @@ def nearest_points(
     right: _GeometryBatch[_GeometryT],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> tuple[GeometryArray[Point], GeometryArray[Point]]: ...
 @overload
 def nearest_points(
@@ -19589,6 +21699,7 @@ def nearest_points(
     right: Geometry,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> tuple[GeometryArray[Point], GeometryArray[Point]]: ...
 @overload
 def nearest_points(
@@ -19596,6 +21707,7 @@ def nearest_points(
     right: _GeometryBatch[_GeometryOtherT],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> tuple[GeometryArray[Point], GeometryArray[Point]]: ...
 @overload
 def nearest_points(
@@ -19603,6 +21715,7 @@ def nearest_points(
     right: _GeometryBatch[_GeometryT | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> tuple[GeometryArray[Point | None], GeometryArray[Point | None]]: ...
 @overload
 def nearest_points(
@@ -19610,6 +21723,7 @@ def nearest_points(
     right: Geometry,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> tuple[GeometryArray[Point | None], GeometryArray[Point | None]]: ...
 @overload
 def nearest_points(
@@ -19617,6 +21731,7 @@ def nearest_points(
     right: _GeometryBatch[_GeometryOtherT | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> tuple[GeometryArray[Point | None], GeometryArray[Point | None]]: ...
 @overload
 def nearest_points(
@@ -19624,28 +21739,22 @@ def nearest_points(
     right: Geometry | _GeometryBatch[Geometry | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> (
     tuple[Point, Point]
     | tuple[GeometryArray[Point | None], GeometryArray[Point | None]]
 ):
     """Return the closest pair of points between two geometries.
 
-    Realizes the same minimizer as ``distance``: point-to-point distance is
-    geodesic on a geographic CRS, planar on a projected one, and in coordinate
-    space when CRS-free. Geographic shape edges are straight in the CRS's
-    longitude/latitude chart, using short-way longitude across the antimeridian;
-    filled polygon interiors participate. Planar and projected metrics accept
-    any geometry pair, not only points (the witness on a polygon/line may be an
-    edge-interior point). The connecting line is ``shortest_line``.
+    The input Space defines source curves, and the selected metric measures
+    them. Filled polygon interiors participate. A witness can lie inside an
+    edge; the connecting line is ``shortest_line``.
 
     An empty operand yields
     ``(POINT EMPTY, POINT EMPTY)``, and the pair is dropped to the operands'
     common axes so it matches ``shortest_line``'s endpoints exactly.
 
-    Equal-distance witnesses prefer an interior projection over a point or
-    endpoint, then source order. Geographic metrics apply this order only to
-    equal evaluated backend distances; analytic branches retain their available
-    candidate. This does not assert an exact geodesic minimum.
+    Witness coordinates are numerical approximations to points on the inputs.
 
     Parameters
     ----------
@@ -19653,12 +21762,16 @@ def nearest_points(
         Scalar and sequence operands broadcast pairwise; sequences must have
         equal length and compatible CRS/epoch frames. Unpack order is point on
         ``left``, then on ``right``.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface. Cartesian requires Planar Space; Sphere requires a
+        geographic CRS. The default follows the CRS.
 
     Returns
     -------
@@ -19691,7 +21804,11 @@ def nearest_points(
 
 @overload
 def shortest_line(
-    left: Geometry, right: Geometry, *, unit: DistanceUnit | None = None
+    left: Geometry,
+    right: Geometry,
+    *,
+    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> LineString: ...
 @overload
 def shortest_line(
@@ -19699,6 +21816,7 @@ def shortest_line(
     right: _GeometryBatch[_GeometryT],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[LineString]: ...
 @overload
 def shortest_line(
@@ -19706,6 +21824,7 @@ def shortest_line(
     right: Geometry,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[LineString]: ...
 @overload
 def shortest_line(
@@ -19713,6 +21832,7 @@ def shortest_line(
     right: _GeometryBatch[_GeometryOtherT],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[LineString]: ...
 @overload
 def shortest_line(
@@ -19720,6 +21840,7 @@ def shortest_line(
     right: _GeometryBatch[_GeometryT | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[LineString | None]: ...
 @overload
 def shortest_line(
@@ -19727,6 +21848,7 @@ def shortest_line(
     right: Geometry,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[LineString | None]: ...
 @overload
 def shortest_line(
@@ -19734,6 +21856,7 @@ def shortest_line(
     right: _GeometryBatch[_GeometryOtherT | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> GeometryArray[LineString | None]: ...
 @overload
 def shortest_line(
@@ -19741,6 +21864,7 @@ def shortest_line(
     right: Geometry | _GeometryBatch[Geometry | None],
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> LineString | GeometryArray[LineString | None]:
     """Return the shortest connecting line between two geometries (CRS-aware).
 
@@ -19749,21 +21873,10 @@ def shortest_line(
     only points, and the witness is the closest approach, so an endpoint may
     land on an edge interior rather than a vertex.
 
-    On a geographic CRS,
-    point-to-point separation uses ellipsoidal geodesics. Shape edges are
-    straight in the CRS-native periodic longitude/latitude chart: admitted
-    ordinary edges use their shortest periodic step, while an explicitly stored
-    full-period circle edge retains its full turn. See the [geographic
-    topology guide's polar-ring and full-turn-edge rules](../guide/geographic.md#polar-rings-and-full-turn-edges).
-    Filled polygon interiors participate.
-
-    The returned line follows the chart-edge model. With the CRS-aware
-    geographic metric, its ellipsoidal length is no shorter than the witness
-    separation in exact geometry, subject to binary64 rounding. If
-    ``unit='planar'`` overrides the metric, measure the line with the same
-    ``unit`` when comparing lengths. Publication may add vertices to preserve
-    the computed chart edge; do not assume the line always stores exactly two
-    coordinates.
+    The input Space defines source curves and the selected metric measures them.
+    Geographic results approximate the shortest physical connector in that
+    Space's curve model; refinement can add intermediate vertices. A planar
+    geographic connector must fit the inputs' retained longitude branch.
 
     An empty operand yields
     ``LINESTRING EMPTY`` (the output-type sentinel, like
@@ -19776,12 +21889,16 @@ def shortest_line(
     left, right : Geometry, GeometryArray, or iterable of Geometry or None
         Scalar and sequence operands broadcast pairwise; sequences must have
         equal length and compatible CRS/epoch frames.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface. Cartesian requires Planar Space; Sphere requires a
+        geographic CRS. The default follows the CRS.
 
     Returns
     -------
@@ -19820,6 +21937,8 @@ def split(
     splitter: Point | MultiPoint | GeometryArray[Point | MultiPoint | None],
     *,
     tolerance: float = 0.0,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[LineString]: ...
 @overload
 def split(
@@ -19827,34 +21946,44 @@ def split(
     splitter: Point | MultiPoint | GeometryArray[Point | MultiPoint],
     *,
     tolerance: float = 0.0,
-) -> ListArray[GeometryArray[LineString]]: ...
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
+) -> Groups[GeometryArray[LineString]]: ...
 @overload
 def split(
     geom: GeometryArray[LineString | MultiLineString | None],
     splitter: Point | MultiPoint | GeometryArray[Point | MultiPoint],
     *,
     tolerance: float = 0.0,
-) -> ListArray[GeometryArray[LineString] | None]: ...
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
+) -> Groups[GeometryArray[LineString] | None]: ...
 @overload
 def split(
     geom: GeometryArray[LineString | MultiLineString],
     splitter: GeometryArray[Point | MultiPoint | None],
     *,
     tolerance: float = 0.0,
-) -> ListArray[GeometryArray[LineString] | None]: ...
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
+) -> Groups[GeometryArray[LineString] | None]: ...
 @overload
 def split(
     geom: GeometryArray[LineString | MultiLineString | None],
     splitter: GeometryArray[Point | MultiPoint | None],
     *,
     tolerance: float = 0.0,
-) -> ListArray[GeometryArray[LineString] | None]: ...
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
+) -> Groups[GeometryArray[LineString] | None]: ...
 @overload
 def split(
     geom: Geometry,
     splitter: Geometry | GeometryArray[Geometry | None],
     *,
     tolerance: float = 0.0,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> GeometryArray[LineString]: ...
 @overload
 def split(
@@ -19862,19 +21991,31 @@ def split(
     splitter: Geometry | GeometryArray[Geometry],
     *,
     tolerance: float = 0.0,
-) -> ListArray[GeometryArray[LineString]]: ...
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
+) -> Groups[GeometryArray[LineString]]: ...
 @overload
 def split(
     geom: GeometryArray[Geometry | None],
     splitter: Geometry | GeometryArray[Geometry | None],
     *,
     tolerance: float = 0.0,
-) -> ListArray[GeometryArray[LineString] | None]:
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
+) -> Groups[GeometryArray[LineString] | None]:
     """Split lineal geometry by point splitter(s).
 
     Each piece retains source vertices, including consecutive equal-X/Y
-    vertices whose active Z/M ordinates differ. Inserted geographic Z/M
-    ordinates follow the original source edge's ellipsoidal arclength.
+    vertices whose active Z/M ordinates differ and necessary pole-departure
+    records. Inserted fields use the original source parameter: affine fields
+    for Planar edges and original-ellipsoid arclength for Chart/Spherical edges.
+
+    Positive tolerance positions each cutter at one nearest location across
+    the source's complete linework, choosing the earliest source part and
+    parameter in a tie. Every interior visit to that model position is cut.
+    Distinct cut parameters remain distinct even when closer than the tolerance.
+    Stationary runs retain their records in the following piece; endpoint runs
+    do not create extra fragments. No source vertex moves to an off-line cutter.
 
     Parameters
     ----------
@@ -19883,21 +22024,25 @@ def split(
     splitter : Geometry or GeometryArray
         Point or multipoint cutter.
     tolerance : float, keyword-only, optional
-        Coordinate-space distance within which a splitter point counts as
-        on the line and near-equal cut offsets collapse: native angular units
-        on geographic CRSs, native linear units on projected CRSs, and raw
-        coordinate units when CRS-free. The default ``0.0``
-        is exact topological membership (a point splits only when it lies
-        exactly on the linework) with identity deduplication.
+        Finite non-negative positioning allowance. Geographic CRSs default to
+        metres, including Planar values; projected CRSs use native linear units
+        and CRS-free values use raw coordinate units. The default ``0.0`` uses
+        exact model incidence. A positive physical allowance can locate a cutter
+        on another longitude sheet without identifying distinct Planar positions.
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface, independently of the source curve model. Cartesian
+        distance is available only for Planar values.
+    unit : None or "meters", optional
+        Override the positioning allowance's distance units.
 
     Returns
     -------
-    GeometryArray or ListArray[GeometryArray]
+    GeometryArray or Groups[GeometryArray]
         A scalar line returns all split parts in one `GeometryArray`, even when
-        its cutter is an array of points. A line array returns one `ListArray` row
+        its cutter is an array of points. A line array returns one `Groups` row
         per source line; an array cutter is paired row by row. Missing line or
-        cutter rows produce ``None`` rows; present rows with no split parts
-        produce empty rows.
+        cutter rows produce ``None`` groups; present rows with no split parts
+        produce empty groups.
 
     Raises
     ------
@@ -19925,6 +22070,7 @@ def dwithin(
     distance: float,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> bool: ...
 @overload
 def dwithin(
@@ -19933,6 +22079,7 @@ def dwithin(
     distance: FloatInput,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.bool_]: ...
 @overload
 def dwithin(
@@ -19941,6 +22088,7 @@ def dwithin(
     distance: FloatInput,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> npt.NDArray[np.bool_]: ...
 @overload
 def dwithin(
@@ -19949,13 +22097,13 @@ def dwithin(
     distance: FloatInput,
     *,
     unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
 ) -> bool | npt.NDArray[np.bool_]:
     """Test whether ``left`` and ``right`` are within ``distance`` of each other.
 
-    On a geographic CRS, point-to-point distances use ellipsoidal geodesics, and
-    shape edges are straight in the CRS's longitude/latitude chart with
-    short-way longitude across the antimeridian. Filled polygon interiors
-    participate.
+    The input Space defines shape edges, and the selected metric measures them.
+    Geographic point distances use geodesics on the selected surface; filled
+    polygon interiors participate.
 
     Parameters
     ----------
@@ -19968,12 +22116,16 @@ def dwithin(
         CRS-free. A scalar
         applies to every pair; with an array operand, an iterable supplies one
         threshold per result row. Positive infinity is accepted.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
+    metric : None, "cartesian", or Sphere, optional
+        Measuring surface. Cartesian requires a Planar Space; Sphere requires
+        a geographic CRS. The default follows the CRS.
 
     Returns
     -------
@@ -20009,7 +22161,7 @@ def dwithin(
     Examples
     --------
     >>> import gometry as gm
-    >>> a, b = gm.Point(13.0, 52.0, crs=4326), gm.Point(13.1, 52.0, crs=4326)
+    >>> a, b = gm.Point(13.0, 52.0, space=gm.Space(crs=4326)), gm.Point(13.1, 52.0, space=gm.Space(crs=4326))
     >>> gm.dwithin(a, b, 7000)
     True
     """
@@ -20022,7 +22174,8 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: Literal[False] = False,
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
@@ -20034,7 +22187,8 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: Literal[True],
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> tuple[np.ndarray[tuple[int], np.dtype[np.int64]], npt.NDArray[np.float64]]: ...
@@ -20046,10 +22200,11 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: Literal[False] = False,
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
-) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry | None],
@@ -20058,10 +22213,11 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: Literal[False] = False,
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
-) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry],
@@ -20070,11 +22226,12 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: Literal[True],
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> tuple[
-    ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
     npt.NDArray[np.float64],
 ]: ...
 @overload
@@ -20085,11 +22242,12 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: Literal[True],
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> tuple[
-    ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
     npt.NDArray[np.float64],
 ]: ...
 @overload
@@ -20100,7 +22258,8 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: bool = False,
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> npt.NDArray[np.int64] | tuple[npt.NDArray[np.int64], npt.NDArray[np.float64]]: ...
@@ -20112,13 +22271,14 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: bool = False,
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> (
-    ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]
+    Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]
     | tuple[
-        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
+        Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
         npt.NDArray[np.float64],
     ]
 ): ...
@@ -20130,12 +22290,13 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: bool = False,
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> (
-    ListArray[npt.NDArray[np.int64] | None]
-    | tuple[ListArray[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
+    Groups[npt.NDArray[np.int64] | None]
+    | tuple[Groups[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
 ): ...
 @overload
 def nearest(
@@ -20145,15 +22306,16 @@ def nearest(
     k: int = 1,
     max_distance: float | None = None,
     return_distance: bool = False,
-    unit: DistanceUnit | None = None,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
     exclusive: bool = False,
     ties: bool = False,
 ) -> (
     np.ndarray[tuple[int], np.dtype[np.int64]]
-    | ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
+    | Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
     | tuple[np.ndarray[tuple[int], np.dtype[np.int64]], npt.NDArray[np.float64]]
     | tuple[
-        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
         npt.NDArray[np.float64],
     ]
 ):
@@ -20168,21 +22330,31 @@ def nearest(
         Candidate geometries to index and search.
     k : int, default 1
         Number of nearest neighbors to return per query; ``0`` returns no
-        neighbors.
+        neighbors. Requests larger than the live population return all eligible
+        matches.
     max_distance : float, optional
-        Ignore candidates farther than this from the query. Must be finite and
+        Ignore candidates farther than this from the query in the selected
+        metric's units, converted by ``unit`` when supplied. Must be finite and
         non-negative.
     return_distance : bool
         If ``True``, return distances alongside handles — ``(indices,
         distances)`` for a scalar query, ``(matches, distances)`` for an
         array query. The distance-returning form requires
         ``return_distance=True``.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+    metric : {"cartesian"} or Sphere, optional
+        ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+        ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+        geographic CRS. ``Sphere()`` uses the CRS authalic radius; an explicit
+        positive finite radius is in metres and does not change the source Space.
+        With an explicit metric, ``unit=None`` keeps that metric's natural units.
+        The selection governs ordering, filtering, ties, and returned distances.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
     exclusive : bool, default False
         If ``True``, skip candidates structurally equal to the query geometry
         (same exact coordinates) — "the nearest *other* feature".
@@ -20192,9 +22364,9 @@ def nearest(
 
     Returns
     -------
-    int64 numpy.ndarray, ListArray, or tuple
+    int64 numpy.ndarray, Groups, or tuple
         Indices into `values` of the nearest geometries — an ``int64`` ndarray
-        for a scalar query, CSR ``ListArray`` for an array or iterable query. With
+        for a scalar query, CSR ``Groups`` for an array or iterable query. With
         ``return_distance=True``, plain tuple field order is ``(indices,
         distances)`` for a scalar query or ``(matches, distances)`` for an
         array or iterable query (distances parallel to ``matches.values``).
@@ -20222,8 +22394,9 @@ def join(
     right: Geometry | _GeometryBatch[Geometry | None] | Iterable[_GeometryLike | None],
     *,
     predicate: Literal['dwithin'],
-    distance: _FloatScalarInput,
-    unit: DistanceUnit | None = None,
+    distance: float,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: Literal['meters'] | None = None,
 ) -> tuple[
     np.ndarray[tuple[int], np.dtype[np.int64]],
     np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -20235,6 +22408,7 @@ def join(
     *,
     predicate: TopologicalPredicate = 'intersects',
     distance: None = None,
+    metric: None = None,
     unit: None = None,
 ) -> tuple[
     np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -20255,17 +22429,24 @@ def join(
         Topological forms omit ``predicate`` to use ``'intersects'``;
         ``'dwithin'`` requires it explicitly.
     distance : float, optional
-        Required when ``predicate='dwithin'``: the maximum separation, in
-        CRS-natural units — geodesic meters on a geographic CRS, native
-        linear units on a projected CRS, raw coordinate units when CRS-free. Finite
-        non-negative values and positive infinity are accepted; missing or
-        empty rows produce no pairs.
-    unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic operations use
-        ellipsoidal meters, projected operations use native linear units, and
-        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
-        coordinate space (angular units on geographic inputs). ``'meters'`` forces
-        meters and requires a CRS.
+        Required when ``predicate='dwithin'``: the maximum separation in the
+        selected metric's units, converted by ``unit`` when supplied. Finite
+        non-negative values and positive infinity are accepted; missing or empty
+        rows produce no pairs.
+    metric : {"cartesian"} or Sphere, optional
+        ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
+        ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
+        geographic CRS. ``Sphere()`` uses the CRS authalic radius; an explicit
+        positive finite radius is in metres and does not change the source Space.
+        With an explicit metric, ``unit=None`` keeps that metric's natural units.
+        Topological joins accept only ``None``.
+    unit : {'meters'} or None, default None
+        ``None`` uses the selected metric's natural units. ``'meters'`` requests
+        metre output when the CRS and metric have compatible axes; Sphere metrics
+        already use metres. Use ``metric='cartesian'`` to select coordinate-plane
+        measurement.
+
+
 
     Returns
     -------
@@ -20299,155 +22480,251 @@ def join(
 def intersection(
     left: Point,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point: ...
 @overload
 def intersection(
     left: Geometry,
     right: Point,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point: ...
 @overload
 def intersection(
     left: MultiPoint,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> MultiPoint | Point: ...
 @overload
 def intersection(
     left: Geometry,
     right: MultiPoint,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> MultiPoint | Point: ...
 @overload
 def intersection(
     left: MultiPoint,
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point]: ...
 @overload
 def intersection(
     left: MultiPoint,
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point | None]: ...
 @overload
 def intersection(
     left: _GeometryBatch[Point],
     right: Geometry | _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point]: ...
 @overload
 def intersection(
     left: Point,
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT],
     right: Point | _GeometryBatch[Point],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point]: ...
 @overload
 def intersection(
     left: Geometry,
     right: _GeometryBatch[Point],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point]: ...
 @overload
 def intersection(
     left: _GeometryBatch[MultiPoint],
     right: Geometry | _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT],
     right: MultiPoint | _GeometryBatch[MultiPoint],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point]: ...
 @overload
 def intersection(
     left: Geometry,
     right: _GeometryBatch[MultiPoint],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point]: ...
 @overload
 def intersection(
     left: _GeometryBatch[Point | None],
     right: Geometry | _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | None]: ...
 @overload
 def intersection(
     left: Point,
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | None]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT | None],
     right: Point | _GeometryBatch[Point | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | None]: ...
 @overload
 def intersection(
     left: Geometry,
     right: _GeometryBatch[Point | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | None]: ...
 @overload
 def intersection(
     left: _GeometryBatch[MultiPoint | None],
     right: Geometry | _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point | None]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT | None],
     right: MultiPoint | _GeometryBatch[MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point | None]: ...
 @overload
 def intersection(
     left: Geometry,
     right: _GeometryBatch[MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point | None]: ...
 @overload
 def intersection(
     left: Geometry,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry: ...
 @overload
 def intersection(
     left: Geometry,
     right: _GeometryBatch[_GeometryT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT],
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def intersection(
     left: Geometry,
     right: _GeometryBatch[_GeometryT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT | None],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def intersection(
     left: _GeometryBatch[_GeometryT | None],
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def intersection(
     left: Geometry | GeometryArray[Geometry | None],
     right: Geometry | GeometryArray[Geometry | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry | GeometryArray[Geometry | None]:
     """Compute the set-theoretic intersection of ``left`` and ``right``.
 
-    Evaluated in the coordinate plane. In a geographic CRS, topology resolves
-    longitude aliases, seam spellings, and pole longitudes in the CRS-native
-    frame; seam-crossing inputs are split into chart pieces before construction.
-    A closed axis-aligned rectangle containing the other operand's raw bounds
-    retains that operand verbatim when its bounds are sound in the operation's frame.
+    Planar uses straight coordinate segments. Chart and Spherical use their
+    native geographic topology: periodic longitude/latitude segments and
+    minor great-circle arcs, respectively.
+
+    With a positive grid size, each present pair is reconstructed jointly on
+    one lattice before selecting the result. Snapping either input separately
+    or snapping the completed result is not equivalent.
+    Only XY is quantized; Z and M, when present, follow source-ordinate
+    rules. Output retains its Space, including the coordinate epoch, but no
+    grid policy. Later grid-free operations may produce off-grid coordinates.
 
     Parameters
     ----------
     left, right : Geometry, GeometryArray, or iterable of Geometry or None
         Scalar and batch operands broadcast pairwise; batch lengths must match.
-        Operands must share CRS and coordinate epoch.
+        Operands must have compatible Space (CRS, model, and coordinate epoch).
+    grid_size : float or pair of float, default 0.0
+        Zero disables the grid. A positive scalar sets both XY spacings; a pair
+        sets independent X and Y spacings, both strictly positive. Spacings
+        must be finite and are in Space coordinate units, not physical distances.
+    origin : pair of float, default (0.0, 0.0)
+        Finite X and Y offsets of the lattice in the same coordinate units.
+        The origin does not affect grid-free results.
 
     Returns
     -------
@@ -20460,10 +22737,13 @@ def intersection(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact result topology.
+    GeometryError
+        If the requested lattice cannot represent a required coordinate or edge
+        (``code='precision_incompatible'``). For batched operands, ``row`` is the
+        failing zero-based logical row.
+        Also raised if operand models are incompatible.
     ResourceLimitError
-        If the bounded embedding search is exhausted.
+        If geographic grid reconstruction exceeds its work limit.
 
     Examples
     --------
@@ -20477,78 +22757,131 @@ def intersection(
 def union(
     left: Point | MultiPoint,
     right: Point | MultiPoint,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point | MultiPoint: ...
 @overload
 def union(
     left: _GeometryBatch[Point | MultiPoint],
     right: Point | MultiPoint | _GeometryBatch[Point | MultiPoint],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint]: ...
 @overload
 def union(
     left: Point | MultiPoint,
     right: _GeometryBatch[Point | MultiPoint],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint]: ...
 @overload
 def union(
     left: _GeometryBatch[Point | MultiPoint | None],
     right: Point | MultiPoint | _GeometryBatch[Point | MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint | None]: ...
 @overload
 def union(
     left: Point | MultiPoint,
     right: _GeometryBatch[Point | MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint | None]: ...
 @overload
 def union(
     left: Geometry,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry: ...
 @overload
 def union(
     left: Geometry,
     right: _GeometryBatch[_GeometryT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def union(
     left: _GeometryBatch[_GeometryT],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def union(
     left: _GeometryBatch[_GeometryT],
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def union(
     left: Geometry,
     right: _GeometryBatch[_GeometryT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def union(
     left: _GeometryBatch[_GeometryT | None],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def union(
     left: _GeometryBatch[_GeometryT | None],
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def union(
     left: Geometry | GeometryArray[Geometry | None],
     right: Geometry | GeometryArray[Geometry | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry | GeometryArray[Geometry | None]:
     """Compute the set-theoretic union of ``left`` and ``right``.
 
-    Evaluated in the coordinate plane. In a geographic CRS, topology resolves
-    longitude aliases, seam spellings, and pole longitudes in the CRS-native
-    frame; seam-crossing inputs are split into chart pieces before construction.
+    Planar uses straight coordinate segments. Chart and Spherical use their
+    native geographic topology: periodic longitude/latitude segments and
+    minor great-circle arcs, respectively.
+
+    With a positive grid size, each present pair is reconstructed jointly on
+    one lattice before selecting the result. Snapping either input separately
+    or snapping the completed result is not equivalent.
+    Only XY is quantized; Z and M, when present, follow source-ordinate
+    rules. Output retains its Space, including the coordinate epoch, but no
+    grid policy. Later grid-free operations may produce off-grid coordinates.
 
     Parameters
     ----------
     left, right : Geometry, GeometryArray, or iterable of Geometry or None
         Scalar and batch operands broadcast pairwise; batch lengths must match.
-        Operands must share CRS and coordinate epoch.
+        Operands must have compatible Space (CRS, model, and coordinate epoch).
+    grid_size : float or pair of float, default 0.0
+        Zero disables the grid. A positive scalar sets both XY spacings; a pair
+        sets independent X and Y spacings, both strictly positive. Spacings
+        must be finite and are in Space coordinate units, not physical distances.
+    origin : pair of float, default (0.0, 0.0)
+        Finite X and Y offsets of the lattice in the same coordinate units.
+        The origin does not affect grid-free results.
 
     Returns
     -------
@@ -20561,10 +22894,13 @@ def union(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact result topology.
+    GeometryError
+        If the requested lattice cannot represent a required coordinate or edge
+        (``code='precision_incompatible'``). For batched operands, ``row`` is the
+        failing zero-based logical row.
+        Also raised if operand models are incompatible.
     ResourceLimitError
-        If the bounded embedding search is exhausted.
+        If geographic grid reconstruction exceeds its work limit.
 
     See Also
     --------
@@ -20573,112 +22909,181 @@ def union(
     Examples
     --------
     >>> import gometry as gm
-    >>> gm.union(gm.box(0, 0, 1, 2), gm.box(1, 0, 2, 2)).to_wkt()
-    'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'
+    >>> merged = gm.union(gm.box(0, 0, 1, 2), gm.box(1, 0, 2, 2))
+    >>> gm.equals(merged, gm.box(0, 0, 2, 2))
+    True
     """
 
 @overload
 def difference(
     left: Point,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point: ...
 @overload
 def difference(
     left: MultiPoint,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> MultiPoint | Point: ...
 @overload
 def difference(
     left: MultiPoint,
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point]: ...
 @overload
 def difference(
     left: MultiPoint,
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point | None]: ...
 @overload
 def difference(
     left: _GeometryBatch[Point],
     right: Geometry | _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point]: ...
 @overload
 def difference(
     left: Point,
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point]: ...
 @overload
 def difference(
     left: _GeometryBatch[MultiPoint],
     right: Geometry | _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point]: ...
 @overload
 def difference(
     left: _GeometryBatch[Point | None],
     right: Geometry | _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | None]: ...
 @overload
 def difference(
     left: Point,
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | None]: ...
 @overload
 def difference(
     left: _GeometryBatch[MultiPoint | None],
     right: Geometry | _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[MultiPoint | Point | None]: ...
 @overload
 def difference(
     left: Geometry,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry: ...
 @overload
 def difference(
     left: Geometry,
     right: _GeometryBatch[_GeometryT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def difference(
     left: _GeometryBatch[_GeometryT],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def difference(
     left: _GeometryBatch[_GeometryT],
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def difference(
     left: Geometry,
     right: _GeometryBatch[_GeometryT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def difference(
     left: _GeometryBatch[_GeometryT | None],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def difference(
     left: _GeometryBatch[_GeometryT | None],
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def difference(
     left: Geometry | GeometryArray[Geometry | None],
     right: Geometry | GeometryArray[Geometry | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry | GeometryArray[Geometry | None]:
     """Compute the set-theoretic difference ``left - right``.
 
-    Evaluated in the coordinate plane. In a geographic CRS, topology resolves
-    longitude aliases, seam spellings, and pole longitudes in the CRS-native
-    frame; seam-crossing inputs are split into chart pieces before construction.
+    Planar uses straight coordinate segments. Chart and Spherical use their
+    native geographic topology: periodic longitude/latitude segments and
+    minor great-circle arcs, respectively.
+
+    With a positive grid size, each present pair is reconstructed jointly on
+    one lattice before selecting the result. Snapping either input separately
+    or snapping the completed result is not equivalent.
+    Only XY is quantized; Z and M, when present, follow source-ordinate
+    rules. Output retains its Space, including the coordinate epoch, but no
+    grid policy. Later grid-free operations may produce off-grid coordinates.
 
     Parameters
     ----------
     left, right : Geometry, GeometryArray, or iterable of Geometry or None
         Geometry to subtract from (``left``) and geometry subtracted
         (``right``). Scalar and batch operands broadcast pairwise; batch
-        lengths must match. Operands must share CRS and coordinate epoch.
+        lengths must match. Operands must have compatible Space (CRS, model, and coordinate epoch).
+    grid_size : float or pair of float, default 0.0
+        Zero disables the grid. A positive scalar sets both XY spacings; a pair
+        sets independent X and Y spacings, both strictly positive. Spacings
+        must be finite and are in Space coordinate units, not physical distances.
+    origin : pair of float, default (0.0, 0.0)
+        Finite X and Y offsets of the lattice in the same coordinate units.
+        The origin does not affect grid-free results.
 
     Returns
     -------
@@ -20691,10 +23096,13 @@ def difference(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact result topology.
+    GeometryError
+        If the requested lattice cannot represent a required coordinate or edge
+        (``code='precision_incompatible'``). For batched operands, ``row`` is the
+        failing zero-based logical row.
+        Also raised if operand models are incompatible.
     ResourceLimitError
-        If the bounded embedding search is exhausted.
+        If geographic grid reconstruction exceeds its work limit.
 
     Examples
     --------
@@ -20708,79 +23116,132 @@ def difference(
 def symmetric_difference(
     left: Point | MultiPoint,
     right: Point | MultiPoint,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point | MultiPoint: ...
 @overload
 def symmetric_difference(
     left: _GeometryBatch[Point | MultiPoint],
     right: Point | MultiPoint | _GeometryBatch[Point | MultiPoint],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint]: ...
 @overload
 def symmetric_difference(
     left: Point | MultiPoint,
     right: _GeometryBatch[Point | MultiPoint],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint]: ...
 @overload
 def symmetric_difference(
     left: _GeometryBatch[Point | MultiPoint | None],
     right: Point | MultiPoint | _GeometryBatch[Point | MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint | None]: ...
 @overload
 def symmetric_difference(
     left: Point | MultiPoint,
     right: _GeometryBatch[Point | MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Point | MultiPoint | None]: ...
 @overload
 def symmetric_difference(
     left: Geometry,
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry: ...
 @overload
 def symmetric_difference(
     left: Geometry,
     right: _GeometryBatch[_GeometryT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def symmetric_difference(
     left: _GeometryBatch[_GeometryT],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def symmetric_difference(
     left: _GeometryBatch[_GeometryT],
     right: _GeometryBatch[_GeometryOtherT],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry]: ...
 @overload
 def symmetric_difference(
     left: Geometry,
     right: _GeometryBatch[_GeometryT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def symmetric_difference(
     left: _GeometryBatch[_GeometryT | None],
     right: Geometry,
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def symmetric_difference(
     left: _GeometryBatch[_GeometryT | None],
     right: _GeometryBatch[_GeometryOtherT | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def symmetric_difference(
     left: Geometry | GeometryArray[Geometry | None],
     right: Geometry | GeometryArray[Geometry | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry | GeometryArray[Geometry | None]:
     """Compute the set-theoretic symmetric difference of ``left`` and
     ``right``.
 
-    Evaluated in the coordinate plane. In a geographic CRS, topology resolves
-    longitude aliases, seam spellings, and pole longitudes in the CRS-native
-    frame; seam-crossing inputs are split into chart pieces before construction.
+    Planar uses straight coordinate segments. Chart and Spherical use their
+    native geographic topology: periodic longitude/latitude segments and
+    minor great-circle arcs, respectively.
+
+    With a positive grid size, each present pair is reconstructed jointly on
+    one lattice before selecting the result. Snapping either input separately
+    or snapping the completed result is not equivalent.
+    Only XY is quantized; Z and M, when present, follow source-ordinate
+    rules. Output retains its Space, including the coordinate epoch, but no
+    grid policy. Later grid-free operations may produce off-grid coordinates.
 
     Parameters
     ----------
     left, right : Geometry, GeometryArray, or iterable of Geometry or None
         Scalar and batch operands broadcast pairwise; batch lengths must match.
-        Operands must share CRS and coordinate epoch.
+        Operands must have compatible Space (CRS, model, and coordinate epoch).
+    grid_size : float or pair of float, default 0.0
+        Zero disables the grid. A positive scalar sets both XY spacings; a pair
+        sets independent X and Y spacings, both strictly positive. Spacings
+        must be finite and are in Space coordinate units, not physical distances.
+    origin : pair of float, default (0.0, 0.0)
+        Finite X and Y offsets of the lattice in the same coordinate units.
+        The origin does not affect grid-free results.
 
     Returns
     -------
@@ -20793,10 +23254,13 @@ def symmetric_difference(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact result topology.
+    GeometryError
+        If the requested lattice cannot represent a required coordinate or edge
+        (``code='precision_incompatible'``). For batched operands, ``row`` is the
+        failing zero-based logical row.
+        Also raised if operand models are incompatible.
     ResourceLimitError
-        If the bounded embedding search is exhausted.
+        If geographic grid reconstruction exceeds its work limit.
 
     Examples
     --------
@@ -20813,6 +23277,8 @@ def coverage_is_valid(
     | Iterable[_ArealLike | None],
     *,
     gap_width: float = 0.0,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: DistanceUnit | None = None,
 ) -> bool:
     """Test whether geometries form a valid polygonal coverage.
 
@@ -20827,14 +23293,26 @@ def coverage_is_valid(
         One coverage row or multiple rows (`Polygon` or `MultiPolygon` each).
 
     gap_width : float, default 0.0
-        Finite non-negative coordinate-space gap width; 0 disables gap
-        detection. Geographic CRSs use native angular units, projected CRSs
-        use native linear units, and CRS-free inputs use raw coordinate units.
+        Finite non-negative unmatched-boundary proximity threshold; zero disables
+        proximity checks. Units follow ``metric`` and ``unit``.
+    metric : {'cartesian'}, Sphere, or None, default None
+        Measurement model for proximity checks. The default uses physical
+        measurement in metres for a geographic CRS, including planar values,
+        native linear units for a projected CRS, and raw units without a CRS.
+        ``'cartesian'`` requires a planar Space. ``Sphere`` selects spherical
+        measurement without changing geometry or its CRS.
+    unit : {'meters'} or None, default None
+        Request metres instead of projected native units. Requires a compatible
+        CRS; angular Cartesian coordinates cannot be converted to metres.
 
     Returns
     -------
     bool
-        ``True`` when no row has invalid coverage edges.
+        ``True`` when all present rows are individually valid and have no overlap,
+        mismatched interface, or requested proximity violation. Empty and
+        all-missing inputs are valid. A Full/Full overlap is invalid even though
+        no boundary linework exists to report.
+        An unresolved requested proximity comparison returns ``False``.
 
     Raises
     ------
@@ -20874,12 +23352,16 @@ def coverage_invalid_edges(
     | Iterable[_ArealLike],
     *,
     gap_width: float = 0.0,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: DistanceUnit | None = None,
 ) -> GeometryArray[LineString | MultiLineString]: ...
 @overload
 def coverage_invalid_edges(
     values: GeometryArray[Polygon | MultiPolygon | None] | Iterable[_ArealLike | None],
     *,
     gap_width: float = 0.0,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: DistanceUnit | None = None,
 ) -> GeometryArray[LineString | MultiLineString | None]:
     """Per-row invalid coverage boundary linework.
 
@@ -20893,14 +23375,23 @@ def coverage_invalid_edges(
         One coverage row or multiple rows (`Polygon` or `MultiPolygon` each).
 
     gap_width : float, default 0.0
-        Finite non-negative coordinate-space gap width; 0 disables gap
-        detection. Geographic CRSs use native angular units, projected CRSs
-        use native linear units, and CRS-free inputs use raw coordinate units.
+        Finite non-negative unmatched-boundary proximity threshold; zero disables
+        proximity checks. Units follow ``metric`` and ``unit``.
+    metric : {'cartesian'}, Sphere, or None, default None
+        Measurement model for proximity checks. The default uses physical metres
+        for geographic CRSs, native linear units for projected CRSs, and raw
+        units without a CRS. ``'cartesian'`` requires a planar Space.
+        ``Sphere`` changes measurement without changing geometry or its CRS.
+    unit : {'meters'} or None, default None
+        Request metres instead of projected native units. Requires a compatible
+        CRS; angular Cartesian coordinates cannot be converted to metres.
 
     Returns
     -------
     GeometryArray
-        One `LineString`/`MultiLineString` per input row.
+        One `LineString`/`MultiLineString` per present input row, retaining row
+        order, missing slots, Space, and available row-scoped Z/M ordinates.
+        Full/Full overlap has no fabricated diagnostic boundary.
 
     Raises
     ------
@@ -20933,6 +23424,8 @@ def coverage_simplify(
     *,
     method: SimplifyMethod = 'vw',
     simplify_boundary: bool = True,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: DistanceUnit | None = None,
 ) -> GeometryArray[Polygon | MultiPolygon]: ...
 @overload
 def coverage_simplify(
@@ -20941,36 +23434,46 @@ def coverage_simplify(
     *,
     method: SimplifyMethod = 'vw',
     simplify_boundary: bool = True,
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: DistanceUnit | None = None,
 ) -> GeometryArray[Polygon | MultiPolygon | None]:
     """Simplify a VALID polygonal coverage's boundaries, preserving its
     topology.
 
-    Shared boundaries are simplified once and spliced into both neighbors,
-    so the result stays an exact coverage (vector-identical interfaces, no
-    new crossings — a conservative topology guard rejects any vertex removal
-    that would intersect other linework or swallow a neighbor). Input must
-    be a valid coverage; invalid rows raise with repair guidance. For a
+    Shared boundaries are simplified once and reused by both neighbors. A
+    model-native topology guard preserves contacts, containment and selected
+    polygon interiors across all rows. Conservative retention can keep extra
+    vertices. Input must be a valid coverage; invalid rows raise. For a
     near-coverage that needs overlap or gap repair, use ``coverage_clean`` first.
+    Retained sites resolve qualified Z/M from their original recipient row;
+    metric selection changes neither stored Space nor CRS.
 
     Parameters
     ----------
     values : Geometry, GeometryArray, or iterable of Geometry
         One coverage row or multiple rows (`Polygon` or `MultiPolygon` each).
     tolerance : float
-        Finite non-negative coordinate-space distance-scale tolerance:
-        geographic CRSs use native angular units, projected CRSs use native
-        linear units, and CRS-free inputs use raw coordinate units. Read on the
-        same scale by both methods (the
-        Visvalingam-Whyatt effective area is ``tolerance**2 / 2``).
+        Finite non-negative distance scale in the selected metric's units.
+        Defaults are metres for geographic CRSs, native linear units for
+        projected CRSs, and raw coordinate units without a CRS.
     method : {'vw', 'dp'}, default 'vw'
         Importance criterion: ``'vw'`` is area-based (Visvalingam-Whyatt),
         ``'dp'`` is distance-based (Douglas-Peucker). Both run under the same
-        topology guard. For coverage simplification, ``'dp'`` is a local
-        importance criterion; it does not provide scalar Douglas-Peucker's
-        original-span error contract.
+        topology guard. DP checks each complete original source window,
+        including detail removed earlier. VW compares the selected-surface
+        deviation area with ``tolerance**2 / 2``; it does not promise a maximum
+        displacement. Planar geographic curves retain literal sheet
+        multiplicity; Chart and Spherical curves retain their native branches.
     simplify_boundary : bool, default True
         Also simplify exterior (unshared) boundaries; ``False`` pins them
         and simplifies only the shared interfaces.
+    metric : {'cartesian'} or Sphere or None, default None
+        Select measurement without reinterpreting geometry. Geographic CRSs
+        use their ellipsoid by default; ``Sphere`` selects a measuring sphere.
+        ``'cartesian'`` is available only in planar Space.
+    unit : {'meters'} or None, default None
+        Use the resolved metric's tolerance scale by default. ``'meters'``
+        requires a CRS and converts projected linear units to metres.
 
     Returns
     -------
@@ -20985,6 +23488,8 @@ def coverage_simplify(
         If ``tolerance`` is negative or non-finite.
     CRSMismatchError
         If the rows' CRS or coordinate-epoch metadata differ.
+    CRSError
+        If the metric cannot be resolved for the rows' Space and CRS.
     InvalidGeometryError
         If the rows are not a valid polygonal coverage.
 
@@ -21044,7 +23549,9 @@ def polygonize_all(
 
     For geographic input, polygon faces and diagnostic lines use the same
     classification, so an edge of a returned face is not also reported as an
-    invalid ring.
+    invalid ring. A closed polar-cap ring with no leftover linework returns a
+    polygon with empty cut-edge, dangle, and invalid-ring groups. Planar inputs
+    retain their planar diagnostic classification.
 
     `GeometryArray.polygonize()` instead preserves one result group per input
     row, so use this function when different rows' edges should close together.
@@ -21057,7 +23564,9 @@ def polygonize_all(
         pooled linework.
     diagnostics : bool
         Return a `PolygonizeResult` containing the pooled polygons and
-        source-row `ListArray` for cut edges, dangles, and invalid rings.
+        source-row `Groups` for cut edges, dangles, and invalid rings. The
+        diagnostic result form requires ``diagnostics=True``; the polygon-only
+        form omits the option.
 
     Returns
     -------
@@ -21065,13 +23574,6 @@ def polygonize_all(
         With the default ``False``, the polygons enclosed by the pooled
         linework. With ``True``, the same polygons plus the leftover-linework
         diagnostics.
-
-    Raises
-    ------
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact polygonized output.
-    ResourceLimitError
-        If the bounded embedding search is exhausted.
 
     See Also
     --------
@@ -21116,6 +23618,8 @@ def coverage_union_all(
     topology and drawn as admitted chart-safe pieces. Canonical seam-free and
     pole-free rows retain the direct path. The result preserves the shared CRS
     and coordinate epoch; polygon order and cyclic ring starts are unspecified.
+    Spherical rows use their great-circle boundaries and selected interiors.
+    Empty or all-missing input produces an empty Polygon with the input Space.
 
     Parameters
     ----------
@@ -21133,7 +23637,7 @@ def coverage_union_all(
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
-        If ``values`` is empty, the rows are not a valid coverage, or coordinates
+        If the rows are not a valid coverage, or coordinates
         are outside their geographic CRS domain.
 
     See Also
@@ -21160,6 +23664,8 @@ def coverage_clean(
     grid_size: float = 0.0,
     gap_width: float = 0.0,
     overlap_rule: CoverageOverlapRule = 'longest_border',
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: DistanceUnit | None = None,
 ) -> GeometryArray[Polygon | MultiPolygon]: ...
 @overload
 def coverage_clean(
@@ -21168,17 +23674,22 @@ def coverage_clean(
     grid_size: float = 0.0,
     gap_width: float = 0.0,
     overlap_rule: CoverageOverlapRule = 'longest_border',
+    metric: Literal['cartesian'] | Sphere | None = None,
+    unit: DistanceUnit | None = None,
 ) -> GeometryArray[Polygon | MultiPolygon | None]:
-    """Clean a near-coverage into an exact polygonal coverage.
+    """Clean a near-coverage into a polygonal coverage.
 
     Optionally snaps vertices, nodes every boundary, then assigns each face
-    of the arrangement to exactly one row: overlaps go to the row chosen by
-    ``overlap_rule``, and enclosed gaps narrower than ``gap_width`` merge into
-    the neighbor with the longest shared border. Both sides of every
-    interface come from the same noded linework, so the result is an exact
-    coverage by construction. Source Z/M ordinates are retained for rows whose
-    emitted nodes have one consistent source value; an unavailable or
-    conflicting axis is dropped for that row.
+    of the arrangement to one row. Overlaps are assigned first. Each complete
+    connected uncovered region whose boundary-clearance width is at most
+    ``gap_width`` then merges into its remaining neighbor with the longest
+    shared border. A narrow crack opening into a wider chamber is left whole.
+    All score ties choose the lowest original row. Shared interfaces use the
+    same noded geometry; original row order, missingness, and Space survive.
+
+    Geographic gaps have no exempt exterior or largest component. A nearly Full
+    coverage's only narrow gap can be filled. The unbounded planar exterior is
+    never filled; all-empty inputs have no recipient and remain empty.
 
     Parameters
     ----------
@@ -21192,15 +23703,26 @@ def coverage_clean(
         ``snap_to_grid(grid_size=...)``, this operation accepts zero.
 
     gap_width : float, default 0.0
-        Finite non-negative width of gaps to merge, in the same coordinate-space
-        units as ``grid_size`` (``0`` keeps gaps).
+        Finite non-negative whole-gap diameter threshold; zero disables filling.
+        Diameter is twice the maximum distance to the gap's own model boundary.
+        Units follow ``metric`` and ``unit``. An unresolved numerical comparison
+        leaves the complete component unfilled.
     overlap_rule : str, default 'longest_border'
         Which row keeps a region covered more than once:
         ``'longest_border'``, ``'max_area'``, ``'min_area'``, or
-        ``'min_index'``. Geographic inputs rank rows by ellipsoidal area in
-        square meters and rank shared borders by ellipsoidal arclength in meters
-        along retained chart-straight edges. Projected and CRS-free inputs
-        retain coordinate-space rankings.
+        ``'min_index'``. Area and border ranks use the selected measurement model
+        over original row regions and complete retained curves. This choice does
+        not select the recipient of a filled gap.
+    metric : {'cartesian'}, Sphere, or None, default None
+        The default uses physical metres and square metres for geographic CRSs,
+        including planar values, native linear units for projected CRSs, and raw
+        units without a CRS. ``'cartesian'`` requires a planar Space.
+        ``Sphere`` changes measurement without changing geometry, CRS, or the
+        original source law used to carry ordinates. Planar longitude/latitude
+        gaps measure their own boundary images, not a unique physical footprint.
+    unit : {'meters'} or None, default None
+        Request metres instead of projected native units. Requires a compatible
+        CRS; angular Cartesian coordinates cannot be converted to metres.
 
     Returns
     -------
@@ -21213,15 +23735,18 @@ def coverage_clean(
         If a row is not a `Polygon` or `MultiPolygon`.
     GeometryError
         If ``grid_size`` or ``gap_width`` is negative or non-finite.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact cleaned coverage.
-    ResourceLimitError
-        If the bounded embedding search is exhausted.
     InvalidGeometryError
-        If ``grid_size > 0`` and snap-repair cannot converge on a valid
-        grid-aligned result.
+        If an input row is individually invalid, or an explicitly requested
+        snap-repair cannot produce a valid grid-aligned result. Repair invalid
+        individual rows before cleaning the coverage.
     CRSMismatchError
         If the rows' CRS or coordinate-epoch metadata differ.
+
+    Notes
+    -----
+    Z is averaged over eligible original records belonging to the recipient row.
+    M is dropped on material measure conflict. An unavailable axis is dropped
+    only for that row; another row's records neither supply nor erase its values.
 
     See Also
     --------
@@ -21244,21 +23769,41 @@ def union_all(
     | MultiPoint
     | GeometryArray[Point | MultiPoint | None]
     | Iterable[Point | MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point | MultiPoint: ...
 @overload
 def union_all(
     values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry:
     """Union of many geometries into one.
 
-    Strictly disjoint inputs are assembled independently; inputs that can meet
-    use one joint arrangement. In a geographic CRS, topology resolves longitude
-    aliases and seam and pole equivalence in the native frame.
+    Planar uses straight coordinate segments. Chart and Spherical use their
+    native geographic topology: periodic longitude/latitude segments and
+    minor great-circle arcs, respectively.
+
+    With a positive grid size, all present members are reconstructed jointly
+    on one lattice before selecting the result, not in a pairwise fold.
+    Only XY is quantized; Z and M, when present, follow source-ordinate
+    rules. Output retains its Space, including the coordinate epoch, but no
+    grid policy. Later grid-free operations may produce off-grid coordinates.
 
     Parameters
     ----------
-    values : Geometry, GeometryArray, or iterable of Geometry
-        One geometry or geometries to union. Missing array rows are skipped.
+    values : Geometry, GeometryArray, or iterable of Geometry or None
+        One geometry or geometries to union. Missing rows are skipped.
+        Present inputs must have compatible Space (CRS, model, and coordinate epoch).
+    grid_size : float or pair of float, default 0.0
+        Zero disables the grid. A positive scalar sets both XY spacings; a pair
+        sets independent X and Y spacings, both strictly positive. Spacings
+        must be finite and are in Space coordinate units, not physical distances.
+    origin : pair of float, default (0.0, 0.0)
+        Finite X and Y offsets of the lattice in the same coordinate units.
+        The origin does not affect grid-free results.
 
     Returns
     -------
@@ -21269,13 +23814,15 @@ def union_all(
     ------
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact result topology.
-    ResourceLimitError
-        If the bounded embedding search is exhausted.
     InvalidGeometryError
-        If ``values`` is empty or contains coordinates outside its geographic CRS
+        If there are no present inputs or an input has coordinates outside its geographic CRS
         domain.
+    GeometryError
+        If the requested lattice cannot represent a required coordinate or edge
+        (``code='precision_incompatible'``).
+        Also raised if operand models are incompatible.
+    ResourceLimitError
+        If geographic grid reconstruction exceeds its work limit.
 
     See Also
     --------
@@ -21297,24 +23844,41 @@ def intersection_all(
     | MultiPoint
     | GeometryArray[Point | MultiPoint | None]
     | Iterable[Point | MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point | MultiPoint: ...
 @overload
 def intersection_all(
     values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry:
     """Common intersection of many geometries.
 
-    The region inside every input. When sound coordinate bounds prove operands
-    disjoint, returns the typed empty directly; in a geographic CRS this requires
-    every operand to be seam-free, pole-free, and canonically spelled. Otherwise,
-    the result is assembled from one joint arrangement. Mixed dimensions narrow
-    to the lowest shared dimension and an empty result keeps that dimension's
-    typed empty.
+    Planar uses straight coordinate segments. Chart and Spherical use their
+    native geographic topology: periodic longitude/latitude segments and
+    minor great-circle arcs, respectively.
+
+    With a positive grid size, all present members are reconstructed jointly
+    on one lattice before selecting the result, not in a pairwise fold.
+    Only XY is quantized; Z and M, when present, follow source-ordinate
+    rules. Output retains its Space, including the coordinate epoch, but no
+    grid policy. Later grid-free operations may produce off-grid coordinates.
 
     Parameters
     ----------
-    values : Geometry, GeometryArray, or iterable of Geometry
-        One geometry or geometries to intersect. Missing array rows are skipped.
+    values : Geometry, GeometryArray, or iterable of Geometry or None
+        One geometry or geometries to intersect. Missing rows are skipped.
+        Present inputs must have compatible Space (CRS, model, and coordinate epoch).
+    grid_size : float or pair of float, default 0.0
+        Zero disables the grid. A positive scalar sets both XY spacings; a pair
+        sets independent X and Y spacings, both strictly positive. Spacings
+        must be finite and are in Space coordinate units, not physical distances.
+    origin : pair of float, default (0.0, 0.0)
+        Finite X and Y offsets of the lattice in the same coordinate units.
+        The origin does not affect grid-free results.
 
     Returns
     -------
@@ -21325,13 +23889,15 @@ def intersection_all(
     ------
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact result topology.
-    ResourceLimitError
-        If the bounded embedding search is exhausted.
     InvalidGeometryError
-        If ``values`` is empty or contains coordinates outside its geographic CRS
+        If there are no present inputs or an input has coordinates outside its geographic CRS
         domain.
+    GeometryError
+        If the requested lattice cannot represent a required coordinate or edge
+        (``code='precision_incompatible'``).
+        Also raised if operand models are incompatible.
+    ResourceLimitError
+        If geographic grid reconstruction exceeds its work limit.
 
     See Also
     --------
@@ -21352,23 +23918,43 @@ def symmetric_difference_all(
     | MultiPoint
     | GeometryArray[Point | MultiPoint | None]
     | Iterable[Point | MultiPoint | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Point | MultiPoint: ...
 @overload
 def symmetric_difference_all(
     values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    *,
+    grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
+    origin: GridOrigin = (0.0, 0.0),
 ) -> Geometry:
     """Symmetric difference of many geometries.
 
-    The region covered by an odd number of inputs. Strictly disjoint inputs are
-    assembled independently; inputs that can meet use one joint arrangement. In
-    a geographic CRS, topology resolves longitude aliases and seam and pole
-    equivalence in the native frame. The result is order-independent (`▵` is
-    associative and commutative).
+    The result is the set covered by an odd number of inputs.
+
+    Planar uses straight coordinate segments. Chart and Spherical use their
+    native geographic topology: periodic longitude/latitude segments and
+    minor great-circle arcs, respectively.
+
+    With a positive grid size, all present members are reconstructed jointly
+    on one lattice before selecting the result, not in a pairwise fold.
+    Only XY is quantized; Z and M, when present, follow source-ordinate
+    rules. Output retains its Space, including the coordinate epoch, but no
+    grid policy. Later grid-free operations may produce off-grid coordinates.
 
     Parameters
     ----------
-    values : Geometry, GeometryArray, or iterable of Geometry
-        One geometry or geometries to combine. Missing array rows are skipped.
+    values : Geometry, GeometryArray, or iterable of Geometry or None
+        One geometry or geometries to combine. Missing rows are skipped.
+        Present inputs must have compatible Space (CRS, model, and coordinate epoch).
+    grid_size : float or pair of float, default 0.0
+        Zero disables the grid. A positive scalar sets both XY spacings; a pair
+        sets independent X and Y spacings, both strictly positive. Spacings
+        must be finite and are in Space coordinate units, not physical distances.
+    origin : pair of float, default (0.0, 0.0)
+        Finite X and Y offsets of the lattice in the same coordinate units.
+        The origin does not affect grid-free results.
 
     Returns
     -------
@@ -21379,53 +23965,119 @@ def symmetric_difference_all(
     ------
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
-    RepresentabilityError
-        If no adjacent binary64 assignment preserves the exact result topology.
-    ResourceLimitError
-        If the bounded embedding search is exhausted.
     InvalidGeometryError
-        If ``values`` is empty or contains coordinates outside its geographic CRS
+        If there are no present inputs or an input has coordinates outside its geographic CRS
         domain.
+    GeometryError
+        If the requested lattice cannot represent a required coordinate or edge
+        (``code='precision_incompatible'``).
+        Also raised if operand models are incompatible.
+    ResourceLimitError
+        If geographic grid reconstruction exceeds its work limit.
 
     Examples
     --------
     >>> import gometry as gm
     >>> panes = [gm.box(0, 0, 2, 2), gm.box(0, 0, 2, 2), gm.box(1, 1, 3, 3)]
-    >>> gm.symmetric_difference_all(panes).to_wkt()  # the duplicate cancels
-    'POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))'
+    >>> remainder = gm.symmetric_difference_all(panes)  # the duplicate cancels
+    >>> gm.equals(remainder, panes[-1])
+    True
     """
 
 @overload
 def from_wkt(
-    data: str, *, crs: CrsInput | None = None, epoch: _EpochInput | None = None
+    data: str,
+    *,
+    crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> Geometry: ...
 @overload
 def from_wkt(
     data: PandasSeries | PolarsSeries | PyArrowArray | PyArrowChunkedArray,
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def from_wkt(
     data: Iterable[str],
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry]: ...
+@overload
+def from_wkt(
+    data: str,
+    *,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> Geometry: ...
+@overload
+def from_wkt(
+    data: PandasSeries | PolarsSeries | PyArrowArray | PyArrowChunkedArray,
+    *,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry | None]: ...
+@overload
+def from_wkt(
+    data: Iterable[str],
+    *,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry]: ...
 @overload
 def from_wkt(
     data: Iterable[str | None],
     *,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    space: Space,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry | None]: ...
+@overload
+def from_wkt(
+    data: Iterable[str | None],
+    *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]:
     """Parse a geometry (or array) from Well-Known Text.
 
     Also accepts EWKT; an embedded ``SRID=...;`` prefix becomes the
     geometry's CRS. ``SRID=0`` is PostGIS unknown/unspecified and yields a
-    CRS-free geometry; nonzero codes resolve through the canonical PROJ CRS
-    parser (invalid codes raise ``CRSError``).
+    CRS-free geometry. Nonzero codes resolve through the canonical EPSG
+    namespace unless ``srids`` supplies a source-local mapping.
 
     Parameters
     ----------
@@ -21438,8 +24090,31 @@ def from_wkt(
         CRS for SRID-less input. An embedded SRID that *contradicts* an
         explicit ``crs`` raises rather than silently winning.
 
+    srids : mapping[int, CRS-like], optional
+        Resolve embedded nonzero SRIDs in a source-local namespace instead of
+        the default EPSG namespace. Missing identifiers fail rather than
+        falling back to EPSG. Under ``postgis_geography``, values describe the
+        catalog CRS whose effective payload axes are derived as degrees.
+
     epoch : numeric scalar or 0-D numeric array, optional
         Coordinate epoch (decimal year) to attach as frame metadata.
+
+    model : {"planar", "chart", "spherical"}, optional
+        Curve model for the imported coordinates. Omission uses Planar unless
+        ``convention="postgis_geography"`` selects Spherical.
+        Explicit Chart or Spherical interpretation without a source convention
+        assigns directed-left polygon interiors.
+
+    space : Space, optional
+        Complete interpretation for the imported coordinates. It cannot be
+        combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+
+    convention : {"left", "smaller", "postgis_geography"}, optional
+        Interpret coordinate-only polygon rings using directed-left selection,
+        the smaller valid region, or PostGIS geography's polygon-owned exterior
+        reference. ``left`` and ``smaller`` require an explicit geographic
+        ``model`` or ``space``. PostGIS geography supplies Spherical Space and
+        degree-based payload axes; it does not transform coordinate values.
 
     Returns
     -------
@@ -21453,10 +24128,17 @@ def from_wkt(
     CRSMismatchError
         If an embedded SRID conflicts with ``crs``.
     CRSError
-        If ``crs`` or an embedded nonzero SRID is not recognized, or
-        ``epoch`` is set without ``crs``.
+        If a nonzero SRID is unresolved, ``epoch`` is set without ``crs``, or
+        PostGIS geography cannot derive an effective payload CRS.
+    TypeError
+        If ``srids`` is not a mapping from integer identifiers to CRS values, or
+        ``left``/``smaller`` is requested without ``model`` or complete ``space``.
     GeometryError
-        If ``epoch`` is not a finite decimal year.
+        If ``epoch`` is not a finite decimal year,
+        ``model`` or ``convention`` is unsupported, the convention conflicts
+        with the selected Space, or it cannot establish a representable region.
+    InvalidGeometryError
+        If ``convention="smaller"`` requires scoring an invalid ring region.
 
     See Also
     --------
@@ -21473,62 +24155,183 @@ def from_wkt(
 
 @overload
 def from_wkb(
-    data: PandasSeries | PolarsSeries | PyArrowArray | PyArrowChunkedArray,
+    data: SupportsArrowArray
+    | PandasSeries
+    | PolarsSeries
+    | PyArrowArray
+    | PyArrowChunkedArray,
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def from_wkb(
     data: npt.NDArray[np.uint8] | npt.NDArray[np.int8],
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> Geometry: ...
 @overload
 def from_wkb(
     data: npt.NDArray[np.object_],
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def from_wkb(
     data: npt.NDArray[np.bytes_],
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry]: ...
 @overload
 def from_wkb(
-    data: Buffer, *, crs: CrsInput | None = None, epoch: _EpochInput | None = None
+    data: Buffer,
+    *,
+    crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> Geometry: ...
 @overload
 def from_wkb(
     data: Iterable[Buffer],
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry]: ...
 @overload
 def from_wkb(
     data: Iterable[Buffer | None],
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry | None]: ...
+@overload
+def from_wkb(
+    data: SupportsArrowArray
+    | PandasSeries
+    | PolarsSeries
+    | PyArrowArray
+    | PyArrowChunkedArray,
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry | None]: ...
+@overload
+def from_wkb(
+    data: npt.NDArray[np.uint8] | npt.NDArray[np.int8],
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> Geometry: ...
+@overload
+def from_wkb(
+    data: npt.NDArray[np.object_],
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry | None]: ...
+@overload
+def from_wkb(
+    data: npt.NDArray[np.bytes_],
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry]: ...
+@overload
+def from_wkb(
+    data: Buffer,
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> Geometry: ...
+@overload
+def from_wkb(
+    data: Iterable[Buffer],
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
+) -> GeometryArray[Geometry]: ...
+@overload
+def from_wkb(
+    data: Iterable[Buffer | None],
+    *,
+    space: Space,
+    crs: None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: None = None,
+    model: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def from_wkb(
     data: Buffer | Iterable[Buffer | None],
     *,
     crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: None = None,
+    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> Geometry | GeometryArray[Geometry | None]:
     """Parse a geometry (or array) from Well-Known Binary.
 
     Also accepts EWKB; an embedded SRID becomes the geometry's CRS.
-    ``SRID=0`` / EWKB SRID 0 is PostGIS unknown → CRS-free; nonzero codes
-    resolve through the canonical PROJ CRS parser (invalid codes raise).
+    ``SRID=0`` / EWKB SRID 0 is PostGIS unknown → CRS-free. Nonzero codes
+    resolve through the canonical EPSG namespace unless ``srids`` supplies a
+    source-local mapping.
 
     Parameters
     ----------
@@ -21542,8 +24345,31 @@ def from_wkb(
         CRS for SRID-less input. An embedded SRID that *contradicts* an
         explicit ``crs`` raises rather than silently winning.
 
+    srids : mapping[int, CRS-like], optional
+        Resolve embedded nonzero SRIDs in a source-local namespace instead of
+        the default EPSG namespace. Missing identifiers fail rather than
+        falling back to EPSG. Under ``postgis_geography``, values describe the
+        catalog CRS whose effective payload axes are derived as degrees.
+
     epoch : numeric scalar or 0-D numeric array, optional
         Coordinate epoch (decimal year) to attach as frame metadata.
+
+    model : {"planar", "chart", "spherical"}, optional
+        Curve model for the imported coordinates. Omission uses Planar unless
+        ``convention="postgis_geography"`` selects Spherical.
+        Explicit Chart or Spherical interpretation without a source convention
+        assigns directed-left polygon interiors.
+
+    space : Space, optional
+        Complete interpretation for the imported coordinates. It cannot be
+        combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+
+    convention : {"left", "smaller", "postgis_geography"}, optional
+        Interpret coordinate-only polygon rings using directed-left selection,
+        the smaller valid region, or PostGIS geography's polygon-owned exterior
+        reference. ``left`` and ``smaller`` require an explicit geographic
+        ``model`` or ``space``. PostGIS geography supplies Spherical Space and
+        degree-based payload axes; it does not transform coordinate values.
 
     Returns
     -------
@@ -21557,10 +24383,17 @@ def from_wkb(
     CRSMismatchError
         If an embedded SRID conflicts with ``crs``.
     CRSError
-        If ``crs`` or an embedded nonzero SRID is not recognized, or
-        ``epoch`` is set without ``crs``.
+        If a nonzero SRID is unresolved, ``epoch`` is set without ``crs``, or
+        PostGIS geography cannot derive an effective payload CRS.
+    TypeError
+        If ``srids`` is not a mapping from integer identifiers to CRS values, or
+        ``left``/``smaller`` is requested without ``model`` or complete ``space``.
     GeometryError
-        If ``epoch`` is not a finite decimal year.
+        If ``epoch`` is not a finite decimal year,
+        ``model`` or ``convention`` is unsupported, the convention conflicts
+        with the selected Space, or it cannot establish a representable region.
+    InvalidGeometryError
+        If ``convention="smaller"`` requires scoring an invalid ring region.
 
     Notes
     -----
@@ -21582,8 +24415,10 @@ def from_wkb(
 
 def _parse_geoarrow_extension_metadata(
     metadata: bytes,
-) -> tuple[str | None, float | None]:
-    """Private Python entry: parse GeoArrow extension metadata bytes → (stored CRS label, epoch)."""
+) -> tuple[str | None, float | None, Literal['planar', 'spherical']]:
+    """Private Python entry: parse GeoArrow extension metadata into CRS, epoch,
+    and curve model.
+    """
 
 @final
 class _GeoParquetColumnFrame:
@@ -21616,6 +24451,17 @@ class _GeoParquetColumnFrame:
         """
 
     @property
+    def model(self) -> Literal['planar', 'spherical']:
+        """Curve model declared by GeoParquet edge metadata.
+
+        Returns
+        -------
+        str
+            ``"planar"`` when edges are omitted or planar, or ``"spherical"``
+            for great-circle edges.
+        """
+
+    @property
     def crs_present(self) -> bool:
         """Whether GeoParquet column metadata contained a ``crs`` key.
 
@@ -21636,8 +24482,6 @@ class _GeoParquetColumnFrame:
             ``False`` means the epoch was omitted; ``True`` includes an
             explicit JSON null, which is distinct from omission.
         """
-
-    def __iter__(self) -> Iterator[str | float | None]: ...
 
 @final
 class _GeoParquetPhysicalLayout:
@@ -21694,6 +24538,16 @@ class _GeoParquetPhysicalLayout:
         float or None
             A finite decimal year when embedded metadata declares an epoch;
             ``None`` when it omits one. This is not the caller's declaration.
+        """
+
+    @property
+    def embedded_model(self) -> Literal['planar', 'spherical']:
+        """Curve model from the field's own GeoArrow extension metadata.
+
+        Returns
+        -------
+        str
+            ``"planar"`` or ``"spherical"``.
         """
 
     @property
@@ -21770,6 +24624,7 @@ def _from_geoparquet_arrow(
     *,
     crs: str | None = None,
     epoch: _EpochInput | None = None,
+    model: Literal['planar', 'spherical'] = 'planar',
 ) -> GeometryArray[Geometry | None]:
     """Decode a PyArrow column with one already-admitted physical layout."""
 
@@ -21895,19 +24750,34 @@ def _mvt_validate_inputs(
     properties: _FeaturePropertyRows,
     ids: Sequence[FeatureId],
     rows: int,
+    row_offset: int = 0,
 ) -> None: ...
 
 @final
-class _MVTSpatialIndex:
+class _MVTOriginalSource:
     def __new__(
-        cls, geometries: GeometryArray[Geometry | None], periodic: bool
-    ) -> _MVTSpatialIndex: ...
+        cls,
+        geometries: GeometryArray[Geometry | None],
+        target: Space,
+        row_offset: int = 0,
+    ) -> _MVTOriginalSource: ...
+    def candidates(
+        self, regions: list[tuple[float, float, float, float]], periodic: bool
+    ) -> list[int]: ...
+
+@final
+class _MVTCoverageSource:
+    def __new__(
+        cls,
+        geometries: Sequence[GeometryArray[Geometry | None]],
+        target: Space,
+    ) -> _MVTCoverageSource: ...
     def candidates(
         self, regions: list[tuple[float, float, float, float]], periodic: bool
     ) -> list[int]: ...
 
 def _mvt_prepare_grid(
-    geometries: GeometryArray[Geometry | None],
+    sources: Sequence[_MVTOriginalSource] | _MVTCoverageSource,
     bounds: tuple[float, float, float, float] | None,
     tile: tuple[int, int, int] | None,
     extent: int,
@@ -21916,7 +24786,7 @@ def _mvt_prepare_grid(
     raise_on_collapse: bool,
     tolerance: float,
     douglas_peucker: bool,
-    coverage: bool,
+    row_offset: int = 0,
 ) -> tuple[GeometryArray[Geometry], list[int]]: ...
 def _mvt_locate_grid(
     geometries: GeometryArray[Geometry],
@@ -21926,6 +24796,21 @@ def _mvt_locate_grid(
 ) -> GeometryArray[Geometry]: ...
 def _snapshot_arrow_array(value: object) -> _ArrowArray: ...
 def _arrow_column(chunks: tuple[_ArrowArray, ...]) -> _ArrowColumn: ...
+def _from_arrow_chunks(
+    chunks: tuple[_ArrowArray, ...],
+    *,
+    crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: Space | None = None,
+    interior: Literal['left', 'smaller'] | None = None,
+) -> GeometryArray[Geometry | None]:
+    """Decode owned Arrow chunks under one schema classification and one source
+    admission, so row metadata such as EWKB SRIDs resolves across the complete
+    eager column.
+    """
+
 def _arrow_value(array: _ArrowArray, index: int) -> ArrowValue: ...
 def _snapshot_arrow_c(value: object) -> _ArrowColumn | _ArrowTable | None: ...
 def _arrow_stream_reader(value: object) -> _ArrowStreamReader: ...
@@ -21960,11 +24845,17 @@ class _FeaturePropertyRows(Sequence[Mapping[str, Any] | None]):
         cls, rows: tuple[dict[str, Any] | None, ...]
     ) -> _FeaturePropertyRows: ...
     @staticmethod
+    def from_broadcast(
+        mapping: dict[str, Any] | None, len: int
+    ) -> _FeaturePropertyRows: ...
+    def _broadcast_shallow_size(self) -> int | None: ...
+    @staticmethod
     def from_columns(columns: dict[str, Any], len: int) -> _FeaturePropertyRows: ...
     @staticmethod
     def concatenate(parts: list[_FeaturePropertyRows]) -> _FeaturePropertyRows: ...
     def _compact(self) -> _FeaturePropertyRows: ...
     def _materialize(self) -> _FeaturePropertyRows: ...
+    def _take(self, indices: tuple[SupportsIndex, ...]) -> _FeaturePropertyRows: ...
     @overload
     def __getitem__(self, index: int, /) -> Mapping[str, Any] | None: ...
     @overload
@@ -21973,7 +24864,7 @@ class _FeaturePropertyRows(Sequence[Mapping[str, Any] | None]):
     def select(
         self,
         geometries: GeometryArray[Geometry | None],
-        ids: Sequence[Any],
+        ids: Sequence[Any] | None,
         id_column: str | None,
         index: Any,
     ) -> Any: ...
@@ -21991,139 +24882,35 @@ def _thaw_feature_value(value: Any) -> Any: ...
 def _iter_feature_rows(
     geometries: GeometryArray[Geometry | None],
     properties: _FeaturePropertyRows,
-    ids: Sequence[Any],
+    ids: Sequence[Any] | None,
 ) -> Iterator[Feature]: ...
 def _select_feature_rows(
     geometries: GeometryArray[Geometry | None],
     properties: object,
-    ids: Sequence[Any],
+    ids: Sequence[Any] | None,
     id_column: str | None,
     index: Any,
 ) -> Any: ...
 def _materialize_feature_geometries(
     geometries: GeometryArray[Geometry | None],
 ) -> GeometryArray[Geometry | None]: ...
-def _to_feature(
-    geom: Any,
-    *,
-    properties: Any = None,
-    id: Any = None,
-    drop_epoch: bool = False,
-) -> GeoJsonFeature:
-    """Build a GeoJSON Feature mapping from a geometry and side data.
-    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
-
-    Parameters
-    ----------
-    geom : Geometry, optional
-        Geometry to encode. ``None`` emits a null GeoJSON geometry. A geometry
-        with a CRS must use WGS84 longitude/latitude coordinates. A CRS-free
-        geometry is explicitly assumed to already use those coordinates too.
-    properties : Mapping[str, Any], optional
-        Feature properties. The mapping is copied and all keys must be strings.
-    id : str or finite number, optional
-        Feature identifier.
-    drop_epoch : bool, default False
-        GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
-        ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
-        ``True`` to acknowledge and explicitly lose the epoch metadata.
-
-    Returns
-    -------
-    GeoJsonFeature
-        A new ``{"type": "Feature", ...}`` mapping.
-
-    Raises
-    ------
-    TypeError
-        If ``geom`` is not a Geometry or ``None``.
-    GeometryError
-        If properties are not a string-keyed mapping, the id is invalid, or
-        coordinate epoch metadata is present without ``drop_epoch=True``.
-    InvalidGeometryError
-        If the geometry has an M ordinate or coordinates outside the WGS84
-        longitude/latitude domain. GeoJSON Feature mappings have no
-        representation for M; drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
-    CRSError
-        If a CRS-tagged geometry is not in the WGS84 lon/lat family.
-
-    Notes
-    -----
-    Coordinate epoch metadata is not representable in GeoJSON Feature mappings.
-    It is rejected unless ``drop_epoch=True``; that option explicitly
-    acknowledges and loses the epoch metadata.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> feature = gm.to_feature(gm.Point(1, 2), properties={"name": "A"})
-    >>> feature.get("properties")
-    {'name': 'A'}
-    """
-
-def _to_feature_collection(
-    values: Any,
-    *,
-    properties: Any = None,
-    ids: Any = None,
-    drop_epoch: bool = False,
-) -> GeoJsonFeatureCollection:
-    """Build a GeoJSON FeatureCollection from geometries and aligned side data.
-    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
-
-    Parameters
-    ----------
-    values : Features, Geometry, None, GeometryArray, or iterable of Geometry or None
-        A `Features` record reuses its aligned geometries, properties, and ids.
-        Features already owns aligned properties and ids, so properties and ids
-        must be omitted; supplying them raises ``TypeError``.
-        Otherwise, one geometry or geometry rows to encode. CRS-tagged rows must
-        use WGS84 longitude/latitude coordinates; CRS-free rows are explicitly
-        assumed to already use those coordinates.
-    properties : Mapping or iterable of Mapping or None, optional
-        One mapping broadcasts to every geometry. An iterable supplies one
-        mapping or explicit ``None`` per row. Omit for independent empty mappings.
-    ids : iterable of str, finite number, or None, optional
-        One optional feature identifier per geometry.
-    drop_epoch : bool, default False
-        GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
-        ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
-        ``True`` to acknowledge and explicitly lose the epoch metadata.
-
-    Returns
-    -------
-    GeoJsonFeatureCollection
-        A new ``{"type": "FeatureCollection", "features": [...]}`` mapping.
-
-    Raises
-    ------
-    TypeError
-        If a geometry row is not a Geometry or ``None``, or if properties or ids
-        are supplied when values is a Features record.
-    GeometryError
-        If properties or ids are invalid or are not aligned with geometries, or
-        coordinate epoch metadata is present without ``drop_epoch=True``.
-    InvalidGeometryError
-        If a geometry has an M ordinate or coordinates outside the WGS84
-        longitude/latitude domain. GeoJSON Feature mappings cannot represent M;
-        drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
-    CRSError
-        If a CRS-tagged geometry is not EPSG:4326 longitude/latitude.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> fc = gm.to_feature_collection(gm.GeometryArray([gm.Point(1, 2)]))
-    >>> fc["type"], len(fc["features"])
-    ('FeatureCollection', 1)
-    """
-
 def _is_arrow_geometry(value: object, field: object | None = None) -> bool: ...
-def from_arrow(
-    data: _ArrowInput, *, crs: CrsInput | None = None, epoch: _EpochInput | None = None
+def _geometry_from_arrow(
+    data: object,
+    *,
+    crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: Space | None = None,
+    interior: Literal['left', 'smaller'] | None = None,
 ) -> GeometryArray[Geometry | None]:
     """Build geometries from an Arrow array, table, record batch, reader, or
-    Arrow-C provider.
+    Arrow-C provider. Protocol callbacks and PyArrow object inspection remain
+    attached; selected buffers are owned before the decoder is detached.
+    Arrow null slots become missing rows; typed empty geometries remain typed
+    empty values. Empty arrays and streams return an empty array while retaining
+    compatible CRS and epoch metadata when the input provides it.
 
     Geographic literal edges are subdivided as needed for the periodic native
     chart, with rounded new coordinates and affine wire Z/M interpolation.
@@ -22147,10 +24934,26 @@ def from_arrow(
         explicit value is retained as the result's CRS. Passing ``None`` does
         not strip compatible embedded metadata.
 
+    srids : mapping[int, CRS-like], optional
+        Resolve nonzero SRIDs in GeoArrow WKB storage through this source-local
+        namespace. Supplying it disables EPSG fallback; missing identifiers fail.
+
     epoch : numeric scalar or 0-D numeric array, optional
         Coordinate epoch (decimal year) to attach as frame metadata. A supplied
         epoch must be finite and have a compatible embedded or explicit CRS; an
         embedded epoch is preserved when this argument is omitted.
+
+    model : {"planar", "chart", "spherical"}, optional
+        Edge model for plain WKB storage without GeoArrow edge metadata.
+        GeoArrow extensions declare Planar edges when ``edges`` is omitted.
+
+    space : Space, optional
+        Complete interpretation to assert or apply. Cannot be combined with
+        non-None ``crs``, ``epoch``, or ``model`` values.
+
+    interior : {"left", "smaller"}, optional
+        Select the directed left-side or smaller region for geographic rings.
+        Omission uses directed left-side admission.
 
     Returns
     -------
@@ -22163,14 +24966,19 @@ def from_arrow(
     Raises
     ------
     CRSError
-        If ``crs`` or an embedded EWKB SRID cannot be resolved, or ``epoch`` is
-        supplied without a CRS or with a static CRS.
+        If ``crs`` or an embedded EWKB SRID cannot be resolved, an SRID is
+        missing from ``srids``, or ``epoch`` is supplied without a CRS or with a
+        static CRS.
     CRSMismatchError
         If explicit CRS or epoch metadata conflicts with embedded metadata, or
         EWKB row SRIDs disagree.
     GeometryError
-        If ``epoch`` is not finite or admitted geometry data violates a geometry
-        invariant.
+        If ``epoch`` is not finite, an explicit model conflicts with declared
+        Arrow edge metadata, or admitted geometry data violates a geometry
+        invariant, or the complete ``space`` conflicts with source frame or
+        model metadata. Zero is not a valid ``srids`` key; an ``interior``
+        selection must be ``"left"`` or ``"smaller"`` and requires Chart or
+        Spherical geometry.
     ParseError
         If GeoArrow metadata, offsets, validity buffers, coordinate buffers, or
         WKB data are malformed, or a selected table geometry child is absent
@@ -22180,15 +24988,18 @@ def from_arrow(
         encoding cannot be classified, it has no geometry column, a C array
         length or offset is negative, its ``null_count`` is below -1 (``-1``
         means unknown) or a known count exceeds the logical length, or its
-        format-specific buffer/child layout conflicts with the schema.
+        format-specific buffer/child layout conflicts with the schema, or
+        ``srids`` is not a mapping from integer identifiers to CRS values.
     OSError
         If an Arrow C stream schema or batch callback returns a nonzero status
         other than ``ENOMEM``; the callback status is exposed as ``errno``.
     MemoryError
-        If an Arrow C stream callback returns ``ENOMEM``.
+        If an Arrow C stream callback returns ``ENOMEM``. Native Rust allocator
+        exhaustion is process-fatal and is not translated into a Python error.
     OverflowError
-        If a nonnegative Arrow buffer byte span or accumulated row count
-        overflows platform pointer width.
+        If a nonnegative Arrow buffer byte span cannot fit ``usize`` or the
+        maximum size of a Rust slice, or accumulated row counts overflow
+        ``usize``.
 
     See Also
     --------
@@ -22204,6 +25015,128 @@ def from_arrow(
     """
 
 @overload
+def to_feature(
+    geom: Feature,
+    *,
+    properties: None = None,
+    id: None = None,
+) -> GeoJsonFeature: ...
+@overload
+def to_feature(
+    geom: Geometry | None,
+    *,
+    properties: Mapping[str, Any] | None = None,
+    id: FeatureId = None,
+) -> GeoJsonFeature:
+    """Build a GeoJSON Feature mapping from a geometry and side data.
+    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
+
+    Parameters
+    ----------
+    geom : Geometry, optional
+        Geometry to encode. ``None`` emits a null GeoJSON geometry. A geometry
+        with a CRS must use WGS84 longitude/latitude coordinates. A CRS-free
+        geometry is explicitly assumed to already use those coordinates too.
+    properties : Mapping[str, Any], optional
+        Feature properties. The mapping is copied and all keys must be strings.
+    id : str or finite number, optional
+        Feature identifier.
+
+    Returns
+    -------
+    GeoJsonFeature
+        A new ``{"type": "Feature", ...}`` mapping.
+
+    Raises
+    ------
+    TypeError
+        If ``geom`` is not a Geometry or ``None``.
+    GeometryError
+        If properties are not a string-keyed mapping or the id is invalid.
+    InvalidGeometryError
+        If the geometry has an M ordinate or coordinates outside the WGS84
+        longitude/latitude domain. GeoJSON Feature mappings have no
+        representation for M; drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
+    CRSError
+        If a CRS-tagged geometry is not in the WGS84 lon/lat family.
+
+    Notes
+    -----
+    Coordinate epoch metadata is not represented in GeoJSON Feature mappings.
+    The geometry's coordinates and CRS are serialized according to the format;
+    the complete Space remains on the source value.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> feature = gm.to_feature(gm.Point(1, 2), properties={"name": "A"})
+    >>> feature.get("properties")
+    {'name': 'A'}
+    """
+
+@overload
+def to_feature_collection(
+    values: Features,
+    *,
+    properties: None = None,
+    ids: None = None,
+) -> GeoJsonFeatureCollection: ...
+@overload
+def to_feature_collection(
+    values: Geometry
+    | GeometryArray[Geometry | None]
+    | Iterable[Geometry | None]
+    | None,
+    *,
+    properties: Mapping[str, Any] | Iterable[Mapping[str, Any] | None] | None = None,
+    ids: Iterable[FeatureId] | None = None,
+) -> GeoJsonFeatureCollection:
+    """Build a GeoJSON FeatureCollection from geometries and aligned side data.
+    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
+
+    Parameters
+    ----------
+    values : Features, Geometry, None, GeometryArray, or iterable of Geometry or None
+        A `Features` record reuses its aligned geometries, properties, and ids.
+        Features already owns aligned properties and ids, so properties and ids
+        must be omitted; supplying them raises ``TypeError``.
+        Otherwise, one geometry or geometry rows to encode. CRS-tagged rows must
+        use WGS84 longitude/latitude coordinates; CRS-free rows are explicitly
+        assumed to already use those coordinates.
+    properties : Mapping or iterable of Mapping or None, optional
+        One mapping broadcasts to every geometry. An iterable supplies one
+        mapping or explicit ``None`` per row. Omit for independent empty mappings.
+    ids : iterable of str, finite number, or None, optional
+        One optional feature identifier per geometry.
+
+    Returns
+    -------
+    GeoJsonFeatureCollection
+        A new ``{"type": "FeatureCollection", "features": [...]}`` mapping.
+
+    Raises
+    ------
+    TypeError
+        If a geometry row is not a Geometry or ``None``, or if properties or ids
+        are supplied when values is a Features record.
+    GeometryError
+        If properties or ids are invalid or are not aligned with geometries.
+    InvalidGeometryError
+        If a geometry has an M ordinate or coordinates outside the WGS84
+        longitude/latitude domain. GeoJSON Feature mappings cannot represent M;
+        drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
+    CRSError
+        If a CRS-tagged geometry is not EPSG:4326 longitude/latitude.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> fc = gm.to_feature_collection(gm.GeometryArray([gm.Point(1, 2)]))
+    >>> fc["type"], len(fc["features"])
+    ('FeatureCollection', 1)
+    """
+
+@overload
 def from_geojson(
     data: _GeoJsonScalar
     | PandasSeries
@@ -22213,16 +25146,18 @@ def from_geojson(
     | Iterable[_GeoJsonScalar | None],
     *,
     as_features: Literal[True],
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    space: None = None,
 ) -> Features: ...
 @overload
 def from_geojson(
     data: GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry],
     *,
     as_features: Literal[False] = False,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    space: None = None,
 ) -> Geometry: ...
 @overload
 def from_geojson(
@@ -22232,32 +25167,89 @@ def from_geojson(
     | SupportsGeoInterface[GeoJsonFeatureNonNull],
     *,
     as_features: Literal[False] = False,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    space: None = None,
 ) -> Feature: ...
 @overload
 def from_geojson(
     data: GeoJsonFeatureCollection | SupportsGeoInterface[GeoJsonFeatureCollection],
     *,
     as_features: Literal[False] = False,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    space: None = None,
 ) -> Features: ...
 @overload
 def from_geojson(
     data: str | bytes | bytearray | memoryview,
     *,
     as_features: Literal[False] = False,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    space: None = None,
+) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
+@overload
+def from_geojson(
+    data: _GeoJsonScalar
+    | PandasSeries
+    | PolarsSeries
+    | PyArrowArray
+    | PyArrowChunkedArray
+    | Iterable[_GeoJsonScalar | None],
+    *,
+    as_features: Literal[True],
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
+) -> Features: ...
+@overload
+def from_geojson(
+    data: GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry],
+    *,
+    as_features: Literal[False] = False,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
+) -> Geometry: ...
+@overload
+def from_geojson(
+    data: GeoJsonFeature
+    | GeoJsonFeatureNonNull
+    | SupportsGeoInterface[GeoJsonFeature]
+    | SupportsGeoInterface[GeoJsonFeatureNonNull],
+    *,
+    as_features: Literal[False] = False,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
+) -> Feature: ...
+@overload
+def from_geojson(
+    data: GeoJsonFeatureCollection | SupportsGeoInterface[GeoJsonFeatureCollection],
+    *,
+    as_features: Literal[False] = False,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
+) -> Features: ...
+@overload
+def from_geojson(
+    data: str | bytes | bytearray | memoryview,
+    *,
+    as_features: Literal[False] = False,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
 @overload
 def from_geojson(
     data: Iterable[GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry] | None],
     *,
     as_features: Literal[False] = False,
-    crs: CrsInput | None = 'OGC:CRS84',
-    epoch: _EpochInput | None = None,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
 ) -> GeometryArray[Geometry | None]: ...
 @overload
 def from_geojson(
@@ -22270,8 +25262,9 @@ def from_geojson(
     | PyArrowChunkedArray,
     *,
     as_features: Literal[False] = False,
-    crs: CrsInput | None = 'OGC:CRS84',
-    epoch: _EpochInput | None = None,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
 ) -> GeometryArray[Geometry | None] | Features: ...
 @overload
 def from_geojson(
@@ -22283,8 +25276,9 @@ def from_geojson(
     | Iterable[_GeoJsonScalar | None],
     *,
     as_features: Literal[False] = False,
-    crs: CrsInput | None = 'OGC:CRS84',
-    epoch: _EpochInput | None = None,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
 @overload
 def from_geojson(
@@ -22296,8 +25290,61 @@ def from_geojson(
     | Iterable[_GeoJsonScalar | None],
     *,
     as_features: bool,
-    crs: CrsInput | None = 'OGC:CRS84',
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
+) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
+@overload
+def from_geojson(
+    data: Iterable[GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry] | None],
+    *,
+    as_features: Literal[False] = False,
+    crs: CrsInput | None = ...,
     epoch: _EpochInput | None = None,
+    space: None = None,
+) -> GeometryArray[Geometry | None]: ...
+@overload
+def from_geojson(
+    data: Sequence[_GeoJsonScalar | None]
+    | Iterator[_GeoJsonScalar | None]
+    | Iterable[Mapping[str, Any] | SupportsGeoInterface | None]
+    | PandasSeries
+    | PolarsSeries
+    | PyArrowArray
+    | PyArrowChunkedArray,
+    *,
+    as_features: Literal[False] = False,
+    crs: CrsInput | None = ...,
+    epoch: _EpochInput | None = None,
+    space: None = None,
+) -> GeometryArray[Geometry | None] | Features: ...
+@overload
+def from_geojson(
+    data: _GeoJsonScalar
+    | PandasSeries
+    | PolarsSeries
+    | PyArrowArray
+    | PyArrowChunkedArray
+    | Iterable[_GeoJsonScalar | None],
+    *,
+    as_features: Literal[False] = False,
+    crs: CrsInput | None = ...,
+    epoch: _EpochInput | None = None,
+    space: None = None,
+) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
+@overload
+def from_geojson(
+    data: _GeoJsonScalar
+    | PandasSeries
+    | PolarsSeries
+    | PyArrowArray
+    | PyArrowChunkedArray
+    | Iterable[_GeoJsonScalar | None],
+    *,
+    as_features: bool,
+    crs: CrsInput | None = ...,
+    epoch: _EpochInput | None = None,
+    space: None = None,
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features:
     """Parse GeoJSON geometry, rows, or feature metadata.
 
@@ -22325,8 +25372,8 @@ def from_geojson(
         geometry-only and empty batches. Missing rows retain null properties
         and no ID. When omitted, this is false.
 
-    crs : CRS-like, default 'OGC:CRS84'
-        CRS to attach. GeoJSON coordinates are WGS 84 by specification, so
+    crs : CRS-like or None
+        CRS to attach. `geojson` coordinates are WGS84 by specification, so
         the default declares OGC:CRS84 (lon/lat, matching GeoParquet);
         pass ``None`` for a CRS-free geometry or ``crs=4326`` for EPSG:4326.
         Only the WGS84 family (``EPSG:4326``, ``EPSG:4979``, ``OGC:CRS84``,
@@ -22337,6 +25384,10 @@ def from_geojson(
     epoch : numeric scalar or 0-D numeric array, optional
         Coordinate epoch (decimal year) to attach as frame metadata.
 
+    space : Space, optional
+        Complete Planar interpretation for the GeoJSON coordinates. It cannot
+        be combined with non-None ``crs`` or ``epoch`` values.
+
     Returns
     -------
     Geometry, GeometryArray, Feature or Features
@@ -22345,7 +25396,7 @@ def from_geojson(
     Raises
     ------
     ParseError
-        If the GeoJSON is malformed or an unsupported type, a coordinate
+        If the `geojson` is malformed or an unsupported type, a coordinate
         sequence mixes axes (XY with XYZ), a coordinate integer is not exactly
         representable as binary64, a ``bbox``, Feature ``properties`` or ``id``
         is malformed, a Python mapping contains non-JSON data, or a legacy
@@ -22355,6 +25406,9 @@ def from_geojson(
     CRSError
         If ``crs`` is not a recognized CRS or is outside the WGS84 family, or
         ``epoch`` is set with ``crs=None``.
+    TypeError
+        If ``space`` is non-Planar or is combined with non-None ``crs`` or
+        ``epoch`` values.
     GeometryError
         If ``epoch`` is not a finite decimal year.
 
@@ -22385,42 +25439,60 @@ def from_geojson(
 def require(
     value: _GeometryT,
     *,
+    space: Space | None = None,
     crs: CrsInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    epoch: _EpochInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> _GeometryT: ...
 @overload
 def require(
     value: GeometryArray[_GeometryRowT],
     *,
+    space: Space | None = None,
     crs: CrsInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    epoch: _EpochInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> GeometryArray[_GeometryRowT]: ...
 @overload
 def require(
-    value: ListArray[GeometryArray[_GeometryRowT]],
+    value: Groups[GeometryArray[_GeometryRowT]],
     *,
+    space: Space | None = None,
     crs: CrsInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    epoch: _EpochInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> GeometryArray[_GeometryRowT]: ...
 @overload
 def require(
-    value: ListArray[GeometryArray[_GeometryRowT] | None],
+    value: Groups[GeometryArray[_GeometryRowT] | None],
     *,
+    space: Space | None = None,
     crs: CrsInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    epoch: _EpochInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> GeometryArray[_GeometryRowT]: ...
 @overload
 def require(
     value: str | Buffer | Mapping[str, Any] | SupportsGeoInterface,
     *,
+    space: Space | None = None,
     crs: CrsInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    epoch: _EpochInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> Geometry: ...
 @overload
 def require(
     value: Iterable[_GeometryRowT],
     *,
+    space: Space | None = None,
     crs: CrsInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    epoch: _EpochInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> GeometryArray[_GeometryRowT]: ...
 @overload
@@ -22429,7 +25501,10 @@ def require(
         Geometry | str | Buffer | Mapping[str, Any] | SupportsGeoInterface | None
     ],
     *,
+    space: Space | None = None,
     crs: CrsInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    epoch: _EpochInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> GeometryArray[Geometry | None]:
     """Parse and require a geometry contract at an input boundary.
@@ -22437,18 +25512,29 @@ def require(
     Parameters
     ----------
     value : geometry-like or iterable of geometry-like
-        One geometry, a `GeometryArray`, a geometry-valued `ListArray`, or an
+        One geometry, a `GeometryArray`, a geometry-valued `Groups`, or an
         iterable. Foreign scalar inputs may be WKT, WKB, GeoJSON mappings/text,
         or ``__geo_interface__`` objects. Geometry-valued groups are flattened
         in group order and return a `GeometryArray`.
+    space : Space, optional
+        Require the complete interpretation, including frame, model and epoch.
+        Cannot be combined with ``crs``, ``model`` or ``epoch``.
     crs : CrsInput, optional
-        Expected CRS for the result. CRS-free coordinates are stamped with
-        this CRS; coordinates are never transformed. An existing CRS that is
-        operationally equivalent is relabelled to this requested spelling,
-        while a conflicting CRS raises ``CRSMismatchError``. When omitted or
+        Expected CRS for the result. Native values are checked without changing
+        their labels or interpretation; compatible CRS spellings are accepted.
+        Raw formats can use the expected CRS to supply absent source metadata
+        before validation. A conflicting CRS raises ``CRSMismatchError``. When omitted or
         ``None``, no target is required and an existing CRS is preserved.
-        Coordinate epochs are preserved and revalidated against the resulting
-        CRS.
+        Accepted forms include authority/WKT/PROJ strings, non-boolean
+        integer-like EPSG codes, ``(authority, code)`` pairs, PROJJSON/CF
+        mappings, objects exposing ``to_authority()``, ``to_epsg()``,
+        ``to_wkt()``, or ``to_json()``, and objects whose ``crs`` or ``srs``
+        property contains another accepted form. Native epochs and models are
+        preserved.
+    model : {'planar', 'chart', 'spherical'}, optional
+        Require the declared interpretation, including for point-only values.
+    epoch : numeric scalar, optional
+        Require the coordinate epoch in decimal years.
     axes : {'XY', 'XYZ', 'XYM', 'XYZM'}, optional
         If given, require the geometry's coordinate axes to match exactly,
         otherwise raise.
@@ -22467,25 +25553,30 @@ def require(
         unsupported or conflicts with ``crs`` (``format`` is ``"geojson"``).
     CRSMismatchError
         If an already-decoded / native / non-GeoJSON geometry's CRS conflicts
-        with ``crs``. EWKT/EWKB embedded SRID conflicts use this error too.
+        with ``crs`` or its epoch conflicts with the requirement. EWKT/EWKB
+        embedded SRID conflicts use this error too.
+    GeometryError
+        If the geometry model conflicts with the requested interpretation.
+    TypeError
+        If ``space`` is combined with ``crs``, ``model`` or ``epoch``.
     InvalidGeometryError
         If the geometry is invalid, or its axes differ from ``axes``.
-        Geographic validity evaluates exact geographic topology, so longitude
-        aliases and seam cuts do not depend on stored spelling. Out-of-domain
-        latitude is invalid. For geographic topology issues, the location is a
-        canonical coordinate of the contact point or overlap, chosen
-        deterministically by minimum latitude then longitude.
+        Geographic validity uses exact quotient topology, so longitude aliases
+        and seam cuts do not depend on stored spelling. Out-of-domain latitude
+        is invalid. For quotient-topology issues, the location is a canonical
+        coordinate of the issue's contact set, chosen deterministically by
+        minimum latitude then longitude.
         Projected and CRS-free geometry remains planar.
 
     See Also
     --------
     Geometry.validate : Structured validity report.
-    Geometry.make_valid : Fix the geometry.
+    Geometry.repair : Fix the geometry.
 
     Examples
     --------
     >>> import gometry as gm
-    >>> gm.require(gm.Point(1, 2, crs=4326), crs=4326).to_wkt()
+    >>> gm.require(gm.Point(1, 2, space=gm.Space(crs=4326)), crs=4326).to_wkt()
     'POINT (1 2)'
     """
 
@@ -22496,7 +25587,7 @@ def crs_engine() -> CrsEngineInfo:
     -------
     dict
         Engine metadata. ``paths`` is the effective per-context grid search
-        path configured through ``crs_configure``.
+        path configured through :func:`crs_configure`.
 
     Examples
     --------
@@ -22602,7 +25693,9 @@ def crs_grid(name: str) -> CrsGridDatabaseInfo:
     Returns
     -------
     dict
-        Local grid metadata and availability.
+        Local grid metadata and availability. Availability requires readable
+        native grid headers, independently of grid coverage at a particular
+        coordinate or the transformation's required channels.
 
     Examples
     --------
@@ -22652,12 +25745,6 @@ def crs_catalog(
     -------
     list of CrsCatalogInfo
 
-    Raises
-    ------
-    CRSError
-        If ``name``, ``authority``, ``kind``, ``area_of_interest``, or
-        ``limit`` is invalid.
-
     Examples
     --------
     >>> import gometry as gm
@@ -22700,11 +25787,6 @@ def crs_codes(
     -------
     list of str
 
-    Raises
-    ------
-    CRSError
-        If ``authority`` or ``kind`` is invalid.
-
     Examples
     --------
     >>> import gometry as gm
@@ -22743,11 +25825,6 @@ def crs_utm_zones(
     Returns
     -------
     list of CrsCatalogInfo
-
-    Raises
-    ------
-    CRSError
-        If ``area_of_interest`` is invalid.
 
     Examples
     --------
@@ -23046,7 +26123,9 @@ def crs_roundtrip(
 
     force_over : bool, optional
         Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
+        ``only_best``, this also collapses operation selection to a single
+        candidate, so enumerating surfaces return exactly one operation.
 
     Returns
     -------
@@ -23312,7 +26391,7 @@ def crs_apply(
     tuple
         The transformed columns — ``(x, y)``, ``(x, y, z)``, ``(x, y, t)``
         when T is supplied without Z, or ``(x, y, z, t)``. Scalars in, scalars
-        out; sequence or array inputs return
+        out; lane inputs return
         read-only ``float64`` ``numpy.ndarray`` columns (``np.asarray(column)``
         reads the values directly, ``list(column)`` materializes them).
 
@@ -23383,7 +26462,7 @@ def crs_transform(
     target: CrsInput,
     x: _FloatColumn1D,
     y: FloatInput,
-    z: None = None,
+    z: FloatInput | None = None,
     *,
     t: FloatInput | None = None,
     area_of_interest: CrsAreaInput | None = None,
@@ -23394,14 +26473,14 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+) -> npt.NDArray[np.float64]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
     x: FloatInput,
     y: _FloatColumn1D,
-    z: None = None,
+    z: FloatInput | None = None,
     *,
     t: FloatInput | None = None,
     area_of_interest: CrsAreaInput | None = None,
@@ -23412,65 +26491,7 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
-@overload
-def crs_transform(
-    source: CrsInput,
-    target: CrsInput,
-    x: FloatInput,
-    y: FloatInput,
-    z: None = None,
-    *,
-    t: _FloatColumn1D,
-    area_of_interest: CrsAreaInput | None = None,
-    source_epoch: _EpochInput | None = None,
-    target_epoch: _EpochInput | None = None,
-    authority: str | None = None,
-    accuracy: float | None = None,
-    allow_ballpark: bool | None = None,
-    only_best: bool | None = None,
-    force_over: bool = False,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
-@overload
-def crs_transform(
-    source: CrsInput,
-    target: CrsInput,
-    x: _FloatColumn1D,
-    y: FloatInput,
-    z: FloatInput,
-    *,
-    t: FloatInput | None = None,
-    area_of_interest: CrsAreaInput | None = None,
-    source_epoch: _EpochInput | None = None,
-    target_epoch: _EpochInput | None = None,
-    authority: str | None = None,
-    accuracy: float | None = None,
-    allow_ballpark: bool | None = None,
-    only_best: bool | None = None,
-    force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
-@overload
-def crs_transform(
-    source: CrsInput,
-    target: CrsInput,
-    x: FloatInput,
-    y: _FloatColumn1D,
-    z: FloatInput,
-    *,
-    t: FloatInput | None = None,
-    area_of_interest: CrsAreaInput | None = None,
-    source_epoch: _EpochInput | None = None,
-    target_epoch: _EpochInput | None = None,
-    authority: str | None = None,
-    accuracy: float | None = None,
-    allow_ballpark: bool | None = None,
-    only_best: bool | None = None,
-    force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+) -> npt.NDArray[np.float64]: ...
 @overload
 def crs_transform(
     source: CrsInput,
@@ -23488,16 +26509,14 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+) -> npt.NDArray[np.float64]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
     x: FloatInput,
     y: FloatInput,
-    z: FloatInput,
+    z: FloatInput | None = None,
     *,
     t: _FloatColumn1D,
     area_of_interest: CrsAreaInput | None = None,
@@ -23508,9 +26527,7 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+) -> npt.NDArray[np.float64]: ...
 @overload
 def crs_transform(
     source: CrsInput,
@@ -23528,15 +26545,10 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> (
-    tuple[float, float]
-    | tuple[float, float, float]
-    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]
-    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]
-):
+) -> tuple[float, float] | tuple[float, float, float] | npt.NDArray[np.float64]:
     """Reproject raw coordinates from one CRS to another.
 
-    For geometries use ``to_crs``; this is
+    For geometries use ``to_space``; this is
     the lower-level coordinate-column form.
 
     Parameters
@@ -23572,16 +26584,20 @@ def crs_transform(
 
     force_over : bool, optional
         Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
+        ``only_best``, this also collapses operation selection to a single
+        candidate, so enumerating surfaces return exactly one operation.
 
     Returns
     -------
-    tuple
-        Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Sequence or array
-        inputs return a tuple of read-only 1D ``float64`` ``numpy.ndarray``
-        columns ``(xs, ys)`` or ``(xs, ys, zs)``, matching ``crs_apply``. The
-        input epoch ``t`` is not a transformed spatial ordinate and is not
-        returned (use ``crs_apply`` if you need the raw columns echoed back).
+    tuple or numpy.ndarray
+        Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Lane input returns
+        a read-only ``(N, 2)``/``(N, 3)`` ``float64`` matrix (interleaved, the
+        same shape as a NumPy matrix exported from ``geometry.coords``), so
+        ``result[:, 0]`` / ``result[:, 1]``
+        read the transformed columns directly. The input epoch ``t`` is not a
+        transformed spatial ordinate and is not returned (use `apply` if you
+        need the raw columns echoed back).
 
     Raises
     ------
@@ -23596,8 +26612,7 @@ def crs_transform(
 
     See Also
     --------
-    Geometry.to_crs : Reproject a geometry.
-    crs_apply : Apply an explicit PROJ operation or pipeline.
+    Geometry.to_space : Convert a geometry to a complete target Space.
 
     Examples
     --------
@@ -23643,28 +26658,7 @@ def crs_transform_bounds(
 def crs_transform_bounds(
     source: CrsInput,
     target: CrsInput,
-    bounds: np.ndarray[
-        tuple[int, int],
-        np.dtype[np.floating[Any] | np.signedinteger[Any] | np.unsignedinteger[Any]],
-    ],
-    *,
-    densify: int = 21,
-    area_of_interest: CrsAreaInput | None = None,
-    source_epoch: _EpochInput | None = None,
-    target_epoch: _EpochInput | None = None,
-    authority: str | None = None,
-    accuracy: float | None = None,
-    allow_ballpark: bool | None = None,
-    only_best: bool | None = None,
-    force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
-@overload
-def crs_transform_bounds(
-    source: CrsInput,
-    target: CrsInput,
-    bounds: npt.NDArray[
-        np.floating[Any] | np.signedinteger[Any] | np.unsignedinteger[Any]
-    ],
+    bounds: npt.NDArray[np.floating[Any]],
     *,
     densify: int = 21,
     area_of_interest: CrsAreaInput | None = None,
@@ -23729,7 +26723,7 @@ def crs_transform_bounds(
         Batch row order is preserved.
     densify : int, default 21
         Points added per edge before transforming, to track curved edges.
-        Must be a non-boolean, nonnegative 32-bit unsigned integer. For a
+        Must be a non-boolean, nonnegative integer that fits in ``u32``. For a
         non-identity transform it must be at most 10,000; if the target CRS is
         geographic, it must also be at least 2. Identity transforms do not
         sample bounds and skip these transform-specific limits.
@@ -23756,7 +26750,9 @@ def crs_transform_bounds(
 
     force_over : bool, optional
         Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
+        ``only_best``, this also collapses operation selection to a single
+        candidate, so enumerating surfaces return exactly one operation.
         Bounds use literal longitude values in this mode: geographic source
         bounds sample the closed numeric segment between west and east, and
         geographic target bounds return numeric longitude extrema rather than
@@ -23781,7 +26777,7 @@ def crs_transform_bounds(
     GeometryError
         If a bounds box does not contain four or six finite values, a batch is
         empty, batch rows have inconsistent dimensions, or ``densify`` is
-        outside the unsigned 32-bit integer range.
+        outside the nonnegative ``u32`` range.
     TypeError
         If ``bounds`` is not iterable or ``densify`` is not an integer index
         value (``bool`` is not accepted).
@@ -23799,20 +26795,12 @@ def crs_transform_bounds(
 
 @overload
 def geohash_cover(
-    geom: Geometry,
-    precision: int,
-    *,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[GeohashCell]: ...
-@overload
-def geohash_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
     precision: int,
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[GeohashCell]]: ...
+) -> Groups[CellArray[GeohashCell]]: ...
 @overload
 def geohash_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -23820,10 +26808,18 @@ def geohash_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[GeohashCell] | None]:
+) -> Groups[CellArray[GeohashCell] | None]: ...
+@overload
+def geohash_cover(
+    geom: Geometry,
+    precision: int,
+    *,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[GeohashCell]:
     """Cover a geometry with geohash cells at a fixed precision.
 
-    The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
+    The result is a ``CellArray`` for scalar input or ``Groups[CellArray]`` for
     array input, with geohash cells selected by ``cell_rule``.
     Keep the source geometry separately and use the free ``gm.*`` predicates
     for exact geometry questions.
@@ -23853,18 +26849,17 @@ def geohash_cover(
 
     Returns
     -------
-    CellArray or ListArray[CellArray]
+    CellArray or Groups[CellArray]
         A scalar returns a ``CellArray``; an array returns one ``CellArray``
         group per input geometry.
 
     Raises
     ------
     GeometryError
-        If the geometry, precision, ``cell_rule``, or ``max_cells`` is invalid.
+        If the geometry, precision, ``cell_rule``, or ``max_cells`` is invalid,
+        or if the returned coverage would exceed ``max_cells``.
     InvalidGeometryError
         If the geometry is empty.
-    ResourceLimitError
-        If the returned coverage would exceed ``max_cells``.
 
     Examples
     --------
@@ -23963,19 +26958,11 @@ def geohash_bounding_cell(
     Examples
     --------
     >>> import gometry as gm
-    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
     >>> gm.geohash_bounding_cell(berlin).token
     'u33'
     """
 
-@overload
-def tile_cover(
-    geom: Geometry,
-    zoom: int,
-    *,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[Tile]: ...
 @overload
 def tile_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
@@ -23983,7 +26970,7 @@ def tile_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[Tile]]: ...
+) -> Groups[CellArray[Tile]]: ...
 @overload
 def tile_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -23991,10 +26978,18 @@ def tile_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[Tile] | None]:
+) -> Groups[CellArray[Tile] | None]: ...
+@overload
+def tile_cover(
+    geom: Geometry,
+    zoom: int,
+    *,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[Tile]:
     """Cover a geometry with Web Mercator tiles at a fixed zoom.
 
-    The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
+    The result is a ``CellArray`` for scalar input or ``Groups[CellArray]`` for
     array input, with tiles selected by ``cell_rule``. Keep the source geometry
     separately and use the free ``gm.*`` predicates for exact geometry
     questions.
@@ -24027,19 +27022,18 @@ def tile_cover(
 
     Returns
     -------
-    CellArray or ListArray[CellArray]
+    CellArray or Groups[CellArray]
         A scalar returns a ``CellArray``; an array returns one ``CellArray``
         group per input geometry.
 
     Raises
     ------
     GeometryError
-        If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid.
+        If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid, or
+        if the returned coverage would exceed ``max_cells``.
     InvalidGeometryError
         If the geometry is empty or any non-polar latitude is outside the square
         Web Mercator tile grid (±85.05112878 degrees).
-    ResourceLimitError
-        If the returned coverage would exceed ``max_cells``.
 
     Examples
     --------
@@ -24108,9 +27102,9 @@ def tile_cells(
     Examples
     --------
     >>> import gometry as gm
-    >>> tiles = gm.tile_cells([-105.939, -122.419], [35.687, 37.775], zoom=9)
-    >>> (len(tiles), tiles.token[0])
-    (2, '023103003')
+    >>> tile = gm.Tile(lon=-105.939, lat=35.687, zoom=9)
+    >>> (tile.zoom, tile.x, tile.y)
+    (9, 105, 201)
     """
 
 def tile_bounding_cell(
@@ -24144,7 +27138,7 @@ def tile_bounding_cell(
     Examples
     --------
     >>> import gometry as gm
-    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
     >>> tile = gm.tile_bounding_cell(berlin)
     >>> (tile.zoom, tile.x, tile.y)
     (5, 17, 10)
@@ -24360,7 +27354,7 @@ def pluscode_shorten(
     >>> import gometry as gm
     >>> gm.pluscode_shorten('8FVC9G8F+6X', 8.5, 47.4)
     '9G8F+6X'
-    >>> gm.pluscode_shorten('8FVC9G8F+6X', gm.Point(8.5, 47.4, crs=4326))
+    >>> gm.pluscode_shorten('8FVC9G8F+6X', gm.Point(8.5, 47.4, space=gm.Space(crs=4326)))
     '9G8F+6X'
     """
 
@@ -24439,7 +27433,7 @@ def pluscode_recover(
     >>> import gometry as gm
     >>> gm.pluscode_recover('9G8F+6X', 8.5, 47.4)
     '8FVC9G8F+6X'
-    >>> gm.pluscode_recover('9G8F+6X', gm.Point(8.5, 47.4, crs=4326))
+    >>> gm.pluscode_recover('9G8F+6X', gm.Point(8.5, 47.4, space=gm.Space(crs=4326)))
     '8FVC9G8F+6X'
     """
 
@@ -24585,20 +27579,12 @@ def osm_shortlink_location(
 
 @overload
 def h3_cover(
-    geom: Geometry,
-    resolution: int,
-    *,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[H3Cell]: ...
-@overload
-def h3_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
     resolution: int,
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[H3Cell]]: ...
+) -> Groups[CellArray[H3Cell]]: ...
 @overload
 def h3_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -24606,7 +27592,15 @@ def h3_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[H3Cell] | None]:
+) -> Groups[CellArray[H3Cell] | None]: ...
+@overload
+def h3_cover(
+    geom: Geometry,
+    resolution: int,
+    *,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[H3Cell]:
     """Cover a geometry with H3 cells at ``resolution``.
 
     The result is a ``CellArray`` of cells satisfying ``cell_rule``. Keep the
@@ -24640,17 +27634,16 @@ def h3_cover(
 
     Returns
     -------
-    CellArray or ListArray of CellArray
+    CellArray or Groups of CellArray
         A scalar returns its coverage; an array returns one cell group per row.
 
     Raises
     ------
     GeometryError
-        If the geometry, resolution, or a coverage parameter is invalid.
+        If the geometry, depth, or a coverage parameter is invalid, or if
+        the covering would exceed ``max_cells``.
     InvalidGeometryError
         If the geometry is empty or coordinates leave the lon/lat domain.
-    ResourceLimitError
-        If the covering would exceed ``max_cells``.
 
     See Also
     --------
@@ -24659,10 +27652,12 @@ def h3_cover(
     Examples
     --------
     >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
+    >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
     >>> cov = gm.h3_cover(p, resolution=7)
-    >>> (len(cov), cov.token)
-    (1, ['872830828ffffff'])
+    >>> cell = cov[0]
+    >>> assert cell is not None
+    >>> (len(cov), cell.token)
+    (1, '872830828ffffff')
     """
 
 @overload
@@ -24718,7 +27713,9 @@ def h3_cells(
     --------
     >>> import gometry as gm
     >>> cells = gm.h3_cells([-122.4, -122.3], [37.8, 37.7], resolution=7)
-    >>> (len(cells), cells.token[0])
+    >>> cell = cells[0]
+    >>> assert cell is not None
+    >>> (len(cells), cell.token)
     (2, '87283080cffffff')
     """
 
@@ -24754,18 +27751,18 @@ def h3_bounding_cell(
     Examples
     --------
     >>> import gometry as gm
-    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
     >>> gm.h3_bounding_cell(berlin).resolution
     2
     """
 
 def h3_pentagons(resolution: int) -> CellArray[H3Cell]:
-    """All pentagon cells at an H3 resolution (twelve per resolution).
+    """Return all twelve H3 pentagons at one resolution.
 
     Parameters
     ----------
     resolution : int
-        H3 resolution (``0``-``15``).
+        H3 resolution from 0 through 15.
 
     Returns
     -------
@@ -24784,7 +27781,7 @@ def h3_pentagons(resolution: int) -> CellArray[H3Cell]:
     """
 
 def h3_base_cells() -> CellArray[H3Cell]:
-    """Return the 122 resolution-0 H3 base cells.
+    """Return the 122 resolution-zero H3 base cells.
 
     Returns
     -------
@@ -24799,18 +27796,6 @@ def h3_base_cells() -> CellArray[H3Cell]:
 
 @overload
 def s2_cover(
-    geom: Geometry,
-    level: int | None = None,
-    *,
-    target_cells: int = 8,
-    min_level: int | None = None,
-    max_level: int | None = None,
-    level_mod: Literal[1, 2, 3] = 1,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[S2Cell]: ...
-@overload
-def s2_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
     level: int | None = None,
     *,
@@ -24820,7 +27805,7 @@ def s2_cover(
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[S2Cell]]: ...
+) -> Groups[CellArray[S2Cell]]: ...
 @overload
 def s2_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -24832,7 +27817,19 @@ def s2_cover(
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[S2Cell] | None]:
+) -> Groups[CellArray[S2Cell] | None]: ...
+@overload
+def s2_cover(
+    geom: Geometry,
+    level: int | None = None,
+    *,
+    target_cells: int = 8,
+    min_level: int | None = None,
+    max_level: int | None = None,
+    level_mod: Literal[1, 2, 3] = 1,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[S2Cell]:
     """Cover a geometry with fixed-level or adaptively refined S2 cells.
 
     Omit ``level`` to adapt refinement to ``target_cells`` and the optional
@@ -24883,30 +27880,32 @@ def s2_cover(
 
     Returns
     -------
-    CellArray or ListArray of CellArray
+    CellArray or Groups of CellArray
         A scalar returns its coverage; an array returns one cell group per row.
 
     Raises
     ------
     GeometryError
-        If the geometry, level, or a coverage parameter is invalid, or if fixed
-        and non-default adaptive controls are combined.
+        If the geometry, level, or a coverage parameter is invalid, if fixed
+        and non-default adaptive controls are combined, or if the cover exceeds
+        ``max_cells``.
     InvalidGeometryError
         If a scalar geometry is empty or coordinates leave the lon/lat domain.
-    ResourceLimitError
-        If the cover exceeds ``max_cells``.
 
     See Also
     --------
     s2_cells : Build S2 cells from lon/lat columns.
+    s2_cover : Cover with fixed or adaptive levels.
 
     Examples
     --------
     >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
+    >>> p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
     >>> cov = gm.s2_cover(p, level=12)
-    >>> (len(cov), cov.token)
-    (1, ['8085809'])
+    >>> cell = cov[0]
+    >>> assert cell is not None
+    >>> (len(cov), cell.token)
+    (1, '8085809')
     """
 
 @overload
@@ -25003,7 +28002,257 @@ def s2_bounding_cell(
     Examples
     --------
     >>> import gometry as gm
-    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+    >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=gm.Space(crs=4326))
     >>> gm.s2_bounding_cell(berlin).level
     8
+    """
+
+_H3CellSetAnchor: TypeAlias = H3Cell | CellArray[H3Cell | None]
+_H3CellSetInput: TypeAlias = (
+    _H3CellSetAnchor
+    | _IntScalarInput
+    | str
+    | Iterable[H3Cell | _IntScalarInput | str | None]
+)
+_S2CellSetAnchor: TypeAlias = S2Cell | CellArray[S2Cell | None]
+_S2CellSetInput: TypeAlias = (
+    _S2CellSetAnchor
+    | _IntScalarInput
+    | str
+    | Iterable[S2Cell | _IntScalarInput | str | None]
+)
+_GeohashCellSetAnchor: TypeAlias = GeohashCell | CellArray[GeohashCell | None]
+_GeohashCellSetInput: TypeAlias = (
+    _GeohashCellSetAnchor | str | Iterable[GeohashCell | str | None]
+)
+_TileCellSetAnchor: TypeAlias = Tile | CellArray[Tile | None]
+_TileCellSetInput: TypeAlias = (
+    _TileCellSetAnchor
+    | _IntScalarInput
+    | str
+    | Iterable[Tile | _IntScalarInput | str | None]
+)
+_CellSetAnchor: TypeAlias = Cell | CellArray[Cell | None]
+_CellSetInput: TypeAlias = (
+    _CellSetAnchor
+    | _IntScalarInput
+    | str
+    | Iterable[Cell | _IntScalarInput | str | None]
+)
+
+@overload
+def cell_union(left: _H3CellSetAnchor, right: _H3CellSetInput) -> CellArray[H3Cell]: ...
+@overload
+def cell_union(left: _H3CellSetInput, right: _H3CellSetAnchor) -> CellArray[H3Cell]: ...
+@overload
+def cell_union(left: _S2CellSetAnchor, right: _S2CellSetInput) -> CellArray[S2Cell]: ...
+@overload
+def cell_union(left: _S2CellSetInput, right: _S2CellSetAnchor) -> CellArray[S2Cell]: ...
+@overload
+def cell_union(
+    left: _GeohashCellSetAnchor, right: _GeohashCellSetInput
+) -> CellArray[GeohashCell]: ...
+@overload
+def cell_union(
+    left: _GeohashCellSetInput, right: _GeohashCellSetAnchor
+) -> CellArray[GeohashCell]: ...
+@overload
+def cell_union(
+    left: _TileCellSetAnchor, right: _TileCellSetInput
+) -> CellArray[Tile]: ...
+@overload
+def cell_union(
+    left: _TileCellSetInput, right: _TileCellSetAnchor
+) -> CellArray[Tile]: ...
+@overload
+def cell_union(left: _CellSetAnchor, right: _CellSetInput) -> CellArray[Cell]: ...
+@overload
+def cell_union(left: _CellSetInput, right: _CellSetAnchor) -> CellArray[Cell]:
+    """Return the normalized hierarchy-aware union of two cell sets.
+
+    At least one operand must be a typed cell or `CellArray`, which selects the
+    grid. The other operand may be a same-grid cell, array, ID, token, or
+    iterable of those. Missing entries inside an iterable are skipped. The
+    result absorbs contained cells, merges complete sibling groups, and follows
+    the grid's public identity order. This is cell-ID algebra, not a geometric
+    union of cell polygons.
+
+    Parameters
+    ----------
+    left, right : cell, CellArray, ID, token, or iterable
+        Same-grid cell-set operands; one must be typed as a cell or CellArray.
+
+    Returns
+    -------
+    CellArray
+        The normalized union in public identity order.
+
+    Raises
+    ------
+    TypeError
+        If neither operand identifies a grid, either operand is `None`, or the
+        operands contain cells from different grid systems.
+    ParseError
+        If an ID or token is invalid for the selected grid.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> cells = gm.h3_cover(
+    ...     gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), resolution=7
+    ... )
+    >>> cell = cells[0]
+    >>> assert cell is not None
+    >>> len(gm.cell_union(cell, cells))
+    1
+    """
+
+@overload
+def cell_intersection(
+    left: _H3CellSetAnchor, right: _H3CellSetInput
+) -> CellArray[H3Cell]: ...
+@overload
+def cell_intersection(
+    left: _H3CellSetInput, right: _H3CellSetAnchor
+) -> CellArray[H3Cell]: ...
+@overload
+def cell_intersection(
+    left: _S2CellSetAnchor, right: _S2CellSetInput
+) -> CellArray[S2Cell]: ...
+@overload
+def cell_intersection(
+    left: _S2CellSetInput, right: _S2CellSetAnchor
+) -> CellArray[S2Cell]: ...
+@overload
+def cell_intersection(
+    left: _GeohashCellSetAnchor, right: _GeohashCellSetInput
+) -> CellArray[GeohashCell]: ...
+@overload
+def cell_intersection(
+    left: _GeohashCellSetInput, right: _GeohashCellSetAnchor
+) -> CellArray[GeohashCell]: ...
+@overload
+def cell_intersection(
+    left: _TileCellSetAnchor, right: _TileCellSetInput
+) -> CellArray[Tile]: ...
+@overload
+def cell_intersection(
+    left: _TileCellSetInput, right: _TileCellSetAnchor
+) -> CellArray[Tile]: ...
+@overload
+def cell_intersection(
+    left: _CellSetAnchor, right: _CellSetInput
+) -> CellArray[Cell]: ...
+@overload
+def cell_intersection(left: _CellSetInput, right: _CellSetAnchor) -> CellArray[Cell]:
+    """Keep the cells shared by two hierarchy-aware cell sets.
+
+    At least one operand must be a typed cell or `CellArray`, which selects the
+    grid. The other operand may be a same-grid cell, array, ID, token, or
+    iterable of those. An ancestor/descendant overlap retains the finer cell;
+    results follow the grid's public identity order. This tests cell IDs, not
+    whether the closed geographic polygons overlap.
+
+    Parameters
+    ----------
+    left, right : cell, CellArray, ID, token, or iterable
+        Same-grid cell-set operands; one must be typed as a cell or CellArray.
+
+    Returns
+    -------
+    CellArray
+        The shared cells in public identity order.
+
+    Raises
+    ------
+    TypeError
+        If neither operand identifies a grid, either operand is `None`, or the
+        operands contain cells from different grid systems.
+    ParseError
+        If an ID or token is invalid for the selected grid.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> cells = gm.s2_cover(
+    ...     gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), level=12
+    ... )
+    >>> cell = cells[0]
+    >>> assert cell is not None
+    >>> len(gm.cell_intersection(cell, cells))
+    1
+    """
+
+@overload
+def cell_difference(
+    left: _H3CellSetAnchor, right: _H3CellSetInput
+) -> CellArray[H3Cell]: ...
+@overload
+def cell_difference(
+    left: _H3CellSetInput, right: _H3CellSetAnchor
+) -> CellArray[H3Cell]: ...
+@overload
+def cell_difference(
+    left: _S2CellSetAnchor, right: _S2CellSetInput
+) -> CellArray[S2Cell]: ...
+@overload
+def cell_difference(
+    left: _S2CellSetInput, right: _S2CellSetAnchor
+) -> CellArray[S2Cell]: ...
+@overload
+def cell_difference(
+    left: _GeohashCellSetAnchor, right: _GeohashCellSetInput
+) -> CellArray[GeohashCell]: ...
+@overload
+def cell_difference(
+    left: _GeohashCellSetInput, right: _GeohashCellSetAnchor
+) -> CellArray[GeohashCell]: ...
+@overload
+def cell_difference(
+    left: _TileCellSetAnchor, right: _TileCellSetInput
+) -> CellArray[Tile]: ...
+@overload
+def cell_difference(
+    left: _TileCellSetInput, right: _TileCellSetAnchor
+) -> CellArray[Tile]: ...
+@overload
+def cell_difference(left: _CellSetAnchor, right: _CellSetInput) -> CellArray[Cell]: ...
+@overload
+def cell_difference(left: _CellSetInput, right: _CellSetAnchor) -> CellArray[Cell]:
+    """Subtract one hierarchy-aware cell set from another.
+
+    At least one operand must be a typed cell or `CellArray`, which selects the
+    grid. The other operand may be a same-grid cell, array, ID, token, or
+    iterable of those. Partial overlap splits cells into children until the
+    remainder is exact; results are normalized in public identity order. This
+    is cell-ID algebra and need not match geometric polygon difference.
+
+    Parameters
+    ----------
+    left, right : cell, CellArray, ID, token, or iterable
+        Same-grid cell-set operands; one must be typed as a cell or CellArray.
+
+    Returns
+    -------
+    CellArray
+        The remaining cells in public identity order.
+
+    Raises
+    ------
+    TypeError
+        If neither operand identifies a grid, either operand is `None`, or the
+        operands contain cells from different grid systems.
+    ParseError
+        If an ID or token is invalid for the selected grid.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> cells = gm.geohash_cover(
+    ...     gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326)), precision=6
+    ... )
+    >>> cell = cells[0]
+    >>> assert cell is not None
+    >>> len(gm.cell_difference(cell, []))
+    1
     """

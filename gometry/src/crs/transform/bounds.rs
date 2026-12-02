@@ -1,6 +1,11 @@
+//! Source-window admission, edge sampling, and target bounds accumulation.
+//!
+//! Bounds follow coordinate-reference axes and periodicity; they do not select
+//! the curve model of a geometry that may later use the transform.
+
 use super::{
     CircularInterval, CrsError, ExactSum, GeodeticPole, GeographicFrame, GeometryErrorKind,
-    Latitude, LongitudeWindows, Result, RuntimeState, TRANSFORM_BOUNDS_MAX_DENSIFY, TopologyDomain,
+    Latitude, LongitudeWindows, Result, RuntimeState, TRANSFORM_BOUNDS_MAX_DENSIFY,
     TransformExecution, TransformOptions, TransformPlan, info_with_state,
     map_geographic_conversion_error, runtime_state_snapshot,
 };
@@ -36,8 +41,8 @@ pub(in crate::crs) struct BoundsSamplePlan {
     source_windows: Vec<[f64; 2]>,
     interpretation: BoundsInterpretation,
     source_latitude_bounds: [f64; 2],
-    source_domain: TopologyDomain,
-    target_domain: TopologyDomain,
+    source_domain: Option<GeographicFrame>,
+    target_domain: Option<GeographicFrame>,
     source_full_longitude: bool,
     /// Containment of geodetic north and south poles, in that order.
     target_poles: [bool; 2],
@@ -48,8 +53,8 @@ impl BoundsSamplePlan {
         bounds: (f64, f64, f64, f64),
         densify: u32,
         interpretation: BoundsInterpretation,
-        source_domain: TopologyDomain,
-        target_domain: TopologyDomain,
+        source_domain: Option<GeographicFrame>,
+        target_domain: Option<GeographicFrame>,
         epoch: Option<f64>,
     ) -> Result<Self> {
         let (windows, source_full_longitude) =
@@ -86,8 +91,8 @@ impl BoundsSamplePlan {
         bounds: TransformedBounds3d,
         densify: u32,
         interpretation: BoundsInterpretation,
-        source_domain: TopologyDomain,
-        target_domain: TopologyDomain,
+        source_domain: Option<GeographicFrame>,
+        target_domain: Option<GeographicFrame>,
         epoch: Option<f64>,
     ) -> Result<Self> {
         let (windows, source_full_longitude) =
@@ -151,7 +156,7 @@ impl BoundsSamplePlan {
         // a north-polar projection at the south pole). The executor reports
         // that domain miss as `None`; all actual execution failures remain
         // errors so they cannot silently erase a contained pole.
-        let TopologyDomain::Geographic(frame) = self.target_domain else {
+        let Some(frame) = self.target_domain else {
             return Ok(());
         };
         let mut target_poles = self.target_poles;
@@ -178,8 +183,8 @@ impl BoundsSamplePlan {
             ));
         }
         let latitude = match self.source_domain {
-            TopologyDomain::Cartesian => latitude,
-            TopologyDomain::Geographic(frame) => Latitude::try_new(frame, latitude)
+            None => latitude,
+            Some(frame) => Latitude::try_new(frame, latitude)
                 .map_err(map_geographic_conversion_error)?
                 .get(),
         };
@@ -188,8 +193,8 @@ impl BoundsSamplePlan {
             return Ok(false);
         }
         let longitude = match self.source_domain {
-            TopologyDomain::Cartesian => longitude,
-            TopologyDomain::Geographic(frame) => frame
+            None => longitude,
+            Some(frame) => frame
                 .longitude()
                 .canonicalize(longitude)
                 .map_err(map_geographic_conversion_error)?
@@ -236,7 +241,7 @@ impl BoundsSamplePlan {
     }
 
     pub(in crate::crs) fn enter_in_core(&mut self) -> Result<()> {
-        if let TopologyDomain::Geographic(frame) = self.source_domain
+        if let Some(frame) = self.source_domain
             && frame != GeographicFrame::crs84()
         {
             frame
@@ -247,7 +252,7 @@ impl BoundsSamplePlan {
     }
 
     pub(in crate::crs) fn leave_in_core(&mut self) -> Result<()> {
-        if let TopologyDomain::Geographic(frame) = self.target_domain {
+        if let Some(frame) = self.target_domain {
             frame
                 .lanes_from_geodesic(&mut self.x, &mut self.y)
                 .map_err(map_geographic_conversion_error)?;
@@ -259,10 +264,10 @@ impl BoundsSamplePlan {
 fn source_windows(
     west: f64,
     east: f64,
-    domain: TopologyDomain,
+    domain: Option<GeographicFrame>,
     interpretation: BoundsInterpretation,
 ) -> Result<(Vec<[f64; 2]>, bool)> {
-    let TopologyDomain::Geographic(frame) = domain else {
+    let Some(frame) = domain else {
         return Ok((vec![[west, east]], false));
     };
     if matches!(interpretation, BoundsInterpretation::Literal) {
@@ -297,10 +302,10 @@ pub(in crate::crs) fn canonical_identity_longitudes(
 
 pub(in crate::crs) fn identity_bounds_2d(
     bounds: (f64, f64, f64, f64),
-    target_domain: TopologyDomain,
+    target_domain: Option<GeographicFrame>,
     interpretation: BoundsInterpretation,
 ) -> Result<(f64, f64, f64, f64)> {
-    let TopologyDomain::Geographic(frame) = target_domain else {
+    let Some(frame) = target_domain else {
         return Ok(bounds);
     };
     let (west, east) = identity_longitudes(bounds.0, bounds.2, frame, interpretation)?;
@@ -310,10 +315,10 @@ pub(in crate::crs) fn identity_bounds_2d(
 
 pub(in crate::crs) fn identity_bounds_3d(
     bounds: TransformedBounds3d,
-    target_domain: TopologyDomain,
+    target_domain: Option<GeographicFrame>,
     interpretation: BoundsInterpretation,
 ) -> Result<TransformedBounds3d> {
-    let TopologyDomain::Geographic(frame) = target_domain else {
+    let Some(frame) = target_domain else {
         return Ok(bounds);
     };
     let (west, east) = identity_longitudes(bounds.0, bounds.3, frame, interpretation)?;
@@ -382,13 +387,13 @@ pub(in crate::crs) fn canonical_identity_latitudes(
 }
 
 fn admitted_source_latitude_bounds(
-    domain: TopologyDomain,
+    domain: Option<GeographicFrame>,
     south: f64,
     north: f64,
 ) -> Result<[f64; 2]> {
     match domain {
-        TopologyDomain::Cartesian => Ok([south, north]),
-        TopologyDomain::Geographic(frame) => Ok([
+        None => Ok([south, north]),
+        Some(frame) => Ok([
             Latitude::try_new(frame, south)
                 .map_err(map_geographic_conversion_error)?
                 .get(),
@@ -438,11 +443,11 @@ fn interpolate(start: f64, end: f64, fraction: f64) -> f64 {
 fn accumulate_horizontal(
     x: &mut [f64],
     y: &[f64],
-    target_domain: TopologyDomain,
+    target_domain: Option<GeographicFrame>,
     source_full_longitude: bool,
     target_poles: [bool; 2],
 ) -> Result<[f64; 4]> {
-    let TopologyDomain::Geographic(frame) = target_domain else {
+    let Some(frame) = target_domain else {
         let (minx, maxx) = ordered_extrema(x);
         let (miny, maxy) = ordered_extrema(y);
         return Ok([minx, miny, maxx, maxy]);
@@ -489,10 +494,10 @@ fn accumulate_horizontal(
 fn accumulate_literal_horizontal(
     x: &[f64],
     y: &[f64],
-    target_domain: TopologyDomain,
+    target_domain: Option<GeographicFrame>,
 ) -> Result<[f64; 4]> {
     let (minx, maxx) = ordered_extrema(x);
-    let TopologyDomain::Geographic(frame) = target_domain else {
+    let Some(frame) = target_domain else {
         let (miny, maxy) = ordered_extrema(y);
         return Ok([minx, miny, maxx, maxy]);
     };
@@ -765,8 +770,8 @@ mod bounds_plan_tests {
             (170.0, -10.0, -170.0, 10.0),
             3,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Geographic(degrees),
-            TopologyDomain::Cartesian,
+            Some(degrees),
+            None,
             None,
         )
         .unwrap();
@@ -784,13 +789,8 @@ mod bounds_plan_tests {
     #[test]
     fn periodic_source_full_span_uses_exact_endpoints() {
         let degrees = frame(std::f64::consts::PI / 180.0, 0.0);
-        let (near_period_windows, near_period_full) = source_windows(
-            -0.1,
-            359.9,
-            TopologyDomain::Geographic(degrees),
-            BoundsInterpretation::Periodic,
-        )
-        .unwrap();
+        let (near_period_windows, near_period_full) =
+            source_windows(-0.1, 359.9, Some(degrees), BoundsInterpretation::Periodic).unwrap();
         assert!(!near_period_full);
         assert_eq!(near_period_windows.len(), 2);
         assert_eq!(near_period_windows[0][0], -0.1);
@@ -802,7 +802,7 @@ mod bounds_plan_tests {
         let (full_windows, is_full) = source_windows(
             -0.1,
             359.9_f64.next_up(),
-            TopologyDomain::Geographic(degrees),
+            Some(degrees),
             BoundsInterpretation::Periodic,
         )
         .unwrap();
@@ -817,8 +817,8 @@ mod bounds_plan_tests {
             (170.0, -10.0, -170.0, 10.0),
             2,
             BoundsInterpretation::Literal,
-            TopologyDomain::Geographic(degrees),
-            TopologyDomain::Cartesian,
+            Some(degrees),
+            None,
             None,
         )
         .unwrap();
@@ -836,8 +836,8 @@ mod bounds_plan_tests {
             (0.0, -1.0, 1.0, 1.0),
             2,
             BoundsInterpretation::Literal,
-            TopologyDomain::Cartesian,
-            TopologyDomain::Geographic(degrees),
+            None,
+            Some(degrees),
             None,
         )
         .unwrap();
@@ -854,8 +854,8 @@ mod bounds_plan_tests {
             (0.0, -1.0, 1.0, 1.0),
             2,
             BoundsInterpretation::Literal,
-            TopologyDomain::Cartesian,
-            TopologyDomain::Geographic(degrees),
+            None,
+            Some(degrees),
             None,
         )
         .unwrap();
@@ -870,8 +870,8 @@ mod bounds_plan_tests {
             (0.0, -100.0, 400.0, 100.0),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Geographic(grads),
-            TopologyDomain::Geographic(grads),
+            Some(grads),
+            Some(grads),
             None,
         )
         .unwrap();
@@ -893,8 +893,8 @@ mod bounds_plan_tests {
             (0.0, 0.0, 1.0, 1.0),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Cartesian,
-            TopologyDomain::Geographic(radians),
+            None,
+            Some(radians),
             None,
         )
         .unwrap();
@@ -920,8 +920,8 @@ mod bounds_plan_tests {
             (170.0, -1.0, -170.0, 1.0),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Geographic(degrees),
-            TopologyDomain::Geographic(degrees),
+            Some(degrees),
+            Some(degrees),
             None,
         )
         .unwrap();
@@ -939,8 +939,8 @@ mod bounds_plan_tests {
             (0.0, -1.0, 10.0, 1.0),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Geographic(degrees),
-            TopologyDomain::Geographic(degrees),
+            Some(degrees),
+            Some(degrees),
             None,
         )
         .unwrap();
@@ -953,8 +953,8 @@ mod bounds_plan_tests {
             (0.0, -1.0, 10.0, degrees.pole().next_up()),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Geographic(degrees),
-            TopologyDomain::Geographic(degrees),
+            Some(degrees),
+            Some(degrees),
             None,
         )
         .unwrap();
@@ -978,8 +978,8 @@ mod bounds_plan_tests {
             (0.0, -1.0, 10.0, 1.0),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Cartesian,
-            TopologyDomain::Geographic(frame),
+            None,
+            Some(frame),
             None,
         )
         .unwrap();
@@ -1002,8 +1002,8 @@ mod bounds_plan_tests {
             (-1.0, -1.0, 1.0, 1.0),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Cartesian,
-            TopologyDomain::Geographic(degrees),
+            None,
+            Some(degrees),
             None,
         )
         .unwrap();
@@ -1020,8 +1020,8 @@ mod bounds_plan_tests {
             (-1.0, -1.0, 3.0, 1.0, 1.0, 7.0),
             2,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Cartesian,
-            TopologyDomain::Geographic(degrees),
+            None,
+            Some(degrees),
             None,
         )
         .unwrap();
@@ -1040,8 +1040,8 @@ mod bounds_plan_tests {
             (-1.0, -2.0, 3.0, 4.0, 5.0, 6.0),
             7,
             BoundsInterpretation::Periodic,
-            TopologyDomain::Cartesian,
-            TopologyDomain::Cartesian,
+            None,
+            None,
             Some(2020.0),
         )
         .unwrap();

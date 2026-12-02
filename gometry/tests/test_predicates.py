@@ -5,13 +5,34 @@ hole/concavity cases, and strict array broadcasting.
 import math
 from collections.abc import Iterable
 from fractions import Fraction
-from typing import cast
+from typing import Literal, cast
 
 import gometry as gm
 import numpy as np
 import pytest
 
 from tests._support import ids, pair_rows
+
+
+def test_scalar_spherical_predicates_follow_normal_arcs() -> None:
+    spherical = gm.Space(crs=4326, model='spherical')
+    chart = gm.Space(crs=4326, model='chart')
+    arc = gm.LineString([(-45, 30), (45, 30)], space=gm.Space(crs=4326))
+    meridian = gm.LineString([(0, 35), (0, 45)], space=gm.Space(crs=4326))
+
+    # The normal arc rises through the meridian; the retained chart edge
+    # remains at latitude 30 and does not intersect it.
+    assert gm.intersects(arc.with_space(spherical), meridian.with_space(spherical))
+    assert not gm.disjoint(arc.with_space(spherical), meridian.with_space(spherical))
+    assert not gm.intersects(arc.with_space(chart), meridian.with_space(chart))
+
+
+def test_spherical_coordinate_batches_distinguish_line_interior_and_endpoint() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    line = gm.LineString([(-10, 0), (10, 0)], space=space)
+    x = [0.0, 10.0, 20.0]
+    np.testing.assert_array_equal(gm.contains(line, x=x, y=0.0), [True, False, False])
+    np.testing.assert_array_equal(gm.intersects(line, x=x, y=0.0), [True, True, False])
 
 
 @pytest.mark.parametrize('crs', [None, 4326], ids=['cartesian', 'geographic'])
@@ -140,9 +161,14 @@ def test_outlying_hole_boundary_is_not_polygon_support() -> None:
 def test_line_polygon_intersection_preserves_disjoint_components_after_rounding(
     reverse: bool, array: bool, ordinates: bool, connected: bool
 ) -> None:
+    tip_y = 0.16666666666666666
+    # Keep a resolvable gap from the other carrier. The previous tip was
+    # only 1/18 ULP below it and both could share a working-precision node.
+    for _ in range(8):
+        tip_y = math.nextafter(tip_y, 0.0)
     lines = [
         [(0, 0), (1.1999999999999993, 0.39999999999999974)],
-        [(0.5, -1), (0.5, 0.16666666666666666)],
+        [(0.5, -1), (0.5, tip_y)],
     ]
     shell = [(-1, -2), (1, -2), (1, 2), (-2, 3), (-1, -2)]
     if ordinates:
@@ -155,8 +181,9 @@ def test_line_polygon_intersection_preserves_disjoint_components_after_rounding(
         if connected
         else gm.MultiLineString(lines)
     )
-    tip = Fraction(0.16666666666666666)
-    source_slope = Fraction(0.39999999999999974) / Fraction(1.1999999999999993)
+    tip = Fraction(tip_y)
+    source_x, source_y = map(Fraction, lines[0][-1][:2])
+    source_slope = source_y / source_x
     assert tip < source_slope / 2
     if array:
         rows = gm.GeometryArray([None, source])
@@ -177,8 +204,11 @@ def test_line_polygon_intersection_preserves_disjoint_components_after_rounding(
     sloping, other = [list(part.coords) for part in result.parts]
     np.testing.assert_array_equal(sloping[0][:2], [0, 0])
     if connected:
+        # Solve x=1 along the return segment from the written turn to the tip.
+        fraction = (1 - Fraction(1, 2)) / (source_x - Fraction(1, 2))
+        other_cut_y = float(tip + fraction * (source_y - tip))
         np.testing.assert_array_equal(
-            [point[:2] for point in other], [[0.5, float(tip)], [1, float(2 * tip)]]
+            [point[:2] for point in other], [[0.5, tip_y], [1, other_cut_y]]
         )
     else:
         np.testing.assert_array_equal(
@@ -190,7 +220,7 @@ def test_line_polygon_intersection_preserves_disjoint_components_after_rounding(
     assert Fraction(cut_y) / 2 > tip
     if ordinates:
         assert result.coordinate_axes == 'XYZM'
-        np.testing.assert_array_equal(payload, [1, float(2 * tip)])
+        np.testing.assert_array_equal(payload, [1, float(source_slope)])
 
 
 @pytest.mark.parametrize(
@@ -275,13 +305,16 @@ def test_polygon_planar_measurements_and_predicates() -> None:
     with pytest.raises(gm.InvalidGeometryError, match='GeometryArray and x'):
         gm.contains(boxes, x=[1.0, 2.0], y=1.0)
 
-    crossing = gm.Polygon(
-        [(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)],
-        crs=4326,
-    )
+    ring = [(170, -10), (-170, -10), (-170, 10), (170, 10), (170, -10)]
+    crossing = gm.Polygon(ring, space=gm.Space(crs=4326, model='chart'))
     np.testing.assert_array_equal(
         gm.contains(gm.GeometryArray([crossing, crossing]), x=[178.0, 0.0], y=0.0),
         [True, False],
+    )
+    literal = gm.Polygon(ring, space=gm.Space(crs=4326, model='planar'))
+    np.testing.assert_array_equal(
+        gm.contains(gm.GeometryArray([literal, literal]), x=[178.0, 0.0], y=0.0),
+        [False, True],
     )
     multipolygon = gm.MultiPolygon([
         [
@@ -339,16 +372,23 @@ def test_polygon_planar_measurements_and_predicates() -> None:
     with pytest.raises(
         gm.CRSMismatchError, match='contains requires matching CRS metadata'
     ):
-        gm.contains(gm.box(-1, -1, 1, 1, crs=4326), gm.Point(0, 0, crs=3857))
+        gm.contains(
+            gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)),
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
+        )
     with pytest.raises(
         gm.CRSMismatchError, match='intersects requires matching CRS metadata'
     ):
-        gm.intersects(gm.box(-1, -1, 1, 1, crs=4326), gm.Point(0, 0, crs=3857))
+        gm.intersects(
+            gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)),
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
+        )
     with pytest.raises(
         gm.CRSMismatchError, match='relate requires matching CRS metadata'
     ):
         gm.relate(
-            gm.GeometryArray([gm.box(-1, -1, 1, 1, crs=4326)]), gm.Point(0, 0, crs=3857)
+            gm.GeometryArray([gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326))]),
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
         )
 
 
@@ -403,7 +443,7 @@ def test_planar_similarity_metrics_are_rust_backed() -> None:
     right = gm.LineString([(0, 1), (1, 2), (2, 2)])
     point = gm.Point(0, 0)
     values = gm.GeometryArray([right, gm.LineString([(0, 0), (2, 0)])])
-    lonlat = gm.LineString([(0, 0), (1, 1)], crs=4326)
+    lonlat = gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
     peak_line = gm.LineString([(0, 0), (10, 0)])
     far_peak = gm.LineString([(0, 1), (5, 8), (10, 1)])
     assert gm.hausdorff_distance(peak_line, far_peak, max_error=1e-12) == pytest.approx(
@@ -429,7 +469,7 @@ def test_planar_similarity_metrics_are_rust_backed() -> None:
     assert gm.frechet_distance(left, values) == pytest.approx([1, 2**0.5])
     assert gm.frechet_distance(values, left) == pytest.approx([1, 2**0.5])
     assert gm.frechet_distance(values, values) == pytest.approx([0, 0])
-    geo_line = gm.LineString([(0, 1), (1, 2)], crs=4326)
+    geo_line = gm.LineString([(0, 1), (1, 2)], space=gm.Space(crs=4326))
     assert gm.hausdorff_distance(lonlat, geo_line) == pytest.approx(
         110575.06, rel=0.0001
     )
@@ -437,10 +477,12 @@ def test_planar_similarity_metrics_are_rust_backed() -> None:
         lonlat,
         geo_line,
         max_error=1e-12,
-        unit='planar',
+        metric='cartesian',
     ) == pytest.approx(1, rel=0.0, abs=1e-12)
-    assert abs(gm.hausdorff_distance(lonlat, geo_line, unit='planar') - 1.0) <= 1e-9
-    assert gm.frechet_distance(lonlat, geo_line, unit='planar') == pytest.approx(1)
+    assert (
+        abs(gm.hausdorff_distance(lonlat, geo_line, metric='cartesian') - 1.0) <= 1e-9
+    )
+    assert gm.frechet_distance(lonlat, geo_line, metric='cartesian') == pytest.approx(1)
     assert gm.frechet_distance(lonlat, geo_line) == pytest.approx(110575.06, rel=0.0001)
     with pytest.raises(ValueError, match='same length'):
         gm.hausdorff_distance(
@@ -450,6 +492,24 @@ def test_planar_similarity_metrics_are_rust_backed() -> None:
         )
     with pytest.raises(TypeError, match='Frechet distance requires'):
         gm.frechet_distance(left, gm.box(0, 0, 1, 1))
+
+
+def test_hausdorff_metric_selection_preserves_nullable_pair_alignment() -> None:
+    space = gm.Space(crs=4326)
+    left = gm.Point(0, 0, space=space)
+    right = gm.Point(90, 0, space=space)
+    sphere = gm.Sphere(2_000_000.0)
+    expected = math.pi * 1_000_000.0
+    assert gm.hausdorff_distance(left, right, metric=sphere) == pytest.approx(expected)
+    assert gm.hausdorff_distance(left, right, metric='cartesian') == 90.0
+    rows = gm.GeometryArray([left, None, right], space=space)[[2, 1, 0, 2]]
+    np.testing.assert_allclose(
+        gm.hausdorff_distance(rows, left, metric=sphere),
+        [expected, np.nan, 0.0, expected],
+    )
+    np.testing.assert_allclose(
+        gm.hausdorff_distance(left, rows, metric='cartesian'), [90.0, np.nan, 0.0, 90.0]
+    )
 
 
 def test_array_detached_map_and_metric_lanes_match_scalar_results() -> None:
@@ -479,8 +539,8 @@ def test_array_detached_map_and_metric_lanes_match_scalar_results() -> None:
     assert polygon_array.convex_hull().to_wkt() == [
         geom.convex_hull().to_wkt() for geom in polygons
     ]
-    assert polygon_array.minimum_bounding_circle().to_polygon().to_wkt() == [
-        geom.minimum_bounding_circle().to_polygon().to_wkt() for geom in polygons
+    assert polygon_array.minimum_bounding_circle().to_geometry().to_wkt() == [
+        geom.minimum_bounding_circle().to_geometry().to_wkt() for geom in polygons
     ]
     assert polygon_array.minimum_rotated_rectangle().to_wkt() == [
         geom.minimum_rotated_rectangle().to_wkt() for geom in polygons
@@ -549,17 +609,25 @@ def test_structural_predicates_and_minimum_clearance_are_rust_backed() -> None:
     assert clearance[:3] == pytest.approx([1.0, 2 ** (-0.5), 2 ** (-0.5)])
 
 
-def test_geographic_closed_and_ring_use_quotient_endpoint_identity() -> None:
-    ring = gm.LineString([(180, 10), (170, 20), (175, 30), (-180, 10)], crs=4326)
-    open_line = gm.LineString([(180, 10), (170, 20), (-180, 11)], crs=4326)
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_geographic_closed_and_ring_use_quotient_endpoint_identity(
+    model: Literal['chart', 'spherical'],
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    ring = gm.LineString([(180, 10), (170, 20), (175, 30), (-180, 10)], space=space)
+    open_line = gm.LineString([(180, 10), (170, 20), (-180, 11)], space=space)
 
     assert ring.is_closed
     assert ring.is_ring
     assert not open_line.is_closed
 
-    array = gm.GeometryArray([ring, open_line, None], crs=4326)
+    array = gm.GeometryArray([ring, open_line, None], space=space)
     np.testing.assert_array_equal(array.is_closed, [True, False, False])
     np.testing.assert_array_equal(array.is_ring, [True, False, False])
+
+    planar = gm.LineString(ring.coords.to_nested(), space=gm.Space(crs=4326))
+    assert not planar.is_closed
+    assert not planar.is_ring
 
 
 def test_de9im_predicates_are_exposed_for_scalar_array_index_and_join() -> None:
@@ -614,8 +682,8 @@ def test_de9im_predicates_are_exposed_for_scalar_array_index_and_join() -> None:
         gm.relate_pattern(disjoint_a, disjoint_b, 'T******ä')
     with pytest.raises(gm.GeometryError, match='invalid DE-9IM pattern'):
         gm.relate_pattern(
-            gm.box(0, 0, 1, 1, crs=4326),
-            gm.box(3, 3, 4, 4, crs=3857),
+            gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)),
+            gm.box(3, 3, 4, 4, space=gm.Space(crs=3857)),
             'bad',
         )
     missing = gm.GeometryArray([gm.box(0, 0, 1, 1), None])
@@ -1595,9 +1663,14 @@ def test_equals_identical_is_the_vectorized_value_identity() -> None:
     assert gm.equals_identical(p, gm.Point(1, 2)) is True
     assert gm.equals_identical(p, p) is True
     # frame is part of the value: differing CRS/epoch is inequality, not an error
-    assert gm.equals_identical(p, gm.Point(1, 2, crs=4326)) is False
-    tagged = gm.Point(1, 2, crs=4326)
-    assert gm.equals_identical(tagged, tagged.with_epoch(2020.0)) is False
+    assert gm.equals_identical(p, gm.Point(1, 2, space=gm.Space(crs=4326))) is False
+    tagged = gm.Point(1, 2, space=gm.Space(crs=4326))
+    assert (
+        gm.equals_identical(
+            tagged, tagged.with_space(tagged.space.__replace__(epoch=2020.0))
+        )
+        is False
+    )
     # bit-pattern semantics match scalar ==
     assert gm.equals_identical(gm.Point(-0.0, 0), gm.Point(0.0, 0)) is False
     assert (gm.Point(-0.0, 0) == gm.Point(0.0, 0)) is False
@@ -1610,13 +1683,21 @@ def test_equals_identical_is_the_vectorized_value_identity() -> None:
 
 def test_equals_identical_array_lanes() -> None:
     arr = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)])
-    tagged = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)], crs=4326)
+    tagged = gm.GeometryArray(
+        [
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(1, 1, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
+    )
     assert gm.equals_identical(arr, arr).tolist() == [True, True]
     assert gm.equals_identical(arr, tagged).tolist() == [False, False]
     assert gm.equals_identical(arr, gm.Point(0, 0)).tolist() == [True, False]
     assert gm.equals_identical(gm.Point(0, 0), arr).tolist() == [True, False]
     # operand-shape rules still hold on the unequal-frame path
-    short = gm.GeometryArray([gm.Point(0, 0)], crs=4326)
+    short = gm.GeometryArray(
+        [gm.Point(0, 0, space=gm.Space(crs=4326))], space=gm.Space(crs=4326)
+    )
     with pytest.raises(gm.GeometryError, match='same length'):
         gm.equals_identical(arr, short)
 
@@ -1626,12 +1707,29 @@ def test_equals_exact_array_lane_validates_frame_and_length() -> None:
     cross-CRS arrays compared as equal and mismatched lengths returned
     garbage-shaped results.
     """
-    left = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)], crs=4326)
-    right = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1)], crs=3857)
+    left = gm.GeometryArray(
+        [
+            gm.Point(0, 0, space=gm.Space(crs=4326)),
+            gm.Point(1, 1, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
+    )
+    right = gm.GeometryArray(
+        [
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
+            gm.Point(1, 1, space=gm.Space(crs=3857)),
+        ],
+        space=gm.Space(crs=3857),
+    )
     with pytest.raises(gm.CRSMismatchError):
         gm.equals_exact(left, right)
     with pytest.raises(gm.GeometryError, match='same length'):
-        gm.equals_exact(left, gm.GeometryArray([gm.Point(0, 0)], crs=4326))
+        gm.equals_exact(
+            left,
+            gm.GeometryArray(
+                [gm.Point(0, 0, space=gm.Space(crs=4326))], space=gm.Space(crs=4326)
+            ),
+        )
 
 
 def test_point_in_polygon_is_exact_at_extreme_finite_coordinates():

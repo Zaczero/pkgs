@@ -7,6 +7,7 @@ use super::{
     PreparedPlan, Result, ScalarGeographicView, Shape, ShapeData, ValidationIssue, fmt,
     validate_structure,
 };
+use crate::geometry::topology::SphericalPointOperand;
 
 /// Shape-derived topology products shared by persistent and transient plans.
 ///
@@ -61,6 +62,20 @@ impl PreparedPlan {
             .topology()
             .simplicity
             .get_or_try_init(|| self.shape().is_simple())?)
+    }
+
+    /// Start an independent locator without rebuilding the frame's polygon cells.
+    pub(crate) fn spherical_point_queries(
+        &self,
+        frame: GeographicFrame,
+    ) -> Result<crate::geometry::PreparedSphericalPoints> {
+        let products = self.topology().geographic_products(frame);
+        let operand = products
+            .spherical
+            .get_or_try_init(|| SphericalPointOperand::build(self.shape(), frame).map(Arc::new))?;
+        Ok(crate::geometry::PreparedSphericalPoints::from_operand(
+            Arc::clone(operand),
+        ))
     }
 
     pub(crate) fn geographic_validity_route(

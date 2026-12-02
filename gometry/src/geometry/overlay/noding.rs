@@ -36,6 +36,18 @@ impl SegmentProvenance {
         Self { offsets, entries }
     }
 
+    /// Substitute source ordinals in physical row order, keeping every row,
+    /// repeated use, and direction. An error consumes the unfinished mapping.
+    pub(crate) fn try_remap_sources(
+        mut self,
+        mut source: impl FnMut(u32) -> Result<u32>,
+    ) -> Result<Self> {
+        for (ordinal, _) in &mut self.entries {
+            *ordinal = source(*ordinal)?;
+        }
+        Ok(self)
+    }
+
     pub(crate) const fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }

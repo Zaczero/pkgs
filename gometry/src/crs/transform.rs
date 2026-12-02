@@ -19,8 +19,7 @@ use crate::geographic::{
 };
 use crate::geometry::numerics::product_sum::ExactSum;
 use crate::geometry::{
-    CoordRun, CoordWindow, LineSeq, MColumn, MOrdinate, SharedSlice, TopologyDomain, ZOrdinate,
-    types,
+    CoordRun, CoordWindow, LineSeq, MColumn, MOrdinate, SharedSlice, ZOrdinate, types,
 };
 
 mod bounds;
@@ -40,6 +39,17 @@ pub(super) use domains::{
     transform_in_core_xy_with_domains_indexed, transform_in_core_xy_with_domains_indexed_for_shape,
 };
 pub(crate) use output::TransformOutputPlan;
+
+/// How geometry records use Z under their declared source CRS.
+#[derive(Clone, Copy)]
+pub(super) enum GeometryOrdinatePolicy {
+    /// A two-dimensional source carries Z without supplying it to PROJ.
+    Carry,
+    /// A compound vertical coordinate transforms independently of horizontal XY.
+    SeparateVertical,
+    /// Physical three-dimensional coordinates participate in the complete map.
+    Physical,
+}
 
 pub(crate) fn transform(shape: &Shape, source: &str, target: &str) -> Result<Shape> {
     let state = runtime_state_snapshot()?;
@@ -144,14 +154,20 @@ pub(crate) fn transform_coordinates_with_pipeline(
     }
 }
 
-pub(crate) fn transform_proj_shapes_indexed(
+pub(super) fn transform_proj_shapes_indexed(
     transformer: &ProjPipeline,
     shapes: &[&Shape],
     source_epoch: Option<f64>,
     source_frame: Option<GeographicFrame>,
+    ordinate_policy: impl FnOnce() -> Result<GeometryOrdinatePolicy>,
     execution: &crate::crs::TransformExecution,
 ) -> std::result::Result<Vec<Shape>, TransformFailure> {
     let mut output = TransformOutputPlan::try_new(shapes)?;
+    let policy = if output.has_z() {
+        ordinate_policy().map_err(TransformFailure::from)?
+    } else {
+        GeometryOrdinatePolicy::Physical
+    };
     if source_epoch.is_none() {
         transformer
             .require_epoch_lane()
@@ -159,14 +175,127 @@ pub(crate) fn transform_proj_shapes_indexed(
     }
     output.execute_indexed(|x, y, z| {
         let mut epoch = source_epoch.map(|epoch| [epoch]);
-        transformer.transform_default_source_lanes_indexed(
+        transform_geometry_lanes_indexed(
+            transformer,
             source_frame,
             x,
             y,
             z,
             epoch.as_mut().map(<[f64; 1]>::as_mut_slice),
+            policy,
             execution,
+            None,
         )
     })?;
     Ok(output.finish(shapes)?)
+}
+
+/// Execute geometry components through the same native adaptive executor.
+///
+/// A compound two-dimensional horizontal CRS does not acquire a height field
+/// from its vertical coordinate. Its XY uses the heightless map, while its Z
+/// uses the original record's complete vertical operation. Process both results
+/// together per coordinate so neither pass can hide an earlier coordinate error.
+pub(super) fn transform_geometry_lanes_indexed(
+    transformer: &ProjPipeline,
+    source_frame: Option<GeographicFrame>,
+    x: &mut [f64],
+    y: &mut [f64],
+    z: Option<&mut [f64]>,
+    t: Option<&mut [f64]>,
+    policy: GeometryOrdinatePolicy,
+    execution: &TransformExecution,
+    mut trace: Option<&mut crate::crs::ProjectionTrace>,
+) -> std::result::Result<(), TransformFailure> {
+    enum TimeRows<'a> {
+        Absent,
+        Broadcast { original: f64, slot: &'a mut f64 },
+        PerRow(std::slice::IterMut<'a, f64>),
+    }
+
+    let z = match policy {
+        GeometryOrdinatePolicy::Carry => None,
+        GeometryOrdinatePolicy::SeparateVertical | GeometryOrdinatePolicy::Physical => z,
+    };
+    if !matches!(policy, GeometryOrdinatePolicy::SeparateVertical) || z.is_none() {
+        return transformer.transform_default_source_lanes_observed_indexed(
+            source_frame,
+            x,
+            y,
+            z,
+            t,
+            execution,
+            trace,
+        );
+    }
+    let z = z.expect("a separately transformed vertical lane");
+    debug_assert_eq!(x.len(), y.len());
+    debug_assert_eq!(x.len(), z.len());
+    let time_count = t.as_ref().map(|times| times.len());
+    debug_assert!(time_count.is_none_or(|count| count == 1 || count == x.len()));
+    let mut times = match t {
+        None => TimeRows::Absent,
+        Some([slot]) => TimeRows::Broadcast {
+            original: *slot,
+            slot,
+        },
+        Some(times) => TimeRows::PerRow(times.iter_mut()),
+    };
+    for (index, ((x, y), z)) in x.iter_mut().zip(y).zip(z).enumerate() {
+        // Both operations see the same original time. Only a completed pair
+        // may publish the physical lane, including to a shared broadcast slot.
+        let (source_time, time_slot) = match &mut times {
+            TimeRows::Absent => (None, None),
+            TimeRows::Broadcast { original, slot } => {
+                let output: &mut f64 = slot;
+                (Some(*original), Some(output))
+            },
+            TimeRows::PerRow(rows) => {
+                let slot = rows.next().expect("one admitted time per coordinate");
+                (Some(*slot), Some(slot))
+            },
+        };
+        let mut physical_x = [*x];
+        let mut physical_y = [*y];
+        let mut physical_z = [*z];
+        let mut physical_time = source_time.map(|t| [t]);
+        let mut vertical = |trace: Option<&mut crate::crs::ProjectionTrace>| {
+            transformer.transform_default_source_lanes_observed_indexed(
+                source_frame,
+                &mut physical_x,
+                &mut physical_y,
+                Some(&mut physical_z),
+                physical_time.as_mut().map(<[f64; 1]>::as_mut_slice),
+                execution,
+                trace,
+            )
+        };
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.capture_original_z(|trace| vertical(Some(trace)))
+        } else {
+            vertical(None)
+        }
+        .map_err(|failure| TransformFailure::at(failure.error, index))?;
+        let mut horizontal_x = [*x];
+        let mut horizontal_y = [*y];
+        let mut horizontal_time = source_time.map(|t| [t]);
+        transformer
+            .transform_default_source_lanes_observed_indexed(
+                source_frame,
+                &mut horizontal_x,
+                &mut horizontal_y,
+                None,
+                horizontal_time.as_mut().map(<[f64; 1]>::as_mut_slice),
+                execution,
+                trace.as_deref_mut(),
+            )
+            .map_err(|failure| TransformFailure::at(failure.error, index))?;
+        *x = horizontal_x[0];
+        *y = horizontal_y[0];
+        *z = physical_z[0];
+        if let (Some(slot), Some([value])) = (time_slot, physical_time) {
+            *slot = value;
+        }
+    }
+    Ok(())
 }

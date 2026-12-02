@@ -23,6 +23,17 @@ pub(crate) trait SegmentMetric {
         fraction: f64,
         provenance: InterpolationProvenance,
     ) -> Result<Point>;
+    /// Place an explicit M fraction on the source edge.
+    fn interpolate_measure(
+        &self,
+        start: Point,
+        end: Point,
+        fraction: f64,
+        provenance: InterpolationProvenance,
+    ) -> Result<Point> {
+        let length = self.admitted_length(start, end)?;
+        self.interpolate(start, end, length, fraction, provenance)
+    }
     fn interpolate_prepared(
         &self,
         part: &ChartEdgePart,
@@ -96,8 +107,208 @@ pub(crate) trait SegmentMetric {
     }
 }
 
+/// A source metric that retains edge-length scale before binary64 rounding.
+pub(crate) trait RetainedSegmentMetric: SegmentMetric {
+    /// Preserve the evaluated physical length's scale through prefix reduction.
+    /// This carrier does not certify the numerical integral.
+    fn admitted_exact_length(
+        &self,
+        start: Point,
+        end: Point,
+    ) -> Result<crate::geometry::ExactDyadic>;
+}
+
 /// Planar (coordinate-unit) metric.
 pub(crate) struct PlanarMetric;
+
+/// Spherical source arcs measured on the selected geographic spheroid.
+pub(crate) struct SphericalSegmentMetric<'a> {
+    /// Physical measuring spheroid used to place source stations.
+    pub(crate) metric: &'a crate::crs::GeodesicMetric,
+    /// Source-coordinate interpretation, independent of the measuring surface.
+    pub(crate) frame: crate::geographic::GeographicFrame,
+}
+
+/// Literal geographic source edges measured on the selected spheroid.
+pub(crate) struct LiteralSegmentMetric<'a> {
+    /// Physical measuring spheroid used to place source stations.
+    pub(crate) metric: &'a crate::crs::GeodesicMetric,
+    /// Native geographic axes used by the literal source coordinates.
+    pub(crate) frame: crate::geographic::GeographicFrame,
+}
+
+impl SegmentMetric for LiteralSegmentMetric<'_> {
+    fn admitted_length(&self, start: Point, end: Point) -> Result<f64> {
+        crate::geometry::round_nonnegative_distance(self.admitted_exact_length(start, end)?)
+    }
+
+    fn interpolate_measure(
+        &self,
+        start: Point,
+        end: Point,
+        fraction: f64,
+        _provenance: InterpolationProvenance,
+    ) -> Result<Point> {
+        // Planar source attributes are affine in the source coordinate
+        // parameter, independently of the physical measuring surface.
+        Ok(lerp_point(start, end, fraction))
+    }
+
+    #[expect(
+        clippy::float_cmp,
+        reason = "source endpoint fractions preserve their original records"
+    )]
+    fn interpolate(
+        &self,
+        start: Point,
+        end: Point,
+        _length: f64,
+        fraction: f64,
+        _provenance: InterpolationProvenance,
+    ) -> Result<Point> {
+        if fraction == 0.0 {
+            return Ok(start);
+        }
+        if fraction == 1.0 {
+            return Ok(end);
+        }
+        let stations =
+            crate::crs::LiteralPathStations::new(&self.metric.geodesic, self.frame, start, end)?;
+        let parameter = stations.parameter_at_fraction(fraction)?;
+        let position = stations.point_at_parameter(parameter);
+        Ok(lerp_point(start, end, parameter).with_xy_raw(position.x, position.y))
+    }
+}
+
+impl RetainedSegmentMetric for LiteralSegmentMetric<'_> {
+    fn admitted_exact_length(
+        &self,
+        start: Point,
+        end: Point,
+    ) -> Result<crate::geometry::ExactDyadic> {
+        let source = [start, end];
+        let path = crate::geographic::PlanarGeographicPath::from_admitted(self.frame, &source);
+        self.metric.literal_path_length(path)
+    }
+}
+
+impl SegmentMetric for SphericalSegmentMetric<'_> {
+    fn admitted_length(&self, start: Point, end: Point) -> Result<f64> {
+        crate::geometry::round_nonnegative_distance(self.admitted_exact_length(start, end)?)
+    }
+
+    #[expect(
+        clippy::float_cmp,
+        reason = "source endpoint fractions preserve their original records"
+    )]
+    fn interpolate_measure(
+        &self,
+        start: Point,
+        end: Point,
+        fraction: f64,
+        _provenance: InterpolationProvenance,
+    ) -> Result<Point> {
+        if fraction == 0.0 {
+            return Ok(start);
+        }
+        if fraction == 1.0 {
+            return Ok(end);
+        }
+        let source = self.metric.source_ordinate_metric()?;
+        let source = source.as_ref().unwrap_or(self.metric);
+        let position = match crate::geographic::NormalArc::from_admitted(self.frame, &[start, end])?
+        {
+            Some(arc) => {
+                let parameter = crate::crs::normal_arc_parameter_at_fraction(
+                    &arc,
+                    &source.geodesic,
+                    self.frame,
+                    fraction,
+                )?;
+                arc.point_at_parameter(self.frame, [start, end], parameter)?
+            },
+            None => self
+                .frame
+                .canonical_computed_point(start.to_xy())
+                .map_err(|error| crate::crs::CrsError::invalid(error.to_string()))?,
+        };
+        Ok(lerp_point(start, end, fraction).with_xy_raw(position.x, position.y))
+    }
+
+    #[expect(
+        clippy::float_cmp,
+        reason = "source endpoint fractions preserve their original records"
+    )]
+    fn interpolate(
+        &self,
+        start: Point,
+        end: Point,
+        _length: f64,
+        fraction: f64,
+        _provenance: InterpolationProvenance,
+    ) -> Result<Point> {
+        if fraction == 0.0 {
+            return Ok(start);
+        }
+        if fraction == 1.0 {
+            return Ok(end);
+        }
+        let (position, source_fraction) =
+            match crate::geographic::NormalArc::from_admitted(self.frame, &[start, end])? {
+                Some(arc) => {
+                    let parameter = crate::crs::normal_arc_parameter_at_fraction(
+                        &arc,
+                        &self.metric.geodesic,
+                        self.frame,
+                        fraction,
+                    )?;
+                    let carries_ordinates = (start.z().is_some() && end.z().is_some())
+                        || (start.m().is_some() && end.m().is_some());
+                    let source_fraction = if self.metric.sphere.is_none() || !carries_ordinates {
+                        fraction
+                    } else {
+                        let source = self
+                            .metric
+                            .source_ordinate_metric()?
+                            .expect("a selected sphere differs from the source metric");
+                        let from_end = parameter > 0.5;
+                        let relative = if from_end { 1.0 - parameter } else { parameter };
+                        let ratio = source.normal_arc_arclength_ratio(&arc, relative, from_end)?;
+                        if from_end {
+                            1.0 - relative * ratio
+                        } else {
+                            relative * ratio
+                        }
+                    };
+                    (
+                        arc.point_at_parameter(self.frame, [start, end], parameter)?,
+                        source_fraction,
+                    )
+                },
+                None => (
+                    self.frame
+                        .canonical_computed_point(start.to_xy())
+                        .map_err(|error| crate::crs::CrsError::invalid(error.to_string()))?,
+                    fraction,
+                ),
+            };
+        Ok(lerp_point(start, end, source_fraction).with_xy_raw(position.x, position.y))
+    }
+}
+
+impl RetainedSegmentMetric for SphericalSegmentMetric<'_> {
+    fn admitted_exact_length(
+        &self,
+        start: Point,
+        end: Point,
+    ) -> Result<crate::geometry::ExactDyadic> {
+        let Some(arc) = crate::geographic::NormalArc::from_admitted(self.frame, &[start, end])?
+        else {
+            return Ok(crate::geometry::ExactDyadic::zero());
+        };
+        self.metric.normal_arc_length(&arc)
+    }
+}
 
 impl SegmentMetric for PlanarMetric {
     fn admitted_length(&self, start: Point, end: Point) -> Result<f64> {
@@ -256,6 +467,7 @@ fn append_chart_embedded_interval<M: ChartMetric>(
     Ok(())
 }
 
+// Zero physical length retains an explicitly selected measure fraction.
 fn interpolate_chart_edge(
     metric: &impl ChartMetric,
     start: Point,
@@ -265,8 +477,21 @@ fn interpolate_chart_edge(
     fraction: f64,
     provenance: InterpolationProvenance,
 ) -> Result<Point> {
-    let parameter = metric.chart_edge_locate_t(edge, length * fraction, length)?;
-    let point = metric.chart_edge_witness(start, end, edge, parameter, Some(length))?;
+    // An M station can select an interior record even when the source edge has
+    // zero physical length. Preserve that measure fraction rather than
+    // converting it to a zero distance and losing its Z/M position.
+    let (parameter, point) = if length == 0.0 {
+        let point =
+            metric.chart_edge_witness(start.to_xy(), end.to_xy(), edge, fraction, Some(length))?;
+        (
+            fraction,
+            lerp_point(start, end, fraction).with_xy_raw(point.x, point.y),
+        )
+    } else {
+        let parameter = metric.chart_edge_locate_t(edge, length * fraction, length)?;
+        let point = metric.chart_edge_witness(start, end, edge, parameter, Some(length))?;
+        (parameter, point)
+    };
     if provenance == InterpolationProvenance::Independent {
         return Ok(point);
     }

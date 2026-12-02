@@ -134,7 +134,13 @@ fn collapsed_ring_sources_retain_support_without_winding_labels() {
         .emission_plan(&partition, &topology, &edges, &faces)
         .unwrap();
     let (points, lines, polygons) = plan
-        .emit_xy_parts(&partition, &topology, &edges, "test")
+        .emit_xy_parts(
+            &partition,
+            &topology,
+            &edges,
+            "test",
+            &mut ExpansionBudget::for_input("test", "publication"),
+        )
         .unwrap();
     assert!(points.is_empty());
     assert_eq!(lines.len(), 1);
@@ -143,7 +149,7 @@ fn collapsed_ring_sources_retain_support_without_winding_labels() {
     assert_eq!(endpoints, [0.0, 4.0]);
     assert_eq!(lines[0].ys(), [0.0, 0.0]);
     assert_eq!(polygons.len(), 1);
-    assert!(polygons[0].holes.is_empty());
+    assert!(polygons[0].holes().next().is_none());
 }
 
 #[test]
@@ -232,6 +238,10 @@ fn areal_cells_exclude_cancelled_spurs_and_keep_collapsed_points() {
 #[case::multipolygon_outer_first(
     "multipolygon-outer-first",
     "MULTIPOLYGON (((3 3,3 3,3 3,3 3),(-2 -2,4 -2,4 4,-2 4,-2 -2)), ((1 1,1 1,1 1,1 1),(0 0,2 0,2 2,0 2,0 0)))"
+)]
+#[case::collapsed_holes(
+    "collapsed-holes",
+    "GEOMETRYCOLLECTION (POLYGON ((1 1,1 1,1 1,1 1),(1 1,1 1,1 1,1 1)), POLYGON ((3 3,3 3,3 3,3 3),(2 3,3 3,4 3,2 3)))"
 )]
 fn collapsed_point_shell_holes_are_applied_to_every_visited_face(
     #[case] name: &'static str,
@@ -488,7 +498,7 @@ fn staged_source_occurrences_are_readable_and_can_omit_zm_carriers() {
         Some(1),
         Some(1),
     ]);
-    assert_eq!(staged.ring_count, 2);
+    assert_eq!(staged.ring_kinds.len(), 2);
     assert_eq!(staged.ring_kinds(), &[RingKind::Winding, RingKind::Winding]);
     assert_eq!(staged.ring_polygons(), &[0, 1]);
     assert_eq!(staged.ring_holes(), &[false, false]);
@@ -507,18 +517,26 @@ fn staged_source_occurrences_are_readable_and_can_omit_zm_carriers() {
     assert_eq!(staged.line_boundaries().len(), 4);
     assert_eq!(
         staged
-            .source_points
+            .source_metric_states
             .as_ref()
-            .expect("ZM carriers retained")
+            .expect("ZM evaluator state retained")
             .len(),
-        10
+        staged.segments().len()
     );
+    assert_eq!(staged.source_catalog.edge_count(), staged.segments().len());
 
     let staged_xy = StagedExactSources::from_rows_with_occurrences(rows(), true).unwrap();
     assert_eq!(staged_xy.segments().len(), staged.segments().len());
     assert_eq!(staged_xy.source_operands(), staged.source_operands());
     assert_eq!(staged_xy.source_rings(), staged.source_rings());
-    assert!(staged_xy.source_points.is_none());
+    assert!(staged_xy.source_metric_states.is_none());
+    assert!(
+        staged_xy
+            .source_catalog
+            .paths
+            .iter()
+            .all(|path| path.weight.is_none())
+    );
 }
 
 #[test]
@@ -542,7 +560,7 @@ fn source_ring_kind_projection_uses_each_full_ring_id() {
     .unwrap();
 
     assert_eq!(staged.segments().len(), 15);
-    assert_eq!(staged.ring_count, 3);
+    assert_eq!(staged.ring_kinds.len(), 3);
     assert_eq!(staged.isolated().len(), 3);
     assert_eq!(staged.source_rings(), &[
         None,
@@ -655,9 +673,8 @@ fn rectangle_intersection_uses_exact_source_contacts() {
     let crossing = Shape::LineString(LineSeq::from_proven(
         CoordSeq::try_from_xy(&[XY::new(-1.0, 0.5), XY::new(2.0, 0.5)]).unwrap(),
     ));
-    let rectangle = Shape::Polygon(
-        crate::geometry::rect_polygon(Bounds::new_raw(0.0, 0.0, 1.0, 1.0)).unwrap()
-    );
+    let rectangle =
+        Shape::Polygon(crate::geometry::rect_polygon(Bounds::new_raw(0.0, 0.0, 1.0, 1.0)).unwrap());
     assert!(crossing.intersects(&rectangle).unwrap());
 
     let touching = Shape::LineString(LineSeq::from_proven(
@@ -739,14 +756,18 @@ fn rectangle_source_zip_preserves_full_ordinals_and_zm_in_both_orders(
         .partition_in_window(&intervals, bounds, &mut budget)
         .unwrap();
     let mut crossing_ordinates = Vec::new();
+    let mut records =
+        super::ordinates::SourceRecordScratch::new(&inventory, &partition, CoordinateAxes::XYZM);
     for node in partition.crossings() {
         let (z, m) = inventory
             .resolve_node_ordinates::<crate::crs::GeodesicMetric>(
                 &partition,
+                &embedding::Embedding::nearest(&partition),
                 node,
                 crate::geometry::CoordinateAxes::XYZM,
                 &SourceArcContext::cartesian(),
                 None,
+                &mut records,
             )
             .unwrap();
         crossing_ordinates.push((partition.nearest_xy(node), z.0, m.0));
@@ -793,7 +814,7 @@ fn polygon_occupancy_uses_staged_ids_when_rectangle_is_first() {
     assert_eq!(inventory.ring_holes, [false, false, true]);
 
     let mut occupancy = PolygonOccupancy::new(&inventory, false);
-    let mut winding = vec![0; inventory.ring_count];
+    let mut winding = vec![0; inventory.ring_count()];
     occupancy.cross(&mut winding, 1, 1);
     assert!(occupancy.operand_occupied(0));
     occupancy.cross(&mut winding, 2, 1);
@@ -821,7 +842,7 @@ fn rectangle_clip_provenance_keeps_full_source_ring_ordinals() {
 
     assert_eq!(intervals.len(), 6);
     assert_eq!(inventory.source_segments.len(), 8);
-    assert_eq!(inventory.ring_count, 2);
+    assert_eq!(inventory.ring_count(), 2);
     assert_eq!(inventory.source_rings, [
         Some(0),
         Some(0),
@@ -867,7 +888,7 @@ fn polygon_occupancy_keeps_raw_winding_rings_unowned() {
         (Vec::new(), Vec::new()),
     ])
     .unwrap();
-    assert_eq!(inventory.ring_count, 3);
+    assert_eq!(inventory.ring_count(), 3);
     assert!(inventory.ring_polygons.is_empty());
     assert!(inventory.ring_holes.is_empty());
     assert_eq!(inventory.ring_kinds, [
@@ -897,7 +918,7 @@ fn polygon_occupancy_keeps_raw_winding_rings_unowned() {
         crate::error::ErrorKind::Geometry(GeometryErrorKind::Invalid(_))
     ));
 
-    let mut winding = vec![0; inventory.ring_count];
+    let mut winding = vec![0; inventory.ring_count()];
     occupancy.cross(&mut winding, 0, 1);
     assert_eq!(winding, [1, 0, 0]);
     assert!(!occupancy.operand_occupied(0));

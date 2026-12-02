@@ -1,12 +1,15 @@
-use std::num::NonZeroU32;
+//! Numerical planar circle solutions over selected source support.
 
-use super::minimum_circle::{CertifiedDisk, next_realization_radius};
-use super::{build_inscribed_circle_budgeted, emit_minimum_bounding_circle};
+use super::minimum_circle::CertifiedDisk;
+#[cfg(test)]
+use crate::crs::local;
 use crate::error::Result;
-use crate::geometry::{ExactRational, ExpansionBudget, Point, Shape};
+use crate::geometry::numerics::product::ExactSign;
+use crate::geometry::overlay::SourceRecordScratch;
+use crate::geometry::{ExactRational, Point, Shape};
 
 mod state;
-pub(crate) use state::{CircleStateV1, PointStateV1};
+pub(crate) use state::PointStateV1;
 
 /// A solved disk, independent of its polygonal realization.
 #[derive(Debug)]
@@ -22,40 +25,12 @@ pub(crate) enum CircleSolution {
 }
 
 impl CircleSolution {
-    fn exact_values(&self) -> Result<Option<(ExactRational, ExactRational, ExactRational)>> {
-        Ok(match self {
-            Self::Empty => None,
-            Self::Zero(center) | Self::SourcePoint(center) => Some((
-                ExactRational::from_f64(center.x),
-                ExactRational::from_f64(center.y),
-                ExactRational::zero(),
-            )),
-            Self::Bounding(disk) => Some(disk.exact_values()?),
-            Self::Inscribed {
-                center,
-                squared_radius,
-            } => Some((
-                ExactRational::from_f64(center.x),
-                ExactRational::from_f64(center.y),
-                squared_radius.clone(),
-            )),
-        })
-    }
-
-    pub(crate) fn same_disk(&self, other: &Self) -> Result<bool> {
-        match (self, other) {
-            (
-                Self::Zero(left) | Self::SourcePoint(left),
-                Self::Zero(right) | Self::SourcePoint(right),
-            ) => Ok(left == right),
-            (Self::Zero(_) | Self::SourcePoint(_), _)
-            | (_, Self::Zero(_) | Self::SourcePoint(_)) => Ok(false),
-            _ => Ok(self.exact_values()? == other.exact_values()?),
-        }
-    }
-
     pub(crate) fn bounding(shape: &Shape) -> Result<Self> {
         let points = shape.first_seen_xy_vertices()?;
+        Self::bounding_points(&points)
+    }
+
+    fn bounding_points(points: &[Point]) -> Result<Self> {
         if points
             .iter()
             .any(|point| !point.x.is_finite() || !point.y.is_finite())
@@ -64,14 +39,90 @@ impl CircleSolution {
                 "minimum_bounding_circle",
             ));
         }
-        match points.as_slice() {
+        match points {
             [] => return Ok(Self::Empty),
             [point] => return Ok(Self::SourcePoint(*point)),
             [_, _, ..] => {},
         }
         Ok(Self::Bounding(Box::new(
-            super::smallest_enclosing_circle(&points)?.certified_disk(&points)?,
+            super::smallest_enclosing_circle(points)?.certified_disk(points)?,
         )))
+    }
+
+    /// Solve over selected planar cells and retain their exact radius bound.
+    ///
+    /// One source partition supplies both candidate centers and the final
+    /// one-sided radius; cancelled and exterior raw records do not become
+    /// circle support. A single selected site resolves its original records.
+    pub(crate) fn bounding_selected(shape: &Shape) -> Result<(Self, Option<ExactRational>)> {
+        use crate::geometry::overlay::{AreaLocationStrategy, ExactSourceInventory};
+
+        let axes = shape.axes();
+        let fields = axes.has_z() || axes.has_m();
+        let inventory = if fields {
+            ExactSourceInventory::from_rows([shape.into()].into_iter())?
+        } else {
+            ExactSourceInventory::from_rows_xy([shape.into()].into_iter())?
+        };
+        let partition = inventory.partition_without_budget()?;
+        let support = inventory.metric_support(&partition, AreaLocationStrategy::BoundedScan)?;
+        let mut nodes = support
+            .spans
+            .iter()
+            .flat_map(|span| [&span.start, &span.end])
+            .chain(&support.points)
+            .collect::<Vec<_>>();
+        nodes.sort_unstable_by_key(|node| node.node_id().0);
+        nodes.dedup_by_key(|node| node.node_id().0);
+        if nodes.is_empty() {
+            return Ok((Self::Empty, None));
+        }
+        let coordinates = nodes
+            .iter()
+            .map(|node| {
+                let [x, y, w] = node.homogeneous();
+                Ok([
+                    ExactRational::new(x.clone(), w.clone())?,
+                    ExactRational::new(y.clone(), w.clone())?,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let points = coordinates
+            .iter()
+            .map(|[x, y]| Ok(Point::new_raw_xy(x.round()?, y.round()?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut disk = Self::bounding_points(&points)?;
+        let Shape::Point(center) = disk.center()? else {
+            unreachable!("a nonempty selected support has a point center")
+        };
+        let center_x = ExactRational::from_f64(center.x);
+        let center_y = ExactRational::from_f64(center.y);
+        let mut squared_radius = ExactRational::zero();
+        for [x, y] in &coordinates {
+            let dx = x.try_subtract(&center_x)?;
+            let dy = y.try_subtract(&center_y)?;
+            let squared = dx.try_square()?.try_add(&dy.try_square()?)?;
+            if squared.try_cmp(&squared_radius)?.is_gt() {
+                squared_radius = squared;
+            }
+        }
+        if fields && nodes.len() == 1 && squared_radius.is_zero() {
+            let context = crate::geometry::SourceArcContext::cartesian();
+            let mut scratch = SourceRecordScratch::new(&inventory, &partition, axes);
+            let (z, m) = inventory.resolve_source_arrangement_ordinates(
+                &partition,
+                nodes
+                    .first()
+                    .expect("the selected support has one node")
+                    .node_id(),
+                axes,
+                &context,
+                None,
+                &mut scratch,
+            )?;
+            disk = Self::SourcePoint(Point::new_raw_axes(center.x, center.y, z, m));
+        }
+        Ok((disk, Some(squared_radius)))
     }
 
     pub(crate) fn inscribed(shape: &Shape, tolerance: Option<f64>, scale: f64) -> Result<Self> {
@@ -81,19 +132,18 @@ impl CircleSolution {
         if shape.is_empty() {
             return Ok(Self::Empty);
         }
-        Ok(shape
-            .certified_inradius(tolerance, "maximum_inscribed_circle", scale)?
-            .map_or_else(
-                || {
-                    Self::Zero(super::degenerate_polygon_center(
-                        shape.bounds().expect("nonempty polygon has bounds"),
-                    ))
+        Ok(
+            match shape.certified_inradius(tolerance, "maximum_inscribed_circle", scale)? {
+                None => Self::Empty,
+                Some(disk) if disk.center_squared.sign() == ExactSign::Zero => {
+                    Self::Zero(disk.center)
                 },
-                |disk| Self::Inscribed {
+                Some(disk) => Self::Inscribed {
                     center: disk.center,
                     squared_radius: disk.center_squared,
                 },
-            ))
+            },
+        )
     }
 
     pub(crate) fn center(&self) -> Result<Shape> {
@@ -105,6 +155,7 @@ impl CircleSolution {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn radius(&self, scale: f64) -> Result<f64> {
         match self {
             Self::Empty => Ok(f64::NAN),
@@ -114,6 +165,9 @@ impl CircleSolution {
                 let scale = ExactRational::from_f64(scale);
                 let squared = squared_radius.try_product(&scale)?.try_product(&scale)?;
                 let radius = squared.round_sqrt()?;
+                if radius.is_infinite() {
+                    return Ok(radius);
+                }
                 if ExactRational::from_f64(radius)
                     .try_square()?
                     .try_cmp(&squared)?
@@ -126,54 +180,35 @@ impl CircleSolution {
             },
         }
     }
+}
 
-    pub(crate) fn to_polygon(
-        &self,
-        quadrant_segments: NonZeroU32,
-        budget: &mut ExpansionBudget,
-    ) -> Result<Shape> {
-        match self {
-            Self::Empty => Ok(Shape::empty_polygon()),
-            Self::Zero(point) | Self::SourcePoint(point) => Ok(Shape::Point(*point)),
-            Self::Bounding(disk) if disk.is_exact_zero() => Ok(Shape::Point(disk.center()?)),
-            Self::Bounding(disk) => emit_minimum_bounding_circle(disk, quadrant_segments, budget),
-            Self::Inscribed {
-                center,
-                squared_radius,
-            } => {
-                let center = *center;
-                let radius = self.radius(1.0)?;
-                if radius < f64::MIN_POSITIVE {
-                    return Ok(Shape::Point(center));
-                }
-                let mut candidate_radius = radius;
-                let mut retries = 0_u32;
-                loop {
-                    let candidate = build_inscribed_circle_budgeted(
-                        center,
-                        candidate_radius,
-                        quadrant_segments,
-                        budget,
-                    )?;
-                    if inscribed_candidate_is_contained(center, squared_radius, &candidate)? {
-                        return Ok(candidate);
-                    }
-                    retries = retries.wrapping_add(1);
-                    candidate_radius =
-                        next_realization_radius(radius, candidate_radius, retries, false);
-                    if !(candidate_radius > 0.0 && candidate_radius.is_finite()) {
-                        return Err(crate::geometry::GeometryErrorKind::unrepresentable_output(
-                            "maximum_inscribed_circle",
-                        ));
-                    }
-                }
-            },
-        }
-    }
+/// Test fixture through the retained-value producer used by the public facade.
+#[cfg(test)]
+pub(in crate::geometry) fn planar_inscribed_test_value(
+    shape: &Shape,
+    tolerance: Option<f64>,
+) -> (local::SolvedCircle, local::CircleContext) {
+    use crate::geometry::constructive::metric_disk::DiskPolicy;
+    use crate::geometry::space::Space;
+
+    let metric =
+        crate::crs::ResolvedMetric::from_model(&crate::crs::MetricModel::COORDINATE).unwrap();
+    let space = Space::new_planar(None, None).unwrap();
+    let context = local::CircleContext::from_resolved(&space, &metric, None).unwrap();
+    let circle = local::SolvedCircle::solve(
+        &metric,
+        shape,
+        crate::geometry::TopologyDomain::Cartesian,
+        tolerance,
+        DiskPolicy::Inscribed,
+    )
+    .unwrap();
+    (circle, context)
 }
 
 /// Vertices inside a retained clearance disk certify a convex realization:
 /// no chord can cross its source boundary or enclose a source hole.
+#[cfg(test)]
 pub(in crate::geometry) fn inscribed_candidate_is_contained(
     center: Point,
     squared_radius: &ExactRational,
@@ -200,5 +235,20 @@ pub(in crate::geometry) fn inscribed_candidate_is_contained(
     match outcome {
         ControlFlow::Continue(()) => Ok(true),
         ControlFlow::Break(result) => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflowing_inscribed_radius_remains_infinite_as_a_display_value() {
+        let radius = ExactRational::from_f64(f64::MAX);
+        let disk = CircleSolution::Inscribed {
+            center: Point::new_raw_xy(0.0, 0.0),
+            squared_radius: radius.try_square().unwrap(),
+        };
+        assert!(disk.radius(2.0).unwrap().is_infinite());
     }
 }

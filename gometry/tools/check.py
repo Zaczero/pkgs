@@ -165,19 +165,16 @@ CHECKS: tuple[Check, ...] = (
 
 
 def _runtime_command(arguments: tuple[str, ...]) -> list[str]:
+    """Set up checkout imports; each consumer admits its own runtime."""
     tools = ROOT / 'tools'
     code = f"""
 import runpy
 import sys
-from pathlib import Path
 
 sys.path.insert(0, {str(tools)!r})
 from _gatelib import prepend_tools_import_paths
 
 prepend_tools_import_paths()
-from _gatelib import require_runtime
-
-require_runtime(Path({str(ROOT)!r}))
 arguments = sys.argv[1:]
 if not arguments:
     raise SystemExit("missing runtime consumer command")
@@ -196,13 +193,13 @@ def run(
     arguments: tuple[str, ...],
     *,
     environment: dict[str, str] | None = None,
-    require_runtime: bool = False,
+    runtime_consumer: bool = False,
 ) -> bool:
     print(f'\n==> {" ".join(arguments)}', file=sys.stderr, flush=True)
     child_environment = os.environ.copy() if environment is None else environment.copy()
-    if require_runtime and arguments == DOCS_BUILD.command:
+    if runtime_consumer and arguments == DOCS_BUILD.command:
         child_environment.pop('MARKDOWN_EXEC_AUTO', None)
-    if require_runtime:
+    if runtime_consumer:
         interpreter_bin = str(Path(sys.executable).parent)
         child_environment['PATH'] = os.pathsep.join((
             interpreter_bin,
@@ -212,13 +209,20 @@ def run(
         child_environment['PYO3_PYTHON'] = sys.executable
     command = (
         _runtime_command(arguments)
-        if require_runtime
+        if runtime_consumer
         else [sys.executable, *arguments]
         if arguments[0] not in SYSTEM_TOOLS
         else list(arguments)
     )
     try:
-        result = subprocess.run(command, cwd=ROOT, check=False, env=child_environment)
+        # Stub generation reports progress; --prepare reserves stdout for its path.
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            check=False,
+            env=child_environment,
+            stdout=sys.stderr if arguments == GENERATE_STUBS else None,
+        )
     except FileNotFoundError as error:
         print(f'could not execute {command[0]}: {error}', file=sys.stderr)
         return False
@@ -249,7 +253,7 @@ def _prepare_runtime() -> tuple[dict[str, object], dict[str, str]] | None:
     if not run(
         GENERATE_STUBS,
         environment=environment,
-        require_runtime=True,
+        runtime_consumer=True,
     ):
         _report_failure(' '.join(GENERATE_STUBS))
         return None
@@ -367,7 +371,7 @@ def main() -> int:
         if not run(
             check.command,
             environment=environment,
-            require_runtime=check.requires_runtime,
+            runtime_consumer=check.requires_runtime,
         ):
             failed.append(check.label)
             failed_labels.add(check.label)

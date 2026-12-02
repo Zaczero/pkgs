@@ -1,6 +1,7 @@
 """Z/M preservation and fixed dimensional behavior across derived operations."""
 
 import math
+from collections import Counter
 
 import gometry as gm
 import pytest
@@ -56,18 +57,16 @@ def test_derived_and_preserving_operation_axes() -> None:
     assert (line_xy).simplify(0.1).coordinate_axes == 'XY'
 
 
-def test_boundary_array_keeps_original_root_m_through_mixed_nullable_gathers() -> None:
+def test_planar_boundary_keeps_m_through_mixed_nullable_gathers() -> None:
     seam = gm.Polygon(
         [(170, 10), (190, 50), (190, 55), (170, 15), (170, 10)],
         m=[10, 110, 210, 310, 10],
-        crs=4326,
-        epoch=2020.0,
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
     ordinary = gm.Polygon(
         [(0, 0), (3, 0), (3, 2), (0, 2), (0, 0)],
         m=[401, 402, 403, 404, 401],
-        crs=4326,
-        epoch=2020.0,
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
     collection = gm.GeometryCollection([seam, seam])
     rows = gm.GeometryArray([seam, None, ordinary, collection])[[3, 1, 0, 2, 0]]
@@ -76,27 +75,42 @@ def test_boundary_array_keeps_original_root_m_through_mixed_nullable_gathers() -
     assert output.coordinate_axes == ['XYM', None, 'XYM', 'XYM', 'XYM']
     assert output.crs == rows.crs
     assert output.epoch == 2020.0
-    assert output[2].to_wkb(drop_epoch=True) == output[4].to_wkb(drop_epoch=True)
-    assert output[3].to_wkb(drop_epoch=True) == ordinary.boundary().to_wkb(
-        drop_epoch=True
-    )
+    assert output[2].to_wkb() == output[4].to_wkb()
+    assert output[3].to_wkb() == ordinary.boundary().to_wkb()
     assert len(output[0].parts) == 2
-    assert [part.to_wkb(drop_epoch=True) for part in output[0].parts] == [
-        output[2].to_wkb(drop_epoch=True)
-    ] * 2
-    fraction = _ellipsoid_chart_fraction(
-        (170, 10), (190, 50), 0.5, 6378137, 298.257223563
+    assert [part.to_wkb() for part in output[0].parts] == [output[2].to_wkb()] * 2
+    # A geographic CRS alone does not turn the default Planar model into Chart.
+    assert list(output[2].coords) == list(seam.exterior.coords)
+    assert (180.0, 30.0, 60.0) not in list(output[2].coords)
+
+    edge = gm.LineString([(170, 10), (190, 50)], m=[10, 110], space=seam.space)
+    cutter = gm.LineString([(180, 0), (180, 60)], space=seam.space)
+    crossing = gm.intersection(edge, cutter)
+    assert list(crossing.coords) == [(180.0, 30.0, 60.0)]
+
+
+def test_chart_segmentize_carries_m_by_original_ellipsoidal_arclength() -> None:
+    line = gm.LineString(
+        [(0.0, 10.0), (120.0, 70.0)],
+        m=[10.0, 110.0],
+        space=gm.Space(crs=4326, model='chart', epoch=2020.0),
     )
-    expected_m = 10 + 100 * fraction
-    assert abs(expected_m - 60) > 0.1
-    seam_records = [
-        coordinate
-        for coordinate in output[2].coords
-        if abs(coordinate[0]) == 180 and coordinate[1] == 30
-    ]
-    assert seam_records
-    for coordinate in seam_records:
-        assert coordinate[2] == pytest.approx(expected_m, abs=2e-10)
+    rows = gm.GeometryArray([line, None, line])[[2, 1, 0]]
+    output = rows.segmentize(fraction=0.5)
+    assert output.is_missing.tolist() == [False, True, False]
+    assert output.crs == rows.crs
+    assert output.epoch == 2020.0
+    assert output[0].to_wkb() == output[2].to_wkb()
+    coordinates = list(output[0].coords)
+    assert len(coordinates) == 3
+    x, y, measure = coordinates[1]
+    parameter = (y - 10.0) / 60.0
+    assert x == pytest.approx(120.0 * parameter, abs=2e-8)
+    assert _ellipsoid_chart_fraction(
+        (0.0, 10.0), (120.0, 70.0), parameter, 6378137, 298.257223563
+    ) == pytest.approx(0.5, abs=2e-10)
+    assert abs(parameter - 0.5) > 1e-4
+    assert measure == pytest.approx(60.0, abs=2e-8)
 
 
 def test_intersection_with_box_resolves_zm_where_derivable() -> None:
@@ -150,8 +164,7 @@ def test_voronoi_results_are_2d(output: str) -> None:
 def test_triangulation_preserves_ordinates(method: str) -> None:
     """Triangle corners coincide with input vertices, so their Z/M is copied.
 
-    The publisher's inserted Native-edge samples have a separate source-
-    arclength contract covered by the geographic Delaunay regression below.
+    Spherical point-site Delaunay preserves original records, as exercised below.
     """
     zsquare = _z_polygon()
     carried = zsquare.triangulate(method=method)
@@ -160,59 +173,104 @@ def test_triangulation_preserves_ordinates(method: str) -> None:
     assert _xy_polygon().triangulate(method=method) is not None
 
 
-def test_geographic_delaunay_publisher_carries_inserted_zm_by_ellipsoidal_arclength() -> (
-    None
-):
+def test_spherical_delaunay_copies_original_site_ordinates() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
     sites = [
-        (760.0, 45.0, 35.25, 551.0),
-        (1035.0, 72.5, 49.5, 726.0),
-        (900.0, 90.0, 61.0, 901.0),
+        (10.0, 10.0, 35.25, 551.0),
+        (20.0, 10.0, 49.5, 726.0),
+        (15.0, 20.0, 61.0, 901.0),
     ]
-    source_start, source_end = sites[2], sites[0]
-    # The selected mesh chart uses the C→A edge from -180° to 40°.
-    chart_start = (-180.0, source_start[1])
-    chart_end = (40.0, source_end[1])
-    fraction = _ellipsoid_chart_fraction(
-        chart_start, chart_end, 0.5, semimajor=7_000_000.0, inverse_flattening=150.0
-    )
-    source = gm.MultiPoint(sites, crs=crs)
+    space = gm.Space(crs=crs, model='spherical')
+    source = gm.MultiPoint(sites, space=space)
     triangles = source.triangulate(method='delaunay')
     assert len(triangles) == 1
     coordinates = list(triangles[0].exterior.coords)
-    sample = next(
-        coordinate for coordinate in coordinates if coordinate[:2] == (-70.0, 67.5)
-    )
-    expected_z = source_start[2] + (source_end[2] - source_start[2]) * fraction
-    expected_m = source_start[3] + (source_end[3] - source_start[3]) * fraction
-    assert math.isclose(sample[2], expected_z, abs_tol=2.0e-8)
-    assert math.isclose(sample[3], expected_m, abs_tol=2.0e-7)
-    assert not math.isclose(
-        sample[2], (source_start[2] + source_end[2]) / 2, abs_tol=1.0e-6
-    )
-    assert not math.isclose(
-        sample[3], (source_start[3] + source_end[3]) / 2, abs_tol=1.0e-6
-    )
-    assert (40.0, 45.0, 35.25, 551.0) in coordinates
-    assert (-45.0, 72.5, 49.5, 726.0) in coordinates
-    assert (-180.0, 90.0, 61.0, 901.0) in coordinates
+    assert coordinates[0] == coordinates[-1]
+    assert len(coordinates) == 4
+    assert set(coordinates[:-1]) == set(sites)
 
-    xy_source = gm.MultiPoint([(x, y) for x, y, *_ in sites], crs=crs)
+    xy_source = gm.MultiPoint([(x, y) for x, y, *_ in sites], space=space)
     xy_triangles = xy_source.triangulate(method='delaunay')
-    assert [
-        [(x, y) for x, y, *_ in triangle.exterior.coords] for triangle in triangles
-    ] == [
-        [(x, y) for x, y, *_ in triangle.exterior.coords] for triangle in xy_triangles
-    ]
+    assert len(xy_triangles) == 1
+    assert xy_triangles[0].coordinate_axes == 'XY'
+    assert set(list(xy_triangles[0].exterior.coords)[:-1]) == {
+        (x, y) for x, y, *_ in sites
+    }
 
     uniform_rows = gm.GeometryArray([source, source]).triangulate(method='delaunay')
-    assert [triangle.to_wkt() for triangle in uniform_rows[0]] == [
-        triangle.to_wkt() for triangle in triangles
-    ]
+    for row in uniform_rows:
+        assert len(row) == 1
+        assert set(list(row[0].exterior.coords)[:-1]) == set(sites)
     mixed_rows = gm.GeometryArray([source, xy_source]).triangulate(method='delaunay')
-    assert [triangle.to_wkt() for triangle in mixed_rows[0]] == [
-        triangle.to_wkt() for triangle in triangles
+    assert len(mixed_rows[0]) == 1
+    assert set(list(mixed_rows[0][0].exterior.coords)[:-1]) == set(sites)
+    assert all(triangle.coordinate_axes == 'XY' for triangle in mixed_rows[1])
+    assert set(list(mixed_rows[1][0].exterior.coords)[:-1]) == {
+        (x, y) for x, y, *_ in sites
+    }
+
+
+def test_spherical_region_triangulation_carries_original_boundary_arclength() -> None:
+    space = gm.Space(
+        crs='+proj=longlat +a=7000000 +rf=150 +type=crs',
+        model='spherical',
+    )
+    # Counterclockwise traversal selects the small region to the left.
+    vertices = [(0.0, 10.0), (30.0, 10.0), (0.0, 80.0), (0.0, 10.0)]
+    z = [10.0, 30.0, 90.0, 10.0]
+    m = [100.0, 130.0, 220.0, 100.0]
+    source = gm.Polygon(vertices, z=z, m=m, space=space)
+    xy_source = gm.Polygon(vertices, space=space)
+    triangles = source.triangulate(method='earcut')
+    xy_triangles = xy_source.triangulate(method='earcut')
+    assert len(triangles) > 0
+    assert all(triangle.coordinate_axes == 'XYZM' for triangle in triangles)
+    assert all(triangle.coordinate_axes == 'XY' for triangle in xy_triangles)
+
+    def rings(
+        result: gm.GeometryArray, *, xy_only: bool = False
+    ) -> Counter[frozenset[tuple[float, ...]]]:
+        return Counter(
+            frozenset(
+                coordinate[:2] if xy_only else coordinate
+                for coordinate in list(triangle.exterior.coords)[:-1]
+            )
+            for triangle in result
+        )
+
+    coordinates = [
+        coordinate
+        for triangle in triangles
+        for coordinate in list(triangle.exterior.coords)[:-1]
     ]
+    assert {
+        (x, y, height, measure)
+        for (x, y), height, measure in zip(vertices, z, m, strict=True)
+    } <= set(coordinates)
+    samples = [
+        coordinate
+        for coordinate in coordinates
+        if abs(coordinate[0]) < 1e-10 and 10.0 < coordinate[1] < 80.0
+    ]
+    assert samples, 'an original meridian boundary must have a generated site'
+    differs_from_angular_fraction = False
+    for _, latitude, height, measure in samples:
+        parameter = (latitude - 10.0) / 70.0
+        fraction = _ellipsoid_chart_fraction(
+            (0.0, 10.0), (0.0, 80.0), parameter, 7_000_000.0, 150.0
+        )
+        assert height == pytest.approx(10.0 + 80.0 * fraction, rel=0.0, abs=2e-8)
+        assert measure == pytest.approx(100.0 + 120.0 * fraction, rel=0.0, abs=2e-8)
+        differs_from_angular_fraction |= abs(fraction - parameter) > 1e-6
+    assert differs_from_angular_fraction
+    assert rings(triangles, xy_only=True) == rings(xy_triangles)
+
+    uniform_rows = gm.GeometryArray([source, source]).triangulate(method='earcut')
+    for row in uniform_rows:
+        assert rings(row) == rings(triangles)
+    mixed_rows = gm.GeometryArray([source, xy_source]).triangulate(method='earcut')
+    assert rings(mixed_rows[0]) == rings(triangles)
+    assert rings(mixed_rows[1]) == rings(xy_triangles)
     assert all(triangle.coordinate_axes == 'XY' for triangle in mixed_rows[1])
 
 
@@ -254,14 +312,14 @@ def test_witness_lines_keep_only_shared_ordinates() -> None:
     assert (gm.shortest_line(zline, zpoint)).to_wkt() == 'LINESTRING Z (1 0 2, 1 3 7)'
     poly = gm.from_wkt('POLYGON Z ((0 0 1, 4 0 1, 4 4 1, 0 4 1, 0 0 1))')
     for witness in (
-        (poly).minimum_bounding_circle().to_polygon(),
-        (poly).maximum_inscribed_circle().to_polygon(),
+        (poly).minimum_bounding_circle().to_geometry(),
+        (poly).maximum_inscribed_circle().to_geometry(),
     ):
         assert not witness.has_z
         assert not witness.has_m
     assert ((poly).minimum_clearance_line()).to_wkt() == 'LINESTRING Z (0 0 1, 4 0 1)'
     geo_lifted = gm.from_wkt('POINT Z (0 0 5)', crs=4326)
-    geo_flat = gm.Point(1, 0, crs=4326)
+    geo_flat = gm.Point(1, 0, space=gm.Space(crs=4326))
     assert not gm.shortest_line(geo_lifted, geo_flat).has_z
 
 
@@ -277,8 +335,7 @@ def test_copied_point_intersection_requires_exact_segment_incidence() -> None:
 
     A near-interior XY point is covered by a Z polygon but is not on a stored
     vertex or segment, so lenient intersection stays XY. An exact boundary
-    point interpolates Z. A mixed MultiPoint is homogeneous: one unsourced
-    vertex drops Z for every vertex.
+    point interpolates Z. Independent result points retain their own axes.
     """
     zsquare = _z_polygon()
     near = gm.Point(1e-10, 2.0)
@@ -290,9 +347,41 @@ def test_copied_point_intersection_requires_exact_segment_incidence() -> None:
     assert boundary.coordinate_axes == 'XYZ'
     assert next(iter(boundary.coords)) == (0.0, 2.0, 2.5)
 
-    mixed = gm.intersection(gm.MultiPoint([(1e-10, 2.0), (0.0, 2.0)]), zsquare)
-    assert mixed.coordinate_axes == 'XY'
-    assert [(point.x, point.y) for point in mixed] == [(0.0, 2.0), (1e-10, 2.0)]
+    points = gm.MultiPoint([(1e-10, 2.0), (0.0, 2.0)])
+    for left, right in ((points, zsquare), (zsquare, points)):
+        mixed = gm.intersection(left, right)
+        assert mixed.geometry_type == 'GeometryCollection'
+        assert mixed.coordinate_axes == 'XYZ'
+        assert {
+            (part.x, part.y): (part.coordinate_axes, tuple(part.coords))
+            for part in mixed.parts
+        } == {
+            (1e-10, 2.0): ('XY', ((1e-10, 2.0),)),
+            (0.0, 2.0): ('XYZ', ((0.0, 2.0, 2.5),)),
+        }
+
+
+def test_disjoint_aggregate_overlay_keeps_component_fields_with_typed_empty() -> None:
+    xy = gm.from_wkt('POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))')
+    xyz = gm.from_wkt('POLYGON Z ((3 3 16, 4 3 17, 4 4 18, 3 4 17, 3 3 16))')
+    xym = gm.from_wkt('POLYGON M ((6 6 32, 7 6 33, 7 7 34, 6 7 33, 6 6 32))')
+    empty = gm.from_wkt('POLYGON Z EMPTY')
+    for overlay in (gm.union_all, gm.symmetric_difference_all):
+        result = overlay([xy, xyz, empty, xym])
+        assert result.geometry_type == 'GeometryCollection'
+        assert result.coordinate_axes == 'XYZM'
+        assert {part.coordinate_axes for part in result.parts} == {'XY', 'XYZ', 'XYM'}
+        assert {part.coordinate_axes: part.area for part in result.parts} == {
+            'XY': 1.0,
+            'XYZ': 1.0,
+            'XYM': 1.0,
+        }
+        corners = {
+            part.coordinate_axes: set(part.exterior.coords) for part in result.parts
+        }
+        assert (0.0, 0.0) in corners['XY']
+        assert (3.0, 3.0, 16.0) in corners['XYZ']
+        assert (6.0, 6.0, 32.0) in corners['XYM']
 
 
 def test_xyzm_m_linear_referencing_on_measured_line() -> None:
@@ -457,19 +546,17 @@ def _origin_coord(geom: gm.Geometry) -> tuple[float, ...]:
     raise AssertionError(f'no origin vertex on {geom.to_wkt()}')
 
 
-def test_planar_geographic_offset_uses_source_arclength_for_zm() -> None:
+def test_planar_geographic_offset_keeps_literal_coordinates_and_endpoint_ordinates() -> (
+    None
+):
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='planar')
     coordinates = [(760.0, 45.0), (1035.0, 72.5)]
-    line = gm.LineString(
-        coordinates,
-        z=[35.25, 49.5],
-        m=[551.0, 726.0],
-        crs=crs,
-    )
-    xy_line = gm.LineString(coordinates, crs=crs)
-    result = line.offset_curve(1.0, unit='planar')
-    xy_result = xy_line.offset_curve(1.0, unit='planar')
-    array_result = gm.GeometryArray([line]).offset_curve(1.0, unit='planar')[0]
+    line = gm.LineString(coordinates, z=[35.25, 49.5], m=[551.0, 726.0], space=space)
+    xy_line = gm.LineString(coordinates, space=space)
+    result = line.offset_curve(1.0, metric='cartesian')
+    xy_result = xy_line.offset_curve(1.0, metric='cartesian')
+    array_result = gm.GeometryArray([line]).offset_curve(1.0, metric='cartesian')[0]
 
     assert result.coordinate_axes == 'XYZM'
     result_coordinates = list(result.coords)
@@ -479,31 +566,25 @@ def test_planar_geographic_offset_uses_source_arclength_for_zm() -> None:
     assert list(array_result.coords) == result_coordinates
     assert (result_coordinates[0][2], result_coordinates[0][3]) == (35.25, 551.0)
     assert (result_coordinates[-1][2], result_coordinates[-1][3]) == (49.5, 726.0)
-    inserted = next(
-        point
-        for point in result_coordinates
-        if (point[0], point[1])
-        == pytest.approx((177.40049628097904, 59.745037190209985), rel=0.0, abs=1.0e-12)
-    )
-    assert inserted[2] == pytest.approx(43.78167861104509, rel=0.0, abs=2.0e-8)
-    assert inserted[3] == pytest.approx(655.7750004865186, rel=0.0, abs=2.0e-7)
+    assert min(point[0] for point in result_coordinates) > 700.0
 
 
-def test_planar_geographic_concave_hull_uses_source_arclength_for_zm() -> None:
+def test_planar_geographic_concave_hull_retains_source_site_fields() -> None:
     crs = '+proj=longlat +a=7000000 +rf=150 +type=crs'
+    space = gm.Space(crs=crs, model='planar')
     coordinates = [(760.0, 45.0), (1035.0, 72.5), (900.0, 85.0)]
     sites = gm.MultiPoint(
         coordinates,
         z=[35.25, 49.5, 80.0],
         m=[551.0, 726.0, 901.0],
-        crs=crs,
+        space=space,
     )
-    xy_sites = gm.MultiPoint(coordinates, crs=crs)
-    result = sites.concave_hull(concavity=2.0, unit='planar')
-    xy_result = xy_sites.concave_hull(concavity=2.0, unit='planar')
-    array_result = gm.GeometryArray([sites]).concave_hull(concavity=2.0, unit='planar')[
-        0
-    ]
+    xy_sites = gm.MultiPoint(coordinates, space=space)
+    result = sites.concave_hull(concavity=2.0, metric='cartesian')
+    xy_result = xy_sites.concave_hull(concavity=2.0, metric='cartesian')
+    array_result = gm.GeometryArray([sites]).concave_hull(
+        concavity=2.0, metric='cartesian'
+    )[0]
 
     assert result.coordinate_axes == 'XYZM'
     result_coordinates = list(result.exterior.coords)
@@ -511,25 +592,20 @@ def test_planar_geographic_concave_hull_uses_source_arclength_for_zm() -> None:
         xy_result.exterior.coords
     )
     assert list(array_result.exterior.coords) == result_coordinates
-    start_xy = next(
-        (point[0], point[1]) for point in xy_result.exterior.coords if point[1] == 45.0
+    source_fields = {
+        xy: (z, m)
+        for xy, z, m in zip(
+            coordinates,
+            (35.25, 49.5, 80.0),
+            (551.0, 726.0, 901.0),
+            strict=True,
+        )
+    }
+    assert all(
+        source_fields[point[0], point[1]] == point[2:]
+        for point in result_coordinates[:-1]
     )
-    end_xy = next(
-        (point[0], point[1]) for point in xy_result.exterior.coords if point[1] == 72.5
-    )
-    assert next(point[2:] for point in result_coordinates if point[:2] == start_xy) == (
-        35.25,
-        551.0,
-    )
-    assert next(point[2:] for point in result_coordinates if point[:2] == end_xy) == (
-        49.5,
-        726.0,
-    )
-    inserted = next(
-        point for point in result_coordinates if (point[0], point[1]) == (177.5, 58.75)
-    )
-    assert inserted[2] == pytest.approx(43.730417185196416, rel=0.0, abs=2.0e-8)
-    assert inserted[3] == pytest.approx(655.1454742041665, rel=0.0, abs=2.0e-7)
+    assert min(point[0] for point in result_coordinates) > 700.0
 
 
 @pytest.mark.parametrize('op', ['convex_hull', 'concave_hull'])
@@ -707,7 +783,10 @@ def test_concave_hull_keeps_first_seen_on_selected_interior_collision() -> None:
     )
     hull = points.concave_hull(concavity=1.0)
     assert hull.coordinate_axes == 'XYZ'
-    interior = [coord for coord in hull.coords if coord[:2] == (2.0, 1.0)]
+    ring = list(hull.exterior.coords)
+    assert ring[0] == ring[-1]
+    assert hull.is_valid
+    interior = [coord for coord in ring[:-1] if coord[:2] == (2.0, 1.0)]
     assert interior == [(2.0, 1.0, 5.0)]
 
 
@@ -729,6 +808,34 @@ def test_hull_first_seen_ordinates_on_scalar_and_array() -> None:
         assert hulls[1].coordinate_axes == 'XYZ'
 
 
+def test_spherical_concave_hull_keeps_first_original_site_record() -> None:
+    source = gm.MultiPoint(
+        [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (0.0, 0.0)],
+        z=[10.0, 20.0, 30.0, 99.0],
+        m=[1.0, 2.0, 3.0, 9.0],
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    scalar = source.concave_hull()
+    rows = gm.GeometryArray([source, None, source])[[2, 1, 0]].concave_hull()
+    assert scalar.coordinate_axes == 'XYZM'
+    assert _origin_coord(scalar) == (0.0, 0.0, 10.0, 1.0)
+    assert rows.is_missing.tolist() == [False, True, False]
+    assert gm.equals_exact(rows[0], scalar)
+    assert gm.equals_exact(rows[2], scalar)
+
+
+def test_concave_hull_does_not_borrow_a_later_duplicate_site_axis() -> None:
+    source = gm.GeometryCollection([
+        gm.Point(0.0, 0.0),
+        gm.Point(0.0, 0.0, z=99.0),
+        gm.Point(4.0, 0.0, z=20.0),
+        gm.Point(0.0, 4.0, z=30.0),
+    ])
+    result = source.concave_hull()
+    assert result.coordinate_axes == 'XY'
+    assert all(len(coordinate) == 2 for coordinate in result.coords)
+
+
 def _run_hull(value: object, op: str, length_threshold: float = 0.0) -> object:
     if op == 'convex_hull':
         return getattr(value, op)()
@@ -747,20 +854,40 @@ def _mixed_selected_hull(vertex_count: int) -> gm.Geometry:
     return gm.GeometryCollection(points)
 
 
-@pytest.mark.parametrize('op', ['convex_hull', 'concave_hull'])
 @pytest.mark.parametrize('vertex_count', [2, 3], ids=['two-selected', 'three-selected'])
-def test_hull_rejects_mixed_selected_axes_scalar(op: str, vertex_count: int) -> None:
+def test_convex_hull_rejects_mixed_selected_axes_scalar(vertex_count: int) -> None:
     with pytest.raises(gm.InvalidGeometryError):
-        _run_hull(_mixed_selected_hull(vertex_count), op)
+        _run_hull(_mixed_selected_hull(vertex_count), 'convex_hull')
 
 
-@pytest.mark.parametrize('op', ['convex_hull', 'concave_hull'])
 @pytest.mark.parametrize('vertex_count', [2, 3], ids=['two-selected', 'three-selected'])
-def test_hull_rejects_mixed_selected_axes_array(op: str, vertex_count: int) -> None:
+def test_convex_hull_rejects_mixed_selected_axes_array(vertex_count: int) -> None:
     values = gm.GeometryArray([_mixed_selected_hull(vertex_count)])
     with pytest.raises(gm.InvalidGeometryError) as error:
-        _run_hull(values, op)
+        _run_hull(values, 'convex_hull')
     assert error.value.__notes__ == ['while processing array element 0']
+
+
+@pytest.mark.parametrize('vertex_count', [2, 3], ids=['two-selected', 'three-selected'])
+def test_concave_hull_drops_an_axis_missing_at_retained_source_sites(
+    vertex_count: int,
+) -> None:
+    hull = _run_hull(_mixed_selected_hull(vertex_count), 'concave_hull')
+
+    assert hull.coordinate_axes == 'XY'
+    assert all(len(coordinate) == 2 for coordinate in hull.coords)
+
+
+@pytest.mark.parametrize('vertex_count', [2, 3], ids=['two-selected', 'three-selected'])
+def test_concave_hull_array_drops_an_axis_missing_at_retained_source_sites(
+    vertex_count: int,
+) -> None:
+    values = gm.GeometryArray([_mixed_selected_hull(vertex_count), None])
+    hulls = _run_hull(values, 'concave_hull')
+
+    assert hulls[0].coordinate_axes == 'XY'
+    assert all(len(coordinate) == 2 for coordinate in hulls[0].coords)
+    assert hulls[1] is None
 
 
 def _homogeneous_selected_mixed_interior() -> gm.Geometry:

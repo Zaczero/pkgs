@@ -1,4 +1,3 @@
-use numpy::PyArrayDescrMethods as _;
 
 use super::*;
 
@@ -22,6 +21,13 @@ pub(super) trait CellArrayGrid: GridCell {
     fn parse_compact_floor(depth: Option<&Bound<'_, PyAny>>) -> PyResult<u8>;
     fn compact_cells(cells: Vec<Self>, floor: u8) -> Vec<Self> {
         cell_set::compact_with_floor(cells, floor).into_public_vec()
+    }
+    fn compact_ids(ids: Vec<u64>, floor: u8) -> Vec<u64> {
+        let cells = ids.into_iter().map(Self::from_validated_id).collect();
+        Self::compact_cells(cells, floor)
+            .into_iter()
+            .map(Self::public_key)
+            .collect()
     }
     fn uncompact_cells(cells: Vec<Self>, depth: u8) -> crate::error::Result<Vec<Self>> {
         Ok(cell_set::uncompact(&cells, depth)?.into_public_vec())
@@ -85,6 +91,132 @@ fn cell_children_groups<G: CellArrayGrid>(
     )?)
 }
 
+/// Compact already-validated raw H3 cell IDs directly without re-validating
+/// through `h3o::CellIndex::try_from`, returning IDs in ascending `public_key`
+/// (raw `u64`) order identical to `cell_set::compact_with_floor`.
+fn compact_h3_raw_ids(mut ids: Vec<u64>, floor: u8) -> Vec<u64> {
+    const BASE_PENTAGONS_LO: u64 = 0x8402_0040_0100_4010; // base cells 0..=63
+    const BASE_PENTAGONS_HI: u64 = 0x0020_0802_0008_0100; // base cells 64..=127
+    const H3_LOW_52_MASK: u64 = (1_u64 << 52) - 1;
+    const H3_DIRS_MASK: u64 = 0x0000_1FFF_FFFF_FFFF;
+    const H3_RES_MASK: u64 = 0xF_u64 << 52;
+
+    #[inline]
+    const fn res(id: u64) -> u8 {
+        ((id >> 52) & 0xF) as u8
+    }
+
+    #[inline]
+    const fn unused_mask(r: u8) -> u64 {
+        (1_u64 << (15_u8.wrapping_sub(r).wrapping_mul(3))).wrapping_sub(1)
+    }
+
+    #[inline]
+    const fn range_min(id: u64) -> u64 {
+        let r = res(id);
+        (id & !unused_mask(r)) & H3_LOW_52_MASK
+    }
+
+    #[inline]
+    const fn range_max(id: u64) -> u64 {
+        let r = res(id);
+        ((id & !unused_mask(r)) & H3_LOW_52_MASK) | unused_mask(r)
+    }
+
+    #[inline]
+    const fn is_pentagon(id: u64, r: u8) -> bool {
+        let base = ((id >> 45) & 0x7F) as u32;
+        let base_is_pent = if base < 64 {
+            (BASE_PENTAGONS_LO >> base) & 1 != 0
+        } else {
+            (BASE_PENTAGONS_HI >> base.wrapping_sub(64)) & 1 != 0
+        };
+        if !base_is_pent {
+            return false;
+        }
+        let unused_shift = (15_u8.wrapping_sub(r) as u32).wrapping_mul(3);
+        ((id & H3_DIRS_MASK) >> unused_shift) == 0
+    }
+
+    let Some(&first) = ids.first() else {
+        return ids;
+    };
+    let first_res = res(first);
+    let uniform_res = ids.iter().all(|&id| res(id) == first_res);
+    if uniform_res {
+        // At a single resolution, mode, resolution, and unused trailing bits
+        // are identical for every cell, so raw u64 order IS range_min order.
+        ids.sort_unstable();
+        ids.dedup();
+    } else {
+        ids.sort_unstable_by(|&a, &b| {
+            range_min(a)
+                .cmp(&range_min(b))
+                .then_with(|| range_max(b).cmp(&range_max(a)))
+        });
+        ids.dedup();
+    }
+
+    let mut out: Vec<u64> = Vec::with_capacity(ids.len());
+    let mut last_range_max = 0_u64;
+    for id in ids {
+        if !uniform_res && !out.is_empty() && range_min(id) <= last_range_max {
+            // Since inputs are sorted by ascending range_min (ancestors first),
+            // any overlapping successor is strictly contained in `out.last()`.
+            continue;
+        }
+        out.push(id);
+        let mut cur = id;
+        let mut r = if uniform_res { first_res } else { res(cur) };
+        if !uniform_res {
+            last_range_max = range_max(cur);
+        }
+        while r > floor {
+            // Both hexagon parents (digits 0..=6) and pentagon parents
+            // (digits 0, 2..=6) always end their sorted child run at digit 6.
+            let digit_shift = u32::from(15_u8.wrapping_sub(r)).wrapping_mul(3);
+            if ((cur >> digit_shift) & 7) != 6 {
+                break;
+            }
+            let parent_r = r.wrapping_sub(1);
+            let parent_unused = unused_mask(parent_r);
+            let parent = (cur & !H3_RES_MASK) | (u64::from(parent_r) << 52) | parent_unused;
+            let count = if is_pentagon(parent, parent_r) {
+                6_usize
+            } else {
+                7_usize
+            };
+            if out.len() < count {
+                break;
+            }
+            let tail_start = out.len().wrapping_sub(count);
+            let prefix_mask = H3_RES_MASK | (H3_LOW_52_MASK & !parent_unused);
+            let expected_prefix = cur & prefix_mask;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "out.len() >= count was checked above"
+            )]
+            let tail = &out[tail_start..];
+            if !tail
+                .iter()
+                .all(|&cell| (cell & prefix_mask) == expected_prefix)
+            {
+                break;
+            }
+            out.truncate(tail_start);
+            out.push(parent);
+            cur = parent;
+            r = parent_r;
+            if !uniform_res {
+                last_range_max = range_max(cur);
+            }
+        }
+    }
+    // Public order for H3Cell is ascending raw u64 (`CellIndex::public_key`).
+    out.sort_unstable();
+    out
+}
+
 impl CellArrayGrid for h3o::CellIndex {
     fn from_validated_id(id: u64) -> Self {
         Self::try_from(id).expect("ids validated at construction")
@@ -102,6 +234,10 @@ impl CellArrayGrid for h3o::CellIndex {
             0,
             i64::from(H3_MAX_RESOLUTION),
         )
+    }
+
+    fn compact_ids(ids: Vec<u64>, floor: u8) -> Vec<u64> {
+        compact_h3_raw_ids(ids, floor)
     }
 
     fn uncompact_floor_token(cell: &Self) -> String {
@@ -222,6 +358,8 @@ impl PyCellArray {
         py: Python<'_>,
         dtype: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CellNumpyArrayKind> {
+        use numpy::PyArrayDescrMethods as _;
+
         // Omitted dtype and explicit None both mean the grid default.
         let Some(dtype) = requested_dtype(py, dtype)? else {
             return Ok(
@@ -236,9 +374,10 @@ impl PyCellArray {
             );
         };
         let kind = dtype.kind();
+        let itemsize = dtype.itemsize();
         if kind == b'O' {
             Ok(CellNumpyArrayKind::Objects)
-        } else if kind == b'u' && dtype.itemsize() == size_of::<u64>() {
+        } else if kind == b'u' && itemsize == size_of::<u64>() {
             if self.kind() == GridKind::GeohashCell {
                 return Err(GeometryError::new_err(
                     "geohash CellArray has string tokens, not public uint64 ids; use dtype=object or .token",
@@ -261,8 +400,7 @@ impl PyCellArray {
     }
 
     pub(super) fn object_numpy_array(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let values = self.to_cell_list(py)?;
-        Ok(object_array(py, values))
+        object_array(py, self.to_cell_list(py)?)
     }
 
     fn hierarchy_predicate(
@@ -539,12 +677,19 @@ impl PyCellArray {
     ) -> PyResult<Self> {
         let kind = self.kind();
         let floor = dispatch_cell_grid!(self, G, { G::parse_compact_floor(depth)? });
-        let cells = self.clone();
-        Ok(py.detach(move || {
-            dispatch_cell_grid!(&cells, G, {
-                let present = cells.map_logical_cells::<G, _>(|cell| cell);
-                let ids = Self::ids_from_cells(G::compact_cells(present, floor));
-                Self::from_ids(kind, ids)
+        Ok(py.detach(|| {
+            let ids = if self.storage.missing.is_none()
+                && let Some(slice) = self.logical_contiguous_ids()
+            {
+                slice.to_vec()
+            } else {
+                (0..self.len())
+                    .filter(|&logical| !self.is_row_missing(logical))
+                    .map(|logical| self.id_at(logical))
+                    .collect::<Vec<_>>()
+            };
+            dispatch_cell_grid!(self, G, {
+                Self::from_ids(kind, G::compact_ids(ids, floor))
             })
         }))
     }

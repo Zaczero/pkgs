@@ -1,6 +1,3 @@
-#[cfg(test)]
-use std::cell::Cell;
-
 use super::contact::{certified_degree_vector, strict_sign};
 use super::h3_boundary::{MIN_H3_BOUNDARY_ARCS, exact_h3_bbox, h3_ordered_arcs};
 use super::h3_projection::project_h3_seed;
@@ -9,11 +6,6 @@ use super::{
     H3FanPlan, H3FanPointClass, H3FanTriangle, H3FanVertex, MAX_H3_BOUNDARY_ARCS,
     PhysicalEndpointKey, Resolution, Vec3Ball, Vec3Bound,
 };
-
-#[cfg(test)]
-thread_local! {
-    static H3_FAN_PLAN_CONSTRUCTIONS: Cell<usize> = const { Cell::new(0) };
-}
 
 /// A certified open hemisphere containing this cell boundary.  The later A3
 /// descendant-cap plan supplies the traversal radius; the fan only needs its
@@ -192,14 +184,6 @@ fn next_h3_boundary_index(index: usize, count: usize) -> Option<usize> {
 pub(in crate::grid) fn h3_fan_plan(cell: h3o::CellIndex) -> H3FanPlan {
     h3_cell_plan(cell, cell.resolution()).fan()
 }
-#[cfg(test)]
-pub(in crate::grid) fn reset_h3_fan_plan_construction_count() {
-    H3_FAN_PLAN_CONSTRUCTIONS.with(|count| count.set(0));
-}
-#[cfg(test)]
-pub(in crate::grid) fn h3_fan_plan_construction_count() -> usize {
-    H3_FAN_PLAN_CONSTRUCTIONS.with(Cell::get)
-}
 pub(in crate::grid) fn h3_cell_plan(cell: h3o::CellIndex, target: Resolution) -> H3CellPlan {
     let arcs = (target == cell.resolution())
         .then(|| h3_ordered_arcs(cell))
@@ -210,16 +194,6 @@ pub(in crate::grid) fn h3_cell_plan(cell: h3o::CellIndex, target: Resolution) ->
     H3CellPlan { cell, arcs, bbox }
 }
 pub(super) fn h3_fan_plan_from_arcs(cell: h3o::CellIndex, arcs: &H3ArcSet) -> H3FanPlan {
-    #[cfg(test)]
-    H3_FAN_PLAN_CONSTRUCTIONS.with(|count| {
-        count.set(
-            count
-                .get()
-                .checked_add(1)
-                .expect("H3 fan-plan test counter fits usize"),
-        );
-    });
-
     let Some(center) = cell
         .target_substrate_center_seed(cell.resolution())
         .and_then(|seed| project_h3_seed(&seed))

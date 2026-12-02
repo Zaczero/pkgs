@@ -1,32 +1,35 @@
 use super::{
     Bounds, ChartMetric, CoordSeq, CoordinateAxes, ExactPartition, ExactSourceInventory,
-    ExpansionBudget, GeometryErrorKind, GeometryKind, IndexedTopology, KeptNodes, LineSeq,
-    OverlayPolygonPartWithSources, OverlaySourceLocation, Point, Polygon, PolygonizeFull,
-    ResourceError, Result, Shape, SourceArcContext, assemble_node_parts, bucket_axes, embedding,
-    emission, polygonize_full_emission, with_axes, xy_sequence_for_nodes,
+    ExpansionBudget, GeometryErrorKind, GeometryKind, KeptNodes, LineSeq,
+    OverlayPolygonPartWithSources, Point, Polygon, PolygonizeFull, ResourceError, Result, Shape,
+    SourceArcContext, bucket_axes, embedding, with_axes, xy_sequence_for_nodes,
 };
-use crate::geometry::graph::GlobalFaces;
+use crate::geometry::graph::forward_dart;
+use crate::geometry::sources::SourcePathKind;
 
 pub(in crate::geometry) fn clip_non_areal_rectangle(
     subject: &Shape,
     bounds: Bounds,
     strict: bool,
 ) -> Result<Shape> {
-    let (inventory, intervals) = ExactSourceInventory::from_non_areal_rect_clip(subject, bounds)?;
-    let mut budget = ExpansionBudget::new("intersection", "rectangle-local exact partition");
-    let partition = inventory.partition_in_window(&intervals, bounds, &mut budget)?;
-    let (topology, edges) = partition.local_topology()?;
-    let plan =
-        emission::BoundaryPlan::from_non_areal_partition(&partition, &topology, &edges, bounds)?;
-    let result = inventory.emit_overlay_plan::<crate::crs::GeodesicMetric>(
+    let ring = crate::geometry::Ring::try_from_closed(CoordSeq::try_from_xy(&[
+        crate::geometry::XY::new(bounds.minx(), bounds.miny()),
+        crate::geometry::XY::new(bounds.maxx(), bounds.miny()),
+        crate::geometry::XY::new(bounds.maxx(), bounds.maxy()),
+        crate::geometry::XY::new(bounds.minx(), bounds.maxy()),
+        crate::geometry::XY::new(bounds.minx(), bounds.miny()),
+    ])?)?;
+    let rectangle = Shape::Polygon(Polygon::new(ring, Vec::new()));
+    let inventory = ExactSourceInventory::from_shapes(&[subject, &rectangle])?;
+    let mut budget = ExpansionBudget::new("intersection", "encoded source partition");
+    let partition = inventory.partition(&mut budget)?;
+    let result = inventory.overlay_shape::<crate::crs::GeodesicMetric>(
         &partition,
-        &topology,
-        &edges,
-        &plan,
         crate::geometry::OverlayOp::Intersection,
         subject.axes(),
         strict,
         &SourceArcContext::cartesian(),
+        &mut budget,
     )?;
     if result.is_empty() {
         Ok(super::super::nary::empty_shape_for_dimension_with_axes(
@@ -49,26 +52,78 @@ pub(in crate::geometry) fn clip_polygonal_rectangle<P: AsRef<Polygon>>(
     if polygons.is_empty() {
         return Ok(Some(Shape::typed_empty(GeometryKind::Polygon, axes)));
     }
-    let Some((inventory, intervals)) =
-        ExactSourceInventory::from_polygon_rect_clip(polygons, rectangle, bounds, rectangle_first)?
-    else {
-        return Ok(None);
+    // Any hole (or polygon part) whose bounding box is strictly disjoint from
+    // the clipping rectangle has exact winding number zero everywhere inside
+    // `bounds` and cannot contribute vertices or ordinates to the intersection.
+    let ring_disjoint_from_clip = |ring: &crate::geometry::Ring| {
+        let coords = ring.coords();
+        let (xs, ys) = (coords.xs(), coords.ys());
+        let (Some(&first_x), Some(&first_y)) = (xs.first(), ys.first()) else {
+            return true;
+        };
+        let (mut minx, mut maxx) = (first_x, first_x);
+        let (mut miny, mut maxy) = (first_y, first_y);
+        for &x in xs {
+            minx = minx.min(x);
+            maxx = maxx.max(x);
+        }
+        for &y in ys {
+            miny = miny.min(y);
+            maxy = maxy.max(y);
+        }
+        maxx < bounds.minx() || minx > bounds.maxx() || maxy < bounds.miny() || miny > bounds.maxy()
     };
-    let mut budget = ExpansionBudget::new("intersection", "rectangle-local exact partition");
-    let mut partition = inventory.partition_in_window(&intervals, bounds, &mut budget)?;
-    let (topology, edges) = partition.local_topology()?;
-    let global = partition.global_faces(&topology, &edges)?;
-    partition.winding_seed =
-        inventory.rectangle_winding_seed(&partition, &topology, &edges, &global, bounds)?;
-    let result = inventory.overlay_shape_with_faces::<crate::crs::GeodesicMetric>(
+    let mut needs_filter = false;
+    'scan: for polygon in polygons {
+        let polygon = polygon.as_ref();
+        if polygon.shell().is_some_and(ring_disjoint_from_clip) {
+            needs_filter = true;
+            break 'scan;
+        }
+        for hole in polygon.holes() {
+            if ring_disjoint_from_clip(hole) {
+                needs_filter = true;
+                break 'scan;
+            }
+        }
+    }
+    let filtered: Vec<Polygon>;
+    let inventory = if needs_filter {
+        filtered = polygons
+            .iter()
+            .filter_map(|polygon| {
+                let polygon = polygon.as_ref();
+                if polygon.is_full() {
+                    return Some(polygon.clone());
+                }
+                let shell = polygon.shell()?;
+                if ring_disjoint_from_clip(shell) {
+                    return None;
+                }
+                let kept_holes: Vec<_> = polygon
+                    .holes()
+                    .filter(|hole| !ring_disjoint_from_clip(hole))
+                    .cloned()
+                    .collect();
+                Some(Polygon::new(shell.clone(), kept_holes))
+            })
+            .collect();
+        if filtered.is_empty() {
+            return Ok(Some(Shape::typed_empty(GeometryKind::Polygon, axes)));
+        }
+        ExactSourceInventory::from_polygon_rectangle(&filtered, rectangle, rectangle_first)?
+    } else {
+        ExactSourceInventory::from_polygon_rectangle(polygons, rectangle, rectangle_first)?
+    };
+    let mut budget = ExpansionBudget::new("intersection", "encoded source partition");
+    let partition = inventory.partition(&mut budget)?;
+    let result = inventory.overlay_shape::<crate::crs::GeodesicMetric>(
         &partition,
-        &topology,
-        &edges,
-        &global,
         crate::geometry::OverlayOp::Intersection,
         axes,
         strict,
         &crate::geometry::SourceArcContext::cartesian(),
+        &mut budget,
     )?;
     Ok(Some(if result.is_empty() {
         Shape::typed_empty(GeometryKind::Polygon, axes)
@@ -150,16 +205,21 @@ impl ExactSourceInventory {
         declared_axes: crate::geometry::CoordinateAxes,
         strict: bool,
         context: &SourceArcContext<'_, '_, M>,
+        budget: &mut ExpansionBudget,
     ) -> Result<Shape> {
         if partition.spans.is_empty() {
             return Ok(Shape::multi_line_string(declared_axes, Vec::new()));
         }
         let (embedding, items) = {
-            let spans = (0..partition.spans.len()).map(|span| span as u32);
-            let emission = partition.span_emission(spans);
-            let emissions = [&emission];
-            let embedding = partition.embed(&emissions, "node")?;
-            (embedding, emission.items)
+            let drawing = super::retained::RetainedDrawing::build(partition, "node", budget)?;
+            let items = drawing
+                .atomic_lines()
+                .map(|(_, nodes)| nodes)
+                .collect::<Vec<_>>();
+            (
+                embedding::Embedding::from_retained(partition, drawing),
+                items,
+            )
         };
         if !declared_axes.has_z() && !declared_axes.has_m() {
             let coordinates = embedding.coordinates();
@@ -208,10 +268,6 @@ impl ExactSourceInventory {
         Ok(Shape::multi_line_string(axes, lines))
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "span, node, dart, face, and operand IDs come from the checked partition and its aligned diagnostic rows"
-    )]
     pub(in crate::geometry) fn polygonize_full<M: ChartMetric>(
         &self,
         partition: &mut ExactPartition<'_>,
@@ -219,6 +275,7 @@ impl ExactSourceInventory {
         row_axes: &[CoordinateAxes],
         strict: bool,
         context: &SourceArcContext<'_, '_, M>,
+        budget: &mut ExpansionBudget,
     ) -> Result<PolygonizeFull> {
         if row_axes.len() != self.operand_count() {
             return Err(GeometryErrorKind::Invalid(
@@ -227,95 +284,11 @@ impl ExactSourceInventory {
             .into());
         }
         partition.kept_nodes = KeptNodes::All;
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        let mut same_face = vec![false; partition.spans.len()];
-        for (slot, &span) in edges.iter().enumerate() {
-            let twin = topology.twins[slot] as usize;
-            if slot > twin {
-                continue;
-            }
-            let span = span as usize;
-            let face = global.walk_faces[topology.face_of[slot] as usize];
-            let other_face = global.walk_faces[topology.face_of[twin] as usize];
-            same_face[span] = face == other_face;
-        }
-
-        let mut degree: Vec<usize> = topology
-            .starts
-            .array_windows::<2>()
-            .map(|&[start, end]| end.wrapping_sub(start) as usize)
-            .collect();
-        let mut pending: Vec<usize> = degree
-            .iter()
-            .enumerate()
-            .filter_map(|(node, &degree)| (degree == 1).then_some(node))
-            .collect();
-        let mut dangle_spans = vec![false; partition.spans.len()];
-        while let Some(node) = pending.pop() {
-            if degree[node] != 1 {
-                continue;
-            }
-            let start = topology.starts[node] as usize;
-            let end = topology.starts[node.wrapping_add(1)] as usize;
-            let span = edges[start..end]
-                .iter()
-                .map(|&span| span as usize)
-                .find(|&span| !dangle_spans[span])
-                .expect("a degree-one node has one remaining incident span");
-            dangle_spans[span] = true;
-
-            let span = partition.spans[span];
-            let other = if span.start.0 as usize == node {
-                span.end.0 as usize
-            } else {
-                span.start.0 as usize
-            };
-            degree[node] = 0;
-            degree[other] = degree[other].wrapping_sub(1);
-            if degree[other] == 1 {
-                pending.push(other);
-            }
-        }
-        drop(pending);
-        drop(degree);
-
-        let mut cuts = Vec::new();
-        let mut dangles = Vec::new();
-        let mut invalid_rings = Vec::new();
-        for rows in [&mut cuts, &mut dangles, &mut invalid_rings] {
-            rows.reserve(self.polygon_rings.len());
-            rows.resize_with(self.polygon_rings.len(), Vec::new);
-        }
-        let mut diagnostic_spans = vec![false; partition.spans.len()];
-        for index in 0..partition.spans.len() {
-            let owners = partition.owners(index);
-            let mut rows = Vec::with_capacity(owners.len());
-            for &(source, _) in owners {
-                let row = self.source_operands[source as usize];
-                if !rows.contains(&row) {
-                    rows.push(row);
-                }
-            }
-            for row in rows {
-                let row = row as usize;
-                if owners.len() > 1 {
-                    invalid_rings[row].push((index, true));
-                } else if dangle_spans[index] {
-                    dangles[row].push((index, false));
-                } else if same_face[index] {
-                    cuts[row].push((index, false));
-                } else {
-                    continue;
-                }
-                diagnostic_spans[index] = true;
-            }
-        }
-
-        let emission =
-            polygonize_full_emission(partition, &topology, &edges, &global, &diagnostic_spans)?;
-        let embedding = partition.embed(&[&emission], "polygonize_full")?;
-        let groups = emission::polygonize_node_groups(partition, &topology, &global, &embedding)?;
+        let drawing =
+            super::retained::RetainedDrawing::build(partition, "polygonize_full", budget)?;
+        let diagnostics = drawing.polygonize_diagnostics(self, partition);
+        let groups = drawing.polygon_groups()?;
+        let embedding = embedding::Embedding::from_retained(partition, drawing);
         let polygons = self.polygon_shapes_from_node_groups(
             partition,
             &embedding,
@@ -326,15 +299,26 @@ impl ExactSourceInventory {
             context,
             None,
         )?;
-        let cuts = self
-            .diagnostic_shapes_for_rows(partition, &embedding, cuts, row_axes, strict, context)?;
+        let cuts = self.diagnostic_shapes_for_rows(
+            partition,
+            &embedding,
+            diagnostics.cuts,
+            row_axes,
+            strict,
+            context,
+        )?;
         let dangles = self.diagnostic_shapes_for_rows(
-            partition, &embedding, dangles, row_axes, strict, context,
+            partition,
+            &embedding,
+            diagnostics.dangles,
+            row_axes,
+            strict,
+            context,
         )?;
         let invalid_rings = self.diagnostic_shapes_for_rows(
             partition,
             &embedding,
-            invalid_rings,
+            diagnostics.invalid_rings,
             row_axes,
             strict,
             context,
@@ -350,59 +334,65 @@ impl ExactSourceInventory {
     /// Publish the Boundary-location cells of one polygonal operand. Occupied
     /// area cycles remain closed linework; only uncovered residual boundary
     /// nodes become points. Lower-dimensional spans are never emitted.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "source darts and node IDs are admitted by this partition's plan and topology"
-    )]
     pub(in crate::geometry) fn occupied_boundary_shape<M: ChartMetric>(
         &self,
         partition: &ExactPartition<'_>,
         declared_axes: CoordinateAxes,
         context: &SourceArcContext<'_, '_, M>,
+        budget: &mut ExpansionBudget,
     ) -> Result<Shape> {
+        use crate::geometry::graph::{CellSelection, CellTopology as _, selected_layout};
+
         debug_assert_eq!(self.operand_count(), 1);
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        let selection = self.boundary_cells(partition, &topology, &edges, &global)?;
-        let has_area = selection.cells.faces.iter().any(|&selected| selected);
-        let ordinate_protected = self.ordinate_protected_nodes(partition, declared_axes)?;
-        let mut plan = global.boundary_plan_with_protected(
-            &[],
-            &topology,
-            &edges,
-            partition,
-            &selection.cells.faces,
-            ordinate_protected.as_deref(),
-            None,
-        )?;
-
-        let mut covered_by_area_walk = vec![false; partition.node_count()];
-        for chord in plan.walks.iter().flatten() {
-            for &dart in &plan.source_darts[chord.sources.clone()] {
-                covered_by_area_walk[topology.owners[dart as usize] as usize] = true;
-                covered_by_area_walk[topology.targets[dart as usize] as usize] = true;
+        let drawing = super::retained::RetainedDrawing::build(partition, "boundary", budget)?;
+        let rows = drawing.row_support(self, partition, false, &mut crate::work::Unmetered)?;
+        let cells = &drawing.cells;
+        let has_area = (0..cells.face_count())
+            .any(|face| rows.face(0, u32::try_from(face).expect("admitted face")));
+        let has_curve_support = (0..cells.span_count()).any(|span| {
+            let dart = forward_dart(span);
+            rows.span(0, span) != crate::geometry::Loc::Exterior
+                && !rows.face(0, cells.left_face(dart))
+                && !rows.face(0, cells.left_face(dart ^ 1))
+        });
+        let has_point_support = (0..cells.node_count())
+            .any(|node| rows.node(0, node) != crate::geometry::Loc::Exterior);
+        let mut parts = drawing.node_parts(selected_layout(cells, &CellSelection {
+            faces: (0..cells.face_count())
+                .map(|face| rows.face(0, u32::try_from(face).expect("admitted face")))
+                .collect(),
+            spans: vec![false; cells.span_count()],
+            nodes: vec![false; cells.node_count()],
+        }))?;
+        let mut covered_by_area_walk = vec![false; cells.node_count()];
+        for polygon in parts.polygons.drain(..) {
+            for ring in polygon {
+                for node in &ring {
+                    let site = cells.graph.node_image(node.0);
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "this mask indexes the issued native area-walk site"
+                    )]
+                    let covered = &mut covered_by_area_walk[site as usize];
+                    *covered = true;
+                }
+                parts.lines.push(ring);
             }
         }
-        plan.points.reserve(selection.boundary_nodes.len());
-        for node in selection.boundary_nodes {
-            if covered_by_area_walk[node.0 as usize] {
-                continue;
+        let uncovered = covered_by_area_walk
+            .into_iter()
+            .zip(&cells.graph.representatives);
+        for (node, (covered, &representative)) in uncovered.enumerate() {
+            if !covered && rows.node(0, node) == crate::geometry::Loc::Boundary {
+                parts.points.push(super::NodeId(representative));
             }
-            let host = global.node_host_face(&topology, node);
-            plan.points.push((node, plan.face_quotient[host as usize]));
         }
-
-        let emission = plan.emission(&topology, &edges);
-        let embedding = partition.embed(&[&emission], "boundary")?;
-        let parts = plan.emit_boundary_node_parts(partition, &emission)?;
+        drop(rows);
+        let embedding = embedding::Embedding::from_retained(partition, drawing);
         let by_node = self.resolve_node_points(
             partition,
             &embedding,
-            parts
-                .points
-                .iter()
-                .copied()
-                .chain(parts.lines.iter().flatten().copied()),
+            parts.nodes(),
             declared_axes,
             context,
             None,
@@ -412,8 +402,8 @@ impl ExactSourceInventory {
             &by_node,
             declared_axes,
             has_area,
-            selection.has_curve_support,
-            selection.has_point_support,
+            has_curve_support,
+            has_point_support,
         )
     }
 
@@ -430,7 +420,12 @@ impl ExactSourceInventory {
         partition: &ExactPartition<'_>,
         operation: crate::geometry::OverlayOp,
     ) -> Result<(Vec<Point>, Vec<CoordSeq>, Vec<Polygon>)> {
-        self.overlay_parts_with_fill(partition, operation, operation.name())
+        self.overlay_parts_with_fill(
+            partition,
+            operation,
+            operation.name(),
+            &mut ExpansionBudget::for_input(operation.name(), "test publication"),
+        )
     }
 
     pub(in crate::geometry) fn overlay_shape<M: ChartMetric>(
@@ -440,76 +435,257 @@ impl ExactSourceInventory {
         declared_axes: crate::geometry::CoordinateAxes,
         strict: bool,
         context: &SourceArcContext<'_, '_, M>,
+        budget: &mut ExpansionBudget,
     ) -> Result<Shape> {
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        self.overlay_shape_with_faces(
+        self.select_overlay_shape(
             partition,
-            &topology,
-            &edges,
-            &global,
             operation,
             declared_axes,
             strict,
             context,
+            budget,
+            None,
         )
     }
 
-    pub(in crate::geometry) fn overlay_polygon_parts_with_preserved_operand(
+    /// Select one already prepared partition. A joint grid supplies the exact
+    /// original requests for its certified drawn sites; ordinary embedding owns
+    /// its existing projected source fields.
+    pub(super) fn select_overlay_shape<M: ChartMetric>(
         &self,
+        partition: &ExactPartition<'_>,
         operation: crate::geometry::OverlayOp,
-        preserved_operand: u32,
-    ) -> Result<Vec<OverlayPolygonPartWithSources>> {
-        let partition = self.partition_without_budget()?;
-        self.overlay_polygon_parts_from_partition(&partition, operation, preserved_operand)
+        declared_axes: CoordinateAxes,
+        strict: bool,
+        context: &SourceArcContext<'_, '_, M>,
+        budget: &mut ExpansionBudget,
+        routed: Option<super::joint_grid::RoutedSelection>,
+    ) -> Result<Shape> {
+        use crate::geometry::graph::support::PolygonCell;
+        use crate::geometry::graph::{
+            ArealLayout, CellSelection, selected_layout, selected_layout_with_components,
+        };
+        let (drawing, rows, polygon_support, grid_fields) = if let Some(view) = routed {
+            let polygons =
+                (declared_axes.has_z() || declared_axes.has_m()).then_some(view.support.polygons);
+            (view.drawing, view.support.rows, polygons, Some(view.fields))
+        } else {
+            let drawing =
+                super::retained::RetainedDrawing::build(partition, operation.name(), budget)?;
+            let (rows, polygons) = if declared_axes.has_z() || declared_axes.has_m() {
+                let support = drawing.original_support(
+                    self,
+                    partition,
+                    false,
+                    &mut crate::work::Unmetered,
+                )?;
+                (support.rows, Some(support.polygons))
+            } else {
+                (
+                    drawing.row_support(self, partition, false, &mut crate::work::Unmetered)?,
+                    None,
+                )
+            };
+            (drawing, rows, polygons, None)
+        };
+        if polygon_support.is_none() {
+            let parts = drawing.node_parts(selected_layout(
+                &drawing.cells,
+                &CellSelection::overlay(&rows, operation),
+            ))?;
+            drop(rows);
+            let embedding = embedding::Embedding::from_retained(partition, drawing);
+            let by_node = self.resolve_node_points(
+                partition,
+                &embedding,
+                parts.nodes(),
+                declared_axes,
+                context,
+                None,
+            )?;
+            return self.node_parts_to_shape_resolved(
+                parts,
+                &embedding,
+                &by_node,
+                declared_axes,
+                strict,
+                operation.name(),
+                None,
+            );
+        }
+        let selection = CellSelection::overlay(&rows, operation);
+        let selected_faces = selection.faces.clone();
+        let (layout, roots) = selected_layout_with_components(&drawing.cells, &selection);
+        let components = polygon_support.as_ref().map(|polygons| {
+            let membership = polygons.membership(&rows, &self.source_catalog);
+            let first_only = operation == crate::geometry::OverlayOp::Difference;
+            let mut face_axes = vec![CoordinateAxes::XY; roots.len()];
+            for (face, (&root, &selected)) in roots.iter().zip(&selected_faces).enumerate() {
+                if selected {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "each component root is issued as an original face ordinal"
+                    )]
+                    let axes = &mut face_axes[root];
+                    *axes = axes.union(membership.cell_axes(
+                        PolygonCell::Face(u32::try_from(face).expect("admitted face")),
+                        first_only,
+                    ));
+                }
+            }
+            let mut polygon_ids = match &layout.areal {
+                ArealLayout::Boundaries(walks) => walks
+                    .iter()
+                    .map(|(component, _)| *component)
+                    .collect::<Vec<_>>(),
+                ArealLayout::Empty | ArealLayout::Full => Vec::new(),
+            };
+            polygon_ids.sort_unstable();
+            polygon_ids.dedup();
+            let polygon_axes = polygon_ids
+                .into_iter()
+                .map(|id| {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "layout component keys are roots in the same face census"
+                    )]
+                    let axes = face_axes[id];
+                    axes.intersection(declared_axes)
+                })
+                .collect();
+            let line_axes = layout
+                .lines
+                .iter()
+                .map(|walk| {
+                    walk.darts()
+                        .iter()
+                        .fold(CoordinateAxes::XY, |mut axes, &dart| {
+                            let span = (dart / 2) as usize;
+                            axes = axes
+                                .union(membership.cell_axes(PolygonCell::Span(span), first_only));
+                            for retained in drawing.cells.span_inputs(span) {
+                                for &(source, _) in partition.owners(retained.input) {
+                                    if first_only && self.source_operand(source as usize) != 0 {
+                                        continue;
+                                    }
+                                    if let Some((_, path)) =
+                                        self.source_catalog.original_edge_path(source as usize)
+                                        && matches!(path.kind, SourcePathKind::Line { .. })
+                                    {
+                                        axes = axes.union(path.coordinates.axes());
+                                    }
+                                }
+                            }
+                            axes
+                        })
+                        .intersection(declared_axes)
+                })
+                .collect();
+            let point_axes = layout
+                .points
+                .iter()
+                .map(|&site| {
+                    membership
+                        .node_axes(site as usize, first_only)
+                        .intersection(declared_axes)
+                })
+                .collect();
+            let mut point_nodes = if layout.points.is_empty() {
+                Vec::new()
+            } else {
+                vec![None; partition.node_count()]
+            };
+            for &site in &layout.points {
+                let node = drawing.cells.graph.representative(site);
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "point representatives address the same original partition roster"
+                )]
+                let point = &mut point_nodes[node as usize];
+                *point = Some(CoordinateAxes::XY);
+            }
+            super::ordinates::ComponentRequests {
+                points: point_axes,
+                lines: line_axes,
+                polygons: polygon_axes,
+                point_nodes,
+                first_row_only: first_only,
+            }
+        });
+        let parts = drawing.node_parts(layout)?;
+        drop(rows);
+        let embedding = embedding::Embedding::from_retained(partition, drawing);
+        let by_node = if let Some(fields) = grid_fields {
+            self.resolve_certified_grid_fields(
+                &embedding,
+                parts.nodes(),
+                declared_axes,
+                context,
+                components,
+                &fields,
+            )?
+        } else {
+            self.resolve_node_points_for_components(
+                partition,
+                &embedding,
+                parts.nodes(),
+                declared_axes,
+                context,
+                None,
+                components,
+            )?
+        };
+        self.node_parts_to_shape_resolved(
+            parts,
+            &embedding,
+            &by_node,
+            declared_axes,
+            strict,
+            operation.name(),
+            None,
+        )
     }
 
-    pub(in crate::geometry) fn overlay_polygon_parts_with_source_roles(
+    pub(in crate::geometry) fn overlay_polygon_parts_in_frame(
         &self,
         operation: crate::geometry::OverlayOp,
-        preserved_operand: u32,
         frame: crate::geographic::GeographicFrame,
     ) -> Result<Vec<OverlayPolygonPartWithSources>> {
         let mut budget = ExpansionBudget::new(operation.name(), "exact partition");
         let mut partition = self.partition(&mut budget)?;
         partition.set_geographic_frame(frame);
-        self.overlay_polygon_parts_from_partition(&partition, operation, preserved_operand)
+        self.overlay_polygon_parts_from_partition(&partition, operation, &mut budget)
     }
 
     fn overlay_polygon_parts_from_partition(
         &self,
         partition: &ExactPartition<'_>,
         operation: crate::geometry::OverlayOp,
-        preserved_operand: u32,
+        budget: &mut ExpansionBudget,
     ) -> Result<Vec<OverlayPolygonPartWithSources>> {
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        let cells = self.select_cells(partition, &topology, &edges, &global, operation, false)?;
-        let mut preserved_spans = Vec::with_capacity(partition.spans.len());
-        for span in 0..partition.spans.len() {
-            let preserved = partition
-                .provenance
-                .owners(span)
-                .iter()
-                .any(|&(source, _)| {
-                    self.source_operands.get(source as usize).copied() == Some(preserved_operand)
-                });
-            preserved_spans.push(preserved);
-        }
-        let mut ring_local = vec![0_u32; self.ring_count];
+        use crate::geometry::graph::{CellSelection, selected_layout};
+        let drawing = super::retained::RetainedDrawing::build(partition, operation.name(), budget)?;
+        let rows = drawing.row_support(self, partition, false, &mut crate::work::Unmetered)?;
+        let parts = drawing.node_parts(selected_layout(
+            &drawing.cells,
+            &CellSelection::overlay(&rows, operation),
+        ))?;
+        drop(rows);
         for range in &self.polygon_ring_ranges {
             for ring in range.clone() {
                 let local_index = ring.checked_sub(range.start).ok_or_else(|| {
                     GeometryErrorKind::Invalid("polygon ring range starts after its ring".into())
                 })?;
-                let local = u32::try_from(local_index).map_err(|_| ResourceError::SizeOverflow)?;
-                *ring_local.get_mut(ring).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("polygon source ring ordinal is unknown".into())
-                })? = local;
+                u32::try_from(local_index).map_err(|_| ResourceError::SizeOverflow)?;
+                if ring >= self.ring_count() {
+                    return Err(GeometryErrorKind::Invalid(
+                        "polygon source ring ordinal is unknown".into(),
+                    )
+                    .into());
+                }
             }
         }
-        let mut ring_next_edge = vec![0_u32; self.ring_count];
-        let mut source_locations = Vec::with_capacity(self.source_segments.len());
+        let mut ring_next_edge = vec![0_u32; self.ring_count()];
         for (source, maybe_ring) in self.source_rings.iter().copied().enumerate() {
             let ring = maybe_ring.ok_or_else(|| {
                 GeometryErrorKind::Invalid(
@@ -523,127 +699,11 @@ impl ExactSourceInventory {
             *ring_next_edge.get_mut(ring).ok_or_else(|| {
                 GeometryErrorKind::Invalid("polygon source ring is unknown".into())
             })? = next;
-            let operand = *self.source_operands.get(source).ok_or_else(|| {
+            self.source_operands.get(source).ok_or_else(|| {
                 GeometryErrorKind::Invalid("polygon source operand is unknown".into())
             })?;
-            source_locations.push(OverlaySourceLocation {
-                operand,
-                ring: *ring_local.get(ring).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("polygon source ring ordinal is unknown".into())
-                })?,
-                edge,
-            });
         }
-        let plan = cells.emission_plan_with_protected(
-            partition,
-            &topology,
-            &edges,
-            &global,
-            None,
-            Some(&preserved_spans),
-        )?;
-        plan.emit_xy_polygon_parts_with_source_roles(
-            partition,
-            &topology,
-            &edges,
-            operation.name(),
-            &preserved_spans,
-            &source_locations,
-            &self.source_segments,
-        )
-    }
-
-    pub(super) fn overlay_shape_with_faces<M: ChartMetric>(
-        &self,
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edges: &[u32],
-        global: &GlobalFaces,
-        operation: crate::geometry::OverlayOp,
-        declared_axes: crate::geometry::CoordinateAxes,
-        strict: bool,
-        context: &SourceArcContext<'_, '_, M>,
-    ) -> Result<Shape> {
-        let cells = self.select_cells(partition, topology, edges, global, operation, false)?;
-        let ordinate_protected = self.ordinate_protected_nodes(partition, declared_axes)?;
-        let plan = cells.emission_plan_with_protected(
-            partition,
-            topology,
-            edges,
-            global,
-            ordinate_protected.as_deref(),
-            None,
-        )?;
-        self.emit_overlay_plan(
-            partition,
-            topology,
-            edges,
-            &plan,
-            operation,
-            declared_axes,
-            strict,
-            context,
-        )
-    }
-
-    pub(super) fn emit_overlay_plan<M: ChartMetric>(
-        &self,
-        partition: &ExactPartition<'_>,
-        topology: &IndexedTopology,
-        edges: &[u32],
-        plan: &emission::BoundaryPlan,
-        operation: crate::geometry::OverlayOp,
-        declared_axes: CoordinateAxes,
-        strict: bool,
-        context: &SourceArcContext<'_, '_, M>,
-    ) -> Result<Shape> {
-        if declared_axes == CoordinateAxes::XY && plan.points.is_empty() && plan.lines.is_empty() {
-            let (_, _, polygons) =
-                plan.emit_xy_parts(partition, topology, edges, operation.name())?;
-            return Ok(Shape::narrow_polygons(CoordinateAxes::XY, polygons));
-        }
-        if !declared_axes.has_z() && !declared_axes.has_m() {
-            let (points, lines, polygons) =
-                plan.emit_xy_parts(partition, topology, edges, operation.name())?;
-            return assemble_node_parts(
-                points,
-                lines,
-                polygons,
-                crate::geometry::CoordinateAxes::XY,
-                crate::geometry::CoordinateAxes::XY,
-                crate::geometry::CoordinateAxes::XY,
-            );
-        }
-        let emission = plan.emission(topology, edges);
-        let embedding = partition.embed(&[&emission], operation.name())?;
-        let parts = plan.build_node_parts(partition, topology, &emission)?;
-        let by_node = self.resolve_node_points(
-            partition,
-            &embedding,
-            parts
-                .points
-                .iter()
-                .copied()
-                .chain(parts.lines.iter().flatten().copied())
-                .chain(
-                    parts
-                        .polygons
-                        .iter()
-                        .flat_map(|polygon| polygon.iter().flatten().copied()),
-                ),
-            declared_axes,
-            context,
-            None,
-        )?;
-        self.node_parts_to_shape_resolved(
-            parts,
-            &embedding,
-            &by_node,
-            declared_axes,
-            strict,
-            operation.name(),
-            None,
-        )
+        drawing.polygon_parts_with_sources(partition, parts, &self.source_segments)
     }
 
     pub(super) fn overlay_parts_with_fill(
@@ -651,12 +711,32 @@ impl ExactSourceInventory {
         partition: &ExactPartition<'_>,
         operation: crate::geometry::OverlayOp,
         embedding_operation: &'static str,
+        budget: &mut ExpansionBudget,
     ) -> Result<(Vec<Point>, Vec<CoordSeq>, Vec<Polygon>)> {
-        let (topology, edges) = partition.local_topology()?;
-        let global = partition.global_faces(&topology, &edges)?;
-        let cells = self.select_cells(partition, &topology, &edges, &global, operation, false)?;
-        let plan = cells.emission_plan(partition, &topology, &edges, &global)?;
-        plan.emit_xy_parts(partition, &topology, &edges, embedding_operation)
+        use crate::geometry::graph::{CellSelection, selected_layout};
+        let drawing =
+            super::retained::RetainedDrawing::build(partition, embedding_operation, budget)?;
+        let rows = drawing.row_support(self, partition, false, &mut crate::work::Unmetered)?;
+        let parts = drawing.node_parts(selected_layout(
+            &drawing.cells,
+            &CellSelection::overlay(&rows, operation),
+        ))?;
+        let coordinates = &partition.points.rounded;
+        let points = parts
+            .points
+            .into_iter()
+            .map(|node| {
+                let point = embedding::Embedding::xy_at(coordinates, node);
+                Point::new_raw_xy(point.x, point.y)
+            })
+            .collect();
+        let lines = parts
+            .lines
+            .into_iter()
+            .map(|nodes| xy_sequence_for_nodes(&nodes, coordinates))
+            .collect::<Result<Vec<_>>>()?;
+        let polygons = super::polygons_from_xy_nodes(parts.polygons, coordinates)?;
+        Ok((points, lines, polygons))
     }
 }
 

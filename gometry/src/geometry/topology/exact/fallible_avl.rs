@@ -2,7 +2,9 @@ use std::cmp::Ordering;
 
 use super::{AvlNode, FallibleAvl};
 use crate::error::{ResourceError, Result};
-use crate::work::{Unmetered, Work};
+#[cfg(test)]
+use crate::work::Unmetered;
+use crate::work::Work;
 
 #[expect(
     clippy::indexing_slicing,
@@ -14,10 +16,6 @@ impl<T> FallibleAvl<T> {
             nodes: Vec::with_capacity(capacity),
             root: None,
         }
-    }
-
-    pub(in crate::geometry::topology) const fn len(&self) -> usize {
-        self.nodes.len()
     }
 
     #[cfg(test)]
@@ -85,6 +83,7 @@ impl<T> FallibleAvl<T> {
         root
     }
 
+    #[cfg(test)]
     pub(in crate::geometry::topology) fn insert(
         &mut self,
         value: T,
@@ -151,17 +150,6 @@ impl<T> FallibleAvl<T> {
         work.charge_into_error(1)?;
         self.root = Some(root);
         Ok(inserted)
-    }
-
-    pub(in crate::geometry::topology) fn get(
-        &self,
-        value: &T,
-        compare: &mut impl FnMut(&T, &T) -> Result<Ordering>,
-    ) -> Result<Option<&T>> {
-        let mut work = Unmetered;
-        self.get_with_work(value, &mut work, &mut |left, right, _work| {
-            compare(left, right)
-        })
     }
 
     pub(in crate::geometry::topology) fn get_with_work<W: Work>(

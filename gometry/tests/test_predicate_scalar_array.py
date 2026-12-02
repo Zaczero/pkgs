@@ -59,16 +59,22 @@ def test_point_scalar_predicate_executor_preserves_both_orientations(
     )
 
 
-def test_point_scalar_predicate_executor_handles_antimeridian_and_missing_rows() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ('model', 'expected'),
+    [('chart', [True, False, False]), ('planar', [False, False, True])],
+)
+def test_point_scalar_predicate_executor_handles_antimeridian_and_missing_rows(
+    model, expected
+) -> None:
+    space = gm.Space(crs=4326, model=model)
     crossing = gm.Polygon(
-        [(179, -1), (-179, -1), (-179, 1), (179, 1), (179, -1)],
-        crs=4326,
+        [(179, -1), (-179, -1), (-179, 1), (179, 1), (179, -1)], space=space
     )
-    rows = [gm.Point(180, 0, crs=4326), None, gm.Point(170, 0, crs=4326)]
-    points = gm.GeometryArray(rows)
-    expected = [True, False, False]
+    points = gm.GeometryArray([
+        gm.Point(180, 0, space=space),
+        None,
+        gm.Point(170, 0, space=space),
+    ])
     np.testing.assert_array_equal(gm.covers(crossing, points), expected)
     np.testing.assert_array_equal(gm.covered_by(points, crossing), expected)
 
@@ -87,13 +93,9 @@ def test_relate_scalar_array_uses_logical_rows_for_compact_nulls() -> None:
         for row in range(65)
     ]
 
-    present = gm.GeometryArray([gm.Point(float(row), 0.0) for row in range(0, 65, 2)])
-    present_before = present.__sizeof__()
-    gm.relate(scalar, present)
-    present_growth = present.__sizeof__() - present_before
-    values_before = values.__sizeof__()
-    gm.relate(scalar, values)
-    assert values.__sizeof__() - values_before > present_growth
+    selected = [64, 1, 0, 64, 63]
+    assert gm.relate(scalar, values[selected]) == [expected_left[i] for i in selected]
+    assert gm.relate(values[selected], scalar) == [expected_right[i] for i in selected]
 
     assert values.is_missing.tolist() == [row % 2 == 1 for row in range(65)]
     assert gm.relate(scalar, values) == expected_left
@@ -244,3 +246,23 @@ def test_partial_missing_pairwise_elementwise():
     right = gm.GeometryArray([gm.Point(0, 0), gm.Point(9, 9), None, gm.Point(2, 2)])
     out = list(gm.intersects(left, right))
     assert out == [True, False, False, True]
+
+
+def test_spherical_point_batch_preserves_gathered_rows_and_predicate_direction() -> (
+    None
+):
+    space = gm.Space(crs=4326, model='spherical')
+    polygon = gm.Polygon([(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)], space=space)
+    points = gm.GeometryArray([
+        gm.Point(2, 2, space=space),
+        gm.Point(2, 0, space=space),
+        gm.Point(-2, 2, space=space),
+        None,
+    ])
+    gathered = points[[3, *([2, 1, 0, 1] * 70), 3]]
+    strict = [False, *([False, False, True, False] * 70), False]
+    inclusive = [False, *([False, True, True, True] * 70), False]
+    assert gm.contains(polygon, gathered).tolist() == strict
+    assert gm.within(gathered, polygon).tolist() == strict
+    assert gm.covers(polygon, gathered).tolist() == inclusive
+    assert gm.covered_by(gathered, polygon).tolist() == inclusive

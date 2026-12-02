@@ -1,5 +1,7 @@
 use super::super::resolve::resolve_point_columns;
 use super::*;
+use crate::geometry::constructive::point_buffer;
+use crate::geometry::storage::areal::PolygonRegions;
 
 #[test]
 fn quantize_skips_unreferenced_coordinate_and_ring_tails() {
@@ -23,10 +25,12 @@ fn quantize_skips_unreferenced_coordinate_and_ring_tails() {
     let ring_offsets = CsrOffsetColumn::try_new(vec![0, 4, 8], coords.len()).unwrap();
     let polygon_offsets = CsrOffsetColumn::try_new(vec![0, 1], 2).unwrap();
     let lines = LineColumns::from_parts(&coords, &line_offsets, RowSelectionRef::Identity);
+    let regions = PolygonRegions::Planar;
     let polygons = PolygonColumns::from_parts(
         &coords,
         &ring_offsets,
         &polygon_offsets,
+        &regions,
         RowSelectionRef::Identity,
     );
     for columns in [
@@ -47,6 +51,17 @@ fn quantize_skips_unreferenced_coordinate_and_ring_tails() {
 
 #[test]
 fn point_buffers_reserve_all_output_columns_once() {
+    use crate::geometry::constructive::metric_disk::{
+        DiskAccuracy, DiskRadius, PreparedPlanarDisk,
+    };
+    let disk = PreparedPlanarDisk::new(
+        DiskRadius::from_parts(1.0, 0).unwrap(),
+        DiskAccuracy::Absolute(0.01),
+        1.0,
+        crate::geometry::ExpansionBudget::new("buffer", "tolerance").proposal_capacity(0),
+    )
+    .unwrap()
+    .unwrap();
     let allocations = [2_usize, 128].map(|rows| {
         let storage = GeometryArrayStorage::Packed(PackedStorage::Points {
             coords: Arc::new(
@@ -58,30 +73,109 @@ fn point_buffers_reserve_all_output_columns_once() {
         let Some(PackedColumns::Points(points)) = owner.packed_columns() else {
             panic!("point fixture must resolve packed points");
         };
-        let (output, count) = allocation_count(|| {
-            packed_column_kernels::buffer_point_columns(
-                &points,
-                1.0,
-                std::num::NonZeroU32::new(4).unwrap(),
-                None,
-            )
-        });
-        let Ok(Some(PackedColumnOutput::Polygons {
+        let (output, count) =
+            allocation_count(|| packed_column_kernels::buffer_point_columns(&points, &disk));
+        let Ok(PackedColumnOutput::Polygons {
             coords,
             ring_offsets,
             polygon_offsets,
-        })) = output
+            ..
+        }) = output
         else {
             panic!("point buffers must produce packed polygons");
         };
-        assert_eq!(coords.len(), rows.wrapping_mul(17));
+        let width = ring_offsets[1] as usize;
+        assert!(width >= 4);
+        assert_eq!(coords.len(), rows.wrapping_mul(width));
+        assert!(
+            ring_offsets
+                .array_windows::<2>()
+                .all(|&[start, end]| { (end - start) as usize == width })
+        );
         assert_eq!(ring_offsets.len(), rows.wrapping_add(1));
         assert_eq!(polygon_offsets.len(), rows.wrapping_add(1));
         assert_eq!(coords.xs().first(), coords.xs().last());
         assert_eq!(coords.ys().first(), coords.ys().last());
+        assert!(count > 0);
         count
     });
     assert_eq!(allocations.first(), allocations.last());
+}
+
+#[test]
+fn point_buffers_keep_compact_gathered_rows_and_match_scalar_xy() {
+    use crate::geometry::constructive::metric_disk::{
+        DiskAccuracy, DiskRadius, PreparedPlanarDisk,
+    };
+    let coords = CoordSeq::try_from_vecs(
+        vec![1.0, 100.0, 4.0],
+        vec![2.0, 5.0, 9.0],
+        Some(vec![3.0, 6.0, 12.0]),
+        Some(vec![10.0, 20.0, 30.0]),
+    )
+    .unwrap();
+    let selected = RowSelection::gather_checked_native(vec![2, 0, 2], coords.len()).unwrap();
+    let missing = ValidityMask::from_vec(5, vec![false, true, false, true, false]).unwrap();
+    let owner = packed_owner(
+        GeometryArrayStorage::Packed(PackedStorage::Points {
+            coords: Arc::new(coords),
+            row_map: selected,
+        }),
+        Some(missing),
+        StorageLayout::PresentOnly,
+    );
+    let Some(PackedColumns::Points(points)) = owner.packed_columns() else {
+        panic!("compact gathered fixture must resolve packed points");
+    };
+    let disk = PreparedPlanarDisk::new(
+        DiskRadius::from_parts(1.0, 0).unwrap(),
+        DiskAccuracy::Absolute(0.01),
+        1.0,
+        crate::geometry::ExpansionBudget::new("buffer", "tolerance").proposal_capacity(0),
+    )
+    .unwrap()
+    .unwrap();
+    let PackedColumnOutput::Polygons {
+        coords,
+        ring_offsets,
+        polygon_offsets,
+        ..
+    } = packed_column_kernels::buffer_point_columns(&points, &disk).unwrap()
+    else {
+        panic!("point buffers must produce packed polygons");
+    };
+    assert!(coords.zs().is_none());
+    assert!(coords.ms().is_none());
+    assert_eq!(&*polygon_offsets, &[0, 1, 1, 2, 2, 3]);
+    for (ring, center) in [
+        Point::new_raw_xy(4.0, 9.0),
+        Point::new_raw_xy(1.0, 2.0),
+        Point::new_raw_xy(4.0, 9.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scalar = point_buffer(
+            center,
+            1.0,
+            Some(0.01),
+            &mut crate::geometry::ExpansionBudget::new("buffer", "tolerance"),
+        )
+        .unwrap();
+        let Shape::Polygon(scalar) = scalar else {
+            panic!("a positive scalar point buffer must be a polygon");
+        };
+        let range = ring_offsets[ring] as usize..ring_offsets[ring + 1] as usize;
+        let points = &coords.xs()[range.clone()];
+        let ys = &coords.ys()[range];
+        let expected = scalar.shell().unwrap().coords();
+        assert_eq!(points, expected.xs());
+        assert_eq!(ys, expected.ys());
+        assert!(std::iter::zip(points, ys).all(|(&x, &y)| {
+            let radius = (x - center.x).hypot(y - center.y);
+            (0.99..=1.0).contains(&radius)
+        }));
+    }
 }
 
 #[test]
@@ -289,6 +383,7 @@ fn selected_views_resolve_physical_rows_directly() {
             .expect("valid ring offsets"),
         polygon_offsets: CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 1, 2], 2)
             .expect("valid polygon offsets"),
+        regions: PolygonRegions::Planar,
         row_map: selection(),
     });
 

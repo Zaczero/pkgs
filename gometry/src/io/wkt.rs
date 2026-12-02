@@ -3,7 +3,7 @@ use crate::io::geojson;
 #[cfg(test)]
 use crate::io::{CoordSeq, LineSeq, Ring};
 use crate::io::{
-    CoordinateAxes, Coordinates, GeometryKind, Point, Polygon, Result, Shape, extended_srid_code,
+    CoordinateAxes, Coordinates, GeometryKind, Point, Polygon, Result, Shape,
     require_serializable_axes,
 };
 
@@ -11,7 +11,12 @@ mod read;
 mod write;
 
 pub(crate) use read::{classify_wkt_type_token, parse_wkt};
-pub(crate) use write::{WktNumberFormat, to_wkt, to_wkt_display, to_wkt_preview, to_wkt_with_srid};
+pub(crate) use write::{
+    WktNumberFormat, to_wkt_display, to_wkt_preview, to_wkt_with_srid_code,
+    to_wkt_with_srid_selection, to_wkt_with_srid_selection_and_code,
+};
+#[cfg(test)]
+pub(crate) use write::{to_wkt, to_wkt_with_srid};
 
 #[cfg(test)]
 mod tests {
@@ -411,6 +416,7 @@ mod tests {
                 json!({"type": "GeometryCollection", "geometries": []})
             },
             Shape::Empty(kind, _) => json!({"type": kind.geometry_type(), "coordinates": []}),
+            Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
         }
     }
 
@@ -425,9 +431,6 @@ mod tests {
     }
 
     fn reference_polygon(polygon: &Polygon) -> Vec<Vec<Vec<f64>>> {
-        let mut rings = Vec::with_capacity(polygon.holes.len().wrapping_add(1));
-        rings.push(reference_points(&polygon.shell));
-        rings.extend(polygon.holes.iter().map(reference_points));
-        rings
+        polygon.rings().map(reference_points).collect()
     }
 }

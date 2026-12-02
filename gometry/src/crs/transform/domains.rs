@@ -1,16 +1,21 @@
+//! Coordinate-axis admission and normalization for in-core transforms.
+//!
+//! Geographic frames describe angular units and valid coordinates. Geometry
+//! curve models are resolved by geometry operations, outside this boundary.
+
 use super::{
-    CrsError, GeographicError, GeographicFrame, GeometryErrorKind, Result, TopologyDomain,
-    TransformFailure, transform_in_core_xy_batch, transform_in_core_xy_batch_indexed,
+    CrsError, GeographicError, GeographicFrame, GeometryErrorKind, Result, TransformFailure,
+    transform_in_core_xy_batch, transform_in_core_xy_batch_indexed,
 };
 
 pub(in crate::crs) fn transform_in_core_xy_with_domains(
     operation: &crate::crs::InCoreTransform,
-    source_domain: TopologyDomain,
-    target_domain: TopologyDomain,
+    source_domain: Option<GeographicFrame>,
+    target_domain: Option<GeographicFrame>,
     x: &mut [f64],
     y: &mut [f64],
 ) -> Result<()> {
-    if let TopologyDomain::Geographic(frame) = source_domain
+    if let Some(frame) = source_domain
         && frame != GeographicFrame::crs84()
     {
         frame
@@ -18,7 +23,7 @@ pub(in crate::crs) fn transform_in_core_xy_with_domains(
             .map_err(map_geographic_conversion_error)?;
     }
     transform_in_core_xy_batch(operation, x, y)?;
-    if let TopologyDomain::Geographic(frame) = target_domain {
+    if let Some(frame) = target_domain {
         frame
             .lanes_from_geodesic(x, y)
             .map_err(map_geographic_conversion_error)?;
@@ -28,8 +33,8 @@ pub(in crate::crs) fn transform_in_core_xy_with_domains(
 
 pub(in crate::crs) fn transform_in_core_xy_with_domains_indexed(
     operation: &crate::crs::InCoreTransform,
-    source_domain: TopologyDomain,
-    target_domain: TopologyDomain,
+    source_domain: Option<GeographicFrame>,
+    target_domain: Option<GeographicFrame>,
     x: &mut [f64],
     y: &mut [f64],
 ) -> std::result::Result<(), TransformFailure> {
@@ -45,8 +50,8 @@ pub(in crate::crs) fn transform_in_core_xy_with_domains_indexed(
 
 pub(in crate::crs) fn transform_in_core_xy_with_domains_indexed_for_shape(
     operation: &crate::crs::InCoreTransform,
-    source_domain: TopologyDomain,
-    target_domain: TopologyDomain,
+    source_domain: Option<GeographicFrame>,
+    target_domain: Option<GeographicFrame>,
     x: &mut [f64],
     y: &mut [f64],
 ) -> std::result::Result<(), TransformFailure> {
@@ -68,13 +73,13 @@ enum TargetLongitudeOutput {
 
 fn transform_in_core_xy_with_domains_indexed_mode(
     operation: &crate::crs::InCoreTransform,
-    source_domain: TopologyDomain,
-    target_domain: TopologyDomain,
+    source_domain: Option<GeographicFrame>,
+    target_domain: Option<GeographicFrame>,
     x: &mut [f64],
     y: &mut [f64],
     target_longitude_output: TargetLongitudeOutput,
 ) -> std::result::Result<(), TransformFailure> {
-    if let TopologyDomain::Geographic(frame) = source_domain
+    if let Some(frame) = source_domain
         && frame != GeographicFrame::crs84()
     {
         frame
@@ -84,7 +89,7 @@ fn transform_in_core_xy_with_domains_indexed_mode(
             })?;
     }
     transform_in_core_xy_batch_indexed(operation, x, y)?;
-    if let TopologyDomain::Geographic(frame) = target_domain {
+    if let Some(frame) = target_domain {
         let result = match target_longitude_output {
             TargetLongitudeOutput::Canonical => frame.lanes_indexed_from_geodesic(x, y),
             TargetLongitudeOutput::Continuous => frame.lanes_unwrapped_from_geodesic_indexed(x, y),

@@ -9,11 +9,13 @@ use crate::array::{
 use crate::error::{ErrorKind, Result};
 use crate::geometry::CoordSeqBuilder;
 use crate::geometry::storage::admission::{CheckedRingWindow, polygon_pack_axes};
+use crate::geometry::storage::areal::{PolygonRegions, PolygonRegionsBuilder};
 
 type PackedPolygonColumns = (
     CoordSeq,
     CsrOffsetColumn<RingLevel>,
     CsrOffsetColumn<PolygonLevel>,
+    PolygonRegions,
 );
 
 fn admit_or_decline<T>(result: Result<T>) -> Result<Option<T>> {
@@ -91,8 +93,9 @@ impl PyGeometryArray {
     /// `Mixed` (mixed types/axes, malformed rings, or offsets past the
     /// `i32` Arrow domain).
     ///
-    /// Central pack-admission gate: every polygon must have a shell and every
-    /// ring must have ≥4 XY-closed coordinates. Malformed WKB rings stay
+    /// Central pack-admission gate: coordinate-free Full and finite polygons
+    /// retain their interpretation; every stored ring has ≥4 XY-closed coordinates.
+    /// Malformed WKB rings stay
     /// `Mixed` so packed kernels never panic on empty/short/unclosed spans.
     pub(crate) fn uniform_polygon_column<'a>(
         shapes: impl ExactSizeIterator<Item = &'a Shape> + Clone,
@@ -102,6 +105,7 @@ impl PyGeometryArray {
             return Ok(None);
         }
         let mut axes: Option<CoordinateAxes> = None;
+        let mut surface = None;
         // Admit the complete coordinate and ring totals before reserving or
         // copying packed output. The cloned iterator avoids a polygon stash.
         let replay = shapes.clone();
@@ -117,12 +121,16 @@ impl PyGeometryArray {
             let Some(row_axes) = polygon_pack_axes(polygon) else {
                 return Ok(None);
             };
+            match surface {
+                None => surface = Some(polygon.is_surface()),
+                Some(existing) if existing != polygon.is_surface() => return Ok(None),
+                Some(_) => {},
+            }
             match axes {
                 None => axes = Some(row_axes),
                 Some(existing) if existing != row_axes => return Ok(None),
                 Some(_) => {},
             }
-            let mut poly_rings = 0_usize;
             for seq in polygon.rings() {
                 debug_assert!(CheckedRingWindow::checked(seq, 0..seq.len()).is_ok());
                 let Some(next) = total_vertices.checked_add(seq.len()) else {
@@ -139,13 +147,7 @@ impl PyGeometryArray {
                 if ring_index > vertex_cap {
                     return Ok(None);
                 }
-                let Some(next_poly_rings) = poly_rings.checked_add(1) else {
-                    return Ok(None);
-                };
-                poly_rings = next_poly_rings;
             }
-            // polygon_pack_axes already requires a nonempty ring set.
-            debug_assert!(poly_rings > 0);
         }
         let Some(axes) = axes else {
             return Ok(None);
@@ -153,10 +155,12 @@ impl PyGeometryArray {
         let mut builder = CoordSeqBuilder::with_capacity(axes, total_vertices);
         let mut ring_builder = CsrOffsetBuilder::with_capacity(ring_index);
         let mut polygon_builder = CsrOffsetBuilder::with_capacity(rows);
-        for shape in replay {
+        let mut regions = PolygonRegionsBuilder::new(rows, ring_index);
+        for (physical, shape) in replay.enumerate() {
             let Shape::Polygon(polygon) = shape else {
                 unreachable!("validated in the first pass");
             };
+            regions.push_polygon(polygon, physical);
             for seq in polygon.rings() {
                 builder.extend_window(seq, 0..seq.len());
                 if admit_or_decline(ring_builder.push_end(builder.len(), vertex_cap))?.is_none() {
@@ -180,7 +184,8 @@ impl PyGeometryArray {
             return Ok(None);
         };
         let polygon_offsets = polygon_offsets.cast_level::<PolygonLevel>();
-        Ok(Some((coords, ring_offsets, polygon_offsets)))
+        let regions = regions.finish(axes, &ring_offsets, &polygon_offsets)?;
+        Ok(Some((coords, ring_offsets, polygon_offsets, regions)))
     }
 
     /// The shared point column when every shape is a `Point` of uniform axes,

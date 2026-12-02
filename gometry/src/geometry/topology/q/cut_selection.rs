@@ -2,8 +2,10 @@ use super::{
     ChartPole, ExactRational, GeographicFrame, GeometryErrorKind, NodedExactChart, Ordering,
     Result, try_sort_by,
 };
+use crate::geometry::segments::ordering::try_sort_by_with_work;
+use crate::work::{Unmetered, Work};
 
-pub(in crate::geometry::topology::q) fn consider_cut_gap(
+fn consider_cut_gap(
     low: &ExactRational,
     high: &ExactRational,
     half: &ExactRational,
@@ -11,34 +13,42 @@ pub(in crate::geometry::topology::q) fn consider_cut_gap(
     period: &ExactRational,
     largest_gap: &mut Option<ExactRational>,
     cut: &mut Option<ExactRational>,
+    work: &mut impl Work,
 ) -> Result<()> {
-    let width = high.try_subtract(low)?;
+    work.charge_into_error(1)?;
+    let width = high.try_subtract_with_work(low, work)?;
     let is_larger = if let Some(largest) = largest_gap {
-        width.try_cmp(largest)?.is_gt()
+        width.try_cmp_with_work(largest, work)?.is_gt()
     } else {
         true
     };
     if is_larger {
-        let midpoint =
-            canonicalize_cut_longitude(&low.try_midpoint(high)?, half, negative_half, period)?;
+        let midpoint = canonicalize_cut_longitude(
+            &low.try_midpoint_with_work(high, work)?,
+            half,
+            negative_half,
+            period,
+            work,
+        )?;
         *largest_gap = Some(width);
         *cut = Some(midpoint);
     }
     Ok(())
 }
 
-pub(in crate::geometry::topology::q) fn canonicalize_cut_longitude(
+fn canonicalize_cut_longitude(
     longitude: &ExactRational,
     half: &ExactRational,
     negative_half: &ExactRational,
     period: &ExactRational,
+    work: &mut impl Work,
 ) -> Result<ExactRational> {
-    let mut canonical = longitude.clone();
-    if canonical.try_cmp(half)?.is_ge() {
-        canonical = canonical.try_subtract(period)?;
+    let mut canonical = longitude.try_clone_with_work(work)?;
+    if canonical.try_cmp_with_work(half, work)?.is_ge() {
+        canonical = canonical.try_subtract_with_work(period, work)?;
     }
-    if canonical.try_cmp(negative_half)?.is_lt() {
-        canonical = canonical.try_add(period)?;
+    if canonical.try_cmp_with_work(negative_half, work)?.is_lt() {
+        canonical = canonical.try_add_with_work(period, work)?;
     }
     Ok(canonical)
 }
@@ -109,19 +119,7 @@ pub(in crate::geometry::topology::q) fn chart_edge_longitude_intervals(
         })?;
     }
 
-    let mut union: Vec<LongitudeInterval> = Vec::with_capacity(intervals.len());
-    for (low, high) in intervals {
-        if let Some((_, union_high)) = union.last_mut()
-            && low.try_cmp(union_high)?.is_le()
-        {
-            if high.try_cmp(union_high)?.is_gt() {
-                *union_high = high;
-            }
-            continue;
-        }
-        union.push((low, high));
-    }
-    Ok(union)
+    merge_signed_longitude_intervals(intervals, &mut Unmetered)
 }
 
 pub(in crate::geometry::topology::q) struct EdgeFreeGap {
@@ -139,26 +137,53 @@ pub(in crate::geometry::topology::q) fn consider_edge_free_gap(
     period: &ExactRational,
     widest: &mut Option<EdgeFreeGap>,
 ) -> Result<()> {
-    let width = high.try_subtract(low)?;
+    consider_edge_free_gap_with_work(
+        low,
+        high,
+        half,
+        negative_half,
+        period,
+        widest,
+        &mut Unmetered,
+    )
+}
+
+fn consider_edge_free_gap_with_work(
+    low: &ExactRational,
+    high: &ExactRational,
+    half: &ExactRational,
+    negative_half: &ExactRational,
+    period: &ExactRational,
+    widest: &mut Option<EdgeFreeGap>,
+    work: &mut impl Work,
+) -> Result<()> {
+    work.charge_into_error(1)?;
+    let width = high.try_subtract_with_work(low, work)?;
     if width.is_zero() {
         return Ok(());
     }
 
-    let cut = canonicalize_cut_longitude(&low.try_midpoint(high)?, half, negative_half, period)?;
+    let mut cut = low.try_midpoint_with_work(high, work)?;
+    if cut.try_cmp_with_work(half, work)?.is_ge() {
+        cut = cut.try_subtract_with_work(period, work)?;
+    }
+    if cut.try_cmp_with_work(negative_half, work)?.is_lt() {
+        cut = cut.try_add_with_work(period, work)?;
+    }
 
     let replace = if let Some(widest_gap) = widest.as_ref() {
-        match width.try_cmp(&widest_gap.width)? {
+        match width.try_cmp_with_work(&widest_gap.width, work)? {
             Ordering::Greater => true,
             Ordering::Less => false,
-            Ordering::Equal => cut.try_cmp(&widest_gap.cut)?.is_lt(),
+            Ordering::Equal => cut.try_cmp_with_work(&widest_gap.cut, work)?.is_lt(),
         }
     } else {
         true
     };
     if replace {
         *widest = Some(EdgeFreeGap {
-            low: low.clone(),
-            high: high.clone(),
+            low: low.try_clone_with_work(work)?,
+            high: high.try_clone_with_work(work)?,
             width,
             cut,
         });
@@ -257,6 +282,86 @@ pub(in crate::geometry::topology::q) fn select_port_free_cut(
     })
 }
 
+/// Choose the same canonical gap for native cuts and grid preparation.
+/// `intervals` contains the sorted, merged occupied signed longitude ranges.
+fn widest_circular_gap(
+    frame: GeographicFrame,
+    intervals: &[LongitudeInterval],
+    work: &mut impl Work,
+) -> Result<Option<EdgeFreeGap>> {
+    if intervals.is_empty() {
+        return Ok(None);
+    }
+    let axis = frame.longitude();
+    let half = ExactRational::from_f64(axis.half_period());
+    let negative_half = ExactRational::from_f64(-axis.half_period());
+    let period = ExactRational::from_f64(axis.period());
+    let mut widest = None;
+    for [(.., low), (high, ..)] in intervals.array_windows() {
+        consider_edge_free_gap_with_work(
+            low,
+            high,
+            &half,
+            &negative_half,
+            &period,
+            &mut widest,
+            work,
+        )?;
+    }
+    let (first_low, _) = intervals
+        .first()
+        .expect("a nonempty interval vector has a first interval");
+    let (_, last_high) = intervals
+        .last()
+        .expect("a nonempty interval vector has a last interval");
+    let wrap_high = first_low.try_add_with_work(&period, work)?;
+    consider_edge_free_gap_with_work(
+        last_high,
+        &wrap_high,
+        &half,
+        &negative_half,
+        &period,
+        &mut widest,
+        work,
+    )?;
+    Ok(widest)
+}
+
+/// Grid anchors may lie outside the original footprint. The caller supplies
+/// enveloping signed closed intervals so the selected cut is free of both.
+pub(super) fn grid_edge_free_cut(
+    frame: GeographicFrame,
+    mut intervals: Vec<LongitudeInterval>,
+    work: &mut impl Work,
+) -> Result<Option<ExactRational>> {
+    try_sort_by_with_work(&mut intervals, work, |a, b, work| {
+        a.0.try_cmp_with_work(&b.0, work)
+    })?;
+    let union = merge_signed_longitude_intervals(intervals, work)?;
+    Ok(widest_circular_gap(frame, &union, work)?.map(|gap| gap.cut))
+}
+
+/// Merge occupied signed intervals already sorted by their lower endpoint.
+fn merge_signed_longitude_intervals(
+    intervals: Vec<LongitudeInterval>,
+    work: &mut impl Work,
+) -> Result<Vec<LongitudeInterval>> {
+    work.charge_product_into_error(intervals.len(), 1)?;
+    let mut union: Vec<LongitudeInterval> = Vec::with_capacity(intervals.len());
+    for (low, high) in intervals {
+        if let Some((_, end)) = union.last_mut()
+            && low.try_cmp_with_work(end, work)?.is_le()
+        {
+            if high.try_cmp_with_work(end, work)?.is_gt() {
+                *end = high;
+            }
+        } else {
+            union.push((low, high));
+        }
+    }
+    Ok(union)
+}
+
 pub(in crate::geometry::topology::q) fn select_edge_free_cut(
     frame: GeographicFrame,
     chart: &NodedExactChart,
@@ -273,29 +378,7 @@ pub(in crate::geometry::topology::q) fn select_edge_free_cut(
         return Ok(Some(zero));
     }
 
-    let axis = frame.longitude();
-    let half = ExactRational::from_f64(axis.half_period());
-    let negative_half = ExactRational::from_f64(-axis.half_period());
-    let period = ExactRational::from_f64(axis.period());
-    let mut widest = None;
-    for [(.., low), (high, ..)] in intervals.array_windows::<2>() {
-        consider_edge_free_gap(low, high, &half, &negative_half, &period, &mut widest)?;
-    }
-    let (first_low, _) = intervals
-        .first()
-        .expect("a nonempty interval vector has a first interval");
-    let (_, last_high) = intervals
-        .last()
-        .expect("a nonempty interval vector has a last interval");
-    let wrap_high = first_low.try_add(&period)?;
-    consider_edge_free_gap(
-        last_high,
-        &wrap_high,
-        &half,
-        &negative_half,
-        &period,
-        &mut widest,
-    )?;
+    let widest = widest_circular_gap(frame, &intervals, &mut Unmetered)?;
     if let Some(gap) = widest {
         if chart_has_cut_port(frame, chart, &gap.cut)? {
             return Ok(Some(select_port_free_cut(
@@ -318,17 +401,21 @@ pub(in crate::geometry::topology::q) fn select_cut(
     }
     // When source edges cover the full longitude circle, preserve the prior
     // port-gap choice because no edge-free cut exists.
-    select_cut_from_ports(frame, chart)
+    select_cut_from_ports_with_work(frame, chart, &mut Unmetered)
 }
 
-pub(in crate::geometry::topology::q) fn select_cut_from_ports(
+/// Find a port-free cut when every longitude meets a retained edge.
+/// The ordinary fallback and grid reconstruction share the same tie order.
+pub(in crate::geometry::topology::q) fn select_cut_from_ports_with_work(
     frame: GeographicFrame,
     chart: &NodedExactChart,
+    work: &mut impl Work,
 ) -> Result<ExactRational> {
     let axis = frame.longitude();
     let half = ExactRational::from_f64(axis.half_period());
     let negative_half = ExactRational::from_f64(-axis.half_period());
     let period = ExactRational::from_f64(axis.period());
+    work.charge_product_into_error(chart.ports.len(), 2)?;
     let mut longitudes = Vec::with_capacity(chart.ports.len());
     for port in &chart.ports {
         longitudes.push(canonicalize_cut_longitude(
@@ -336,13 +423,15 @@ pub(in crate::geometry::topology::q) fn select_cut_from_ports(
             &half,
             &negative_half,
             &period,
+            work,
         )?);
     }
-    try_sort_by(&mut longitudes, ExactRational::try_cmp)?;
+    try_sort_by_with_work(&mut longitudes, work, ExactRational::try_cmp_with_work)?;
     let mut unique: Vec<ExactRational> = Vec::with_capacity(longitudes.len());
     for longitude in longitudes {
+        work.charge_into_error(1)?;
         if let Some(previous) = unique.last()
-            && previous.try_cmp(&longitude)?.is_eq()
+            && previous.try_cmp_with_work(&longitude, work)?.is_eq()
         {
             continue;
         }
@@ -354,7 +443,7 @@ pub(in crate::geometry::topology::q) fn select_cut_from_ports(
 
     let mut largest_gap: Option<ExactRational> = None;
     let mut cut: Option<ExactRational> = None;
-    for [low, high] in unique.array_windows::<2>() {
+    for [low, high] in unique.array_windows() {
         consider_cut_gap(
             low,
             high,
@@ -363,6 +452,7 @@ pub(in crate::geometry::topology::q) fn select_cut_from_ports(
             &period,
             &mut largest_gap,
             &mut cut,
+            work,
         )?;
     }
     let low = unique
@@ -371,7 +461,7 @@ pub(in crate::geometry::topology::q) fn select_cut_from_ports(
     let high = unique
         .first()
         .expect("nonempty longitude list has a first value")
-        .try_add(&period)?;
+        .try_add_with_work(&period, work)?;
     consider_cut_gap(
         low,
         &high,
@@ -380,6 +470,7 @@ pub(in crate::geometry::topology::q) fn select_cut_from_ports(
         &period,
         &mut largest_gap,
         &mut cut,
+        work,
     )?;
     Ok(cut.expect("a nonempty longitude set has a periodic gap"))
 }

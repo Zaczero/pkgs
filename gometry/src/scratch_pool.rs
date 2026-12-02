@@ -72,11 +72,13 @@ impl<T: RetainScratch + 'static> ScratchPool<T> {
         let value = key.with(|pool| {
             let value = pool.value.take();
             let charge = pool.retained_charge.replace(0);
-            RETAINED_BYTES
-                .try_with(|retained| {
-                    retained.set(retained.get().saturating_sub(charge));
-                })
-                .unwrap_or(());
+            if charge != 0 {
+                RETAINED_BYTES
+                    .try_with(|retained| {
+                        retained.set(retained.get().saturating_sub(charge));
+                    })
+                    .unwrap_or(());
+            }
             value
         });
         ScratchLease {
@@ -117,6 +119,9 @@ impl<T: RetainScratch> Drop for ScratchLease<T> {
         let return_value = || {
             value.clear_for_reuse();
             let charge = value.retained_bytes();
+            if charge == 0 {
+                return;
+            }
             self.key
                 .try_with(|pool| {
                     let old_charge = pool.retained_charge.get();

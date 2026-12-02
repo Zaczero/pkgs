@@ -577,14 +577,7 @@ fn collect_inferred_from_iter<'py>(
 }
 
 pub(super) fn collect_ids(ids: &Bound<'_, PyAny>, kind: GridKind) -> PyResult<CollectedCellIds> {
-    if ids.is_instance_of::<pyo3::types::PyBytes>()
-        || ids.is_instance_of::<pyo3::types::PyByteArray>()
-        || (ids.is_instance_of::<pyo3::types::PyMemoryView>()
-            && matches!(
-                ids.getattr("format")?.extract::<String>()?.as_str(),
-                "B" | "b" | "c"
-            ))
-    {
+    if super::is_byte_payload(ids)? {
         return Err(PyTypeError::new_err(
             "byte payloads are not cell collections; use payload.decode() for one textual token or a list/uint64 array for numeric ids",
         ));
@@ -653,14 +646,7 @@ pub(super) fn collect_inferred_ids(
     values: &Bound<'_, PyAny>,
 ) -> PyResult<(GridKind, CollectedCellIds)> {
     reject_masked_array(values)?;
-    if values.is_instance_of::<pyo3::types::PyBytes>()
-        || values.is_instance_of::<pyo3::types::PyByteArray>()
-        || (values.is_instance_of::<pyo3::types::PyMemoryView>()
-            && matches!(
-                values.getattr("format")?.extract::<String>()?.as_str(),
-                "B" | "b" | "c"
-            ))
-    {
+    if super::is_byte_payload(values)? {
         return Err(PyTypeError::new_err(
             "byte payloads are not cell collections; use payload.decode() for one textual token or a list/uint64 array for numeric ids",
         ));

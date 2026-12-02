@@ -11,9 +11,10 @@ use metric::MetricPlan;
 use topology::TopologyPlan;
 
 pub(crate) use super::metric::{
-    ChartBox, ChartEdgeDifferential, ChartEdgeDifferentialBounds, ChartMetric,
-    ChartPointDistanceSample, DwithinOutcome, GeodesicMetric, GeodesicNumericalPolicy,
-    IndexedSegment, PointEdgeMinimum, PointEdgeQuery, PointEdgeQueryResult,
+    ChartBox, ChartMetric, ChartPointDistanceSample, DwithinOutcome, GeodesicMetric,
+    GeodesicNumericalPolicy, IndexedSegment, MetricEstimate, NearestDistanceBounds,
+    PointEdgeMinimum, PointEdgeQuery, PointEdgeQueryResult, SourceCurveDifferential,
+    SourceCurveDifferentialBounds,
 };
 use crate::HeapSize;
 use crate::error::Result;

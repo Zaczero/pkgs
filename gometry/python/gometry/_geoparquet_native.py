@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from gometry._arrow import (
@@ -65,7 +66,7 @@ def _logical_crs(
 
 def _extension_frame(
     field: Any, crs: str | None, schema: Any
-) -> tuple[str | None, float | None]:
+) -> tuple[str | None, float | None, str | None]:
     arrow_type = field.type
     extension_name = getattr(arrow_type, 'extension_name', None)
     raw_name = (field.metadata or {}).get(b'ARROW:extension:name')
@@ -86,25 +87,29 @@ def _extension_frame(
     raw_metadata = (field.metadata or {}).get(b'ARROW:extension:metadata')
     if raw_metadata is not None:
         declarations.append(raw_metadata)
-    frame: tuple[str | None, float | None] = (None, None)
+    frame: tuple[str | None, float | None, str | None] = (None, None, None)
     for serialized in declarations:
         declared = _extension_metadata_frame(serialized, crs, schema)
         if _embedded_frame_conflicts(
-            *declared,
+            declared[0],
+            declared[1],
             frame[0] if frame[0] is not None else declared[0],
             frame[1] if frame[1] is not None else declared[1],
+            embedded_model=declared[2],
+            declared_model=frame[2] if frame[2] is not None else declared[2],
         ):
             raise _metadata_error('native Parquet Arrow frame declarations conflict')
         frame = (
             declared[0] if declared[0] is not None else frame[0],
             declared[1] if declared[1] is not None else frame[1],
+            declared[2] if declared[2] is not None else frame[2],
         )
     return frame
 
 
 def _extension_metadata_frame(
     serialized: bytes, crs: str | None, schema: Any
-) -> tuple[str | None, float | None]:
+) -> tuple[str | None, float | None, str]:
     try:
         metadata = json.loads(serialized or b'{}')
     except (ValueError, UnicodeDecodeError) as error:
@@ -146,12 +151,6 @@ def _extension_metadata_frame(
         metadata['crs'] = _crs_projjson(referenced_crs)
         metadata['crs_type'] = 'projjson'
         serialized = json.dumps(metadata).encode()
-    if isinstance(metadata, dict) and metadata.get('edges', 'planar') != 'planar':
-        raise _metadata_error(
-            'native GEOMETRY conflicts with Arrow edge metadata; gometry uses '
-            'straight source-chart edges. Explicitly convert nonplanar curves '
-            'to linear edges before reading'
-        )
     try:
         return _metadata_frame(serialized or b'{}')
     except GeometryError as error:
@@ -199,21 +198,32 @@ def admit_native_columns(
                 'GeoParquet 2.0 geometry declarations must match native logical columns'
             )
 
+    # Metadata mappings are input views. Keep the returned updates in owned
+    # dictionaries so GEOGRAPHY edge semantics and embedded epochs do not mutate
+    # a caller-owned mapping.
+    metadata = dict(metadata)
+    columns = metadata.get('columns')
+    if isinstance(columns, Mapping):
+        metadata['columns'] = dict(columns)
+
     fields = list(schema)
     for name, declaration in logical.items():
-        if declaration['Type'] == 'Geography':
-            raise _metadata_error(
-                f'column {name!r} uses GEOGRAPHY with nonplanar edges; gometry '
-                'uses straight source-chart edges. Explicitly convert the curves '
-                'and re-encode as GEOMETRY before reading'
-            )
         if name not in metadata.get('columns', {}):
             raise _metadata_error(
                 f'native geometry column {name!r} is absent from geo metadata'
             )
-        column_meta, encoding, declared_crs, epoch = _validate_column_metadata(
+        column_meta, encoding, declared_crs, epoch, model = _validate_column_metadata(
             metadata, name
         )
+        if declaration['Type'] == 'Geography':
+            if 'edges' in column_meta and model != 'spherical':
+                raise _metadata_error(
+                    f'column {name!r} GEOGRAPHY semantics conflict with planar edge metadata'
+                )
+            model = 'spherical'
+            column_meta = dict(column_meta)
+            column_meta['edges'] = model
+            metadata['columns'][name] = column_meta
         crs = _logical_crs(
             declaration,
             schema,
@@ -241,26 +251,35 @@ def admit_native_columns(
                     f'native geometry column {name!r} must occur exactly once in stored Arrow schema'
                 )
             declarations.append(stored_schema.field(stored_index))
-        embedded_crs, embedded_epoch = None, None
+        embedded_crs, embedded_epoch, embedded_model = None, None, None
         for declaration_field in declarations:
-            next_crs, next_epoch = _extension_frame(declaration_field, crs, schema)
+            next_crs, next_epoch, next_model = _extension_frame(
+                declaration_field, crs, schema
+            )
             if _embedded_frame_conflicts(
                 next_crs,
                 next_epoch,
                 embedded_crs if embedded_crs is not None else next_crs,
                 embedded_epoch if embedded_epoch is not None else next_epoch,
+                embedded_model=next_model,
+                declared_model=(
+                    embedded_model if embedded_model is not None else next_model
+                ),
             ):
                 raise _metadata_error(
                     f'column {name!r} stored Arrow frame conflicts with native Parquet Arrow frame'
                 )
             embedded_crs = next_crs if next_crs is not None else embedded_crs
             embedded_epoch = next_epoch if next_epoch is not None else embedded_epoch
+            embedded_model = next_model if next_model is not None else embedded_model
         if _embedded_frame_conflicts(
             embedded_crs,
             embedded_epoch,
             declared_crs,
             epoch,
             declared_epoch_present='epoch' in column_meta,
+            embedded_model=embedded_model,
+            declared_model=model,
         ):
             raise _metadata_error(
                 f'column {name!r} Arrow frame conflicts with native Parquet frame'
@@ -272,7 +291,7 @@ def admit_native_columns(
             epoch = embedded_epoch
         storage = getattr(field.type, 'storage_type', field.type)
         extension = _extension_type_from_storage(
-            pa, 'geoarrow.wkb', storage, declared_crs, epoch
+            pa, 'geoarrow.wkb', storage, declared_crs, epoch, model=model
         )
         field_metadata = {
             key: value

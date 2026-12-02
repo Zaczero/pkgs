@@ -1,77 +1,148 @@
-use super::super::emission::plan::QDiagnosticLine;
-use super::{
-    CompletedQDrawing, CoordinateAxes, EmittedVertex, EvaluationBudget, EvaluationOnly,
-    ExactGeographicTopology, ExpansionBudget, GeometryErrorKind, OverlayOp, QCoordinates,
-    QEmbeddingCertification, QEmissionPlan, QProducer, ResourceError, Result, SealedSourceDrawing,
-    SearchAccount, SearchOutcome, Shape, SourceArcMetricAccess, SourceRowId,
-    boundary_source_points_with_work, certify_and_search_q_embedding, certify_nearest_ring_roles,
-    finish_geographic, node_injectivity_collisions_with_work, node_ordinates,
-    source_point_coordinates_with_work, write_completed_native,
-};
-use crate::geometry::publication::{
-    PendingPublicationRow, ProducerDrawingReceipt, ProducerReceipt, PublicationCall,
-    PublicationOutcome, PublicationRejection, StorageTarget, finish_producer_drawing,
-};
+//! Geographic construction, source-field evaluation and literal publication.
 
-impl QEmissionPlan {
-    pub(in crate::geometry::topology) fn build_pooled_linework<M: crate::geometry::ChartMetric>(
-        topology: &ExactGeographicTopology,
-        producer: QProducer,
-        diagnostics: bool,
-        strict: bool,
-        declared_axes: CoordinateAxes,
-        metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
-        work: &mut impl SearchAccount,
-    ) -> Result<(Shape, Vec<QDiagnosticLine>)> {
-        if !producer.is_pooled_linework() {
-            return Err(GeometryErrorKind::Invalid(
-                "pooled linework emitter received a non-linework producer".into(),
-            )
-            .into());
-        }
-        let mut expansion_budget = ExpansionBudget::new(producer.operation(), "computed edges");
-        let plan = match producer {
-            QProducer::Node => Self::build_node(topology, work)?,
-            QProducer::Polygonize => Self::build_polygonize(topology, diagnostics, work)?,
-            QProducer::BuildArea => Self::build_area(topology, work)?,
-            QProducer::Overlay | QProducer::Boundary => {
-                return Err(GeometryErrorKind::Invalid(
-                    "pooled linework emitter received a non-linework producer".into(),
-                )
-                .into());
-            },
-        };
-        let nearest = QCoordinates::build_with_work(topology, work)?;
-        let source_points = source_point_coordinates_with_work(topology, work)?;
-        let embedding = resolve_q_embedding(
+use super::super::linework::{DiagnosticKind, QDiagnosticLine, QProducer};
+use super::super::q::{ExactGeographicTopology, QRecipient, RetainedQDrawing};
+use crate::error::{ResourceError, Result};
+use crate::geometry::embedding_search::account::{EvaluationBudget, EvaluationOnly, SearchAccount};
+use crate::geometry::ordinates::SourceArcMetricAccess;
+use crate::geometry::publication::{
+    FinishedGeometry, PendingPublicationRow, ProducerDrawingReceipt, StorageTarget,
+    finish_producer_drawing,
+};
+use crate::geometry::topology::exact::SourceRowId;
+use crate::geometry::{CoordinateAxes, GeometryErrorKind, GeometryKind, OverlayOp, Shape};
+
+/// Construct pooled linework and diagnostics from the one admitted native Q.
+pub(super) fn construct_geographic_linework<M: crate::geometry::ChartMetric>(
+    topology: &ExactGeographicTopology,
+    producer: QProducer,
+    diagnostics: bool,
+    strict: bool,
+    declared_axes: CoordinateAxes,
+    metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
+    work: &mut impl SearchAccount,
+) -> Result<(Shape, Vec<QDiagnosticLine>)> {
+    let mut expansion_budget = topology.expansion_budget(producer.operation(), "computed edges");
+    let drawing = RetainedQDrawing::build(topology, producer.operation(), work)?;
+    drawing.charge_growth(topology, &mut expansion_budget, work)?;
+    if matches!(producer, QProducer::Node) {
+        let shape = drawing.emit_layout(
             topology,
-            &plan,
-            &source_points,
-            &nearest,
+            drawing.noded_layout(),
             declared_axes,
             strict,
-            producer.operation(),
+            None,
             metric_access,
-            &mut expansion_budget,
             work,
         )?;
-        into_pooled_q_drawing(embedding, topology.publication_frame())
+        let shape = match shape {
+            Shape::LineString(line) => Shape::multi_line_string(line.axes(), vec![line]),
+            shape @ (Shape::Point(_)
+            | Shape::MultiPoint(_)
+            | Shape::MultiLineString(_)
+            | Shape::Polygon(_)
+            | Shape::MultiPolygon(_)
+            | Shape::GeometryCollection(_)
+            | Shape::Empty(..)) => {
+                if shape.is_empty() {
+                    Shape::typed_empty(GeometryKind::MultiLineString, declared_axes)
+                } else {
+                    shape
+                }
+            },
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
+        };
+        return Ok((shape, Vec::new()));
     }
+    let (layout, diagnostics) = drawing.linework_layout(
+        topology,
+        matches!(producer, QProducer::BuildArea),
+        diagnostics,
+        work,
+    )?;
+    let mut tags = Vec::with_capacity(diagnostics.len());
+    let mut recipients = Vec::with_capacity(diagnostics.len().wrapping_add(1));
+    recipients.push(QRecipient {
+        layout,
+        axes: declared_axes,
+        strict,
+        source_row: None,
+    });
+    for diagnostic in diagnostics {
+        tags.push((diagnostic.kind, diagnostic.row));
+        recipients.push(QRecipient {
+            layout: diagnostic.layout,
+            axes: declared_axes,
+            strict,
+            source_row: Some(diagnostic.row),
+        });
+    }
+    let mut shapes = drawing
+        .emit_recipients(topology, recipients, metric_access, work)?
+        .into_iter();
+    let output = shapes
+        .next()
+        .expect("native Q linework has its primary recipient");
+    let mut diagnostics = Vec::with_capacity(tags.len());
+    for ((kind, row), shape) in tags.into_iter().zip(shapes) {
+        let Shape::LineString(line) = shape else {
+            return Err(GeometryErrorKind::message(
+                "native Q diagnostic curve did not produce one line",
+            ));
+        };
+        let coordinates = if kind == DiagnosticKind::InvalidRing {
+            let mut points = line.iter().collect::<Vec<_>>();
+            points.push(*points.first().expect("diagnostic curve has an endpoint"));
+            crate::geometry::CoordSeq::try_from_points(&points)?
+        } else {
+            line.as_coords().clone()
+        };
+        diagnostics.push(QDiagnosticLine {
+            kind,
+            source_row: SourceRowId(u32::try_from(row).map_err(|_| ResourceError::SizeOverflow)?),
+            coordinates,
+        });
+    }
+    Ok((output, diagnostics))
 }
 
-pub(super) fn exact_geographic_overlay<M: crate::geometry::ChartMetric>(
+pub(in crate::geometry) fn exact_geographic_overlay<M: crate::geometry::ChartMetric>(
     topology: &ExactGeographicTopology,
     operation: OverlayOp,
     declared_axes: CoordinateAxes,
     strict: bool,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
 ) -> Result<Shape> {
-    let (embedding, _budget) =
-        certify_geographic_overlay(topology, operation, declared_axes, strict, metric_access)?;
-    publish_q_overlay(embedding)
+    let (shape, _budget) =
+        construct_geographic_overlay(topology, operation, declared_axes, strict, metric_access)?;
+    finish_native_q_shape(topology, shape)?
+        .into_scalar()
+        .map(|(shape, _)| shape)
 }
 
-pub(super) fn exact_geographic_overlay_pending_row<M: crate::geometry::ChartMetric>(
+/// Nominate one shared quotient contact and publish operand-scoped fields.
+pub(in crate::geometry) fn exact_geographic_contact_pair<M: crate::geometry::ChartMetric>(
+    topology: &ExactGeographicTopology,
+    axes: [CoordinateAxes; 2],
+    metric: Option<&SourceArcMetricAccess<'_, '_, M>>,
+) -> Result<Option<(crate::geometry::Point, crate::geometry::Point)>> {
+    let operation = "nearest_points";
+    let mut budget = EvaluationBudget::new(operation, 0)?;
+    let mut work = EvaluationOnly::new(&mut budget);
+    crate::geometry::topology::q::OriginalChartSelection::new(
+        topology,
+        OverlayOp::Intersection,
+        &mut work,
+    )?
+    .contact_pair(axes, metric, &mut work)
+}
+
+pub(in crate::geometry) fn exact_geographic_overlay_pending_row<M: crate::geometry::ChartMetric>(
     topology: &ExactGeographicTopology,
     operation: OverlayOp,
     declared_axes: CoordinateAxes,
@@ -79,38 +150,35 @@ pub(super) fn exact_geographic_overlay_pending_row<M: crate::geometry::ChartMetr
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
     logical_row: usize,
 ) -> Result<PendingPublicationRow> {
-    let (embedding, budget) =
-        certify_geographic_overlay(topology, operation, declared_axes, strict, metric_access)?;
-    pending_q_array_row(
-        embedding.drawing,
+    let (shape, budget) =
+        construct_geographic_overlay(topology, operation, declared_axes, strict, metric_access)?;
+    finish_native_q_shape(topology, shape)?.into_pending_row(
         logical_row,
         budget,
         topology.publication_frame(),
     )
 }
 
-fn certify_geographic_overlay<M: crate::geometry::ChartMetric>(
+fn construct_geographic_overlay<M: crate::geometry::ChartMetric>(
     topology: &ExactGeographicTopology,
     operation: OverlayOp,
     declared_axes: CoordinateAxes,
     strict: bool,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
-) -> Result<(CertifiedQEmission, EvaluationBudget)> {
+) -> Result<(Shape, EvaluationBudget)> {
     let mut budget = EvaluationBudget::new(operation.name(), 0)?;
     let embedding = {
         let mut preparation_work = EvaluationOnly::new(&mut budget);
-        let mut expansion_budget = ExpansionBudget::new(operation.name(), "computed edges");
-        let plan = QEmissionPlan::build(topology, operation, &mut preparation_work)?;
-        let nearest = QCoordinates::build_with_work(topology, &mut preparation_work)?;
-        let source_points = source_point_coordinates_with_work(topology, &mut preparation_work)?;
-        resolve_q_embedding(
+        let mut expansion_budget = topology.expansion_budget(operation.name(), "computed edges");
+        crate::geometry::topology::q::OriginalChartSelection::new(
             topology,
-            &plan,
-            &source_points,
-            &nearest,
+            operation,
+            &mut preparation_work,
+        )?
+        .realize(
+            operation,
             declared_axes,
             strict,
-            operation.name(),
             metric_access,
             &mut expansion_budget,
             &mut preparation_work,
@@ -119,35 +187,38 @@ fn certify_geographic_overlay<M: crate::geometry::ChartMetric>(
     Ok((embedding, budget))
 }
 
-pub(super) fn exact_geographic_boundary<M: crate::geometry::ChartMetric>(
+pub(in crate::geometry) fn exact_geographic_boundary<M: crate::geometry::ChartMetric>(
     topology: &ExactGeographicTopology,
     declared_axes: CoordinateAxes,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
 ) -> Result<Shape> {
-    let (embedding, _budget) = certify_geographic_boundary(topology, declared_axes, metric_access)?;
-    publish_q_overlay(embedding)
+    let (shape, _budget) = construct_geographic_boundary(topology, declared_axes, metric_access)?;
+    finish_native_q_shape(topology, shape)?
+        .into_scalar()
+        .map(|(shape, _)| shape)
 }
 
-pub(super) fn exact_geographic_boundary_pending_row<M: crate::geometry::ChartMetric>(
+pub(in crate::geometry) fn exact_geographic_boundary_pending_row<
+    M: crate::geometry::ChartMetric,
+>(
     topology: &ExactGeographicTopology,
     declared_axes: CoordinateAxes,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
     logical_row: usize,
 ) -> Result<PendingPublicationRow> {
-    let (embedding, budget) = certify_geographic_boundary(topology, declared_axes, metric_access)?;
-    pending_q_array_row(
-        embedding.drawing,
+    let (shape, budget) = construct_geographic_boundary(topology, declared_axes, metric_access)?;
+    finish_native_q_shape(topology, shape)?.into_pending_row(
         logical_row,
         budget,
         topology.publication_frame(),
     )
 }
 
-fn certify_geographic_boundary<M: crate::geometry::ChartMetric>(
+fn construct_geographic_boundary<M: crate::geometry::ChartMetric>(
     topology: &ExactGeographicTopology,
     declared_axes: CoordinateAxes,
     metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
-) -> Result<(CertifiedQEmission, EvaluationBudget)> {
+) -> Result<(Shape, EvaluationBudget)> {
     if topology.sources.row_count != 1 {
         return Err(GeometryErrorKind::Invalid(
             "an exact geographic boundary requires one source row".into(),
@@ -157,279 +228,36 @@ fn certify_geographic_boundary<M: crate::geometry::ChartMetric>(
     let mut budget = EvaluationBudget::new("geographic boundary", 0)?;
     let embedding = {
         let mut preparation_work = EvaluationOnly::new(&mut budget);
-        let mut expansion_budget = ExpansionBudget::new("geographic boundary", "computed edges");
-        let (plan, _support) = QEmissionPlan::build_boundary(topology, &mut preparation_work)?;
-        let source_points =
-            boundary_source_points_with_work(topology, SourceRowId(0), &mut preparation_work)?;
-        let nearest = QCoordinates::build_with_work(topology, &mut preparation_work)?;
-        resolve_q_embedding(
+        let mut expansion_budget =
+            topology.expansion_budget("geographic boundary", "computed edges");
+        let drawing = RetainedQDrawing::build(topology, "boundary", &mut preparation_work)?;
+        drawing.charge_growth(topology, &mut expansion_budget, &mut preparation_work)?;
+        let layout = drawing.boundary_layout(topology, &mut preparation_work)?;
+        let shape = drawing.emit_layout(
             topology,
-            &plan,
-            &source_points,
-            &nearest,
+            layout,
             declared_axes,
             false,
-            "geographic boundary",
+            Some(0),
             metric_access,
-            &mut expansion_budget,
             &mut preparation_work,
-        )?
+        )?;
+        if shape.is_empty() {
+            Shape::typed_empty(GeometryKind::MultiLineString, declared_axes)
+        } else {
+            shape
+        }
     };
     Ok((embedding, budget))
 }
 
-fn pending_q_array_row(
-    sealed: CompletedQDrawing,
-    logical_row: usize,
-    work: EvaluationBudget,
-    output_frame: &crate::Frame,
-) -> Result<PendingPublicationRow> {
-    match sealed {
-        CompletedQDrawing::Native(native) => {
-            native
-                .sealed
-                .into_pending_row(logical_row, work, output_frame)
-        },
-        CompletedQDrawing::Source(source) => {
-            source
-                .sealed
-                .into_pending_row(logical_row, work, output_frame)
-        },
-        CompletedQDrawing::Drawing { .. } => Err(GeometryErrorKind::Invalid(
-            "pooled drawing requires its producer publication destination".into(),
-        )
-        .into()),
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::geometry::topology) enum QEmbeddingChoice {
-    Nearest,
-    Searched,
-}
-
-pub(in crate::geometry::topology) struct CertifiedQEmission {
-    pub(in crate::geometry::topology) drawing: CompletedQDrawing,
-    #[cfg(test)]
-    pub(in crate::geometry::topology) choice: QEmbeddingChoice,
-    #[cfg(test)]
-    pub(in crate::geometry::topology) coordinates: QCoordinates,
-}
-
-pub(in crate::geometry::topology) fn write_certified_q_emission(
-    embedding: CertifiedQEmission,
-) -> Result<Shape> {
-    match embedding.drawing {
-        CompletedQDrawing::Source(source) => Ok(source.sealed.into_scalar()?.0),
-        CompletedQDrawing::Native(native) => write_completed_native(native),
-        CompletedQDrawing::Drawing { shape, frame, .. } => {
-            let receipt = ProducerDrawingReceipt::drawing(shape)?;
-            finish_producer_drawing(receipt, frame, StorageTarget::Scalar)?
-                .into_scalar()
-                .map(|(shape, _)| shape)
-        },
-    }
-}
-
-fn into_pooled_q_drawing(
-    embedding: CertifiedQEmission,
-    output_frame: &crate::Frame,
-) -> Result<(Shape, Vec<QDiagnosticLine>)> {
-    match embedding.drawing {
-        CompletedQDrawing::Drawing {
-            shape,
-            diagnostic_lines,
-            frame,
-        } => {
-            if frame != *output_frame {
-                return Err(GeometryErrorKind::Invalid(
-                    "checked Q result frame does not match its admitted output frame".into(),
-                )
-                .into());
-            }
-            Ok((shape, diagnostic_lines))
-        },
-        CompletedQDrawing::Source(_) | CompletedQDrawing::Native(_) => {
-            Err(GeometryErrorKind::Invalid(
-                "pooled completion returned a preliminary sealed output".into(),
-            )
-            .into())
-        },
-    }
-}
-
-pub(in crate::geometry::topology) fn resolve_q_embedding<
-    M: crate::geometry::ChartMetric,
-    A: SearchAccount,
->(
+fn finish_native_q_shape(
     topology: &ExactGeographicTopology,
-    plan: &QEmissionPlan,
-    source_points: &[Option<EmittedVertex<'_>>],
-    nearest: &QCoordinates,
-    declared_axes: CoordinateAxes,
-    strict: bool,
-    operation: &'static str,
-    metric_access: Option<&SourceArcMetricAccess<'_, '_, M>>,
-    expansion_budget: &mut ExpansionBudget,
-    preparation_work: &mut A,
-) -> Result<CertifiedQEmission> {
-    let drawing = plan.drawing(topology, nearest, source_points, preparation_work)?;
-    let mut live_node_keys = drawing.live_node_keys(topology.sources.frame, preparation_work)?;
-    let identity_conflicts =
-        node_injectivity_collisions_with_work(&mut live_node_keys, preparation_work)?;
-    preparation_work.charge_into_error(
-        u64::try_from(live_node_keys.len()).map_err(|_| ResourceError::SizeOverflow)?,
-    )?;
-    let has_rounded_constructed_node = nearest.has_inexact_nodes_with_work(
-        topology,
-        live_node_keys.iter().map(|(_, node)| *node),
-        preparation_work,
-    )?;
-    let source_reuse =
-        plan.source_reuse_is_proven(topology, &drawing, source_points, preparation_work)?;
-    let needs_q_certificate = !identity_conflicts.is_empty()
-        || has_rounded_constructed_node
-        || plan.force_native
-        || !source_reuse;
-    #[cfg(test)]
-    let mut choice = QEmbeddingChoice::Nearest;
-    #[cfg(test)]
-    let mut test_coordinates = nearest.clone();
-    let completed = if needs_q_certificate {
-        let ordinates = node_ordinates(topology, declared_axes, metric_access, preparation_work)?;
-        let published_inventory = plan.fragment_recipes.publish_with_expansion_budget(
-            topology,
-            nearest,
-            expansion_budget,
-            preparation_work,
-        )?;
-        // Each fragment contributes one base leaf; each inserted sample adds one more.
-        let published_leaves = published_inventory
-            .fragments
-            .len()
-            .checked_add(published_inventory.samples.len())
-            .ok_or(ResourceError::SizeOverflow)?;
-        preparation_work
-            .budget_mut()
-            .set_published_leaves(published_leaves)?;
-        let emission = plan.embedding_emission(
-            topology,
-            source_points,
-            &published_inventory,
-            preparation_work,
-        )?;
-        let certification = QEmbeddingCertification {
-            topology,
-            emission: &emission,
-            nearest,
-            ordinates: &ordinates,
-            declared_axes,
-            strict_axes: strict,
-            operation,
-            metric_access,
-        };
-        let pass = match certify_and_search_q_embedding(
-            &certification,
-            &live_node_keys,
-            drawing,
-            preparation_work,
-        )? {
-            SearchOutcome::Pass(pass) => pass,
-            SearchOutcome::Exhausted => {
-                return Err(GeometryErrorKind::unrepresentable_output(operation));
-            },
-        };
-        #[cfg(test)]
-        {
-            choice = if pass.searched {
-                QEmbeddingChoice::Searched
-            } else {
-                QEmbeddingChoice::Nearest
-            };
-            test_coordinates = pass.coordinates.clone();
-        }
-        let output = pass.output;
-        output.drawing
-    } else {
-        let ordinates = node_ordinates(topology, declared_axes, metric_access, preparation_work)?;
-        let ring_roles = certify_nearest_ring_roles(topology, &drawing, preparation_work)?;
-        if plan.producer.is_pooled_linework() {
-            let (shape, _layout, diagnostic_lines) = plan.write_source_drawing_parts(
-                drawing,
-                &ring_roles,
-                &ordinates,
-                None,
-                None,
-                declared_axes,
-                strict,
-                operation,
-                preparation_work,
-            )?;
-            CompletedQDrawing::Drawing {
-                shape,
-                frame: topology.publication_frame().clone(),
-                diagnostic_lines,
-            }
-        } else {
-            let source = plan.seal_source_drawing(
-                drawing,
-                &ring_roles,
-                &ordinates,
-                None,
-                None,
-                declared_axes,
-                strict,
-                operation,
-                preparation_work,
-            )?;
-            let receipt = super::super::q_embedding::publication::SourceOnlyPublication::new(
-                source,
-                topology,
-                None,
-                &ordinates,
-                None,
-                &[],
-                &[],
-                &[],
-            );
-            match finish_geographic(
-                PublicationCall::new(
-                    ProducerReceipt::QSourceOnly(receipt),
-                    topology.publication_frame().clone(),
-                    preparation_work,
-                ),
-                StorageTarget::Scalar,
-            )? {
-                PublicationOutcome::Pass(finished) => {
-                    CompletedQDrawing::Source(SealedSourceDrawing { sealed: finished })
-                },
-                PublicationOutcome::Reject(PublicationRejection::SourceOnly(_)) => {
-                    return Err(GeometryErrorKind::Invalid(
-                        "unchanged Q source output failed its literal binding".into(),
-                    )
-                    .into());
-                },
-                PublicationOutcome::Reject(_) => {
-                    return Err(GeometryErrorKind::Invalid(
-                        "Q source-only finisher returned a non-source rejection".into(),
-                    )
-                    .into());
-                },
-            }
-        }
-    };
-    Ok(CertifiedQEmission {
-        drawing: completed,
-        #[cfg(test)]
-        choice,
-        #[cfg(test)]
-        coordinates: test_coordinates,
-    })
-}
-
-pub(in crate::geometry::topology) fn publish_q_overlay(
-    embedding: CertifiedQEmission,
-) -> Result<Shape> {
-    write_certified_q_emission(embedding)
+    shape: Shape,
+) -> Result<FinishedGeometry> {
+    finish_producer_drawing(
+        ProducerDrawingReceipt::drawing(shape)?,
+        topology.publication_frame().clone(),
+        StorageTarget::Scalar,
+    )
 }

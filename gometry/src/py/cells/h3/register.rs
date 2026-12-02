@@ -1,15 +1,19 @@
 use h3o::CellIndex;
 
-use super::tile::H3TileError;
-use crate::grid::h3_coverer::{H3CoverError, H3CoverPlan, H3TraversalRule, h3_cover_shape};
+use super::cell::_unpickle_h3_cell_v1;
+use super::tile::{H3TileError, h3_tile_planar};
+use crate::grid::h3_coverer::{
+    H3CoverError, H3CoverPlan, H3TraversalRule, SphericalH3Rule, h3_cover_planar_shape,
+    h3_cover_shape, h3_cover_spherical,
+};
 use crate::py::cells::coverage_ops::{
     GridCoverError, coverage_factory_shapes, envelope_window_shapes,
 };
 use crate::py::cells::h3::{
-    _unpickle_h3_cell_v1, _unpickle_h3_edge_array_v1, _unpickle_h3_edge_v1,
-    _unpickle_h3_vertex_array_v1, _unpickle_h3_vertex_v1, PyH3Cell, PyH3Edge, PyH3EdgeArray,
-    PyH3EdgeArrayIter, PyH3Vertex, PyH3VertexArray, PyH3VertexArrayIter, Resolution, h3_base_cells,
-    h3_bounding_cell, h3_cells, h3_cover, h3_pentagons, h3_tile,
+    _unpickle_h3_edge_array_v1, _unpickle_h3_edge_v1, _unpickle_h3_vertex_array_v1,
+    _unpickle_h3_vertex_v1, PyH3Cell, PyH3Edge, PyH3EdgeArray, PyH3EdgeArrayIter, PyH3Vertex,
+    PyH3VertexArray, PyH3VertexArrayIter, Resolution, h3_base_cells, h3_bounding_cell, h3_cells,
+    h3_cover, h3_pentagons, h3_tile,
 };
 use crate::py::cells::{
     Bound, CellRule, GeometryError, H3_MAX_RESOLUTION, PyAny, PyGeometry, PyModule,
@@ -39,7 +43,8 @@ impl From<H3TileError> for GridCoverError {
 pub(in crate::py::cells) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::add_functions!(m;
         h3_cells, h3_cover, h3_bounding_cell,
-        h3_pentagons, h3_base_cells, _unpickle_h3_cell_v1, _unpickle_h3_vertex_v1,
+        h3_pentagons, h3_base_cells,
+        _unpickle_h3_cell_v1, _unpickle_h3_vertex_v1,
         _unpickle_h3_vertex_array_v1, _unpickle_h3_edge_v1, _unpickle_h3_edge_array_v1,
     );
     crate::add_classes!(
@@ -52,9 +57,10 @@ pub(in crate::py::cells) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Build an H3 coverage of `geometry` (the ``h3_cover`` backend).
 ///
-/// `within`, `overlap`, and `bbox` share the certified affine traversal; center
-/// retains its specialized point-probe tiler.  Inspection remains cold for every
-/// visible rule and rebuilds the same certified overlap traversal on demand.
+/// Spherical membership uses the selected native complex and native H3 cell
+/// vectors. Bbox coverage instead covers each component's model-aware bounds.
+/// Planar paths retain literal travel through periodic-image queries; Chart
+/// rules retain their selected native support.
 pub(super) fn build_coverage(
     geometry: &PyGeometry,
     resolution: Resolution,
@@ -64,25 +70,58 @@ pub(super) fn build_coverage(
     if geometry.shape.is_empty() {
         return Err(GridCoverError::Empty("H3"));
     }
-    match cell_rule {
-        // Center retains its specialized native tiler. The split shape is only
-        // a traversal/seed working image; membership stays unsplit and normalized.
-        CellRule::Center => {
-            let cover_shape = coverage_factory_shapes(geometry, "H3")?;
-            let authority = geometry.prepared_plan();
-            let crate::geometry::TopologyDomain::Geographic(frame) =
-                crate::geometry::topology_domain(&geometry.frame)?
-            else {
-                unreachable!("H3 membership geometry has a geographic frame")
-            };
-            let annotated = h3_tile(
-                &cover_shape,
-                &authority,
-                &geometry.frame_cache(),
-                frame,
-                resolution,
+    let domain = crate::geometry::topology_domain(&geometry.frame)?;
+    if let crate::geometry::TopologyDomain::Spherical(frame) = domain {
+        if cell_rule == CellRule::Bbox {
+            let mut windows = Vec::new();
+            geometry
+                .shape
+                .try_for_each_first_component(&mut |component| {
+                    if let Some(bounds) =
+                        crate::geometry::spherical_shape_bounds(&component.to_shape(), frame)?
+                    {
+                        windows.push(crate::geometry::geographic_bounds_chart(bounds, frame)?);
+                    }
+                    Ok::<_, crate::error::Error>(())
+                })?;
+            let source = crate::geometry::Shape::geometry_collection(windows)?;
+            let cells = h3_cover_shape(
+                &source,
+                &H3CoverPlan::new(resolution),
+                H3TraversalRule::Overlap,
                 max_cells,
             )?;
+            return Ok(cells.into_iter().map(|cell| cell.cell).collect());
+        }
+        let rule = match cell_rule {
+            CellRule::Center => SphericalH3Rule::Center,
+            CellRule::Within => SphericalH3Rule::Within,
+            CellRule::Overlap => SphericalH3Rule::Overlap,
+            CellRule::Bbox => unreachable!("bbox coverage uses component bounds"),
+        };
+        let cells = h3_cover_spherical(
+            geometry.shape.as_ref(),
+            frame,
+            &H3CoverPlan::new(resolution),
+            rule,
+            max_cells,
+        )?;
+        return Ok(cells.into_iter().map(|cell| cell.cell).collect());
+    }
+    match cell_rule {
+        // Every center rule retains its complete admitted source.
+        CellRule::Center => {
+            let annotated = match domain {
+                crate::geometry::TopologyDomain::Cartesian => {
+                    h3_tile_planar(geometry.shape.as_ref(), resolution, max_cells)?
+                },
+                crate::geometry::TopologyDomain::Chart(_) => {
+                    h3_tile(geometry.shape.as_ref(), resolution, max_cells)?
+                },
+                crate::geometry::TopologyDomain::Spherical(_) => {
+                    unreachable!("Spherical coverage was dispatched above")
+                },
+            };
             Ok(annotated.into_iter().map(|cell| cell.cell).collect())
         },
         CellRule::Within | CellRule::Overlap | CellRule::Bbox => {
@@ -97,17 +136,19 @@ pub(super) fn build_coverage(
                 ),
                 CellRule::Center => unreachable!("center uses the specialized tiler"),
             };
-            let annotated = h3_cover_shape(
+            let planar =
+                source.is_some() || matches!(domain, crate::geometry::TopologyDomain::Cartesian);
+            let cover = if planar {
+                h3_cover_planar_shape
+            } else {
+                h3_cover_shape
+            };
+            let annotated = cover(
                 source.as_ref().unwrap_or_else(|| geometry.shape.as_ref()),
                 &H3CoverPlan::new(resolution),
                 rule,
                 max_cells,
             )?;
-            // `within` is the universal mirror of overlap completeness. A
-            // chord proxy may witness contact, but it cannot certify that the
-            // true spherical cell stays inside the affine lon/lat source.
-            // Therefore uncertainty fails CLOSED here (exclude Boundary), the
-            // deliberate inverse of overlap's fail-OPEN completeness rule.
             Ok(annotated.into_iter().map(|cell| cell.cell).collect())
         },
     }
@@ -134,4 +175,43 @@ pub(super) fn h3_resolution_from_i64(value: i64) -> PyResult<Resolution> {
 
 pub(in crate::py::cells) fn parse_h3_resolution(value: &Bound<'_, PyAny>) -> PyResult<Resolution> {
     h3_resolution_from_i64(py_i64_required("H3 resolution", value)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::space::GeometryModel;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native CRS/source construction")]
+    fn geographic_crs_planar_h3_rules_keep_the_literal_wide_polygon() {
+        let shape =
+            crate::io::parse_wkt("POLYGON((-170 -10,170 -10,170 10,-170 10,-170 -10))").unwrap();
+        let geometry = PyGeometry::wgs84(shape);
+        assert_eq!(geometry.frame.model(), GeometryModel::Planar);
+        let resolution = Resolution::One;
+        let cell = h3o::LatLng::new(0.0, 0.0).unwrap().to_cell(resolution);
+        for rule in [
+            CellRule::Center,
+            CellRule::Within,
+            CellRule::Overlap,
+            CellRule::Bbox,
+        ] {
+            let covered = build_coverage(&geometry, resolution, rule, None).unwrap();
+            assert!(
+                covered.contains(&cell),
+                "literal interior lost for {rule:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native CRS/source construction")]
+    fn planar_world_bbox_keeps_coordinate_free_full_support() {
+        let shape = crate::io::parse_wkt("LINESTRING(-180 -90,180 90)").unwrap();
+        let geometry = PyGeometry::wgs84(shape);
+        let covered =
+            build_coverage(&geometry, Resolution::Zero, CellRule::Bbox, Some(122)).unwrap();
+        assert_eq!(covered.len(), 122);
+    }
 }

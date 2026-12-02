@@ -1,6 +1,6 @@
 use super::*;
 use crate::geographic::{AngularFactor, GeographicError, LongitudeWindows};
-use crate::geometry::{CoordinateAxes, MultiMember, MultiPoint, SharedSlice};
+use crate::geometry::{CoordinateAxes, MultiMember, MultiPoint};
 
 fn frame(radians_per_unit: f64) -> GeographicFrame {
     let unit = AngularFactor::try_new("test unit", radians_per_unit).unwrap();
@@ -36,15 +36,15 @@ fn multipoint(points: &[(f64, f64)]) -> Shape {
 }
 
 fn polygon(ring: &[(f64, f64)], holes: Vec<Ring>) -> Shape {
-    Shape::Polygon(Polygon {
-        shell: Ring::closed(
+    Shape::Polygon(Polygon::new(
+        Ring::closed(
             ring.iter()
                 .map(|&(x, y)| Point::new(x, y).unwrap())
                 .collect(),
         )
         .unwrap(),
-        holes: SharedSlice::from_vec(holes),
-    })
+        holes,
+    ))
 }
 
 fn cap_ring(frame: GeographicFrame, latitude: f64) -> Ring {
@@ -82,6 +82,71 @@ fn arc_width(period: f64, start: f64, end: f64) -> f64 {
         end - start
     } else {
         period - start + end
+    }
+}
+
+#[test]
+fn coordinate_free_full_has_a_whole_surface_envelope() {
+    for frame in native_frames() {
+        let full = Shape::Polygon(Polygon::full());
+        let multipart = Shape::MultiPolygon(
+            crate::geometry::MultiPolygon::try_new(CoordinateAxes::XY, vec![
+                MultiMember::Empty,
+                MultiMember::Value(Polygon::full()),
+            ])
+            .unwrap(),
+        );
+        for shape in [&full, &multipart] {
+            assert!(shape.bounds().is_none());
+            let products = GeographicSupportProducts::try_from_shape(frame, shape).unwrap();
+            assert_eq!(products.support.longitude, CircularInterval::Full);
+            assert_eq!(
+                products.support.latitude_bounds(),
+                Some((-frame.pole(), frame.pole()))
+            );
+            assert!(products.raw_extrema.is_none());
+            assert_eq!(products.work.coordinate_visits, 0);
+            assert_eq!(products.support.into_shape(frame).unwrap(), full);
+        }
+        let empty = Shape::Empty(crate::geometry::GeometryKind::Polygon, CoordinateAxes::XY);
+        let products = GeographicSupportProducts::try_from_shape(frame, &empty).unwrap();
+        assert!(products.support.bounds(frame).is_none());
+    }
+}
+
+#[rstest::rstest]
+#[case::full_first(true)]
+#[case::full_last(false)]
+fn finite_coordinate_extrema_do_not_narrow_a_full_member(#[case] full_first: bool) {
+    for frame in native_frames() {
+        let point = Shape::Point(Point::new_raw_xy(
+            frame.longitude().half_period() * 0.125,
+            frame.pole() * 0.25,
+        ));
+        let full = Shape::Polygon(Polygon::full());
+        let members = if full_first {
+            vec![full, point.clone()]
+        } else {
+            vec![point.clone(), full]
+        };
+        let collection = Shape::geometry_collection(members).unwrap();
+        let raw_bounds = collection.bounds();
+        assert_eq!(raw_bounds, point.bounds());
+        let expected = Some(Bounds::new_raw(
+            -frame.longitude().half_period(),
+            -frame.pole(),
+            frame.longitude().half_period(),
+            frame.pole(),
+        ));
+        let products =
+            GeographicSupportProducts::try_from_shape_with_bounds(frame, &collection, raw_bounds)
+                .unwrap();
+        assert_eq!(products.raw_extrema, raw_bounds);
+        assert_eq!(products.public_bounds(frame), expected);
+        assert_eq!(
+            GeographicSupportProducts::public_bounds_for_shapes(frame, &[collection], raw_bounds,),
+            expected
+        );
     }
 }
 
@@ -186,9 +251,31 @@ fn aggregate_uses_primitive_support_instead_of_expanded_row_hulls() {
 fn explicit_circle_edges_cover_full_longitude_even_at_the_same_quotient_point() {
     for frame in native_frames() {
         let period = frame.longitude().period();
-        let circle = line(&[0.0, period], &[0.0, 0.0]);
-        let envelope = GeographicSupportEnvelope::try_from_shape(frame, &circle).unwrap();
-        assert_eq!(envelope.longitude, CircularInterval::Full);
+        for direction in [-1, 1] {
+            // Each pair is an original nonconstant edge, not samples of a
+            // zero-length 0-to-period root.
+            let xs = [0.0, 0.25, 0.5, 0.75, 1.0]
+                .map(|fraction| f64::from(direction) * fraction * period);
+            let turns = xs
+                .array_windows::<2>()
+                .map(|&[from, to]| {
+                    let connection = frame.longitude().chart_connection(from, to).unwrap();
+                    assert_ne!(connection.start, connection.end);
+                    i32::from(connection.source_lift)
+                })
+                .sum::<i32>();
+            assert_eq!(turns, direction);
+            let circle = line(&xs, &[0.0; 5]);
+            let envelope = GeographicSupportEnvelope::try_from_shape(frame, &circle).unwrap();
+            assert_eq!(envelope.longitude, CircularInterval::Full);
+
+            let alias = line(&[0.0, f64::from(direction) * period], &[0.0, 0.0]);
+            let envelope = GeographicSupportEnvelope::try_from_shape(frame, &alias).unwrap();
+            assert_eq!(
+                envelope.longitude,
+                CircularInterval::point(frame.longitude().canonicalize(0.0).unwrap())
+            );
+        }
     }
 }
 
@@ -499,7 +586,10 @@ fn wrapped_support_realization_copies_endpoints_and_uses_only_canonical_seam_ver
 fn full_support_realization_uses_quarter_turns_and_repeats_the_first_record() {
     let frame = native_frames()[0];
     let period = frame.longitude().period();
-    let shape = line(&[0.0, period], &[-10.0, 10.0]);
+    let shape = line(
+        &[0.0, period / 4.0, period / 2.0, 3.0 * period / 4.0, period],
+        &[-10.0, -5.0, 0.0, 5.0, 10.0],
+    );
     let support = GeographicSupportEnvelope::try_from_shape(frame, &shape).unwrap();
     assert_eq!(support.longitude, CircularInterval::Full);
     let Shape::Polygon(polygon) = support.into_shape(frame).unwrap() else {
@@ -745,8 +835,16 @@ fn connected_run_components_preserve_native_endpoints_and_frame_variants(
     let half = period / 2.0;
     let tiny = -f64::from_bits(1);
     for (xs, expected) in [
-        (vec![0.0, period], Bounds::new_raw(-half, 0.0, half, 0.0)),
-        (vec![0.0, -period], Bounds::new_raw(-half, 0.0, half, 0.0)),
+        (
+            vec![0.0, period / 4.0, half, 3.0 * period / 4.0, period],
+            Bounds::new_raw(-half, 0.0, half, 0.0),
+        ),
+        (
+            vec![0.0, -period / 4.0, -half, -3.0 * period / 4.0, -period],
+            Bounds::new_raw(-half, 0.0, half, 0.0),
+        ),
+        (vec![0.0, period], Bounds::new_raw(0.0, 0.0, 0.0, 0.0)),
+        (vec![0.0, -period], Bounds::new_raw(0.0, 0.0, 0.0, 0.0)),
         (vec![0.0, half], Bounds::new_raw(0.0, 0.0, -half, 0.0)),
         (vec![0.0, -half], Bounds::new_raw(-half, 0.0, 0.0, 0.0)),
         (vec![half, 0.0], Bounds::new_raw(0.0, 0.0, -half, 0.0)),
@@ -782,7 +880,7 @@ fn connected_run_components_preserve_native_endpoints_and_frame_variants(
 #[test]
 fn full_connected_support_still_admits_later_latitude_and_errors() {
     let frame = GeographicFrame::crs84();
-    let circle = line(&[0.0, 360.0], &[0.0, 0.0]);
+    let circle = line(&[0.0, 120.0, 240.0, 360.0], &[0.0; 4]);
     let tail = Shape::Point(Point::new(10.0, 70.0).unwrap());
     let products =
         GeographicSupportProducts::try_from_shapes(frame, &[circle.clone(), tail]).unwrap();
@@ -790,8 +888,8 @@ fn full_connected_support_still_admits_later_latitude_and_errors() {
         products.support.bounds(frame),
         Some(Bounds::new_raw(-180.0, 0.0, 180.0, 70.0))
     );
-    assert_eq!(products.work.coordinate_visits, 3);
-    assert_eq!(products.work.segment_connections, 1);
+    assert_eq!(products.work.coordinate_visits, 5);
+    assert_eq!(products.work.segment_connections, 3);
     let invalid = Shape::Point(Point::new_raw_xy(10.0, 100.0));
     let collection = Shape::geometry_collection(vec![circle, invalid]).unwrap();
     let Err(GeographicAdmissionError::Geographic(error)) =

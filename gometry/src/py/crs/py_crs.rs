@@ -12,8 +12,8 @@ use crate::py::sizeof::python_sizeof;
 ///
 /// A PROJ-backed CRS object: introspect it (``crs.is_geographic``,
 /// ``crs.ellipsoid``), serialize it (``crs.to_wkt()``, ``crs.to_epsg()``),
-/// evaluate it (``crs.factors(...)``), assign it to geometries with
-/// ``with_crs``, or transform coordinates with ``to_crs``. Accepts an authority
+/// evaluate it (``crs.factors(...)``), assign its interpretation with
+/// ``with_space``, or transform coordinates with ``to_space``. Accepts an authority
 /// string, EPSG code, authority tuple, PROJJSON/CF mapping, WKT/PROJ string,
 /// or another ``CRS``.
 ///

@@ -1,16 +1,12 @@
 use std::cmp::Ordering;
 
-use super::{
-    CutEvent, ExactChartPiece, ExactChartPoint, FallibleAvl, in_unit_interval,
-    interpolate_exact_segment, parameter_on_exact_segment, point_on_exact_segment, vector_cross,
-    vector_difference,
-};
+use super::{CutEvent, ExactChartPiece, ExactChartPoint, FallibleAvl};
 use crate::error::Result;
 use crate::geometry::GeometryErrorKind;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::work::Work;
 
-pub(super) enum ContactPoint<'a> {
+pub(in crate::geometry::topology) enum ContactPoint<'a> {
     Endpoint(&'a ExactChartPoint),
     Constructed(ExactChartPoint),
 }
@@ -81,28 +77,46 @@ pub(in crate::geometry::topology::exact) fn exact_piece_contacts<'a, W: Work>(
     left: &'a ExactChartPiece,
     right: &'a ExactChartPiece,
     work: &mut W,
+    contact: impl FnMut(ContactPoint<'a>, ExactRational, ExactRational, &mut W) -> Result<()>,
+) -> Result<()> {
+    exact_segment_contacts(
+        [&left.start, &left.end],
+        [&right.start, &right.end],
+        work,
+        contact,
+    )
+}
+
+/// Exact contacts and parameters for canonical chart input preparation.
+///
+/// Structural guards use this same contact owner as original source noding.
+/// Provenance is supplied by the caller; coordinates never fabricate a source.
+pub(in crate::geometry::topology) fn exact_segment_contacts<'a, W: Work>(
+    [left_start, left_end]: [&'a ExactChartPoint; 2],
+    [right_start, right_end]: [&'a ExactChartPoint; 2],
+    work: &mut W,
     mut contact: impl FnMut(ContactPoint<'a>, ExactRational, ExactRational, &mut W) -> Result<()>,
 ) -> Result<()> {
     work.charge_into_error(1)?;
-    let r = vector_difference(&left.start, &left.end)?;
+    let r = super::vector_difference_with_work(left_start, left_end, work)?;
     work.charge_into_error(1)?;
-    let s = vector_difference(&right.start, &right.end)?;
+    let s = super::vector_difference_with_work(right_start, right_end, work)?;
     work.charge_into_error(1)?;
-    let q_minus_p = vector_difference(&left.start, &right.start)?;
+    let q_minus_p = super::vector_difference_with_work(left_start, right_start, work)?;
     work.charge_into_error(1)?;
-    let denominator = vector_cross(&r, &s)?;
+    let denominator = super::vector_cross_with_work(&r, &s, work)?;
     if denominator.is_zero() {
         work.charge_into_error(1)?;
-        if !vector_cross(&q_minus_p, &r)?.is_zero() {
+        if !super::vector_cross_with_work(&q_minus_p, &r, work)?.is_zero() {
             return Ok(());
         }
-        let endpoints = [&left.start, &left.end, &right.start, &right.end];
+        let endpoints = [left_start, left_end, right_start, right_end];
         for (index, &point) in endpoints.iter().enumerate() {
             work.charge_into_error(1)?;
             let mut duplicate = false;
             for previous in endpoints.iter().take(index) {
                 work.charge_into_error(1)?;
-                if point.same_position(previous)? {
+                if point.compare_lex_with_work(previous, work)?.is_eq() {
                     duplicate = true;
                     break;
                 }
@@ -110,14 +124,19 @@ pub(in crate::geometry::topology::exact) fn exact_piece_contacts<'a, W: Work>(
             if duplicate {
                 continue;
             }
-            if point_on_exact_segment(point, &left.start, &left.end)?
-                && point_on_exact_segment(point, &right.start, &right.end)?
+            if super::point_on_exact_segment_with_work(point, left_start, left_end, work)?
+                && super::point_on_exact_segment_with_work(point, right_start, right_end, work)?
             {
                 work.charge_into_error(2)?;
                 contact(
                     ContactPoint::Endpoint(point),
-                    parameter_on_exact_segment(point, &left.start, &left.end)?,
-                    parameter_on_exact_segment(point, &right.start, &right.end)?,
+                    super::parameter_on_exact_segment_with_work(point, left_start, left_end, work)?,
+                    super::parameter_on_exact_segment_with_work(
+                        point,
+                        right_start,
+                        right_end,
+                        work,
+                    )?,
                     work,
                 )?;
             }
@@ -126,31 +145,34 @@ pub(in crate::geometry::topology::exact) fn exact_piece_contacts<'a, W: Work>(
     }
 
     work.charge_into_error(1)?;
-    let left_parameter = vector_cross(&q_minus_p, &s)?.try_quotient(&denominator)?;
+    let left_parameter = super::vector_cross_with_work(&q_minus_p, &s, work)?
+        .try_quotient_with_work(&denominator, work)?;
     work.charge_into_error(1)?;
-    if !in_unit_interval(&left_parameter)? {
+    if !super::in_unit_interval_with_work(&left_parameter, work)? {
         return Ok(());
     }
     work.charge_into_error(1)?;
-    let right_parameter = vector_cross(&q_minus_p, &r)?.try_quotient(&denominator)?;
+    let right_parameter = super::vector_cross_with_work(&q_minus_p, &r, work)?
+        .try_quotient_with_work(&denominator, work)?;
     work.charge_into_error(1)?;
-    if !in_unit_interval(&right_parameter)? {
+    if !super::in_unit_interval_with_work(&right_parameter, work)? {
         return Ok(());
     }
     work.charge_into_error(1)?;
     let point = if left_parameter.is_zero() {
-        ContactPoint::Endpoint(&left.start)
+        ContactPoint::Endpoint(left_start)
     } else if left_parameter.is_one() {
-        ContactPoint::Endpoint(&left.end)
+        ContactPoint::Endpoint(left_end)
     } else if right_parameter.is_zero() {
-        ContactPoint::Endpoint(&right.start)
+        ContactPoint::Endpoint(right_start)
     } else if right_parameter.is_one() {
-        ContactPoint::Endpoint(&right.end)
+        ContactPoint::Endpoint(right_end)
     } else {
-        ContactPoint::Constructed(interpolate_exact_segment(
-            &left.start,
-            &left.end,
+        ContactPoint::Constructed(super::interpolate_exact_segment_with_work(
+            left_start,
+            left_end,
             &left_parameter,
+            work,
         )?)
     };
     contact(point, left_parameter, right_parameter, work)

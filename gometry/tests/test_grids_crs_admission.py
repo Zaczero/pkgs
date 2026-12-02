@@ -32,7 +32,9 @@ def test_a1_s2_overlap_no_unrelated_face_cells():
     # also emit the unrelated face-neighbour 72c under pure rect classification.
     a7c = gm.S2Cell('a7c')
     ctr = a7c.center
-    box = gm.box(ctr.x - 0.01, ctr.y - 0.01, ctr.x + 0.01, ctr.y + 0.01, crs=4326)
+    box = gm.box(
+        ctr.x - 0.01, ctr.y - 0.01, ctr.x + 0.01, ctr.y + 0.01, space=gm.Space(crs=4326)
+    )
     tokens = {c.token for c in gm.s2_cover(box, level=3, cell_rule='overlap')}
     assert 'a7c' in tokens
     assert '72c' not in tokens
@@ -40,7 +42,7 @@ def test_a1_s2_overlap_no_unrelated_face_cells():
 
 
 def test_a1_s2_within_subset_of_overlap():
-    box = gm.box(10.0, 10.0, 20.0, 20.0, crs=4326)
+    box = gm.box(10.0, 10.0, 20.0, 20.0, space=gm.Space(crs=4326))
     within = {c.token for c in gm.s2_cover(box, level=6, cell_rule='within')}
     overlap = {c.token for c in gm.s2_cover(box, level=6, cell_rule='overlap')}
     assert within <= overlap
@@ -52,8 +54,8 @@ def test_a1_s2_within_subset_of_overlap():
 
 
 def test_a2_s2_bbox_antimeridian_not_full_equator():
-    b1 = gm.box(179.5, -1.0, 180.0, 1.0, crs=4326)
-    b2 = gm.box(-180.0, -1.0, -179.5, 1.0, crs=4326)
+    b1 = gm.box(179.5, -1.0, 180.0, 1.0, space=gm.Space(crs=4326))
+    b2 = gm.box(-180.0, -1.0, -179.5, 1.0, space=gm.Space(crs=4326))
     band = gm.union(b1, b2)
     n_overlap = len(list(gm.s2_cover(band, level=8, cell_rule='overlap')))
     n_bbox = len(list(gm.s2_cover(band, level=8, cell_rule='bbox')))
@@ -62,7 +64,7 @@ def test_a2_s2_bbox_antimeridian_not_full_equator():
     assert n_overlap > 0
     assert n_bbox <= max(4 * n_overlap, n_overlap + 64)
 
-    repeated_band = gm.GeometryCollection([band, band], crs=4326)
+    repeated_band = gm.GeometryCollection([band, band], space=gm.Space(crs=4326))
     for cover, budget in (
         (gm.s2_cover, {'level': 8, 'max_cells': None}),
         (
@@ -99,22 +101,46 @@ def test_a2_s2_bbox_antimeridian_not_full_equator():
 def test_a3_h3_exact_center_under_center_rule():
     cov = list(
         gm.h3_cover(
-            gm.box(-122.42, 37.77, -122.41, 37.78, crs=4326),
+            gm.box(-122.42, 37.77, -122.41, 37.78, space=gm.Space(crs=4326)),
             resolution=9,
             cell_rule='overlap',
         )
     )
     cell = cov[0]
-    pt = gm.Point(cell.center.x, cell.center.y, crs=4326)
+    pt = gm.Point(cell.center.x, cell.center.y, space=gm.Space(crs=4326))
     center_cov = list(gm.h3_cover(pt, resolution=cell.resolution, cell_rule='center'))
     assert len(center_cov) == 1
     assert center_cov[0].id == cell.id
 
 
+@pytest.mark.parametrize(
+    ('max_cells', 'failure'),
+    [(1, 'max_cells'), (None, None)],
+    ids=['finite-prefix-budget', 'unlimited-later-coordinate-error'],
+)
+def test_h3_point_columns_keep_budget_order_after_batch_admission(
+    max_cells: int | None, failure: str | None
+) -> None:
+    points = gm.points(
+        [100.0, -80.0, 0.0],
+        [-30.0, 10.0, 91.0],
+        space=gm.Space(crs=4267, model='planar'),
+    )
+    with pytest.raises(gm.GeometryError, match=failure) as caught:
+        gm.h3_cover(
+            points,
+            resolution=0,
+            cell_rule='overlap',
+            max_cells=max_cells,
+        )
+    if max_cells is None:
+        assert 'while processing array element 2' in caught.value.__notes__
+
+
 def test_a3_h3_shared_vertex_overlap_covers_multiple_cells():
     cov = list(
         gm.h3_cover(
-            gm.box(-122.42, 37.77, -122.41, 37.78, crs=4326),
+            gm.box(-122.42, 37.77, -122.41, 37.78, space=gm.Space(crs=4326)),
             resolution=9,
             cell_rule='overlap',
         )
@@ -122,9 +148,13 @@ def test_a3_h3_shared_vertex_overlap_covers_multiple_cells():
     cell = cov[0]
     poly = cell.polygon
     if poly.crs is None:
-        poly = poly.with_crs(4326)
+        poly = poly.with_space(
+            poly.space.__replace__(
+                crs=4326,
+            )
+        )
     vertex = next(iter(poly.exterior.coords))
-    vpt = gm.Point(vertex[0], vertex[1], crs=4326)
+    vpt = gm.Point(vertex[0], vertex[1], space=gm.Space(crs=4326))
     tokens = [
         c.token
         for c in gm.h3_cover(vpt, resolution=cell.resolution, cell_rule='overlap')
@@ -139,23 +169,21 @@ def test_a3_h3_shared_vertex_overlap_covers_multiple_cells():
 
 
 def test_a4_h3_bounding_cell_seam_line():
-    line = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], crs=4326)
+    space = gm.Space(crs=4326, model='chart')
+    line = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], space=space)
     cell = gm.h3_bounding_cell(line)
-    assert cell is not None
-    poly = cell.polygon
-    if poly.crs is None:
-        poly = poly.with_crs(4326)
-    assert gm.covers(poly, gm.Point(179.9, 0.0, crs=4326))
-    assert gm.covers(poly, gm.Point(-179.9, 0.0, crs=4326))
+    assert gm.h3_cells([179.9], [0.0], resolution=cell.resolution)[0] == cell
+    assert gm.h3_cells([-179.9], [0.0], resolution=cell.resolution)[0] == cell
 
 
 def test_a4_s2_bounding_cell_seam_line():
-    line = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], crs=4326)
+    space = gm.Space(crs=4326, model='chart')
+    line = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], space=space)
     cell = gm.s2_bounding_cell(line)
     assert cell is not None
     # Contains both endpoints hierarchically.
-    e = gm.s2_bounding_cell(gm.Point(179.9, 0.0, crs=4326))
-    w = gm.s2_bounding_cell(gm.Point(-179.9, 0.0, crs=4326))
+    e = gm.s2_bounding_cell(gm.Point(179.9, 0.0, space=space))
+    w = gm.s2_bounding_cell(gm.Point(-179.9, 0.0, space=space))
     assert cell.contains(e) or cell.id == e.id or (e.parent() and cell.contains(e))
     # At least the face-level ancestor relationship holds.
     cur = e
@@ -171,9 +199,29 @@ def test_a4_s2_bounding_cell_seam_line():
 
 
 def test_a4_h3_bounding_cell_near_antimeridian_line():
-    line = gm.LineString([(179.5, 0.0), (179.9, 0.0)], crs=4326)
+    line = gm.LineString(
+        [(179.5, 0.0), (179.9, 0.0)], space=gm.Space(crs=4326, model='chart')
+    )
     cell = gm.h3_bounding_cell(line)
     assert cell.resolution >= 0
+
+
+def test_planar_geographic_grid_bounds_follow_the_literal_line_image() -> None:
+    space = gm.Space(crs=4326, model='planar')
+    line = gm.LineString([(179.999, 60.0), (-179.999, 60.0)], space=space)
+
+    with pytest.raises(gm.GeometryError, match='no single H3 cell contains'):
+        gm.h3_bounding_cell(line)
+
+    coverage = gm.h3_cover(line, resolution=2, cell_rule='overlap')
+    interior = gm.h3_cells([0.0], [60.0], resolution=2)[0]
+    assert interior.token in {cell.token for cell in coverage}
+
+    alias = gm.Point(360.0, 0.0, space=space)
+    origin = gm.Point(0.0, 0.0, space=space)
+    assert gm.H3Cell(alias, resolution=7) == gm.H3Cell(origin, resolution=7)
+    assert gm.h3_bounding_cell(alias) == gm.h3_bounding_cell(origin)
+    assert not gm.equals(alias, origin)
 
 
 # ---------------------------------------------------------------------------
@@ -184,8 +232,10 @@ def test_a4_h3_bounding_cell_near_antimeridian_line():
 def test_a5_signed_zero_point_identity_in_covers():
     """-0.0 and +0.0 must match for discrete point center membership."""
     # Two points that are IEEE signed zeros - covers_point identity path.
-    pt_neg = gm.Point(math.copysign(0.0, -1.0), math.copysign(0.0, -1.0), crs=4326)
-    pt_pos = gm.Point(0.0, 0.0, crs=4326)
+    pt_neg = gm.Point(
+        math.copysign(0.0, -1.0), math.copysign(0.0, -1.0), space=gm.Space(crs=4326)
+    )
+    pt_pos = gm.Point(0.0, 0.0, space=gm.Space(crs=4326))
     assert pt_neg.x == 0.0 and math.copysign(1.0, pt_neg.x) < 0
     # Overlap cover must agree (same containing cells).
     for kwargs, name in [
@@ -238,9 +288,10 @@ def test_a6_tile_rejects_out_of_web_mercator_latitude():
         (9707, True),  # WGS 84 + EGM96 height (compound dynamic horizontal)
     ],
 )
-def test_b3_epoch_policy_to_crs(code, preserve):
-    pt = gm.Point(10.0, 50.0, crs=4326, epoch=2010.0)
-    out = pt.to_crs(code)
+def test_b3_epoch_policy_to_space(code, preserve):
+    pt = gm.Point(10.0, 50.0, space=gm.Space(crs=4326, epoch=2010.0))
+    target_epoch = 2010.0 if preserve else None
+    out = pt.to_space(gm.Space(crs=code, epoch=target_epoch, model='planar'))
     if preserve:
         assert out.epoch == 2010.0, f'EPSG:{code} should preserve epoch'
     else:
@@ -248,8 +299,8 @@ def test_b3_epoch_policy_to_crs(code, preserve):
 
 
 def test_b2_compound_9707_admits_geometry_epoch():
-    pt = gm.Point(10.0, 50.0, crs=4326, epoch=2020.0)
-    out = pt.to_crs(9707)
+    pt = gm.Point(10.0, 50.0, space=gm.Space(crs=4326, epoch=2020.0))
+    out = pt.to_space(gm.Space(crs=9707, epoch=2020.0, model='planar'))
     assert out.epoch == 2020.0
 
 
@@ -264,7 +315,7 @@ def _cell_keys(values):
 def _dynamic_grid_source() -> tuple[gm.Geometry, gm.Geometry]:
     # Build the installed EPSG:7912 -> EPSG:7665 time-dependent operation into
     # a BoundCRS whose target is WGS 84 (G1762). PROJ then follows that bound
-    # operation before the final explicit to_crs(4326), rather than selecting
+    # operation before the final explicit to_space(4326), rather than selecting
     # the epoch-insensitive WGS 84 ensemble shortcut. The source latitude is a
     # z29 tile boundary witness: epochs 2000 and 2020 must choose different
     # emitted cells.
@@ -296,8 +347,12 @@ def _dynamic_grid_source() -> tuple[gm.Geometry, gm.Geometry]:
     })
     boundary_latitude = 49.99008996175559
     return (
-        gm.Point(10.0, boundary_latitude, z=100.0, crs=crs, epoch=2020.0),
-        gm.Point(10.0, boundary_latitude, z=100.0, crs=crs, epoch=2000.0),
+        gm.Point(
+            10.0, boundary_latitude, z=100.0, space=gm.Space(crs=crs, epoch=2020.0)
+        ),
+        gm.Point(
+            10.0, boundary_latitude, z=100.0, space=gm.Space(crs=crs, epoch=2000.0)
+        ),
     )
 
 
@@ -317,7 +372,7 @@ def _dynamic_grid_source() -> tuple[gm.Geometry, gm.Geometry]:
 )
 def test_grid_cover_admits_dynamic_source_frame_once(cover, kwargs) -> None:
     source, _ = _dynamic_grid_source()
-    explicit = source.to_crs(4326)
+    explicit = source.to_space(gm.Space(crs=4326, model='planar'))
     assert _cell_keys(cover(source, max_cells=None, **kwargs)) == _cell_keys(
         cover(explicit, max_cells=None, **kwargs)
     )
@@ -327,10 +382,11 @@ def test_grid_cover_uses_the_paired_geographic_source_circle_for_scalar_and_arra
     None
 ):
     circle = gm.LineString(
-        [(0.0, 0.0), (400.0, 0.0)],
-        crs=WGS84_SOUTH_WEST_GRADS,
+        [(0.0, 0.0), (400.0, 0.0)], space=gm.Space(crs=WGS84_SOUTH_WEST_GRADS)
     )
-    explicit_circle = circle.to_crs(4326, authority='EPSG')
+    explicit_circle = circle.to_space(
+        gm.Space(crs=4326, model='planar'), authority='EPSG'
+    )
     assert _cell_keys(
         gm.h3_cover(
             circle,
@@ -348,7 +404,7 @@ def test_grid_cover_uses_the_paired_geographic_source_circle_for_scalar_and_arra
     )
 
     source = gm.GeometryArray([circle, None, circle])
-    explicit = source.to_crs(4326, authority='EPSG')
+    explicit = source.to_space(gm.Space(crs=4326, model='planar'), authority='EPSG')
     actual = gm.h3_cover(
         source,
         resolution=0,
@@ -371,18 +427,31 @@ def test_grid_cover_uses_the_paired_geographic_source_circle_for_scalar_and_arra
     assert _cell_keys(actual[2]) == _cell_keys(expected[2])
 
 
+def _nad27_world_band(space: gm.Space) -> gm.Polygon:
+    return gm.Polygon(
+        [
+            (-180.0, -10.0),
+            (-90.0, -10.0),
+            (0.0, -10.0),
+            (90.0, -10.0),
+            (180.0, -10.0),
+            (180.0, 10.0),
+            (90.0, 10.0),
+            (0.0, 10.0),
+            (-90.0, 10.0),
+            (-180.0, 10.0),
+        ],
+        space=space,
+    )
+
+
 def test_grid_cover_budget_precedes_later_source_error_after_prefix_publication() -> (
     None
 ):
-    circle = gm.LineString(
-        [(0.0, 0.0), (360.0, 0.0)],
-        crs=4267,
-    )
-    invalid = gm.LineString(
-        [(0.0, 91.0), (10.0, 91.0)],
-        crs=4267,
-    )
-    source = gm.GeometryArray([circle, invalid])
+    space = gm.Space(crs=4267, model='chart')
+    world_band = _nad27_world_band(space)
+    invalid = gm.LineString([(0.0, 91.0), (10.0, 91.0)], space=space)
+    source = gm.GeometryArray([world_band, invalid], space=space)
 
     with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.h3_cover(
@@ -391,6 +460,59 @@ def test_grid_cover_budget_precedes_later_source_error_after_prefix_publication(
             cell_rule='overlap',
             max_cells=1,
         )
+
+
+@pytest.mark.parametrize(
+    ('cell_rule', 'max_cells'),
+    [
+        ('overlap', None),
+        ('overlap', 1_000_000),
+        ('within', 1),
+        ('center', 1),
+    ],
+    ids=['unlimited', 'insufficient-witness-bound', 'within', 'center'],
+)
+def test_folded_nad27_band_retains_owned_rejection_without_overlap_budget_proof(
+    cell_rule: str, max_cells: int | None
+) -> None:
+    source = _nad27_world_band(gm.Space(crs=4267, model='chart'))
+
+    with pytest.raises(gm.TransformError, match=r'folded|multiply-covered'):
+        gm.h3_cover(
+            source,
+            resolution=0,
+            cell_rule=cell_rule,
+            max_cells=max_cells,
+        )
+
+
+def test_separate_regular_nad27_regions_and_points_keep_their_actual_images() -> None:
+    source = gm.Space(crs=4267, model='chart')
+    target = gm.Space(crs='OGC:CRS84', model='chart')
+    inner = gm.box(
+        -80.00000762939453,
+        9.679961853027343,
+        -79.99999237060547,
+        9.679977111816406,
+        space=source,
+    )
+    outer = gm.box(
+        -79.99985021033761,
+        9.681199005038145,
+        -79.99981969275949,
+        9.68122952261627,
+        space=source,
+    )
+    first = gm.Point(-80.0, 9.679969482421875, space=source)
+    second = gm.Point(-79.99983495154855, 9.681214263827208, space=source)
+
+    mapped_inner = inner.to_space(target)
+    mapped_outer = outer.to_space(target)
+
+    assert gm.disjoint(inner, outer)
+    assert gm.covers(mapped_outer, mapped_inner)
+    assert gm.covers(mapped_inner, first.to_space(target))
+    assert gm.covers(mapped_outer, second.to_space(target))
 
 
 @pytest.mark.parametrize(
@@ -406,7 +528,7 @@ def test_grid_cover_budget_precedes_later_source_error_after_prefix_publication(
 def test_point_cell_array_admits_dynamic_source_frame_once(factory, kwargs) -> None:
     source, _ = _dynamic_grid_source()
     values = gm.GeometryArray([source, None])
-    explicit = values.to_crs(4326)
+    explicit = values.to_space(gm.Space(crs=4326, model='planar'))
     assert _cell_keys(factory(values, **kwargs)) == _cell_keys(
         factory(explicit, **kwargs)
     )
@@ -424,14 +546,14 @@ def test_point_cell_array_admits_dynamic_source_frame_once(factory, kwargs) -> N
 )
 def test_bounding_cell_admits_dynamic_source_frame_once(factory, kwargs) -> None:
     source, _ = _dynamic_grid_source()
-    explicit = source.to_crs(4326)
+    explicit = source.to_space(gm.Space(crs=4326, model='planar'))
     assert factory(source, **kwargs) == factory(explicit, **kwargs)
 
 
 def test_dynamic_source_epoch_changes_a_boundary_cell() -> None:
     current, old = _dynamic_grid_source()
-    current_lon = current.to_crs(4326)
-    old_lon = old.to_crs(4326)
+    current_lon = current.to_space(gm.Space(crs=4326, model='planar'))
+    old_lon = old.to_space(gm.Space(crs=4326, model='planar'))
     assert (
         abs(current_lon.x - old_lon.x) > 1e-9 or abs(current_lon.y - old_lon.y) > 1e-9
     )
@@ -447,11 +569,17 @@ def test_dynamic_source_epoch_changes_a_boundary_cell() -> None:
 
 def test_b1_compound_geographic_metric_matches_horizontal():
     # EPSG:9707 is WGS 84 + height; geodesic metrics must match 4326.
-    a9707 = gm.box(0, 0, 1, 1, crs=9707).area
-    a4326 = gm.box(0, 0, 1, 1, crs=4326).area
+    a9707 = gm.box(0, 0, 1, 1, space=gm.Space(crs=9707)).area
+    a4326 = gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)).area
     assert a9707 == pytest.approx(a4326, rel=1e-12)
-    d9707 = gm.distance(gm.Point(0, 0, crs=9707), gm.Point(1, 0, crs=9707))
-    d4326 = gm.distance(gm.Point(0, 0, crs=4326), gm.Point(1, 0, crs=4326))
+    d9707 = gm.distance(
+        gm.Point(0, 0, space=gm.Space(crs=9707)),
+        gm.Point(1, 0, space=gm.Space(crs=9707)),
+    )
+    d4326 = gm.distance(
+        gm.Point(0, 0, space=gm.Space(crs=4326)),
+        gm.Point(1, 0, space=gm.Space(crs=4326)),
+    )
     assert d9707 == pytest.approx(d4326, rel=1e-12)
 
 
@@ -826,10 +954,10 @@ def test_cf_projected_units_from_metadata():
     assert unit_ok, (rebuilt.definition, proj, axes)
     # 1000 native units east of false origin must not match a metres misread.
     origin_e, origin_n = cf['false_easting'], cf['false_northing']
-    p_native = gm.Point(origin_e + 1000.0, origin_n, crs=2227)
-    p_rebuilt = gm.Point(origin_e + 1000.0, origin_n, crs=rebuilt)
-    g_native = p_native.to_crs(4326)
-    g_rebuilt = p_rebuilt.to_crs(4326)
+    p_native = gm.Point(origin_e + 1000.0, origin_n, space=gm.Space(crs=2227))
+    p_rebuilt = gm.Point(origin_e + 1000.0, origin_n, space=gm.Space(crs=rebuilt))
+    g_native = p_native.to_space(gm.Space(crs=4326, model='planar'))
+    g_rebuilt = p_rebuilt.to_space(gm.Space(crs=4326, model='planar'))
     assert abs(g_native.x - g_rebuilt.x) < 1e-8
     assert abs(g_native.y - g_rebuilt.y) < 1e-8
 
@@ -862,9 +990,9 @@ def test_crs_cf_info_covers_runtime_keys():
 
 def test_h3_cells_geometry_array_missing_rows():
     arr = gm.GeometryArray([
-        gm.Point(0.0, 0.0, crs=4326),
+        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
         None,
-        gm.Point(1.0, 1.0, crs=4326),
+        gm.Point(1.0, 1.0, space=gm.Space(crs=4326)),
     ])
     cells = gm.h3_cells(arr, resolution=5)
     assert len(cells) == 3
@@ -887,11 +1015,16 @@ def test_grid_cover_normalizes_geographic_aliases_and_keeps_projected_chord(
     name, kwargs
 ):
     """Geographic labels agree; a projected source keeps its executor-produced chord."""
-    source = gm.LineString([(179.0, -10.0), (-179.0, 10.0)], crs=4326)
+    source = gm.LineString([(179.0, -10.0), (-179.0, 10.0)], space=gm.Space(crs=4326))
     geographic_variants = [
-        source.with_crs(None),
+        source.with_space(source.space.__replace__(crs=None, epoch=None)),
         source,
-        source.with_crs('OGC:CRS84', overwrite=True),
+        source.with_space(
+            source.space.__replace__(
+                crs='OGC:CRS84',
+            ),
+            overwrite=True,
+        ),
     ]
     cover = getattr(gm, f'{name}_cover')
     geographic_results = [
@@ -910,17 +1043,17 @@ def test_grid_cover_normalizes_geographic_aliases_and_keeps_projected_chord(
         len(geographic_results) - 1
     )
 
-    projected = source.to_crs(3857)
-    projected_roundtrip = projected.to_crs(4326)
+    projected = source.to_space(gm.Space(crs=3857, model='planar'))
+    projected_roundtrip = projected.to_space(gm.Space(crs=4326, model='planar'))
     coordinates = np.asarray(projected_roundtrip.coords, dtype=np.float64)
-    assert coordinates.shape == (3, 2)
-    assert coordinates[:, 0].tolist() == pytest.approx(
-        [179.0, 0.0, -179.0],
-        abs=1e-12,
+    assert coordinates.ndim == 2 and coordinates.shape[1] == 2
+    np.testing.assert_allclose(
+        coordinates[[0, -1]], [[179.0, -10.0], [-179.0, 10.0]], atol=1e-12
     )
-    assert coordinates[:, 1].tolist() == pytest.approx(
-        [-10.0, 0.0, 10.0],
-        abs=1e-12,
+    assert np.all(np.diff(coordinates[:, 0]) <= 0)
+    assert np.min(np.abs(coordinates[:, 0])) < 1.0
+    np.testing.assert_allclose(
+        coordinates[:, 1], -coordinates[:, 0] * (10.0 / 179.0), atol=0.01
     )
 
     projected_keys = {
@@ -955,7 +1088,9 @@ def test_grid_cover_normalizes_geographic_aliases_and_keeps_projected_chord(
 )
 def test_grid_cover_array_distinguishes_empty_and_missing_groups(name, kwargs):
     """Present empty and missing rows preserve source-row association."""
-    source = gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326).to_crs(3857)
+    source = gm.box(-10.0, -10.0, 10.0, 10.0, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=3857, model='planar')
+    )
     array = gm.GeometryArray([
         source,
         gm.from_wkt('POLYGON EMPTY', crs=3857),
@@ -975,7 +1110,7 @@ def test_grid_cover_array_distinguishes_empty_and_missing_groups(name, kwargs):
 
 
 def test_cell_array_equality_uses_visible_values():
-    box = gm.box(0.0, 0.0, 1.0, 1.0, crs=4326)
+    box = gm.box(0.0, 0.0, 1.0, 1.0, space=gm.Space(crs=4326))
     a = gm.h3_cover(box, resolution=3, cell_rule='overlap', max_cells=100)
     b = gm.h3_cover(box, resolution=3, cell_rule='overlap', max_cells=50)
     # Factory budgets are not part of the CellArray value.
@@ -991,11 +1126,11 @@ def test_cell_array_equality_uses_visible_values():
 def test_b4_spatial_index_geodesic_caps_survive_crs_clear_cache():
     """Warm caps, clear CRS caches, nearest must stay correct (no mixed ellipsoid)."""
     rows = [
-        gm.LineString([(lon, lat), (lon + 1.0, lat + 1.0)], crs=4326)
+        gm.LineString([(lon, lat), (lon + 1.0, lat + 1.0)], space=gm.Space(crs=4326))
         for lon, lat in ((-10.0, 40.0), (0.0, 50.0), (20.0, 0.0), (-170.0, -40.0))
     ]
     idx = gm.SpatialIndex(rows)
-    query = gm.Point(-169.0, -39.5, crs=4326)
+    query = gm.Point(-169.0, -39.5, space=gm.Space(crs=4326))
     warm = int(idx.nearest(query)[0])
     gm.crs_clear_cache()
     after = int(idx.nearest(query)[0])
@@ -1036,7 +1171,7 @@ def test_h3_max_cells_charges_realized_cells_not_raw_candidates():
     Pre-fix, charging repeated edge candidates rejected legitimate covers
     well below the visible cell count.
     """
-    box = gm.box(-122.42, 37.77, -122.40, 37.79, crs=4326)
+    box = gm.box(-122.42, 37.77, -122.4, 37.79, space=gm.Space(crs=4326))
     full = gm.h3_cover(box, resolution=9, cell_rule='overlap')
     n = len(list(full))
     assert n > 1
@@ -1048,18 +1183,19 @@ def test_h3_max_cells_charges_realized_cells_not_raw_candidates():
 
 
 # ---------------------------------------------------------------------------
-# D6 — geometry output documents planar chord proxy
+# D6 — geometry output retains its grid-specific curve model
 # ---------------------------------------------------------------------------
 
 
-def test_h3_cell_polygon_doc_mentions_chord_proxy():
-    """Public cell.polygon prose must disclose planar-chord proxy semantics."""
+def test_h3_cell_geometry_outputs_retain_spherical_space():
+    """Cell center, polygon, and dissolve results retain the Spherical model."""
     cell = gm.H3Cell(0x85283473FFFFFFF)
-    text = (type(cell).polygon.__doc__ or '').lower()
-    assert 'chord' in text or 'planar' in text, text
-    assert 'cell-algebra' in text or 'contains' in text or 'hierarchical' in text
+    expected_space = gm.Space(crs='OGC:CRS84', model='spherical')
+    assert cell.center.space == expected_space
     poly = cell.polygon
     assert poly.geometry_type in ('Polygon', 'MultiPolygon')
+    assert poly.space == expected_space
+    assert gm.CellArray([cell]).to_polygon().space == expected_space
 
 
 # ---------------------------------------------------------------------------
@@ -1068,7 +1204,7 @@ def test_h3_cell_polygon_doc_mentions_chord_proxy():
 
 
 def test_e6_cellarray_compact_uncompact_to_polygon_examples():
-    p = gm.Point(-122.4194, 37.7749, crs=4326)
+    p = gm.Point(-122.4194, 37.7749, space=gm.Space(crs=4326))
     cell = gm.h3_cover(p, resolution=7)[0]
     cells = gm.CellArray([cell, next(iter(cell.neighbors))])
     assert len(cells.compact(5)) == 2

@@ -69,6 +69,7 @@ from bench_doctor import (
     selected_cpu_governor,
 )
 import benchmark_runtime
+from benchmark_evidence import evidence_bundle_digest
 from benchmark_identity import (
     harness_commits_match as _benchmark_harness_matches_commit,
     validate_producer_identity,
@@ -351,16 +352,21 @@ def _run(
             raise SystemExit(
                 'controlled resource benchmark lacks its admitted subject or result path'
             )
-        controlled = benchmark_runtime.run_controlled_process(
-            command,
-            case=case_path,
-            side='A',
-            subject=benchmark_subject,
-            package_root=package_root,
-            timeout=timeout,
-            environment=env,
-            result_path=result_path,
-        )
+        try:
+            controlled = benchmark_runtime.run_controlled_process(
+                command,
+                case=case_path,
+                side='A',
+                subject=benchmark_subject,
+                package_root=package_root,
+                timeout=timeout,
+                environment=env,
+                result_path=result_path,
+            )
+        except benchmark_runtime.ControlledCaseTimeout:
+            # The child may have written a result before completion was admitted.
+            result_path.unlink(missing_ok=True)
+            raise
         return {
             'command': command,
             'returncode': 0,
@@ -728,21 +734,32 @@ def _invoke_plan(
         environment = dict(plan.get('environment') or {})
         if plan.get('kind') != 'oracle':
             environment['GOMETRY_BENCH_ORACLE_OK'] = '1'
-        result = _run(
-            plan['command'],
-            environment=environment,
-            timeout=timeout,
-            benchmark_subject=(
-                benchmark_subject if plan.get('kind') == 'resource' else None
-            ),
-            package_root=package_root if plan.get('kind') == 'resource' else None,
-            case_path=(
-                Path(plan['case_path']) if plan.get('kind') == 'resource' else None
-            ),
-            result_path=(
-                Path(plan['output']) if plan.get('kind') == 'resource' else None
-            ),
-        )
+        invocation_started = time.monotonic()
+        try:
+            result = _run(
+                plan['command'],
+                environment=environment,
+                timeout=timeout,
+                benchmark_subject=(
+                    benchmark_subject if plan.get('kind') == 'resource' else None
+                ),
+                package_root=package_root if plan.get('kind') == 'resource' else None,
+                case_path=(
+                    Path(plan['case_path']) if plan.get('kind') == 'resource' else None
+                ),
+                result_path=(
+                    Path(plan['output']) if plan.get('kind') == 'resource' else None
+                ),
+            )
+        except benchmark_runtime.ControlledCaseTimeout as error:
+            result = {
+                'command': plan['command'],
+                'returncode': 124,
+                'timeout': True,
+                'elapsed_seconds': time.monotonic() - invocation_started,
+                'stdout_tail': '',
+                'stderr_tail': str(error),
+            }
     result['suite'] = plan['suite']
     result['label'] = plan['label']
     result['kind'] = plan.get('kind', 'paired-block')
@@ -763,11 +780,14 @@ def _resource_plans(
     cpu: int,
     receipt_binding: dict[str, Any],
     package_root: Path,
+    modes: tuple[str, ...] = RESOURCE_MODES,
+    resource_only: bool = False,
 ) -> list[dict[str, Any]]:
     plans: list[dict[str, Any]] = []
     case_path = GOMETRY_ROOT / 'benches' / 'cases' / 'case_resource_tail.py'
-    for mode in RESOURCE_MODES:
-        output = output_dir / f'{timestamp}-resource-{mode}-release.json'
+    for mode in modes:
+        suffix = 'resource-only' if resource_only else 'release'
+        output = output_dir / f'{timestamp}-resource-{mode}-{suffix}.json'
         invocation_id = uuid.uuid4().hex
         environment = _benchmark_environment(
             receipt_binding,
@@ -797,6 +817,8 @@ def _resource_plans(
             ],
             'output': str(output),
         })
+        if resource_only:
+            plans[-1]['command'].append('--resource-only')
     return plans
 
 
@@ -857,7 +879,11 @@ def _resource_summaries(
         )
         if admitted != identity:
             raise SystemExit('resource result identity differs from its subject')
-        summaries.append({
+        if payload.get('observation_kind') == 'resource-only':
+            raise SystemExit(
+                'resource-only observation cannot qualify release tail sampling'
+            )
+        summary = {
             key: payload[key]
             for key in (
                 'mode',
@@ -873,7 +899,17 @@ def _resource_summaries(
                 'producer_identity',
                 'case_process',
             )
-        })
+        }
+        for key in (
+            'rss_isolated_peak_kib',
+            'rss_current_after_release_kib',
+            'pss_current_after_release_kib',
+            'native_allocation_count',
+            'coordinate_bytes_copied',
+        ):
+            if key in payload:
+                summary[key] = payload[key]
+        summaries.append(summary)
     return summaries
 
 
@@ -1007,33 +1043,65 @@ def _retain_producer_receipts(
     stage: Path,
     receipt_cache: dict[tuple[str, str], dict[str, Any]],
 ) -> None:
-    """Copy validated producer receipts and index their recorded source paths."""
+    """Retain each validated subject in the form its provenance loader accepts."""
     receipt_directory = stage / 'receipts'
     receipt_directory.mkdir()
     records = []
-    for (receipt_path, expected_digest), _receipt in sorted(receipt_cache.items()):
+    for (receipt_path, expected_digest), receipt in sorted(receipt_cache.items()):
+        source = Path(receipt_path)
+        wheel = receipt.get('kind') == 'wheel'
+        relative = (
+            Path('receipts', expected_digest, source.name)
+            if wheel
+            else Path('receipts', f'{expected_digest}.json')
+        )
+        destination = stage / relative
+        destination.parent.mkdir(exist_ok=True)
         try:
-            payload = Path(receipt_path).read_bytes()
+            shutil.copyfile(source, destination)
+            with destination.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         except OSError as error:
             raise SystemExit(
                 f'publication rejected: selected producer receipt is unavailable: '
                 f'{receipt_path}: {error}'
             ) from error
-        digest = hashlib.sha256(payload).hexdigest()
         if digest != expected_digest:
             raise SystemExit(
                 f'publication rejected: selected producer receipt changed: '
                 f'{receipt_path}'
             )
-        relative = f'receipts/{digest}.json'
-        destination = stage / relative
-        if not destination.exists():
-            destination.write_bytes(payload)
-        records.append({
+        record = {
             'path': receipt_path,
             'sha256': digest,
-            'bundle_path': relative,
-        })
+            'bundle_path': relative.as_posix(),
+        }
+        if wheel:
+            manifest_name = source_artifact.SOURCE_MANIFEST_NAME
+            manifest_path = source.with_name(manifest_name)
+            bundled_manifest = destination.with_name(manifest_name)
+            try:
+                payload = manifest_path.read_bytes()
+                manifest = json.loads(payload)
+                if (
+                    source_artifact.source_identity(manifest) != receipt['source']
+                    or manifest['prepared_inputs']['files']
+                    != receipt['runtime_receipt']['prepared_inputs']
+                ):
+                    raise ValueError('source manifest changed after admission')
+                if (
+                    bundled_manifest.exists()
+                    and bundled_manifest.read_bytes() != payload
+                ):
+                    raise ValueError('conflicting source manifest for the same wheel')
+                bundled_manifest.write_bytes(payload)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                raise SystemExit(
+                    f'publication rejected: selected wheel source manifest is invalid: '
+                    f'{manifest_path}: {error}'
+                ) from error
+            record['source_manifest'] = bundled_manifest.relative_to(stage).as_posix()
+        records.append(record)
     index = {
         'schema_version': 1,
         'receipts': sorted(records, key=operator.itemgetter('path', 'sha256')),
@@ -1042,18 +1110,6 @@ def _retain_producer_receipts(
         json.dumps(index, indent=2, sort_keys=True) + '\n',
         encoding='utf-8',
     )
-
-
-def _evidence_digest(directory: Path) -> str:
-    digest = hashlib.sha256()
-    for path in sorted(item for item in directory.rglob('*') if item.is_file()):
-        digest.update(path.relative_to(directory).as_posix().encode('utf-8'))
-        digest.update(b'\0')
-        with path.open('rb') as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                digest.update(chunk)
-        digest.update(b'\0')
-    return digest.hexdigest()
 
 
 def _evidence_bundle_matches(stage: Path, existing: Path) -> bool:
@@ -1080,7 +1136,7 @@ def _evidence_bundle_matches(stage: Path, existing: Path) -> bool:
 
 
 def _publish_evidence_bundle(stage: Path) -> str:
-    digest = _evidence_digest(stage)
+    digest = evidence_bundle_digest(stage)
     target = stage.parent / digest
     if target.exists() or target.is_symlink():
         if not _evidence_bundle_matches(stage, target):
@@ -1322,7 +1378,7 @@ def _validate_publication_result(result: dict[str, Any]) -> dict[str, Any]:
                 item.get('mode') for item in resources if isinstance(item, dict)
             } != set(RESOURCE_MODES):
                 raise SystemExit(
-                    'publication rejected: all four required resource probes are missing'
+                    'publication rejected: required resource probes are missing'
                 )
         try:
             SamplingPolicy(
@@ -1960,7 +2016,22 @@ def main() -> None:
         help='installed package root when benchmarking a wheel',
     )
     parser.add_argument('--list', action='store_true')
+    parser.add_argument(
+        '--resource-only',
+        choices=RESOURCE_MODES,
+        metavar='MODE',
+        help='collect one bounded resource observation, without qualifying release tails',
+    )
     args = parser.parse_args()
+    if args.resource_only is not None and (
+        args.list
+        or args.publish is not None
+        or args.plan_only
+        or args.filter is not None
+    ):
+        parser.error(
+            '--resource-only cannot be combined with --list, --publish, --plan-only or --filter'
+        )
     if args.list:
         _print_manifest()
         return
@@ -1982,6 +2053,35 @@ def main() -> None:
     output_dir = args.output_dir
     if not output_dir.is_absolute():
         output_dir = GOMETRY_ROOT / output_dir
+
+    if args.resource_only is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        cpu, _ = select_benchmark_cpu(args.cpu)
+        plan = _resource_plans(
+            output_dir=output_dir,
+            timestamp=_stamp(),
+            cpu=cpu,
+            receipt_binding=receipt_binding,
+            package_root=package_root,
+            modes=(args.resource_only,),
+            resource_only=True,
+        )[0]
+        output = Path(plan['output'])
+        if output.exists():
+            raise SystemExit(f'refusing to overwrite observation: {output}')
+        _run(
+            plan['command'],
+            environment=plan['environment'],
+            timeout=PROFILES['release'].row_timeout,
+            benchmark_subject=receipt_binding,
+            package_root=package_root,
+            case_path=Path(plan['case_path']),
+            result_path=output,
+        )
+        print(
+            f'Resource-only observation saved to {output}; release tails remain unqualified.'
+        )
+        return
 
     profile = PROFILES[args.profile]
     if args.profile == 'release':

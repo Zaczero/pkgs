@@ -8,7 +8,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from gometry._geoparquet_metadata import _metadata_error
-from gometry._lib import CRS
 
 _XY_FIELDS = ('xmin', 'ymin', 'xmax', 'ymax')
 _XYZ_FIELDS = ('xmin', 'ymin', 'zmin', 'xmax', 'ymax', 'zmax')
@@ -87,7 +86,7 @@ def covering_column(
     return name
 
 
-def query_rectangle(bbox: Any, crs: Any, epoch: Any) -> tuple[Any, tuple[float, ...]]:
+def query_rectangle(bbox: Any, space: Any) -> tuple[Any, tuple[float, ...]]:
     from gometry import box
 
     if isinstance(bbox, (str, bytes)):
@@ -96,30 +95,50 @@ def query_rectangle(bbox: Any, crs: Any, epoch: Any) -> tuple[Any, tuple[float, 
     if len(values) != 4:
         raise ValueError('bbox must contain four finite numbers')
     values = tuple(float(value) for value in values)
-    return box(*values, crs=crs, epoch=epoch), values
+    return box(*values, space=space), values
 
 
-def _pruning_latitudes(
-    bounds: tuple[float, ...], geographic: bool
-) -> tuple[float, float]:
+def _pruning_latitudes(bounds: tuple[float, ...], model: str) -> tuple[float, float]:
     _, ymin, _, ymax = bounds
-    if geographic:
+    if model != 'planar':
         # Latitude::from_admitted folds the one-exterior-ULP pole neighbor.
         # Expand candidates only; exact refinement retains the query boundary.
         return math.nextafter(ymin, -math.inf), math.nextafter(ymax, math.inf)
     return ymin, ymax
 
 
-def covering_filter(name: str, bounds: tuple[float, ...], crs: Any) -> Any:
+def covering_filter(
+    name: str,
+    bounds: tuple[float, ...],
+    space: Any,
+    geometry_types: list[str],
+) -> Any | None:
     import pyarrow.compute as pc
 
-    geographic = crs is not None and CRS(crs).is_geographic
+    model = space.model
+    if not geometry_types:
+        return None
+    base_types = {
+        geometry_type.split(' ', maxsplit=1)[0] for geometry_type in geometry_types
+    }
+    if model == 'spherical' and not base_types <= {'Point', 'MultiPoint'}:
+        return None
+    if model == 'chart' and not base_types <= {
+        'Point',
+        'MultiPoint',
+        'LineString',
+        'MultiLineString',
+    }:
+        return None
     xmin, _, xmax, _ = bounds
-    ymin, ymax = _pruning_latitudes(bounds, geographic)
+    ymin, ymax = _pruning_latitudes(bounds, model)
     expression = (pc.field((name, 'ymin')) <= ymax) & (pc.field((name, 'ymax')) >= ymin)
     # Geographic source edges, seam aliases and pole identity do not share
-    # ordinary stored-coordinate X envelopes. Latitude bounds remain sound.
-    if not geographic:
+    # ordinary stored-coordinate X envelopes. Only models/types whose paths and
+    # occupied support are bounded by the stored coordinates can use latitude
+    # covering intervals: spherical arcs may bulge past endpoints, while an
+    # areal region may include a pole beyond its boundary vertices.
+    if model == 'planar':
         expression = (
             expression
             & (pc.field((name, 'xmin')) <= xmax)
@@ -129,16 +148,16 @@ def covering_filter(name: str, bounds: tuple[float, ...], crs: Any) -> Any:
 
 
 def candidate_groups(
-    parquet_file: Any, geometry: str, bounds: tuple[float, ...], crs: Any
+    parquet_file: Any, geometry: str, bounds: tuple[float, ...], space: Any
 ) -> set[int]:
     column_index = next(
         index
         for index in range(len(parquet_file.schema))
         if parquet_file.schema.column(index).path == geometry
     )
-    geographic = crs is not None and CRS(crs).is_geographic
+    model = space.model
     xmin, _, xmax, _ = bounds
-    ymin, ymax = _pruning_latitudes(bounds, geographic)
+    ymin, ymax = _pruning_latitudes(bounds, model)
     candidates = set()
     for index in range(parquet_file.num_row_groups):
         stats = (
@@ -147,13 +166,16 @@ def candidate_groups(
         if stats is None:
             candidates.add(index)
             continue
-        if geographic:
+        if model in {'chart', 'spherical'}:
             geometry_types = stats.geospatial_types
+            allowed_types = {1, 4} if model == 'spherical' else {1, 2, 4, 5}
             if not geometry_types or any(
-                code % 1000 not in {1, 2, 4, 5} for code in geometry_types
+                code % 1000 not in allowed_types for code in geometry_types
             ):
                 # A ring can bound a polar cap beyond its vertex latitude range.
-                # Native GEOMETRY statistics summarize coordinates, not that face.
+                # Spherical arcs also leave their endpoint latitude range.
+                # Native GEOMETRY statistics summarize vertices, not either
+                # represented region or curve.
                 candidates.add(index)
                 continue
         if (
@@ -163,7 +185,7 @@ def candidate_groups(
         ):
             continue
         if (
-            not geographic
+            model == 'planar'
             and stats.xmin is not None
             and stats.xmax is not None
             and (stats.xmin <= stats.xmax)

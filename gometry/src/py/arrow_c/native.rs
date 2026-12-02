@@ -6,8 +6,9 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::{Bound, PyAny, PyResult};
 
-use crate::collections::IndexMap;
+use crate::collections::HashMap;
 use crate::crs::frame;
+use crate::geometry::space::GeometryModel;
 use crate::geometry::storage;
 use crate::geometry::storage::validity::union_many;
 use crate::py::arrow::WkbOffsetWidth;
@@ -16,13 +17,13 @@ use crate::py::arrow_c::admitted::{
 };
 use crate::py::arrow_c::foreign_buffer::ForeignArrowBuffer;
 use crate::py::arrow_c::{
-    ArrowArray, ArrowSchema, ClassifiedGeometrySchema, admitted, arc_from_str, arc_from_vec,
-    arc_new, array_capsule_name, capsule_pointer, schema_capsule_name,
+    ArrowArray, ArrowSchema, ClassifiedGeometrySchema, admitted, arc_from_vec, arc_new,
+    array_capsule_name, capsule_pointer, schema_capsule_name,
 };
 use crate::py::geoarrow::GeometryEncoding;
 use crate::py::{arrow, arrow_c, errors};
 
-pub(super) mod binary_view;
+mod binary_view;
 pub(super) mod buffers;
 pub(super) mod capture;
 pub(super) mod decode;
@@ -116,19 +117,22 @@ struct NativeNode {
     effective_missing: Option<storage::ValidityMask>,
 }
 
-/// Classification resolved at the attached ingress boundary and carried with
-/// one fully-owned batch.  `struct_child` deliberately does not live here: it
-/// is only an admission instruction for table/record-batch roots.
-#[derive(Clone, Debug)]
+/// Geometry column layout and metadata resolved before native decoding.
+#[derive(Debug, PartialEq)]
 pub(crate) struct NativeArrowClassification {
     pub(crate) encoding: GeometryEncoding,
     pub(crate) wkb_offset_width: WkbOffsetWidth,
-    #[expect(
-        clippy::rc_buffer,
-        reason = "the sharing handle must remain Arc<String> so capacity stays part of heap accounting"
-    )]
-    pub(crate) crs: Option<Arc<String>>,
+    pub(crate) crs: Option<String>,
     pub(crate) epoch: Option<f64>,
+    pub(crate) model: GeometryModel,
+    pub(crate) model_declared: bool,
+}
+
+/// Physical decoder settings, independent of the column's CRS, epoch and model.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeArrowLayout {
+    encoding: GeometryEncoding,
+    wkb_offset_width: WkbOffsetWidth,
 }
 
 /// One selected Arrow batch after producer-owned shells and buffers have been
@@ -136,7 +140,7 @@ pub(crate) struct NativeArrowClassification {
 /// pointer after this value is constructed.
 pub(crate) struct NativeArrowBatch {
     node: NativeNode,
-    classification: NativeArrowClassification,
+    layout: NativeArrowLayout,
 }
 
 /// Layout-validation unit tests — drive the shipped pure validation path

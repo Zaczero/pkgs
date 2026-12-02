@@ -10,6 +10,7 @@ use super::h3_projection::{project_h3_seed, project_h3_seed_unnormalized};
 use super::trig::{integer_power_bound, sin_cos};
 use super::vectors::{certified_vector_latitude, certified_vector_longitude};
 use super::{Bound, HALF_PI_HI, HALF_PI_LO, LongitudeSpan, PI_HI, PI_LO, Vec3Bound};
+use crate::geographic::spherical_angles::SphericalCenterFrame;
 
 /// Certified radian bounds at the one permitted conversion boundary between
 /// spherical H3 work and the lon/lat source carrier.  Longitude remains a
@@ -76,7 +77,9 @@ pub(crate) struct CertifiedH3DescendantCap {
     pub(super) target: Resolution,
     pub(super) adjusted_resolution: u8,
     pub(super) max_dim: i64,
+    center_coordinate_error: Bound,
     pub(super) angular_radii: [Bound; H3_RESOLUTION_COUNT],
+    published_area_allowance: Bound,
 }
 
 /// A projected centre that can only be obtained from the target child in the
@@ -138,6 +141,22 @@ impl CertifiedH3DescendantCap {
             .mul_nonnegative(lattice.rotation_norm())?
             .mul_nonnegative(lattice.rotation_norm())?;
         let zero = Bound::exact(0.0)?;
+        let publication = super::h3_center::boundary_coordinate_error(target)?
+            .add_nonnegative(Bound::exact(SphericalCenterFrame::ANGULAR_ERROR)?)?
+            // In the regular families the incident and supplier seeds agree
+            // on the glued reference shell. Its 180 affine face descriptors
+            // have component error < 2^-45 and shell norm > 0.99. Each
+            // normalization moves by < 4 * 2^-45 in chord distance, so the
+            // two projections differ by < 4 * pi * 2^-45 radians. The
+            // face-tip collar instead has a direct written-ray cap and
+            // winding certificate; it needs no reference-shell transfer.
+            .add_nonnegative(Bound::exact(2048.0 * f64::EPSILON)?)?;
+        // Reach the descendant center using its suffix length, then add
+        // the target leaf radius from that center. The scale/stretch
+        // factors distribute over the two lengths, leaving only one
+        // additional seam charge compared with the nominal radius.
+        let published_area_allowance =
+            publication.add_nonnegative(seam_cost.mul_nonnegative(Bound::exact(3.0)?)?)?;
         let mut angular_radii = [zero; H3_RESOLUTION_COUNT];
         for depth in Resolution::range(Resolution::Zero, target) {
             certified_ideal_face_ratio(target, depth)?;
@@ -153,7 +172,9 @@ impl CertifiedH3DescendantCap {
             target,
             adjusted_resolution,
             max_dim: expected_dim,
+            center_coordinate_error: super::h3_center::center_coordinate_error(target)?,
             angular_radii,
+            published_area_allowance,
         })
     }
 
@@ -170,6 +191,43 @@ impl CertifiedH3DescendantCap {
     }
 
     pub(crate) fn descendant_windows(&self, cell: h3o::CellIndex) -> DegreeWindowResult {
+        self.windows(cell, None)
+    }
+
+    /// Bound written Center coordinates, with an optional spherical codec charge.
+    pub(crate) fn center_windows(
+        &self,
+        cell: h3o::CellIndex,
+        angular_codec_error: f64,
+    ) -> DegreeWindowResult {
+        let Some(error) = Bound::exact(angular_codec_error)
+            .and_then(|b| b.add_nonnegative(self.center_coordinate_error))
+        else {
+            return DegreeWindowResult::Boundary;
+        };
+        self.windows(cell, Some(error))
+    }
+
+    fn windows(&self, cell: h3o::CellIndex, error: Option<Bound>) -> DegreeWindowResult {
+        self.windows_for_radius(cell, |_, radius| {
+            error.map_or(Some(radius), |extra| radius.add_nonnegative(extra))
+        })
+    }
+
+    /// Enclose the closed selected area of each published target descendant.
+    pub(crate) fn published_area_windows(&self, cell: h3o::CellIndex) -> DegreeWindowResult {
+        self.windows_for_radius(cell, |_, nominal| {
+            let radius = nominal.add_nonnegative(self.published_area_allowance)?;
+            // The cap is a convex disk only strictly below a hemisphere.
+            (radius.hi < HALF_PI_LO).then_some(radius)
+        })
+    }
+
+    fn windows_for_radius(
+        &self,
+        cell: h3o::CellIndex,
+        extend: impl FnOnce(CertifiedCapCenter, Bound) -> Option<Bound>,
+    ) -> DegreeWindowResult {
         let Some(result) = (|| {
             if cell.resolution() > self.target {
                 return None;
@@ -180,7 +238,7 @@ impl CertifiedH3DescendantCap {
                 self.adjusted_resolution,
                 self.max_dim,
             )?;
-            let radius = self.angular_radius(cell.resolution())?;
+            let radius = extend(center, self.angular_radius(cell.resolution())?)?;
             let latitude = certified_vector_latitude(center.0)?;
             let (south, north, absolute) = certified_cap_latitude_bounds(latitude, radius)?;
             if south.lo > north.hi {

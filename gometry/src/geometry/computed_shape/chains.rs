@@ -4,7 +4,8 @@ use super::*;
 ///
 /// `source` carries producer-side data (for example the projected segment
 /// chain), while `output` carries the published coordinate sequence. They
-/// must have matching geometry and chain cardinality.
+/// must have matching geometry and chain cardinality. Mapping preserves
+/// traversal and the output's selected areal interpretation, including Full.
 pub(crate) fn map_computed_shape_chains(
     source: &Shape,
     output: &Shape,
@@ -13,17 +14,13 @@ pub(crate) fn map_computed_shape_chains(
     map_shape_chains(source, output, &mut map)
 }
 
-pub(crate) fn publish_native_computed_chain<'intent, 'metric, P, M>(
+pub(crate) fn publish_native_computed_chain<'metric, P, M>(
     frame: GeographicFrame,
     points: &P,
     closed_ring: bool,
     budget: &mut ExpansionBudget,
     source_context: &SourceArcContext<'_, 'metric, M>,
-    intent: impl Fn(
-        usize,
-        crate::geometry::Point,
-        crate::geometry::Point,
-    ) -> Result<ComputedEdgeIntent<'intent>>,
+    intent: impl Fn(usize, crate::geometry::Point, crate::geometry::Point) -> Result<ComputedEdgeIntent>,
     vertex_intent: impl Fn(usize, crate::geometry::Point) -> ComputedVertexIntent,
 ) -> Result<Option<Vec<crate::geometry::Point>>>
 where
@@ -41,17 +38,13 @@ where
     )
 }
 
-fn publish_native_computed_chain_inner<'intent, 'metric, P, M>(
+fn publish_native_computed_chain_inner<'metric, P, M>(
     frame: GeographicFrame,
     points: &P,
     closed_ring: bool,
     budget: &mut ExpansionBudget,
     source_context: &SourceArcContext<'_, 'metric, M>,
-    intent: impl Fn(
-        usize,
-        crate::geometry::Point,
-        crate::geometry::Point,
-    ) -> Result<ComputedEdgeIntent<'intent>>,
+    intent: impl Fn(usize, crate::geometry::Point, crate::geometry::Point) -> Result<ComputedEdgeIntent>,
     vertex_intent: impl Fn(usize, crate::geometry::Point) -> ComputedVertexIntent,
 ) -> Result<Option<Vec<crate::geometry::Point>>>
 where
@@ -79,11 +72,7 @@ where
                 active_root = Some(root);
                 root_metric_state = RootMetricState::default();
             }
-            let ComputedLongitudeRelation::Native(longitude) = *relation else {
-                return Err(GeometryErrorKind::message(
-                    "computed Native output requires a retained Native chart edge",
-                ));
-            };
+            let ComputedLongitudeRelation(longitude) = *relation;
             computed_native_sample_ordinates(
                 frame,
                 endpoints,
@@ -200,23 +189,18 @@ fn map_polygon(
     map: &mut impl FnMut(&CoordSeq, &CoordSeq, bool) -> Result<Option<Vec<crate::geometry::Point>>>,
 ) -> Result<Polygon> {
     let mut source_rings = source.rings();
-    let mut rings = Vec::with_capacity(output.rings().count());
-    for ring in output.rings() {
+    let mapped = output.try_map_stored_rings(|ring, _| {
         let source_ring = source_rings.next().ok_or_else(|| {
             GeometryErrorKind::message("computed output changed a polygon ring structure")
         })?;
-        rings.push(map_ring(source_ring, ring, map)?);
-    }
+        Ok::<_, crate::error::Error>((map_ring(source_ring, ring, map)?, false))
+    })?;
     if source_rings.next().is_some() {
         return Err(GeometryErrorKind::message(
             "computed output changed a polygon ring structure",
         ));
     }
-    let mut rings = rings.into_iter();
-    let shell = rings
-        .next()
-        .ok_or_else(|| GeometryErrorKind::message("a polygon has an exterior ring"))?;
-    Ok(Polygon::new(shell, rings.collect()))
+    Ok(mapped)
 }
 
 fn map_ring(

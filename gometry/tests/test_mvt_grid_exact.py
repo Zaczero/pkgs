@@ -16,7 +16,7 @@ def test_point_clip_uses_half_open_rounding_edges() -> None:
     ]
     result = gm.mvt_prepare(
         gm.Features(gm.points(xs, -2), ids=range(6)),
-        frame=gm.TileBounds((0, -4, 4, 0), crs=None),
+        frame=gm.TileBounds((0, -4, 4, 0)),
         extent=4,
         buffer=1,
     )
@@ -37,7 +37,7 @@ def test_excluded_extreme_component_does_not_hide_surviving_polygon() -> None:
     features = gm.Features([gm.MultiPolygon([inside, outside])], ids=[9])
     result = gm.mvt_prepare(
         features,
-        frame=gm.TileBounds((0, -1, 1, 0), crs=None),
+        frame=gm.TileBounds((0, -1, 1, 0)),
         extent=1,
         buffer=boundary,
     )
@@ -50,7 +50,7 @@ def test_buffer_larger_than_machine_integer_preserves_nearby_polygon() -> None:
     polygon = gm.Polygon([(0, -1), (2, -1), (2, -3), (0, -3), (0, -1)])
     result = gm.mvt_prepare(
         gm.Features([polygon]),
-        frame=gm.TileBounds((0, -1, 1, 0), crs=None),
+        frame=gm.TileBounds((0, -1, 1, 0)),
         extent=1,
         buffer=1 << 100,
     )
@@ -70,9 +70,22 @@ def test_excluded_component_can_cross_machine_integer_grid_range() -> None:
     inside = gm.Polygon([(0, 0), (step, 0), (step, -step), (0, -step), (0, 0)])
     result = gm.mvt_prepare(
         gm.Features([gm.MultiPolygon([inside, outside])], ids=[9]),
-        frame=gm.TileBounds((0, -step, step, 0), crs=None),
+        frame=gm.TileBounds((0, -step, step, 0)),
         extent=1,
         buffer=1 << 64,
     )
     assert result.features.ids == (9,)
     assert result.features.geometries[0].area == 1
+
+
+def test_tile_affine_precedes_narrowing_constructed_large_origin_contacts() -> None:
+    space = gm.Space(crs=3857, model='planar')
+    line = gm.LineString([(1e15, -2e15), (1e15 + 1, 1e15)], space=space)
+    source = gm.MVTSource(gm.Features([line], ids=[5]), extent=256, buffer=0)
+    frame = gm.TileFrame((1e15, -1, 1e15 + 1, 1), space=space)
+    layer = gm.mvt_prepare(source, frame=frame)
+    assert layer.features.ids == (5,)
+    # At y=0 the original parameter is 2/3, hence x-grid=512/3,
+    # which rounds to 171. Rounding the world-coordinate contact first
+    # gives 1e15+0.625 and the incorrect grid coordinate 160.
+    assert layer.features.geometries[0].bounds == (171, 0, 171, 256)

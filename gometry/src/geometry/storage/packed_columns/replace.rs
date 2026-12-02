@@ -4,6 +4,7 @@ use super::{
     RingWindowError, batch_err, csr_value_window, storage,
 };
 use crate::error::{BatchError, BatchResult};
+use crate::geometry::storage::areal::{PolygonRegionRow, PolygonRegionsBuilder};
 
 #[expect(
     clippy::indexing_slicing,
@@ -139,22 +140,28 @@ fn replace_polygon_columns<const HAS_MISSING: bool>(
         CoordSeqBuilder::with_capacity(replacement.output_axes(old.axes()), vertex_capacity);
     let mut ring_builder = CsrOffsetBuilder::with_capacity(ring_capacity);
     let mut polygon_builder = CsrOffsetBuilder::with_capacity(polygon_columns.rows());
+    let mut regions = PolygonRegionsBuilder::new(polygon_columns.rows(), ring_capacity);
     let mut ring_count = 0_usize;
     for row in 0..polygon_columns.rows() {
         if HAS_MISSING && polygon_columns.is_missing(row) {
+            regions.push(PolygonRegionRow::Empty, row);
             polygon_builder
                 .push_end(ring_count, i32::MAX as usize)
                 .map_err(batch_err)?;
             continue;
         }
         let packed_row = polygon_columns.packed_row(row);
-        let row_rings = packed_row
-            .polygon_rings()
-            .expect("packed polygon row has a ring window");
-        for ring in row_rings.clone() {
-            let window = packed_row
-                .polygon_ring_window(ring)
-                .expect("ring lies in its admitted polygon row");
+        let windows = packed_row
+            .polygon_ring_windows()
+            .expect("packed polygon row has ring windows");
+        let row_ring_count = windows.len();
+        regions.push(
+            packed_row
+                .polygon_region()
+                .expect("packed polygon row has region metadata"),
+            row,
+        );
+        for window in windows {
             for old_index in window {
                 push_replacement_vertex(
                     &mut builder,
@@ -169,7 +176,7 @@ fn replace_polygon_columns<const HAS_MISSING: bool>(
                 .push_end(builder.len(), i32::MAX as usize)
                 .map_err(batch_err)?;
         }
-        ring_count = ring_count.wrapping_add(row_rings.len());
+        ring_count = ring_count.wrapping_add(row_ring_count);
         polygon_builder
             .push_end(ring_count, i32::MAX as usize)
             .map_err(batch_err)?;
@@ -192,10 +199,14 @@ fn replace_polygon_columns<const HAS_MISSING: bool>(
                 .map_err(|error| BatchError::Row { row, error })?;
         }
     }
+    let regions = regions
+        .finish(coords.axes(), &ring_offsets, &polygon_offsets)
+        .map_err(batch_err)?;
     Ok(PackedColumnOutput::Polygons {
         coords,
         ring_offsets,
         polygon_offsets,
+        regions,
     })
 }
 

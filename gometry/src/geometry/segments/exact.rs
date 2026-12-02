@@ -14,7 +14,9 @@ use crate::work::{Unmetered, Work};
 #[path = "exact_orientation.rs"]
 mod exact_orientation;
 use exact_orientation::orientation_xy as certified_orientation_xy;
-pub(in crate::geometry) use exact_orientation::{stored_cross_sign, stored_orientation_sign};
+pub(in crate::geometry) use exact_orientation::{
+    stored_cross_sign, stored_orientation_sign, stored_orientation_sum,
+};
 
 /// The exact homogeneous crossing of the carriers of `a` and `b`,
 /// `[p d + r t, d]` for `p + r t / d` along `a`, with `r` and `s` the segment

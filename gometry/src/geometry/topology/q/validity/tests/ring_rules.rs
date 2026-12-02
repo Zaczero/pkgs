@@ -1,5 +1,8 @@
+//! Native Chart validity under cyclic storage, value reversal and period shifts.
+
 use super::support::{Signature, shape, signature};
 use crate::geometry::Shape;
+use crate::geometry::space::DirectedRegionAdmission;
 
 #[derive(Clone, Copy)]
 enum Expectation {
@@ -43,28 +46,31 @@ fn transformed(row: &RingRow, offset: usize, reversed: bool, shift: f64) -> Shap
         .iter()
         .enumerate()
         .map(|(index, ring)| {
-            let mut points = if index == 0 {
+            let points = if index == 0 {
                 rotate(ring, offset)
             } else {
                 ring.clone()
             };
-            if reversed {
-                let _ = points
-                    .pop()
-                    .expect("the ring corpus stores an explicit closure");
-                points.reverse();
-                let first = *points
-                    .first()
-                    .expect("reversing a nonempty open ring keeps one point");
-                points.push(first);
-            }
             points
                 .into_iter()
                 .map(|(x, y)| (x + shift, y))
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    shape(&rings, row.multi)
+    let source = native_shape(&rings, row.multi);
+    if reversed {
+        source.reverse().unwrap()
+    } else {
+        source
+    }
+}
+
+/// Exercise native Chart admission, retaining selected regions under reversal.
+fn native_shape(rings: &[Vec<(f64, f64)>], multi: bool) -> Shape {
+    let source = shape(rings, multi);
+    DirectedRegionAdmission::default()
+        .admit(&source)
+        .expect("the stored polygon fixtures acquire their first native directed sides")
 }
 
 fn assert_expected(row: &RingRow, signature: &Signature) {
@@ -86,7 +92,7 @@ fn assert_ring_row(row: &RingRow, reversed: bool, shift: f64) {
         .len()
         .checked_sub(1)
         .expect("every source ring stores a closure");
-    let baseline = signature(&shape(&row.rings, row.multi));
+    let baseline = signature(&native_shape(&row.rings, row.multi));
     assert_expected(row, &baseline);
     for offset in 0..variants {
         let actual = signature(&transformed(row, offset, reversed, shift));

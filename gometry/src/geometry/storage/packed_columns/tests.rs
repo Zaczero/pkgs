@@ -1,7 +1,8 @@
 use super::*;
 use crate::PyGeometryArray;
-use crate::crs::frame::{Frame, GeometryTransformFrame, crs_arc_static};
+use crate::crs::frame::crs_arc_static;
 use crate::geographic::AngularFactor;
+use crate::geometry::space::Space;
 use crate::geometry::storage::{RowSelection, StorageLayout};
 use crate::geometry::{LineSeq, Polygon, Ring, Shape, SharedSlice};
 use crate::test_support::allocation_count;
@@ -25,7 +26,7 @@ fn packed_owner(
 }
 
 fn geographic_array(shapes: Vec<Shape>) -> PyGeometryArray {
-    let frame = Frame::new(Some(crs_arc_static("EPSG:4326")), None)
+    let frame = Space::new_planar(Some(crs_arc_static("EPSG:4326")), None)
         .expect("EPSG:4326 is a valid geographic frame");
     let array = PyGeometryArray::from_shapes(shapes, frame).unwrap();
     assert!(

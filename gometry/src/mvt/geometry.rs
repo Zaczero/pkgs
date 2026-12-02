@@ -3,7 +3,7 @@
 use super::wire;
 use crate::geometry::{
     CoordSeq, LineSeq, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon, Ring, Shape,
-    SharedSlice, ring_winding,
+    ring_winding,
 };
 
 fn position(point: Point) -> Result<[i64; 2], String> {
@@ -38,8 +38,11 @@ fn ring(ring: &Ring, outer: bool) -> Result<Vec<[i64; 2]>, String> {
 }
 
 fn polygon(polygon: &Polygon, rings: &mut Vec<Vec<[i64; 2]>>) -> Result<(), String> {
-    rings.push(ring(&polygon.shell, true)?);
-    for hole in polygon.holes.iter() {
+    let shell = polygon.shell().ok_or_else(|| {
+        crate::geometry::GeometryErrorKind::UnsupportedFullEncoding { format: "MVT" }.to_string()
+    })?;
+    rings.push(ring(shell, true)?);
+    for hole in polygon.holes() {
         rings.push(ring(hole, false)?);
     }
     Ok(())
@@ -78,6 +81,12 @@ pub(super) fn encode_shape(shape: &Shape) -> Result<Option<wire::Geometry>, Stri
             return Err("MVT does not encode GeometryCollection".into());
         },
         Shape::Empty(..) => return Ok(None),
+        Shape::Extended(extended) => {
+            return Err(format!(
+                "MVT does not encode {}; call linearize() first",
+                extended.kind().geometry_type()
+            ));
+        },
     };
     Ok(Some(geometry))
 }
@@ -136,10 +145,7 @@ pub(super) fn decode_shape(geometry: &wire::Geometry) -> Result<Shape, String> {
                 }
                 if winding.is_ccw() {
                     if let Some(shell) = shell.replace(value) {
-                        polygons.push(Polygon {
-                            shell,
-                            holes: SharedSlice::from_vec(std::mem::take(&mut holes)),
-                        });
+                        polygons.push(Polygon::new(shell, std::mem::take(&mut holes)));
                     }
                 } else {
                     if shell.is_none() {
@@ -148,10 +154,7 @@ pub(super) fn decode_shape(geometry: &wire::Geometry) -> Result<Shape, String> {
                     holes.push(value);
                 }
             }
-            polygons.push(Polygon {
-                shell: shell.ok_or("polygon has no shell")?,
-                holes: SharedSlice::from_vec(holes),
-            });
+            polygons.push(Polygon::new(shell.ok_or("polygon has no shell")?, holes));
             if polygons.len() == 1 {
                 Shape::Polygon(polygons.into_iter().next().ok_or("missing polygon")?)
             } else {

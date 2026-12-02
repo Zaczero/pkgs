@@ -7,6 +7,8 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::array::{LogicalRow, PyGeometry, PyGeometryArray};
+#[cfg(test)]
+use crate::crs::frame::Frame;
 use crate::geometry::storage::{GeometryArrayStorage, RowSelection, ShapeRow};
 use crate::geometry::{Bounds, FrameDependentCaches, PreparedPlan, Shape, ShapeData, storage};
 use crate::heap_size::HeapSize;
@@ -119,7 +121,10 @@ impl HeapSize for RowProductChunk {
     }
 }
 
-/// Demand-allocated products owned by one immutable physical row source.
+/// Demand-allocated products owned by one immutable interpreted row source.
+///
+/// Coordinate selections share this owner. Replacing the source Space creates
+/// a fresh owner even when coordinate storage remains shared.
 #[derive(Debug)]
 pub(crate) struct RowProductOwner {
     physical_len: usize,
@@ -165,7 +170,7 @@ impl RowProductOwner {
     }
 }
 
-/// Logical view onto a physical row-product owner.
+/// Logical view onto an interpreted row-product owner.
 #[derive(Clone, Debug)]
 pub(crate) struct RowProducts {
     owner: Arc<RowProductOwner>,
@@ -265,10 +270,10 @@ impl<'a> ArrayRowOperation<'a> {
     /// rows, such as index joins and sparse geometry collection builders.
     pub(crate) fn present_rows(&self) -> impl Iterator<Item = PresentRow<'a>> + 'a {
         let array = self.array;
-        array.logical_rows().filter_map(move |row| match row {
-            LogicalRow::Missing { .. } => None,
-            LogicalRow::Present { logical, row } => Some(PresentRow::new(array, logical, row)),
-        })
+        array
+            .row_owner()
+            .present_rows()
+            .map(move |(logical, row)| PresentRow::new(array, logical, row))
     }
 
     /// Publish a scalar geometry from an already-resolved row. The source
@@ -883,16 +888,16 @@ impl PyGeometryArray {
 
 #[cfg(test)]
 mod frame_cache_row_tests {
-
     use super::*;
-    use crate::crs::frame::{Frame, crs_arc_static};
+    use crate::crs::frame::crs_arc_static;
+    use crate::geometry::space::{GeometryModel, Space};
     use crate::geometry::{ChartMetric as _, CoordSeq, LineSeq, Point};
     use crate::test_support::allocation_count;
 
     fn points() -> PyGeometryArray {
         PyGeometryArray::packed_points(
             CoordSeq::try_from_vecs(vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 2.0], None, None).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -908,7 +913,7 @@ mod frame_cache_row_tests {
             )
             .unwrap(),
             crate::array::CsrOffsetColumn::try_new(vec![0, vertices], vertices).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -1068,7 +1073,7 @@ mod frame_cache_row_tests {
                 Shape::Point(Point::new_raw_xy(1.0, 1.0)),
                 Shape::Point(Point::new_raw_xy(2.0, 2.0)),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
         .with_missing_mask(Some(
@@ -1238,7 +1243,7 @@ mod frame_cache_row_tests {
                 rows * 2,
             )
             .unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let scalar = array.geometry_at(0).unwrap();
@@ -1423,7 +1428,7 @@ mod frame_cache_row_tests {
         let source = PyGeometryArray::packed_points(
             CoordSeq::try_from_vecs(vec![3.0, 7.0, 13.0], vec![5.0, 11.0, 17.0], None, None)
                 .unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let expected = source.row_products.frame_cache(1);
@@ -1452,7 +1457,7 @@ mod frame_cache_row_tests {
         let present = PyGeometryArray::packed_points(
             CoordSeq::try_from_vecs(vec![11.0, 33.0, 44.0], vec![1.0, 3.0, 4.0], None, None)
                 .unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let source = PyGeometryArray::scatter_present_rows(
@@ -1582,7 +1587,7 @@ mod frame_cache_row_tests {
                 ),
                 Shape::Point(Point::new_raw_xy(3.0, 4.0)),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -1597,7 +1602,7 @@ mod frame_cache_row_tests {
             )
             .unwrap(),
         );
-        let array = PyGeometryArray::mixed_shapes(vec![shape.clone()], Frame::None).unwrap();
+        let array = PyGeometryArray::mixed_shapes(vec![shape.clone()], Space::default()).unwrap();
         let nested_owners = shape.heap_bytes().saturating_sub(shape.coordinate_bytes());
         let expected = crate::heap_size::ARC_CONTROL_BYTES
             + std::mem::size_of::<GeometryArrayStorage>()
@@ -1675,7 +1680,7 @@ mod frame_cache_row_tests {
                 Shape::Point(Point::new_raw_xy(3.0, 4.0)),
                 line.clone(),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
         .with_missing_mask(Some(
@@ -1712,51 +1717,116 @@ mod frame_cache_row_tests {
     }
 
     #[test]
-    fn array_retag_reuses_storage_and_row_products() {
+    fn array_retag_shares_storage_and_refreshes_interpretation_products() {
         let array = points();
         let retagged = array.retag_frame(
-            Frame::new(Some(crs_arc_static("EPSG:4326")), None).expect("valid test frame"),
+            Space::new_planar(Some(crs_arc_static("EPSG:4326")), None).expect("valid test frame"),
         );
         assert!(Arc::ptr_eq(array.storage_arc(), retagged.storage_arc()));
         for row in 0..array.len() {
-            assert!(Arc::ptr_eq(
+            assert!(!Arc::ptr_eq(
                 &array.row_products.frame_cache(row),
                 &retagged.row_products.frame_cache(row)
             ));
         }
     }
 
+    #[rstest::rstest]
+    #[case::chart(GeometryModel::Chart)]
+    #[case::spherical(GeometryModel::Spherical)]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn with_space_admits_selected_packed_polygon_regions_without_unpacking(
+        #[case] model: GeometryModel,
+    ) {
+        use crate::geometry::types::SurfaceSide;
+        use crate::py::space::PySpace;
+
+        let polygon =
+            crate::io::parse_wkt("POLYGON ZM ((0 0 1 2, 0 10 3 4, 10 10 5 6, 10 0 7 8, 0 0 1 2))")
+                .unwrap();
+        let source = PyGeometryArray::from_storage(
+            PyGeometryArray::storage_from_shapes(vec![polygon.clone(), polygon]).unwrap(),
+            Space::new_planar(Some(crs_arc_static("OGC:CRS84")), None).unwrap(),
+        )
+        .unwrap()
+        .with_missing_mask(Some(
+            storage::ValidityMask::from_vec(2, vec![false, true]).unwrap(),
+        ))
+        .unwrap()
+        .gather_logical_rows(&[0, 1, 0])
+        .unwrap();
+        let target = PySpace {
+            value: Space::new(source.frame.frame().clone(), model).unwrap(),
+        };
+        let result = source.with_space(&target, false).unwrap();
+        let (
+            storage::GeometryArrayStorage::Packed(storage::PackedStorage::Polygons {
+                coords: source_coords,
+                ..
+            }),
+            storage::GeometryArrayStorage::Packed(storage::PackedStorage::Polygons {
+                coords: result_coords,
+                ..
+            }),
+        ) = (source.storage(), result.storage())
+        else {
+            panic!("reinterpretation preserves packed polygon storage");
+        };
+        assert!(Arc::ptr_eq(source_coords, result_coords));
+        assert_eq!(result.len(), 3);
+        assert!(result.rows.missing().unwrap().is_missing(1));
+        for row in [0, 2] {
+            let before = source.geometry_at(row).unwrap();
+            let after = result.geometry_at(row).unwrap();
+            let (Shape::Polygon(before), Shape::Polygon(after)) =
+                (before.shape.shape(), after.shape.shape())
+            else {
+                panic!("reinterpretation preserves present polygon rows");
+            };
+            assert_eq!(before.ring_interior(0), None);
+            assert_eq!(after.ring_interior(0), Some(SurfaceSide::Left));
+            assert_eq!(
+                before.shell().unwrap().coords(),
+                after.shell().unwrap().coords()
+            );
+        }
+    }
+
     #[test]
-    fn retagged_gathered_scalars_keep_their_physical_product_cells() {
+    fn retagged_gathered_scalars_acquire_independent_interpretation_products() {
         let source = points().gather_logical_rows(&[2, 2, 1]).unwrap();
         let before = source.row_products.initialized_counts();
-        let retagged = source.retag_frame(Frame::Crs(crs_arc_static("EPSG:4326")));
+        let retagged = source.retag_frame(Space::planar(Frame::Crs(crs_arc_static("EPSG:4326"))));
 
         assert!(
-            source
+            !source
                 .row_products
                 .shares_owner_with(&retagged.row_products)
         );
-        assert_eq!(before, retagged.row_products.initialized_counts());
+        assert_eq!(before, source.row_products.initialized_counts());
+        assert_eq!(retagged.row_products.initialized_counts(), (0, 0, 0));
         let first = retagged.geometry_at(0).unwrap();
         let duplicate = retagged.geometry_at(1).unwrap();
         let source_row = source.geometry_at(0).unwrap();
         assert_eq!(first.product_row, 0);
         assert_eq!(duplicate.product_row, 1);
-        assert!(Arc::ptr_eq(&first.frame_cache(), &duplicate.frame_cache()));
-        assert!(Arc::ptr_eq(&first.frame_cache(), &source_row.frame_cache()));
+        assert!(!Arc::ptr_eq(&first.frame_cache(), &duplicate.frame_cache()));
+        assert!(!Arc::ptr_eq(
+            &first.frame_cache(),
+            &source_row.frame_cache()
+        ));
         assert_eq!(source.row_products.initialized_counts(), (1, 0, 1));
     }
 
     #[test]
-    fn retags_share_the_inner_keyed_frame_cache_and_prepared_plan() {
+    fn retags_do_not_reuse_other_interpretations_keyed_products() {
         let geodesic = geographiclib_rs::Geodesic::wgs84();
         let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(
             &geodesic,
             4,
             crate::geographic::GeographicFrame::crs84(),
         );
-        let a = mixed_shapes().retag_frame(Frame::Crs(crs_arc_static("EPSG:4326")));
+        let a = mixed_shapes().retag_frame(Space::planar(Frame::Crs(crs_arc_static("EPSG:4326"))));
         let prepared_a = a
             .prepared_row(1, a.storage().row(1))
             .unwrap()
@@ -1780,14 +1850,14 @@ mod frame_cache_row_tests {
             )
             .expect("first keyed line index");
 
-        let b = a.retag_frame(Frame::Crs(crs_arc_static("EPSG:4269")));
+        let b = a.retag_frame(Space::planar(Frame::Crs(crs_arc_static("EPSG:4269"))));
         let prepared_b = b
             .prepared_row(1, b.storage().row(1))
             .unwrap()
             .into_owned_plan();
         let cache_b = b.row_products.frame_cache(1);
-        assert!(Arc::ptr_eq(&prepared_a, &prepared_b));
-        assert!(Arc::ptr_eq(&cache_a, &cache_b));
+        assert!(!Arc::ptr_eq(&prepared_a, &prepared_b));
+        assert!(!Arc::ptr_eq(&cache_a, &cache_b));
         let admission_b = crate::geometry::GeographicPrepared::try_new(
             &prepared_b,
             &cache_b,
@@ -1807,9 +1877,9 @@ mod frame_cache_row_tests {
             .expect("retagged keyed line index");
         assert!(!Arc::ptr_eq(&index_a, &index_b));
 
-        let back_to_a = b.retag_frame(Frame::Crs(crs_arc_static("EPSG:4326")));
+        let back_to_a = b.retag_frame(Space::planar(Frame::Crs(crs_arc_static("EPSG:4326"))));
         let cache_a2 = back_to_a.row_products.frame_cache(1);
-        assert!(Arc::ptr_eq(&cache_a, &cache_a2));
+        assert!(!Arc::ptr_eq(&cache_a, &cache_a2));
         let admission_a2 = crate::geometry::GeographicPrepared::try_new(
             &prepared_a,
             &cache_a2,
@@ -1900,10 +1970,10 @@ mod frame_cache_row_tests {
 
 #[cfg(test)]
 mod prepared_row_ownership_tests {
-
     use super::*;
     use crate::array::{CoordSeq, CsrOffsetColumn, PolygonLevel, RingLevel};
-    use crate::crs::frame::Frame;
+    use crate::geometry::space::Space;
+    use crate::geometry::storage::areal::PolygonRegions;
     use crate::geometry::{Point, uses_linear_plan_for_len};
 
     fn lines(vertices: usize) -> PyGeometryArray {
@@ -1917,7 +1987,7 @@ mod prepared_row_ownership_tests {
         PyGeometryArray::packed_lines(
             coords,
             CsrOffsetColumn::try_new(vec![0, vertices], vertices).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap()
     }
@@ -1939,7 +2009,8 @@ mod prepared_row_ownership_tests {
             coords.clone(),
             CsrOffsetColumn::<RingLevel>::try_new(ring_ends, coords.len()).unwrap(),
             CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, ring_count], ring_count).unwrap(),
-            Frame::None,
+            PolygonRegions::Planar,
+            Space::default(),
         )
         .unwrap()
     }
@@ -1979,7 +2050,8 @@ mod prepared_row_ownership_tests {
             CoordSeq::try_from_vecs(xs, ys, None, None).unwrap(),
             CsrOffsetColumn::<RingLevel>::try_new(ring_offsets, 170).unwrap(),
             CsrOffsetColumn::<PolygonLevel>::try_new(vec![0, 34], 34).unwrap(),
-            Frame::None,
+            PolygonRegions::Planar,
+            Space::default(),
         )
         .unwrap();
         assert!(uses_linear_plan_for_len(4));
@@ -2027,7 +2099,7 @@ mod prepared_row_ownership_tests {
     fn transient_point_conversion_preserves_shape_and_bounds() {
         let array = PyGeometryArray::packed_points(
             CoordSeq::try_from_vecs(vec![2.0], vec![3.0], None, None).unwrap(),
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let prepared = array
@@ -2062,7 +2134,7 @@ mod prepared_row_ownership_tests {
                 )
                 .expect("fixture line has two vertices"),
             )],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
         let seed = array.row_bounds_seed(0);

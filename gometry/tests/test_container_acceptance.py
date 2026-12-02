@@ -39,7 +39,7 @@ def test_lanes_and_batches_accept_generators() -> None:
     assert len(gm.from_wkt(w for w in wkts)) == 2
     wkbs = [g.to_wkb() for g in pts]
     assert len(gm.from_wkb(b for b in wkbs)) == 2
-    cells = gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=4)
+    cells = gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=4)
     assert gm.CellArray((c for c in cells), type=gm.H3Cell).compact() == cells.compact()
     assert gm.CellArray([str(cells[0])], type=gm.H3Cell)[0] == cells[0]
 
@@ -121,14 +121,16 @@ def test_mappings_accepted_everywhere_dicts_are() -> None:
     projjson = types.MappingProxyType(gm.CRS(4326).to_projjson(as_dict=True))
     assert gm.CRS(projjson).same_as(gm.CRS(4326), mode='exact')
     assert gm.CRS(types.MappingProxyType(gm.CRS(32633).to_cf())).to_epsg() == 32633
-    assert gm.Point(0, 0, crs=projjson).crs.to_epsg() == 4326
+    assert gm.Point(0, 0, space=gm.Space(crs=projjson)).crs.to_epsg() == 4326
     area = types.MappingProxyType({
         'west': 9.0,
         'south': 49.0,
         'east': 11.0,
         'north': 51.0,
     })
-    moved = gm.Point(10, 50, crs=4326).to_crs(3857, area_of_interest=area)
+    moved = gm.Point(10, 50, space=gm.Space(crs=4326)).to_space(
+        gm.Space(crs=3857, model='planar'), area_of_interest=area
+    )
     assert moved.crs == gm.CRS('EPSG:3857')
     assert gm.from_geojson(geojson).crs == gm.CRS('OGC:CRS84')
 
@@ -139,4 +141,4 @@ def test_transform_bounds_accepts_any_float_sequence() -> None:
 
 
 def test_crs_accepts_authority_list_pair() -> None:
-    assert gm.Point(0, 0, crs=['EPSG', 4326]).crs == gm.CRS('EPSG:4326')
+    assert gm.Point(0, 0, space=gm.Space(crs=['EPSG', 4326])).crs == gm.CRS('EPSG:4326')

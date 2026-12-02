@@ -19,7 +19,7 @@ fn nested_finite_exhaustion_rejects_outer_candidate_and_search_continues() {
     assert_eq!(hall_calls.get(), 1);
     assert_eq!(pass_calls.get(), 1);
     assert_eq!(global_calls.get(), 2);
-    assert_eq!(assignment.output.0, [(0, 1)]);
+    assert_eq!(assignment_pairs(&assignment), [(0, 1)]);
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn nested_search_exhaustion_spends_the_same_raw_budget() {
 fn adding_constructed_nodes_keeps_prior_work_in_the_same_budget() {
     let mut budget = EvaluationBudget::new("shared_operation", 1).unwrap();
     budget.charge_evaluations(3).unwrap();
-    budget.include_constructed(2).unwrap();
+    budget.set_constructed(2).unwrap();
     assert_eq!(budget.constructed(), 2);
     assert_eq!(budget.spent_ticks, 48);
 
@@ -118,7 +118,7 @@ fn search_forwards_the_shared_work_handle_to_both_comparison_hooks() {
         .run()
         .unwrap();
     assert_eq!(ordinary.evaluations, baseline.evaluations);
-    assert_eq!(ordinary.output, baseline.output);
+    assert_eq!(assignment_pairs(&ordinary), assignment_pairs(&baseline));
     assert_eq!(ordinary.classes[0].variables, baseline.classes[0].variables);
     assert_eq!(ordinary.classes[0].values, baseline.classes[0].values);
 }
@@ -211,11 +211,11 @@ fn global_rejection_blame_cannot_skip_a_prepared_product() {
         vec![(0, 1), (1, 2)],
         vec![(0, 0), (1, 3)],
     ]);
-    assert_eq!(assignment.output.0, [(0, 0), (1, 3)]);
+    assert_eq!(assignment_pairs(&assignment), [(0, 0), (1, 3)]);
 }
 
 #[test]
-fn borrowed_and_owned_search_preserve_first_blame_and_move_the_global_output() {
+fn borrowed_and_owned_search_preserve_first_blame_and_the_accepted_assignment() {
     let mut borrowed_problem =
         FixtureProblem::new(vec![vec![0], vec![1]], vec![vec![0, 1], vec![2, 3]]);
     borrowed_problem.global_requirements = Some(vec![vec![(0, 0), (1, 3)]]);
@@ -256,8 +256,8 @@ fn borrowed_and_owned_search_preserve_first_blame_and_move_the_global_output() {
     ]];
     assert_eq!(*borrowed_visits.borrow(), expected_visits);
     assert_eq!(*owned_visits.borrow(), expected_visits);
-    assert_eq!(borrowed.output.0, [(0, 0), (1, 3)]);
-    assert_eq!(owned.output.0, borrowed.output.0);
+    assert_eq!(assignment_pairs(&borrowed), [(0, 0), (1, 3)]);
+    assert_eq!(assignment_pairs(&owned), assignment_pairs(&borrowed));
     assert_eq!(owned.evaluations, 17);
     assert!(
         budget.spent_ticks > u128::from(owned.evaluations) * WORK_TICKS_PER_EVALUATION,
@@ -276,12 +276,12 @@ fn borrowed_search_does_not_import_the_problem_legacy_evaluation_tally() {
         panic!("the fixture has one finite candidate assignment");
     };
 
-    assert_eq!(assignment.output.0, [(0, 7)]);
+    assert_eq!(assignment_pairs(&assignment), [(0, 7)]);
     assert!(budget.spent_ticks < budget.limit_ticks());
 }
 
 #[test]
-fn borrowed_search_checks_a_zero_class_problem_and_moves_its_payload() {
+fn borrowed_search_checks_a_zero_class_problem_without_allocating_scratch() {
     let mut problem = FixtureProblem::new(Vec::new(), Vec::new());
     let global_calls = Rc::clone(&problem.global_calls);
     let mut budget = EvaluationBudget::new("search_test", 0).unwrap();
@@ -294,7 +294,6 @@ fn borrowed_search_checks_a_zero_class_problem_and_moves_its_payload() {
     };
 
     assert!(assignment.classes.is_empty());
-    assert!(assignment.output.0.is_empty());
     assert_eq!(global_calls.get(), 1);
     assert_eq!(
         allocations, 0,

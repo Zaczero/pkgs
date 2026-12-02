@@ -1,8 +1,12 @@
+//! Native angular axes and the geographic frames that interpret their coordinates.
+
 use std::cmp::Ordering;
 
 use super::GeographicError;
+use super::lonlat::MAX_LATITUDE;
 use crate::geographic::retained_exact::sites::{
     nearest_periodic_alias, retained_delta_native, retained_lifted_native, retained_native_site,
+    split_rational_native_site_with_work,
 };
 use crate::geometry::numerics::product_sum::ExactSum;
 use crate::geometry::{Bounds, Point};
@@ -188,7 +192,7 @@ impl PeriodicAxis {
         }
     }
 
-    #[cfg(test)]
+    /// Held angular factor, independent of the axis's rounded chart period.
     pub(crate) const fn unit(self) -> AngularFactor {
         self.unit
     }
@@ -228,21 +232,23 @@ impl PeriodicAxis {
         }
     }
 
-    /// Whether a newly-created coordinate edge would be read across the
-    /// periodic seam. A full-turn edge retains its existing interpretation.
+    /// Whether a stored chord needs periodic routing rather than raw planar
+    /// evaluation, including aliased endpoints whose chart edge collapses.
     pub(crate) fn edge_exceeds_half_period(self, from: f64, to: f64) -> bool {
         // Canonical interior longitudes need only one subtraction; aliases
         // use the same seam spelling rule as geographic topology.
         if from.abs() < self.half_period && to.abs() < self.half_period {
             return (to - from).abs() > self.half_period;
         }
-        if matches!(self.chart_step(from, to), Ok(ChartStep::Circle(_))) {
-            return false;
-        }
         let raw_delta = (to - from).abs();
         let (Ok(from), Ok(to)) = (self.canonicalize(from), self.canonicalize(to)) else {
             return false;
         };
+        if raw_delta > self.half_period && from == to {
+            // The chart edge collapses these aliases, but their stored planar
+            // chord does not. Quotient routing must not take the raw shortcut.
+            return true;
+        }
         if from.identity(self) == SeamIdentity::Seam || to.identity(self) == SeamIdentity::Seam {
             raw_delta > self.half_period && raw_delta < self.period.next_up()
         } else {
@@ -250,41 +256,23 @@ impl PeriodicAxis {
         }
     }
 
-    pub(crate) fn full_turn_delta(self, from: f64, to: f64) -> Option<f64> {
-        self.full_turn_connection(from, to).map(|(delta, ..)| delta)
-    }
-
-    fn full_turn_connection(
-        self,
-        from: f64,
-        to: f64,
-    ) -> Option<(f64, CanonicalLongitude, CanonicalLongitude)> {
+    /// Exact represented-period endpoint aliases, not full-circle branch authority.
+    pub(super) fn exact_period_alias(self, from: f64, to: f64) -> bool {
         let delta = to - from;
         if !delta.is_finite() || delta.abs().to_bits() != self.period.to_bits() {
-            return None;
+            return false;
         }
         let signed_period = self.period.copysign(delta);
         let mut exact_residual = ExactSum::zero();
         exact_residual.add_product(to, 1.0);
         exact_residual.subtract_product(from, 1.0);
         exact_residual.subtract_product(signed_period, 1.0);
-        if exact_residual.ordering() != Ordering::Equal {
-            return None;
-        }
-        // The two chart spellings of the seam are one source position. A
-        // stored edge between them is not a full turn; a full-turn path must
-        // carry an ordinary longitude or intermediate source vertices.
-        let from = self.wrap_admitted(from);
-        let to = self.wrap_admitted(to);
-        if from.identity(self) == SeamIdentity::Seam && to.identity(self) == SeamIdentity::Seam {
-            return None;
-        }
-        Some((delta.signum() * self.period, from, to))
+        exact_residual.ordering() == Ordering::Equal
     }
 
     /// The chart's single interpretation of one stored longitude edge.
-    /// Explicit non-seam period edges are circles; the two seam spellings
-    /// remain the same quotient point.
+    /// Equivalent endpoint aliases have zero longitude extent; a full lap
+    /// requires intermediate records.
     pub(crate) fn chart_step(self, from: f64, to: f64) -> Result<ChartStep, GeographicError> {
         Ok(self.chart_connection(from, to)?.step)
     }
@@ -298,24 +286,7 @@ impl PeriodicAxis {
     ) -> Result<ChartConnection, GeographicError> {
         #[cfg(test)]
         source_admission_counts::connection();
-        if let Some((delta, start, end)) = self.full_turn_connection(from, to) {
-            let direction = if delta.is_sign_negative() {
-                TurnDirection::Negative
-            } else {
-                TurnDirection::Positive
-            };
-            return Ok(ChartConnection {
-                step: ChartStep::Circle(direction),
-                start,
-                end,
-                source_lift: if direction == TurnDirection::Negative {
-                    -1
-                } else {
-                    1
-                },
-            });
-        }
-        let connection = self.shortest_edge_after_circle_check(from, to)?;
+        let connection = self.shortest_alias(from, to)?;
         Ok(ChartConnection {
             step: ChartStep::Shortest(connection.direction),
             start: connection.start,
@@ -539,8 +510,7 @@ impl PeriodicAxis {
     }
 
     /// Shortest signed step between longitude aliases; a whole-period
-    /// difference is zero. Stored chart edges use [`Self::chart_step`] so an
-    /// explicit non-seam period edge retains its circle.
+    /// difference is zero.
     pub(crate) fn shortest_alias_step(
         self,
         from: f64,
@@ -550,18 +520,19 @@ impl PeriodicAxis {
     }
 
     fn shortest_alias(self, from: f64, to: f64) -> Result<ShortestConnection, GeographicError> {
-        if self.full_turn_delta(from, to).is_some() {
+        if self.exact_period_alias(from, to) {
+            let start = self.canonicalize(from)?;
             return Ok(ShortestConnection {
                 direction: EdgeDirection::Minor(0.0),
-                start: self.canonicalize(from)?,
-                end: self.canonicalize(to)?,
+                start,
+                end: start,
                 source_lift: 0,
             });
         }
-        self.shortest_edge_after_circle_check(from, to)
+        self.shortest_edge_after_alias_check(from, to)
     }
 
-    fn shortest_edge_after_circle_check(
+    fn shortest_edge_after_alias_check(
         self,
         from: f64,
         to: f64,
@@ -670,8 +641,6 @@ impl ChartStep {
         to: CanonicalLongitude,
     ) -> i8 {
         let edge = match self {
-            Self::Circle(TurnDirection::Positive) => return 1,
-            Self::Circle(TurnDirection::Negative) => return -1,
             Self::Shortest(edge) => edge,
         };
         let direction = match edge {
@@ -695,6 +664,54 @@ pub(crate) struct GeographicFrame {
     pole: f64,
     prime_meridian_radians: f64,
     orientation: GeographicAxisOrientation,
+}
+
+/// Exact admitted angular-axis interpretation retained by owning values.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct GeographicFrameState {
+    longitude_unit: u64,
+    longitude_period: u64,
+    longitude_half_period: u64,
+    latitude_unit: u64,
+    pole: u64,
+    prime_meridian_radians: u64,
+    longitude_east: bool,
+    latitude_north: bool,
+}
+
+impl From<GeographicFrame> for GeographicFrameState {
+    fn from(frame: GeographicFrame) -> Self {
+        Self {
+            longitude_unit: frame.longitude.unit.0.to_bits(),
+            longitude_period: frame.longitude.period.to_bits(),
+            longitude_half_period: frame.longitude.half_period.to_bits(),
+            latitude_unit: frame.latitude_unit.0.to_bits(),
+            pole: frame.pole.to_bits(),
+            prime_meridian_radians: frame.prime_meridian_radians.to_bits(),
+            longitude_east: frame.orientation.longitude_east,
+            latitude_north: frame.orientation.latitude_north,
+        }
+    }
+}
+
+impl GeographicFrameState {
+    /// Restore an admitted frame without consulting a mutable CRS provider.
+    pub(crate) const fn restore(self) -> GeographicFrame {
+        GeographicFrame {
+            longitude: PeriodicAxis {
+                unit: AngularFactor(f64::from_bits(self.longitude_unit)),
+                period: f64::from_bits(self.longitude_period),
+                half_period: f64::from_bits(self.longitude_half_period),
+            },
+            latitude_unit: AngularFactor(f64::from_bits(self.latitude_unit)),
+            pole: f64::from_bits(self.pole),
+            prime_meridian_radians: f64::from_bits(self.prime_meridian_radians),
+            orientation: GeographicAxisOrientation {
+                longitude_east: self.longitude_east,
+                latitude_north: self.latitude_north,
+            },
+        }
+    }
 }
 
 impl PartialEq for GeographicFrame {
@@ -814,6 +831,19 @@ impl GeographicFrame {
     pub(crate) const fn prime_meridian_radians(self) -> f64 {
         self.prime_meridian_radians
     }
+
+    /// Greenwich-degree offset of the held meridian rotation, without turns.
+    fn prime_meridian_geodesic_degrees(self) -> f64 {
+        let radians = self.prime_meridian_radians;
+        if radians.abs() <= std::f64::consts::PI {
+            return radians.to_degrees();
+        }
+        // Use the same held angle as the spherical basis. Remainder against
+        // binary TAU can give a different rotation after many turns, while
+        // converting the unreduced angle to degrees can erase the longitude.
+        let (sine, cosine) = radians.sin_cos();
+        sine.atan2(cosine).to_degrees()
+    }
     pub(crate) const fn pole(self) -> f64 {
         self.pole
     }
@@ -850,6 +880,32 @@ impl GeographicFrame {
             ChartPole::South => -self.pole,
         }
     }
+
+    /// Whether a native longitude spelling is exactly one of the two literal seam banks.
+    /// Does not normalize other periodic aliases or test a half-turn displacement.
+    pub(crate) const fn is_literal_seam(self, longitude: f64) -> bool {
+        longitude.abs().to_bits() == self.longitude.half_period().to_bits()
+    }
+
+    /// Whether the literal native latitude is one of the chart's two poles.
+    /// This does not admit or normalize a coordinate near a pole.
+    #[expect(clippy::float_cmp, reason = "literal pole identity has no tolerance")]
+    pub(crate) const fn is_pole_latitude(self, latitude: f64) -> bool {
+        latitude.abs() == self.pole
+    }
+
+    /// The pole at this literal native latitude, independent of CRS axis direction.
+    pub(crate) const fn chart_pole_at(self, latitude: f64) -> Option<ChartPole> {
+        if !self.is_pole_latitude(latitude) {
+            return None;
+        }
+        Some(if latitude.is_sign_negative() {
+            ChartPole::South
+        } else {
+            ChartPole::North
+        })
+    }
+
     pub(crate) fn latitude_radians_per_unit(self) -> f64 {
         self.latitude_unit.effective_radians_per_unit()
     }
@@ -885,6 +941,79 @@ impl GeographicFrame {
             return QuotientVertex::Seam(latitude.get().to_bits());
         }
         QuotientVertex::Ordinary(longitude.get().to_bits(), latitude.get().to_bits())
+    }
+
+    /// Compare physical sites before any rounded quotient or ray encoding.
+    ///
+    /// Inputs are admitted native coordinates. Longitude aliases and pole
+    /// spellings coincide; a positive native separation remains distinct even
+    /// when its angular or physical magnitude would underflow.
+    pub(crate) fn same_physical_site(
+        self,
+        left: Point,
+        right: Point,
+    ) -> crate::error::Result<bool> {
+        if crate::geometry::same_topological_coordinate(left.x, right.x)
+            && crate::geometry::same_topological_coordinate(left.y, right.y)
+        {
+            return Ok(true);
+        }
+        let left_latitude = Latitude::from_admitted(self, left.y).get();
+        let right_latitude = Latitude::from_admitted(self, right.y).get();
+        if !crate::geometry::same_topological_coordinate(left_latitude, right_latitude) {
+            return Ok(false);
+        }
+        if crate::geometry::same_topological_coordinate(left_latitude.abs(), self.pole().abs()) {
+            return Ok(true);
+        }
+        let delta = crate::geometry::ExactRational::from_f64(left.x)
+            .try_subtract(&crate::geometry::ExactRational::from_f64(right.x))?;
+        let (residual, _) = split_rational_native_site_with_work(
+            &delta,
+            self.longitude().period(),
+            self.longitude().half_period(),
+            &mut crate::work::Unmetered,
+        )?;
+        Ok(residual.is_zero())
+    }
+
+    /// Original site sides of the equator and two native meridional planes.
+    ///
+    /// The first two planes follow native longitude's cosine and sine axes;
+    /// the third follows native latitude. Prime-meridian rotation and axis
+    /// orientation only rotate or reverse these planes. Their zero/side tests
+    /// use native quotients, before trigonometry or ray encoding.
+    pub(crate) fn normal_hemisphere_sides(
+        self,
+        point: Point,
+    ) -> crate::error::Result<[std::cmp::Ordering; 3]> {
+        use crate::geometry::ExactRational;
+
+        let latitude = Latitude::from_admitted(self, point.y);
+        let north = latitude.get().total_cmp(&0.0);
+        if latitude.identity(self) == SeamIdentity::Pole {
+            return Ok([Ordering::Equal, Ordering::Equal, north]);
+        }
+        let original_longitude = ExactRational::from_f64(point.x);
+        let (longitude, _) = split_rational_native_site_with_work(
+            &original_longitude,
+            self.longitude().period(),
+            self.longitude().half_period(),
+            &mut crate::work::Unmetered,
+        )?;
+        let quarter = ExactRational::from_f64(self.longitude().half_period())
+            .try_product(&ExactRational::from_f64(0.5))?;
+        let (numerator, denominator) = longitude.components();
+        let magnitude = ExactRational::new(numerator.clone().abs(), denominator.clone())?;
+        let sine = if magnitude
+            .try_cmp(&ExactRational::from_f64(self.longitude().half_period()))?
+            .is_eq()
+        {
+            Ordering::Equal
+        } else {
+            longitude.try_cmp(&ExactRational::zero())?
+        };
+        Ok([magnitude.try_cmp(&quarter)?.reverse(), sine, north])
     }
 
     /// Convert one admitted native-frame point to the canonical
@@ -1015,17 +1144,22 @@ impl GeographicFrame {
         latitude: f64,
     ) -> Result<(f64, f64), GeographicError> {
         let longitude = self.longitude.canonicalize(longitude)?.get();
-        let longitude = if self == Self::crs84() {
-            longitude
-        } else if self.prime_meridian_radians == 0.0 {
-            self.longitude.to_degrees(longitude) * self.longitude_orientation_sign()
-        } else {
-            self.longitude.to_degrees(longitude) * self.longitude_orientation_sign()
-                + self.prime_meridian_radians.to_degrees()
-        };
+        let longitude = self.geodesic_longitude_unwrapped(longitude);
         let longitude = Self::crs84().longitude().canonicalize(longitude)?.get();
         let latitude = self.to_geodesic_latitude(latitude)?;
         Ok((longitude, latitude))
+    }
+
+    /// Map the native longitude lane to Greenwich degrees without folding
+    /// the lane's turns. Bounds callers use the same monotone axis map before
+    /// establishing the coordinate bank of its image.
+    pub(crate) fn geodesic_longitude_unwrapped(self, longitude: f64) -> f64 {
+        let longitude = self.longitude.to_degrees(longitude) * self.longitude_orientation_sign();
+        if self.prime_meridian_radians == 0.0 {
+            longitude
+        } else {
+            longitude + self.prime_meridian_geodesic_degrees()
+        }
     }
 
     pub(crate) fn to_geodesic_latitude(self, latitude: f64) -> Result<f64, GeographicError> {
@@ -1078,7 +1212,9 @@ impl GeographicFrame {
         Ok((longitude, latitude))
     }
 
-    fn xy_from_geodesic_unwrapped(
+    /// Convert Greenwich degrees into native axis units and origin while
+    /// retaining longitude turns. Check the geodesic coordinate domain first.
+    pub(crate) fn xy_from_geodesic_unwrapped(
         self,
         longitude: f64,
         latitude: f64,
@@ -1094,7 +1230,7 @@ impl GeographicFrame {
             let relative = if self.prime_meridian_radians == 0.0 {
                 longitude
             } else {
-                longitude - self.prime_meridian_radians.to_degrees()
+                longitude - self.prime_meridian_geodesic_degrees()
             } * self.longitude_orientation_sign();
             self.longitude.degrees_to_native(relative)
         };
@@ -1206,26 +1342,16 @@ impl Latitude {
     pub(crate) const fn get(self) -> f64 {
         self.0
     }
-    #[expect(
-        clippy::float_cmp,
-        reason = "pole identity has no epsilon neighborhood"
-    )]
-    pub(crate) fn identity(self, frame: GeographicFrame) -> SeamIdentity {
-        if self.0.abs() == frame.pole() {
+    pub(crate) const fn identity(self, frame: GeographicFrame) -> SeamIdentity {
+        if frame.is_pole_latitude(self.0) {
             SeamIdentity::Pole
         } else {
             SeamIdentity::Ordinary
         }
     }
 
-    pub(crate) fn chart_pole(self, frame: GeographicFrame) -> Option<ChartPole> {
-        (self.identity(frame) == SeamIdentity::Pole).then(|| {
-            if self.0.is_sign_negative() {
-                ChartPole::South
-            } else {
-                ChartPole::North
-            }
-        })
+    pub(crate) const fn chart_pole(self, frame: GeographicFrame) -> Option<ChartPole> {
+        frame.chart_pole_at(self.0)
     }
 }
 
@@ -1272,6 +1398,21 @@ pub(crate) enum GeodeticPole {
     South,
 }
 
+impl GeodeticPole {
+    /// Classify an exact geodetic latitude in degrees without snapping neighbors.
+    /// For raw geographic admission, normalize the accepted pole sliver first.
+    pub(crate) const fn at_degrees(latitude: f64) -> Option<Self> {
+        match latitude.abs() {
+            MAX_LATITUDE => Some(if latitude.is_sign_negative() {
+                Self::South
+            } else {
+                Self::North
+            }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// A nonzero chart turn's bounded side in the sign of native latitude.
 pub(crate) enum FullTurnPole {
@@ -1292,23 +1433,20 @@ impl FullTurnPole {
     }
 }
 
+/// Shortest-alias interpretation of one stored chart edge.
+///
+/// Explicit producer turns belong to RetainedChartDisplacement; equivalent
+/// endpoint spellings do not manufacture a full-circle edge here.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ChartStep {
-    Circle(TurnDirection),
     Shortest(EdgeDirection),
 }
 
 impl ChartStep {
     pub(crate) fn delta(self, axis: PeriodicAxis) -> f64 {
         match self {
-            Self::Circle(TurnDirection::Negative) => -axis.period(),
-            Self::Circle(TurnDirection::Positive) => axis.period(),
             Self::Shortest(direction) => direction.delta(axis),
         }
-    }
-
-    pub(crate) const fn is_circle(self) -> bool {
-        matches!(self, Self::Circle(_))
     }
 
     #[cfg(test)]
@@ -1319,8 +1457,6 @@ impl ChartStep {
         to: f64,
     ) -> Result<i8, GeographicError> {
         match self {
-            Self::Circle(TurnDirection::Negative) => Ok(-1),
-            Self::Circle(TurnDirection::Positive) => Ok(1),
             Self::Shortest(direction) => axis.seam_transit_with_direction(from, to, direction),
         }
     }
@@ -1364,9 +1500,6 @@ impl ChartConnection {
     }
 
     pub(crate) fn crosses_antimeridian(self, axis: PeriodicAxis, from: f64, to: f64) -> bool {
-        if self.step.is_circle() {
-            return true;
-        }
         let touches_seam = self.start.identity(axis) == SeamIdentity::Seam
             || self.end.identity(axis) == SeamIdentity::Seam;
         if touches_seam {

@@ -16,10 +16,10 @@ use super::vectors::{
     certified_vector_latitude, certified_vector_longitude, directed_arc_longitude_from_endpoints,
 };
 use super::{
-    Bound, CellVertexKey, CertifiedCircularBoundsRad, CertifiedDegreeWindows,
-    CertifiedLongitudeRad, DegreeWindowResult, ExactArcKind, H3ArcSet, H3BboxWitnesses,
-    H3BoundingWindow, H3CellPlan, H3FanPlan, HALF_PI_HI, LongitudeSpan, MAX_H3_BOUNDARY_ARCS,
-    Midpoint as _, OrderedMinorArc, PI_HI, PI_LO, PhysicalEndpointKey, ProjectionSeed, Vec3Bound,
+    Bound, CellVertexKey, CertifiedCircularBoundsRad, CertifiedLongitudeRad, DegreeWindowResult,
+    ExactArcKind, H3ArcSet, H3BoundingWindow, H3CellPlan, H3FanPlan, HALF_PI_HI, LongitudeSpan,
+    MAX_H3_BOUNDARY_ARCS, Midpoint as _, OrderedMinorArc, PI_HI, PI_LO, PhysicalEndpointKey,
+    ProjectionSeed, Vec3Bound,
 };
 
 /// The native H3 boundary holds at most five original pentagon vertices plus
@@ -37,33 +37,7 @@ fn push_fixed_prefix<T: Copy, const N: usize>(
     *len = next_len;
     Some(())
 }
-impl H3BboxWitnesses {
-    const fn empty() -> Self {
-        Self {
-            values: [None; MAX_H3_BOUNDARY_ARCS + 1],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, value: CertifiedDegreeWindows) -> Option<()> {
-        push_fixed_prefix(&mut self.values, &mut self.len, value)
-    }
-
-    pub(in crate::grid) fn iter(
-        &self,
-    ) -> impl ExactSizeIterator<Item = CertifiedDegreeWindows> + '_ {
-        self.values
-            .get(..usize::from(self.len))
-            .expect("H3 witness prefix fits its fixed array")
-            .iter()
-            .map(|value| *value.as_ref().expect("H3 witness prefix is initialized"))
-    }
-}
 impl H3CellPlan {
-    pub(in crate::grid) const fn cell(&self) -> h3o::CellIndex {
-        self.cell
-    }
-
     pub(in crate::grid) const fn arcs(&self) -> Option<&H3ArcSet> {
         self.arcs.as_ref()
     }
@@ -194,38 +168,6 @@ pub(super) fn h3_ordered_arcs(cell: h3o::CellIndex) -> Option<H3ArcSet> {
     }
     Some(arcs)
 }
-/// Certified point witnesses for a target H3 cell.  The target-substrate
-/// centre and every native projected boundary seed are positive-only aids for
-/// bbox traversal; all ambiguity is returned as `None` so the caller uses the
-/// exact ordered-arc bbox instead.
-pub(in crate::grid) fn h3_bbox_positive_witnesses(cell: h3o::CellIndex) -> Option<H3BboxWitnesses> {
-    let boundary = cell.boundary_with_seeds();
-    let count = boundary.public.len();
-    if !(MIN_H3_BOUNDARY_ARCS..=MAX_H3_BOUNDARY_ARCS).contains(&count)
-        || count != boundary.projection_seeds().len()
-    {
-        return None;
-    }
-    let mut witnesses = H3BboxWitnesses::empty();
-    let center = cell.target_substrate_center_seed(cell.resolution())?;
-    witnesses.push(certified_h3_point_degree_window(project_h3_seed(&center)?)?)?;
-    for seed in boundary.projection_seeds() {
-        witnesses.push(certified_h3_point_degree_window(project_h3_seed(seed)?)?)?;
-    }
-    Some(witnesses)
-}
-fn certified_h3_point_degree_window(point: Vec3Bound) -> Option<CertifiedDegreeWindows> {
-    let longitude = certified_vector_longitude(point)?;
-    let result = CertifiedCircularBoundsRad {
-        latitude: certified_vector_latitude(point)?,
-        longitude: CertifiedLongitudeRad::Span(LongitudeSpan::ordered(longitude, longitude)?),
-    }
-    .to_degree_windows();
-    match result {
-        DegreeWindowResult::Windows(windows) => Some(windows),
-        DegreeWindowResult::Boundary => None,
-    }
-}
 /// Logical longitude from the ordered H3 boundary.  The directed turn is
 /// accumulated only across vendor-adjacent endpoint identities; interpreting
 /// the same spans as an unordered circular union loses the 2π sheet.
@@ -318,13 +260,6 @@ pub(super) fn exact_h3_bbox(arcs: &H3ArcSet) -> DegreeWindowResult {
         return DegreeWindowResult::Boundary;
     };
     bounds.to_degree_windows()
-}
-/// Exact H3 logical bbox without constructing a centre fan.  Bbox traversal
-/// needs only the ordered native boundary; fan ambiguity belongs solely to
-/// the overlap relation and may not widen this independent path.
-#[cfg(test)]
-pub(in crate::grid) fn exact_h3_bbox_for_cell(cell: h3o::CellIndex) -> DegreeWindowResult {
-    h3_ordered_arcs(cell).map_or(DegreeWindowResult::Boundary, |arcs| exact_h3_bbox(&arcs))
 }
 /// Prove that every point in every supplied rectangle is inside `cell`.
 ///

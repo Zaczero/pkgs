@@ -90,9 +90,20 @@ def test_affine_transforms_keep_mixed_axes_rows() -> None:
     ]
 
 
-def test_a_polygon_without_interior_labels_at_once() -> None:
-    collinear = W('POLYGON ((0 0, 1 1, 2 2, 0 0))')
-    assert collinear.polylabel(tolerance=5e-324).to_wkt() == 'POINT (1 1)'
+def test_polylabel_distinguishes_collapsed_support_from_empty() -> None:
+    space = gm.Space(crs=3857)
+    collapsed = W('POLYGON ((0 0, 1 1, 2 2, 0 0))', space=space)
+    empty = W('POLYGON EMPTY', space=space)
+    tolerance = math.ulp(0.0)
+    grouped = gm.GeometryArray([collapsed, empty, None]).polylabel(tolerance=tolerance)
+    for label in (collapsed.polylabel(tolerance=tolerance), grouped[0]):
+        assert label.space == space
+        assert label.geometry_type == 'Point'
+        assert not label.is_empty
+        assert gm.covers(collapsed, label)
+    assert grouped[1].is_empty
+    assert grouped[1].space == space
+    assert grouped[2] is None
 
 
 def test_hausdorff_of_a_covered_filled_operand_terminates() -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+from itertools import pairwise
 from math import isclose
 
 import gometry as gm
@@ -30,7 +31,7 @@ def _chart_length(
         for index in range(pieces + 1)
     ]
     wkt = 'LINESTRING (' + ','.join(f'{x:.17g} {y:.17g}' for x, y in coordinates) + ')'
-    return gm.from_wkt(wkt, crs=crs).length
+    return gm.from_wkt(wkt, crs=crs, model='chart').length
 
 
 def _assert_root_sample(
@@ -83,133 +84,134 @@ def _assert_source_point_ordinates(
 
 def _planar_source(crs: str) -> tuple[gm.LineString, gm.Point]:
     return (
-        gm.from_wkt('LINESTRING ZM (0 0 10 100, 120 60 210 500)', crs=crs),
-        gm.from_wkt('POINT ZM (60 31 7 9)', crs=crs),
+        gm.from_wkt(
+            'LINESTRING ZM (0 0 10 100, 120 60 210 500)', crs=crs, model='planar'
+        ),
+        gm.from_wkt('POINT ZM (60 31 7 9)', crs=crs, model='planar'),
     )
 
 
-def _assert_planar_source_witness(point: gm.Point, crs: str) -> None:
+def _assert_planar_source_witness(point: gm.Point) -> None:
     assert isclose(point.x, 60.4, rel_tol=0.0, abs_tol=1e-13)
     assert isclose(point.y, 30.2, rel_tol=0.0, abs_tol=1e-13)
-    _assert_source_point_ordinates(
-        point,
-        start=(0.0, 0.0, 10.0, 100.0),
-        end=(120.0, 60.0, 210.0, 500.0),
-        crs=crs,
-    )
+    parameter = point.x / 120.0
+    assert point.z == pytest.approx(10.0 + 200.0 * parameter, abs=1e-12)
+    assert point.m == pytest.approx(100.0 + 400.0 * parameter, abs=1e-12)
 
 
-def test_raw_hull_and_degenerate_rectangle_samples_use_the_producer_root() -> None:
+def test_planar_hulls_and_degenerate_rectangles_keep_source_records() -> None:
     for crs in CRS_CASES:
+        space = gm.Space(crs=crs, model='planar')
         source = gm.from_wkt(
             'LINESTRING ZM (0 0 10 100, 180 60 210 500)',
             crs=crs,
+            model='planar',
         )
+        source_records = {
+            (0.0, 0.0, 10.0, 100.0),
+            (180.0, 60.0, 210.0, 500.0),
+        }
         results = (
             source.convex_hull(),
             source.minimum_rotated_rectangle(),
-            *gm.GeometryArray([source, source], crs=crs).convex_hull(),
-            *gm.GeometryArray([source, source], crs=crs).minimum_rotated_rectangle(),
+            *gm.GeometryArray([source, source], space=space).convex_hull(),
+            *gm.GeometryArray(
+                [source, source], space=space
+            ).minimum_rotated_rectangle(),
         )
         for result in results:
-            _assert_root_sample(
-                result,
-                start=(0.0, 0.0, 10.0, 100.0),
-                end=(180.0, 60.0, 210.0, 500.0),
-                parameter=0.5,
-                crs=crs,
+            coordinates = (
+                list(result.exterior.coords)
+                if isinstance(result, gm.Polygon)
+                else list(result.coords)
             )
+            assert result.coordinate_axes == 'XYZM'
+            assert set(coordinates) == source_records
 
-        lines = gm.GeometryArray([source, None, source], crs=crs)[[2, 1, 0]]
+        lines = gm.GeometryArray([source, None, source], space=space)[[2, 1, 0]]
         for operation in (lines.convex_hull(), lines.minimum_rotated_rectangle()):
             assert operation[1] is None
             for index in (0, 2):
-                _assert_root_sample(
-                    operation[index],
-                    start=(0.0, 0.0, 10.0, 100.0),
-                    end=(180.0, 60.0, 210.0, 500.0),
-                    parameter=0.5,
-                    crs=crs,
-                )
+                coordinates = list(operation[index].coords)
+                assert operation[index].coordinate_axes == 'XYZM'
+                assert set(coordinates) == source_records
 
 
-def test_full_turn_hull_keeps_the_producer_turn_for_all_inserted_samples() -> None:
+def test_planar_hulls_keep_literal_seam_spelling_and_source_fields() -> None:
     for crs in CRS_CASES:
         source = gm.from_wkt(
-            'LINESTRING ZM (0 1 10 100, 360 60 210 500)',
+            'LINESTRING ZM (170 1 10 100, -170 60 210 500)',
             crs=crs,
+            model='planar',
         )
+        source_records = {
+            (170.0, 1.0, 10.0, 100.0),
+            (-170.0, 60.0, 210.0, 500.0),
+        }
 
         results = (
             source.convex_hull(),
             source.minimum_rotated_rectangle(),
-            *gm.GeometryArray([source, source], crs=crs).convex_hull(),
-            *gm.GeometryArray([source, source], crs=crs).minimum_rotated_rectangle(),
+            *gm.GeometryArray(
+                [source, source], space=gm.Space(crs=crs, model='planar')
+            ).convex_hull(),
+            *gm.GeometryArray(
+                [source, source], space=gm.Space(crs=crs, model='planar')
+            ).minimum_rotated_rectangle(),
         )
         for result in results:
-            for parameter in (0.25, 0.5, 0.75):
-                _assert_root_sample(
-                    result,
-                    start=(0.0, 1.0, 10.0, 100.0),
-                    end=(360.0, 60.0, 210.0, 500.0),
-                    parameter=parameter,
-                    crs=crs,
-                )
+            coordinates = (
+                list(result.exterior.coords)
+                if isinstance(result, gm.Polygon)
+                else list(result.coords)
+            )
+            assert result.coordinate_axes == 'XYZM'
+            assert set(coordinates) == source_records
 
 
-def test_point_chart_hull_closing_chord_uses_the_retained_long_root() -> None:
-    expected = (120.0, 60.0, 210.0, 500.0), (-120.0, 10.0, 40.0, 160.0)
-
+def test_planar_point_hull_retains_its_source_site_records() -> None:
     for crs in CRS_CASES:
+        space = gm.Space(crs=crs, model='planar')
         source = gm.from_wkt(
             'MULTIPOINT ZM ((0 0 10 100), (120 60 210 500), (-120 10 40 160))',
             crs=crs,
+            model='planar',
         )
+        source_records = {
+            (0.0, 0.0, 10.0, 100.0),
+            (120.0, 60.0, 210.0, 500.0),
+            (-120.0, 10.0, 40.0, 160.0),
+        }
+        hull = source.convex_hull()
+        assert hull.coordinate_axes == 'XYZM'
+        assert set(hull.exterior.coords) == source_records
 
-        _assert_root_sample(
-            source.convex_hull(),
-            start=expected[0],
-            end=expected[1],
-            parameter=0.5,
-            crs=crs,
-        )
-
-        packed = gm.GeometryArray([source, source], crs=crs).convex_hull()
+        packed = gm.GeometryArray([source, source], space=space).convex_hull()
         for result in packed:
-            _assert_root_sample(
-                result,
-                start=expected[0],
-                end=expected[1],
-                parameter=0.5,
-                crs=crs,
-            )
+            assert result.coordinate_axes == 'XYZM'
+            assert set(result.exterior.coords) == source_records
 
-        gathered = gm.GeometryArray([source, None, source], crs=crs)[[2, 1, 0]]
+        gathered = gm.GeometryArray([source, None, source], space=space)[[2, 1, 0]]
         results = gathered.convex_hull()
         assert results[1] is None
         for index in (0, 2):
-            _assert_root_sample(
-                results[index],
-                start=expected[0],
-                end=expected[1],
-                parameter=0.5,
-                crs=crs,
-            )
+            assert results[index].coordinate_axes == 'XYZM'
+            assert set(results[index].exterior.coords) == source_records
 
 
 def test_planar_nearest_points_scalar_keeps_xy_and_resolves_source_roots() -> None:
     for crs in CRS_CASES:
         source, query = _planar_source(crs)
-        planar_left, planar_right = gm.nearest_points(source, query, unit='planar')
+        planar_left, planar_right = gm.nearest_points(source, query, metric='cartesian')
 
-        _assert_planar_source_witness(planar_left, crs)
+        _assert_planar_source_witness(planar_left)
         assert (planar_right.x, planar_right.y, planar_right.z, planar_right.m) == (
             60.0,
             31.0,
             7.0,
             9.0,
         )
-        planar_line = gm.shortest_line(source, query, unit='planar')
+        planar_line = gm.shortest_line(source, query, metric='cartesian')
         assert tuple(planar_line.coords[0]) == (
             planar_left.x,
             planar_left.y,
@@ -223,41 +225,42 @@ def test_planar_nearest_points_scalar_keeps_xy_and_resolves_source_roots() -> No
             planar_right.m,
         )
 
-        geodesic_left, geodesic_right = gm.nearest_points(source, query)
-        assert (geodesic_left.x, geodesic_left.y) != (planar_left.x, planar_left.y)
+
+def test_chart_nearest_points_keep_source_roots_under_the_geographic_metric() -> None:
+    for crs in CRS_CASES:
+        source = gm.from_wkt(
+            'LINESTRING ZM (0 0 10 100, 120 60 210 500)',
+            crs=crs,
+            model='chart',
+        )
+        query = gm.from_wkt(
+            'POINT ZM (60 31 7 9)',
+            crs=crs,
+            model='chart',
+        )
+        left, right = gm.nearest_points(source, query)
+
         _assert_source_point_ordinates(
-            geodesic_left,
+            left,
             start=(0.0, 0.0, 10.0, 100.0),
             end=(120.0, 60.0, 210.0, 500.0),
             crs=crs,
         )
-        geodesic_line = gm.shortest_line(source, query)
-        assert tuple(geodesic_line.coords[0]) == (
-            geodesic_left.x,
-            geodesic_left.y,
-            geodesic_left.z,
-            geodesic_left.m,
-        )
-        assert tuple(geodesic_line.coords[-1]) == (
-            geodesic_right.x,
-            geodesic_right.y,
-            geodesic_right.z,
-            geodesic_right.m,
-        )
+        assert (right.x, right.y, right.z, right.m) == (60.0, 31.0, 7.0, 9.0)
 
 
 def test_planar_nearest_points_fixed_left_array_keeps_source_roots() -> None:
     for crs in CRS_CASES:
         source, query = _planar_source(crs)
-        source_rows = gm.GeometryArray([source, None, source, source], crs=crs)[
-            [3, 1, 0]
-        ]
-        left, right = gm.nearest_points(source_rows, query, unit='planar')
+        source_rows = gm.GeometryArray(
+            [source, None, source, source], space=gm.Space(crs=crs, model='planar')
+        )[[3, 1, 0]]
+        left, right = gm.nearest_points(source_rows, query, metric='cartesian')
 
         assert left[1] is None
         assert right[1] is None
         for index in (0, 2):
-            _assert_planar_source_witness(left[index], crs)
+            _assert_planar_source_witness(left[index])
             assert (right[index].x, right[index].y, right[index].z, right[index].m) == (
                 60.0,
                 31.0,
@@ -269,10 +272,10 @@ def test_planar_nearest_points_fixed_left_array_keeps_source_roots() -> None:
 def test_planar_nearest_points_fixed_right_array_keeps_source_roots() -> None:
     for crs in CRS_CASES:
         source, query = _planar_source(crs)
-        source_rows = gm.GeometryArray([source, None, source, source], crs=crs)[
-            [3, 1, 0]
-        ]
-        left, right = gm.nearest_points(query, source_rows, unit='planar')
+        source_rows = gm.GeometryArray(
+            [source, None, source, source], space=gm.Space(crs=crs, model='planar')
+        )[[3, 1, 0]]
+        left, right = gm.nearest_points(query, source_rows, metric='cartesian')
 
         assert left[1] is None
         assert right[1] is None
@@ -283,22 +286,24 @@ def test_planar_nearest_points_fixed_right_array_keeps_source_roots() -> None:
                 7.0,
                 9.0,
             )
-            _assert_planar_source_witness(right[index], crs)
+            _assert_planar_source_witness(right[index])
 
 
 def test_planar_nearest_points_paired_arrays_keep_source_roots() -> None:
     for crs in CRS_CASES:
         source, query = _planar_source(crs)
-        source_rows = gm.GeometryArray([source, None, source, source], crs=crs)[
-            [3, 1, 0]
-        ]
-        query_rows = gm.GeometryArray([query, query, query], crs=crs)
-        left, right = gm.nearest_points(source_rows, query_rows, unit='planar')
+        source_rows = gm.GeometryArray(
+            [source, None, source, source], space=gm.Space(crs=crs, model='planar')
+        )[[3, 1, 0]]
+        query_rows = gm.GeometryArray(
+            [query, query, query], space=gm.Space(crs=crs, model='planar')
+        )
+        left, right = gm.nearest_points(source_rows, query_rows, metric='cartesian')
 
         assert left[1] is None
         assert right[1] is None
         for index in (0, 2):
-            _assert_planar_source_witness(left[index], crs)
+            _assert_planar_source_witness(left[index])
             assert (right[index].x, right[index].y, right[index].z, right[index].m) == (
                 60.0,
                 31.0,
@@ -307,24 +312,70 @@ def test_planar_nearest_points_paired_arrays_keep_source_roots() -> None:
             )
 
 
-def test_shortest_line_samples_follow_the_producer_chord_for_all_pair_forms() -> None:
+def _assert_shortest_line_route(
+    line: gm.LineString,
+    *,
+    crs: str,
+    start: tuple[float, float, float, float],
+    end: tuple[float, float, float, float],
+) -> None:
+    pyproj = pytest.importorskip('pyproj')
+    geod = pyproj.CRS.from_user_input(crs).get_geod()
+    distance = geod.inv(*start[:2], *end[:2])[2]
+    coordinates = list(line.coords)
+    assert len(coordinates) >= 2
+    assert geod.inv(*start[:2], *coordinates[0][:2])[2] == pytest.approx(
+        0.0, rel=0.0, abs=1e-7
+    )
+    assert geod.inv(*end[:2], *coordinates[-1][:2])[2] == pytest.approx(
+        0.0, rel=0.0, abs=1e-7
+    )
+    assert coordinates[0][2:] == start[2:]
+    assert coordinates[-1][2:] == end[2:]
+    for coordinate in coordinates:
+        progress = geod.inv(*start[:2], *coordinate[:2])[2]
+        remaining = geod.inv(*coordinate[:2], *end[:2])[2]
+        assert progress + remaining == pytest.approx(distance, rel=0.0, abs=1e-4)
+        fraction = progress / distance
+        assert coordinate[2] == pytest.approx(
+            start[2] + (end[2] - start[2]) * fraction, rel=0.0, abs=2e-8
+        )
+        assert coordinate[3] == pytest.approx(
+            start[3] + (end[3] - start[3]) * fraction, rel=0.0, abs=2e-7
+        )
+    for left, right in pairwise(coordinates):
+        delta = (right[0] - left[0] + 180.0) % 360.0 - 180.0
+        midpoint = (left[0] + delta * 0.5, (left[1] + right[1]) * 0.5)
+        progress = geod.inv(*start[:2], *midpoint)[2]
+        remaining = geod.inv(*midpoint, *end[:2])[2]
+        # Triangle excess allows for polyline realization, while rejecting the
+        # continental-scale detour of the affine endpoint chord.
+        assert progress + remaining <= distance + 1.0
+
+
+def test_shortest_line_samples_follow_the_physical_metric_route_for_all_pair_forms() -> (
+    None
+):
     start = (0.0, 0.0, 10.0, 100.0)
     end = (180.0, 60.0, 210.0, 500.0)
 
     for crs in CRS_CASES:
-        left = gm.from_wkt('POINT ZM (0 0 10 100)', crs=crs)
-        right = gm.from_wkt('POINT ZM (180 60 210 500)', crs=crs)
-        left_rows = gm.GeometryArray([left, None, left], crs=crs)
-        right_rows = gm.GeometryArray([right, None, right], crs=crs)
+        left = gm.from_wkt('POINT ZM (0 0 10 100)', crs=crs, model='chart')
+        right = gm.from_wkt('POINT ZM (180 60 210 500)', crs=crs, model='chart')
+        left_rows = gm.GeometryArray(
+            [left, None, left], space=gm.Space(crs=crs, model='chart')
+        )
+        right_rows = gm.GeometryArray(
+            [right, None, right], space=gm.Space(crs=crs, model='chart')
+        )
 
-        for unit in (None, 'planar'):
+        for unit in (None, 'meters'):
             scalar = gm.shortest_line(left, right, unit=unit)
-            _assert_root_sample(
+            _assert_shortest_line_route(
                 scalar,
+                crs=crs,
                 start=start,
                 end=end,
-                parameter=0.5,
-                crs=crs,
             )
 
             arrays = (
@@ -336,34 +387,31 @@ def test_shortest_line_samples_follow_the_producer_chord_for_all_pair_forms() ->
                 assert len(result) == 3
                 assert result[1] is None
                 for index in (0, 2):
-                    _assert_root_sample(
+                    _assert_shortest_line_route(
                         result[index],
+                        crs=crs,
                         start=start,
                         end=end,
-                        parameter=0.5,
-                        crs=crs,
                     )
-        full_turn_start = (0.0, 1.0, 10.0, 100.0)
-        full_turn_end = (360.0, 60.0, 210.0, 500.0)
-        full_turn_line = gm.shortest_line(
-            gm.from_wkt('POINT ZM (0 1 10 100)', crs=crs),
-            gm.from_wkt('POINT ZM (360 60 210 500)', crs=crs),
-            unit='planar',
+        wrap_start = (170.0, 1.0, 10.0, 100.0)
+        wrap_end = (190.0, 60.0, 210.0, 500.0)
+        wrapped_line = gm.shortest_line(
+            gm.from_wkt('POINT ZM (170 1 10 100)', crs=crs, model='chart'),
+            gm.from_wkt('POINT ZM (-170 60 210 500)', crs=crs, model='chart'),
         )
-        for parameter in (0.25, 0.5, 0.75):
-            _assert_root_sample(
-                full_turn_line,
-                start=full_turn_start,
-                end=full_turn_end,
-                parameter=parameter,
-                crs=crs,
-            )
+        _assert_shortest_line_route(
+            wrapped_line,
+            crs=crs,
+            start=wrap_start,
+            end=wrap_end,
+        )
 
 
 def test_oblique_wgs84_lrs_and_substring_use_independent_chart_arclength() -> None:
     line = gm.from_wkt(
         'LINESTRING ZM (0 10 10 100, 120 70 210 500)',
         crs='OGC:CRS84',
+        model='chart',
     )
     fraction = OBLIQUE_WGS84_HALF_CHART_PARAMETER
     expected_z = 124.79249525150688
@@ -387,8 +435,13 @@ def test_oblique_wgs84_intersection_uses_original_root_arclength() -> None:
     source = gm.from_wkt(
         'LINESTRING ZM (0 10 10 100, 120 70 210 500)',
         crs='OGC:CRS84',
+        model='chart',
     )
-    crossing = gm.from_wkt('LINESTRING (60 0, 60 80)', crs='OGC:CRS84')
+    crossing = gm.from_wkt(
+        'LINESTRING (60 0, 60 80)',
+        crs='OGC:CRS84',
+        model='chart',
+    )
     intersection = gm.intersection(source, crossing)
     assert isinstance(intersection, gm.Point)
     assert isclose(intersection.x, 60.0, rel_tol=0.0, abs_tol=2e-12)
@@ -418,14 +471,9 @@ def test_oblique_wgs84_segmentize_uses_independent_chart_arclength(
         [(0.0, 10.0), (120.0, 70.0)],
         z=z,
         m=m,
-        crs='OGC:CRS84',
-        epoch=2020.0,
+        space=gm.Space(crs='OGC:CRS84', model='chart', epoch=2020.0),
     )
-    target = (
-        gm.GeometryArray([line, None], crs=line.crs, epoch=line.epoch)
-        if array
-        else line
-    )
+    target = gm.GeometryArray([line, None], space=line.space) if array else line
     result = (
         target.segmentize(fraction=0.5)
         if fractional

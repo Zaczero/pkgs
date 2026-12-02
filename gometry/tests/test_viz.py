@@ -26,8 +26,8 @@ def _lonboard_html_markers() -> tuple[str, ...]:
 @pytest.fixture
 def geographic_points() -> gm.GeometryArray:
     return gm.GeometryArray([
-        gm.Point(2.35, 48.86, crs=4326),
-        gm.Point(2.36, 48.87, crs=4326),
+        gm.Point(2.35, 48.86, space=gm.Space(crs=4326)),
+        gm.Point(2.36, 48.87, space=gm.Space(crs=4326)),
     ])
 
 
@@ -36,17 +36,17 @@ def test_lonboard_integration_in_subprocess() -> None:
     scripts = (
         """
 import gometry as gm
-arr = gm.GeometryArray([gm.Point(2.35, 48.86, crs=4326), gm.Point(2.36, 48.87, crs=4326)])
+arr = gm.GeometryArray([gm.Point(2.35, 48.86, space=gm.Space(crs=4326)), gm.Point(2.36, 48.87, space=gm.Space(crs=4326))])
 assert gm.explore(arr).__class__.__name__ == 'Map'
 """,
         """
 import gometry as gm
-projected = gm.GeometryArray([gm.Point(300000.0, 5000000.0, crs=32633)])
+projected = gm.GeometryArray([gm.Point(300000.0, 5000000.0, space=gm.Space(crs=32633))])
 assert gm.explore(projected).__class__.__name__ == 'Map'
 """,
         """
 import gometry as gm
-arr = gm.GeometryArray([gm.Point(2.35, 48.86, crs=4326), gm.Point(2.36, 48.87, crs=4326)])
+arr = gm.GeometryArray([gm.Point(2.35, 48.86, space=gm.Space(crs=4326)), gm.Point(2.36, 48.87, space=gm.Space(crs=4326))])
 html = arr._repr_html_()
 assert '<!DOCTYPE html>' in html
 assert '<title>gometry map</title>' in html
@@ -67,7 +67,7 @@ def test_viz_extra_operates_without_pyarrow() -> None:
 import sys
 sys.modules['pyarrow'] = None
 import gometry as gm
-arr = gm.points([2.35, 2.36], [48.86, 48.87], crs=4326)
+arr = gm.points([2.35, 2.36], [48.86, 48.87], space=gm.Space(crs=4326))
 assert gm.explore(arr).__class__.__name__ == 'Map'
 assert gm.explore(arr, attributes={'name': ['a', 'b']}).__class__.__name__ == 'Map'
 """,
@@ -77,7 +77,7 @@ assert gm.explore(arr, attributes={'name': ['a', 'b']}).__class__.__name__ == 'M
 
 
 def test_array_repr_html_falls_back_to_svg_when_empty() -> None:
-    arr = gm.GeometryArray([], crs=4326)
+    arr = gm.GeometryArray([], space=gm.Space(crs=4326))
     html = arr._repr_html_()
     assert '0 geometries' in html
     assert '<svg' not in html
@@ -113,7 +113,7 @@ def test_explore_rejects_unsuitable_input() -> None:
 def test_map_normalizes_non_wgs84_geographic_crs() -> None:
     from gometry._viz import _array_for_map
 
-    nad27 = gm.GeometryArray([gm.Point(-100.0, 40.0, crs=4267)])
+    nad27 = gm.GeometryArray([gm.Point(-100.0, 40.0, space=gm.Space(crs=4267))])
     # PROJ lacks the CONUS and Kansas NAD27 grids, so map normalization degrades.
     with pytest.warns(
         gm.AccuracyWarning, match='us_noaa_conus[.]tif.*us_noaa_kshpgn[.]tif'

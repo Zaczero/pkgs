@@ -45,7 +45,7 @@ def test_closing_tile_iterator_releases_sources(
     class WeakSource(gm.MVTSource):
         __slots__ = ('__weakref__',)
 
-    source = WeakSource(gm.Features(gm.points([0], [0], crs=3857)))
+    source = WeakSource(gm.Features(gm.points([0], [0], space=gm.Space(crs=3857))))
     reference = weakref.ref(source)
     if automatic:
         tiles = gm.mvt_tiles({'points': source}, min_zoom=0, max_zoom=0)

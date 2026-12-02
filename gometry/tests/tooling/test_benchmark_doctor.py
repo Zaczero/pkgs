@@ -329,12 +329,36 @@ def test_source_identity_ignores_packaging_metadata_but_detects_code_changes(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('metadata\n')
 
-    files, native = artifact_content._source_input_records(package)
+    package_files, native = artifact_content._source_input_records(package)
     assert any(name == 'gometry/native/visible/input.c' for name, _ in native)
     assert any(name == 'vendor/fixture/input.rs' for name, _ in native)
     assert any(name == 'patches/fixture/apply.cpp' for name, _ in native)
-    assert not any(artifact_content.has_hidden_component(name) for name, _ in files)
+    assert not any(
+        artifact_content.has_hidden_component(name)
+        for name, _ in (*package_files, *native)
+    )
     before = artifact_content.source_input_digests(package)
+    native_prefix = (
+        b'gometry/native/source_roots.txt\0'
+        b'cargo native/fixture\nroot patches/fixture\nroot vendor/fixture\n\0'
+        b'gometry/native/visible/input.c\0\0'
+    )
+    native_suffix = (
+        b'native/fixture/lib.rs\0pub fn value() {}\n\0'
+        b'patches/fixture/apply.cpp\0int value() {}\n\0'
+        b'vendor/fixture/input.rs\0pub fn value() {}\n\0'
+    )
+    assert before == {
+        'source_inputs_sha256': hashlib.sha256(
+            b'gometry/build.rs\0fn main() {}\n\0'
+            + native_prefix
+            + b'gometry/src/lib.rs\0\0'
+            + native_suffix
+        ).hexdigest(),
+        'native_source_inputs_sha256': hashlib.sha256(
+            native_prefix + native_suffix
+        ).hexdigest(),
+    }
     (package / 'native' / '.git').write_text('changed metadata\n')
     (package / 'Cargo.toml').write_text(
         '[package]\nname = "gometry"\nreadme = "README.md"\n'
@@ -342,8 +366,20 @@ def test_source_identity_ignores_packaging_metadata_but_detects_code_changes(
     (package / 'native' / 'visible' / 'Cargo.toml').write_text(
         '[package]\nname = "native"\nreadme = "README.md"\n'
     )
+    cargo_output = tmp_path / 'native' / 'fixture' / 'target'
+    cargo_output.mkdir()
+    (cargo_output / 'CACHEDIR.TAG').write_text(
+        'Signature: 8a477f597d28d172789f06886806bc55\n'
+    )
     after = artifact_content.source_input_digests(package)
     assert before == after
+    # A subdirectory of a source tree with the same name is still source.
+    nested = tmp_path / 'native' / 'fixture' / 'src' / 'target'
+    nested.mkdir(parents=True)
+    tracked = nested / 'arch.rs'
+    tracked.write_text('pub fn native_target() {}\n')
+    assert artifact_content.source_input_digests(package) != before
+    tracked.unlink()
     (package / 'native' / 'visible' / 'input.c').write_text('int changed = 1;\n')
     changed = artifact_content.source_input_digests(package)
     assert changed['source_inputs_sha256'] != before['source_inputs_sha256']
@@ -358,6 +394,15 @@ def test_source_identity_ignores_packaging_metadata_but_detects_code_changes(
     assert (
         root_changed['native_source_inputs_sha256']
         != changed['native_source_inputs_sha256']
+    )
+    (package / 'src' / 'lib.rs').write_text('pub fn package_only() {}\n')
+    package_changed = artifact_content.source_input_digests(package)
+    assert (
+        package_changed['source_inputs_sha256'] != root_changed['source_inputs_sha256']
+    )
+    assert (
+        package_changed['native_source_inputs_sha256']
+        == root_changed['native_source_inputs_sha256']
     )
 
 

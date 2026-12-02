@@ -7,7 +7,6 @@ import struct
 
 import gometry as gm
 import pytest
-from gometry import _lib
 
 pa = pytest.importorskip('pyarrow', reason='pyarrow is an optional Arrow dependency')
 
@@ -82,14 +81,16 @@ def test_array_to_wkb_ewkb_preserves_srid_endian_axes_and_missingness() -> None:
     """The batch writer keeps every wire discriminator on mixed rows."""
     values = gm.GeometryArray(
         [
-            gm.Point(1.0, 2.0, z=3.0, m=4.0),
+            gm.Point(1.0, 2.0, z=3.0, m=4.0, space=gm.Space(crs=4326)),
             None,
-            gm.LineString([(5.0, 6.0, 7.0), (8.0, 9.0, 10.0)]).with_coordinates(m=11.0),
+            gm.LineString(
+                [(5.0, 6.0, 7.0), (8.0, 9.0, 10.0)], space=gm.Space(crs=4326)
+            ).with_coordinates(m=11.0),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
 
-    encoded = values.to_wkb(include_srid=True)
+    encoded = values.to_wkb(srid='auto')
     assert encoded[1] is None
 
     point = bytes(encoded[0])
@@ -109,9 +110,9 @@ def test_array_to_wkb_ewkb_preserves_srid_endian_axes_and_missingness() -> None:
 def test_array_to_wkb_srid_error_keeps_first_present_row_note() -> None:
     """Batch SRID resolution retains the array error contract."""
     with pytest.raises(gm.CRSError) as error:
-        gm.GeometryArray([None, gm.Point(1.0, 2.0)]).to_wkb(include_srid=True)
+        gm.GeometryArray([None, gm.Point(1.0, 2.0)]).to_wkb(srid='auto')
     assert error.value.__notes__ == ['while processing array element 1']
-    assert gm.GeometryArray([]).to_wkb(include_srid=True) == []
+    assert gm.GeometryArray([]).to_wkb(srid='auto') == []
 
 
 def test_wkb_impossible_count_is_parse_error_with_bulk_row_note() -> None:
@@ -192,6 +193,264 @@ def test_nested_ewkb_srid_zero_is_unknown_before_reconcile() -> None:
         gm.from_wkb(conflict)
     assert '4326' in str(excinfo.value) and '3857' in str(excinfo.value)
     assert excinfo.value.format == 'wkb'
+
+
+def test_wkb_wkt_conventions_admit_directed_and_smaller_regions() -> None:
+    earth = gm.Space(crs=4326, model='spherical')
+    planar = gm.from_wkt('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))')
+    raw = planar.to_wkb()
+
+    with pytest.raises(
+        TypeError, match='require model= or a complete geographic space'
+    ):
+        gm.from_wkb(raw, convention='left')
+
+    directed_wkt = gm.from_wkt(planar.to_wkt(), space=earth, convention='left')
+    directed_wkb = gm.from_wkb(raw, space=earth, convention='left')
+    small_wkt = gm.from_wkt(planar.to_wkt(), space=earth, convention='smaller')
+    small_wkb = gm.from_wkb(raw, space=earth, convention='smaller')
+    reversed_small = gm.from_wkb(
+        planar.reverse().to_wkb(), space=earth, convention='smaller'
+    )
+
+    for geometry in [directed_wkt, directed_wkb, small_wkt, small_wkb, reversed_small]:
+        assert geometry.space == earth
+        assert gm.covers(geometry, gm.Point(5, 5, space=earth))
+        assert not gm.covers(geometry, gm.Point(20, 5, space=earth))
+
+    for geometry in [small_wkb, small_wkb.reverse(), reversed_small]:
+        restored_values = [
+            gm.from_wkb(
+                geometry.to_wkb(convention='smaller'),
+                space=earth,
+                convention='smaller',
+            ),
+            gm.from_wkt(
+                geometry.to_wkt(convention='smaller'),
+                space=earth,
+                convention='smaller',
+            ),
+        ]
+        for restored in restored_values:
+            assert gm.covers(restored, gm.Point(5, 5, space=earth))
+            assert not gm.covers(restored, gm.Point(20, 5, space=earth))
+
+    assert gm.covers(
+        gm.from_wkt(directed_wkt.to_wkt(convention='left'), space=earth),
+        gm.Point(5, 5, space=earth),
+    )
+    assert gm.covers(
+        gm.from_wkb(directed_wkb.to_wkb(convention='left'), space=earth),
+        gm.Point(5, 5, space=earth),
+    )
+
+    nullable = gm.from_wkb([raw, None], space=earth, convention='smaller')
+    assert gm.covers(nullable[0], gm.Point(5, 5, space=earth))
+    assert nullable[1] is None
+    smaller_wkb = nullable.to_wkb(convention='smaller')
+    assert gm.covers(
+        gm.from_wkb(
+            smaller_wkb[0],
+            space=earth,
+            convention='smaller',
+        ),
+        gm.Point(5, 5, space=earth),
+    )
+
+    nullable_wkt = gm.from_wkt(
+        [planar.to_wkt(), None],
+        space=earth,
+        convention='smaller',
+    )
+    assert gm.covers(nullable_wkt[0], gm.Point(5, 5, space=earth))
+    assert nullable_wkt[1] is None
+
+
+@pytest.mark.parametrize(
+    'wkt',
+    [
+        'POLYGON ((0 0, 20 20, 0 20, 20 0, 0 0))',
+        'POLYGON ((0 0, 180 0, 0 20, 0 0))',
+    ],
+    ids=['self_crossing', 'antipodal_edge'],
+)
+def test_smaller_convention_rejects_invalid_spherical_rings(wkt: str) -> None:
+    earth = gm.Space(crs=4326, model='spherical')
+    with pytest.raises(
+        gm.InvalidGeometryError, match='requires valid geographic ring regions'
+    ):
+        gm.from_wkt(wkt, space=earth, convention='smaller')
+
+
+def test_smaller_convention_has_traversal_independent_hemisphere_tie() -> None:
+    earth = gm.Space(crs=4326, model='spherical')
+    ring = [(0, 0), (90, 0), (180, 0), (-90, 0), (0, 0)]
+    polygon = gm.Polygon(ring)
+    reverse = polygon.reverse()
+
+    first = gm.from_wkb(polygon.to_wkb(), space=earth, convention='smaller')
+    second = gm.from_wkb(reverse.to_wkb(), space=earth, convention='smaller')
+    north = gm.Point(0, 90, space=earth)
+    south = gm.Point(0, -90, space=earth)
+
+    assert gm.covers(first, north) == gm.covers(second, north)
+    assert gm.covers(first, south) == gm.covers(second, south)
+    assert gm.covers(first, north) != gm.covers(first, south)
+    zm_ring = [
+        (0, 0, 1, 11),
+        (90, 0, 2, 22),
+        (180, 0, 3, 33),
+        (-90, 0, 4, 44),
+        (0, 0, 1, 11),
+    ]
+    zm = gm.from_wkb(
+        gm.Polygon(zm_ring).to_wkb(),
+        space=earth,
+        convention='smaller',
+    )
+    assert gm.covers(zm, north) == gm.covers(first, north)
+    assert gm.covers(zm, south) == gm.covers(first, south)
+    for source in (first, second):
+        restored = gm.from_wkb(
+            source.to_wkb(convention='smaller'),
+            space=earth,
+            convention='smaller',
+        )
+        assert gm.covers(restored, north) == gm.covers(first, north)
+        assert gm.covers(restored, south) == gm.covers(first, south)
+
+
+def test_postgis_geography_convention_uses_degree_payload_frame_and_checked_writer() -> (
+    None
+):
+    value = gm.from_wkt('SRID=4807;POINT (0 50)', convention='postgis_geography')
+    assert value.space.model == 'spherical'
+    assert value.coords.to_nested() == [0.0, 50.0]
+    horizontal = [
+        axis
+        for axis in value.crs.axes
+        if axis['direction'] in {'east', 'west', 'north', 'south'}
+    ]
+    assert len(horizontal) == 2
+    assert all(axis['unit_name'] == 'degree' for axis in horizontal)
+    assert all(axis['unit_name'] == 'grad' for axis in gm.CRS(4807).axes)
+
+    grad_space = gm.Space(crs=4807, model='spherical')
+    with pytest.raises(gm.CRSError, match='degree-based payload axes'):
+        gm.Point(0, 50, space=grad_space).to_wkb(
+            convention='postgis_geography',
+        )
+
+    encoded = value.to_wkb(
+        srid=4807,
+        srids={4807: 'EPSG:4807'},
+        convention='postgis_geography',
+    )
+    restored = gm.from_wkb(
+        encoded,
+        srids={4807: 'EPSG:4807'},
+        convention='postgis_geography',
+    )
+    assert restored.space == value.space
+    assert restored.coords.to_nested() == [0.0, 50.0]
+
+
+@pytest.mark.parametrize('writer', ['to_wkt', 'to_wkb'])
+def test_postgis_geography_writer_rejects_an_invalid_selected_component(
+    writer: str,
+) -> None:
+    polygon = gm.from_wkt(
+        'POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))',
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    assert not polygon.is_valid
+    with pytest.raises(gm.GeometryError, match='cannot be encoded'):
+        getattr(polygon, writer)(srid='auto', convention='postgis_geography')
+
+
+def test_postgis_geography_reassigns_polygon_boundary_roles_when_needed() -> None:
+    shell = '-135 80,135 80,45 80,-45 80,-135 80'
+    hole = '-135 60,-45 60,45 60,135 60,-135 60'
+    text = f'POLYGON(({shell}),({hole}))'
+    with pytest.raises(gm.InvalidGeometryError, match='valid shell and hole region'):
+        gm.from_wkt(text, crs=4326, convention='postgis_geography')
+
+    # Directed admission represents the annulus with its outer region on
+    # the left of the 80-degree loop. The PostGIS wire needs the other order.
+    value = gm.from_wkt(
+        text, space=gm.Space(crs=4326, model='spherical'), convention='left'
+    )
+    assert value.is_valid
+    band = gm.Point(0, 70, space=value.space)
+    north = gm.Point(0, 90, space=value.space)
+    south = gm.Point(0, -90, space=value.space)
+
+    assert gm.covers(value, band)
+    assert not gm.covers(value, north)
+    assert not gm.covers(value, south)
+
+    encoded = value.to_wkb(srid='auto', convention='postgis_geography')
+    coordinate_only = gm.from_wkb(encoded)
+    assert list(coordinate_only.exterior.coords) == [
+        (-135.0, 60.0),
+        (-45.0, 60.0),
+        (45.0, 60.0),
+        (135.0, 60.0),
+        (-135.0, 60.0),
+    ]
+    restored = gm.from_wkb(encoded, convention='postgis_geography')
+    assert gm.covers(restored, band)
+    assert not gm.covers(restored, north)
+    assert not gm.covers(restored, south)
+
+    restored_wkt = gm.from_wkt(
+        value.to_wkt(srid='auto', convention='postgis_geography'),
+        convention='postgis_geography',
+    )
+    assert gm.covers(restored_wkt, band)
+    assert not gm.covers(restored_wkt, north)
+    assert not gm.covers(restored_wkt, south)
+
+    nullable = gm.from_wkb(
+        [encoded, None],
+        convention='postgis_geography',
+    )
+    assert gm.covers(nullable[0], band)
+    assert nullable[1] is None
+    assert nullable.space == restored.space
+
+    # The plain Arrow column carries no convention metadata; the explicit
+    # database reader restores spherical meaning even after slicing off row 0.
+    empty = gm.from_wkt('POLYGON EMPTY', space=value.space)
+    column = gm.GeometryArray([north, value, None, empty]).to_wkb_column(
+        srid='auto', convention='postgis_geography'
+    )
+    sliced = pa.array(column).slice(1)
+    del column
+    assert sliced.type == pa.large_binary()
+    assert sliced[0].as_py() == encoded
+    batch = gm.from_wkb(sliced, convention='postgis_geography')
+    assert gm.covers(batch[0], band) and not gm.covers(batch[0], north)
+    assert (
+        batch[1] is None and batch[2].is_empty and batch[2].geometry_type == 'Polygon'
+    )
+
+
+def test_arrow_wkb_preserves_representation_boundaries() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    point = gm.Point(2, 3, space=space)
+    labeled = gm.GeometryArray([point]).to_arrow(encoding='wkb')
+    with pytest.raises(TypeError, match='from_arrow'):
+        gm.from_wkb(labeled)
+    assert gm.from_arrow(labeled).space == space
+    plain = pa.array([None, point.to_wkb()], type=pa.binary_view()).slice(1)
+    assert gm.from_wkb(plain, space=space)[0] == point
+    missing = gm.GeometryArray([None], space=gm.Space(crs=3857))
+    with pytest.raises(gm.CRSMismatchError):
+        missing.to_wkb_column(srid=4326, srids={4326: 'EPSG:4326'})
+    assert pa.array(
+        missing.to_wkb_column(srid=900001, srids={900001: 'EPSG:3857'})
+    ).to_pylist() == [None]
 
 
 _EMPTY_KINDS = [
@@ -396,12 +655,6 @@ def test_wkb_structure_budget_rejects_empty_ring_amplification() -> None:
         match=r'ring|vertices|too short|count|coordinates',
     ):
         gm.from_wkb(wkb)
-    # Same structural rejection on the mixed unpickler path.
-    with pytest.raises(
-        (gm.ParseError, gm.InvalidGeometryError),
-        match=r'ring|vertices|too short|count|coordinates',
-    ):
-        _lib._unpickle_geometry_array_v1([wkb], None, None, None)
     # Legitimate multi-ring polygon still parses.
     ok = gm.Polygon(
         [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)],

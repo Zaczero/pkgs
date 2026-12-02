@@ -44,9 +44,9 @@ use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 use crate::geometry::topology::SourceTrace;
 use crate::geometry::{
     Bounds, ChartMetric, CoordSeq, CoordinateAxes, Coordinates as _, ExpansionBudget,
-    GeometryErrorKind, GeometryKind, LineSeq, Loc, MOrdinate, MultiLineString, Point, PointKey,
-    Polygon, PolygonizeFull, RepairMethod, Result, Ring, RingKind, Segment, Shape,
-    SharedShapeOwners, XY, ZOrdinate, line_segments, remove_antenna_vertices, same_point, storage,
+    GeometryErrorKind, GeometryKind, LineSeq, MOrdinate, MultiLineString, Point, PointKey, Polygon,
+    PolygonizeFull, RepairMethod, Result, Ring, RingKind, Segment, Shape, SharedShapeOwners, XY,
+    ZOrdinate, line_segments, same_point, storage,
 };
 #[cfg(test)]
 use crate::geometry::{for_each_candidate_pair, single_chain};
@@ -55,12 +55,14 @@ mod areal_sources;
 mod chain_walk;
 mod construction;
 mod coverage;
+mod derived;
+pub(in crate::geometry) use derived::{DerivedPlanarDrawing, SourcePlanarDrawing};
 mod embedding;
 mod emission;
 pub(super) mod grid;
 mod incidence;
 mod ingress;
-mod line_polygon;
+pub(super) mod joint_grid;
 mod linework;
 mod location;
 mod metric_support;
@@ -72,6 +74,8 @@ pub(in crate::geometry) mod ordinates;
 mod partition;
 mod rays;
 mod relate;
+mod retained;
+pub(in crate::geometry) use retained::{FrozenPlanarComplex, SelectedPlanarComplex};
 pub(in crate::geometry) mod serialize;
 pub(in crate::geometry) mod subdivision;
 pub(in crate::geometry) mod support_queries;
@@ -79,38 +83,35 @@ mod topology;
 mod views;
 pub(in crate::geometry) mod winding;
 
+use areal_sources::ArealCells;
 #[cfg(test)]
 use areal_sources::ArealSources;
-use areal_sources::{ArealCells, BoundarySelection};
-use chain_walk::{node_source_range, walk_exact_chain};
+use chain_walk::walk_exact_chain;
 #[cfg(test)]
 use incidence::certify_emitted_incidence;
-use incidence::cycle_contains_node;
 use model::{
     ExactChainView, ExactChainViews, ExactLineSource, ExactMetricNode, ExactMetricSpan,
     ExactMetricSupport, ExactPartition, ExactSourceInventory, ExactSpan, KeptNodes, NodeId,
-    NodeRecipe, OrdinateBindings, SourceArcRecord, StagedExactSources, StagedRelationItem,
-    StagedSourceComponent,
+    NodeRecipe, OrdinateBindings, StagedExactSources, StagedRelationItem, StagedSourceComponent,
 };
 use ordinates::ResolvedNodePoints;
 use serialize::{
-    ExactLineEmission, assemble_node_parts, bucket_axes, polygons_from_xy_nodes, with_axes,
-    xy_sequence_for_nodes,
+    ExactLineEmission, bucket_axes, polygons_from_xy_nodes, with_axes, xy_sequence_for_nodes,
 };
 #[cfg(test)]
 use support_queries::{
     cartesian_support_nonempty, occupied_cartesian_area, occupied_cartesian_support,
 };
-use topology::remove_node_antennas;
 use winding::{
     PolygonOccupancy, homogeneous_midpoint, rectangle_side_outward, ring_occupied, rings_occupied,
     select_operation, symbolic_ray_crossing,
 };
 
+use crate::geometry::sources::{OriginalSourcePathKind, OriginalSourceVertex};
+
 #[cfg(test)]
 thread_local! {
     static SOURCE_LINE_RUNS_CALLS: Cell<usize> = const { Cell::new(0) };
-    static SUBDIVISION_ROOT_XY_POSITION_CALLS: Cell<usize> = const { Cell::new(0) };
     static SOURCE_SPAN_VIEW_SORTS: Cell<usize> = const { Cell::new(0) };
     static SOURCE_SPAN_VIEW_ORDERED: Cell<usize> = const { Cell::new(0) };
     static SOURCE_SPAN_ENDPOINT_PARAMETERS: Cell<usize> = const { Cell::new(0) };
@@ -125,16 +126,6 @@ fn reset_source_line_runs_calls() {
 #[cfg(test)]
 fn source_line_runs_calls() -> usize {
     SOURCE_LINE_RUNS_CALLS.with(Cell::get)
-}
-
-#[cfg(test)]
-pub(crate) fn reset_subdivision_root_xy_position_calls() {
-    SUBDIVISION_ROOT_XY_POSITION_CALLS.with(|calls| calls.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn subdivision_root_xy_position_calls() -> usize {
-    SUBDIVISION_ROOT_XY_POSITION_CALLS.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -157,17 +148,13 @@ pub(crate) fn source_span_view_order_counts() -> (usize, usize, usize, usize) {
 
 pub(in crate::geometry) use construction::Forest as ExactPointForest;
 use construction::{
-    AxisValue, PointArena, interpolate_ordinate, parameter_along, partition_unique_segments,
+    PointArena, interpolate_ordinate, parameter_along, partition_unique_segments,
     partition_unique_segments_in_window, partition_unique_segments_unbudgeted,
 };
-pub(in crate::geometry) use embedding::{EmbeddingDomain, segments_within_chebyshev};
-use emission::{
-    BoundaryPlan, CellFacts, CoverageFaceState, NodeParts, OverlaySourceLocation,
-    polygonize_emission, polygonize_full_emission,
-};
+pub(in crate::geometry) use embedding::segments_within_chebyshev;
+use emission::{BoundaryPlan, CellFacts, NodeParts};
 pub(in crate::geometry) use emission::{
-    OverlayNodeReceipt, OverlayPolygonPartWithSources, OverlaySourceEdgeUse,
-    emitted_pair_preserves_incidence, walk_is_shell_with_work,
+    OverlayPolygonPartWithSources, emitted_pair_preserves_incidence,
 };
 use location::AreaLocationCells;
 pub(in crate::geometry) use location::AreaLocationStrategy;

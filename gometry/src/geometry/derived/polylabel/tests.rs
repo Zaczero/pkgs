@@ -1,6 +1,5 @@
 use super::*;
-use crate::error::ErrorKind;
-use crate::geometry::{XY, overlay};
+use crate::geometry::overlay;
 include!("tests/support.rs");
 include!("tests/search.rs");
 include!("tests/inscribed.rs");

@@ -97,7 +97,11 @@ def test_geometry_groups_keep_inner_missing_values_after_gather_and_pickle() -> 
 
 def test_cell_groups_keep_inner_missing_values_after_gather_and_pickle() -> None:
     cells = gm.h3_cells(
-        gm.GeometryArray([gm.Point(1, 2, crs=4326), None, gm.Point(3, 4, crs=4326)]),
+        gm.GeometryArray([
+            gm.Point(1, 2, space=gm.Space(crs=4326)),
+            None,
+            gm.Point(3, 4, space=gm.Space(crs=4326)),
+        ]),
         resolution=3,
     )
     groups = gm.ListArray(cells, [0, 2, 3])[::-1]
@@ -108,7 +112,7 @@ def test_cell_groups_keep_inner_missing_values_after_gather_and_pickle() -> None
 
 def test_empty_geometry_and_cell_values_keep_their_array_kinds() -> None:
     geometry = gm.GeometryArray([])
-    cells = gm.h3_cells(gm.GeometryArray([], crs=4326), resolution=3)
+    cells = gm.h3_cells(gm.GeometryArray([], space=gm.Space(crs=4326)), resolution=3)
     assert isinstance(gm.ListArray(geometry, [0]).values, gm.GeometryArray)
     assert isinstance(gm.ListArray(cells, [0]).values, gm.CellArray)
 

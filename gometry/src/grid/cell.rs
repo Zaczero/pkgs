@@ -3,7 +3,9 @@
 //! Rectangular grids blanket-implement from [`RectGridCell`]; H3 and S2 hand-implement
 //! in `src/py/cells/{h3,s2}/` where their PyO3-facing kernels live.
 
-use crate::geographic::{GeographicFrame, lonlat as geographic};
+use crate::crs::frame::Frame;
+use crate::geographic::GeographicFrame;
+use crate::geometry::space::{GeometryModel, Space};
 use crate::geometry::{Point, Shape};
 use crate::grid::cell_set;
 use crate::grid::coverer::RectCell;
@@ -58,12 +60,17 @@ pub(crate) trait GridCell: HierarchicalCell + Copy + Eq + Ord + Send + Sync {
     const MIN_DEPTH: u8;
     const MAX_DEPTH: u8;
     const DEPTH_NAME: &'static str;
+    /// Curve model of the geographic boundary represented by this cell grid.
+    const MODEL: GeometryModel;
 
     fn hash_key(self) -> u64;
     fn token(self) -> String;
     fn center_point(self) -> Point;
     fn boundary_shape(self) -> crate::error::Result<Shape>;
-    fn area_m2(self) -> f64;
+    /// Complete WGS84 interpretation for this grid's geometry output.
+    fn geometry_space() -> crate::error::Result<Space> {
+        Space::new(Frame::Crs(crate::wgs84_crs()), Self::MODEL)
+    }
     fn neighbors(self) -> Vec<Self>;
     fn parent_at(self, depth: u8) -> Option<Self>;
     fn children_to(self, depth: u8) -> crate::error::Result<Vec<Self>> {
@@ -128,6 +135,7 @@ impl<T: RectGridCell> GridCell for T {
     const MIN_DEPTH: u8 = T::MIN_DEPTH;
     const MAX_DEPTH: u8 = T::MAX_DEPTH;
     const DEPTH_NAME: &'static str = T::DEPTH_NAME;
+    const MODEL: GeometryModel = GeometryModel::Chart;
     fn hash_key(self) -> u64 {
         <Self as RectGridCell>::hash_key(self)
     }
@@ -147,10 +155,6 @@ impl<T: RectGridCell> GridCell for T {
         let bounds = self.bounds();
         let frame = GeographicFrame::crs84();
         crate::geometry::geographic_bounds_to_shape(bounds, frame)
-    }
-
-    fn area_m2(self) -> f64 {
-        geographic::lonlat_rect_area_m2(self.bounds())
     }
 
     fn neighbors(self) -> Vec<Self> {

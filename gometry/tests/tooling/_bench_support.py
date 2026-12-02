@@ -53,6 +53,7 @@ def producer(
             'gometry',
             'numpy',
             'shapely',
+            'spherely',
             'pyproj',
             'h3',
             'geopandas',

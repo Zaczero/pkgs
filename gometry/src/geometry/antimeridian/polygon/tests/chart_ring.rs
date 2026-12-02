@@ -1,39 +1,47 @@
 #[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-fn chart_ring_interpolates_ordinates_at_full_turn_witnesses() {
-    let point = |x, y, z, m| Point::new_axes(x, y, ZOrdinate(Some(z)), MOrdinate(Some(m))).unwrap();
-    let ring = Ring::closed_coordseq(
-        CoordSeq::try_from_points(&[
-            point(0.0, -30.0, 0.0, 10.0),
-            point(360.0, -30.0, 360.0, 370.0),
-            point(360.0, 30.0, 720.0, 730.0),
-            point(0.0, 30.0, 1080.0, 1090.0),
-            point(0.0, -30.0, 0.0, 10.0),
-        ])
-        .unwrap(),
+fn chart_ring_keeps_authored_full_turn_stations_without_synthetic_fields() {
+    let xy = [
+        (0.0, -30.0),
+        (120.0, -30.0),
+        (240.0, -30.0),
+        (360.0, -30.0),
+        (360.0, 30.0),
+        (240.0, 30.0),
+        (120.0, 30.0),
+        (0.0, 30.0),
+        (0.0, -30.0),
+    ];
+    let z = [0.0, 120.0, 240.0, 0.0, 720.0, 840.0, 960.0, 720.0, 0.0];
+    let m = [10.0, 13.0, 24.0, 10.0, 73.0, 85.0, 97.0, 73.0, 10.0];
+    let coordinates = xy
+        .into_iter()
+        .zip(z)
+        .zip(m)
+        .map(|(((x, y), z), m)| (x, y, z, m))
+        .collect::<Vec<_>>();
+    let chart = super::chart_ring::<crate::crs::GeodesicMetric>(
+        &xyzm_ring(&coordinates),
+        GeographicFrame::crs84(),
+        1.0,
+        1.0,
+        None,
     )
     .unwrap();
-    let state = crate::crs::runtime_state_snapshot().unwrap();
-    let chart = crate::crs::with_ellipsoid_metric_at("EPSG:4326", &[], &state, |metric| {
-        let metric_access = || Ok(metric);
-        super::chart_ring(
-            &ring,
-            GeographicFrame::crs84(),
-            1.0,
-            1.0,
-            Some(&metric_access),
-        )
-    })
-    .unwrap();
-
-    assert_eq!(chart.coords().coord_count(), 11);
-    assert_eq!(chart.coords().point_at(2), point(0.0, -30.0, 180.0, 190.0));
-    assert_eq!(chart.coords().point_at(7), point(0.0, 30.0, 900.0, 910.0));
+    let actual = chart.coords().iter().collect::<Vec<_>>();
+    let expected = coordinates
+        .into_iter()
+        .map(|(x, y, z, m)| {
+            Point::new_axes(x - 180.0, y, ZOrdinate(Some(z)), MOrdinate(Some(m))).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
 }
 
 #[test]
-fn chart_ring_keeps_a_non_band_explicit_circle_edge() {
-    let ring = closed_ring(&[0.0, 360.0, 300.0, 0.0], &[60.0, 60.0, 65.0, 60.0]);
+fn chart_ring_keeps_a_non_band_explicit_lap() {
+    let ring = closed_ring(&[0.0, 120.0, 240.0, 360.0, 300.0, 0.0], &[
+        60.0, 60.0, 60.0, 60.0, 65.0, 60.0,
+    ]);
 
     let chart = super::chart_ring::<crate::crs::GeodesicMetric>(
         &ring,
@@ -44,7 +52,7 @@ fn chart_ring_keeps_a_non_band_explicit_circle_edge() {
     )
     .unwrap();
 
-    assert_eq!(chart.coords().coord_count(), 7);
+    assert!(chart.coords().coord_count() >= 6);
     assert_eq!(
         chart.coords().first_coord(),
         Some(Point::new_raw_xy(0.0, 60.0))

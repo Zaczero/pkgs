@@ -14,7 +14,7 @@ use crate::py::functions::location_codes::{
 };
 use crate::py::numpy::{float64_array, int64_array};
 use crate::{
-    F64Param, Frame, GeometryError, LonLatPointsError, PyGeometry, PyGeometryArray, Shape, Typed,
+    F64Param, GeometryError, LonLatPointsError, PyGeometry, PyGeometryArray, Shape, Space, Typed,
     broadcast_coordinate_group, exact_geometry, exact_geometry_array, lonlat_points,
 };
 
@@ -328,7 +328,7 @@ pub(crate) fn pluscode_polygon(py: Python<'_>, code: &Bound<'_, PyAny>) -> PyRes
             "pluscode_polygon",
         )?)
     }
-    let frame = Frame::new(Some(WGS84_LONLAT.into()), None)?;
+    let frame = Space::new_planar(Some(WGS84_LONLAT.into()), None)?;
     match CodeInput::parse(code, "code")? {
         CodeInput::Scalar(code) => Ok(Typed(PyGeometry::with_frame(polygon_shape(&code)?, frame))
             .into_pyobject(py)?
@@ -384,7 +384,7 @@ pub(crate) fn pluscode_polygon(py: Python<'_>, code: &Bound<'_, PyAny>) -> PyRes
 /// >>> import gometry as gm
 /// >>> gm.pluscode_shorten('8FVC9G8F+6X', 8.5, 47.4)
 /// '9G8F+6X'
-/// >>> gm.pluscode_shorten('8FVC9G8F+6X', gm.Point(8.5, 47.4, crs=4326))
+/// >>> gm.pluscode_shorten('8FVC9G8F+6X', gm.Point(8.5, 47.4, space=gm.Space(crs=4326)))
 /// '9G8F+6X'
 #[pyfunction]
 #[pyo3(signature = (code, reference, lat = None), text_signature = "(code, reference, lat=None)")]
@@ -431,7 +431,7 @@ pub(crate) fn pluscode_shorten(
 /// >>> import gometry as gm
 /// >>> gm.pluscode_recover('9G8F+6X', 8.5, 47.4)
 /// '8FVC9G8F+6X'
-/// >>> gm.pluscode_recover('9G8F+6X', gm.Point(8.5, 47.4, crs=4326))
+/// >>> gm.pluscode_recover('9G8F+6X', gm.Point(8.5, 47.4, space=gm.Space(crs=4326)))
 /// '8FVC9G8F+6X'
 #[pyfunction]
 #[pyo3(signature = (code, reference, lat = None), text_signature = "(code, reference, lat=None)")]

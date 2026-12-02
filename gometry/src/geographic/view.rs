@@ -11,6 +11,7 @@ use super::{
 };
 use crate::collections::HashSet;
 use crate::geometry::storage::admission::CheckedRingWindow;
+use crate::geometry::types::SurfaceSide;
 use crate::geometry::{
     CoordSeq, MultiMember, Ring, RunIdentity, Shape, ShapeOwnerKey, SharedShapeOwners,
     SupportRunKind, XY,
@@ -284,6 +285,8 @@ pub(crate) enum GeographicAdmissionEvent {
         summary: RingSummary,
         hole: bool,
     },
+    /// Coordinate-free occupancy of the entire physical surface.
+    Full,
     EndPolygon,
 }
 
@@ -450,17 +453,53 @@ pub(crate) fn ring_gate(
     Ok(())
 }
 
-fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
+/// Whether a retained connection has support away from the seam and poles.
+fn has_nonseam_support(
+    frame: GeographicFrame,
+    connection: ChartConnection,
+    start: XY,
+    end: XY,
+) -> bool {
+    let start = Latitude::from_admitted(frame, start.y);
+    let end = Latitude::from_admitted(frame, end.y);
+    if start.identity(frame) == SeamIdentity::Pole && start.get().to_bits() == end.get().to_bits() {
+        return false;
+    }
+    // A constant-longitude meridian can have only pole vertices while its
+    // interior lies away from the seam. Adding a midpoint must not supply the
+    // first evidence of that existing physical support.
+    connection.step.delta(frame.longitude()) != 0.0
+        || connection.start.identity(frame.longitude()) != SeamIdentity::Seam
+}
+
+fn visit_ring_coordseq<
+    const ORDINARY_SCREEN: bool,
+    const SUPPORT_EVENTS: bool,
+    const CHART_RINGS: bool,
+>(
     frame: GeographicFrame,
     coords: &CoordSeq,
     row: Option<usize>,
     members: &MemberPathBuilder,
     ring: usize,
+    interior: Option<SurfaceSide>,
     run_owners: &mut Option<SharedShapeOwners>,
     pending_gate: &mut Option<GeographicViewError>,
     visit: &mut impl FnMut(GeographicCoordinate) -> Result<(), GeographicVisitError>,
     support_visit: &mut impl FnMut(GeographicAdmissionEvent),
 ) -> Result<(), GeographicVisitError> {
+    if !CHART_RINGS {
+        return visit_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+            frame,
+            coords,
+            row,
+            members,
+            Some(ring),
+            run_owners,
+            visit,
+            support_visit,
+        );
+    }
     let repeated = run_owners.as_mut().is_some_and(|owners| {
         if ORDINARY_SCREEN || SUPPORT_EVENTS {
             !owners.first_support_run(coords, RunIdentity::XY, SupportRunKind::SegmentChain)
@@ -483,7 +522,7 @@ fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
     let mut first = None;
     let axis = frame.longitude();
     let mut latitude_span = None;
-    let mut seam_only_vertices = true;
+    let mut seam_only_trace = true;
     let mut has_seam_vertex = false;
     let mut west = f64::INFINITY;
     let mut east = f64::NEG_INFINITY;
@@ -512,7 +551,7 @@ fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
             match admitted.identity(frame) {
                 SeamIdentity::Seam => has_seam_vertex = true,
                 SeamIdentity::Pole => {},
-                SeamIdentity::Ordinary => seam_only_vertices = false,
+                SeamIdentity::Ordinary => seam_only_trace = false,
             }
             west = west.min(x);
             east = east.max(x);
@@ -529,6 +568,8 @@ fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
                             .map_err(|source| {
                                 GeographicDiagnostic::boxed(location(), native_xy, source)
                             })?;
+                    seam_only_trace = seam_only_trace
+                        && !has_nonseam_support(frame, connection, previous, native_xy);
                     exact_axis_band.include_edge(frame, connection, previous, native_xy);
                     support_visit(GeographicAdmissionEvent::Segment(connection));
                     chart_turn = chart_turn
@@ -547,10 +588,21 @@ fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
                         ring: Some(ring),
                         coordinate: index,
                     };
-                    chart_turn = axis
-                        .add_chart_transit(chart_turn, previous.x, native_xy.x)
-                        .map_err(|source| {
-                            GeographicDiagnostic::boxed(location(), native_xy, source)
+                    let connection =
+                        axis.chart_connection(previous.x, native_xy.x)
+                            .map_err(|source| {
+                                GeographicDiagnostic::boxed(location(), native_xy, source)
+                            })?;
+                    seam_only_trace = seam_only_trace
+                        && !has_nonseam_support(frame, connection, previous, native_xy);
+                    chart_turn = chart_turn
+                        .checked_add(i64::from(connection.seam_transit()))
+                        .ok_or_else(|| {
+                            GeographicDiagnostic::boxed(
+                                location(),
+                                native_xy,
+                                GeographicError::ChartTurnOverflow,
+                            )
                         })?;
                 }
             }
@@ -566,7 +618,11 @@ fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
     if !ORDINARY_SCREEN {
         let first = first.expect("polygon rings have at least four admitted coordinates");
         let span = latitude_span.expect("polygon rings have at least four admitted coordinates");
-        if pending_gate.is_none()
+        // The hemisphere convention belongs to coordinate-plane rings.
+        // Directed Surface rings are interpreted from their resolved physical
+        // trace and original lift, including zero-extent pole walks.
+        if interior.is_none()
+            && pending_gate.is_none()
             && chart_turn != 0
             && let Err(error) = ring_gate(
                 chart_turn,
@@ -591,7 +647,7 @@ fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
                 summary: RingSummary::from_admitted_facts(
                     frame,
                     chart_turn,
-                    seam_only_vertices,
+                    seam_only_trace,
                     has_seam_vertex,
                     exact_axis_band,
                     span.south,
@@ -604,7 +660,12 @@ fn visit_ring_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
     Ok(())
 }
 
-fn visit_shape<'owner, const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
+fn visit_shape<
+    'owner,
+    const ORDINARY_SCREEN: bool,
+    const SUPPORT_EVENTS: bool,
+    const CHART_RINGS: bool,
+>(
     frame: GeographicFrame,
     shape: &'owner Shape,
     row: Option<usize>,
@@ -717,13 +778,21 @@ fn visit_shape<'owner, const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
             Ok(())
         },
         Shape::Polygon(polygon) => {
+            if SUPPORT_EVENTS && polygon.is_full() {
+                support_visit(GeographicAdmissionEvent::Full);
+            }
             for (ring, coords) in polygon.rings().enumerate() {
-                visit_ring_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+                visit_ring_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
                     frame,
                     coords,
                     row,
                     members,
                     ring,
+                    if CHART_RINGS {
+                        polygon.ring_interior(ring)
+                    } else {
+                        None
+                    },
                     run_owners,
                     pending_gate,
                     visit,
@@ -741,13 +810,21 @@ fn visit_shape<'owner, const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
                     if !ORDINARY_SCREEN {
                         members.push(logical);
                     }
+                    if SUPPORT_EVENTS && polygon.is_full() {
+                        support_visit(GeographicAdmissionEvent::Full);
+                    }
                     for (ring, coords) in polygon.rings().enumerate() {
-                        visit_ring_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+                        visit_ring_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
                             frame,
                             coords,
                             row,
                             members,
                             ring,
+                            if CHART_RINGS {
+                                polygon.ring_interior(ring)
+                            } else {
+                                None
+                            },
                             run_owners,
                             pending_gate,
                             visit,
@@ -789,7 +866,7 @@ fn visit_shape<'owner, const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
                 if !ORDINARY_SCREEN {
                     members.push(member);
                 }
-                visit_shape::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+                visit_shape::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
                     frame,
                     shape,
                     row,
@@ -807,9 +884,49 @@ fn visit_shape<'owner, const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
             Ok(())
         },
         Shape::Empty(..) => Ok(()),
+        Shape::Extended(extended) => match extended.parts() {
+            crate::geometry::ExtendedParts::Coords(coords) => {
+                visit_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+                    frame,
+                    coords,
+                    row,
+                    members,
+                    None,
+                    run_owners,
+                    visit,
+                    support_visit,
+                )
+            },
+            crate::geometry::ExtendedParts::Members(parts) => {
+                for (member, shape) in parts.iter().enumerate() {
+                    if !ORDINARY_SCREEN {
+                        members.push(member);
+                    }
+                    visit_shape::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
+                        frame,
+                        shape,
+                        row,
+                        members,
+                        collection_owners.as_deref_mut(),
+                        run_owners,
+                        pending_gate,
+                        visit,
+                        support_visit,
+                    )?;
+                    if !ORDINARY_SCREEN {
+                        members.pop();
+                    }
+                }
+                Ok(())
+            },
+        },
     }
 }
 
+/// Borrows immutable coordinates admitted in one geographic frame.
+///
+/// Admission preserves source spellings and resolves their coordinate domain;
+/// it does not establish directed Surface ring validity or selected occupancy.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScalarGeographicView<'a> {
     frame: GeographicFrame,
@@ -821,23 +938,7 @@ impl<'a> ScalarGeographicView<'a> {
         frame: GeographicFrame,
         shape: &'a Shape,
     ) -> Result<Self, GeographicViewError> {
-        let mut owners = SharedShapeOwners::for_shape(shape);
-        let mut pending_gate = None;
-        let admitted = visit_shape::<false, false>(
-            frame,
-            shape,
-            None,
-            &mut MemberPathBuilder::default(),
-            None,
-            &mut owners,
-            &mut pending_gate,
-            &mut |_| Ok(()),
-            &mut |_| {},
-        );
-        admitted.map_err(GeographicVisitError::into_diagnostic)?;
-        if let Some(error) = pending_gate {
-            return Err(error);
-        }
+        admit_shape::<true>(frame, shape)?;
         Ok(Self { frame, shape })
     }
 
@@ -854,7 +955,7 @@ impl<'a> ScalarGeographicView<'a> {
         };
         let mut run_owners = SharedShapeOwners::for_shape(shape);
         let mut pending_gate = None;
-        let admitted = visit_shape::<false, true>(
+        let admitted = visit_shape::<false, true, true>(
             frame,
             shape,
             None,
@@ -917,6 +1018,41 @@ impl<'a> ScalarGeographicView<'a> {
     }
 }
 
+/// Admit geographic coordinates without interpreting source edges or regions.
+///
+/// Physical metrics use this boundary for every source model. Chart topology
+/// additionally admits ring interpretation through `ScalarGeographicView`.
+pub(crate) fn admit_coordinates(
+    frame: GeographicFrame,
+    shape: &Shape,
+) -> Result<(), GeographicViewError> {
+    admit_shape::<false>(frame, shape)
+}
+
+fn admit_shape<const CHART_RINGS: bool>(
+    frame: GeographicFrame,
+    shape: &Shape,
+) -> Result<(), GeographicViewError> {
+    let mut owners = SharedShapeOwners::for_shape(shape);
+    let mut pending_gate = None;
+    visit_shape::<false, false, CHART_RINGS>(
+        frame,
+        shape,
+        None,
+        &mut MemberPathBuilder::default(),
+        None,
+        &mut owners,
+        &mut pending_gate,
+        &mut |_| Ok(()),
+        &mut |_| {},
+    )
+    .map_err(GeographicVisitError::into_diagnostic)?;
+    if CHART_RINGS && let Some(error) = pending_gate {
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Admitted views of one geographic frame. Topology graphs consume this
 /// batch; overlay maps [`GeographicViewError`] at the call that builds it.
 pub(crate) struct GeographicInputs<'a> {
@@ -925,17 +1061,6 @@ pub(crate) struct GeographicInputs<'a> {
 }
 
 impl<'a> GeographicInputs<'a> {
-    pub(crate) fn try_from_first_and_shapes(
-        first: ScalarGeographicView<'a>,
-        rest: impl ExactSizeIterator<Item = &'a Shape>,
-    ) -> Result<Self, GeographicViewError> {
-        let frame = first.frame();
-        let mut inputs = Self::try_from_shapes(frame, rest)?;
-        inputs.views.reserve(1);
-        inputs.views.insert(0, first);
-        Ok(inputs)
-    }
-
     pub(crate) fn try_from_shapes(
         frame: GeographicFrame,
         shapes: impl ExactSizeIterator<Item = &'a Shape>,
@@ -1197,9 +1322,8 @@ pub(crate) struct RingSummary {
     /// Signed total of the shared exact chart-edge transits.
     pub(crate) chart_turn: i64,
     pub(crate) domain: RingDomain,
-    /// True only when each axis-aligned parallel has an intermediate
-    /// longitude or an admitted full-turn edge. An edge between the two seam
-    /// spellings has zero width.
+    /// True only when intermediate longitude records traverse each complete
+    /// axis-aligned parallel. Equivalent endpoint aliases alone have zero width.
     pub(crate) exact_axis_band: bool,
     pub(crate) south: Latitude,
     pub(crate) north: Latitude,
@@ -1212,7 +1336,7 @@ impl RingSummary {
     ) -> Result<Self, GeographicViewError> {
         let axis = frame.longitude();
         let mut chart_turn = 0_i64;
-        let mut seam_only_vertices = true;
+        let mut seam_only_trace = true;
         let mut has_seam_vertex = false;
         let fail = |index: usize, source: GeographicError| {
             GeographicDiagnostic::boxed(
@@ -1248,7 +1372,7 @@ impl RingSummary {
             match identity {
                 SeamIdentity::Seam => has_seam_vertex = true,
                 SeamIdentity::Pole => {},
-                SeamIdentity::Ordinary => seam_only_vertices = false,
+                SeamIdentity::Ordinary => seam_only_trace = false,
             }
             west = west.min(x);
             east = east.max(x);
@@ -1257,6 +1381,8 @@ impl RingSummary {
                 let connection = axis
                     .chart_connection(previous.x, current.x)
                     .map_err(|source| fail(index, source))?;
+                seam_only_trace =
+                    seam_only_trace && !has_nonseam_support(frame, connection, previous, current);
                 exact_axis_band.include_edge(frame, connection, previous, current);
                 chart_turn = chart_turn
                     .checked_add(i64::from(connection.source_lift))
@@ -1270,7 +1396,7 @@ impl RingSummary {
         Ok(Self::from_admitted_facts(
             frame,
             chart_turn,
-            seam_only_vertices,
+            seam_only_trace,
             has_seam_vertex,
             exact_axis_band,
             south,
@@ -1281,14 +1407,14 @@ impl RingSummary {
     pub(crate) fn from_admitted_facts(
         frame: GeographicFrame,
         chart_turn: i64,
-        seam_only_vertices: bool,
+        seam_only_trace: bool,
         has_seam_vertex: bool,
         exact_axis_band: bool,
         south: Latitude,
         north: Latitude,
     ) -> Self {
         let full_longitude = chart_turn != 0 || exact_axis_band;
-        let seam_only = seam_only_vertices && has_seam_vertex && !full_longitude;
+        let seam_only = seam_only_trace && has_seam_vertex && !full_longitude;
         let domain = if full_longitude {
             #[expect(
                 clippy::float_cmp,

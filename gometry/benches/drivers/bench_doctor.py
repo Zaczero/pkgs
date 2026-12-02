@@ -274,7 +274,7 @@ def _package_identity(name: str) -> dict[str, Any] | None:
     module = _module_identity(name)
     if distribution is None or module is None:
         return None
-    return {
+    identity = {
         'available': True,
         'version': distribution['version'],
         'display_name': PACKAGES[name],
@@ -282,9 +282,16 @@ def _package_identity(name: str) -> dict[str, Any] | None:
         'distribution': distribution,
         'native_libraries': [],
     }
+    if name == 'spherely':
+        package = sys.modules.get(name)
+        identity['s2geography_version'] = getattr(
+            package, '__s2geography_version__', None
+        )
+    return identity
 
 
 _ENGINE_LIBRARY_TOKENS: dict[str, tuple[str, ...]] = {
+    'spherely': ('s2geography', 's2geometry'),
     'shapely': ('geos',),
     'pyproj': ('proj',),
     'geopandas': ('geos', 'proj'),
@@ -843,6 +850,7 @@ PACKAGES: dict[str, str] = {
     'gometry': 'gometry',
     'numpy': 'NumPy',
     'shapely': 'Shapely',
+    'spherely': 'Spherely',
     'pyproj': 'pyproj',
     'h3': 'h3-py',
     'geopandas': 'GeoPandas',
@@ -868,6 +876,16 @@ def packages_required_by_operations(operations: Any) -> set[str]:
     for op in operations:
         gometry = getattr(op, 'gometry', '') or ''
         if 'from_arrow' in gometry or 'arrow' in gometry:
+            required.add('pyarrow')
+        if gometry.startswith((
+            'gometry.space.spherical.contains/',
+            'gometry.space.spherical.load_contains/',
+            'gometry.space.spherical.intersection_wkb/',
+            'gometry.space.spherical.area/',
+        )):
+            # These matched spherical cases build their common WKB from Shapely.
+            required.add('shapely')
+        if gometry.startswith('gometry.space.columnar/'):
             required.add('pyarrow')
         if gometry.startswith('gometry.to_mvt.source/'):
             required.add('mapbox_vector_tile')

@@ -22,11 +22,9 @@ pub(crate) struct GateOperand<'a> {
 }
 
 impl<'a> GateOperand<'a> {
-    #[cfg(test)]
     pub(crate) const fn bounds(&self) -> Option<Bounds> {
         self.bounds
     }
-
     /// Read Cartesian gate facts off `row`, preferring `bounds` when the caller
     /// already holds them cached. Packed rows stay unmaterialized.
     pub(crate) fn cartesian(row: ShapeRow<'a>, bounds: Option<Bounds>) -> Self {
@@ -102,6 +100,18 @@ impl<'a> GateOperand<'a> {
         }
     }
 
+    /// A nonempty Cartesian operand wholly inside a filled query rectangle
+    /// must intersect it. An envelope alone does not prove nonempty support:
+    /// canceled areal boundaries and unresolved holes stay on exact refinement.
+    pub(super) fn has_support_inside_box(&self, rect: Bounds) -> bool {
+        self.bounds.is_some_and(|b| {
+            rect.minx() <= b.minx()
+                && b.maxx() <= rect.maxx()
+                && rect.miny() <= b.miny()
+                && b.maxy() <= rect.maxy()
+        }) && self.has_known_nonempty_support()
+    }
+
     /// Whether this operand's coordinate box means what it says, so a caller
     /// may compare it as a plain rectangle. False across the seam, at a pole,
     /// and at a longitude the frame would move.
@@ -112,16 +122,12 @@ impl<'a> GateOperand<'a> {
 
 fn shape_has_known_nonempty_support(shape: &Shape, owners: &mut SharedShapeOwners) -> bool {
     match shape {
-        Shape::Point(_) => true,
+        Shape::Point(_) | Shape::Extended(_) => true,
         Shape::MultiPoint(points) => !points.is_empty(),
         Shape::LineString(line) => !line.is_empty(),
         Shape::MultiLineString(lines) => lines.iter().any(|line| !line.is_empty()),
-        Shape::Polygon(polygon) => {
-            polygon.holes.is_empty() && !ring_winding(&polygon.shell).is_degenerate()
-        },
-        Shape::MultiPolygon(polygons) => polygons.iter().any(|polygon| {
-            polygon.holes.is_empty() && !ring_winding(&polygon.shell).is_degenerate()
-        }),
+        Shape::Polygon(polygon) => polygon_has_known_nonempty_support(polygon),
+        Shape::MultiPolygon(polygons) => polygons.iter().any(polygon_has_known_nonempty_support),
         Shape::GeometryCollection(parts) => {
             owners.first_collection(parts.as_slice(), parts.members_are_shared())
                 && parts
@@ -130,6 +136,14 @@ fn shape_has_known_nonempty_support(shape: &Shape, owners: &mut SharedShapeOwner
         },
         Shape::Empty(..) => false,
     }
+}
+
+fn polygon_has_known_nonempty_support(polygon: &crate::geometry::Polygon) -> bool {
+    polygon.is_full()
+        || (polygon.holes().next().is_none()
+            && polygon
+                .shell()
+                .is_some_and(|shell| !ring_winding(shell).is_degenerate()))
 }
 
 #[cfg(all(test, debug_assertions))]

@@ -233,7 +233,7 @@ def test_native_arrow_column_exposes_values_across_chunks_and_nested_types() -> 
 
 def test_arrow_c_table_preserves_attributes_and_explicit_id_role() -> None:
     arro3 = pytest.importorskip('arro3.core')
-    geometry = gm.points([1, 2], [3, 4], crs=4326)
+    geometry = gm.points([1, 2], [3, 4], space=gm.Space(crs=4326))
     table = arro3.Table.from_arrays(
         [
             arro3.Array.from_arrow(geometry),
@@ -401,7 +401,7 @@ def test_geoparquet_features_keep_ids_attributes_and_geometry_columns(encoding) 
     pytest.importorskip('pyarrow')
     import io
 
-    geometries = gm.points([1, 2, 3], [4, 5, 6], crs=4326)
+    geometries = gm.points([1, 2, 3], [4, 5, 6], space=gm.Space(crs=4326))
     features = gm.Features.from_columns(
         geometries,
         columns={'name': ['west', None, 'east'], 'other': geometries},
@@ -578,9 +578,20 @@ def test_feature_arrow_export_preserves_selected_mixed_column_types() -> None:
     assert result['id'].to_pylist() == [4, 3]
 
 
-def test_arrow_feature_table_round_trip_preserves_names_metadata_and_ids() -> None:
+@pytest.mark.parametrize(
+    ('indices', 'expected_ids', 'expected_times'),
+    [
+        pytest.param([1, 0], [None, 0], [2, 1], id='selected'),
+        pytest.param([], [], [], id='typed-empty'),
+    ],
+)
+def test_arrow_feature_table_round_trip_preserves_names_metadata_and_ids(
+    indices: list[int],
+    expected_ids: list[int | None],
+    expected_times: list[int],
+) -> None:
     pa = pytest.importorskip('pyarrow')
-    geometry = gm.points([1, 2], [3, 4], crs=4326).to_arrow()
+    geometry = gm.points([1, 2], [3, 4], space=gm.Space(crs=4326)).to_arrow()
     source = np.array([4, 8], dtype=np.int32)
     times = pa.array([1, 2], type=pa.timestamp('ns', tz='UTC'))
     fields = [
@@ -610,7 +621,7 @@ def test_arrow_feature_table_round_trip_preserves_names_metadata_and_ids() -> No
     assert features.ids == (0, None)
     assert features[0].properties['id'] == 'a'
     assert features[0].properties['time'].value == 1
-    restored = pickle.loads(pickle.dumps(features[[1, 0]]))
+    restored = pickle.loads(pickle.dumps(features[indices]))
     exported = restored.to_arrow()
     assert exported.column_names == schema.names
     assert exported.schema.metadata[b'owner'] == b'test'
@@ -618,8 +629,9 @@ def test_arrow_feature_table_round_trip_preserves_names_metadata_and_ids() -> No
     assert exported.schema.field('rank').metadata == {b'unit': b'priority'}
     assert exported.schema.field('shape').metadata == {b'purpose': b'active'}
     assert exported['fid'].type == pa.uint64()
-    assert exported['fid'].to_pylist() == [None, 0]
+    assert exported['fid'].to_pylist() == expected_ids
     assert exported['time'].type == times.type
+    assert exported['time'].cast(pa.int64()).to_pylist() == expected_times
     renamed = restored.to_arrow(geometry='geometry', id_column='feature_id')
     assert renamed.schema.metadata[b'gometry:feature_id'] == b'feature_id'
     assert 'geometry' in renamed.column_names
@@ -627,8 +639,8 @@ def test_arrow_feature_table_round_trip_preserves_names_metadata_and_ids() -> No
 
 def test_arrow_feature_export_updates_geometry_metadata_after_edits() -> None:
     pa = pytest.importorskip('pyarrow')
-    first = gm.points([1, 2], [3, 4], crs=4326)
-    second = gm.points([5, 6], [7, 8], crs=4326)
+    first = gm.points([1, 2], [3, 4], space=gm.Space(crs=4326))
+    second = gm.points([5, 6], [7, 8], space=gm.Space(crs=4326))
     geo = {
         'version': '1.1.0',
         'primary_column': 'shape',
@@ -643,7 +655,9 @@ def test_arrow_feature_export_updates_geometry_metadata_after_edits() -> None:
         'name': ['a', 'b'],
     }).replace_schema_metadata({b'geo': json.dumps(geo).encode(), b'other': b'kept'})
     features = gm.from_arrow(source).select_columns(['name'])
-    features = features.with_geometries(gm.points([10, 20], [30, 40], crs=4326))
+    features = features.with_geometries(
+        gm.points([10, 20], [30, 40], space=gm.Space(crs=4326))
+    )
     exported = features.to_arrow(geometry='renamed')
     metadata = json.loads(exported.schema.metadata[b'geo'])
     assert metadata['primary_column'] == 'renamed'
@@ -741,6 +755,27 @@ def test_unknown_arrow_extension_values_are_rejected_for_every_provider() -> Non
         pa.unregister_extension_type('gometry.test.opaque')
 
 
+def test_eager_arrow_reader_snapshots_aligned_columns_and_ids() -> None:
+    pa = pytest.importorskip('pyarrow')
+    space = gm.Space(crs=4326, model='spherical')
+    shapes = gm.GeometryArray([gm.Point(1, 2, space=space), None], space=space)
+    table = pa.table({
+        'name': ['first', None],
+        'shape': shapes.to_arrow(encoding='wkb'),
+        'key': [None, 73],
+    }).replace_schema_metadata({b'gometry:feature_id': b'key'})
+    reader = pa.RecordBatchReader.from_batches(
+        table.schema, iter(table.to_batches(max_chunksize=1))
+    )
+
+    result = gm.from_arrow(reader)
+
+    assert result.geometries.space == space
+    assert result.geometries.to_wkt() == ['POINT (1 2)', None]
+    assert result.column('name')[:] == ('first', None)
+    assert tuple(result.ids) == (None, 73)
+
+
 def test_arrow_feature_batches_are_incremental_and_caller_owned() -> None:
     pa = pytest.importorskip('pyarrow')
     geometry = gm.points([1, 2], [3, 4]).to_arrow()
@@ -753,6 +788,33 @@ def test_arrow_feature_batches_are_incremental_and_caller_owned() -> None:
     assert first.column('name')[:] == ('first',)
     batches.close()
     assert reader.read_next_batch()['name'].to_pylist() == ['second']
+
+
+def test_arrow_feature_batches_forward_frame_hints() -> None:
+    pa = pytest.importorskip('pyarrow')
+    geometry = gm.GeometryArray([gm.Point(1, 2)]).to_arrow(encoding='wkb')
+    table = pa.table({'shape': geometry, 'name': ['row']})
+    reader = pa.RecordBatchReader.from_batches(
+        table.schema, table.to_batches(max_chunksize=1)
+    )
+
+    first = next(gm.from_arrow_batches(reader, crs=4326))
+    assert first.geometries.crs == gm.CRS('EPSG:4326')
+
+
+def test_arrow_feature_batches_forward_complete_space_to_empty_rows() -> None:
+    pa = pytest.importorskip('pyarrow')
+    space = gm.Space(crs=4326, model='spherical')
+    geometry = gm.GeometryArray([None], space=space).to_arrow(encoding='wkb')
+    table = pa.table({'shape': geometry, 'name': ['missing']})
+    reader = pa.RecordBatchReader.from_batches(
+        table.schema, table.to_batches(max_chunksize=1)
+    )
+
+    first = next(gm.from_arrow_batches(reader, space=space))
+
+    assert first.geometries.space == space
+    assert first.geometries.is_missing.tolist() == [True]
 
 
 def test_arrow_c_feature_batches_are_incremental_and_closeable() -> None:

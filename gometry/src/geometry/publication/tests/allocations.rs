@@ -1,9 +1,9 @@
-use crate::crs::frame::crs_arc_static;
+use crate::crs::frame::{Frame, crs_arc_static};
 use crate::geometry::publication::{
     GeometryOutput, PublicationRows, finish_geographic_line, geographic_line_pending_row,
 };
 use crate::geometry::{Coordinates as _, LineSeq, Point, Shape};
-use crate::{CoordSeq, Frame};
+use crate::{CoordSeq, Space};
 
 #[test]
 fn scalar_drawing_moves_the_owned_coordinate_buffers() {
@@ -14,7 +14,7 @@ fn scalar_drawing_moves_the_owned_coordinate_buffers() {
     let xs = coordinates.xs().as_ptr();
     let ys = coordinates.ys().as_ptr();
     let shape = Shape::LineString(LineSeq::try_new(coordinates).unwrap());
-    let frame = Frame::Crs(crs_arc_static("EPSG:4326"));
+    let frame = Space::planar(Frame::Crs(crs_arc_static("EPSG:4326")));
     let output = finish_geographic_line(shape, frame).unwrap();
     let Shape::LineString(line) = output else {
         panic!("the scalar line sink preserves its kind");
@@ -29,7 +29,7 @@ fn scalar_drawing_moves_the_owned_coordinate_buffers() {
 #[case::count_8(8)]
 #[case::count_33(33)]
 fn accepted_endpoint_publication_preserves_rows_and_both_point_columns(#[case] count: usize) {
-    let frame = Frame::Crs(crs_arc_static("EPSG:4326"));
+    let frame = Space::planar(Frame::Crs(crs_arc_static("EPSG:4326")));
 
     let accepted: Vec<_> = (0..count)
         .map(|index| {
@@ -60,15 +60,12 @@ fn accepted_endpoint_publication_preserves_rows_and_both_point_columns(#[case] c
         let pairs = accepted
             .iter()
             .map(|pair| Ok((Some((*pair).into()), pair[0].axes)));
-        let (left, right) =
-            crate::nearest_point_columns_masked(
-                pairs,
-                None,
-                crate::geometry::TopologyDomain::Geographic(
-                    crate::geographic::GeographicFrame::crs84(),
-                ),
-            )
-            .unwrap();
+        let (left, right) = crate::nearest_point_columns_masked(
+            pairs,
+            None,
+            crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84()),
+        )
+        .unwrap();
         let (left, right) = (
             left.finish(frame.clone()).unwrap(),
             right.finish(frame).unwrap(),

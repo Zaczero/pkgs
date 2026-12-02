@@ -13,6 +13,12 @@ use crate::geometry::source_support::SourcePointLocation;
 use crate::geometry::tessellation::exact::{CompactLimbs, ExactDyadic, compare_ratios};
 use crate::heap_size::ARC_CONTROL_BYTES;
 
+mod geographic_image;
+mod periodic_image;
+pub(in crate::geometry) use periodic_image::{
+    PeriodicBoundaryActivity, PeriodicImageBoundary, PeriodicPlanarImageQuery,
+};
+
 #[cfg(all(test, debug_assertions))]
 thread_local! {
     static QUERY_COMPARISONS: Cell<usize> = const { Cell::new(0) };

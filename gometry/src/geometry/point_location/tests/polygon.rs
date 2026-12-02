@@ -29,10 +29,10 @@ fn contains_and_covers_match_shape_kernels() {
 #[test]
 fn multipolygon_is_union_not_xor() {
     let a = unit_square();
-    let b = Polygon {
-        shell: closed_ring(&[(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5), (0.5, 0.5)]),
-        holes: SharedSlice::empty(),
-    };
+    let b = Polygon::new(
+        closed_ring(&[(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5), (0.5, 0.5)]),
+        Vec::new(),
+    );
     let shape = Shape::MultiPolygon(vec![a, b].into());
     let tester = PointBatchTester::new(&shape).unwrap();
     let overlap = Point::new_raw_xy(0.75, 0.75);
@@ -61,10 +61,10 @@ fn tall_edge_ring_constructs_and_classifies() {
         pts.push(XY::new(1.0, i as f64));
     }
     pts.push(XY::new(0.0, 0.0));
-    let poly = Polygon {
-        shell: Ring::from_closed(CoordSeq::try_from_xy(&pts).unwrap()).unwrap(),
-        holes: SharedSlice::empty(),
-    };
+    let poly = Polygon::new(
+        Ring::from_closed(CoordSeq::try_from_xy(&pts).unwrap()).unwrap(),
+        Vec::new(),
+    );
     let shape = Shape::Polygon(poly);
     let tester = PointBatchTester::new(&shape).unwrap();
     assert!(tester.contains_point(Point::new_raw_xy(0.5, n_side as f64 * 0.5)));
@@ -99,10 +99,7 @@ fn many_sparse_holes_match_shape() {
             (cx - r, cy - r),
         ]));
     }
-    let poly = Polygon {
-        shell,
-        holes: SharedSlice::from_vec(holes),
-    };
+    let poly = Polygon::new(shell, holes);
     let shape = Shape::Polygon(poly);
     let tester = PointBatchTester::new(&shape).unwrap();
     for (x, y) in [
@@ -133,10 +130,10 @@ fn many_sparse_holes_match_shape() {
 
 #[test]
 fn degenerate_and_zero_length_edges_fail_open_without_grid() {
-    let shape = Shape::Polygon(Polygon {
-        shell: closed_ring(&[(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]),
-        holes: SharedSlice::empty(),
-    });
+    let shape = Shape::Polygon(Polygon::new(
+        closed_ring(&[(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]),
+        Vec::new(),
+    ));
     let tester = PointBatchTester::new(&shape).unwrap();
     assert!(!tester.uses_indexed_plan());
     for point in [

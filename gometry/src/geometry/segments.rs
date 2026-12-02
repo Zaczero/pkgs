@@ -20,6 +20,7 @@ pub(super) use exact::{CCW_ERRBOUND_A, orientation_xy, ray_crossing_is_right};
 pub(in crate::geometry) use exact::{
     DdInterval, crossing_homogeneous, crossing_homogeneous_stored, crossing_homogeneous_with_work,
     crossing_point, crossing_point_with, dd_strict_cmp, stored_cross_sign, stored_orientation_sign,
+    stored_orientation_sum,
 };
 use exact::{certified_projection, dd_interpolate};
 
@@ -125,11 +126,11 @@ enum SelectionProjectionSource {
     Ready(SegmentProjection),
 }
 
+/// Continuum distance and ordering witness for one source-segment candidate.
 pub(crate) struct PointSegmentSelection {
     distance: f64,
     filter: SquaredDistanceFilter,
     witness_kind: PointSegmentWitnessKind,
-    projection: SelectionProjectionSource,
 }
 
 #[derive(Clone, Copy)]

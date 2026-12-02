@@ -1,12 +1,13 @@
 //! Exact contact and cycle validation for Voronoi clips.
 
-#[cfg(test)]
-use super::ValidatedExactCycles;
 use super::{
     ExactCycleContact, ExactPairTouch, ExactSubdivision, ExactTouchForest, NodedExactCycle,
-    NodedSegmentIndex, Ordering, OwnerCycleContainment, OwnerCycleFailure, OwnerShellPosition,
-    Polygon, Result, VertexId, exact, polygon_is_valid, try_dedup_by, try_sort_by, voronoi_error,
+    NodedSegmentIndex, OwnerCycleContainment, OwnerCycleFailure, OwnerShellPosition, Result, Shape,
+    VertexId, exact, try_dedup_by, try_sort_by, voronoi_error,
 };
+#[cfg(test)]
+use super::{Ordering, ValidatedExactCycles};
+use crate::collections::try_binary_search_by;
 
 pub(in crate::geometry::tessellation::voronoi_dcel) fn first_owner_cycle_failure(
     facts: &[OwnerCycleContainment],
@@ -48,13 +49,13 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn exact_cycle_error() -> cr
 }
 
 pub(in crate::geometry::tessellation::voronoi_dcel) fn admit_embedded_clip(
-    polygon: &Polygon,
+    region: &Shape,
 ) -> Result<()> {
-    if polygon_is_valid(polygon)? {
+    if region.validate()?.is_none() {
         Ok(())
     } else {
         Err(voronoi_error(
-            "embedded Voronoi clip is not a valid polygon",
+            "embedded Voronoi clip is not a valid polygon region",
         ))
     }
 }
@@ -94,25 +95,9 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn validate_exact_rectangle(
     Ok(())
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "binary search maintains low <= middle < high <= points.len(), so both the midpoint read and lower-bound advance remain in this admitted sorted column"
-)]
 fn exact_point_index(points: &[exact::ExactPoint], point: &exact::ExactPoint) -> Result<usize> {
-    let mut low = 0;
-    let mut high = points.len();
-    while low < high {
-        let middle = low.midpoint(high);
-        match points[middle].compare_lex(point)? {
-            Ordering::Less => {
-                low = middle + 1;
-            },
-            Ordering::Equal => return Ok(middle),
-            Ordering::Greater => high = middle,
-        }
-    }
-    Err(exact_cycle_error())
+    try_binary_search_by(points, |candidate| candidate.compare_lex(point))?
+        .ok_or_else(exact_cycle_error)
 }
 
 fn validate_touch_wedge<'a>(
@@ -178,7 +163,9 @@ pub(in crate::geometry::tessellation::voronoi_dcel::admission) fn validate_exact
     let mut touch_points = Vec::with_capacity(pair_touches.len());
     touch_points.extend(pair_touches.iter().map(|touch| touch.point.clone()));
     try_sort_by(&mut touch_points, exact::ExactPoint::compare_lex)?;
-    try_dedup_by(&mut touch_points, exact::ExactPoint::same_position)?;
+    try_dedup_by(&mut touch_points, |later, earlier| {
+        later.same_position(earlier)
+    })?;
     let mut forest = ExactTouchForest::new(cycles.len(), touch_points.len())?;
     let mut incidences = Vec::new();
     for touch in pair_touches {

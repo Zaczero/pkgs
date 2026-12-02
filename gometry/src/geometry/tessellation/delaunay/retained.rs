@@ -1,7 +1,13 @@
+//! Exact coordinate access for admitted geographic point charts.
+//!
+//! Native longitude and period lift retain identity independently of floating
+//! locality proposals. Region triangulation consumes its canonical selected
+//! complex rather than reconstructing polygon support in this point chart.
+
 use super::{
-    CertifiedDelaunay, ChartPointSite, ChartPole, GeographicFrame, Ordering, Result,
-    RetainedLongitudeSite, RingOwner, XY, cdt, certified_delaunay_with_coordinates, exact,
-    exact_delaunay, retained_site_longitude, retained_site_orientation,
+    CertifiedDelaunay, ChartPointSite, GeographicFrame, Ordering, Result, XY,
+    certified_delaunay_with_coordinates, exact, exact_delaunay, retained_site_longitude,
+    retained_site_orientation,
 };
 use crate::geometry::numerics::product::ExactSign;
 
@@ -118,8 +124,8 @@ impl exact_delaunay::MeshCoordinates for RetainedPointCoordinates<'_> {
 
     fn locality_xy(&self, site: usize) -> XY {
         let site = self.site(site);
-        // This is only a deterministic BRIO/Hilbert proposal. Exact identity,
-        // order, orientation and in-circle never consume these rounded values.
+        // Only a deterministic BRIO/Hilbert proposal: predicates use the exact
+        // native coordinate and period lift above.
         XY::new(site.longitude().native().get(), site.source_y())
     }
 }
@@ -131,230 +137,4 @@ pub(in crate::geometry::tessellation) fn certified_delaunay_for_retained_points(
 ) -> Result<CertifiedDelaunay> {
     let coordinates = RetainedPointCoordinates::new(frame, sites);
     certified_delaunay_with_coordinates(&coordinates, sites.len())
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) struct RetainedSiteKey {
-    pub(super) periods: i64,
-    pub(super) native_x: u64,
-    pub(super) y: u64,
-}
-
-pub(super) fn retained_site_key(site: ChartPointSite) -> RetainedSiteKey {
-    RetainedSiteKey {
-        periods: site.longitude().periods(),
-        native_x: crate::geometry::canonical_f64_bits(site.longitude().native().get()),
-        y: crate::geometry::canonical_f64_bits(site.source_y()),
-    }
-}
-
-pub(super) fn compare_retained_x(left: ChartPointSite, right: ChartPointSite) -> Ordering {
-    left.longitude()
-        .periods()
-        .cmp(&right.longitude().periods())
-        .then_with(|| {
-            left.longitude()
-                .native()
-                .get()
-                .total_cmp(&right.longitude().native().get())
-        })
-}
-
-pub(super) fn compare_retained_y(left: ChartPointSite, right: ChartPointSite) -> Ordering {
-    left.source_y().total_cmp(&right.source_y())
-}
-
-pub(super) fn retained_between_axis(
-    start: ChartPointSite,
-    end: ChartPointSite,
-    point: ChartPointSite,
-    compare: impl Fn(ChartPointSite, ChartPointSite) -> Ordering,
-) -> bool {
-    let (low, high) = if compare(start, end).is_le() {
-        (start, end)
-    } else {
-        (end, start)
-    };
-    compare(low, point).is_le() && compare(point, high).is_le()
-}
-
-pub(super) fn retained_on_segment(
-    frame: GeographicFrame,
-    start: ChartPointSite,
-    end: ChartPointSite,
-    point: ChartPointSite,
-) -> Result<bool> {
-    Ok(retained_site_orientation(frame.longitude(), &[
-        (start.longitude(), start.source_y()),
-        (end.longitude(), end.source_y()),
-        (point.longitude(), point.source_y()),
-    ])? == ExactSign::Zero
-        && retained_between_axis(start, end, point, compare_retained_x)
-        && retained_between_axis(start, end, point, compare_retained_y))
-}
-
-pub(super) fn retained_point_in_cycle(
-    frame: GeographicFrame,
-    cycle: &[ChartPointSite],
-    point: ChartPointSite,
-) -> Result<cdt::CdtPointLocation> {
-    let mut inside = false;
-    for &[start, end] in cycle.array_windows::<2>() {
-        if retained_on_segment(frame, start, end, point)? {
-            return Ok(cdt::CdtPointLocation::Boundary);
-        }
-        let start_y = compare_retained_y(start, point);
-        let end_y = compare_retained_y(end, point);
-        let orientation = retained_site_orientation(frame.longitude(), &[
-            (start.longitude(), start.source_y()),
-            (end.longitude(), end.source_y()),
-            (point.longitude(), point.source_y()),
-        ])?;
-        let crosses = (start_y != Ordering::Greater
-            && end_y == Ordering::Greater
-            && orientation == ExactSign::Positive)
-            || (end_y != Ordering::Greater
-                && start_y == Ordering::Greater
-                && orientation == ExactSign::Negative);
-        if crosses {
-            inside = !inside;
-        }
-    }
-    Ok(if inside {
-        cdt::CdtPointLocation::Inside
-    } else {
-        cdt::CdtPointLocation::Outside
-    })
-}
-
-pub(super) fn compare_retained_coordinate_x(
-    left: RetainedLongitudeSite,
-    right: RetainedLongitudeSite,
-) -> Ordering {
-    left.periods()
-        .cmp(&right.periods())
-        .then_with(|| left.native().get().total_cmp(&right.native().get()))
-}
-
-pub(super) fn retained_point_in_coordinate_cycle(
-    frame: GeographicFrame,
-    cycle: &[(RetainedLongitudeSite, f64)],
-    point: ChartPointSite,
-) -> Result<cdt::CdtPointLocation> {
-    let point_xy = (point.longitude(), point.source_y());
-    let mut inside = false;
-    for &[start, end] in cycle.array_windows::<2>() {
-        let start_y = start.1.total_cmp(&point_xy.1);
-        let end_y = end.1.total_cmp(&point_xy.1);
-        let orientation = retained_site_orientation(frame.longitude(), &[
-            (start.0, start.1),
-            (end.0, end.1),
-            point_xy,
-        ])?;
-        if orientation == ExactSign::Zero {
-            let between_x = {
-                let (low, high) = if compare_retained_coordinate_x(start.0, end.0).is_le() {
-                    (start.0, end.0)
-                } else {
-                    (end.0, start.0)
-                };
-                compare_retained_coordinate_x(low, point_xy.0).is_le()
-                    && compare_retained_coordinate_x(point_xy.0, high).is_le()
-            };
-            let (low, high) = if start.1.total_cmp(&end.1).is_le() {
-                (start.1, end.1)
-            } else {
-                (end.1, start.1)
-            };
-            if between_x
-                && low.total_cmp(&point_xy.1).is_le()
-                && point_xy.1.total_cmp(&high).is_le()
-            {
-                return Ok(cdt::CdtPointLocation::Boundary);
-            }
-        }
-        let crosses = (start_y != Ordering::Greater
-            && end_y == Ordering::Greater
-            && orientation == ExactSign::Positive)
-            || (end_y != Ordering::Greater
-                && start_y == Ordering::Greater
-                && orientation == ExactSign::Negative);
-        if crosses {
-            inside = !inside;
-        }
-    }
-    Ok(if inside {
-        cdt::CdtPointLocation::Inside
-    } else {
-        cdt::CdtPointLocation::Outside
-    })
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct RetainedPolarClosure {
-    pub(super) owner: RingOwner,
-    pub(super) pole: ChartPole,
-    pub(super) first: ChartPointSite,
-    pub(super) last: ChartPointSite,
-}
-
-pub(super) fn retained_chart_area(
-    frame: GeographicFrame,
-    rings: &[(RingOwner, Vec<ChartPointSite>)],
-    polar_closures: &[RetainedPolarClosure],
-) -> Result<exact::ExactDyadic> {
-    let mut total = exact::ExactDyadic::zero();
-    let mut at = 0;
-    while let Some((first_owner, _)) = rings.get(at) {
-        let polygon = first_owner.polygon();
-        let mut polygon_area = exact::ExactDyadic::zero();
-        while let Some((owner, sites)) = rings.get(at) {
-            if owner.polygon() != polygon {
-                break;
-            }
-            let mut twice_area = exact::ExactDyadic::zero();
-            for &[left, right] in sites.array_windows::<2>() {
-                let left_x = retained_site_longitude(frame.longitude(), left.longitude())?;
-                let right_x = retained_site_longitude(frame.longitude(), right.longitude())?;
-                let left_y = exact::ExactDyadic::from_f64(left.source_y());
-                let right_y = exact::ExactDyadic::from_f64(right.source_y());
-                let cross = left_x
-                    .try_product(&right_y)?
-                    .try_subtract(left_y.try_product(&right_x)?)?;
-                twice_area = twice_area.try_add(cross)?;
-            }
-            if let Some(closure) = polar_closures.iter().find(|item| item.owner == *owner) {
-                let pole_y = exact::ExactDyadic::from_f64(frame.chart_pole_latitude(closure.pole));
-                let start_x =
-                    retained_site_longitude(frame.longitude(), closure.first.longitude())?;
-                let end_x = retained_site_longitude(frame.longitude(), closure.last.longitude())?;
-                let start_y = exact::ExactDyadic::from_f64(closure.first.source_y());
-                let end_y = exact::ExactDyadic::from_f64(closure.last.source_y());
-                let first_cap = end_x
-                    .try_product(&pole_y)?
-                    .try_subtract(end_y.try_product(&end_x)?)?;
-                let pole_edge = end_x
-                    .try_product(&pole_y)?
-                    .try_subtract(pole_y.try_product(&start_x)?)?;
-                let last_cap = start_x
-                    .try_product(&start_y)?
-                    .try_subtract(pole_y.try_product(&start_x)?)?;
-                twice_area = twice_area
-                    .try_add(first_cap)?
-                    .try_add(pole_edge)?
-                    .try_add(last_cap)?;
-            }
-            let area = twice_area.abs();
-            if owner.ring() == 0 {
-                polygon_area = polygon_area.try_add(area)?;
-            } else {
-                polygon_area = polygon_area.try_subtract(area)?;
-            }
-            at = at
-                .checked_add(1)
-                .ok_or(crate::error::ResourceError::SizeOverflow)?;
-        }
-        total = total.try_add(polygon_area)?;
-    }
-    total.abs().try_product(&exact::ExactDyadic::from_f64(0.5))
 }

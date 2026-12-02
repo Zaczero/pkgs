@@ -185,6 +185,31 @@
     }
 
     #[test]
+    fn exact_rectangle_keeps_an_isolated_point_when_polar_ports_reorder() {
+        let point = Point::new_raw_xy(10.0, 5.0);
+        let source = Shape::geometry_collection(vec![
+            line(&[(-120.0, 80.0), (-120.0, 90.0)]),
+            Shape::Point(point),
+        ])
+        .unwrap();
+        let topology = exact_topology(&source);
+        assert_eq!(topology.locate_point(point).unwrap().geometry, Loc::Interior);
+        // The ordinary point is at neither the midpoint nor a corner.
+        assert_eq!(
+            topology
+                .classify_rectangle(Bounds::new_raw(9.0, 4.0, 10.5, 5.25))
+                .unwrap(),
+            Some(ExactGeographicRectangleLocation::Boundary),
+        );
+        assert_eq!(
+            topology
+                .classify_rectangle(Bounds::new_raw(8.0, 4.0, 9.0, 5.25))
+                .unwrap(),
+            Some(ExactGeographicRectangleLocation::Outside),
+        );
+    }
+
+    #[test]
     fn exact_rectangle_query_splits_at_the_selected_q_cut() {
         let source = Shape::Polygon(Polygon::new(
             ring(&[

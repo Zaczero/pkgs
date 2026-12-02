@@ -3,7 +3,7 @@
 use std::ops::ControlFlow;
 
 use super::{GeodeticPole, GeographicDiagnostic, GeographicError};
-use crate::collections::FastHashMap;
+use crate::collections::{HashMap, HashMapExt as _};
 use crate::geometry::ShapeOwnerKey;
 use crate::{GeometryErrorKind, Shape};
 
@@ -64,11 +64,7 @@ pub(crate) fn normalize_accepted_latitude(latitude: f64) -> f64 {
 /// Longitude is intentionally absent: every longitude spelling at either
 /// normalized pole is the same spherical point.
 pub(crate) fn normalized_geographic_pole(latitude: f64) -> Option<GeodeticPole> {
-    match normalize_accepted_latitude(latitude) {
-        MAX_LATITUDE => Some(GeodeticPole::North),
-        MIN_LATITUDE => Some(GeodeticPole::South),
-        _ => None,
-    }
+    GeodeticPole::at_degrees(normalize_accepted_latitude(latitude))
 }
 
 /// Return the grid-topology image of a geographically admitted shape.
@@ -79,9 +75,23 @@ pub(crate) fn normalized_geographic_pole(latitude: f64) -> Option<GeodeticPole> 
 /// bounds, chains, or point witnesses.  The map is otherwise bit-preserving,
 /// including longitude and Z/M ordinates.
 pub(crate) fn normalize_accepted_geographic_latitudes(shape: &Shape) -> Shape {
+    normalize_grid_latitudes(shape, normalize_accepted_latitude)
+}
+
+/// Normalize an already-admitted source in its actual angular frame.
+pub(crate) fn normalize_accepted_geographic_latitudes_in_frame(
+    shape: &Shape,
+    frame: super::GeographicFrame,
+) -> Shape {
+    normalize_grid_latitudes(shape, |latitude| {
+        super::Latitude::from_admitted(frame, latitude).get()
+    })
+}
+
+fn normalize_grid_latitudes(shape: &Shape, normalize: impl Fn(f64) -> f64 + Copy) -> Shape {
     let changes = matches!(
         shape.try_for_each_first_xy_point_run(|point| {
-            if normalize_accepted_latitude(point.y).to_bits() == point.y.to_bits() {
+            if normalize(point.y).to_bits() == point.y.to_bits() {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())
@@ -92,12 +102,13 @@ pub(crate) fn normalize_accepted_geographic_latitudes(shape: &Shape) -> Shape {
     if !changes {
         return shape.clone();
     }
-    normalize_grid_shape(shape, &mut FastHashMap::default())
+    normalize_grid_shape(shape, &mut HashMap::new(), normalize)
 }
 
 fn normalize_grid_shape(
     shape: &Shape,
-    collections: &mut FastHashMap<ShapeOwnerKey, Shape>,
+    collections: &mut HashMap<ShapeOwnerKey, Shape>,
+    normalize: impl Fn(f64) -> f64 + Copy,
 ) -> Shape {
     match shape {
         Shape::GeometryCollection(collection) => {
@@ -110,7 +121,11 @@ fn normalize_grid_shape(
             let mapped = Shape::GeometryCollection(
                 collection
                     .try_map_members(|member| {
-                        Ok::<_, crate::error::Error>(normalize_grid_shape(member, collections))
+                        Ok::<_, crate::error::Error>(normalize_grid_shape(
+                            member,
+                            collections,
+                            normalize,
+                        ))
                     })
                     .expect("geographic latitude normalization preserves admitted collections"),
             );
@@ -127,18 +142,15 @@ fn normalize_grid_shape(
         | Shape::MultiPolygon(_)
         | Shape::Empty(..) => shape
             .map_points(&|point| {
-                Ok::<_, crate::error::Error>(
-                    point.with_xy_raw(point.x, normalize_accepted_latitude(point.y)),
-                )
+                Ok::<_, crate::error::Error>(point.with_xy_raw(point.x, normalize(point.y)))
             })
             .expect("geographic latitude normalization is an infallible finite-coordinate map"),
+        crate::geometry::Shape::Extended(_) => shape.clone(),
     }
 }
 
-/// Earth's authalic radius in meters, used by H3 and S2 cell-area calculations.
-pub(crate) const EARTH_AUTHALIC_RADIUS_M: f64 = 6_371_007.180_918_475;
-
 /// WGS84 ellipsoidal area (m²) of a longitude/latitude rectangle.
+#[cfg(test)]
 pub(crate) fn lonlat_rect_area_m2(bounds: crate::geometry::Bounds) -> f64 {
     let south_degrees = bounds.miny();
     let north_degrees = bounds.maxy();

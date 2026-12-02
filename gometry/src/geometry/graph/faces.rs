@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
+use crate::collections::minimum_components::MinimumComponents;
 use crate::error::{ResourceError, Result};
 use crate::geometry::arrangement::{IndexedTopology, compare_departures};
 use crate::geometry::graph::{
@@ -164,12 +165,16 @@ where
         .transpose()
 }
 
+/// Link local walks into global faces. An outward scaffold slot, if supplied,
+/// must belong to a boundary enclosing the whole graph, with the unbounded
+/// face on its left. Other components still locate their actual hosts.
 pub(in crate::geometry) fn graph_global_faces_with_work<R, E, W>(
     points: &R,
     topology: &IndexedTopology,
     edge_count: usize,
     edge_nodes: E,
     edge_of_slot: &[u32],
+    scaffold_exterior: Option<usize>,
     work: &mut W,
 ) -> Result<GlobalFaces>
 where
@@ -205,6 +210,21 @@ where
                 .ok_or(ResourceError::SizeOverflow)?,
         );
     }
+    let scaffold = scaffold_exterior
+        .map(|slot| {
+            work.charge_into_error(1)?;
+            let (Some(&owner), Some(&walk)) =
+                (topology.owners.get(slot), topology.face_of.get(slot))
+            else {
+                return Err(GeometryErrorKind::message("unknown exterior scaffold slot"));
+            };
+            let component = *topology.component_of.get(owner as usize).ok_or_else(|| {
+                GeometryErrorKind::message("exterior scaffold slot has no component")
+            })?;
+            Ok::<_, crate::error::Error>((component as usize, walk))
+        })
+        .transpose()?;
+    let scaffold_component = scaffold.map(|(component, _)| component);
     work.charge_into_error(
         u64::try_from(component_count).map_err(|_| ResourceError::SizeOverflow)?,
     )?;
@@ -212,6 +232,9 @@ where
     for (node, &component) in topology.component_of.iter().enumerate() {
         work.charge_into_error(1)?;
         let component = usize::try_from(component).map_err(|_| ResourceError::SizeOverflow)?;
+        if Some(component) == scaffold_component {
+            continue;
+        }
         let minimum = minima.get_mut(component).ok_or_else(|| {
             GeometryErrorKind::Invalid("indexed graph component ID is unknown".into())
         })?;
@@ -236,8 +259,11 @@ where
         u64::try_from(component_count).map_err(|_| ResourceError::SizeOverflow)?,
     )?;
     let mut roots = Vec::with_capacity(component_count);
-    for minimum in minima {
+    for (component, minimum) in minima.into_iter().enumerate() {
         work.charge_into_error(1)?;
+        if Some(component) == scaffold_component {
+            continue;
+        }
         roots.push(minimum.ok_or_else(|| {
             GeometryErrorKind::Invalid("indexed graph component has no root node".into())
         })?);
@@ -253,10 +279,20 @@ where
     work.charge_into_error(
         u64::try_from(component_count).map_err(|_| ResourceError::SizeOverflow)?,
     )?;
-    let mut component_hosts = Vec::with_capacity(component_count);
-    let hits = if roots.len() == 1 {
+    let mut component_hosts = vec![0; component_count];
+    if let Some((_, exterior)) = scaffold {
+        let link = (exterior as usize)
+            .checked_add(1)
+            .ok_or(ResourceError::SizeOverflow)?;
+        *links.get_mut(link).ok_or_else(|| {
+            GeometryErrorKind::Invalid("scaffold exterior face link is unknown".into())
+        })? = 0;
+    }
+    let hits = if component_count == 1 && scaffold.is_none() {
         work.charge_into_error(1)?;
         vec![None]
+    } else if roots.is_empty() {
+        Vec::new()
     } else {
         shoot_left_with_work(points, edge_count, &edge_nodes, &roots, work)?
     };
@@ -266,14 +302,19 @@ where
         )
         .into());
     }
-    for (&root, hit) in roots.iter().zip(hits) {
+    // Roots and host slots share ascending component order, excluding the scaffold.
+    let host_slots = component_hosts
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(component, slot)| (Some(component) != scaffold_component).then_some(slot));
+    for ((&root, hit), host_slot) in roots.iter().zip(hits).zip(host_slots) {
         work.charge_into_error(1)?;
         let host = if let Some(edge) = hit {
             graph_contact_walk(points, topology, edge_of_slot, &edge_nodes, edge, work)?
         } else {
             0
         };
-        component_hosts.push(host);
+        *host_slot = host;
         if let Some(exterior) =
             graph_exterior_walk(points, topology, edge_of_slot, &edge_nodes, root, work)?
         {
@@ -394,8 +435,7 @@ pub(in crate::geometry) fn visit_component_faces<
 ) -> Result<ControlFlow<()>> {
     let incidence_rows = node_count.wrapping_add(1);
     let mut incident_starts = vec![0_usize; incidence_rows];
-    let mut parents = Vec::with_capacity(node_count);
-    parents.extend(0..node_count as u32);
+    let mut components = MinimumComponents::new(node_count as u32);
     for index in 0..edge_count {
         let [start, end] = edge(index);
         let start_node = start as usize;
@@ -406,17 +446,7 @@ pub(in crate::geometry) fn visit_component_faces<
             let end_offset = end_node.wrapping_add(1);
             incident_starts[end_offset] = incident_starts[end_offset].wrapping_add(1);
         }
-        let mut left = start;
-        let mut right = end;
-        while parents[left as usize] != left {
-            parents[left as usize] = parents[parents[left as usize] as usize];
-            left = parents[left as usize];
-        }
-        while parents[right as usize] != right {
-            parents[right as usize] = parents[parents[right as usize] as usize];
-            right = parents[right as usize];
-        }
-        parents[left.max(right) as usize] = left.min(right);
+        components.join(start, end);
     }
     prefix_contact_offsets(&mut incident_starts);
     let incident_count = incident_starts[node_count];
@@ -443,10 +473,7 @@ pub(in crate::geometry) fn visit_component_faces<
         if incident_starts[node] == incident_starts[node.wrapping_add(1)] {
             continue;
         }
-        let mut root = node as u32;
-        while parents[root as usize] != root {
-            root = parents[root as usize];
-        }
+        let root = components.representative(node as u32);
         let point = points.rounded(node as u32);
         let entry = &mut roots[root as usize];
         if entry.is_none_or(|(_, prior): (usize, XY)| {
@@ -455,7 +482,7 @@ pub(in crate::geometry) fn visit_component_faces<
             *entry = Some((node, point));
         }
     }
-    drop(parents);
+    drop(components);
 
     let mut queries = Vec::new();
     let mut exteriors = Vec::new();
@@ -525,5 +552,13 @@ pub(in crate::geometry) fn prefix_contact_offsets(offsets: &mut [usize]) {
     for offset in rest {
         total = total.wrapping_add(*offset);
         *offset = total;
+    }
+}
+
+impl crate::HeapSize for GlobalFaces {
+    fn heap_bytes(&self) -> usize {
+        self.walk_faces
+            .heap_bytes()
+            .saturating_add(self.component_hosts.heap_bytes())
     }
 }

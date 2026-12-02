@@ -4,25 +4,24 @@
 use super::ValidatedExactCycles;
 use super::{
     Bounds, ClipBoundaryFailure, ClipCertificate, ClipCertificateEdge, ClipRingParity,
-    ClipSourceRow, ClipSourceSegment, ClipTrace, ClipTraceAtom, ClipTraceRing, ControlFlow,
-    CoordSeq, EdgeId, EvaluationBudget, ExactCycleContact, ExactPairTouch, ExactSign,
+    ClipRingState, ClipSourceRow, ClipSourceSegment, ClipTrace, ClipTraceAtom, ClipTraceRing,
+    ControlFlow, CoordSeq, EdgeId, EvaluationBudget, ExactCycleContact, ExactPairTouch, ExactSign,
     ExactSubdivision, ExactVertexSegment, NodedExactCycle, NodedSegmentIndex, NormalizedClip,
     NormalizedSourceRing, OpenClipRing, Ordering, OwnerCycleContainment, OwnerCycleFailure,
-    OwnerShellPosition, Point, PointKey, PointSelectionChart, Polygon, PolygonPointIndex, Result,
-    Ring, SearchAccount, Segment, SegmentParameter, Site, VertexId, VoronoiBoundary, XY,
-    YStabbingIndex, ensure_coordseq_vertex_capacity, exact, polygon_is_valid,
-    polygon_output_baseline, sort_unique_along, try_dedup_by, try_hash_map_with_capacity,
-    try_sort_by, uf_union, voronoi_error,
+    OwnerShellPosition, Point, PointBatchTester, PointKey, Polygon, Result, Ring, SearchAccount,
+    Segment, SegmentParameter, Shape, Site, VertexId, VoronoiBoundary, XY, YStabbingIndex,
+    ensure_coordseq_vertex_capacity, exact, polygon_output_baseline, sort_unique_along,
+    try_dedup_by, try_hash_map_with_capacity, try_sort_by, voronoi_error,
 };
+use crate::collections::directed_components::DirectedComponents;
 
 mod clip;
 mod cycles;
 
 #[cfg(test)]
-pub(super) use clip::normalize_clip;
+pub(super) use clip::exact_segment_parameter;
 pub(super) use clip::{
-    clip_certificate_data, exact_chart_point, exact_segment_parameter, normalize_clip_with_chart,
-    rounded_segment_covered_by_clip,
+    clip_certificate_data, normalize_clip, normalize_planar_region, rounded_segment_covered_by_clip,
 };
 use cycles::validate_exact_contact_graph;
 pub(super) use cycles::{
@@ -37,7 +36,7 @@ pub(super) use cycles::{
 
 struct ExactTouchForest {
     cycle_count: usize,
-    parents: Vec<usize>,
+    components: DirectedComponents,
 }
 
 impl ExactTouchForest {
@@ -45,11 +44,9 @@ impl ExactTouchForest {
         let parent_count = cycle_count
             .checked_add(touch_count)
             .ok_or(crate::error::ResourceError::SizeOverflow)?;
-        let mut parents = Vec::with_capacity(parent_count);
-        parents.extend(0..parent_count);
         Ok(Self {
             cycle_count,
-            parents,
+            components: DirectedComponents::new(parent_count),
         })
     }
 
@@ -58,7 +55,7 @@ impl ExactTouchForest {
             .cycle_count
             .checked_add(touch)
             .ok_or(crate::error::ResourceError::SizeOverflow)?;
-        if uf_union(&mut self.parents, ring, point_node) {
+        if self.components.join_into(ring, point_node) {
             Ok(())
         } else {
             Err(exact_cycle_error())
@@ -209,7 +206,7 @@ struct MappedSourceEdge {
 impl ClipTrace {
     pub(super) fn build(
         subdivision: &ExactSubdivision,
-        clip: &NormalizedClip<'_>,
+        clip: &NormalizedClip,
         budget: &mut EvaluationBudget,
     ) -> Result<Self> {
         let source_segment_count = clip.rings.iter().try_fold(0_usize, |count, ring| {
@@ -397,68 +394,69 @@ impl ClipTrace {
 }
 
 impl ClipRingParity {
-    pub(super) fn new(ring_count: usize) -> Self {
+    pub(super) fn new(component_ends: &[usize]) -> Self {
+        let ring_count = component_ends.last().copied().unwrap_or(0);
+        let mut rings: Vec<_> = std::iter::repeat_with(|| ClipRingState {
+            generation: 0,
+            inside: false,
+            shell: false,
+        })
+        .take(ring_count)
+        .collect();
+        let mut start = 0;
+        for &end in component_ends {
+            rings
+                .get_mut(start)
+                .expect("normalized components have a shell")
+                .shell = true;
+            start = end;
+        }
         Self {
             generation: 0,
-            generations: vec![0; ring_count],
-            inside: vec![false; ring_count],
-            shell_inside: false,
-            holes_inside: 0,
+            rings,
+            inside_count: 0,
         }
     }
 
     fn begin_query(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            self.generations.fill(0);
+            for ring in &mut self.rings {
+                ring.generation = 0;
+            }
             self.generation = 1;
         }
-        self.shell_inside = false;
-        self.holes_inside = 0;
+        self.inside_count = 0;
     }
 
     fn toggle(&mut self, ring: usize) -> Result<()> {
-        let known_generation = *self.generations.get(ring).ok_or_else(exact_cycle_error)?;
-        let was_inside = known_generation == self.generation
-            && *self.inside.get(ring).ok_or_else(exact_cycle_error)?;
-        *self
-            .generations
-            .get_mut(ring)
-            .ok_or_else(exact_cycle_error)? = self.generation;
+        let state = self.rings.get_mut(ring).ok_or_else(exact_cycle_error)?;
+        let was_inside = state.generation == self.generation && state.inside;
+        state.generation = self.generation;
         let is_inside = !was_inside;
-        *self.inside.get_mut(ring).ok_or_else(exact_cycle_error)? = is_inside;
-        if ring == 0 {
-            self.shell_inside = is_inside;
-        } else if is_inside {
-            self.holes_inside = self
-                .holes_inside
-                .checked_add(1)
-                .ok_or(crate::error::ResourceError::SizeOverflow)?;
+        state.inside = is_inside;
+        // Each ring contributes at most one, so this stays within rings.len().
+        if is_inside {
+            self.inside_count = self.inside_count.wrapping_add(1);
         } else {
-            self.holes_inside = self
-                .holes_inside
-                .checked_sub(1)
-                .ok_or_else(exact_cycle_error)?;
+            self.inside_count = self.inside_count.wrapping_sub(1);
         }
         Ok(())
     }
 
     const fn covers(&self) -> bool {
-        self.shell_inside && self.holes_inside == 0
+        self.inside_count & 1 != 0
     }
 
     fn outside_ring(&self) -> Option<usize> {
-        if !self.shell_inside {
-            return Some(0);
-        }
-        self.generations
+        self.rings
             .iter()
-            .zip(&self.inside)
             .enumerate()
-            .skip(1)
-            .find_map(|(ring, (&generation, &inside))| {
-                (generation == self.generation && inside).then_some(ring)
+            .find_map(|(ring, state)| {
+                (!state.shell && state.generation == self.generation && state.inside)
+                    .then_some(ring)
             })
+            .or_else(|| self.rings.iter().position(|state| state.shell))
     }
 }
 

@@ -58,9 +58,9 @@ fn shared_segment_part_rejects_collinear_point_touch() {
     assert!(shared_segment_part(left, right).is_none());
 }
 
-/// The crossing is the nearest-even rounding of the exact point. Interpolating
-/// from a binary64 fraction places this pair at `(-0.333_333_333_333_333_37,
-/// 0.833_333_333_333_333_3)`, an ulp off on both axes.
+/// The crossing rounds from the exact point. Interpolating from a binary64
+/// fraction instead gives `(-0.333_333_333_333_333_37, 0.833_333_333_333_333_3)`,
+/// one ulp off on both axes.
 #[test]
 fn segment_cross_point_is_the_correctly_rounded_crossing() {
     // Exactly (-1/3, 5/6).

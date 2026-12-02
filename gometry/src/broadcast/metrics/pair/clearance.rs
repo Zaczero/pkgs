@@ -1,128 +1,88 @@
-use super::{
-    CoordinateAxes, GeometryKind, LineSeq, LocalInputPurpose, Shape, crs, dispatch_metric_model,
-    geodesic_by_identity,
-};
-use crate::geometry::{
-    GeographicProvenancePlan, emit_from_original_with_source_roots, emit_from_original_xy,
-};
+//! Original-feature measurement and model-preserving connector realization.
+//!
+//! Canonical metric adapters own feature selection and witnesses. Numerical
+//! clearance never depends on realizing its connector; construction uses the
+//! identical shortest-line admission, refinement and endpoint-field policy.
 
-/// CRS-aware minimum-clearance witness line: the realizing two-point
-/// `LineString` in the geometry's own coordinates. On a geographic CRS the
-/// witness is found in the geometry's best local projection (the same frame
-/// `metric_minimum_clearance` measures in), but the witness coordinates are
-/// emitted from source-frame vertex provenance instead of round-tripping the
-/// projected line.
+use super::{Shape, crs};
+use crate::geometry::{SourceArcContext, TopologyDomain};
+
+/// Realize the original-feature minimum in the input Space's curve model.
 pub(crate) fn metric_minimum_clearance_line(
-    model: &crs::MetricModel,
-    crs: Option<&str>,
+    metric: &crs::ResolvedMetric,
+    domain: TopologyDomain,
     shape: &Shape,
+    context: &SourceArcContext<'_, '_>,
 ) -> crate::error::Result<Shape> {
-    metric_minimum_clearance_line_impl(model, crs, shape, true)
-}
-
-fn metric_minimum_clearance_line_impl(
-    model: &crs::MetricModel,
-    crs: Option<&str>,
-    shape: &Shape,
-    resolve_source_ordinates: bool,
-) -> crate::error::Result<Shape> {
-    dispatch_metric_model(
-        model,
-        |_| shape.minimum_clearance_line(),
-        |_, _, state| {
-            let mut budget =
-                crate::geometry::ExpansionBudget::new("minimum_clearance", "input_refinement");
-            geodesic_by_identity(
-                shape,
-                crs,
-                state,
-                &mut budget,
-                if resolve_source_ordinates {
-                    LocalInputPurpose::ClearanceWitness
-                } else {
-                    LocalInputPurpose::BoundarySupport
-                },
-                |sites, support, refined_chains| {
-                    let Some(witness) = sites.minimum_clearance_plan_with_support(
-                        support,
-                        refined_chains,
-                        resolve_source_ordinates,
-                    )?
-                    else {
-                        return Ok((
-                            Vec::new(),
-                            Shape::typed_empty(GeometryKind::LineString, CoordinateAxes::XY),
-                        ));
-                    };
-                    let plan = witness.plan;
-                    let projected_points = emit_from_original_xy(&witness.points, &plan)?;
-                    let [a, b] = projected_points.as_slice() else {
-                        unreachable!("minimum-clearance witness plan has two vertices");
-                    };
-                    Ok((
-                        Vec::from(plan),
-                        Shape::LineString(LineSeq::segment(*a, *b)?),
-                    ))
-                },
-                |source_points, original_roots, plan, axes, source_frame| {
-                    if !resolve_source_ordinates {
-                        return emit_from_original_xy(source_points, plan);
-                    }
-                    let plan = GeographicProvenancePlan::new(source_points, plan, axes)?;
-                    let source_metric = std::cell::OnceCell::new();
-                    let metric_access = || {
-                        source_metric
-                            .get_or_try_init(|| crate::crs::GeodesicMetric::from_model(model))
-                    };
-                    emit_from_original_with_source_roots(
-                        &plan,
-                        original_roots,
-                        source_frame,
-                        Some(&metric_access),
-                        &mut crate::work::Unmetered,
-                    )
-                },
-                |points| {
-                    if points.is_empty() {
-                        Ok(Shape::typed_empty(
-                            GeometryKind::LineString,
-                            CoordinateAxes::XY,
-                        ))
-                    } else {
-                        let [a, b] = points.as_slice() else {
-                            unreachable!("minimum_clearance witness plan has two vertices");
-                        };
-                        Ok(Shape::LineString(LineSeq::segment(*a, *b)?))
-                    }
-                },
+    match metric {
+        crs::ResolvedMetric::Planar { .. } => {
+            if !matches!(domain, TopologyDomain::Cartesian) {
+                return Err(crate::geometry::GeometryErrorKind::message(
+                    "Cartesian minimum clearance requires a planar Space",
+                ));
+            }
+            shape.minimum_clearance_line()
+        },
+        crs::ResolvedMetric::Geodesic(metric) => {
+            let result = crate::geometry::physical_feature_clearance::<true>(
+                shape, domain, metric, context,
+            )?;
+            super::distance::physical_shortest_connector(
+                metric,
+                result.pair.as_ref(),
+                shape.axes(),
+                domain,
             )
         },
-    )
+    }
 }
 
-/// CRS-aware minimum clearance: the planar clearance in the active planar unit,
-/// or — on a geographic CRS — the geodesic length of the source-frame
-/// provenance witness selected in the geometry's best local projection.
+/// Original-feature separation, independent of connector representation.
 pub(crate) fn metric_minimum_clearance(
-    model: &crs::MetricModel,
-    crs: Option<&str>,
+    metric: &crs::ResolvedMetric,
+    domain: TopologyDomain,
     shape: &Shape,
 ) -> crate::error::Result<f64> {
-    dispatch_metric_model(
-        model,
-        |to_metre| shape.minimum_clearance_scaled(to_metre),
-        |geodesic_crs, _, state| {
-            let line = metric_minimum_clearance_line_impl(model, crs, shape, false)?;
-            crs::geodesic_witness_distance_at(geodesic_crs, &line, state)
+    match metric {
+        crs::ResolvedMetric::Planar { to_metre } => {
+            if !matches!(domain, TopologyDomain::Cartesian) {
+                return Err(crate::geometry::GeometryErrorKind::message(
+                    "Cartesian minimum clearance requires a planar Space",
+                ));
+            }
+            shape.minimum_clearance_scaled(to_metre.get())
         },
-    )
+        crs::ResolvedMetric::Geodesic(metric) => {
+            Ok(crate::geometry::physical_feature_clearance::<false>(
+                shape,
+                domain,
+                metric,
+                &SourceArcContext::cartesian(),
+            )?
+            .distance)
+        },
+    }
 }
 
 #[cfg(test)]
 mod minimum_clearance_computed_edge_tests {
     use geographiclib_rs::InverseGeodesic as _;
 
-    use super::metric_minimum_clearance_line;
+    fn metric_minimum_clearance_line(
+        model: &crate::crs::MetricModel,
+        _crs: Option<&str>,
+        shape: &Shape,
+    ) -> crate::error::Result<Shape> {
+        let metric = crate::crs::GeodesicMetric::from_model(model)?;
+        let source = || Ok(&metric);
+        let domain = crate::geometry::TopologyDomain::Chart(metric.frame);
+        super::metric_minimum_clearance_line(
+            &crate::crs::ResolvedMetric::from_model(model)?,
+            domain,
+            shape,
+            &crate::geometry::SourceArcContext::new(domain, Some(&source)),
+        )
+    }
     use crate::geographic::GeographicFrame;
     use crate::geometry::{CoordSeq, LineSeq, MultiPoint, Point, Shape};
 
@@ -142,7 +102,7 @@ mod minimum_clearance_computed_edge_tests {
             panic!("minimum clearance publishes a line");
         };
         let coordinates = line.as_coords().iter().collect::<Vec<_>>();
-        assert_eq!(coordinates.len(), 2);
+        assert!(coordinates.len() >= 2);
         assert!(
             coordinates
                 .iter()
@@ -225,7 +185,9 @@ mod minimum_clearance_computed_edge_tests {
             panic!("minimum clearance publishes a line");
         };
         let coordinates = witness.as_coords().iter().collect::<Vec<_>>();
-        let foot = coordinates[1];
+        let foot = *coordinates
+            .last()
+            .expect("connector has its target endpoint");
         let parameter = (foot.x - root_start.x) / (root_end.x - root_start.x);
         let geodesic = geographiclib_rs::Geodesic::wgs84();
         let fraction = chart_length(&geodesic, root_start, root_end, parameter)

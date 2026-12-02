@@ -788,7 +788,9 @@ def test_arrow_c_sliced_struct_child_null_count_raw_length() -> None:
     """Struct-child null_count is validated against the raw child length, not
     the projected parent-visible length.
     """
-    values = gm.points([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [0] * 10, crs=4326)
+    values = gm.points(
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [0] * 10, space=gm.Space(crs=4326)
+    )
     arrow = values.to_arrow()
     sliced = arrow.slice(2, 3)
     restored = arrow_geometries(sliced)

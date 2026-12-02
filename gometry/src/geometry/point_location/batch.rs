@@ -1,3 +1,9 @@
+//! Prepared point membership over ring indexes, source scans and Full support.
+//!
+//! Full has a constant interior plan without coordinate bounds. Finite
+//! coordinate-plane polygons use indexed rings; other source shapes retain the
+//! generic evaluator.
+
 use super::{
     ControlFlow, ExactPointTester, Loc, Point, PointMembership, PointQuery, Polygon,
     PolygonPointIndex, Result, Shape, SourcePointLocation, StreamingLocation, YStabbingIndex,
@@ -8,6 +14,8 @@ use crate::HeapSize;
 use crate::geometry::source_support::cartesian_row_query_location_and_area;
 
 pub(crate) enum PointBatchTester {
+    /// Coordinate-free whole-surface support, with no boundary or ring index.
+    Full,
     /// Single polygon — no multipolygon Y-index indirection.
     Polygon {
         index: PolygonPointIndex,
@@ -33,6 +41,7 @@ impl PointBatchTester {
                 })
         }
         match self {
+            Self::Full => Some(1),
             Self::Polygon { index } => Some(polygon_work(index)),
             Self::MultiPolygon { parts } => Some(
                 parts
@@ -49,11 +58,11 @@ impl PointBatchTester {
     #[cfg(test)]
     pub(super) const fn uses_indexed_plan(&self) -> bool {
         match self {
+            Self::Full | Self::Generic(_) => false,
             Self::Polygon { index: polygon, .. } => {
                 polygon.shell.edges.uses_indexed_plan() || polygon.holes.uses_indexed_plan()
             },
             Self::MultiPolygon { parts, .. } => parts.uses_indexed_plan(),
-            Self::Generic(_) => false,
         }
     }
 
@@ -61,6 +70,7 @@ impl PointBatchTester {
         match shape {
             Shape::Polygon(polygon) => Self::from_polygon(polygon),
             Shape::MultiPolygon(polygons) => Self::from_multipolygon(polygons),
+            Shape::GeometryCollection(_) if shape.has_full_polygon() => Ok(Self::Full),
             Shape::Point(_)
             | Shape::MultiPoint(_)
             | Shape::LineString(_)
@@ -69,10 +79,19 @@ impl PointBatchTester {
             | Shape::Empty(..) => Ok(Self::Generic(ExactPointTester {
                 shape: shape.clone(),
             })),
+            crate::geometry::Shape::Extended(extended) => {
+                Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ))
+            },
         }
     }
 
     pub(crate) fn from_polygon(polygon: &Polygon) -> Result<Self> {
+        if polygon.is_full() {
+            return Ok(Self::Full);
+        }
         if let Some(index) = PolygonPointIndex::build_areal(polygon)? {
             return Ok(Self::Polygon { index });
         }
@@ -82,6 +101,9 @@ impl PointBatchTester {
     }
 
     pub(crate) fn from_multipolygon(polygons: &crate::geometry::MultiPolygon) -> Result<Self> {
+        if polygons.iter().any(Polygon::is_full) {
+            return Ok(Self::Full);
+        }
         if let [polygon] = polygons.as_slice() {
             return Self::from_polygon(polygon);
         }
@@ -114,6 +136,7 @@ impl PointBatchTester {
     /// that is not polygonal: the exact source scan owns those.
     pub(crate) fn location_off_boundary(&self, x: f64, y: f64) -> Option<Loc> {
         let occupied = match self {
+            Self::Full => true,
             Self::Polygon { index } => index.occupied_off_boundary(x, y)?,
             Self::MultiPolygon { parts } => {
                 let mut occupied = false;
@@ -151,6 +174,10 @@ impl PointBatchTester {
             };
         }
         match self {
+            Self::Full => SourcePointLocation {
+                location: Loc::Interior,
+                area: true,
+            },
             Self::Polygon { index } => index.location_from_indexed_edges(point),
             Self::MultiPolygon { parts } => {
                 let location = StreamingLocation::for_stored_point(point);
@@ -167,6 +194,7 @@ impl PointBatchTester {
         }
         let point = Point::new_raw_xy(x, y);
         match self {
+            Self::Full => membership.accepts(Loc::Interior),
             Self::Generic(tester) => match membership {
                 PointMembership::Strict => membership.accepts(
                     crate::geometry::cartesian_point_location(&tester.shape, point),
@@ -192,6 +220,7 @@ impl PointBatchTester {
         query: impl PointQuery,
     ) -> Result<SourcePointLocation> {
         let occupied = match self {
+            Self::Full => Some(true),
             Self::Polygon { index } => index.occupied_off_boundary_query(query)?,
             Self::MultiPolygon { parts } => indexed_parts_occupied_query(parts, query)?,
             Self::Generic(_) => None,
@@ -209,6 +238,10 @@ impl PointBatchTester {
 
         let location = StreamingLocation::for_query(query);
         match self {
+            Self::Full => Ok(SourcePointLocation {
+                location: Loc::Interior,
+                area: true,
+            }),
             Self::Polygon { index } => {
                 let mut location = location;
                 index.visit_indexed_into(&mut location)?;
@@ -239,9 +272,40 @@ impl PointBatchTester {
 impl HeapSize for PointBatchTester {
     fn heap_bytes(&self) -> usize {
         match self {
+            Self::Full => 0,
             Self::Polygon { index: polygon } => polygon.heap_bytes(),
             Self::MultiPolygon { parts } => parts.heap_bytes(),
             Self::Generic(tester) => tester.shape.heap_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod full_tests {
+    use super::*;
+
+    #[test]
+    fn full_support_is_interior_without_a_fabricated_bounding_ring() {
+        let full = Shape::Polygon(Polygon::full());
+        let collection = Shape::geometry_collection(vec![
+            Shape::Point(Point::new_raw_xy(1.0, 2.0)),
+            full.clone(),
+        ])
+        .unwrap();
+        for shape in [&full, &collection] {
+            let tester = PointBatchTester::new(shape).unwrap();
+            for point in [
+                Point::new_raw_xy(0.0, 0.0),
+                Point::new_raw_xy(-180.0, 0.0),
+                Point::new_raw_xy(120.0, 90.0),
+                Point::new_raw_xy(60.0, -90.0),
+            ] {
+                let result = tester.location_and_area(point);
+                assert_eq!(result.location, Loc::Interior);
+                assert!(result.area);
+                assert!(tester.contains_point(point));
+                assert!(tester.covers_point(point));
+            }
         }
     }
 }

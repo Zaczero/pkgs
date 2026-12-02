@@ -93,10 +93,6 @@ pub(crate) struct GeographicPointQueries<'a> {
 }
 
 impl GeographicPointQueries<'_> {
-    pub(crate) fn covers(&self, point: Point) -> Result<bool> {
-        self.query_admitted(point)
-    }
-
     /// Admit one coordinate and evaluate it against the prepared source.
     pub(crate) fn query(&self, point: Point) -> Result<bool> {
         let shape = Shape::Point(point);
@@ -124,13 +120,6 @@ impl GeographicPointQueries<'_> {
 }
 
 impl<'a> GeographicPrepared<'a> {
-    pub(crate) fn prepare_point_covers(
-        self,
-        expected_queries: usize,
-    ) -> Result<GeographicPointQueries<'a>> {
-        self.prepare_point_membership(expected_queries, PointMembership::BoundaryInclusive)
-    }
-
     pub(crate) fn prepare_point_membership(
         self,
         expected_queries: usize,
@@ -180,13 +169,13 @@ impl<'a> GeographicPrepared<'a> {
         if self.chart_route == GeographicTopologyRoute::Cartesian {
             return self.plan.cartesian_point_membership(point, membership);
         }
-        let Some(bounds) = self.plan.bounds() else {
-            return Ok(false);
-        };
         // Chart linework cannot leave its source latitude interval. Polygon
         // interiors may enclose a pole beyond their boundary vertices.
         if !self.plan.shape().has_area_parts()
-            && (point.y < bounds.miny() || point.y > bounds.maxy())
+            && self
+                .plan
+                .bounds()
+                .is_some_and(|bounds| point.y < bounds.miny() || point.y > bounds.maxy())
         {
             return Ok(false);
         }
@@ -312,6 +301,119 @@ pub(crate) fn is_axis_aligned_rectangle_row(row: storage::ShapeRow<'_>, bounds: 
     is_axis_aligned_rectangle_ring(&shell, bounds)
 }
 
+/// Single-pass fast-path intersection check between a polygon row and a filled
+/// axis-aligned query rectangle `query`, reading `row.polygon_rings()` once.
+///
+/// Returns `Some(true)` when intersection is certified (disjoint bounds return
+/// `Some(false)`):
+/// - hole-free axis-aligned rectangle whose bounds intersect `query`;
+/// - hole-free nondegenerate polygon whose bounds lie wholly inside `query`;
+/// - holed 5-vertex rectangular shell with an exposed side touched by `query`.
+///
+/// Returns `None` when general exact evaluation is still needed.
+#[inline]
+pub(crate) fn polygon_intersects_rectangle_fast(
+    row: storage::ShapeRow<'_>,
+    bounds: Bounds,
+    query: Bounds,
+) -> Option<bool> {
+    if !query.intersects(bounds) {
+        return Some(false);
+    }
+    let mut rings = row.polygon_rings()?;
+    let shell = rings.next()?;
+    if let Some(first_hole) = rings.next() {
+        // Polygon with holes: only a 5-vertex rectangular shell can certify
+        // an exposed touched side without general evaluation.
+        if shell.coord_count() != 5 || !is_axis_aligned_rectangle_ring(&shell, bounds) {
+            return None;
+        }
+        let (use_x, low, edge) = if query.minx() <= bounds.minx() {
+            (true, true, bounds.minx())
+        } else if query.maxx() >= bounds.maxx() {
+            (true, false, bounds.maxx())
+        } else if query.miny() <= bounds.miny() {
+            (false, true, bounds.miny())
+        } else if query.maxy() >= bounds.maxy() {
+            (false, false, bounds.maxy())
+        } else {
+            return None;
+        };
+        let side_exposed = std::iter::once(first_hole).chain(rings).all(|hole| {
+            hole.xy_columns().is_some_and(|(xs, ys)| {
+                let lane = if use_x { xs } else { ys };
+                if low {
+                    lane.iter().all(|&v| v > edge)
+                } else {
+                    lane.iter().all(|&v| v < edge)
+                }
+            })
+        });
+        return side_exposed.then_some(true);
+    }
+    // Hole-free polygon: check axis-aligned rectangle first, then wholly-inside
+    // nondegenerate support.
+    if is_axis_aligned_rectangle_ring(&shell, bounds) {
+        return Some(true);
+    }
+    if query.minx() <= bounds.minx()
+        && bounds.maxx() <= query.maxx()
+        && query.miny() <= bounds.miny()
+        && bounds.maxy() <= query.maxy()
+        && !crate::geometry::ring_winding(&shell).is_degenerate()
+    {
+        return Some(true);
+    }
+    None
+}
+
+/// A query touching a rectangular shell intersects the polygon if a touched
+/// side is strictly separated from every hole. Other contacts, including a
+/// query wholly inside a hole, are left to ordinary polygon refinement.
+pub(crate) fn exposed_box_side_intersects(
+    row: storage::ShapeRow<'_>,
+    bounds: Bounds,
+    query: Bounds,
+) -> bool {
+    if !query.intersects(bounds) {
+        return false;
+    }
+    let Some(mut rings) = row.polygon_rings() else {
+        return false;
+    };
+    let Some(shell) = rings.next() else {
+        return false;
+    };
+    // Longer perimeters may contain canceled retraces. Use the general
+    // evaluator rather than assuming every stored segment is occupied.
+    if shell.coord_count() != 5 || !is_axis_aligned_rectangle_ring(&shell, bounds) {
+        return false;
+    }
+    // Test one touched side. Failing to certify it is not a disjoint verdict.
+    let (use_x, low, edge) = if query.minx() <= bounds.minx() {
+        (true, true, bounds.minx())
+    } else if query.maxx() >= bounds.maxx() {
+        (true, false, bounds.maxx())
+    } else if query.miny() <= bounds.miny() {
+        (false, true, bounds.miny())
+    } else if query.maxy() >= bounds.maxy() {
+        (false, false, bounds.maxy())
+    } else {
+        return false;
+    };
+    rings.all(|hole| {
+        hole.xy_columns().is_some_and(|(xs, ys)| {
+            let lane = if use_x { xs } else { ys };
+            if low {
+                lane.iter().all(|&v| v > edge)
+            } else {
+                lane.iter().all(|&v| v < edge)
+            }
+        })
+    })
+}
+
+#[inline]
 #[expect(
     clippy::float_cmp,
     reason = "rectangle certification compares represented coordinates with their exact bounds"
@@ -320,7 +422,7 @@ fn is_axis_aligned_rectangle_ring(
     shell: &(impl crate::geometry::Coordinates + ?Sized),
     bounds: Bounds,
 ) -> bool {
-    if bounds.minx() == bounds.maxx() || bounds.miny() == bounds.maxy() {
+    if bounds.has_collapsed_axis() {
         return false;
     }
     if shell.coord_count() < 5 {
@@ -329,6 +431,24 @@ fn is_axis_aligned_rectangle_ring(
     let Some((xs, ys)) = shell.xy_columns() else {
         return false;
     };
+    // A closed four-edge ring visits all four corners in perimeter order
+    // precisely when its two opposite ordinates alternate in each axis.
+    if let ([a, b, c, d, _], [e, f, g, h, _]) = (xs, ys) {
+        let across =
+            |a: f64, b: f64, lo: f64, hi: f64| (a == lo && b == hi) || (a == hi && b == lo);
+        return (a == b
+            && c == d
+            && f == g
+            && h == e
+            && across(*a, *c, bounds.minx(), bounds.maxx())
+            && across(*e, *f, bounds.miny(), bounds.maxy()))
+            || (e == f
+                && g == h
+                && b == c
+                && d == a
+                && across(*a, *b, bounds.minx(), bounds.maxx())
+                && across(*e, *g, bounds.miny(), bounds.maxy()));
+    }
     let mut seen = [false; 4];
     for (&x, &y) in xs
         .iter()
@@ -352,7 +472,10 @@ fn is_axis_aligned_rectangle_ring(
     if xs
         .array_windows::<2>()
         .zip(ys.array_windows::<2>())
-        .any(|([x0, x1], [y0, y1])| x0 != x1 && y0 != y1)
+        .any(|([x0, x1], [y0, y1])| {
+            !((x0 == x1 && (*x0 == bounds.minx() || *x0 == bounds.maxx()))
+                || (y0 == y1 && (*y0 == bounds.miny() || *y0 == bounds.maxy())))
+        })
     {
         return false;
     }

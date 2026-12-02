@@ -3,17 +3,18 @@
 use std::sync::Arc;
 
 use crate::array::{
-    ComputedCaches, CoordSeq, CoordinateAxes, Frame, GeometryKind, PolygonLevel, PyGeometryArray,
-    RingLevel, Shape, StorageLayout,
+    ComputedCaches, CoordSeq, CoordinateAxes, GeometryKind, PolygonLevel, PyGeometryArray,
+    RingLevel, Shape, Space, StorageLayout,
 };
 use crate::geometry::storage::admission::{CheckedRingWindow, polygon_pack_axes};
+use crate::geometry::storage::areal::{PolygonRegionRow, PolygonRegions, PolygonRegionsBuilder};
 use crate::geometry::storage::{
     GeometryArrayStorage, PackedRow, PackedStorage, RowSelectionRef, ShapeRow, ValidityBuilder,
     ValidityMask, admit_packed_total, csr_value_window,
 };
 use crate::geometry::{
     CoordWindow, CsrOffsetBuilder, CsrOffsetColumn, CsrOffsetWindow, GeometryErrorKind, LineSeq,
-    Polygon, RebasedCsrWindow, ShapeCountQuery, storage,
+    Polygon, ShapeCountQuery, storage,
 };
 
 #[cfg(test)]
@@ -92,6 +93,7 @@ pub(crate) struct StreamingLines {
 }
 
 pub(crate) struct StreamingPolygons {
+    regions: PolygonRegionsBuilder,
     coords: crate::geometry::CoordSeqBuilder,
     ring_offsets: CsrOffsetBuilder,
     polygon_offsets: CsrOffsetBuilder,
@@ -294,16 +296,8 @@ impl StreamingShapes {
                     return Ok(false);
                 }
                 let window: CsrOffsetWindow<'_, ()> = offsets.window(rows.clone())?;
-                let existing = match &self.state {
-                    StreamingState::Lines(builder) => builder.coords.len(),
-                    StreamingState::Empty
-                    | StreamingState::Points(_)
-                    | StreamingState::Polygons(_)
-                    | StreamingState::Shapes(_) => 0,
-                };
-                let window = window.rebase(existing)?;
                 if let StreamingState::Lines(builder) = &mut self.state {
-                    builder.extend_admitted(coords, window);
+                    builder.try_extend_window(coords, window)?;
                 } else {
                     let mut builder = StreamingLines::try_new(
                         axes,
@@ -311,7 +305,7 @@ impl StreamingShapes {
                         self.row_capacity,
                         self.validity.len(),
                     )?;
-                    builder.extend_admitted(coords, window);
+                    builder.try_extend_window(coords, window)?;
                     self.state = StreamingState::Lines(builder);
                 }
                 self.validity.extend_present(rows.len());
@@ -323,6 +317,7 @@ impl StreamingShapes {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => {
                 let Some(rows) =
@@ -339,21 +334,15 @@ impl StreamingShapes {
                 }
                 let polygon_window: CsrOffsetWindow<'_, PolygonLevel> =
                     polygon_offsets.window(rows.clone())?;
+                if let StreamingState::Polygons(builder) = &self.state
+                    && !builder.regions.accepts_window(regions, polygon_window)
+                {
+                    return Ok(false);
+                }
                 let ring_window: CsrOffsetWindow<'_, RingLevel> =
                     ring_offsets.window(polygon_window.values())?;
-                let (existing_vertices, existing_rings) = match &self.state {
-                    StreamingState::Polygons(builder) => {
-                        (builder.coords.len(), builder.ring_offsets.row_count())
-                    },
-                    StreamingState::Empty
-                    | StreamingState::Points(_)
-                    | StreamingState::Lines(_)
-                    | StreamingState::Shapes(_) => (0, 0),
-                };
-                let ring_window = ring_window.rebase(existing_vertices)?;
-                let polygon_window = polygon_window.rebase(existing_rings)?;
                 if let StreamingState::Polygons(builder) = &mut self.state {
-                    builder.extend_admitted(coords, ring_window, polygon_window);
+                    builder.try_extend_windows(coords, ring_window, polygon_window, regions)?;
                 } else {
                     let mut builder = StreamingPolygons::try_new(
                         axes,
@@ -362,7 +351,7 @@ impl StreamingShapes {
                         self.ring_capacity,
                         self.validity.len(),
                     )?;
-                    builder.extend_admitted(coords, ring_window, polygon_window);
+                    builder.try_extend_windows(coords, ring_window, polygon_window, regions)?;
                     self.state = StreamingState::Polygons(builder);
                 }
                 self.validity.extend_present(rows.len());
@@ -386,7 +375,8 @@ impl StreamingShapes {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..)
-            | Shape::Polygon(_) => Ok(false),
+            | Shape::Polygon(_)
+            | Shape::Extended(_) => Ok(false),
         }
     }
 
@@ -404,11 +394,13 @@ impl StreamingShapes {
                 ring_offsets,
                 rings_start,
                 rings_end,
+                region,
                 ..
             }) => self.try_push_polygon_spans_native(
                 coords,
                 ring_offsets.as_slice(),
                 rings_start..rings_end,
+                region,
             ),
             ShapeRow::Packed(_) => Ok(false),
             ShapeRow::Handle(handle) => self.try_push_shape_native(handle.shape()),
@@ -471,6 +463,9 @@ impl StreamingShapes {
             return Ok(false);
         }
         if let StreamingState::Polygons(builder) = &mut self.state {
+            if !builder.regions.accepts_polygon(polygon) {
+                return Ok(false);
+            }
             builder.try_push(polygon)?;
         } else {
             let polygon_capacity = ShapeCountQuery::default()
@@ -498,6 +493,7 @@ impl StreamingShapes {
         coords: &CoordSeq,
         ring_offsets: &[i32],
         rings: std::ops::Range<usize>,
+        region: PolygonRegionRow<'_>,
     ) -> crate::error::Result<bool> {
         if rings.clone().any(|ring| {
             let &[start, end] = ring_offsets
@@ -517,7 +513,10 @@ impl StreamingShapes {
             return Ok(false);
         }
         if let StreamingState::Polygons(builder) = &mut self.state {
-            builder.try_push_spans(coords, ring_offsets, rings)?;
+            if !builder.regions.accepts(region) {
+                return Ok(false);
+            }
+            builder.try_push_spans(coords, ring_offsets, rings, region)?;
         } else {
             let mut builder = StreamingPolygons::try_new(
                 axes,
@@ -526,7 +525,7 @@ impl StreamingShapes {
                 self.ring_capacity,
                 self.validity.len(),
             )?;
-            builder.try_push_spans(coords, ring_offsets, rings)?;
+            builder.try_push_spans(coords, ring_offsets, rings, region)?;
             self.state = StreamingState::Polygons(builder);
         }
         Ok(true)
@@ -650,7 +649,7 @@ impl StreamingShapes {
                 )
             },
             StreamingState::Polygons(builder) => {
-                let (coords, ring_offsets, polygon_offsets) = builder.into_parts()?;
+                let (coords, ring_offsets, polygon_offsets, regions) = builder.into_parts()?;
                 if polygon_offsets.len() != logical_len.wrapping_add(1) {
                     return Err(GeometryErrorKind::message(
                         "polygon logical offsets length does not match validity",
@@ -661,6 +660,7 @@ impl StreamingShapes {
                         coords: Arc::new(coords),
                         ring_offsets,
                         polygon_offsets,
+                        regions,
                         row_map: storage::RowSelection::Identity,
                     }),
                     StorageLayout::LogicalRows,
@@ -681,7 +681,7 @@ impl StreamingShapes {
         Ok((storage, mask, layout))
     }
 
-    pub(crate) fn finish(self, frame: Frame) -> crate::error::Result<PyGeometryArray> {
+    pub(crate) fn finish(self, frame: Space) -> crate::error::Result<PyGeometryArray> {
         let (storage, missing, layout) = self.finish_parts()?;
         PyGeometryArray::from_result_storage(
             Arc::new(storage),
@@ -735,10 +735,16 @@ impl StreamingLines {
         self.offsets.push_end(output_end, i32::MAX as usize)
     }
 
-    fn extend_admitted(&mut self, coords: &CoordSeq, window: RebasedCsrWindow<'_, ()>) {
-        self.offsets.reserve_rows(window.row_count());
+    fn try_extend_window(
+        &mut self,
+        coords: &CoordSeq,
+        window: CsrOffsetWindow<'_, ()>,
+    ) -> crate::error::Result<()> {
+        let mut append = self.offsets.prepare_append(window, self.coords.len())?;
+        append.reserve();
         self.coords.extend_window(coords, window.values());
-        self.offsets.extend_rebased(window);
+        append.append();
+        Ok(())
     }
 
     fn try_push_missing(&mut self) -> crate::error::Result<()> {
@@ -787,6 +793,7 @@ impl StreamingPolygons {
         leading_missing: usize,
     ) -> crate::error::Result<Self> {
         let mut out = Self {
+            regions: PolygonRegionsBuilder::new(row_capacity, ring_capacity),
             coords: crate::geometry::CoordSeqBuilder::with_capacity(axes, coordinate_capacity),
             ring_offsets: CsrOffsetBuilder::with_capacity(ring_capacity),
             polygon_offsets: CsrOffsetBuilder::with_capacity(row_capacity),
@@ -809,6 +816,8 @@ impl StreamingPolygons {
             self.ring_offsets
                 .push_end(self.coords.len(), i32::MAX as usize)?;
         }
+        self.regions
+            .push_polygon(polygon, self.polygon_offsets.row_count());
         self.polygon_offsets
             .push_end(output_rings, i32::MAX as usize)
     }
@@ -818,6 +827,7 @@ impl StreamingPolygons {
         coords: &CoordSeq,
         ring_offsets: &[i32],
         rings: std::ops::Range<usize>,
+        region: PolygonRegionRow<'_>,
     ) -> crate::error::Result<()> {
         let output_end = admit_packed_total(
             self.coords.len(),
@@ -831,25 +841,39 @@ impl StreamingPolygons {
                 .push_end(self.coords.len(), i32::MAX as usize)?;
         }
         debug_assert_eq!(self.coords.len(), output_end);
+        self.regions.push(region, self.polygon_offsets.row_count());
         self.polygon_offsets
             .push_end(output_rings, i32::MAX as usize)
     }
 
-    fn extend_admitted(
+    fn try_extend_windows(
         &mut self,
         coords: &CoordSeq,
-        ring_window: RebasedCsrWindow<'_, RingLevel>,
-        polygon_window: RebasedCsrWindow<'_, PolygonLevel>,
-    ) {
-        self.ring_offsets.reserve_rows(ring_window.row_count());
-        self.polygon_offsets
-            .reserve_rows(polygon_window.row_count());
+        ring_window: CsrOffsetWindow<'_, RingLevel>,
+        polygon_window: CsrOffsetWindow<'_, PolygonLevel>,
+        regions: &PolygonRegions,
+    ) -> crate::error::Result<()> {
+        let existing_rows = self.polygon_offsets.row_count();
+        let existing_rings = self.ring_offsets.row_count();
+        let mut rings = self
+            .ring_offsets
+            .prepare_append(ring_window, self.coords.len())?;
+        let mut polygons = self
+            .polygon_offsets
+            .prepare_append(polygon_window, existing_rings)?;
+        self.regions
+            .extend_window(regions, polygon_window, existing_rows);
+        rings.reserve();
+        polygons.reserve();
         self.coords.extend_window(coords, ring_window.values());
-        self.ring_offsets.extend_rebased(ring_window);
-        self.polygon_offsets.extend_rebased(polygon_window);
+        rings.append();
+        polygons.append();
+        Ok(())
     }
 
     fn try_push_missing(&mut self) -> crate::error::Result<()> {
+        self.regions
+            .push(PolygonRegionRow::Empty, self.polygon_offsets.row_count());
         self.polygon_offsets
             .push_end(self.ring_offsets.row_count(), i32::MAX as usize)
     }
@@ -860,11 +884,13 @@ impl StreamingPolygons {
         CoordSeq,
         CsrOffsetColumn<RingLevel>,
         CsrOffsetColumn<PolygonLevel>,
+        PolygonRegions,
     )> {
         let Self {
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
         } = self;
         let coords = coords.finish()?;
         let ring_count = ring_offsets.row_count();
@@ -872,7 +898,8 @@ impl StreamingPolygons {
         let polygon_offsets = polygon_offsets
             .finish(ring_count)?
             .cast_level::<PolygonLevel>();
-        Ok((coords, ring_offsets, polygon_offsets))
+        let regions = regions.finish(coords.axes(), &ring_offsets, &polygon_offsets)?;
+        Ok((coords, ring_offsets, polygon_offsets, regions))
     }
 
     fn into_present_shapes(
@@ -880,7 +907,7 @@ impl StreamingPolygons {
         validity: &ValidityBuilder,
         capacity: usize,
     ) -> crate::error::Result<Vec<Shape>> {
-        let (coords, ring_offsets, polygon_offsets) = self.into_parts()?;
+        let (coords, ring_offsets, polygon_offsets, regions) = self.into_parts()?;
         let capacity = validity.present_count().max(capacity);
         let mut shapes = Vec::with_capacity(capacity);
         for logical in 0..polygon_offsets.len().saturating_sub(1) {
@@ -893,6 +920,7 @@ impl StreamingPolygons {
                     &coords,
                     &ring_offsets,
                     &polygon_offsets,
+                    &regions,
                     RowSelectionRef::Identity,
                 )
                 .to_shape()?,
@@ -939,7 +967,7 @@ mod demotion_tests {
         stream.try_push_missing().unwrap();
         stream.try_push(second.clone()).unwrap();
         stream.try_push(point.clone()).unwrap();
-        let array = stream.finish(Frame::None).unwrap();
+        let array = stream.finish(Space::default()).unwrap();
         assert_eq!(array.len(), 4);
         assert!(!array.is_row_missing(0));
         assert!(array.is_row_missing(1));
@@ -973,7 +1001,7 @@ mod demotion_tests {
         points
             .try_push(Shape::Point(Point::new_raw_xy(3.0, 4.0)))
             .unwrap();
-        let points = points.finish(Frame::None).unwrap();
+        let points = points.finish(Space::default()).unwrap();
         assert_eq!(stream_row_advances(), 3);
         assert_eq!(points.len(), 3);
         assert_eq!(
@@ -990,7 +1018,7 @@ mod demotion_tests {
         lines.try_push(line.clone()).unwrap();
         lines.try_push_missing().unwrap();
         lines.try_push(line).unwrap();
-        let lines = lines.finish(Frame::None).unwrap();
+        let lines = lines.finish(Space::default()).unwrap();
         let GeometryArrayStorage::Packed(PackedStorage::Lines {
             coords, offsets, ..
         }) = lines.storage()
@@ -1006,7 +1034,7 @@ mod demotion_tests {
         polygons.try_push(polygon.clone()).unwrap();
         polygons.try_push_missing().unwrap();
         polygons.try_push(polygon).unwrap();
-        let polygons = polygons.finish(Frame::None).unwrap();
+        let polygons = polygons.finish(Space::default()).unwrap();
         let GeometryArrayStorage::Packed(PackedStorage::Polygons {
             coords,
             ring_offsets,
@@ -1029,7 +1057,7 @@ mod demotion_tests {
                 xy_line(&[(2.0, 2.0), (3.0, 3.0)]),
                 xy_line(&[(4.0, 4.0), (5.0, 5.0)]),
             ],
-            Frame::None,
+            Space::default(),
         )
         .unwrap();
 
@@ -1051,7 +1079,7 @@ mod demotion_tests {
                 },
             }
         }
-        let direct = builder.finish(Frame::None).unwrap();
+        let direct = builder.finish(Space::default()).unwrap();
         let (
             GeometryArrayStorage::Packed(PackedStorage::Lines {
                 coords: source_coords,
@@ -1097,9 +1125,10 @@ mod demotion_tests {
         lines
             .try_push_span(&coords, 0..2)
             .expect("first line prefix");
-        lines.extend_admitted(&coords, line_window.rebase(2).expect("line destination"));
+        lines.try_push_missing().unwrap();
+        lines.try_extend_window(&coords, line_window).unwrap();
         let (line_coords, line_offsets) = lines.into_parts().expect("line parts");
-        assert_eq!(line_offsets.as_slice(), &[0, 2, 5]);
+        assert_eq!(line_offsets.as_slice(), &[0, 2, 2, 5]);
         assert_eq!(line_coords.ms(), Some(&[2.0, 3.0, 4.0, 5.0, 6.0][..]));
 
         let ring_offsets =
@@ -1115,16 +1144,26 @@ mod demotion_tests {
         let mut polygons =
             StreamingPolygons::try_new(coords.axes(), 0, 2, 3, 0).expect("polygon builder");
         polygons
-            .try_push_spans(&coords, ring_offsets.as_slice(), 0..2)
+            .try_push_spans(
+                &coords,
+                ring_offsets.as_slice(),
+                0..2,
+                PolygonRegionRow::Planar,
+            )
             .expect("first polygon prefix");
-        polygons.extend_admitted(
-            &coords,
-            ring_window.rebase(7).expect("coordinate destination"),
-            polygon_window.rebase(2).expect("ring destination"),
-        );
-        let (polygon_coords, rings, polygons) = polygons.into_parts().expect("polygon parts");
+        polygons.try_push_missing().unwrap();
+        polygons
+            .try_extend_windows(
+                &coords,
+                ring_window,
+                polygon_window,
+                &PolygonRegions::Planar,
+            )
+            .unwrap();
+        let (polygon_coords, rings, polygons, _regions) =
+            polygons.into_parts().expect("polygon parts");
         assert_eq!(rings.as_slice(), &[0, 3, 7, 12]);
-        assert_eq!(polygons.as_slice(), &[0, 2, 3]);
+        assert_eq!(polygons.as_slice(), &[0, 2, 2, 3]);
         assert_eq!(
             polygon_coords.ms(),
             Some(
@@ -1133,5 +1172,176 @@ mod demotion_tests {
                 ][..]
             )
         );
+    }
+
+    #[test]
+    fn packed_surface_rows_keep_full_selection_through_missing_and_gathers() {
+        use crate::geometry::space::GeometryModel;
+        use crate::geometry::types::{PolygonRegion, SurfaceRing, SurfaceSide};
+
+        let Shape::Polygon(square) = xy_square() else {
+            unreachable!()
+        };
+        let surface = Polygon::surface(
+            SurfaceRing::new(square.shell().unwrap().clone(), SurfaceSide::Right),
+            Vec::new(),
+        );
+        let space = Space::new(
+            crate::Frame::new(Some("EPSG:4326".into()), Some(2020.25)).unwrap(),
+            GeometryModel::Chart,
+        )
+        .unwrap();
+        let mut stream = StreamingShapes::new();
+        stream.try_push_missing().unwrap();
+        stream.try_push(Shape::Polygon(Polygon::full())).unwrap();
+        stream.try_push(Shape::Polygon(surface.clone())).unwrap();
+        stream.try_push_missing().unwrap();
+        stream.try_push(Shape::Polygon(Polygon::full())).unwrap();
+        let array = stream.finish(space.clone()).unwrap();
+        assert_eq!(array.frame, space);
+        assert!(array.is_row_missing(0));
+        assert!(array.is_row_missing(3));
+        let GeometryArrayStorage::Packed(PackedStorage::Polygons {
+            coords,
+            ring_offsets,
+            polygon_offsets,
+            regions,
+            ..
+        }) = array.storage()
+        else {
+            panic!("uniform surface rows must remain packed");
+        };
+        assert!(matches!(
+            array.geometry_at(1).unwrap().shape.shape(),
+            Shape::Polygon(polygon) if polygon.is_full(),
+        ));
+        let (coords, rings, polygons, regions) = storage::gather::gather_polygon_columns(
+            coords,
+            ring_offsets.as_slice(),
+            polygon_offsets.as_slice(),
+            regions,
+            &[4, 2, 1, 2],
+        )
+        .unwrap();
+        drop(array);
+        for (row, full) in [true, false, true, false].into_iter().enumerate() {
+            let value = PackedRow::polygon(
+                row,
+                &coords,
+                &rings,
+                &polygons,
+                &regions,
+                RowSelectionRef::Identity,
+            )
+            .to_polygon()
+            .unwrap()
+            .unwrap();
+            assert_eq!(value.is_full(), full);
+            if !full {
+                let PolygonRegion::Surface { shell, .. } = value.region else {
+                    panic!("a gathered surface must retain its interpretation");
+                };
+                assert_eq!(shell.interior, SurfaceSide::Right);
+                assert_eq!(shell.ring.coords(), surface.shell().unwrap().coords());
+            }
+        }
+        let columns = storage::packed_columns::PolygonColumns::from_parts(
+            &coords,
+            &rings,
+            &polygons,
+            &regions,
+            RowSelectionRef::Identity,
+        );
+        let (reversed_coords, reversed_rings, reversed_polygons, reversed_regions) =
+            columns.reverse_selected().unwrap();
+        let reversed = PackedRow::polygon(
+            1,
+            &reversed_coords,
+            &reversed_rings,
+            &reversed_polygons,
+            &reversed_regions,
+            RowSelectionRef::Identity,
+        )
+        .to_polygon()
+        .unwrap()
+        .unwrap();
+        let PolygonRegion::Surface { shell, .. } = reversed.region else {
+            panic!("dedicated reversal must preserve surface interpretation");
+        };
+        assert_eq!(shell.interior, SurfaceSide::Left);
+        assert_eq!(shell.ring.xs(), &[0.0, 0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(shell.ring.ys(), &[0.0, 1.0, 1.0, 0.0, 0.0]);
+
+        let mapped = storage::packed_columns::map_selected_points(
+            storage::packed_columns::PackedColumns::Polygons(columns),
+            CoordinateAxes::XY,
+            |point| point.with_xy(-point.x, point.y),
+        )
+        .unwrap();
+        let storage::packed_columns::PackedColumnOutput::Polygons {
+            coords,
+            ring_offsets,
+            polygon_offsets,
+            regions,
+        } = mapped
+        else {
+            panic!("raw mapping retains polygon storage")
+        };
+        let mapped = PackedRow::polygon(
+            1,
+            &coords,
+            &ring_offsets,
+            &polygon_offsets,
+            &regions,
+            RowSelectionRef::Identity,
+        )
+        .to_polygon()
+        .unwrap()
+        .unwrap();
+        let PolygonRegion::Surface { shell, .. } = mapped.region else {
+            panic!("raw mapping must retain surface interpretation");
+        };
+        assert_eq!(shell.interior, SurfaceSide::Right);
+    }
+
+    #[test]
+    fn uniform_surface_packing_and_bulk_append_keep_boundary_free_full_rows() {
+        use crate::geometry::space::GeometryModel;
+        let space = Space::new(
+            crate::Frame::new(Some("EPSG:4326".into()), None).unwrap(),
+            GeometryModel::Spherical,
+        )
+        .unwrap();
+        let source = PyGeometryArray::from_shapes(
+            vec![
+                Shape::Polygon(Polygon::full()),
+                Shape::Polygon(Polygon::full()),
+            ],
+            space.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            source.storage(),
+            GeometryArrayStorage::Packed(PackedStorage::Polygons { .. })
+        ));
+        let mut stream = StreamingShapes::new();
+        stream.try_push_missing().unwrap();
+        assert!(stream.try_extend_array(&source).unwrap());
+        let array = stream.finish(space.clone()).unwrap();
+        assert_eq!(array.len(), 3);
+        assert_eq!(array.frame, space);
+        assert!(array.is_row_missing(0));
+        for row in [1, 2] {
+            let geometry = array.geometry_at(row).unwrap();
+            assert!(matches!(geometry.shape.shape(), Shape::Polygon(polygon) if polygon.is_full()));
+            assert!(!geometry.shape.shape().is_empty());
+            assert_eq!(geometry.shape.shape().axes(), CoordinateAxes::XY);
+            assert_eq!(
+                ShapeCountQuery::default()
+                    .coordinates(geometry.shape.shape())
+                    .unwrap(),
+                0
+            );
+        }
     }
 }

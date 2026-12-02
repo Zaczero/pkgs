@@ -1,4 +1,5 @@
-use std::ops::ControlFlow;
+//! Original Chart curve parts, their lazy bounds index, and physical distance queries.
+
 use std::sync::OnceLock;
 
 use crate::HeapSize;
@@ -6,13 +7,12 @@ use crate::crs::{ChartEdge, POINT_EDGE_EVALUATION_SAFETY_CEILING, PointEdgeScrat
 use crate::error::Result;
 #[cfg(test)]
 use crate::geographic::GeographicFrame;
-use crate::geographic::lonlat::invalid_lonlat_error;
-use crate::geographic::{ChartStep, EdgeDirection, GeographicInputs, TurnDirection};
-use crate::geometry::overlay::overlay_all_geographic_from_with_metric;
+use crate::geographic::{ChartStep, EdgeDirection, TurnDirection};
+use crate::geometry::topology::overlay::exact_geographic_contact_pair;
 use crate::geometry::{
     ChartBox, ChartEdgeBvh, ChartMetric, Coordinates as _, DwithinOutcome, FrameDependentCaches,
-    GeodesicMetric, GeographicMetricKey, GeographicPrepared, OverlayOp, Point, PointEdgeQuery,
-    PointEdgeQueryResult, PreparedPlan, RunIdentity, Shape, Strictness,
+    GeodesicMetric, GeographicMetricKey, GeographicPrepared, Point, PointEdgeQuery,
+    PointEdgeQueryResult, PreparedPlan, RunIdentity, Shape, SourceArcContext,
     graph_intersects_data_geographic,
 };
 
@@ -36,22 +36,23 @@ pub(crate) struct ChartParts {
 
 impl ChartParts {
     pub(crate) fn measured_route(
-        points: impl Iterator<Item = Point>,
+        parts: &[crate::geometry::CoordSeq],
         metric: &impl ChartMetric,
     ) -> Result<Self> {
-        let mut edges = Vec::new();
-        let mut previous = None;
-        for end in points {
-            if let Some(start) = previous {
+        let count = parts.iter().fold(0_usize, |total, part| {
+            total.saturating_add(part.len().saturating_sub(1))
+        });
+        let mut edges = Vec::with_capacity(count);
+        for part in parts {
+            for [start, end] in part.segment_pairs() {
                 let edge = metric.chart_edge(start, end)?;
                 edges.push(ChartEdgePart {
                     start,
                     end,
-                    bounds: edge.bounds(),
+                    bounds: edge.geodesic_bounds(),
                     edge,
                 });
             }
-            previous = Some(end);
         }
         Ok(Self {
             edges,
@@ -86,7 +87,7 @@ impl ChartParts {
                 edges.push(ChartEdgePart {
                     start,
                     end,
-                    bounds: edge.bounds(),
+                    bounds: edge.geodesic_bounds(),
                     edge,
                 });
             }
@@ -107,11 +108,22 @@ impl ChartParts {
         })
     }
 
+    /// Edge at an ordinal issued by this part roster or its lazy BVH.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "construction and traversal issue IDs in this exact edge roster"
+    )]
+    fn edge_part(&self, ordinal: usize) -> &ChartEdgePart {
+        &self.edges[ordinal]
+    }
+
     pub(crate) fn bvh(&self) -> Option<&ChartEdgeBvh> {
         self.bvh
             .get_or_init(|| {
                 (self.edges.len() >= CHART_BVH_MIN_EDGES)
-                    .then(|| ChartEdgeBvh::build(&self.edges))
+                    .then(|| {
+                        ChartEdgeBvh::build(self.edges.len(), |index| self.edge_part(index).bounds)
+                    })
                     .flatten()
             })
             .as_ref()
@@ -148,48 +160,25 @@ impl GeographicPrepared<'_> {
 fn geographic_intersection_witness_prepared<M: ChartMetric>(
     left: GeographicPrepared<'_>,
     right: GeographicPrepared<'_>,
-    metric: &M,
-) -> Result<Option<Point>> {
-    let inputs = GeographicInputs::try_from_first_and_shapes(
-        left.view(),
-        std::iter::once(right.plan().shape()),
-    )
-    .map_err(|error| invalid_lonlat_error(error.native.x, error.native.y))?;
-    let frame = left.frame();
-    let metric_access = || Ok(metric);
-    let intersection = overlay_all_geographic_from_with_metric(
-        &inputs,
-        OverlayOp::Intersection,
-        Strictness::Lenient,
-        false,
-        &crate::geometry::SourceArcContext::new(
-            crate::geometry::TopologyDomain::Geographic(frame),
-            Some(&metric_access),
-        ),
+    source: &SourceArcContext<'_, '_, M>,
+) -> Result<Option<(Point, Point)>> {
+    let axes = [left.plan().shape().axes(), right.plan().shape().axes()];
+    let topology = crate::geometry::ExactGeographicTopology::from_views_as_set(
+        left.frame(),
+        [left.view(), right.view()].into_iter(),
     )?;
-    Ok(
-        match intersection.try_for_each_first_point_run(ControlFlow::Break) {
-            ControlFlow::Break(point) => Some(point),
-            ControlFlow::Continue(()) => None,
-        },
-    )
+    exact_geographic_contact_pair(&topology, axes, source.metric_access())
 }
 
 pub(crate) struct ChartPairMinimum {
     pub(crate) first: Point,
     pub(crate) second: Point,
     pub(crate) distance: f64,
+    #[cfg(test)]
     pub(crate) lower_bound: f64,
     pub(crate) intent: ChartStep,
-    pub(crate) target_edge: Option<ChartEdgeParameter>,
     role: crate::geometry::WitnessRole,
     order: u128,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ChartEdgeParameter {
-    pub(crate) edge_index: usize,
-    pub(crate) parameter: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -262,10 +251,7 @@ where
     let mut visit_edge = |edge_index: usize, envelope_lower: f64, best_distance: &mut f64| {
         #[cfg(test)]
         counters::target_edge_candidate();
-        let part = target
-            .edges
-            .get(edge_index)
-            .expect("chart BVH edge id belongs to its prepared chart parts");
+        let part = target.edge_part(edge_index);
         if !admit_edge(part) {
             return Ok(None);
         }
@@ -310,7 +296,9 @@ where
             },
             PointEdgeQueryResult::Excluded => {},
             PointEdgeQueryResult::Within { .. }
+            | PointEdgeQueryResult::Contact
             | PointEdgeQueryResult::Outside { .. }
+            | PointEdgeQueryResult::OutsideZero { .. }
             | PointEdgeQueryResult::Unresolved { .. } => {
                 unreachable!("minimum chart-edge queries return minima or exclusions")
             },
@@ -319,7 +307,7 @@ where
     };
     if let Some(bvh) = target.bvh() {
         bvh.visit_point_candidates(
-            &target.edges,
+            |index| target.edge_part(index).bounds,
             point,
             metric,
             &mut best_distance,
@@ -405,6 +393,7 @@ fn materialize_point_chart_candidate<M>(
     point: Point,
     candidate: &ChartPairCandidate<'_>,
     metric: &M,
+    source: Option<&SourceArcContext<'_, '_>>,
 ) -> Result<ChartPairMinimum>
 where
     M: ChartMetric,
@@ -413,7 +402,16 @@ where
     let target_point = match candidate.target {
         ChartTarget::Point(point) => point,
         ChartTarget::Edge { part, parameter } => {
-            metric.chart_edge_witness(part.start, part.end, &part.edge, parameter, None)?
+            if parameter > 0.0
+                && parameter < 1.0
+                && ((part.start.z().is_some() && part.end.z().is_some())
+                    || (part.start.m().is_some() && part.end.m().is_some()))
+                && let Some(access) = source.and_then(SourceArcContext::metric_access)
+            {
+                access()?.chart_edge_witness(part.start, part.end, &part.edge, parameter, None)?
+            } else {
+                metric.chart_edge_witness(part.start, part.end, &part.edge, parameter, None)?
+            }
         },
     };
     let frame = metric.chart_frame();
@@ -421,26 +419,20 @@ where
         .longitude()
         .shortest_alias_step(point.x, target_point.x)
         .map_err(|error| crate::crs::CrsError::invalid(error.to_string()))?;
-    let target_edge = match candidate.target {
-        ChartTarget::Point(_) => None,
-        ChartTarget::Edge { parameter, .. } => Some(ChartEdgeParameter {
-            edge_index: candidate.source_ordinal,
-            parameter,
-        }),
-    };
     Ok(ChartPairMinimum {
         first: point,
         second: target_point,
         distance: candidate.distance,
+        #[cfg(test)]
         lower_bound: candidate.lower_bound,
         intent: ChartStep::Shortest(step),
-        target_edge,
         role,
         order: candidate.source_ordinal as u128,
     })
 }
 
-pub(crate) fn point_chart_minimum<M>(
+#[cfg(test)]
+fn point_chart_minimum<M>(
     point: Point,
     target: &ChartParts,
     metric: &M,
@@ -461,7 +453,7 @@ where
         },
         |_| true,
     )?
-    .map(|candidate| materialize_point_chart_candidate(point, &candidate, metric))
+    .map(|candidate| materialize_point_chart_candidate(point, &candidate, metric, None))
     .transpose()
 }
 
@@ -533,10 +525,7 @@ where
     let mut best = limit;
     let mut outcome = DwithinOutcome::Outside;
     let mut visit_edge = |edge_index: usize, envelope_lower: f64, _best: &mut f64| {
-        let part = target
-            .edges
-            .get(edge_index)
-            .expect("chart BVH edge id belongs to its prepared chart parts");
+        let part = target.edge_part(edge_index);
         match metric.point_edge_query(
             point,
             &part.edge,
@@ -548,12 +537,18 @@ where
                 debug_assert!(evaluations <= POINT_EDGE_EVALUATION_SAFETY_CEILING);
                 Ok(Some(()))
             },
+            PointEdgeQueryResult::Contact => Ok(Some(())),
             PointEdgeQueryResult::Outside {
                 lower_bound,
                 evaluations,
             } => {
                 debug_assert!(evaluations <= POINT_EDGE_EVALUATION_SAFETY_CEILING);
                 debug_assert!(lower_bound > limit);
+                Ok(None)
+            },
+            PointEdgeQueryResult::OutsideZero { evaluations } => {
+                debug_assert!(evaluations <= POINT_EDGE_EVALUATION_SAFETY_CEILING);
+                debug_assert_eq!(limit, 0.0);
                 Ok(None)
             },
             PointEdgeQueryResult::Unresolved {
@@ -574,7 +569,7 @@ where
     if let Some(bvh) = target.bvh() {
         if bvh
             .visit_point_candidates(
-                &target.edges,
+                |index| target.edge_part(index).bounds,
                 point,
                 metric,
                 &mut best,
@@ -607,8 +602,6 @@ where
 
 fn reverse_chart_step(step: ChartStep) -> ChartStep {
     match step {
-        ChartStep::Circle(TurnDirection::Positive) => ChartStep::Circle(TurnDirection::Negative),
-        ChartStep::Circle(TurnDirection::Negative) => ChartStep::Circle(TurnDirection::Positive),
         ChartStep::Shortest(EdgeDirection::Minor(delta)) => {
             ChartStep::Shortest(EdgeDirection::Minor(-delta))
         },
@@ -715,6 +708,7 @@ pub(crate) fn chart_nearest_points_with_parts<M>(
     metric: &M,
     scratch: &mut PointEdgeScratch,
     stack: &mut Vec<(u32, f64)>,
+    source: Option<&SourceArcContext<'_, '_>>,
 ) -> Result<Option<ChartPairMinimum>>
 where
     M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
@@ -738,7 +732,7 @@ where
         else {
             continue;
         };
-        let mut candidate = materialize_point_chart_candidate(point, &raw, metric)?;
+        let mut candidate = materialize_point_chart_candidate(point, &raw, metric, source)?;
         candidate.order = (row as u128)
             .wrapping_mul(right_width)
             .wrapping_add(candidate.order);
@@ -761,7 +755,7 @@ where
         else {
             continue;
         };
-        let mut candidate = materialize_point_chart_candidate(point, &raw, metric)?;
+        let mut candidate = materialize_point_chart_candidate(point, &raw, metric, source)?;
         candidate.order = reverse_order_base
             .wrapping_add((row as u128).wrapping_mul(left_width))
             .wrapping_add(candidate.order);
@@ -771,10 +765,7 @@ where
             best = Some(candidate);
         }
     }
-    Ok(best.map(|mut candidate| {
-        candidate.lower_bound = 0.0;
-        candidate
-    }))
+    Ok(best)
 }
 
 pub(crate) fn cached_chart_distance<M>(
@@ -881,6 +872,7 @@ pub(crate) fn cached_chart_nearest_points_with_intent<M>(
     semi_major: f64,
     flattening: f64,
     metric: &M,
+    source: Option<&SourceArcContext<'_, '_>>,
 ) -> Result<Option<ChartPairMinimum>>
 where
     M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
@@ -892,20 +884,26 @@ where
     let left_admission = GeographicPrepared::try_new(left, left_cache, frame)?;
     let right_admission = GeographicPrepared::try_new(right, right_cache, frame)?;
     if graph_intersects_data_geographic(&left_admission, &right_admission)? {
-        let witness =
-            geographic_intersection_witness_prepared(left_admission, right_admission, metric)?
-                .ok_or_else(|| {
-                    crate::crs::CrsError::message(
-                        "exact geographic intersection did not provide a nearest-point witness",
-                    )
-                })?;
+        let (first, second) = if let Some(source) = source {
+            geographic_intersection_witness_prepared(left_admission, right_admission, source)?
+        } else {
+            let access = || Ok(metric);
+            let context =
+                SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
+            geographic_intersection_witness_prepared(left_admission, right_admission, &context)?
+        }
+        .ok_or_else(|| {
+            crate::crs::CrsError::message(
+                "exact geographic intersection did not provide a nearest-point witness",
+            )
+        })?;
         return Ok(Some(ChartPairMinimum {
-            first: witness,
-            second: witness,
+            first,
+            second,
             distance: 0.0,
+            #[cfg(test)]
             lower_bound: 0.0,
             intent: ChartStep::Shortest(EdgeDirection::Minor(0.0)),
-            target_edge: None,
             role: crate::geometry::WitnessRole::Point,
             order: 0,
         }));
@@ -921,7 +919,14 @@ where
     let mut scratch = super::chart_scratch();
     let scratch = &mut *scratch;
     let (point_edge, chart_stack) = (&mut scratch.point_edge, &mut scratch.stack);
-    chart_nearest_points_with_parts(&left_parts, &right_parts, metric, point_edge, chart_stack)
+    chart_nearest_points_with_parts(
+        &left_parts,
+        &right_parts,
+        metric,
+        point_edge,
+        chart_stack,
+        source,
+    )
 }
 
 pub(crate) fn cached_chart_nearest_points<M>(
@@ -933,6 +938,7 @@ pub(crate) fn cached_chart_nearest_points<M>(
     semi_major: f64,
     flattening: f64,
     metric: &M,
+    source: Option<&SourceArcContext<'_, '_>>,
 ) -> Result<Option<(Point, Point)>>
 where
     M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
@@ -946,6 +952,7 @@ where
         semi_major,
         flattening,
         metric,
+        source,
     )?
     .map(|candidate| (candidate.first, candidate.second)))
 }
@@ -1085,7 +1092,8 @@ mod tests {
             assert_eq!(candidate.source_ordinal, 1);
             assert_eq!(candidate.role(), crate::geometry::WitnessRole::Interior);
             assert_eq!(candidate.distance.to_bits(), minimum.distance.to_bits());
-            let witness = materialize_point_chart_candidate(point, &candidate, &metric).unwrap();
+            let witness =
+                materialize_point_chart_candidate(point, &candidate, &metric, None).unwrap();
             assert_eq!(witness.second.z(), Some(40.0));
             assert_eq!(witness.second.m(), Some(400.0));
         }
@@ -1188,6 +1196,7 @@ mod tests {
             &metric,
             &mut PointEdgeScratch::default(),
             &mut Vec::new(),
+            None,
         )
         .unwrap()
         .unwrap();
@@ -1211,7 +1220,7 @@ mod tests {
             .bvh()
             .unwrap()
             .visit_point_candidates(
-                &parts.edges,
+                |index| parts.edge_part(index).bounds,
                 point,
                 &metric,
                 &mut best_distance,
@@ -1272,9 +1281,14 @@ mod tests {
             .chart_edge(Point::new_raw_xy(-1.0, 90.0), Point::new_raw_xy(1.0, 90.0))
             .unwrap();
         assert_eq!(pole.witness_role(0.5), crate::geometry::WitnessRole::Point);
-        let circle = metric
-            .chart_edge(Point::new_raw_xy(0.0, 1.0), Point::new_raw_xy(360.0, 1.0))
+        let frame = metric.chart_frame();
+        let start = Point::new_raw_xy(0.0, 1.0);
+        let end = Point::new_raw_xy(360.0, 1.0);
+        let retained = frame
+            .longitude()
+            .retained_native_endpoints(start.x, end.x, 1)
             .unwrap();
+        let circle = crate::crs::ChartEdge::from_retained(start, end, frame, retained).unwrap();
         assert_eq!(
             circle.witness_role(0.5),
             crate::geometry::WitnessRole::Interior
@@ -1305,6 +1319,7 @@ mod tests {
             &left_cache,
             &right,
             &right_cache,
+            crate::geometry::TopologyDomain::Chart(metric.frame),
             None,
         )
         .unwrap()
@@ -1330,7 +1345,7 @@ mod tests {
                 right: &right_cache,
             }),
             &right,
-            crate::geometry::TopologyDomain::Geographic(GeographicFrame::crs84()),
+            crate::geometry::TopologyDomain::Chart(GeographicFrame::crs84()),
             &source_context,
         )
         .unwrap();

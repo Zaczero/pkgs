@@ -26,10 +26,10 @@ pub(in crate::geometry) struct ClassSolution<N, C> {
     pub values: Vec<C>,
 }
 
+/// Complete class values accepted by the problem's global check.
 #[derive(Debug)]
-pub(in crate::geometry) struct SearchAssignment<N, C, O = ()> {
+pub(in crate::geometry) struct SearchAssignment<N, C> {
     pub classes: Vec<ClassSolution<N, C>>,
-    pub output: O,
     #[cfg(test)]
     pub evaluations: u64,
 }
@@ -41,8 +41,8 @@ pub(in crate::geometry) struct SearchAssignment<N, C, O = ()> {
 /// The first nonempty rejection uses its blame to choose a fixed traversal
 /// order, but that order must not prune the Cartesian product of prepared local
 /// solution streams.
-pub(in crate::geometry) enum GlobalCheck<O = ()> {
-    Pass(O),
+pub(in crate::geometry) enum GlobalCheck {
+    Pass,
     Reject(Vec<usize>),
 }
 
@@ -52,7 +52,7 @@ pub(in crate::geometry) enum SearchOutcome<T> {
     Exhausted,
 }
 
-type SearchResult<N, C, O> = Result<SearchOutcome<SearchAssignment<N, C, O>>>;
+type SearchResult<N, C> = Result<SearchOutcome<SearchAssignment<N, C>>>;
 
 /// Domain-specific predicates around the common matching and search algorithm.
 ///
@@ -72,7 +72,6 @@ pub(in crate::geometry) trait Problem {
     type Candidate: Copy;
     type Key: Copy + Eq + Hash;
     type ClassState;
-    type Output;
 
     /// Each movable node appears in exactly one nonempty class.
     fn classes(&self) -> &[Vec<Self::Node>];
@@ -140,14 +139,14 @@ pub(in crate::geometry) trait Problem {
     /// otherwise name at least one influential prepared class.
     /// Charge `items.len().div_ceil(16)` for each G sweep before running it.
     ///
-    /// A global callback may update its own history and output, but must not
+    /// A global callback may update its own history, but must not
     /// change prepared classes, candidate/key domains or ordering, class state,
     /// or local-predicate behavior between calls.
     fn check_global<A: SearchAccount>(
         &mut self,
         assignments: &[ClassAssignment<'_, Self::Node, Self::Candidate>],
         account: &mut A,
-    ) -> Result<GlobalCheck<Self::Output>>;
+    ) -> Result<GlobalCheck>;
 
     /// Work units for closure sweeps already performed while building seeds and classes.
     fn initial_evaluations(&self) -> u64 {

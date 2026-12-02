@@ -122,7 +122,7 @@ def points_10k_gometry():
 
     def build():
         x, y = points_xy_numpy()
-        return gm.points(x, y, crs=_CRS_UTM)
+        return gm.points(x, y, space=gm.Space(crs=_CRS_UTM))
 
     return _cached('points_10k_gm', build)
 
@@ -155,10 +155,10 @@ def roads_10k_gometry():
                 )
                 for j in range(n)
             ]
-            geoms.append(gm.LineString(coords))
+            geoms.append(gm.LineString(coords, space=gm.Space(crs=_CRS_UTM)))
             total += n
         assert total == 100_000, total
-        return gm.GeometryArray(geoms, crs=_CRS_UTM)
+        return gm.GeometryArray(geoms, space=gm.Space(crs=_CRS_UTM))
 
     return _cached('roads_10k_gm', build)
 
@@ -207,8 +207,8 @@ def buildings_10k_gometry():
             holes: list[list[tuple[float, float]]] | None = None
             if i % 5 == 0:
                 holes = [_building_hole(cx, cy, i, n_verts, radius, phase)]
-            geoms.append(gm.Polygon(exterior, holes))
-        arr = gm.GeometryArray(geoms, crs=_CRS_UTM)
+            geoms.append(gm.Polygon(exterior, holes, space=gm.Space(crs=_CRS_UTM)))
+        arr = gm.GeometryArray(geoms, space=gm.Space(crs=_CRS_UTM))
         return arr
 
     return _cached('buildings_10k_gm', build)
@@ -254,6 +254,7 @@ def mixed_10k_gometry():
         }
         # Cycle kinds until filled
         kind_order = ['Point', 'LineString', 'Polygon', 'MultiPolygon']
+        space = gm.Space(crs=_CRS_UTM)
         i = 0
         while sum(counts.values()) < _N10K:
             kind = kind_order[i % 4]
@@ -267,32 +268,39 @@ def mixed_10k_gometry():
             x0 = 500_000.0 + 20.0 * (k % 200)
             y0 = 5_200_000.0 + 20.0 * (k // 200)
             if kind == 'Point':
-                geoms.append(gm.Point(x0, y0))
+                geoms.append(gm.Point(x0, y0, space=space))
             elif kind == 'LineString':
                 geoms.append(
-                    gm.LineString([
-                        (x0, y0),
-                        (x0 + 15.0, y0 + 3.0 * math.sin(0.1 * k)),
-                        (x0 + 30.0, y0 + 1.0),
-                    ])
+                    gm.LineString(
+                        [
+                            (x0, y0),
+                            (x0 + 15.0, y0 + 3.0 * math.sin(0.1 * k)),
+                            (x0 + 30.0, y0 + 1.0),
+                        ],
+                        space=space,
+                    )
                 )
             elif kind == 'Polygon':
                 geoms.append(
                     gm.Polygon(
-                        _radial_polygon_xy(x0, y0, 6 + k % 5, 10.0 + k % 7, 0.05 * k)
+                        _radial_polygon_xy(x0, y0, 6 + k % 5, 10.0 + k % 7, 0.05 * k),
+                        space=space,
                     )
                 )
             else:
-                p1 = gm.Polygon(_radial_polygon_xy(x0, y0, 5, 8.0, 0.1 * k))
+                p1 = gm.Polygon(
+                    _radial_polygon_xy(x0, y0, 5, 8.0, 0.1 * k), space=space
+                )
                 p2 = gm.Polygon(
-                    _radial_polygon_xy(x0 + 25.0, y0 + 25.0, 5, 8.0, 0.1 * k + 1.0)
+                    _radial_polygon_xy(x0 + 25.0, y0 + 25.0, 5, 8.0, 0.1 * k + 1.0),
+                    space=space,
                 )
                 geoms.append(gm.MultiPolygon([p1, p2]))
             counts[kind] += 1
             i += 1
         assert len(geoms) == _N10K
         assert counts == targets
-        return gm.GeometryArray(geoms, crs=_CRS_UTM)
+        return gm.GeometryArray(geoms, space=space)
 
     return _cached('mixed_10k_gm', build)
 
@@ -303,7 +311,7 @@ def mixed_10k_shapely():
 
     def build():
         gm_arr = mixed_10k_gometry()
-        # from_wkb of plain WKB drops SRID; re-tag so to_wkb(include_srid=True,
+        # from_wkb of plain WKB drops SRID; re-tag so to_wkb(srid='auto',
         # flavor='extended') emits real EWKB matching gometry's column.
         geoms = shapely.from_wkb(gm_arr.to_wkb())
         return shapely.set_srid(geoms, _CRS_UTM)
@@ -316,7 +324,7 @@ def mixed_ewkb_10k() -> np.ndarray:
 
     def build():
         arr = mixed_10k_gometry()
-        blobs = arr.to_wkb(include_srid=True)
+        blobs = arr.to_wkb(srid='auto')
         out = np.empty(len(blobs), dtype=object)
         for i, b in enumerate(blobs):
             out[i] = bytes(b) if not isinstance(b, bytes) else b
@@ -499,7 +507,7 @@ def prepared_polygon_and_probes():
                 # CW hole (reversed angle)
                 hole.append((hx + r * math.cos(-t), hy + r * math.sin(-t)))
             holes.append(hole)
-        gm_poly = gm.Polygon(ext, holes, crs=_CRS_UTM)
+        gm_poly = gm.Polygon(ext, holes, space=gm.Space(crs=_CRS_UTM))
         # coordinate count including closures
         n_coords = len(gm_poly.exterior.coords.x)
         for h in gm_poly.interiors:
@@ -588,11 +596,11 @@ def rectangle_intersection_linework_10k():
             else:
                 category = 'outside'
                 coords = [(2.0, y), (2.5, min(0.95, y + 0.1)), (3.0, y)]
-            gm_rows.append(gm.LineString(coords, crs=_CRS_UTM))
+            gm_rows.append(gm.LineString(coords, space=gm.Space(crs=_CRS_UTM)))
             sh_rows.append(shapely.LineString(coords))
             categories.append(category)
         return {
-            'gm': gm.GeometryArray(gm_rows, crs=_CRS_UTM),
+            'gm': gm.GeometryArray(gm_rows, space=gm.Space(crs=_CRS_UTM)),
             'sh': np.asarray(sh_rows, dtype=object),
             'categories': tuple(categories),
         }
@@ -647,8 +655,8 @@ def dwithin_pairs_10k():
                 dist = 125.0 + 75.0 * ((i // 2) % 100) / 99.0
             bx[i] = ax[i] + dist * math.cos(ang)
             by[i] = ay[i] + dist * math.sin(ang)
-        gm_a = gm.points(ax, ay, crs=_CRS_UTM)
-        gm_b = gm.points(bx, by, crs=_CRS_UTM)
+        gm_a = gm.points(ax, ay, space=gm.Space(crs=_CRS_UTM))
+        gm_b = gm.points(bx, by, space=gm.Space(crs=_CRS_UTM))
         sh_a = shapely.points(ax, ay)
         sh_b = shapely.points(bx, by)
         return {'gm_a': gm_a, 'gm_b': gm_b, 'sh_a': sh_a, 'sh_b': sh_b}
@@ -672,10 +680,11 @@ def intersection_pairs_1k():
         right_gm: list[gm.Geometry] = []
         left_sh: list[Any] = []
         right_sh: list[Any] = []
+        space = gm.Space(crs=_CRS_UTM)
 
         def add_pair(la, ra):
-            left_gm.append(gm.Polygon(la))
-            right_gm.append(gm.Polygon(ra))
+            left_gm.append(gm.Polygon(la, space=space))
+            right_gm.append(gm.Polygon(ra, space=space))
             left_sh.append(shapely.Polygon(la))
             right_sh.append(shapely.Polygon(ra))
 
@@ -709,8 +718,8 @@ def intersection_pairs_1k():
             )
         assert len(left_gm) == 1000
         return {
-            'gm_a': gm.GeometryArray(left_gm, crs=_CRS_UTM),
-            'gm_b': gm.GeometryArray(right_gm, crs=_CRS_UTM),
+            'gm_a': gm.GeometryArray(left_gm, space=gm.Space(crs=_CRS_UTM)),
+            'gm_b': gm.GeometryArray(right_gm, space=gm.Space(crs=_CRS_UTM)),
             'sh_a': np.asarray(left_sh, dtype=object),
             'sh_b': np.asarray(right_sh, dtype=object),
         }
@@ -737,10 +746,10 @@ def service_areas_1024():
                 cx = 500_000.0 + spacing * col
                 cy = 5_200_000.0 + spacing * row
                 pts = _radial_polygon_xy(cx, cy, 32, radius, 0.0, wobble=0.0)
-                geoms_gm.append(gm.Polygon(pts))
+                geoms_gm.append(gm.Polygon(pts, space=gm.Space(crs=_CRS_UTM)))
                 geoms_sh.append(shapely.Polygon(pts))
         return {
-            'gm': gm.GeometryArray(geoms_gm, crs=_CRS_UTM),
+            'gm': gm.GeometryArray(geoms_gm, space=gm.Space(crs=_CRS_UTM)),
             'sh': np.asarray(geoms_sh, dtype=object),
         }
 
@@ -842,8 +851,9 @@ def validity_10k_gometry():
     import gometry as gm
 
     def build():
-        geoms = [gm.from_wkt(w) for w in validity_10k_wkt()]
-        return gm.GeometryArray(geoms, crs=_CRS_UTM)
+        space = gm.Space(crs=_CRS_UTM)
+        geoms = [gm.from_wkt(w, space=space) for w in validity_10k_wkt()]
+        return gm.GeometryArray(geoms, space=gm.Space(crs=_CRS_UTM))
 
     return _cached('validity_10k_gm', build)
 
@@ -880,7 +890,8 @@ def repair_1k_gometry():
     import gometry as gm
 
     def build():
-        return gm.GeometryArray([gm.from_wkt(w) for w in repair_1k_wkt()], crs=_CRS_UTM)
+        space = gm.Space(crs=_CRS_UTM)
+        return gm.GeometryArray([gm.from_wkt(w, space=space) for w in repair_1k_wkt()])
 
     return _cached('repair_1k_gm', build)
 
@@ -927,10 +938,10 @@ def parcels_10k():
                     (nodes_x[iy + 1, ix + 1], nodes_y[iy + 1, ix + 1]),
                     (nodes_x[iy + 1, ix], nodes_y[iy + 1, ix]),
                 ]
-                gm_geoms.append(gm.Polygon(ring))
+                gm_geoms.append(gm.Polygon(ring, space=gm.Space(crs=_CRS_UTM)))
                 sh_geoms.append(shapely.Polygon(ring))
         return {
-            'gm': gm.GeometryArray(gm_geoms, crs=_CRS_UTM),
+            'gm': gm.GeometryArray(gm_geoms, space=gm.Space(crs=_CRS_UTM)),
             'sh': np.asarray(sh_geoms, dtype=object),
         }
 
@@ -960,9 +971,9 @@ def masked_crs_200k():
             else:
                 lon = -73.25 + 0.5 * ((i % 1000) / 999.0)
                 lat = 41.0 + 0.25 * math.sin(0.013 * i)
-                geoms_gm.append(gm.Point(lon, lat))
+                geoms_gm.append(gm.Point(lon, lat, space=gm.Space(crs=4326)))
                 geoms_sh.append(shapely.Point(lon, lat))
-        gm_arr = gm.GeometryArray(geoms_gm, crs=4326)
+        gm_arr = gm.GeometryArray(geoms_gm, space=gm.Space(crs=4326))
         gpd_s = gpd.GeoSeries(geoms_sh, crs=4326)
         return {'gm': gm_arr, 'gpd': gpd_s}
 
@@ -1007,8 +1018,8 @@ def geodesic_pairs_10k():
                 lat1[i] = -40.0 + 80.0 * v1
                 lat2[i] = -40.0 + 80.0 * v2
         return {
-            'gm_a': gm.points(lon1, lat1, crs=4326),
-            'gm_b': gm.points(lon2, lat2, crs=4326),
+            'gm_a': gm.points(lon1, lat1, space=gm.Space(crs=4326)),
+            'gm_b': gm.points(lon2, lat2, space=gm.Space(crs=4326)),
             'lon1': lon1,
             'lat1': lat1,
             'lon2': lon2,
@@ -1037,7 +1048,7 @@ def destination_inputs_10k():
             az[i] = -180.0 + 360.0 * _halton(i + 1, 5)
             # 1 km .. 2000 km
             dist[i] = 1_000.0 + 1_999_000.0 * _halton(i + 1, 7)
-        starts = gm.points(lon, lat, crs=4326)
+        starts = gm.points(lon, lat, space=gm.Space(crs=4326))
         return {
             'starts': starts,
             'lon': lon,
@@ -1069,7 +1080,7 @@ def index_rectangle_queries(*, packed: bool, geographic: bool):
         xs = origin_x + np.tile(np.arange(100), 100) * step
         ys = origin_y + np.repeat(np.arange(100), 100) * step
         if packed:
-            values = gm.points(np.column_stack((xs, ys)), crs=crs)
+            values = gm.points(np.column_stack((xs, ys)), space=gm.Space(crs=crs))
             reference = shapely.points(xs, ys)
         else:
             reference = []
@@ -1144,10 +1155,18 @@ def index_query_boxes_1k():
             cx = 500_000.0 + 50.0 * col
             cy = 5_200_000.0 + 50.0 * row
             half = w / 2.0
-            gm_boxes.append(gm.box(cx - half, cy - half, cx + half, cy + half))
+            gm_boxes.append(
+                gm.box(
+                    cx - half,
+                    cy - half,
+                    cx + half,
+                    cy + half,
+                    space=gm.Space(crs=_CRS_UTM),
+                )
+            )
             sh_boxes.append(shapely.box(cx - half, cy - half, cx + half, cy + half))
         return {
-            'gm': gm.GeometryArray(gm_boxes, crs=_CRS_UTM),
+            'gm': gm.GeometryArray(gm_boxes, space=gm.Space(crs=_CRS_UTM)),
             'sh': np.asarray(sh_boxes, dtype=object),
         }
 
@@ -1173,10 +1192,10 @@ def index_nearest_queries_1k():
             row = bi // 100
             cx = 500_000.0 + 50.0 * col + 25.0
             cy = 5_200_000.0 + 50.0 * row
-            gm_q.append(gm.Point(cx, cy))
+            gm_q.append(gm.Point(cx, cy, space=gm.Space(crs=_CRS_UTM)))
             sh_q.append(shapely.Point(cx, cy))
         return {
-            'gm': gm.GeometryArray(gm_q, crs=_CRS_UTM),
+            'gm': gm.GeometryArray(gm_q, space=gm.Space(crs=_CRS_UTM)),
             'sh': np.asarray(sh_q, dtype=object),
         }
 
@@ -1195,7 +1214,9 @@ def index_build_probe_boxes() -> list[Any]:
             row = (i * 5) % 100
             cx = 500_000.0 + 50.0 * col
             cy = 5_200_000.0 + 50.0 * row
-            boxes.append(gm.box(cx - 80, cy - 80, cx + 80, cy + 80, crs=_CRS_UTM))
+            boxes.append(
+                gm.box(cx - 80, cy - 80, cx + 80, cy + 80, space=gm.Space(crs=_CRS_UTM))
+            )
         return boxes
 
     return _cached('index_probe_64', build)

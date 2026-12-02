@@ -1,22 +1,12 @@
 use super::{
     ExactPartition, GeometryErrorKind, IndexedTopology, IndexedTopologyScratch, NodeId, NodeRecipe,
-    Ordering, ResourceError, Result, XY, remove_antenna_vertices, stored_cross_sign,
+    Ordering, ResourceError, Result, XY, stored_cross_sign,
 };
 #[cfg(debug_assertions)]
 use super::{same_point, stored_orientation_sign};
 use crate::geometry::graph::{GlobalFaces, RayAxis as Axis, shoot_left};
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::segments::ordering::try_sort_by;
-
-pub(super) fn remove_node_antennas(mut nodes: Vec<NodeId>) -> Option<Vec<NodeId>> {
-    if nodes.first() == nodes.last() {
-        nodes.pop();
-    }
-    let mut nodes = remove_antenna_vertices(nodes, |left, right| left == right)?;
-    let first = *nodes.first()?;
-    nodes.push(first);
-    Some(nodes)
-}
 
 impl ExactPartition<'_> {
     pub(in crate::geometry) fn compare_nodes(
@@ -175,17 +165,6 @@ impl ExactPartition<'_> {
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "selected span ordinals index the supplied selection from this partition"
-    )]
-    pub(super) fn selected_local_topology(
-        &self,
-        spans: &[u32],
-    ) -> Result<(IndexedTopology, Vec<u32>)> {
-        self.local_topology_for_spans(spans.len(), |edge| spans[edge] as usize)
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
         reason = "NodeIds and edge IDs come from this partition; checked CSR degree prefixes bound every topology row and cursor"
     )]
     fn local_topology_for_spans(
@@ -331,8 +310,7 @@ impl ExactPartition<'_> {
         edges: &[u32],
         root: NodeId,
     ) -> Result<Option<u32>> {
-        let range = topology.starts[root.0 as usize] as usize
-            ..topology.starts[root.0 as usize + 1] as usize;
+        let range = topology.node_slots(root.0 as usize);
         let mut chosen = None;
         let mut has_upper = false;
         for slot in range {
@@ -464,10 +442,7 @@ impl ExactPartition<'_> {
         Ok(())
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "ring IDs passed to the visit callback are admitted by source staging and winding is sized from ring_count"
-    )]
+    #[cfg(test)]
     pub(super) fn visit_face_windings(
         &self,
         topology: &IndexedTopology,
@@ -494,6 +469,7 @@ impl ExactPartition<'_> {
         )
     }
 
+    /// Visit exact open faces with stateful crossing and completed-face hooks.
     #[expect(
         clippy::indexing_slicing,
         reason = "walk, face, twin, and ring IDs index arrays sized from checked topology and source counts"
@@ -507,7 +483,7 @@ impl ExactPartition<'_> {
         ring_count: usize,
         state: &mut T,
         mut cross_ring: impl FnMut(&mut [i64], u32, i64, &mut T) -> Result<()>,
-        mut visit: impl FnMut(u32, &[i64], &T) -> Result<()>,
+        mut visit: impl FnMut(u32, &[i64], &mut T) -> Result<()>,
     ) -> Result<()> {
         let count = faces.count as usize;
         let mut starts = Vec::new();
@@ -584,8 +560,7 @@ impl ExactPartition<'_> {
             }
             let slot = slots[*next];
             *next = next.wrapping_add(1);
-            let twin = topology.twins[slot as usize] as usize;
-            let neighbor = faces.walk_faces[topology.face_of[twin] as usize];
+            let neighbor = faces.walk_faces[topology.opposite_face(slot as usize) as usize];
             if visited[neighbor as usize] {
                 continue;
             }
@@ -670,8 +645,8 @@ impl ExactPartition<'_> {
         } else {
             atom.start
         };
-        let slot = (topology.starts[origin.0 as usize] as usize
-            ..topology.starts[origin.0 as usize + 1] as usize)
+        let slot = topology
+            .node_slots(origin.0 as usize)
             .find(|&slot| edges[slot] as usize == span)
             .expect("contact atom has a departure slot");
         topology.face_of[slot]

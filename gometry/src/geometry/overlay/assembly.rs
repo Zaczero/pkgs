@@ -34,23 +34,17 @@ fn extend_chain(
 /// map lookup per edge end and no per-node allocation, which is what an
 /// overlay of thousands of atomic segments spends its time on otherwise.
 pub(crate) fn merge_chains<E: AsRef<CoordSeq>>(edges: &[E]) -> crate::error::Result<Vec<CoordSeq>> {
-    merge_chains_impl(edges, false, PointKey::new, &mut |_, _, _| {})
+    merge_chains_impl(edges, false, false, PointKey::new, &mut |_, _, _| {})
 }
 
-/// Merge chains while retaining the input vertex occurrence that emitted each
-/// output coordinate. The occurrence is needed when source provenance, rather
-/// than coordinate equality, owns additional ordinate candidates.
-pub(crate) fn merge_chains_with_origins<E: AsRef<CoordSeq>>(
-    edges: &[E],
-) -> crate::error::Result<(Vec<CoordSeq>, ChainOrigins)> {
-    merge_chains_with_key_and_origins(edges, false, PointKey::new)
-}
-
-pub(in crate::geometry) fn merge_directed_geographic_chains<E: AsRef<CoordSeq>>(
+pub(in crate::geometry) fn merge_geographic_chains<E: AsRef<CoordSeq>>(
     edges: &[E],
     frame: crate::geographic::GeographicFrame,
+    directed: bool,
 ) -> crate::error::Result<(Vec<CoordSeq>, ChainOrigins)> {
-    merge_chains_with_key_and_origins(edges, true, |point| frame.quotient_vertex(point.x, point.y))
+    merge_chains_with_key_and_origins(edges, directed, |point| {
+        frame.quotient_vertex(point.x, point.y)
+    })
 }
 
 fn merge_chains_with_key_and_origins<E: AsRef<CoordSeq>, K: Copy + Eq + std::hash::Hash>(
@@ -59,7 +53,7 @@ fn merge_chains_with_key_and_origins<E: AsRef<CoordSeq>, K: Copy + Eq + std::has
     key_of: impl Fn(Point) -> K,
 ) -> crate::error::Result<(Vec<CoordSeq>, ChainOrigins)> {
     let mut origins = Vec::with_capacity(edges.len());
-    let chains = merge_chains_impl(edges, directed, key_of, &mut |chain, edge, vertex| {
+    let chains = merge_chains_impl(edges, directed, true, key_of, &mut |chain, edge, vertex| {
         while origins.len() <= chain {
             origins.push(Vec::new());
         }
@@ -75,7 +69,7 @@ pub(crate) fn merge_line_chains<E: AsRef<CoordSeq>>(
     edges: &[E],
     directed: bool,
 ) -> crate::error::Result<Vec<CoordSeq>> {
-    merge_chains_impl(edges, directed, PointKey::new, &mut |_, _, _| {})
+    merge_chains_impl(edges, directed, false, PointKey::new, &mut |_, _, _| {})
 }
 
 #[expect(
@@ -85,6 +79,7 @@ pub(crate) fn merge_line_chains<E: AsRef<CoordSeq>>(
 fn merge_chains_impl<E: AsRef<CoordSeq>, K: Copy + Eq + std::hash::Hash>(
     edges: &[E],
     directed: bool,
+    retain_geographic_ports: bool,
     key_of: impl Fn(Point) -> K,
     record_origin: &mut impl FnMut(usize, usize, usize),
 ) -> crate::error::Result<Vec<CoordSeq>> {
@@ -96,7 +91,9 @@ fn merge_chains_impl<E: AsRef<CoordSeq>, K: Copy + Eq + std::hash::Hash>(
         let Some(first) = points.next().map(&key_of) else {
             continue;
         };
-        if (directed && edge.len() >= 2) || points.any(|point| key_of(point) != first) {
+        if ((directed || retain_geographic_ports) && edge.len() >= 2)
+            || points.any(|point| key_of(point) != first)
+        {
             ends.push([first, key_of(edge.last().expect("edge has >= 2 vertices"))]);
             live.push(index);
         }
@@ -204,8 +201,11 @@ fn merge_chains_impl<E: AsRef<CoordSeq>, K: Copy + Eq + std::hash::Hash>(
             used[edge] = true;
             let [a, b] = node_ends[edge];
             let source = edges[live[edge]].as_ref();
-            let skip =
-                usize::from(coords.len() != 0 && (!directed || previous_end == source.first()));
+            let skip = usize::from(
+                !retain_geographic_ports
+                    && coords.len() != 0
+                    && (!directed || previous_end == source.first()),
+            );
             extend_chain(
                 source,
                 a == from,

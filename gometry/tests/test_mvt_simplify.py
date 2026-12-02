@@ -6,7 +6,7 @@ import pytest
 
 @pytest.mark.parametrize('method', ['vw', 'dp'])
 def test_tile_local_simplification_removes_interior_vertices(method: str) -> None:
-    frame = gm.TileBounds((0, 0, 16, 16), crs=None)
+    frame = gm.TileBounds((0, 0, 16, 16))
     features = gm.Features([gm.LineString([(2, 14), (4, 13.9), (6, 14)])])
     untouched = gm.mvt_prepare(features, frame=frame, extent=16, buffer=0)
     simplified = gm.mvt_prepare(

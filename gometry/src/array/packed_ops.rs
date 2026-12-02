@@ -6,6 +6,7 @@ use crate::array::{
 };
 use crate::boundary::input;
 use crate::geographic::PeriodicAxis;
+use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::builder::PackedColumnBuilder;
 use crate::geometry::storage::gather::gather_line_columns;
 #[cfg(test)]
@@ -104,6 +105,7 @@ impl PyGeometryArray {
                 coords,
                 ring_offsets,
                 polygon_offsets,
+                regions,
                 row_map,
             }) => {
                 let map = row_map.as_deref();
@@ -157,6 +159,7 @@ impl PyGeometryArray {
                     .saturating_add(
                         polygon_offsets.logical_heap_bytes_for_count(rows.len().saturating_add(1)),
                     )
+                    .saturating_add(regions.logical_heap_bytes(rows.len(), rings))
                     .saturating_add(selected_row_map_heap_bytes(map, rows))
             },
         })
@@ -242,9 +245,10 @@ impl PyGeometryArray {
         tolerance: f64,
         method: crate::geometry::SimplifyMethod,
         longitude_axis: Option<PeriodicAxis>,
-        physical_frame: Option<crate::geographic::GeographicFrame>,
+        metric: &crate::crs::ResolvedMetric,
     ) -> PyResult<Self> {
-        if let Some(frame) = physical_frame {
+        if let crate::crs::ResolvedMetric::Geodesic(metric) = metric {
+            let frame = metric.frame;
             for row in 0..line_logical_len(offsets.as_slice(), RowSelectionRef::Identity) {
                 let window = PackedRow::line(row, coords, offsets, RowSelectionRef::Identity)
                     .vertex_window()
@@ -254,6 +258,20 @@ impl PyGeometryArray {
                     column_window(coords.xs(), &window),
                     column_window(coords.ys(), &window),
                 )?;
+            }
+            if matches!(method, crate::geometry::SimplifyMethod::Vw) {
+                let measurement = crate::geometry::GeographicDeviationArea::new(metric, tolerance);
+                return self
+                    .simplify_packed_lines_mask(coords, offsets, |xs, ys, keep| {
+                        crate::geometry::vw_keep_physical(
+                            xs,
+                            ys,
+                            &measurement,
+                            longitude_axis,
+                            keep,
+                        )
+                    })
+                    .map_err(crate::PyErr::from);
             }
         }
         match (method, longitude_axis) {
@@ -505,9 +523,11 @@ impl PyGeometryArray {
     ) -> PyResult<Groups> {
         let array = self.clone();
         let frame = self.frame.clone();
+        let carries_surface_regions = frame.model() != GeometryModel::Planar;
         Ok(py.detach(move || -> crate::error::BatchResult<Groups> {
             let mut builder = crate::CsrBuilder::<Point>::with_capacity(0, array.len());
             let mut ring_ends = Vec::new();
+            let mut surface_sides = Vec::new();
             let mut polygon_count = 0_usize;
             for logical_row in array.row_operation().rows_with_missing(Vec::<Point>::new) {
                 let (row, values) = match logical_row {
@@ -544,6 +564,11 @@ impl PyGeometryArray {
                         .into(),
                     )));
                 }
+                if carries_surface_regions {
+                    let sides = values.output_ring_sides().map_err(|error| (row, error))?;
+                    surface_sides.reserve(sides.len());
+                    surface_sides.extend(sides);
+                }
                 let base = builder.len();
                 let row_polygon_count = values.ring_ends.len();
                 for value in values.points {
@@ -567,6 +592,7 @@ impl PyGeometryArray {
                 frame,
                 builder,
                 &ring_ends,
+                surface_sides,
                 self.missing().cloned(),
             )?)
         })?)
@@ -588,6 +614,7 @@ impl PyGeometryArray {
             ring_offsets,
             polygon_offsets,
             row_map,
+            ..
         }) = self.storage()
             && ring_offsets.len() == polygon_offsets.len()
         {
@@ -644,6 +671,7 @@ mod geographic_validity_admission_tests {
 
     use super::PyGeometryArray;
     use crate::crs::frame::{Frame, crs_arc_static};
+    use crate::geometry::space::{DirectedRegionAdmission, GeometryModel, Space};
     use crate::io::parse_wkt;
     use crate::py::errors::InvalidGeometryError;
 
@@ -653,9 +681,17 @@ mod geographic_validity_admission_tests {
         Python::initialize();
         let invalid = parse_wkt("POLYGON ((0 0, 10 0, 10 100, 0 0))").unwrap();
         let valid = parse_wkt("POLYGON ((0 0, 10 0, 10 10, 0 0))").unwrap();
+        let mut admission = DirectedRegionAdmission::default();
         let array = PyGeometryArray::from_shapes(
-            vec![invalid, valid],
-            Frame::Crs(crs_arc_static("EPSG:4326")),
+            vec![
+                admission.admit(&invalid).unwrap(),
+                admission.admit(&valid).unwrap(),
+            ],
+            Space::new(
+                Frame::Crs(crs_arc_static("EPSG:4326")),
+                GeometryModel::Chart,
+            )
+            .unwrap(),
         )
         .unwrap();
         Python::attach(|py| {

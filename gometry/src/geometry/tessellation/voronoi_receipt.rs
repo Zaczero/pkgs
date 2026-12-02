@@ -1,58 +1,17 @@
-use crate::geographic::ChartPointSite;
-use crate::geometry::{Point, XY};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::geometry) enum VoronoiProducer {
-    Exact,
-    Dual,
-    Collinear,
-    LoneSite,
-    Empty,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(in crate::geometry) enum VoronoiFrameSide {
-    Bottom,
-    Right,
-    Top,
-    Left,
-}
+//! Site and cell ownership carried through Voronoi publication.
 
 #[derive(Clone, Debug)]
 pub(in crate::geometry) struct VoronoiDiagramReceipt {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes the producer receipt kind")
-    )]
-    pub(in crate::geometry) producer: VoronoiProducer,
     pub(in crate::geometry) sites: Vec<VoronoiSiteReceipt>,
-    pub(in crate::geometry) source_sites: Vec<VoronoiSourceSiteReceipt>,
-    pub(in crate::geometry) vertices: Vec<VoronoiVertexReceipt>,
-    pub(in crate::geometry) edges: Vec<VoronoiEdgeReceipt>,
-    pub(in crate::geometry) darts: Vec<VoronoiDartReceipt>,
     pub(in crate::geometry) cells: Vec<VoronoiCellReceipt>,
-    pub(in crate::geometry) separators: Vec<VoronoiSeparatorReceipt>,
-    pub(in crate::geometry) assignments: Vec<VoronoiAssignmentReceipt>,
 }
 
 impl VoronoiDiagramReceipt {
-    pub(in crate::geometry) const fn empty(producer: VoronoiProducer) -> Self {
+    pub(in crate::geometry) const fn empty() -> Self {
         Self {
-            producer,
             sites: Vec::new(),
-            source_sites: Vec::new(),
-            vertices: Vec::new(),
-            edges: Vec::new(),
-            darts: Vec::new(),
             cells: Vec::new(),
-            separators: Vec::new(),
-            assignments: Vec::new(),
         }
-    }
-
-    #[cfg(test)]
-    pub(in crate::geometry) const fn producer(&self) -> VoronoiProducer {
-        self.producer
     }
 
     pub(in crate::geometry) fn has_site(&self, id: u32) -> bool {
@@ -65,185 +24,15 @@ impl VoronoiDiagramReceipt {
 #[derive(Clone, Debug)]
 pub(in crate::geometry) struct VoronoiSiteReceipt {
     pub(in crate::geometry) id: u32,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes source occurrence identity")
-    )]
     pub(in crate::geometry) source_ordinal: usize,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes the selected full source record")
-    )]
-    pub(in crate::geometry) source_record: Point,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes the retained chart-site identity")
-    )]
-    pub(in crate::geometry) retained_chart_site: Option<ChartPointSite>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes quotient-alias provenance")
-    )]
-    pub(in crate::geometry) quotient_aliases: Vec<usize>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes tolerance-snap provenance")
-    )]
-    pub(in crate::geometry) snapped_sources: Vec<usize>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::geometry) enum VoronoiSourceSiteDecision {
-    Selected { site: u32 },
-    QuotientAlias { site: u32 },
-    Snapped { site: u32 },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::geometry) struct VoronoiSourceSiteReceipt {
-    pub(in crate::geometry) source_ordinal: usize,
-    pub(in crate::geometry) decision: VoronoiSourceSiteDecision,
-}
-
-#[derive(Clone, Debug)]
-pub(in crate::geometry) struct VoronoiVertexReceipt {
-    pub(in crate::geometry) origins: Vec<VoronoiVertexOrigin>,
-    pub(in crate::geometry) assignment: Option<XY>,
-}
-
-#[derive(Clone, Debug)]
-pub(in crate::geometry) enum VoronoiVertexOrigin {
-    SourceSite {
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "V2 consumes source-site vertex identity")
-        )]
-        site: u32,
-    },
-    OverlayNode {
-        node: u32,
-    },
-    Circumcenter {
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "V2 consumes circumcenter component identity")
-        )]
-        component: u32,
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "V2 consumes the defining Delaunay site triple")
-        )]
-        sites: [u32; 3],
-    },
-    Bisector {
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "V2 consumes the defining site pair")
-        )]
-        sites: [u32; 2],
-    },
-    Frame {
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "V2 consumes the generated frame side")
-        )]
-        side: VoronoiFrameSide,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub(in crate::geometry) struct VoronoiEdgeReceipt {
-    pub(in crate::geometry) id: u32,
-    pub(in crate::geometry) endpoints: [u32; 2],
-    pub(in crate::geometry) separator: Option<[u32; 2]>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes source clip-segment incidence")
-    )]
-    pub(in crate::geometry) clip_sources: Vec<u32>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 distinguishes generated frame edges")
-    )]
-    pub(in crate::geometry) frame_side: Option<VoronoiFrameSide>,
-    /// The owners on the left and right of `endpoints`; opposite darts agree on this order.
-    pub(in crate::geometry) owner_transition: [Option<u32>; 2],
-    pub(in crate::geometry) origins: Vec<VoronoiEdgeOrigin>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::geometry) struct VoronoiDirectedEdgeUse {
-    pub(in crate::geometry) edge: u32,
-    pub(in crate::geometry) forward: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(in crate::geometry) struct VoronoiDartReceipt {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes producer dart identity")
-    )]
-    pub(in crate::geometry) id: u32,
-    pub(in crate::geometry) origin: u32,
-    pub(in crate::geometry) target: u32,
-    pub(in crate::geometry) twin: Option<u32>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes edge-to-dart incidence")
-    )]
-    pub(in crate::geometry) edge: u32,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes exact face incidence")
-    )]
-    pub(in crate::geometry) face: Option<u32>,
-    pub(in crate::geometry) owner: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub(in crate::geometry) struct VoronoiCellReceipt {
     pub(in crate::geometry) owner: u32,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes exact cell face identity")
-    )]
-    pub(in crate::geometry) face: Option<u32>,
-    pub(in crate::geometry) shell: Vec<VoronoiDirectedEdgeUse>,
-    pub(in crate::geometry) holes: Vec<Vec<VoronoiDirectedEdgeUse>>,
-}
-
-#[derive(Clone, Debug)]
-pub(in crate::geometry) struct VoronoiSeparatorReceipt {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes separator site identity")
-    )]
-    pub(in crate::geometry) sites: [u32; 2],
-    pub(in crate::geometry) vertices: Vec<u32>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "V2 consumes ordered separator edge identity")
-    )]
-    pub(in crate::geometry) edges: Vec<u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::geometry) struct VoronoiAssignmentReceipt {
-    pub(in crate::geometry) vertex: u32,
-    pub(in crate::geometry) embedded: u32,
-    pub(in crate::geometry) point: XY,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(in crate::geometry) enum VoronoiEdgeOrigin {
-    SourceClip { segment: u32 },
-    Bisector { sites: [u32; 2] },
-    Frame { side: VoronoiFrameSide },
 }
 
 #[derive(Clone, Debug)]
 pub(in crate::geometry) struct VoronoiRingEdgeRole {
     pub(in crate::geometry) edge: Option<u32>,
-    pub(in crate::geometry) forward: bool,
-    pub(in crate::geometry) origins: Vec<VoronoiEdgeOrigin>,
 }

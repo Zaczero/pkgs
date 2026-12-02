@@ -50,6 +50,18 @@ pub(crate) fn coordinates_object(
             PyList::new(py, values)?.unbind().into()
         },
         geometry::Shape::Empty(..) => PyList::empty(py).unbind().into(),
+        geometry::Shape::Extended(extended) => match extended.parts() {
+            crate::geometry::ExtendedParts::Coords(coords) => {
+                points_to_py(py, coords, layout)?.unbind().into()
+            },
+            crate::geometry::ExtendedParts::Members(members) => {
+                let values = members
+                    .iter()
+                    .map(|member| coordinates_object(py, member, layout))
+                    .collect::<pyo3::PyResult<Vec<_>>>()?;
+                PyList::new(py, values)?.unbind().into()
+            },
+        },
     };
     Ok(value)
 }
@@ -59,8 +71,8 @@ pub(crate) fn polygon_coordinates_object<'py>(
     polygon: &Polygon,
     layout: Option<CoordinateAxes>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let values: Vec<Py<PyAny>> = std::iter::once(&polygon.shell)
-        .chain(polygon.holes.iter())
+    let values: Vec<Py<PyAny>> = polygon
+        .rings()
         .map(|ring| Ok(points_to_py(py, ring, layout)?.unbind().into()))
         .collect::<pyo3::PyResult<Vec<_>>>()?;
     PyList::new(py, values)

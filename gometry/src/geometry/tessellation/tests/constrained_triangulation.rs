@@ -154,3 +154,59 @@ fn constrained_triangulation_names_shell_backtracking() {
         "polygon shell overlaps itself",
     );
 }
+#[test]
+fn refinement_retains_a_publishable_mesh_when_the_row_budget_is_nearly_used() {
+    let source = Shape::Polygon(polygon(
+        vec![xy(0.0, 0.0), xy(20.0, 0.0), xy(20.0, 20.0), xy(0.0, 20.0)],
+        Vec::new(),
+    ));
+    let mut budget = ExpansionBudget::new("triangulate", "max_area");
+    budget
+        .add(crate::geometry::GENERATED_ITEM_LIMIT - 32)
+        .unwrap();
+    let vertices = source
+        .constrained_delaunay_vertices_budgeted(
+            CdtRefinement::On {
+                min_angle: Some(crate::Positive::try_new("min_angle", 180.0).unwrap()),
+                max_area: Some(crate::Positive::try_new("max_area", 0.01).unwrap()),
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert!(
+        vertices.len() > 8,
+        "area refinement proceeds despite the impossible angle"
+    );
+    assert!(vertices.len() <= 32);
+    assert_eq!(
+        budget.used(),
+        crate::geometry::GENERATED_ITEM_LIMIT - 32 + vertices.len()
+    );
+    let mut edges = std::collections::BTreeMap::new();
+    let mut area = 0.0;
+    for &[a, b, c, closure] in vertices.as_chunks::<4>().0 {
+        assert_eq!(a, closure);
+        let signed = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        assert!(signed > 0.0);
+        area += 0.5 * signed;
+        for (a, b) in [(a, b), (b, c), (c, a)] {
+            let key = |point: Point| (point.x.to_bits(), point.y.to_bits());
+            let (a, b) = if key(a) < key(b) { (a, b) } else { (b, a) };
+            *edges.entry((key(a), key(b))).or_insert(0_usize) += 1;
+        }
+    }
+    assert!((area - 400.0).abs() < 1.0e-9);
+    for (((ax, ay), (bx, by)), count) in edges {
+        let [ax, ay, bx, by] = [ax, ay, bx, by].map(f64::from_bits);
+        let box_side = |start: f64, end: f64| {
+            (start == 0.0 || matches!(start, 20.0))
+                && crate::geometry::same_topological_coordinate(start, end)
+        };
+        let boundary = box_side(ax, bx) || box_side(ay, by);
+        assert_eq!(
+            count,
+            if boundary { 1 } else { 2 },
+            "conforming complete side uses"
+        );
+    }
+}

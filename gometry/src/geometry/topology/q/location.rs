@@ -1,13 +1,14 @@
 use super::{
-    Bounds, CanonicalQNodeKey, De9im, Dimension, ExactChartPoint, ExactGeographicPointLocation,
-    ExactGeographicQ, ExactGeographicRectangleLocation, ExactGeographicTopology, ExactRational,
-    GeographicFrame, GeometryErrorKind, GlobalFaceId, Loc, Point, QNodeId, QNodeKey, QRowLocations,
+    Bounds, De9im, Dimension, ExactChartPoint, ExactGeographicPointLocation, ExactGeographicQ,
+    ExactGeographicRectangleLocation, ExactGeographicTopology, ExactRational, GeographicFrame,
+    GeometryErrorKind, GlobalFaceId, GlobalFaceRowLocations, Loc, Point, QNodeId, QRowLocations,
     ResourceError, Result, Shape, SourceRowId, ValidationIssue, validity,
 };
+use crate::geometry::numerics::product::ExactSign;
 
 impl QRowLocations<'_> {
     pub(in crate::geometry::topology) fn face(&self, face: GlobalFaceId) -> Loc {
-        location_in_global_face(&self.topology.q, face, self.row).geometry
+        location_in_global_face(self.support, face, self.row).geometry
     }
 
     pub(in crate::geometry::topology) fn span(&self, span_index: usize) -> Result<Option<Loc>> {
@@ -18,46 +19,46 @@ impl QRowLocations<'_> {
             return Ok(None);
         }
         Ok(Some(
-            locate_q_span(&self.topology.q, span_index, self.row).geometry,
+            locate_q_span(&self.topology.q, self.support, span_index, self.row).geometry,
         ))
     }
 
     pub(in crate::geometry::topology) fn node(&self, node: QNodeId) -> Result<Loc> {
-        Ok(locate_q_node(&self.topology.q, node, self.row)?.geometry)
+        Ok(locate_q_node(&self.topology.q, self.support, node, self.row)?.geometry)
     }
 }
 
 impl ExactGeographicTopology {
-    pub(in crate::geometry::topology) fn canonical_node_key(
+    /// Lend a row only when its original source regions were admitted.
+    pub(super) fn known_row_locations(
         &self,
-        node: QNodeId,
-    ) -> Result<CanonicalQNodeKey<'_>> {
-        let q_node = self.q.nodes.get(node.0 as usize).ok_or_else(|| {
-            GeometryErrorKind::Invalid("canonical Q coordinate references an unknown node".into())
-        })?;
-        let QNodeKey::Source(source) = &q_node.key else {
-            let QNodeKey::Cut(latitude) = &q_node.key else {
-                unreachable!("QNodeKey has exactly Source and Cut variants");
-            };
-            return Ok(CanonicalQNodeKey::Cut {
-                longitude: &self.q.cut,
-                latitude,
-            });
-        };
-        self.chart
-            .nodes
-            .get(source.0 as usize)
-            .map(|chart_node| CanonicalQNodeKey::Chart(&chart_node.key))
-            .ok_or_else(|| {
-                GeometryErrorKind::Invalid(
-                    "canonical Q coordinate references an unknown chart node".into(),
-                )
-                .into()
-            })
+        row: SourceRowId,
+    ) -> Result<Option<QRowLocations<'_>>> {
+        if row.0 as usize >= self.sources.row_count {
+            return Err(GeometryErrorKind::message(
+                "Q row location references an unknown source row",
+            ));
+        }
+        Ok(self.q.support.row_is_known(row).then(|| QRowLocations {
+            topology: self,
+            support: self.q.support.known_locations(),
+            row,
+        }))
     }
 
     pub(crate) fn validity_issue(&self, shape: &Shape) -> Result<Option<ValidationIssue>> {
         validity::issue(self, shape)
+    }
+
+    /// Diagnose each original row without rebuilding its source incidence.
+    ///
+    /// `rows` must be this inventory's original shapes, in source-row order;
+    /// they supply row-local diagnostic paths, never geometry or membership.
+    pub(in crate::geometry::topology) fn row_validity_issues<S: std::borrow::Borrow<Shape>>(
+        &self,
+        rows: &[S],
+    ) -> Result<Vec<Option<ValidationIssue>>> {
+        validity::row_issues(self, rows)
     }
 
     pub(crate) fn self_intersection_points(&self, shape: &Shape) -> Result<Vec<Point>> {
@@ -124,11 +125,11 @@ pub(in crate::geometry::topology::q) fn lift_query_point(
 }
 
 pub(in crate::geometry::topology::q) fn q_face_has_row(
-    q: &ExactGeographicQ,
+    support: &GlobalFaceRowLocations,
     face: GlobalFaceId,
     row: SourceRowId,
 ) -> bool {
-    q.face_rows.contains(face, row)
+    support.face_rows.contains(face, row)
 }
 
 pub(in crate::geometry::topology::q) const fn area_location(any: bool, all: bool) -> Loc {
@@ -186,36 +187,25 @@ pub(in crate::geometry::topology::q) const fn location_in_area_face(
 }
 
 pub(in crate::geometry::topology::q) fn location_in_global_face(
-    q: &ExactGeographicQ,
+    support: &GlobalFaceRowLocations,
     face: GlobalFaceId,
     row: SourceRowId,
 ) -> ExactGeographicPointLocation {
-    location_in_area_face(q_face_has_row(q, face, row))
-}
-
-pub(in crate::geometry::topology::q) fn q_node_fan(
-    q: &ExactGeographicQ,
-    node_index: usize,
-) -> Result<(usize, usize)> {
-    let offsets = q
-        .outgoing_offsets
-        .get(node_index..)
-        .and_then(|tail| tail.get(..2))
-        .ok_or_else(|| GeometryErrorKind::Invalid("Q node has no outgoing fan".into()))?;
-    let [start, end] = offsets else {
-        return Err(GeometryErrorKind::Invalid("Q node has an invalid outgoing fan".into()).into());
-    };
-    Ok((*start, *end))
+    location_in_area_face(q_face_has_row(support, face, row))
 }
 
 pub(in crate::geometry::topology::q) fn locate_q_node(
     q: &ExactGeographicQ,
+    support: &GlobalFaceRowLocations,
     node: QNodeId,
     row: SourceRowId,
 ) -> Result<ExactGeographicPointLocation> {
     let node_index = node.0 as usize;
-    let (start, end) = q_node_fan(q, node_index)?;
-    let (area_any, area_all, curve, collapsed_degree) = if start == end {
+    let fan = q
+        .node_fans()
+        .get_row(node_index)
+        .ok_or_else(|| GeometryErrorKind::Invalid("Q node has no outgoing fan".into()))?;
+    let (area_any, area_all, curve, collapsed_degree) = if fan.is_empty() {
         let face = q
             .source_node_faces
             .get(node_index)
@@ -224,12 +214,9 @@ pub(in crate::geometry::topology::q) fn locate_q_node(
             .ok_or_else(|| {
                 GeometryErrorKind::Invalid("an isolated Q node has no host face".into())
             })?;
-        let inside = q_face_has_row(q, face, row);
+        let inside = q_face_has_row(support, face, row);
         (inside, inside, false, false)
     } else {
-        let fan = q.outgoing.get(start..end).ok_or_else(|| {
-            GeometryErrorKind::Invalid("Q node has an invalid outgoing fan".into())
-        })?;
         let (mut area_any, mut area_all) = (false, true);
         let (mut curve, mut collapsed_degree) = (false, false);
         for &dart_id in fan {
@@ -242,7 +229,7 @@ pub(in crate::geometry::topology::q) fn locate_q_node(
                 .ok_or_else(|| {
                     GeometryErrorKind::Invalid("Q node dart face has no global identity".into())
                 })?;
-            let inside = q_face_has_row(q, global, row);
+            let inside = q_face_has_row(support, global, row);
             area_any |= inside;
             area_all &= inside;
 
@@ -257,14 +244,14 @@ pub(in crate::geometry::topology::q) fn locate_q_node(
                 continue;
             }
             let line = q.span_line_rows.contains(span_index, row);
-            let collapsed = q.span_collapsed_rows.contains(span_index, row);
+            let collapsed = support.span_collapsed_rows.contains(span_index, row);
             curve |= line || collapsed;
             collapsed_degree ^= collapsed && !line;
         }
         (area_any, area_all, curve, collapsed_degree)
     };
     let line_boundary = q.node_line_boundary_rows.contains(node_index, row);
-    let point = q.node_point_rows.contains(node_index, row);
+    let point = support.node_point_rows.contains(node_index, row);
     Ok(point_location_from_support(&PointSupport {
         area: area_location(area_any, area_all),
         curve: CurveSupport {
@@ -278,22 +265,23 @@ pub(in crate::geometry::topology::q) fn locate_q_node(
 
 pub(in crate::geometry::topology::q) fn locate_q_span(
     q: &ExactGeographicQ,
+    support: &GlobalFaceRowLocations,
     span_index: usize,
     row: SourceRowId,
 ) -> ExactGeographicPointLocation {
     let Some([left, right]) = q.span_global_faces.get(span_index).copied().flatten() else {
         let curve = q.span_line_rows.contains(span_index, row)
-            || q.span_collapsed_rows.contains(span_index, row);
+            || support.span_collapsed_rows.contains(span_index, row);
         let location = if curve { Loc::Interior } else { Loc::Exterior };
         return ExactGeographicPointLocation {
             geometry: location,
             area: Loc::Exterior,
         };
     };
-    let left_area = q_face_has_row(q, left, row);
-    let right_area = q_face_has_row(q, right, row);
+    let left_area = q_face_has_row(support, left, row);
+    let right_area = q_face_has_row(support, right, row);
     let line = q.span_line_rows.contains(span_index, row);
-    let collapsed = q.span_collapsed_rows.contains(span_index, row);
+    let collapsed = support.span_collapsed_rows.contains(span_index, row);
     point_location_from_support(&PointSupport {
         area: area_location(left_area || right_area, left_area && right_area),
         curve: CurveSupport {
@@ -315,11 +303,18 @@ pub(in crate::geometry::topology) fn row_locations(
         )
         .into());
     }
-    Ok(QRowLocations { topology, row })
+    Ok(QRowLocations {
+        topology,
+        support: topology.q.support()?,
+        row,
+    })
 }
 
+/// Test the row transition on a ray displaced infinitesimally toward increasing
+/// chart latitude. The query starts in the cut interval above its latitude.
 pub(in crate::geometry::topology::q) fn span_crosses_north_ray(
     q: &ExactGeographicQ,
+    support: &GlobalFaceRowLocations,
     span_index: usize,
     point: &ExactChartPoint,
     row: SourceRowId,
@@ -327,7 +322,7 @@ pub(in crate::geometry::topology::q) fn span_crosses_north_ray(
     let Some([left, right]) = q.span_global_faces.get(span_index).copied().flatten() else {
         return Ok(false);
     };
-    if q_face_has_row(q, left, row) == q_face_has_row(q, right, row) {
+    if q_face_has_row(support, left, row) == q_face_has_row(support, right, row) {
         return Ok(false);
     }
     let span = q
@@ -361,7 +356,11 @@ pub(in crate::geometry::topology::q) fn span_crosses_north_ray(
     let hit_x = low
         .x
         .try_add(&point.y.try_subtract(&low.y)?.try_product(&slope)?)?;
-    Ok(hit_x.try_cmp(&q.cut)?.is_gt() && hit_x.try_cmp(&point.x)?.is_lt())
+    let cut_order = hit_x.try_cmp(&q.cut)?;
+    // At a cut event the infinitesimal displacement puts the hit inside
+    // this ray only when its chart longitude increases with latitude.
+    let after_cut = cut_order.is_gt() || (cut_order.is_eq() && slope.sign() == ExactSign::Positive);
+    Ok(after_cut && hit_x.try_cmp(&point.x)?.is_lt())
 }
 
 pub(in crate::geometry::topology::q) fn exact_pair_relation(
@@ -376,7 +375,9 @@ pub(in crate::geometry::topology::q) fn exact_pair_relation(
     let q = &topology.q;
     let left = row_locations(topology, SourceRowId(0))?;
     let right = row_locations(topology, SourceRowId(1))?;
-    let mut matrix = De9im::empty_disjoint();
+    // Unlike the plane, the geographic surface can be entirely occupied.
+    // Face witnesses, not a planar default, establish exterior intersection.
+    let mut matrix = De9im([b'F'; 9]);
 
     for face in 0..q.global_face_count {
         let face = GlobalFaceId(u32::try_from(face).map_err(|_| ResourceError::SizeOverflow)?);

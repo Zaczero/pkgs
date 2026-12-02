@@ -570,7 +570,13 @@ fn certified_parts_serialize_polygon_line_and_isolated_point() {
         .emission_plan(&partition, &topology, &edges, &faces)
         .unwrap();
     let (points, lines, polygons) = plan
-        .emit_xy_parts(&partition, &topology, &edges, "test")
+        .emit_xy_parts(
+            &partition,
+            &topology,
+            &edges,
+            "test",
+            &mut ExpansionBudget::for_input("test", "publication"),
+        )
         .unwrap();
     assert_eq!(
         points
@@ -585,8 +591,10 @@ fn certified_parts_serialize_polygon_line_and_isolated_point() {
     assert_eq!(endpoints, [6.0, 8.0]);
     assert_eq!(lines[0].ys(), [1.0, 1.0]);
     assert_eq!(polygons.len(), 1);
-    assert!(polygons[0].holes.is_empty());
-    let shell = &polygons[0].shell;
+    assert!(polygons[0].holes().next().is_none());
+    let shell = polygons[0]
+        .shell()
+        .expect("fixture polygon has a stored shell");
     assert_eq!(shell.coords().xs().len(), 5);
     let mut corners: Vec<_> = shell
         .iter()
@@ -617,7 +625,13 @@ fn certified_line_serialization_keeps_bends_and_protected_vertices() {
         .emission_plan(&partition, &topology, &edges, &faces)
         .unwrap();
     let (points, lines, polygons) = plan
-        .emit_xy_parts(&partition, &topology, &edges, "test")
+        .emit_xy_parts(
+            &partition,
+            &topology,
+            &edges,
+            "test",
+            &mut ExpansionBudget::for_input("test", "publication"),
+        )
         .unwrap();
     assert!(points.is_empty());
     assert!(polygons.is_empty());
@@ -662,7 +676,13 @@ fn certified_line_serialization_closes_cycles_and_stops_at_junctions(#[case] spu
         .emission_plan(&partition, &topology, &edges, &faces)
         .unwrap();
     let (points, lines, polygons) = plan
-        .emit_xy_parts(&partition, &topology, &edges, "test")
+        .emit_xy_parts(
+            &partition,
+            &topology,
+            &edges,
+            "test",
+            &mut ExpansionBudget::for_input("test", "publication"),
+        )
         .unwrap();
     assert!(points.is_empty());
     assert!(polygons.is_empty());
@@ -750,26 +770,36 @@ fn selected_polygon_walks_keep_an_island_inside_a_hole_separate() {
         12
     );
     let (points, lines, polygons) = plan
-        .emit_xy_parts(&partition, &topology, &edges, "test")
+        .emit_xy_parts(
+            &partition,
+            &topology,
+            &edges,
+            "test",
+            &mut ExpansionBudget::for_input("test", "publication"),
+        )
         .unwrap();
     assert!(points.is_empty());
     assert!(lines.is_empty());
     assert_eq!(polygons.len(), 2);
     let outer = polygons
         .iter()
-        .find(|polygon| !polygon.holes.is_empty())
+        .find(|polygon| polygon.holes().next().is_some())
         .unwrap();
-    assert_eq!(outer.holes.len(), 1);
+    assert_eq!(outer.holes().len(), 1);
     assert!(
         outer
-            .shell
+            .shell()
+            .expect("fixture polygon has a stored shell")
             .coords()
             .xs()
             .iter()
             .all(|&x| x == 0.0 || x == 10.0)
     );
     assert!(
-        outer.holes[0]
+        outer
+            .holes()
+            .next()
+            .expect("the outer polygon has one hole")
             .coords()
             .xs()
             .iter()
@@ -777,11 +807,12 @@ fn selected_polygon_walks_keep_an_island_inside_a_hole_separate() {
     );
     let island = polygons
         .iter()
-        .find(|polygon| polygon.holes.is_empty())
+        .find(|polygon| polygon.holes().next().is_none())
         .unwrap();
     assert!(
         island
-            .shell
+            .shell()
+            .expect("fixture polygon has a stored shell")
             .coords()
             .xs()
             .iter()

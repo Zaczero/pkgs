@@ -1,10 +1,9 @@
-use super::transform::TargetLongitudeOutput;
 use super::{
-    CoordSeq, CoordSeqBuilder, CoordinateAxes, CsrOffsetBuilder, GeographicFrame,
-    PackedColumnOutput, PackedColumns, Point, RowSelectionRef, TransformFailure, batch_err,
-    row_err, storage,
+    CoordSeq, CoordSeqBuilder, CoordinateAxes, CsrOffsetBuilder, PackedColumnOutput, PackedColumns,
+    Point, RowSelectionRef, TransformFailure, batch_err, row_err, storage,
 };
 use crate::error::BatchResult;
+use crate::geometry::storage::areal::{PolygonRegionRow, PolygonRegionsBuilder};
 
 fn finish_pointwise_coords(builder: CoordSeqBuilder, has_missing: bool) -> BatchResult<CoordSeq> {
     if has_missing {
@@ -75,6 +74,7 @@ fn whole_selected_columns(columns: PackedColumns<'_>) -> Option<PackedColumnOutp
             coords: polygons.coords().clone(),
             ring_offsets: polygons.ring_offsets.clone(),
             polygon_offsets: polygons.polygon_offsets.clone(),
+            regions: polygons.regions.clone(),
         }),
     }
 }
@@ -95,31 +95,26 @@ fn quantize_output(
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
         } => PackedColumnOutput::Polygons {
             coords: coords.quantize(precision)?,
             ring_offsets,
             polygon_offsets,
+            regions,
         },
     })
 }
 
-pub(super) fn canonicalize_transformed_points(
-    coordinates: &CoordSeq,
-    frame: GeographicFrame,
-) -> crate::error::Result<CoordSeq> {
-    coordinates.try_map_points(|point| {
-        frame
-            .canonical_computed_point(point)
-            .map_err(|error| crate::crs::CrsError::invalid(error.to_string()))
-    })
-}
-
 pub(super) fn transform_selected_coords(
-    transformer: &crate::crs::TransformPlan,
+    execute: &impl Fn(
+        &mut [f64],
+        &mut [f64],
+        crate::ZtLanes<'_>,
+    ) -> std::result::Result<(), TransformFailure>,
+    source_sheet: crate::crs::SourceCoordinateSheet,
     coords: &CoordSeq,
     indices: impl IntoIterator<Item = usize>,
     capacity: usize,
-    target_output: TargetLongitudeOutput,
 ) -> std::result::Result<CoordSeq, TransformFailure> {
     let mut xs = Vec::with_capacity(capacity);
     let mut ys = Vec::with_capacity(capacity);
@@ -127,7 +122,10 @@ pub(super) fn transform_selected_coords(
     let mut ms = coords.ms().map(|_| Vec::with_capacity(capacity));
     for physical in indices {
         let point = coords.point_at(physical);
-        xs.push(point.x);
+        let longitude = source_sheet
+            .longitude(point.x)
+            .map_err(|error| TransformFailure::at(error, xs.len()))?;
+        xs.push(longitude);
         ys.push(point.y);
         if let Some(output) = zs.as_mut() {
             output.push(point.z().expect("Z output preserves the source axis"));
@@ -139,13 +137,8 @@ pub(super) fn transform_selected_coords(
     let zt = zs.as_mut().map_or(crate::Zt::None, |values| {
         crate::Zt::Z(values.as_mut_slice())
     });
-    match target_output {
-        TargetLongitudeOutput::Canonical => {
-            transformer.transform_coordinates_indexed(&mut xs, &mut ys, zt)?;
-        },
-        TargetLongitudeOutput::ContinuousChart => {
-            transformer.transform_coordinates_indexed_for_shape(&mut xs, &mut ys, zt)?;
-        },
+    if !xs.is_empty() {
+        execute(&mut xs, &mut ys, zt)?;
     }
     Ok(CoordSeq::try_from_vecs(xs, ys, zs, ms)?)
 }
@@ -205,17 +198,24 @@ pub(crate) fn map_selected_points(
             let mut builder = CoordSeqBuilder::with_capacity(output_axes, capacity);
             let mut rings = CsrOffsetBuilder::with_capacity(ring_capacity);
             let mut polygon_offsets = CsrOffsetBuilder::with_capacity(polygons.rows());
+            let mut regions = PolygonRegionsBuilder::new(polygons.rows(), ring_capacity);
             let mut ring_count = 0_usize;
             for logical in 0..polygons.rows() {
-                if !polygons.is_missing(logical) {
+                if polygons.is_missing(logical) {
+                    regions.push(PolygonRegionRow::Empty, logical);
+                } else {
                     let packed_row = polygons.packed_row(logical);
-                    let row_rings = packed_row
-                        .polygon_rings()
-                        .expect("packed polygon row has a ring range");
-                    for ring in row_rings.clone() {
-                        let window = packed_row
-                            .polygon_ring_window(ring)
-                            .expect("ring lies in its admitted polygon row");
+                    let windows = packed_row
+                        .polygon_ring_windows()
+                        .expect("packed polygon row has ring windows");
+                    let row_ring_count = windows.len();
+                    regions.push(
+                        packed_row
+                            .polygon_region()
+                            .expect("packed polygon row has region metadata"),
+                        logical,
+                    );
+                    for window in windows {
                         for physical in window {
                             builder.push(
                                 map(polygons.coords().point_at(physical))
@@ -226,7 +226,7 @@ pub(crate) fn map_selected_points(
                             .push_end(builder.len(), i32::MAX as usize)
                             .map_err(batch_err)?;
                     }
-                    ring_count = ring_count.wrapping_add(row_rings.len());
+                    ring_count = ring_count.wrapping_add(row_ring_count);
                 }
                 polygon_offsets
                     .push_end(ring_count, i32::MAX as usize)
@@ -234,13 +234,19 @@ pub(crate) fn map_selected_points(
             }
             let coords = finish_pointwise_coords(builder, polygons.missing.is_some())?;
             let len = coords.len();
+            let ring_offsets = rings.finish(len).map_err(batch_err)?.cast_level();
+            let polygon_offsets = polygon_offsets
+                .finish(ring_count)
+                .map_err(batch_err)?
+                .cast_level();
+            let regions = regions
+                .finish(coords.axes(), &ring_offsets, &polygon_offsets)
+                .map_err(batch_err)?;
             Ok(PackedColumnOutput::Polygons {
                 coords,
-                ring_offsets: rings.finish(len).map_err(batch_err)?.cast_level(),
-                polygon_offsets: polygon_offsets
-                    .finish(ring_count)
-                    .map_err(batch_err)?
-                    .cast_level(),
+                ring_offsets,
+                polygon_offsets,
+                regions,
             })
         },
     }

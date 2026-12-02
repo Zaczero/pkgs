@@ -177,6 +177,35 @@ pub(crate) struct OwnedArrowArray {
     pub(super) data: ArrayData,
 }
 
+impl OwnedArrowArray {
+    /// Publish plain EWKB storage, deliberately without a GeoArrow extension label.
+    pub(crate) fn large_binary(data: arrow_array::LargeBinaryArray) -> Self {
+        use arrow_array::Array as _;
+        Self {
+            schema: Arc::new(AdmittedArrowSchema {
+                format: Arc::new("Z".to_owned()),
+                name: Arc::default(),
+                metadata: Arc::default(),
+                flags: Flags::NULLABLE.bits(),
+                dictionary: AdmittedDictionary::Absent,
+                children: Arc::default(),
+            }),
+            data: data.into_data(),
+        }
+    }
+
+    /// Return physical storage only for plain Arrow arrays. Extension metadata can change
+    /// the meaning of identical bytes (notably spherical vs planar GeoArrow WKB).
+    pub(crate) fn plain_wkb_storage(&self) -> PyResult<&ArrayData> {
+        if self.schema.extension_name()?.is_some() {
+            return Err(PyTypeError::new_err(
+                "from_wkb expects a plain binary column; use from_arrow for GeoArrow extension metadata",
+            ));
+        }
+        Ok(&self.data)
+    }
+}
+
 /// An immutable Arrow-backed property value.
 ///
 /// Values retain their Arrow type and can be converted to a Python value or

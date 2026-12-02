@@ -32,6 +32,64 @@ fn exact_point_query_locates_areal_faces_and_boundaries() {
 }
 
 #[test]
+fn exact_point_query_is_independent_of_cut_at_sloped_boundary_latitude() {
+    // The two midpoint stations are collinear subdivisions. Adding either
+    // one moves the cut to the other slope without changing the cap.
+    let caps = [
+        (
+            "rising rim at the cut",
+            "POLYGON((-150 78,-60 82,0 82,45 80,90 78,150 78,-150 78))",
+            Some(-105.),
+        ),
+        (
+            "falling rim at the cut",
+            "POLYGON((-150 78,-105 80,-60 82,0 82,90 78,150 78,-150 78))",
+            Some(45.),
+        ),
+        (
+            "no cut event at the probe latitude",
+            "POLYGON((-150 78,-105 80,-60 82,0 82,45 80,90 78,150 78,-150 78))",
+            None,
+        ),
+    ];
+    let latitude = ExactRational::from_f64(80.);
+    for (name, wkt, cut_at_probe_latitude) in caps {
+        let shape = crate::io::parse_wkt(wkt).unwrap();
+        let topology = exact_topology(&shape);
+        assert_eq!(
+            topology
+                .q
+                .cut_index
+                .events
+                .iter()
+                .any(|event| event.y == latitude),
+            cut_at_probe_latitude.is_some(),
+            "{name}"
+        );
+        if let Some(cut) = cut_at_probe_latitude {
+            assert_eq!(topology.q.cut, ExactRational::from_f64(cut), "{name}");
+        }
+        // Latitude 80 intersects the rising and falling sides at -105 and
+        // 45 respectively. The north cap lies outside that open x interval.
+        for (longitude, expected) in [
+            (-110., Loc::Interior),
+            (-105., Loc::Boundary),
+            (-100., Loc::Exterior),
+            (40., Loc::Exterior),
+            (45., Loc::Boundary),
+            (50., Loc::Interior),
+        ] {
+            let probe = Point::new_raw_xy(longitude, 80.);
+            assert_eq!(
+                topology.locate_point(probe).unwrap().area,
+                expected,
+                "{name}: {probe:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_point_query_includes_line_and_isolated_point_support() {
     let line = Shape::LineString(
         LineSeq::try_new(

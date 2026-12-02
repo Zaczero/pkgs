@@ -7,7 +7,10 @@ fn polygon_with_shell_xy<'a>(polygons: &'a [Shape], xs: &[f64], ys: &[f64]) -> &
     polygons
         .iter()
         .filter_map(polygon_output)
-        .find(|polygon| polygon.shell.coords().xs() == xs && polygon.shell.coords().ys() == ys)
+        .find(|polygon| {
+            let shell = polygon.shell().expect("fixture polygon has a stored shell");
+            shell.coords().xs() == xs && shell.coords().ys() == ys
+        })
         .expect("polygon with the literal shell is emitted")
 }
 
@@ -21,6 +24,7 @@ fn polygon_output(shape: &Shape) -> Option<&Polygon> {
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => None,
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
 }
 
@@ -34,6 +38,7 @@ fn line_string_output(shape: &Shape) -> Option<&LineSeq> {
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
         | Shape::Empty(..) => None,
+        Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
     }
 }
 
@@ -58,6 +63,7 @@ fn linework_selection_keeps_minimal_faces_and_disconnected_support() {
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(faces.len(), 4);
@@ -69,7 +75,7 @@ fn linework_selection_keeps_minimal_faces_and_disconnected_support() {
     ] {
         let polygon = polygon_with_shell_xy(&faces, xs, ys);
         assert!(
-            polygon.holes.is_empty(),
+            polygon.holes().next().is_none(),
             "each crossing-square cell is a simple triangle"
         );
     }
@@ -95,6 +101,7 @@ fn linework_selection_keeps_minimal_faces_and_disconnected_support() {
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(parts.len(), 3);
@@ -103,6 +110,59 @@ fn linework_selection_keeps_minimal_faces_and_disconnected_support() {
         3.0,
         max_relative = 64.0 * f64::EPSILON,
     );
+}
+
+#[test]
+fn build_area_uses_shell_nesting_instead_of_face_adjacency_depth() {
+    for (wkt, area, components, holes) in [
+        (
+            "MULTILINESTRING ((0 0,3 0,3 3,0 3,0 0),(1 1,4 1,4 4,1 4,1 1))",
+            14.0,
+            1,
+            0,
+        ),
+        (
+            "MULTILINESTRING ((0 0,6 0,6 6,0 6,0 0),(1 1,5 1,5 5,1 5,1 1),(2 2,4 2,4 4,2 4,2 2))",
+            24.0,
+            2,
+            1,
+        ),
+    ] {
+        let source = crate::io::parse_wkt(wkt).unwrap();
+        let inventory = ExactSourceInventory::from_shapes(&[&source]).unwrap();
+        let mut budget = ExpansionBudget::new("build_area", "native shell nesting");
+        let mut partition = inventory.partition(&mut budget).unwrap();
+        let parts = inventory
+            .linework_polygons(
+                &mut partition,
+                true,
+                "build_area",
+                CoordinateAxes::XY,
+                false,
+                &crate::geometry::SourceArcContext::cartesian(),
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(parts.len(), components, "{wkt}");
+        assert_eq!(
+            parts
+                .iter()
+                .map(|part| {
+                    let Shape::Polygon(polygon) = part else {
+                        panic!("area part is not polygonal")
+                    };
+                    polygon.holes().count()
+                })
+                .sum::<usize>(),
+            holes,
+            "{wkt}"
+        );
+        approx::assert_relative_eq!(
+            parts.iter().map(Shape::area).sum::<f64>(),
+            area,
+            max_relative = 64.0 * f64::EPSILON,
+        );
+    }
 }
 
 #[test]
@@ -128,6 +188,7 @@ fn polygonize_emission_preserves_hosts_across_disconnected_cycles() {
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(polygons.len(), 2);
@@ -139,16 +200,22 @@ fn polygonize_emission_preserves_hosts_across_disconnected_cycles() {
         .get(1)
         .and_then(polygon_output)
         .expect("the inner face is emitted");
-    assert_ring_xy(&annulus.shell, &[0.0, 8.0, 8.0, 0.0, 0.0], &[
-        0.0, 0.0, 8.0, 8.0, 0.0,
-    ]);
-    assert_eq!(annulus.holes.len(), 1);
-    let hole = annulus.holes.first().expect("the annulus has its hole");
+    assert_ring_xy(
+        annulus.shell().expect("fixture polygon has a stored shell"),
+        &[0.0, 8.0, 8.0, 0.0, 0.0],
+        &[0.0, 0.0, 8.0, 8.0, 0.0],
+    );
+    assert_eq!(annulus.holes().len(), 1);
+    let hole = annulus.holes().next().expect("the annulus has its hole");
     assert_ring_xy(hole, &[2.0, 2.0, 4.0, 4.0, 2.0], &[2.0, 4.0, 4.0, 2.0, 2.0]);
-    assert_ring_xy(&inner_face.shell, &[2.0, 4.0, 4.0, 2.0, 2.0], &[
-        2.0, 2.0, 4.0, 4.0, 2.0,
-    ]);
-    assert!(inner_face.holes.is_empty());
+    assert_ring_xy(
+        inner_face
+            .shell()
+            .expect("fixture polygon has a stored shell"),
+        &[2.0, 4.0, 4.0, 2.0, 2.0],
+        &[2.0, 2.0, 4.0, 4.0, 2.0],
+    );
+    assert!(inner_face.holes().next().is_none());
 
     let (topology, edges) = partition.local_topology().unwrap();
     let global = partition.global_faces(&topology, &edges).unwrap();
@@ -287,6 +354,7 @@ fn polygonize_full_certifies_diagnostic_lines_with_polygon_faces() {
             &[CoordinateAxes::XY],
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(full.polygons.len(), 2);
@@ -294,12 +362,16 @@ fn polygonize_full_certifies_diagnostic_lines_with_polygon_faces() {
         .expect("polygonize_full emits polygon faces");
     let upper = polygon_output(full.polygons.get(1).expect("the upper face is emitted"))
         .expect("polygonize_full emits polygon faces");
-    assert_ring_xy(&lower.shell, &[0.0, 4.0, 4.0, 0.0, 0.0], &[
-        0.0, 0.0, 2.0, 2.0, 0.0,
-    ]);
-    assert_ring_xy(&upper.shell, &[0.0, 4.0, 4.0, 0.0, 0.0], &[
-        2.0, 2.0, 4.0, 4.0, 2.0,
-    ]);
+    assert_ring_xy(
+        lower.shell().expect("fixture polygon has a stored shell"),
+        &[0.0, 4.0, 4.0, 0.0, 0.0],
+        &[0.0, 0.0, 2.0, 2.0, 0.0],
+    );
+    assert_ring_xy(
+        upper.shell().expect("fixture polygon has a stored shell"),
+        &[0.0, 4.0, 4.0, 0.0, 0.0],
+        &[2.0, 2.0, 4.0, 4.0, 2.0],
+    );
     assert_eq!(full.dangles.len(), 1);
     let row = full
         .dangles
@@ -347,6 +419,7 @@ fn polygonize_faces_attach_closed_holes_to_their_literal_hosts() {
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(polygons.len(), 4);
@@ -354,10 +427,10 @@ fn polygonize_faces_attach_closed_holes_to_their_literal_hosts() {
     let outer_a = polygon_with_shell_xy(&polygons, &[0.0, 8.0, 8.0, 0.0, 0.0], &[
         0.0, 0.0, 8.0, 8.0, 0.0,
     ]);
-    assert_eq!(outer_a.holes.len(), 1);
+    assert_eq!(outer_a.holes().len(), 1);
     let hole_a = outer_a
-        .holes
-        .first()
+        .holes()
+        .next()
         .expect("the first annulus has its hole");
     assert_ring_xy(hole_a, &[2.0, 2.0, 4.0, 4.0, 2.0], &[
         2.0, 4.0, 4.0, 2.0, 2.0,
@@ -366,15 +439,15 @@ fn polygonize_faces_attach_closed_holes_to_their_literal_hosts() {
     let inner_a = polygon_with_shell_xy(&polygons, &[2.0, 4.0, 4.0, 2.0, 2.0], &[
         2.0, 2.0, 4.0, 4.0, 2.0,
     ]);
-    assert!(inner_a.holes.is_empty());
+    assert!(inner_a.holes().next().is_none());
 
     let outer_b = polygon_with_shell_xy(&polygons, &[12.0, 20.0, 20.0, 12.0, 12.0], &[
         0.0, 0.0, 8.0, 8.0, 0.0,
     ]);
-    assert_eq!(outer_b.holes.len(), 1);
+    assert_eq!(outer_b.holes().len(), 1);
     let hole_b = outer_b
-        .holes
-        .first()
+        .holes()
+        .next()
         .expect("the second annulus has its hole");
     assert_ring_xy(hole_b, &[14.0, 14.0, 17.0, 17.0, 14.0], &[
         2.0, 5.0, 5.0, 2.0, 2.0,
@@ -383,7 +456,7 @@ fn polygonize_faces_attach_closed_holes_to_their_literal_hosts() {
     let inner_b = polygon_with_shell_xy(&polygons, &[14.0, 17.0, 17.0, 14.0, 14.0], &[
         2.0, 2.0, 5.0, 5.0, 2.0,
     ]);
-    assert!(inner_b.holes.is_empty());
+    assert!(inner_b.holes().next().is_none());
 }
 
 #[test]
@@ -408,32 +481,54 @@ fn polygonize_faces_keep_point_touching_and_tangent_hole_cycles_separate() {
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(polygons.len(), 2);
     let outer = polygons
         .iter()
         .filter_map(polygon_output)
-        .find(|polygon| polygon.shell.coords().xs().contains(&6.0))
+        .find(|polygon| {
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .xs()
+                .contains(&6.0)
+        })
         .expect("the outer bounded face is emitted");
-    assert_ring_xy(&outer.shell, &[0.0, 6.0, 6.0, 0.0, 0.0, 0.0], &[
-        0.0, 0.0, 6.0, 6.0, 3.0, 0.0,
-    ]);
-    assert_eq!(outer.holes.len(), 1);
+    assert_ring_xy(
+        outer.shell().expect("fixture polygon has a stored shell"),
+        &[0.0, 6.0, 6.0, 0.0, 0.0, 0.0],
+        &[0.0, 0.0, 6.0, 6.0, 3.0, 0.0],
+    );
+    assert_eq!(outer.holes().len(), 1);
     let hole = outer
-        .holes
-        .first()
+        .holes()
+        .next()
         .expect("the outer face has its tangent hole");
     assert_ring_xy(hole, &[0.0, 2.0, 2.0, 0.0], &[3.0, 4.0, 2.0, 3.0]);
     let triangle = polygons
         .iter()
         .filter_map(polygon_output)
-        .find(|polygon| polygon.shell.coords().xs().iter().all(|&x| x <= 2.0))
+        .find(|polygon| {
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .xs()
+                .iter()
+                .all(|&x| x <= 2.0)
+        })
         .expect("the bounded tangent triangle is emitted independently");
-    assert_ring_xy(&triangle.shell, &[0.0, 2.0, 2.0, 0.0], &[
-        3.0, 2.0, 4.0, 3.0,
-    ]);
-    assert!(triangle.holes.is_empty());
+    assert_ring_xy(
+        triangle
+            .shell()
+            .expect("fixture polygon has a stored shell"),
+        &[0.0, 2.0, 2.0, 0.0],
+        &[3.0, 2.0, 4.0, 3.0],
+    );
+    assert!(triangle.holes().next().is_none());
 
     let point_touch = [
         seg(0.0, 0.0, 2.0, 0.0),
@@ -456,27 +551,46 @@ fn polygonize_faces_keep_point_touching_and_tangent_hole_cycles_separate() {
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(polygons.len(), 2);
     let first = polygons
         .iter()
         .filter_map(polygon_output)
-        .find(|polygon| polygon.shell.coords().xs().contains(&0.0))
+        .find(|polygon| {
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .xs()
+                .contains(&0.0)
+        })
         .expect("the left point-touching face is emitted");
-    assert_ring_xy(&first.shell, &[0.0, 2.0, 2.0, 0.0, 0.0], &[
-        0.0, 0.0, 2.0, 2.0, 0.0,
-    ]);
-    assert!(first.holes.is_empty());
+    assert_ring_xy(
+        first.shell().expect("fixture polygon has a stored shell"),
+        &[0.0, 2.0, 2.0, 0.0, 0.0],
+        &[0.0, 0.0, 2.0, 2.0, 0.0],
+    );
+    assert!(first.holes().next().is_none());
     let second = polygons
         .iter()
         .filter_map(polygon_output)
-        .find(|polygon| polygon.shell.coords().xs().contains(&4.0))
+        .find(|polygon| {
+            polygon
+                .shell()
+                .expect("fixture polygon has a stored shell")
+                .coords()
+                .xs()
+                .contains(&4.0)
+        })
         .expect("the right point-touching face is emitted separately");
-    assert_ring_xy(&second.shell, &[2.0, 4.0, 4.0, 2.0, 2.0], &[
-        2.0, 2.0, 4.0, 4.0, 2.0,
-    ]);
-    assert!(second.holes.is_empty());
+    assert_ring_xy(
+        second.shell().expect("fixture polygon has a stored shell"),
+        &[2.0, 4.0, 4.0, 2.0, 2.0],
+        &[2.0, 2.0, 4.0, 4.0, 2.0],
+    );
+    assert!(second.holes().next().is_none());
 }
 
 #[test]
@@ -499,6 +613,7 @@ fn polygonize_keeps_collinear_partition_nodes_in_serialized_and_certified_bounda
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(polygons.len(), 1);
@@ -506,9 +621,11 @@ fn polygonize_keeps_collinear_partition_nodes_in_serialized_and_certified_bounda
         .first()
         .and_then(polygon_output)
         .expect("the closed linework emits a face");
-    assert_ring_xy(&polygon.shell, &[0.0, 1.0, 2.0, 2.0, 0.0, 0.0], &[
-        0.0, 0.0, 0.0, 2.0, 2.0, 0.0,
-    ]);
+    assert_ring_xy(
+        polygon.shell().expect("fixture polygon has a stored shell"),
+        &[0.0, 1.0, 2.0, 2.0, 0.0, 0.0],
+        &[0.0, 0.0, 0.0, 2.0, 2.0, 0.0],
+    );
     let node = partition
         .stored_node(XY::new(1.0, 0.0))
         .expect("the collinear source endpoint is a partition node");
@@ -582,6 +699,7 @@ fn polygonize_faces_sort_global_faces_after_dangling_walks() {
             CoordinateAxes::XY,
             false,
             &crate::geometry::SourceArcContext::cartesian(),
+            &mut budget,
         )
         .unwrap();
     assert_eq!(polygons.len(), 2);
@@ -593,14 +711,18 @@ fn polygonize_faces_sort_global_faces_after_dangling_walks() {
         .get(1)
         .and_then(polygon_output)
         .expect("the second square face is emitted");
-    assert_ring_xy(&a.shell, &[0.0, 2.0, 4.0, 4.0, 0.0, 0.0], &[
-        0.0, 0.0, 0.0, 4.0, 4.0, 0.0,
-    ]);
-    assert!(a.holes.is_empty());
-    assert_ring_xy(&b.shell, &[6.0, 7.0, 7.0, 6.0, 6.0], &[
-        0.0, 0.0, 1.0, 1.0, 0.0,
-    ]);
-    assert!(b.holes.is_empty());
+    assert_ring_xy(
+        a.shell().expect("fixture polygon has a stored shell"),
+        &[0.0, 2.0, 4.0, 4.0, 0.0, 0.0],
+        &[0.0, 0.0, 0.0, 4.0, 4.0, 0.0],
+    );
+    assert!(a.holes().next().is_none());
+    assert_ring_xy(
+        b.shell().expect("fixture polygon has a stored shell"),
+        &[6.0, 7.0, 7.0, 6.0, 6.0],
+        &[0.0, 0.0, 1.0, 1.0, 0.0],
+    );
+    assert!(b.holes().next().is_none());
 }
 
 #[test]
@@ -669,7 +791,8 @@ fn polygonize_faces_serialize_the_supplied_certified_node_table() {
     assert!(witnesses.0.is_empty());
 
     let groups =
-        emission::polygonize_node_groups(&partition, &topology, &global, &supplied).unwrap();
+        emission::polygonize_node_groups(&partition, &topology, &global, &supplied)
+            .unwrap();
     let polygons = inventory
         .polygon_shapes_from_node_groups(
             &partition,
@@ -689,7 +812,8 @@ fn polygonize_faces_serialize_the_supplied_certified_node_table() {
         .expect("the bounded triangle is emitted");
     assert_eq!(
         polygon
-            .shell
+            .shell()
+            .expect("fixture polygon has a stored shell")
             .coords()
             .xs()
             .iter()
@@ -702,8 +826,15 @@ fn polygonize_faces_serialize_the_supplied_certified_node_table() {
             0xBFD5_5555_5555_5554
         ]
     );
-    assert_eq!(polygon.shell.coords().ys(), &[0.0, 0.0, 1.0, 0.0]);
-    assert!(polygon.holes.is_empty());
+    assert_eq!(
+        polygon
+            .shell()
+            .expect("fixture polygon has a stored shell")
+            .coords()
+            .ys(),
+        &[0.0, 0.0, 1.0, 0.0]
+    );
+    assert!(polygon.holes().next().is_none());
 }
 
 #[rstest::rstest]
@@ -723,6 +854,7 @@ fn polygonize_returns_no_polygons_without_a_bounded_face(#[case] segments: &[Seg
                 CoordinateAxes::XY,
                 false,
                 &crate::geometry::SourceArcContext::cartesian(),
+                &mut budget,
             )
             .unwrap()
             .is_empty()

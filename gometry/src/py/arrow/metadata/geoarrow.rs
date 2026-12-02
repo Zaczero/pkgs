@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::space::Space;
 use crate::py::geoarrow;
 
 /// True when the type exposes a present ExtensionType `extension_name`.
@@ -68,10 +69,13 @@ pub(super) fn field_extension_source(
 pub(crate) fn reconcile_extension_sources(
     type_source: Option<(String, Vec<u8>)>,
     field_source: Option<(String, Vec<u8>)>,
-) -> PyResult<Option<(String, Vec<u8>)>> {
+) -> PyResult<Option<(String, Vec<u8>, bool)>> {
     match (type_source, field_source) {
         (None, None) => Ok(None),
-        (Some(only), None) | (None, Some(only)) => Ok(Some(only)),
+        (Some(only), None) | (None, Some(only)) => {
+            let declared = parse_geoarrow_extension_metadata_details(&only.1)?.model_declared;
+            Ok(Some((only.0, only.1, declared)))
+        },
         (Some(type_src), Some(field_src)) => {
             if type_src.0 != field_src.0 {
                 return Err(geoarrow_parse_error(format!(
@@ -79,13 +83,13 @@ pub(crate) fn reconcile_extension_sources(
                     type_src.0, field_src.0
                 )));
             }
-            let encoding = GeometryEncoding::from_extension_name(&type_src.0);
-            let type_frame = parse_geoarrow_extension_metadata_details(&type_src.1, encoding)?;
-            let field_frame = parse_geoarrow_extension_metadata_details(&field_src.1, encoding)?;
+            let type_frame = parse_geoarrow_extension_metadata_details(&type_src.1)?;
+            let field_frame = parse_geoarrow_extension_metadata_details(&field_src.1)?;
             if !optional_crs_labels_operationally_equal(
                 type_frame.crs.as_deref(),
                 field_frame.crs.as_deref(),
             )? || !optional_epochs_equal(type_frame.epoch, field_frame.epoch)
+                || type_frame.model != field_frame.model
             {
                 return Err(geoarrow_parse_error(
                     "conflicting GeoArrow extension metadata between ExtensionType and field",
@@ -100,13 +104,14 @@ pub(crate) fn reconcile_extension_sources(
                     "conflicting gometry:crs_definition values between ExtensionType and field",
                 ));
             }
+            let model_declared = type_frame.model_declared || field_frame.model_declared;
             let selected =
                 if type_frame.crs_definition.is_none() && field_frame.crs_definition.is_some() {
                     field_src
                 } else {
                     type_src
                 };
-            Ok(Some(selected))
+            Ok(Some((selected.0, selected.1, model_declared)))
         },
     }
 }
@@ -180,32 +185,23 @@ pub(crate) fn metadata_value<'py>(
     }
 }
 
-/// The `edges` member: planar is the only supported interpretation for
-/// non-point geometry — a declared spherical-family value would be silently
-/// misread as planar, so it rejects rather than degrades. On **point**
-/// encodings edge semantics are vacuous (no edges), so spherical-family
-/// values are accepted and ignored.
-fn parse_geoarrow_edges(
-    object: &serde_json::Map<String, Value>,
-    encoding: Option<GeometryEncoding>,
-) -> PyResult<EdgeModel> {
+/// Decode the edge model GeoArrow actually declares.
+///
+/// Spherical great-circle edges map to Spherical Space even for point-only
+/// encodings, where the edge rule is currently vacuous but remains part of
+/// the stored interpretation. Ellipsoidal geodesic algorithms are distinct
+/// curves and have no matching gometry model.
+fn parse_geoarrow_edges(object: &serde_json::Map<String, Value>) -> PyResult<GeometryModel> {
     match object.get("edges") {
-        None => Ok(EdgeModel::Planar),
-        Some(Value::String(value)) if value == "planar" => Ok(EdgeModel::Planar),
+        None => Ok(GeometryModel::Planar),
+        Some(Value::String(value)) if value == "planar" => Ok(GeometryModel::Planar),
+        Some(Value::String(value)) if value == "spherical" => Ok(GeometryModel::Spherical),
         Some(Value::String(value))
-            if matches!(
-                value.as_str(),
-                "spherical" | "vincenty" | "thomas" | "andoyer" | "karney"
-            ) =>
+            if matches!(value.as_str(), "vincenty" | "thomas" | "andoyer" | "karney") =>
         {
-            if matches!(encoding, Some(GeometryEncoding::Point)) {
-                // Point geometry has no edges — accept and treat as planar.
-                Ok(EdgeModel::Planar)
-            } else {
-                Err(geoarrow_parse_error(format!(
-                    "invalid GeoArrow extension metadata: edges {value:?} are unsupported; only planar edges are accepted"
-                )))
-            }
+            Err(geoarrow_parse_error(format!(
+                "invalid GeoArrow extension metadata: edges {value:?} describe ellipsoidal geodesics, which are not a supported Space model"
+            )))
         },
         Some(value) => Err(geoarrow_parse_error(format!(
             "invalid GeoArrow extension metadata: unknown edges value {value}"
@@ -229,35 +225,41 @@ fn parse_geoarrow_epoch(object: &serde_json::Map<String, Value>) -> PyResult<Opt
 
 pub(crate) fn parse_geoarrow_extension_metadata(
     metadata: &[u8],
-) -> PyResult<(Option<String>, Option<f64>)> {
-    parse_geoarrow_extension_metadata_for(metadata, None)
+) -> PyResult<(Option<String>, Option<f64>, GeometryModel)> {
+    let parsed = parse_geoarrow_extension_metadata_details(metadata)?;
+    Ok((parsed.crs, parsed.epoch, parsed.model))
 }
 
-/// Like [`parse_geoarrow_extension_metadata`], with encoding context so
-/// vacuous `edges` on point geometry can be accepted.
-pub(crate) fn parse_geoarrow_extension_metadata_for(
+pub(crate) fn parse_geoarrow_extension_metadata_with_model_declaration(
     metadata: &[u8],
-    encoding: Option<GeometryEncoding>,
-) -> PyResult<(Option<String>, Option<f64>)> {
-    let parsed = parse_geoarrow_extension_metadata_details(metadata, encoding)?;
-    Ok((parsed.crs, parsed.epoch))
+) -> PyResult<(Option<String>, Option<f64>, GeometryModel, bool)> {
+    let parsed = parse_geoarrow_extension_metadata_details(metadata)?;
+    Ok((
+        parsed.crs,
+        parsed.epoch,
+        parsed.model,
+        parsed.model_declared,
+    ))
 }
 
 #[derive(Clone, Debug)]
-struct ParsedGeoArrowExtensionMetadata {
-    crs: Option<String>,
-    epoch: Option<f64>,
+pub(crate) struct ParsedGeoArrowExtensionMetadata {
+    pub(crate) crs: Option<String>,
+    pub(crate) epoch: Option<f64>,
+    pub(crate) model: GeometryModel,
+    pub(crate) model_declared: bool,
     crs_definition: Option<String>,
 }
 
-fn parse_geoarrow_extension_metadata_details(
+pub(crate) fn parse_geoarrow_extension_metadata_details(
     metadata: &[u8],
-    encoding: Option<GeometryEncoding>,
 ) -> PyResult<ParsedGeoArrowExtensionMetadata> {
     if metadata.is_empty() {
         return Ok(ParsedGeoArrowExtensionMetadata {
             crs: None,
             epoch: None,
+            model: GeometryModel::Planar,
+            model_declared: true,
             crs_definition: None,
         });
     }
@@ -285,7 +287,8 @@ fn parse_geoarrow_extension_metadata_details(
             )));
         },
     };
-    let _edges = parse_geoarrow_edges(&object, encoding)?;
+    let model = parse_geoarrow_edges(&object)?;
+    let model_declared = true;
     // The CRS is a PROJJSON object (this encoder's output and the GeoArrow
     // recommendation) or an authority string from other producers; both
     // resolve through the CRS engine while retaining the full authored
@@ -365,16 +368,23 @@ fn parse_geoarrow_extension_metadata_details(
             ))
         })
     })?;
+    if model == GeometryModel::Spherical
+        && let Some(crs) = crs.as_deref()
+    {
+        let frame = crate::Frame::new(Some(crs.into()), epoch).map_err(|error| {
+            geoarrow_parse_error(format!("invalid GeoArrow extension metadata: {error}"))
+        })?;
+        Space::new(frame, model).map_err(|error| {
+            geoarrow_parse_error(format!("invalid GeoArrow extension metadata: {error}"))
+        })?;
+    }
     Ok(ParsedGeoArrowExtensionMetadata {
         crs,
         epoch,
+        model,
+        model_declared,
         crs_definition,
     })
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EdgeModel {
-    Planar,
 }
 
 pub(crate) fn geoarrow_parse_error(message: impl Into<String>) -> PyErr {
@@ -389,11 +399,13 @@ pub(crate) fn normalize_geoarrow_crs(reference: &str) -> PyResult<String> {
         .map(std::borrow::Cow::into_owned)
 }
 
-/// Private Python entry: parse GeoArrow extension metadata bytes → (stored CRS label, epoch).
+/// Private Python entry: parse GeoArrow extension metadata into CRS, epoch,
+/// and curve model.
 #[pyfunction]
 #[pyo3(name = "_parse_geoarrow_extension_metadata")]
 pub(crate) fn py_parse_geoarrow_extension_metadata(
     metadata: &[u8],
-) -> PyResult<(Option<String>, Option<f64>)> {
-    parse_geoarrow_extension_metadata(metadata)
+) -> PyResult<(Option<String>, Option<f64>, &'static str)> {
+    let (crs, epoch, model) = parse_geoarrow_extension_metadata(metadata)?;
+    Ok((crs, epoch, model.name()))
 }

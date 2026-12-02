@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import struct
 from concurrent.futures import ThreadPoolExecutor
 
@@ -12,6 +13,155 @@ import pytest
 from tests._support import arrow_geometries, gil_is_disabled
 
 pa = pytest.importorskip('pyarrow')
+
+
+@pytest.mark.parametrize('packed', [False, True], ids=['scalar', 'packed'])
+def test_spherical_constructed_output_outlives_native_graph_and_sources(
+    packed: bool,
+) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    horizontal = gm.LineString([(-10, 0), (10, 0)], space=space)
+    vertical = gm.LineString([(0, -10), (0, 10)], space=space)
+    if packed:
+        horizontal = gm.GeometryArray([horizontal])
+        vertical = gm.GeometryArray([vertical])
+    result = gm.intersection(horizontal, vertical)
+    del horizontal, vertical
+    gc.collect()
+    if packed:
+        result = result[0]
+    assert result == gm.Point(0, 0, space=space)
+    assert result.space == space
+
+
+def test_native_projection_output_outlives_source_and_target_owners() -> None:
+    source_space = gm.Space(crs='OGC:CRS84', model='planar')
+    target_definition = '+proj=eqc +lon_0=20 +datum=WGS84 +units=m +type=crs'
+    target_space = gm.Space(crs=target_definition, model='planar')
+    source = gm.LineString(
+        [(10.0, 5.0, 13.0, 17.0), (11.0, 6.0, 26.0, 29.0)],
+        space=source_space,
+    )
+
+    result = source.to_space(target_space)
+    del source, source_space, target_space
+    gc.collect()
+
+    assert result.coordinate_axes == 'XYZM'
+    assert result.coords[0] == pytest.approx((
+        -1_113_194.907_932_735_7,
+        552_885.451_058_36,
+        13.0,
+        17.0,
+    ))
+    assert result.coords[-1] == pytest.approx((
+        -1_001_875.417_139_462_1,
+        663_469.955_374_812_6,
+        26.0,
+        29.0,
+    ))
+    assert result.space == gm.Space(crs=target_definition, model='planar')
+
+
+def test_native_projection_failure_releases_observer_before_vertex_reuse() -> None:
+    source_space = gm.Space(crs='OGC:CRS84', model='planar')
+    target_space = gm.Space(
+        crs='+proj=gnom +lat_0=0 +lon_0=0 +datum=WGS84 +units=m +type=crs',
+        model='planar',
+    )
+    outside_domain = gm.LineString([(180.0, 0.0), (179.0, 0.0)], space=source_space)
+    valid = gm.LineString(
+        [(1.0, 0.0, 13.0, 17.0), (2.0, 1.0, 26.0, 29.0)],
+        space=source_space,
+    )
+
+    with pytest.raises(gm.TransformError):
+        outside_domain.to_space(target_space)
+
+    del outside_domain
+    gc.collect()
+    result = valid.to_space_vertices(target_space)
+
+    assert result.coordinate_axes == 'XYZM'
+    assert result.coords[0][0] > 0.0
+    assert result.coords[0][2:] == (13.0, 17.0)
+    assert result.coords[-1][2:] == (26.0, 29.0)
+    assert result.space == target_space
+
+
+@pytest.mark.parametrize(
+    'fail_first', [False, True], ids=['success', 'failed-then-success']
+)
+def test_observed_point_snapshot_outlives_owners_and_releases_callback(
+    fail_first: bool,
+) -> None:
+    source_definition = '+proj=longlat +R=1 +type=crs'
+    target_definition = '+proj=gnom +lat_0=0 +lon_0=0 +R=1 +x_0=1e20 +units=m +type=crs'
+    source_space = gm.Space(crs=source_definition, model='planar')
+    target_space = gm.Space(crs=target_definition, model='planar')
+    if fail_first:
+        invalid = gm.Features([
+            gm.Point(180, 0, z=7, m=11, space=source_space),
+        ])
+        with pytest.raises(gm.TransformError):
+            gm.MVTSource(invalid, target_space=target_space, drop_zm=True)
+        del invalid
+        gc.collect()
+
+    point = gm.Point(45, 0, z=13, m=17, space=source_space)
+    features = gm.Features([point], ids=[19])
+    source = gm.MVTSource(
+        features, target_space=target_space, extent=65536, buffer=0, drop_zm=True
+    )
+    del point, features, source_space, target_space
+    gc.collect()
+
+    # Reuse the cached operation without an observer after its capture loan ends.
+    target_space = gm.Space(crs=target_definition, model='planar')
+    ordinary = gm.LineString(
+        [(0, 0, 29, 31), (0, 1, 37, 41)],
+        space=gm.Space(crs=source_definition, model='planar'),
+    ).to_space_vertices(target_space)
+    assert ordinary.coords[0] == (1e20, 0, 29, 31)
+    assert ordinary.coords[-1][2:] == (37, 41)
+    assert ordinary.space == target_space
+
+    frame = gm.TileFrame(
+        (1e20, -2, math.nextafter(1e20, math.inf), 2), space=target_space
+    )
+    result = gm.mvt_prepare(source, frame=frame)
+    assert result.features.ids == (19,)
+    image = result.features.geometries[0]
+    assert image.coordinate_axes == 'XY'
+    # tan(45 degrees) = 1 on this unit sphere. The frame spans 16384
+    # metres over 65536 pixels, so the retained local displacement is 4.
+    assert image.bounds == (4, 32768, 4, 32768)
+
+
+@pytest.mark.parametrize(
+    ('wkt', 'probe'),
+    [
+        ('LINESTRING(-45 60,45 60)', (0.0, 67.7)),
+        ('POLYGON((0 0,90 0,0 90,0 0))', (60.0, 60.0)),
+    ],
+)
+def test_spherical_queries_borrow_live_canonical_rays(
+    wkt: str, probe: tuple[float, float]
+) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    original = gm.from_wkt(wkt, space=space)
+    source = gm.GeometryCollection([gm.Point(-140, -60, space=space), original])
+    representative = source.point_on_surface()
+    assert gm.covers(original, representative)
+    covered = gm.s2_cover(original, level=4, cell_rule='overlap')
+    del original, source
+    gc.collect()
+    # Both probes are outside the corresponding chart-straight source. These
+    # calls exercise native selected-line and selected-area query storage.
+    assert gm.S2Cell(*probe, level=4) in covered
+    assert not representative.is_empty
+    assert representative.coordinate_axes == 'XY'
+    assert representative.space == space
 
 
 def test_b2_crs_engine_metadata_stable_under_concurrent_calls() -> None:

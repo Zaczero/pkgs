@@ -6,29 +6,21 @@
 //! sum.  Consequently the final four-corner construction needs no hull scan.
 
 mod calipers;
-mod chart;
 mod corners;
 mod score;
 
 use std::cmp::Ordering;
 
 #[cfg(test)]
-#[cfg(test)]
 use super::monotone_chain_hull;
 use crate::error::Result;
-use crate::geographic::retained_exact::edges::retained_exact_site_sample;
-use crate::geographic::retained_exact::sites::{RetainedComputedSample, retained_site_longitude};
-use crate::geographic::{
-    ComputedEdgeIntent, ComputedSampleOrdinates, ComputedVertexIntent, GeographicFrame,
-};
 use crate::geometry::numerics::product::{
-    ExactSign, checked_dd_mul as double_double_mul, checked_two_product as two_product,
+    checked_dd_mul as double_double_mul, checked_two_product as two_product,
     dd_add as double_double_add, dd_sub as double_double_sub, two_sum,
 };
 use crate::geometry::numerics::product_sum::{ExactSum, LIMBS, PRODUCT_MIN_EXP, cmp_magnitude};
 use crate::geometry::{
-    CoordSeq, ExactRational, ExpansionBudget, GeometryErrorKind, MOrdinate, Orientation, Point,
-    ZOrdinate, axis_pow2_scale, orientation, point_distance,
+    CoordSeq, GeometryErrorKind, Orientation, Point, axis_pow2_scale, orientation, point_distance,
 };
 
 const PROJECTION_ERRBOUND: f64 = 8.0 * f64::EPSILON;
@@ -88,68 +80,6 @@ impl Basis {
                 Point::new_raw_xy(start.x * scale, start.y * scale),
                 Point::new_raw_xy(end.x * scale, end.y * scale),
             );
-        }
-        (length.is_finite() && length != 0.0).then(|| {
-            let along = (dx / length, dy / length);
-            Self {
-                along,
-                outward: (-along.1, along.0),
-            }
-        })
-    }
-
-    fn from_chart_edge(
-        start: crate::geographic::ChartPointSite,
-        end: crate::geographic::ChartPointSite,
-        frame: crate::geographic::GeographicFrame,
-    ) -> Result<Option<Self>> {
-        let [start_longitude, end_longitude] = [start.longitude(), end.longitude()];
-        let Some(periods) = end_longitude
-            .periods()
-            .checked_sub(start_longitude.periods())
-        else {
-            return Err(crate::error::ResourceError::SizeOverflow.into());
-        };
-        let displacement = crate::geographic::RetainedChartDisplacement::from_native_endpoints(
-            [*start_longitude.native(), *end_longitude.native()],
-            periods,
-        );
-        let axis = frame.longitude();
-        let dx = displacement.delta_native(axis);
-        let start_y = start.source_y();
-        let end_y = end.source_y();
-        let dy = end_y - start_y;
-        let length = point_distance(Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(dx, dy));
-        if length.is_finite() && length != 0.0 {
-            return Ok(Self::from_vector(dx, dy));
-        }
-        let start_x = axis.lifted_site_longitude(start_longitude)?;
-        let end_x = axis.lifted_site_longitude(end_longitude)?;
-        let magnitude = start_x
-            .abs()
-            .max(end_x.abs())
-            .max(start_y.abs())
-            .max(end_y.abs());
-        if !magnitude.is_finite() {
-            return Ok(None);
-        }
-        let scale = axis_pow2_scale(magnitude);
-        let dx = dx * scale;
-        let dy = end_y * scale - start_y * scale;
-        Ok(Self::from_vector(dx, dy))
-    }
-
-    fn from_vector(mut dx: f64, mut dy: f64) -> Option<Self> {
-        let mut length = point_distance(Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(dx, dy));
-        if !length.is_finite() || length == 0.0 {
-            let magnitude = dx.abs().max(dy.abs());
-            if magnitude == 0.0 || !magnitude.is_finite() {
-                return None;
-            }
-            let scale = axis_pow2_scale(magnitude);
-            dx *= scale;
-            dy *= scale;
-            length = point_distance(Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(dx, dy));
         }
         (length.is_finite() && length != 0.0).then(|| {
             let along = (dx / length, dy / length);
@@ -235,42 +165,6 @@ pub(crate) fn minimum_area_rectangle(hull: &[Point]) -> Result<CoordSeq> {
     let best = calipers::select_minimum_candidate(hull);
     let corners = best.emit(hull)?;
     CoordSeq::try_from_points(&corners)
-}
-
-/// The same caliper and exact score owner over retained point sites. Keep each
-/// constructed corner exact until the shared publisher writes its native X.
-pub(crate) fn minimum_area_rectangle_chart(
-    hull: &[crate::geographic::ChartPointSite],
-    frame: GeographicFrame,
-) -> Result<CoordSeq> {
-    if hull.len() < 3 {
-        return Err(corners::minimum_rectangle_not_representable());
-    }
-    let candidate = chart::calipers::select_minimum_candidate_chart(hull, frame)?;
-    let corners = chart::corners::emit_chart_candidate(hull, candidate, frame)?;
-    chart::publication::publish_and_certify_chart_rectangle(hull, &corners, frame)
-}
-
-#[derive(Clone, Copy)]
-struct ChartSupportHalfplane {
-    gradient: (f64, f64),
-    support: crate::geographic::ChartPointSite,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ExactChartPoint {
-    x: ExactRational,
-    y: ExactRational,
-}
-
-struct ChartRectangleCorner {
-    exact: ExactChartPoint,
-    point: Point,
-}
-
-struct RenderedChartCorner {
-    point: Point,
-    exact: ExactChartPoint,
 }
 
 #[derive(Clone, Copy)]

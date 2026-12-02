@@ -159,7 +159,7 @@ def test_geographic_boundary_preserves_crs_and_declared_axes(
     assert boundary.coordinate_axes == axes
     assert boundary.is_empty
 
-    array = gm.GeometryArray([source, None], crs=4326)
+    array = gm.GeometryArray([source, None], space=gm.Space(crs=4326))
     result = array.boundary()
     assert result.crs == array.crs
     assert result.coordinate_axes == [axes, None]
@@ -170,8 +170,8 @@ def test_point_replace_preserves_typed_empty_axes() -> None:
     empty_z = gm.from_wkt('POINT Z EMPTY')
     assert empty_z.to_wkt() == 'POINT Z EMPTY'
     assert empty_z.__replace__().to_wkt() == 'POINT Z EMPTY'
-    assert empty_z.__replace__(crs=4326).to_wkt() == 'POINT Z EMPTY'
-    assert empty_z.__replace__(crs=4326).crs == gm.CRS('EPSG:4326')
+    assert empty_z.__replace__(space=gm.Space(crs=4326)).to_wkt() == 'POINT Z EMPTY'
+    assert empty_z.__replace__(space=gm.Space(crs=4326)).crs == gm.CRS('EPSG:4326')
 
     empty_m = gm.from_wkt('POINT M EMPTY')
     assert empty_m.__replace__().to_wkt() == 'POINT M EMPTY'

@@ -1,3 +1,9 @@
+//! Native Arrow schema and payload planning over owned coordinate columns.
+//!
+//! Payload plans retain their buffer owners until capsule publication. Polygon
+//! coordinate plans express selected sides by traversal, without encoding Full
+//! as a zero-ring Empty row.
+
 use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
@@ -7,10 +13,14 @@ use pyo3::prelude::{PyResult, Python};
 use crate::PyGeometryArray;
 use crate::array::ArrayRow;
 use crate::error::BatchError;
+use crate::geometry::space::{GeometryModel, Space};
+use crate::geometry::storage::areal::{PolygonRegionRow, PolygonRegions};
 use crate::geometry::storage::gather::materialized_gather;
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage, RowSelectionRef};
+use crate::geometry::types::SurfaceSide;
 use crate::geometry::{
-    CoordSeq, CoordSeqBuilder, CoordinateAxes, GeometryKind, LineSeq, Polygon, Shape, storage,
+    CoordSeq, CoordSeqBuilder, CoordinateAxes, CsrOffsetColumn, GeometryKind, Polygon, Shape,
+    storage,
 };
 use crate::py::arrow::interchange::InterchangeArray;
 use crate::py::arrow::{ArrowEncoding, accumulate_geometry_axes};
@@ -45,15 +55,22 @@ pub(crate) struct SchemaDescription<'a> {
     nullable: bool,
     crs: Option<Cow<'a, str>>,
     epoch: Option<f64>,
+    model: GeometryModel,
 }
 
 impl<'a> SchemaDescription<'a> {
-    fn borrowed(layout: GeometrySchema, crs: Option<&'a str>, epoch: Option<f64>) -> Self {
+    fn borrowed(
+        layout: GeometrySchema,
+        crs: Option<&'a str>,
+        epoch: Option<f64>,
+        model: GeometryModel,
+    ) -> Self {
         Self {
             layout,
             nullable: GEOARROW_SCHEMA_FIELDS_NULLABLE,
             crs: crs.map(Cow::Borrowed),
             epoch,
+            model,
         }
     }
 
@@ -68,6 +85,7 @@ impl<'a> SchemaDescription<'a> {
             nullable: self.nullable,
             crs: crs.map(Cow::Owned),
             epoch: self.epoch,
+            model: self.model,
         }
     }
 
@@ -113,6 +131,7 @@ impl<'a> SchemaDescription<'a> {
             storage,
             self.crs.as_deref(),
             self.epoch,
+            self.model,
         )
     }
 }
@@ -281,16 +300,14 @@ fn describe_published_array(
             axes: CoordinateAxes::XY,
         },
     };
-    SchemaDescription::borrowed(layout, array.crs_str(), array.epoch())
+    SchemaDescription::borrowed(layout, array.crs_str(), array.epoch(), array.frame.model())
 }
 
 pub(crate) fn describe_shape(
     shape: &Shape,
-    crs: Option<&str>,
-    epoch: Option<f64>,
+    space: Space,
 ) -> NativeArrowExportResult<SchemaDescription<'static>> {
-    let frame = crate::Frame::new(crs.map(crate::crs_arc), epoch)?;
-    let array = PyGeometryArray::mixed_shapes(vec![shape.clone()], frame)?;
+    let array = PyGeometryArray::mixed_shapes(vec![shape.clone()], space)?;
     describe_geometry_array(&array, ArrowEncoding::Auto)
 }
 
@@ -410,7 +427,7 @@ fn plan_storage(
                 },
                 RowSelectionRef::Window { start, len } => (start, len),
             };
-            validate_list_offsets(offsets.as_slice(), start, length, coords.len())?;
+            admit_packed_list_window(offsets, start, length, coords.len())?;
             Ok(StoragePlan::List {
                 offsets: offsets.shared_offsets(),
                 start,
@@ -422,22 +439,33 @@ fn plan_storage(
             coords,
             ring_offsets,
             polygon_offsets,
+            regions,
             row_map,
         }) => {
+            if let Some(plan) = plan_directed_polygon_columns(
+                coords,
+                ring_offsets.as_slice(),
+                polygon_offsets.as_slice(),
+                regions,
+                row_map.as_deref(),
+                missing,
+            )? {
+                return Ok(plan);
+            }
             let (start, length) = match row_map.as_deref() {
                 RowSelectionRef::Identity | RowSelectionRef::Gather(_) => {
                     (0, polygon_offsets.len().saturating_sub(1))
                 },
                 RowSelectionRef::Window { start, len } => (start, len),
             };
-            validate_list_offsets(
-                ring_offsets.as_slice(),
+            admit_packed_list_window(
+                ring_offsets,
                 0,
                 ring_offsets.len().saturating_sub(1),
                 coords.len(),
             )?;
-            validate_list_offsets(
-                polygon_offsets.as_slice(),
+            admit_packed_list_window(
+                polygon_offsets,
                 start,
                 length,
                 ring_offsets.len().saturating_sub(1),
@@ -473,23 +501,115 @@ fn plan_storage(
     }
 }
 
+/// Retain the shared column path when every selected ring already reads left.
+/// Otherwise copy only selected windows, reversing Right rings without changing
+/// their active ordinates. Full has no coordinate-list representation.
+fn plan_directed_polygon_columns(
+    coords: &CoordSeq,
+    rings: &[i32],
+    polygons: &[i32],
+    regions: &PolygonRegions,
+    selection: RowSelectionRef<'_>,
+    missing: Option<&storage::ValidityMask>,
+) -> NativeArrowExportResult<Option<StoragePlan>> {
+    if matches!(regions, PolygonRegions::Planar) {
+        return Ok(None);
+    }
+    let rows = selection.len(polygons.len().saturating_sub(1));
+    let mut reverse = false;
+    let mut ring_count = 0_usize;
+    let mut vertex_count = 0_usize;
+    for logical in 0..rows {
+        if missing.is_some_and(|mask| mask.is_missing(logical)) {
+            continue;
+        }
+        let window = selection.csr_window(polygons, logical);
+        match regions.row(selection.physical(logical), window.clone()) {
+            PolygonRegionRow::Full => {
+                return Err(NativeArrowExportError::CoreRow {
+                    row: logical,
+                    error: crate::geometry::GeometryErrorKind::UnsupportedFullEncoding {
+                        format: "GeoArrow",
+                    }
+                    .into(),
+                });
+            },
+            PolygonRegionRow::Surface(sides) => reverse |= sides.contains(SurfaceSide::Right),
+            PolygonRegionRow::Planar | PolygonRegionRow::Empty => {},
+        }
+        ring_count = ring_count
+            .checked_add(window.len())
+            .ok_or_else(offset_error)?;
+        let start = *rings
+            .get(window.start)
+            .expect("polygon ring range was admitted") as usize;
+        let end = *rings
+            .get(window.end)
+            .expect("polygon ring end was admitted") as usize;
+        vertex_count = vertex_count
+            .checked_add(end.wrapping_sub(start))
+            .ok_or_else(offset_error)?;
+    }
+    if !reverse {
+        return Ok(None);
+    }
+    let mut builder = storage::builder::PackedColumnBuilder::like(coords, vertex_count, ring_count);
+    let mut polygon_offsets = initial_offsets(rows);
+    let mut end_ring = 0_i32;
+    for logical in 0..rows {
+        if !missing.is_some_and(|mask| mask.is_missing(logical)) {
+            let window = selection.csr_window(polygons, logical);
+            let sides = match regions.row(selection.physical(logical), window.clone()) {
+                PolygonRegionRow::Surface(sides) => Some(sides),
+                PolygonRegionRow::Planar | PolygonRegionRow::Empty => None,
+                PolygonRegionRow::Full => {
+                    unreachable!("coordinate export rejected Full before allocation")
+                },
+            };
+            let count = window.len();
+            for (index, ring) in window.enumerate() {
+                let start = *rings.get(ring).expect("stored ring offset") as usize;
+                let end = *rings.get(ring.wrapping_add(1)).expect("stored ring end") as usize;
+                if sides.is_some_and(|sides| {
+                    *sides.get(index).expect("surface ring sides were admitted")
+                        == SurfaceSide::Right
+                }) {
+                    builder.push_reversed_window_admitted(coords, start..end)?;
+                } else {
+                    builder.push_window_admitted(coords, start..end)?;
+                }
+            }
+            end_ring = checked_i32_offset_total(end_ring, count)?;
+        }
+        polygon_offsets.push(end_ring);
+    }
+    let (coords, ring_offsets) = builder.finish(vertex_count)?;
+    Ok(Some(StoragePlan::List {
+        offsets: crate::geometry::SharedSlice::from_vec(polygon_offsets),
+        start: 0,
+        length: rows,
+        child: Box::new(StoragePlan::List {
+            offsets: ring_offsets.shared_offsets(),
+            start: 0,
+            length: ring_count,
+            child: Box::new(StoragePlan::Coordinates(coords)),
+        }),
+    }))
+}
+
 pub(crate) fn plan_shapes(
     shapes: &[Shape],
-    crs: Option<&str>,
-    epoch: Option<f64>,
+    space: Space,
 ) -> NativeArrowExportResult<ArrowExportPlan> {
-    let frame = crate::Frame::new(crs.map(crate::crs_arc), epoch)?;
-    let array = PyGeometryArray::mixed_shapes(shapes.to_vec(), frame)?;
+    let array = PyGeometryArray::mixed_shapes(shapes.to_vec(), space)?;
     plan_geometry_array(&array, ArrowEncoding::Auto)
 }
 
 pub(crate) fn plan_wkb_shapes(
     shapes: &[Shape],
-    crs: Option<&str>,
-    epoch: Option<f64>,
+    space: Space,
 ) -> NativeArrowExportResult<ArrowExportPlan> {
-    let frame = crate::Frame::new(crs.map(crate::crs_arc), epoch)?;
-    let array = PyGeometryArray::mixed_shapes(shapes.to_vec(), frame)?;
+    let array = PyGeometryArray::mixed_shapes(shapes.to_vec(), space)?;
     plan_geometry_array(&array, ArrowEncoding::Wkb)
 }
 
@@ -528,7 +648,16 @@ fn describe_shape_iter<'a>(mut shapes: impl Iterator<Item = &'a Shape> + Clone) 
         GeometryKind::MultiLineString => GeometryEncoding::MultiLineString,
         GeometryKind::Polygon => GeometryEncoding::Polygon,
         GeometryKind::MultiPolygon => GeometryEncoding::MultiPolygon,
-        GeometryKind::GeometryCollection => GeometryEncoding::Wkb,
+        // GeoArrow has native layouts for the six simple kinds only.
+        GeometryKind::GeometryCollection
+        | GeometryKind::CircularString
+        | GeometryKind::CompoundCurve
+        | GeometryKind::CurvePolygon
+        | GeometryKind::MultiCurve
+        | GeometryKind::MultiSurface
+        | GeometryKind::PolyhedralSurface
+        | GeometryKind::Tin
+        | GeometryKind::Triangle => GeometryEncoding::Wkb,
     };
     GeometrySchema { encoding, axes }
 }
@@ -556,7 +685,8 @@ fn plan_shape_refs_with_layout(
                     | Shape::MultiLineString(_)
                     | Shape::Polygon(_)
                     | Shape::MultiPolygon(_)
-                    | Shape::GeometryCollection(_) => {
+                    | Shape::GeometryCollection(_)
+                    | Shape::Extended(_) => {
                         unreachable!("schema description selected point payload")
                     },
                 }
@@ -574,7 +704,8 @@ fn plan_shape_refs_with_layout(
                 | Shape::MultiLineString(_)
                 | Shape::Polygon(_)
                 | Shape::MultiPolygon(_)
-                | Shape::GeometryCollection(_) => {
+                | Shape::GeometryCollection(_)
+                | Shape::Extended(_) => {
                     unreachable!("schema description selected multipoint payload")
                 },
             })
@@ -588,7 +719,8 @@ fn plan_shape_refs_with_layout(
                 | Shape::MultiLineString(_)
                 | Shape::Polygon(_)
                 | Shape::MultiPolygon(_)
-                | Shape::GeometryCollection(_) => {
+                | Shape::GeometryCollection(_)
+                | Shape::Extended(_) => {
                     unreachable!("schema description selected linestring payload")
                 },
             })
@@ -615,7 +747,10 @@ fn plan_single_list(
     let coords = gather_coordseqs(
         axes,
         total,
-        shapes.iter().filter_map(|shape| points_of(shape)),
+        shapes
+            .iter()
+            .filter_map(|shape| points_of(shape))
+            .map(|seq| (seq, false)),
     )?;
     Ok(StoragePlan::List {
         offsets: crate::geometry::SharedSlice::from_vec(offsets),
@@ -678,7 +813,7 @@ fn plan_multilines(
     let coords = gather_coordseqs(
         axes,
         point_count as usize,
-        lines.into_iter().map(LineSeq::as_coords),
+        lines.into_iter().map(|line| (line.as_coords(), false)),
     )?;
     Ok(StoragePlan::List {
         offsets: crate::geometry::SharedSlice::from_vec(geometry_offsets),
@@ -695,18 +830,23 @@ fn plan_multilines(
 
 fn plan_polygons(shapes: &[&Shape], axes: CoordinateAxes) -> NativeArrowExportResult<StoragePlan> {
     let mut polygon_offsets = initial_offsets(shapes.len());
-    let total_rings = shapes.iter().try_fold(0_i32, |total, shape| {
-        if matches!(shape, Shape::Empty(..)) {
+    let total_rings = shapes
+        .iter()
+        .enumerate()
+        .try_fold(0_i32, |total, (row, shape)| {
+            if matches!(shape, Shape::Empty(..)) {
+                polygon_offsets.push(total);
+                return Ok(total);
+            }
+            let Shape::Polygon(polygon) = shape else {
+                unreachable!()
+            };
+            let count = polygon_ring_count(polygon)
+                .map_err(|error| NativeArrowExportError::CoreRow { row, error })?;
+            let total = checked_i32_offset_total(total, count)?;
             polygon_offsets.push(total);
-            return Ok(total);
-        }
-        let Shape::Polygon(polygon) = shape else {
-            unreachable!()
-        };
-        let total = checked_i32_offset_total(total, polygon_ring_count(polygon))?;
-        polygon_offsets.push(total);
-        Ok::<_, NativeArrowExportError>(total)
-    })?;
+            Ok::<_, NativeArrowExportError>(total)
+        })?;
     let total_rings = total_rings as usize;
     let mut ring_offsets = initial_offsets(total_rings);
     let mut rings = Vec::with_capacity(total_rings);
@@ -742,7 +882,8 @@ fn plan_multipolygons(
     let (total_polygons, total_rings) =
         shapes
             .iter()
-            .try_fold((0_i32, 0_i32), |(polygons, rings), shape| {
+            .enumerate()
+            .try_fold((0_i32, 0_i32), |(polygons, rings), (row, shape)| {
                 if matches!(shape, Shape::Empty(..)) {
                     multipolygon_offsets.push(polygons);
                     return Ok((polygons, rings));
@@ -753,7 +894,9 @@ fn plan_multipolygons(
                 let polygons = checked_i32_offset_total(polygons, items.member_count())?;
                 multipolygon_offsets.push(polygons);
                 let rings = items.iter().try_fold(rings, |rings, polygon| {
-                    checked_i32_offset_total(rings, polygon_ring_count(polygon))
+                    let count = polygon_ring_count(polygon)
+                        .map_err(|error| NativeArrowExportError::CoreRow { row, error })?;
+                    checked_i32_offset_total(rings, count)
                 })?;
                 Ok::<_, NativeArrowExportError>((polygons, rings))
             })?;
@@ -805,39 +948,54 @@ fn plan_multipolygons(
 
 fn push_polygon_plan<'a>(
     polygon: &'a Polygon,
-    rings: &mut Vec<&'a CoordSeq>,
+    rings: &mut Vec<(&'a CoordSeq, bool)>,
     ring_offsets: &mut Vec<i32>,
     point_count: &mut i32,
 ) -> NativeArrowExportResult<()> {
-    for ring in polygon.rings() {
+    for (index, ring) in polygon.rings().enumerate() {
         *point_count = checked_i32_offset_total(*point_count, ring.len())?;
         ring_offsets.push(*point_count);
-        rings.push(ring);
+        rings.push((
+            ring.coords(),
+            polygon.ring_interior(index) == Some(SurfaceSide::Right),
+        ));
     }
     Ok(())
 }
 
-fn polygon_ring_count(polygon: &Polygon) -> usize {
-    polygon.holes.len().saturating_add(1)
+fn polygon_ring_count(polygon: &Polygon) -> crate::error::Result<usize> {
+    if polygon.is_full() {
+        return Err(crate::error::Error::from(
+            crate::geometry::GeometryErrorKind::UnsupportedFullEncoding { format: "GeoArrow" },
+        ));
+    }
+    Ok(polygon.rings().len())
 }
 
 fn gather_coordseqs<'a>(
     axes: CoordinateAxes,
     total: usize,
-    seqs: impl Iterator<Item = &'a CoordSeq>,
+    seqs: impl Iterator<Item = (&'a CoordSeq, bool)>,
 ) -> NativeArrowExportResult<CoordSeq> {
     let mut xs = Vec::with_capacity(total);
     let mut ys = Vec::with_capacity(total);
     let mut zs = axes.has_z().then(|| Vec::with_capacity(total));
     let mut ms = axes.has_m().then(|| Vec::with_capacity(total));
-    for seq in seqs {
-        xs.extend_from_slice(seq.xs());
-        ys.extend_from_slice(seq.ys());
+    for (seq, reverse) in seqs {
+        let extend = |output: &mut Vec<f64>, values: &[f64]| {
+            if reverse {
+                output.extend(values.iter().rev().copied());
+            } else {
+                output.extend_from_slice(values);
+            }
+        };
+        extend(&mut xs, seq.xs());
+        extend(&mut ys, seq.ys());
         if let Some(values) = &mut zs {
-            values.extend_from_slice(seq.zs().ok_or_else(mixed_axes_error)?);
+            extend(values, seq.zs().ok_or_else(mixed_axes_error)?);
         }
         if let Some(values) = &mut ms {
-            values.extend_from_slice(seq.ms().ok_or_else(mixed_axes_error)?);
+            extend(values, seq.ms().ok_or_else(mixed_axes_error)?);
         }
     }
     Ok(CoordSeq::try_from_vecs(xs, ys, zs, ms)?)
@@ -866,6 +1024,24 @@ fn plan_wkb_refs(shapes: &[&Shape]) -> NativeArrowExportResult<StoragePlan> {
         offsets: crate::geometry::SharedSlice::from_vec(offsets),
         data: crate::geometry::SharedSlice::from_vec(data),
     })
+}
+
+/// Packed offsets are already ordered and nonnegative. Admission here binds
+/// the logical window and its final value to the specific exported child.
+fn admit_packed_list_window<Level: Copy>(
+    offsets: &CsrOffsetColumn<Level>,
+    start: usize,
+    length: usize,
+    child_len: usize,
+) -> NativeArrowExportResult<()> {
+    let invalid_window = || {
+        NativeArrowExportError::geoarrow(
+            "Arrow offsets buffer is shorter than declared array length",
+        )
+    };
+    let end = start.checked_add(length).ok_or_else(invalid_window)?;
+    let window = offsets.window(start..end).map_err(|_| invalid_window())?;
+    check_list_terminal(window.values().end, child_len)
 }
 
 fn validate_list_offsets(
@@ -902,6 +1078,10 @@ fn validate_list_offsets(
         }
         previous = next;
     }
+    check_list_terminal(previous, child_len)
+}
+
+fn check_list_terminal(previous: usize, child_len: usize) -> NativeArrowExportResult<()> {
     if previous > child_len {
         return Err(NativeArrowExportError::geoarrow(format!(
             "Arrow offset terminal ({previous}) exceeds child length ({child_len})"
@@ -986,6 +1166,125 @@ mod tests {
     use super::*;
     use crate::py::errors::{GeometryError, InvalidGeometryError, ParseError};
 
+    #[test]
+    fn packed_coordinate_export_directs_selected_rows_and_rejects_only_selected_full() {
+        use crate::geometry::types::SurfaceRing;
+        use crate::geometry::{Point, Ring};
+
+        let surface = Polygon::surface(
+            SurfaceRing::new(
+                Ring::closed(vec![
+                    Point::new_raw_xy(-0.0, 0.0),
+                    Point::new_raw_xy(2.0, 0.0),
+                    Point::new_raw_xy(0.0, 2.0),
+                ])
+                .unwrap(),
+                SurfaceSide::Right,
+            ),
+            Vec::new(),
+        );
+        let mut stream = crate::array::StreamingShapes::new();
+        stream.try_push(Shape::Polygon(Polygon::full())).unwrap();
+        stream.try_push(Shape::Polygon(surface)).unwrap();
+        stream.try_push_missing().unwrap();
+        stream
+            .try_push(Shape::typed_empty(
+                GeometryKind::Polygon,
+                CoordinateAxes::XY,
+            ))
+            .unwrap();
+        let source = stream
+            .finish(crate::Space::restored(
+                crate::Frame::Crs("urn:gometry:test:retired-frame".into()),
+                GeometryModel::Chart,
+            ))
+            .unwrap();
+        let layout = GeometrySchema {
+            encoding: GeometryEncoding::Polygon,
+            axes: CoordinateAxes::XY,
+        };
+        let error = plan_geometry_array_auto(&source, layout)
+            .err()
+            .expect("Full is not a coordinate list");
+        assert!(
+            matches!(error, NativeArrowExportError::CoreRow { row: 0, error }
+            if matches!(error.kind(), crate::error::ErrorKind::Geometry(
+                crate::geometry::GeometryErrorKind::UnsupportedFullEncoding { format: "GeoArrow" }
+            )))
+        );
+        let with_full = source.gather_logical_rows(&[1, 0]).unwrap();
+        let error = plan_geometry_array_auto(&with_full, layout)
+            .err()
+            .expect("selected Full is not a coordinate list");
+        assert!(
+            matches!(error, NativeArrowExportError::CoreRow { row: 1, error }
+            if matches!(error.kind(), crate::error::ErrorKind::Geometry(
+                crate::geometry::GeometryErrorKind::UnsupportedFullEncoding { format: "GeoArrow" }
+            )))
+        );
+        drop(with_full);
+        let selected = source.gather_logical_rows(&[3, 2, 1, 1]).unwrap();
+        let plan = plan_geometry_array_auto(&selected, layout).unwrap();
+        drop(source);
+        drop(selected);
+        let StoragePlan::List { offsets, child, .. } = plan else {
+            panic!("polygon list")
+        };
+        assert_eq!(offsets.as_slice(), &[0, 0, 0, 1, 2]);
+        let StoragePlan::List { offsets, child, .. } = *child else {
+            panic!("ring list")
+        };
+        assert_eq!(offsets.as_slice(), &[0, 4, 8]);
+        let StoragePlan::Coordinates(coords) = *child else {
+            panic!("ordinate columns")
+        };
+        assert_eq!(
+            coords
+                .xs()
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            [-0.0_f64, 0.0, 2.0, -0.0, -0.0, 0.0, 2.0, -0.0].map(f64::to_bits)
+        );
+        assert_eq!(coords.ys(), &[0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mixed_coordinate_export_reverses_only_right_rings_with_all_ordinates() {
+        use crate::geometry::types::SurfaceRing;
+        use crate::geometry::{MOrdinate, Point, Ring, ZOrdinate};
+
+        let shell = Ring::closed(vec![
+            Point::new_raw_axes(-0.0, 0.0, ZOrdinate(Some(3.0)), MOrdinate(Some(5.0))),
+            Point::new_raw_axes(2.0, 0.0, ZOrdinate(Some(7.0)), MOrdinate(Some(11.0))),
+            Point::new_raw_axes(0.0, 2.0, ZOrdinate(Some(13.0)), MOrdinate(Some(17.0))),
+        ])
+        .unwrap();
+        let source = Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(shell.clone(), SurfaceSide::Right),
+            vec![SurfaceRing::new(shell, SurfaceSide::Left)],
+        ));
+        let plan = plan_polygons(&[&source], source.axes()).unwrap();
+        let StoragePlan::List { child, .. } = plan else {
+            panic!("polygon list")
+        };
+        let StoragePlan::List { child, .. } = *child else {
+            panic!("ring list")
+        };
+        let StoragePlan::Coordinates(coords) = *child else {
+            panic!("ordinate columns")
+        };
+        assert_eq!(coords.xs(), &[-0.0, 0.0, 2.0, -0.0, -0.0, 2.0, 0.0, -0.0]);
+        assert_eq!(coords.zs().unwrap(), &[
+            3.0, 13.0, 7.0, 3.0, 3.0, 7.0, 13.0, 3.0
+        ]);
+        assert_eq!(coords.ms().unwrap(), &[
+            5.0, 17.0, 11.0, 5.0, 5.0, 11.0, 17.0, 5.0
+        ]);
+        let full = Shape::Polygon(Polygon::full());
+        assert!(plan_polygons(&[&full], CoordinateAxes::XY).is_err());
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn wkb_total_admission_rejects_i32_overflow_without_allocating() {
@@ -1030,6 +1329,16 @@ mod tests {
     }
 
     #[test]
+    fn packed_list_window_binds_the_selected_terminal_to_its_child() {
+        let offsets = CsrOffsetColumn::<()>::try_new(vec![0, 2, 2, 4], 4).unwrap();
+        admit_packed_list_window(&offsets, 1, 1, 2).unwrap();
+        admit_packed_list_window(&offsets, 3, 0, 4).unwrap();
+        assert!(admit_packed_list_window(&offsets, 1, 2, 3).is_err());
+        assert!(admit_packed_list_window(&offsets, 3, 1, 4).is_err());
+        assert!(admit_packed_list_window(&offsets, usize::MAX, 1, 4).is_err());
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn native_export_errors_keep_attached_exception_classification() {
         crate::test_support::initialize_python();
@@ -1055,6 +1364,14 @@ mod tests {
 
             let generic = NativeArrowExportError::geometry("epoch is invalid").into_py_err(py);
             assert!(generic.is_instance_of::<GeometryError>(py));
+
+            let unsupported = NativeArrowExportError::from(crate::error::Error::from(
+                crate::geometry::GeometryErrorKind::UnsupportedFullEncoding { format: "GeoArrow" },
+            ))
+            .into_py_err(py);
+            assert!(unsupported.is_instance_of::<GeometryError>(py));
+            assert!(!unsupported.is_instance_of::<InvalidGeometryError>(py));
+            assert!(!unsupported.is_instance_of::<ParseError>(py));
 
             let invalid = mixed_axes_error().into_py_err(py);
             assert!(invalid.is_instance_of::<InvalidGeometryError>(py));

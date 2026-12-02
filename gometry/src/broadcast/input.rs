@@ -6,7 +6,7 @@ use crate::broadcast::{
     PyResult, PyTypeError, PyTypeMethods as _, coerce_geojson_geometry_value, crs_arc,
     ensure_same_len, is_mapping_like, is_one_byte_buffer, parse_geojson_geometry_value,
 };
-use crate::crs::frame::Frame;
+use crate::geometry::space::{ModelConstraint, Space};
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters;
 
@@ -15,7 +15,7 @@ pub(crate) fn parse_wkb_geometry(value: &[u8]) -> crate::error::Result<PyGeometr
     let crs = crate::io::crs_from_optional_srid(geometry.srid)?;
     Ok(PyGeometry::with_frame(
         geometry.shape,
-        Frame::new(crs.map(crs_arc), None)?,
+        Space::new_planar(crs.map(crs_arc), None)?,
     ))
 }
 
@@ -58,6 +58,52 @@ pub(crate) enum GeometryInput<'a> {
     Many(&'a PyGeometryArray),
 }
 
+impl<'a> GeometryInput<'a> {
+    /// Complete context of this scalar or column, retained on empty selections.
+    pub(crate) const fn space(self) -> &'a Space {
+        match self {
+            Self::One(geometry) => &geometry.frame,
+            Self::Many(array) => &array.frame,
+        }
+    }
+
+    /// Model constraint of a whole operand when no actual row pair exists.
+    /// Empty/all-missing columns retain their declared model. Present columns
+    /// inspect row kinds only, without materializing packed coordinate payloads.
+    pub(crate) fn model_constraint(self) -> ModelConstraint {
+        match self {
+            Self::One(geometry) => ModelConstraint::of(geometry.shape.shape()),
+            Self::Many(array) => {
+                if array.len() == 0
+                    || array
+                        .missing()
+                        .is_some_and(|mask| mask.present_count() == 0)
+                {
+                    return ModelConstraint::Declared;
+                }
+                match array.storage().uniform_kind() {
+                    Some(
+                        crate::geometry::GeometryKind::Point
+                        | crate::geometry::GeometryKind::MultiPoint,
+                    ) => ModelConstraint::Points,
+                    Some(_) => ModelConstraint::Declared,
+                    None => {
+                        if array
+                            .row_operation()
+                            .present_rows()
+                            .all(|row| row.row().model_constraint() == ModelConstraint::Points)
+                        {
+                            ModelConstraint::Points
+                        } else {
+                            ModelConstraint::Declared
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
 pub(crate) fn classify_input<'a>(value: &'a Bound<'_, PyAny>) -> Option<GeometryInput<'a>> {
     exact_geometry(value)
         .map(GeometryInput::One)
@@ -84,20 +130,14 @@ pub(crate) fn validate_paired_arrays(
     left: &PyGeometryArray,
     right: &PyGeometryArray,
     operation: &str,
-) -> PyResult<Frame> {
+) -> PyResult<Space> {
     #[cfg(test)]
     binary_dispatch_counters::paired_array_validation();
     ensure_same_len(left.len(), right.len())?;
     let frame = {
         #[cfg(test)]
         binary_dispatch_counters::frame_resolution();
-        Frame::compatible_parts(
-            left.crs_ref(),
-            left.epoch(),
-            right.crs_ref(),
-            right.epoch(),
-            operation,
-        )?
+        left.frame.compatible(&right.frame, operation)?
     };
     Ok(frame)
 }
@@ -105,7 +145,7 @@ pub(crate) fn validate_paired_arrays(
 /// Resolve one array element: a native `Geometry`, a GeoJSON mapping, or any
 /// object exposing ``__geo_interface__`` (Shapely and other adapters).
 ///
-/// Mapping / interface rows use the single shared GeoJSON Shape+Frame coercer
+/// Mapping / interface rows use the single shared GeoJSON Shape+Space coercer
 /// with the caller's [`LegacyGeoJsonCrsPolicy`] so legacy ``crs`` is reconciled
 /// semantically (``IgnoreAxisOrder``) before generic frame equality.
 pub(crate) fn coerce_geometry(

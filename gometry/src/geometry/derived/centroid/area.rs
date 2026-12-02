@@ -1,3 +1,5 @@
+//! Planar areal moments, numerical fallbacks and packed-row centroid summaries.
+
 use super::*;
 
 pub(super) fn polygon_ring_columns<'a>(
@@ -101,7 +103,7 @@ const AREAL_EXACT_MIN_EXTENT: f64 = 1e-8;
 
 pub(super) const AREAL_EXACT_MAX_COORD: f64 = 1e12;
 
-pub(super) fn centroid_polygon_columns(
+fn centroid_polygon_columns(
     xs: &[f64],
     ys: &[f64],
     ring_offsets: &[i32],
@@ -195,17 +197,14 @@ pub(crate) fn centroid_polygon_row_columns_with_bounds(
     (centroid, summary.bounds)
 }
 
-/// Single-polygon areal centroid (shell + holes). One triangle fan also tracks
-/// extent; exact accumulation runs only when the fan rejects or the extent is
-/// extreme. Ordinary mid-range polygons pay a single vertex pass (no separate
-/// pre-scan).
-#[derive(Clone, Copy, Default)]
-pub(super) struct ArealCentroidSummary {
+/// Packed-row areal centroid and raw extrema from the same vertex pass.
+struct ArealCentroidSummary {
     centroid: Option<(f64, f64, f64)>,
     bounds: Option<Bounds>,
 }
 
-pub(super) fn areal_centroid_polygon(polygon: &Polygon) -> ArealCentroidSummary {
+/// Stored-ring moments with exact replay when extent or cancellation needs it.
+fn areal_centroid_polygon(polygon: &Polygon) -> Option<(f64, f64, f64)> {
     let exact = || {
         exact_areal_centroid(|visit| {
             for (ring, hole) in polygon_rings(polygon) {
@@ -247,20 +246,11 @@ pub(super) fn areal_centroid_polygon(polygon: &Polygon) -> ArealCentroidSummary 
         false
     };
     // Extreme extents: prefer exact accumulation (classical moments overflow / lose digits).
-    let centroid = if extreme {
+    if extreme {
         exact()
     } else {
         finish_areal_centroid(area_sum2, cg3).or_else(exact)
-    };
-    let bounds = (min_x.is_finite()
-        && max_x.is_finite()
-        && min_y.is_finite()
-        && max_y.is_finite()
-        && area_sum2.is_finite()
-        && cg3.0.is_finite()
-        && cg3.1.is_finite())
-    .then_some(Bounds::new_raw(min_x, min_y, max_x, max_y));
-    ArealCentroidSummary { centroid, bounds }
+    }
 }
 
 pub(super) fn exact_areal_centroid_shape(shape: &Shape) -> Option<(f64, f64, f64)> {
@@ -287,35 +277,19 @@ pub(super) fn areal_child_weight_requires_exact_replay(area: f64) -> bool {
     clippy::wildcard_enum_match_arm,
     reason = "Only polygon variants contribute; keep the measured non-areal fast path"
 )]
-pub(super) fn areal_centroid_summary_direct_with_bounds(shape: &Shape) -> ArealCentroidSummary {
+pub(super) fn areal_centroid_summary_direct(shape: &Shape) -> Option<(f64, f64, f64)> {
     match shape {
         Shape::Polygon(polygon) => areal_centroid_polygon(polygon),
         Shape::MultiPolygon(polygons) => {
             if polygons.len() == 1 {
-                return polygons
-                    .first()
-                    .map_or_else(ArealCentroidSummary::default, areal_centroid_polygon);
+                return polygons.first().and_then(areal_centroid_polygon);
             }
             let mut parts = Vec::with_capacity(polygons.len());
             let mut area = 0.0_f64;
-            let mut bounds: Option<Bounds> = None;
-            let mut complete_bounds = true;
             for polygon in polygons {
-                let summary = areal_centroid_polygon(polygon);
-                if let Some(part_bounds) = summary.bounds {
-                    match &mut bounds {
-                        Some(current) => current.include_bounds(part_bounds),
-                        None => bounds = Some(part_bounds),
-                    }
-                } else {
-                    complete_bounds = false;
-                }
-                if let Some(part) = summary.centroid {
+                if let Some(part) = areal_centroid_polygon(polygon) {
                     if areal_child_weight_requires_exact_replay(part.0) {
-                        return ArealCentroidSummary {
-                            centroid: exact_areal_centroid_shape(shape),
-                            bounds: None,
-                        };
+                        return exact_areal_centroid_shape(shape);
                     }
                     if part.0 > 0.0 && part.0.is_finite() {
                         area += part.0;
@@ -327,30 +301,12 @@ pub(super) fn areal_centroid_summary_direct_with_bounds(shape: &Shape) -> ArealC
             if merged.fallback
                 == WeightedCentroidMergeFallback::PositiveWeightNormalizationUnderflow
             {
-                return ArealCentroidSummary {
-                    centroid: exact_areal_centroid_shape(shape),
-                    bounds: bounds.filter(|_| complete_bounds),
-                };
+                return exact_areal_centroid_shape(shape);
             }
-            ArealCentroidSummary {
-                centroid: merged.centroid.map(|(x, y)| (area, x, y)),
-                bounds: bounds.filter(|_| complete_bounds),
-            }
+            merged.centroid.map(|(x, y)| (area, x, y))
         },
-        _ => ArealCentroidSummary::default(),
+        _ => None,
     }
-}
-
-pub(super) fn areal_centroid_summary_direct(shape: &Shape) -> Option<(f64, f64, f64)> {
-    areal_centroid_summary_direct_with_bounds(shape).centroid
-}
-
-pub(crate) fn areal_centroid_with_bounds(shape: &Shape) -> (Option<(f64, f64)>, Option<Bounds>) {
-    if !matches!(shape, Shape::Polygon(_) | Shape::MultiPolygon(_)) {
-        return (None, None);
-    }
-    let summary = areal_centroid_summary_direct_with_bounds(shape);
-    (summary.centroid.map(|(_, x, y)| (x, y)), summary.bounds)
 }
 
 /// Aggregate areal members only at GeometryCollection boundaries. Other shape

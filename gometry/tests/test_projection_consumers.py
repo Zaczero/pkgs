@@ -16,8 +16,8 @@ def _root_ordinates(
     end: tuple[float, float],
     sample: tuple[float, float],
 ) -> tuple[float, float]:
-    root = gm.LineString([start, end], crs=crs)
-    prefix = gm.LineString([start, sample], crs=crs)
+    root = gm.LineString([start, end], space=gm.Space(crs=crs, model='chart'))
+    prefix = gm.LineString([start, sample], space=gm.Space(crs=crs, model='chart'))
     fraction = prefix.length / root.length
     return 10.0 + 200.0 * fraction, 100.0 + 400.0 * fraction
 
@@ -116,9 +116,9 @@ def test_scalar_split_uses_original_root_arclength(
         [(0.0, 0.0), end],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=crs,
+        space=gm.Space(crs=crs, model='chart'),
     )
-    splitter = gm.Point(*cut, crs=crs)
+    splitter = gm.Point(*cut, space=gm.Space(crs=crs, model='chart'))
     expected = _root_ordinates(crs, (0.0, 0.0), end, cut)
 
     _assert_split_sample(gm.split(source, splitter), cut, expected)
@@ -126,18 +126,19 @@ def test_scalar_split_uses_original_root_arclength(
 
 def test_toleranced_split_uses_projection_parameter_for_ordinates() -> None:
     source = gm.LineString(
-        [(0.0, 0.0), (120.0, 60.0)],
+        [(0.0, 0.0), (2.0, 0.0)],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    reference = gm.Point(60.0, 30.01, crs=4326)
-    parameter = (60.0 * 120.0 + 30.01 * 60.0) / (120.0**2 + 60.0**2)
-    projection = (120.0 * parameter, 60.0 * parameter)
-    expected = _root_ordinates(4326, (0.0, 0.0), (120.0, 60.0), projection)
+    reference = gm.Point(1.0, 0.0001, space=gm.Space(crs=4326, model='chart'))
+    # Rotational symmetry places the nearest equatorial location on the same
+    # meridian, independently of the coordinate-plane projection algorithm.
+    projection = (1.0, 0.0)
+    expected = (110.0, 300.0)
 
     _assert_split_sample(
-        gm.split(source, reference, tolerance=0.02),
+        gm.split(source, reference, tolerance=20.0),
         projection,
         expected,
     )
@@ -165,9 +166,9 @@ def test_scalar_snap_uses_original_root_arclength(
         [(0.0, 0.0), end],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=crs,
+        space=gm.Space(crs=crs, model='chart'),
     )
-    reference = gm.Point(*cut, crs=crs)
+    reference = gm.Point(*cut, space=gm.Space(crs=crs, model='chart'))
     expected = _root_ordinates(crs, (0.0, 0.0), end, cut)
 
     snapped = gm.snap(source, reference, tolerance=0.0)
@@ -199,8 +200,8 @@ def test_split_and_snap_resolve_each_active_ordinate_axis(
     wkt: str,
     active_axes: tuple[int, ...],
 ) -> None:
-    source = gm.from_wkt(wkt, crs=4326)
-    point = gm.Point(60.0, 30.0, crs=4326)
+    source = gm.from_wkt(wkt, crs=4326, model='chart')
+    point = gm.Point(60.0, 30.0, space=gm.Space(crs=4326, model='chart'))
     root_ordinates = _root_ordinates(4326, (0.0, 0.0), (120.0, 60.0), (60.0, 30.0))
     expected = tuple(root_ordinates[index] for index in active_axes)
 
@@ -211,43 +212,39 @@ def test_split_and_snap_resolve_each_active_ordinate_axis(
 
 def test_toleranced_snap_keeps_reference_xy_and_projection_parameter() -> None:
     source = gm.LineString(
-        [(0.0, 0.0), (120.0, 60.0)],
+        [(0.0, 0.0), (2.0, 0.0)],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    xy = (60.0, 30.01)
-    parameter = (xy[0] * 120.0 + xy[1] * 60.0) / (120.0**2 + 60.0**2)
-    projection = (120.0 * parameter, 60.0 * parameter)
-    expected = _root_ordinates(4326, (0.0, 0.0), (120.0, 60.0), projection)
+    xy = (1.0, 0.0001)
+    expected = (110.0, 300.0)
     references = (
-        gm.MultiPoint([xy], crs=4326),
+        gm.MultiPoint([xy], space=gm.Space(crs=4326, model='chart')),
         gm.MultiPoint(
             [xy, *((0.1 * index, 10.0) for index in range(1, 32))],
-            crs=4326,
+            space=gm.Space(crs=4326, model='chart'),
         ),
     )
 
     for reference in references:
-        snapped = gm.snap(source, reference, tolerance=0.02)
+        snapped = gm.snap(source, reference, tolerance=20.0)
         _assert_snap_sample(tuple(snapped.coords[1]), xy, expected)
 
 
 def test_snap_array_source_uses_root_arclength_for_row_tolerances() -> None:
     source = gm.LineString(
-        [(0.0, 0.0), (120.0, 60.0)],
+        [(0.0, 0.0), (2.0, 0.0)],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    xy = (60.0, 30.01)
-    parameter = (xy[0] * 120.0 + xy[1] * 60.0) / (120.0**2 + 60.0**2)
-    projection = (120.0 * parameter, 60.0 * parameter)
-    expected = _root_ordinates(4326, (0.0, 0.0), (120.0, 60.0), projection)
+    xy = (1.0, 0.0001)
+    expected = (110.0, 300.0)
     sources = gm.GeometryArray([source, None, source])[[2, 0, 1]]
-    reference = gm.MultiPoint([xy], crs=4326)
+    reference = gm.MultiPoint([xy], space=gm.Space(crs=4326, model='chart'))
 
-    snapped = gm.snap(sources, reference, [0.02, 0.02, 0.02])
+    snapped = gm.snap(sources, reference, [20.0, 20.0, 20.0])
 
     assert snapped.is_missing.tolist() == [False, False, True]
     _assert_snap_sample(tuple(snapped[0].coords[1]), xy, expected)
@@ -256,23 +253,21 @@ def test_snap_array_source_uses_root_arclength_for_row_tolerances() -> None:
 
 def test_snap_fixed_source_uses_root_arclength_for_reference_array_tolerances() -> None:
     source = gm.LineString(
-        [(0.0, 0.0), (120.0, 60.0)],
+        [(0.0, 0.0), (2.0, 0.0)],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    xy = (60.0, 30.01)
-    parameter = (xy[0] * 120.0 + xy[1] * 60.0) / (120.0**2 + 60.0**2)
-    projection = (120.0 * parameter, 60.0 * parameter)
-    expected = _root_ordinates(4326, (0.0, 0.0), (120.0, 60.0), projection)
-    small = gm.MultiPoint([xy], crs=4326)
-    indexed = gm.MultiPoint(
+    xy = (1.0, 0.0001)
+    expected = (110.0, 300.0)
+    small = gm.MultiPoint([xy], space=gm.Space(crs=4326, model='chart'))
+    larger = gm.MultiPoint(
         [xy, *((0.1 * index, 10.0) for index in range(1, 32))],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    references = gm.GeometryArray([small, indexed])
+    references = gm.GeometryArray([small, larger])
 
-    snapped = gm.snap(source, references, [0.02, 0.02])
+    snapped = gm.snap(source, references, [20.0, 20.0])
 
     _assert_snap_sample(tuple(snapped[0].coords[1]), xy, expected)
     _assert_snap_sample(tuple(snapped[1].coords[1]), xy, expected)
@@ -280,25 +275,23 @@ def test_snap_fixed_source_uses_root_arclength_for_reference_array_tolerances() 
 
 def test_snap_paired_arrays_use_root_arclength_for_scalar_tolerance() -> None:
     source = gm.LineString(
-        [(0.0, 0.0), (120.0, 60.0)],
+        [(0.0, 0.0), (2.0, 0.0)],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    xy = (60.0, 30.01)
-    parameter = (xy[0] * 120.0 + xy[1] * 60.0) / (120.0**2 + 60.0**2)
-    projection = (120.0 * parameter, 60.0 * parameter)
-    expected = _root_ordinates(4326, (0.0, 0.0), (120.0, 60.0), projection)
+    xy = (1.0, 0.0001)
+    expected = (110.0, 300.0)
     sources = gm.GeometryArray([source, source])[[1, 0]]
     references = gm.GeometryArray([
-        gm.MultiPoint([xy], crs=4326),
+        gm.MultiPoint([xy], space=gm.Space(crs=4326, model='chart')),
         gm.MultiPoint(
             [xy, *((0.1 * index, 10.0) for index in range(1, 32))],
-            crs=4326,
+            space=gm.Space(crs=4326, model='chart'),
         ),
     ])
 
-    snapped = gm.snap(sources, references, 0.02)
+    snapped = gm.snap(sources, references, 20.0)
 
     _assert_snap_sample(tuple(snapped[0].coords[1]), xy, expected)
     _assert_snap_sample(tuple(snapped[1].coords[1]), xy, expected)
@@ -309,15 +302,15 @@ def test_split_array_and_group_adapters_resolve_original_roots() -> None:
         [(0.0, 0.0), (120.0, 60.0)],
         z=[10.0, 210.0],
         m=[100.0, 500.0],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
     reverse = gm.LineString(
         [(120.0, 60.0), (0.0, 0.0)],
         z=[210.0, 10.0],
         m=[500.0, 100.0],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    point = gm.Point(60.0, 30.0, crs=4326)
+    point = gm.Point(60.0, 30.0, space=gm.Space(crs=4326, model='chart'))
     expected = _root_ordinates(4326, (0.0, 0.0), (120.0, 60.0), (60.0, 30.0))
 
     scalar_splitter_array = gm.split(forward, gm.GeometryArray([point]))
@@ -342,7 +335,7 @@ def test_split_array_and_group_adapters_resolve_original_roots() -> None:
     _assert_split_sample(nullable[2], (60.0, 30.0), expected)
 
 
-def test_split_indexed_projection_uses_original_root_arclength() -> None:
+def test_split_long_source_uses_original_root_arclength() -> None:
     coordinates = [
         (0.0, 0.0),
         (60.0, 60.0),
@@ -352,12 +345,12 @@ def test_split_indexed_projection_uses_original_root_arclength() -> None:
         coordinates,
         z=[10.0, 210.0, *(211.0 + index for index in range(84))],
         m=[100.0, 500.0, *(501.0 + index for index in range(84))],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    projection = (30.005, 30.005)
+    projection = (30.0, 30.0)
     cutters = gm.MultiPoint(
-        [(30.0, 30.01), (61.5, 60.15), (63.5, 60.35)],
-        crs=4326,
+        [projection, (61.5, 60.15), (63.5, 60.35)],
+        space=gm.Space(crs=4326, model='chart'),
     )
     expected = _root_ordinates(4326, (0.0, 0.0), (60.0, 60.0), projection)
 

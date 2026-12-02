@@ -63,7 +63,11 @@ def _assert_same_crs(left: gm.CRS | None, right: gm.CRS | None) -> None:
 def test_homogeneous_native_layout_keeps_empty_and_missing_rows(
     wkt: str, empty: str, encoding: str, frontend: str
 ) -> None:
-    source = gm.GeometryArray([gm.from_wkt(wkt), gm.from_wkt(empty), None], crs=4326)
+    space = gm.Space(crs=4326)
+    source = gm.GeometryArray(
+        [gm.from_wkt(wkt, space=space), gm.from_wkt(empty, space=space), None],
+        space=space,
+    )
     arrow = source.to_arrow()
     assert arrow.type.extension_name == f'geoarrow.{encoding}'
     if frontend == 'cdata':
@@ -131,7 +135,7 @@ _ARROW_LAYOUT_WKTS: dict[str, tuple[str, str, str]] = {
 
 
 def test_format_readers_normalize_arrow_scalars_and_nulls() -> None:
-    point = gm.Point(1, 2, crs=4326)
+    point = gm.Point(1, 2, space=gm.Space(crs=4326))
     wkts = pa.array(['POINT (1 2)', None])
     wkbs = pa.chunked_array([
         pa.array([point.to_wkb()]),
@@ -155,16 +159,19 @@ def test_format_readers_normalize_arrow_scalars_and_nulls() -> None:
 def test_arrow_conformance_matrix_preserves_validity_and_values(
     layout: str, masked: bool, shape: str
 ) -> None:
-    payload = [gm.from_wkt(wkt) for wkt in _ARROW_LAYOUT_WKTS[layout]]
+    space = gm.Space(crs=4326)
+    payload = [gm.from_wkt(wkt, space=space) for wkt in _ARROW_LAYOUT_WKTS[layout]]
     expected = gm.GeometryArray(
-        [payload[0], None, payload[2]] if masked else payload, crs=4326
+        [payload[0], None, payload[2]] if masked else payload, space=space
     )
     if shape == 'whole':
         arrow_like = expected.to_arrow()
     elif shape == 'sliced':
-        sentinels = [gm.from_wkt(wkt) for wkt in _ARROW_LAYOUT_WKTS[layout]]
+        sentinels = [
+            gm.from_wkt(wkt, space=space) for wkt in _ARROW_LAYOUT_WKTS[layout]
+        ]
         padded = gm.GeometryArray(
-            [sentinels[-1], *list(expected), sentinels[0]], crs=4326
+            [sentinels[-1], *list(expected), sentinels[0]], space=space
         )
         arrow_like = padded.to_arrow().slice(1, len(expected))
     elif shape == 'chunked':
@@ -188,12 +195,14 @@ def test_arrow_conformance_matrix_preserves_validity_and_values(
 def test_exported_window_outlives_geometry_and_preserves_frame(
     layout: str, consumer: str
 ) -> None:
-    payload = [gm.from_wkt(wkt) for wkt in _ARROW_LAYOUT_WKTS[layout]]
+    space = gm.Space(crs=4326, epoch=2020.5)
+    payload = [gm.from_wkt(wkt, space=space) for wkt in _ARROW_LAYOUT_WKTS[layout]]
     source = gm.GeometryArray(
-        [payload[0], None, payload[2], payload[1]], crs=4326, epoch=2020.5
+        [payload[0], None, payload[2], payload[1]],
+        space=space,
     )
     window = source[1:4]
-    expected = window.to_wkt(drop_epoch=True)
+    expected = window.to_wkt()
     if consumer == 'pyarrow':
         published = pa.array(window)
     else:
@@ -202,7 +211,7 @@ def test_exported_window_outlives_geometry_and_preserves_frame(
     del source, window, payload
 
     restored = cast('gm.GeometryArray', arrow_geometries(published))
-    assert restored.to_wkt(drop_epoch=True) == expected
+    assert restored.to_wkt() == expected
     _assert_same_crs(restored.crs, gm.CRS(4326))
     assert restored.epoch == 2020.5
 
@@ -249,13 +258,17 @@ def test_line_window_exports_share_offsets_and_coordinate_buffers() -> None:
 
 
 def test_z_m_point_arrays_and_lines_preserve_axes_through_arrow() -> None:
-    values = gm.points([0, 1], [2, 3], z=[4, 5], m=[6, 7], crs=4326)
-    xyz_values = gm.points([0], [1], z=[2], crs=4326)
-    xym_values = gm.points([0], [1], m=[3], crs=4326)
-    line = gm.LineString([(0, 0), (1, 1)], z=[10, 11], m=[20, 21], crs=4326)
+    values = gm.points([0, 1], [2, 3], z=[4, 5], m=[6, 7], space=gm.Space(crs=4326))
+    xyz_values = gm.points([0], [1], z=[2], space=gm.Space(crs=4326))
+    xym_values = gm.points([0], [1], m=[3], space=gm.Space(crs=4326))
+    line = gm.LineString(
+        [(0, 0), (1, 1)], z=[10, 11], m=[20, 21], space=gm.Space(crs=4326)
+    )
     line_values = gm.GeometryArray([line])
     polygon_values = gm.GeometryArray([
-        gm.Polygon([(0, 0, 1, 10), (2, 0, 2, 20), (0, 2, 3, 30)], crs=4326)
+        gm.Polygon(
+            [(0, 0, 1, 10), (2, 0, 2, 20), (0, 2, 3, 30)], space=gm.Space(crs=4326)
+        )
     ])
     mixed_axes = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 1, z=1)])
     assert values.common_coordinate_axes == 'XYZM'
@@ -267,7 +280,9 @@ def test_z_m_point_arrays_and_lines_preserve_axes_through_arrow() -> None:
     assert (line).to_wkt() == 'LINESTRING ZM (0 0 10 20, 1 1 11 21)'
     assert gm.from_wkt((line).to_wkt()).coords.to_nested() == line.coords.to_nested()
     assert line.topological_dimension == 1
-    assert (line).with_crs(None).length == pytest.approx(2**0.5)
+    assert line.with_space(
+        line.space.__replace__(crs=None, epoch=None)
+    ).length == pytest.approx(2**0.5)
     assert list(line.coords.select('XYZM')) == [
         (0.0, 0.0, 10.0, 20.0),
         (1.0, 1.0, 11.0, 21.0),
@@ -555,7 +570,7 @@ def test_explicit_empty_multipart_arrow_controls_preserve_other_contracts() -> N
 
     framed = gm.from_wkt('MULTILINESTRING ZM (EMPTY)', crs=4326, epoch=2020.0)
     framed_restored = cast('gm.GeometryArray', arrow_geometries(framed.to_arrow()))
-    assert framed_restored.to_wkt(drop_epoch=True) == [framed.to_wkt(drop_epoch=True)]
+    assert framed_restored.to_wkt() == [framed.to_wkt()]
     assert framed_restored[0].coordinate_axes == 'XYZM'
     assert framed_restored.crs.to_epsg() == 4326
     assert framed_restored.epoch == 2020.0
@@ -585,7 +600,7 @@ def test_sliced_nullable_geometry_export_rebases_validity_bits() -> None:
 
 
 def test_to_arrow_forced_wkb_encoding_roundtrips() -> None:
-    values = gm.points([0.0, 1.0], [2.0, 3.0], crs=4326)
+    values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326))
     arrow = values.to_arrow(encoding='wkb')
     assert arrow.type.extension_name == 'geoarrow.wkb'
     assert arrow.storage.type == pa.binary()
@@ -593,7 +608,7 @@ def test_to_arrow_forced_wkb_encoding_roundtrips() -> None:
     assert canon(restored) == canon(values)
     _assert_same_crs(restored.crs, values.crs)
 
-    scalar = gm.Point(4.0, 5.0, crs=4326)
+    scalar = gm.Point(4.0, 5.0, space=gm.Space(crs=4326))
     scalar_arrow = scalar.to_arrow(encoding='wkb')
     assert scalar_arrow.type.extension_name == 'geoarrow.wkb'
     scalar_restored = arrow_geometries(scalar_arrow)
@@ -612,9 +627,9 @@ def test_to_arrow_registers_extensions_before_capsule_materialization(
     )
     code = f"""
 {preamble}
-point = gm.Point(1, 2, crs=4326)
+point = gm.Point(1, 2, space=gm.Space(crs=4326))
 native_scalar = point.to_arrow()
-native_array = gm.points([1.0, 2.0], [3.0, 4.0], crs=4326).to_arrow()
+native_array = gm.points([1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=4326)).to_arrow()
 wkb_scalar = point.to_arrow(encoding='wkb')
 wkb_array = gm.GeometryArray([point, None]).to_arrow(encoding='wkb')
 for arrow, extension_name in (
@@ -664,21 +679,29 @@ def test_from_arrow_epoch_accepts_numpy_scalar_and_index_protocol() -> None:
     ('rows', 'extension_name', 'present_payload_count'),
     [
         (
-            [gm.Point(0, 0), None, gm.Point(2, 2)],
+            [
+                gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.0)),
+                None,
+                gm.Point(2, 2, space=gm.Space(crs=4326, epoch=2020.0)),
+            ],
             'geoarrow.point',
             2,
         ),
         (
             [
-                gm.LineString([(0, 0), (1, 1)]),
+                gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326, epoch=2020.0)),
                 None,
-                gm.LineString([(2, 2), (3, 3)]),
+                gm.LineString([(2, 2), (3, 3)], space=gm.Space(crs=4326, epoch=2020.0)),
             ],
             'geoarrow.linestring',
             4,
         ),
         (
-            [gm.box(0, 0, 1, 1), None, gm.box(2, 2, 3, 3)],
+            [
+                gm.box(0, 0, 1, 1, space=gm.Space(crs=4326, epoch=2020.0)),
+                None,
+                gm.box(2, 2, 3, 3, space=gm.Space(crs=4326, epoch=2020.0)),
+            ],
             'geoarrow.polygon',
             10,
         ),
@@ -687,7 +710,7 @@ def test_from_arrow_epoch_accepts_numpy_scalar_and_index_protocol() -> None:
 def test_nullable_arrow_c_import_keeps_compact_native_payload(
     rows: list[object], extension_name: str, present_payload_count: int
 ) -> None:
-    values = gm.GeometryArray(rows, crs=4326).with_epoch(2020.0)
+    values = gm.GeometryArray(rows, space=gm.Space(crs=4326, epoch=2020.0))
     source = values.to_arrow()
 
     class CapsuleOnly:
@@ -695,7 +718,7 @@ def test_nullable_arrow_c_import_keeps_compact_native_payload(
             return source.__arrow_c_array__()
 
     restored = cast('gm.GeometryArray', arrow_geometries(CapsuleOnly()))
-    assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+    assert restored.to_wkt() == values.to_wkt()
     assert restored.is_missing.tolist() == [False, True, False]
     assert restored.crs.to_epsg() == 4326
     assert restored.epoch == 2020.0
@@ -904,12 +927,15 @@ def test_sliced_geoarrow_point_import_respects_coordinate_child_offsets() -> Non
 def test_from_arrow_wkb_rejects_ewkb_srid_conflicting_with_extension_crs() -> None:
     wkb_type = (
         gm
-        .GeometryArray([gm.Point(0, 0, crs=3857), gm.box(0, 0, 1, 1, crs=3857)])
+        .GeometryArray([
+            gm.Point(0, 0, space=gm.Space(crs=3857)),
+            gm.box(0, 0, 1, 1, space=gm.Space(crs=3857)),
+        ])
         .to_arrow()
         .type
     )
     assert wkb_type.extension_name == 'geoarrow.wkb'
-    ewkb = gm.Point(1, 2, crs=4326).to_wkb(include_srid=True)
+    ewkb = gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')
     arrow = pa.ExtensionArray.from_storage(wkb_type, pa.array([ewkb], pa.binary()))
     with pytest.raises(
         gm.CRSMismatchError, match='conflicts with the embedded EWKB SRID'
@@ -918,10 +944,10 @@ def test_from_arrow_wkb_rejects_ewkb_srid_conflicting_with_extension_crs() -> No
 
 
 def test_geoarrow_wkb_roundtrip_for_scalar_and_array() -> None:
-    point = gm.Point(1, 2, crs=4326)
-    values = gm.GeometryArray([point, gm.box(0, 0, 1, 1, crs=4326)])
+    point = gm.Point(1, 2, space=gm.Space(crs=4326))
+    values = gm.GeometryArray([point, gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))])
     wkb_values = (values).to_wkb()
-    ewkb_values = (values).to_wkb(include_srid=True)
+    ewkb_values = (values).to_wkb(srid='auto')
     arrow = (values).to_arrow()
     recovered = arrow_geometries(arrow)
     assert arrow.type.extension_name == 'geoarrow.wkb'
@@ -955,26 +981,303 @@ def test_geoarrow_wkb_roundtrip_for_scalar_and_array() -> None:
         (cast('Any', [point])).to_arrow()
 
 
+def test_from_arrow_complete_space_checks_omitted_edges_as_planar() -> None:
+    storage_type = pa.struct([('x', pa.float64()), ('y', pa.float64())])
+
+    class _GeoarrowPoint(pa.ExtensionType):
+        def __init__(self, storage_type, metadata: bytes) -> None:
+            self._metadata = metadata
+            super().__init__(storage_type, 'geoarrow.point')
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return self._metadata
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls(storage_type, serialized)
+
+    storage = pa.StructArray.from_arrays(
+        [pa.array([1.0]), pa.array([2.0])], names=['x', 'y']
+    )
+    spherical = gm.Space(crs=4326, model='spherical')
+    omitted_edges = pa.ExtensionArray.from_storage(
+        _GeoarrowPoint(storage_type, b'{}'), storage
+    )
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        gm.from_arrow(omitted_edges, space=spherical)
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        gm.from_arrow(omitted_edges, crs=4326, model='spherical')
+
+    declared_planar = pa.ExtensionArray.from_storage(
+        _GeoarrowPoint(storage_type, b'{"edges":"planar"}'), storage
+    )
+    with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+        gm.from_arrow(declared_planar, space=spherical)
+
+    binary = pa.array([gm.Point(1, 2).to_wkb()])
+    restored_by_model = gm.from_arrow(binary, crs=4326, model='spherical')
+    assert restored_by_model.space == spherical
+
+    with pytest.raises(TypeError, match='cannot be combined'):
+        gm.from_arrow(binary, model='spherical', space=spherical)
+
+
+def test_from_arrow_selects_geographic_ring_interior() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    # Start with the opposite traversal in coordinate-only EWKB. A Spherical
+    # polygon's export already carries its selected surface and cannot be
+    # reinterpreted with the smaller-ring import convention.
+    ring = [(-2, -2), (2, -2), (2, 2), (-2, 2), (-2, -2)]
+    polygon = gm.Polygon(
+        ring,
+        space=space,
+    )
+    # Little-endian EWKB Polygon with an SRID and one XY ring.
+    raw = struct.pack('<BIIII', 1, 0x20000003, 4326, 1, len(ring))
+    values = pa.array([raw + b''.join(struct.pack('<dd', *xy) for xy in ring[::-1])])
+    restored = gm.from_arrow(values, model='spherical', interior='smaller')
+    assert restored.space == space
+    assert gm.equals(restored[0], polygon)
+
+    batch = pa.RecordBatch.from_arrays([values], names=['geometry'])
+    table = pa.Table.from_batches([batch])
+    features = gm.from_arrow(table, model='spherical', interior='smaller')
+    assert features.geometries.space == space
+    assert gm.equals(features.geometries[0], polygon)
+
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+
+    class StreamOnly:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return reader.__arrow_c_stream__(requested_schema)
+
+    streamed = gm.from_arrow(StreamOnly(), model='spherical', interior='smaller')
+    assert streamed.geometries.space == space
+    assert gm.equals(streamed.geometries[0], polygon)
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_from_arrow_batches_reject_cross_batch_ewkb_crs_conflict(
+    c_stream: bool,
+) -> None:
+    first = pa.RecordBatch.from_arrays(
+        [pa.array([gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')])],
+        names=['geometry'],
+    )
+    second = pa.RecordBatch.from_arrays(
+        [pa.array([gm.Point(1, 2, space=gm.Space(crs=3857)).to_wkb(srid='auto')])],
+        names=['geometry'],
+    )
+    reader = pa.RecordBatchReader.from_batches(first.schema, [first, second])
+    if c_stream:
+
+        class StreamOnly:
+            def __arrow_c_stream__(self, requested_schema=None):
+                return reader.__arrow_c_stream__(requested_schema)
+
+        source = StreamOnly()
+    else:
+        source = reader
+    batches = gm.from_arrow_batches(source)
+    published = next(batches)
+    assert published.geometries.crs == gm.CRS(4326)
+
+    with pytest.raises(gm.CRSMismatchError):
+        next(batches)
+    assert published.geometries.crs == gm.CRS(4326)
+    assert published.geometries[0].to_wkt() == 'POINT (1 2)'
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+@pytest.mark.parametrize(
+    ('argument', 'value'),
+    [
+        ('crs', 4326),
+        ('epoch', 2020.0),
+        ('model', 'spherical'),
+    ],
+)
+def test_from_arrow_batches_rejects_space_and_component_hints_before_read(
+    c_stream: bool, argument: str, value: object
+) -> None:
+    batch = pa.RecordBatch.from_arrays(
+        [pa.array([], type=pa.binary())], names=['geometry']
+    )
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    source: Any = reader
+    if c_stream:
+
+        class StreamOnly:
+            def __arrow_c_stream__(self, requested_schema=None):
+                return reader.__arrow_c_stream__(requested_schema)
+
+        source = StreamOnly()
+
+    with pytest.raises(TypeError, match='space cannot be combined'):
+        gm.from_arrow_batches(
+            source,
+            space=gm.Space(crs=4326),
+            **{argument: value},
+        )
+
+
+@pytest.mark.parametrize('leading_all_null', [False, True])
+def test_eager_native_arrow_table_resolves_ewkb_across_empty_chunks(
+    leading_all_null: bool,
+) -> None:
+    leading_values = [None] if leading_all_null else []
+    empty = pa.RecordBatch.from_arrays(
+        [pa.array(leading_values, type=pa.binary())], names=['geometry']
+    )
+    later = pa.RecordBatch.from_arrays(
+        [pa.array([gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')])],
+        names=['geometry'],
+    )
+    reader = pa.RecordBatchReader.from_batches(empty.schema, [empty, later])
+
+    class StreamOnly:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return reader.__arrow_c_stream__(requested_schema)
+
+    features = gm.from_arrow(StreamOnly())
+    assert features.geometries.space == gm.Space(crs=4326)
+    if leading_all_null:
+        assert len(features.geometries) == 2
+        assert features.geometries[0] is None
+        assert features.geometries[1].to_wkt() == 'POINT (1 2)'
+    else:
+        assert len(features.geometries) == 1
+        assert features.geometries[0].to_wkt() == 'POINT (1 2)'
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_from_arrow_batches_empty_first_batch_commits_unreferenced_space(
+    c_stream: bool,
+) -> None:
+    empty = pa.RecordBatch.from_arrays(
+        [pa.array([], type=pa.binary())], names=['geometry']
+    )
+    later = pa.RecordBatch.from_arrays(
+        [pa.array([gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')])],
+        names=['geometry'],
+    )
+    produced = []
+
+    def source_batches():
+        for index, batch in enumerate((empty, later)):
+            produced.append(index)
+            yield batch
+
+    reader = pa.RecordBatchReader.from_batches(empty.schema, source_batches())
+    if c_stream:
+
+        class StreamOnly:
+            def __arrow_c_stream__(self, requested_schema=None):
+                return reader.__arrow_c_stream__(requested_schema)
+
+        source = StreamOnly()
+    else:
+        source = reader
+
+    batches = gm.from_arrow_batches(source)
+    first = next(batches)
+    assert produced == [0]
+    assert len(first.geometries) == 0
+    assert first.geometries.crs is None
+    assert first.geometries.space.model == 'planar'
+
+    with pytest.raises(gm.CRSMismatchError):
+        next(batches)
+    assert produced == [0, 1]
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_from_arrow_batches_empty_first_batch_accepts_upfront_crs(
+    c_stream: bool,
+) -> None:
+    empty = pa.RecordBatch.from_arrays(
+        [pa.array([], type=pa.binary())], names=['geometry']
+    )
+    later = pa.RecordBatch.from_arrays(
+        [pa.array([gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')])],
+        names=['geometry'],
+    )
+    produced = []
+
+    def source_batches():
+        for index, batch in enumerate((empty, later)):
+            produced.append(index)
+            yield batch
+
+    reader = pa.RecordBatchReader.from_batches(empty.schema, source_batches())
+    if c_stream:
+
+        class StreamOnly:
+            def __arrow_c_stream__(self, requested_schema=None):
+                return reader.__arrow_c_stream__(requested_schema)
+
+        source = StreamOnly()
+    else:
+        source = reader
+
+    batches = gm.from_arrow_batches(source, crs=4326)
+    first = next(batches)
+    assert produced == [0]
+    second = next(batches)
+    assert produced == [0, 1]
+
+    assert len(first.geometries) == 0
+    assert first.geometries.crs == gm.CRS(4326)
+    assert second.geometries.crs == gm.CRS(4326)
+    assert second.geometries[0].to_wkt() == 'POINT (1 2)'
+
+
+def test_scalar_arrow_export_preserves_spherical_space_like_one_row_array() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    point = gm.Point(1, 2, space=space)
+
+    scalar = point.to_arrow()
+    array = gm.GeometryArray([point]).to_arrow()
+
+    assert scalar.type == array.type
+    assert _json.loads(scalar.type.__arrow_ext_serialize__())['edges'] == 'spherical'
+    assert arrow_geometries(scalar).space == space
+    assert arrow_geometries(array).space == space
+
+
+def test_arrow_export_rejects_chart_space_for_scalar_and_array() -> None:
+    point = gm.Point(1, 2, space=gm.Space(crs=4326, model='chart'))
+
+    with pytest.raises(gm.GeometryError):
+        point.to_arrow()
+    with pytest.raises(gm.GeometryError):
+        gm.GeometryArray([point]).to_arrow()
+
+
 def test_arrow_capsule_roundtrip_via_pyarrow_array_protocol() -> None:
     polygon_with_hole = gm.Polygon(
         [(0, 0), (4, 0), (4, 4), (0, 4)],
         holes=[[(1, 1), (2, 1), (2, 2), (1, 1)]],
-        crs=4326,
-        epoch=2020.0,
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
     cases = [
-        (gm.points([1, 3], [2, 4], crs=4326, epoch=2020.0), 'geoarrow.point'),
+        (
+            gm.points([1, 3], [2, 4], space=gm.Space(crs=4326, epoch=2020.0)),
+            'geoarrow.point',
+        ),
         (
             gm.GeometryArray([
-                gm.LineString([(0, 0), (1, 1)], crs=4326, epoch=2020.0),
-                gm.LineString([(2, 2), (3, 4)], crs=4326, epoch=2020.0),
+                gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326, epoch=2020.0)),
+                gm.LineString([(2, 2), (3, 4)], space=gm.Space(crs=4326, epoch=2020.0)),
             ]),
             'geoarrow.linestring',
         ),
         (gm.GeometryArray([polygon_with_hole]), 'geoarrow.polygon'),
         (
             gm.GeometryArray([
-                gm.MultiPolygon([polygon_with_hole], crs=4326, epoch=2020.0)
+                gm.MultiPolygon(
+                    [polygon_with_hole], space=gm.Space(crs=4326, epoch=2020.0)
+                )
             ]),
             'geoarrow.multipolygon',
         ),
@@ -1008,8 +1311,8 @@ def test_arrow_c_wkb_width_error_keeps_logical_row_note() -> None:
 
 def test_arrow_capsules_can_be_consumed_without_pyarrow_materialization() -> None:
     values = gm.GeometryArray([
-        gm.Point(0, 0, crs=4326, epoch=2015.5),
-        gm.Point(1, 1, crs=4326, epoch=2015.5),
+        gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2015.5)),
+        gm.Point(1, 1, space=gm.Space(crs=4326, epoch=2015.5)),
     ])
     schema_capsule, array_capsule = values.__arrow_c_array__()
     stream_capsule = values.__arrow_c_stream__()
@@ -1030,12 +1333,12 @@ def test_arrow_capsules_can_be_consumed_without_pyarrow_materialization() -> Non
 
 
 def test_arrow_c_array_import_does_not_import_pyarrow() -> None:
-    code = "\nimport importlib.abc\nimport sys\n\nimport gometry as gm\n\nclass _CapsuleArrayOnly:\n    def __init__(self, schema, array):\n        self._schema = schema\n        self._array = array\n\n    def __arrow_c_array__(self, requested_schema=None):\n        return (self._schema, self._array)\n\nclass BlockPyArrow(importlib.abc.MetaPathFinder):\n    def find_spec(self, fullname, path=None, target=None):\n        if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):\n            raise AssertionError('pyarrow import attempted')\n        return None\n\nsys.meta_path.insert(0, BlockPyArrow())\nvalues = gm.points([0.0, 1.0], [2.0, 3.0], crs=4326, epoch=2020.0)\nschema, array = values.__arrow_c_array__()\nrestored = gm.from_arrow(_CapsuleArrayOnly(schema, array))\nassert 'pyarrow' not in sys.modules\nassert restored.crs.to_epsg() == 4326\nassert restored.epoch == 2020.0\nassert [str(value) for value in restored] == ['POINT (0 2)', 'POINT (1 3)']\n"
+    code = "\nimport importlib.abc\nimport sys\n\nimport gometry as gm\n\nclass _CapsuleArrayOnly:\n    def __init__(self, schema, array):\n        self._schema = schema\n        self._array = array\n\n    def __arrow_c_array__(self, requested_schema=None):\n        return (self._schema, self._array)\n\nclass BlockPyArrow(importlib.abc.MetaPathFinder):\n    def find_spec(self, fullname, path=None, target=None):\n        if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):\n            raise AssertionError('pyarrow import attempted')\n        return None\n\nsys.meta_path.insert(0, BlockPyArrow())\nvalues = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))\nschema, array = values.__arrow_c_array__()\nrestored = gm.from_arrow(_CapsuleArrayOnly(schema, array))\nassert 'pyarrow' not in sys.modules\nassert restored.crs.to_epsg() == 4326\nassert restored.epoch == 2020.0\nassert [str(value) for value in restored] == ['POINT (0 2)', 'POINT (1 3)']\n"
     subprocess.run([sys.executable, '-c', code], check=True)
 
 
 def test_foreign_arrow_c_providers_with_shape_attributes_use_native_path() -> None:
-    values = gm.points([0.0, 1.0], [2.0, 3.0], crs=4326, epoch=2020.0)
+    values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
 
     class ForeignType:
         pass
@@ -1065,13 +1368,13 @@ def test_foreign_arrow_c_providers_with_shape_attributes_use_native_path() -> No
 
     for provider in providers:
         restored = cast('gm.GeometryArray', arrow_geometries(provider))
-        assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+        assert restored.to_wkt() == values.to_wkt()
         assert restored.crs.to_epsg() == 4326
         assert restored.epoch == 2020.0
 
 
 def test_pyarrow_container_types_preserve_geometry_frame() -> None:
-    values = gm.points([0.0, 1.0], [2.0, 3.0], crs=4326, epoch=2020.0)
+    values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
     arrow = values.to_arrow()
     table = pa.table({'geometry': arrow})
     inputs: list[Any] = [
@@ -1084,7 +1387,7 @@ def test_pyarrow_container_types_preserve_geometry_frame() -> None:
 
     for source in inputs:
         restored = cast('gm.GeometryArray', arrow_geometries(source))
-        assert restored.to_wkt(drop_epoch=True) == values.to_wkt(drop_epoch=True)
+        assert restored.to_wkt() == values.to_wkt()
         assert restored.crs.to_epsg() == 4326
         assert restored.epoch == 2020.0
 
@@ -1112,7 +1415,7 @@ class Provider:
 
 import sys
 sys.meta_path.insert(0, BlockPyArrow())
-values = gm.points([0.0, 1.0], [2.0, 3.0], crs=4326, epoch=2020.0)
+values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
 restored = gm.from_arrow(Provider(values))
 assert restored.crs.to_epsg() == 4326
 assert restored.epoch == 2020.0
@@ -1122,7 +1425,7 @@ assert [str(value) for value in restored] == ['POINT (0 2)', 'POINT (1 3)']
 
 
 def test_gometry_arrow_provider_import_does_not_import_pyarrow() -> None:
-    code = "\nimport importlib.abc\nimport sys\n\nimport gometry as gm\n\nclass BlockPyArrow(importlib.abc.MetaPathFinder):\n    def find_spec(self, fullname, path=None, target=None):\n        if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):\n            raise AssertionError('pyarrow import attempted')\n        return None\n\nsys.meta_path.insert(0, BlockPyArrow())\nvalues = gm.points([0.0, 1.0], [2.0, 3.0], crs=4326, epoch=2020.0)\ntry:\n    gm.from_arrow(values)\nexcept TypeError as exc:\n    assert 'already decoded' in str(exc)\nelse:\n    raise AssertionError('from_arrow(GeometryArray) should raise TypeError')\nassert 'pyarrow' not in sys.modules\ntry:\n    gm.from_arrow(object())\nexcept TypeError as exc:\n    assert 'expected a GeoArrow-encoded Arrow' in str(exc)\nelse:\n    raise AssertionError('from_arrow(object()) should raise TypeError')\nassert 'pyarrow' not in sys.modules\n"
+    code = "\nimport importlib.abc\nimport sys\n\nimport gometry as gm\n\nclass BlockPyArrow(importlib.abc.MetaPathFinder):\n    def find_spec(self, fullname, path=None, target=None):\n        if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):\n            raise AssertionError('pyarrow import attempted')\n        return None\n\nsys.meta_path.insert(0, BlockPyArrow())\nvalues = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))\ntry:\n    gm.from_arrow(values)\nexcept TypeError as exc:\n    assert 'already decoded' in str(exc)\nelse:\n    raise AssertionError('from_arrow(GeometryArray) should raise TypeError')\nassert 'pyarrow' not in sys.modules\ntry:\n    gm.from_arrow(object())\nexcept TypeError as exc:\n    assert 'expected a GeoArrow-encoded Arrow' in str(exc)\nelse:\n    raise AssertionError('from_arrow(object()) should raise TypeError')\nassert 'pyarrow' not in sys.modules\n"
     subprocess.run([sys.executable, '-c', code], check=True)
 
 
@@ -1153,8 +1456,8 @@ class _StreamCapsuleOnly:
 @pytest.mark.parametrize(
     'values',
     [
-        gm.Point(0.0, 2.0, crs=4326, epoch=2020.0),
-        gm.points([0.0, 1.0], [2.0, 3.0], crs=4326, epoch=2020.0),
+        gm.Point(0.0, 2.0, space=gm.Space(crs=4326, epoch=2020.0)),
+        gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0)),
     ],
     ids=['geometry', 'geometry-array'],
 )
@@ -1168,7 +1471,7 @@ def test_identical_requested_arrow_schema_is_accepted_for_array_and_stream(
     restored_array = cast(
         'gm.GeometryArray', arrow_geometries(_ArrayCapsulesOnly(array_capsules))
     )
-    assert restored_array.to_wkt(drop_epoch=True) == expected.to_wkt(drop_epoch=True)
+    assert restored_array.to_wkt() == expected.to_wkt()
     assert restored_array.crs is not None and expected.crs is not None
     assert restored_array.crs.same_as(expected.crs, mode='exact')
     assert restored_array.epoch == expected.epoch
@@ -1177,7 +1480,7 @@ def test_identical_requested_arrow_schema_is_accepted_for_array_and_stream(
     restored_stream = cast(
         'gm.GeometryArray', arrow_geometries(_StreamCapsuleOnly(stream))
     )
-    assert restored_stream.to_wkt(drop_epoch=True) == expected.to_wkt(drop_epoch=True)
+    assert restored_stream.to_wkt() == expected.to_wkt()
     assert restored_stream.crs is not None and expected.crs is not None
     assert restored_stream.crs.same_as(expected.crs, mode='exact')
     assert restored_stream.epoch == expected.epoch
@@ -1188,7 +1491,7 @@ def test_identical_requested_arrow_schema_is_accepted_for_array_and_stream(
     assert typed.to_pylist() == arrow.storage.to_pylist()
 
     different_schema, _ = gm.GeometryArray([
-        gm.LineString([(0, 0), (1, 1)], crs=4326)
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326))
     ]).__arrow_c_array__()
     with pytest.raises(TypeError, match='requested_schema does not match'):
         values.__arrow_c_array__(different_schema)
@@ -1206,8 +1509,7 @@ def test_arrow_c_stream_import_consumes_all_batches() -> None:
     values = gm.points(
         [0.0, 1.0, 2.0, 3.0, 4.0],
         [10.0, 11.0, 12.0, 13.0, 14.0],
-        crs=4326,
-        epoch=2020.0,
+        space=gm.Space(crs=4326, epoch=2020.0),
     )
     arrow = values.to_arrow()
     chunked = pa.chunked_array([
@@ -1230,7 +1532,7 @@ def test_arrow_c_stream_import_consumes_all_batches() -> None:
 
 
 def test_geoarrow_point_array_uses_packed_coordinate_storage() -> None:
-    values = gm.points([1, 3], [2, 4], crs=4326)
+    values = gm.points([1, 3], [2, 4], space=gm.Space(crs=4326))
     arrow = values.to_arrow()
     recovered = arrow_geometries(arrow)
     assert arrow.type.extension_name == 'geoarrow.point'
@@ -1253,8 +1555,8 @@ def test_geoarrow_point_array_uses_packed_coordinate_storage() -> None:
 
 def test_geoarrow_linestring_array_uses_packed_coordinate_storage() -> None:
     values = gm.GeometryArray([
-        gm.LineString([(0, 0), (1, 1)], crs=4326),
-        gm.LineString([(2, 2), (3, 4), (5, 8)], crs=4326),
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
+        gm.LineString([(2, 2), (3, 4), (5, 8)], space=gm.Space(crs=4326)),
     ])
     arrow = values.to_arrow()
     recovered = arrow_geometries(arrow)
@@ -1279,11 +1581,11 @@ def test_geoarrow_linestring_array_uses_packed_coordinate_storage() -> None:
 
 def test_geoarrow_polygon_array_uses_packed_coordinate_storage() -> None:
     values = gm.GeometryArray([
-        gm.Polygon([(0, 0), (4, 0), (4, 4), (0, 4)], crs=4326),
+        gm.Polygon([(0, 0), (4, 0), (4, 4), (0, 4)], space=gm.Space(crs=4326)),
         gm.Polygon(
             [(10, 10), (14, 10), (14, 14), (10, 14)],
             [[(11, 11), (12, 11), (12, 12), (11, 12)]],
-            crs=4326,
+            space=gm.Space(crs=4326),
         ),
     ])
     arrow = values.to_arrow()
@@ -1352,8 +1654,8 @@ def test_geoarrow_multi_and_polygon_arrays_use_packed_coordinate_storage() -> No
     cases = [
         (
             gm.GeometryArray([
-                gm.MultiPoint([(0, 0), (1, 1)], crs=4326),
-                gm.MultiPoint([(2, 2)], crs=4326),
+                gm.MultiPoint([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
+                gm.MultiPoint([(2, 2)], space=gm.Space(crs=4326)),
             ]),
             'geoarrow.multipoint',
             pa.list_(coordinate),
@@ -1361,8 +1663,10 @@ def test_geoarrow_multi_and_polygon_arrays_use_packed_coordinate_storage() -> No
         ),
         (
             gm.GeometryArray([
-                gm.MultiLineString([[(0, 0), (1, 1)]], crs=4326),
-                gm.MultiLineString([[(2, 2), (3, 3)], [(4, 4), (5, 5)]], crs=4326),
+                gm.MultiLineString([[(0, 0), (1, 1)]], space=gm.Space(crs=4326)),
+                gm.MultiLineString(
+                    [[(2, 2), (3, 3)], [(4, 4), (5, 5)]], space=gm.Space(crs=4326)
+                ),
             ]),
             'geoarrow.multilinestring',
             pa.list_(pa.list_(coordinate)),
@@ -1373,11 +1677,11 @@ def test_geoarrow_multi_and_polygon_arrays_use_packed_coordinate_storage() -> No
         ),
         (
             gm.GeometryArray([
-                gm.Polygon([(0, 0), (4, 0), (4, 4), (0, 4)], crs=4326),
+                gm.Polygon([(0, 0), (4, 0), (4, 4), (0, 4)], space=gm.Space(crs=4326)),
                 gm.Polygon(
                     [(10, 10), (14, 10), (14, 14), (10, 14)],
                     [[(11, 11), (12, 11), (12, 12), (11, 12)]],
-                    crs=4326,
+                    space=gm.Space(crs=4326),
                 ),
             ]),
             'geoarrow.polygon',
@@ -1394,9 +1698,11 @@ def test_geoarrow_multi_and_polygon_arrays_use_packed_coordinate_storage() -> No
                         [[(0, 0), (1, 0), (1, 1), (0, 1)]],
                         [[(2, 2), (3, 2), (3, 3), (2, 3)]],
                     ],
-                    crs=4326,
+                    space=gm.Space(crs=4326),
                 ),
-                gm.MultiPolygon([[[(4, 4), (5, 4), (5, 5), (4, 5)]]], crs=4326),
+                gm.MultiPolygon(
+                    [[[(4, 4), (5, 4), (5, 5), (4, 5)]]], space=gm.Space(crs=4326)
+                ),
             ]),
             'geoarrow.multipolygon',
             pa.list_(pa.list_(pa.list_(coordinate))),
@@ -1421,9 +1727,9 @@ def test_geoarrow_multi_and_polygon_arrays_use_packed_coordinate_storage() -> No
 
 def test_from_arrow_singleton_slice_yields_an_array() -> None:
     lines = gm.GeometryArray([
-        gm.LineString([(0, 0), (1, 1)], crs=4326),
-        gm.LineString([(2, 2), (3, 3), (4, 4)], crs=4326),
-        gm.LineString([(5, 5), (6, 6)], crs=4326),
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
+        gm.LineString([(2, 2), (3, 3), (4, 4)], space=gm.Space(crs=4326)),
+        gm.LineString([(5, 5), (6, 6)], space=gm.Space(crs=4326)),
     ]).to_arrow()
     recovered = arrow_geometries(lines.slice(1, 1))
     assert isinstance(recovered, gm.GeometryArray)
@@ -1431,8 +1737,8 @@ def test_from_arrow_singleton_slice_yields_an_array() -> None:
     assert recovered.crs.to_epsg() == 4326
     assert (recovered[0]).to_wkt() == 'LINESTRING (2 2, 3 3, 4 4)'
     epoch_lines = gm.GeometryArray([
-        gm.LineString([(0, 0), (1, 1)], crs=4326, epoch=2020.0),
-        gm.LineString([(2, 2), (3, 3), (4, 4)], crs=4326, epoch=2020.0),
+        gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326, epoch=2020.0)),
+        gm.LineString([(2, 2), (3, 3), (4, 4)], space=gm.Space(crs=4326, epoch=2020.0)),
     ]).to_arrow()
     epoch_recovered = arrow_geometries(epoch_lines.slice(1, 1))
     assert isinstance(epoch_recovered, gm.GeometryArray)
@@ -1444,7 +1750,7 @@ def test_from_arrow_singleton_slice_yields_an_array() -> None:
 
 
 def test_from_arrow_empty_chunked_and_table_preserve_frame_metadata() -> None:
-    values = gm.points([0.0], [1.0], crs=4326, epoch=2020.0)
+    values = gm.points([0.0], [1.0], space=gm.Space(crs=4326, epoch=2020.0))
     empty_chunked = pa.chunked_array([], type=values.to_arrow().type)
     chunked_recovered = arrow_geometries(empty_chunked)
     table_recovered = arrow_geometries(pa.table({'geometry': empty_chunked}))
@@ -1460,7 +1766,7 @@ def test_from_arrow_empty_chunked_and_table_preserve_frame_metadata() -> None:
 
 def test_from_arrow_zero_batch_reader_roundtrips_to_arrow() -> None:
     """D09: zero-batch framed import keeps CRS and re-exports without CRSMismatchError."""
-    a = gm.points([1.0], [2.0], crs=4326).to_arrow()
+    a = gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
     reader = pa.RecordBatchReader.from_batches(
         pa.schema([pa.field('geometry', a.type)]), []
     )
@@ -1472,7 +1778,7 @@ def test_from_arrow_zero_batch_reader_roundtrips_to_arrow() -> None:
     assert len(back) == 0
     assert back.crs.to_epsg() == 4326
     # Positive: empty array constructed with CRS also re-exports.
-    empty = gm.GeometryArray([], crs=4326)
+    empty = gm.GeometryArray([], space=gm.Space(crs=4326))
     assert len(empty) == 0
     assert arrow_geometries(empty.to_arrow()).crs.to_epsg() == 4326
 
@@ -1585,7 +1891,10 @@ def test_from_arrow_non_monotonic_offsets_rejected_all_frontends() -> None:
     off_list = pa.array([0, 2, 0, 2], type=pa.int32()).buffers()[1]
     mp_type = (
         gm
-        .GeometryArray([gm.MultiPoint([(0.0, 0.0), (1.0, 1.0)])], crs=4326)
+        .GeometryArray(
+            [gm.MultiPoint([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326))],
+            space=gm.Space(crs=4326),
+        )
         .to_arrow()
         .type
     )
@@ -1623,7 +1932,14 @@ def test_from_arrow_non_monotonic_offsets_rejected_all_frontends() -> None:
         assert 'offset' in str(ei.value).lower() or 'ordered' in str(ei.value).lower()
 
     # Positive: legitimate null row with monotonic offsets still imports.
-    good = gm.GeometryArray([gm.Point(1, 2), None, gm.Point(3, 4)], crs=4326)
+    good = gm.GeometryArray(
+        [
+            gm.Point(1, 2, space=gm.Space(crs=4326)),
+            None,
+            gm.Point(3, 4, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
+    )
     for source in (
         good.to_arrow(),
         CapsuleOnly(good.to_arrow()),
@@ -1636,11 +1952,11 @@ def test_from_arrow_non_monotonic_offsets_rejected_all_frontends() -> None:
 
     good_mp = gm.GeometryArray(
         [
-            gm.MultiPoint([(0.0, 0.0), (1.0, 1.0)]),
+            gm.MultiPoint([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326)),
             None,
-            gm.MultiPoint([(2.0, 2.0), (3.0, 3.0)]),
+            gm.MultiPoint([(2.0, 2.0), (3.0, 3.0)], space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     restored_mp = cast('gm.GeometryArray', arrow_geometries(good_mp.to_arrow()))
     assert restored_mp.is_missing.tolist() == [False, True, False]
@@ -1752,8 +2068,13 @@ def test_from_arrow_nested_offsets_validate_selected_descendant_span() -> None:
     poly_type = (
         gm
         .GeometryArray(
-            [gm.Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)])],
-            crs=4326,
+            [
+                gm.Polygon(
+                    [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)],
+                    space=gm.Space(crs=4326),
+                )
+            ],
+            space=gm.Space(crs=4326),
         )
         .to_arrow()
         .type
@@ -1795,11 +2116,20 @@ def test_from_arrow_nested_offsets_validate_selected_descendant_span() -> None:
     # Positive: valid 3-row polygon array sliced [1:3] imports correctly.
     good = gm.GeometryArray(
         [
-            gm.Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]),
-            gm.Polygon([(2.0, 2.0), (3.0, 2.0), (3.0, 3.0), (2.0, 2.0)]),
-            gm.Polygon([(4.0, 4.0), (5.0, 4.0), (5.0, 5.0), (4.0, 4.0)]),
+            gm.Polygon(
+                [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)],
+                space=gm.Space(crs=4326),
+            ),
+            gm.Polygon(
+                [(2.0, 2.0), (3.0, 2.0), (3.0, 3.0), (2.0, 2.0)],
+                space=gm.Space(crs=4326),
+            ),
+            gm.Polygon(
+                [(4.0, 4.0), (5.0, 4.0), (5.0, 5.0), (4.0, 4.0)],
+                space=gm.Space(crs=4326),
+            ),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     good_slice = good.to_arrow().slice(1, 2)
     for source in (good_slice, CapsuleOnly(good_slice), StreamOnly(good_slice)):
@@ -1814,14 +2144,23 @@ def test_from_arrow_nested_offsets_validate_selected_descendant_span() -> None:
     mp = gm.GeometryArray(
         [
             gm.MultiPolygon([
-                gm.Polygon([(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 0.0)]),
-                gm.Polygon([(3.0, 3.0), (4.0, 3.0), (4.0, 4.0), (3.0, 3.0)]),
+                gm.Polygon(
+                    [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 0.0)],
+                    space=gm.Space(crs=4326),
+                ),
+                gm.Polygon(
+                    [(3.0, 3.0), (4.0, 3.0), (4.0, 4.0), (3.0, 3.0)],
+                    space=gm.Space(crs=4326),
+                ),
             ]),
             gm.MultiPolygon([
-                gm.Polygon([(5.0, 5.0), (6.0, 5.0), (6.0, 6.0), (5.0, 5.0)])
+                gm.Polygon(
+                    [(5.0, 5.0), (6.0, 5.0), (6.0, 6.0), (5.0, 5.0)],
+                    space=gm.Space(crs=4326),
+                )
             ]),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     for source in (
         mp.to_arrow(),
@@ -1927,10 +2266,13 @@ def test_from_arrow_terminal_offset_validates_selected_descendant_span() -> None
     # Positive: valid nested MultiLineString (full + sliced).
     good = gm.GeometryArray(
         [
-            gm.MultiLineString([[(0.0, 0.0), (1.0, 1.0)], [(2.0, 2.0), (3.0, 3.0)]]),
-            gm.MultiLineString([[(4.0, 4.0), (5.0, 5.0)]]),
+            gm.MultiLineString(
+                [[(0.0, 0.0), (1.0, 1.0)], [(2.0, 2.0), (3.0, 3.0)]],
+                space=gm.Space(crs=4326),
+            ),
+            gm.MultiLineString([[(4.0, 4.0), (5.0, 5.0)]], space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     good_arr = good.to_arrow()
     for source in (good_arr, CapsuleOnly(good_arr), StreamOnly(good_arr)):
@@ -1946,11 +2288,17 @@ def test_from_arrow_terminal_offset_validates_selected_descendant_span() -> None
     mp = gm.GeometryArray(
         [
             gm.MultiPolygon([
-                gm.Polygon([(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 0.0)]),
-                gm.Polygon([(3.0, 3.0), (4.0, 3.0), (4.0, 4.0), (3.0, 3.0)]),
-            ]),
+                gm.Polygon(
+                    [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 0.0)],
+                    space=gm.Space(crs=4326),
+                ),
+                gm.Polygon(
+                    [(3.0, 3.0), (4.0, 3.0), (4.0, 4.0), (3.0, 3.0)],
+                    space=gm.Space(crs=4326),
+                ),
+            ])
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     restored = cast('gm.GeometryArray', arrow_geometries(mp.to_arrow()))
     assert restored.to_wkt() == mp.to_wkt()
@@ -2062,7 +2410,7 @@ def test_from_arrow_multi_empty_malformed_start_offset_rejected() -> None:
         assert len(out) == 0
         assert out.to_wkt() == []
 
-    good_pts = gm.points([1.0], [2.0], crs=4326).to_arrow()
+    good_pts = gm.points([1.0], [2.0], space=gm.Space(crs=4326)).to_arrow()
     good_empty_pts = good_pts.slice(0, 0)
     multi_empty_pts = pa.chunked_array(
         [good_empty_pts, good_empty_pts, good_empty_pts], type=good_pts.type
@@ -2088,7 +2436,7 @@ def test_from_arrow_multi_empty_malformed_start_offset_rejected() -> None:
 
 def test_from_arrow_pyarrow_discards_zero_length_chunks() -> None:
     """Empty chunks add no rows and preserve CRS around non-empty chunks."""
-    arr = gm.points([1.0, 2.0], [3.0, 4.0], crs=4326).to_arrow()
+    arr = gm.points([1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=4326)).to_arrow()
     empty = arr.slice(0, 0)
 
     multiple_empty = pa.chunked_array([empty, empty], type=arr.type)
@@ -2111,7 +2459,7 @@ def test_from_arrow_stream_discards_zero_row_batches() -> None:
     three empty storages). Empty batches around a real batch must not appear as
     rows. A large empty generator must not OOM from O(batch-count) retention.
     """
-    arr = gm.points([1.0, 2.0], [3.0, 4.0], crs=4326).to_arrow()
+    arr = gm.points([1.0, 2.0], [3.0, 4.0], space=gm.Space(crs=4326)).to_arrow()
     schema = pa.schema([pa.field('geometry', arr.type)])
 
     def empty_batch() -> object:
@@ -2242,7 +2590,13 @@ def test_from_arrow_accepts_plain_binary_wkb_arrays() -> None:
 
 
 def test_from_arrow_accepts_table_and_record_batch_geometry_columns() -> None:
-    values = gm.GeometryArray([gm.Point(1, 2), gm.Point(3, 4)], crs=4326)
+    values = gm.GeometryArray(
+        [
+            gm.Point(1, 2, space=gm.Space(crs=4326)),
+            gm.Point(3, 4, space=gm.Space(crs=4326)),
+        ],
+        space=gm.Space(crs=4326),
+    )
     arrow = values.to_arrow()
     table = pa.table({'id': pa.array([1, 2]), 'geometry': arrow})
     record_batch = pa.record_batch([pa.array([1, 2]), arrow], names=['id', 'geometry'])
@@ -2401,23 +2755,29 @@ def test_from_arrow_geoarrow_empty_point_and_polygon_and_axes() -> None:
 def test_geoarrow_ipc_roundtrip_preserves_registered_extension_crs() -> None:
     cases = [
         (
-            gm.points([1, 3], [2, 4], crs=4326),
+            gm.points([1, 3], [2, 4], space=gm.Space(crs=4326)),
             'geoarrow.point',
             ['POINT (1 2)', 'POINT (3 4)'],
         ),
         (
             gm.GeometryArray(
                 [
-                    gm.LineString([(0, 0), (1, 1)]),
-                    gm.LineString([(2, 2), (3, 4), (5, 8)]),
+                    gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
+                    gm.LineString([(2, 2), (3, 4), (5, 8)], space=gm.Space(crs=4326)),
                 ],
-                crs=4326,
+                space=gm.Space(crs=4326),
             ),
             'geoarrow.linestring',
             ['LINESTRING (0 0, 1 1)', 'LINESTRING (2 2, 3 4, 5 8)'],
         ),
         (
-            gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(2, 2, 3, 3)], crs=4326),
+            gm.GeometryArray(
+                [
+                    gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)),
+                    gm.box(2, 2, 3, 3, space=gm.Space(crs=4326)),
+                ],
+                space=gm.Space(crs=4326),
+            ),
             'geoarrow.polygon',
             [
                 'POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))',
@@ -2425,7 +2785,7 @@ def test_geoarrow_ipc_roundtrip_preserves_registered_extension_crs() -> None:
             ],
         ),
         (
-            gm.points([1, 3], [2, 4], z=[5, 6], m=[7, 8], crs=4326),
+            gm.points([1, 3], [2, 4], z=[5, 6], m=[7, 8], space=gm.Space(crs=4326)),
             'geoarrow.point',
             ['POINT ZM (1 2 5 7)', 'POINT ZM (3 4 6 8)'],
         ),
@@ -2967,18 +3327,22 @@ def test_from_arrow_rejects_non_finite_packed_coordinates() -> None:
 
 
 def test_arrow_roundtrip_preserves_coordinate_epoch() -> None:
-    points = gm.points([0.0, 1.0], [0.0, 1.0], crs=4326, epoch=2020.0)
+    points = gm.points([0.0, 1.0], [0.0, 1.0], space=gm.Space(crs=4326, epoch=2020.0))
     back = cast('gm.GeometryArray', arrow_geometries(points.to_arrow()))
     assert back.crs.to_epsg() == 4326
     assert back.epoch == 2020.0
     assert back[0].epoch == 2020.0
     plain = cast(
         'gm.GeometryArray',
-        arrow_geometries(gm.points([0.0], [0.0], crs=4326).to_arrow()),
+        arrow_geometries(gm.points([0.0], [0.0], space=gm.Space(crs=4326)).to_arrow()),
     )
     assert plain.epoch is None
     mixed = gm.GeometryArray(
-        [gm.Point(0, 0), gm.box(0, 0, 1, 1)], crs=4326, epoch=2010.5
+        [
+            gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2010.5)),
+            gm.box(0, 0, 1, 1, space=gm.Space(crs=4326, epoch=2010.5)),
+        ],
+        space=gm.Space(crs=4326, epoch=2010.5),
     )
     wkb_back = cast('gm.GeometryArray', arrow_geometries(mixed.to_arrow()))
     assert wkb_back.epoch == 2010.5
@@ -2996,7 +3360,9 @@ def test_point_outputs_of_mixed_arrays_export_packed_geoarrow() -> None:
     assert arrow.type.extension_name == 'geoarrow.point'
     restored = cast('gm.GeometryArray', arrow_geometries(arrow))
     assert [(g).to_wkt() for g in restored] == [(g).to_wkt() for g in centroids]
-    projected = gm.points([21.0, 22.0], [52.0, 53.0], crs=4326).to_crs(3857)
+    projected = gm.points(
+        [21.0, 22.0], [52.0, 53.0], space=gm.Space(crs=4326)
+    ).to_space(gm.Space(crs=3857, model='planar'))
     assert projected.to_arrow().type.extension_name == 'geoarrow.point'
     assert (
         cast('gm.GeometryArray', arrow_geometries(projected.to_arrow())).crs.to_epsg()
@@ -3027,7 +3393,7 @@ def test_arrow_c_multirow_binary_and_large_binary_round_trip() -> None:
 
 
 def test_arrow_c_nonzero_offset_and_sliced_geoarrow_struct() -> None:
-    values = gm.points([0, 1, 2, 3], [0, 1, 2, 3], crs=4326)
+    values = gm.points([0, 1, 2, 3], [0, 1, 2, 3], space=gm.Space(crs=4326))
     arrow = values.to_arrow()
     sliced = arrow.slice(1, 2)
     restored = arrow_geometries(sliced)
@@ -3215,7 +3581,7 @@ def test_capsule_only_binary_large_binary_binary_view_and_empty() -> None:
 
 def test_capsule_only_geoarrow_struct_slice_nested_list() -> None:
     """Capsule-only +s (struct point) and nested +l (linestring) + slices."""
-    points = gm.points([0, 1, 2, 3], [0, 1, 2, 3], crs=4326)
+    points = gm.points([0, 1, 2, 3], [0, 1, 2, 3], space=gm.Space(crs=4326))
     restored = arrow_geometries(_capsule_only_from_gometry(points))
     assert restored.to_wkt() == points.to_wkt()
     assert restored.crs is not None
@@ -3234,10 +3600,10 @@ def test_capsule_only_geoarrow_struct_slice_nested_list() -> None:
 
     lines = gm.GeometryArray(
         [
-            gm.LineString([(0, 0), (1, 1)]),
-            gm.LineString([(2, 2), (3, 3), (4, 4)]),
+            gm.LineString([(0, 0), (1, 1)], space=gm.Space(crs=4326)),
+            gm.LineString([(2, 2), (3, 3), (4, 4)], space=gm.Space(crs=4326)),
         ],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     restored_l = arrow_geometries(_capsule_only_from_gometry(lines))
     assert restored_l.to_wkt() == lines.to_wkt()
@@ -3440,9 +3806,13 @@ def test_empty_stream_rejects_bare_non_geometry_types() -> None:
 
 def test_empty_stream_preserves_geometry_field_crs_epoch() -> None:
     """Empty stream CRS/epoch come from the geometry field, not the struct root."""
+    space = gm.Space(crs=4326, epoch=2020.0)
     meta = (
         gm
-        .GeometryArray([gm.Point(0, 0, crs=4326)], epoch=2020.0)
+        .GeometryArray(
+            [gm.Point(0, 0, space=space)],
+            space=space,
+        )
         .to_arrow()
         .type.__arrow_ext_serialize__()
     )

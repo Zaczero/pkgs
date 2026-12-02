@@ -29,7 +29,7 @@ impl PyGeometryArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> type(gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_pandas()).__name__
+    /// >>> type(gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_pandas()).__name__
     /// 'Series'
     #[pyo3(signature = (*, index = None, name = None), text_signature = "($self, *, index=None, name=None)")]
     pub fn to_pandas(
@@ -56,16 +56,16 @@ impl PyGeometryArray {
 
     /// Encode this array as a Polars binary (E)WKB Series.
     ///
+    /// Encodable EPSG and wire-alias identifiers are embedded; other CRSs,
+    /// coordinate epochs and curve models require explicit restoration.
+    ///
     /// Parameters
     /// ----------
     /// name : str, default "geometry"
     ///     Output Series name.
-    /// drop_epoch : bool, default False
-    ///     Permit losing coordinate-epoch metadata, which WKB cannot encode.
-    /// drop_crs : bool, default False
-    ///     Permit losing a CRS that EWKB cannot embed (no EPSG authority
-    ///     code); restore it via ``from_polars(..., crs=...)``. EPSG SRIDs
-    ///     are always embedded when available.
+    /// srids : mapping[int, CRS-like], optional
+    ///     Validate an emitted nonzero SRID in this destination namespace.
+    ///     A missing identifier or incompatible CRS raises.
     ///
     /// Returns
     /// -------
@@ -75,68 +75,70 @@ impl PyGeometryArray {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If coordinate epoch metadata or a CRS that cannot be embedded as an
-    ///     EWKB SRID would be lost without ``drop_epoch`` or ``drop_crs``.
+    ///     If a selected region has no WKB representation.
+    /// CRSError
+    ///     If ``srids`` does not resolve the emitted SRID or cannot be checked
+    ///     against a CRS-free array.
+    /// CRSMismatchError
+    ///     If the mapped destination CRS differs from the array CRS.
+    /// TypeError
+    ///     If ``srids`` is not a mapping from integer identifiers to CRS values.
     /// ModuleNotFoundError
     ///     If Polars is not installed.
     ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> type(gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_polars()).__name__
+    /// >>> type(gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_polars()).__name__
     /// 'Series'
-    #[pyo3(signature = (*, name = "geometry", drop_epoch = false, drop_crs = false))]
+    #[pyo3(signature = (*, name = "geometry", srids = None))]
     pub fn to_polars(
         &self,
         py: Python<'_>,
         name: &str,
-        drop_epoch: bool,
-        drop_crs: bool,
+        srids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let module = py.import("gometry._polars")?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("name", name)?;
-        kwargs.set_item("drop_epoch", drop_epoch)?;
-        kwargs.set_item("drop_crs", drop_crs)?;
+        kwargs.set_item("srids", srids)?;
         Ok(module
             .getattr("to_polars")?
             .call((self.clone(),), Some(&kwargs))?
             .unbind())
     }
 
+    /// Select the array's directly encodable wire identifier, if any.
+    fn _wire_srid(&self) -> Option<u32> {
+        crate::io::automatic_srid_code(self.crs_str())
+    }
+
     /// Convert this array to a GeoPandas GeoSeries through vectorized WKB.
-    ///
-    /// Parameters
-    /// ----------
-    /// drop_epoch : bool, default False
-    ///     Permit losing coordinate-epoch metadata, which GeoPandas cannot
-    ///     represent.
     ///
     /// Returns
     /// -------
     /// object
-    ///     A GeoPandas GeoSeries carrying this array's CRS.
+    ///     A planar GeoPandas GeoSeries carrying this array's CRS.
     ///
     /// Raises
     /// ------
     /// GeometryError
-    ///     If the array carries a coordinate epoch and ``drop_epoch`` is false.
+    ///     If this array does not have Planar Space; GeoPandas cannot retain
+    ///     gometry's spherical or chart curves and selected global regions.
     /// ModuleNotFoundError
     ///     If GeoPandas is not installed.
     ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> type(gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_geopandas()).__name__
+    /// >>> type(gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_geopandas()).__name__
     /// 'GeoSeries'
-    #[pyo3(signature = (*, drop_epoch = false))]
-    pub fn to_geopandas(&self, py: Python<'_>, drop_epoch: bool) -> PyResult<Py<PyAny>> {
+    pub fn to_geopandas(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.reject_curves("to_geopandas")?;
         let module = py.import("gometry._geopandas")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("drop_epoch", drop_epoch)?;
         Ok(module
-            .getattr("to_geopandas")?
-            .call((self.clone(),), Some(&kwargs))?
+            .getattr("_to_geoseries")?
+            .call1((self.clone(),))?
             .unbind())
     }
 
@@ -174,7 +176,7 @@ impl PyGeometryArray {
     /// >>> import gometry as gm
     /// >>> import tempfile, os
     /// >>> path = tempfile.mktemp(suffix='.parquet')
-    /// >>> gm.GeometryArray([gm.Point(1, 2, crs=4326)]).to_geoparquet(path)
+    /// >>> gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_geoparquet(path)
     /// >>> os.path.getsize(path) > 0
     /// True
     #[pyo3(signature = (path, *, attributes = None, encoding = "wkb", **kwargs))]

@@ -48,6 +48,19 @@ pub struct Error(Box<ErrorKind>);
 /// classification in `py::errors` (the conversion match has no wildcard arm).
 #[derive(Debug, ThisError)]
 pub(crate) enum ErrorKind {
+    /// An exhausted implementation seam in the nonpublishing integration build.
+    ///
+    /// This is neither an input/domain rejection nor a completed public contract.
+    #[error("integration incomplete: {component}: {missing}")]
+    IntegrationIncomplete {
+        /// Owner whose available actions were exhausted.
+        component: &'static str,
+        /// The required implementation fact still absent at that seam.
+        missing: Box<str>,
+    },
+    /// Private interruption consumed inside the same held geometry request.
+    #[error("unpublished coordinate selection requires readmission")]
+    SelectionPolicyChanged,
     #[error(transparent)]
     Geometry(#[from] GeometryErrorKind),
     #[error(transparent)]
@@ -84,19 +97,6 @@ impl Error {
             error.set_path_if_missing(path);
         }
         self
-    }
-
-    pub(crate) fn annotate_crs_display(
-        &mut self,
-        definition: &str,
-        display_name: Option<&'static str>,
-    ) {
-        let Some(display_name) = display_name else {
-            return;
-        };
-        if let ErrorKind::Crs(error) = self.0.as_mut() {
-            error.annotate_display(definition, display_name);
-        }
     }
 }
 

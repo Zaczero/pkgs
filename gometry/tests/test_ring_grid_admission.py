@@ -188,7 +188,7 @@ def test_r15i_h3_bounding_cell_multipoint_proves_rectangle_not_vertices() -> Non
     """C14: diagonal MultiPoint vertices must not under-prove the bbox region."""
     p1 = (-4.0263, 11.4529)
     p2 = (-13.6235, 6.2313)
-    mp = gm.MultiPoint([p1, p2], crs=4326)
+    mp = gm.MultiPoint([p1, p2], space=gm.Space(crs=4326))
     bounds = [
         min(p1[0], p2[0]),
         min(p1[1], p2[1]),
@@ -201,19 +201,27 @@ def test_r15i_h3_bounding_cell_multipoint_proves_rectangle_not_vertices() -> Non
     with pytest.raises(gm.GeometryError, match='no single H3 cell'):
         gm.h3_bounding_cell(mp)
     # Array of the same two points must agree.
-    arr = gm.GeometryArray([gm.Point(*p1, crs=4326), gm.Point(*p2, crs=4326)])
+    arr = gm.GeometryArray([
+        gm.Point(*p1, space=gm.Space(crs=4326)),
+        gm.Point(*p2, space=gm.Space(crs=4326)),
+    ])
     with pytest.raises(gm.GeometryError, match='no single H3 cell'):
         gm.h3_bounding_cell(arr)
 
 
 def test_r15i_h3_bounding_cell_seam_line_still_works() -> None:
-    line = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], crs=4326)
+    space = gm.Space(crs=4326, model='chart')
+    line = gm.LineString([(179.9, 0.0), (-179.9, 0.0)], space=space)
     cell = gm.h3_bounding_cell(line)
     poly = cell.polygon
     if poly.crs is None:
-        poly = poly.with_crs(4326)
-    assert gm.covers(poly, gm.Point(179.9, 0.0, crs=4326))
-    assert gm.covers(poly, gm.Point(-179.9, 0.0, crs=4326))
+        poly = poly.with_space(
+            poly.space.__replace__(
+                crs=4326,
+            )
+        )
+    assert gm.covers(poly, gm.Point(179.9, 0.0, space=poly.space))
+    assert gm.covers(poly, gm.Point(-179.9, 0.0, space=poly.space))
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +230,9 @@ def test_r15i_h3_bounding_cell_seam_line_still_works() -> None:
 
 
 def test_r15i_s2_bounding_cell_array_matches_collection_seam_token_7() -> None:
-    line1 = gm.LineString([(179.0, 0.0), (-179.0, 0.0)], crs=4326)
-    line2 = gm.LineString([(179.0, 1.0), (-179.0, 1.0)], crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    line1 = gm.LineString([(179.0, 0.0), (-179.0, 0.0)], space=chart)
+    line2 = gm.LineString([(179.0, 1.0), (-179.0, 1.0)], space=chart)
     scalar_tokens = {gm.s2_bounding_cell(line1).token, gm.s2_bounding_cell(line2).token}
     assert scalar_tokens == {'7'}
     coll = gm.GeometryCollection([line1, line2])
@@ -243,12 +252,13 @@ def _cover_tokens(cover: Any) -> set[str]:
 
 def test_r15i_h3_s2_covered_point_tokens_subset_of_visible() -> None:
     """Covered-point tokens must be a subset of visible cover tokens."""
+    chart = gm.Space(crs=4326, model='chart')
     corpus = [
-        gm.LineString([(-50.0, -40.0), (50.0, -40.0)], crs=4326),  # long edge
-        gm.LineString([(179.5, 0.0), (-179.5, 0.0)], crs=4326),  # seam
+        gm.LineString([(-50.0, -40.0), (50.0, -40.0)], space=chart),  # long edge
+        gm.LineString([(179.5, 0.0), (-179.5, 0.0)], space=chart),  # seam
         gm.Polygon(
             [(-10.0, 80.0), (10.0, 80.0), (10.0, 85.0), (-10.0, 85.0), (-10.0, 80.0)],
-            crs=4326,
+            space=chart,
         ),  # polar
     ]
     for geom in corpus:
@@ -258,7 +268,7 @@ def test_r15i_h3_s2_covered_point_tokens_subset_of_visible() -> None:
             visible = _cover_tokens(h3)
             for row in coords:
                 lon, lat = float(row[0]), float(row[1])
-                pt = gm.Point(lon, lat, crs=4326)
+                pt = gm.Point(lon, lat, space=geom.space)
                 if gm.covers(geom, pt):
                     cell = gm.H3Cell(lon, lat, resolution=res)
                     assert cell.token in visible, (
@@ -270,7 +280,7 @@ def test_r15i_h3_s2_covered_point_tokens_subset_of_visible() -> None:
             visible = _cover_tokens(s2)
             for row in coords:
                 lon, lat = float(row[0]), float(row[1])
-                pt = gm.Point(lon, lat, crs=4326)
+                pt = gm.Point(lon, lat, space=geom.space)
                 if gm.covers(geom, pt):
                     cell = gm.S2Cell(lon, lat, level=level)
                     assert cell.token in visible, (
@@ -288,24 +298,58 @@ def test_r15i_collinear_source_vertex_invariance_all_rules(case_name: str) -> No
     cases = [
         (
             'ordinary',
-            gm.LineString([(10.0, 20.0), (12.0, 20.0)], crs=4326),
-            gm.LineString([(10.0, 20.0), (11.0, 20.0), (12.0, 20.0)], crs=4326),
+            gm.LineString(
+                [(10.0, 20.0), (12.0, 20.0)],
+                space=gm.Space(crs=4326, model='planar'),
+            ),
+            gm.LineString(
+                [(10.0, 20.0), (11.0, 20.0), (12.0, 20.0)],
+                space=gm.Space(crs=4326, model='planar'),
+            ),
             (2,),
             (4,),
             ('center', 'within', 'overlap', 'bbox'),
         ),
         (
             'seam',
-            gm.LineString([(170.0, -10.0), (-170.0, 10.0)], crs=4326),
-            gm.LineString([(170.0, -10.0), (180.0, 0.0), (-170.0, 10.0)], crs=4326),
+            gm.LineString(
+                [(170.0, -10.0), (-170.0, 10.0)],
+                space=gm.Space(crs=4326, model='chart'),
+            ),
+            gm.LineString(
+                [(170.0, -10.0), (180.0, 0.0), (-170.0, 10.0)],
+                space=gm.Space(crs=4326, model='chart'),
+            ),
             (2,),
             (4,),
             ('overlap', 'bbox'),
         ),
         (
             'full_world',
-            gm.LineString([(-180.0, 0.0), (180.0, 0.0)], crs=4326),
-            gm.LineString([(-180.0, 0.0), (0.0, 0.0), (180.0, 0.0)], crs=4326),
+            gm.LineString(
+                [
+                    (-180.0, 0.0),
+                    (-90.0, 0.0),
+                    (0.0, 0.0),
+                    (90.0, 0.0),
+                    (180.0, 0.0),
+                ],
+                space=gm.Space(crs=4326, model='chart'),
+            ),
+            gm.LineString(
+                [
+                    (-180.0, 0.0),
+                    (-135.0, 0.0),
+                    (-90.0, 0.0),
+                    (-45.0, 0.0),
+                    (0.0, 0.0),
+                    (45.0, 0.0),
+                    (90.0, 0.0),
+                    (135.0, 0.0),
+                    (180.0, 0.0),
+                ],
+                space=gm.Space(crs=4326, model='chart'),
+            ),
             (1,),
             (1,),
             ('bbox',),

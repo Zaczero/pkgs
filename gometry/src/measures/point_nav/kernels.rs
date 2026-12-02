@@ -25,30 +25,33 @@ pub(super) fn bearing_degrees(dx: f64, dy: f64) -> f64 {
 }
 
 pub(super) fn distance_rhumb_points(
-    crs: &str,
-    frame: GeographicFrame,
+    metric: &crs::GeodesicMetric,
     from: Point,
     to: Point,
-    state: &crs::RuntimeState,
 ) -> PyResult<f64> {
-    let from = to_geodesic_point(frame, from)?;
-    let to = to_geodesic_point(frame, to)?;
-    Ok(crs::distance_rhumb_crs_at(
-        crs, from.x, from.y, to.x, to.y, state,
+    let from = to_geodesic_point(metric.frame, from)?;
+    let to = to_geodesic_point(metric.frame, to)?;
+    Ok(crs::distance_rhumb_metric(
+        metric, from.x, from.y, to.x, to.y,
     )?)
 }
 
 pub(super) fn rhumb_bearing_points(
-    crs: &str,
-    frame: GeographicFrame,
+    metric: &crs::GeodesicMetric,
     from: Point,
     to: Point,
-    state: &crs::RuntimeState,
 ) -> PyResult<f64> {
-    let from = to_geodesic_point(frame, from)?;
-    let to = to_geodesic_point(frame, to)?;
-    Ok(crs::rhumb_bearing_crs_at(
-        crs, from.x, from.y, to.x, to.y, state,
+    let from_geodesic = to_geodesic_point(metric.frame, from)?;
+    let to_geodesic = to_geodesic_point(metric.frame, to)?;
+    if metric.frame.quotient_vertex(from.x, from.y) == metric.frame.quotient_vertex(to.x, to.y) {
+        return Ok(0.0);
+    }
+    Ok(crs::rhumb_bearing_metric(
+        metric,
+        from_geodesic.x,
+        from_geodesic.y,
+        to_geodesic.x,
+        to_geodesic.y,
     )?)
 }
 
@@ -63,6 +66,23 @@ pub(super) fn destination_point_planar(
     }
     let (sine, cosine) = crate::crs::sincos_degrees(bearing, 0.0);
     let step = distance / to_metre;
+    if !step.is_finite() && distance.is_finite() {
+        // An oversized native step can still produce finite coordinates after
+        // applying the direction and adding the original point.
+        let step = crate::geometry::ExactRational::from_f64(distance)
+            .try_quotient(&crate::geometry::ExactRational::from_f64(to_metre))?;
+        let coordinate = |origin: f64, direction: f64| -> crate::error::Result<f64> {
+            step.try_product(&crate::geometry::ExactRational::from_f64(direction))?
+                .try_add(&crate::geometry::ExactRational::from_f64(origin))?
+                .round()
+        };
+        return Ok(Point::new_axes(
+            coordinate(from.x, sine)?,
+            coordinate(from.y, cosine)?,
+            ZOrdinate(from.z()),
+            MOrdinate(from.m()),
+        )?);
+    }
     Ok(Point::new_axes(
         step * sine + from.x,
         step * cosine + from.y,
@@ -78,24 +98,16 @@ pub(super) fn destination_point(
     distance: f64,
 ) -> PyResult<Point> {
     match model {
-        crs::MetricModel::Geodesic { crs, frame, state } => {
-            if same_topological_coordinate(distance, 0.0) {
-                to_geodesic_point(*frame, from)?;
-                return Ok(from);
-            }
-            let from_geodesic = to_geodesic_point(*frame, from)?;
-            let (x, y) = crs::geodesic_destination_crs_at(
-                crs,
-                from_geodesic.x,
-                from_geodesic.y,
+        crs::MetricModel::Geodesic { frame, .. } => {
+            crs::ensure_geographic_lonlat_in_frame(*frame, from.x, from.y)?;
+            let metric = crs::GeodesicMetric::from_selected_model(model)?;
+            Ok(destination_point_on_geodesic(
+                &metric.geodesic,
+                metric.frame,
+                from,
                 bearing,
                 distance,
-                state,
-            )?;
-            point_from_geodesic(
-                *frame,
-                Point::new_axes(x, y, ZOrdinate(from.z()), MOrdinate(from.m()))?,
-            )
+            )?)
         },
         crs::MetricModel::Planar { to_metre } => {
             destination_point_planar(to_metre.get(), from, bearing, distance)
@@ -133,26 +145,18 @@ pub(super) fn destination_point_on_geodesic(
 }
 
 pub(super) fn rhumb_destination_point(
-    crs: &str,
-    frame: GeographicFrame,
+    metric: &crs::GeodesicMetric,
     from: Point,
     bearing: f64,
     distance: f64,
-    state: &crs::RuntimeState,
 ) -> PyResult<Shape> {
     if same_topological_coordinate(distance, 0.0) {
-        to_geodesic_point(frame, from)?;
+        to_geodesic_point(metric.frame, from)?;
         return Ok(Shape::Point(from));
     }
-    let from_geodesic = to_geodesic_point(frame, from)?;
-    let Some((x, y)) = crs::rhumb_destination_crs_at(
-        crs,
-        from_geodesic.x,
-        from_geodesic.y,
-        bearing,
-        distance,
-        state,
-    )?
+    let from_geodesic = to_geodesic_point(metric.frame, from)?;
+    let Some((x, y)) =
+        crs::rhumb_destination_metric(metric, from_geodesic.x, from_geodesic.y, bearing, distance)?
     else {
         return Err(crate::geometry::GeometryErrorKind::message(
             "destination(path='rhumb') crosses a pole, where the destination longitude is \
@@ -161,7 +165,7 @@ pub(super) fn rhumb_destination_point(
         .into());
     };
     Ok(Shape::Point(point_from_geodesic(
-        frame,
+        metric.frame,
         Point::new_axes(x, y, ZOrdinate(from.z()), MOrdinate(from.m()))?,
     )?))
 }
@@ -260,10 +264,17 @@ pub(super) fn interpolate_point(
     normalized: bool,
 ) -> PyResult<Shape> {
     match model {
-        crs::MetricModel::Geodesic { crs, frame, state } => {
-            let geodesic = crs::geodesic_for_crs_at(crs, state)?;
+        crs::MetricModel::Geodesic { frame, .. } => {
+            crs::ensure_geographic_lonlat_in_frame(*frame, from.x, from.y)?;
+            crs::ensure_geographic_lonlat_in_frame(*frame, to.x, to.y)?;
+            let metric = crs::GeodesicMetric::from_selected_model(model)?;
             Ok(Shape::Point(interpolate_point_on_geodesic(
-                &geodesic, *frame, from, to, distance, normalized,
+                &metric.geodesic,
+                metric.frame,
+                from,
+                to,
+                distance,
+                normalized,
             )?))
         },
         crs::MetricModel::Planar { to_metre } => {
@@ -273,53 +284,49 @@ pub(super) fn interpolate_point(
 }
 
 pub(super) fn rhumb_interpolate_point(
-    crs: &str,
-    frame: GeographicFrame,
+    metric: &crs::GeodesicMetric,
     from: Point,
     to: Point,
     distance: f64,
     normalized: bool,
-    state: &crs::RuntimeState,
 ) -> PyResult<Shape> {
-    let from_geodesic = to_geodesic_point(frame, from)?;
-    let to_geodesic = to_geodesic_point(frame, to)?;
-    let total = crs::distance_rhumb_crs_at(
-        crs,
+    let from_geodesic = to_geodesic_point(metric.frame, from)?;
+    let to_geodesic = to_geodesic_point(metric.frame, to)?;
+    if metric.frame.quotient_vertex(from.x, from.y) == metric.frame.quotient_vertex(to.x, to.y) {
+        let ratio = if normalized {
+            distance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if same_topological_coordinate(ratio, 0.0) {
+            return Ok(Shape::Point(from));
+        }
+        if same_topological_coordinate(ratio, 1.0) {
+            return Ok(Shape::Point(to));
+        }
+        return Ok(Shape::Point(Point::new_axes(
+            from.x,
+            from.y,
+            ZOrdinate(crate::geometry::interpolate_optional_ordinate(
+                from.z(),
+                to.z(),
+                ratio,
+            )),
+            MOrdinate(crate::geometry::interpolate_optional_ordinate(
+                from.m(),
+                to.m(),
+                ratio,
+            )),
+        )?));
+    }
+    let Some((x, y, ratio)) = crs::rhumb_point_between_metric(
+        metric,
         from_geodesic.x,
         from_geodesic.y,
         to_geodesic.x,
         to_geodesic.y,
-        state,
-    )?;
-    let ratio = if normalized {
-        distance
-    } else if total == 0.0 {
-        0.0
-    } else {
-        distance / total
-    }
-    .clamp(0.0, 1.0);
-    if same_topological_coordinate(ratio, 0.0) {
-        return Ok(Shape::Point(from));
-    }
-    if same_topological_coordinate(ratio, 1.0) {
-        return Ok(Shape::Point(to));
-    }
-    let bearing = crs::rhumb_bearing_crs_at(
-        crs,
-        from_geodesic.x,
-        from_geodesic.y,
-        to_geodesic.x,
-        to_geodesic.y,
-        state,
-    )?;
-    let Some((x, y)) = crs::rhumb_destination_crs_at(
-        crs,
-        from_geodesic.x,
-        from_geodesic.y,
-        bearing,
-        total * ratio,
-        state,
+        distance,
+        normalized,
     )?
     else {
         return Err(crate::geometry::GeometryErrorKind::message(
@@ -328,8 +335,14 @@ pub(super) fn rhumb_interpolate_point(
         )
         .into());
     };
+    if same_topological_coordinate(ratio, 0.0) {
+        return Ok(Shape::Point(from));
+    }
+    if same_topological_coordinate(ratio, 1.0) {
+        return Ok(Shape::Point(to));
+    }
     Ok(Shape::Point(point_from_geodesic(
-        frame,
+        metric.frame,
         Point::new_axes(
             x,
             y,
@@ -345,32 +358,4 @@ pub(super) fn rhumb_interpolate_point(
             )),
         )?,
     )?))
-}
-
-#[expect(
-    clippy::float_cmp,
-    reason = "geographic quotient identity and exact antipodes have no epsilon neighborhood"
-)]
-pub(super) fn cross_track_endpoints(
-    frame: GeographicFrame,
-    from: Point,
-    to: Point,
-) -> PyResult<(Point, Point)> {
-    let from_geodesic = to_geodesic_point(frame, from)?;
-    let to_geodesic = to_geodesic_point(frame, to)?;
-    let same_point = frame.quotient_vertex(from.x, from.y) == frame.quotient_vertex(to.x, to.y);
-    let opposite_latitudes = from_geodesic.y == -to_geodesic.y;
-    let opposite_poles = from_geodesic.y.abs() == 90.0;
-    let opposite_longitudes = matches!(
-        GeographicFrame::crs84()
-            .longitude()
-            .shortest_alias_step(from_geodesic.x, to_geodesic.x),
-        Ok(crate::geographic::EdgeDirection::HalfTurn(_))
-    );
-    if same_point || (opposite_latitudes && (opposite_poles || opposite_longitudes)) {
-        return Err(PyErr::from(crate::geometry::GeometryErrorKind::message(
-            "cross_track_distance requires start and end points that define a unique great circle; coincident and antipodal endpoints are invalid",
-        )));
-    }
-    Ok((from_geodesic, to_geodesic))
 }

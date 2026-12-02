@@ -1,4 +1,6 @@
 use super::*;
+use crate::geometry::space::{ModelConstraint, SpaceResolver};
+use crate::py::space::declared_space;
 
 pub(super) enum MultipartKind {
     Point,
@@ -17,38 +19,58 @@ impl MultipartKind {
 }
 
 pub(super) enum MultipartParts {
-    Ready(Shape, Frame),
+    Raw {
+        shape: Shape,
+        request: SpaceRequest,
+    },
     Members {
         kind: MultipartKind,
         members: Vec<Shape>,
-        frames: Vec<Frame>,
-        explicit: FrameAdoption,
+        resolver: SpaceResolver,
+        request: SpaceRequest,
     },
 }
 
 impl MultipartParts {
-    pub(super) fn finish(self) -> crate::error::Result<(Shape, Frame)> {
-        let (kind, members, mut frames, explicit) = match self {
-            Self::Ready(shape, frame) => return Ok((shape, frame)),
+    pub(super) fn finish(self) -> crate::error::Result<(Shape, Space)> {
+        let mut resolver = SpaceResolver::default();
+        let (shape, request) = self.collect_sources(&mut resolver)?;
+        let frame = resolver.finish(request, shape.geometry_type())?;
+        let shape = data::admit_coordinate_polygons(shape, &frame);
+        Ok((shape, frame))
+    }
+
+    /// Assemble payload while contributing native members to the enclosing
+    /// construction. Raw coordinates impose no existing-value constraints.
+    ///
+    /// The returned request belongs to this construction; a coordinate-array
+    /// factory uses an omitted child request and resolves its column request
+    /// only after all rows have contributed.
+    pub(super) fn collect_sources(
+        self,
+        resolver: &mut SpaceResolver,
+    ) -> crate::error::Result<(Shape, SpaceRequest)> {
+        let (kind, members, sources, request) = match self {
+            Self::Raw { shape, request } => return Ok((shape, request)),
             Self::Members {
                 kind,
                 members,
-                frames,
-                explicit,
-            } => (kind, members, frames, explicit),
+                resolver,
+                request,
+            } => (kind, members, resolver, request),
         };
-        let frame = metadata::resolve_frame_rows(&mut frames, explicit, kind.name())?;
+        resolver.absorb(sources, kind.name())?;
         let shape = match kind {
             MultipartKind::Point => finish_multi_point(members)?,
             MultipartKind::LineString => finish_multi_line_string(members)?,
             MultipartKind::Polygon => finish_multi_polygon(members)?,
         };
-        Ok((shape, frame))
+        Ok((shape, request))
     }
 
     fn publish(self, py: pyo3::Python<'_>) -> PyResult<PyGeometry> {
         let attached = match &self {
-            Self::Ready(..) => true,
+            Self::Raw { .. } => true,
             Self::Members { members, .. } => members.is_empty(),
         };
         let (shape, frame) = if attached {
@@ -62,8 +84,7 @@ impl MultipartParts {
 
 fn multipart_members(
     values: &Bound<'_, PyAny>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
     kind: MultipartKind,
     expected: &'static str,
     exact: impl Fn(&Shape) -> Option<Shape>,
@@ -76,7 +97,10 @@ fn multipart_members(
     let iter = values.try_iter()?;
     let capacity = crate::optional_len(values)?.unwrap_or_default();
     let mut members = Vec::with_capacity(capacity);
-    let mut frames = Vec::with_capacity(capacity);
+    let mut resolver = SpaceResolver::default();
+    if let Some(space) = declared_space(values) {
+        resolver.push(space, ModelConstraint::Declared, 0, context)?;
+    }
     for (row, item) in iter.enumerate() {
         let item = item?;
         crate::check_python_signals(values.py(), row)?;
@@ -88,22 +112,17 @@ fn multipart_members(
                     Some(geometry.shape.geometry_type()),
                 )
             })?;
+            resolver.push(&geometry.frame, ModelConstraint::of(&shape), row, context)?;
             members.push(shape);
-            frames.push(geometry.frame.clone());
         } else {
             members.push(raw(&item)?);
-            frames.push(Frame::None);
         }
     }
-    let explicit = FrameAdoption {
-        crs: parse_crs(crs)?,
-        epoch: coordinate_epoch_option("epoch", epoch)?,
-    };
     Ok(MultipartParts::Members {
         kind,
         members,
-        frames,
-        explicit,
+        resolver,
+        request,
     })
 }
 
@@ -128,10 +147,9 @@ pub(crate) fn build_multi_point(
     y: Option<&Bound<'_, PyAny>>,
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<PyGeometry> {
-    let parts = build_multi_point_parts(coordinates, x, y, z, m, crs, epoch)?;
+    let parts = build_multi_point_parts(coordinates, x, y, z, m, request)?;
     parts.publish(py)
 }
 
@@ -141,27 +159,32 @@ pub(super) fn build_multi_point_parts(
     y: Option<&Bound<'_, PyAny>>,
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<MultipartParts> {
     if let Some(coordinates) = coordinates {
         numpy::reject_masked_array(coordinates)?;
     }
     // No coordinates → `MULTIPOINT EMPTY` (Shapely-compatible `MultiPoint()`).
     if coordinates.is_none() && x.is_none() && y.is_none() && z.is_none() && m.is_none() {
-        return Ok(MultipartParts::Ready(
-            empty_multi_point(),
-            parse_crs_epoch(crs, epoch)?,
-        ));
+        return Ok(MultipartParts::Raw {
+            shape: empty_multi_point(),
+            request,
+        });
     }
     if x.is_some() || y.is_some() || z.is_some() || m.is_some() {
         let points = coordinate_vertices(coordinates, x, y, z, m)?;
-        return Ok(MultipartParts::Ready(
-            Shape::multi_point(points.axes(), points),
-            parse_crs_epoch(crs, epoch)?,
-        ));
+        return Ok(MultipartParts::Raw {
+            shape: Shape::multi_point(points.axes(), points),
+            request,
+        });
     }
     let coordinates = coordinates.expect("non-empty multipart input checked above");
+    if let Some(seq) = try_native_vertices(coordinates, None, None)? {
+        return Ok(MultipartParts::Raw {
+            shape: Shape::multi_point(seq.axes(), seq),
+            request,
+        });
+    }
     // N×D buffer is a flat multipoint, not a sequence of Point members.
     if let Some(buffer) = crate::try_coordseq_from_nd_buffer(
         coordinates,
@@ -170,15 +193,14 @@ pub(super) fn build_multi_point_parts(
         crate::CoordSeqBufferMode::Geometry(crate::CoordSeqStructure::Sequence),
     )? {
         let seq = buffer.coordinates;
-        return Ok(MultipartParts::Ready(
-            Shape::multi_point(seq.axes(), seq),
-            parse_crs_epoch(crs, epoch)?,
-        ));
+        return Ok(MultipartParts::Raw {
+            shape: Shape::multi_point(seq.axes(), seq),
+            request,
+        });
     }
     multipart_members(
         coordinates,
-        crs,
-        epoch,
+        request,
         MultipartKind::Point,
         "Point or coordinate",
         |shape| match shape {
@@ -190,7 +212,8 @@ pub(super) fn build_multi_point_parts(
             | Shape::Polygon(_)
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
-            | Shape::Empty(..) => None,
+            | Shape::Empty(..)
+            | crate::geometry::Shape::Extended(_) => None,
         },
         |item| {
             Ok(extract_coordinate_or_empty(item)?.map_or_else(
@@ -222,6 +245,12 @@ fn finish_multi_point(members: Vec<Shape>) -> crate::error::Result<Shape> {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..) => unreachable!("multipart member type checked above"),
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         });
     }
     Ok(Shape::MultiPoint(MultiPoint::try_new(axes, point_members)?))
@@ -245,29 +274,26 @@ pub(super) fn dense_multi_point_coordinates(
 pub(crate) fn build_multi_line_string(
     py: pyo3::Python<'_>,
     lines: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<PyGeometry> {
-    let parts = build_multi_line_string_parts(lines, crs, epoch)?;
+    let parts = build_multi_line_string_parts(lines, request)?;
     parts.publish(py)
 }
 
 pub(super) fn build_multi_line_string_parts(
     lines: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<MultipartParts> {
     // No members → `MULTILINESTRING EMPTY` (Shapely-compatible `MultiLineString()`).
     let Some(lines) = lines else {
-        return Ok(MultipartParts::Ready(
-            empty_multi_line_string(),
-            parse_crs_epoch(crs, epoch)?,
-        ));
+        return Ok(MultipartParts::Raw {
+            shape: empty_multi_line_string(),
+            request,
+        });
     };
     multipart_members(
         lines,
-        crs,
-        epoch,
+        request,
         MultipartKind::LineString,
         "LineString or coordinate sequence",
         |shape| match shape {
@@ -279,20 +305,11 @@ pub(super) fn build_multi_line_string_parts(
             | Shape::Polygon(_)
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
-            | Shape::Empty(..) => None,
+            | Shape::Empty(..)
+            | crate::geometry::Shape::Extended(_) => None,
         },
         |item| {
-            let seq = if let Some(buffer) = crate::try_coordseq_from_nd_buffer(
-                item,
-                None,
-                None,
-                crate::CoordSeqBufferMode::Geometry(crate::CoordSeqStructure::Sequence),
-            )? {
-                buffer.coordinates
-            } else {
-                CoordSeq::try_from_points(&extract_points(item, None, None)?)
-                    .map_err(PyErr::from)?
-            };
+            let seq = coordinate_vertices(Some(item), None, None, None, None)?;
             if seq.is_empty() {
                 Ok(Shape::typed_empty(GeometryKind::LineString, seq.axes()))
             } else {
@@ -337,6 +354,12 @@ fn finish_multi_line_string(members: Vec<Shape>) -> crate::error::Result<Shape> 
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..) => unreachable!("multipart member type checked above"),
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         });
     }
     let shape = Shape::MultiLineString(MultiLineString::try_new(axes, line_members)?);
@@ -351,29 +374,26 @@ fn finish_multi_line_string(members: Vec<Shape>) -> crate::error::Result<Shape> 
 pub(crate) fn build_multi_polygon(
     py: pyo3::Python<'_>,
     polygons: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<PyGeometry> {
-    let parts = build_multi_polygon_parts(polygons, crs, epoch)?;
+    let parts = build_multi_polygon_parts(polygons, request)?;
     parts.publish(py)
 }
 
 pub(super) fn build_multi_polygon_parts(
     polygons: Option<&Bound<'_, PyAny>>,
-    crs: Option<&Bound<'_, PyAny>>,
-    epoch: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
 ) -> PyResult<MultipartParts> {
     // No members → `MULTIPOLYGON EMPTY` (Shapely-compatible `MultiPolygon()`).
     let Some(polygons) = polygons else {
-        return Ok(MultipartParts::Ready(
-            empty_multi_polygon(),
-            parse_crs_epoch(crs, epoch)?,
-        ));
+        return Ok(MultipartParts::Raw {
+            shape: empty_multi_polygon(),
+            request,
+        });
     };
     multipart_members(
         polygons,
-        crs,
-        epoch,
+        request,
         MultipartKind::Polygon,
         "Polygon or polygon coordinates",
         |shape| match shape {
@@ -385,7 +405,8 @@ pub(super) fn build_multi_polygon_parts(
             | Shape::MultiLineString(_)
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
-            | Shape::Empty(..) => None,
+            | Shape::Empty(..)
+            | crate::geometry::Shape::Extended(_) => None,
         },
         polygon_from_coordinates_item,
     )
@@ -424,6 +445,12 @@ fn finish_multi_polygon(members: Vec<Shape>) -> crate::error::Result<Shape> {
             | Shape::MultiPolygon(_)
             | Shape::GeometryCollection(_)
             | Shape::Empty(..) => unreachable!("multipart member type checked above"),
+            crate::geometry::Shape::Extended(extended) => {
+                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
+                    "this operation",
+                    extended.kind(),
+                ));
+            },
         });
     }
     let shape = Shape::MultiPolygon(MultiPolygon::try_new(axes, polygon_members)?);

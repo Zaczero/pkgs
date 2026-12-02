@@ -9,12 +9,12 @@ use smol_str::SmolStr;
 
 #[cfg(test)]
 use crate::crs::frame::crs_arc_static;
-use crate::crs::frame::{Frame, GeometryTransformFrame};
+use crate::crs::frame::{GeometryTransformFrame, epochs_equal};
 use crate::crs::transform::{
-    BoundsInterpretation, BoundsSamplePlan, TransformOutputPlan, TransformedBounds3d,
-    identity_bounds_2d, identity_bounds_3d, transform_in_core_xy_with_domains,
-    transform_in_core_xy_with_domains_indexed, transform_in_core_xy_with_domains_indexed_for_shape,
-    transform_proj_shapes_indexed,
+    BoundsInterpretation, BoundsSamplePlan, GeometryOrdinatePolicy, TransformOutputPlan,
+    TransformedBounds3d, identity_bounds_2d, identity_bounds_3d, transform_geometry_lanes_indexed,
+    transform_in_core_xy_with_domains, transform_in_core_xy_with_domains_indexed,
+    transform_in_core_xy_with_domains_indexed_for_shape, transform_proj_shapes_indexed,
 };
 use crate::crs::{
     InCoreTransform, ProjDirection, ProjPipeline, RuntimeState, Shape, TransformExecution,
@@ -25,10 +25,77 @@ use crate::crs::{
     with_proj_pipeline_at, with_proj_pipeline_indexed_at,
 };
 use crate::error::{ErrorKind, Result};
-use crate::geometry::storage::ShapeRow;
-use crate::geometry::{GeometryErrorKind, TopologyDomain};
+use crate::geographic::GeographicFrame;
+use crate::geometry::GeometryErrorKind;
+use crate::geometry::storage::{ArrayRows, ShapeRow};
+
+mod request;
+#[cfg(test)]
+pub(crate) use request::GridRevision;
+pub(crate) use request::{
+    DispatcherFallback, GridActivation, GridInterpolation, GridInverseRule, GridLookupFrame,
+    GridPhase, GridPhaseState, GridSupportStatus, GridTimeRule, GridView, InspectionOutcome,
+    NativeGridNode, NativeGridSupport, NativeInvocationContext, NativeStage, NativeSurfaceKernel,
+    ObservedTransformExecution, SelectionPolicyReceipt, StageEvent, StageFamily, StageFrame,
+    StageKernel, TransformRequest, UnitKernel,
+};
 
 impl TransformPlan {
+    /// Candidate images of a source box under this plan's fixed executor.
+    ///
+    /// Unknown or coarsely undefined boxes return `None` and must retain their
+    /// candidates. This does not admit a continuum domain, select another
+    /// operation or execute an adaptive pipeline outside its held request.
+    pub(crate) fn candidate_forward_bounds(
+        &self,
+        bounds: crate::geometry::Bounds,
+    ) -> Option<Vec<crate::geometry::Bounds>> {
+        match &self.operation {
+            TransformOperation::InCore(operation) => operation.candidate_forward_bounds(bounds),
+            TransformOperation::Identity { .. } | TransformOperation::Proj { .. } => None,
+        }
+    }
+
+    /// Lend the actual prepared local operation without resolving another CRS map.
+    pub(in crate::crs) const fn in_core_operation(&self) -> Option<&InCoreTransform> {
+        match &self.operation {
+            TransformOperation::InCore(operation) => Some(operation),
+            TransformOperation::Identity { .. } | TransformOperation::Proj { .. } => None,
+        }
+    }
+
+    /// Reuse the prepared operation and runtime with invocation-local diagnostics.
+    ///
+    /// This does not parse CRS definitions, select a new runtime snapshot or
+    /// construct a native context. Execution reattaches the same operation key
+    /// through the ordinary thread-bound pipeline cache.
+    pub(crate) fn for_invocation(&self) -> Self {
+        let operation = match &self.operation {
+            TransformOperation::Identity { source_domain } => TransformOperation::Identity {
+                source_domain: *source_domain,
+            },
+            TransformOperation::InCore(operation) => TransformOperation::InCore(*operation),
+            TransformOperation::Proj {
+                source,
+                target,
+                options,
+            } => TransformOperation::Proj {
+                source: source.clone(),
+                target: target.clone(),
+                options: options.clone(),
+            },
+        };
+        Self {
+            operation,
+            state: Arc::clone(&self.state),
+            execution: self.execution.for_invocation(),
+            options: self.options.clone(),
+            source_domain: self.source_domain,
+            target_domain: self.target_domain,
+            geometry_frame: self.geometry_frame.clone(),
+        }
+    }
+
     pub(crate) fn new(source: &str, target: &str) -> Result<Self> {
         Self::new_with_options(source, target, TransformOptions::default())
     }
@@ -49,12 +116,8 @@ impl TransformPlan {
     ) -> Result<Self> {
         options.validate()?;
         let plan_options = options.clone();
-        let source_domain = crate::crs::info_with_state(source, &state)?
-            .geographic_frame()
-            .map_or(TopologyDomain::Cartesian, TopologyDomain::Geographic);
-        let target_domain = crate::crs::info_with_state(target, &state)?
-            .geographic_frame()
-            .map_or(TopologyDomain::Cartesian, TopologyDomain::Geographic);
+        let source_domain = crate::crs::info_with_state(source, &state)?.geographic_frame();
+        let target_domain = crate::crs::info_with_state(target, &state)?.geographic_frame();
         // A motion between unequal coordinate epochs is a real PROJ
         // operation, even when the CRS labels are otherwise identical.  Do
         // not let the same-CRS identity shortcut erase that time-dependent
@@ -90,30 +153,88 @@ impl TransformPlan {
     }
 
     pub(crate) fn from_geometry_frame(frame: GeometryTransformFrame) -> Result<Self> {
+        let mut operation_options = frame.options.clone();
+        if operation_options.target_epoch.is_none()
+            && coordinate_identity_crs(frame.source.as_str(), frame.target.as_str())
+        {
+            // An absent output epoch requests no temporal motion. Bind the
+            // same epoch only for choosing the coordinate identity; retain
+            // the actual source and target metadata on the returned plan.
+            operation_options.target_epoch = operation_options.source_epoch;
+        }
         let mut plan = Self::new_with_options_at(
             frame.source.as_str(),
             frame.target.as_str(),
-            frame.options.clone(),
+            operation_options,
             Arc::clone(&frame.state),
         )?;
+        plan.options = frame.options.clone();
+        if let (Some(source_epoch), Some(target_epoch)) =
+            (frame.options.source_epoch, frame.options.target_epoch)
+            && !epochs_equal(source_epoch, target_epoch)
+        {
+            plan.execution = TransformExecution::with_point_motion(source_epoch, target_epoch);
+        }
         plan.geometry_frame = Some(frame);
         Ok(plan)
-    }
-
-    pub(crate) const fn output_frame(&self) -> &Frame {
-        &self
-            .geometry_frame
-            .as_ref()
-            .expect("geometry transform plans retain their admitted output frame")
-            .output
     }
 
     pub(crate) fn execution(&self) -> TransformExecution {
         self.execution.clone()
     }
 
+    /// Runtime snapshot governing both operation execution and its consumers.
+    pub(crate) const fn runtime_state(&self) -> &Arc<RuntimeState> {
+        &self.state
+    }
+
     pub(crate) const fn is_identity(&self) -> bool {
         matches!(self.operation, TransformOperation::Identity { .. })
+    }
+
+    /// Whether execution is the fixed direct WGS84/Web-Mercator kernel.
+    ///
+    /// Adaptive PROJ operations and composed kernels do not inherit this source
+    /// seam merely because their endpoint CRS labels resemble the fixed case.
+    pub(crate) const fn is_raw_web_mercator_forward(&self) -> bool {
+        match self.operation {
+            TransformOperation::InCore(operation) => operation.is_raw_web_mercator_forward(),
+            TransformOperation::Identity { .. } | TransformOperation::Proj { .. } => false,
+        }
+    }
+
+    /// Known singular pole of the fixed forward polar projection, if selected.
+    pub(crate) const fn planar_map_excluded_pole(&self) -> Option<crate::geographic::GeodeticPole> {
+        match self.operation {
+            TransformOperation::InCore(operation) => operation.planar_map_excluded_pole(),
+            TransformOperation::Identity { .. } | TransformOperation::Proj { .. } => None,
+        }
+    }
+
+    /// Excluded geodetic point of the selected fixed azimuthal forward kernel.
+    pub(crate) fn planar_map_excluded_point(&self) -> Option<(f64, f64)> {
+        match self.operation {
+            TransformOperation::InCore(operation) => operation.planar_map_excluded_point(),
+            TransformOperation::Identity { .. } | TransformOperation::Proj { .. } => None,
+        }
+    }
+
+    /// Actual fixed polar-inverse image reference and native source pole origin.
+    pub(crate) fn polar_inverse_reference(
+        &self,
+    ) -> Option<(crate::geographic::GeodeticPole, [f64; 2])> {
+        match self.operation {
+            TransformOperation::InCore(operation) => operation.polar_inverse_reference(),
+            TransformOperation::Identity { .. } | TransformOperation::Proj { .. } => None,
+        }
+    }
+
+    /// Native quarter-turn travel of the selected fixed Mercator inverse.
+    pub(crate) fn mercator_inverse_longitude_step(&self) -> Option<f64> {
+        match self.operation {
+            TransformOperation::InCore(operation) => operation.mercator_inverse_longitude_step(),
+            TransformOperation::Identity { .. } | TransformOperation::Proj { .. } => None,
+        }
     }
 
     pub(crate) const fn is_in_core(&self) -> bool {
@@ -123,17 +244,52 @@ impl TransformPlan {
         )
     }
 
+    /// Keep declared horizontal and vertical coordinate semantics together.
+    fn geometry_ordinate_policy(&self) -> Result<GeometryOrdinatePolicy> {
+        let Some(frame) = &self.geometry_frame else {
+            return Ok(GeometryOrdinatePolicy::Physical);
+        };
+        if has_two_spatial_axes_at(frame.source.as_str(), &frame.state)? {
+            return Ok(GeometryOrdinatePolicy::Carry);
+        }
+        if geometry_has_separate_vertical_at(frame.source.as_str(), &frame.state)?
+            && !geometry_is_geocentric_at(frame.target.as_str(), &frame.state)?
+        {
+            return Ok(GeometryOrdinatePolicy::SeparateVertical);
+        }
+        Ok(GeometryOrdinatePolicy::Physical)
+    }
+
     pub(crate) const fn source_geographic_frame(
         &self,
     ) -> Option<crate::geographic::GeographicFrame> {
-        match self.source_domain {
-            TopologyDomain::Geographic(frame) => Some(frame),
-            TopologyDomain::Cartesian => None,
-        }
+        self.source_domain
+    }
+
+    /// Geographic coordinates of the complete target, including identity maps.
+    pub(crate) const fn target_geographic_frame(&self) -> Option<GeographicFrame> {
+        self.target_domain
+    }
+
+    /// Original source CRS retained for geometry execution and ordinate metrics.
+    pub(crate) fn geometry_source_crs(&self) -> Option<&str> {
+        self.geometry_frame
+            .as_ref()
+            .map(|frame| frame.source.as_str())
+    }
+
+    /// Whether execution moves between two explicitly declared coordinate epochs.
+    ///
+    /// Clearing output epoch metadata alone does not request a second epoch.
+    pub(crate) fn geometry_epoch_changes(&self) -> bool {
+        self.options
+            .source_epoch
+            .zip(self.options.target_epoch)
+            .is_some_and(|(source, target)| !epochs_equal(source, target))
     }
 
     const fn default_proj_source_frame(&self) -> Option<crate::geographic::GeographicFrame> {
-        if self.options.force_over {
+        if self.options.force_over && self.geometry_frame.is_none() {
             None
         } else {
             self.source_geographic_frame()
@@ -146,38 +302,25 @@ impl TransformPlan {
         if self.is_identity() || self.options.force_over {
             return None;
         }
-        match self.target_domain {
-            crate::geometry::TopologyDomain::Geographic(frame) => Some(frame),
-            crate::geometry::TopologyDomain::Cartesian => None,
-        }
-    }
-
-    /// Lazily resolve the output CRS ellipsoid against this plan's runtime snapshot.
-    pub(crate) const fn target_metric_scratch(&self) -> TransformMetricScratch<'_> {
-        TransformMetricScratch {
-            frame: self
-                .geometry_frame
-                .as_ref()
-                .expect("computed geometry publication retains its admitted target frame"),
-            metric: None,
-        }
+        self.target_domain
     }
 
     const fn identity_geographic_frame(&self) -> Option<crate::geographic::GeographicFrame> {
         match &self.operation {
             TransformOperation::Identity {
-                source_domain: TopologyDomain::Geographic(frame),
+                source_domain: Some(frame),
             } => Some(*frame),
             TransformOperation::Identity {
-                source_domain: TopologyDomain::Cartesian,
+                source_domain: None,
             }
             | TransformOperation::InCore(_)
             | TransformOperation::Proj { .. } => None,
         }
     }
 
-    /// Admit a source geometry for an identity `to_crs` result without
+    /// Admit a source geometry for an identity `to_space` result without
     /// materializing or executing another transform.
+    #[cfg(test)]
     pub(crate) fn admit_identity_shape(&self, shape: &Shape) -> Result<()> {
         self.admit_identity_shape_at(0, shape)
             .map_err(|failure| failure.error)
@@ -207,43 +350,24 @@ impl TransformPlan {
         Ok(())
     }
 
-    pub(crate) fn transform_shape_with_computed_edges(&self, shape: &Shape) -> Result<Shape> {
-        self.transform_shapes_with_computed_edges_indexed(&[shape])
-            .map_err(|failure| failure.error)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                crate::geometry::GeometryErrorKind::Projection(
-                    "single-shape transform returned no geometry".into(),
-                )
-                .into()
-            })
-    }
-
-    pub(crate) fn transform_shapes_with_computed_edges_indexed(
+    /// Execute coordinate-identity admission over borrowed canonical rows.
+    ///
+    /// Missing rows are skipped without copying packed columns. Identity
+    /// admission validates coordinates without invoking a transform engine.
+    /// Target-model admission is a separate owner;
+    /// callers compare its earlier prefix errors with this first source error.
+    pub(crate) fn admit_identity_rows(
         &self,
-        shapes: &[&Shape],
-    ) -> std::result::Result<Vec<Shape>, TransformFailure> {
-        let mut output = self.transform_shapes_indexed_mode(shapes, true)?;
-        if self.is_identity() {
-            return Ok(output);
-        }
-        let Some(frame) = self.computed_geographic_frame() else {
-            return Ok(output);
-        };
-        let mut metric = self.target_metric_scratch();
-        for (index, (source, transformed)) in shapes.iter().zip(&mut output).enumerate() {
-            *transformed = crate::geometry::publish_transformed_shape(
-                source,
-                transformed,
-                self.source_geographic_frame(),
-                frame,
-                "to_crs",
-                &mut metric,
-            )
-            .map_err(|error| TransformFailure::at(error, index))?;
-        }
-        Ok(output)
+        rows: &ArrayRows,
+    ) -> std::result::Result<(), TransformFailure> {
+        debug_assert!(self.is_identity());
+        self.begin_execution();
+        rows.logical_rows().try_for_each(|row| match row {
+            crate::geometry::storage::LogicalRow::Missing { .. } => Ok(()),
+            crate::geometry::storage::LogicalRow::Present { logical, row } => {
+                self.admit_identity_row_at(logical, row)
+            },
+        })
     }
 
     fn begin_execution(&self) {
@@ -251,7 +375,7 @@ impl TransformPlan {
     }
 
     fn finish_execution<T, E>(&self, result: Result<T, E>, executed: bool) -> Result<T, E> {
-        if executed && result.is_ok() && self.is_in_core() {
+        if executed && result.is_ok() && matches!(self.operation, TransformOperation::InCore(_)) {
             record_transform_engine(true);
         }
         result
@@ -266,7 +390,7 @@ impl TransformPlan {
     }
 
     /// Transform a batch of geometries. Takes `&[&Shape]` (a cheap pointer
-    /// slice) so callers — notably array `to_crs` over `Arc<ShapeData>`
+    /// slice) so callers — notably array `to_space` over `Arc<ShapeData>`
     /// elements — need not deep-clone their inputs into an owned
     /// `Vec<Shape>`.
     pub(crate) fn transform_shapes(&self, shapes: &[&Shape]) -> Result<Vec<Shape>> {
@@ -277,14 +401,6 @@ impl TransformPlan {
     pub(crate) fn transform_shapes_indexed(
         &self,
         shapes: &[&Shape],
-    ) -> std::result::Result<Vec<Shape>, TransformFailure> {
-        self.transform_shapes_indexed_mode(shapes, false)
-    }
-
-    fn transform_shapes_indexed_mode(
-        &self,
-        shapes: &[&Shape],
-        keep_target_chart: bool,
     ) -> std::result::Result<Vec<Shape>, TransformFailure> {
         self.begin_execution();
         let result: std::result::Result<Vec<Shape>, TransformFailure> = match &self.operation {
@@ -297,12 +413,13 @@ impl TransformPlan {
             TransformOperation::InCore(operation) => {
                 let mut output = TransformOutputPlan::try_new(shapes)?;
                 output.execute_indexed(|x, y, _| {
-                    let transform = if keep_target_chart {
-                        transform_in_core_xy_with_domains_indexed_for_shape
-                    } else {
-                        transform_in_core_xy_with_domains_indexed
-                    };
-                    transform(operation, self.source_domain, self.target_domain, x, y)
+                    transform_in_core_xy_with_domains_indexed(
+                        operation,
+                        self.source_domain,
+                        self.target_domain,
+                        x,
+                        y,
+                    )
                 })?;
                 Ok(output.finish(shapes)?)
             },
@@ -322,6 +439,7 @@ impl TransformPlan {
                         shapes,
                         options.source_epoch,
                         self.default_proj_source_frame(),
+                        || self.geometry_ordinate_policy(),
                         &self.execution,
                     )
                 },
@@ -346,16 +464,17 @@ impl TransformPlan {
         y: &mut [f64],
         zt: crate::ZtLanes<'_>,
     ) -> std::result::Result<(), TransformFailure> {
-        self.transform_coordinates_indexed_mode(x, y, zt, false)
+        self.transform_coordinates_indexed_mode(x, y, zt, false, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn transform_coordinates_indexed_for_shape(
         &self,
         x: &mut [f64],
         y: &mut [f64],
         zt: crate::ZtLanes<'_>,
     ) -> std::result::Result<(), TransformFailure> {
-        self.transform_coordinates_indexed_mode(x, y, zt, true)
+        self.transform_coordinates_indexed_mode(x, y, zt, true, None)
     }
 
     fn transform_coordinates_indexed_mode(
@@ -364,6 +483,7 @@ impl TransformPlan {
         y: &mut [f64],
         zt: crate::ZtLanes<'_>,
         keep_target_chart: bool,
+        trace: Option<&mut crate::crs::ProjectionTrace>,
     ) -> std::result::Result<(), TransformFailure> {
         self.begin_execution();
         match &zt {
@@ -402,82 +522,47 @@ impl TransformPlan {
                 options,
             } => {
                 let source_frame = self.default_proj_source_frame();
+                let has_z = matches!(&zt, crate::Zt::Z(_) | crate::Zt::Zt { .. });
+                let policy = if has_z {
+                    self.geometry_ordinate_policy()
+                        .map_err(TransformFailure::from)?
+                } else {
+                    GeometryOrdinatePolicy::Physical
+                };
                 with_proj_pipeline_indexed_at(
                     source,
                     target,
                     options,
                     &self.state,
                     &self.execution,
-                    |transformer| match zt {
-                        crate::Zt::None => {
-                            if let Some(epoch) = options.source_epoch {
-                                // PROJ broadcasts a length-1 time lane as a constant
-                                // across every coordinate — no per-vertex epoch buffer.
-                                let mut t = [epoch];
-                                transformer.transform_default_source_lanes_indexed(
-                                    source_frame,
-                                    x,
-                                    y,
-                                    None,
-                                    Some(t.as_mut_slice()),
-                                    &self.execution,
-                                )
-                            } else {
-                                transformer
-                                    .require_epoch_lane()
-                                    .map_err(TransformFailure::from)?;
-                                transformer.transform_default_source_lanes_indexed(
-                                    source_frame,
-                                    x,
-                                    y,
-                                    None,
-                                    None,
-                                    &self.execution,
-                                )
-                            }
-                        },
-                        crate::Zt::Z(z) => {
-                            if let Some(epoch) = options.source_epoch {
-                                let mut t = [epoch];
-                                transformer.transform_default_source_lanes_indexed(
-                                    source_frame,
-                                    x,
-                                    y,
-                                    Some(z),
-                                    Some(t.as_mut_slice()),
-                                    &self.execution,
-                                )
-                            } else {
-                                transformer
-                                    .require_epoch_lane()
-                                    .map_err(TransformFailure::from)?;
-                                transformer.transform_default_source_lanes_indexed(
-                                    source_frame,
-                                    x,
-                                    y,
-                                    Some(z),
-                                    None,
-                                    &self.execution,
-                                )
-                            }
-                        },
-                        crate::Zt::T(t) => transformer.transform_default_source_lanes_indexed(
+                    |transformer| {
+                        let (z, time) = match zt {
+                            crate::Zt::None => (None, None),
+                            crate::Zt::Z(z) => (Some(z), None),
+                            crate::Zt::T(t) => (None, Some(t)),
+                            crate::Zt::Zt { z, t } => (Some(z), Some(t)),
+                        };
+                        // An explicit time lane wins; otherwise PROJ broadcasts
+                        // the source epoch from one stack value.
+                        let mut source_time = options.source_epoch.map(|epoch| [epoch]);
+                        let time =
+                            time.or_else(|| source_time.as_mut().map(<[f64; 1]>::as_mut_slice));
+                        if time.is_none() {
+                            transformer
+                                .require_epoch_lane()
+                                .map_err(TransformFailure::from)?;
+                        }
+                        transform_geometry_lanes_indexed(
+                            transformer,
                             source_frame,
                             x,
                             y,
-                            None,
-                            Some(t),
+                            z,
+                            time,
+                            policy,
                             &self.execution,
-                        ),
-                        crate::Zt::Zt { z, t } => transformer
-                            .transform_default_source_lanes_indexed(
-                                source_frame,
-                                x,
-                                y,
-                                Some(z),
-                                Some(t),
-                                &self.execution,
-                            ),
+                            trace,
+                        )
                     },
                 )?;
                 if !keep_target_chart && let Some(frame) = self.computed_geographic_frame() {
@@ -605,7 +690,7 @@ impl TransformPlan {
         }
         match &self.operation {
             TransformOperation::Identity { .. } => {
-                if self.source_domain.is_geographic() {
+                if self.source_domain.is_some() {
                     for &bounds in rows {
                         output.push(transform(bounds, BoundsExecutor::Identity)?);
                     }
@@ -758,38 +843,135 @@ pub(crate) struct TransformPlan {
     state: Arc<RuntimeState>,
     execution: TransformExecution,
     options: TransformOptions,
-    source_domain: TopologyDomain,
-    target_domain: TopologyDomain,
+    /// Angular coordinate admission, independent of the geometry's curve model.
+    source_domain: Option<GeographicFrame>,
+    target_domain: Option<GeographicFrame>,
     geometry_frame: Option<GeometryTransformFrame>,
 }
 
-/// One transform's target metric, materialized only when a generated sample
-/// carries an ordinate.
-pub(crate) struct TransformMetricScratch<'a> {
-    frame: &'a GeometryTransformFrame,
-    metric: Option<crate::crs::GeodesicMetric>,
+/// Resolve whether a CRS has two spatial axes, excluding temporal axes.
+fn has_two_spatial_axes_at(crs: &str, state: &RuntimeState) -> Result<bool> {
+    Ok(geometry_spatial_axis_count_at(crs, state)? == 2)
 }
 
-impl TransformMetricScratch<'_> {
-    pub(crate) fn geodesic_metric(&mut self) -> Result<&crate::crs::GeodesicMetric> {
-        if self.metric.is_none() {
-            let model =
-                crate::crs::metric_model_at(Some(self.frame.target.as_str()), &self.frame.state)?;
-            let metric = match crate::crs::ResolvedMetric::from_model(&model)? {
-                crate::crs::ResolvedMetric::Geodesic(metric) => metric,
-                crate::crs::ResolvedMetric::Planar { .. } => {
-                    return Err(crate::crs::CrsError::invalid(
-                        "geographic transform target has no ellipsoid metric",
-                    ));
-                },
-            };
-            self.metric = Some(metric);
-        }
-        Ok(self
-            .metric
-            .as_ref()
-            .expect("resolved target ellipsoid is retained in its operation scratch"))
+/// Physical source-axis count for geometry coordinate-operation admission.
+///
+/// Bound and compound CRS traversal remains owned by the live PROJ object.
+/// Temporal axes are not a physical height declaration.
+pub(super) fn geometry_spatial_axis_count_at(crs: &str, state: &RuntimeState) -> Result<usize> {
+    let info = crate::crs::info_with_state(crs, state)?;
+    let visible_axes = info
+        .axes
+        .iter()
+        .filter(|axis| !matches!(axis.direction.as_deref(), Some("future" | "past")))
+        .count();
+    if !info.is_bound() && (!info.is_compound() && !info.axes.is_empty() || visible_axes > 2) {
+        return Ok(visible_axes);
     }
+    let object = crate::crs::ProjObject::new_with_state(crs, state)?;
+    object.spatial_axis_count(crs)
+}
+
+/// Whether stored target coordinates include a geocentric component.
+///
+/// Bound coordinates belong to the bound source, not its transformation target.
+/// Compound child definitions retain their complete coordinate meaning.
+pub(super) fn geometry_is_geocentric_at(crs: &str, state: &RuntimeState) -> Result<bool> {
+    let info = crate::crs::info_with_state(crs, state)?;
+    if info.is_geocentric() {
+        return Ok(true);
+    }
+    let child_is_geocentric = |child: &crate::crs::AuthorityObjectInfo| match child.kind {
+        "geocentric" => Ok(true),
+        "bound" | "compound" => {
+            geometry_is_geocentric_at(child.definition.as_deref().unwrap_or(&child.crs), state)
+        },
+        _ => Ok(false),
+    };
+    if info.is_bound() {
+        let source = info.source_crs.as_ref().ok_or_else(|| {
+            crate::crs::CrsError::invalid("bound target CRS has no source coordinate system")
+        })?;
+        return child_is_geocentric(source);
+    }
+    if info.is_compound() {
+        for child in &info.sub_crs {
+            if child_is_geocentric(child)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the horizontal component declares a third geographic coordinate.
+///
+/// A separate vertical component does not make a two-dimensional horizontal CRS
+/// height-dependent. Bound coordinates retain their source CRS interpretation.
+pub(super) fn geometry_has_geographic_height_at(crs: &str, state: &RuntimeState) -> Result<bool> {
+    let info = crate::crs::info_with_state(crs, state)?;
+    if info.kind == "geographic_3d"
+        || info
+            .geodetic_crs
+            .as_ref()
+            .is_some_and(|base| base.kind == "geographic_3d")
+    {
+        return Ok(true);
+    }
+    if info.is_bound() {
+        let source = info.source_crs.as_ref().ok_or_else(|| {
+            crate::crs::CrsError::invalid("bound source CRS has no source coordinate system")
+        })?;
+        return geometry_has_geographic_height_at(
+            source.definition.as_deref().unwrap_or(&source.crs),
+            state,
+        );
+    }
+    if info.is_compound() {
+        for child in &info.sub_crs {
+            if !matches!(child.kind, "vertical" | "temporal")
+                && geometry_has_geographic_height_at(
+                    child.definition.as_deref().unwrap_or(&child.crs),
+                    state,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a compound source has a separate vertical and two-axis horizontal CRS.
+fn geometry_has_separate_vertical_at(crs: &str, state: &RuntimeState) -> Result<bool> {
+    let info = crate::crs::info_with_state(crs, state)?;
+    if info.is_bound() {
+        let source = info.source_crs.as_ref().ok_or_else(|| {
+            crate::crs::CrsError::invalid("bound source CRS has no source coordinate system")
+        })?;
+        return geometry_has_separate_vertical_at(
+            source.definition.as_deref().unwrap_or(&source.crs),
+            state,
+        );
+    }
+    if !info.is_compound() {
+        return Ok(false);
+    }
+    let mut vertical = false;
+    let mut horizontal = false;
+    for child in &info.sub_crs {
+        match child.kind {
+            "vertical" => vertical = true,
+            "temporal" => {},
+            _ => {
+                horizontal |= geometry_spatial_axis_count_at(
+                    child.definition.as_deref().unwrap_or(&child.crs),
+                    state,
+                )? == 2;
+            },
+        }
+    }
+    Ok(vertical && horizontal)
 }
 
 #[expect(
@@ -800,7 +982,7 @@ pub(super) enum TransformOperation {
     /// Same source/target CRS. The source domain gates validation so
     /// identity never silently accepts out-of-domain geographic coordinates.
     Identity {
-        source_domain: TopologyDomain,
+        source_domain: Option<GeographicFrame>,
     },
     InCore(InCoreTransform),
     Proj {
@@ -813,35 +995,424 @@ pub(super) enum TransformOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crs::frame::Frame;
+    use crate::geometry::space::Space;
 
-    fn computed_transform_plan(
-        source: &'static str,
-        target: &'static str,
-        options: TransformOptions,
-    ) -> TransformPlan {
-        let source_frame = Frame::Crs(crs_arc_static(source));
-        let frame =
-            GeometryTransformFrame::new(&source_frame, crs_arc_static(target), None, options)
-                .unwrap();
-        TransformPlan::from_geometry_frame(frame).unwrap()
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn spatial_axis_admission_follows_bound_and_compound_crs() {
+        const BOUND: &str = "+proj=longlat +ellps=clrk80ign +pm=paris +towgs84=0,0,0 +type=crs";
+        let state = runtime_state_snapshot().unwrap();
+        for (definition, expected) in [
+            ("EPSG:4326", true),
+            ("EPSG:4979", false),
+            ("EPSG:4978", false),
+            ("EPSG:4326+3855", false),
+            (BOUND, true),
+        ] {
+            assert_eq!(
+                has_two_spatial_axes_at(definition, &state).unwrap(),
+                expected,
+                "{definition}"
+            );
+        }
+        let source = crate::crs::info_with_state(BOUND, &state)
+            .unwrap()
+            .source_crs
+            .clone()
+            .expect("a bound CRS retains its source coordinate system");
+        assert!(source.authority.is_none());
+        assert!(!geometry_has_geographic_height_at(BOUND, &state).unwrap());
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn target_metric_comes_from_the_output_frame_owned_by_the_plan() {
-        let plan = computed_transform_plan("EPSG:3857", "EPSG:4326", TransformOptions::default());
-        assert_eq!(plan.output_frame().crs_str(), Some("EPSG:4326"));
+    fn two_dimensional_geometry_transform_carries_z_and_m_as_attributes() {
+        use crate::geometry::space::{GeometryModel, Space};
 
-        let mut metric = plan.target_metric_scratch();
-        let target_metric = metric.geodesic_metric().unwrap();
-        assert_eq!(
-            target_metric.frame,
-            plan.computed_geographic_frame().unwrap(),
+        let source = Space::new(
+            Frame::Crs(crs_arc_static("EPSG:4267")),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let target = Space::new(
+            Frame::Crs(crs_arc_static("EPSG:4326")),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let (frame, _) =
+            GeometryTransformFrame::for_spaces(&source, target, TransformOptions::default())
+                .unwrap();
+        let plan = TransformPlan::from_geometry_frame(frame.unwrap()).unwrap();
+        let source_point = |height| {
+            Shape::Point(crate::geometry::Point::new_raw_axes(
+                -100.0,
+                40.0,
+                crate::geometry::ZOrdinate(Some(height)),
+                crate::geometry::MOrdinate(Some(-0.0)),
+            ))
+        };
+        let Shape::Point(low) = plan.transform_shape(&source_point(-1_000.0)).unwrap() else {
+            panic!("point transform retains its kind");
+        };
+        let Shape::Point(high) = plan.transform_shape(&source_point(1_000_000.0)).unwrap() else {
+            panic!("point transform retains its kind");
+        };
+        assert_eq!((low.x, low.y), (high.x, high.y));
+        assert_eq!(low.z(), Some(-1_000.0));
+        assert_eq!(high.z(), Some(1_000_000.0));
+        assert_eq!(low.m().unwrap().to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(high.m().unwrap().to_bits(), (-0.0_f64).to_bits());
+        let mut x = [-100.0, -100.0];
+        let mut y = [40.0, 40.0];
+        let mut z = [-1_000.0, 1_000_000.0];
+        plan.transform_coordinates(&mut x, &mut y, crate::Zt::Z(&mut z))
+            .unwrap();
+        assert_eq!(x[0], x[1]);
+        assert_eq!(y[0], y[1]);
+        assert_eq!(z, [-1_000.0, 1_000_000.0]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn three_dimensional_geometry_transform_uses_its_z_coordinate() {
+        use crate::geometry::space::{GeometryModel, Space};
+
+        let source = Space::new(
+            Frame::Crs(crs_arc_static("EPSG:4978")),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let target = Space::new(
+            Frame::Crs(crs_arc_static("EPSG:4979")),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let (frame, _) =
+            GeometryTransformFrame::for_spaces(&source, target, TransformOptions::default())
+                .unwrap();
+        let plan = TransformPlan::from_geometry_frame(frame.unwrap()).unwrap();
+        let source_point = Shape::Point(crate::geometry::Point::new_raw_axes(
+            6_379_137.0,
+            0.0,
+            crate::geometry::ZOrdinate(Some(0.0)),
+            crate::geometry::MOrdinate(Some(17.0)),
+        ));
+        let Shape::Point(point) = plan.transform_shape(&source_point).unwrap() else {
+            panic!("point transform retains its kind");
+        };
+        assert!(point.x.abs() < 1.0e-10);
+        assert!(point.y.abs() < 1.0e-10);
+        assert!((point.z().unwrap() - 1_000.0).abs() < 1.0e-6);
+        assert_eq!(point.m(), Some(17.0));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn geocentric_source_requires_z_for_a_two_dimensional_target() {
+        use crate::geometry::space::{GeometryModel, Space};
+
+        let source = Space::new(
+            Frame::Crs(crs_arc_static("EPSG:4978")),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let target = Space::new(
+            Frame::Crs(crs_arc_static("EPSG:4326")),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let (frame, _) =
+            GeometryTransformFrame::for_spaces(&source, target, TransformOptions::default())
+                .unwrap();
+        let plan = TransformPlan::from_geometry_frame(frame.unwrap()).unwrap();
+        let source_point = Shape::Point(crate::geometry::Point::new_raw_axes(
+            4_517_590.878_848_932,
+            0.0,
+            crate::geometry::ZOrdinate(Some(4_487_348.408_865_919)),
+            crate::geometry::MOrdinate(None),
+        ));
+        let Shape::Point(point) = plan.transform_shape(&source_point).unwrap() else {
+            panic!("point transform retains its kind");
+        };
+        // WGS84's ellipsoid maps this geocentric coordinate to latitude 45°.
+        assert!((point.y - 45.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn geometry_epoch_motion_rejects_selected_time_label_only_operation() {
+        use crate::geometry::space::{GeometryModel, Space};
+
+        let source = Space::new(
+            Frame::CrsEpoch(crs_arc_static("EPSG:7789"), 2010.0),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let target = Space::new(
+            Frame::CrsEpoch(crs_arc_static("EPSG:7789"), 2020.0),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let (frame, _) =
+            GeometryTransformFrame::for_spaces(&source, target, TransformOptions::default())
+                .unwrap();
+        let geometry = TransformPlan::from_geometry_frame(frame.unwrap()).unwrap();
+        let mut x = [3_400_000.0];
+        let mut y = [-4_400_000.0];
+        let mut z = [3_100_000.0];
+        let error = geometry
+            .transform_coordinates(&mut x, &mut y, crate::Zt::Z(&mut z))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "selected coordinate operation does not provide the requested point motion"
+            )
         );
+        let original = Shape::Point(crate::geometry::Point::new_raw_axes(
+            3_400_000.0,
+            -4_400_000.0,
+            crate::geometry::ZOrdinate(Some(3_100_000.0)),
+            crate::geometry::MOrdinate(Some(7.0)),
+        ));
+        geometry.transform_shape(&original).unwrap_err();
         assert_eq!(
-            target_metric.state.generation,
-            plan.geometry_frame.as_ref().unwrap().state.generation,
+            original,
+            Shape::Point(crate::geometry::Point::new_raw_axes(
+                3_400_000.0,
+                -4_400_000.0,
+                crate::geometry::ZOrdinate(Some(3_100_000.0)),
+                crate::geometry::MOrdinate(Some(7.0)),
+            ))
         );
+
+        // Raw coordinate transforms retain PROJ's ordinary operation policy.
+        let raw = TransformPlan::new_with_options("EPSG:7789", "EPSG:7789", TransformOptions {
+            source_epoch: Some(2010.0),
+            target_epoch: Some(2020.0),
+            ..TransformOptions::default()
+        })
+        .unwrap();
+        let mut x = [3_400_000.0];
+        let mut y = [-4_400_000.0];
+        let mut z = [3_100_000.0];
+        raw.transform_coordinates(&mut x, &mut y, crate::Zt::Z(&mut z))
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn geometry_epoch_motion_requires_the_grid_selected_for_each_coordinate() {
+        use crate::crs::runtime::{ConfigUpdate, configure_runtime};
+        use crate::geometry::space::{GeometryModel, Space};
+
+        struct RestoreConfig(crate::crs::RuntimeConfig);
+        impl Drop for RestoreConfig {
+            fn drop(&mut self) {
+                configure_runtime(
+                    ConfigUpdate::Set(self.0.search_paths.clone()),
+                    ConfigUpdate::Set(self.0.user_writable_directory.clone()),
+                )
+                .expect("restore CRS runtime configuration");
+            }
+        }
+
+        let previous = crate::crs::runtime_state_snapshot().unwrap();
+        let _restore = RestoreConfig((*previous.config).clone());
+        let fixtures = crate::test_support::package_path("tests/fixtures");
+        configure_runtime(
+            ConfigUpdate::Set(Some(vec![fixtures])),
+            ConfigUpdate::Set(None),
+        )
+        .unwrap();
+        let grid = "ca_nrc_NAD83v70VG.tif";
+        assert!(crate::crs::grid_info(grid).unwrap().available);
+
+        let make_plan = |source_epoch, target_epoch| {
+            let source = Space::new(
+                Frame::CrsEpoch(crs_arc_static("EPSG:8254"), source_epoch),
+                GeometryModel::Planar,
+            )
+            .unwrap();
+            let target = Space::new(
+                Frame::CrsEpoch(crs_arc_static("EPSG:8254"), target_epoch),
+                GeometryModel::Planar,
+            )
+            .unwrap();
+            let (frame, _) =
+                GeometryTransformFrame::for_spaces(&source, target, TransformOptions::default())
+                    .unwrap();
+            TransformPlan::from_geometry_frame(frame.unwrap()).unwrap()
+        };
+        let forward = make_plan(2010.0, 2020.0);
+        let mut x = [-100.0];
+        let mut y = [60.0];
+        let mut z = [100.0];
+        forward
+            .transform_coordinates(&mut x, &mut y, crate::Zt::Z(&mut z))
+            .unwrap();
+        assert!(
+            (x[0] + 100.0).abs() > 1e-10
+                || (y[0] - 60.0).abs() > 1e-10
+                || (z[0] - 100.0).abs() > 1e-4,
+            "a selected velocity grid must move the coordinate"
+        );
+        let (mut inverse_x, mut inverse_y, mut inverse_z) = (x, y, z);
+        let mut inverse_time = [2020.0];
+        let TransformOperation::Proj {
+            source,
+            target,
+            options,
+        } = &forward.operation
+        else {
+            panic!("point motion uses the selected PROJ operation");
+        };
+        with_proj_pipeline_at(
+            source,
+            target,
+            options,
+            &forward.state,
+            &forward.execution,
+            |pipeline| {
+                pipeline.transform_lanes(
+                    &mut inverse_x,
+                    &mut inverse_y,
+                    Some(&mut inverse_z),
+                    Some(&mut inverse_time),
+                    ProjDirection::Inverse,
+                    &forward.execution,
+                )
+            },
+        )
+        .unwrap();
+        assert!((inverse_x[0] + 100.0).abs() < 1e-8);
+        assert!((inverse_y[0] - 60.0).abs() < 1e-8);
+        assert!((inverse_z[0] - 100.0).abs() < 1e-3);
+        let reverse = make_plan(2020.0, 2010.0);
+        reverse
+            .transform_coordinates(&mut x, &mut y, crate::Zt::Z(&mut z))
+            .unwrap();
+        assert!((x[0] + 100.0).abs() < 1e-8);
+        assert!((y[0] - 60.0).abs() < 1e-8);
+        assert!((z[0] - 100.0).abs() < 1e-3);
+
+        // Same CRS labels still select real point motion for a directed
+        // polygon, before admitting its written vertices in the Planar model.
+        let spherical = Space::new(
+            Frame::CrsEpoch(crs_arc_static("EPSG:8254"), 2010.0),
+            GeometryModel::Spherical,
+        )
+        .unwrap();
+        let planar = Space::new(
+            Frame::CrsEpoch(crs_arc_static("EPSG:8254"), 2020.0),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let motion = crate::crs::SpaceCoordinateTransform::new(
+            &spherical,
+            planar,
+            TransformOptions::default(),
+        )
+        .unwrap();
+        let Shape::Polygon(exterior) =
+            crate::io::parse_wkt("POLYGON Z ((-101 59 100,-101 61 100,-99 61 100,-101 59 100))")
+                .unwrap()
+        else {
+            unreachable!();
+        };
+        let exterior = exterior.into_directed_surface();
+        let Shape::Polygon(mapped) = motion
+            .transform_vertices(&Shape::Polygon(exterior.clone()))
+            .unwrap()
+        else {
+            panic!("vertex motion must retain polygon kind");
+        };
+        assert!(!mapped.is_surface());
+        let original = exterior.shell().unwrap();
+        let moved = mapped.shell().unwrap();
+        assert_eq!(moved.len(), original.len());
+        for (before, after) in original.points().zip(moved.points()) {
+            let (mut lon, mut lat, mut height) = ([before.x], [before.y], [before.z().unwrap()]);
+            forward
+                .transform_coordinates(&mut lon, &mut lat, crate::Zt::Z(&mut height))
+                .unwrap();
+            assert!((after.x - lon[0]).abs() < 1e-10);
+            assert!((after.y - lat[0]).abs() < 1e-10);
+            assert!((after.z().unwrap() - height[0]).abs() < 1e-6);
+            assert!((after.z().unwrap() - before.z().unwrap()).abs() > 1e-4);
+        }
+
+        // The second point lies outside the velocity grid. A successful first
+        // coordinate must not make a batch-wide motion decision for it.
+        let mut x = [-100.0, 0.0];
+        let mut y = [60.0, 0.0];
+        let mut z = [100.0, 100.0];
+        let failure = forward
+            .transform_coordinates_indexed(&mut x, &mut y, crate::Zt::Z(&mut z))
+            .unwrap_err();
+        assert_eq!(failure.coordinate, Some(1));
+
+        configure_runtime(
+            ConfigUpdate::Set(Some(vec![crate::test_support::package_path("src")])),
+            ConfigUpdate::Set(None),
+        )
+        .unwrap();
+        assert!(!crate::crs::grid_info(grid).unwrap().available);
+        let source = Space::new(
+            Frame::CrsEpoch(crs_arc_static("EPSG:8254"), 2010.0),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let target = Space::new(
+            Frame::CrsEpoch(crs_arc_static("EPSG:8254"), 2020.0),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        let (frame, _) =
+            GeometryTransformFrame::for_spaces(&source, target, TransformOptions::default())
+                .unwrap();
+        // Plan construction is lazy; the absent grid is observed while
+        // executing the selected operation, not while retaining its metadata.
+        let missing = TransformPlan::from_geometry_frame(frame.unwrap()).unwrap();
+        let mut x = [-100.0];
+        let mut y = [60.0];
+        let mut z = [100.0];
+        assert!(
+            missing
+                .transform_coordinates(&mut x, &mut y, crate::Zt::Z(&mut z))
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn removing_or_retaining_an_epoch_does_not_request_motion() {
+        use crate::geometry::space::{GeometryModel, Space};
+
+        let source = Space::new(
+            Frame::CrsEpoch(crs_arc_static("EPSG:7789"), 2010.0),
+            GeometryModel::Planar,
+        )
+        .unwrap();
+        for target_frame in [
+            Frame::Crs(crs_arc_static("EPSG:7789")),
+            Frame::CrsEpoch(crs_arc_static("EPSG:7789"), 2010.0),
+        ] {
+            let target = Space::new(target_frame, GeometryModel::Planar).unwrap();
+            let expected = target.clone();
+            let (frame, actual) =
+                GeometryTransformFrame::for_spaces(&source, target, TransformOptions::default())
+                    .unwrap();
+            assert_eq!(actual, expected);
+            let plan = TransformPlan::from_geometry_frame(frame.unwrap()).unwrap();
+            let original = Shape::Point(crate::geometry::Point::new_raw_axes(
+                3_400_000.0,
+                -4_400_000.0,
+                crate::geometry::ZOrdinate(Some(3_100_000.0)),
+                crate::geometry::MOrdinate(Some(7.0)),
+            ));
+            assert_eq!(plan.transform_shape(&original).unwrap(), original);
+        }
     }
 
     #[test]
@@ -1109,41 +1680,6 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn target_geographic_transform_subdivides_its_produced_major_chart_edge() {
-        let source = crate::geometry::Shape::LineString(
-            crate::geometry::LineSeq::try_new(
-                crate::geometry::CoordSeq::try_from_points(&[
-                    crate::geometry::Point::new_raw_xy(20_000_000.0, 0.0),
-                    crate::geometry::Point::new_raw_xy(-20_000_000.0, 0.0),
-                ])
-                .unwrap(),
-            )
-            .unwrap(),
-        );
-        let plan = computed_transform_plan("EPSG:3857", "EPSG:4326", TransformOptions::default());
-        let output = plan.transform_shape_with_computed_edges(&source).unwrap();
-        let crate::geometry::Shape::LineString(output) = output else {
-            panic!("to_crs retains a linestring result");
-        };
-        let points = output.iter().collect::<Vec<_>>();
-        assert_eq!(points.len(), 3);
-        assert!(points[0].x > 170.0);
-        assert_eq!(points[1].x, 0.0);
-        assert!(points[2].x < -170.0);
-        let axis = crate::geographic::GeographicFrame::crs84().longitude();
-        for pair in points.array_windows::<2>() {
-            assert!(
-                axis.chart_step(pair[0].x, pair[1].x)
-                    .unwrap()
-                    .delta(axis)
-                    .abs()
-                    <= axis.half_period()
-            );
-        }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn force_over_shape_transform_keeps_unrolled_longitudes_and_edge_count() {
         let source = crate::geometry::Shape::LineString(
             crate::geometry::LineSeq::try_new(
@@ -1155,13 +1691,17 @@ mod tests {
             )
             .unwrap(),
         );
-        let plan = computed_transform_plan("EPSG:3857", "EPSG:4326", TransformOptions {
-            force_over: true,
-            ..TransformOptions::default()
-        });
-        let raw = plan.transform_shape(&source).unwrap();
-        let output = plan.transform_shape_with_computed_edges(&source).unwrap();
-        assert_eq!(output, raw);
+        let (frame, _) = GeometryTransformFrame::for_spaces(
+            &Space::planar(Frame::Crs(crs_arc_static("EPSG:3857"))),
+            Space::planar(Frame::Crs(crs_arc_static("EPSG:4326"))),
+            TransformOptions {
+                force_over: true,
+                ..TransformOptions::default()
+            },
+        )
+        .unwrap();
+        let plan = TransformPlan::from_geometry_frame(frame.unwrap()).unwrap();
+        let output = plan.transform_shape(&source).unwrap();
         let crate::geometry::Shape::LineString(line) = output else {
             panic!("a raw transform retains its line");
         };

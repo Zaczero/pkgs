@@ -736,6 +736,16 @@ fn segment_provenance_preserves_empty_direct_csr_rows_and_iteration() {
     assert_eq!(rows[0], &[(7, false), (2, true)]);
     assert!(rows[1].is_empty());
     assert_eq!(rows[2], &[(9, false)]);
+
+    let mut seen = Vec::new();
+    let provenance = provenance.try_remap_sources(|owner| {
+        seen.push(owner);
+        Ok(6)
+    }).unwrap();
+    assert_eq!(seen, [7, 2, 9]);
+    assert_eq!(provenance.owners(0), &[(6, false), (6, true)]);
+    assert!(provenance.owners(1).is_empty());
+    assert_eq!(provenance.owners(2), &[(6, false)]);
 }
 
 #[test]

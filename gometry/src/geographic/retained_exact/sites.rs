@@ -104,6 +104,7 @@ pub(crate) fn retained_exact_native_site(
     retained_exact_native_site_with_work(axis, longitude, &mut work)
 }
 
+#[cfg(test)]
 pub(crate) fn retained_exact_native_site_with_work(
     axis: crate::geographic::PeriodicAxis,
     longitude: &ExactRational,
@@ -155,46 +156,6 @@ fn round_native_site_with_work(
     work: &mut impl crate::work::Work,
 ) -> crate::error::Result<(f64, i8)> {
     fold_rounded_native_site_with_work(native.round_with_work(work)?, period, half_period, work)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct RoundedNativeSite {
-    pub native: f64,
-    pub periods: i64,
-}
-
-pub(crate) fn rounded_native_neighbors_with_work(
-    axis: crate::geographic::PeriodicAxis,
-    longitude: &ExactRational,
-    work: &mut impl crate::work::Work,
-) -> crate::error::Result<[RoundedNativeSite; 3]> {
-    let exact = retained_exact_native_site_with_work(axis, longitude, work)?;
-    let (native, initial_adjustment) =
-        ExactNativeLongitude::round_native_with_work(axis, exact.native(), work)?;
-    let native = native.get();
-    let base_periods = exact
-        .periods()
-        .checked_add(i64::from(initial_adjustment))
-        .ok_or(crate::error::ResourceError::SizeOverflow)?;
-    let period = axis.period();
-    let half_period = axis.half_period();
-    let mut round_candidate = |candidate: f64| -> crate::error::Result<RoundedNativeSite> {
-        let (native, adjustment) =
-            fold_rounded_native_site_with_work(candidate, period, half_period, work)?;
-        let periods = base_periods
-            .checked_add(i64::from(adjustment))
-            .ok_or(crate::error::ResourceError::SizeOverflow)?;
-        let native = axis
-            .canonicalize(native)
-            .map_err(|error| crate::geometry::GeometryErrorKind::Invalid(error.to_string().into()))?
-            .get();
-        Ok(RoundedNativeSite { native, periods })
-    };
-    Ok([
-        round_candidate(native.next_down())?,
-        round_candidate(native)?,
-        round_candidate(native.next_up())?,
-    ])
 }
 
 /// Form the nearest original-source lift by an integer period count and round once.
@@ -475,6 +436,28 @@ pub(crate) fn split_rational_native_site_with_work<'position>(
     Ok((std::borrow::Cow::Owned(native), lift))
 }
 
+/// Return the first exact integer-period multiple in a closed interval.
+pub(crate) fn first_period_multiple_with_work(
+    lower: &ExactRational,
+    upper: &ExactRational,
+    period: f64,
+    half_period: f64,
+    work: &mut impl crate::work::Work,
+) -> crate::error::Result<Option<ExactRational>> {
+    let (residual, lift) = split_rational_native_site_with_work(lower, period, half_period, work)?;
+    let lift = if residual
+        .try_cmp_with_work(&ExactRational::zero(), work)?
+        .is_gt()
+    {
+        lift.try_add_with_work(ExactDyadic::one(), work)?
+    } else {
+        lift
+    };
+    let shift = ExactRational::from_dyadic(lift)
+        .try_product_with_work(&ExactRational::from_f64(period), work)?;
+    Ok((!shift.try_cmp_with_work(upper, work)?.is_gt()).then_some(shift))
+}
+
 fn fold_rounded_native_site_with_work(
     native: f64,
     period: f64,
@@ -546,7 +529,9 @@ pub(crate) fn retained_delta_scaled(
     delta.round_to_binary64()
 }
 
-pub(super) fn exact_integer_i64(value: &ExactDyadic) -> crate::error::Result<i64> {
+/// Narrow an exact integral lift after its owning branch establishes the range.
+/// Fractional values and lifts outside the retained `i64` representation fail.
+pub(crate) fn exact_integer_i64(value: &ExactDyadic) -> crate::error::Result<i64> {
     if value.is_zero() {
         return Ok(0);
     }
@@ -581,7 +566,89 @@ pub(super) fn exact_integer_i64(value: &ExactDyadic) -> crate::error::Result<i64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geographic::GeographicFrame;
+    use crate::geographic::{GeographicFrame, RetainedLongitudeSite};
+
+    #[test]
+    fn scalar_and_retained_projection_share_exact_rounding_without_lift_narrowing() {
+        use crate::geometry::numerics::product::exact_power_of_two;
+        let degree = GeographicFrame::crs84().longitude();
+        let grad = GeographicFrame::try_new(
+            crate::geographic::AngularFactor::try_new("longitude", std::f64::consts::PI / 200.0)
+                .unwrap(),
+            crate::geographic::AngularFactor::try_new("latitude", std::f64::consts::PI / 200.0)
+                .unwrap(),
+            0.0,
+        )
+        .unwrap()
+        .longitude();
+        let radian = GeographicFrame::try_new(
+            crate::geographic::AngularFactor::try_new("longitude", 1.0).unwrap(),
+            crate::geographic::AngularFactor::try_new("latitude", 1.0).unwrap(),
+            0.0,
+        )
+        .unwrap()
+        .longitude();
+        let third = ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(3)).unwrap();
+        let gap =
+            ExactRational::new(ExactDyadic::one(), ExactDyadic::from_i64(1_i64 << 47)).unwrap();
+        for (axis, exact, expected) in [
+            (degree, third.clone(), 1.0 / 3.0),
+            (degree, ExactRational::from_f64(-0.0), 0.0),
+            (degree, ExactRational::from_f64(180.0), -180.0),
+            (grad, ExactRational::from_f64(200.0), -200.0),
+            (
+                radian,
+                ExactRational::from_f64(std::f64::consts::PI),
+                -std::f64::consts::PI,
+            ),
+            (
+                degree,
+                ExactRational::from_f64(180.0).try_subtract(&gap).unwrap(),
+                -180.0,
+            ),
+            (
+                degree,
+                ExactRational::from_f64(-180.0).try_subtract(&gap).unwrap(),
+                -180.0,
+            ),
+            (degree, ExactRational::from_f64(540.0), -180.0),
+            (degree, ExactRational::from_f64(-540.0), -180.0),
+        ] {
+            let scalar = round_native_longitude(axis, &exact).unwrap();
+            let retained = retained_exact_native_site(axis, &exact).unwrap();
+            let rounded = ExactNativeLongitude::round_site(axis, &retained).unwrap();
+            assert_eq!(scalar.to_bits(), expected.to_bits());
+            assert_eq!(rounded.native().get().to_bits(), expected.to_bits());
+            assert!((-axis.half_period()..axis.half_period()).contains(&scalar));
+        }
+        let (borrowed, lift) = split_rational_native_site(&third, 360.0, 180.0).unwrap();
+        assert!(
+            matches!(borrowed, std::borrow::Cow::Borrowed(value) if std::ptr::eq(value, &raw const third))
+        );
+        assert!(lift.is_zero());
+        for axis in [degree, grad, radian] {
+            let huge = ExactRational::from_f64(exact_power_of_two(80))
+                .try_product(&ExactRational::from_f64(axis.period()))
+                .unwrap()
+                .try_add(&third)
+                .unwrap();
+            assert_eq!(
+                round_native_longitude(axis, &huge).unwrap().to_bits(),
+                (1.0_f64 / 3.0).to_bits()
+            );
+            drop(retained_exact_native_site(axis, &huge).unwrap_err());
+        }
+        let almost_half = ExactRational::from_f64(180.0).try_subtract(&gap).unwrap();
+        let overflow_site = RetainedLongitudeSite::new(
+            ExactNativeLongitude::from_rational(degree, almost_half.clone()).unwrap(),
+            i64::MAX,
+        );
+        drop(ExactNativeLongitude::round_site(degree, &overflow_site).unwrap_err());
+        assert_eq!(
+            round_native_longitude(degree, &almost_half).unwrap(),
+            -180.0
+        );
+    }
 
     #[test]
     fn exact_integer_i64_admits_signed_bounds_and_rejects_fractional_overflow() {

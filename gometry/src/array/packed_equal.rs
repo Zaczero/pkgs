@@ -109,6 +109,9 @@ fn packed_polygons_equal_exact_columns_impl<const Z: bool, const M: bool>(
             }
             let left_row = left.packed_row(row);
             let right_row = right.packed_row(row);
+            if left_row.polygon_region() != right_row.polygon_region() {
+                return false;
+            }
             let left_rings = left_row
                 .polygon_rings()
                 .expect("packed polygon row has a ring range");
@@ -177,37 +180,40 @@ fn packed_points_equal_exact_columns_impl<const Z: bool, const M: bool>(
     if let (Some(left_xy), Some(right_xy)) = (left.contiguous_xy(), right.contiguous_xy()) {
         return packed_points_equal_contiguous::<Z, M>(left, right, &left_xy, &right_xy, tolerance);
     }
-    let mut out = Vec::with_capacity(rows);
-    let mut left_rows = left.rows().cursor();
-    let mut right_rows = right.rows().cursor();
-    for row in 0..rows {
-        let (left_logical, left_physical) =
-            left_rows.next().expect("left point rows length is exact");
-        let (right_logical, right_physical) =
-            right_rows.next().expect("right point rows length is exact");
-        debug_assert_eq!(left_logical, row);
-        debug_assert_eq!(right_logical, row);
-        let (Some(l), Some(r)) = (left_physical, right_physical) else {
-            out.push(false);
-            continue;
-        };
-        let mut equal = ordinate_equal(left_coords.xs()[l], right_coords.xs()[r], tolerance)
-            && ordinate_equal(left_coords.ys()[l], right_coords.ys()[r], tolerance);
-        if Z {
-            equal &= left_coords
-                .zs()
-                .zip(right_coords.zs())
-                .is_some_and(|(a, b)| ordinate_equal(a[l], b[r], tolerance));
-        }
-        if M {
-            equal &= left_coords
-                .ms()
-                .zip(right_coords.ms())
-                .is_some_and(|(a, b)| ordinate_equal(a[l], b[r], tolerance));
-        }
-        out.push(equal);
-    }
-    out
+    let XyColumns {
+        xs: left_xs,
+        ys: left_ys,
+    } = left.physical_xy();
+    let XyColumns {
+        xs: right_xs,
+        ys: right_ys,
+    } = right.physical_xy();
+    let zs = if Z {
+        left_coords.zs().zip(right_coords.zs())
+    } else {
+        None
+    };
+    let ms = if M {
+        left_coords.ms().zip(right_coords.ms())
+    } else {
+        None
+    };
+    // Both cursors cover the same admitted logical length, including missing rows.
+    left.rows()
+        .cursor()
+        .zip(right.rows().cursor())
+        .map(|((_, left_physical), (_, right_physical))| {
+            let (Some(l), Some(r)) = (left_physical, right_physical) else {
+                return false;
+            };
+            let mut equal = ordinate_equal(left_xs[l], right_xs[r], tolerance)
+                && ordinate_equal(left_ys[l], right_ys[r], tolerance);
+            // Preflight rejected asymmetric axes; no pair means ignored or absent on both.
+            equal &= zs.is_none_or(|(a, b)| ordinate_equal(a[l], b[r], tolerance));
+            equal &= ms.is_none_or(|(a, b)| ordinate_equal(a[l], b[r], tolerance));
+            equal
+        })
+        .collect()
 }
 
 fn packed_points_equal_contiguous<const Z: bool, const M: bool>(
@@ -217,8 +223,6 @@ fn packed_points_equal_contiguous<const Z: bool, const M: bool>(
     right_xy: &XyColumns<'_>,
     tolerance: f64,
 ) -> Vec<bool> {
-    let left_coords = left.contiguous_coords().expect("contiguous point columns");
-    let right_coords = right.contiguous_coords().expect("contiguous point columns");
     let XyColumns {
         xs: left_xs,
         ys: left_ys,
@@ -262,11 +266,17 @@ fn packed_points_equal_contiguous<const Z: bool, const M: bool>(
             x_within & y_within
         },
     );
-    if Z {
-        apply_optional_ordinate_equal(&mut out, left_coords.zs(), right_coords.zs(), tolerance);
-    }
-    if M {
-        apply_optional_ordinate_equal(&mut out, left_coords.ms(), right_coords.ms(), tolerance);
+    if (Z && left.coords().zs().is_some()) || (M && left.coords().ms().is_some()) {
+        // XY already has a borrowed window. Only resolve owned coordinate
+        // views if there are additional ordinates to compare.
+        let left_coords = left.contiguous_coords().expect("contiguous point columns");
+        let right_coords = right.contiguous_coords().expect("contiguous point columns");
+        if Z {
+            apply_optional_ordinate_equal(&mut out, left_coords.zs(), right_coords.zs(), tolerance);
+        }
+        if M {
+            apply_optional_ordinate_equal(&mut out, left_coords.ms(), right_coords.ms(), tolerance);
+        }
     }
     out
 }

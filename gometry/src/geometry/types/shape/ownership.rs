@@ -89,6 +89,14 @@ impl ShapeHeapMemo {
                 }
             },
             Shape::Empty(..) => ShapeHeapStats::default(),
+            crate::geometry::Shape::Extended(extended) => ShapeHeapStats {
+                coordinate_bytes: extended.coordinate_bytes(),
+                // The shared `Arc` block holds two counters and the value itself.
+                heap_bytes: extended.heap_bytes().saturating_add(
+                    size_of::<crate::geometry::ExtendedShape>()
+                        .saturating_add(size_of::<[usize; 2]>()),
+                ),
+            },
         }
     }
 
@@ -150,7 +158,8 @@ impl Shape {
             | Self::MultiLineString(_)
             | Self::MultiPolygon(_)
             | Self::GeometryCollection(_)
-            | Self::Empty(..) => memo.heap_bytes(self),
+            | Self::Empty(..)
+            | Self::Extended(_) => memo.heap_bytes(self),
         }
     }
 }

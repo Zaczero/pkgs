@@ -1,7 +1,9 @@
 use pyo3::prelude::*;
 
+use crate::geometry::space::{ModelConstraint, SpaceUse};
+use crate::py::metric::parse_metric;
 use crate::{
-    Frame, PyGeometry, broadcast2_geometry, exact_geometry, exact_geometry_array,
+    PyGeometry, broadcast2_geometry, exact_geometry, exact_geometry_array,
     expected_geometry_or_array, splitter_points_from_array,
 };
 
@@ -54,8 +56,16 @@ pub(crate) fn shared_paths(
 /// Split lineal geometry by point splitter(s).
 ///
 /// Each piece retains source vertices, including consecutive equal-X/Y
-/// vertices whose active Z/M ordinates differ. Inserted geographic Z/M
-/// ordinates follow the original source edge's ellipsoidal arclength.
+/// vertices whose active Z/M ordinates differ and necessary pole-departure
+/// records. Inserted fields use the original source parameter: affine fields
+/// for Planar edges and original-ellipsoid arclength for Chart/Spherical edges.
+///
+/// Positive tolerance positions each cutter at one nearest location across
+/// the source's complete linework, choosing the earliest source part and
+/// parameter in a tie. Every interior visit to that model position is cut.
+/// Distinct cut parameters remain distinct even when closer than the tolerance.
+/// Stationary runs retain their records in the following piece; endpoint runs
+/// do not create extra fragments. No source vertex moves to an off-line cutter.
 ///
 /// Parameters
 /// ----------
@@ -64,12 +74,16 @@ pub(crate) fn shared_paths(
 /// splitter : Geometry or GeometryArray
 ///     Point or multipoint cutter.
 /// tolerance : float, keyword-only, optional
-///     Coordinate-space distance within which a splitter point counts as
-///     on the line and near-equal cut offsets collapse: native angular units
-///     on geographic CRSs, native linear units on projected CRSs, and raw
-///     coordinate units when CRS-free. The default ``0.0``
-///     is exact topological membership (a point splits only when it lies
-///     exactly on the linework) with identity deduplication.
+///     Finite non-negative positioning allowance. Geographic CRSs default to
+///     metres, including Planar values; projected CRSs use native linear units
+///     and CRS-free values use raw coordinate units. The default ``0.0`` uses
+///     exact model incidence. A positive physical allowance can locate a cutter
+///     on another longitude sheet without identifying distinct Planar positions.
+/// metric : None, "cartesian", or Sphere, optional
+///     Measuring surface, independently of the source curve model. Cartesian
+///     distance is available only for Planar values.
+/// unit : None or "meters", optional
+///     Override the positioning allowance's distance units.
 ///
 /// Returns
 /// -------
@@ -98,37 +112,42 @@ pub(crate) fn shared_paths(
 /// >>> pieces.offsets.tolist()
 /// [0, 2]
 #[pyfunction]
-#[pyo3(signature = (geom, splitter, *, tolerance = 0.0))]
+#[pyo3(signature = (geom, splitter, *, tolerance = 0.0, metric = None, unit = None))]
 pub(crate) fn split(
     py: Python<'_>,
     geom: &Bound<'_, PyAny>,
     splitter: &Bound<'_, PyAny>,
     tolerance: f64,
+    metric: Option<&Bound<'_, PyAny>>,
+    unit: Option<crate::DistanceUnit>,
 ) -> PyResult<Py<PyAny>> {
     let tolerance = crate::NonNegative::try_new("tolerance", tolerance)?.get();
+    let selection = parse_metric(metric)?;
     if let Some(geometry) = exact_geometry(geom) {
         if let Some(splitter) = exact_geometry(splitter) {
             return Ok(geometry
-                .split(py, splitter, tolerance)?
+                .split(py, splitter, tolerance, selection, unit)?
                 .into_pyobject(py)?
                 .unbind()
                 .into());
         }
         if let Some(splitters) = exact_geometry_array(splitter) {
-            Frame::compatible_parts(
-                geometry.crs_ref(),
-                geometry.epoch(),
-                splitters.crs_ref(),
-                splitters.epoch(),
+            let splitter_points = splitter_points_from_array(splitters)?;
+            geometry.frame.resolve_pair(
+                ModelConstraint::Declared,
+                &splitters.frame,
+                ModelConstraint::Points,
+                SpaceUse::Construction,
                 "split",
             )?;
-            let splitter_points = splitter_points_from_array(splitters)?;
             return PyGeometry::split_shape_detached(
                 py,
                 std::sync::Arc::clone(&geometry.shape),
                 splitter_points,
                 geometry.frame.clone(),
                 tolerance,
+                selection,
+                unit,
             )?
             .into_pyobject(py)
             .map(|array| array.unbind().into());
@@ -136,7 +155,7 @@ pub(crate) fn split(
     }
     if let Some(array) = exact_geometry_array(geom) {
         return Ok(array
-            .split(py, splitter, tolerance)?
+            .split(py, splitter, tolerance, selection, unit)?
             .into_pyobject(py)?
             .unbind()
             .into());

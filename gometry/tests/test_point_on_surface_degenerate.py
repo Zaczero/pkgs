@@ -143,6 +143,25 @@ def test_surface_scanline_preserves_hole_and_tie_rules_with_exact_membership() -
     )
 
 
+def test_spherical_point_on_surface_prefers_area_over_lower_dimensions() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    cap = gm.Polygon(
+        [(0, 80), (90, 80), (180, 80), (270, 80)],
+        space=space,
+    )
+    line = gm.LineString([(-45, -60), (45, -60)], space=space)
+    collection = gm.GeometryCollection([line, cap], space=space)
+
+    scalar = collection.point_on_surface()
+    rows = gm.GeometryArray([collection, None], space=space)
+    packed = rows.point_on_surface()
+
+    assert gm.covers(cap, scalar)
+    assert gm.equals(packed[0], scalar)
+    assert packed[1] is None
+    assert packed.space == space
+
+
 def test_typed_empty_and_nullable_reversed_duplicate_polygon_gather() -> None:
     empty = gm.from_wkt('POLYGON EMPTY')
     assert empty.point_on_surface().is_empty
@@ -177,8 +196,11 @@ def test_typed_empty_and_nullable_reversed_duplicate_polygon_gather() -> None:
 def test_geographic_split_point_on_surface_is_covered_by_source_and_split_parts() -> (
     None
 ):
-    source = gm.Polygon([(170, 40), (-170, 40), (-170, 50), (170, 50)], crs=4326)
-    split = source.split_antimeridian()
+    source = gm.Polygon(
+        [(170, 40), (-170, 40), (-170, 50), (170, 50)],
+        space=gm.Space(crs=4326, model='chart'),
+    )
+    split = source.to_space(gm.Space(crs=4326, model='planar'))
 
     point = source.point_on_surface()
 
@@ -269,7 +291,7 @@ def test_line_point_on_surface_is_exactly_on_linework(wkt: str) -> None:
     assert point.coordinate_axes == 'XY'
     assert (point.crs, point.epoch) == (linework.crs, linework.epoch)
     assert gm.covers(linework, point)
-    assert gm.distance(linework, point, unit='planar') == 0.0
+    assert gm.distance(linework, point, metric='cartesian') == 0.0
 
 
 def test_holed_point_on_surface_is_inside_shell_outside_holes() -> None:
@@ -296,7 +318,7 @@ def test_mixed_axis_polygon_collection_uses_xy_scan(tag: str, ordinates: str) ->
         epoch=2020.0,
     )
     array_result = gm.GeometryArray(
-        [collection, None], crs=3857, epoch=2020.0
+        [collection, None], space=gm.Space(crs=3857, epoch=2020.0)
     ).point_on_surface()
     assert array_result.is_missing.tolist() == [False, True]
     assert (array_result.crs, array_result.epoch) == (collection.crs, collection.epoch)
@@ -312,17 +334,17 @@ def test_mixed_axis_polygon_collection_uses_xy_scan(tag: str, ordinates: str) ->
 
 
 def test_mixed_axis_point_collection_uses_xy_selector() -> None:
+    space = gm.Space(crs=3857, epoch=2020.0)
     collection = gm.GeometryCollection(
         [
-            gm.from_wkt('POINT Z (0 0 7)'),
-            gm.Point(2, 0),
-            gm.Point(10, 0),
+            gm.from_wkt('POINT Z (0 0 7)', space=space),
+            gm.Point(2, 0, space=space),
+            gm.Point(10, 0, space=space),
         ],
-        crs=3857,
-        epoch=2020.0,
+        space=space,
     )
     array_point = gm.GeometryArray(
-        [collection], crs=3857, epoch=2020.0
+        [collection], space=gm.Space(crs=3857, epoch=2020.0)
     ).point_on_surface()[0]
     scalar_point = collection.point_on_surface()
     assert gm.equals(scalar_point, array_point)
@@ -357,7 +379,7 @@ def test_mixed_axis_degenerate_polygon_collection_uses_boundary_fallback() -> No
         epoch=2020.0,
     )
     array_point = gm.GeometryArray(
-        [collection], crs=3857, epoch=2020.0
+        [collection], space=gm.Space(crs=3857, epoch=2020.0)
     ).point_on_surface()[0]
     scalar_point = collection.point_on_surface()
     assert gm.equals(scalar_point, array_point)
@@ -383,11 +405,11 @@ def test_random_line_3_point_on_surface_is_exactly_on_linework() -> None:
             (-1.4304915211489442, -0.02272925925283098),
             (-1.050900940215378, 1.0201872904998037),
         ],
-        crs=3857,
+        space=gm.Space(crs=3857),
     )
     point = linework.point_on_surface()
 
     assert point.coordinate_axes == 'XY'
     assert (point.crs, point.epoch) == (linework.crs, linework.epoch)
     assert gm.covers(linework, point)
-    assert gm.distance(linework, point, unit='planar') == 0.0
+    assert gm.distance(linework, point, metric='cartesian') == 0.0

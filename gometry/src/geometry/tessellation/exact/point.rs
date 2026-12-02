@@ -4,14 +4,12 @@ use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use super::incidence::{intersection_homogeneous, line_intersection, orient_points};
+use super::incidence::intersection_homogeneous;
 use super::{
     Coords, ExactDyadic, ExactLine, ExactPoint, ExactRational, FrameHit, Homogeneous, Interval,
-    Recipe, VERIFY_INTERVALS, compare_ratios, orient2d_dyadic_points, ratio_interval, round_ratio,
-    try_difference,
+    Recipe, VERIFY_INTERVALS, compare_ratios, ratio_interval, round_ratio,
 };
 use crate::error::{Error, ErrorKind};
-use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::tessellation::circumcenter::CertifiedCenter;
 use crate::geometry::{GeometryErrorKind, Result, XY};
 
@@ -42,6 +40,7 @@ impl Recipe {
 }
 
 impl ExactPoint {
+    #[cfg(test)]
     pub(in crate::geometry) fn from_dyadics(x: ExactDyadic, y: ExactDyadic) -> Self {
         Self::homogeneous(x, y, ExactDyadic::one())
     }
@@ -316,15 +315,6 @@ impl ExactPoint {
         self.bounds
     }
 
-    /// Certified positive: both coordinates lie strictly inside
-    /// `[minx, maxx, miny, maxy]`, decided on the bounds alone.
-    pub(in crate::geometry::tessellation) fn strictly_inside(&self, bounds: [f64; 4]) -> bool {
-        self.bounds[0].lo > bounds[0]
-            && self.bounds[0].hi < bounds[1]
-            && self.bounds[1].lo > bounds[2]
-            && self.bounds[1].hi < bounds[3]
-    }
-
     /// Certified negative: two points whose x- or y-intervals are strictly
     /// separated cannot be the same position.
     pub(in crate::geometry::tessellation) fn separated_from(&self, other: &Self) -> bool {
@@ -383,126 +373,4 @@ impl ExactPoint {
         let denominator = x.denominator.try_product(&y.denominator)?;
         Ok(Self::homogeneous(numerator_x, numerator_y, denominator))
     }
-}
-
-const SQUARED_DISTANCE_ERRBOUND: f64 = 128.0 * f64::EPSILON;
-
-fn normal_or_zero(value: f64) -> bool {
-    value == 0.0 || value.is_normal()
-}
-
-fn squared_distance(origin: XY, point: XY) -> Result<ExactDyadic> {
-    let dx = try_difference(point.x, origin.x)?;
-    let dy = try_difference(point.y, origin.y)?;
-    dx.try_product(&dx)?.try_add(dy.try_product(&dy)?)
-}
-
-fn distance_within_filtered(origin: XY, point: XY, radius: f64) -> Option<bool> {
-    let dx = point.x - origin.x;
-    let dy = point.y - origin.y;
-    let x_squared = dx * dx;
-    let y_squared = dy * dy;
-    let distance_squared = x_squared + y_squared;
-    let radius_squared = radius * radius;
-    let difference = distance_squared - radius_squared;
-    let magnitude = distance_squared + radius_squared;
-    if ![
-        dx,
-        dy,
-        x_squared,
-        y_squared,
-        distance_squared,
-        radius_squared,
-        difference,
-        magnitude,
-    ]
-    .into_iter()
-    .all(normal_or_zero)
-    {
-        return None;
-    }
-    let bound = (magnitude * SQUARED_DISTANCE_ERRBOUND).next_up();
-    if difference > bound {
-        Some(false)
-    } else if difference < -bound {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-pub(in crate::geometry::tessellation) fn distance_within(
-    origin: XY,
-    point: XY,
-    radius: f64,
-) -> Result<bool> {
-    if let Some(within) = distance_within_filtered(origin, point, radius) {
-        if VERIFY_INTERVALS && within != distance_within_exact(origin, point, radius)? {
-            return Err(GeometryErrorKind::voronoi(
-                "filtered distance inclusion disagrees",
-            ));
-        }
-        return Ok(within);
-    }
-    distance_within_exact(origin, point, radius)
-}
-
-fn distance_within_exact(origin: XY, point: XY, radius: f64) -> Result<bool> {
-    let radius = ExactDyadic::from_f64(radius);
-    Ok(squared_distance(origin, point)?.cmp(&radius.try_product(&radius)?) == Ordering::Less)
-}
-
-pub(in crate::geometry) fn circumcenter_points(
-    a: &ExactPoint,
-    b: &ExactPoint,
-    c: &ExactPoint,
-) -> Result<ExactPoint> {
-    if orient_points(a, b, c)? == ExactSign::Zero {
-        return Err(GeometryErrorKind::voronoi(
-            "cannot construct a circumcenter for collinear sites",
-        ));
-    }
-    line_intersection(
-        &ExactLine::perpendicular_bisector_points(a, b)?,
-        &ExactLine::perpendicular_bisector_points(a, c)?,
-    )
-}
-
-pub(in crate::geometry::tessellation) fn distance_within_points(
-    origin: &ExactPoint,
-    point: &ExactPoint,
-    radius: f64,
-) -> Result<bool> {
-    let x_axis = ExactDyadic::one();
-    let zero = ExactDyadic::zero();
-    let x = |point: &ExactPoint| point.projected_coordinate(&x_axis, &zero);
-    let y = |point: &ExactPoint| point.projected_coordinate(&zero, &x_axis);
-    let dx = x(point)?.try_subtract(&x(origin)?)?;
-    let dy = y(point)?.try_subtract(&y(origin)?)?;
-    let distance_squared = dx.try_product(&dx)?.try_add(&dy.try_product(&dy)?)?;
-    let radius = ExactRational::from_f64(radius);
-    let radius_squared = radius.try_product(&radius)?;
-    Ok(distance_squared.try_cmp(&radius_squared)?.is_lt())
-}
-
-/// Round the exact circumcenter of retained dyadic chart sites to nearest
-/// binary64. `None` means the center does not have a finite representation.
-pub(in crate::geometry) fn circumcenter_dyadic_points(
-    a: &[ExactDyadic; 2],
-    b: &[ExactDyadic; 2],
-    c: &[ExactDyadic; 2],
-) -> Result<Option<XY>> {
-    if orient2d_dyadic_points((*a).clone(), (*b).clone(), (*c).clone())? == ExactSign::Zero {
-        return Err(GeometryErrorKind::triangulation(
-            "cannot construct a circumcenter for collinear sites",
-        ));
-    }
-    let [ax, ay] = a;
-    let [bx, by] = b;
-    let [cx, cy] = c;
-    let center = line_intersection(
-        &ExactLine::perpendicular_bisector_dyadics([ax, ay], [bx, by])?,
-        &ExactLine::perpendicular_bisector_dyadics([ax, ay], [cx, cy])?,
-    )?;
-    center.finite_rounding()
 }
