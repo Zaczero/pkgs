@@ -6,9 +6,9 @@ description: Curves and surfaces in gometry — CircularString, CompoundCurve, C
 
 Gometry represents the curve and surface types of PostGIS and ISO SQL/MM beside
 the seven [simple-feature types](geometry.md). A circular arc from a cadastral
-survey or a TIN from a terrain model keeps its exact form through WKB, EWKB,
-WKT, Arrow, pickle and [PostGIS](../ecosystem/postgis.md), and its length and
-area come from the arcs themselves.
+survey retains its control points; a TIN from a terrain model retains its
+triangle patches. Both can round-trip without linearization through WKB,
+EWKB, WKT, Arrow, pickle and [PostGIS `geometry`](../ecosystem/postgis.md).
 
 | Type | Made of | `linearize()` returns |
 | --- | --- | --- |

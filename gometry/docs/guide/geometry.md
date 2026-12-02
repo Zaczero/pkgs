@@ -1,13 +1,14 @@
 ---
-description: Constructing, inspecting, and comparing gometry's seven geometry types, plus XY/XYZ/XYM/XYZM layouts and Z/M behavior through operations.
+description: Constructing, inspecting, and comparing gometry’s simple-feature geometries, plus XY/XYZ/XYM/XYZM layouts and Z/M behavior through operations.
 ---
 
 # Geometry & dimensions
 
-Geometry values are instances of [`Geometry`][gometry.Geometry]: one of **seven**
-immutable, hashable [OGC Simple Features](https://www.ogc.org/standard/sfa/)
-types. Each value carries a complete [`Space`][gometry.Space]—CRS, curve model,
-and optional epoch—plus per-vertex Z (elevation) and M (measure) ordinates.
+This guide covers the seven [OGC Simple Features](https://www.ogc.org/standard/sfa/)
+types. Like the [SQL/MM curves and surfaces](curves.md), they are immutable,
+hashable instances of [`Geometry`][gometry.Geometry]. Each value carries a
+complete [`Space`][gometry.Space]—CRS, curve model, and optional epoch—plus
+per-vertex Z (elevation) and M (measure) ordinates.
 Constructors default to Planar edges even when a geographic CRS is supplied;
 choose Chart or Spherical in `Space` when those curves describe the data. See
 [the mental model](../mental-model.md).
@@ -21,9 +22,6 @@ choose Chart or Spherical in `Space` when those curves describe the data. See
 | [`MultiLineString`][gometry.MultiLineString] | many lines | [`gm.MultiLineString`][gometry.MultiLineString] |
 | [`MultiPolygon`][gometry.MultiPolygon] | many polygons | [`gm.MultiPolygon`][gometry.MultiPolygon] |
 | [`GeometryCollection`][gometry.GeometryCollection] | any mix | [`gm.GeometryCollection`][gometry.GeometryCollection] |
-
-PostGIS circular arcs, curve polygons, polyhedral surfaces and TINs use eight
-further types, described in [Curves & surfaces](curves.md).
 
 !!! tip "Always (x, y) — lon/lat only under a geographic CRS"
     Every constructor takes coordinates in **(x, y)** order. Under a
@@ -481,20 +479,22 @@ print('samples:', [point.to_wkt() for point in samples])
 
 ### Distances and route positions
 
-With CRS-aware units (the default on a geographic CRS), linework edges are
-straight in the CRS's longitude/latitude chart and LRS measures the ellipsoidal
-arclength of the retained chart-straight source edge, rather than geodesic
-distance between each pair of vertices.
+On a geographic CRS, distance stations measure ellipsoidal arclength by
+default. The route follows the stored Space: literal coordinate segments in
+Planar, continuous longitude/latitude segments in Chart, and minor great-circle
+arcs in Spherical. For example, the midpoint of the equatorial edge from 170°
+to −170° is at Greenwich in Planar Space and at the antimeridian in Chart
+Space.
 
-`line_locate` minimizes against those
-same chart edges. When backend distances compare equal, it returns the interior
-projection before a point or endpoint, then uses route order. This ranks
+`line_locate` looks for the nearest point on that route. When computed
+distances compare equal, it returns the interior projection before a point
+or endpoint, then uses route order. This ranks
 available measurements, not an exact geodesic continuum minimum. Repeated
 support and self-crossings can have several stations at one location, so
 locate/interpolate is not a unique inverse there.
 
-An independently interpolated point has canonical longitude, while a
-`line_substring` cut stays in the retained source edge's lifted chart.
+In Chart Space an interpolated point has canonical longitude, while a
+`line_substring` cut stays on the retained source edge's longitude branch.
 
 `metric="cartesian"` instead uses Cartesian distance for Planar values in their
 coordinate space.
@@ -614,9 +614,9 @@ at branching junctions. Directed merging also stops wherever a join would
 require reversing a source sequence.
 When joined endpoints share X/Y but differ in Z or M, directed merging retains
 both stored occurrences as consecutive vertices.
-Geographic endpoints also join across seam and pole aliases. Their published
-longitude spellings may change, with vertices inserted where needed to preserve
-an authored full-period edge. Inserted Z/M follow the original source arc.
+Planar line merging matches stored X/Y endpoints. In Chart Space, endpoints
+can join across longitude and pole aliases; the merged line may use a
+different longitude spelling at the join.
 
 Use [`map_coordinates`][gometry.Geometry.map_coordinates] for one flattened,
 same-shape coordinate transform. Use
