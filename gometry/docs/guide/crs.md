@@ -847,7 +847,7 @@ predicates, relate, overlay,
 centroid, [`point_on_surface`][gometry.Geometry.point_on_surface], bounds,
 distance/[`dwithin`][gometry.dwithin], the
 spatial index, and validation/repair ([`is_valid`][gometry.Geometry.is_valid],
-[`validate`][gometry.Geometry.validate], [`require`][gometry.require], [`self_intersections`][gometry.Geometry.self_intersections], [`repair`][gometry.Geometry.make_valid], and
+[`validate`][gometry.Geometry.validate], [`require`][gometry.require], [`self_intersections`][gometry.Geometry.self_intersections], [`make_valid`][gometry.Geometry.make_valid], and
 [`snap_to_grid(..., repair=True)`][gometry.Geometry.snap_to_grid]) — interpret
 coordinates using the CRS's periodic longitude and pole identities.
 

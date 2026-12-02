@@ -120,7 +120,7 @@ print(figure(gm.Polygon(
     [`InvalidGeometryError`][gometry.InvalidGeometryError].
     It does **not** run full OGC validity, so a self-intersecting "bowtie" is
     built as an *invalid* geometry rather than rejected. Detect it with
-    [`geom.validate()`][gometry.Geometry.validate] and fix it with [`repair`][gometry.Geometry.make_valid] — see
+    [`geom.validate()`][gometry.Geometry.validate] and fix it with [`make_valid`][gometry.Geometry.make_valid] — see
     [Validation](validation.md).
 
 ### Boxes
