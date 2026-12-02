@@ -787,8 +787,8 @@ mod tests {
             {
                 let expected = fine
                     .cosine(&Phase {
-                        turns: phase,
                         radians: ExactRational::zero(),
+                        turns: phase,
                     })
                     .unwrap();
                 assert_eq!(fast.lower, expected.lower, "{degrees}");

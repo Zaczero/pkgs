@@ -11,6 +11,7 @@ use pyo3::PyResult;
 
 use crate::Space;
 use crate::crs::TransformOptions;
+use crate::crs::frame::optional_crs_labels_operationally_equal;
 use crate::error::BatchError;
 use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::{ArrayRows, LogicalRow};
@@ -33,10 +34,7 @@ const XYZ_HALF_WORLD: f64 = std::f64::consts::PI * crate::crs::WEB_MERCATOR_RADI
 /// The projected index is periodic only for complete XYZ-compatible target spaces.
 fn projected_half_period(target: &Space) -> crate::error::Result<Option<f64>> {
     let compatible = target.epoch().is_none()
-        && crate::crs::frame::optional_crs_labels_operationally_equal(
-            target.crs_str(),
-            Some("EPSG:3857"),
-        )?;
+        && optional_crs_labels_operationally_equal(target.crs_str(), Some("EPSG:3857"))?;
     Ok(compatible.then_some(XYZ_HALF_WORLD))
 }
 
