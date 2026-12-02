@@ -43,7 +43,6 @@ def capture(output: Path, target_directory: Path | None = None) -> None:
         environment['CARGO_TARGET_DIR'] = str(target_directory)
     else:
         environment.setdefault('CARGO_TARGET_DIR', str(DEFAULT_TARGET_DIRECTORY))
-    environment.setdefault('CARGO_BUILD_BUILD_DIR', environment['CARGO_TARGET_DIR'])
     output.parent.mkdir(parents=True, exist_ok=True)
     captured: list[str] = []
     # Cargo does not replay this rustc stdout on a fresh target.

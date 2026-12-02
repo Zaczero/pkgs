@@ -91,10 +91,9 @@ try {
                 PYTHONPATH: undefined,
                 CARGO_UNSTABLE_BUILD_STD: "std,panic_abort",
                 CARGO_TARGET_DIR: cargoTarget,
-                CARGO_BUILD_BUILD_DIR: resolve(
-                    root,
-                    process.env.CARGO_BUILD_BUILD_DIR ?? cargoTarget,
-                ),
+                CARGO_BUILD_BUILD_DIR: process.env.CARGO_BUILD_BUILD_DIR
+                    ? resolve(root, process.env.CARGO_BUILD_BUILD_DIR)
+                    : undefined,
                 EM_FROZEN_CACHE: "1",
             },
             stdout: Bun.stderr,

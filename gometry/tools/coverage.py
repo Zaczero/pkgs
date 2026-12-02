@@ -39,15 +39,17 @@ def run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def main() -> int:
     html = '--html' in sys.argv[1:]
-    # `clean --workspace` must not operate on a normal build cache. Overrides
-    # always designate coverage-only storage; HTML stays at its default path.
+    # An inherited Cargo root can contain ordinary builds. Clean only our
+    # instrumented subtree; never infer exclusive ownership from an env var.
     default_target = ROOT / 'target' / 'llvm-cov-target'
     coverage_target = (
-        ROOT / os.environ.get('CARGO_TARGET_DIR', default_target)
+        ROOT / os.environ.get('CARGO_TARGET_DIR', 'target') / 'llvm-cov-target'
     ).resolve()
     build_dir = (
-        ROOT / os.environ.get('CARGO_BUILD_BUILD_DIR', coverage_target)
-    ).resolve()
+        (ROOT / value / 'llvm-cov-build').resolve()
+        if (value := os.environ.get('CARGO_BUILD_BUILD_DIR'))
+        else coverage_target
+    )
     os.environ['CARGO_TARGET_DIR'] = os.environ['CARGO_LLVM_COV_TARGET_DIR'] = str(
         coverage_target
     )
@@ -73,6 +75,8 @@ def main() -> int:
         words = shlex.split(value)
         os.environ[key] = words[0] if words else ''
     for name, expected in (
+        ('CARGO_TARGET_DIR', coverage_target),
+        ('CARGO_BUILD_BUILD_DIR', build_dir),
         ('CARGO_LLVM_COV_TARGET_DIR', coverage_target),
         ('CARGO_LLVM_COV_BUILD_DIR', build_dir),
     ):
