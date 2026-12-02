@@ -64,7 +64,6 @@ jobs:
         include:
           - {abi: optimized, test-batches: [], runner: windows-2025, selector: 'cp315-win_amd64'}
           - {abi: optimized, test-batches: [], runner: windows-11-vs2026-arm, selector: 'cp315-win_arm64'}
-          - {abi: optimized, test-batches: [], runner: ubuntu-26.04-arm, selector: 'cp31{1,2}-manylinux_aarch64'}
     uses: ./.github/workflows/_distribution.yaml
     with:
       package: gometry
