@@ -562,7 +562,7 @@ mod tests {
         // Compare both executors to the same analytic values, not the bits
         // of two independent transcendental evaluations. Use the family's
         // evaluation envelope in the corresponding units.
-        let reference = [-0.271, 3632.478_143_384_427, -13_377.290_784_465_118];
+        let reference = [-0.271, 3_632.478_143_384_427, -13_377.290_784_465_118];
         for ((latitude, batch), expected) in latitudes.into_iter().zip(y).zip(reference) {
             let scalar = forward_law.latitude_to_y(latitude).unwrap();
             if latitude == 0.0 {
