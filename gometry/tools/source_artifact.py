@@ -1078,10 +1078,10 @@ def required_source_records(
         raise TypeError('cargo metadata has no packages array')
     build_features = cargo_build_features(root)
     expected = (
-        ('geographiclib-rs', '0.2.7', REGISTRY_SOURCE, ('accurate',), None),
         # These path packages and their selected features attest the bundled
         # Rust sources; source_roots.txt owns the remaining native inputs.
         ('cmake', '0.1.58', None, (), 'vendor/cmake-rs/cmake'),
+        ('geographiclib-rs', '0.2.7', None, ('accurate',), 'vendor/geographiclib-rs'),
         ('h3o', '0.11.0', None, ('std',), 'vendor/h3o'),
         ('numpy', '0.30.0', None, (), 'vendor/rust-numpy'),
         (

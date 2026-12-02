@@ -216,6 +216,52 @@ mod tests {
     use super::checked_geodesic_route;
     use crate::geometry::Point;
 
+    #[test]
+    fn adjacent_prolate_latitudes_select_an_oblique_inverse_in_both_directions() {
+        // Independent, 72-decimal Clairaut quadrature on these binary64 inputs.
+        // This exercises the native metric, not PROJ's public CRS admission.
+        let g = Geodesic::new(6_378_137.0, -0.01);
+        let a = Point::new_raw_xy(0.0, -f64::from_bits(0x4024_0000_0000_0011));
+        let b = Point::new_raw_xy(180.0, f64::from_bits(0x4024_0000_0000_0010));
+        for (start, end, azimuth) in [(a, b, 89.846_114_725_522), (b, a, 90.153_885_274_478)] {
+            let route = checked_geodesic_route(&g, start, end).unwrap();
+            approx::assert_abs_diff_eq!(route.length, 20_040_588.573_421_493, epsilon = 1e-6);
+            approx::assert_abs_diff_eq!(
+                super::remainder(route.azimuth, 360.0).abs(),
+                azimuth,
+                epsilon = 1e-8
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::spherical_tie(0.0, -10.0, 10.0, 180.0, 20_037_508.342_789_244, 0.0)]
+    #[case::spherical_unique(0.0, -10.0, 10.0, 179.999_999, 20_037_508.233_160_947, 90.0)]
+    #[case::oblate_cusp(geographiclib_rs::Geodesic::wgs84().f, -10.0, 10.0, 179.405_617_664_621_76, 19_971_334.339_591_23, 90.0)]
+    fn antipodal_inverse_preserves_distance_and_route_family(
+        #[case] flattening: f64,
+        #[case] lat1: f64,
+        #[case] lat2: f64,
+        #[case] lon: f64,
+        #[case] length: f64,
+        #[case] departure: f64,
+    ) {
+        let g = Geodesic::new(6_378_137.0, flattening);
+        let route = checked_geodesic_route(
+            &g,
+            Point::new_raw_xy(0.0, lat1),
+            Point::new_raw_xy(lon, lat2),
+        )
+        .unwrap();
+        approx::assert_abs_diff_eq!(route.length, length, epsilon = 1e-6);
+        // Select the correct family without pinning an ill-conditioned cusp azimuth.
+        approx::assert_abs_diff_eq!(
+            super::remainder(route.azimuth, 360.0).abs(),
+            departure,
+            epsilon = 1e-4
+        );
+    }
+
     #[rstest::rstest]
     #[case::geodesic_wgs84(Geodesic::wgs84(), (0.0, 90.0), (0.0, -90.0))]
     #[case::geodesic_wgs84_f397cf7c(Geodesic::wgs84(), (0.0, 0.0), (180.0, 0.0))]

@@ -31,7 +31,7 @@ arrow-buffer = { version = "60.1", default-features = false }
 arrow-data = { version = "60.1", default-features = false }
 arrow-schema = { version = "60.1", default-features = false, features = ["ffi"] }
 fast_hilbert = { version = "2.1.0", default-features = false }
-geographiclib-rs = { version = "0.2.7", default-features = false, features = [
+geographiclib-rs = { path = "../vendor/geographiclib-rs", version = "0.2.7", default-features = false, features = [
   "accurate"
 ] }
 getrandom = { version = "0.4.3", default-features = false, features = ["std"] }

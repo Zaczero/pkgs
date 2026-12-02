@@ -5,6 +5,7 @@ cargo native/libtiff-sys
 cargo native/spherical-sys
 cargo pyo3-extra
 cargo vendor/cmake-rs/cmake
+cargo vendor/geographiclib-rs
 cargo vendor/h3o
 cargo vendor/pyo3/pyo3
 cargo vendor/proj-sys
