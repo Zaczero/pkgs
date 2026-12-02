@@ -118,13 +118,16 @@ geographic frame. `make_valid` validates the quotient result before returning it
 and [`snap_to_grid(..., repair=True)`][gometry.Geometry.snap_to_grid] checks
 each snapped result in that same frame.
 
-The latitude domain issue retains its source ring path and coordinate witness:
+In Chart Space, the report identifies both the ring and the vertex whose
+latitude is outside the CRS domain:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-polygon = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], space=gm.Space(crs=4326))
+chart = gm.Space(crs=4326, model="chart")
+polygon = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], space=chart)
 report = polygon.validate()
+assert report.code == "latitude_out_of_range"
 print(report.code, report.path, report.location)
 print("valid:", polygon.is_valid)
 
