@@ -84,7 +84,7 @@ macro_rules! signed_accumulator_methods {
             }
         }
 
-        fn merge_signed(&mut self, source: &Self, negate: bool) {
+        $($visibility)? fn merge_signed(&mut self, source: &Self, negate: bool) {
             if negate {
                 add_words(&mut self.positive, &source.negative);
                 add_words(&mut self.negative, &source.positive);

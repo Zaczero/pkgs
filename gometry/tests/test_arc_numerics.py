@@ -90,3 +90,24 @@ def test_subnormal_sagitta_does_not_exhaust_the_chord_budget() -> None:
     arc = gm.CircularString([(0, 0), (radius, radius), (2 * radius, 0)])
     # Four equal chords have sagitta r*(1-cos(pi/8)) > unit; five suffice.
     assert len(arc.linearize(max_deviation=unit).coords) == 6
+
+
+@pytest.mark.parametrize(
+    'points',
+    [
+        [(0, 0), (1.2e154, 0), (0, 1.6e154)],
+        [(1e154, 1e154), (1.4e154, 1.4e154), (1.5e154, 1.5e154)],
+    ],
+    ids=['double-area-overflow', 'collinear-products'],
+)
+def test_straight_sqlmm_patches_measure_the_same_area_as_polygons(points) -> None:
+    triangle = gm.Triangle(points)
+    parcel = gm.CurvePolygon(points)
+    expected = gm.Polygon(points).area
+    assert triangle.area == parcel.area == gm.TIN([triangle]).area == expected
+
+
+def test_curve_polygon_subtracts_holes_before_overflowing_ring_areas() -> None:
+    ring = gm.CompoundCurve([[(0, 0), (2e154, 0)], [(2e154, 0), (0, 2e154), (0, 0)]])
+    assert gm.CurvePolygon(ring).area == math.inf
+    assert gm.CurvePolygon(ring, holes=[ring]).area == 0.0

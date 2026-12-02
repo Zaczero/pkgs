@@ -9,8 +9,8 @@ use super::{
     CoordSeq, CoordinateAxes, GeometryErrorKind, GeometryKind, Result, Shape, SharedSlice,
 };
 use crate::geometry::circular_arc::{
-    circular_string_bounds, circular_string_length, curve_is_closed, path_length, path_ring_area,
-    ring_area, sections_are_closed, sections_are_contiguous,
+    circular_string_bounds, circular_string_length, curve_is_closed, curve_polygon_area,
+    path_length, sections_are_closed, sections_are_contiguous,
 };
 use crate::geometry::{Bounds, SharedShapeOwners};
 
@@ -160,12 +160,10 @@ impl ExtendedShape {
     pub(crate) fn area(&self) -> f64 {
         match self {
             Self::CircularString(_) | Self::CompoundCurve(_) | Self::MultiCurve(_) => 0.0,
-            Self::Triangle(coords) => path_ring_area(coords),
-            Self::CurvePolygon(rings) => {
-                let mut rings = rings.as_slice().iter();
-                let shell = rings.next().map_or(0.0, ring_area);
-                rings.fold(shell, |area, hole| area - ring_area(hole))
-            },
+            Self::Triangle(coords) => crate::geometry::polygon_area_measure_with(|visit| {
+                visit(coords.xs(), coords.ys(), false);
+            }),
+            Self::CurvePolygon(rings) => curve_polygon_area(rings.as_slice()),
             Self::MultiSurface(members) | Self::PolyhedralSurface(members) | Self::Tin(members) => {
                 members.as_slice().iter().map(Shape::area).sum()
             },

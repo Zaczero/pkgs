@@ -10,6 +10,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::error::Result;
 use crate::geometry::numerics::product::exact_power_of_two;
+use crate::geometry::numerics::product_sum::ExactSum;
 use crate::geometry::segments::stored_orientation_sum;
 use crate::geometry::{
     Bounds, CoordSeq, CoordSeqBuilder, Coordinates, ExpansionBudget, ExtendedParts, ExtendedShape,
@@ -586,21 +587,24 @@ pub(crate) fn path_length(coords: &CoordSeq) -> f64 {
         .sum()
 }
 
-/// Signed area of a closed ring traced section by section: positive counterclockwise.
-///
-/// The chord polygon is summed relative to the ring's first vertex, which keeps the products
-/// near the ring's own extent, and each arc adds the circular segment between it and its chord.
-#[derive(Default)]
+/// Doubled signed ring area. Chords use original-coordinate products; each arc
+/// contributes its binary64 segment estimate. Neither the chord polygon nor
+/// a finite ring magnitude is rounded before subtracting holes.
 struct RingArea {
-    origin: Option<(f64, f64)>,
-    twice_chords: f64,
-    segments: f64,
+    twice_area: ExactSum,
+    nonfinite: f64,
 }
 
 impl RingArea {
+    const fn zero() -> Self {
+        Self {
+            twice_area: ExactSum::zero(),
+            nonfinite: 0.0,
+        }
+    }
+
     fn edge(&mut self, a: (f64, f64), b: (f64, f64)) {
-        let (ox, oy) = *self.origin.get_or_insert(a);
-        self.twice_chords += (a.0 - ox).mul_add(b.1 - oy, -((b.0 - ox) * (a.1 - oy)));
+        self.twice_area.add_cross(a.0, a.1, b.0, b.1);
     }
 
     fn path(&mut self, coords: &CoordSeq) {
@@ -619,13 +623,22 @@ impl RingArea {
                 self.edge(p1, p2);
             } else {
                 self.edge(p0, p2);
-                self.segments += arc.segment_area();
+                let segment = arc.segment_area();
+                if segment.is_finite() {
+                    self.twice_area.add_product(2.0, segment);
+                } else {
+                    self.nonfinite += segment;
+                }
             }
         }
     }
 
     fn signed(&self) -> f64 {
-        self.twice_chords / 2.0 + self.segments
+        if self.nonfinite.is_finite() {
+            self.twice_area.round_to_area()
+        } else {
+            self.nonfinite
+        }
     }
 }
 
@@ -662,22 +675,33 @@ fn curve_sections(curve: &Shape) -> impl Iterator<Item = CurveSection<'_>> {
     })
 }
 
-/// Enclosed planar area of a closed `LineString`, `CircularString` or `CompoundCurve` ring.
-pub(crate) fn ring_area(ring: &Shape) -> f64 {
-    ring_signed_area(ring).abs()
+/// Compose the stored shell and hole magnitudes before publishing area.
+pub(crate) fn curve_polygon_area(rings: &[Shape]) -> f64 {
+    let mut total = RingArea::zero();
+    for (index, shape) in rings.iter().enumerate() {
+        let ring = curve_ring_area(shape);
+        let hole = index != 0;
+        if ring.nonfinite.is_finite() {
+            let negate = ring.twice_area.ordering().is_lt() ^ hole;
+            total.twice_area.merge_signed(&ring.twice_area, negate);
+        } else if hole {
+            total.nonfinite -= ring.nonfinite.abs();
+        } else {
+            total.nonfinite += ring.nonfinite.abs();
+        }
+    }
+    total.signed()
 }
 
-/// Signed planar area of a closed `LineString`, `CircularString` or `CompoundCurve` ring:
-/// positive when it runs counterclockwise.
-pub(crate) fn ring_signed_area(ring: &Shape) -> f64 {
-    let mut area = RingArea::default();
+fn curve_ring_area(ring: &Shape) -> RingArea {
+    let mut area = RingArea::zero();
     for section in curve_sections(ring) {
         match section {
             CurveSection::Straight(coords) => area.path(coords),
             CurveSection::Circular(coords) => area.arcs(coords),
         }
     }
-    area.signed()
+    area
 }
 
 /// Whether a closed `CircularString` or `CompoundCurve` runs counterclockwise: the answer
@@ -690,14 +714,14 @@ pub(crate) fn closed_curve_is_ccw(curve: &Shape) -> bool {
         extended.as_ref(),
         ExtendedShape::CircularString(_) | ExtendedShape::CompoundCurve(_)
     ) && curve_is_closed(curve)
-        && ring_signed_area(curve) > 0.0
-}
-
-/// Enclosed planar area of a closed straight ring.
-pub(crate) fn path_ring_area(coords: &CoordSeq) -> f64 {
-    let mut area = RingArea::default();
-    area.path(coords);
-    area.signed().abs()
+        && {
+            let area = curve_ring_area(curve);
+            if area.nonfinite.is_finite() {
+                area.twice_area.ordering().is_gt()
+            } else {
+                area.nonfinite > 0.0
+            }
+        }
 }
 
 /// First moments about a fixed origin. The weight is a length for curves, a signed area for
