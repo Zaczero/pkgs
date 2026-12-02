@@ -129,10 +129,6 @@ adapter = "tools.pgo"
 test-groups = ["freethreaded"]
 
 [tool.cibuildwheel]
-# gometry (~915k LOC) exceeds 16 GiB CI runner RAM and 45-min PGO budgets under
-# workspace fat LTO + codegen-units=1; selectively use ThinLTO here so every
-# smaller workspace crate keeps fat LTO + codegen-units=1.
-environment = { CARGO_PROFILE_RELEASE_DIST_LTO = "thin", CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS = "16" }
 test-command = """python -c "import gometry as gm; \
   import numpy as np; \
   import sys, sysconfig; \
@@ -155,12 +151,6 @@ test-command = """python -c "import gometry as gm; \
   crossing = gm.intersection(a, b); \
   assert isinstance(crossing, gm.Point) and abs(crossing.x) < 1e-10 and abs(crossing.y) < 1e-10"
 """
-
-[tool.cibuildwheel.linux]
-environment = { CARGO_PROFILE_RELEASE_DIST_LTO = "thin", CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS = "16" }
-
-[tool.cibuildwheel.macos]
-environment = { CARGO_PROFILE_RELEASE_DIST_LTO = "thin", CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS = "16" }
 
 [tool.coverage.run]
 source = ["python/gometry"]

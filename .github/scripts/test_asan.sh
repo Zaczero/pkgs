@@ -4,12 +4,6 @@ set -euo pipefail
 # Keep native global registration compatible with LLVM's sanitizer runtime.
 export CC=clang CXX=clang++
 
-# Cap parallel LLVM codegen workers and shrink codegen units so ASan builds of
-# large test binaries (such as gometry) stay within 16 GiB CI runner memory.
-export CARGO_BUILD_JOBS=2
-export CARGO_PROFILE_DEV_CODEGEN_UNITS=64
-export CARGO_PROFILE_TEST_CODEGEN_UNITS=64
-
 build_args=(--locked --target x86_64-unknown-linux-gnu -Zbuild-std
   --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Zsanitizer=address"]')
 if [[ "$PACKAGE_TYPE" == rust ]]; then
