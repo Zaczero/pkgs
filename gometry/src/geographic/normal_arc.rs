@@ -1468,31 +1468,10 @@ impl NormalArc {
     ) -> Result<Option<Self>> {
         let ConditionedHalfDirections {
             longitude_midpoint,
+            longitude_half,
             sum,
             difference,
         } = ConditionedHalfDirections::new_with_work(frame, records, work)?;
-        // Form endpoint normals before narrowing the midpoint basis. Their
-        // small components can otherwise be lost to cancellation when a
-        // downstream surface strongly magnifies an endpoint neighborhood.
-        let endpoints = [
-            [
-                ExactDyadic::try_subtract_refs_with_work(&sum[0], &difference[0], work)?,
-                ExactDyadic::try_subtract_refs_with_work(&sum[1], &difference[1], work)?,
-                ExactDyadic::try_subtract_refs_with_work(&sum[2], &difference[2], work)?,
-            ],
-            [
-                ExactDyadic::try_add_refs_with_work(&sum[0], &difference[0], work)?,
-                ExactDyadic::try_add_refs_with_work(&sum[1], &difference[1], work)?,
-                ExactDyadic::try_add_refs_with_work(&sum[2], &difference[2], work)?,
-            ],
-        ];
-        let [start, end] = endpoints;
-        let start = normalize_with_work(&start, work)?
-            .expect("an admitted endpoint has a nonzero normal")
-            .0;
-        let end = normalize_with_work(&end, work)?
-            .expect("an admitted endpoint has a nonzero normal")
-            .0;
         let Some((tangent, sine_half)) = normalize_with_work(&difference, work)? else {
             return Ok(None);
         };
@@ -1536,10 +1515,28 @@ impl NormalArc {
         let sine = sine_longitude * cosine_prime + cosine_longitude * sine_prime;
         let cosine = cosine_longitude * cosine_prime - sine_longitude * sine_prime;
         let rotate = |[x, y, z]: [f64; 3]| [x * cosine - y * sine, x * sine + y * cosine, z];
+        // A sum/difference of independently evaluated half angles can lose a
+        // small endpoint latitude or pole gap. Use its own latitude and the
+        // already reduced half-longitude in the same midpoint chart instead.
+        let [sl, cl] = longitude_half;
+        let sl = ExactRational::from_dyadic(sl).round_with_work(work)?;
+        let cl = ExactRational::from_dyadic(cl).round_with_work(work)?;
+        let mut endpoint = |latitude: &ExactDyadic, half_sine: f64| -> Result<[f64; 3]> {
+            let [sp, cp] = latitude_sincos_with_work(frame, latitude, work)?;
+            let sp = ExactRational::from_dyadic(sp).round_with_work(work)?;
+            let cp = ExactRational::from_dyadic(cp).round_with_work(work)?;
+            Ok(rotate([
+                cp * cl,
+                cp * half_sine,
+                sp * frame.latitude_orientation_sign(),
+            ]))
+        };
+        let start = endpoint(&records[0][1], -sl)?;
+        let end = endpoint(&records[1][1], sl)?;
         Ok(Some(Self {
             midpoint: rotate(midpoint),
             tangent: rotate(tangent),
-            endpoints: [rotate(start), rotate(end)],
+            endpoints: [start, end],
             angle,
         }))
     }
@@ -1886,6 +1883,7 @@ impl NormalArc {
                     longitude_midpoint,
                     sum,
                     difference,
+                    ..
                 } = ConditionedHalfDirections::new(frame, &records)?;
                 let (_, sum_norm) = normalize(&sum)?
                     .expect("an admitted non-antipodal source has a nonzero midpoint");
@@ -3551,6 +3549,8 @@ pub(crate) fn source_circumcenter(
 struct ConditionedHalfDirections {
     /// East-oriented midpoint of the original native longitude quotient.
     longitude_midpoint: ExactDyadic,
+    /// Sine and cosine of eastward half-longitude for the endpoint normals.
+    longitude_half: [ExactDyadic; 2],
     /// Homogeneous angular midpoint, `(n₀ + n₁) / 2`.
     sum: [ExactDyadic; 3],
     /// Homogeneous forward tangent, `(n₁ - n₀) / 2`.
@@ -3626,6 +3626,7 @@ impl ConditionedHalfDirections {
                     product3(&cm, &cd, &sl)?,
                     cm.try_product(&sd)?,
                 ],
+                longitude_half: [sl, cl],
             });
         }
         let [[start_x, start_y], [end_x, end_y]] = records;
@@ -3682,6 +3683,7 @@ impl ConditionedHalfDirections {
                 product3_with_work(&cm, &cd, &sl, work)?,
                 cm.try_product_with_work(&sd, work)?,
             ],
+            longitude_half: [sl, cl],
         })
     }
 }
@@ -3711,17 +3713,27 @@ fn longitude_sincos_with_work(
 
 /// Spherical latitude argument with exact admitted native pole anchors.
 fn latitude_sincos(frame: GeographicFrame, value: &ExactDyadic) -> Result<[ExactDyadic; 2]> {
+    latitude_sincos_with_work(frame, value, &mut Unmetered)
+}
+
+fn latitude_sincos_with_work(
+    frame: GeographicFrame,
+    value: &ExactDyadic,
+    work: &mut impl Work,
+) -> Result<[ExactDyadic; 2]> {
     if frame.latitude_unit().recognized_period().is_some() {
-        sincos(
+        sincos_with_residual_and_work::<false>(
             value,
             &ExactDyadic::from_f64(frame.pole().abs()),
             frame.latitude_radians_per_unit(),
+            work,
         )
     } else {
+        work.charge_into_error(1)?;
         let context = SourceAngles::new()?;
         context.sin_cos_original(&OriginalSphericalAngle::latitude_native(
             frame,
-            &ExactRational::from_dyadic(value.clone()),
+            &ExactRational::from_dyadic(value.try_clone_with_work(work)?),
         )?)
     }
 }
@@ -4138,6 +4150,28 @@ mod tests {
                         normal[0] * tangent[0] + normal[1] * tangent[1] + normal[2] * tangent[2];
                     assert!(orthogonality.abs() < 1e-14);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn endpoint_normal_preserves_a_small_latitude_against_a_distant_endpoint() {
+        let frame = GeographicFrame::crs84();
+        let other = Point::new_raw_xy(20.0, 40.0);
+        for latitude in [-1e-250, 1e-250] {
+            let near = Point::new_raw_xy(15.0, latitude);
+            for (source, from_end) in [([near, other], false), ([other, near], true)] {
+                let arc = NormalArc::from_admitted(frame, &source).unwrap().unwrap();
+                // sin(phi) differs from phi by less than half an ULP here.
+                let z = arc.endpoint_normal(from_end)[2];
+                assert_eq!(z, latitude.to_radians());
+            }
+        }
+        for latitude in [-90.0, 90.0] {
+            let pole = Point::new_raw_xy(15.0, latitude);
+            for (source, from_end) in [([pole, other], false), ([other, pole], true)] {
+                let arc = NormalArc::from_admitted(frame, &source).unwrap().unwrap();
+                assert_eq!(arc.endpoint_normal(from_end), [0.0, 0.0, latitude.signum()]);
             }
         }
     }
