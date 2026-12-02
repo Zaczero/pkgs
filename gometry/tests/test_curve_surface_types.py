@@ -345,6 +345,18 @@ def test_surface_closure_counts_hole_boundaries_and_accepts_signed_zero() -> Non
     ).is_closed
 
 
+@pytest.mark.parametrize(
+    'wkt',
+    [
+        'TIN (((0 0,1 0,0 0,0 0)))',
+        'POLYHEDRALSURFACE (((0 0,1 0,2 0,1 0,0 0)))',
+        'POLYHEDRALSURFACE (((0 0,1 0,0 1,0 0),(0 0,1 0,0 1,0 0)))',
+    ],
+)
+def test_a_single_patch_cannot_close_its_own_edges(wkt: str) -> None:
+    assert not gm.from_wkt(wkt).is_closed
+
+
 def test_ordinate_open_ring_linearizes_to_roundtrippable_polygon() -> None:
     ring = gm.from_wkt('CURVEPOLYGON M (CIRCULARSTRING M (0 0 1,1 1 2,0 0 3))')
     simple = ring.linearize(quadrant_segments=1)

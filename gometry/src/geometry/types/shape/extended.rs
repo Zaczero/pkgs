@@ -384,8 +384,8 @@ fn surface_is_closed(patches: &[Shape]) -> bool {
     use crate::collections::{HashMap, HashMapExt as _};
     use crate::geometry::util::topology_coordinate_bits as key;
     type Vertex = [u64; 3];
-    let mut edges: HashMap<(Vertex, Vertex), bool> = HashMap::new();
-    let mut add_ring = |coords: &CoordSeq| {
+    let mut edges: HashMap<(Vertex, Vertex), Option<usize>> = HashMap::new();
+    let mut add_ring = |coords: &CoordSeq, patch_id| {
         let mut previous = None;
         for p in coords {
             let b = [key(p.x), key(p.y), key(p.z().unwrap_or(0.0))];
@@ -395,24 +395,25 @@ fn surface_is_closed(patches: &[Shape]) -> bool {
                 let paired = edges.entry(if a < b { (a, b) } else { (b, a) });
                 match paired {
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(false);
+                        slot.insert(Some(patch_id));
                     },
                     std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        if *slot.get() {
+                        if slot.get_mut().take().is_none_or(|first| first == patch_id) {
                             return false;
                         }
-                        *slot.get_mut() = true;
                     },
                 }
             }
         }
         true
     };
-    for patch in patches {
+    for (patch_id, patch) in patches.iter().enumerate() {
         let paired = match patch {
-            Shape::Polygon(polygon) => polygon.rings().all(|ring| add_ring(ring.coords())),
+            Shape::Polygon(polygon) => polygon
+                .rings()
+                .all(|ring| add_ring(ring.coords(), patch_id)),
             Shape::Extended(ext) if let ExtendedShape::Triangle(coords) = ext.as_ref() => {
-                add_ring(coords)
+                add_ring(coords, patch_id)
             },
             Shape::Empty(..) => true,
             Shape::Point(_)
@@ -427,7 +428,7 @@ fn surface_is_closed(patches: &[Shape]) -> bool {
             return false;
         }
     }
-    !edges.is_empty() && edges.values().all(|&paired| paired)
+    !edges.is_empty() && edges.values().all(Option::is_none)
 }
 
 impl Shape {
