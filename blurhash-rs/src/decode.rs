@@ -380,3 +380,34 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "checks the same successful initialization contract as PyBytes"
+    )]
+    fn every_rgb_byte_is_initialized_before_publication() {
+        let dims = RgbDimensions::new(5, 3).unwrap();
+        // Red DC and neutral AC: the answer is known for any grid or contrast.
+        for hash in [
+            "00TI:j",
+            "10TI:jfQ",
+            "40TI:jfQfQfQfQ",
+            "80TI:jfQfQfQfQfQfQfQfQ",
+        ] {
+            for punch in [0.0, 1.0, 0.5] {
+                let layout = decode_layout(hash.as_bytes(), punch).unwrap();
+                let mut buf = vec![MaybeUninit::uninit(); dims.rgb_len()];
+                decode_rgb_into(hash, &dims, &layout, &mut buf).unwrap();
+                // SAFETY: success promises every RGB byte is initialized. Under
+                // Miri this read checks that even the last pixel was written.
+                let rgb = unsafe { buf.assume_init_ref() };
+                assert_eq!(rgb, [255, 0, 0].repeat(15));
+            }
+        }
+    }
+}
