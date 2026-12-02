@@ -5280,6 +5280,40 @@ mod tests {
     }
 
     #[test]
+    fn continuation_bearing_resolves_subnormal_antipodal_residuals() {
+        let frame = GeographicFrame::crs84();
+        let tiny = f64::from_bits(1);
+        for (start_lon, north) in [(0.0, 1.0), (tiny, std::f64::consts::FRAC_1_SQRT_2)] {
+            let start = Point::new_raw_xy(start_lon, 0.0);
+            let end = Point::new_raw_xy(180.0, tiny);
+            // The native gap from the antipode is north only, or equal parts
+            // east and north. Each component underflows in binary64 radians.
+            // Departing from either endpoint heads north. Departure from 0°
+            // is eastward and departure from 180° westward: both global +Y.
+            let east_y = if start_lon == 0.0 { 0.0 } else { north };
+            for source in [[start, end], [end, start]] {
+                let continued = NormalArcContinuation::from_endpoint(
+                    frame,
+                    source,
+                    false,
+                    &ExactDyadic::zero(),
+                )
+                .unwrap();
+                approx::assert_abs_diff_eq!(
+                    continued.tangent[1],
+                    east_y,
+                    epsilon = 16.0 * f64::EPSILON
+                );
+                approx::assert_abs_diff_eq!(
+                    continued.tangent[2],
+                    north,
+                    epsilon = 16.0 * f64::EPSILON
+                );
+            }
+        }
+    }
+
+    #[test]
     fn exact_antipodes_remain_an_undefined_arc() {
         let records = [
             Point::new_raw_xy(0.0, 30.0),
