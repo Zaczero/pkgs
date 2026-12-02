@@ -56,6 +56,87 @@ fn shell_hole_cancellation_rounds_the_exact_area_once() {
     }
 }
 
+/// Both column layouts must refine the net area, not simply resolve its sign.
+fn assert_polygon_magnitude(rings: &[(&[f64], &[f64])], expected: f64) {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut offsets = vec![0];
+    for &(x, y) in rings {
+        xs.extend_from_slice(x);
+        ys.extend_from_slice(y);
+        offsets.push(i32::try_from(xs.len()).unwrap());
+    }
+    let scalar = polygon_area_measure_with(|visit| {
+        for (i, &(x, y)) in rings.iter().enumerate() {
+            visit(x, y, i != 0);
+        }
+    });
+    let packed = polygon_area_measure_columns(&xs, &ys, &offsets, 0..rings.len());
+    assert_eq!(scalar.to_bits(), expected.to_bits());
+    assert_eq!(packed.to_bits(), expected.to_bits());
+}
+
+#[test]
+fn sliver_and_rotated_annulus_measure_the_original_dyadic_difference() {
+    // Independent rational shoelace sums on the stored binary64 vertices.
+    let x = [0.3, 1.3, 0.8, 0.3];
+    let y = [0.7, 1.4, 1.050_000_000_000_002, 0.7];
+    assert_polygon_magnitude(&[(&x, &y)], 1.044_997_421_928_428_8e-15);
+    let x = [0.3, 1.0, 0.7, 0.0, 0.3];
+    let y = [0.7, 1.0, 1.7, 1.4, 0.7];
+    let hx = x.map(|v| 0.5 + (v - 0.5) * (1.0 - 1.2e-14));
+    let hy = y.map(|v| 1.2 + (v - 1.2) * (1.0 - 1.2e-14));
+    assert_polygon_magnitude(&[(&x, &y), (&hx, &hy)], 1.393_329_895_904_563_1e-14);
+    assert_polygon_magnitude(&[(&x, &y), (&x, &y)], 0.0);
+    assert_polygon_magnitude(
+        &[(&[0.0, 0.25, 0.75, 0.5, -0.0], &[0.0, 0.5, 1.5, 1.0, 0.0])],
+        0.0,
+    );
+}
+
+#[test]
+fn dense_ring_differences_scale_before_overflow_and_wrap_at_each_anchor() {
+    let xs = [-0.0, 0.25, 0.25, 0.0];
+    let ys = [-f64::MAX, -f64::MAX, f64::MAX, f64::MAX];
+    for anchor in 0..4 {
+        let repeat = |axis: [f64; 4]| {
+            let vertices = axis
+                .into_iter()
+                .cycle()
+                .skip(anchor)
+                .take(4)
+                .flat_map(|v| std::iter::repeat_n(v, 12));
+            vertices.clone().chain(vertices.take(1)).collect::<Vec<_>>()
+        };
+        let (x, y) = (repeat(xs), repeat(ys));
+        assert_polygon_magnitude(&[(&x, &y)], f64::MAX * 0.5);
+    }
+}
+
+#[test]
+fn overflowing_dense_shell_and_hole_still_publish_the_finite_net_area() {
+    use crate::geometry::numerics::product::exact_power_of_two;
+
+    let dense = |axis: [f64; 4]| {
+        axis.into_iter()
+            .flat_map(|v| std::iter::repeat_n(v, 12))
+            .chain(std::iter::once(axis[0]))
+            .collect::<Vec<_>>()
+    };
+    let limit = f64::MAX;
+    let inside = limit.next_down();
+    let x = dense([0.0, 1.0, 1.0, -0.0]);
+    let y = dense([-limit, -limit, limit, limit]);
+    let lo = exact_power_of_two(-54);
+    let hi = 1.0_f64.next_down();
+    let hx = dense([lo, hi, hi, lo]);
+    let hy = dense([-inside, -inside, inside, inside]);
+    // Exact 2*limit − 2*inside*(hi−lo), rounded once from binary rationals.
+    let expected = 9.979_201_547_673_597e292;
+    assert_polygon_magnitude(&[(&x, &y), (&hx, &hy)], expected);
+    assert_polygon_magnitude(&[(&hx, &hy), (&x, &y)], -expected);
+}
+
 #[test]
 fn packed_polygon_area_fuses_short_rings_without_losing_holes() {
     let xs = [

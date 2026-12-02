@@ -22,20 +22,21 @@ fn assert_ring_sign_matches_reference(xs: &[f64], ys: &[f64]) {
     );
 }
 
-fn assert_area_bits_match_reference(rings: &[(&[f64], &[f64], bool)]) {
+fn assert_area_matches_exact_sum(rings: &[(&[f64], &[f64], bool)]) {
     let actual = polygon_area_measure_with(|visit| {
         for &(xs, ys, hole) in rings {
             visit(xs, ys, hole);
         }
     });
-    let expected = reference_polygon_area_measure_with(|visit| {
+    let expected = exact_polygon_area_measure_with(|visit| {
         for &(xs, ys, hole) in rings {
             visit(xs, ys, hole);
         }
     });
-    assert_eq!(
-        actual.to_bits(),
-        expected.to_bits(),
-        "{actual:e} != {expected:e}"
+    approx::assert_relative_eq!(
+        actual,
+        expected,
+        epsilon = 0.0,
+        max_relative = 64.0 * f64::EPSILON
     );
 }

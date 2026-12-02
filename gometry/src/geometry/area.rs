@@ -5,7 +5,7 @@ use std::simd::num::SimdFloat as _;
 
 use crate::error::Result;
 use crate::geographic::{ChartPole, FullTurnPole, GeographicFrame, Latitude};
-use crate::geometry::access::{REDUCE_LANES, ReduceSimd, crossover, simd_reduce_f64};
+use crate::geometry::access::{REDUCE_LANES, ReduceSimd, crossover};
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::numerics::product_sum::ExactSum;
 use crate::geometry::tessellation::exact::{ExactDyadic, round_ratio};

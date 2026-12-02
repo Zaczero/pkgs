@@ -1,7 +1,21 @@
 use super::*;
 use crate::geometry::Shape;
 use crate::geometry::derived::extended_area_weight;
+use crate::geometry::numerics::product::exact_power_of_two;
 use crate::geometry::numerics::product_sum::PRODUCT_MIN_EXP;
+
+// Reserve about half the significand for a fast-path area magnitude.
+const RELATIVE_ROUNDOFF_TARGET: f64 = exact_power_of_two(-26);
+// Near the overflow boundary, rounding error could change finiteness. Even
+// after unscaling, a result below this margin cannot cross that boundary.
+const OVERFLOW_MARGIN: f64 = f64::MAX * (1.0 - 2.0 * RELATIVE_ROUNDOFF_TARGET);
+
+/// This is a magnitude-refinement criterion, not a correctly-rounded area
+/// promise. A subnormal comparison scale cannot resolve relative roundoff.
+fn resolved_area(area: f64, error: f64) -> bool {
+    let allowance = area.abs() * RELATIVE_ROUNDOFF_TARGET;
+    allowance.is_normal() && error < allowance
+}
 
 /// Polygon area in one common, power-of-two-normalized frame for the shell
 /// and every hole. Per-ring rescues are insufficient at extreme magnitudes:
@@ -58,10 +72,15 @@ pub(crate) fn polygon_area_measure_with(
     // area is unrepresentable, and it makes the bound nonfinite, so the exact
     // sum can still cancel it to a finite answer.
     error += magnitude * EPSILON * rings.saturating_add(1) as f64;
-    if !(area.is_finite() && error.is_finite() && area.abs() > error) {
-        return exact_polygon_area_measure_with(visit);
+    if resolved_area(area, error) {
+        let measured = unscale_area(area, sx, sy);
+        // Relative accuracy in the normalized frame does not decide on which
+        // side of binary64 overflow or zero the final exact magnitude lies.
+        if measured.is_normal() && measured.abs() < OVERFLOW_MARGIN {
+            return measured;
+        }
     }
-    unscale_area(area, sx, sy)
+    exact_polygon_area_measure_with(visit)
 }
 
 /// Exact shell-minus-holes area, rounded once. The product-sum owner works in
@@ -267,11 +286,11 @@ pub(crate) fn polygon_area_measure_columns(
     }
 
     // Include the final shell-minus-holes fold in the bound.  If that bound
-    // cannot distinguish the result from zero, use the shared-frame exact
+    // cannot resolve the result's magnitude, use the shared-frame exact
     // owner rather than letting independent ring frames cancel poorly.
     let fold_error = magnitude * EPSILON * rings.len().saturating_add(1) as f64;
     error += fold_error;
-    if fast && area.is_finite() && error.is_finite() && area.abs() > error {
+    if fast && resolved_area(area, error) && area.abs() < OVERFLOW_MARGIN {
         return area;
     }
 
@@ -332,9 +351,6 @@ pub(super) fn fast_ring_area_columns(xs: &[f64], ys: &[f64], pairs: usize) -> Op
     }
     let operations = pairs.saturating_mul(4).saturating_add(1) as f64;
     let error = product_scale * EPSILON * operations;
-    if !error.is_finite() || measured.abs() <= error {
-        return None;
-    }
     Some((measured, error))
 }
 
