@@ -16,6 +16,9 @@ endif()
 # its headers, Abseil, and the bridge must all use the same dialect.
 if(MSVC)
   set(CMAKE_CXX_STANDARD 20 CACHE STRING "Spherical backend C++ dialect" FORCE)
+  # C++ exceptions are translated at the C ABI. Unwind C++ objects in the
+  # dependencies as well as in the bridge that catches those exceptions.
+  add_compile_options(/EHsc)
 else()
   set(CMAKE_CXX_STANDARD 17)
 endif()
