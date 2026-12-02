@@ -888,7 +888,7 @@ class EwkbGeometry:
 
     def __init__(
         self,
-        wkb: bytes | bytearray | memoryview | EwkbGeometry | EwkbGeography,
+        wkb: Buffer | EwkbGeometry | EwkbGeography,
         /,
         *,
         srid: int | None = None,
@@ -935,7 +935,7 @@ class EwkbGeography:
 
     def __init__(
         self,
-        wkb: bytes | bytearray | memoryview | EwkbGeometry | EwkbGeography,
+        wkb: Buffer | EwkbGeometry | EwkbGeography,
         /,
         *,
         srid: int | None = None,

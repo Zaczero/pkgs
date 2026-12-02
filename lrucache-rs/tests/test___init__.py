@@ -2,7 +2,7 @@ import gc
 import sys
 import types
 import weakref
-from typing import get_args, get_origin
+from typing import Any, get_args, get_origin
 
 import pytest
 from lrucache_rs import LRUCache
@@ -233,7 +233,7 @@ def test_key_comparison_reflects_and_propagates_truthiness_errors():
         def __hash__(self) -> int:
             return 0
 
-        def __eq__(self, _other: object):
+        def __eq__(self, _other: object) -> Any:
             calls.append('probe')
             return Truth()
 

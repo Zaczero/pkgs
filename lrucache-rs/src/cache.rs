@@ -53,8 +53,9 @@ impl<'py> Entry<'py> {
         // SAFETY: both objects are live through this call on the attached thread.
         // Rich comparison may run Python, so this must run outside the store lock.
         match unsafe { ffi::PyObject_RichCompareBool(stored.as_ptr(), key.as_ptr(), ffi::Py_EQ) } {
-            -1 => Err(PyErr::fetch(key.py())),
-            result => Ok(result != 0),
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(PyErr::fetch(key.py())),
         }
     }
 }
