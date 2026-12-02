@@ -4193,12 +4193,17 @@ mod tests {
         let wide = NormalArc::from_admitted_native(frame, &native)
             .unwrap()
             .unwrap();
-        let angle = ExactRational::from_dyadic(arc.angle().clone())
-            .round()
-            .unwrap();
+        // A written ±binary64 π falls short of a full turn by this angle.
+        // Both metric bases must retain it; their separately normalized
+        // numeric extents are not exact source identities.
         let expected = 2.449_293_598_294_706_4e-16;
-        assert!((angle - expected).abs() <= expected * 32.0 * f64::EPSILON);
-        assert_eq!(arc.angle(), wide.angle());
+        let extent = |arc: &NormalArc| {
+            ExactRational::from_dyadic(arc.angle().clone()).round().unwrap()
+        };
+        let angle = extent(&arc);
+        for measured in [angle, extent(&wide)] {
+            assert!((measured - expected).abs() <= expected * 32.0 * f64::EPSILON);
+        }
         let sample = arc.midpoint_sample(frame, source).unwrap();
         assert!(
             sample
@@ -4239,7 +4244,10 @@ mod tests {
         let arc = NormalArc::from_admitted_native(frame, &records)
             .unwrap()
             .unwrap();
-        assert_eq!(arc.angle(), &tiny);
+        // The metric extent is numerical; compare at its retained scale,
+        // not after rounding this half-subnormal radian to zero.
+        let ratio = ExactRational::new(arc.angle().clone(), tiny.clone()).unwrap();
+        assert!((ratio.round().unwrap() - 1.0).abs() <= 8.0 * f64::EPSILON);
         let pole = ExactDyadic::from_f64(frame.pole());
         let arc = NormalArc::from_admitted_native(frame, &[[ExactDyadic::zero(), pole.clone()], [
             ExactDyadic::zero(),
@@ -4272,7 +4280,10 @@ mod tests {
         let arc = NormalArc::from_admitted_native(frame, &records)
             .unwrap()
             .unwrap();
-        assert_eq!(arc.angle(), &tiny);
+        // The metric extent is numerical; compare at its retained scale,
+        // not after rounding this half-subnormal radian to zero.
+        let ratio = ExactRational::new(arc.angle().clone(), tiny.clone()).unwrap();
+        assert!((ratio.round().unwrap() - 1.0).abs() <= 8.0 * f64::EPSILON);
         let (normal, _) = arc.differential(0.0);
         assert!(normal.into_iter().all(f64::is_finite));
         assert!((normal[0].hypot(normal[1]) - 1.0).abs() <= 32.0 * f64::EPSILON);

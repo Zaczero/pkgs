@@ -159,7 +159,9 @@ mod tests {
         // 2^-1100 times the half turn 2^-1075.
         let expected = DiskRadius::from_parts(1.0, -2175).unwrap();
         assert!(!trim.is_zero());
-        assert_eq!(trim, expected);
+        // The half angle uses numerical tangent norms; compare the retained
+        // magnitudes before either is rounded to a binary64 distance.
+        assert!((trim.ratio(expected) - 1.0).abs() <= 8.0 * f64::EPSILON);
     }
 
     #[test]
