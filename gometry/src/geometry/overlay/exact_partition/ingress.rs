@@ -70,6 +70,12 @@ impl ExactSourceInventory {
         let mut curves = Vec::new();
         let mut owners = SharedShapeOwners::for_collections();
         staged.append_occupied_area_shape(shape, &mut owners, &mut curves)?;
+        if curves.len() > 1 {
+            let mut seen = crate::collections::HashSet::with_hasher(
+                crate::collections::collection_hash_state()?.clone(),
+            );
+            curves.retain(|parcel| seen.insert(*parcel));
+        }
         let straight = if staged.polygon_operands.is_empty() {
             None
         } else {
@@ -691,9 +697,7 @@ impl StagedExactSources {
                 )?,
                 ExtendedShape::CurvePolygon(rings) => {
                     if shape.circular_arc_kind().is_some() {
-                        if !curves.contains(&shape) {
-                            curves.push(shape);
-                        }
+                        curves.push(shape);
                     } else {
                         let rings = rings
                             .as_slice()

@@ -92,8 +92,13 @@ pub(crate) fn occupied_cartesian_area(shape: &Shape) -> Result<f64> {
 }
 
 pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
+    use std::ops::ControlFlow;
+
     use crate::geometry::sources::SourcePathKind;
-    use crate::geometry::{Bounds, GeometryErrorKind, GeometryKind, circular_arc};
+    use crate::geometry::{
+        Bounds, GeometryErrorKind, GeometryKind, circular_arc,
+        for_each_overlapping_bounds_cross_pair, for_each_overlapping_bounds_pair,
+    };
     let (inventory, curved) = ExactSourceInventory::from_occupied_area_shape(shape)?;
     // With no competing areal support, no enclosure is needed. The value
     // uses the same analytic ring measurement as a standalone curved parcel.
@@ -102,28 +107,60 @@ pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Resul
     }
     let mut area = 0.0;
     if !curved.is_empty() {
-        let mut bounds = Vec::new();
+        let curved_bounds = curved
+            .iter()
+            .map(|parcel| circular_arc::surface_support_bounds(parcel))
+            .collect::<Result<Vec<_>>>()?;
+        let intersects_area = |left: Bounds, right: Bounds| {
+            if left.maxx() <= right.minx()
+                || right.maxx() <= left.minx()
+                || left.maxy() <= right.miny()
+                || right.maxy() <= left.miny()
+            {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        };
+        let overlap = || {
+            GeometryErrorKind::curve_or_surface(
+                "area of a collection with potentially overlapping surfaces",
+                GeometryKind::CurvePolygon,
+            )
+        };
+        if for_each_overlapping_bounds_pair(&curved_bounds, |i, j| {
+            intersects_area(
+                *curved_bounds.get(i).expect("sweep ordinal"),
+                *curved_bounds.get(j).expect("sweep ordinal"),
+            )
+        })?
+        .is_break()
+        {
+            return Err(overlap());
+        }
         if let Some(inventory) = &inventory {
-            bounds.extend(inventory.source_catalog.paths.iter().filter_map(|path| {
-                matches!(path.kind, SourcePathKind::Ring { hole: false, .. })
-                    .then(|| Bounds::from_coords(&path.coordinates))
-                    .flatten()
-            }));
+            let straight: Vec<_> = inventory
+                .source_catalog
+                .paths
+                .iter()
+                .filter_map(|path| {
+                    matches!(path.kind, SourcePathKind::Ring { hole: false, .. })
+                        .then(|| Bounds::from_coords(&path.coordinates))
+                        .flatten()
+                })
+                .collect();
+            if for_each_overlapping_bounds_cross_pair(&curved_bounds, &straight, |i, j| {
+                intersects_area(
+                    *curved_bounds.get(i).expect("curve sweep ordinal"),
+                    *straight.get(j).expect("patch sweep ordinal"),
+                )
+            })?
+            .is_break()
+            {
+                return Err(overlap());
+            }
         }
         for parcel in curved {
-            let shell = circular_arc::surface_support_bounds(parcel)?;
-            if bounds.iter().any(|other| {
-                !(shell.maxx() <= other.minx()
-                    || other.maxx() <= shell.minx()
-                    || shell.maxy() <= other.miny()
-                    || other.maxy() <= shell.miny())
-            }) {
-                return Err(GeometryErrorKind::curve_or_surface(
-                    "area of a collection with potentially overlapping surfaces",
-                    GeometryKind::CurvePolygon,
-                ));
-            }
-            bounds.push(shell);
             area += parcel.area() * scale * scale;
         }
     }
