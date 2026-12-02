@@ -1308,6 +1308,45 @@ def test_h3_overlap_keeps_both_closed_owners_at_native_arc_midpoint() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ('token', 'midpoint'),
+    [
+        ('83754efffffffff', (0.5172308918727361, 0.8269979500342317)),
+        ('820807fffffffff', (11.273252371614177, 65.6511436123123)),
+        ('827eb7fffffffff', (-179.47923852161605, -0.8280394647539239)),
+    ],
+    ids=['class-III', 'pentagon', 'seam'],
+)
+def test_h3_within_rejects_an_independent_arc_witness_outside_literal_chords(
+    token, midpoint
+) -> None:
+    # Normalized sums of adjacent native H3 boundary vectors, converted to
+    # (longitude, latitude). Each lies strictly outside its literal chord loop.
+    owner = gm.H3Cell(token)
+    planar = gm.Space(crs=4326, model='planar')
+    source = gm.Polygon(list(owner.polygon.exterior.coords), space=planar)
+    assert not gm.covers(source, gm.Point(*midpoint, space=planar))
+    assert owner not in gm.h3_cover(source, owner.resolution, cell_rule='within')
+
+
+def test_h3_polar_arc_extremum_depends_on_source_model() -> None:
+    def cover(model):
+        line = gm.LineString(
+            [(-90, 85), (90, 85)], space=gm.Space(crs=4326, model=model)
+        )
+        return {cell.token for cell in gm.h3_cover(line, 2, cell_rule='overlap')}
+
+    chart = cover('chart')
+    assert chart == cover('planar')
+    assert len(chart) == 9
+    assert '820377fffffffff' in chart
+    # The minor arc from one meridian to its opposite crosses the north pole
+    # instead of following the 85-degree parallel.
+    spherical = cover('spherical')
+    assert '820327fffffffff' in spherical - chart
+    assert '820377fffffffff' not in spherical
+
+
 def test_h3_cell_polygon_retains_its_spherical_boundary() -> None:
     """Cell polygon edges follow the H3 great-circle boundary."""
     h3 = h3_oracle()
