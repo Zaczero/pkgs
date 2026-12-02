@@ -50,4 +50,17 @@ impl AreaMeasure {
 }
 
 #[cfg(test)]
+impl crate::geometry::Shape {
+    /// Check exact shell-minus-holes area for linear fixture rings. The caller
+    /// owns collection overlap semantics; this is not a floating measurement.
+    #[track_caller]
+    pub(in crate::geometry) fn assert_exact_ring_area(&self, expected: f64) {
+        assert_eq!(
+            exact_shape_area(self).unwrap(),
+            ExactDyadic::from_f64(expected)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests;

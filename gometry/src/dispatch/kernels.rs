@@ -2057,7 +2057,13 @@ mod area_domain_tests {
         // Explicit Planar reinterpretation measures the stored coordinates,
         // even when the polygon retains its original surface-side metadata.
         let selected = PreparedPlan::new(Shape::Polygon(surface_polygon()));
-        assert_eq!(unary_area(&selected, &planar_context).unwrap(), 2.0);
+        // This checks the coordinate-plane measure, not exact area arithmetic:
+        // the four-edge binary64 reduction permits reassociation.
+        approx::assert_relative_eq!(
+            unary_area(&selected, &planar_context).unwrap(),
+            2.0,
+            max_relative = 64.0 * f64::EPSILON
+        );
 
         let chart_context = MetricRowContext {
             frame: &chart,

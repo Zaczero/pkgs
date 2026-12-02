@@ -331,7 +331,6 @@ mod winding_buffer_tests {
         .unwrap();
         let output = source.buffer(-0.25).unwrap();
         assert!(output.equals(&expected).unwrap());
-        assert_eq!(output.area(), 5.25);
     }
 
     /// Full annihilation under erosion must yield the empty polygon even

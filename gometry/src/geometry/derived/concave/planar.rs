@@ -451,6 +451,7 @@ mod tests {
 
         assert!(matches!(hull, Shape::Polygon(_)));
         assert!(hull.covers(&source).unwrap());
-        assert_eq!(hull.area(), 4.0);
+        let filled = crate::io::parse_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))").unwrap();
+        assert!(hull.equals(&filled).unwrap());
     }
 }
