@@ -61,13 +61,22 @@ def test_mercator_meridian_keeps_the_segment_inside_the_polar_tile(model: str) -
             gm.Point(0, 90, space=space),
             None,
             gm.LineString([(-135, 40), (-135, 90)], space=space),
+            gm.LineString([(-135, 86), (-135, 90)], space=space),
+            gm.LineString([(-135, 40), (-135, 84)], space=space),
         ],
-        ids=[23, 8, 0],
+        ids=[23, 8, 0, 7, 9],
     )
     source = gm.MVTSource(features, extent=256, buffer=0)
     for layer in (
         gm.mvt_prepare(features, tile=tile, extent=256, buffer=0),
         gm.mvt_prepare(source, tile=tile),
     ):
-        assert layer.features.ids == (0,)
-        assert layer.features.geometries[0].to_wkt() == 'LINESTRING (128 256, 128 0)'
+        # Web Mercator's northern edge is about 85.05 degrees. The 86-degree
+        # segment misses; the 84-degree endpoint falls 31 grid units below it.
+        assert layer.features.ids == (0, 9)
+        assert layer.features.geometries.to_wkt() == [
+            'LINESTRING (128 256, 128 0)',
+            'LINESTRING (128 256, 128 31)',
+        ]
+    with pytest.raises(gm.TransformError):
+        gm.mvt_prepare(source.with_options(clip=False), tile=tile)
