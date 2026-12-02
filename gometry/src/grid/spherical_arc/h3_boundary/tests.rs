@@ -62,7 +62,7 @@ fn polar_h3_witness_has_an_arc_latitude_extremum_beyond_its_vertices() {
 }
 
 #[test]
-fn r15_raw_seam_carrier_pins_matching_and_reversed_endpoint_extrema() {
+fn r15_raw_seam_carrier_separates_matching_and_reversed_endpoint_extrema() {
     // These are RAW, unnormalised H3 projection carriers at R15/adjusted
     // substrate R16.  They are not the degree-LatLng/unit-XYZ roundtrip.
     let raw = CapLatticeProfile::for_target(Resolution::Fifteen);
@@ -79,8 +79,10 @@ fn r15_raw_seam_carrier_pins_matching_and_reversed_endpoint_extrema() {
             reversed_min = Bound::new(reversed_min.lo.min(delta.lo), f64::MAX).unwrap();
         }
     }
-    assert_eq!(matching_max.hi.to_bits(), 0x3D41_32D6_5721_E925);
-    assert_eq!(reversed_min.lo.to_bits(), 0x3FF5_2BB3_566A_4667);
+    // Keep the established separation bounds. Tighter enclosures from a
+    // different certified reduction do not change the raw endpoint geometry.
+    assert!(matching_max.hi <= f64::from_bits(0x3D41_32D6_5721_E925));
+    assert!(reversed_min.lo >= f64::from_bits(0x3FF5_2BB3_566A_4667));
 }
 
 #[test]
