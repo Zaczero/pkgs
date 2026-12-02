@@ -64,10 +64,30 @@ impl RowSets {
         if self.is_inline() {
             let mut order: Vec<usize> = (0..self.rows).collect();
             order.sort_unstable_by(|&a, &b| {
-                match preferred_row(scores, maximize, Some(a), Some(b)) {
-                    Some(winner) if winner == a => std::cmp::Ordering::Less,
-                    Some(_) => std::cmp::Ordering::Greater,
-                    None => std::cmp::Ordering::Equal,
+                if a == b {
+                    return std::cmp::Ordering::Equal;
+                }
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "a and b are row ordinals strictly below self.rows == scores.len()"
+                )]
+                let ordering = scores[a].partial_cmp(&scores[b]);
+                match ordering {
+                    Some(std::cmp::Ordering::Less) => {
+                        if maximize {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        }
+                    },
+                    Some(std::cmp::Ordering::Greater) => {
+                        if maximize {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    },
+                    Some(std::cmp::Ordering::Equal) | None => a.cmp(&b),
                 }
             });
             let mut rank = [u8::MAX; INLINE_MAX_ROWS];

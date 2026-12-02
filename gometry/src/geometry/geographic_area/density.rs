@@ -117,6 +117,30 @@ impl GeographicAreaDensity {
         self.count > 1
     }
 
+    /// Exact density for a sphere of the given positive finite radius at the
+    /// north-pole gauge (`reference_colatitude = 0`).
+    pub(crate) const fn sphere(radius: f64) -> Self {
+        let zero = Harmonic {
+            coefficient: 0.0,
+            order: 1.0,
+            sine: 0.0,
+            cosine: 1.0,
+        };
+        let mut harmonics = [zero; MAX_AUTHALIC_HARMONICS];
+        harmonics[0] = Harmonic {
+            coefficient: 2.0,
+            order: 1.0,
+            sine: 0.0,
+            cosine: 1.0,
+        };
+        Self {
+            harmonics,
+            count: 1,
+            semi_major: radius,
+            reference_pole: GeodeticPole::North,
+        }
+    }
+
     /// Polar-regular authalic boundary potential divided by `1 - z²`.
     ///
     /// This density is constructed at colatitude zero with the north reference

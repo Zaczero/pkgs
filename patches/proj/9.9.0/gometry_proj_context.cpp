@@ -73,7 +73,7 @@ void gometry_proj_observe_stage(PJ *stage, const PJ_COORD &coordinate,
                                     0,
                                     15};
     observation->stages(&site, observation->user_data);
-    if (event == 2)
+    if (event == 2 && !observation->active_stages.empty())
         observation->active_stages.pop_back();
 }
 

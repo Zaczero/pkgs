@@ -66,14 +66,111 @@ pub(crate) fn area(
     unit: Option<DistanceUnit>,
     metric: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    use crate::geometry::space::{GeometryModel, ReinterpretationAdmission};
+    let selection = parse_metric(metric)?;
+    if unit.is_none()
+        && let crate::crs::MetricSelection::Sphere(requested_radius) = selection
+        && let Some(geometry) = crate::exact_geometry(geom)
+        && geometry.frame.model() == GeometryModel::Spherical
+        && geometry.crs_str().is_some_and(crate::crs::is_wgs84_lonlat)
+    {
+        let plan = geometry.prepared_plan();
+        let shape = plan.shape();
+        let polygon_fast_path = match shape {
+            crate::geometry::Shape::Polygon(polygon) => Some((
+                polygon
+                    .rings()
+                    .map(crate::geometry::Coordinates::coord_count)
+                    .sum::<usize>(),
+                true,
+            )),
+            crate::geometry::Shape::MultiPolygon(polygons) => Some((
+                polygons
+                    .iter()
+                    .flat_map(crate::geometry::Polygon::rings)
+                    .map(crate::geometry::Coordinates::coord_count)
+                    .sum::<usize>(),
+                false,
+            )),
+            crate::geometry::Shape::Point(_)
+            | crate::geometry::Shape::MultiPoint(_)
+            | crate::geometry::Shape::LineString(_)
+            | crate::geometry::Shape::MultiLineString(_)
+            | crate::geometry::Shape::GeometryCollection(_)
+            | crate::geometry::Shape::Empty(..)
+            | crate::geometry::Shape::Extended(_) => None,
+        };
+        if let Some((coords, is_single)) = polygon_fast_path {
+            let radius = resolve_wgs84_sphere_radius(py, geometry.crs_str(), requested_radius)?;
+            #[cfg(test)]
+            {
+                use crate::test_support::binary_dispatch_counters::metric_context_acquisition;
+                metric_context_acquisition();
+            }
+            let domain = crate::geometry::topology_domain(&geometry.frame)?;
+            let crate::geometry::TopologyDomain::Spherical(frame) = domain else {
+                unreachable!("Spherical model resolves to Spherical topology domain");
+            };
+            let run = || -> crate::error::Result<f64> {
+                ReinterpretationAdmission::Spherical(frame).row(shape.into())?;
+                if shape.is_empty() {
+                    return Ok(0.0);
+                }
+                if is_single {
+                    let crate::geometry::Shape::Polygon(polygon) = shape else {
+                        unreachable!("is_single tracks Shape::Polygon");
+                    };
+                    crate::geometry::normal_sphere_polygon_area(radius, polygon, frame)
+                } else {
+                    let crate::geometry::Shape::MultiPolygon(polygons) = shape else {
+                        unreachable!("!is_single tracks Shape::MultiPolygon");
+                    };
+                    crate::geometry::normal_sphere_multipolygon_area(radius, polygons, frame)
+                }
+            };
+            let value = if coords <= 1024 {
+                run()?
+            } else {
+                py.detach(run)?
+            };
+            return Ok(value.into_pyobject(py)?.unbind().into());
+        }
+    }
     measure_natural_or_override(
         py,
         geom,
         unit,
-        parse_metric(metric)?,
+        selection,
         crate::dispatch::Operation::Metric(MetricOp::Area),
         kernels::unary_area,
     )
+}
+
+/// Resolve the WGS84 authalic (or explicit) sphere radius once, avoiding
+/// repeated PROJ runtime lookups on hot scalar spherical measurements.
+fn resolve_wgs84_sphere_radius(
+    py: Python<'_>,
+    crs: Option<&str>,
+    requested_radius: Option<crate::crs::SphereRadius>,
+) -> PyResult<f64> {
+    static WGS84_AUTHALIC: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    if let Some(radius) = requested_radius {
+        return Ok(radius.get());
+    }
+    if let Some(&cached) = WGS84_AUTHALIC.get() {
+        return Ok(cached);
+    }
+    let resolved = py.detach(|| -> crate::error::Result<f64> {
+        let state = crate::crs::runtime_state_snapshot()?;
+        let model = crate::crs::metric_model_at(crs, &state)?;
+        let crate::crs::MetricModel::Geodesic { crs, .. } = model else {
+            unreachable!("WGS84 lon/lat resolves to a geodesic metric");
+        };
+        Ok(crate::crs::SelectedSphere::Authalic
+            .resolve(&crs, &state)?
+            .get())
+    })?;
+    Ok(*WGS84_AUTHALIC.get_or_init(|| resolved))
 }
 
 pub(crate) fn area_natural_scalar(py: Python<'_>, geom: &PyGeometry) -> PyResult<f64> {
@@ -182,26 +279,7 @@ pub(crate) fn length(
     {
         let plan = geometry.prepared_plan();
         if let crate::geometry::Shape::LineString(line) = plan.shape() {
-            let radius = if let Some(radius) = requested_radius {
-                radius.get()
-            } else {
-                static WGS84_AUTHALIC: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-                if let Some(&cached) = WGS84_AUTHALIC.get() {
-                    cached
-                } else {
-                    let resolved = py.detach(|| -> crate::error::Result<f64> {
-                        let state = crate::crs::runtime_state_snapshot()?;
-                        let model = crate::crs::metric_model_at(geometry.crs_str(), &state)?;
-                        let crate::crs::MetricModel::Geodesic { crs, .. } = model else {
-                            unreachable!("WGS84 lon/lat resolves to a geodesic metric");
-                        };
-                        Ok(crate::crs::SelectedSphere::Authalic
-                            .resolve(&crs, &state)?
-                            .get())
-                    })?;
-                    *WGS84_AUTHALIC.get_or_init(|| resolved)
-                }
-            };
+            let radius = resolve_wgs84_sphere_radius(py, geometry.crs_str(), requested_radius)?;
             #[cfg(test)]
             {
                 use crate::test_support::binary_dispatch_counters::metric_context_acquisition;

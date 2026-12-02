@@ -246,20 +246,41 @@ impl OwnedDirectInput {
                 Ok(true)
             },
             PolygonRegion::Surface { shell, holes } => {
-                // S2's lax polygon sums oriented loops; our polygon intersects
-                // their selected sides. Without a proof that the excluded regions
-                // are disjoint, even noncrossing holes can add occupied area
-                // outside the shell. OriginalCells owns that composition.
-                if !holes.is_empty()
-                    || !self.collect_surface_ring(shell, frame, scratch_sites, scratch_keys)?
-                {
+                let sites_start = self.loop_sites.len();
+                if !self.collect_surface_ring(shell, frame, scratch_sites, scratch_keys)? {
                     return Ok(false);
                 }
-                // ForceBuild asks S2 for a winding reference before the crossing
-                // check runs. A repeated directed edge violates its precondition.
-                // Removing neighbours and turnbacks already proves triangles and
-                // quadrilaterals have distinct sites; check longer open cycles here.
-                if scratch_keys.len() > 4 {
+                if holes.is_empty() {
+                    // ForceBuild asks S2 for a winding reference before the crossing
+                    // check runs. A repeated directed edge violates its precondition.
+                    // Removing neighbours and turnbacks already proves triangles and
+                    // quadrilaterals have distinct sites; check longer open cycles here.
+                    if scratch_keys.len() > 4 {
+                        scratch_keys.sort_unstable();
+                        if !scratch_keys.is_sorted_by(|a, b| a < b) {
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    for hole in holes.iter() {
+                        if !self.collect_surface_ring(hole, frame, scratch_sites, scratch_keys)? {
+                            return Ok(false);
+                        }
+                    }
+                    // Require every vertex across shell and all holes of this polygon
+                    // to be strictly distinct so `S2ContainsVertexQuery` in `ForceBuild`
+                    // never encounters coincident or shared vertices across loops.
+                    // C++ then proves non-crossing plus `E_i ⊂ R_0` and pairwise-disjoint
+                    // cavities `E_i ∩ E_j = ∅`, guaranteeing S2's loop parity equals our
+                    // selected-side intersection.
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "sites_start was recorded from self.loop_sites.len() before pushing rings"
+                    )]
+                    let poly_sites = &self.loop_sites[sites_start..];
+                    scratch_keys.clear();
+                    scratch_keys.reserve(poly_sites.len());
+                    scratch_keys.extend(poly_sites.iter().map(|site| ray_key(site.ray)));
                     scratch_keys.sort_unstable();
                     if !scratch_keys.is_sorted_by(|a, b| a < b) {
                         return Ok(false);
@@ -697,4 +718,249 @@ fn reconstruct_shape(
         return Ok(overlay::empty_nary_overlay_shape(inputs, operation));
     }
     Shape::assemble_atomic_parts(parts, GeometryKind::Polygon, CoordinateAxes::XY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::types::MultiPolygon;
+
+    fn ring(pts: &[(f64, f64)]) -> Ring {
+        Ring::closed(pts.iter().map(|&(x, y)| Point::new_raw_xy(x, y)).collect()).unwrap()
+    }
+
+    fn cw_square(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Ring {
+        ring(&[
+            (min_x, min_y),
+            (min_x, max_y),
+            (max_x, max_y),
+            (max_x, min_y),
+        ])
+    }
+
+    fn ccw_square(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Ring {
+        ring(&[
+            (min_x, min_y),
+            (max_x, min_y),
+            (max_x, max_y),
+            (min_x, max_y),
+        ])
+    }
+
+    #[test]
+    fn direct_point_index_admits_valid_holed_polygon_and_island_in_hole() {
+        let frame = GeographicFrame::crs84();
+        let shell = SurfaceRing::new(ccw_square(-10.0, -10.0, 10.0, 10.0), SurfaceSide::Left);
+        // Hole boundary has polygon interior on its left -> CW loop.
+        let hole = SurfaceRing::new(cw_square(-4.0, -4.0, 4.0, 4.0), SurfaceSide::Left);
+        let holed = Shape::Polygon(Polygon::surface(shell.clone(), vec![hole.clone()]));
+        let index = DirectSphericalPointOperand::try_build(&holed, frame)
+            .unwrap()
+            .expect("valid holed polygon should use DirectSphericalPointOperand");
+        assert_eq!(
+            index.location(Point::new_raw_xy(7.0, 0.0)).unwrap(),
+            Loc::Interior
+        );
+        assert_eq!(
+            index.location(Point::new_raw_xy(0.0, 0.0)).unwrap(),
+            Loc::Exterior
+        );
+        assert_eq!(
+            index.location(Point::new_raw_xy(4.0, 4.0)).unwrap(),
+            Loc::Boundary
+        );
+        assert_eq!(
+            index.location(Point::new_raw_xy(10.0, 10.0)).unwrap(),
+            Loc::Boundary
+        );
+        assert_eq!(
+            index.location(Point::new_raw_xy(20.0, 0.0)).unwrap(),
+            Loc::Exterior
+        );
+
+        // MultiPolygon with an island inside the hole (South Africa + island-in-Lesotho pattern).
+        let island = Polygon::surface(
+            SurfaceRing::new(ccw_square(-1.0, -1.0, 1.0, 1.0), SurfaceSide::Left),
+            Vec::new(),
+        );
+        let multi = Shape::MultiPolygon(
+            MultiPolygon::from_dense(vec![Polygon::surface(shell, vec![hole]), island]).unwrap(),
+        );
+        let multi_index = DirectSphericalPointOperand::try_build(&multi, frame)
+            .unwrap()
+            .expect(
+                "valid holed MultiPolygon with island in hole should use DirectSphericalPointOperand",
+            );
+        assert_eq!(
+            multi_index.location(Point::new_raw_xy(0.0, 0.0)).unwrap(),
+            Loc::Interior
+        );
+        assert_eq!(
+            multi_index.location(Point::new_raw_xy(2.5, 0.0)).unwrap(),
+            Loc::Exterior
+        );
+        assert_eq!(
+            multi_index.location(Point::new_raw_xy(7.0, 0.0)).unwrap(),
+            Loc::Interior
+        );
+        assert_eq!(
+            multi_index.location(Point::new_raw_xy(1.0, 1.0)).unwrap(),
+            Loc::Boundary
+        );
+
+        // Equatorial edge midpoint on a hole boundary (lat = 0 is exact in binary64).
+        let eq_hole = SurfaceRing::new(cw_square(-4.0, 0.0, 4.0, 4.0), SurfaceSide::Left);
+        let eq_holed = Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(ccw_square(-10.0, -10.0, 10.0, 10.0), SurfaceSide::Left),
+            vec![eq_hole],
+        ));
+        let eq_index = DirectSphericalPointOperand::try_build(&eq_holed, frame)
+            .unwrap()
+            .expect(
+                "holed polygon with equatorial hole edge should use DirectSphericalPointOperand",
+            );
+        assert_eq!(
+            eq_index.location(Point::new_raw_xy(0.0, 0.0)).unwrap(),
+            Loc::Boundary
+        );
+        assert_eq!(
+            eq_index.location(Point::new_raw_xy(0.0, 2.0)).unwrap(),
+            Loc::Exterior
+        );
+        assert_eq!(
+            eq_index.location(Point::new_raw_xy(0.0, -2.0)).unwrap(),
+            Loc::Interior
+        );
+    }
+
+    #[test]
+    fn direct_point_index_admits_large_shell_with_hole() {
+        let frame = GeographicFrame::crs84();
+        // Shell > hemisphere: outside of [-10, 10]^2 (CW ring with interior on left).
+        let big_shell = SurfaceRing::new(cw_square(-10.0, -10.0, 10.0, 10.0), SurfaceSide::Left);
+        // Small hole located strictly inside `big_shell`, around (30, 0).
+        let hole = SurfaceRing::new(cw_square(28.0, -2.0, 32.0, 2.0), SurfaceSide::Left);
+        let poly = Shape::Polygon(Polygon::surface(big_shell, vec![hole]));
+        let index = DirectSphericalPointOperand::try_build(&poly, frame)
+            .unwrap()
+            .expect("shell exceeding a hemisphere with valid hole should be admitted");
+        assert_eq!(
+            index.location(Point::new_raw_xy(0.0, 0.0)).unwrap(),
+            Loc::Exterior
+        );
+        assert_eq!(
+            index.location(Point::new_raw_xy(30.0, 0.0)).unwrap(),
+            Loc::Exterior
+        );
+        assert_eq!(
+            index.location(Point::new_raw_xy(60.0, 0.0)).unwrap(),
+            Loc::Interior
+        );
+    }
+
+    #[test]
+    fn direct_point_index_rejects_invalid_hole_topologies_without_abort() {
+        let frame = GeographicFrame::crs84();
+        let shell = SurfaceRing::new(ccw_square(-10.0, -10.0, 10.0, 10.0), SurfaceSide::Left);
+
+        // 1. External hole outside the shell.
+        let external_hole = SurfaceRing::new(cw_square(20.0, -2.0, 24.0, 2.0), SurfaceSide::Left);
+        let ext_poly = Shape::Polygon(Polygon::surface(shell.clone(), vec![external_hole]));
+        assert!(
+            DirectSphericalPointOperand::try_build(&ext_poly, frame)
+                .unwrap()
+                .is_none(),
+            "external hole must fall back to OriginalCells"
+        );
+
+        // 2. Inverted hole (CCW with interior on left -> cavity covers shell exterior).
+        let inverted_hole = SurfaceRing::new(ccw_square(-4.0, -4.0, 4.0, 4.0), SurfaceSide::Left);
+        let inv_poly = Shape::Polygon(Polygon::surface(shell.clone(), vec![inverted_hole]));
+        assert!(
+            DirectSphericalPointOperand::try_build(&inv_poly, frame)
+                .unwrap()
+                .is_none(),
+            "inverted hole must fall back to OriginalCells"
+        );
+
+        // 3. Nested holes (one hole strictly inside another).
+        let outer_hole = SurfaceRing::new(cw_square(-6.0, -6.0, 6.0, 6.0), SurfaceSide::Left);
+        let inner_hole = SurfaceRing::new(cw_square(-2.0, -2.0, 2.0, 2.0), SurfaceSide::Left);
+        let nested_poly = Shape::Polygon(Polygon::surface(shell.clone(), vec![
+            outer_hole, inner_hole,
+        ]));
+        assert!(
+            DirectSphericalPointOperand::try_build(&nested_poly, frame)
+                .unwrap()
+                .is_none(),
+            "nested holes must fall back to OriginalCells"
+        );
+
+        // 4. Coincident / reversed hole (must reject cleanly without S2ContainsVertexQuery abort).
+        for hole_ring in [
+            SurfaceRing::new(ccw_square(-10.0, -10.0, 10.0, 10.0), SurfaceSide::Left),
+            SurfaceRing::new(cw_square(-10.0, -10.0, 10.0, 10.0), SurfaceSide::Left),
+        ] {
+            let poly = Shape::Polygon(Polygon::surface(shell.clone(), vec![hole_ring]));
+            assert!(
+                DirectSphericalPointOperand::try_build(&poly, frame)
+                    .unwrap()
+                    .is_none(),
+                "coincident/reverse hole must fall back cleanly"
+            );
+        }
+
+        // 5. Hole sharing a single vertex with the shell.
+        let touching_hole = SurfaceRing::new(
+            ring(&[(10.0, 10.0), (4.0, 8.0), (8.0, 4.0)]),
+            SurfaceSide::Left,
+        );
+        let touch_poly = Shape::Polygon(Polygon::surface(shell, vec![touching_hole]));
+        assert!(
+            DirectSphericalPointOperand::try_build(&touch_poly, frame)
+                .unwrap()
+                .is_none(),
+            "vertex-touching hole must fall back to OriginalCells"
+        );
+    }
+
+    #[test]
+    fn direct_boolean_supports_valid_holed_polygons() {
+        let frame = GeographicFrame::crs84();
+        let holed = Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(ccw_square(-10.0, -10.0, 10.0, 10.0), SurfaceSide::Left),
+            vec![SurfaceRing::new(
+                cw_square(-4.0, -4.0, 4.0, 4.0),
+                SurfaceSide::Left,
+            )],
+        ));
+        let clipper = Shape::Polygon(Polygon::surface(
+            SurfaceRing::new(ccw_square(-6.0, -6.0, 6.0, 6.0), SurfaceSide::Left),
+            Vec::new(),
+        ));
+        let inter = try_direct_spherical_overlay(
+            &[&holed, &clipper],
+            OverlayOp::Intersection,
+            CoordinateAxes::XY,
+            false,
+            frame,
+        )
+        .unwrap()
+        .expect("valid holed intersection should use DirectBooleanOp");
+        let idx = DirectSphericalPointOperand::try_build(&inter, frame)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            idx.location(Point::new_raw_xy(5.0, 0.0)).unwrap(),
+            Loc::Interior
+        );
+        assert_eq!(
+            idx.location(Point::new_raw_xy(0.0, 0.0)).unwrap(),
+            Loc::Exterior
+        );
+        assert_eq!(
+            idx.location(Point::new_raw_xy(8.0, 0.0)).unwrap(),
+            Loc::Exterior
+        );
+    }
 }

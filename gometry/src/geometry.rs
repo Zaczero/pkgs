@@ -77,8 +77,8 @@ pub(crate) use area::{
 pub(crate) use geographic_area::{
     GeographicAreaCurve, GeographicAreaDensity, GeographicDeviationArea, MAX_AUTHALIC_HARMONICS,
     normal_arc_boundary_integral, normal_multipolygon_area, normal_polygon_area,
-    normal_ring_signed_area, normal_surface_area, polygon_area as geographic_polygon_area,
-    round_geographic_area,
+    normal_ring_signed_area, normal_sphere_multipolygon_area, normal_sphere_polygon_area,
+    normal_surface_area, polygon_area as geographic_polygon_area, round_geographic_area,
 };
 pub(crate) use segments::interpolation::held_axis_interpolate;
 pub(crate) use segments::{Orientation, orientation};

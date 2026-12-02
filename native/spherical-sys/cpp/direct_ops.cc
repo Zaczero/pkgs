@@ -566,6 +566,100 @@ bool index_has_polygon_self_or_cross_intersection(MutableS2ShapeIndex &index,
   return invalid;
 }
 
+// Verify every holed polygon shape (`num_chains > 1`) satisfies our exact
+// selected-side composition theorem:
+//   1. Every hole cavity `E_i = Left(reverse(hole_i))` is strictly contained in
+//      the shell region `R_0 = Left(shell)` (ruling out external, inverted, and
+//      shell-covering holes even when `R_0` exceeds a hemisphere).
+//   2. Distinct hole cavities are pairwise disjoint (`E_i ∩ E_j = ∅`).
+// Precondition: `index_has_polygon_self_or_cross_intersection` already returned
+// false and every polygon's loops have strictly unique vertices, so all loop
+// boundaries are simple and pairwise disjoint.
+bool validate_polygon_hole_nesting(const MutableS2ShapeIndex &index,
+                                   int poly_count) {
+  for (int sid = 0; sid < poly_count; ++sid) {
+    const S2Shape *shape = index.shape(sid);
+    if (shape == nullptr || shape->dimension() != 2) {
+      continue;
+    }
+    const int num_chains = shape->num_chains();
+    if (num_chains <= 1) {
+      continue;
+    }
+    const auto *lax = static_cast<const S2LaxPolygonShape *>(shape);
+    const int shell_n = lax->num_loop_vertices(0);
+    if (shell_n < 3) {
+      return false;
+    }
+    std::vector<S2Point> shell_verts;
+    shell_verts.reserve(static_cast<std::size_t>(shell_n));
+    for (int k = 0; k < shell_n; ++k) {
+      shell_verts.push_back(lax->loop_vertex(0, k));
+    }
+    S2Loop shell(shell_verts, S2Debug::DISABLE);
+    const S2Point shell_probe = shell.vertex(0);
+
+    const int num_holes = num_chains - 1;
+    std::vector<std::unique_ptr<S2Loop>> cavities;
+    cavities.reserve(static_cast<std::size_t>(num_holes));
+    for (int h = 1; h < num_chains; ++h) {
+      const int hole_n = lax->num_loop_vertices(h);
+      if (hole_n < 3) {
+        return false;
+      }
+      std::vector<S2Point> rev_verts;
+      rev_verts.reserve(static_cast<std::size_t>(hole_n));
+      for (int k = hole_n - 1; k >= 0; --k) {
+        rev_verts.push_back(lax->loop_vertex(h, k));
+      }
+      auto cavity = std::make_unique<S2Loop>(rev_verts, S2Debug::DISABLE);
+      const S2Point hole_probe = cavity->vertex(0);
+      if (!shell.Contains(hole_probe) || cavity->Contains(shell_probe)) {
+        return false;
+      }
+      cavities.push_back(std::move(cavity));
+    }
+
+    if (num_holes > 1) {
+      if (num_holes <= 32) {
+        for (int i = 0; i < num_holes; ++i) {
+          const S2Point pi = cavities[static_cast<std::size_t>(i)]->vertex(0);
+          for (int j = i + 1; j < num_holes; ++j) {
+            const S2Point pj =
+                cavities[static_cast<std::size_t>(j)]->vertex(0);
+            if (cavities[static_cast<std::size_t>(j)]->Contains(pi) ||
+                cavities[static_cast<std::size_t>(i)]->Contains(pj)) {
+              return false;
+            }
+          }
+        }
+      } else {
+        MutableS2ShapeIndex cavity_index;
+        for (int i = 0; i < num_holes; ++i) {
+          cavity_index.Add(std::make_unique<S2Loop::Shape>(
+              cavities[static_cast<std::size_t>(i)].get()));
+        }
+        S2ContainsPointQuery query(&cavity_index);
+        for (int i = 0; i < num_holes; ++i) {
+          const S2Point pi = cavities[static_cast<std::size_t>(i)]->vertex(0);
+          bool nested = false;
+          query.VisitContainingShapeIds(pi, [&](int hit) {
+            if (hit != i) {
+              nested = true;
+              return false;
+            }
+            return true;
+          });
+          if (nested) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 struct GometrySphericalPointIndex {
@@ -841,8 +935,9 @@ GometrySphericalPointIndex *gometry_spherical_point_index_build(
     out->index.ForceBuild();
 
     if (has_area_edges &&
-        index_has_polygon_self_or_cross_intersection(out->index,
-                                                     polygon_shape_count)) {
+        (index_has_polygon_self_or_cross_intersection(out->index,
+                                                      polygon_shape_count) ||
+         !validate_polygon_hole_nesting(out->index, polygon_shape_count))) {
       if (status != nullptr) {
         *status = 1; // Self-intersection or overlapping polygon edges: fall back.
       }
@@ -1129,11 +1224,16 @@ GometrySphericalBooleanResult *gometry_spherical_boolean_op(
       if (index_has_polygon_self_or_cross_intersection(idx, poly_count)) {
         return false;
       }
+      if (!validate_polygon_hole_nesting(idx, poly_count)) {
+        return false;
+      }
       if (poly_count <= 1) {
         return true;
       }
       // Verify no polygon shape is nested inside another polygon shape in the
       // same operand (S2BooleanOperation requires disjoint polygon interiors).
+      // Probe one vertex per loop (shell and holes) so any overlapping holed
+      // shapes with disjoint boundaries are always caught.
       S2ContainsPointQuery query(&idx);
       for (int sid = 0; sid < poly_count; ++sid) {
         const S2Shape *shape = idx.shape(sid);
@@ -1141,17 +1241,24 @@ GometrySphericalBooleanResult *gometry_spherical_boolean_op(
             shape->num_edges() == 0) {
           continue;
         }
-        const S2Point probe = shape->edge(0).v0;
-        bool nested = false;
-        query.VisitContainingShapeIds(probe, [&](int hit) {
-          if (hit != sid && hit < poly_count) {
-            nested = true;
+        const auto *lax = static_cast<const S2LaxPolygonShape *>(shape);
+        const int num_chains = lax->num_loops();
+        for (int c = 0; c < num_chains; ++c) {
+          if (lax->num_loop_vertices(c) == 0) {
+            continue;
+          }
+          const S2Point probe = lax->loop_vertex(c, 0);
+          bool nested = false;
+          query.VisitContainingShapeIds(probe, [&](int hit) {
+            if (hit != sid && hit < poly_count) {
+              nested = true;
+              return false;
+            }
+            return true;
+          });
+          if (nested) {
             return false;
           }
-          return true;
-        });
-        if (nested) {
-          return false;
         }
       }
       return true;

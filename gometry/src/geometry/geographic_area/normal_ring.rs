@@ -6,20 +6,174 @@
 //! selection and whole-surface background belong to the caller.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 use geographiclib_rs::{Geodesic, InverseGeodesic as _};
 
-use super::normal_arc_authalic_correction;
+use super::{GeographicAreaDensity, normal_arc_authalic_correction, round_geographic_area};
 use crate::error::{ResourceError, Result};
 use crate::geographic::{
     GeodeticPole, GeographicFrame, NormalArc, stereographic_source_coordinates,
 };
-use crate::geometry::numerics::product::ExactSign;
+use crate::geometry::numerics::product::{ExactSign, two_sum};
 use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{
     ChartMetric, Coordinates, ExactDyadic, ExactRational, GeometryErrorKind, Polygon, Ring, Shape,
 };
-use crate::work::Work;
+use crate::work::{Unmetered, Work};
+
+fn unit_sphere_geodesic() -> &'static Geodesic {
+    static UNIT_SPHERE: OnceLock<Geodesic> = OnceLock::new();
+    UNIT_SPHERE.get_or_init(|| Geodesic::new(1.0, 0.0))
+}
+
+/// Stack-allocated exact Shewchuk floating-point expansion that spills to
+/// `ExactDyadic` only on non-finite overflow or capacity exhaustion, preserving
+/// bit-exact dyadic summation with zero heap allocations on ordinary rings.
+struct ExactFloatSum {
+    terms: [f64; 16],
+    len: usize,
+    wide: ExactDyadic,
+}
+
+impl ExactFloatSum {
+    const fn zero() -> Self {
+        Self {
+            terms: [0.0; 16],
+            len: 0,
+            wide: ExactDyadic::zero(),
+        }
+    }
+
+    fn add_f64(&mut self, value: f64, work: &mut impl Work) -> Result<()> {
+        if value == 0.0 {
+            return Ok(());
+        }
+        if !value.is_finite() {
+            self.wide = ExactDyadic::try_add_refs_with_work(
+                &self.wide,
+                &ExactDyadic::from_f64(value),
+                work,
+            )?;
+            return Ok(());
+        }
+        let mut q = value;
+        let mut next = [0.0_f64; 16];
+        let mut out_len = 0_usize;
+        for &term in self.terms.iter().take(self.len) {
+            let (sum, err) = two_sum(q, term);
+            if !sum.is_finite() {
+                return self.spill_and_add(value, work);
+            }
+            if err != 0.0 {
+                if out_len < next.len() {
+                    #[expect(clippy::indexing_slicing, reason = "out_len < next.len()")]
+                    {
+                        next[out_len] = err;
+                    }
+                    out_len = out_len.wrapping_add(1);
+                } else {
+                    return self.spill_and_add(value, work);
+                }
+            }
+            q = sum;
+        }
+        if q != 0.0 {
+            if out_len < next.len() {
+                #[expect(clippy::indexing_slicing, reason = "out_len < next.len()")]
+                {
+                    next[out_len] = q;
+                }
+                out_len = out_len.wrapping_add(1);
+            } else {
+                return self.spill_and_add(value, work);
+            }
+        }
+        if out_len >= 8 {
+            if let Some(compressed_len) = compress_expansion(&mut next, out_len) {
+                out_len = compressed_len;
+            } else {
+                return self.spill_and_add(value, work);
+            }
+        }
+        self.terms = next;
+        self.len = out_len;
+        Ok(())
+    }
+
+    fn spill_and_add(&mut self, value: f64, work: &mut impl Work) -> Result<()> {
+        self.flush_to_wide(work)?;
+        self.wide =
+            ExactDyadic::try_add_refs_with_work(&self.wide, &ExactDyadic::from_f64(value), work)?;
+        Ok(())
+    }
+
+    fn flush_to_wide(&mut self, work: &mut impl Work) -> Result<()> {
+        for &term in self.terms.iter().take(self.len) {
+            if term != 0.0 {
+                self.wide = ExactDyadic::try_add_refs_with_work(
+                    &self.wide,
+                    &ExactDyadic::from_f64(term),
+                    work,
+                )?;
+            }
+        }
+        self.len = 0;
+        Ok(())
+    }
+
+    fn into_exact_dyadic(mut self, work: &mut impl Work) -> Result<ExactDyadic> {
+        self.flush_to_wide(work)?;
+        Ok(self.wide)
+    }
+}
+
+/// Exact two-pass Shewchuk compression preserving the real sum of `terms[..len]`.
+/// Returns `None` if an intermediate sum overflows `f64`, leaving the caller to
+/// spill to `ExactDyadic` from its unmodified state.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "indices stay within 0..len <= terms.len() by construction"
+)]
+fn compress_expansion(terms: &mut [f64; 16], len: usize) -> Option<usize> {
+    if len <= 1 {
+        return Some(len);
+    }
+    let last = len.wrapping_sub(1);
+    let mut q = terms[last];
+    let mut bottom = last;
+    for i in (0..last).rev() {
+        let (sum, err) = two_sum(q, terms[i]);
+        if !sum.is_finite() {
+            return None;
+        }
+        if err == 0.0 {
+            q = sum;
+        } else {
+            terms[bottom] = sum;
+            bottom = bottom.wrapping_sub(1);
+            q = err;
+        }
+    }
+    terms[bottom] = q;
+    let mut top = 0_usize;
+    for i in bottom.wrapping_add(1)..len {
+        let (sum, err) = two_sum(terms[i], q);
+        if !sum.is_finite() {
+            return None;
+        }
+        if err != 0.0 {
+            terms[top] = err;
+            top = top.wrapping_add(1);
+        }
+        q = sum;
+    }
+    if q != 0.0 {
+        terms[top] = q;
+        top = top.wrapping_add(1);
+    }
+    Some(top)
+}
 
 /// Original-ring boundary integral and directed longitude winding.
 ///
@@ -69,9 +223,14 @@ pub(crate) fn normal_surface_area(
     metric: &impl ChartMetric,
     work: &mut impl Work,
 ) -> Result<ExactDyadic> {
-    let squared = metric
-        .chart_area_density(0.0, GeodeticPole::North)
-        .normal_authalic_radius_squared(work)?;
+    normal_surface_area_with_density(&metric.chart_area_density(0.0, GeodeticPole::North), work)
+}
+
+fn normal_surface_area_with_density(
+    density: &GeographicAreaDensity,
+    work: &mut impl Work,
+) -> Result<ExactDyadic> {
+    let squared = density.normal_authalic_radius_squared(work)?;
     ExactDyadic::from_f64(std::f64::consts::TAU)
         .try_product_with_work(&ExactDyadic::from_f64(2.0), work)?
         .try_product_with_work(&squared, work)
@@ -284,8 +443,44 @@ pub(crate) fn normal_polygon_area<W: Work>(
     frame: GeographicFrame,
     work: &mut W,
 ) -> Result<ExactDyadic> {
+    normal_polygon_area_with_density(
+        &metric.chart_area_density(0.0, GeodeticPole::North),
+        polygon,
+        frame,
+        work,
+    )
+}
+
+/// Measure a spherical polygon directly on a sphere of explicit `radius`.
+pub(crate) fn normal_sphere_polygon_area(
+    radius: f64,
+    polygon: &Polygon,
+    frame: GeographicFrame,
+) -> Result<f64> {
+    let density = GeographicAreaDensity::sphere(radius);
+    let area = normal_polygon_area_with_density(&density, polygon, frame, &mut Unmetered)?;
+    round_geographic_area(&area)
+}
+
+/// Measure a spherical multipolygon directly on a sphere of explicit `radius`.
+pub(crate) fn normal_sphere_multipolygon_area(
+    radius: f64,
+    polygons: &[Polygon],
+    frame: GeographicFrame,
+) -> Result<f64> {
+    let density = GeographicAreaDensity::sphere(radius);
+    let area = normal_multipolygon_area_with_density(&density, polygons, frame, &mut Unmetered)?;
+    round_geographic_area(&area)
+}
+
+fn normal_polygon_area_with_density<W: Work>(
+    density: &GeographicAreaDensity,
+    polygon: &Polygon,
+    frame: GeographicFrame,
+    work: &mut W,
+) -> Result<ExactDyadic> {
     if polygon.is_full() {
-        return normal_surface_area(metric, work);
+        return normal_surface_area_with_density(density, work);
     }
     let mut total = ExactDyadic::zero();
     for (index, ring) in polygon.rings().enumerate() {
@@ -298,7 +493,7 @@ pub(crate) fn normal_polygon_area<W: Work>(
         } else {
             interior
         };
-        let area = normal_ring_area(metric, ring, frame, side, work)?;
+        let area = normal_ring_area_with_density(density, ring, frame, side, work)?;
         total = if is_hole {
             total.try_subtract_with_work(area, work)?
         } else {
@@ -317,9 +512,23 @@ pub(crate) fn normal_multipolygon_area<W: Work>(
     frame: GeographicFrame,
     work: &mut W,
 ) -> Result<ExactDyadic> {
+    normal_multipolygon_area_with_density(
+        &metric.chart_area_density(0.0, GeodeticPole::North),
+        polygons,
+        frame,
+        work,
+    )
+}
+
+fn normal_multipolygon_area_with_density<W: Work>(
+    density: &GeographicAreaDensity,
+    polygons: &[Polygon],
+    frame: GeographicFrame,
+    work: &mut W,
+) -> Result<ExactDyadic> {
     let mut total = ExactDyadic::zero();
     for polygon in polygons {
-        let area = normal_polygon_area(metric, polygon, frame, work)?;
+        let area = normal_polygon_area_with_density(density, polygon, frame, work)?;
         total = total.try_add_with_work(area, work)?;
     }
     Ok(total)
@@ -335,15 +544,15 @@ pub(crate) fn normal_multipolygon_area<W: Work>(
     clippy::float_cmp,
     reason = "the rounded turning index is an integral multiple of one"
 )]
-fn normal_ring_area(
-    metric: &impl ChartMetric,
+fn normal_ring_area_with_density(
+    density: &GeographicAreaDensity,
     ring: &Ring,
     frame: GeographicFrame,
     side: SurfaceSide,
     work: &mut impl Work,
 ) -> Result<ExactDyadic> {
     let mut headings = Some(RingHeadings::default());
-    let receipt = integrate_ring(metric, ring, frame, work, |edge| {
+    let receipt = integrate_ring_with_density(density, ring, frame, work, |edge| {
         if let Some(state) = &mut headings
             && !edge.is_some_and(|headings| state.push(headings))
         {
@@ -491,22 +700,26 @@ pub(crate) fn normal_ring_signed_area(
     frame: GeographicFrame,
     work: &mut impl Work,
 ) -> Result<NormalRingIntegral> {
-    integrate_ring(metric, ring, frame, work, |_| {})
+    integrate_ring_with_density(
+        &metric.chart_area_density(0.0, GeodeticPole::North),
+        ring,
+        frame,
+        work,
+        |_| {},
+    )
 }
 
 /// Observe endpoint headings only for well-separated, unsplit physical edges.
-fn integrate_ring(
-    metric: &impl ChartMetric,
+fn integrate_ring_with_density(
+    density: &GeographicAreaDensity,
     ring: &impl Coordinates,
     frame: GeographicFrame,
     work: &mut impl Work,
     mut observe: impl FnMut(Option<SectionHeadings>),
 ) -> Result<NormalRingIntegral> {
-    let density = metric.chart_area_density(0.0, GeodeticPole::North);
     let radius_squared = density.normal_authalic_radius_squared(work)?;
-    let sphere = Geodesic::new(1.0, 0.0);
-    let mut spherical = ExactDyadic::zero();
-    let mut correction = ExactDyadic::zero();
+    let mut spherical = ExactFloatSum::zero();
+    let mut correction = ExactFloatSum::zero();
     let mut transits = 0_i64;
     let unit_sphere = !density.has_normal_authalic_correction();
     let ordinary_degrees = unit_sphere && frame == GeographicFrame::crs84();
@@ -519,11 +732,7 @@ fn integrate_ring(
             && let Some((area, headings)) =
                 ordinary_spherical_section([start.x, start.y], [end.x, end.y])
         {
-            spherical = ExactDyadic::try_subtract_refs_with_work(
-                &spherical,
-                &ExactDyadic::from_f64(area),
-                work,
-            )?;
+            spherical.add_f64(-area, work)?;
             // Strict interior longitudes and this span cannot cross the seam.
             observe(headings);
             continue;
@@ -534,6 +743,7 @@ fn integrate_ring(
         let (lon1, lat1) = frame
             .to_geodesic_xy(end.x, end.y)
             .map_err(|error| crate::geometry::GeometryErrorKind::message(error.to_string()))?;
+        let sphere = unit_sphere_geodesic();
         // A meridian followed by a parallel bounds the minor arc from above.
         // Two legs below 45 degrees cannot reach the 120-degree split, nor
         // can these longitudes require the opposite-meridian pole gauge.
@@ -543,7 +753,7 @@ fn integrate_ring(
             && (end.y - start.y).abs() * latitude_unit < std::f64::consts::FRAC_PI_4
         {
             observe(add_spherical_section(
-                &sphere,
+                sphere,
                 (lon0, lat0),
                 (lon1, lat1),
                 &mut spherical,
@@ -590,13 +800,12 @@ fn integrate_ring(
                     ((lon1, latitude), (lon1, lat1)),
                 ] {
                     let _ =
-                        add_spherical_section(&sphere, a, b, &mut spherical, &mut transits, work)?;
+                        add_spherical_section(sphere, a, b, &mut spherical, &mut transits, work)?;
                 }
                 if density.has_normal_authalic_correction() {
                     for (start, end) in [(start, pole), (pole, end)] {
-                        let value = normal_arc_authalic_correction(&density, start, end, work)?;
-                        correction =
-                            correction.try_add_with_work(ExactDyadic::from_f64(value), work)?;
+                        let value = normal_arc_authalic_correction(density, start, end, work)?;
+                        correction.add_f64(value, work)?;
                     }
                 }
                 continue;
@@ -609,18 +818,17 @@ fn integrate_ring(
                 work.charge_into_error(1)?;
                 for (a, b) in [((lon0, lat0), middle), (middle, (lon1, lat1))] {
                     let _ =
-                        add_spherical_section(&sphere, a, b, &mut spherical, &mut transits, work)?;
+                        add_spherical_section(sphere, a, b, &mut spherical, &mut transits, work)?;
                 }
                 if density.has_normal_authalic_correction() {
                     for (start, end) in [(start, midpoint), (midpoint, end)] {
-                        let value = normal_arc_authalic_correction(&density, start, end, work)?;
-                        correction =
-                            correction.try_add_with_work(ExactDyadic::from_f64(value), work)?;
+                        let value = normal_arc_authalic_correction(density, start, end, work)?;
+                        correction.add_f64(value, work)?;
                     }
                 }
             } else {
                 let _ = add_spherical_section(
-                    &sphere,
+                    sphere,
                     (lon0, lat0),
                     (lon1, lat1),
                     &mut spherical,
@@ -628,9 +836,8 @@ fn integrate_ring(
                     work,
                 )?;
                 if density.has_normal_authalic_correction() {
-                    let value = normal_arc_authalic_correction(&density, start, end, work)?;
-                    correction =
-                        correction.try_add_with_work(ExactDyadic::from_f64(value), work)?;
+                    let value = normal_arc_authalic_correction(density, start, end, work)?;
+                    correction.add_f64(value, work)?;
                 }
             }
         } else {
@@ -638,7 +845,7 @@ fn integrate_ring(
             // transition even though the physical source arc has zero length.
             // Dropping it makes area depend on the pole's longitude spelling.
             let _ = add_spherical_section(
-                &sphere,
+                sphere,
                 (lon0, lat0),
                 (lon1, lat1),
                 &mut spherical,
@@ -650,6 +857,8 @@ fn integrate_ring(
 
     let transit_area = ExactDyadic::from_i64(transits)
         .try_product_with_work(&ExactDyadic::from_f64(std::f64::consts::TAU), work)?;
+    let spherical = spherical.into_exact_dyadic(work)?;
+    let correction = correction.into_exact_dyadic(work)?;
     let mut unit_signed = spherical.try_add_with_work(transit_area, work)?;
     let rounded_unit = ExactRational::from_dyadic(unit_signed.clone()).round_with_work(work)?;
     let local = if rounded_unit.is_normal() {
@@ -686,7 +895,7 @@ fn add_spherical_section(
     sphere: &Geodesic,
     (lon0, lat0): (f64, f64),
     (lon1, lat1): (f64, f64),
-    spherical: &mut ExactDyadic,
+    spherical: &mut ExactFloatSum,
     transits: &mut i64,
     work: &mut impl Work,
 ) -> Result<Option<SectionHeadings>> {
@@ -720,11 +929,7 @@ fn add_spherical_section(
                 .then(|| [start, end].map(|azimuth| azimuth.to_radians().sin_cos().into())),
         )
     };
-    *spherical = ExactDyadic::try_subtract_refs_with_work(
-        spherical,
-        &ExactDyadic::from_f64(edge_area),
-        work,
-    )?;
+    spherical.add_f64(-edge_area, work)?;
     *transits = transits
         .checked_add(i64::from(transit))
         .ok_or(ResourceError::SizeOverflow)?;
@@ -736,7 +941,22 @@ mod tests {
     use super::*;
     use crate::crs::EllipsoidMetric;
     use crate::geometry::Point;
-    use crate::work::Unmetered;
+
+    fn normal_ring_area(
+        metric: &impl ChartMetric,
+        ring: &Ring,
+        frame: GeographicFrame,
+        side: SurfaceSide,
+        work: &mut impl Work,
+    ) -> Result<ExactDyadic> {
+        normal_ring_area_with_density(
+            &metric.chart_area_density(0.0, GeodeticPole::North),
+            ring,
+            frame,
+            side,
+            work,
+        )
+    }
 
     fn ring(points: &[(f64, f64)]) -> Ring {
         Ring::closed(
@@ -775,7 +995,7 @@ mod tests {
             (-90.0, 170.0, -170.0, (-20.0_f64).to_radians(), 1),
             (90.0, 0.0, 360.0, 0.0, 0),
         ] {
-            let mut spherical = ExactDyadic::zero();
+            let mut spherical = ExactFloatSum::zero();
             let mut transits = 0;
             let _ = add_spherical_section(
                 &sphere,
@@ -786,7 +1006,10 @@ mod tests {
                 &mut Unmetered,
             )
             .unwrap();
-            let actual = ExactRational::from_dyadic(spherical).round().unwrap();
+            let actual =
+                ExactRational::from_dyadic(spherical.into_exact_dyadic(&mut Unmetered).unwrap())
+                    .round()
+                    .unwrap();
             approx::assert_abs_diff_eq!(actual, -edge_area, epsilon = 1e-14);
             assert_eq!(transits, expected_transit);
         }
@@ -878,9 +1101,15 @@ mod tests {
         for _ in 0..2 {
             let source = ring(&points);
             let mut headings = RingHeadings::default();
-            integrate_ring(&metric, &source, frame, &mut Unmetered, |edge| {
-                assert!(headings.push(edge.unwrap()));
-            })
+            integrate_ring_with_density(
+                &metric.chart_area_density(0.0, GeodeticPole::North),
+                &source,
+                frame,
+                &mut Unmetered,
+                |edge| {
+                    assert!(headings.push(edge.unwrap()));
+                },
+            )
             .unwrap();
             let original = normal_ring_turning(&source, frame, &mut Unmetered).unwrap();
             approx::assert_abs_diff_eq!(headings.finish().unwrap(), original, epsilon = 1e-12);
@@ -1296,5 +1525,67 @@ mod tests {
             4.0 * std::f64::consts::PI,
             max_relative = 1e-13
         );
+    }
+
+    #[test]
+    fn exact_float_sum_matches_exact_dyadic_under_cancellation() {
+        let values = [
+            1e16_f64,
+            1.0,
+            std::f64::consts::PI,
+            1e-16,
+            -1e16,
+            -1.0,
+            1e-300,
+            -std::f64::consts::PI,
+            1e-150,
+            5e-324,
+            1.234_567_890_123_456_7,
+            -1.234_567_890_123_456_7,
+            1e-80,
+            -1e-150,
+            std::f64::consts::E,
+            -std::f64::consts::E,
+            3e-20,
+        ];
+        let mut fast = ExactFloatSum::zero();
+        let mut exact = ExactDyadic::zero();
+        for &v in &values {
+            fast.add_f64(v, &mut Unmetered).unwrap();
+            exact = ExactDyadic::try_add_refs_with_work(
+                &exact,
+                &ExactDyadic::from_f64(v),
+                &mut Unmetered,
+            )
+            .unwrap();
+        }
+        let fast_exact = fast.into_exact_dyadic(&mut Unmetered).unwrap();
+        assert_eq!(fast_exact, exact);
+    }
+
+    #[test]
+    fn sphere_density_matches_ellipsoid_metric_sphere() {
+        let frame = GeographicFrame::crs84();
+        let radius = 6_371_007.180_918_475;
+        let sphere = Geodesic::new(radius, 0.0);
+        let metric = EllipsoidMetric::for_geodesic_at_frame(&sphere, 0, frame);
+        let poly = Polygon::surface(
+            SurfaceRing::new(
+                ring(&[
+                    (-47.0, -28.0),
+                    (-40.0, -22.0),
+                    (-48.0, -10.0),
+                    (-60.0, -15.0),
+                ]),
+                SurfaceSide::Left,
+            ),
+            Vec::new(),
+        );
+        let via_metric = round_geographic_area(
+            &normal_polygon_area(&metric, &poly, frame, &mut Unmetered).unwrap(),
+        )
+        .unwrap();
+        let via_direct = normal_sphere_polygon_area(radius, &poly, frame).unwrap();
+        assert_eq!(via_direct.to_bits(), via_metric.to_bits());
     }
 }

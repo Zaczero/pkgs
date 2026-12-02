@@ -192,13 +192,36 @@ impl PySpace {
         frame: Option<(String, Option<f64>)>,
         model: &str,
     ) -> PyResult<Self> {
+        let model = parse_model(model)?;
         let frame = match frame {
-            None => Frame::None,
-            Some((crs, None)) => Frame::Crs(crs.into()),
-            Some((crs, Some(epoch))) => Frame::CrsEpoch(crs.into(), epoch),
+            None => {
+                if model != GeometryModel::Planar {
+                    return Err(GeometryError::new_err(
+                        "non-planar Space requires a geographic CRS",
+                    ));
+                }
+                Frame::None
+            },
+            Some((crs, epoch)) => {
+                if crs.trim().is_empty() {
+                    return Err(GeometryError::new_err("restored Space CRS cannot be empty"));
+                }
+                match epoch {
+                    None => Frame::Crs(crs.into()),
+                    Some(epoch) if epoch.is_finite() => {
+                        let epoch = if epoch == 0.0 { 0.0 } else { epoch };
+                        Frame::CrsEpoch(crs.into(), epoch)
+                    },
+                    Some(_) => {
+                        return Err(GeometryError::new_err(
+                            "restored Space epoch must be finite",
+                        ));
+                    },
+                }
+            },
         };
         Ok(Self {
-            value: Space::restored(frame, parse_model(model)?),
+            value: Space::restored(frame, model),
         })
     }
 }
@@ -251,6 +274,36 @@ mod tests {
             assert_eq!(restored.value.crs_str(), Some(label));
             assert_eq!(restored.value.model(), model);
             assert_eq!(restored.value.epoch(), epoch);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    #[expect(
+        clippy::used_underscore_items,
+        reason = "unit test exercises the pickle reducer directly"
+    )]
+    fn space_reducer_rejects_corrupt_invariants() {
+        crate::test_support::initialize_python();
+        Python::attach(|py| {
+            let cls = py.get_type::<PySpace>();
+            PySpace::_restore_v1(&cls, None, "spherical").unwrap_err();
+            PySpace::_restore_v1(&cls, None, "chart").unwrap_err();
+            PySpace::_restore_v1(&cls, Some(("EPSG:4326".into(), Some(f64::NAN))), "planar")
+                .unwrap_err();
+            PySpace::_restore_v1(
+                &cls,
+                Some(("EPSG:4326".into(), Some(f64::INFINITY))),
+                "planar",
+            )
+            .unwrap_err();
+            PySpace::_restore_v1(&cls, Some((String::new(), None)), "planar").unwrap_err();
+            let zero = PySpace::_restore_v1(&cls, Some(("EPSG:4326".into(), Some(-0.0))), "planar")
+                .unwrap();
+            assert_eq!(
+                zero.value.epoch().map(f64::to_bits),
+                Some(0.0_f64.to_bits())
+            );
         });
     }
 }

@@ -33,7 +33,8 @@ pub(crate) use self::deviation::GeographicDeviationArea;
 use self::exact::accumulate_exact;
 use self::fast::{FastAreaChart, accumulate_fast};
 pub(crate) use self::normal_ring::{
-    normal_multipolygon_area, normal_polygon_area, normal_ring_signed_area, normal_surface_area,
+    normal_multipolygon_area, normal_polygon_area, normal_ring_signed_area,
+    normal_sphere_multipolygon_area, normal_sphere_polygon_area, normal_surface_area,
 };
 
 /// Round a wide physical area once, preserving the infinity result on overflow.

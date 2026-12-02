@@ -51,12 +51,18 @@ impl PySphere {
     ///     If the explicit radius is not positive and finite.
     #[new]
     #[pyo3(signature = (radius=None))]
-    fn new(radius: Option<f64>) -> PyResult<Self> {
+    fn new(radius: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let radius = radius
             .map(|value| {
-                SphereRadius::new(value).ok_or_else(|| {
+                if value.cast_exact::<PyBool>().is_ok() {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(
+                        "Sphere radius must be a float or None, not bool",
+                    ));
+                }
+                let raw: f64 = value.extract()?;
+                SphereRadius::new(raw).ok_or_else(|| {
                     GeometryError::new_err(
-                        "Sphere radius must be a positive finite number of metres",
+                        "Sphere radius must be a positive finite number of meters",
                     )
                 })
             })
@@ -140,5 +146,33 @@ pub(crate) fn parse_cartesian_metric(value: Option<&str>) -> PyResult<MetricSele
         Some(_) => Err(pyo3::exceptions::PyValueError::new_err(
             "metric must be None or 'cartesian'",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::exceptions::PyTypeError;
+    use pyo3::prelude::*;
+    use pyo3::types::PyBool;
+
+    use super::PySphere;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn sphere_rejects_bool_radius() {
+        crate::test_support::initialize_python();
+        Python::attach(|py| {
+            for flag in [true, false] {
+                let err = PySphere::new(Some(PyBool::new(py, flag).as_any())).unwrap_err();
+                assert!(
+                    err.is_instance_of::<PyTypeError>(py),
+                    "expected TypeError for bool {flag}, got {err}"
+                );
+            }
+            let valid =
+                PySphere::new(Some(6_371_000_i64.into_pyobject(py).unwrap().as_any())).unwrap();
+            assert_eq!(valid.radius(), Some(6_371_000.0));
+            assert_eq!(PySphere::new(None).unwrap().radius(), None);
+        });
     }
 }

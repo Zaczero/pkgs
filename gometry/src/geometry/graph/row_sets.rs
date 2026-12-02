@@ -63,6 +63,36 @@ pub(in crate::geometry::graph) const fn inline_from_mask(mask: usize, full: usiz
     }
 }
 
+/// Visit canonical binary-tree subranges whose bits are all set in `mask`.
+///
+/// Matches the exact `start..middle`, `middle..end` decomposition of
+/// `RowSets::common_ranges_in` so `RowTraversal::select` observes identical
+/// subrange boundaries for inline and tree-backed domains.
+fn common_ranges_inline_in(
+    mask: usize,
+    start: usize,
+    end: usize,
+    visit: &mut impl FnMut(std::ops::Range<usize>),
+) {
+    let len = end.wrapping_sub(start);
+    if len == 0 {
+        return;
+    }
+    debug_assert!(end <= INLINE_MAX_ROWS);
+    let range_mask = ((1_usize << len).wrapping_sub(1)) << start;
+    let sub = mask & range_mask;
+    if sub == 0 {
+        return;
+    }
+    if sub == range_mask {
+        visit(start..end);
+        return;
+    }
+    let middle = start.wrapping_add(len / 2);
+    common_ranges_inline_in(sub, start, middle, visit);
+    common_ranges_inline_in(sub, middle, end, visit);
+}
+
 #[derive(Clone, Copy)]
 struct Branch {
     start: usize,
@@ -207,16 +237,9 @@ impl RowSets {
     ) {
         if self.is_inline() {
             let full = inline_full_mask(self.rows);
-            let mut mask = inline_to_mask(left, full) & inline_to_mask(right, full);
-            while mask != 0 {
-                let start = mask.trailing_zeros() as usize;
-                let shifted = mask >> start;
-                let len = shifted.trailing_ones() as usize;
-                let end = start.wrapping_add(len);
-                visit(start..end);
-                // Clear the contiguous run of `len` set bits starting at `start`.
-                let run_mask = ((1_usize << len).wrapping_sub(1)) << start;
-                mask &= !run_mask;
+            let mask = inline_to_mask(left, full) & inline_to_mask(right, full);
+            if mask != 0 {
+                common_ranges_inline_in(mask, 0, self.rows, &mut visit);
             }
             return;
         }
@@ -978,5 +1001,63 @@ mod tests {
         assert_eq!(sets.rows(subset).collect::<Vec<_>>(), [1, 2, 4, 5, 6]);
         let empty = RowSetBuilder::new(0).unwrap();
         assert_eq!(empty.rows(RowSet::EMPTY).next(), None);
+    }
+
+    #[test]
+    fn common_ranges_inline_matches_canonical_tree_subranges() {
+        fn collect_canonical(rows: usize, members: &[usize]) -> Vec<std::ops::Range<usize>> {
+            let mut builder = RowSetBuilder::new(rows).unwrap();
+            let root = members
+                .iter()
+                .copied()
+                .fold(RowSet::EMPTY, |acc, row| builder.set(acc, row, true));
+            let (sets, remap) = builder.finish(std::iter::once(root));
+            let root = remap.get(root);
+            let mut ranges = Vec::new();
+            sets.common_ranges(root, root, |range| ranges.push(range));
+            ranges
+        }
+
+        fn valid_nodes(start: usize, end: usize, out: &mut Vec<std::ops::Range<usize>>) {
+            if start == end {
+                return;
+            }
+            out.push(start..end);
+            if end - start > 1 {
+                let mid = start + (end - start) / 2;
+                valid_nodes(start, mid, out);
+                valid_nodes(mid, end, out);
+            }
+        }
+
+        // Non-dyadic runs must decompose into the exact binary-tree ranges
+        // visited by `RowTraversal::select` (start..middle, middle..end).
+        assert_eq!(collect_canonical(16, &[0, 1, 2]), vec![0..2, 2..3]);
+        assert_eq!(collect_canonical(16, &[1, 2, 3, 4, 5, 6]), vec![
+            1..2,
+            2..4,
+            4..6,
+            6..7
+        ]);
+        assert_eq!(collect_canonical(16, &(0..16).collect::<Vec<_>>()), vec![
+            0..16
+        ]);
+        assert_eq!(collect_canonical(7, &[0, 1, 2, 3, 4]), vec![0..3, 3..5]);
+        // Every range emitted for inline domains must be an exact node of the
+        // `0..rows` binary split tree.
+        for rows in [5, 16, 17, INLINE_MAX_ROWS] {
+            let mut nodes = Vec::new();
+            valid_nodes(0, rows, &mut nodes);
+            let members: Vec<usize> = (1..rows.saturating_sub(1)).collect();
+            let emitted = collect_canonical(rows, &members);
+            for range in &emitted {
+                assert!(
+                    nodes.contains(range),
+                    "rows={rows}: emitted non-canonical range {range:?}"
+                );
+            }
+            let expanded: Vec<usize> = emitted.into_iter().flatten().collect();
+            assert_eq!(expanded, members);
+        }
     }
 }
