@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
+
 import gometry as gm
 import numpy as np
 import pytest
+
+from tests._support import WEST_RADIAN_SOUTH_GRAD_CRS
 
 
 @pytest.mark.parametrize(('crs', 'seam'), [(4326, 180.0), (4807, 200.0)])
@@ -439,3 +443,17 @@ def test_spherical_merge_rejects_out_of_domain_multipart_and_undefined_carrier()
         ):
             with pytest.raises(gm.GeometryError):
                 gm.MultiLineString(parts, space=s).line_merge(directed=directed)
+
+
+@pytest.mark.parametrize('directed', [False, True])
+def test_rounded_native_radian_turn_is_not_a_spherical_join(directed: bool) -> None:
+    parts = [[(-0.1, 0), (0, 0)], [(math.tau, 0), (math.tau + 0.1, 0)]]
+    spherical = gm.MultiLineString(
+        parts, space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS, model='spherical')
+    )
+    assert spherical.line_merge(directed=directed) == spherical
+    # The chart explicitly identifies the two ends of its binary64 period.
+    chart = gm.MultiLineString(
+        parts, space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS, model='chart')
+    )
+    assert isinstance(chart.line_merge(directed=directed), gm.LineString)
