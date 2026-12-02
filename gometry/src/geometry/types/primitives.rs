@@ -355,7 +355,8 @@ mod tests {
 
     #[test]
     fn literal_bound_collapse_is_not_approximate_or_periodic() {
-        let point = Bounds::new_raw(-0.0, 2.0, 0.0, 2.0);
+        let signed_zero_axis = Bounds::new_raw(-0.0, 1.0, 0.0, 2.0);
+        assert!(signed_zero_axis.has_collapsed_axis());
         let line = Bounds::new_raw(1.0, 2.0, 1.0_f64.next_up(), 2.0);
         assert!(line.has_collapsed_axis());
         assert!(!Bounds::new_raw(180.0, -1.0, -180.0, 1.0).has_collapsed_axis());
