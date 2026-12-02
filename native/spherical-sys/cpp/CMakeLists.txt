@@ -11,7 +11,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=gometry-spherical-source")
 endif()
 
-set(CMAKE_CXX_STANDARD 17)
+# MSVC diagnoses lambdas in the pinned S2/Abseil headers as unevaluated
+# operands (C3477) in C++17 mode. S2 reads this setting from the cache;
+# its headers, Abseil, and the bridge must all use the same dialect.
+if(MSVC)
+  set(CMAKE_CXX_STANDARD 20 CACHE STRING "Spherical backend C++ dialect" FORCE)
+else()
+  set(CMAKE_CXX_STANDARD 17)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
