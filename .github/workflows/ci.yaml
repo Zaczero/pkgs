@@ -32,6 +32,8 @@ jobs:
       release-package: ${{ steps.release.outputs.package }}
       plans: ${{ steps.matrix.outputs.plans }}
       packages: ${{ steps.matrix.outputs.packages }}
+      providers: ${{ steps.matrix.outputs.providers }}
+      consumers: ${{ steps.matrix.outputs.consumers }}
       rust-checks: ${{ steps.matrix.outputs.rust-checks }}
       kani-checks: ${{ steps.matrix.outputs.kani-checks }}
       rust-submodules: ${{ steps.matrix.outputs.rust-submodules }}
@@ -427,13 +429,40 @@ jobs:
       package: ${{ matrix.package }}
       plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
 
+  test-providers:
+    needs: detect
+    if: needs.detect.outputs.providers != '' && needs.detect.outputs.providers != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJson(needs.detect.outputs.providers) }}
+    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same revision
+    with:
+      package: ${{ matrix.package }}
+      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
+
+  test-consumers:
+    needs: [detect, test-providers]
+    if: needs.detect.outputs.consumers != '' && needs.detect.outputs.consumers != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJson(needs.detect.outputs.consumers) }}
+    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same revision
+    with:
+      package: ${{ matrix.package }}
+      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
+
   release:
     name: Publish
-    needs: [detect, test, lint-python, check-tooling, codeql, check-workspace, check-rust, test-kani]
+    needs: [detect, test, test-providers, test-consumers, lint-python, check-tooling, codeql, check-workspace, check-rust, test-kani]
     if: >-
       !cancelled()
       && startsWith(github.ref, 'refs/tags/')
-      && needs.test.result == 'success'
+      && needs.detect.result == 'success'
+      && (needs.test.result == 'success' || (needs.detect.outputs.packages == '[]' && needs.test.result == 'skipped'))
+      && (needs.test-providers.result == 'success' || (needs.detect.outputs.providers == '[]' && needs.test-providers.result == 'skipped'))
+      && (needs.test-consumers.result == 'success' || (needs.detect.outputs.consumers == '[]' && needs.test-consumers.result == 'skipped'))
       && needs.lint-python.result == 'success'
       && needs.check-tooling.result == 'success'
       && needs.codeql.result == 'success'
