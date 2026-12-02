@@ -138,7 +138,7 @@ def reverse_rust_consumers() -> dict[str, set[str]]:
 
 @cache
 def submodule_consumers() -> set[str]:
-    """Propagate native source requirements through local Cargo dependencies."""
+    """Propagate native source requirements through local Cargo and uv dependencies."""
     consumers = reverse_rust_consumers()
     packages = set(rust_packages()) | consumers.keys()
     required = {
@@ -150,6 +150,8 @@ def submodule_consumers() -> set[str]:
         .get('ci', {})
         .get('submodules', False)
     }
+    for dependency, uv_consumers in reverse_uv_consumers(list_packages('test')).items():
+        consumers.setdefault(dependency, set()).update(uv_consumers)
     pending = list(required)
     while pending:
         for consumer in consumers.get(pending.pop(), ()):

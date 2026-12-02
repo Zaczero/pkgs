@@ -255,7 +255,9 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
                         let (piece, point) =
                             (proxy_piece_ids[piece_index], &proxy_points[point_index]);
                         self.refine_piece_point(piece, point, cuts, compare_cuts, work)?;
-                        Ok(std::ops::ControlFlow::<!>::Continue(()))
+                        Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                            (),
+                        ))
                     },
                 )?;
         }

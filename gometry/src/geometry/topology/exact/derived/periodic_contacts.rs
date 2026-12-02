@@ -3413,7 +3413,7 @@ impl ExactGeographicChartInventory {
                 std::cmp::Ordering::Greater
             };
             let mut first = None;
-            let mut previous = None;
+            let mut previous: Option<bool> = None;
             let mut bands = 0_usize;
             // A zero-height breakpoint is legal only as the closure of a
             // positive-length forced interval, never as an isolated touch.

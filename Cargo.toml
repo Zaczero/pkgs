@@ -253,6 +253,11 @@ opt-level = 2
 debug = false
 trim-paths = "all"
 
+[profile.dev.package.gometry-spherical-sys]
+opt-level = 2
+debug = false
+trim-paths = "all"
+
 # Local optimized builds use thin LTO and default codegen-units. Ordinary
 # development builds use the dev profile, including its assertions and checks.
 # `strip` is deliberately absent — with `debug` set, Cargo already defaults to

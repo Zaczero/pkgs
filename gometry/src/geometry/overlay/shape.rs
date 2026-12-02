@@ -624,7 +624,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
             if key == frame.quotient_vertex(start.x, start.y)
                 || key == frame.quotient_vertex(end.x, end.y)
             {
-                return Ok(std::ops::ControlFlow::<!>::Continue(()));
+                return Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ));
             }
             let &longitude = connections
                 .get(source_index)
@@ -632,7 +634,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
             let Some(parameter) =
                 retained_source_parameter(frame, longitude, [start.y, end.y], node.point)?
             else {
-                return Ok(std::ops::ControlFlow::<!>::Continue(()));
+                return Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ));
             };
 
             let axes = CoordinateAxes::new(
@@ -644,7 +648,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
                 ),
             );
             if !axes.has_z() && !axes.has_m() {
-                return Ok(std::ops::ControlFlow::<!>::Continue(()));
+                return Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ));
             }
 
             let source_points = [start, end];
@@ -700,7 +706,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
                 z: ordinates.z_value(),
                 m: measure,
             });
-            Ok(std::ops::ControlFlow::<!>::Continue(()))
+            Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                (),
+            ))
         },
     )?;
     Ok(())

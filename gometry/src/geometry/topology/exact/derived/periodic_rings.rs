@@ -1801,7 +1801,9 @@ impl ExactGeographicChartInventory {
                         });
                     }
                 }
-                Ok(std::ops::ControlFlow::<!>::Continue(()))
+                Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ))
             },
         )?;
         let mut lines = Vec::new();
