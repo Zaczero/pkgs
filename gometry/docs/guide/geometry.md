@@ -527,7 +527,7 @@ each row has its own sample count or explicit station sequence.
 
 Construct
 numeric groups from a flat NumPy payload and CSR offsets, for example
-`gm.Groups(np.array([0, 5, 10, 2, 8]), [0, 3, 5])`, and pass them as `at`;
+`gm.ListArray(np.array([0, 5, 10, 2, 8]), [0, 3, 5])`, and pass them as `at`;
 each route uses its corresponding stations, under either distance or M basis.
 
 Plain numeric `at` sequences remain flat, including `[]`; use `ListArray` to request

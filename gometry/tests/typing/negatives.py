@@ -288,8 +288,8 @@ if TYPE_CHECKING:
     h3_id_cell = H3_CELLS[0]
     assert h3_id_cell is not None
     gm.CellArray([h3_id_cell.id])  # type: ignore[list-item]
-    gm.cell_union(h3_id_cell.id, h3_id_cell.id)  # type: ignore[call-overload]
-    gm.cell_union([h3_id_cell], [h3_id_cell])  # type: ignore[call-overload]
+    H3_CELLS.union(h3_id_cell.id)  # type: ignore[arg-type]
+    H3_CELLS.union([h3_id_cell])  # type: ignore[arg-type]
 
     # Cell factories have two disjoint grammars: an existing identity, or a
     # point/longitude plus its required depth. A bare point is neither.

@@ -403,7 +403,7 @@ a packed id column.
 For exact membership, keep the source geometry separately and use
 free predicates such as [`gm.covers`][gometry.covers] or [`gm.contains`][gometry.contains].
 
-## Groups (ragged results) {#groups-ragged-csr}
+## ListArray (ragged results) {#groups-ragged-csr}
 
 Some operations return **one variable-length result per input row** — spatial index
 queries against an array of probes, or multi-hit predicate scans. [`ListArray`][gometry.ListArray]
@@ -412,7 +412,7 @@ payload plus [`.offsets`][gometry.ListArray.offsets] that bound each row. The
 payload keeps its actual type: an `int64` or `float64` ndarray, a
 [`GeometryArray`][gometry.GeometryArray], or a [`CellArray`][gometry.CellArray].
 
-Construct reusable groups with `Groups(values, offsets)`. The flat values
+Construct reusable groups with `ListArray(values, offsets)`. The flat values
 array determines the payload kind even when empty, and offsets start at zero
 and end at `len(values)`. Numeric payloads must be one-dimensional int64 or
 float64 ndarrays; integer IDs remain exact. Geometry and cell payloads keep
@@ -420,7 +420,7 @@ their inner missing values. Use `missing=` for missing groups, whose offset
 windows must be empty. This distinguishes a missing group from a present
 group containing missing values.
 
-For example, `gm.Groups(np.array([1.0, 3.0, 5.0]), [0, 2, 2, 3])`
+For example, `gm.ListArray(np.array([1.0, 3.0, 5.0]), [0, 2, 2, 3])`
 represents three station groups: `[1.0, 3.0]`, `[]`, and `[5.0]`.
 Passing numeric groups to `GeometryArray.line_interpolate` samples each route
 at its own explicit stations.
@@ -443,19 +443,19 @@ print("offsets:", groups.offsets.tolist())
 
 ```
 
-`Groups.values` is the logical flat payload window; contiguous source windows
+`ListArray.values` is the logical flat payload window; contiguous source windows
 can share backing, while gathered values may be materialized. A slice whose
 first row is source row zero can share its offsets; a slice starting later
-returns rebased offsets. `Groups.counts` is materialized from adjacent offsets.
+returns rebased offsets. `ListArray.counts` is materialized from adjacent offsets.
 
 Index hits use read-only `int64` value and offset arrays; geometry-valued ragged
 results wrap per-row [`GeometryArray`][gometry.GeometryArray] slices.
 
 [`GeometryArray.parts`][gometry.GeometryArray.parts] and other ragged array
 operations return one group per source row. A missing source row is `None`;
-a present empty geometry is an empty group. `Groups.is_missing` identifies the
+a present empty geometry is an empty group. `ListArray.is_missing` identifies the
 missing rows while `offsets` continues to map each source row to its flat
-payload. `Groups.to_list()` preserves missing rows as `None`.
+payload. `ListArray.to_list()` preserves missing rows as `None`.
 
 Coordinate extraction is the flat numeric exception: `geom.coords` exposes one
 vertex stream; convert it with NumPy for a matrix and read `view.row_index` when
@@ -637,4 +637,4 @@ portable GeoArrow interchange or GeoParquet storage, see [Arrow & storage](../ec
 - [Arrow & storage](../ecosystem/arrow.md) — portable GeoArrow interchange and GeoParquet storage.
 - [NumPy handoff](../ecosystem/numpy.md) — numeric arrays and coordinate views.
 - [Benchmarks](../benchmarks.md) — measurements and methodology.
-- [API: GeometryArray][gometry.GeometryArray] · [points][gometry.points] · [Groups][gometry.ListArray] · [CellArray][gometry.CellArray] · [from_wkb][gometry.from_wkb]
+- [API: GeometryArray][gometry.GeometryArray] · [points][gometry.points] · [ListArray][gometry.ListArray] · [CellArray][gometry.CellArray] · [from_wkb][gometry.from_wkb]
