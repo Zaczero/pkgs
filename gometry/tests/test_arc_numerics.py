@@ -82,3 +82,11 @@ def test_linearization_interpolates_across_the_full_ordinate_range(
     drawing = arc.linearize(quadrant_segments=2)
     expected = [-1e308, 1e308, -1e308] if height == 0 else [-1e308, 0, 1e308, 0, -1e308]
     assert [(z, m) for _, _, z, m in drawing.coords] == [(z, -z) for z in expected]
+
+
+def test_subnormal_sagitta_does_not_exhaust_the_chord_budget() -> None:
+    unit = math.ulp(0.0)
+    radius = 20 * unit
+    arc = gm.CircularString([(0, 0), (radius, radius), (2 * radius, 0)])
+    # Four equal chords have sagitta r*(1-cos(pi/8)) > unit; five suffice.
+    assert len(arc.linearize(max_deviation=unit).coords) == 6

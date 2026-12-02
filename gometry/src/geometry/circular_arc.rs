@@ -292,7 +292,7 @@ impl Arc {
         let step = match policy {
             Linearization::QuadrantSegments(segments) => FRAC_PI_2 / f64::from(segments.max(1)),
             Linearization::MaxDeviation(deviation) => {
-                let ratio = (0.5 * deviation) / radius;
+                let ratio = (deviation / radius) * 0.5;
                 if let Some(c) = chord.filter(|_| turn <= 1.0) {
                     let sagitta = c.sagitta();
                     if sagitta <= deviation {
