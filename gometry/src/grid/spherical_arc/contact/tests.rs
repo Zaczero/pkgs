@@ -18,6 +18,15 @@ fn transverse_affine_edge_is_open_and_exterior_edge_is_none() {
 }
 
 #[test]
+fn a_latitude_above_the_ends_can_cut_a_northern_arc_twice() {
+    // The rays lie in z=x. The arc reaches 45 degrees latitude at longitude
+    // zero and is below 40 degrees at both +/-44-degree source endpoints.
+    let arc = OrderedMinorArc::from_test_points([1.0, -1.0, 1.0], [1.0, 1.0, 1.0]);
+    let source = test_affine_source_arc(-44.0, 40.0, 44.0, 40.0).unwrap();
+    assert_ne!(classify_arc_contact(&source, &arc), ArcContact::None);
+}
+
+#[test]
 fn transverse_roots_near_either_overlap_end_are_resolved() {
     let arc = OrderedMinorArc::from_test_points([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     for (start_lon, start_lat, end_lon, end_lat) in [

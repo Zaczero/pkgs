@@ -335,6 +335,15 @@ inside, the cell intersects the shape, or the cell reaches the envelope.
 The returned cell set depends on `cell_rule`; exact geometry predicates still use
 the source geometry.
 
+For H3 `within`, a Planar or Chart source must contain the entire spherical
+cell, including its corners and the great-circle arcs between them. Rebuilding
+a polygon from `cell.polygon.exterior.coords` in a Chart space draws different
+edges. Even if every arc midpoint lies inside, a native corner can lie just
+outside the rounded chart boundary. If the boundary calculation cannot
+resolve contact, `h3_cover` raises `InvalidGeometryError` naming the cell; it
+does not return a partial cover. Use `cell.polygon` itself when you mean the
+spherical cell, rather than a chart polygon through its displayed coordinates.
+
 ### Input is normalized to WGS 84 lon/lat
 
 All four grid factories accept a **WGS 84 lon/lat interchange domain** (and

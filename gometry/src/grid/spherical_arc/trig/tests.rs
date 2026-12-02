@@ -3,7 +3,7 @@ use super::super::h3_lattice::{
     CertifiedLongitudeRad, DegreeWindowResult,
 };
 use super::super::interval::verified_sqrt_enclosure;
-use super::super::{CertSign, LongitudeSpan};
+use super::super::{CertSign, LongitudeSpan, PI_HI, PI_LO};
 use super::*;
 
 #[rstest::rstest]
@@ -23,9 +23,13 @@ fn trig_encloses_fast_path_without_libm_in_the_carrier(#[case] value: f64) {
 }
 
 #[test]
-fn trig_rejects_enclosed_quadrant_boundary() {
-    let boundary = Bound::new(HALF_PI_LO, HALF_PI_HI).unwrap();
-    assert!(sin_cos(boundary).is_none());
+fn trig_encloses_values_on_both_sides_of_a_quarter_turn() {
+    let input = Bound::new(HALF_PI_LO - 0.01, HALF_PI_HI + 0.02).unwrap();
+    let (sin, cos) = sin_cos(input).unwrap();
+    let (sin, cos) = (sin.bound().unwrap(), cos.bound().unwrap());
+    assert!(sin.hi >= 1.0 && sin.lo <= input.hi.sin());
+    assert!(cos.lo <= input.hi.cos() && input.lo.cos() <= cos.hi);
+    assert!(sin_cos(Bound::new(-PI_HI, PI_HI).unwrap()).is_none());
 }
 
 #[test]
@@ -61,8 +65,10 @@ fn bounds_are_outward_and_division_refuses_zero() {
 }
 
 #[test]
-fn trig_rejects_an_enclosed_period_boundary_but_keeps_exact_zero() {
-    assert!(sin_cos(degrees_to_radians_bound(360.0).unwrap()).is_none());
+fn trig_encloses_a_full_turn_and_exact_zero() {
+    let (sin, cos) = sin_cos(degrees_to_radians_bound(360.0).unwrap()).unwrap();
+    assert!(sin.bound().unwrap().contains_zero());
+    assert!(cos.bound().unwrap().lo <= 1.0 && cos.bound().unwrap().hi >= 1.0);
     let (sin, cos) = sin_cos(Bound::exact(0.0).unwrap()).expect("structural zero");
     assert!(sin.bound().unwrap().contains_zero());
     assert!(cos.bound().unwrap().lo <= 1.0 && cos.bound().unwrap().hi >= 1.0);

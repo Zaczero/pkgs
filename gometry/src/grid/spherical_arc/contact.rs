@@ -213,6 +213,9 @@ fn classify_general_contact(source: &AffineSourceArc, arc: &OrderedMinorArc) -> 
     {
         return ArcContact::None;
     }
+    if hemisphere_excludes_contact(source, arc, source_span, arc_span) {
+        return ArcContact::None;
+    }
     let Some(left) = plane_at_overlap_longitude(source, arc, outer.lo) else {
         return ArcContact::Uncertain;
     };
@@ -239,6 +242,56 @@ fn classify_general_contact(source: &AffineSourceArc, arc: &OrderedMinorArc) -> 
     } else {
         ArcContact::Uncertain
     }
+}
+/// A northern minor arc is concave in latitude as a function of its lifted
+/// longitude; a southern one is convex. Indeed `u = tan(phi)` satisfies
+/// `u'' = -u` on a nonmeridional great-circle plane, so `atan(u)''` has
+/// the opposite sign to u. If a straight Chart edge is strictly below both
+/// common-span endpoints of a northern arc (above a southern one), it cannot
+/// touch in between. The *other* side has no such endpoint certificate.
+fn hemisphere_excludes_contact(
+    source: &AffineSourceArc,
+    arc: &OrderedMinorArc,
+    source_span: super::LongitudeSpan,
+    arc_span: super::LongitudeSpan,
+) -> bool {
+    let (Some(hemisphere), Some(nz)) = (strict_sign(arc.start.z), strict_sign(arc.normal.z)) else {
+        return false;
+    };
+    if strict_sign(arc.end.z) != Some(hemisphere) {
+        return false;
+    }
+    let Some(latitudes) = source.phi_at(source.domain) else {
+        return false;
+    };
+    if latitudes.lo <= -HALF_PI_LO || latitudes.hi >= HALF_PI_LO {
+        return false;
+    }
+    // Sign of the plane evaluated on the Chart edge is sign(nz) times
+    // sign(tan(chart latitude) - tan(arc latitude)) in the physical strip.
+    let required = if hemisphere == nz {
+        CertSign::Negative
+    } else {
+        CertSign::Positive
+    };
+    let endpoints = [
+        Bound::new(
+            source_span.lower.lo.max(arc_span.lower.lo),
+            source_span.lower.hi.max(arc_span.lower.hi),
+        ),
+        Bound::new(
+            source_span.upper.lo.min(arc_span.upper.lo),
+            source_span.upper.hi.min(arc_span.upper.hi),
+        ),
+    ];
+    endpoints.into_iter().all(|endpoint| {
+        endpoint
+            .and_then(|lambda| source.parameter_at_longitude(lambda))
+            .and_then(|t| t.intersection(source.domain))
+            .and_then(|t| source.plane_value(arc, t))
+            .and_then(strict_sign)
+            == Some(required)
+    })
 }
 fn classify_vertical_contact(source: &AffineSourceArc, arc: &OrderedMinorArc) -> ArcContact {
     let (Some(source_lon), Some(arc_lon), Some(latitude)) = (
