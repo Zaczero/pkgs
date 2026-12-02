@@ -472,7 +472,7 @@ def test_standalone_manifest_drops_only_the_resolved_unused_patch(
         member = tarfile.TarInfo(name)
         member.size = len(payload)
         archive.addfile(member, io.BytesIO(payload))
-    source_artifact._rewrite_sdist(sdist, {}, manifest=standalone)
+    source_artifact._rewrite_sdist(sdist, {}, replacements={'Cargo.toml': standalone})
     with tarfile.open(sdist) as archive:
         assert archive.getnames() == [name]
         stream = archive.extractfile(name)
