@@ -549,23 +549,26 @@ impl Carrier {
             || self.frame != grid.frame
             || self.wraps()
             || self.frame.is_literal_seam(site.x)
-            || self.open_equator()
             || !self.exact_short_lift()
         {
             return Ok(false);
         }
         work.charge_into_error(1)?;
-        // On r(t) = (1-t)a + tb, latitude is atan(z / |xy|).
-        // The derivative numerator z'|xy|² - z(xy·xy') is affine in t.
-        // Strict matching signs in the outward endpoint boxes exclude a turn
-        // on the entire carrier, including the smaller requested interval.
-        let [a, b] = self.direction;
-        let dot = |a: [Interval; 3], b: [Interval; 3]| a[0].mul(b[0]).add(a[1].mul(b[1]));
-        let xy = dot(a, b);
-        let lo = b[2].mul(dot(a, a)).sub(a[2].mul(xy));
-        let hi = b[2].mul(xy).sub(a[2].mul(dot(b, b)));
-        if !(lo.lower() > 0. && hi.lower() > 0. || lo.upper() < 0. && hi.upper() < 0.) {
-            return Ok(false);
+        // On the open equator latitude is constant, so a zero derivative
+        // is known, not inconclusive. The same wall and order checks below
+        // still decide whether the two bounds belong to this literal cell.
+        if !self.open_equator() {
+            // On r(t) = (1-t)a + tb, latitude is atan(z / |xy|).
+            // The derivative numerator z'|xy|² - z(xy·xy') is affine in t.
+            // Strict matching signs in the outward endpoint boxes exclude a turn.
+            let [a, b] = self.direction;
+            let dot = |a: [Interval; 3], b: [Interval; 3]| a[0].mul(b[0]).add(a[1].mul(b[1]));
+            let xy = dot(a, b);
+            let lo = b[2].mul(dot(a, a)).sub(a[2].mul(xy));
+            let hi = b[2].mul(xy).sub(a[2].mul(dot(b, b)));
+            if !(lo.lower() > 0. && hi.lower() > 0. || lo.upper() < 0. && hi.upper() < 0.) {
+                return Ok(false);
+            }
         }
         let (Some(x), Some(y)) = (
             grid.x.grid.literal_axis_walls_with_work(0, site.x, work)?,

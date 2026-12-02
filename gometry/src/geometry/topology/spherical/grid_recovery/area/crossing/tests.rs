@@ -408,22 +408,48 @@ fn transverse_apex_fringe_has_one_closed_grid_site() {
         .unwrap();
         assert_eq!(image.0, site);
     }
-    for (source, (edge, bounds)) in edges
+    for (edge, bounds) in edges
         .into_iter()
         .zip([[west, east], [tip, east], [tip, west]])
-        .enumerate()
     {
         let carrier = super::super::Carrier::in_frame(frame, edge, &mut work)
             .unwrap()
             .unwrap();
         let bounds = bounds.map(|id| VisitLimit::Direction(original.direction(id)));
-        assert_eq!(
+        assert!(
             carrier
                 .monotone_interval_owned(&grid, site, bounds, &mut work)
-                .unwrap(),
-            source != 0
+                .unwrap()
         );
         assert!(confined_original_interval(&grid, &carrier, site, bounds, &mut work).unwrap());
+    }
+}
+
+#[test]
+fn equatorial_confinement_respects_owned_walls_and_both_endpoints() {
+    use super::super::super::VisitLimit;
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let p = crate::geometry::Point::new_raw_xy;
+    // At latitude zero the shifted grid gives only one of the two rows
+    // the tie. A constant latitude alone is not proof of cell ownership.
+    let grid = Lattice::new((1., 1.), (0., 0.5)).unwrap();
+    let mut work = super::super::super::GridWork::new("equatorial confinement", 1_000_000);
+    let site = grid.snap(p(4., 0.), &mut work).unwrap();
+    let bounds = [0., 1.].map(VisitLimit::Probe);
+    for (end, cell, expected) in [
+        (4.25, site, true),
+        (4.25, p(site.x, -site.y), false),
+        (4.75, site, false),
+    ] {
+        let carrier = super::super::Carrier::in_frame(frame, [p(3.75, 0.), p(end, 0.)], &mut work)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            carrier
+                .monotone_interval_owned(&grid, cell, bounds, &mut work)
+                .unwrap(),
+            expected
+        );
     }
 }
 
