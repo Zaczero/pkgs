@@ -5,8 +5,8 @@ kernel branches and facade lines the suite never reaches — candidates for
 edge-case tests (or for deletion, when the branch is unreachable by design).
 Do not chase the percentage.
 
-The Rust side builds the extension under `cargo llvm-cov`'s environment in its
-own `target/llvm-cov-target`, assembles it with `python/gometry` into a scratch
+The Rust side builds the extension under `cargo llvm-cov`'s environment in an
+isolated target directory, assembles it with `python/gometry` into a scratch
 package there, and runs pytest against that package (with `pytest-cov`
 measuring the Python facade in the same pass) and then the native Rust suite.
 Every `.profraw` file aggregates into one report. The `.venv` install is never
@@ -39,11 +39,21 @@ def run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def main() -> int:
     html = '--html' in sys.argv[1:]
-    # cargo-llvm-cov otherwise inherits the parent workspace target directory
-    # and `clean --workspace` can delete sibling-package evidence. Keep the
-    # whole instrumented build and every profraw file inside gometry.
-    coverage_target = (ROOT / 'target' / 'llvm-cov-target').resolve()
-    os.environ['CARGO_TARGET_DIR'] = str(coverage_target)
+    # `clean --workspace` must not operate on a normal build cache. Overrides
+    # always designate coverage-only storage; HTML stays at its default path.
+    default_target = ROOT / 'target' / 'llvm-cov-target'
+    coverage_target = (
+        ROOT / os.environ.get('CARGO_TARGET_DIR', default_target)
+    ).resolve()
+    build_dir = (
+        ROOT / os.environ.get('CARGO_BUILD_BUILD_DIR', coverage_target)
+    ).resolve()
+    os.environ['CARGO_TARGET_DIR'] = os.environ['CARGO_LLVM_COV_TARGET_DIR'] = str(
+        coverage_target
+    )
+    os.environ['CARGO_BUILD_BUILD_DIR'] = os.environ['CARGO_LLVM_COV_BUILD_DIR'] = str(
+        build_dir
+    )
     os.environ['PYO3_PYTHON'] = str(PYTHON)
     # `show-env` asks on stdin before installing llvm-tools-preview for a new
     # toolchain; without a closed stdin it waits forever.
@@ -62,11 +72,13 @@ def main() -> int:
         key, _, value = line.partition('=')
         words = shlex.split(value)
         os.environ[key] = words[0] if words else ''
-    actual_target = Path(os.environ['CARGO_LLVM_COV_TARGET_DIR']).resolve()
-    if actual_target != coverage_target:
-        raise RuntimeError(
-            f'cargo-llvm-cov escaped the package target: {actual_target}'
-        )
+    for name, expected in (
+        ('CARGO_LLVM_COV_TARGET_DIR', coverage_target),
+        ('CARGO_LLVM_COV_BUILD_DIR', build_dir),
+    ):
+        actual = (ROOT / os.environ[name]).resolve()
+        if actual != expected:
+            raise RuntimeError(f'cargo-llvm-cov changed {name} to {actual}')
     run(['cargo', 'llvm-cov', 'clean', '--workspace'])
     run(['cargo', 'build', '--offline', '-p', 'gometry', '--lib'])
     package = coverage_target / 'pkg'
@@ -104,9 +116,10 @@ def main() -> int:
     )
     run(['cargo', 'llvm-cov', 'report'])
     if html:
-        run(['cargo', 'llvm-cov', 'report', '--html'])
+        report_dir = default_target / 'llvm-cov'
+        run(['cargo', 'llvm-cov', 'report', '--html', '--output-dir', str(report_dir)])
         print(
-            'HTML: coverage-python/index.html and target/llvm-cov-target/html/index.html'
+            f'HTML: {ROOT / "coverage-python/index.html"} and {report_dir / "html/index.html"}'
         )
     return 0
 

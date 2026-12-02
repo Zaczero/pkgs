@@ -67,7 +67,10 @@ def workspace_copy(destination: Path) -> Path:
 def cargo_check(root: Path, target: Path) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     environment['CARGO_NET_OFFLINE'] = 'true'
+    # This fixture must run build.rs against a different, deliberately incomplete
+    # checkout, without reading or writing the real checkout's build state.
     environment['CARGO_TARGET_DIR'] = str(target)
+    environment['CARGO_BUILD_BUILD_DIR'] = str(target / 'build')
     return run(
         [
             'cargo',

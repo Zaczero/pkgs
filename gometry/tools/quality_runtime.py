@@ -783,7 +783,7 @@ def prepare_quality_runtime(root: Path, *, scratch: Path) -> dict[str, Any]:
         raise AssertionError('license generation changed Cargo.lock')
     source_digests = source_input_digests(root)
     python_members = python_member_hashes(root / 'python' / 'gometry')
-    environment['CARGO_TARGET_DIR'] = str(scratch / 'cargo-target')
+    environment.setdefault('CARGO_TARGET_DIR', str(scratch / 'cargo-target'))
     target = _rust_target_triple(root, environment=environment)
     environment['CARGO_BUILD_TARGET'] = target
     environment['NIX_DONT_SET_RPATH'] = '1'

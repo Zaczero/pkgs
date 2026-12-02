@@ -35,11 +35,15 @@ class Layout:
     alignment: int
 
 
-def capture(output: Path, target_directory: Path) -> None:
+def capture(output: Path, target_directory: Path | None = None) -> None:
     """Build the crate in an isolated target directory and retain rustc output."""
     environment = os.environ.copy()
     environment.setdefault('PYO3_PYTHON', sys.executable)
-    environment['CARGO_TARGET_DIR'] = str(target_directory)
+    if target_directory is not None:
+        environment['CARGO_TARGET_DIR'] = str(target_directory)
+    else:
+        environment.setdefault('CARGO_TARGET_DIR', str(DEFAULT_TARGET_DIRECTORY))
+    environment.setdefault('CARGO_BUILD_BUILD_DIR', environment['CARGO_TARGET_DIR'])
     output.parent.mkdir(parents=True, exist_ok=True)
     captured: list[str] = []
     # Cargo does not replay this rustc stdout on a fresh target.
@@ -154,7 +158,9 @@ def main() -> int:
     capture_parser = commands.add_parser('capture')
     capture_parser.add_argument('output', type=Path)
     capture_parser.add_argument(
-        '--target-dir', type=Path, default=DEFAULT_TARGET_DIRECTORY
+        '--target-dir',
+        type=Path,
+        help='override CARGO_TARGET_DIR (default: target/type-sizes)',
     )
     diff_parser = commands.add_parser('diff')
     diff_parser.add_argument('control', type=Path)
