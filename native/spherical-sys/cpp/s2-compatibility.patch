@@ -287,3 +287,17 @@ diff --git a/src/s2/util/math/exactfloat/exactfloat.cc b/src/s2/util/math/exactf
 -  return static_cast<int>(1 + ceil(prec * (M_LN2 / M_LN10)));
 +  return static_cast<int>(1 + std::ceil(prec * (M_LN2 / M_LN10)));
  }
+
+--- a/src/s2/s2polygon.h
++++ b/src/s2/s2polygon.h
+@@ -940,8 +940,8 @@
+         ++i;
+       } else {
+         // "upper_bound" finds the loop just beyond the one we want.
+-        i = std::upper_bound(&start[1], &start[polygon_->num_loops()], e) -
+-            &start[1];
++        i = std::upper_bound(&start[1], &start[polygon_->num_loops()],
++                             static_cast<uint32_t>(e)) - &start[1];
+       }
+       prev_loop_.store(i, std::memory_order_relaxed);
+     }

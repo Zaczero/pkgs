@@ -44,17 +44,21 @@ file(ARCHIVE_EXTRACT INPUT "${GOMETRY_S2_ARCHIVE}"
 # Archives are freshly extracted above on each configure, so applying the patch
 # never depends on an earlier configure's modified source tree.
 find_package(Git REQUIRED)
-execute_process(
+function(patch_bundled_source directory patch)
+  execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env
             "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}/sources"
             "${GIT_EXECUTABLE}" apply --whitespace=nowarn
-            "${CMAKE_CURRENT_SOURCE_DIR}/s2-compatibility.patch"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${patch}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sources/${directory}"
     RESULT_VARIABLE patch_result
     ERROR_VARIABLE patch_error)
-if(NOT patch_result EQUAL 0)
-  message(FATAL_ERROR "Cannot apply the pinned S2 compatibility patch: ${patch_error}")
-endif()
+  if(NOT patch_result EQUAL 0)
+    message(FATAL_ERROR "Cannot apply ${patch} to ${directory}: ${patch_error}")
+  endif()
+endfunction()
+patch_bundled_source(s2geometry-0.14.0 s2-compatibility.patch)
+patch_bundled_source(abseil-cpp-20260817.0 abseil-compatibility.patch)
 configure_file(index_limits.h
     "${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0/src/s2/gometry_index_limits.h"
     COPYONLY)
