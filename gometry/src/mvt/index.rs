@@ -52,7 +52,12 @@ impl SourceIndex {
         })
     }
 
-    pub(super) fn candidates(&self, regions: &[[f64; 4]], periodic: bool) -> Result<Vec<usize>> {
+    pub(super) fn candidates(
+        &self,
+        regions: impl IntoIterator<Item = [f64; 4]>,
+        periodic: bool,
+        unbounded: &[usize],
+    ) -> Result<Vec<usize>> {
         let index = if periodic {
             self.periodic.as_ref().ok_or_else(|| {
                 crate::geometry::GeometryErrorKind::message("source index has no periodic frame")
@@ -61,7 +66,7 @@ impl SourceIndex {
             &self.literal
         };
         let mut rows = Vec::new();
-        for &[minx, miny, maxx, maxy] in regions {
+        for [minx, miny, maxx, maxy] in regions {
             let envelope = AABB::from_corners([minx, miny], [maxx, maxy]);
             rows.extend(
                 index
@@ -69,6 +74,7 @@ impl SourceIndex {
                     .map(|entry| entry.row),
             );
         }
+        rows.extend_from_slice(unbounded);
         rows.sort_unstable();
         rows.dedup();
         Ok(rows)

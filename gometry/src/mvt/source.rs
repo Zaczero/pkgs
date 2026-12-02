@@ -241,25 +241,22 @@ impl SourceSnapshot {
 
     /// Conservative source nominations for target-plane work regions.
     pub(super) fn candidates(&self, regions: &[[f64; 4]], periodic: bool) -> PyResult<Vec<usize>> {
-        let mut selected = match self.index_kind {
-            IndexKind::RawMercator { geographic } => {
-                let source_regions = regions
-                    .iter()
-                    .map(|&bounds| {
-                        rectangle_array(
-                            self.geometry
-                                .mercator_source_bounds(array_rectangle(bounds)),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                self.index
-                    .candidates(&source_regions, periodic || geographic)?
+        let regions = regions.iter().copied();
+        let selected = match self.index_kind {
+            IndexKind::RawMercator { geographic } => self.index.candidates(
+                regions.map(|bounds| {
+                    rectangle_array(
+                        self.geometry
+                            .mercator_source_bounds(array_rectangle(bounds)),
+                    )
+                }),
+                periodic || geographic,
+                &self.unbounded,
+            ),
+            IndexKind::Literal | IndexKind::Target => {
+                self.index.candidates(regions, periodic, &self.unbounded)
             },
-            IndexKind::Literal | IndexKind::Target => self.index.candidates(regions, periodic)?,
-        };
-        selected.extend_from_slice(&self.unbounded);
-        selected.sort_unstable();
-        selected.dedup();
+        }?;
         Ok(selected)
     }
 
@@ -289,43 +286,45 @@ impl SourceSnapshot {
         } else {
             Vec::new()
         };
-        let selected = clip
-            .then(|| {
-                let regions = target_windows
-                    .iter()
-                    .copied()
-                    .map(rectangle_array)
-                    .collect::<Vec<_>>();
-                self.candidates(&regions, periodic)
-            })
-            .transpose()?;
-        let base_windows: Option<Cow<'_, [Bounds]>> = if clip {
+        let (selected, base_windows): (_, Option<Cow<'_, [Bounds]>>) = if clip {
             match self.index_kind {
-                IndexKind::Literal => Some(Cow::Borrowed(&target_windows)),
                 IndexKind::RawMercator { geographic } => {
-                    let windows = target_windows
+                    let mut windows: Vec<_> = target_windows
                         .iter()
-                        .copied()
-                        .map(|bounds| {
-                            let bounds = self.geometry.mercator_source_bounds(bounds);
-                            if geographic {
-                                Bounds::new_raw(
-                                    bounds.minx().max(-180.0),
-                                    bounds.miny(),
-                                    bounds.maxx().min(180.0),
-                                    bounds.maxy(),
-                                )
-                            } else {
-                                bounds
-                            }
-                        })
+                        .map(|&bounds| self.geometry.mercator_source_bounds(bounds))
                         .collect();
-                    Some(Cow::Owned(merge_windows(windows)))
+                    // Nominate on the original sheet first; the physical clip
+                    // then restricts this same cover to its canonical bank.
+                    let rows = self.index.candidates(
+                        windows.iter().copied().map(rectangle_array),
+                        periodic || geographic,
+                        &self.unbounded,
+                    )?;
+                    if geographic {
+                        for bounds in &mut windows {
+                            *bounds = Bounds::new_raw(
+                                bounds.minx().max(-180.0),
+                                bounds.miny(),
+                                bounds.maxx().min(180.0),
+                                bounds.maxy(),
+                            );
+                        }
+                    }
+                    (Some(rows), Some(Cow::Owned(merge_windows(windows))))
                 },
-                IndexKind::Target => None,
+                IndexKind::Literal | IndexKind::Target => {
+                    let rows = self.index.candidates(
+                        target_windows.iter().copied().map(rectangle_array),
+                        periodic,
+                        &self.unbounded,
+                    )?;
+                    let windows = matches!(self.index_kind, IndexKind::Literal)
+                        .then(|| Cow::Borrowed(target_windows.as_slice()));
+                    (Some(rows), windows)
+                },
             }
         } else {
-            None
+            (None, None)
         };
         // As in the CRS facade, completed execution warnings precede output
         // assembly failures. Coordinate-execution errors still return directly.
@@ -502,8 +501,9 @@ impl CoverageSnapshot {
         regions: &[[f64; 4]],
         periodic: bool,
     ) -> crate::error::Result<Vec<usize>> {
-        let mut selected = self.index.candidates(regions, periodic)?;
-        selected.extend_from_slice(&self.unbounded);
+        let selected = self
+            .index
+            .candidates(regions.iter().copied(), periodic, &self.unbounded)?;
         let mut rows = selected
             .into_iter()
             .flat_map(|group| {
