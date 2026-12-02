@@ -82,7 +82,6 @@ approx = { version = "0.5.1", default-features = false }
 rstest.workspace = true
 # Differential oracle for gometry's own S2 core (src/grid/s2), test-only.
 s2 = { version = "0.2.0", default-features = false }
-sha2 = { workspace = true, default-features = false }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true, default-features = false }
