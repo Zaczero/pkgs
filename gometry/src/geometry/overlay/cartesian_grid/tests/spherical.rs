@@ -8162,13 +8162,10 @@ fn spherical_grid_reuses_the_boundary_of_a_moved_transverse_overlay() {
     ));
 }
 
-#[test]
-fn ordinary_overlay_distinguishes_original_and_tangent_apex() {
-    use crate::geometry::types::{SurfaceRing, SurfaceSide};
-    use crate::geometry::{Polygon, TopologyDomain};
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let context =
-        SourceArcContext::<crate::crs::GeodesicMetric>::new(TopologyDomain::Spherical(frame), None);
+/// Authored and expected grid-drawn polygons, shell first in each pair.
+fn tangent_apex_polygons(reverse: bool) -> ([Shape; 2], [Shape; 2]) {
+    use crate::geometry::Polygon;
+    use crate::geometry::types::SurfaceRing;
     let directed = |wkt: &str, side| {
         let Shape::Polygon(p) = parse(wkt) else {
             unreachable!()
@@ -8178,8 +8175,31 @@ fn ordinary_overlay_distinguishes_original_and_tangent_apex() {
             vec![],
         ))
     };
-    let a = directed("POLYGON((0 0,20 0,0 20.25,0 0))", SurfaceSide::Left);
+    let authored = if reverse {
+        [
+            directed("POLYGON((0 0,0 20.25,20 0,0 0))", SurfaceSide::Right),
+            directed("POLYGON((4 -0.2,2 4,7 4,4 -0.2))", SurfaceSide::Right),
+        ]
+    } else {
+        [
+            directed("POLYGON((0 0,20 0,0 20.25,0 0))", SurfaceSide::Left),
+            directed("POLYGON((4 -0.2,7 4,2 4,4 -0.2))", SurfaceSide::Left),
+        ]
+    };
+    let drawn = [
+        directed("POLYGON((0 0,4 0,20 0,0 20,0 0))", SurfaceSide::Left),
+        directed("POLYGON((4 0,7 4,2 4,4 0))", SurfaceSide::Left),
+    ];
+    (authored, drawn)
+}
 
+#[test]
+fn ordinary_overlay_distinguishes_original_and_tangent_apex() {
+    use crate::geometry::TopologyDomain;
+    let ([a, apex], [shell_drawn, apex_drawn]) = tangent_apex_polygons(false);
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let context =
+        SourceArcContext::<crate::crs::GeodesicMetric>::new(TopologyDomain::Spherical(frame), None);
     let location = |shape: &Shape, probe: &str| {
         let m = topology::spherical_relate(shape, &parse(probe), frame)
             .unwrap()
@@ -8192,11 +8212,8 @@ fn ordinary_overlay_distinguishes_original_and_tangent_apex() {
         OverlayOp::Difference,
     ];
     let [inside, out] = [*b"0FF", *b"FF0"];
-    let apex = directed("POLYGON((4 -0.2,7 4,2 4,4 -0.2))", SurfaceSide::Left);
     assert_eq!(location(&apex, "POINT(4 0)"), inside);
     assert_eq!(location(&a, "POINT(4 -0.2)"), out);
-    let apex_drawn = directed("POLYGON((4 0,7 4,2 4,4 0))", SurfaceSide::Left);
-    let shell_drawn = directed("POLYGON((0 0,4 0,20 0,0 20,0 0))", SurfaceSide::Left);
     let ordinary_union =
         topology::spherical_overlay(&[&shell_drawn, &apex_drawn], u, false, &context).unwrap();
     assert!(
@@ -8229,67 +8246,34 @@ fn spherical_grid_returns_the_forced_tangent_apex(
     #[case] swap: bool,
 ) {
     const LIMIT: u64 = 1_000_000;
-    use crate::geometry::types::{SurfaceRing, SurfaceSide};
-    use crate::geometry::{Polygon, TopologyDomain};
+    use crate::geometry::TopologyDomain;
     let frame = crate::geographic::GeographicFrame::crs84();
     let context =
         SourceArcContext::<crate::crs::GeodesicMetric>::new(TopologyDomain::Spherical(frame), None);
-    let directed = |wkt: &str, side| {
-        let Shape::Polygon(p) = parse(wkt) else {
-            unreachable!()
-        };
-        Shape::Polygon(Polygon::surface(
-            SurfaceRing::new(p.shell().unwrap().clone(), side),
-            vec![],
-        ))
-    };
-    let a = directed("POLYGON((0 0,20 0,0 20.25,0 0))", SurfaceSide::Left);
-    let reverse_a = directed("POLYGON((0 0,0 20.25,20 0,0 0))", SurfaceSide::Right);
-    let run = |shapes, op, limit| {
-        let mut work = GridWork::new("spherical moved transverse contacts", limit);
+    let (mut pair, [shell_drawn, apex_drawn]) = tangent_apex_polygons(reverse);
+    if swap {
+        pair.swap(0, 1);
+    }
+    let inputs = rows(Vec::from(pair), &[]);
+    let mut work = GridWork::new("spherical moved transverse contacts", LIMIT);
+    let result = ready(
         GeographicGrid {
             size: (1., 1.),
             origin: (0., 0.),
             context: &context,
             work: &mut work,
         }
-        .aggregate(&rows(shapes, &[]), op)
-    };
-    let location = |shape: &Shape, probe: &str| {
-        let m = topology::spherical_relate(shape, &parse(probe), frame)
-            .unwrap()
-            .0;
-        [m[0], m[3], m[6]]
-    };
-    let [u, _, d] = [
-        OverlayOp::Union,
-        OverlayOp::Intersection,
-        OverlayOp::Difference,
-    ];
-    let [inside, out] = [*b"0FF", *b"FF0"];
-    let apex = directed("POLYGON((4 -0.2,7 4,2 4,4 -0.2))", SurfaceSide::Left);
-    assert_eq!(location(&apex, "POINT(4 0)"), inside);
-    assert_eq!(location(&a, "POINT(4 -0.2)"), out);
-    let apex_drawn = directed("POLYGON((4 0,7 4,2 4,4 0))", SurfaceSide::Left);
-    let shell_drawn = directed("POLYGON((0 0,4 0,20 0,0 20,0 0))", SurfaceSide::Left);
-    let (shell, triangle) = if reverse {
-        (
-            reverse_a,
-            directed("POLYGON((4 -0.2,2 4,7 4,4 -0.2))", SurfaceSide::Right),
-        )
-    } else {
-        (a, apex)
-    };
-    let pair = if swap {
-        vec![triangle, shell]
-    } else {
-        vec![shell, triangle]
-    };
-    let result = ready(run(pair, op, LIMIT).unwrap());
-    if op == d {
+        .aggregate(&inputs, op)
+        .unwrap(),
+    );
+    if op == OverlayOp::Difference {
         assert!(result.is_empty());
     } else {
-        let expected = if op == u { &shell_drawn } else { &apex_drawn };
+        let expected = if op == OverlayOp::Union {
+            &shell_drawn
+        } else {
+            &apex_drawn
+        };
         assert!(
             topology::spherical_relate(&result, expected, frame)
                 .unwrap()
