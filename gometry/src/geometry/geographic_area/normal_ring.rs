@@ -50,12 +50,9 @@ impl ExactFloatSum {
             return Ok(());
         }
         if !value.is_finite() {
-            self.wide = ExactDyadic::try_add_refs_with_work(
-                &self.wide,
-                &ExactDyadic::from_f64(value),
-                work,
-            )?;
-            return Ok(());
+            return Err(GeometryErrorKind::unrepresentable_output(
+                "spherical ring area",
+            ));
         }
         let mut q = value;
         let mut next = [0.0_f64; 16];
@@ -1561,6 +1558,24 @@ mod tests {
         }
         let fast_exact = fast.into_exact_dyadic(&mut Unmetered).unwrap();
         assert_eq!(fast_exact, exact);
+    }
+
+    #[test]
+    fn exact_float_sum_recovers_overflowing_virtual_addend_and_spills() {
+        let small = -1.5 * (f64::MAX - f64::MAX.next_down());
+        let mut sum = ExactFloatSum::zero();
+        for term in [f64::MAX, small, f64::MAX, -f64::MAX, -f64::MAX] {
+            sum.add_f64(term, &mut Unmetered).unwrap();
+        }
+        assert_eq!(
+            sum.into_exact_dyadic(&mut Unmetered).unwrap(),
+            ExactDyadic::from_f64(small)
+        );
+        assert!(
+            ExactFloatSum::zero()
+                .add_f64(f64::INFINITY, &mut Unmetered)
+                .is_err()
+        );
     }
 
     #[test]
