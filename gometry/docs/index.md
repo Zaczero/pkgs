@@ -14,7 +14,7 @@ hide:
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
 Rust. Self-contained wheels — no system libraries to install.
 
-[Compare call times](benchmarks.md) for planar and spherical geometry, coordinate transforms, grid operations, and spatial-index queries on the same inputs.
+<!-- benchmark-home --> [Explore the benchmarks](benchmarks.md).
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }

@@ -101,9 +101,9 @@ print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 
 ## Benchmarks
 
-The figure compares the time for 1,000 bounding-box candidate queries as the
-index grows from 1,000 to 10,000 polygons. The solid line shows gometry and
-the dashed line shows Shapely; the shaded bands span the measured blocks.
+<!-- benchmark-takeaway:start -->
+With 10,000 indexed polygons, **gometry answered candidate queries faster than Shapely**. For a batch of 1,000 bounding-box queries, the median paired Shapely/gometry time ratio was 2.03×.
+<!-- benchmark-takeaway:end -->
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-spatial-index-cardinality-dark.svg">

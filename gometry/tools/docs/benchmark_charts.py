@@ -320,6 +320,36 @@ def _render_curve(
     return figure
 
 
+def _index_takeaway(row):
+    peer = row.meta.competitor_label
+    count = row.meta.scaling['point']
+    verdict = {
+        'faster': f'gometry answered candidate queries faster than {peer}',
+        'slower': f'{peer} answered candidate queries faster than gometry',
+        'similar': f'gometry and {peer} had similar candidate-query times',
+        'inconclusive': 'the candidate-query comparison was inconclusive',
+    }[row.status]
+    return (
+        f'With {count:,} indexed polygons, **{verdict}**. '
+        f'For a batch of 1,000 bounding-box queries, the median paired '
+        f'{peer}/gometry time ratio was {row.ratio:.2f}\u00d7.'
+    )
+
+
+def _update_readme_takeaway(text):
+    path = _ROOT / 'README.md'
+    readme = path.read_text(encoding='utf-8')
+    start = '<!-- benchmark-takeaway:start -->'
+    end = '<!-- benchmark-takeaway:end -->'
+    prefix, _, rest = readme.partition(start)
+    _, separator, suffix = rest.partition(end)
+    if not separator or start in rest or end in suffix:
+        raise ValueError('README must have one benchmark takeaway block')
+    updated = f'{prefix}{start}\n{text}\n{end}{suffix}'
+    if updated != readme:
+        path.write_text(updated, encoding='utf-8')
+
+
 def on_pre_build(config, **_kwargs):
     manifest = published_manifest(_ROOT)
     payload = json.loads(manifest.read_text())
@@ -332,6 +362,10 @@ def on_pre_build(config, **_kwargs):
         sampling=payload['sampling'],
     )
     classifications = Counter(row.status for row in rows)
+    config.extra['_benchmark_home'] = (
+        f'**gometry ran faster on {classifications["faster"]} of '
+        f'{len(rows)} measured workloads** on one Linux host.'
+    )
     config.extra['_benchmark_verdict'] = (
         f'**On this run ({len(rows)} workloads):** '
         f'gometry faster: {classifications["faster"]}; '
@@ -380,6 +414,8 @@ def on_pre_build(config, **_kwargs):
                 '',
             ))
         last = selected[-1]
+        if curve == 'spatial-index-cardinality':
+            _update_readme_takeaway(_index_takeaway(last))
         point = last.meta.scaling['point']
         unit = scaling['unit']
         size = f'{point:.0%}' if unit == 'fraction' else f'{point:,} {unit}'
@@ -400,6 +436,10 @@ def on_pre_build(config, **_kwargs):
 
 
 def on_page_markdown(markdown, page, config, **_kwargs):
+    if page.file.src_uri == 'index.md':
+        return markdown.replace(
+            '<!-- benchmark-home -->', config.extra['_benchmark_home']
+        )
     if page.file.src_uri == 'benchmarks.md':
         return markdown.replace(
             '<!-- benchmark-verdict -->', config.extra['_benchmark_verdict']
