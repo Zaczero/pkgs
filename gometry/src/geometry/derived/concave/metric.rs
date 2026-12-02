@@ -329,12 +329,24 @@ mod tests {
 
     #[test]
     fn planar_geographic_physical_hull_measures_the_complete_literal_turn() {
-        let mut model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-        let MetricModel::Geodesic { sphere, .. } = &mut model else {
-            panic!("CRS84 supplies a geographic metric");
+        // The hull is already operating on an admitted unit measuring sphere.
+        // Its literal source edge must take a full turn rather than normalize
+        // equal physical endpoints to a zero-length edge.
+        let radius = SphereRadius::new(1.0).unwrap();
+        let geodesic = GeodesicMetric::from_retained(
+            "OGC:CRS84",
+            crate::geographic::GeographicFrame::crs84(),
+            radius.get(),
+            0.0,
+            Some(radius),
+        )
+        .unwrap();
+        let model = MetricModel::Geodesic {
+            crs: std::sync::Arc::clone(&geodesic.crs),
+            frame: geodesic.frame,
+            state: std::sync::Arc::clone(&geodesic.state),
+            sphere: Some(SelectedSphere::Radius(radius)),
         };
-        *sphere = Some(SelectedSphere::Radius(SphereRadius::new(1.0).unwrap()));
-        let geodesic = GeodesicMetric::from_model(&model).unwrap();
         let unit_geodesic = geodesic.unit_surface();
         let mut metric = SelectedHullMetric::new(
             &model,
