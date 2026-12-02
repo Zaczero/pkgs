@@ -47,7 +47,7 @@ def test_source_window_point_contact_does_not_change_line_feature_type() -> None
         buffer=0,
         on_collapse='raise',
     )
-    layer = gm.mvt_prepare(source, frame=gm.TileFrame((0, 0, 16, 16)))
+    layer = gm.mvt_prepare(source, frame=gm.TileBounds((0, 0, 16, 16)))
     assert layer.features.ids == (13,)
     assert layer.features.geometries[0].geometry_type == 'LineString'
     assert gm.covers(layer.features.geometries[0], gm.Point(3, 13))
@@ -64,7 +64,7 @@ def test_source_window_contact_does_not_replace_polygon_feature_with_collection(
         buffer=0,
         on_collapse='raise',
     )
-    layer = gm.mvt_prepare(source, frame=gm.TileFrame((0, 0, 16, 16)))
+    layer = gm.mvt_prepare(source, frame=gm.TileBounds((0, 0, 16, 16)))
     assert layer.features.ids == (17,)
     assert layer.features.geometries[0].geometry_type == 'Polygon'
     assert layer.features.geometries[0].area == 4

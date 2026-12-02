@@ -262,7 +262,7 @@ def test_simple_feature_operations_name_linearize() -> None:
         'simplify': lambda g: g.simplify(0.1),
         'convex_hull': lambda g: g.convex_hull(),
         'is_valid': lambda g: g.is_valid,
-        'repair': lambda g: g.repair(),
+        'repair': lambda g: g.make_valid(),
         'to_space': lambda g: g.to_space(gm.Space(crs=3857, model='planar')),
         'intersects': lambda g: gm.intersects(g, probe),
         'distance': lambda g: gm.distance(g, probe),

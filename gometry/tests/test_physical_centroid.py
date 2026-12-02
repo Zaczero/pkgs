@@ -249,7 +249,7 @@ def test_chart_centroid_requires_admitted_region_before_measuring() -> None:
         gm.GeometryArray([None, polygon]).centroid()
     assert error.value.__notes__ == ['while processing array element 1']
 
-    repaired = polygon.repair(method='linework')
+    repaired = polygon.make_valid(method='linework')
     assert repaired.is_valid
     # Explicit repair occupies the reflected lobes, whose combined moment
     # points along longitude and latitude zero. The companion must not count.

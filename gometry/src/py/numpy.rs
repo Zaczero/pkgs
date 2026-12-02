@@ -113,10 +113,6 @@ pub(crate) fn bool_array(py: Python<'_>, values: Vec<bool>) -> PyResult<Py<PyAny
     Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the PyResult signature shared by the sibling array return helpers"
-)]
 pub(crate) fn false_bool_array(py: Python<'_>, len: usize) -> PyResult<Py<PyAny>> {
     Ok(PyArray1::<bool>::try_zeros_readonly(py, len, false)?
         .into_any()

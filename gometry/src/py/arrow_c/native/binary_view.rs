@@ -1,6 +1,6 @@
 use super::buffers::{OwnedBuffer, checked_byte_span, snapshot_one_buffer_range};
 use super::layout::NullCount;
-use super::*;
+use super::{Arc, CaptureLayout, HashMap, PyResult, PyTypeError, arc_from_vec};
 
 /// Validate the four-byte BinaryView inline prefix against the selected owned
 /// payload.  The descriptor and data are already copied, so this check never

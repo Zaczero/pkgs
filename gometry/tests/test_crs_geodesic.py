@@ -3074,7 +3074,7 @@ def test_chart_areal_buffer_requires_explicit_repair_of_retraced_spur() -> None:
     assert not spurred.is_valid
     with pytest.raises(gm.InvalidGeometryError):
         spurred.buffer(10_000.0, **options)
-    repaired = spurred.repair()
+    repaired = spurred.make_valid()
     assert gm.equals(repaired, ordinary)
     baseline = ordinary.buffer(10_000.0, **options)
     result = repaired.buffer(10_000.0, **options)

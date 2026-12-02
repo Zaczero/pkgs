@@ -23,9 +23,14 @@ from tests._support import h3_oracle
 
 def test_h3_point_cell_and_boundary() -> None:
     cell = gm.H3Cell(21.0, 52.0, resolution=7)
-    geometry_cell = gm.H3Cell(gm.Point(21.0, 52.0, crs=4326), resolution=7)
+    geometry_cell = gm.H3Cell(
+        gm.Point(21.0, 52.0, space=gm.Space(crs=4326)), resolution=7
+    )
     projected_cell = gm.H3Cell(
-        gm.Point(21.0, 52.0, crs=4326).to_crs(32634), resolution=7
+        gm.Point(21.0, 52.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=32634, model='planar')
+        ),
+        resolution=7,
     )
     cells = gm.h3_cells([21.0, 22.0], [52.0, 53.0], resolution=7)
     projected_cells = gm.h3_cells([21.0, 22.0], [52.0, 53.0], resolution=7)
@@ -73,7 +78,7 @@ def test_h3_point_cell_and_boundary() -> None:
     with pytest.raises(ValueError, match='without copying'):
         np.asarray(cells, dtype=object, copy=False)
     with pytest.raises(TypeError, match='lat must not be provided'):
-        gm.H3Cell(gm.Point(21.0, 52.0, crs=4326), 52.0, resolution=7)
+        gm.H3Cell(gm.Point(21.0, 52.0, space=gm.Space(crs=4326)), 52.0, resolution=7)
 
 
 def test_h3_traversal_max_cells_is_an_explicit_output_cap() -> None:
@@ -120,6 +125,179 @@ def test_h3_pentagon_traversal_charges_actual_returned_cells() -> None:
     assert len(pentagon.grid_ring(10, max_cells=50)) == 50
     with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         pentagon.grid_ring(10, max_cells=49)
+
+
+def test_h3_finite_graph_radius_is_classified_before_native_width() -> None:
+    class IndexRadius:
+        def __init__(self, value: int) -> None:
+            self.value = value
+            self.calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return self.value
+
+    cell = gm.H3Cell('8003fffffffffff')
+    all_cells = set(gm.h3_base_cells())
+    assert len(all_cells) == 122
+    for radius in (121, 1 << 100):
+        request = IndexRadius(radius)
+        assert set(cell.grid_disk(request, max_cells=122)) == all_cells
+        assert request.calls == 1
+        with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
+            cell.grid_disk(radius, max_cells=121)
+        assert excinfo.value.parameter == 'max_cells'
+        assert excinfo.value.limit == 121
+    for radius in (122, 1 << 100):
+        request = IndexRadius(radius)
+        assert len(cell.grid_ring(request, max_cells=1)) == 0
+        assert request.calls == 1
+
+    # A planar size hint of 127 does not prove all 122 cells have been reached.
+    partial = cell.grid_disk(6, max_cells=91)
+    assert len(partial) == 91
+    assert set(partial) < all_cells
+
+    high_resolution = gm.h3_pentagons(15)[0]
+    assert len(high_resolution.grid_ring(1 << 100, max_cells=1)) == 0
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
+        high_resolution.grid_disk(1 << 100, max_cells=1)
+    assert excinfo.value.parameter == 'max_cells'
+    assert excinfo.value.limit == 1
+
+
+def test_h3_discarded_fast_ring_prefix_does_not_spend_output_budget() -> None:
+    cell = gm.H3Cell('8003fffffffffff')
+    expected = set(cell.grid_ring(4, max_cells=None))
+    assert len(expected) == 18
+    assert set(cell.grid_ring(4, max_cells=18)) == expected
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
+        cell.grid_ring(4, max_cells=17)
+    assert excinfo.value.limit == 17
+
+
+def test_h3_pentagon_two_hop_path_and_budget() -> None:
+    origin = gm.H3Cell('870800002ffffff')
+    destination = gm.H3Cell('870800004ffffff')
+    assert origin.grid_distance(origin) == 0
+    assert list(origin.grid_path(origin, max_cells=1)) == [origin]
+    assert origin.grid_distance(destination) == 2
+    path = list(origin.grid_path(destination, max_cells=3))
+    assert len(path) == 3
+    assert path[0] == origin
+    assert path[-1] == destination
+    assert all(right in left.neighbors for left, right in pairwise(path))
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
+        origin.grid_path(destination, max_cells=2)
+    assert excinfo.value.parameter == 'max_cells'
+    assert excinfo.value.limit == 2
+
+
+def test_h3_base_cell_path_and_wide_disk_radius() -> None:
+    origin = gm.H3Cell('8001fffffffffff')
+    destination = gm.H3Cell('800dfffffffffff')
+    assert origin.grid_distance(destination) == 2
+    route = list(origin.grid_path(destination, max_cells=3))
+    assert route[0] == origin and route[-1] == destination
+    assert len(route) == 3
+    assert all(right in left.neighbors for left, right in pairwise(route))
+
+    distant = gm.H3Cell('80f3fffffffffff')
+    expected = next(k for k in range(122) if distant in origin.grid_ring(k))
+    assert expected > 2
+    path = list(origin.grid_path(distant, max_cells=expected + 1))
+    assert len(path) == expected + 1
+    assert path[0] == origin and path[-1] == distant
+    assert all(right in left.neighbors for left, right in pairwise(path))
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
+        origin.grid_path(distant, max_cells=expected)
+
+    class IndexRadius:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return 1 << 32
+
+    request = IndexRadius()
+    high_resolution = gm.h3_pentagons(15)[0]
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
+        high_resolution.grid_disk(request, max_cells=1)
+    assert excinfo.value.parameter == 'max_cells'
+    assert excinfo.value.limit == 1
+    assert request.calls == 1
+
+
+def test_h3_pair_errors_identify_local_limit_and_resolution() -> None:
+    origin = gm.H3Cell('870800002ffffff')
+    distant = gm.H3Cell('872830828ffffff')
+    for method in (origin.grid_distance, origin.grid_path):
+        with pytest.raises(gm.GeometryError, match='local traversal'):
+            method(distant)
+        with pytest.raises(gm.GeometryError, match='resolution'):
+            method(gm.H3Cell('8001fffffffffff'))
+        with pytest.raises(gm.ParseError):
+            method('not-a-cell')
+
+
+@pytest.mark.parametrize('method_name', ['grid_disk', 'grid_ring'])
+def test_h3_radius_keeps_integer_provider_errors(method_name: str) -> None:
+    failure = RuntimeError('radius provider failed')
+
+    class BrokenRadius:
+        def __index__(self) -> int:
+            raise failure
+
+    method = getattr(gm.H3Cell('8003fffffffffff'), method_name)
+    with pytest.raises(RuntimeError) as excinfo:
+        method(BrokenRadius())
+    assert excinfo.value is failure
+    with pytest.raises(TypeError):
+        method(True)
+    with pytest.raises(gm.GeometryError, match='non-negative'):
+        method(-1)
+
+
+@pytest.mark.parametrize('operation', ['grid_disk', 'grid_ring', 'grid_path'])
+def test_h3_traversal_large_output_bounds_and_integer_protocol(operation: str) -> None:
+    class IndexLimit:
+        def __init__(self, value: int) -> None:
+            self.value = value
+            self.calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return self.value
+
+    cell = gm.H3Cell('872830828ffffff')
+    method = getattr(cell, operation)
+    argument = cell.grid_ring(1)[0] if operation == 'grid_path' else 1
+    expected = list(method(argument, max_cells=None))
+    assert len(expected) > 1
+    for value in (1 << 63, 1 << 100):
+        limit = IndexLimit(value)
+        assert list(method(argument, max_cells=limit)) == expected
+        assert limit.calls == 1
+    for invalid in (0, -(1 << 100)):
+        with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+            method(argument, max_cells=invalid)
+        assert excinfo.value.param == 'max_cells'
+        assert excinfo.value.value == invalid
+    with pytest.raises(TypeError, match='max_cells'):
+        method(argument, max_cells=True)
+
+    failure = RuntimeError('traversal limit provider failed')
+
+    class RaisingLimit:
+        def __index__(self) -> int:
+            raise failure
+
+    with pytest.raises(
+        RuntimeError, match='traversal limit provider failed'
+    ) as excinfo:
+        method(argument, max_cells=RaisingLimit())
+    assert excinfo.value is failure
 
 
 @pytest.mark.skipif(
@@ -191,9 +369,9 @@ def test_h3_large_grid_radius_honors_budget_and_resolution_in_child() -> None:
 
 
 def test_h3_polygon_coverage() -> None:
-    polygon = gm.box(20.99, 51.99, 21.01, 52.01, crs=4326)
+    polygon = gm.box(20.99, 51.99, 21.01, 52.01, space=gm.Space(crs=4326))
     coverage = gm.h3_cover(polygon, resolution=7)
-    projected = polygon.to_crs(32634)
+    projected = polygon.to_space(gm.Space(crs=32634, model='planar'))
     projected_coverage = gm.h3_cover(projected, resolution=7)
     assert coverage
     assert set(map(str, projected_coverage)) == set(map(str, coverage))
@@ -218,21 +396,24 @@ def test_h3_polygon_coverage() -> None:
     for unknown in ('intersects', 'contains', 'bbox_overlap'):
         with pytest.raises(ValueError, match='cell_rule'):
             gm.h3_cover(polygon, resolution=7, cell_rule=cast('Any', unknown))
-    points = gm.points([21.0, 30.0], [52.0, 52.0], crs=4326)
+    points = gm.points([21.0, 30.0], [52.0, 52.0], space=gm.Space(crs=4326))
     np.testing.assert_array_equal(gm.contains(polygon, points), [True, False])
     np.testing.assert_array_equal(
-        gm.contains(projected, points.to_crs(32634)), [True, False]
+        gm.contains(projected, points.to_space(gm.Space(crs=32634, model='planar'))),
+        [True, False],
     )
     membership_points = gm.points(
-        [21.0, 21.005, 21.02, 30.0], [52.0, 51.995, 52.0, 52.0], crs=4326
+        [21.0, 21.005, 21.02, 30.0],
+        [52.0, 51.995, 52.0, 52.0],
+        space=gm.Space(crs=4326),
     )
     expected_contains = gm.contains(polygon, membership_points)
     np.testing.assert_array_equal(expected_contains, [True, True, False, False])
-    crossing = gm.LineString([(20.98, 52.0), (21.02, 52.0)], crs=4326)
+    crossing = gm.LineString([(20.98, 52.0), (21.02, 52.0)], space=gm.Space(crs=4326))
     assert not gm.contains(polygon, crossing)
     assert gm.intersects(polygon, crossing)
-    other = gm.box(21.99, 51.99, 22.01, 52.01, crs=4326)
-    multipolygon = gm.MultiPolygon([polygon, other], crs=4326)
+    other = gm.box(21.99, 51.99, 22.01, 52.01, space=gm.Space(crs=4326))
+    multipolygon = gm.MultiPolygon([polygon, other], space=gm.Space(crs=4326))
     multi_coverage = gm.h3_cover(multipolygon, resolution=7)
     single_cells = set(map(str, coverage)) | set(
         map(str, gm.h3_cover(other, resolution=7))
@@ -240,14 +421,15 @@ def test_h3_polygon_coverage() -> None:
     assert set(map(str, multi_coverage)) == single_cells
     np.testing.assert_array_equal(
         gm.contains(
-            multipolygon, gm.points([21.0, 22.0, 21.5], [52.0, 52.0, 52.0], crs=4326)
+            multipolygon,
+            gm.points([21.0, 22.0, 21.5], [52.0, 52.0, 52.0], space=gm.Space(crs=4326)),
         ),
         [True, True, False],
     )
 
 
 def test_h3_center_cover_ids_are_sorted_unique_and_repeatable() -> None:
-    source = gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326)
+    source = gm.box(-10.0, -10.0, 10.0, 10.0, space=gm.Space(crs=4326))
     cells = gm.h3_cover(source, resolution=3, cell_rule='center', max_cells=512)
     ids = cells.to_numpy().tolist()
 
@@ -260,8 +442,8 @@ def test_h3_center_cover_ids_are_sorted_unique_and_repeatable() -> None:
 
 
 def test_h3_point_and_line_coverage_matches_other_grids() -> None:
-    point = gm.Point(13.4, 52.5, crs=4326)
-    line = gm.LineString([(13.4, 52.5), (13.55, 52.62)], crs=4326)
+    point = gm.Point(13.4, 52.5, space=gm.Space(crs=4326))
+    line = gm.LineString([(13.4, 52.5), (13.55, 52.62)], space=gm.Space(crs=4326))
     for geom in (point, line):
         assert len(gm.h3_cover(geom, resolution=2, cell_rule='center')) == 0
         assert len(gm.h3_cover(geom, resolution=2, cell_rule='within')) == 0
@@ -272,11 +454,16 @@ def test_h3_point_and_line_coverage_matches_other_grids() -> None:
     assert list(gm.h3_cover(point, resolution=2)) == [gm.H3Cell(point, resolution=2)]
     assert gm.contains(point, point)
     line_cov = gm.h3_cover(line, resolution=2)
-    assert gm.covers(line, gm.Point(13.4, 52.5, crs=4326))
+    assert gm.covers(line, gm.Point(13.4, 52.5, space=gm.Space(crs=4326)))
     assert line_cov.to_polygon().geometry_type in ('Polygon', 'MultiPolygon')
-    assert set(map(str, gm.h3_cover(line.to_crs(32634), resolution=2))) == set(
-        map(str, line_cov)
-    )
+    assert set(
+        map(
+            str,
+            gm.h3_cover(
+                line.to_space(gm.Space(crs=32634, model='planar')), resolution=2
+            ),
+        )
+    ) == set(map(str, line_cov))
 
 
 def test_h3_cover_line_endpoint_owners_named_regressions() -> None:
@@ -287,14 +474,14 @@ def test_h3_cover_line_endpoint_owners_named_regressions() -> None:
     (membership answers against the source).
     """
     # Mid-latitude long edge at res 2: terminal endpoint (10, -40).
-    mid = gm.LineString([(-10.0, -40.0), (10.0, -40.0)], crs=4326)
+    mid = gm.LineString([(-10.0, -40.0), (10.0, -40.0)], space=gm.Space(crs=4326))
     mid_tokens = {c.token for c in gm.h3_cover(mid, resolution=2)}
     assert '82d10ffffffffff' in mid_tokens
     assert gm.H3Cell(10.0, -40.0, resolution=2).token == '82d10ffffffffff'
 
     # Polar long edge at res 0: start endpoint (-50, 85) — chord proxy rejects
     # the spherical owner while ``to_cell`` assigns it.
-    polar = gm.LineString([(-50.0, 85.0), (50.0, 85.0)], crs=4326)
+    polar = gm.LineString([(-50.0, 85.0), (50.0, 85.0)], space=gm.Space(crs=4326))
     polar_tokens = {c.token for c in gm.h3_cover(polar, resolution=0)}
     assert '8003fffffffffff' in polar_tokens
     assert gm.H3Cell(-50.0, 85.0, resolution=0).token == '8003fffffffffff'
@@ -304,10 +491,15 @@ def test_h3_cover_line_endpoint_owners_named_regressions() -> None:
 def test_h3_bbox_covers_the_source_envelope() -> None:
     """BBox is the overlap cover of the source envelope, points and lines too."""
     for source, resolution in (
-        (gm.Point(-170.0, 74.0, crs=4326), 0),
-        (gm.LineString([(-90.0, 85.0), (90.0, 85.0)], crs=4326), 2),
-        (gm.LineString([(-10.0, -40.0), (10.0, -40.0)], crs=4326), 2),
-        (gm.Polygon([(0, -2), (4, 2), (2, 4), (-2, 0), (0, -2)], crs=4326), 3),
+        (gm.Point(-170.0, 74.0, space=gm.Space(crs=4326)), 0),
+        (gm.LineString([(-90.0, 85.0), (90.0, 85.0)], space=gm.Space(crs=4326)), 2),
+        (gm.LineString([(-10.0, -40.0), (10.0, -40.0)], space=gm.Space(crs=4326)), 2),
+        (
+            gm.Polygon(
+                [(0, -2), (4, 2), (2, 4), (-2, 0), (0, -2)], space=gm.Space(crs=4326)
+            ),
+            3,
+        ),
     ):
         bbox = {
             cell.token for cell in gm.h3_cover(source, resolution, cell_rule='bbox')
@@ -321,8 +513,10 @@ def test_h3_bbox_covers_the_source_envelope() -> None:
 
 def test_h3_cover_collinear_vertex_is_invariant_for_every_visible_rule() -> None:
     """Exact lift canonicalization may not change any public H3 rule set."""
-    sparse = gm.LineString([(-90.0, 85.0), (90.0, 85.0)], crs=4326)
-    dense = gm.LineString([(-90.0, 85.0), (0.0, 85.0), (90.0, 85.0)], crs=4326)
+    sparse = gm.LineString([(-90.0, 85.0), (90.0, 85.0)], space=gm.Space(crs=4326))
+    dense = gm.LineString(
+        [(-90.0, 85.0), (0.0, 85.0), (90.0, 85.0)], space=gm.Space(crs=4326)
+    )
     for rule in ('center', 'within', 'overlap', 'bbox'):
         sparse_cells = {
             cell.token for cell in gm.h3_cover(sparse, resolution=2, cell_rule=rule)
@@ -356,8 +550,8 @@ def test_h3_cover_dense_collinear_band_is_stack_safe_and_four_corner_exact() -> 
     )
     shell.append(shell[0])
 
-    dense = gm.Polygon(shell, crs=4326)
-    sparse = gm.box(west, south, east, north, crs=4326)
+    dense = gm.Polygon(shell, space=gm.Space(crs=4326))
+    sparse = gm.box(west, south, east, north, space=gm.Space(crs=4326))
     for rule in ('center', 'within', 'overlap', 'bbox'):
         sparse_ids = {cell.token for cell in gm.h3_cover(sparse, 2, cell_rule=rule)}
         dense_ids = {cell.token for cell in gm.h3_cover(dense, 2, cell_rule=rule)}
@@ -373,42 +567,43 @@ def test_h3_cover_superset_invariant_over_handwritten_corpus() -> None:
     required to retain every covered-point owner. Probes always include every
     source vertex and both line endpoints.
     """
+    chart = gm.Space(crs=4326, model='chart')
     corpus: list[tuple[gm.Geometry, int, list[gm.Point]]] = [
         (
-            gm.LineString([(-2.0, -40.0), (2.0, -40.0)], crs=4326),
+            gm.LineString([(-2.0, -40.0), (2.0, -40.0)], space=gm.Space(crs=4326)),
             2,
             [
-                gm.Point(-2.0, -40.0, crs=4326),
-                gm.Point(0.0, -40.0, crs=4326),
-                gm.Point(2.0, -40.0, crs=4326),
+                gm.Point(-2.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(0.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(2.0, -40.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
-            gm.LineString([(-10.0, 85.0), (10.0, 85.0)], crs=4326),
+            gm.LineString([(-10.0, 85.0), (10.0, 85.0)], space=gm.Space(crs=4326)),
             0,
             [
-                gm.Point(-10.0, 85.0, crs=4326),
-                gm.Point(0.0, 85.0, crs=4326),
-                gm.Point(10.0, 85.0, crs=4326),
+                gm.Point(-10.0, 85.0, space=gm.Space(crs=4326)),
+                gm.Point(0.0, 85.0, space=gm.Space(crs=4326)),
+                gm.Point(10.0, 85.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
-            gm.LineString([(179.0, 0.0), (-179.0, 0.0)], crs=4326),
+            gm.LineString([(179.0, 0.0), (-179.0, 0.0)], space=chart),
             2,
             [
-                gm.Point(179.0, 0.0, crs=4326),
-                gm.Point(180.0, 0.0, crs=4326),
-                gm.Point(-180.0, 0.0, crs=4326),
-                gm.Point(-179.0, 0.0, crs=4326),
+                gm.Point(179.0, 0.0, space=chart),
+                gm.Point(180.0, 0.0, space=chart),
+                gm.Point(-180.0, 0.0, space=chart),
+                gm.Point(-179.0, 0.0, space=chart),
             ],
         ),
         (
-            gm.LineString([(0.0, 80.0), (10.0, 85.0)], crs=4326),
+            gm.LineString([(0.0, 80.0), (10.0, 85.0)], space=gm.Space(crs=4326)),
             2,
             [
-                gm.Point(0.0, 80.0, crs=4326),
-                gm.Point(5.0, 82.5, crs=4326),
-                gm.Point(10.0, 85.0, crs=4326),
+                gm.Point(0.0, 80.0, space=gm.Space(crs=4326)),
+                gm.Point(5.0, 82.5, space=gm.Space(crs=4326)),
+                gm.Point(10.0, 85.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
@@ -420,15 +615,15 @@ def test_h3_cover_superset_invariant_over_handwritten_corpus() -> None:
                     (-5.0, -35.0),
                     (-5.0, -45.0),
                 ],
-                crs=4326,
+                space=gm.Space(crs=4326),
             ),
             2,
             [
-                gm.Point(0.0, -40.0, crs=4326),
-                gm.Point(-5.0, -45.0, crs=4326),
-                gm.Point(5.0, -35.0, crs=4326),
-                gm.Point(5.0, -45.0, crs=4326),
-                gm.Point(-5.0, -35.0, crs=4326),
+                gm.Point(0.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(-5.0, -45.0, space=gm.Space(crs=4326)),
+                gm.Point(5.0, -35.0, space=gm.Space(crs=4326)),
+                gm.Point(5.0, -45.0, space=gm.Space(crs=4326)),
+                gm.Point(-5.0, -35.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
@@ -440,13 +635,13 @@ def test_h3_cover_superset_invariant_over_handwritten_corpus() -> None:
                     (-10.0, 85.0),
                     (-10.0, 80.0),
                 ],
-                crs=4326,
+                space=gm.Space(crs=4326),
             ),
             1,
             [
-                gm.Point(-10.0, 85.0, crs=4326),
-                gm.Point(10.0, 85.0, crs=4326),
-                gm.Point(0.0, 82.5, crs=4326),
+                gm.Point(-10.0, 85.0, space=gm.Space(crs=4326)),
+                gm.Point(10.0, 85.0, space=gm.Space(crs=4326)),
+                gm.Point(0.0, 82.5, space=gm.Space(crs=4326)),
             ],
         ),
     ]
@@ -529,6 +724,7 @@ def test_h3_vertices_canonical_identity() -> None:
         np.asarray(vertices, dtype=object, copy=False)
     assert vertices.token == [v.token for v in vertices]
     assert vertices.point.to_wkt() == [v.point.to_wkt() for v in vertices]
+    assert vertices.point.space.model == 'spherical'
     assert list(vertices[1:3]) == list(vertices)[1:3]
     assert list(vertices[[4, 1]][:1]) == [vertices[4]]
     assert next(reversed(vertices)) == vertices[-1]
@@ -545,6 +741,7 @@ def test_h3_vertices_canonical_identity() -> None:
     with pytest.raises(gm.ParseError):
         gm.H3Cell(vertex.token)
     assert vertex.point.crs == gm.CRS('OGC:CRS84')
+    assert vertex.point.space.model == 'spherical'
     assert pickle.loads(pickle.dumps(vertex)) == vertex
     assert copy.copy(vertex) is vertex
     assert copy.deepcopy(vertex) is vertex
@@ -555,12 +752,12 @@ def test_h3_vertices_canonical_identity() -> None:
             pytest.fail('H3Vertex did not destructure')
 
 
-def test_h3_set_ops_match_uncompacted_flat_algebra() -> None:
+def test_cell_set_ops_match_uncompacted_h3_flat_algebra() -> None:
     """The hierarchy-aware H3 set ops agree with plain set algebra after
     expanding both sides to a common resolution (the id-algebra contract).
     """
-    box = gm.box(13.3, 52.4, 13.45, 52.55, crs=4326)
-    other = gm.box(13.4, 52.5, 13.55, 52.65, crs=4326)
+    box = gm.box(13.3, 52.4, 13.45, 52.55, space=gm.Space(crs=4326))
+    other = gm.box(13.4, 52.5, 13.55, 52.65, space=gm.Space(crs=4326))
     left = gm.h3_cover(box, resolution=6).compact()
     right = gm.h3_cover(other, resolution=6)
     flat = 7
@@ -568,11 +765,8 @@ def test_h3_set_ops_match_uncompacted_flat_algebra() -> None:
     right_flat = set(right.uncompact(flat))
     for ours, want in [
         (left.union(right), left_flat | right_flat),
-        (left | right, left_flat | right_flat),
         (left.intersection(right), left_flat & right_flat),
-        (left & right, left_flat & right_flat),
         (left.difference(right), left_flat - right_flat),
-        (left - right, left_flat - right_flat),
     ]:
         assert set(ours.uncompact(flat)) == want
 
@@ -592,6 +786,7 @@ def test_h3_directed_edges() -> None:
     boundary = edge.line
     assert isinstance(boundary, gm.LineString)
     assert boundary.crs == gm.CRS('OGC:CRS84')
+    assert boundary.space.model == 'spherical'
     assert 1000 < edge.length < 3000
     edges = cell.edges
     assert isinstance(edges, gm.H3EdgeArray)
@@ -612,6 +807,7 @@ def test_h3_directed_edges() -> None:
     assert not hasattr(edges, 'cells')
     assert list(edges.reverse()) == [e.reverse() for e in edges]
     assert edges.line.to_wkt() == [e.line.to_wkt() for e in edges]
+    assert edges.line.space.model == 'spherical'
     assert list(edges[[4, 1]][:1]) == [edges[4]]
     np.testing.assert_allclose(edges.length, [e.length for e in edges])
     assert list(edges[1:3]) == list(edges)[1:3]
@@ -740,7 +936,9 @@ def test_h3_index_scalar_and_bulk_parsing_share_validation() -> None:
     [
         lambda: gm.H3Cell(13.4, 52.5, resolution=16),
         lambda: gm.h3_pentagons(16),
-        lambda: gm.h3_cover(gm.Point(13.4, 52.5, crs=4326), resolution=16),
+        lambda: gm.h3_cover(
+            gm.Point(13.4, 52.5, space=gm.Space(crs=4326)), resolution=16
+        ),
     ],
     ids=['cell', 'pentagons', 'cover'],
 )
@@ -770,7 +968,9 @@ def test_h3_child_at_inverts_child_position() -> None:
 
 
 def test_h3_to_polygon_dissolves_shared_edges() -> None:
-    coverage = gm.h3_cover(gm.box(13.2, 52.4, 13.6, 52.6, crs=4326), resolution=6)
+    coverage = gm.h3_cover(
+        gm.box(13.2, 52.4, 13.6, 52.6, space=gm.Space(crs=4326)), resolution=6
+    )
     outline = coverage.to_polygon()
     assert outline.geometry_type == 'Polygon'
     assert outline.crs == gm.CRS('OGC:CRS84')
@@ -781,7 +981,9 @@ def test_h3_to_polygon_dissolves_shared_edges() -> None:
     cells = list(coverage)
     assert gm.equals(gm.CellArray(cells + cells, type=gm.H3Cell).to_polygon(), outline)
     empty = gm.h3_cover(
-        gm.Point(13.4, 52.5, crs=4326).buffer(1), resolution=5, cell_rule='within'
+        gm.Point(13.4, 52.5, space=gm.Space(crs=4326)).buffer(1),
+        resolution=5,
+        cell_rule='within',
     )
     assert len(empty) == 0
     with pytest.raises(gm.GeometryError, match='at least one cell'):
@@ -828,7 +1030,7 @@ def test_h3_to_polygon_keeps_seam_and_pole_cell_support(cell: gm.H3Cell) -> None
 
     assert outline.is_valid
     assert gm.contains(outline, cell.center)
-    assert not gm.contains(outline, gm.Point(0.0, 0.0, crs=4326))
+    assert not gm.contains(outline, gm.Point(0.0, 0.0, space=outline.space))
 
 
 def test_h3_to_polygon_keeps_disjoint_cell_components() -> None:
@@ -844,7 +1046,7 @@ def test_h3_to_polygon_keeps_disjoint_cell_components() -> None:
     assert outline.geometry_type == 'MultiPolygon'
     assert gm.contains(outline, gm.H3Cell(0.0, 0.0, resolution=3).center)
     assert gm.contains(outline, gm.H3Cell(120.0, 0.0, resolution=3).center)
-    assert not gm.contains(outline, gm.Point(60.0, 0.0, crs=4326))
+    assert not gm.contains(outline, gm.Point(60.0, 0.0, space=outline.space))
 
 
 @pytest.mark.parametrize('resolution', [0, 1], ids=['base-cells', 'face-crossings'])
@@ -854,8 +1056,15 @@ def test_h3_to_polygon_world_has_no_internal_cracks(resolution: int) -> None:
     assert outline.is_valid
     assert outline.coordinate_axes == 'XY'
     assert outline.crs == gm.CRS('OGC:CRS84')
-    assert gm.equals(outline, gm.box(-180, -90, 180, 90, crs=4326))
-    crack = gm.Point(-170.73685688640091, -4.865828734023259, crs=4326)
+    world = gm.box(
+        -180,
+        -90,
+        180,
+        90,
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    assert gm.equals(outline, world)
+    crack = gm.Point(-170.73685688640091, -4.865828734023259, space=outline.space)
     assert gm.contains(outline, crack)
     assert gm.covers(outline, crack)
 
@@ -887,9 +1096,10 @@ def test_h3_to_polygon_preserves_world_complement(omitted: gm.H3Cell) -> None:
 
 
 def _expected_h3_rule_ids(source: gm.Geometry, resolution: int) -> dict[str, set[int]]:
-    """Finite-universe targets for rules with planar point/box semantics."""
+    """Use cell centers as points in the source's declared Space."""
     universe = gm.h3_base_cells().uncompact(resolution)
     ids = [int(cell) for cell in universe]
+    centers = universe.center.to_space(source.space)
     return {
         # Exact spherical overlap is pinned by literal analytic boundary cases
         # below. A planar presentation polygon may witness contact, but may not
@@ -901,7 +1111,7 @@ def _expected_h3_rule_ids(source: gm.Geometry, resolution: int) -> dict[str, set
         'within': set(),
         'center': {
             ids[index]
-            for index, included in enumerate(gm.covers(source, universe.center))
+            for index, included in enumerate(gm.covers(source, centers))
             if included
         },
         # The contract itself: bbox is the overlap cover of the envelope windows.
@@ -915,10 +1125,11 @@ def _expected_h3_rule_ids(source: gm.Geometry, resolution: int) -> dict[str, set
 
 
 def _envelope_windows(source: gm.Geometry) -> gm.Geometry:
-    """The windows of the bbox rule: each part's envelope after the seam split."""
-    return gm.GeometryCollection([
-        part.envelope() for part in source.split_antimeridian().parts
-    ])
+    """The windows of the bbox rule in the source's planar frame."""
+    planar = source.to_space(
+        gm.Space(crs=source.crs, epoch=source.epoch, model='planar')
+    )
+    return gm.GeometryCollection([part.envelope() for part in planar.parts])
 
 
 def _actual_h3_rule_ids(
@@ -1060,7 +1271,7 @@ def test_h3_within_polar_box_matches_independent_arc_extrema(
     resolution: int, count: int
 ) -> None:
     h3 = h3_oracle()
-    source = gm.box(-180.0, 70.0, 180.0, 90.0, crs=4326)
+    source = gm.box(-180.0, 70.0, 180.0, 90.0, space=gm.Space(crs=4326))
     actual = {
         cell.token for cell in gm.h3_cover(source, resolution, cell_rule='within')
     }
@@ -1076,7 +1287,7 @@ def test_h3_within_central_box_is_analytic_strict_overlap_subset(
     resolution: int, count: int
 ) -> None:
     h3 = h3_oracle()
-    source = gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326)
+    source = gm.box(-10.0, -10.0, 10.0, 10.0, space=gm.Space(crs=4326))
     within = {
         cell.token for cell in gm.h3_cover(source, resolution, cell_rule='within')
     }
@@ -1090,17 +1301,16 @@ def test_h3_within_central_box_is_analytic_strict_overlap_subset(
 
 def test_h3_overlap_keeps_both_closed_owners_at_native_arc_midpoint() -> None:
     """Literal independent great-circle midpoint, not a chord proxy oracle."""
-    point = gm.Point(1.5835173670280838, -0.9613796866574875, crs=4326)
+    point = gm.Point(1.5835173670280838, -0.9613796866574875, space=gm.Space(crs=4326))
     assert {cell.token for cell in gm.h3_cover(point, 2, cell_rule='overlap')} == {
         '82754ffffffffff',
         '82825ffffffffff',
     }
 
 
-def test_h3_within_never_uses_the_chord_proxy_as_a_containment_certificate() -> None:
-    """The true first H3 arc exits its own planar presentation polygon."""
+def test_h3_cell_polygon_retains_its_spherical_boundary() -> None:
+    """Cell polygon edges follow the H3 great-circle boundary."""
     h3 = h3_oracle()
-    import shapely
 
     cell = gm.H3Cell(0x82754FFFFFFFFFF)
     source = cell.polygon
@@ -1109,40 +1319,124 @@ def test_h3_within_never_uses_the_chord_proxy_as_a_containment_certificate() -> 
     assert midpoint_lon == pytest.approx(1.5835173670280838, abs=5e-15)
     assert midpoint_lat == pytest.approx(-0.9613796866574875, abs=5e-15)
 
-    source_ref = shapely.from_wkb(source.to_wkb())
-    assert not source_ref.covers(shapely.Point(midpoint_lon, midpoint_lat))
-    # Complete finite-universe oracle for this source: every r2 cell has an
-    # independently derived native vertex or exact minor-arc midpoint outside
-    # the planar source. Each is a constructive non-containment certificate,
-    # so the exact expected `within` set is empty without consulting a gometry
-    # cell polygon or predicate.
-    expected: set[str] = set()
-    for candidate in h3.get_res0_cells():
-        for token in h3.cell_to_children(candidate, 2):
-            native = h3.cell_to_boundary(token)
-            probes = list(native)
-            probes.extend(
-                _minor_great_circle_midpoint(left, right)
-                for left, right in pairwise((*native, native[0]))
+    (start_lat, start_lon), (end_lat, end_lon) = boundary[:2]
+    fraction = (midpoint_lon - start_lon) / (end_lon - start_lon)
+    chord_lat = start_lat + fraction * (end_lat - start_lat)
+    # At this longitude the spherical edge bows south of the chart chord.
+    # Keep both probes clear of the rounded boundary; the northern one is
+    # still below the chord and would be outside a chart-straight polygon.
+    assert midpoint_lat < chord_lat
+    offset = (chord_lat - midpoint_lat) / 4
+    outside = gm.Point(midpoint_lon, midpoint_lat - offset, space=source.space)
+    inside = gm.Point(midpoint_lon, midpoint_lat + offset, space=source.space)
+    assert source.space.model == 'spherical'
+    assert not gm.covers(source, outside)
+    assert gm.covers(source, inside)
+
+
+@pytest.mark.parametrize(
+    ('first', 'second', 'count'),
+    [
+        ('8001fffffffffff', '8003fffffffffff', 2),
+        ('81017ffffffffff', '8107bffffffffff', 3),
+    ],
+    ids=['shared-corners', 'face-crossing'],
+)
+def test_h3_neighbors_publish_one_shared_spherical_side(
+    first: str, second: str, count: int
+) -> None:
+    left, right = gm.H3Cell(first), gm.H3Cell(second)
+    forward, backward = left.edge(right), right.edge(left)
+    points = list(forward.line.coords)
+    assert len(points) == count
+    assert list(backward.line.coords) == points[::-1]
+    assert [list(line.coords) for line in gm.H3EdgeArray([forward, backward]).line] == [
+        points,
+        points[::-1],
+    ]
+    for cell, directed in [(left, points), (right, points[::-1])]:
+        ring = list(cell.polygon.exterior.coords)[:-1]
+        repeated = ring + ring[: count - 1]
+        assert any(repeated[i : i + count] == directed for i in range(len(ring)))
+
+
+def test_h3_within_includes_the_cell_of_its_own_polygon() -> None:
+    cell = gm.H3Cell(0x82754FFFFFFFFFF)
+    assert [
+        candidate.token
+        for candidate in gm.h3_cover(cell.polygon, cell.resolution, cell_rule='within')
+    ] == [cell.token]
+
+
+def test_h3_public_spherical_full_uses_all_rules_bbox_and_output_budget() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.Polygon.full(space=space)
+    expected = {cell.token for cell in gm.h3_base_cells()}
+    assert len(expected) == 122
+
+    for rule in ('center', 'within', 'overlap', 'bbox'):
+        actual = {
+            cell.token
+            for cell in gm.h3_cover(
+                source, resolution=0, cell_rule=rule, max_cells=len(expected)
             )
-            if all(
-                source_ref.covers(shapely.Point(longitude, latitude))
-                for latitude, longitude in probes
-            ):
-                expected.add(token)
-    assert expected == set()
-    within = gm.h3_cover(source, 2, cell_rule='within')
-    assert {candidate.token for candidate in within} == expected
-    assert not gm.covers(source, gm.Point(midpoint_lon, midpoint_lat, crs=4326))
+        }
+        assert actual == expected, rule
+        with pytest.raises(gm.ResourceLimitError, match='max_cells'):
+            gm.h3_cover(
+                source,
+                resolution=0,
+                cell_rule=rule,
+                max_cells=len(expected) - 1,
+            )
+
+    rows = gm.h3_cover(
+        gm.GeometryArray([source, None], space=space),
+        resolution=0,
+        cell_rule='overlap',
+        max_cells=len(expected),
+    )
+    assert len(rows) == 2
+    assert {cell.token for cell in rows[0]} == expected
+    assert rows[1] is None
 
 
-def test_h3_within_certifies_against_the_complete_component_union() -> None:
+def test_h3_chart_full_bbox_uses_the_complete_world_window() -> None:
+    full = gm.Polygon.full(space=gm.Space(crs=4326, model='chart'))
+    expected = {cell.token for cell in gm.h3_base_cells()}
+    assert {
+        cell.token for cell in gm.h3_cover(full, resolution=0, cell_rule='bbox')
+    } == expected
+
+
+def test_h3_public_spherical_overlap_uses_the_native_great_circle_path() -> None:
+    endpoints = ((30.0, -45.0), (30.0, 45.0))
+    midpoint_latitude, midpoint_longitude = _minor_great_circle_midpoint(*endpoints)
+    witness = gm.H3Cell(midpoint_longitude, midpoint_latitude, resolution=2)
+    spherical = gm.LineString(
+        [(longitude, latitude) for latitude, longitude in endpoints],
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    chart = gm.LineString(
+        [(longitude, latitude) for latitude, longitude in endpoints],
+        space=gm.Space(crs=4326, model='chart'),
+    )
+
+    spherical_cells = gm.h3_cover(spherical, resolution=2, cell_rule='overlap')
+    chart_cells = gm.h3_cover(chart, resolution=2, cell_rule='overlap')
+    assert witness in spherical_cells
+    assert witness not in chart_cells
+
+
+@pytest.mark.parametrize('model', ['chart', 'planar'], ids=['chart', 'literal-planar'])
+def test_h3_within_certifies_against_the_complete_component_union(model: str) -> None:
     """Two touching components jointly, but not individually, contain a cell."""
     cell = gm.H3Cell(0x82754FFFFFFFFFF)
     split = cell.center.x
-    left = gm.box(-10.0, -10.0, split, 10.0, crs=4326)
-    right = gm.box(split, -10.0, 10.0, 10.0, crs=4326)
-    source = gm.MultiPolygon([left, right], crs=4326)
+    space = gm.Space(crs=4326, model=model)
+    left = gm.box(-10.0, -10.0, split, 10.0, space=space)
+    right = gm.box(split, -10.0, 10.0, 10.0, space=space)
+    source = gm.MultiPolygon([left, right], space=space)
 
     assert cell not in gm.h3_cover(left, 2, cell_rule='within')
     assert cell not in gm.h3_cover(right, 2, cell_rule='within')
@@ -1159,32 +1453,45 @@ def test_h3_within_certifies_against_the_complete_component_union() -> None:
         '827eb7fffffffff',  # antimeridian neighbourhood
     ],
 )
-def test_h3_within_emits_no_cell_with_an_independent_spherical_arc_witness(
+def test_h3_within_uses_the_published_spherical_cell_polygon(
     token: str,
 ) -> None:
-    """Vertices and exact arc midpoints red-team nearby/special-cell outputs."""
-    h3 = h3_oracle()
-    import shapely
-
     owner = gm.H3Cell(token)
     source = owner.polygon
-    source_ref = shapely.from_wkb(source.to_wkb())
     coverage = gm.h3_cover(source, owner.resolution, cell_rule='within')
-    for emitted in coverage:
-        boundary = h3.cell_to_boundary(emitted.token)
-        probes = list(boundary)
-        probes.extend(
-            _minor_great_circle_midpoint(left, right)
-            for left, right in pairwise((*boundary, boundary[0]))
-        )
-        assert all(
-            source_ref.covers(shapely.Point(longitude, latitude))
-            for latitude, longitude in probes
-        ), emitted.token
+    assert gm.covers(source, source)
+    assert [cell.token for cell in coverage] == [owner.token]
+
+
+def test_h3_cell_complement_overlaps_its_boundary_but_does_not_cover_it() -> None:
+    cell = gm.h3_pentagons(1)[0]
+    polygon = cell.polygon
+    complement = gm.Polygon(list(polygon.exterior.coords)[::-1], space=polygon.space)
+    assert not gm.covers(complement, cell.center)
+    assert gm.intersects(complement, polygon)
+    assert not gm.covers(complement, polygon)
+    for rule in ('within', 'overlap', 'center'):
+        actual = {
+            candidate.token for candidate in gm.h3_cover(complement, 1, cell_rule=rule)
+        }
+        assert (cell.token in actual) == (rule == 'overlap'), rule
+
+
+@pytest.mark.parametrize('rule', ['within', 'overlap'])
+def test_h3_area_cover_matches_ordinary_predicates_on_the_complete_base_grid(
+    rule: str,
+) -> None:
+    source = gm.H3Cell('8009fffffffffff').polygon
+    predicate = gm.covers if rule == 'within' else gm.intersects
+    expected_ids = {
+        cell.token for cell in gm.h3_base_cells() if predicate(source, cell.polygon)
+    }
+    actual_ids = {cell.token for cell in gm.h3_cover(source, 0, cell_rule=rule)}
+    assert actual_ids == expected_ids
 
 
 def test_h3_cover_north_polar_cap_exact() -> None:
-    source = gm.box(-180.0, 70.0, 180.0, 90.0, crs=4326)
+    source = gm.box(-180.0, 70.0, 180.0, 90.0, space=gm.Space(crs=4326))
     actual = _assert_h3_cover_universe_equal(
         source, 1, rules=('overlap', 'center', 'bbox')
     )
@@ -1203,7 +1510,7 @@ def test_h3_public_pole_points_reach_the_leaf_traversal(
     The finite r1 universe is the analytic oracle. This fails if a parent or
     leaf bbox prunes the signed full-turn pole before the exact arc relation.
     """
-    point = gm.Point(longitude, latitude, crs=4326)
+    point = gm.Point(longitude, latitude, space=gm.Space(crs=4326))
     # A pole-adjacent point retains its H3 owner through conservative bbox
     # traversal. The planar reference bbox deliberately cannot model that.
     actual = _actual_h3_rule_ids(point, 1, rules=('overlap', 'center', 'bbox'))
@@ -1230,7 +1537,9 @@ def test_h3_exact_pole_lines_are_point_carriers_through_neighbourhood(
         latitudes.append(math.nextafter(latitudes[-1], 0.0))
     latitudes.append(math.nextafter(pole, math.copysign(math.inf, pole)))
     for latitude in latitudes:
-        source = gm.LineString([(-10.0, latitude), (10.0, latitude)], crs=4326)
+        source = gm.LineString(
+            [(-10.0, latitude), (10.0, latitude)], space=gm.Space(crs=4326)
+        )
         for rule in ('overlap', 'bbox'):
             coverage = gm.h3_cover(source, resolution=2, cell_rule=rule, max_cells=1)
             assert {cell.token for cell in coverage} == {owner}, (
@@ -1249,8 +1558,8 @@ def _pole_neighbourhood_shapes(latitude: float, longitude: float) -> dict[str, A
         (longitude - 10.0, latitude),
     ]
     return {
-        'point': gm.Point(longitude, latitude, crs=4326),
-        'polygon': gm.Polygon(cap, crs=4326),
+        'point': gm.Point(longitude, latitude, space=gm.Space(crs=4326)),
+        'polygon': gm.Polygon(cap, space=gm.Space(crs=4326)),
     }
 
 
@@ -1305,11 +1614,13 @@ def test_h3_pole_component_decomposition_merges_before_its_global_budget() -> No
     then charge `max_cells` only after the deduplicated union is known.
     """
     polar_latitude = math.nextafter(90.0, 0.0)
-    polar = gm.LineString([(-10.0, polar_latitude), (10.0, polar_latitude)], crs=4326)
-    ordinary = gm.LineString([(0.0, 0.0), (1.0, 1.0)], crs=4326)
+    polar = gm.LineString(
+        [(-10.0, polar_latitude), (10.0, polar_latitude)], space=gm.Space(crs=4326)
+    )
+    ordinary = gm.LineString([(0.0, 0.0), (1.0, 1.0)], space=gm.Space(crs=4326))
     for aggregate in (
-        gm.MultiLineString([polar, ordinary], crs=4326),
-        gm.GeometryCollection([polar, ordinary], crs=4326),
+        gm.MultiLineString([polar, ordinary], space=gm.Space(crs=4326)),
+        gm.GeometryCollection([polar, ordinary], space=gm.Space(crs=4326)),
     ):
         rule = 'bbox'
         component_union = {
@@ -1331,7 +1642,7 @@ def test_h3_pole_component_decomposition_merges_before_its_global_budget() -> No
 
 
 def test_h3_cover_partial_north_cap_exact() -> None:
-    source = gm.box(0.0, 70.0, 10.0, 90.0, crs=4326)
+    source = gm.box(0.0, 70.0, 10.0, 90.0, space=gm.Space(crs=4326))
     actual = _assert_h3_cover_universe_equal(
         source, 1, rules=('overlap', 'center', 'bbox')
     )
@@ -1341,7 +1652,7 @@ def test_h3_cover_partial_north_cap_exact() -> None:
 def test_h3_cover_source_gate_counterexample_barrier_gate() -> None:
     """box(0,60,60,88) r2: the outline reaches the polar cell."""
     h3 = h3_oracle()
-    source = gm.box(0.0, 60.0, 60.0, 88.0, crs=4326)
+    source = gm.box(0.0, 60.0, 60.0, 88.0, space=gm.Space(crs=4326))
     actual = _assert_h3_cover_universe_equal(
         source, 2, expected_counts=(104, 56, 77, 104)
     )
@@ -1351,17 +1662,23 @@ def test_h3_cover_source_gate_counterexample_barrier_gate() -> None:
 
 
 def test_h3_cover_south_polar_symmetry() -> None:
-    full = gm.box(-180.0, -90.0, 180.0, -70.0, crs=4326)
-    partial = gm.box(-60.0, -90.0, 0.0, -70.0, crs=4326)
+    full = gm.box(-180.0, -90.0, 180.0, -70.0, space=gm.Space(crs=4326))
+    partial = gm.box(-60.0, -90.0, 0.0, -70.0, space=gm.Space(crs=4326))
     _assert_h3_cover_universe_equal(full, 1, rules=('center', 'bbox'))
     _assert_h3_cover_universe_equal(partial, 1, rules=('center', 'bbox'))
-    north = gm.box(-180.0, 70.0, 180.0, 90.0, crs=4326)
+    north = gm.box(-180.0, 70.0, 180.0, 90.0, space=gm.Space(crs=4326))
     assert len(gm.h3_cover(full, 1)) == len(gm.h3_cover(north, 1))
 
 
 def test_h3_cover_full_longitude_nonpolar_band() -> None:
     h3 = h3_oracle()
-    source = gm.box(-180.0, -4.0, 180.0, 4.0, crs=4326)
+    source = gm.box(
+        -180.0,
+        -4.0,
+        180.0,
+        4.0,
+        space=gm.Space(crs=4326, model='chart'),
+    )
     actual = {cell.token for cell in gm.h3_cover(source, 1, cell_rule='within')}
     expected = _analytic_h3_within_box(h3, 1, -180.0, -4.0, 180.0, 4.0)
     assert expected
@@ -1372,41 +1689,137 @@ def test_h3_cover_raw_antimeridian_polygon() -> None:
     """The exact carrier owns the raw seam source, not a historical split."""
     source = gm.Polygon(
         [(179.0, -5.0), (-179.0, -5.0), (-179.0, 5.0), (179.0, 5.0)],
-        crs=4326,
+        space=gm.Space(crs=4326, model='chart'),
     )
-    split = source.split_antimeridian()
+    split = source.to_space(gm.Space(crs=4326, model='planar'))
     for longitude, expected in ((179.5, True), (-179.5, True), (0.0, False)):
-        point = gm.Point(longitude, 0.0, crs=4326)
+        point = gm.Point(longitude, 0.0, space=gm.Space(crs=4326, model='chart'))
         assert gm.contains(source, point) is expected
-        assert gm.contains(split, point) is expected
+        planar_point = point.to_space(gm.Space(crs=4326, model='planar'))
+        assert gm.contains(split, planar_point) is expected
         assert gm.intersects(source, point) is expected
-        assert gm.intersects(split, point) is expected
-    actual = _assert_h3_cover_universe_equal(source, 2, expected_counts=(9, 0, 4, 10))
-    extra_bbox_only = gm.H3Cell(0x827FB7FFFFFFFFF)
-    assert int(extra_bbox_only) not in actual['overlap']
-    assert int(extra_bbox_only) in actual['bbox']
-    # `split_antimeridian()` materializes different straight lon/lat edges.
+        assert gm.intersects(split, planar_point) is expected
+    actual = _assert_h3_cover_universe_equal(source, 2, expected_counts=(9, 0, 4, 9))
+    near_seam = gm.H3Cell(0x827FB7FFFFFFFFF)
+    # The northwest cell edge crosses longitude -179° between -6° and -5°.
+    # The -5° band misses that cell; extending it to -6° makes real contact.
+    assert int(near_seam) not in actual['overlap']
+    extended = gm.Polygon(
+        [(179.0, -6.0), (-179.0, -6.0), (-179.0, 5.0), (179.0, 5.0)],
+        space=source.space,
+    )
+    assert near_seam in gm.h3_cover(extended, 2, cell_rule='overlap')
+    # The planar conversion materializes straight longitude/latitude edges.
     # It is a planar working representation, not source authority, so raw and
     # split polygons are deliberately not required to select the same H3 set.
 
 
+def test_h3_public_planar_lap_and_chart_waypoints_keep_distinct_support() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    chart = gm.Space(crs=4326, model='chart')
+    literal_lap = gm.LineString([(0.0, 0.0), (360.0, 0.0)], space=planar)
+    chart_alias = gm.LineString([(0.0, 0.0), (360.0, 0.0)], space=chart)
+    chart_lap = gm.LineString(
+        [(0.0, 0.0), (120.0, 0.0), (240.0, 0.0), (0.0, 0.0)], space=chart
+    )
+    far_cell = gm.H3Cell(100.0, 0.0, resolution=1)
+
+    assert gm.covers(literal_lap, gm.Point(100.0, 0.0, space=planar))
+    assert not gm.covers(chart_alias, gm.Point(100.0, 0.0, space=chart))
+    assert far_cell in gm.h3_cover(literal_lap, 1, cell_rule='overlap')
+    assert far_cell not in gm.h3_cover(chart_alias, 1, cell_rule='overlap')
+    assert far_cell in gm.h3_cover(chart_lap, 1, cell_rule='overlap')
+    zero_cell = gm.H3Cell(0.0, 0.0, resolution=1)
+    distant_alias = gm.Point(720.0, 0.0, space=planar)
+    assert [
+        cell.token for cell in gm.h3_cover(distant_alias, 1, cell_rule='overlap')
+    ] == [zero_cell.token]
+    center = zero_cell.center
+    exact_center = gm.Point(center.x, center.y, space=planar)
+    assert [
+        cell.token for cell in gm.h3_cover(exact_center, 1, cell_rule='center')
+    ] == [zero_cell.token]
+
+
+def test_h3_planar_within_subtracts_holes_before_alias_union() -> None:
+    space = gm.Space(crs=4326, model='planar')
+    cell = gm.H3Cell(0.0, 0.0, resolution=1)
+    center = cell.center
+
+    def region(east: float, with_hole: bool) -> gm.Geometry:
+        west, south, north = center.x - 20.0, center.y - 20.0, center.y + 20.0
+        shell = [
+            (west, south),
+            (east, south),
+            (east, north),
+            (west, north),
+            (west, south),
+        ]
+        holes = (
+            [
+                [
+                    (center.x - 1.0, center.y - 1.0),
+                    (center.x - 1.0, center.y + 1.0),
+                    (center.x + 1.0, center.y + 1.0),
+                    (center.x + 1.0, center.y - 1.0),
+                    (center.x - 1.0, center.y - 1.0),
+                ]
+            ]
+            if with_hole
+            else []
+        )
+        return gm.Polygon(shell, holes=holes, space=space)
+
+    def within(source: gm.Geometry) -> set[str]:
+        return {covered.token for covered in gm.h3_cover(source, 1, cell_rule='within')}
+
+    assert cell.token in within(region(center.x + 20.0, with_hole=False))
+    assert cell.token not in within(region(center.x + 20.0, with_hole=True))
+    # A second literal sheet covers the cell's physical image even though the
+    # hole removes its center only from the first sheet.
+    assert cell.token in within(region(center.x + 380.0, with_hole=True))
+
+
+def test_h3_chart_within_keeps_a_selected_large_left_side() -> None:
+    excluded = gm.H3Cell(0.0, 0.0, resolution=0)
+    center = excluded.center
+    coordinates = [
+        (center.x - 0.1, center.y - 0.1),
+        (center.x - 0.1, center.y + 0.1),
+        (center.x + 0.1, center.y + 0.1),
+        (center.x + 0.1, center.y - 0.1),
+        (center.x - 0.1, center.y - 0.1),
+    ]
+    ring = ', '.join(f'{x!r} {y!r}' for x, y in coordinates)
+    source = gm.from_wkt(
+        f'POLYGON (({ring}))',
+        crs=4326,
+        model='chart',
+        convention='left',
+    )
+    all_cells = {cell.token for cell in gm.h3_base_cells()}
+    within = {cell.token for cell in gm.h3_cover(source, 0, cell_rule='within')}
+    overlap = {cell.token for cell in gm.h3_cover(source, 0, cell_rule='overlap')}
+
+    assert within == all_cells - {excluded.token}
+    assert overlap == all_cells
+
+
 def test_h3_cover_polar_ring_winding_is_orientation_invariant() -> None:
     """Reversing a polar ring keeps its physical cap and overlap IDs."""
-
-    def lat_ring(latitude: float, reverse: bool = False) -> list[tuple[float, float]]:
-        # Three unique longitudes are the minimum valid polygon ring. The
-        # resolution-0 cover is the smallest H3 traversal that exposes the
-        # old signed-roof mismatch: north 14/119 and south 119/14.
-        longitudes = (-180.0, -60.0, 60.0)
-        coordinates = [(float(longitude), latitude) for longitude in longitudes]
-        if reverse:
-            coordinates.reverse()
-        coordinates.append(coordinates[0])
-        return coordinates
-
     for latitude, north in ((60.0, True), (-60.0, False)):
-        forward = gm.Polygon(lat_ring(latitude), crs=4326)
-        reverse = gm.Polygon(lat_ring(latitude, reverse=True), crs=4326)
+        longitudes = (-180, -60, 60, -180) if north else (-180, 60, -60, -180)
+        ring = ', '.join(f'{longitude} {latitude}' for longitude in longitudes)
+        forward = gm.from_wkt(
+            f'POLYGON(({ring}))', crs=4326, model='chart', convention='left'
+        )
+        reverse = forward.reverse()
+        assert forward.is_valid and reverse.is_valid
+        for shape in (forward, reverse):
+            assert gm.covers(
+                shape, gm.Point(0, 85 if north else -85, space=shape.space)
+            )
+            assert not gm.covers(shape, gm.Point(0, 0, space=shape.space))
         forward_cells = gm.h3_cover(forward, 0, cell_rule='overlap')
         reverse_cells = gm.h3_cover(reverse, 0, cell_rule='overlap')
         forward_ids = {cell.token for cell in forward_cells}
@@ -1422,25 +1835,18 @@ def test_h3_cover_polar_ring_winding_is_orientation_invariant() -> None:
 
 
 def test_h3_cover_polar_annulus() -> None:
-    """Minimal checked annulus catches loss of the hole in the split image."""
-
-    def lat_ring(latitude: float) -> list[tuple[float, float]]:
-        return [
-            (-180.0, latitude),
-            (-60.0, latitude),
-            (60.0, latitude),
-            (-180.0, latitude),
-        ]
-
-    source = gm.Polygon(lat_ring(60.0), [lat_ring(80.0)], crs=4326)
+    """A directed Chart cap with a hole selects the intervening latitudes."""
+    source = gm.from_wkt(
+        'POLYGON((-180 60,-60 60,60 60,-180 60),(-180 80,60 80,-60 80,-180 80))',
+        crs=4326,
+        model='chart',
+        convention='left',
+    )
+    assert source.is_valid
+    assert gm.covers(source, gm.Point(0, 70, space=source.space))
+    assert not gm.covers(source, gm.Point(0, 85, space=source.space))
     universe = gm.h3_base_cells().uncompact(0)
-    expected = {
-        int(cell)
-        for cell, included in zip(
-            universe, gm.covers(source, universe.center), strict=True
-        )
-        if included
-    }
+    expected = {int(cell) for cell in universe if 60 <= cell.center.y <= 80}
     assert len(expected) == 9
     actual = {
         int(cell)
@@ -1449,11 +1855,7 @@ def test_h3_cover_polar_annulus() -> None:
     assert actual == expected
 
     overlap = gm.h3_cover(source, 1, cell_rule='overlap')
-    hole_cell = next(
-        cell
-        for cell in sorted(overlap, key=int)
-        if cell.center.y > 80.0 and not gm.covers(source, cell.center)
-    )
+    hole_cell = next(cell for cell in sorted(overlap, key=int) if cell.center.y > 80.0)
     center = gm.h3_cover(source, 1, cell_rule='center')
     assert hole_cell in overlap
     assert hole_cell not in center
@@ -1462,9 +1864,9 @@ def test_h3_cover_polar_annulus() -> None:
 
 
 def test_h3_cover_multipart_polar_plus_midlatitude() -> None:
-    polar = gm.box(0.0, 80.0, 10.0, 90.0, crs=4326)
-    mid = gm.box(10.0, 0.0, 20.0, 10.0, crs=4326)
-    source = gm.MultiPolygon([polar, mid], crs=4326)
+    polar = gm.box(0.0, 80.0, 10.0, 90.0, space=gm.Space(crs=4326))
+    mid = gm.box(10.0, 0.0, 20.0, 10.0, space=gm.Space(crs=4326))
+    source = gm.MultiPolygon([polar, mid], space=gm.Space(crs=4326))
     actual = _assert_h3_cover_universe_equal(
         source, 1, rules=('overlap', 'center', 'bbox')
     )
@@ -1480,9 +1882,9 @@ def test_h3_multipart_global_uncertainty_keeps_independent_component_caps() -> N
     Each component is covered independently from its exact source, and the
     multipart cover must be exactly that disjoint union.
     """
-    polar = gm.box(-180.0, 70.0, 180.0, 90.0, crs=4326)
-    middle = gm.box(10.0, 0.0, 18.0, 8.0, crs=4326)
-    multipart = gm.MultiPolygon([polar, middle], crs=4326)
+    polar = gm.box(-180.0, 70.0, 180.0, 90.0, space=gm.Space(crs=4326))
+    middle = gm.box(10.0, 0.0, 18.0, 8.0, space=gm.Space(crs=4326))
+    multipart = gm.MultiPolygon([polar, middle], space=gm.Space(crs=4326))
     polar_ids = {cell.token for cell in gm.h3_cover(polar, 2, cell_rule='bbox')}
     middle_ids = {cell.token for cell in gm.h3_cover(middle, 2, cell_rule='bbox')}
     combined_ids = {cell.token for cell in gm.h3_cover(multipart, 2, cell_rule='bbox')}
@@ -1496,9 +1898,9 @@ def test_h3_multipart_global_uncertainty_keeps_independent_component_caps() -> N
 
 def test_h3_multipart_cap_charges_the_incremental_union() -> None:
     """The cap counts the multipart union, not either component alone."""
-    polar = gm.box(-180.0, 70.0, 180.0, 90.0, crs=4326)
-    middle = gm.box(10.0, 0.0, 18.0, 8.0, crs=4326)
-    multipart = gm.MultiPolygon([polar, middle], crs=4326)
+    polar = gm.box(-180.0, 70.0, 180.0, 90.0, space=gm.Space(crs=4326))
+    middle = gm.box(10.0, 0.0, 18.0, 8.0, space=gm.Space(crs=4326))
+    multipart = gm.MultiPolygon([polar, middle], space=gm.Space(crs=4326))
     total = len(gm.h3_cover(multipart, 2, cell_rule='bbox', max_cells=None))
     assert total > len(gm.h3_cover(polar, 2, cell_rule='bbox'))
     with pytest.raises(gm.ResourceLimitError, match='max_cells'):
@@ -1507,7 +1909,7 @@ def test_h3_multipart_cap_charges_the_incremental_union() -> None:
 
 
 def test_h3_cover_pentagon_neighborhood() -> None:
-    source = gm.box(10.0, 64.0, 11.0, 65.0, crs=4326)
+    source = gm.box(10.0, 64.0, 11.0, 65.0, space=gm.Space(crs=4326))
     pentagon = gm.H3Cell(0x820807FFFFFFFFF)
     assert pentagon.resolution == 2
     assert len(pentagon.grid_ring(1)) == 5
@@ -1518,33 +1920,27 @@ def test_h3_cover_fast_path_controls_unchanged() -> None:
     """Ordinary mid-latitude sources retain exact visible rule sets."""
     cases: list[gm.Geometry] = [
         gm.Polygon(
-            [
-                (21.0, 52.0),
-                (21.5, 52.0),
-                (21.5, 52.5),
-                (21.0, 52.5),
-                (21.0, 52.0),
-            ],
-            [
-                [
-                    (21.1, 52.1),
-                    (21.4, 52.1),
-                    (21.4, 52.4),
-                    (21.1, 52.4),
-                    (21.1, 52.1),
-                ]
-            ],
-            crs=4326,
+            [(21.0, 52.0), (21.5, 52.0), (21.5, 52.5), (21.0, 52.5), (21.0, 52.0)],
+            [[(21.1, 52.1), (21.4, 52.1), (21.4, 52.4), (21.1, 52.4), (21.1, 52.1)]],
+            space=gm.Space(crs=4326),
         ),
-        gm.box(170.0, -5.0, 175.0, 5.0, crs=4326),
+        gm.box(170.0, -5.0, 175.0, 5.0, space=gm.Space(crs=4326)),
     ]
     for source in cases:
         _assert_h3_cover_universe_equal(source, 1, rules=('center', 'bbox'))
 
 
 def test_h3_cover_polar_pickle_roundtrip() -> None:
-    source = gm.box(-180.0, 70.0, 180.0, 90.0, crs=4326)
+    source = gm.box(-180.0, 70.0, 180.0, 90.0, space=gm.Space(crs=4326))
     for rule in ('overlap', 'within', 'center', 'bbox'):
         cov = gm.h3_cover(source, 1, cell_rule=rule)
         restored = pickle.loads(pickle.dumps(cov))
         assert {int(c) for c in restored} == {int(c) for c in cov}
+
+
+def test_h3_center_reconstructed_as_an_ordinary_point_is_a_closed_match() -> None:
+    cell = gm.H3Cell('862830017ffffff')
+    center = cell.center
+    point = gm.Point(center.x, center.y, space=center.space)
+    cover = gm.h3_cover(point, cell.resolution, cell_rule='center', max_cells=1)
+    assert [candidate.token for candidate in cover] == [cell.token]

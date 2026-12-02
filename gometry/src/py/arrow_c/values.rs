@@ -17,6 +17,7 @@ use pyo3::types::{PyCapsule, PyTuple};
 use super::admitted::{AdmittedArrowSchema, AdmittedDictionary, MovedArrowShell};
 use super::{ArrowArray, ArrowSchema, array_capsule_name, capsule_pointer, schema_capsule_name};
 use crate::py::arrow::arrow_import_error;
+use crate::py::support::gometry_lib_module;
 
 const _: () = {
     assert!(size_of::<ArrowArray>() == size_of::<FFI_ArrowArray>());
@@ -339,8 +340,7 @@ impl ArrowValue {
         let detached = detached.get();
         let schema = super::state::schema_to_python(py, &detached.schema)?;
         let data = super::state::data_to_python(py, &detached.data)?;
-        let restore = crate::py::support::gometry_lib_module(py)?
-            .getattr(pyo3::intern!(py, "_restore_arrow_value"))?;
+        let restore = gometry_lib_module(py)?.getattr(pyo3::intern!(py, "_restore_arrow_value"))?;
         (restore, (schema, data)).into_py_any(py)
     }
 

@@ -1375,7 +1375,7 @@ def test_repaired_grid_drops_polygon_remnants_but_keeps_original_line_fields(
     assert len(parts) == 1
     assert parts[0].coords.to_nested() == [(0.0, 2.0, 7.0, 4.0), (2.0, 2.0, 11.0, 8.0)]
     if model == 'spherical':
-        assert isinstance(collapsed.repair(), gm.LineString)
+        assert isinstance(collapsed.make_valid(), gm.LineString)
 
 
 @pytest.mark.parametrize('model', ['chart', 'spherical'])
@@ -1398,7 +1398,7 @@ def test_repaired_grid_does_not_infer_background_from_a_reconstructed_ring() -> 
     bowtie = gm.Polygon(ring, space=space)
     rounded = bowtie.snap_to_grid(1)
     assert not rounded.is_valid
-    repaired = rounded.repair()
+    repaired = rounded.make_valid()
     assert repaired.is_valid and isinstance(repaired, gm.MultiPolygon)
     # One valid lobe is bounded by an off-grid crossing near (0, 0).
     # Re-quantization erases that new ring, which has no original side binding.

@@ -60,7 +60,7 @@ ambiguous = gm.Polygon([(0, -10), (120, -10), (240, -10), (360, -10), (300, 10),
 explicit = gm.Polygon([(0, 60), (120, 60), (240, 60), (360, 60), (360, 90), (0, 90), (0, 60)], space=chart)
 
 print("ambiguous ring:", ambiguous.validate().code)
-print("explicit pole closure:", explicit.validate().valid)
+print("explicit pole closure:", explicit.validate().is_valid)
 ```
 
 A closing full-period edge can cancel an earlier traversal, so a full-period

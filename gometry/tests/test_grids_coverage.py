@@ -310,7 +310,7 @@ def test_rectangular_covers_preserve_planar_and_spherical_source_models() -> Non
     assert geohash_owner in gm.geohash_cover(literal, 4, cell_rule='bbox')
     assert geohash_owner not in gm.geohash_cover(seam, 4, cell_rule='bbox')
 
-    tile_owner = gm.Tile(lon=0.0, lat=0.0, zoom=5)
+    tile_owner = gm.Tile(0.0, 0.0, zoom=5)
     assert tile_owner in gm.tile_cover(literal, 5, cell_rule='overlap')
     assert tile_owner not in gm.tile_cover(seam, 5, cell_rule='overlap')
     assert tile_owner in gm.tile_cover(literal, 5, cell_rule='bbox')
@@ -320,7 +320,7 @@ def test_rectangular_covers_preserve_planar_and_spherical_source_models() -> Non
     arc = gm.LineString([(-45.0, 60.0), (45.0, 60.0)], space=spherical)
     chart_arc = gm.LineString([(-45.0, 60.0), (45.0, 60.0)], space=chart)
     arc_geohash = gm.GeohashCell(0.0, 67.7, precision=4)
-    arc_tile = gm.Tile(lon=0.0, lat=67.7, zoom=4)
+    arc_tile = gm.Tile(0.0, 67.7, zoom=4)
     assert arc_geohash in gm.geohash_cover(arc, 4, cell_rule='overlap')
     assert arc_geohash not in gm.geohash_cover(chart_arc, 4, cell_rule='overlap')
     assert arc_tile in gm.tile_cover(arc, 4, cell_rule='overlap')

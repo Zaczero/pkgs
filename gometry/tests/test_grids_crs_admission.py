@@ -126,7 +126,10 @@ def test_h3_point_columns_keep_budget_order_after_batch_admission(
         [-30.0, 10.0, 91.0],
         space=gm.Space(crs=4267, model='planar'),
     )
-    with pytest.raises(gm.GeometryError, match=failure) as caught:
+    expected_error = (
+        gm.ResourceLimitError if max_cells is not None else gm.GeometryError
+    )
+    with pytest.raises(expected_error, match=failure) as caught:
         gm.h3_cover(
             points,
             resolution=0,

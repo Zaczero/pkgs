@@ -72,7 +72,7 @@ def _extent(value: SupportsIndex) -> int:
         raise TypeError('extent must be a positive uint32')
     result = index(value)
     if not 0 < result <= (1 << 32) - 1:
-        raise ValueError('extent must be a positive uint32')
+        raise GeometryError('extent must be a positive uint32')
     return result
 
 
@@ -81,7 +81,7 @@ def _buffer(value: SupportsIndex) -> int:
         raise TypeError('buffer must be a nonnegative integer')
     result = index(value)
     if result < 0:
-        raise ValueError('buffer must be a nonnegative integer')
+        raise GeometryError('buffer must be a nonnegative integer')
     return result
 
 

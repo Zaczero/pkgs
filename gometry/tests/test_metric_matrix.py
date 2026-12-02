@@ -2339,8 +2339,8 @@ def test_selected_sphere_preserves_admitted_oblate_source(model):
     definition = '+proj=longlat +a=7000000 +b=6953333.333333333 +type=crs'
     space = gm.Space(crs=definition, model=model)
     ellipsoid = space.crs.info['ellipsoid']
-    assert ellipsoid['semi_major_metre'] == pytest.approx(7_000_000, rel=0, abs=1e-7)
-    assert ellipsoid['semi_minor_metre'] == pytest.approx(
+    assert ellipsoid['semi_major_meter'] == pytest.approx(7_000_000, rel=0, abs=1e-7)
+    assert ellipsoid['semi_minor_meter'] == pytest.approx(
         6_953_333.333333333, rel=0, abs=1e-7
     )
     assert space.crs == gm.CRS(definition)
@@ -2646,10 +2646,10 @@ def test_sampling_selected_sphere_preserves_admitted_oblate_source():
     definition = '+proj=longlat +a=7000000 +b=6953333.333333333 +type=crs'
     space = gm.Space(crs=definition, model='spherical')
     assert space.crs == gm.CRS(definition)
-    assert space.crs.info['ellipsoid']['semi_major_metre'] == pytest.approx(
+    assert space.crs.info['ellipsoid']['semi_major_meter'] == pytest.approx(
         7_000_000, rel=0, abs=1e-7
     )
-    assert space.crs.info['ellipsoid']['semi_minor_metre'] == pytest.approx(
+    assert space.crs.info['ellipsoid']['semi_minor_meter'] == pytest.approx(
         6_953_333.333333333, rel=0, abs=1e-7
     )
     point = gm.Point(0, 0, space=space)

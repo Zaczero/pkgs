@@ -273,7 +273,7 @@ Examples
 >>> import gometry as gm
 >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
 >>> report = bowtie.validate()
->>> (report.valid, report.reason)
+>>> (report.is_valid, report.reason)
 (False, 'exterior ring has a self-intersection')";
 }
 

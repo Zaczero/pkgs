@@ -78,13 +78,15 @@ def train() -> None:
 
     rng = random.Random(2026112701)
     units = 0
+    proj_space = gm.Space(crs=3857)
+    geo_space = gm.Space(crs=4326)
 
     # 1. Projected Cartesian geometries: packed points, lines, rectangles,
     #    irregular polygons, holed polygons, and self-intersecting polygons.
     n_pts = 8_000
     px = np.array([rng.uniform(0.0, 50_000.0) for _ in range(n_pts)], dtype=np.float64)
     py = np.array([rng.uniform(0.0, 50_000.0) for _ in range(n_pts)], dtype=np.float64)
-    pts_proj = gm.points(px, py, crs=3857)
+    pts_proj = gm.points(px, py, space=proj_space)
     units += 1
 
     # Grid of edge-sharing parcels for coverage operations & spatial indexing.
@@ -94,8 +96,8 @@ def train() -> None:
     for r in range(grid_n):
         for c in range(grid_n):
             x0, y0 = c * cell, r * cell
-            parcels_list.append(gm.box(x0, y0, x0 + cell, y0 + cell, crs=3857))
-    parcels = gm.GeometryArray(parcels_list, crs=3857)
+            parcels_list.append(gm.box(x0, y0, x0 + cell, y0 + cell, space=proj_space))
+    parcels = gm.GeometryArray(parcels_list, space=proj_space)
     units += 1
 
     # Irregular, holed, and bowtie polygons + lines for predicates, overlay,
@@ -112,14 +114,14 @@ def train() -> None:
         rad = rng.uniform(250.0, 1_400.0)
         sides = 7 + (i % 9)
         shell = _regular_ngon(cx, cy, rad, sides, i * 0.31)
-        poly_a_list.append(gm.Polygon(shell, crs=3857))
+        poly_a_list.append(gm.Polygon(shell, space=proj_space))
         shell_b = _regular_ngon(
             cx + rad * 0.45, cy + rad * 0.35, rad * 0.9, sides, i * 0.17
         )
-        poly_b_list.append(gm.Polygon(shell_b, crs=3857))
+        poly_b_list.append(gm.Polygon(shell_b, space=proj_space))
         if i % 3 == 0:
             hole = _regular_ngon(cx, cy, rad * 0.42, 6, 0.2)
-            holed_list.append(gm.Polygon(shell, [hole], crs=3857))
+            holed_list.append(gm.Polygon(shell, [hole], space=proj_space))
         if i < 60:
             invalid_list.append(
                 gm.Polygon(
@@ -130,37 +132,41 @@ def train() -> None:
                         (cx - rad, cy + rad),
                         (cx - rad, cy - rad),
                     ],
-                    crs=3857,
+                    space=proj_space,
                 )
             )
         line_pts = [
             (cx + rng.uniform(-rad, rad), cy + rng.uniform(-rad, rad))
             for _ in range(4 + (i % 6))
         ]
-        lines_list.append(gm.LineString(line_pts, crs=3857))
+        lines_list.append(gm.LineString(line_pts, space=proj_space))
         lines_b_list.append(
             gm.LineString(
-                [(x + rad * 0.15, y - rad * 0.1) for x, y in line_pts], crs=3857
+                [(x + rad * 0.15, y - rad * 0.1) for x, y in line_pts],
+                space=proj_space,
             )
         )
 
-    polys_a = gm.GeometryArray(poly_a_list, crs=3857)
-    polys_b = gm.GeometryArray(poly_b_list, crs=3857)
-    lines = gm.GeometryArray(lines_list, crs=3857)
-    lines_b = gm.GeometryArray(lines_b_list, crs=3857)
-    holed_polys = gm.GeometryArray(holed_list, crs=3857)
-    invalid_polys = gm.GeometryArray(invalid_list, crs=3857)
+    polys_a = gm.GeometryArray(poly_a_list, space=proj_space)
+    polys_b = gm.GeometryArray(poly_b_list, space=proj_space)
+    lines = gm.GeometryArray(lines_list, space=proj_space)
+    lines_b = gm.GeometryArray(lines_b_list, space=proj_space)
+    holed_polys = gm.GeometryArray(holed_list, space=proj_space)
+    invalid_polys = gm.GeometryArray(invalid_list, space=proj_space)
     mixed_proj = gm.GeometryArray(
         [
-            *[gm.Point(float(px[i]), float(py[i]), crs=3857) for i in range(250)],
+            *[
+                gm.Point(float(px[i]), float(py[i]), space=proj_space)
+                for i in range(250)
+            ],
             *lines_list[:250],
             *parcels_list[:250],
             *holed_list[:130],
         ],
-        crs=3857,
+        space=proj_space,
     )
     site_cloud = gm.MultiPoint(
-        [(float(px[i]), float(py[i])) for i in range(180)], crs=3857
+        [(float(px[i]), float(py[i])) for i in range(180)], space=proj_space
     )
     units += 6
 
@@ -169,8 +175,8 @@ def train() -> None:
     vy0 = np.array([rng.uniform(0.0, 44_000.0) for _ in range(128)])
     vw = np.array([rng.uniform(1_200.0, 5_500.0) for _ in range(128)])
     vh = np.array([rng.uniform(1_200.0, 5_500.0) for _ in range(128)])
-    viewports = gm.boxes(vx0, vy0, vx0 + vw, vy0 + vh, crs=3857)
-    scalar_rect = gm.box(5_000.0, 5_000.0, 22_000.0, 22_000.0, crs=3857)
+    viewports = gm.boxes(vx0, vy0, vx0 + vw, vy0 + vh, space=proj_space)
+    scalar_rect = gm.box(5_000.0, 5_000.0, 22_000.0, 22_000.0, space=proj_space)
 
     idx_mixed = gm.SpatialIndex(mixed_proj)
     idx_parcels = gm.SpatialIndex(parcels)
@@ -227,8 +233,8 @@ def train() -> None:
     lats_a = np.array([rng.uniform(-65.0, 65.0) for _ in range(4_000)])
     lons_b = np.array([rng.uniform(-165.0, 165.0) for _ in range(4_000)])
     lats_b = np.array([rng.uniform(-65.0, 65.0) for _ in range(4_000)])
-    gpts_a = gm.points(lons_a, lats_a, crs=4326)
-    gpts_b = gm.points(lons_b, lats_b, crs=4326)
+    gpts_a = gm.points(lons_a, lats_a, space=geo_space)
+    gpts_b = gm.points(lons_b, lats_b, space=geo_space)
 
     geo_polys_list = []
     geo_lines_list = []
@@ -239,23 +245,23 @@ def train() -> None:
         shell = _regular_ngon(lon0, lat0, rad, 10 + (i % 12), i * 0.23)
         if i % 4 == 0:
             hole = _regular_ngon(lon0, lat0, rad * 0.35, 6, 0.1)
-            geo_polys_list.append(gm.Polygon(shell, [hole], crs=4326))
+            geo_polys_list.append(gm.Polygon(shell, [hole], space=geo_space))
         else:
-            geo_polys_list.append(gm.Polygon(shell, crs=4326))
+            geo_polys_list.append(gm.Polygon(shell, space=geo_space))
         geo_lines_list.append(
             gm.LineString(
                 [
                     (lon0 + k * 0.05, lat0 + math.sin(k + i) * 0.04)
                     for k in range(6 + (i % 5))
                 ],
-                crs=4326,
+                space=geo_space,
             )
         )
-    geo_polys = gm.GeometryArray(geo_polys_list, crs=4326)
-    geo_lines = gm.GeometryArray(geo_lines_list, crs=4326)
+    geo_polys = gm.GeometryArray(geo_polys_list, space=geo_space)
+    geo_lines = gm.GeometryArray(geo_lines_list, space=geo_space)
     gvx0 = np.array([rng.uniform(-155.0, 145.0) for _ in range(64)])
     gvy0 = np.array([rng.uniform(-55.0, 45.0) for _ in range(64)])
-    geo_viewports = gm.boxes(gvx0, gvy0, gvx0 + 6.0, gvy0 + 5.0, crs=4326)
+    geo_viewports = gm.boxes(gvx0, gvy0, gvx0 + 6.0, gvy0 + 5.0, space=geo_space)
     idx_geo = gm.SpatialIndex(geo_polys)
 
     for _ in range(3):
@@ -263,12 +269,12 @@ def train() -> None:
         _ = geo_polys.area
         _ = idx_geo.query(geo_viewports, predicate='intersects')
         _ = gm.join(gpts_a[:2_000], geo_polys, predicate='within')
-        _ = gpts_a[:2_000].to_crs(3857)
-        _ = pts_proj[:2_000].to_crs(4326)
+        _ = gpts_a[:2_000].to_space(proj_space)
+        _ = pts_proj[:2_000].to_space(geo_space)
         units += 6
 
     # 5. Discrete global grids: H3, S2, Geohash, and XYZ tiles.
-    cover_region = gm.Polygon(_regular_ngon(10.0, 48.0, 1.8, 16, 0.1), crs=4326)
+    cover_region = gm.Polygon(_regular_ngon(10.0, 48.0, 1.8, 16, 0.1), space=geo_space)
     h3_region_cells = gm.h3_cover(cover_region, 6)
     for _ in range(2):
         _ = gm.h3_cells(gpts_a[:2_000], resolution=8)
@@ -294,11 +300,11 @@ def train() -> None:
         [
             gm.Polygon(
                 _regular_ngon(7.0 + i * 0.01, 50.5 + (i % 7) * 0.01, 0.008, 6, 0.0),
-                crs=4326,
+                space=geo_space,
             )
             for i in range(60)
         ],
-        crs=4326,
+        space=geo_space,
     )
     mvt_features = gm.Features(layer_geom, [{'height': i} for i in range(60)])
     prepared_mvt = gm.mvt_prepare(mvt_features, tile=mvt_tile)

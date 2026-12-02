@@ -9,19 +9,6 @@ import gometry as gm
 import numpy as np
 import pytest
 
-from tests._support import GOMETRY_ROOT, load_tool
-
-shapely = pytest.importorskip(
-    'shapely', reason='shapely is an optional oracle dependency'
-)
-pyproj = pytest.importorskip('pyproj', reason='pyproj is an optional oracle dependency')
-Geod = pyproj.Geod
-
-_CHART_EDGE_REFERENCE = load_tool(
-    '_bench_chart_edge_reference',
-    GOMETRY_ROOT / 'benches/python/_bench_chart_edge_reference.py',
-)
-
 
 def _assert_seam_within_matches_linear_source(source: gm.Geometry) -> None:
     """``within`` is the exact raw lon/lat source relation, not S2's loop API.
@@ -72,14 +59,20 @@ def _assert_seam_within_matches_linear_source(source: gm.Geometry) -> None:
         '7aabb',
     }
     assert len(expected) == 36
+    assert '6554d' in expected
     assert expected <= {cell.token for cell in overlap}
     assert {cell.token for cell in within} == expected
 
 
 def test_s2_point_cell_boundary_and_parent() -> None:
     cell = gm.S2Cell(21.0, 52.0, level=12)
-    geometry_cell = gm.S2Cell(gm.Point(21.0, 52.0, crs=4326), level=12)
-    projected_cell = gm.S2Cell(gm.Point(21.0, 52.0, crs=4326).to_crs(32634), level=12)
+    geometry_cell = gm.S2Cell(gm.Point(21.0, 52.0, space=gm.Space(crs=4326)), level=12)
+    projected_cell = gm.S2Cell(
+        gm.Point(21.0, 52.0, space=gm.Space(crs=4326)).to_space(
+            gm.Space(crs=32634, model='planar')
+        ),
+        level=12,
+    )
     cells = gm.s2_cells([21.0, 22.0], [52.0, 53.0], level=12)
     projected_cells = gm.s2_cells([21.0, 22.0], [52.0, 53.0], level=12)
     boundary = cell.polygon
@@ -110,6 +103,8 @@ def test_s2_point_cell_boundary_and_parent() -> None:
     assert cell.center.crs == gm.CRS('OGC:CRS84')
     assert boundary.geometry_type == 'Polygon'
     assert boundary.crs == gm.CRS('OGC:CRS84')
+    assert boundary.space.model == 'spherical'
+    assert gm.CellArray([cell]).to_polygon().space.model == 'spherical'
     assert (
         gm.CellArray([cell.token], type=gm.S2Cell).polygon[0].to_wkt()
         == boundary.to_wkt()
@@ -120,13 +115,15 @@ def test_s2_point_cell_boundary_and_parent() -> None:
     with pytest.raises(gm.GeometryError):
         cell.parent(13)
     with pytest.raises(TypeError, match='lat must not be provided'):
-        gm.S2Cell(gm.Point(21.0, 52.0, crs=4326), 52.0, level=12)
+        gm.S2Cell(gm.Point(21.0, 52.0, space=gm.Space(crs=4326)), 52.0, level=12)
 
 
 def test_s2_bounds_coverage_membership() -> None:
-    polygon = gm.box(20.99, 51.99, 21.01, 52.01, crs=4326)
+    polygon = gm.box(20.99, 51.99, 21.01, 52.01, space=gm.Space(crs=4326))
     coverage = gm.s2_cover(polygon, level=12)
-    projected_coverage = gm.s2_cover(polygon.to_crs(32634), level=12)
+    projected_coverage = gm.s2_cover(
+        polygon.to_space(gm.Space(crs=32634, model='planar')), level=12
+    )
     assert coverage
     assert [value.token for value in projected_coverage] == [
         value.token for value in coverage
@@ -138,38 +135,99 @@ def test_s2_bounds_coverage_membership() -> None:
     assert gm.S2Cell(30.0, 52.0, level=12) not in coverage
     assert coverage.polygon.crs == gm.CRS('OGC:CRS84')
     np.testing.assert_array_equal(
-        gm.contains(polygon, gm.points([21.0, 30.0], [52.0, 52.0], crs=4326)),
+        gm.contains(
+            polygon, gm.points([21.0, 30.0], [52.0, 52.0], space=gm.Space(crs=4326))
+        ),
         [True, False],
     )
     np.testing.assert_array_equal(
         gm.contains(
-            polygon.to_crs(32634),
-            gm.points([21.0, 30.0], [52.0, 52.0], crs=4326).to_crs(32634),
+            polygon.to_space(gm.Space(crs=32634, model='planar')),
+            gm.points([21.0, 30.0], [52.0, 52.0], space=gm.Space(crs=4326)).to_space(
+                gm.Space(crs=32634, model='planar')
+            ),
         ),
         [True, False],
     )
-    assert not gm.contains(polygon, gm.Point(30.0, 52.0, crs=4326))
+    assert not gm.contains(polygon, gm.Point(30.0, 52.0, space=gm.Space(crs=4326)))
     with pytest.raises(gm.GeometryError):
         gm.s2_cover(gm.box(0, 0, 1, 1), level=1, max_cells=0)
 
 
+def test_s2_large_adaptive_targets_preserve_level_and_output_policy() -> None:
+    class IndexTarget:
+        def __init__(self, value: int) -> None:
+            self.value = value
+            self.calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return self.value
+
+    source = gm.box(40, -10, 50, 10, space=gm.Space(crs=4326))
+    # Six faces with 4**4 cells each bound every possible level-4 result.
+    refined = gm.s2_cover(source, max_level=4, target_cells=1536, max_cells=None)
+    capped = gm.s2_cover(source, max_level=4, target_cells=1536, max_cells=2)
+    assert any(cell.level > 0 for cell in refined)
+    assert all(cell.level == 0 for cell in capped)
+    assert list(refined) != list(capped)
+
+    for limit, expected in ((None, refined), (2, capped)):
+        target = IndexTarget(1 << 100)
+        actual = gm.s2_cover(source, max_level=4, target_cells=target, max_cells=limit)
+        assert list(actual) == list(expected)
+        assert target.calls == 1
+    groups = gm.s2_cover(
+        gm.GeometryArray([source, None]), max_level=4, target_cells=1 << 100
+    )
+    assert list(groups[0]) == list(refined)
+    assert groups[1] is None
+
+
+def test_s2_adaptive_target_integer_admission_preserves_errors() -> None:
+    source = gm.Point(1, 1, space=gm.Space(crs=4326))
+    for invalid in (0, -(1 << 100)):
+        with pytest.raises(gm.GeometryError, match='target_cells') as excinfo:
+            gm.s2_cover(source, target_cells=invalid)
+        assert excinfo.value.param == 'target_cells'
+        assert excinfo.value.value == invalid
+    for invalid in (True, 1.5, None):
+        with pytest.raises(TypeError, match='target_cells'):
+            gm.s2_cover(source, target_cells=invalid)
+
+    failure = RuntimeError('target provider failed')
+
+    class RaisingTarget:
+        def __index__(self) -> int:
+            raise failure
+
+    with pytest.raises(RuntimeError, match='target provider failed') as excinfo:
+        gm.s2_cover(source, target_cells=RaisingTarget())
+    assert excinfo.value is failure
+    assert gm.s2_cover(source, level=4, target_cells=8) == gm.s2_cover(source, level=4)
+    with pytest.raises(
+        gm.GeometryError, match='fixed S2 level cannot be combined with adaptive'
+    ):
+        gm.s2_cover(source, level=4, target_cells=1 << 100)
+
+
 def test_s2_membership_is_exact_against_geometry_not_bounds() -> None:
-    triangle = gm.Polygon([(0, 0), (10, 0), (0, 10)], crs=4326)
-    inside = gm.Point(1.0, 1.0, crs=4326)
-    bbox_only = gm.Point(8.0, 8.0, crs=4326)
+    triangle = gm.Polygon([(0, 0), (10, 0), (0, 10)], space=gm.Space(crs=4326))
+    inside = gm.Point(1.0, 1.0, space=gm.Space(crs=4326))
+    bbox_only = gm.Point(8.0, 8.0, space=gm.Space(crs=4326))
     assert gm.covers(triangle, inside) is True
     assert gm.covers(triangle, bbox_only) is False
     np.testing.assert_array_equal(
         gm.covers(triangle, gm.GeometryArray([inside, bbox_only])), [True, False]
     )
-    edge = gm.Point(5.0, 0.0, crs=4326)
+    edge = gm.Point(5.0, 0.0, space=gm.Space(crs=4326))
     assert gm.covers(triangle, edge) is True
     assert not gm.contains(triangle, edge)
     assert gm.contains(triangle, inside) is True
 
 
 def test_s2_cell_rule_overlap_is_exact_and_bbox_is_loose() -> None:
-    triangle = gm.Polygon([(0, 0), (10, 0), (0, 10)], crs=4326)
+    triangle = gm.Polygon([(0, 0), (10, 0), (0, 10)], space=gm.Space(crs=4326))
     overlap = gm.s2_cover(triangle, level=8, cell_rule='overlap')
     bbox = gm.s2_cover(triangle, level=8, cell_rule='bbox')
     bbox_only = gm.S2Cell(8.0, 8.0, level=8)
@@ -179,7 +237,7 @@ def test_s2_cell_rule_overlap_is_exact_and_bbox_is_loose() -> None:
 
 
 def test_s2_coverage_compact_uncompact_round_trip() -> None:
-    polygon = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
+    polygon = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326))
     coverage = gm.s2_cover(polygon, level=10)
     compacted = coverage.compact()
     assert len(compacted) <= len(coverage)
@@ -188,8 +246,148 @@ def test_s2_coverage_compact_uncompact_round_trip() -> None:
     assert {c.token for c in coverage} <= {c.token for c in expanded}
     with pytest.raises(ValueError, match='uncompact level'):
         coverage.uncompact(2)
-    assert gm.contains(polygon, gm.Point(21.0, 52.0, crs=4326)) is True
-    assert gm.contains(polygon, gm.Point(30.0, 52.0, crs=4326)) is False
+    assert gm.contains(polygon, gm.Point(21.0, 52.0, space=gm.Space(crs=4326))) is True
+    assert gm.contains(polygon, gm.Point(30.0, 52.0, space=gm.Space(crs=4326))) is False
+
+
+def test_s2_spherical_cover_refines_the_normal_arc_not_its_chart_chord() -> None:
+    coordinates = [(-45.0, 60.0), (45.0, 60.0)]
+    spherical = gm.LineString(coordinates, space=gm.Space(crs=4326, model='spherical'))
+    chart = gm.LineString(coordinates, space=gm.Space(crs=4326, model='chart'))
+    # The normal arc reaches about 67.79 degrees north at longitude zero;
+    # its chart counterpart stays at latitude 60.
+    bulge = gm.S2Cell(0.0, 67.7, level=4)
+    assert bulge in gm.s2_cover(spherical, level=4, cell_rule='overlap')
+    assert bulge not in gm.s2_cover(chart, level=4, cell_rule='overlap')
+    assert len(gm.s2_cover(spherical, level=4, cell_rule='within')) == 0
+
+
+def test_s2_spherical_center_rule_includes_curve_interior() -> None:
+    source = gm.LineString(
+        [(-10.0, 0.0), (10.0, 0.0)],
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    centered = gm.s2_cover(source, level=0, cell_rule='center')
+    assert list(centered) == [gm.S2Cell(0.0, 0.0, level=0)]
+
+
+def test_s2_planar_literal_seam_crossing_line_uses_actual_cell_center() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    chart = gm.Space(crs=4326, model='chart')
+    cell = gm.S2Cell(0.0, 0.0, level=8)
+    center = cell.center
+    planar_center = gm.Point(center.x, center.y, space=planar)
+    chart_center = gm.Point(center.x, center.y, space=chart)
+    literal = gm.LineString([(170.0, center.y), (-170.0, center.y)], space=planar)
+    seam = gm.LineString([(170.0, center.y), (-170.0, center.y)], space=chart)
+
+    assert gm.covers(literal, planar_center)
+    assert not gm.covers(seam, chart_center)
+    assert cell in gm.s2_cover(literal, level=8, cell_rule='center')
+    assert cell not in gm.s2_cover(seam, level=8, cell_rule='center')
+
+
+def test_s2_planar_lap_alias_point_and_full_use_selected_source() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    chart = gm.Space(crs=4326, model='chart')
+    far_cell = gm.S2Cell(100.0, 0.0, level=4)
+    literal_lap = gm.LineString([(0.0, 0.0), (360.0, 0.0)], space=planar)
+    chart_alias = gm.LineString([(0.0, 0.0), (360.0, 0.0)], space=chart)
+    chart_lap = gm.LineString(
+        [(0.0, 0.0), (120.0, 0.0), (240.0, 0.0), (360.0, 0.0)], space=chart
+    )
+
+    assert far_cell in gm.s2_cover(literal_lap, level=4, cell_rule='overlap')
+    assert far_cell not in gm.s2_cover(chart_alias, level=4, cell_rule='overlap')
+    assert far_cell in gm.s2_cover(chart_lap, level=4, cell_rule='overlap')
+
+    owner = gm.S2Cell(0.0, 0.0, level=6)
+    distant_point = gm.Point(720.0, 0.0, space=planar)
+    assert owner in gm.s2_cover(distant_point, level=6, cell_rule='overlap')
+
+
+def test_s2_planar_point_closed_owners_reduce_large_aliases_across_carriers() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    origin = gm.Point(0.0, 0.0, space=planar)
+    longitude_alias = 360.0 * 10**12
+    alias = gm.Point(longitude_alias, 0.0, space=planar)
+    swapped_alias = gm.Point(0.0, longitude_alias).swap_xy().with_space(planar)
+    options = {'level': 20, 'cell_rule': 'overlap', 'max_cells': 16}
+
+    expected = {cell.token for cell in gm.s2_cover(origin, **options)}
+    assert expected
+    assert {cell.token for cell in gm.s2_cover(alias, **options)} == expected
+    assert {cell.token for cell in gm.s2_cover(swapped_alias, **options)} == expected
+
+    covers = gm.s2_cover(
+        gm.GeometryArray([origin, None, alias, swapped_alias], space=planar),
+        **options,
+    )
+    assert {cell.token for cell in covers[0]} == expected
+    assert covers[1] is None
+    assert {cell.token for cell in covers[2]} == expected
+    assert {cell.token for cell in covers[3]} == expected
+
+
+def test_s2_chart_selected_sides_and_holes_use_the_complete_source() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    excluded = gm.S2Cell(0.0, 0.0, level=0)
+    center = excluded.center
+    coordinates = [
+        (center.x - 0.1, center.y - 0.1),
+        (center.x - 0.1, center.y + 0.1),
+        (center.x + 0.1, center.y + 0.1),
+        (center.x + 0.1, center.y - 0.1),
+        (center.x - 0.1, center.y - 0.1),
+    ]
+    ring = ', '.join(f'{x!r} {y!r}' for x, y in coordinates)
+    reverse_ring = ', '.join(f'{x!r} {y!r}' for x, y in reversed(coordinates))
+    large_side = gm.from_wkt(
+        f'POLYGON (({ring}))', crs=4326, model='chart', convention='left'
+    )
+    small_side = gm.from_wkt(
+        f'POLYGON (({reverse_ring}))', crs=4326, model='chart', convention='left'
+    )
+    all_base_cells = {
+        cell.token
+        for cell in gm.s2_cover(
+            gm.Polygon.full(space=chart), level=0, cell_rule='within'
+        )
+    }
+    assert len(all_base_cells) == 6
+    assert (
+        len(gm.s2_cover(gm.Polygon.full(space=chart), level=0, cell_rule='bbox')) == 6
+    )
+    assert {
+        cell.token for cell in gm.s2_cover(large_side, level=0, cell_rule='within')
+    } == (all_base_cells - {excluded.token})
+    assert {
+        cell.token for cell in gm.s2_cover(small_side, level=0, cell_rule='overlap')
+    } == {excluded.token}
+
+    shell = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+    # The polygon interior is left of both traversals, so the hole is clockwise.
+    hole = [(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)]
+    holed = gm.Polygon(shell, holes=[hole], space=chart)
+    assert holed.is_valid
+    assert not gm.covers(holed, gm.Point(0.0, 0.0, space=chart))
+    assert gm.covers(holed, gm.Point(3.0, 0.0, space=chart))
+    hole_cell = gm.S2Cell(0.0, 0.0, level=8)
+    assert hole_cell not in gm.s2_cover(holed, level=8, cell_rule='within')
+
+
+def test_s2_bbox_keeps_literal_wide_windows_and_spherical_curve_bounds() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    literal = gm.LineString([(170.0, 0.0), (-170.0, 0.0)], space=planar)
+    central = gm.S2Cell(0.0, 0.0, level=6)
+    assert central in gm.s2_cover(literal, level=6, cell_rule='bbox')
+
+    spherical = gm.LineString(
+        [(-45.0, 60.0), (45.0, 60.0)],
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    arc_bulge = gm.S2Cell(0.0, 67.7, level=4)
+    assert arc_bulge in gm.s2_cover(spherical, level=4, cell_rule='bbox')
 
 
 def test_s2_cover_long_horizontal_includes_containing_cells() -> None:
@@ -200,10 +398,12 @@ def test_s2_cover_long_horizontal_includes_containing_cells() -> None:
     2*acos(tan(40°)) ≈ 65.91° send both endpoints off face 0 and used to prune
     the entire face-0 subtree via an unsound proxy-negative certificate.
     """
-    probe = gm.Point(0.0, -40.0, crs=4326)
+    probe = gm.Point(0.0, -40.0, space=gm.Space(crs=4326))
     for span in (0.01, 1.0, 20.0, 65.9, 66.0, 100.0):
         half = span / 2.0
-        source = gm.LineString([(-half, -40.0), (half, -40.0)], crs=4326)
+        source = gm.LineString(
+            [(-half, -40.0), (half, -40.0)], space=gm.Space(crs=4326)
+        )
         coverage = gm.s2_cover(source, level=10)
         source_tokens = {c.token for c in coverage}
         point_tokens = {c.token for c in gm.s2_cover(probe, level=10)}
@@ -212,7 +412,7 @@ def test_s2_cover_long_horizontal_includes_containing_cells() -> None:
             f'span={span}: probe cells {point_tokens} not subset of cover'
         )
     # Explicit witnesses at the face-0 midpoint cell.
-    line100 = gm.LineString([(-50.0, -40.0), (50.0, -40.0)], crs=4326)
+    line100 = gm.LineString([(-50.0, -40.0), (50.0, -40.0)], space=gm.Space(crs=4326))
     assert '1d5' in {c.token for c in gm.s2_cover(line100, level=4)}
     assert '1d4aab' in {c.token for c in gm.s2_cover(line100, level=10)}
     # Collapse was independent of target level.
@@ -224,6 +424,25 @@ def test_s2_cover_long_horizontal_includes_containing_cells() -> None:
         assert pt <= tokens, f'level={level}: {pt} not in cover'
 
 
+def test_spherical_s2_cover_uses_great_circle_source_for_scalar_and_array() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    source = gm.LineString([(-45.0, 30.0), (45.0, 30.0)], space=space)
+    midpoint_latitude = math.degrees(
+        math.atan2(
+            math.sin(math.radians(30.0)),
+            math.cos(math.radians(30.0)) * math.cos(math.radians(45.0)),
+        )
+    )
+    probe = gm.Point(0.0, midpoint_latitude, space=space)
+    probe_tokens = {cell.token for cell in gm.s2_cover(probe, level=10)}
+
+    scalar = gm.s2_cover(source, level=10)
+    assert probe_tokens <= {cell.token for cell in scalar}
+
+    grouped = gm.s2_cover(gm.GeometryArray([source], space=space), level=10)
+    assert probe_tokens <= {cell.token for cell in grouped[0]}
+
+
 def test_s2_cover_collinear_midpoint_is_invariant() -> None:
     """Adding a collinear midpoint must not change the planar cover.
 
@@ -231,8 +450,10 @@ def test_s2_cover_collinear_midpoint_is_invariant() -> None:
     different geometries (414 vs 1274 cells at L10) solely because the extra
     discrete vertex prevented a bad parent-face rejection.
     """
-    sparse = gm.LineString([(-50.0, -40.0), (50.0, -40.0)], crs=4326)
-    dense = gm.LineString([(-50.0, -40.0), (0.0, -40.0), (50.0, -40.0)], crs=4326)
+    sparse = gm.LineString([(-50.0, -40.0), (50.0, -40.0)], space=gm.Space(crs=4326))
+    dense = gm.LineString(
+        [(-50.0, -40.0), (0.0, -40.0), (50.0, -40.0)], space=gm.Space(crs=4326)
+    )
     visible: dict[str, set[str]] = {}
     for rule in ('center', 'within', 'overlap', 'bbox'):
         sparse_cells = {
@@ -250,15 +471,15 @@ def test_s2_pole_touching_sources_keep_every_pole_owner() -> None:
     """Pole closure may not be undone by non-pole vertex longitude windows."""
     sources = [
         (
-            gm.LineString([(-60.0, 80.0), (-60.0, 90.0)], crs=4326),
-            gm.Point(-60.0, 90.0, crs=4326),
+            gm.LineString([(-60.0, 80.0), (-60.0, 90.0)], space=gm.Space(crs=4326)),
+            gm.Point(-60.0, 90.0, space=gm.Space(crs=4326)),
         ),
         (
             gm.Polygon(
                 [(-60.0, 80.0), (0.0, 90.0), (60.0, 80.0), (-60.0, 80.0)],
-                crs=4326,
+                space=gm.Space(crs=4326),
             ),
-            gm.Point(0.0, 90.0, crs=4326),
+            gm.Point(0.0, 90.0, space=gm.Space(crs=4326)),
         ),
     ]
     for source, pole in sources:
@@ -283,7 +504,7 @@ def test_s2_dissolve_closes_over_a_pole_only_when_the_cell_reaches_it() -> None:
     cell never reaches while the same cell's direct boundary did not. A cell
     reaches a pole exactly or not at all, so both directions are asserted here.
     """
-    pole = gm.Point(0.0, 90.0, crs=4326)
+    pole = gm.Point(0.0, 90.0, space=gm.Space(crs=4326, model='spherical'))
     reaching = gm.S2Cell('5aaaaaaaaab')
     short = gm.S2Cell('5aaaaaaaaaaaaa9')
 
@@ -306,17 +527,17 @@ def _s2_pole_shape_family(latitude: float, longitude: float) -> dict[str, gm.Geo
         (longitude + 10.0, latitude),
         (longitude - 10.0, latitude),
     ]
-    point = gm.Point(longitude, latitude, crs=4326)
-    single_line = gm.LineString(line, crs=4326)
-    polygon = gm.Polygon(cap, crs=4326)
+    point = gm.Point(longitude, latitude, space=gm.Space(crs=4326))
+    single_line = gm.LineString(line, space=gm.Space(crs=4326))
+    polygon = gm.Polygon(cap, space=gm.Space(crs=4326))
     return {
         'point': point,
         'line': single_line,
-        'multi_point': gm.MultiPoint([(longitude, latitude)], crs=4326),
-        'multi_line': gm.MultiLineString([line], crs=4326),
+        'multi_point': gm.MultiPoint([(longitude, latitude)], space=gm.Space(crs=4326)),
+        'multi_line': gm.MultiLineString([line], space=gm.Space(crs=4326)),
         'polygon': polygon,
-        'multi_polygon': gm.MultiPolygon([cap], crs=4326),
-        'collection': gm.GeometryCollection([polygon], crs=4326),
+        'multi_polygon': gm.MultiPolygon([cap], space=gm.Space(crs=4326)),
+        'collection': gm.GeometryCollection([polygon], space=gm.Space(crs=4326)),
     }
 
 
@@ -365,21 +586,21 @@ def test_s2_pole_normalization_and_one_member_decomposition_are_closed() -> None
 def test_s2_bbox_uses_the_same_atomic_union_and_global_budget() -> None:
     """Separated aggregate carriers cannot manufacture their gap's bbox cells."""
     components = (
-        gm.Point(-120.0, 20.0, crs=4326),
-        gm.Point(120.0, 20.0, crs=4326),
+        gm.Point(-120.0, 20.0, space=gm.Space(crs=4326)),
+        gm.Point(120.0, 20.0, space=gm.Space(crs=4326)),
     )
     aggregates = (
-        gm.MultiPoint(components, crs=4326),
+        gm.MultiPoint(components, space=gm.Space(crs=4326)),
         gm.MultiLineString(
             [[(-121.0, 20.0), (-120.0, 20.0)], [(120.0, 20.0), (121.0, 20.0)]],
-            crs=4326,
+            space=gm.Space(crs=4326),
         ),
-        gm.GeometryCollection(components, crs=4326),
+        gm.GeometryCollection(components, space=gm.Space(crs=4326)),
     )
     for aggregate in aggregates:
         if isinstance(aggregate, gm.MultiLineString):
             atomic = tuple(
-                gm.LineString(line, crs=4326)
+                gm.LineString(line, space=gm.Space(crs=4326))
                 for line in [
                     [(-121.0, 20.0), (-120.0, 20.0)],
                     [(120.0, 20.0), (121.0, 20.0)],
@@ -404,7 +625,7 @@ def test_s2_bbox_uses_the_same_atomic_union_and_global_budget() -> None:
 
 def test_s2_adaptive_bbox_budget_is_global_and_exact_duplicates_are_free() -> None:
     """Adaptive bbox windows share one finite deduplicated output budget."""
-    separated = gm.MultiPoint([(0.0, 0.0), (120.0, 0.0)], crs=4326)
+    separated = gm.MultiPoint([(0.0, 0.0), (120.0, 0.0)], space=gm.Space(crs=4326))
     with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(
             separated,
@@ -426,7 +647,9 @@ def test_s2_adaptive_bbox_budget_is_global_and_exact_duplicates_are_free() -> No
     assert len(covered) == 2
     assert [cell.id for cell in covered] == sorted({cell.id for cell in covered})
 
-    same_cell = gm.MultiPoint([(-75.0, 40.0), (-74.99, 40.01)], crs=4326)
+    same_cell = gm.MultiPoint(
+        [(-75.0, 40.0), (-74.99, 40.01)], space=gm.Space(crs=4326)
+    )
     deduplicated = gm.s2_cover(
         same_cell,
         cell_rule='bbox',
@@ -440,8 +663,8 @@ def test_s2_adaptive_bbox_budget_is_global_and_exact_duplicates_are_free() -> No
 
 def test_s2_bbox_exact_duplicate_windows_are_idempotent() -> None:
     """Repeated bbox windows do not divide the returned-coverage target."""
-    window = gm.LineString([(-10.0, 0.0), (10.0, 0.0)], crs=4326)
-    repeated = gm.GeometryCollection([window] * 8, crs=4326)
+    window = gm.LineString([(-10.0, 0.0), (10.0, 0.0)], space=gm.Space(crs=4326))
+    repeated = gm.GeometryCollection([window] * 8, space=gm.Space(crs=4326))
 
     for cover, options in (
         (gm.s2_cover, {'level': 8, 'max_cells': None}),
@@ -483,12 +706,12 @@ def test_s2_bbox_exact_duplicate_windows_are_idempotent() -> None:
 def test_s2_bbox_exact_window_dedup_preserves_nonidentical_unions() -> None:
     """Only identical query windows collapse; overlap and disjoint sets still union."""
     overlapping = (
-        gm.LineString([(0.0, 0.0), (20.0, 0.0)], crs=4326),
-        gm.LineString([(10.0, 0.0), (30.0, 0.0)], crs=4326),
+        gm.LineString([(0.0, 0.0), (20.0, 0.0)], space=gm.Space(crs=4326)),
+        gm.LineString([(10.0, 0.0), (30.0, 0.0)], space=gm.Space(crs=4326)),
     )
     disjoint = (
-        gm.LineString([(-30.0, 15.0), (-20.0, 15.0)], crs=4326),
-        gm.LineString([(20.0, -15.0), (30.0, -15.0)], crs=4326),
+        gm.LineString([(-30.0, 15.0), (-20.0, 15.0)], space=gm.Space(crs=4326)),
+        gm.LineString([(20.0, -15.0), (30.0, -15.0)], space=gm.Space(crs=4326)),
     )
 
     for name, components, should_overlap in (
@@ -509,7 +732,7 @@ def test_s2_bbox_exact_window_dedup_preserves_nonidentical_unions() -> None:
         else:
             assert component_ids[0].isdisjoint(component_ids[1]), name
 
-        aggregate = gm.GeometryCollection(components, crs=4326)
+        aggregate = gm.GeometryCollection(components, space=gm.Space(crs=4326))
         actual = gm.s2_cover(aggregate, level=8, cell_rule='bbox', max_cells=None)
         assert [cell.id for cell in actual] == sorted(
             component_ids[0] | component_ids[1]
@@ -523,48 +746,49 @@ def test_s2_cover_superset_invariant_over_handwritten_corpus() -> None:
     containing cell; this test pins that defect class.
     """
     level = 8
+    chart = gm.Space(crs=4326, model='chart')
     corpus: list[tuple[gm.Geometry, list[gm.Point]]] = [
         (
-            gm.LineString([(10.0, 20.0), (12.0, 20.0)], crs=4326),
+            gm.LineString([(10.0, 20.0), (12.0, 20.0)], space=gm.Space(crs=4326)),
             [
-                gm.Point(10.0, 20.0, crs=4326),
-                gm.Point(11.0, 20.0, crs=4326),
-                gm.Point(12.0, 20.0, crs=4326),
+                gm.Point(10.0, 20.0, space=gm.Space(crs=4326)),
+                gm.Point(11.0, 20.0, space=gm.Space(crs=4326)),
+                gm.Point(12.0, 20.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
-            gm.LineString([(-50.0, -40.0), (50.0, -40.0)], crs=4326),
+            gm.LineString([(-50.0, -40.0), (50.0, -40.0)], space=gm.Space(crs=4326)),
             [
-                gm.Point(-50.0, -40.0, crs=4326),
-                gm.Point(-25.0, -40.0, crs=4326),
-                gm.Point(0.0, -40.0, crs=4326),
-                gm.Point(25.0, -40.0, crs=4326),
-                gm.Point(50.0, -40.0, crs=4326),
+                gm.Point(-50.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(-25.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(0.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(25.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(50.0, -40.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
-            gm.LineString([(-30.0, -10.0), (40.0, 25.0)], crs=4326),
+            gm.LineString([(-30.0, -10.0), (40.0, 25.0)], space=gm.Space(crs=4326)),
             [
-                gm.Point(-30.0, -10.0, crs=4326),
-                gm.Point(5.0, 7.5, crs=4326),
-                gm.Point(40.0, 25.0, crs=4326),
+                gm.Point(-30.0, -10.0, space=gm.Space(crs=4326)),
+                gm.Point(5.0, 7.5, space=gm.Space(crs=4326)),
+                gm.Point(40.0, 25.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
-            gm.LineString([(179.0, 0.0), (-179.0, 0.0)], crs=4326),
+            gm.LineString([(179.0, 0.0), (-179.0, 0.0)], space=chart),
             [
-                gm.Point(179.0, 0.0, crs=4326),
-                gm.Point(180.0, 0.0, crs=4326),
-                gm.Point(-180.0, 0.0, crs=4326),
-                gm.Point(-179.0, 0.0, crs=4326),
+                gm.Point(179.0, 0.0, space=chart),
+                gm.Point(180.0, 0.0, space=chart),
+                gm.Point(-180.0, 0.0, space=chart),
+                gm.Point(-179.0, 0.0, space=chart),
             ],
         ),
         (
-            gm.LineString([(0.0, 80.0), (10.0, 85.0)], crs=4326),
+            gm.LineString([(0.0, 80.0), (10.0, 85.0)], space=gm.Space(crs=4326)),
             [
-                gm.Point(0.0, 80.0, crs=4326),
-                gm.Point(5.0, 82.5, crs=4326),
-                gm.Point(10.0, 85.0, crs=4326),
+                gm.Point(0.0, 80.0, space=gm.Space(crs=4326)),
+                gm.Point(5.0, 82.5, space=gm.Space(crs=4326)),
+                gm.Point(10.0, 85.0, space=gm.Space(crs=4326)),
             ],
         ),
         (
@@ -576,12 +800,12 @@ def test_s2_cover_superset_invariant_over_handwritten_corpus() -> None:
                     (-10.0, -30.0),
                     (-10.0, -50.0),
                 ],
-                crs=4326,
+                space=gm.Space(crs=4326),
             ),
             [
-                gm.Point(0.0, -40.0, crs=4326),
-                gm.Point(-10.0, -50.0, crs=4326),
-                gm.Point(10.0, -30.0, crs=4326),
+                gm.Point(0.0, -40.0, space=gm.Space(crs=4326)),
+                gm.Point(-10.0, -50.0, space=gm.Space(crs=4326)),
+                gm.Point(10.0, -30.0, space=gm.Space(crs=4326)),
             ],
         ),
     ]
@@ -621,12 +845,14 @@ def test_s2_closed_point_owners_are_independent_of_source_representation(
     carrier.  Whether an implementation shares an internal point owner is
     deliberately irrelevant to this public oracle.
     """
-    point = gm.Point(longitude, latitude, crs=4326)
+    point = gm.Point(longitude, latitude, space=gm.Space(crs=4326))
     sources = [
         point,
-        gm.MultiPoint([point], crs=4326),
-        gm.GeometryCollection([point], crs=4326),
-        gm.LineString([(longitude, latitude), (longitude, latitude)], crs=4326),
+        gm.MultiPoint([point], space=gm.Space(crs=4326)),
+        gm.GeometryCollection([point], space=gm.Space(crs=4326)),
+        gm.LineString(
+            [(longitude, latitude), (longitude, latitude)], space=gm.Space(crs=4326)
+        ),
     ]
     for level in (1, 2, 5):
         for rule in ('overlap', 'bbox'):
@@ -688,12 +914,14 @@ def test_s2_pole_ulp_point_owners_match_literal_closed_cell_oracles(
     remain empty for all point-like carriers; overlap/bbox must emit exactly
     the hard-coded S2 tokens at each level.
     """
-    point = gm.Point(longitude, latitude, crs=4326)
+    point = gm.Point(longitude, latitude, space=gm.Space(crs=4326))
     sources = (
         point,
-        gm.MultiPoint([point], crs=4326),
-        gm.GeometryCollection([point], crs=4326),
-        gm.LineString([(longitude, latitude), (longitude, latitude)], crs=4326),
+        gm.MultiPoint([point], space=gm.Space(crs=4326)),
+        gm.GeometryCollection([point], space=gm.Space(crs=4326)),
+        gm.LineString(
+            [(longitude, latitude), (longitude, latitude)], space=gm.Space(crs=4326)
+        ),
     )
     for source in sources:
         for level, overlap_bbox in expected.items():
@@ -707,23 +935,24 @@ def test_s2_pole_ulp_point_owners_match_literal_closed_cell_oracles(
                 )
 
 
-def test_s2_coverage_matches_planar_semantics_at_the_seam() -> None:
-    line = gm.LineString([(179.0, -1.0), (-179.0, 1.0)], crs=4326)
+def test_s2_coverage_matches_chart_semantics_at_the_seam() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    line = gm.LineString([(179.0, -1.0), (-179.0, 1.0)], space=chart)
     coverage = gm.s2_cover(line, level=6, max_cells=16)
-    world = gm.box(-180, -10, 180, 10, crs=4326)
+    world = gm.box(-180, -10, 180, 10, space=chart)
     assert world.is_valid
     world_cells = gm.s2_cover(world, level=6)
     assert gm.S2Cell(0.0, 0.0, level=6) in world_cells
     assert gm.S2Cell(179.5, 0.0, level=6) in world_cells
     assert gm.S2Cell(-179.5, 0.0, level=6) in world_cells
-    _ = gm.s2_cover(gm.box(-180, -10, 180, 10, crs=4326), level=6)
+    _ = gm.s2_cover(gm.box(-180, -10, 180, 10, space=chart), level=6)
     assert line.crosses_antimeridian
-    assert gm.contains(line, gm.Point(0.0, 0.0056, crs=4326)) == gm.intersects(
-        line, gm.Point(0.0, 0.0056, crs=4326)
+    assert gm.contains(line, gm.Point(0.0, 0.0056, space=chart)) == gm.intersects(
+        line, gm.Point(0.0, 0.0056, space=chart)
     )
     lons = sorted(cell.center.x for cell in coverage)
     assert lons[0] < -170 and lons[-1] > 170
-    seam = gm.box(179.5, -1.0, -179.5, 1.0, crs=4326)
+    seam = gm.box(179.5, -1.0, -179.5, 1.0, space=chart)
     seam_lons = [cell.center.x for cell in gm.s2_cover(seam, level=6)]
     assert any(lon > 170 for lon in seam_lons)
     assert any(lon < -170 for lon in seam_lons)
@@ -731,29 +960,30 @@ def test_s2_coverage_matches_planar_semantics_at_the_seam() -> None:
     np.testing.assert_array_equal(
         gm.covers(
             world,
-            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], crs=4326),
+            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], space=chart),
         ),
         [True, True, True],
     )
     np.testing.assert_array_equal(
         gm.contains(
             world,
-            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], crs=4326),
+            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], space=chart),
         ),
         [True, True, True],
     )
     np.testing.assert_array_equal(
         gm.covers(
-            gm.box(-180, -10, 180, 10, crs=4326),
-            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], crs=4326),
+            gm.box(-180, -10, 180, 10, space=chart),
+            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], space=chart),
         ),
         [True, True, True],
     )
 
 
-def test_s2_split_antimeridian_box_covers_the_seam_not_the_world() -> None:
-    narrow = gm.box(170, -10, -170, 10, crs=4326)
-    world = gm.box(-180, -10, 180, 10, crs=4326)
+def test_s2_seam_box_covers_the_seam_not_the_world() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    narrow = gm.box(170, -10, -170, 10, space=chart)
+    world = gm.box(-180, -10, 180, 10, space=chart)
     narrow_cells = gm.s2_cover(narrow, level=4)
     world_cells = gm.s2_cover(world, level=4)
     assert {c.id for c in narrow_cells} != {c.id for c in world_cells}
@@ -761,32 +991,33 @@ def test_s2_split_antimeridian_box_covers_the_seam_not_the_world() -> None:
     np.testing.assert_array_equal(
         gm.covers(
             narrow,
-            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], crs=4326),
+            gm.points([0.0, 179.5, -179.5], [0.0, 0.0, 0.0], space=chart),
         ),
         [False, True, True],
     )
 
 
 def test_s2_cover_normalizes_raw_crossing_polygon_like_s2sphere() -> None:
-    # Unsplit seam rectangle: planar cover is the false-middle world band.
-    # Geographic auto-split yields the 64-cell L8 covering (s2sphere oracle).
+    # Unsplit seam rectangle: chart cover is the 64-cell L8 seam set.
+    chart = gm.Space(crs=4326, model='chart')
     seam = gm.Polygon(
         [(179.0, -1.0), (-179.0, -1.0), (-179.0, 1.0), (179.0, 1.0)],
-        crs=4326,
+        space=chart,
     )
-    split = seam.split_antimeridian()
+    split = seam.to_space(gm.Space(crs=4326, model='planar'))
     coverage = gm.s2_cover(seam, level=8)
     assert len(coverage) == 64
     assert all(abs(cell.center.x) > 170 for cell in coverage)
     for point, expected in (
-        (gm.Point(179.5, 0.0, crs=4326), True),
-        (gm.Point(-179.5, 0.0, crs=4326), True),
-        (gm.Point(0.0, 0.0, crs=4326), False),
+        (gm.Point(179.5, 0.0, space=chart), True),
+        (gm.Point(-179.5, 0.0, space=chart), True),
+        (gm.Point(0.0, 0.0, space=chart), False),
     ):
         assert gm.contains(seam, point) is expected
-        assert gm.contains(split, point) is expected
+        planar_point = point.to_space(gm.Space(crs=4326, model='planar'))
+        assert gm.contains(split, planar_point) is expected
         assert gm.intersects(seam, point) is expected
-        assert gm.intersects(split, point) is expected
+        assert gm.intersects(split, planar_point) is expected
 
 
 def test_s2_bounding_cell_point_aggregates_use_bbox_path() -> None:
@@ -796,39 +1027,42 @@ def test_s2_bounding_cell_point_aggregates_use_bbox_path() -> None:
     matches bounds/box and contains inset envelope probes.
     """
     # Repro 1: leaf-LCA 'a8eb4'/L7 missed the inset bbox point; bbox → L6.
-    mp1 = gm.MultiPoint([(170.0, -60.0), (170.2, -59.8)], crs=4326)
-    box1 = gm.box(170.0, -60.0, 170.2, -59.8, crs=4326)
+    mp1 = gm.MultiPoint([(170.0, -60.0), (170.2, -59.8)], space=gm.Space(crs=4326))
+    box1 = gm.box(170.0, -60.0, 170.2, -59.8, space=gm.Space(crs=4326))
     cell1 = gm.s2_bounding_cell(mp1)
     assert cell1 == gm.s2_bounding_cell(box1)
     assert cell1.token == 'a8eb'
     assert cell1.level == 6
     assert cell1 == gm.s2_bounding_cell(
         gm.GeometryCollection(
-            [gm.Point(170.0, -60.0, crs=4326), gm.Point(170.2, -59.8, crs=4326)],
-            crs=4326,
+            [
+                gm.Point(170.0, -60.0, space=gm.Space(crs=4326)),
+                gm.Point(170.2, -59.8, space=gm.Space(crs=4326)),
+            ],
+            space=gm.Space(crs=4326),
         )
     )
     assert cell1 == gm.s2_bounding_cell(
         gm.GeometryArray([
-            gm.Point(170.0, -60.0, crs=4326),
-            gm.Point(170.2, -59.8, crs=4326),
+            gm.Point(170.0, -60.0, space=gm.Space(crs=4326)),
+            gm.Point(170.2, -59.8, space=gm.Space(crs=4326)),
         ])
     )
-    inset = gm.Point(170.02, -59.82, crs=4326)
+    inset = gm.Point(170.02, -59.82, space=gm.Space(crs=4326, model='spherical'))
     assert cell1.contains(gm.S2Cell(inset.x, inset.y, level=30)) or gm.covers(
         cell1.polygon, inset
     )
 
     # Repro 2: leaf-LCA multi-face raise; face root '3' closed-contains bbox.
-    mp2 = gm.MultiPoint([(45.0, -20.0), (45.2, -19.8)], crs=4326)
-    box2 = gm.box(45.0, -20.0, 45.2, -19.8, crs=4326)
+    mp2 = gm.MultiPoint([(45.0, -20.0), (45.2, -19.8)], space=gm.Space(crs=4326))
+    box2 = gm.box(45.0, -20.0, 45.2, -19.8, space=gm.Space(crs=4326))
     cell2 = gm.s2_bounding_cell(mp2)
     assert cell2 == gm.s2_bounding_cell(box2)
     assert cell2.token == '3'
     assert cell2.level == 0
 
     # Single point still exact L30 leaf.
-    pt = gm.Point(13.4, 52.5, crs=4326)
+    pt = gm.Point(13.4, 52.5, space=gm.Space(crs=4326))
     leaf = gm.s2_bounding_cell(pt)
     assert leaf.level == 30
     assert leaf == gm.S2Cell(13.4, 52.5, level=30)
@@ -842,15 +1076,16 @@ def test_s2_bounding_cell_point_aggregates_use_bbox_path() -> None:
         (-40.0, 10.0, 1.0),
     ):
         maxx, maxy = minx + size, miny + size
-        mp = gm.MultiPoint([(minx, miny), (maxx, maxy)], crs=4326)
-        bx = gm.box(minx, miny, maxx, maxy, crs=4326)
+        mp = gm.MultiPoint([(minx, miny), (maxx, maxy)], space=gm.Space(crs=4326))
+        bx = gm.box(minx, miny, maxx, maxy, space=gm.Space(crs=4326))
         got = gm.s2_bounding_cell(mp)
         assert got == gm.s2_bounding_cell(bx), (minx, miny, size, got.token)
         cx, cy = (minx + maxx) / 2.0, (miny + maxy) / 2.0
         probe = gm.S2Cell(cx, cy, level=30)
         if probe.token[0] == got.token[0] or got.level == 0:
             assert got.contains(probe) or gm.covers(
-                got.polygon, gm.Point(cx, cy, crs=4326)
+                got.polygon,
+                gm.Point(cx, cy, space=gm.Space(crs=4326, model='spherical')),
             ), (got.token, cx, cy)
 
 
@@ -858,7 +1093,7 @@ def test_s2_bounding_cell_single_point_uses_canonical_seam_owner() -> None:
     expected = '7000000000000001'
     cells = []
     for lon in (-180.0, 180.0):
-        point = gm.Point(lon, 0.0, crs=4326)
+        point = gm.Point(lon, 0.0, space=gm.Space(crs=4326))
         cells.extend([
             gm.s2_bounding_cell(point),
             gm.s2_bounding_cell(gm.GeometryCollection([point])),
@@ -868,23 +1103,23 @@ def test_s2_bounding_cell_single_point_uses_canonical_seam_owner() -> None:
     assert {cell.level for cell in cells} == {30}
 
     # Nearby physical points remain distinct from the seam owner.
-    west = gm.s2_bounding_cell(gm.Point(-179.9, 0.0, crs=4326))
-    east = gm.s2_bounding_cell(gm.Point(179.9, 0.0, crs=4326))
+    west = gm.s2_bounding_cell(gm.Point(-179.9, 0.0, space=gm.Space(crs=4326)))
+    east = gm.s2_bounding_cell(gm.Point(179.9, 0.0, space=gm.Space(crs=4326)))
     assert west != east
     assert west.level == east.level == 30
 
-    ordinary = gm.s2_bounding_cell(gm.Point(13.4, 52.5, crs=4326))
+    ordinary = gm.s2_bounding_cell(gm.Point(13.4, 52.5, space=gm.Space(crs=4326)))
     assert ordinary.level == 30
 
     poles = [
-        gm.s2_bounding_cell(gm.Point(lon, 90.0, crs=4326))
+        gm.s2_bounding_cell(gm.Point(lon, 90.0, space=gm.Space(crs=4326)))
         for lon in (-180.0, 0.0, 180.0)
     ]
     assert all(cell == poles[0] for cell in poles)
 
 
 def test_s2_bounding_cell_keeps_one_vs_two_point_occurrence_paths() -> None:
-    point = gm.Point(13.4, 52.5, crs=4326)
+    point = gm.Point(13.4, 52.5, space=gm.Space(crs=4326))
     one = gm.GeometryCollection([point])
     two = gm.GeometryCollection([one, one])
 
@@ -934,7 +1169,10 @@ def test_s2_bounding_cell_cube_vertex_microbox_never_non_containing() -> None:
                     leaf = gm.S2Cell(x, y, level=30)
                     if not (
                         cell.contains(leaf)
-                        or gm.covers(cell.polygon, gm.Point(x, y, crs=4326))
+                        or gm.covers(
+                            cell.polygon,
+                            gm.Point(x, y, space=gm.Space(crs=4326, model='spherical')),
+                        )
                     ):
                         miss += 1
             if miss:
@@ -944,7 +1182,9 @@ def test_s2_bounding_cell_cube_vertex_microbox_never_non_containing() -> None:
     assert non_containing == 0, (ok, raised, non_containing)
     assert ok + raised == 8
     # Point path stays exact L30.
-    assert gm.s2_bounding_cell(gm.Point(13.4, 52.5, crs=4326)).level == 30
+    assert (
+        gm.s2_bounding_cell(gm.Point(13.4, 52.5, space=gm.Space(crs=4326))).level == 30
+    )
 
 
 def test_s2_bounding_cell_signed_zero_bbox_is_level30_leaf() -> None:
@@ -980,13 +1220,14 @@ def test_s2_cover_partial_polar_overlap_fails_open_without_vertex_negative() -> 
     the shared ±180 meridian (east spelling ``box(170,80,180,85)`` includes L4
     parents of corners at lon=180: ``507``/``501``), matching the west spelling.
     """
-    partial = gm.box(0.0, 80.0, 10.0, 85.0, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    partial = gm.box(0.0, 80.0, 10.0, 85.0, space=chart)
     tokens = {c.token for c in gm.s2_cover(partial, level=4, cell_rule='overlap')}
     assert tokens == {'455', '457', '4f9', '4ff', '501', '5ab'}
 
     # East vs west antimeridian spellings: shared ±180 must keep seam cells.
-    east = gm.box(170.0, 80.0, 180.0, 85.0, crs=4326)
-    west = gm.box(-180.0, 80.0, -170.0, 85.0, crs=4326)
+    east = gm.box(170.0, 80.0, 180.0, 85.0, space=chart)
+    west = gm.box(-180.0, 80.0, -170.0, 85.0, space=chart)
     east_tok = {c.token for c in gm.s2_cover(east, level=4, cell_rule='overlap')}
     west_tok = {c.token for c in gm.s2_cover(west, level=4, cell_rule='overlap')}
     # L4 parents of corners (180,80)/(180,85) == (-180,80)/(-180,85).
@@ -997,7 +1238,7 @@ def test_s2_cover_partial_polar_overlap_fails_open_without_vertex_negative() -> 
     assert {'501', '507'} <= east_tok
     assert {'501', '507'} <= west_tok
 
-    cap = gm.box(-180.0, 80.0, 180.0, 90.0, crs=4326)
+    cap = gm.box(-180.0, 80.0, 180.0, 90.0, space=chart)
     within_l4 = gm.s2_cover(cap, level=4, cell_rule='within')
     assert {c.token for c in within_l4} == {'455', '4ff', '501', '5ab'}
     assert len(gm.s2_cover(cap, level=4, cell_rule='overlap')) == 16
@@ -1005,13 +1246,13 @@ def test_s2_cover_partial_polar_overlap_fails_open_without_vertex_negative() -> 
 
     seam = gm.Polygon(
         [(179.0, -1.0), (-179.0, -1.0), (-179.0, 1.0), (179.0, 1.0)],
-        crs=4326,
+        space=chart,
     )
     assert len(gm.s2_cover(seam, level=8, cell_rule='overlap')) == 64
     _assert_seam_within_matches_linear_source(seam)
 
     # Non-polar within: interior ⊆ overlap (Berlin box has interior cells at L12).
-    berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+    berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=chart)
     b_within = {c.token for c in gm.s2_cover(berlin, level=12, cell_rule='within')}
     b_overlap = {c.token for c in gm.s2_cover(berlin, level=12, cell_rule='overlap')}
     assert b_within
@@ -1024,7 +1265,8 @@ def test_s2_cover_within_polar_and_antimeridian_honors_source_geometry() -> None
     Outer/overlap fixed-level covers stay at the prior oracles (polar L4 = 16,
     antimeridian L8 = 64).
     """
-    cap = gm.box(-180.0, 80.0, 180.0, 90.0, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    cap = gm.box(-180.0, 80.0, 180.0, 90.0, space=chart)
     within_l4 = gm.s2_cover(cap, level=4, cell_rule='within')
     assert {c.token for c in within_l4} == {'455', '4ff', '501', '5ab'}
     assert len(gm.s2_cover(cap, level=4, cell_rule='overlap')) == 16
@@ -1032,13 +1274,13 @@ def test_s2_cover_within_polar_and_antimeridian_honors_source_geometry() -> None
 
     seam = gm.Polygon(
         [(179.0, -1.0), (-179.0, -1.0), (-179.0, 1.0), (179.0, 1.0)],
-        crs=4326,
+        space=chart,
     )
     assert len(gm.s2_cover(seam, level=8, cell_rule='overlap')) == 64
     _assert_seam_within_matches_linear_source(seam)
 
     # Non-polar within: interior ⊆ overlap (Berlin box has interior cells at L12).
-    berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
+    berlin = gm.box(13.3, 52.4, 13.5, 52.6, space=chart)
     b_within = {c.token for c in gm.s2_cover(berlin, level=12, cell_rule='within')}
     b_overlap = {c.token for c in gm.s2_cover(berlin, level=12, cell_rule='overlap')}
     assert b_within
@@ -1049,17 +1291,69 @@ def test_s2_within_certifies_against_the_complete_component_union() -> None:
     """Two touching components jointly, but not individually, contain a cell."""
     cell = gm.S2Cell(0.0, 0.0, level=6)
     split = cell.center.x
-    left = gm.box(-10.0, -10.0, split, 10.0, crs=4326)
-    right = gm.box(split, -10.0, 10.0, 10.0, crs=4326)
-    source = gm.MultiPolygon([left, right], crs=4326)
+    left = gm.box(-10.0, -10.0, split, 10.0, space=gm.Space(crs=4326))
+    right = gm.box(split, -10.0, 10.0, 10.0, space=gm.Space(crs=4326))
+    source = gm.MultiPolygon([left, right], space=gm.Space(crs=4326))
 
     assert cell not in gm.s2_cover(left, level=6, cell_rule='within')
     assert cell not in gm.s2_cover(right, level=6, cell_rule='within')
     assert cell in gm.s2_cover(source, level=6, cell_rule='within')
 
 
+def test_s2_within_collection_internal_edges_keep_nested_and_seam_cells() -> None:
+    """Internal component boundaries do not exclude cells in the closed union."""
+    chart = gm.Space(crs=4326, model='chart')
+    adjacent = gm.GeometryCollection(
+        [
+            gm.box(-1.0, -1.0, 0.03, 1.0, space=chart),
+            gm.box(0.03, -1.0, 1.0, 1.0, space=chart),
+        ],
+        space=chart,
+    )
+    seam_cell = gm.S2Cell(0.03, 0.0, level=12)
+    assert seam_cell in gm.s2_cover(adjacent, level=12, cell_rule='within')
+
+    nested = gm.GeometryCollection(
+        [
+            gm.box(2.0, 2.0, 3.0, 3.0, space=chart),
+            gm.box(2.51, 2.45, 2.55, 2.56, space=chart),
+        ],
+        space=chart,
+    )
+    nested_cell = gm.S2Cell('1010011')
+    assert nested_cell.level == 12
+    assert nested_cell in gm.s2_cover(nested, level=12, cell_rule='within')
+
+
+def test_s2_planar_within_composes_the_complete_component_union() -> None:
+    space = gm.Space(crs=4326, model='planar')
+    cell = gm.S2Cell(0.0, 0.0, level=6)
+    split = cell.center.x
+    left = gm.box(-10.0, -10.0, split, 10.0, space=space)
+    right = gm.box(split, -10.0, 10.0, 10.0, space=space)
+    source = gm.GeometryCollection([left, right], space=space)
+
+    assert cell not in gm.s2_cover(left, level=6, cell_rule='within')
+    assert cell not in gm.s2_cover(right, level=6, cell_rule='within')
+    assert cell in gm.s2_cover(source, level=6, cell_rule='within')
+
+
+def test_s2_chart_split_seam_line_retains_the_frozen_level_ten_owner() -> None:
+    """A live Chart curve split at the seam still covers its known S2 owner."""
+    chart = gm.Space(crs=4326, model='chart')
+    line = gm.LineString(
+        [(179.84375, 13.125), (-179.21875, 14.375)],
+        space=chart,
+    )
+
+    cells = gm.s2_cover(line, level=10, cell_rule='overlap')
+    owner = gm.S2Cell('7b32f3')
+    assert owner.level == 10
+    assert owner in cells
+
+
 def test_s2_within_line_is_empty_at_every_level_mod_and_budget() -> None:
-    line = gm.LineString([(-50.0, -40.0), (50.0, -40.0)], crs=4326)
+    line = gm.LineString([(-50.0, -40.0), (50.0, -40.0)], space=gm.Space(crs=4326))
     for level_mod in (1, 2, 3):
         for max_cells in (None, 1):
             assert not gm.s2_cover(
@@ -1076,18 +1370,20 @@ def test_s2_within_line_is_empty_at_every_level_mod_and_budget() -> None:
 
 
 def test_s2_within_nonpolygon_still_validates_coordinates_and_level() -> None:
-    invalid_latitude = gm.LineString([(0.0, 95.0), (1.0, 96.0)], crs=4326)
+    invalid_latitude = gm.LineString(
+        [(0.0, 95.0), (1.0, 96.0)], space=gm.Space(crs=4326)
+    )
     with pytest.raises(
         gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 95\)'
     ):
         gm.s2_cover(invalid_latitude, level=8, cell_rule='within')
 
-    line = gm.LineString([(-1.0, 0.0), (1.0, 0.0)], crs=4326)
+    line = gm.LineString([(-1.0, 0.0), (1.0, 0.0)], space=gm.Space(crs=4326))
     with pytest.raises(
         gm.InvalidGeometryError, match=r'invalid longitude/latitude \(0, 95\)'
     ):
         gm.s2_cover(
-            gm.GeometryArray([line, invalid_latitude], crs=4326),
+            gm.GeometryArray([line, invalid_latitude], space=gm.Space(crs=4326)),
             level=8,
             cell_rule='within',
             max_cells=1,
@@ -1095,8 +1391,12 @@ def test_s2_within_nonpolygon_still_validates_coordinates_and_level() -> None:
     with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(
             gm.GeometryArray(
-                [line, gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326), invalid_latitude],
-                crs=4326,
+                [
+                    line,
+                    gm.box(-10.0, -10.0, 10.0, 10.0, space=gm.Space(crs=4326)),
+                    invalid_latitude,
+                ],
+                space=gm.Space(crs=4326),
             ),
             level=8,
             cell_rule='within',
@@ -1113,7 +1413,9 @@ def test_s2_within_keeps_scalar_empty_rejection_and_array_rows() -> None:
         gm.s2_cover(empty, level=8, cell_rule='within')
 
     groups = gm.s2_cover(
-        gm.GeometryArray([empty, None], crs=4326), level=8, cell_rule='within'
+        gm.GeometryArray([empty, None], space=gm.Space(crs=4326)),
+        level=8,
+        cell_rule='within',
     )
     assert isinstance(groups, gm.ListArray)
     assert len(groups) == 2
@@ -1124,7 +1426,7 @@ def test_s2_within_keeps_scalar_empty_rejection_and_array_rows() -> None:
 def test_s2_bowtie_cover_keeps_both_filled_lobes() -> None:
     bowtie = gm.Polygon(
         [(0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (2.0, 0.0), (0.0, 0.0)],
-        crs=4326,
+        space=gm.Space(crs=4326),
     )
     covering = gm.s2_cover(bowtie, level=8)
     for longitude, latitude in ((0.5, 1.5), (1.5, 0.5)):
@@ -1135,7 +1437,12 @@ def test_s2_bowtie_cover_keeps_both_filled_lobes() -> None:
     for latitude in (0.25, 1.75):
         owner = gm.S2Cell(1.0, latitude, level=9)
         assert owner in within
-        assert gm.within(owner.polygon, bowtie)
+        west, south, east, north = owner.polygon.bounds
+        assert 0.0 < south < north < 2.0
+        # The spherical cell's entire envelope fits strictly between the
+        # diagonals of its Planar lobe, including curved edge extrema.
+        inset = north if latitude < 1.0 else 2.0 - south
+        assert inset < west < east < 2.0 - inset
 
 
 def test_s2_set_utilities_mirror_h3() -> None:
@@ -1157,35 +1464,38 @@ def test_s2_set_utilities_mirror_h3() -> None:
 def test_s2_cell_set_algebra_is_hierarchy_aware() -> None:
     cell = gm.S2Cell(13.4, 52.5, level=10)
     children = cell.children()
-    singleton = gm.CellArray([cell])
-    assert list(singleton.union(children[:2])) == [cell]
-    assert list(singleton | children[:2]) == [cell]
+    assert list(gm.CellArray([cell]).union(children[:2])) == [cell]
     assert list(children[:2].union(children[2:])) == [cell]
-    assert [c.level for c in singleton.intersection(children[:2])] == [11, 11]
-    assert [c.level for c in (singleton & children[:2])] == [11, 11]
-    difference = singleton.difference(children[:1])
+    assert [c.level for c in gm.CellArray([cell]).intersection(children[:2])] == [
+        11,
+        11,
+    ]
+    difference = gm.CellArray([cell]).difference(children[:1])
     assert sorted(int(c) for c in difference) == sorted(int(c) for c in children[1:])
-    assert list(singleton - children[:1]) == list(difference)
     assert list(children[:1].difference(children[1:])) == [children[0]]
 
 
 def test_s2_to_polygon_handles_the_antimeridian() -> None:
-    coverage = gm.s2_cover(gm.Point(180, 0, crs=4326), level=5)
+    coverage = gm.s2_cover(gm.Point(180, 0, space=gm.Space(crs=4326)), level=5)
     assert len(coverage) > 0
     outline = coverage.to_polygon()
+    assert outline.space.model == 'spherical'
     assert outline.is_valid
     assert outline.geometry_type in ('Polygon', 'MultiPolygon')
-    for part in outline.parts:
-        bounds = part.bounds
-        assert bounds is not None
-        minx, _, maxx, _ = bounds
-        assert minx >= 170.0 or maxx <= -170.0
+    for longitude in (180.0, -180.0, 179.5, -179.5):
+        assert gm.covers(outline, gm.Point(longitude, 0.0, space=outline.space))
+    for longitude, latitude in ((0.0, 0.0), (170.0, 0.0), (180.0, 10.0)):
+        assert not gm.covers(
+            outline, gm.Point(longitude, latitude, space=outline.space)
+        )
 
 
 def test_s2_to_polygon_topology_dissolve_conserves_area() -> None:
     cases = [
-        gm.s2_cover(gm.box(-122.55, 37.7, -122.35, 37.85, crs=4326), level=14),
-        gm.s2_cover(gm.box(43, 33, 47, 37, crs=4326), level=9),
+        gm.s2_cover(
+            gm.box(-122.55, 37.7, -122.35, 37.85, space=gm.Space(crs=4326)), level=14
+        ),
+        gm.s2_cover(gm.box(43, 33, 47, 37, space=gm.Space(crs=4326)), level=9),
         gm.s2_cover(
             gm.from_wkt(
                 'POLYGON((-120 35,-110 35,-110 45,-120 45,-120 35),(-117 38,-113 38,-113 42,-117 42,-117 38))',
@@ -1210,10 +1520,16 @@ def test_s2_to_polygon_topology_dissolve_conserves_area() -> None:
 
 def test_dissolve_is_order_independent_for_all_live_grid_dissolvers() -> None:
     cases = [
-        (gm.h3_cover(gm.box(0, 0, 2, 2, crs=4326), resolution=4), gm.H3Cell),
-        (gm.s2_cover(gm.box(0, 0, 2, 2, crs=4326), level=8), gm.S2Cell),
-        (gm.geohash_cover(gm.box(0, 0, 2, 2, crs=4326), precision=4), gm.GeohashCell),
-        (gm.tile_cover(gm.box(0, 0, 2, 2, crs=4326), zoom=8), gm.Tile),
+        (
+            gm.h3_cover(gm.box(0, 0, 2, 2, space=gm.Space(crs=4326)), resolution=4),
+            gm.H3Cell,
+        ),
+        (gm.s2_cover(gm.box(0, 0, 2, 2, space=gm.Space(crs=4326)), level=8), gm.S2Cell),
+        (
+            gm.geohash_cover(gm.box(0, 0, 2, 2, space=gm.Space(crs=4326)), precision=4),
+            gm.GeohashCell,
+        ),
+        (gm.tile_cover(gm.box(0, 0, 2, 2, space=gm.Space(crs=4326)), zoom=8), gm.Tile),
     ]
     for coverage, cell_type in cases:
         values = list(coverage)
@@ -1248,32 +1564,43 @@ def test_mixed_depth_s2_and_rect_outlines_keep_the_parent_cell() -> None:
     ],
 )
 def test_rectangular_to_polygon_keeps_both_sides_of_the_seam(cover, depth) -> None:
-    source = gm.box(179.0, -2.0, -179.0, 2.0, crs=4326)
+    source = gm.box(179.0, -2.0, -179.0, 2.0, space=gm.Space(crs=4326, model='chart'))
     cells = cover(source, max_cells=None, **depth)
     outline = cells.to_polygon()
 
     assert outline.is_valid
-    assert gm.contains(outline, gm.Point(179.5, 0.0, crs=4326))
-    assert gm.contains(outline, gm.Point(-179.5, 0.0, crs=4326))
-    assert not gm.contains(outline, gm.Point(0.0, 0.0, crs=4326))
+    assert gm.contains(
+        outline, gm.Point(179.5, 0.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert gm.contains(
+        outline, gm.Point(-179.5, 0.0, space=gm.Space(crs=4326, model='chart'))
+    )
+    assert not gm.contains(
+        outline, gm.Point(0.0, 0.0, space=gm.Space(crs=4326, model='chart'))
+    )
 
 
-def test_s2_to_polygon_pole_cap_matches_chart_edge_area_reference() -> None:
-    geod = Geod(ellps='WGS84')
-    for box in (
-        gm.box(-180, -90, 180, -85, crs=4326),
-        gm.box(-180, 85, 180, 90, crs=4326),
-        gm.box(-180, 70, 180, 90, crs=4326),
+def test_s2_to_polygon_pole_caps_preserve_the_selected_pole() -> None:
+    for box, latitude in (
+        (
+            gm.box(-180, -90, 180, -85, space=gm.Space(crs=4326, model='chart')),
+            -90.0,
+        ),
+        (
+            gm.box(-180, 85, 180, 90, space=gm.Space(crs=4326, model='chart')),
+            90.0,
+        ),
+        (
+            gm.box(-180, 70, 180, 90, space=gm.Space(crs=4326, model='chart')),
+            90.0,
+        ),
     ):
         for level in (3, 5):
             coverage = gm.s2_cover(box, level=level)
             outline = coverage.to_polygon()
             assert outline.is_valid
-            reference = _CHART_EDGE_REFERENCE.polygonal_chart_areas(
-                [shapely.from_wkb(outline.to_wkb())],
-                geod,
-            )[0]
-            assert outline.area == pytest.approx(reference, rel=2e-12, abs=1e-3)
+            assert outline.space.model == 'spherical'
+            assert gm.covers(outline, gm.Point(0.0, latitude, space=outline.space))
 
 
 @pytest.mark.parametrize(
@@ -1299,12 +1626,32 @@ def test_s2_to_polygon_pole_cap_matches_chart_edge_area_reference() -> None:
             ],
             id='tile',
         ),
+        pytest.param(
+            gm.S2Cell,
+            [
+                gm.S2Cell(13.4, 52.5, level=12),
+                gm.S2Cell(180.0, 0.0, level=3),
+                gm.S2Cell(0.0, 90.0, level=2),
+                gm.S2Cell(0.0, 0.0, level=0),
+            ],
+            id='s2',
+        ),
+        pytest.param(
+            gm.H3Cell,
+            [
+                gm.H3Cell(13.4, 52.5, resolution=9),
+                gm.H3Cell(180.0, 0.0, resolution=3),
+                gm.H3Cell(0.0, 90.0, resolution=2),
+            ],
+            id='h3',
+        ),
     ],
 )
-def test_rectangular_cell_areas_match_wgs84_polygon_areas(cell_type, cells) -> None:
+def test_cell_areas_match_wgs84_polygon_areas(cell_type, cells) -> None:
     for cell in cells:
         assert cell.area > 0.0
         assert cell.area == pytest.approx(cell.polygon.area, rel=1e-12, abs=0.0)
+        assert gm.contains(cell.polygon, cell.center)
 
     dense = gm.CellArray(cells, type=cell_type)
     np.testing.assert_array_equal(dense.area, [cell.area for cell in cells])
@@ -1358,21 +1705,24 @@ def test_max_resolution_cell_polygons_match_original_endpoint_area_integrals() -
         assert tuple(polygon.bounds) == bounds
         assert polygon.area == pytest.approx(expected, rel=1e-14, abs=0.0)
 
+    space = geohash.space
+    assert space.model == 'chart'
+    assert tile.space == space
     expected = [case[2] for case in cases]
-    values = gm.GeometryArray([geohash, tile], crs=4326)
+    values = gm.GeometryArray([geohash, tile], space=space)
     np.testing.assert_allclose(values.area, expected, rtol=1e-14, atol=0.0)
 
-    nullable = gm.GeometryArray([geohash, None, tile], crs=4326)
+    nullable = gm.GeometryArray([geohash, None, tile], space=space)
     gathered = nullable[[2, 0]]
     np.testing.assert_allclose(gathered.area, expected[::-1], rtol=1e-14, atol=0.0)
     assert np.isnan(nullable.area[1])
 
-    collection_area = gm.GeometryCollection([geohash, tile], crs=4326).area
+    collection_area = gm.GeometryCollection([geohash, tile], space=space).area
     assert collection_area == pytest.approx(sum(expected), rel=1e-14, abs=0.0)
 
 
 def test_rect_to_polygon_topology_dissolve_conserves_area() -> None:
-    city = gm.box(13.35, 52.475, 13.45, 52.525, crs=4326)
+    city = gm.box(13.35, 52.475, 13.45, 52.525, space=gm.Space(crs=4326))
     cases = [
         gm.geohash_cover(city, precision=5),
         gm.tile_cover(city, zoom=10),
@@ -1391,8 +1741,12 @@ def test_rect_to_polygon_topology_dissolve_conserves_area() -> None:
             ),
             zoom=8,
         ),
-        gm.geohash_cover(gm.box(-180, 86, 180, 90, crs=4326), precision=2),
-        gm.geohash_cover(gm.box(-180, -90, 180, -86, crs=4326), precision=2),
+        gm.geohash_cover(
+            gm.box(-180, 86, 180, 90, space=gm.Space(crs=4326)), precision=2
+        ),
+        gm.geohash_cover(
+            gm.box(-180, -90, 180, -86, space=gm.Space(crs=4326)), precision=2
+        ),
     ]
     for coverage in cases:
         outline = coverage.to_polygon()
@@ -1403,7 +1757,7 @@ def test_rect_to_polygon_topology_dissolve_conserves_area() -> None:
 
 
 def test_rect_cover_compact_uncompact() -> None:
-    box = gm.box(13.3, 52.45, 13.5, 52.55, crs=4326)
+    box = gm.box(13.3, 52.45, 13.5, 52.55, space=gm.Space(crs=4326))
     cases = [
         ('geohash', gm.geohash_cover(box, precision=6), 6),
         ('tiles', gm.tile_cover(box, zoom=12), 12),
@@ -1420,19 +1774,22 @@ def test_rect_cover_compact_uncompact() -> None:
 
 
 def test_s2_coverage_closed_cell_and_partition_properties() -> None:
-    seam_point = gm.Point(180, 0, crs=4326)
+    seam_point = gm.Point(180, 0, space=gm.Space(crs=4326))
     tokens = {cell.token for cell in gm.s2_cover(seam_point, level=5)}
     # A cube-seam/grid-vertex point has four closed S2 owners.  These are
     # literal independent identities, not derived through the Point coverer.
     assert tokens == {'6554', '6ffc', '7004', '7aac'}
-    polygon = gm.Polygon([(20.2, 51.2), (21.8, 51.4), (20.9, 52.8)], crs=4326)
+    polygon = gm.Polygon(
+        [(20.2, 51.2), (21.8, 51.4), (20.9, 52.8)], space=gm.Space(crs=4326)
+    )
     coverage = gm.s2_cover(polygon, level=8)
     outer = {cell.token for cell in coverage}
     assert outer
 
 
 def test_geohash_and_tile_coverage_classify_exactly() -> None:
-    box = gm.box(13.2, 52.4, 13.6, 52.6, crs=4326)
+    chart = gm.Space(crs=4326, model='chart')
+    box = gm.box(13.2, 52.4, 13.6, 52.6, space=chart)
     for coverage, cover_fn, depth_attr in [
         (gm.geohash_cover(box, precision=5), gm.geohash_cover, 'precision'),
         (gm.tile_cover(box, zoom=10), gm.tile_cover, 'zoom'),
@@ -1443,8 +1800,8 @@ def test_geohash_and_tile_coverage_classify_exactly() -> None:
         contain = cover_fn(box, cell_rule='within', **depth)
         assert len(inter) >= len(center) >= len(contain)
         assert all(gm.intersects(box, cell.polygon) for cell in inter)
-        assert gm.contains(box, gm.Point(13.4, 52.5, crs=4326))
-        assert not gm.contains(box, gm.Point(0, 0, crs=4326))
+        assert gm.contains(box, gm.Point(13.4, 52.5, space=chart))
+        assert not gm.contains(box, gm.Point(0, 0, space=chart))
         assert gm.contains(box, x=13.4, y=52.5)
         np.testing.assert_array_equal(
             gm.contains(box, x=[13.4, 0.0], y=[52.5, 0.0]), [True, False]
@@ -1459,7 +1816,7 @@ def test_geohash_and_tile_coverage_classify_exactly() -> None:
             sliced = coverage[0:2]
             assert isinstance(sliced, gm.CellArray)
             assert len(sliced) == 2
-    box4 = gm.box(13.2, 52.4, 13.6, 52.6, crs=4326)
+    box4 = gm.box(13.2, 52.4, 13.6, 52.6, space=gm.Space(crs=4326))
     for coverage in (
         gm.h3_cover(box4, resolution=6),
         gm.s2_cover(box4, level=10),

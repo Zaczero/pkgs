@@ -74,17 +74,17 @@ def test_cell_construct_and_round_trip(grid: GridCase) -> None:
             int(cell)
     # Same-type re-wrap
     assert grid.cell_type(cell) == cell
-    point = gm.Point(grid.sample_lon, grid.sample_lat, crs=4326)
+    point = gm.Point(grid.sample_lon, grid.sample_lat, space=gm.Space(crs=4326))
     assert grid.cell_type(point, **{grid.depth_kw: grid.depth}) == cell
     # Projected ingest matches geographic
-    projected = point.to_crs(3857)
+    projected = point.to_space(gm.Space(crs=3857, model='planar'))
     assert grid.cell_type(projected, **{grid.depth_kw: grid.depth}) == cell
 
 
 @pytest.mark.parametrize('grid', GRID_CASES, ids=[g.name for g in GRID_CASES])
 def test_plural_cell_factories_accept_crs_tagged_multipoints(grid: GridCase) -> None:
     kwargs = {grid.depth_kw: grid.depth}
-    multipoint = gm.MultiPoint([(13.4, 52.5), (13.5, 52.6)], crs=4326)
+    multipoint = gm.MultiPoint([(13.4, 52.5), (13.5, 52.6)], space=gm.Space(crs=4326))
 
     assert grid.factory(multipoint, **kwargs) == grid.factory(
         list(multipoint), **kwargs
@@ -94,7 +94,7 @@ def test_plural_cell_factories_accept_crs_tagged_multipoints(grid: GridCase) -> 
 @pytest.mark.parametrize('grid', GRID_CASES, ids=[g.name for g in GRID_CASES])
 def test_plural_cell_factories_accept_empty_multipoints(grid: GridCase) -> None:
     kwargs = {grid.depth_kw: grid.depth}
-    empty = gm.MultiPoint([], crs=4326)
+    empty = gm.MultiPoint([], space=gm.Space(crs=4326))
     empty_cells = grid.factory(empty, **kwargs)
 
     assert isinstance(empty_cells, gm.CellArray)
@@ -105,9 +105,9 @@ def test_plural_cell_factories_accept_empty_multipoints(grid: GridCase) -> None:
 @pytest.mark.parametrize(
     'geometry',
     [
-        pytest.param(gm.Point(13.4, 52.5, crs=4326), id='scalar-point'),
+        pytest.param(gm.Point(13.4, 52.5, space=gm.Space(crs=4326)), id='scalar-point'),
         pytest.param(
-            gm.LineString([(13.4, 52.5), (13.5, 52.6)], crs=4326),
+            gm.LineString([(13.4, 52.5), (13.5, 52.6)], space=gm.Space(crs=4326)),
             id='linestring',
         ),
     ],
@@ -243,7 +243,7 @@ def test_tile_construct_keywords_disambiguate_coordinate_frames() -> None:
     xyz = gm.Tile(x=105, y=201, zoom=9)
     assert lonlat.zoom == 12
     assert lonlat.depth == 12
-    assert gm.Tile(gm.Point(13.4, 52.5, crs=4326), zoom=12) == lonlat
+    assert gm.Tile(gm.Point(13.4, 52.5, space=gm.Space(crs=4326)), zoom=12) == lonlat
     assert xyz == gm.Tile(xyz.id)
     assert xyz == gm.Tile(xyz.token)
     assert gm.Tile(13, 52, zoom=12) == gm.Tile(13.0, 52.0, zoom=12)
@@ -269,7 +269,9 @@ def test_tile_boundary_owner_is_shared_by_scalar_and_array_construction() -> Non
     for zoom, lon, lat, expected_x, expected_y in cases:
         scalar = gm.Tile(lon, lat, zoom=zoom)
         assert (scalar.x, scalar.y) == (expected_x, expected_y)
-        assert gm.Tile(gm.Point(lon, lat, crs=4326), zoom=zoom) == scalar
+        assert (
+            gm.Tile(gm.Point(lon, lat, space=gm.Space(crs=4326)), zoom=zoom) == scalar
+        )
 
     cells = gm.tile_cells(
         [case[1] for case in cases],
@@ -286,14 +288,15 @@ def test_world_tile_polygon_uses_geographic_rectangle_for_scalar_and_array() -> 
     expected = (-180.0, -85.0511287798066, 180.0, 85.0511287798066)
     polygon = world.polygon
     assert polygon.bounds == expected
-    assert polygon.to_wkt() == gm.box(*expected, crs=4326).to_wkt()
-    assert len(polygon.exterior.coords) == 9
-    assert gm.contains(polygon, gm.Point(0.0, 0.0, crs=4326))
+    assert gm.equals(polygon, gm.box(*expected, space=polygon.space))
+    for longitude in (-179.0, 0.0, 179.0):
+        assert gm.contains(polygon, gm.Point(longitude, 0.0, space=polygon.space))
+    assert not gm.contains(polygon, gm.Point(0.0, 89.0, space=polygon.space))
 
     polygons = gm.CellArray([world], type=gm.Tile).polygon
     np.testing.assert_array_equal(polygons.bounds, [expected])
     assert polygons.total_bounds == expected
-    assert gm.contains(polygons[0], gm.Point(0.0, 0.0, crs=4326))
+    assert gm.contains(polygons[0], gm.Point(0.0, 0.0, space=polygons[0].space))
 
     hemisphere = gm.Tile(x=1, y=1, zoom=1).polygon
     minx, miny, maxx, maxy = hemisphere.bounds
@@ -313,7 +316,7 @@ def test_world_tile_polygon_uses_geographic_rectangle_for_scalar_and_array() -> 
     minx, miny, maxx, maxy = ordinary.bounds
     four_corner_polygon = gm.Polygon(
         [(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy), (minx, miny)],
-        crs=4326,
+        space=ordinary.space,
     )
     assert ordinary.to_wkt() == four_corner_polygon.to_wkt()
 
@@ -326,7 +329,7 @@ def test_world_tile_dissolve_keeps_the_complete_band() -> None:
         assert outline.is_valid
         assert outline.bounds == (-180.0, -85.0511287798066, 180.0, 85.0511287798066)
         for longitude in (-179.0, 0.0, 179.0):
-            assert gm.contains(outline, gm.Point(longitude, 0.0, crs=4326))
+            assert gm.contains(outline, gm.Point(longitude, 0.0, space=outline.space))
 
 
 @pytest.mark.parametrize('zoom', [0, 4, 29])
@@ -704,13 +707,16 @@ def test_geohash_bulk_tokens_keep_precision_alphabet_and_missing_rows() -> None:
 
 @pytest.mark.parametrize('grid', GRID_CASES, ids=[g.name for g in GRID_CASES])
 def test_cells_accept_packed_point_arrays(grid: GridCase) -> None:
-    points = gm.points([13.4, 14.4], [52.5, 53.5], crs=4326)
+    points = gm.points([13.4, 14.4], [52.5, 53.5], space=gm.Space(crs=4326))
     kwargs = {grid.depth_kw: grid.depth}
     expected = grid.factory([13.4, 14.4], [52.5, 53.5], **kwargs)
     assert grid.factory(points, **kwargs) == expected
-    assert grid.factory(points.to_crs(3857), **kwargs) == expected
+    assert (
+        grid.factory(points.to_space(gm.Space(crs=3857, model='planar')), **kwargs)
+        == expected
+    )
     selected = points[[1, 0, 1]]._with_missing([False, True, False])
-    for source in [selected, selected.to_crs(3857)]:
+    for source in [selected, selected.to_space(gm.Space(crs=3857, model='planar'))]:
         assert list(grid.factory(source, **kwargs)) == [expected[1], None, expected[1]]
 
 
@@ -721,8 +727,8 @@ def test_cell_factories_accept_point_iterables(grid: GridCase) -> None:
     latitudes = [52.5, 53.5]
     expected = grid.factory(longitudes, latitudes, **kwargs)
 
-    first = gm.Point(longitudes[0], latitudes[0], crs=4326)
-    second = gm.Point(longitudes[1], latitudes[1], crs=4326)
+    first = gm.Point(longitudes[0], latitudes[0], space=gm.Space(crs=4326))
+    second = gm.Point(longitudes[1], latitudes[1], space=gm.Space(crs=4326))
     points = [
         first,
         None,
@@ -733,7 +739,12 @@ def test_cell_factories_accept_point_iterables(grid: GridCase) -> None:
         None,
         expected[1],
     ]
-    projected = [point.to_crs(3857) if point is not None else None for point in points]
+    projected = [
+        point.to_space(gm.Space(crs=3857, model='planar'))
+        if point is not None
+        else None
+        for point in points
+    ]
     assert list(grid.factory(projected, **kwargs)) == [expected[0], None, expected[1]]
     assert grid.factory([], **kwargs).is_missing.tolist() == []
     assert grid.factory([None, None], **kwargs).is_missing.tolist() == [True, True]
@@ -741,7 +752,9 @@ def test_cell_factories_accept_point_iterables(grid: GridCase) -> None:
     assert grid.factory(all_missing, **kwargs).is_missing.tolist() == [True, True]
 
     with pytest.raises(gm.CRSMismatchError):
-        grid.factory([first, second.to_crs(3857)], **kwargs)
+        grid.factory(
+            [first, second.to_space(gm.Space(crs=3857, model='planar'))], **kwargs
+        )
 
 
 @pytest.mark.parametrize('grid', GRID_CASES, ids=[g.name for g in GRID_CASES])
@@ -766,7 +779,10 @@ def test_cell_factories_accept_coordinate_matrices(grid: GridCase) -> None:
 
 @pytest.mark.parametrize('grid', GRID_CASES, ids=[g.name for g in GRID_CASES])
 def test_cell_admission_error_keeps_logical_row_after_missing(grid: GridCase) -> None:
-    points = gm.points([0, 0], [0, 91], crs=4326)._with_missing([True, False])
+    points = gm.points([0, 0], [0, 91], space=gm.Space(crs=4326))._with_missing([
+        True,
+        False,
+    ])
     with pytest.raises(
         gm.InvalidGeometryError, match='invalid longitude/latitude'
     ) as error:
@@ -990,7 +1006,9 @@ def test_cell_array_infers_nullable_typed_cells_and_preserves_missing_rows() -> 
 
 def test_cell_array_object_and_token_ndarrays_fall_through() -> None:
     """D31: object/token ndarrays must not hard-reject as non-uint64 columns."""
-    cell = next(iter(gm.h3_cover(gm.box(0, 0, 1, 1, crs=4326), resolution=1)))
+    cell = next(
+        iter(gm.h3_cover(gm.box(0, 0, 1, 1, space=gm.Space(crs=4326)), resolution=1))
+    )
     from_list = gm.CellArray([cell])
     from_cells = gm.CellArray(np.array([cell], dtype=object))
     from_tokens = gm.CellArray(np.array([cell.token], dtype=object), type=gm.H3Cell)
@@ -1273,7 +1291,7 @@ def test_plural_builders_point_a_single_point_to_the_cell_class(
     with pytest.raises(
         gm.GeometryError, match=rf'use {cls}\(point, {keyword}=\.\.\.\)'
     ):
-        builder(gm.Point(10, 50, crs=4326), **{keyword: 3})  # type: ignore[operator]
+        builder(gm.Point(10, 50, space=gm.Space(crs=4326)), **{keyword: 3})  # type: ignore[operator]
 
 
 def _roundtrip_exact(cov):
@@ -1290,12 +1308,14 @@ def _roundtrip_exact(cov):
     [
         (
             'h3',
-            lambda: gm.h3_cover(gm.box(-1, -1, 1, 1, crs=4326), 4, cell_rule='center'),
+            lambda: gm.h3_cover(
+                gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)), 4, cell_rule='center'
+            ),
         ),
         (
             's2',
             lambda: gm.s2_cover(
-                gm.box(-1, -1, 1, 1, crs=4326),
+                gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)),
                 level=6,
                 max_cells=128,
                 cell_rule='center',
@@ -1304,13 +1324,13 @@ def _roundtrip_exact(cov):
         (
             'geohash',
             lambda: gm.geohash_cover(
-                gm.box(-1, -1, 1, 1, crs=4326), 4, cell_rule='center'
+                gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)), 4, cell_rule='center'
             ),
         ),
         (
             'tile',
             lambda: gm.tile_cover(
-                gm.box(-1, -1, 1, 1, crs=4326), 6, cell_rule='center'
+                gm.box(-1, -1, 1, 1, space=gm.Space(crs=4326)), 6, cell_rule='center'
             ),
         ),
     ],
@@ -1333,7 +1353,7 @@ def test_cell_grid_transforms_pickle_roundtrip(label, build):
 
 def test_empty_h3_and_geohash_center_uncompact_pickle():
     """Empty center cover uncompacted to a finer depth round-trips (the P23 repro)."""
-    source = gm.box(-0.1, -0.1, 0.1, 0.1, crs=4326)
+    source = gm.box(-0.1, -0.1, 0.1, 0.1, space=gm.Space(crs=4326))
     # H3: center@4 is empty; uncompact(5) stays empty; must not recompute as center@5.
     cov = gm.h3_cover(source, 4, cell_rule='center').uncompact(5)
     assert len(cov) == 0
@@ -1351,7 +1371,9 @@ def test_uncompact_past_million_pickle_roundtrips():
     path without introducing a second limit.
     """
     # One world tile at z0 → 4^10 = 1_048_576 cells at z10 (>1M).
-    cov = gm.tile_cover(gm.Point(10, 10, crs=4326), zoom=0).uncompact(10)
+    cov = gm.tile_cover(gm.Point(10, 10, space=gm.Space(crs=4326)), zoom=0).uncompact(
+        10
+    )
     assert len(cov) > 1_000_000
     # Must not raise "exceed the uncompact budget" during reconstruction.
     out = pickle.loads(pickle.dumps(cov))
@@ -1372,7 +1394,7 @@ def test_cell_set_difference_past_million_cells_is_not_capped():
 
 def test_projected_source_roundtrips():
     """Projected sources (D26a false positive) still round-trip."""
-    proj = gm.box(0, 0, 1000, 1000, crs=3857)
+    proj = gm.box(0, 0, 1000, 1000, space=gm.Space(crs=3857))
     for cov in (
         gm.h3_cover(proj, 3).uncompact(4),
         gm.tile_cover(proj, 4),
@@ -1384,7 +1406,7 @@ def test_projected_source_roundtrips():
 
 def test_h3_center_cover_pickle_roundtrips_empty_and_nonempty():
     """Empty/nonempty parity: empty factory stays empty; nonempty stays nonempty."""
-    src = gm.box(-0.1, -0.1, 0.1, 0.1, crs=4326)
+    src = gm.box(-0.1, -0.1, 0.1, 0.1, space=gm.Space(crs=4326))
     empty = gm.h3_cover(src, 4, cell_rule='center')
     assert len(empty) == 0
     _roundtrip_exact(empty)

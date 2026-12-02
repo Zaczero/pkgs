@@ -2,7 +2,13 @@ use super::buffers::snapshot_native_buffers;
 use super::decode::NativeDecodedBatch;
 use super::layout::ArrowFormat;
 use super::node::{build_owned_node_admitted, merge_owned_row_missing, project_ancestor_missing};
-use super::*;
+use super::{
+    AdmittedArrowSchema, ArrowArray, ArrowReleaseGuard, ArrowSchema, Bound, CaptureLayout,
+    GeometryEncoding, MovedArrowShell, NativeArrowBatch, NativeArrowClassification,
+    NativeArrowImportError, NativeArrowLayout, NativeNode, PyAny, PyResult, PyTypeError,
+    WkbOffsetWidth, admitted, array_capsule_name, arrow, capsule_pointer,
+    classify_admitted_geometry_schema, decode, errors, frame, schema_capsule_name,
+};
 
 /// Snapshot selected array subtree into owned `NativeNode` while shell is live.
 ///

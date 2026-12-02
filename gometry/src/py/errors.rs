@@ -170,6 +170,19 @@ pub(crate) fn geometry_error_with_code(message: impl Into<String>, code: &'stati
     )])
 }
 
+pub(crate) fn resource_limit_error(
+    message: impl Into<String>,
+    code: &'static str,
+    parameter: &'static str,
+    limit: usize,
+) -> PyErr {
+    with_attrs(ResourceLimitError::new_err(message.into()), &[
+        ("code", Attr::Str(code)),
+        ("parameter", Attr::Str(parameter)),
+        ("limit", Attr::Count(limit)),
+    ])
+}
+
 fn geometry_type_err_with_expected(message: String, expected: &'static str) -> PyErr {
     geometry_type_err_with(message, expected, None)
 }
@@ -703,9 +716,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // raised errors set real values per instance (`with_attrs`); hand-built
     // instances read None instead of AttributeError.
     let geometry = py.get_type::<GeometryError>();
-    geometry.setattr("param", py.None())?;
-    geometry.setattr("value", py.None())?;
-    geometry.setattr("code", py.None())?;
+    for name in ["code", "operation", "row", "group", "param", "value"] {
+        geometry.setattr(name, py.None())?;
+    }
     let resource_limit = py.get_type::<ResourceLimitError>();
     for name in ["code", "operation", "parameter", "produced", "limit"] {
         resource_limit.setattr(name, py.None())?;

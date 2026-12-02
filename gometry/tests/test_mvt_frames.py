@@ -12,14 +12,14 @@ def test_source_matches_complete_target_space_and_keeps_it_across_tile_options()
     space = gm.Space(crs=3857, model='planar', epoch=2020.5)
     features = gm.Features([gm.Point(2, 3, space=space)], ids=[11])
     source = gm.MVTSource(features, target_space=space, extent=8, buffer=0)
-    frame = gm.TileFrame((0, 0, 8, 8), space=space)
+    frame = gm.TileBounds((0, 0, 8, 8), space=space)
     assert gm.mvt_prepare(
         source.with_options(tolerance=1), frame=frame
     ).features.ids == (11,)
     with pytest.raises(gm.CRSError):
         gm.mvt_prepare(
             source,
-            frame=gm.TileFrame((0, 0, 8, 8), space=gm.Space(crs=3857, model='planar')),
+            frame=gm.TileBounds((0, 0, 8, 8), space=gm.Space(crs=3857, model='planar')),
         )
 
 
@@ -35,16 +35,16 @@ def test_source_accepts_operationally_compatible_frame_labels(
     features = gm.Features([gm.Point(2, 3, space=source_space)], ids=[11])
     source = gm.MVTSource(features, target_space=source_space, extent=8, buffer=0)
     original = gm.mvt_prepare(
-        source, frame=gm.TileFrame((0, 0, 8, 8), space=source_space)
+        source, frame=gm.TileBounds((0, 0, 8, 8), space=source_space)
     )
-    alias = gm.mvt_prepare(source, frame=gm.TileFrame((0, 0, 8, 8), space=frame_space))
+    alias = gm.mvt_prepare(source, frame=gm.TileBounds((0, 0, 8, 8), space=frame_space))
     assert source_space != frame_space
     assert alias.features == original.features
     assert alias.features.ids == (11,)
     with pytest.raises(gm.CRSError):
         gm.mvt_prepare(
             source,
-            frame=gm.TileFrame((0, 0, 8, 8), space=gm.Space(crs=3857, model='planar')),
+            frame=gm.TileBounds((0, 0, 8, 8), space=gm.Space(crs=3857, model='planar')),
         )
 
 

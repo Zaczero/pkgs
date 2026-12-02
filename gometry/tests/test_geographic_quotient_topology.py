@@ -1017,7 +1017,7 @@ def test_canceled_parallel_levels_do_not_fill_the_intervening_band(
     collapsed = gm.Polygon(vertices, space=_CHART)
     assert collapsed.validate().code == 'ring_collapsed'
     assert gm.equals(
-        collapsed.repair(method=method),
+        collapsed.make_valid(method=method),
         gm.LineString([(0, 0), (0, 20)], space=_CHART),
     )
 
@@ -1032,7 +1032,7 @@ def test_canceled_parallel_levels_do_not_fill_the_intervening_band(
     # gap, but retraced meridian edges make the authored shell invalid.
     polygon = gm.Polygon(lifted, space=_CHART)
     assert not polygon.is_valid
-    result = polygon.repair(method=method)
+    result = polygon.make_valid(method=method)
     assert isinstance(result, gm.MultiPolygon)
     assert result.is_valid
     probes = gm.points([90, 90, 90, 90], [5, 12, 17, 25], space=_CHART)

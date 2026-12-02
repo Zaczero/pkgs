@@ -8,7 +8,7 @@ def test_cell_geometry_outputs_follow_the_grid_curve_model() -> None:
         (gm.H3Cell(21.0, 52.0, resolution=6), 'spherical'),
         (gm.S2Cell(21.0, 52.0, level=8), 'spherical'),
         (gm.GeohashCell(21.0, 52.0, precision=5), 'chart'),
-        (gm.Tile(lon=21.0, lat=52.0, zoom=6), 'chart'),
+        (gm.Tile(21.0, 52.0, zoom=6), 'chart'),
     ]
     for cell, model in cells:
         assert cell.center.space.model == model

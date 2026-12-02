@@ -126,7 +126,7 @@ def test_observed_point_snapshot_outlives_owners_and_releases_callback(
     assert ordinary.coords[-1][2:] == (37, 41)
     assert ordinary.space == target_space
 
-    frame = gm.TileFrame(
+    frame = gm.TileBounds(
         (1e20, -2, math.nextafter(1e20, math.inf), 2), space=target_space
     )
     result = gm.mvt_prepare(source, frame=frame)

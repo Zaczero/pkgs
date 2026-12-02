@@ -108,7 +108,9 @@ def test_error_attributes_populated_across_subsystems() -> None:
     assert exc_poly.value.position is not None
 
     with pytest.raises(gm.ResourceLimitError) as exc_budget:
-        gm.h3_cover(gm.box(0, 0, 10, 10, crs=4326), resolution=7, max_cells=1)
+        gm.h3_cover(
+            gm.box(0, 0, 10, 10, space=gm.Space(crs=4326)), resolution=7, max_cells=1
+        )
     assert exc_budget.value.code == 'output_limit'
     assert exc_budget.value.parameter == 'max_cells'
 
@@ -123,13 +125,13 @@ def test_error_attributes_populated_across_subsystems() -> None:
 
 def test_mvt_error_classifications() -> None:
     with pytest.raises(gm.GeometryError):
-        gm.TileBounds((0, 0, 1), crs=3857)
+        gm.TileBounds((0, 0, 1), space=gm.Space(crs=3857))
     with pytest.raises(gm.GeometryError):
-        gm.TileBounds((1, 0, 1, 1), crs=3857)
+        gm.TileBounds((1, 0, 1, 1), space=gm.Space(crs=3857))
     with pytest.raises(gm.GeometryError):
         gm.MVTLayer(gm.Features([gm.Point(1, 1)]), extent=0)
     with pytest.raises(gm.CRSError):
-        gm.MVTLayer(gm.Features([gm.Point(1, 1, crs=4326)]))
+        gm.MVTLayer(gm.Features([gm.Point(1, 1, space=gm.Space(crs=4326))]))
     with pytest.raises(gm.GeometryTypeError) as exc_gc:
         gm.MVTLayer(gm.Features([gm.GeometryCollection([gm.Point(1, 1)])]))
     assert exc_gc.value.got == 'GeometryCollection'
@@ -190,7 +192,11 @@ def test_features_interop_methods_and_geometry_to_geoparquet(tmp_path: Path) -> 
     import pandas as pd
     import pyarrow as pa
 
-    pts = gm.GeometryArray([gm.Point(1, 2), gm.Point(3, 4)], crs=4326)
+    wgs84_planar = gm.Space(crs=4326, model='planar')
+    pts = gm.GeometryArray([
+        gm.Point(1, 2, space=wgs84_planar),
+        gm.Point(3, 4, space=wgs84_planar),
+    ])
     feats = gm.Features.from_columns(pts, columns={'name': ['a', 'b']}, ids=[10, 20])
 
     # Feature / Features.to_geojson()
@@ -222,10 +228,12 @@ def test_features_interop_methods_and_geometry_to_geoparquet(tmp_path: Path) -> 
 
     # Geometry.to_geoparquet()
     pq_file = tmp_path / 'single.parquet'
-    gm.Point(1, 2, crs=4326).to_geoparquet(pq_file, attributes={'tag': ['ok']})
+    gm.Point(1, 2, space=wgs84_planar).to_geoparquet(
+        pq_file, attributes={'tag': ['ok']}
+    )
     loaded = gm.from_geoparquet(pq_file)
     assert len(loaded) == 1
-    assert loaded.geometries[0] == gm.Point(1, 2, crs=4326)
+    assert loaded.geometries[0] == gm.Point(1, 2, space=wgs84_planar)
     assert loaded.properties[0] == {'tag': 'ok'}
 
     # from_arrow_batches(..., crs=..., epoch=...)

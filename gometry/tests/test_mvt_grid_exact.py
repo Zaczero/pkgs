@@ -82,7 +82,7 @@ def test_tile_affine_precedes_narrowing_constructed_large_origin_contacts() -> N
     space = gm.Space(crs=3857, model='planar')
     line = gm.LineString([(1e15, -2e15), (1e15 + 1, 1e15)], space=space)
     source = gm.MVTSource(gm.Features([line], ids=[5]), extent=256, buffer=0)
-    frame = gm.TileFrame((1e15, -1, 1e15 + 1, 1), space=space)
+    frame = gm.TileBounds((1e15, -1, 1e15 + 1, 1), space=space)
     layer = gm.mvt_prepare(source, frame=frame)
     assert layer.features.ids == (5,)
     # At y=0 the original parameter is 2/3, hence x-grid=512/3,

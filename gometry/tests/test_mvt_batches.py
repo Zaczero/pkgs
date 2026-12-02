@@ -71,10 +71,10 @@ def test_late_batch_failure_names_global_row(prepare: bool, invalid: str) -> Non
         else gm.Features([gm.Point(1, 1)], ids=['text'])
     )
     batches = iter([first, bad])
-    error = gm.GeometryError if invalid == 'geometry' else TypeError
+    error = gm.GeometryTypeError if invalid == 'geometry' else TypeError
     if prepare:
         with pytest.raises(error, match=r'feature 3\b'):
-            gm.mvt_prepare(batches, frame=gm.TileFrame((0, 0, 4, 4)))
+            gm.mvt_prepare(batches, frame=gm.TileBounds((0, 0, 4, 4)))
     else:
         with pytest.raises(error, match=r'feature 3\b'):
             gm.MVTSource(batches, target_space=gm.Space())
@@ -88,7 +88,7 @@ def test_late_batch_collapse_keeps_global_row_context() -> None:
     with pytest.raises(gm.GeometryError, match=r'feature 3\b.*collapsed'):
         gm.mvt_prepare(
             batches,
-            frame=gm.TileFrame((0, 0, 16, 16)),
+            frame=gm.TileBounds((0, 0, 16, 16)),
             extent=16,
             buffer=0,
             on_collapse='raise',

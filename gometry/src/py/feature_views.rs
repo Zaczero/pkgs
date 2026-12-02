@@ -11,6 +11,7 @@ use pyo3::types::{PyDict, PyList, PySlice, PyString, PyTuple, PyType};
 
 use crate::PyGeometryArray;
 use crate::geometry::storage::{RowSelection, row_selection_from_logical_rows};
+use crate::py::arrow::pyarrow_module;
 use crate::py::arrow_c::column::OwnedArrowColumn;
 use crate::py::feature_selection::select_feature_rows;
 use crate::py::feature_values::snapshot_feature_rows;
@@ -1390,7 +1391,7 @@ impl FeaturePropertyRows {
                 let indices = if let Some(indices) = &arrow_indices {
                     indices.clone_ref(py)
                 } else {
-                    let arrow = crate::py::arrow::pyarrow_module(py)?;
+                    let arrow = pyarrow_module(py)?;
                     let kwargs = PyDict::new(py);
                     kwargs.set_item(
                         pyo3::intern!(py, "type"),

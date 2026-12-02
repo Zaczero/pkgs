@@ -692,12 +692,12 @@ def test_chart_ring_retains_full_lap_through_intermediate_vertices() -> None:
     )
 
     report = polygon.validate()
-    assert report.valid
+    assert report.is_valid
     assert polygon.is_valid and polygon.is_simple
     assert polygon.to_wkt() == 'POLYGON ((0 -10, 120 -10, 240 -10, 0 10, 0 -10))'
     rows = gm.GeometryArray([polygon], space=space)
     np.testing.assert_array_equal(rows.is_valid, [True])
-    assert rows.validate()[0].valid
+    assert rows.validate()[0].is_valid
     point = gm.Point(120, -5, space=space)
     assert gm.covers(polygon, point)
     assert polygon.area > 0
@@ -1022,7 +1022,7 @@ def test_repair_resolves_crossing_z_and_m_independently(
         f'2 0 3 {measure_at_second_edge}, 0 2 7 {measure_at_second_edge}, '
         '0 0 1 7))'
     )
-    repaired = bowtie.repair()
+    repaired = bowtie.make_valid()
     assert repaired.is_valid
     assert repaired.coordinate_axes == expected_axes
     crossing = [coord for coord in repaired.coords if coord[:2] == (1.0, 1.0)]

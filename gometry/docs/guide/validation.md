@@ -33,7 +33,7 @@ geometry** rather than rejected:
 import gometry as gm
 
 bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
-print("built:", bowtie.geometry_type, "| valid:", bowtie.validate().valid)
+print("built:", bowtie.geometry_type, "| valid:", bowtie.validate().is_valid)
 
 ```
 
@@ -73,11 +73,11 @@ except gm.InvalidGeometryError as e:
     print("invalid:", e)
 
 report = (gm.box(0, 0, 1, 1)).validate()
-print("valid box →", report.valid)
+print("valid box →", report.is_valid)
 
 ```
 
-The returned `ValidationReport` exposes [`.valid`][gometry.ValidationReport.valid],
+The returned `ValidationReport` exposes [`.is_valid`][gometry.ValidationReport.is_valid],
 [`.reason`][gometry.ValidationReport.reason] (a human-readable message that names the actual fault — e.g. a
 self-intersection in the exterior ring), [`.location`][gometry.ValidationReport.location] (the `(x, y)` coordinate of
 the first problem), [`.path`][gometry.ValidationReport.path] (a structural path to it, e.g. `'$.shell'`),
@@ -154,10 +154,10 @@ import gometry as gm
 bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
 
 fixed = bowtie.make_valid()
-print(fixed.geometry_type, "valid:", fixed.validate().valid)
+print(fixed.geometry_type, "valid:", fixed.validate().is_valid)
 
 fixed_struct = bowtie.make_valid(method="structure")
-print(fixed_struct.geometry_type, "valid:", fixed_struct.validate().valid)
+print(fixed_struct.geometry_type, "valid:", fixed_struct.validate().is_valid)
 
 ```
 
@@ -369,7 +369,7 @@ def ingest(payload):
     return gm.require(geom, crs=4326, axes="XY")
 
 result = ingest("POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))")
-print(result.geometry_type, "valid:", result.validate().valid)
+print(result.geometry_type, "valid:", result.validate().is_valid)
 
 ```
 

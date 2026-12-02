@@ -396,8 +396,6 @@ class AccuracyWarning(UserWarning):
 class GeometryError(ValueError):
     """A geometry, parameter, metadata value, or requested operation precision is incompatible."""
 
-    category: Literal['layout', 'metadata'] | None
-    """GeoParquet admission category, or ``None`` for other geometry errors."""
     code: str | None
     """Stable machine-readable reason code when the error has one (else ``None``)."""
     operation: str | None
@@ -4464,7 +4462,7 @@ class Geometry:
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
         >>> report = bowtie.validate()
-        >>> (report.valid, report.reason)
+        >>> (report.is_valid, report.reason)
         (False, 'exterior ring has a self-intersection')
         """
 
@@ -13127,7 +13125,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
         >>> report = bowtie.validate()
-        >>> (report.valid, report.reason)
+        >>> (report.is_valid, report.reason)
         (False, 'exterior ring has a self-intersection')
         """
 
@@ -18860,11 +18858,11 @@ class ValidationReport:
         """Pickle support: serialize the geometry only; the verdict is recomputed
         on unpickle (never trusts derived state in the payload).
         """
-    __match_args__: Final = ('valid', 'reason', 'location', 'path', 'code', 'detail')
+    __match_args__: Final = ('is_valid', 'reason', 'location', 'path', 'code', 'detail')
     def __bool__(self) -> bool:
         """True if self else False"""
     @property
-    def valid(self) -> bool:
+    def is_valid(self) -> bool:
         """Whether the geometry is valid (also the report's truth value).
 
         Returns

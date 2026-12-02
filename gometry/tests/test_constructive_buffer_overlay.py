@@ -895,9 +895,9 @@ def test_chart_repair_publishes_compact_regions_and_original_fields(
     )
     south = gm.Polygon([(0, 0), (2, 0), (1, 1)], space=space)
     north = gm.Polygon([(0, 2), (1, 1), (2, 2)], space=space)
-    rows = gm.GeometryArray([None, source]).repair(method=method)
+    rows = gm.GeometryArray([None, source]).make_valid(method=method)
     assert rows[0] is None
-    for result in (source.repair(method=method), rows[1]):
+    for result in (source.make_valid(method=method), rows[1]):
         assert result.space == space and result.is_valid
         assert result.area == pytest.approx(south.area + north.area)
         assert gm.covers(result, gm.Point(1, 0.25, space=space))
@@ -918,7 +918,7 @@ def test_chart_repair_keeps_a_valid_large_shell_when_the_hole_is_invalid(
     large_shell = gm.Polygon(shell, space=space)
     south = gm.Polygon([(0, 0), (2, 0), (1, 1)], space=space)
     north = gm.Polygon([(0, 2), (1, 1), (2, 2)], space=space)
-    repaired = source.repair(method=method)
+    repaired = source.make_valid(method=method)
     assert repaired.is_valid
     assert repaired.area == pytest.approx(large_shell.area - south.area - north.area)
     assert gm.covers(repaired, gm.Point(20, 15, space=space))
@@ -932,8 +932,8 @@ def test_chart_repair_distinguishes_parity_and_nonzero_winding() -> None:
     source = gm.Polygon(ring * 2, space=space)
     area = gm.Polygon(ring, space=space).area
     assert not source.is_valid and area > 0
-    assert source.repair(method='linework').area == 0
-    assert source.repair(method='structure').area == pytest.approx(area)
+    assert source.make_valid(method='linework').area == 0
+    assert source.make_valid(method='structure').area == pytest.approx(area)
 
 
 @pytest.mark.parametrize('method', ['linework', 'structure'])
@@ -950,11 +950,11 @@ def test_chart_repair_seam_tie_is_invariant_to_reversal_and_subdivision(
         for coords in (ring, ring[::-1], west + split_east * 2)
     ]
     probes = [gm.Point(x, 0, space=space) for x in (90, 270, 0)]
-    batch = gm.GeometryArray(sources).repair(method=method)
+    batch = gm.GeometryArray(sources).make_valid(method=method)
     expected = None
     for source, row in zip(sources, batch, strict=True):
         assert not source.is_valid
-        for repaired in (source.repair(method=method), row):
+        for repaired in (source.make_valid(method=method), row):
             assert repaired.is_valid
             occupied = tuple(gm.covers(repaired, probe) for probe in probes)
             if method == 'linework':
@@ -972,9 +972,9 @@ def test_chart_repair_preserves_oblique_public_contacts(
 ) -> None:
     space = gm.Space(crs=4326, model='chart')
     ring = [(0, 0), (3, 1), (0, 2)] * 3
-    unnoded = gm.Polygon(ring, space=space).repair(method=method)
+    unnoded = gm.Polygon(ring, space=space).make_valid(method=method)
     source = gm.MultiPolygon([ring, [(1, -1), (1, 1), (1, 3)]], space=space)
-    noded = source.repair(method=method)
+    noded = source.make_valid(method=method)
     for result in (unnoded, noded):
         assert result.is_valid
         assert gm.covers(result, gm.Point(0.25, 1, space=space))

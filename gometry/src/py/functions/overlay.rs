@@ -1479,7 +1479,13 @@ fn first_non_polygonal_kind(shapes: &[Shape]) -> Option<&'static str> {
         Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::Empty(GeometryKind::Polygon | GeometryKind::MultiPolygon, ..) => None,
-        other => Some(other.geometry_type()),
+        other @ (Shape::Point(_)
+        | Shape::MultiPoint(_)
+        | Shape::LineString(_)
+        | Shape::MultiLineString(_)
+        | Shape::GeometryCollection(_)
+        | Shape::Empty(..)
+        | Shape::Extended(_)) => Some(other.geometry_type()),
     })
 }
 

@@ -40,7 +40,7 @@ def test_geographic_coverage_conversion_keeps_one_nonlinear_shared_border() -> N
         gm.Features(geometries, ids=[3, 7]), coverage=True, extent=256, buffer=0
     )
     radius = 6_378_137
-    frame = gm.TileFrame(
+    frame = gm.TileBounds(
         (
             0,
             radius * math.asinh(math.tan(math.radians(40))),
@@ -80,7 +80,7 @@ def test_cross_space_coverage_keeps_row_alignment_through_policy_changes() -> No
         ),
     ]
     source = gm.MVTSource(iter(batches), coverage=True, extent=256, buffer=0)
-    frame = gm.TileFrame(
+    frame = gm.TileBounds(
         (-projected.x, 0, projected.x, projected.y),
         space=target,
     )
@@ -140,7 +140,7 @@ def test_mixed_bounded_coverage_survives_public_mvt_roundtrip(
     )
     lower = gm.Point(0.5, 10, space=chart).to_space(target)
     upper = gm.Point(1.5, 20, space=chart).to_space(target)
-    frame = gm.TileFrame((lower.x, lower.y, upper.x, upper.y), space=target)
+    frame = gm.TileBounds((lower.x, lower.y, upper.x, upper.y), space=target)
     encoded = gm.to_mvt(source, layer='coverage', frame=frame)
     decoded = gm.from_mvt(encoded, layer='coverage').features
 
@@ -198,7 +198,7 @@ def test_excluded_cross_space_peer_keeps_visible_row_metadata(reverse: bool) -> 
         (smaller, (1.1, 10, 1.9, 20), 128, 29, 'east'),
         (source, (0.1, 10, 0.9, 20), 256, 13, 'west'),
     ]:
-        layer = gm.mvt_prepare(prepared, frame=gm.TileFrame(bounds, space=target))
+        layer = gm.mvt_prepare(prepared, frame=gm.TileBounds(bounds, space=target))
         assert layer.extent == extent
         assert layer.features.ids == (feature_id,)
         assert layer.features.properties[:] == ({'side': side},)
@@ -232,7 +232,7 @@ def test_full_turn_chart_bands_keep_shared_equator_across_epochs(reverse: bool) 
         features, target_space=target, coverage=True, extent=256, buffer=0
     )
     for low, high in [(-179, -169), (-5, 5), (169, 179)]:
-        frame = gm.TileFrame((low, -10, high, 10), space=target)
+        frame = gm.TileBounds((low, -10, high, 10), space=target)
         decoded = gm.from_mvt(
             gm.to_mvt(source, layer='bands', frame=frame), layer='bands'
         ).features
@@ -308,7 +308,7 @@ def test_cross_space_coverage_retains_one_spherical_hole_host(reverse) -> None:
     # This window is strictly within the second hole, with 500 m of
     # clearance to the island. It must not receive any fragment of the host.
     layer = gm.mvt_prepare(
-        source, frame=gm.TileFrame((500, 500, 2500, 2500), space=mercator)
+        source, frame=gm.TileBounds((500, 500, 2500, 2500), space=mercator)
     )
     assert layer.features.ids == (2,)
     assert layer.features.geometries[0].area == 128**2

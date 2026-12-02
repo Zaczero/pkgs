@@ -541,7 +541,7 @@ impl PyValidationReport {
         &'static str,
         &'static str,
     ) {
-        ("valid", "reason", "location", "path", "code", "detail")
+        ("is_valid", "reason", "location", "path", "code", "detail")
     }
 
     /// Whether the geometry is valid (also the report's truth value).
@@ -550,7 +550,7 @@ impl PyValidationReport {
     /// -------
     /// bool
     #[getter]
-    pub const fn valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.issue.is_none()
     }
 
@@ -623,7 +623,7 @@ impl PyValidationReport {
     }
 
     pub const fn __bool__(&self) -> bool {
-        self.valid()
+        self.is_valid()
     }
 
     /// Reports are immutable values: equal when they describe the same

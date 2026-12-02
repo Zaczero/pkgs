@@ -138,7 +138,7 @@ def test_tile_and_preparation_frames_require_planar_space(
 ) -> None:
     space = gm.Space(crs=4326, model=model)
     with pytest.raises(ValueError, match='planar'):
-        gm.TileFrame((0, 0, 1, 1), space=space)
+        gm.TileBounds((0, 0, 1, 1), space=space)
     with pytest.raises(ValueError, match='planar'):
         gm.MVTSource(gm.Features([]), target_space=space)
 
@@ -152,7 +152,7 @@ def test_located_decode_preserves_frame_and_converts_complete_target_space(
         extent=100,
     )
     space = gm.Space(crs=4326, model='planar', epoch=2020.5)
-    frame = gm.TileFrame((-10, 40, 10, 60), space=space)
+    frame = gm.TileBounds((-10, 40, 10, 60), space=space)
     placed = local.to_features(frame=frame)
     assert placed.geometries.space == space
     target = gm.Space(crs=4326, model=model, epoch=None)
@@ -173,7 +173,7 @@ def test_located_decode_preserves_frame_and_converts_complete_target_space(
 
 def test_located_spherical_conversion_does_not_relabel_projected_edges() -> None:
     local = gm.MVTLayer(gm.Features([gm.LineString([(0, 256), (256, 0)])]), extent=256)
-    frame = gm.TileFrame((0, 40, 8, 60), space=gm.Space(crs=4326, model='planar'))
+    frame = gm.TileBounds((0, 40, 8, 60), space=gm.Space(crs=4326, model='planar'))
     target = gm.Space(crs=4326, model='spherical')
     coarse = local.to_features(
         frame=frame, target_space=target, tolerance=1_000_000, unit='meters'

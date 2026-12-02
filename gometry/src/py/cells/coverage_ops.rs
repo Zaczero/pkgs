@@ -17,7 +17,7 @@ use crate::grid::source_query::GridSourceOwner;
 use crate::grid::{CoverBudgetExceeded, CoverError, normalize_grid_source};
 use crate::py::cells::CellRule;
 use crate::py::errors;
-use crate::py::errors::{GeometryError, InvalidGeometryError, integer_parameter_error};
+use crate::py::errors::{GeometryError, InvalidGeometryError};
 use crate::{PyGeometry, PyGeometryArray, Space, crs, crs_arc};
 
 /// Canonical `Ord` order and uniqueness for geometric cell-set operations.
@@ -618,7 +618,7 @@ pub(crate) fn empty_coverage_err(label: &str) -> PyErr {
 /// Convert a covering cell-budget overflow into the Python `GeometryError`
 /// (the shared boundary mapping for every grid's `cover(...)` factory).
 pub(crate) fn cover_budget_err(err: CoverBudgetExceeded) -> PyErr {
-    integer_parameter_error(err.to_string(), "max_cells", err.limit as i64)
+    errors::resource_limit_error(err.to_string(), "output_limit", "max_cells", err.limit)
 }
 
 /// Admit a positive integer-index output bound, or `None` for unlimited output.

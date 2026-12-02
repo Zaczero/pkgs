@@ -81,7 +81,7 @@ def test_directional_projection_preserves_area_and_fields_in_whole_and_bounded_c
     ]
     half_x = 2 * max(abs(p.x - mapped_probe.x) for p in scalar_corners)
     half_y = 2 * max(abs(p.y - mapped_probe.y) for p in scalar_corners)
-    frame = gm.TileFrame(
+    frame = gm.TileBounds(
         (
             mapped_probe.x - half_x,
             mapped_probe.y - half_y,
@@ -124,7 +124,7 @@ def test_strong_authalic_inverse_uses_the_bounded_coordinate_consumer(
         extent=256,
         buffer=0,
         drop_zm=True,
-        frame=gm.TileFrame((19.9, 14.9, 20.1, 15.1), space=angular),
+        frame=gm.TileBounds((19.9, 14.9, 20.1, 15.1), space=angular),
     )
     assert len(layer.features) == 1
     assert gm.covers(layer.features.geometries[0], gm.Point(128, 128))
@@ -178,7 +178,7 @@ def test_projected_and_datum_compositions_keep_original_fields(
     assert gm.covers(result, center)
     xs, ys = result.coords.x, result.coords.y
     dx, dy = float(np.ptp(xs)), float(np.ptp(ys))
-    frame = gm.TileFrame(
+    frame = gm.TileBounds(
         (center.x - dx, center.y - dy, center.x + dx, center.y + dy),
         space=target,
     )
@@ -257,7 +257,7 @@ def test_real_alabama_grid_composes_through_whole_and_bounded_sources(
                 extent=256,
                 buffer=0,
                 drop_zm=True,
-                frame=gm.TileFrame((-86.7, 32.0, -86.3, 32.5), space=target),
+                frame=gm.TileBounds((-86.7, 32.0, -86.3, 32.5), space=target),
             )
         assert len(layer.features) == 1
         assert gm.covers(layer.features.geometries[0], gm.Point(128, 128))

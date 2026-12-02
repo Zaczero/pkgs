@@ -70,5 +70,7 @@ def test_projected_grid_coverage_reports_the_first_failing_row() -> None:
     rows = gm.GeometryArray([line, None, arc])
     with pytest.raises(gm.GeometryTypeError, match=r'h3_cover.*linearize\(\)'):
         gm.h3_cover(rows[[1, 2, 0]], 5, max_cells=1)
-    with pytest.raises(gm.GeometryError, match='covering would exceed max_cells=1'):
+    with pytest.raises(
+        gm.ResourceLimitError, match='covering would exceed max_cells=1'
+    ):
         gm.h3_cover(rows, 5, max_cells=1)

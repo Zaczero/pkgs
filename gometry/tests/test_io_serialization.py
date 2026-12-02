@@ -537,8 +537,8 @@ def test_geojson_feature_exports_reject_full_as_unencodable_not_invalid() -> Non
     full = gm.Polygon.full(space=space)
     values = gm.GeometryArray([None, full], space=space)
     for export in (
-        lambda: gm.to_feature(full),
-        lambda: gm.to_feature_collection(values),
+        lambda: gm.Feature(full).__geo_interface__,
+        lambda: gm.Features(values).__geo_interface__,
         lambda: values.__geo_interface__,
     ):
         with pytest.raises(gm.GeometryError, match='coordinate-free Full') as error:

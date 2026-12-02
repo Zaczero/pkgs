@@ -207,19 +207,20 @@ def test_fully_missing_pairwise_skips_materialization():
     # warms per-row ShapeData and geographic frame caches, whereas Cartesian
     # pairwise predicates already evaluate without warming caches.
     rows = []
+    wgs84_chart = gm.Space(crs=4326, model='chart')
     for i in range(200):
         lat = -40.0 + (i % 80)
         if i % 2 == 0:
-            rows.append(gm.box(179.5, lat, 180.5, lat + 0.5, crs=4326))
+            rows.append(gm.box(179.5, lat, -179.5, lat + 0.5, space=wgs84_chart))
         else:
             rows.append(
                 gm.LineString(
                     [(179.5, lat), (180.0, lat + 0.25), (180.5, lat + 0.5)],
-                    crs=4326,
+                    space=wgs84_chart,
                 )
             )
     left = gm.GeometryArray(rows)
-    miss = gm.GeometryArray([None] * 200, crs=4326)
+    miss = gm.GeometryArray([None] * 200, space=wgs84_chart)
     before = left.__sizeof__()
     out = gm.intersects(left, miss)
     after = left.__sizeof__()

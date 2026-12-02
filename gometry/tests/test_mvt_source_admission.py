@@ -37,7 +37,7 @@ def test_prepared_point_index_and_render_keep_one_actual_grid_outcome(
                 ids=[4, 9],
             )
             source = gm.MVTSource(features, target_space=target, extent=256, buffer=0)
-            original_frame = gm.TileFrame(
+            original_frame = gm.TileBounds(
                 (
                     original.x - 0.5,
                     original.y - 0.5,
@@ -56,7 +56,7 @@ def test_prepared_point_index_and_render_keep_one_actual_grid_outcome(
             gm.crs_clear_cache()
             changed = point.to_space(target)
             assert abs(changed.x - original.x) > 1
-            changed_frame = gm.TileFrame(
+            changed_frame = gm.TileBounds(
                 (changed.x - 0.5, changed.y - 0.5, changed.x + 0.5, changed.y + 0.5),
                 space=target,
             )
@@ -91,7 +91,7 @@ def test_point_snapshot_maps_physical_xyz_before_permitted_dimension_loss() -> N
     )
     layer = gm.mvt_prepare(
         source,
-        frame=gm.TileFrame((x - 100, y - 100, x + 100, y + 100), space=target),
+        frame=gm.TileBounds((x - 100, y - 100, x + 100, y + 100), space=target),
     )
     assert layer.features.ids == (31,)
     assert layer.features.geometries[0].x == 2048
@@ -128,7 +128,7 @@ def test_mapping_warning_precedes_grid_publication_failure(tmp_path: Path) -> No
             ]),
             clip=False,
         )
-        frame = gm.TileFrame((0, 0, 1, 1), space=gm.Space(crs=3857, model='planar'))
+        frame = gm.TileBounds((0, 0, 1, 1), space=gm.Space(crs=3857, model='planar'))
         with warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter('always', gm.AccuracyWarning)
             with pytest.raises(gm.GeometryError, match='geometry delta out of range'):
@@ -213,7 +213,7 @@ def test_tile_restricts_original_vertices_before_executing_a_projection_horizon(
         extent=256,
         buffer=0,
     )
-    frame = gm.TileFrame((-100_000, -100_000, 100_000, 100_000), space=target)
+    frame = gm.TileBounds((-100_000, -100_000, 100_000, 100_000), space=target)
     for prepared, buffer in [
         (source, 0),
         (source.with_options(buffer=32), 32),

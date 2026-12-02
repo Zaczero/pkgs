@@ -1,6 +1,10 @@
 use super::buffers::{OwnedBuffer, OwnedBufferSlots, snapshot_native_buffers};
 use super::layout::{ArrowFormat, NullCount};
-use super::*;
+use super::{
+    AdmittedArrowSchema, Arc, CaptureLayout, ClassifiedGeometrySchema, GeometryEncoding,
+    GeometryModel, NativeArrowClassification, NativeArrowLayout, NativeNode, PyResult, PyTypeError,
+    WkbOffsetWidth, arc_from_vec, arrow, arrow_c, storage, union_many,
+};
 
 impl NativeArrowClassification {
     pub(crate) const fn new(

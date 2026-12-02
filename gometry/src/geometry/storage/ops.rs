@@ -454,7 +454,7 @@ impl GeometryArrayStorage {
                 ring_offsets,
                 polygon_offsets,
                 row_map,
-                regions: _,
+                ..
             }) if row_map.is_identity() => {
                 let xs = coords.xs();
                 let ys = coords.ys();

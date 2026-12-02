@@ -703,12 +703,12 @@ mod tests {
 
     /// Degree probes with structural seam and pole aliases, not sin(pi) residues.
     fn degree_ray(longitude: f64, latitude: f64) -> Ray {
-        if latitude.abs() == 90.0 {
+        if latitude.abs().to_bits() == 90.0_f64.to_bits() {
             return Ray {
                 coordinates: [0.0, 0.0, latitude.signum()],
             };
         }
-        let (sin_lon, cos_lon) = if longitude.abs() == 180.0 {
+        let (sin_lon, cos_lon) = if longitude.abs().to_bits() == 180.0_f64.to_bits() {
             (0.0, -1.0)
         } else {
             longitude.to_radians().sin_cos()
@@ -729,8 +729,9 @@ mod tests {
         let bounds = query.bounds_radians();
         let san_francisco = [-122.50, 37.70, -122.40, 37.80];
         // SAFETY: this positive-area window has canonical finite degree bounds.
+        let candidate = unsafe { query.rectangle_candidate(san_francisco) }.unwrap();
         assert_eq!(
-            unsafe { query.rectangle_candidate(san_francisco) }.unwrap(),
+            candidate,
             RectangleCandidateClass::Unresolved,
             "the pole-closed source rectangle alone cannot prune this window"
         );
@@ -750,8 +751,9 @@ mod tests {
         }
         for (node, ray) in rays.into_iter().enumerate() {
             // SAFETY: these are the original retained canonical unit directions.
+            let located = unsafe { query.locate_source_point(ray) }.unwrap();
             assert_eq!(
-                unsafe { query.locate_source_point(ray) }.unwrap(),
+                located,
                 Some(SelectedContactFeature::Node(u32::try_from(node).unwrap()))
             );
         }
@@ -1033,11 +1035,8 @@ mod tests {
             let feature = unsafe { query.locate_source_point(point) }.unwrap();
             assert_eq!(feature, expected, "input {coordinates:?}");
             // SAFETY: the same admitted point also exercises Boolean membership.
-            assert_eq!(
-                unsafe { query.covers_point(point) }.unwrap(),
-                expected.is_some(),
-                "input {coordinates:?}"
-            );
+            let covered = unsafe { query.covers_point(point) }.unwrap();
+            assert_eq!(covered, expected.is_some(), "input {coordinates:?}");
         }
     }
 
@@ -1079,11 +1078,8 @@ mod tests {
             ([-unit, -unit, -unit], None),
         ] {
             // SAFETY: the cases supply finite approximately unit directions.
-            assert_eq!(
-                unsafe { area.locate_source_point(Ray { coordinates }) }.unwrap(),
-                expected,
-                "input {coordinates:?}"
-            );
+            let located = unsafe { area.locate_source_point(Ray { coordinates }) }.unwrap();
+            assert_eq!(located, expected, "input {coordinates:?}");
         }
         // SAFETY: Empty and Full have no indexed boundary or point identities.
         let mut empty = unsafe { SelectedQuery::build(&[], &[], &[0], false, &[], &[]) }.unwrap();
@@ -1091,12 +1087,11 @@ mod tests {
         let mut full = unsafe { SelectedQuery::build(&[], &[], &[0], true, &[], &[]) }.unwrap();
         let point = rays[0];
         // SAFETY: the original octant node is an exact unit direction.
-        assert_eq!(unsafe { empty.locate_source_point(point) }.unwrap(), None);
+        let empty_located = unsafe { empty.locate_source_point(point) }.unwrap();
+        assert_eq!(empty_located, None);
         // SAFETY: the same admitted direction belongs to boundary-free Full.
-        assert_eq!(
-            unsafe { full.locate_source_point(point) }.unwrap(),
-            Some(SelectedContactFeature::Interior)
-        );
+        let full_located = unsafe { full.locate_source_point(point) }.unwrap();
+        assert_eq!(full_located, Some(SelectedContactFeature::Interior));
     }
 
     #[test]
@@ -1112,7 +1107,7 @@ mod tests {
             };
             let contact = raw.decode().unwrap();
             assert!(
-                matches!(contact.site, WindowContactSite::Edge { weights: decoded } if decoded == weights)
+                matches!(contact.site, WindowContactSite::Edge { weights: decoded } if decoded.map(f64::to_bits) == weights.map(f64::to_bits))
             );
             assert_eq!(contact.edge, [3, 7]);
         }
@@ -1137,14 +1132,13 @@ mod tests {
             let contacts = unsafe { query.window_contacts([-1.0, -5.0, 1.0, 5.0]) }.unwrap();
             // A subsequent mutable query may invalidate native contact scratch.
             // SAFETY: this exact finite unit direction stays borrowed through call.
-            assert!(
-                unsafe {
-                    query.covers_point(Ray {
-                        coordinates: [1.0, 0.0, 0.0],
-                    })
-                }
-                .unwrap()
-            );
+            let covered = unsafe {
+                query.covers_point(Ray {
+                    coordinates: [1.0, 0.0, 0.0],
+                })
+            }
+            .unwrap();
+            assert!(covered);
             contacts
         };
         assert_eq!(contacts.len(), 2);
@@ -1190,17 +1184,17 @@ mod tests {
             .window_candidate_edges([170.0, -1.0, 179.0, 1.0], &sides([170.0, -1.0, 179.0, 1.0]))
             .unwrap();
         assert!(distant.is_empty());
-        assert!(
+        drop(
             query
                 .window_candidate_edges([f64::NAN, -1.0, 1.0, 1.0], &sides([-1.0, -1.0, 1.0, 1.0]))
-                .is_err()
+                .unwrap_err(),
         );
         let mut invalid = sides([-1.0, -1.0, 1.0, 1.0]);
         invalid[1].coordinates[2] = f64::NAN;
-        assert!(
+        drop(
             query
                 .window_candidate_edges([-1.0, -1.0, 1.0, 1.0], &invalid)
-                .is_err()
+                .unwrap_err(),
         );
         assert!(
             query
@@ -1350,7 +1344,7 @@ mod tests {
             }));
             assert!(contacts.iter().any(|contact| {
                 matches!(contact.site, WindowContactSite::Edge { .. })
-                    && contact.coordinates[1] == sign * 85.0
+                    && contact.coordinates[1].to_bits() == (sign * 85.0).to_bits()
                     && contact.sides & parallel_side != 0
             }));
         }
@@ -1449,12 +1443,12 @@ mod tests {
             // A separate nonpolar edge on meridian zero crosses latitude 85,
             // but that crossing is outside the [40,50] wedge. Pole closure must
             // not widen the whole lower-latitude parallel.
-            let (lower, upper): (f64, f64) = if sign > 0.0 {
-                (80.0, 88.0)
+            let latitudes = if sign > 0.0 {
+                [80.0_f64, 88.0]
             } else {
-                (-80.0, -88.0)
+                [-80.0_f64, -88.0]
             };
-            let rays = [lower, upper].map(|latitude| {
+            let rays = latitudes.map(|latitude| {
                 let (sin_latitude, cos_latitude) = latitude.to_radians().sin_cos();
                 Ray {
                     coordinates: [cos_latitude, 0.0, sin_latitude],
@@ -1464,11 +1458,9 @@ mod tests {
             let mut query =
                 unsafe { SelectedQuery::build(&rays, &[], &[0], false, &lines, &[]) }.unwrap();
             // SAFETY: finite positive-area wedge includes both closed poles.
-            assert!(
-                unsafe { query.window_contacts([40.0, -90.0, 50.0, 90.0]) }
-                    .unwrap()
-                    .is_empty()
-            );
+            let outside_contacts =
+                unsafe { query.window_contacts([40.0, -90.0, 50.0, 90.0]) }.unwrap();
+            assert!(outside_contacts.is_empty());
         }
     }
 
@@ -1521,11 +1513,8 @@ mod tests {
             }
             // SAFETY: this finite positive-area window is beyond the actual
             // angular maximum/minimum of the retained native arc.
-            assert!(
-                unsafe { query.window_contacts(window(46.0)) }
-                    .unwrap()
-                    .is_empty()
-            );
+            let beyond_contacts = unsafe { query.window_contacts(window(46.0)) }.unwrap();
+            assert!(beyond_contacts.is_empty());
         }
     }
 

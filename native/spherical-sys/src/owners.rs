@@ -292,7 +292,6 @@ mod tests {
             };
             let direction = [1.0, 0.0, 0.0];
             let mut output = std::mem::MaybeUninit::<Site>::uninit();
-            // SAFETY: state is exclusive and direction/output cover one call.
             let status = invoke(&mut state, &direction, output.as_mut_ptr());
             match outcome {
                 0 => {
@@ -321,6 +320,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "passed as a fallible publication callback to ConstructionGraph::build"
+    )]
     fn encode([x, y, z]: [f64; 3]) -> Result<Site, u32> {
         Ok(site(
             y.atan2(x).to_degrees(),
@@ -365,6 +368,7 @@ mod tests {
             );
         }
         let ends = graph.input_endpoints();
+        assert!(ends.len() > 1);
         assert_eq!(graph.sites()[ends[0].endpoints[0] as usize].coordinates, [
             10.0, 13.0
         ]);
@@ -551,9 +555,9 @@ mod tests {
         assert_eq!(graph.probe_windings(), [1, 0]);
         assert_eq!(graph.ring_validity(), [1]);
         assert!(graph.sites().iter().all(|site| {
-            points
-                .iter()
-                .any(|input| input.coordinates == site.coordinates)
+            points.iter().any(|input| {
+                input.coordinates.map(f64::to_bits) == site.coordinates.map(f64::to_bits)
+            })
         }));
         for (input, ends) in arcs.iter().zip(graph.input_endpoints()) {
             assert_eq!(
@@ -567,6 +571,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native spherical construction")]
     fn canonical_construction_returns_codec_errors_and_resumes_panics_after_cleanup() {
+        struct CodecPanic;
         let arcs = [
             Arc {
                 endpoints: [site(10.0, 13.0), site(12.0, 13.0)],
@@ -578,7 +583,6 @@ mod tests {
         // SAFETY: real finite admitted arcs cross and request a generated site.
         let error = unsafe { ConstructionGraph::build(&arcs, &[], &[], |_| Err(17_u32)) };
         assert!(matches!(error, Err(PublicationError::Codec(17))));
-        struct CodecPanic;
         let panic = catch_unwind(|| {
             // SAFETY: admitted crossing arcs request the synchronous callback.
             unsafe {
