@@ -1007,7 +1007,7 @@ impl<'a> NormalDistanceSection<'a> {
     ) -> Result<Self> {
         let extent = curve.arc.angle().clone();
         let angle = crate::geometry::ExactRational::from_dyadic(extent.clone()).round()?;
-        let (start, tangent) = curve.arc.differential(-0.5 * angle);
+        let (start, tangent) = curve.arc.endpoint_differential(false, angle);
         Ok(Self {
             curve,
             endpoints: NormalSectionPositions::Original,

@@ -1553,7 +1553,12 @@ impl NormalArc {
     /// longitude, or request the differential in their sample's longitude frame.
     pub(crate) fn differential_at_parameter(&self, parameter: f64) -> Result<([f64; 3], [f64; 3])> {
         let angle = ExactRational::from_dyadic(self.angle.clone()).round()?;
-        Ok(self.differential((parameter - 0.5) * angle))
+        let from_end = parameter.to_bits() == 1.0_f64.to_bits();
+        if parameter == 0.0 || from_end {
+            Ok(self.endpoint_differential(from_end, angle))
+        } else {
+            Ok(self.differential((parameter - 0.5) * angle))
+        }
     }
 
     /// Source-conditioned endpoint normal and forward angular tangent.
@@ -4167,8 +4172,9 @@ mod tests {
             for (source, from_end) in [([near, other], false), ([other, near], true)] {
                 let arc = NormalArc::from_admitted(frame, &source).unwrap().unwrap();
                 // sin(phi) differs from phi by less than half an ULP here.
-                let z = arc.endpoint_normal(from_end)[2];
-                assert_eq!(z, latitude.to_radians());
+                let parameter = if from_end { 1.0 } else { 0.0 };
+                let (normal, _) = arc.differential_at_parameter(parameter).unwrap();
+                assert_eq!(normal[2], latitude.to_radians());
             }
         }
         for latitude in [-90.0, 90.0] {

@@ -316,8 +316,8 @@ fn normal_ring_turning(
             continue;
         };
         let angle = ExactRational::from_dyadic(arc.angle().clone()).round_with_work(work)?;
-        let (_, start_tangent) = arc.differential(-0.5 * angle);
-        let (end_normal, end_tangent) = arc.differential(0.5 * angle);
+        let (_, start_tangent) = arc.endpoint_differential(false, angle);
+        let (end_normal, end_tangent) = arc.endpoint_differential(true, angle);
         if let Some((normal, incoming)) = previous {
             work.charge_into_error(1)?;
             turn(normal, incoming, start_tangent);
@@ -761,9 +761,8 @@ fn integrate_ring_with_density(
         }
         observe(None);
         if let Some(arc) = NormalArc::from_admitted(frame, &source)? {
-            let angle = ExactRational::from_dyadic(arc.angle().clone()).round_with_work(work)?;
-            let start = arc.differential(-0.5 * angle).0;
-            let end = arc.differential(0.5 * angle).0;
+            let start = arc.endpoint_normal(false);
+            let end = arc.endpoint_normal(true);
             let polar_meridian = if lat0.abs() < 90.0
                 && lat1.abs() < 90.0
                 && frame.spherical_longitude_relation(source[0].x, source[1].x, true)?
