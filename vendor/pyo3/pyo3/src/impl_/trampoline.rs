@@ -31,7 +31,14 @@ pub unsafe fn module_exec(
     module: *mut ffi::PyObject,
     f: for<'a, 'py> fn(&'a Bound<'py, PyModule>) -> PyResult<()>,
 ) -> c_int {
-    // SAFETY: f accepts a Bound object so Python is attached
+    // The slot declaration cannot protect older and legacy interpreter configurations.
+    // Check before trampoline creates an AssumedAttachGuard and drops deferred references.
+    // SAFETY: CPython invokes Py_mod_exec with the importing thread state attached.
+    #[cfg(not(any(PyPy, GraalPy)))]
+    if !unsafe { super::pymodule::check_module_interpreter() } {
+        return -1;
+    }
+    // SAFETY: CPython has attached the thread, and the module belongs to this interpreter.
     unsafe {
         trampoline(|py| {
             let module = module.assume_borrowed_or_err(py)?.cast::<PyModule>()?;

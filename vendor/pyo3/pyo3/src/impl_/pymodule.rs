@@ -11,27 +11,6 @@ use core::{
     marker::PhantomData,
 };
 
-#[cfg(all(
-    not(any(PyPy, GraalPy)),
-    not(all(windows, Py_LIMITED_API, not(Py_3_10))),
-))]
-use core::sync::atomic::Ordering;
-
-#[cfg(all(
-    not(any(PyPy, GraalPy)),
-    not(all(windows, Py_LIMITED_API, not(Py_3_10))),
-    target_has_atomic = "64",
-))]
-use core::sync::atomic::AtomicI64;
-#[cfg(all(
-    not(any(PyPy, GraalPy)),
-    not(all(windows, Py_LIMITED_API, not(Py_3_10))),
-    not(target_has_atomic = "64"),
-))]
-use portable_atomic::AtomicI64;
-
-#[cfg(not(any(PyPy, GraalPy)))]
-use crate::exceptions::PyImportError;
 use crate::ffi_ptr_ext::FfiPtrExt;
 #[cfg(any(not(all(Py_LIMITED_API, Py_GIL_DISABLED)), Py_3_15))]
 use crate::internal_tricks::array_ptr_as_mut;
@@ -48,6 +27,97 @@ use crate::{
 };
 use crate::{err, py_result_ext::PyResultExt};
 
+/// Check module admission without touching any PyO3 state. On failure, leave a Python
+/// exception set on the calling thread, which must already be attached.
+#[cfg(not(any(PyPy, GraalPy)))]
+pub(super) unsafe fn check_module_interpreter() -> bool {
+    // SAFETY: the caller has an attached thread state. The full API exposes the main
+    // interpreter directly. For the limited API, CPython assigns ID zero to main and
+    // strictly positive IDs to subinterpreters (Python/pystate.c, PyInterpreterState_New).
+    #[cfg(not(Py_LIMITED_API))]
+    let admitted = unsafe { ffi::PyInterpreterState_Get() == ffi::PyInterpreterState_Main() };
+    #[cfg(Py_LIMITED_API)]
+    let admitted = {
+        #[cfg(all(windows, not(Py_3_10)))]
+        let Some(current) = (unsafe { windows_abi39_interpreter() }) else {
+            return false;
+        };
+        #[cfg(not(all(windows, not(Py_3_10))))]
+        let current = unsafe { ffi::PyInterpreterState_Get() };
+        #[cfg(not(RustPython))]
+        match unsafe { ffi::PyInterpreterState_GetID(current) } {
+            -1 => return false, // preserve CPython's exception
+            id => id == 0,
+        }
+        // RustPython's C API exposes its sole main interpreter, but uses its address,
+        // not zero, as its ID. Bind this PyO3 instance to that runtime on first use.
+        #[cfg(RustPython)]
+        {
+            use core::sync::atomic::{AtomicPtr, Ordering};
+            static OWNER: AtomicPtr<ffi::PyInterpreterState> =
+                AtomicPtr::new(core::ptr::null_mut());
+            !current.is_null()
+                && OWNER
+                    .compare_exchange(
+                        core::ptr::null_mut(),
+                        current,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .map_or_else(|owner| owner == current, |_| true)
+        }
+    };
+    if !admitted {
+        unsafe {
+            ffi::PyErr_SetString(
+                ffi::PyExc_ImportError,
+                c"PyO3 modules do not yet support subinterpreters, see https://github.com/PyO3/pyo3/issues/576".as_ptr(),
+            );
+        }
+    }
+    admitted
+}
+
+// PyInterpreterState_Get is in the 3.9 limited API, but the Windows python3.dll
+// forwarder omitted it. Resolve the same function in the already-loaded runtime;
+// do not load a DLL by name or guess the runtime minor version of an abi3 wheel.
+#[cfg(all(windows, Py_LIMITED_API, not(Py_3_10), not(any(PyPy, GraalPy))))]
+unsafe fn windows_abi39_interpreter() -> Option<*mut ffi::PyInterpreterState> {
+    use core::ffi::c_char;
+    type GetInterpreter = unsafe extern "C" fn() -> *mut ffi::PyInterpreterState;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExA(flags: u32, address: *const c_char, handle: *mut *mut c_void) -> i32;
+        fn GetProcAddress(handle: *mut c_void, name: *const c_char) -> Option<GetInterpreter>;
+    }
+    const FROM_ADDRESS: u32 = 0x4;
+    const UNCHANGED_REFCOUNT: u32 = 0x2;
+    let mut handle = core::ptr::null_mut();
+    // SAFETY: the address of CPython's exported data identifies the DLL which
+    // owns it. This runtime remains loaded while executing our module callback.
+    if unsafe {
+        GetModuleHandleExA(
+            FROM_ADDRESS | UNCHANGED_REFCOUNT,
+            (&raw const ffi::PyExc_ImportError).cast(),
+            &mut handle,
+        )
+    } != 0
+    {
+        // SAFETY: this exact exported name has the GetInterpreter signature, and
+        // the calling thread is attached. GetProcAddress returns NULL on failure.
+        if let Some(get) = unsafe { GetProcAddress(handle, c"PyInterpreterState_Get".as_ptr()) } {
+            return Some(unsafe { get() });
+        }
+    }
+    unsafe {
+        ffi::PyErr_SetString(
+            ffi::PyExc_ImportError,
+            c"Cannot identify the current CPython interpreter".as_ptr(),
+        );
+    }
+    None
+}
+
 /// `Sync` wrapper of `ffi::PyModuleDef`.
 pub struct ModuleDef {
     // wrapped in UnsafeCell so that Rust compiler treats this as interior mutability
@@ -56,12 +126,6 @@ pub struct ModuleDef {
     name: &'static CStr,
     #[cfg(Py_3_15)]
     slots: &'static PyModuleSlots,
-    /// Interpreter ID where module was initialized (not applicable on PyPy).
-    #[cfg(all(
-        not(any(PyPy, GraalPy)),
-        not(all(windows, Py_LIMITED_API, not(Py_3_10)))
-    ))]
-    interpreter: AtomicI64,
     /// Initialized module object, cached to avoid reinitialization.
     module: PyOnceLock<Py<PyModule>>,
 }
@@ -107,12 +171,6 @@ impl ModuleDef {
             name,
             #[cfg(Py_3_15)]
             slots,
-            // -1 is never expected to be a valid interpreter ID
-            #[cfg(all(
-                not(any(PyPy, GraalPy)),
-                not(all(windows, Py_LIMITED_API, not(Py_3_10)))
-            ))]
-            interpreter: AtomicI64::new(-1),
             module: PyOnceLock::new(),
         }
     }
@@ -124,46 +182,10 @@ impl ModuleDef {
 
     /// Builds a module object directly. Used for [`#[pymodule]`][crate::pymodule] submodules.
     pub fn make_module(&'static self, py: Python<'_>) -> PyResult<Py<PyModule>> {
-        // Check the interpreter ID has not changed, since we currently have no way to guarantee
-        // that static data is not reused across interpreters.
-        //
-        // PyPy does not have subinterpreters, so no need to check interpreter ID.
-        //
-        // TODO: it should be possible to use the Py_mod_multiple_interpreters slot on sufficiently
-        // new Python versions to remove the need for this custom logic
+        // SAFETY: the Python token proves the calling thread is attached.
         #[cfg(not(any(PyPy, GraalPy)))]
-        {
-            // PyInterpreterState_Get is missing from python3.dll for Windows
-            // stable API on 3.9
-            #[cfg(not(all(windows, Py_LIMITED_API, not(Py_3_10))))]
-            {
-                let current_interpreter =
-                    unsafe { ffi::PyInterpreterState_GetID(ffi::PyInterpreterState_Get()) };
-                err::error_on_negative(py, current_interpreter)?;
-                if let Err(initialized_interpreter) = self.interpreter.compare_exchange(
-                    -1,
-                    current_interpreter,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    if initialized_interpreter != current_interpreter {
-                        return Err(PyImportError::new_err(
-                            "PyO3 modules do not yet support subinterpreters, see https://github.com/PyO3/pyo3/issues/576",
-                        ));
-                    }
-                }
-            }
-            #[cfg(all(windows, Py_LIMITED_API, not(Py_3_10)))]
-            {
-                // The Windows stable API before 3.10 cannot check the interpreter ID, so best that
-                // can be done to guard against subinterpreters is fail if the module is initialized
-                // twice
-                if self.module.get(py).is_some() {
-                    return Err(PyImportError::new_err(
-                        "PyO3 modules compiled for the stable API on Windows targeting Python 3.9 may only be initialized once per interpreter process",
-                    ));
-                }
-            }
+        if !unsafe { check_module_interpreter() } {
+            return Err(PyErr::fetch(py));
         }
 
         // Make a dummy spec, needs a `name` attribute and that seems to be sufficient
@@ -262,6 +284,8 @@ pub type ModuleExecSlot = unsafe extern "C" fn(*mut ffi::PyObject) -> c_int;
 const MAX_SLOTS: usize =
     // Py_mod_exec
     1 +
+    // Py_mod_multiple_interpreters
+    cfg!(all(Py_3_12, not(any(PyPy, GraalPy)))) as usize +
     // Py_mod_gil
     cfg!(Py_3_13) as usize +
     // Py_mod_name, Py_mod_doc, and Py_mod_abi
@@ -316,7 +340,7 @@ pub struct PyModuleSlotsBuilder {
 impl PyModuleSlotsBuilder {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
-        Self {
+        let builder = Self {
             slots: cfg_select! {
                 Py_3_15 => PyModuleSlots(UnsafeCell::new(
                     // SAFETY: `PySlot` is legal to be zeroed (terminates C-style array)
@@ -328,6 +352,17 @@ impl PyModuleSlotsBuilder {
                 ))
             },
             len: 0,
+        };
+        cfg_select! {
+            all(Py_3_15, not(any(PyPy, GraalPy))) => builder.push_value(ffi::PySlot_DATA(
+                ffi::Py_mod_multiple_interpreters,
+                ffi::Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED,
+            )),
+            all(Py_3_12, not(any(PyPy, GraalPy))) => builder.push(
+                ffi::Py_mod_multiple_interpreters,
+                ffi::Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED,
+            ),
+            _ => builder,
         }
     }
 
@@ -662,6 +697,32 @@ mod tests {
         }
 
         assert_eq!(module_def.name, NAME);
+    }
+
+    #[test]
+    #[cfg(all(Py_3_12, not(any(PyPy, GraalPy))))]
+    fn module_slots_decline_subinterpreters() {
+        let slots = PyModuleSlotsBuilder::new().build().0.into_inner();
+        #[cfg(not(Py_3_15))]
+        {
+            assert_eq!(slots[0].slot, ffi::Py_mod_multiple_interpreters);
+            assert_eq!(
+                slots[0].value,
+                ffi::Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED
+            );
+            assert_eq!(slots[1].slot, 0);
+        }
+        #[cfg(Py_3_15)]
+        {
+            assert_eq!(i32::from(slots[0].sl_id), ffi::Py_mod_multiple_interpreters);
+            assert_eq!(slots[0].sl_flags, ffi::PySlot_INTPTR);
+            // SAFETY: PySlot_DATA initializes the sl_ptr member.
+            assert_eq!(
+                unsafe { slots[0].anon2.sl_ptr },
+                ffi::Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED
+            );
+            assert_eq!(slots[1].sl_id, 0);
+        }
     }
 
     #[test]
