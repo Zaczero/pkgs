@@ -5,6 +5,7 @@
 
 use super::{Result, RetainedDrawing};
 use crate::crs::ResolvedMetric;
+use crate::geometry::area::exact_shape_area;
 use crate::geometry::coverage::{
     self, CoverageMetricAccess, ScaledLength, ScaledLengthSum, scaled_point_distance,
 };
@@ -114,7 +115,7 @@ impl RetainedDrawing {
                 ResolvedMetric::Planar { .. } => {
                     let areas = shapes
                         .iter()
-                        .map(crate::geometry::area::exact_shape_area)
+                        .map(exact_shape_area)
                         .collect::<Result<Vec<_>>>()?;
                     rows.sets
                         .ranking_by(&areas, maximize, crate::geometry::ExactDyadic::cmp)

@@ -121,7 +121,7 @@ fn exact_source_area(visit: impl Fn(&mut dyn FnMut(&[f64], &[f64], bool))) -> Re
     Ok(area)
 }
 
-fn scaled_area(area: ExactDyadic, scale: f64) -> Result<f64> {
+fn scaled_area(area: &ExactDyadic, scale: f64) -> Result<f64> {
     if area.is_zero() {
         return Ok(0.0);
     }
@@ -191,7 +191,7 @@ pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
         // Arc segments have no exact rational area; scale the binary64 planar area.
         return Ok(shape.area() * scale * scale);
     }
-    scaled_area(exact_shape_area(shape)?, scale)
+    scaled_area(&exact_shape_area(shape)?, scale)
 }
 
 /// Rescale one packed polygon's source area before rounding.
@@ -208,7 +208,7 @@ pub(crate) fn polygon_area_columns_scaled(
             visit(ring_xs, ring_ys, ring_index != rings.start);
         }
     })?;
-    scaled_area(area, scale)
+    scaled_area(&area, scale)
 }
 
 pub(super) fn selected_ring_columns<'a>(
