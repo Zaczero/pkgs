@@ -1,6 +1,6 @@
 use super::{
     Bounds, ExactDyadic, OnceLock, Point, PointMembership, PointQueryPlan, PreparedPlan,
-    PreparedPointQueries, Result, Shape, ShapeData, SourcePointLocation,
+    PreparedPointQueries, Result, ShapeData, SourcePointLocation,
     cartesian_point_location_and_area,
 };
 #[cfg(test)]
@@ -74,7 +74,7 @@ impl PreparedPlan {
     /// exact point survives the source bounds already available to the caller.
     pub(in crate::geometry) fn locate_exact_lazy(
         cached_plan: &OnceLock<Self>,
-        shape: &Shape,
+        row: crate::geometry::storage::ShapeRow<'_>,
         bounds: Option<Bounds>,
         point: &[ExactDyadic; 3],
     ) -> Result<SourcePointLocation> {
@@ -88,11 +88,11 @@ impl PreparedPlan {
                 area: false,
             });
         }
-        let plan = cached_plan.get_or_init(|| {
-            let data = ShapeData::new(shape.clone());
+        let plan = cached_plan.get_or_try_init(|| {
+            let data = ShapeData::new(row.to_shape()?);
             data.seed_bounds(bounds);
-            Self::new(data)
-        });
+            Ok::<_, crate::error::Error>(Self::new(data))
+        })?;
         plan.locate_probe(&probe)
     }
 

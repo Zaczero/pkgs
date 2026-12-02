@@ -17,7 +17,7 @@ use crate::geometry::publication::{
     StorageTarget, finish_geographic,
 };
 use crate::geometry::space::Space;
-use crate::geometry::storage::ValidityMask;
+use crate::geometry::storage::{ShapeRow, ValidityMask};
 use crate::geometry::tessellation::exact::{ExactDyadic, ExactRational};
 use crate::geometry::{
     Bounds, BulkRTree, Contact, CoordinateAxes, ExactPoint, GeometryErrorKind, GeometryKind,
@@ -61,8 +61,8 @@ impl PlanarGapWidth {
 ///
 /// Coverage cleaning sends admitted source segments to `ExactPartition`; it
 /// must not build a second per-row segment graph before that owner is reached.
-pub(crate) struct CoverageRow<'a> {
-    pub(crate) shape: &'a Shape,
+pub(crate) struct CoverageRow<S> {
+    pub(crate) shape: S,
     plan: std::sync::OnceLock<PreparedPlan>,
     pub(crate) segments: Vec<Segment>,
     pub(crate) bounds: Option<Bounds>,
@@ -71,7 +71,7 @@ pub(crate) struct CoverageRow<'a> {
 type CoverageRowIndex = BulkRTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
 
 pub(crate) struct PreparedCoverage<'a> {
-    pub(crate) rows: Vec<CoverageRow<'a>>,
+    pub(crate) rows: Vec<CoverageRow<&'a Shape>>,
     index: Option<Box<CoverageRowIndex>>,
 }
 
@@ -201,22 +201,31 @@ fn collect_polygon_segments(polygon: &Polygon, out: &mut Vec<Segment>) {
     for (index, ring) in polygon.rings().enumerate() {
         // Direct each boundary with its polygon interior on the left. Shells
         // and holes have opposite roles, independent of stored ring winding.
-        let reverse = crate::geometry::ring_winding(ring).is_ccw() == (index != 0);
-        // Elide zero-length stutter (repeated consecutive vertices): a
-        // degenerate edge is removable redundancy, not a coverage boundary, so
-        // it must not register as a coverage edge or it would surface as a
-        // false invalid edge. Consistent with the validity model.
-        out.extend(line_segments(&ring).filter_map(|segment| {
-            (!same_point(segment.start, segment.end)).then_some(if reverse {
-                Segment {
-                    start: segment.end,
-                    end: segment.start,
-                }
-            } else {
-                segment
-            })
-        }));
+        append_ring_segments(
+            ring,
+            crate::geometry::ring_winding(ring).is_ccw() == (index == 0),
+            out,
+        );
     }
+}
+
+fn append_ring_segments(
+    ring: &impl crate::geometry::Coordinates,
+    interior_left: bool,
+    out: &mut Vec<Segment>,
+) {
+    out.reserve(ring.coord_count().saturating_sub(1));
+    // Stuttering vertices carry no boundary incidence.
+    out.extend(line_segments(ring).filter_map(|edge| {
+        (!same_point(edge.start, edge.end)).then_some(if interior_left {
+            edge
+        } else {
+            Segment {
+                start: edge.end,
+                end: edge.start,
+            }
+        })
+    }));
 }
 
 /// A valid interface has one distinct row on each side, not just two edges.
@@ -227,8 +236,8 @@ pub(super) enum EdgeIncidence {
     Conflict,
 }
 
-fn edge_incidences(
-    rows: &[CoverageRow<'_>],
+fn edge_incidences<S>(
+    rows: &[CoverageRow<S>],
 ) -> Result<HashMap<(PointKey, PointKey), EdgeIncidence>> {
     let mut edges = try_hash_map_with_capacity(rows.iter().map(|row| row.segments.len()).sum())?;
     for (owner, row) in rows.iter().enumerate() {
@@ -256,8 +265,8 @@ fn edge_incidences(
 
 /// Individually valid rows and inter-row coverage admission, with the raw
 /// edge incidence map dissolve consumes (occurrence==1 = exterior).
-pub(crate) struct ValidCoverage<'a> {
-    pub(crate) rows: Vec<CoverageRow<'a>>,
+pub(crate) struct ValidCoverage<S> {
+    pub(crate) rows: Vec<CoverageRow<S>>,
     pub(super) edge_incidences: HashMap<(PointKey, PointKey), EdgeIncidence>,
 }
 
@@ -334,14 +343,14 @@ fn coverage_invalid_with_incidences(
 }
 
 fn coverage_invalid_with_candidates<'a, 'b, I>(
-    rows: &'a [CoverageRow<'b>],
+    rows: &'a [CoverageRow<&'b Shape>],
     edges: &HashMap<(PointKey, PointKey), EdgeIncidence>,
     gap_width: &PlanarGapWidth,
     mut report_invalid: impl FnMut(usize, Segment) -> bool,
     mut candidates: impl FnMut(AABB<[f64; 2]>) -> I,
 ) -> Result<bool>
 where
-    I: Iterator<Item = (usize, &'a CoverageRow<'b>)>,
+    I: Iterator<Item = (usize, &'a CoverageRow<&'b Shape>)>,
 {
     let mut any_invalid = false;
     for (index, row) in rows.iter().enumerate() {
@@ -403,60 +412,77 @@ pub(crate) fn valid_coverage_rows<'a, S: std::borrow::Borrow<Shape>>(
     rows: &'a [S],
     operation: &'static str,
     domain: crate::geometry::TopologyDomain,
-) -> Result<ValidCoverage<'a>> {
-    validate_gap_width(0.0)?;
-    let mut prepared_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let shape = row.borrow();
+) -> Result<ValidCoverage<&'a Shape>> {
+    validate_polygonal_rows(rows)?;
+    admit_coverage(
+        rows.iter().map(std::borrow::Borrow::borrow),
+        rows.len(),
+        operation,
+        domain,
+    )
+}
+
+/// Shared check-and-do preparation. Borrow the original source for exact
+/// midpoint refinement; ordinary parcels never need to become owned shapes.
+pub(super) fn admit_coverage<'a, S: Copy + Into<ShapeRow<'a>>>(
+    sources: impl Iterator<Item = S>,
+    capacity: usize,
+    operation: &'static str,
+    domain: crate::geometry::TopologyDomain,
+) -> Result<ValidCoverage<S>> {
+    let mut prepared_rows = Vec::with_capacity(capacity);
+    for source in sources {
+        let row: ShapeRow<'a> = source.into();
         let mut segments = Vec::new();
-        match shape {
-            Shape::Polygon(polygon) => collect_polygon_segments(polygon, &mut segments),
-            Shape::MultiPolygon(polygons) => {
-                for polygon in polygons {
-                    collect_polygon_segments(polygon, &mut segments);
+        let mut certified = false;
+        if let Some(mut rings) = row.polygon_rings() {
+            if let Some(shell) = rings.next() {
+                let hole = rings.next();
+                let sign = (domain == crate::geometry::TopologyDomain::Cartesian && hole.is_none())
+                    .then(|| {
+                        let (xs, ys) = shell.columns();
+                        crate::geometry::predicates::validate_short_shell(xs, ys)
+                    })
+                    .flatten();
+                certified = sign.is_some();
+                append_ring_segments(
+                    &shell,
+                    sign.unwrap_or_else(|| crate::geometry::ring_winding(&shell).is_ccw()),
+                    &mut segments,
+                );
+                for hole in hole.into_iter().chain(rings) {
+                    append_ring_segments(
+                        &hole,
+                        !crate::geometry::ring_winding(&hole).is_ccw(),
+                        &mut segments,
+                    );
                 }
-            },
-            Shape::Empty(GeometryKind::Polygon | GeometryKind::MultiPolygon, _) => {},
-            Shape::Point(_)
-            | Shape::MultiPoint(_)
-            | Shape::LineString(_)
-            | Shape::MultiLineString(_)
-            | Shape::GeometryCollection(_)
-            | Shape::Empty(
-                GeometryKind::Point
-                | GeometryKind::MultiPoint
-                | GeometryKind::LineString
-                | GeometryKind::MultiLineString
-                | GeometryKind::GeometryCollection,
-                _,
-            ) => return Err(GeometryErrorKind::CoveragePolygonalRequired.into()),
-            other @ (Shape::Extended(_) | Shape::Empty(crate::geometry::extended_kind!(), _)) => {
-                return Err(GeometryErrorKind::curve_or_surface(
-                    "coverage operations",
-                    GeometryKind::of(other),
-                ));
-            },
+            }
+        } else if let ShapeRow::Shape(Shape::MultiPolygon(polygons)) = row {
+            for polygon in polygons {
+                collect_polygon_segments(polygon, &mut segments);
+            }
+        } else {
+            debug_assert!(row.is_empty());
+        }
+        let plan = std::sync::OnceLock::new();
+        if !certified {
+            let invalid = if domain == crate::geometry::TopologyDomain::Cartesian {
+                row.try_with_shape(Shape::validate)?.is_some()
+            } else {
+                let cache = plan.get_or_try_init(|| row.with_shape(PreparedPlan::transient))?;
+                crate::geometry::validate_data_in_frame(cache, domain)?.is_some()
+            };
+            if invalid {
+                return Err(GeometryErrorKind::InvalidCoverage { operation }.into());
+            }
         }
         prepared_rows.push(CoverageRow {
-            shape,
-            plan: std::sync::OnceLock::new(),
+            shape: source,
+            bounds: row.quick_bounds(),
+            plan,
             segments,
-            bounds: shape.bounds(),
         });
-    }
-    if matches!(domain, crate::geometry::TopologyDomain::Cartesian) {
-        for row in &prepared_rows {
-            if row.shape.validate()?.is_some() {
-                return Err(GeometryErrorKind::InvalidCoverage { operation }.into());
-            }
-        }
-    } else {
-        for row in &prepared_rows {
-            let plan = row.plan.get_or_init(|| PreparedPlan::transient(row.shape));
-            if crate::geometry::validate_data_in_frame(plan, domain)?.is_some() {
-                return Err(GeometryErrorKind::InvalidCoverage { operation }.into());
-            }
-        }
     }
     let incidences = edge_incidences(&prepared_rows)?;
     if valid_coverage_has_invalid(&prepared_rows, &incidences)? {
@@ -470,8 +496,8 @@ pub(crate) fn valid_coverage_rows<'a, S: std::borrow::Borrow<Shape>>(
 
 /// Check occupied sides and run an x-interval sweep over exterior segments against
 /// row bounds, avoiding an eager `BulkRTree` build over all rows.
-fn valid_coverage_has_invalid(
-    rows: &[CoverageRow<'_>],
+fn valid_coverage_has_invalid<'a, S: Copy + Into<ShapeRow<'a>>>(
+    rows: &[CoverageRow<S>],
     incidences: &HashMap<(PointKey, PointKey), EdgeIncidence>,
 ) -> Result<bool> {
     struct UnmatchedQuery {
@@ -594,20 +620,25 @@ fn valid_coverage_has_invalid(
 /// Whether an unmatched boundary segment interacts with `other`'s area or
 /// boundary in a way a valid coverage forbids.
 #[cfg(test)]
-fn segment_offends_row(segment: Segment, other: &CoverageRow<'_>, gap_width: f64) -> Result<bool> {
+fn segment_offends_row(
+    segment: Segment,
+    other: &CoverageRow<&Shape>,
+    gap_width: f64,
+) -> Result<bool> {
     segment_offends_row_with_width(segment, other, &PlanarGapWidth::new(gap_width, 1.0)?)
 }
 
-fn segment_offends_row_with_width(
+fn segment_offends_row_with_width<'a, S: Copy + Into<ShapeRow<'a>>>(
     segment: Segment,
-    other: &CoverageRow<'_>,
+    other: &CoverageRow<S>,
     gap_width: &PlanarGapWidth,
 ) -> Result<bool> {
     let midpoint = exact_segment_midpoint(segment)?;
     // Overlap or inexact contact: the midpoint of a matched interface would
     // coincide with the neighbor's own segment — an unmatched one touching
     // (or entering) the neighbor is a T-join, sliver, or true overlap.
-    if PreparedPlan::locate_exact_lazy(&other.plan, other.shape, other.bounds, &midpoint)?.location
+    if PreparedPlan::locate_exact_lazy(&other.plan, other.shape.into(), other.bounds, &midpoint)?
+        .location
         != crate::geometry::Loc::Exterior
     {
         return Ok(true);

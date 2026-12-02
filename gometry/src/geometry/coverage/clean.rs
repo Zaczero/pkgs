@@ -303,6 +303,39 @@ pub(crate) fn coverage_clean<S: std::borrow::Borrow<Shape>>(
     }
 }
 
+/// Union Cartesian XY packed polygons using the same checked incidences as
+/// scalar rows. Materialize polygon parts only when they are the final output.
+pub(crate) fn coverage_union_packed_xy(
+    columns: &crate::geometry::storage::packed_columns::PolygonColumns<'_>,
+) -> Result<Shape> {
+    use crate::geometry::storage::ShapeRow;
+    let rows = (0..columns.rows())
+        .filter(|&row| !columns.is_missing(row))
+        .map(|row| ShapeRow::Packed(columns.packed_row(row)));
+    let checked = super::validate::admit_coverage(
+        rows,
+        columns.rows(),
+        "coverage_union_all",
+        crate::geometry::TopologyDomain::Cartesian,
+    )?;
+    if checked
+        .edge_incidences
+        .values()
+        .all(|edge| matches!(edge, EdgeIncidence::Exterior { .. }))
+    {
+        let mut parts = Vec::with_capacity(checked.rows.len());
+        for row in checked.rows {
+            let ShapeRow::Packed(row) = row.shape else {
+                unreachable!("packed source rows")
+            };
+            parts.extend(row.to_polygon()?);
+        }
+        return Ok(polygon_parts_to_shape(parts));
+    }
+    drop(checked.rows);
+    dissolve_edge_incidences(checked.edge_incidences)
+}
+
 /// Dissolve a valid geographic coverage from its original Q source roots when
 /// raw bounds cross the longitude seam.
 pub(crate) fn coverage_union_topo<S: std::borrow::Borrow<Shape>>(

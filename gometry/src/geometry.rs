@@ -278,7 +278,7 @@ pub(crate) use coverage::{
     CoverageCleanOutput, CoverageMetricAccess, CoverageOverlapRule, HashMapExt,
     coverage_clean_output, coverage_invalid_edges_geographic_finished,
     coverage_invalid_edges_measured, coverage_is_valid, coverage_is_valid_with_domain,
-    coverage_simplify_with_context, coverage_union_topo,
+    coverage_simplify_with_context, coverage_union_packed_xy, coverage_union_topo,
 };
 pub(in crate::geometry) use coverage::{TopologyGuard, simplify_chain_guarded, triangle_area};
 #[cfg(test)]
@@ -854,38 +854,16 @@ impl Polygon {
         let Some(shell) = self.shell() else {
             return Ok(None);
         };
+        if contacts.is_none()
+            && self.holes().next().is_none()
+            && predicates::validate_short_shell(shell.coords().xs(), shell.coords().ys()).is_some()
+        {
+            return Ok(None);
+        }
         if let Some(issue) = validate_ring(shell.coords(), || {
             (format!("{name} shell"), format!("{path}.shell"))
         }) {
             return Ok(Some(issue));
-        }
-        // Fast O(1) validity certificate for simple hole-free triangles and
-        // strictly convex quadrilaterals (e.g. grid parcels, boxes): `validate_ring`
-        // already verified closure, finiteness, and non-zero area; same-sign strict
-        // turns on 3 or 4 vertices prove zero self-intersections with zero allocations.
-        if contacts.is_none() && self.holes().next().is_none() {
-            use crate::geometry::numerics::product::ExactSign;
-            use crate::geometry::tessellation::exact::orient2d;
-            let coords = shell.coords();
-            let xs = coords.xs();
-            let ys = coords.ys();
-            if let (&[x0, x1, x2, _], &[y0, y1, y2, _]) = (xs, ys) {
-                if orient2d(XY::new(x0, y0), XY::new(x1, y1), XY::new(x2, y2)) != ExactSign::Zero {
-                    return Ok(None);
-                }
-            } else if let (&[x0, x1, x2, x3, _], &[y0, y1, y2, y3, _]) = (xs, ys) {
-                let p0 = XY::new(x0, y0);
-                let p1 = XY::new(x1, y1);
-                let p2 = XY::new(x2, y2);
-                let p3 = XY::new(x3, y3);
-                let t0 = orient2d(p0, p1, p2);
-                let t1 = orient2d(p1, p2, p3);
-                let t2 = orient2d(p2, p3, p0);
-                let t3 = orient2d(p3, p0, p1);
-                if t0 != ExactSign::Zero && t0 == t1 && t1 == t2 && t2 == t3 {
-                    return Ok(None);
-                }
-            }
         }
         for (idx, hole) in self.holes().enumerate() {
             if let Some(issue) = validate_ring(hole.coords(), || {

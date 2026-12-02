@@ -2001,3 +2001,25 @@ def test_equal_area_parcels_choose_lowest_gathered_row(
     for selection in ([0, 1], [1, 0]):
         cleaned = gm.coverage_clean(parcels[selection], overlap_rule=rule)
         assert cleaned.area.tolist() == [2.0, 1.0]
+
+
+def test_packed_union_admits_only_selected_polygon_boundaries() -> None:
+    import shapely
+
+    # The first face is deliberately concave, the second has a hole. Reverse
+    # their row order, keep the null slot and leave the invalid bow-tie out.
+    rows = gm.from_wkt([
+        'POLYGON ((0 0, 3 0, 3 2, 1 1, 0 2, 0 0))',
+        None,
+        'POLYGON ((3 0, 6 0, 6 2, 3 2, 3 0), (4 0.5, 5 0.5, 5 1.5, 4 1.5, 4 0.5))',
+        'POLYGON ((10 0, 12 2, 10 2, 12 0, 10 0))',
+    ])
+    result = gm.coverage_union_all(rows[[2, 1, 0]])
+    expected = shapely.from_wkt(
+        'POLYGON ((0 0, 6 0, 6 2, 3 2, 1 1, 0 2, 0 0), (4 0.5, 5 0.5, 5 1.5, 4 1.5, 4 0.5))'
+    )
+    assert shapely.equals(shapely.from_wkb(result.to_wkb()), expected)
+    with pytest.raises(gm.InvalidGeometryError, match='valid polygonal coverage'):
+        gm.coverage_union_all(rows[[2, 1, 0, 3]])
+    with pytest.raises(gm.InvalidGeometryError, match='valid polygonal coverage'):
+        gm.coverage_union_all(rows[[2, 0, 2]])

@@ -12,6 +12,7 @@ use crate::boundary::input::{GridOrigin, OverlaySpacing};
 pub(crate) use crate::geometry::OverlayOp;
 use crate::geometry::constructive::PlanarGrid;
 use crate::geometry::publication::PublicationRows;
+use crate::geometry::storage::packed_columns::PackedColumns;
 use crate::geometry::storage::{ShapeRow, ValidityMask};
 use crate::py::errors::note_geometry_type_got;
 use crate::py::metric::parse_metric;
@@ -675,6 +676,14 @@ pub(crate) fn union_all(
 /// ('Polygon', 2.0)
 #[pyfunction]
 pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<Typed> {
+    if let Some(array) = exact_geometry_array(values)
+        && let Some(PackedColumns::Polygons(columns)) = array.packed_columns()
+        && columns.coords().axes() == CoordinateAxes::XY
+        && array.frame.model() == geometry::space::GeometryModel::Planar
+    {
+        let shape = py.detach(|| geometry::coverage_union_packed_xy(&columns))?;
+        return Ok(Typed(PyGeometry::with_frame(shape, array.frame.clone())));
+    }
     let (metadata, shapes, _) = pooled_shapes(values, "coverage_union_all", false)?;
     let mut metric_scratch = crate::dispatch::MetricScratch::default();
     let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
