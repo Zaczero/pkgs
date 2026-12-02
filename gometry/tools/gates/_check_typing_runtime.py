@@ -42,6 +42,7 @@ import gometry
 from gometry import _types
 
 _CONFORMANCE = _ROOT / 'tests/typing/test_conformance.py'
+_GEOJSON_SHAPE = _ROOT / 'tests/typing/geojson_shape.py'
 _NEGATIVES = _ROOT / 'tests/typing/negatives.py'
 _PYRIGHT_PRECISION = _ROOT / 'tests/typing/pyright_precision.py'
 
@@ -327,6 +328,7 @@ def collect_errors() -> list[str]:
         errors,
         'pyright (conformance + precision + negatives)',
         str(_CONFORMANCE),
+        str(_GEOJSON_SHAPE),
         str(_PYRIGHT_PRECISION),
         str(_NEGATIVES),
     )
@@ -334,6 +336,7 @@ def collect_errors() -> list[str]:
         errors,
         'mypy (conformance + negatives)',
         str(_CONFORMANCE),
+        str(_GEOJSON_SHAPE),
         str(_NEGATIVES),
     )
     return errors

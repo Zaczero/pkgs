@@ -3,6 +3,7 @@
 from typing import assert_type
 
 import gometry as gm
+import pyarrow as pa
 from gometry._types import GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry
 
 point: GeoJsonGeometry = {'type': 'Point', 'coordinates': [1.0, 2.0]}
@@ -24,3 +25,14 @@ assert_type(
     gm.from_geojson('{}'),
     gm.Geometry | gm.GeometryArray[gm.Geometry | None] | gm.Feature | gm.Features,
 )
+
+
+def serialized_column(rows: pa.StringArray) -> None:
+    # The column dtype does not tell us whether any text row contains a Feature.
+    assert_type(
+        gm.from_geojson(rows), gm.GeometryArray[gm.Geometry | None] | gm.Features
+    )
+    assert_type(
+        gm.from_geojson(rows, space=gm.Space(crs=4326)),
+        gm.GeometryArray[gm.Geometry | None] | gm.Features,
+    )

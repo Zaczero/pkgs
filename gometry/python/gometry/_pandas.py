@@ -447,6 +447,15 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         replaced = gathered._replace_at(positions, [fill_geom] * len(positions))
         return type(self)(replaced)
 
+    def unique(self) -> GeometryExtensionArray:
+        # Select retained rows: even a result with no present geometry has a Space.
+        return type(self)(self._geoms[np.flatnonzero(~self.duplicated())])
+
+    def value_counts(self, dropna: bool = True) -> pd.Series:
+        codes, keys = self.factorize(use_na_sentinel=dropna)
+        counts = np.bincount(codes[codes >= 0] if dropna else codes)
+        return pd.Series(counts, index=pd.Index(keys), name='count')
+
     def _values_for_factorize(self) -> tuple[ObjectArray, object]:
         return np.asarray(list(self._geoms), dtype=object), None
 
@@ -462,6 +471,8 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         copy: bool = False,
     ) -> GeometryExtensionArray:
         del dtype, copy
+        if isinstance(scalars, GeometryArray):
+            return cls(scalars)
         geometries: list[Geometry | None] = []
         for index, item in enumerate(scalars):
             if _is_missing_scalar(item):

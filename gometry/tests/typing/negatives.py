@@ -70,7 +70,7 @@ if TYPE_CHECKING:
     POINT.triangulate(method='delaunay', min_angle=10.0)  # type: ignore[call-overload]
     POINT.triangulate(method='earcut', max_area=1.0)  # type: ignore[call-overload]
     POINT.triangulate(method='not_a_method')  # type: ignore[call-overload]
-    gm.Features(POINTS).to_geojson(drop_epoch='yes')  # type: ignore[arg-type]
+    gm.Features(POINTS).to_geojson(drop_epoch=True)  # type: ignore[call-arg]
     POINTS.spatial_key(curve='zorder')  # type: ignore[arg-type]
     POINTS.sort_by_spatial_key(curve='zorder')  # type: ignore[arg-type]
 
@@ -273,7 +273,7 @@ if TYPE_CHECKING:
     POINTS.to_polars(srids={'4326': 4326})  # type: ignore[dict-item]
     gm.from_polars(POINTS.to_polars(), srids={'4326': 4326})  # type: ignore[dict-item]
     gm.from_geopandas(POINTS)  # type: ignore[call-overload]
-    POINTS.to_geopandas(drop_epoch='yes')  # type: ignore[call-arg]
+    POINTS.to_geopandas(drop_epoch=True)  # type: ignore[call-arg]
 
     # Geometry-like collection lanes accept native geometries, binary buffers,
     # mappings, and __geo_interface__ objects — not ambiguous text or numbers.

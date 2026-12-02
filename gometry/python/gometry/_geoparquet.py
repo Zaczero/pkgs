@@ -313,7 +313,7 @@ def to_geoparquet(
             raise TypeError('attributes are already supplied by Features')
         from gometry._feature_arrow import _property_columns
 
-        geometry_name = values._geometry_column or 'geometry'
+        geometry_name = values._geometry_name
         properties = _property_columns(values)
         geometries = {
             geometry_name: values.geometries,

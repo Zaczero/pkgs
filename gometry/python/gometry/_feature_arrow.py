@@ -731,13 +731,7 @@ def _feature_table(
     geometry_columns: Mapping[str, Any] | None = None,
 ) -> Any:
     pa = _pyarrow()
-    geometry_name = geometry
-    if geometry_name is None:
-        geometry_name = (
-            'geometry'
-            if features._geometry_column is None
-            else features._geometry_column
-        )
+    geometry_name = features._geometry_name if geometry is None else geometry
     if not isinstance(geometry_name, str):
         raise TypeError('geometry must be a column name or None')
     if id_column is not None and not isinstance(id_column, str):

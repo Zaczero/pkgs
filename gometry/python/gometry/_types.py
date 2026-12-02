@@ -1384,6 +1384,11 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
     _geometry_column: str | None
 
     @property
+    def _geometry_name(self) -> str:
+        """Use the imported column name, including an empty string, before the default."""
+        return 'geometry' if self._geometry_column is None else self._geometry_column
+
+    @property
     def geometries(self) -> GeometryArray[_FeatureG_co]:
         """The geometry column.
 
@@ -2031,11 +2036,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         from gometry._lib import _ArrowColumn
         from gometry._pandas import pd
 
-        geometry_name = (
-            ('geometry' if self._geometry_column is None else self._geometry_column)
-            if geometry is None
-            else geometry
-        )
+        geometry_name = self._geometry_name if geometry is None else geometry
         if not isinstance(geometry_name, str):
             raise TypeError('geometry must be a column name or None')
         if id_column is not None and not isinstance(id_column, str):
@@ -2117,11 +2118,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         from gometry._polars import _polars, to_polars
 
         pl = _polars()
-        geometry_name = (
-            ('geometry' if self._geometry_column is None else self._geometry_column)
-            if geometry is None
-            else geometry
-        )
+        geometry_name = self._geometry_name if geometry is None else geometry
         if not isinstance(geometry_name, str):
             raise TypeError('geometry must be a column name or None')
         if id_column is not None and not isinstance(id_column, str):
@@ -2142,28 +2139,20 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
                 f'ID column {role_name!r} conflicts with another column'
             )
 
-        series = [
-            to_polars(
-                self.geometries,
-                name=geometry_name,
-                srids=srids,
-            )
-        ]
+        # Pass names as mapping keys: Polars treats nameless Series in a list
+        # as positional columns and would replace a real empty name with column_0.
+        series = {
+            geometry_name: to_polars(self.geometries, name=geometry_name, srids=srids)
+        }
         for name, values in columns.items():
             if isinstance(values, GeometryArray):
-                series.append(
-                    to_polars(
-                        values,
-                        name=name,
-                        srids=srids,
-                    )
-                )
+                series[name] = to_polars(values, name=name, srids=srids)
             elif isinstance(values, _ArrowColumn):
-                series.append(pl.Series(name, list(values)))
+                series[name] = pl.Series(name, list(values))
             else:
-                series.append(pl.Series(name, values))
+                series[name] = pl.Series(name, values)
         if role_name is not None:
-            series.append(pl.Series(role_name, list(self.ids)))
+            series[role_name] = pl.Series(role_name, list(self.ids))
         return pl.DataFrame(series)
 
     def to_geopandas(self) -> GeoPandasDataFrame:
@@ -2800,7 +2789,7 @@ class GeoJsonFeature(TypedDict):
 
     type: Literal['Feature']
     geometry: GeoJsonGeometry | None
-    properties: NotRequired[Mapping[str, Any] | None]
+    properties: NotRequired[Mapping[str, object] | None]
     id: NotRequired[str | int | float]
 
 
@@ -2809,7 +2798,7 @@ class GeoJsonFeatureNonNull(TypedDict):
 
     type: Literal['Feature']
     geometry: GeoJsonGeometry
-    properties: NotRequired[Mapping[str, Any] | None]
+    properties: NotRequired[Mapping[str, object] | None]
     id: NotRequired[str | int | float]
 
 

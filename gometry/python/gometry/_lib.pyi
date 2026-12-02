@@ -382,6 +382,10 @@ _GeoJsonScalar: TypeAlias = (
     str | bytes | bytearray | memoryview | Mapping[str, Any] | SupportsGeoInterface
 )
 
+_GeoJsonColumn: TypeAlias = (
+    PandasSeries | PolarsSeries | PyArrowArray | PyArrowChunkedArray
+)
+
 # One geometry-like row accepted by the canonical collection-ingest boundary.
 # Strings deliberately stay out: text has an ambiguous WKT/GeoJSON grammar and
 # therefore goes through ``from_wkt`` / ``from_geojson`` explicitly.
@@ -25087,12 +25091,7 @@ def _to_feature_collection(
 
 @overload
 def from_geojson(
-    data: _GeoJsonScalar
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray
-    | Iterable[_GeoJsonScalar | None],
+    data: _GeoJsonScalar | _GeoJsonColumn | Iterable[_GeoJsonScalar | None],
     *,
     as_features: Literal[True],
     crs: CrsInput | None = ...,
@@ -25140,12 +25139,7 @@ def from_geojson(
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
 @overload
 def from_geojson(
-    data: _GeoJsonScalar
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray
-    | Iterable[_GeoJsonScalar | None],
+    data: _GeoJsonScalar | _GeoJsonColumn | Iterable[_GeoJsonScalar | None],
     *,
     as_features: Literal[True],
     crs: None = ...,
@@ -25191,6 +25185,15 @@ def from_geojson(
     epoch: None = None,
     space: Space,
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
+@overload
+def from_geojson(
+    data: _GeoJsonColumn,
+    *,
+    as_features: Literal[False] = False,
+    crs: None = ...,
+    epoch: None = None,
+    space: Space,
+) -> GeometryArray[Geometry | None] | Features: ...
 @overload
 def from_geojson(
     data: Iterable[GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry] | None],
@@ -25204,11 +25207,7 @@ def from_geojson(
 def from_geojson(
     data: Sequence[_GeoJsonScalar | None]
     | Iterator[_GeoJsonScalar | None]
-    | Iterable[Mapping[str, Any] | SupportsGeoInterface | None]
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray,
+    | Iterable[Mapping[str, Any] | SupportsGeoInterface | None],
     *,
     as_features: Literal[False] = False,
     crs: None = ...,
@@ -25217,12 +25216,7 @@ def from_geojson(
 ) -> GeometryArray[Geometry | None] | Features: ...
 @overload
 def from_geojson(
-    data: _GeoJsonScalar
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray
-    | Iterable[_GeoJsonScalar | None],
+    data: _GeoJsonScalar | _GeoJsonColumn | Iterable[_GeoJsonScalar | None],
     *,
     as_features: Literal[False] = False,
     crs: None = ...,
@@ -25231,12 +25225,7 @@ def from_geojson(
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
 @overload
 def from_geojson(
-    data: _GeoJsonScalar
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray
-    | Iterable[_GeoJsonScalar | None],
+    data: _GeoJsonScalar | _GeoJsonColumn | Iterable[_GeoJsonScalar | None],
     *,
     as_features: bool,
     crs: None = ...,
@@ -25245,6 +25234,15 @@ def from_geojson(
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
 @overload
 def from_geojson(
+    data: _GeoJsonColumn,
+    *,
+    as_features: Literal[False] = False,
+    crs: CrsInput | None = ...,
+    epoch: _EpochInput | None = None,
+    space: None = None,
+) -> GeometryArray[Geometry | None] | Features: ...
+@overload
+def from_geojson(
     data: Iterable[GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry] | None],
     *,
     as_features: Literal[False] = False,
@@ -25256,11 +25254,7 @@ def from_geojson(
 def from_geojson(
     data: Sequence[_GeoJsonScalar | None]
     | Iterator[_GeoJsonScalar | None]
-    | Iterable[Mapping[str, Any] | SupportsGeoInterface | None]
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray,
+    | Iterable[Mapping[str, Any] | SupportsGeoInterface | None],
     *,
     as_features: Literal[False] = False,
     crs: CrsInput | None = ...,
@@ -25269,12 +25263,7 @@ def from_geojson(
 ) -> GeometryArray[Geometry | None] | Features: ...
 @overload
 def from_geojson(
-    data: _GeoJsonScalar
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray
-    | Iterable[_GeoJsonScalar | None],
+    data: _GeoJsonScalar | _GeoJsonColumn | Iterable[_GeoJsonScalar | None],
     *,
     as_features: Literal[False] = False,
     crs: CrsInput | None = ...,
@@ -25283,12 +25272,7 @@ def from_geojson(
 ) -> Geometry | GeometryArray[Geometry | None] | Feature | Features: ...
 @overload
 def from_geojson(
-    data: _GeoJsonScalar
-    | PandasSeries
-    | PolarsSeries
-    | PyArrowArray
-    | PyArrowChunkedArray
-    | Iterable[_GeoJsonScalar | None],
+    data: _GeoJsonScalar | _GeoJsonColumn | Iterable[_GeoJsonScalar | None],
     *,
     as_features: bool,
     crs: CrsInput | None = ...,
