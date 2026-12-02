@@ -101,21 +101,17 @@ print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 
 ## Benchmarks
 
-Faster on 85 of 86 measured workloads against
-[Shapely](https://shapely.readthedocs.io/), [Spherely](https://spherely.readthedocs.io/),
-[GeoPandas](https://geopandas.org/), [pyproj](https://pyproj4.github.io/pyproj/), and
-[h3-py](https://uber.github.io/h3-py/) (faster on every Shapely, Spherely, pyproj,
-and h3-py workload). For 1,000 bounding-box candidate queries, gometry is 1.62×
-faster than Shapely with 1,000 indexed polygons, 1.78× faster with 5,000, and
-2.03× faster with 10,000.
+The figure compares the time for 1,000 bounding-box candidate queries as the
+index grows from 1,000 to 10,000 polygons. The solid line shows gometry and
+the dashed line shows Shapely; the shaded bands span the measured blocks.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-spatial-index-cardinality-dark.svg">
-  <img src="docs/assets/benchmark-spatial-index-cardinality-light.svg" alt="Spatial-index query times for 1,000 bounding-box candidate queries: gometry is faster than Shapely across 1,000, 5,000, and 10,000 indexed polygons (1.62× to 2.03× faster).">
+  <img src="docs/assets/benchmark-spatial-index-cardinality-light.svg" alt="Median times for 1,000 candidate queries in gometry and Shapely at three index sizes: 1,000, 5,000, and 10,000 polygons.">
 </picture>
 
-These are candidate queries, before exact predicate refinement.
-[See all workloads, measurements, and methodology](https://gometry.monicz.dev/benchmarks/).
+These queries return bounding-box candidates, not exact predicate matches.
+[See the paired comparisons and uncertainty for this and other workloads](https://gometry.monicz.dev/benchmarks/).
 
 ## What it replaces
 

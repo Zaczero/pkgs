@@ -6,20 +6,15 @@ hide:
 
 # Benchmarks
 
-**gometry is faster on 85 of 86 measured workloads**, comparing against
+Compare call times for planar geometry, great-circle geometry, coordinate
+transforms, grids, and spatial-index queries. Each workload pairs gometry
+with a reference implementation or a Python library such as
 [Shapely](https://shapely.readthedocs.io/),
 [Spherely](https://spherely.readthedocs.io/),
-[GeoPandas](https://geopandas.org/),
-[pyproj](https://pyproj4.github.io/pyproj/),
-[h3-py](https://uber.github.io/h3-py/),
-[pygeohash](https://github.com/wdm0006/pygeohash),
-[Mercantile](https://mercantile.readthedocs.io/), and
-[mapbox-vector-tile](https://github.com/tilezen/mapbox-vector-tile) across
-planar geometry, spherical great-circle geometry, coordinate transforms, grids,
-and [`SpatialIndex`][gometry.SpatialIndex] queries. gometry is faster on every
-compared Shapely, Spherely, pyproj, h3-py, pygeohash, Mercantile, and NumPy
-reference workload, and on 3 of 4 GeoPandas workloads (fixed-precision district
-dissolve is inconclusive).
+[GeoPandas](https://geopandas.org/), or [pyproj](https://pyproj4.github.io/pyproj/).
+The tables name the comparator and the inputs for each operation.
+
+<!-- benchmark-verdict -->
 
 ## API comparisons
 
@@ -34,8 +29,10 @@ compared with a Python/[NumPy](https://numpy.org/) quadrature reference.
 
 ## Scaling
 
-Call time as input or output size grows. Shaded bands show the range across
-paired process blocks.
+Each point is a median call time at the indicated input or output size. The
+shaded band spans the paired process blocks; it is not a confidence interval.
+The caption reports the median of the paired time ratios at the rightmost
+point. A ratio above 1 favors gometry; the verdict accounts for uncertainty.
 
 <!-- benchmark-scaling -->
 
@@ -69,8 +66,8 @@ least 95% coverage and a 3% practical-equivalence margin:
 | Similar | The entire interval is within the margin. |
 | Inconclusive | The interval is too wide or crosses a decision boundary. |
 
-Measurements used one pinned CPU with the powersave governor and concurrent
-host activity.
+Timings use one pinned CPU. Paired blocks reduce shared host drift; they do
+not remove the effects of CPU frequency changes or contention.
 
 --8<-- "benches/results/current/summary.md:environment"
 

@@ -14,7 +14,7 @@ hide:
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
 Rust. Self-contained wheels — no system libraries to install.
 
-**Faster than [Shapely](https://shapely.readthedocs.io/), [GeoPandas](https://geopandas.org/), [pyproj](https://pyproj4.github.io/pyproj/), and [h3-py](https://uber.github.io/h3-py/)** across all 63 measured workloads. [Explore the benchmarks](benchmarks.md).
+[Compare call times](benchmarks.md) for planar and spherical geometry, coordinate transforms, grid operations, and spatial-index queries on the same inputs.
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }

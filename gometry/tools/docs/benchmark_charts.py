@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections import Counter
 from pathlib import Path
 
 import matplotlib as mpl
@@ -42,8 +43,6 @@ _LIGHT_THEME = {
     'halo': '#ffffff',
     'gometry': '#0f766e',
     'competitor': '#64748b',
-    'badge_faster': '#0f766e',
-    'badge_slower': '#b45309',
 }
 
 _DARK_THEME = {
@@ -54,8 +53,6 @@ _DARK_THEME = {
     'halo': '#1e2129',
     'gometry': '#2dd4bf',
     'competitor': '#94a3b8',
-    'badge_faster': '#2dd4bf',
-    'badge_slower': '#fbbf24',
 }
 
 
@@ -250,16 +247,9 @@ def _render_curve(
     last_x = xs[-1]
     gm_last = gm_med[-1]
     cp_last = cp_med[-1]
-    ratio = cp_last / gm_last
-    if ratio >= 1.05:
-        gm_tag = f'{_compact_seconds(gm_last)}\n({ratio:.1f}\u00d7 faster)'
-        gm_color = palette['badge_faster']
-    elif ratio <= 0.95:
-        gm_tag = f'{_compact_seconds(gm_last)}\n({1.0 / ratio:.2f}\u00d7 slower)'
-        gm_color = palette['badge_slower']
-    else:
-        gm_tag = _compact_seconds(gm_last)
-        gm_color = palette['gometry']
+    # Label the plotted median durations. A ratio of these two medians is
+    # not the paired speedup or its interval-based classification in the table.
+    gm_tag = _compact_seconds(gm_last)
     cp_tag = _compact_seconds(cp_last)
 
     y_lo_lim, y_hi_lim = ax.get_ylim()
@@ -304,7 +294,7 @@ def _render_curve(
         ha='left',
         fontsize=8.5,
         fontweight='bold',
-        color=gm_color,
+        color=palette['gometry'],
         linespacing=1.2,
     )
 
@@ -340,6 +330,14 @@ def on_pre_build(config, **_kwargs):
         _load_all_blocks(artifacts),
         equivalence_margin=PRACTICAL_EQUIVALENCE_MARGIN,
         sampling=payload['sampling'],
+    )
+    classifications = Counter(row.status for row in rows)
+    config.extra['_benchmark_verdict'] = (
+        f'**On this run ({len(rows)} workloads):** '
+        f'gometry faster: {classifications["faster"]}; '
+        f'slower: {classifications["slower"]}; '
+        f'similar: {classifications["similar"]}; '
+        f'inconclusive: {classifications["inconclusive"]}.'
     )
     by_curve = {}
     for row in rows:
@@ -381,7 +379,22 @@ def on_pre_build(config, **_kwargs):
                 f'(assets/benchmark-{curve}-{theme}.svg#only-{theme})',
                 '',
             ))
-        cards.extend(('</div>', ''))
+        last = selected[-1]
+        point = last.meta.scaling['point']
+        unit = scaling['unit']
+        size = f'{point:.0%}' if unit == 'fraction' else f'{point:,} {unit}'
+        verdict = (
+            f'gometry {last.status}'
+            if last.status in {'faster', 'slower'}
+            else last.status
+        )
+        cards.extend((
+            f'At {size}, the paired {last.meta.competitor_label}/gometry '
+            f'time ratio is **{last.ratio:.2f}\u00d7** ({verdict}).',
+            '',
+            '</div>',
+            '',
+        ))
     cards.append('</div>')
     config.extra['_benchmark_scaling'] = '\n'.join(cards)
 
@@ -389,8 +402,8 @@ def on_pre_build(config, **_kwargs):
 def on_page_markdown(markdown, page, config, **_kwargs):
     if page.file.src_uri == 'benchmarks.md':
         return markdown.replace(
-            '<!-- benchmark-scaling -->', config.extra['_benchmark_scaling']
-        )
+            '<!-- benchmark-verdict -->', config.extra['_benchmark_verdict']
+        ).replace('<!-- benchmark-scaling -->', config.extra['_benchmark_scaling'])
     return markdown
 
 
