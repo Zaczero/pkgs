@@ -12,6 +12,7 @@ use rstar::{AABB, Envelope as _};
 use crate::collections::{try_hash_map, try_hash_map_with_capacity};
 use crate::geometry::coverage::{HashMap, Result};
 use crate::geometry::embedding_search::account::{EvaluationBudget, EvaluationOnly};
+use crate::geometry::predicates::validate_short_shell;
 use crate::geometry::publication::{
     FinishedGeometry, ProducerReceipt, PublicationCall, PublicationOutcome, PublicationRejection,
     StorageTarget, finish_geographic,
@@ -441,7 +442,7 @@ pub(super) fn admit_coverage<'a, S: Copy + Into<ShapeRow<'a>>>(
                 let sign = (domain == crate::geometry::TopologyDomain::Cartesian && hole.is_none())
                     .then(|| {
                         let (xs, ys) = shell.columns();
-                        crate::geometry::predicates::validate_short_shell(xs, ys)
+                        validate_short_shell(xs, ys)
                     })
                     .flatten();
                 certified = sign.is_some();
@@ -479,9 +480,9 @@ pub(super) fn admit_coverage<'a, S: Copy + Into<ShapeRow<'a>>>(
         }
         prepared_rows.push(CoverageRow {
             shape: source,
-            bounds: row.quick_bounds(),
             plan,
             segments,
+            bounds: row.quick_bounds(),
         });
     }
     let incidences = edge_incidences(&prepared_rows)?;

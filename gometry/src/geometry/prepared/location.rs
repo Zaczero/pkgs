@@ -6,6 +6,7 @@ use super::{
 #[cfg(test)]
 use super::{OccupiedToward, occupied_toward};
 use crate::geometry::source_support::ExactProbe;
+use crate::geometry::storage::ShapeRow;
 
 fn point_outside_bounds(bounds: Option<Bounds>, point: Point) -> bool {
     bounds.is_none_or(|bounds| {
@@ -74,7 +75,7 @@ impl PreparedPlan {
     /// exact point survives the source bounds already available to the caller.
     pub(in crate::geometry) fn locate_exact_lazy(
         cached_plan: &OnceLock<Self>,
-        row: crate::geometry::storage::ShapeRow<'_>,
+        row: ShapeRow<'_>,
         bounds: Option<Bounds>,
         point: &[ExactDyadic; 3],
     ) -> Result<SourcePointLocation> {

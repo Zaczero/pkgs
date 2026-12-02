@@ -12,6 +12,7 @@ use crate::geometry::publication::{
     StorageTarget, finish_geographic,
 };
 use crate::geometry::space::Space;
+use crate::geometry::storage::packed_columns::PolygonColumns;
 use crate::geometry::{
     CoordSeq, GeometryErrorKind, OverlayOp, Shape, SourceArcContext, carry_overlay_ordinates,
     polygon_parts_to_shape, topology,
@@ -305,9 +306,7 @@ pub(crate) fn coverage_clean<S: std::borrow::Borrow<Shape>>(
 
 /// Union Cartesian XY packed polygons using the same checked incidences as
 /// scalar rows. Materialize polygon parts only when they are the final output.
-pub(crate) fn coverage_union_packed_xy(
-    columns: &crate::geometry::storage::packed_columns::PolygonColumns<'_>,
-) -> Result<Shape> {
+pub(crate) fn coverage_union_packed_xy(columns: &PolygonColumns<'_>) -> Result<Shape> {
     use crate::geometry::storage::ShapeRow;
     let rows = (0..columns.rows())
         .filter(|&row| !columns.is_missing(row))
