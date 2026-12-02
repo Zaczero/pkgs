@@ -213,7 +213,7 @@ pub(crate) fn coverage_clean_output<S: std::borrow::Borrow<Shape>>(
         },
         crate::geometry::TopologyDomain::Cartesian => {
             let prepared = coverage_rows(&snapped, gap_width)?;
-            if gap_width == 0.0 && !visit_invalid_segments(&prepared, 0.0, |_, _| true)? {
+            if gap_width == 0.0 && !visit_invalid_segments(&prepared, 0.0, |_, _| false)? {
                 return Ok(CoverageCleanOutput::Shapes(snapped));
             }
             drop(prepared);
@@ -244,25 +244,10 @@ pub(crate) fn coverage_clean_output<S: std::borrow::Borrow<Shape>>(
             drop(source_staging_phase);
             Ok(CoverageCleanOutput::Shapes(inventory.coverage_clean_rows(
                 &mut partition,
-                &|metric| {
-                    snapped
-                        .iter()
-                        .map(|shape| match metric {
-                            crate::crs::ResolvedMetric::Planar { .. } => Ok(shape.area()),
-                            crate::crs::ResolvedMetric::Geodesic(metric) => {
-                                crate::crs::planar_geographic_shape_area(
-                                    metric,
-                                    shape,
-                                    metric.frame,
-                                )
-                            },
-                        })
-                        .collect()
-                },
+                &snapped,
                 gap_width,
                 overlaps,
                 &measure,
-                &snapped.iter().map(Shape::axes).collect::<Vec<_>>(),
                 context,
                 &mut budget,
             )?))

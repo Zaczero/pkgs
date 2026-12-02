@@ -20,6 +20,7 @@ mod sign;
 
 pub(crate) use self::exact::{ExactFactorialArea, ExactRationalArea};
 pub(in crate::geometry) use self::lifted::lifted_ring_area_sign;
+pub(in crate::geometry) use self::polygon::exact_shape_area;
 #[cfg(test)]
 pub(crate) use self::polygon::open_point_cycle_magnitude;
 pub(crate) use self::polygon::{

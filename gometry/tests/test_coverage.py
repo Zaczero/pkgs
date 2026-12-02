@@ -1969,3 +1969,23 @@ def test_fully_matched_edges_still_require_opposite_interiors() -> None:
     assert gm.equals(cleaned[0], parent)
     assert cleaned[1] is None and cleaned[2].is_empty and cleaned[3].is_empty
 
+
+@pytest.mark.parametrize('padding', [0, 64])
+def test_rank_cartesian_coverage_before_rounding_area(padding: int) -> None:
+    # The triangular notch is smaller than one ULP of the reported area. It
+    # must nevertheless decide ownership in both inline and tree row sets.
+    eps = 2.0**-30
+    smaller = gm.Polygon([(0, eps), (eps, 0), (1, 0), (1, 1), (0, 1)])
+    larger = gm.box(0, 0, 1, 1)
+    assert smaller.area == larger.area
+    empties = [gm.from_wkt('POLYGON EMPTY')] * padding
+    point = gm.Point(0.5, 0.5)
+    for first, last, rule in (
+        (smaller, larger, 'max_area'),
+        (larger, smaller, 'min_area'),
+    ):
+        cleaned = gm.coverage_clean(
+            [first, *empties, last], grid_size=0, overlap_rule=rule
+        )
+        assert not gm.covers(cleaned[0], point)
+        assert gm.covers(cleaned[-1], point)

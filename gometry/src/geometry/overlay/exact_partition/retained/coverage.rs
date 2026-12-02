@@ -68,7 +68,7 @@ impl RetainedDrawing {
     pub(in crate::geometry::overlay::exact_partition) fn coverage_owners(
         &self,
         rows: &RowSupport,
-        row_areas: &impl Fn(&ResolvedMetric) -> Result<Vec<f64>>,
+        shapes: &[crate::geometry::Shape],
         gap_width: f64,
         overlap: CoverageOverlapRule,
         measurement: &CoverageMetricAccess<'_>,
@@ -108,10 +108,27 @@ impl RetainedDrawing {
             ResolvedMetric::Geodesic(metric) => ResolvedMetric::Geodesic(metric.unit_surface()),
         });
         let ranking = if has_overlaps && area_rule && distinct {
-            Some(rows.sets.ranking(
-                &row_areas(metric.as_ref().expect("area ranking requested measurement"))?,
-                matches!(overlap, CoverageOverlapRule::MaxArea),
-            ))
+            let maximize = matches!(overlap, CoverageOverlapRule::MaxArea);
+            let metric = metric.as_ref().expect("area ranking requested measurement");
+            Some(match metric {
+                ResolvedMetric::Planar { .. } => {
+                    let areas = shapes
+                        .iter()
+                        .map(crate::geometry::area::exact_shape_area)
+                        .collect::<Result<Vec<_>>>()?;
+                    rows.sets
+                        .ranking_by(&areas, maximize, crate::geometry::ExactDyadic::cmp)
+                },
+                ResolvedMetric::Geodesic(metric) => {
+                    let areas = shapes
+                        .iter()
+                        .map(|shape| {
+                            crate::crs::planar_geographic_shape_area(metric, shape, metric.frame)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    rows.sets.ranking_by(&areas, maximize, f64::total_cmp)
+                },
+            })
         } else {
             None
         };

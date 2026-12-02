@@ -109,18 +109,22 @@ fn exact_polygon_area_sum_with(visit: impl Fn(&mut dyn FnMut(&[f64], &[f64], boo
     total
 }
 
-fn exact_scaled_area(
-    visit: impl Fn(&mut dyn FnMut(&[f64], &[f64], bool)),
-    scale: f64,
-) -> Result<f64> {
+fn exact_source_area(visit: impl Fn(&mut dyn FnMut(&[f64], &[f64], bool))) -> Result<ExactDyadic> {
     let total = exact_polygon_area_sum_with(visit);
     let (sign, magnitude) = total.signed_magnitude();
     if sign == std::cmp::Ordering::Equal {
-        return Ok(0.0);
+        return Ok(ExactDyadic::zero());
     }
     let mut area = ExactDyadic::try_from_unsigned_limbs(magnitude.to_vec())?;
     area.exponent = area.exponent.wrapping_add(i64::from(PRODUCT_MIN_EXP - 1));
     area.negative = sign == std::cmp::Ordering::Less;
+    Ok(area)
+}
+
+fn scaled_area(area: ExactDyadic, scale: f64) -> Result<f64> {
+    if area.is_zero() {
+        return Ok(0.0);
+    }
     let scale = ExactDyadic::from_f64(scale);
     let area = area.try_product(&scale)?.try_product(&scale)?;
     match round_ratio(&area, &ExactDyadic::from_f64(1.0)) {
@@ -143,8 +147,8 @@ fn exact_scaled_area(
     }
 }
 
-/// Rescale a stored polygon or multipart polygon before rounding its source area.
-pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
+/// Exact Cartesian shell-minus-holes area of linear polygonal parts.
+pub(in crate::geometry) fn exact_shape_area(shape: &Shape) -> Result<ExactDyadic> {
     #[expect(
         clippy::type_complexity,
         reason = "the visitor lends shell and hole columns without staging coordinates"
@@ -178,11 +182,16 @@ pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
             | Shape::Extended(_) => {},
         }
     }
+    exact_source_area(|visit| visit_shape(shape, visit))
+}
+
+/// Rescale a stored polygon or multipart polygon before rounding its source area.
+pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
     if shape.extended_kind().is_some() {
         // Arc segments have no exact rational area; scale the binary64 planar area.
         return Ok(shape.area() * scale * scale);
     }
-    exact_scaled_area(|visit| visit_shape(shape, visit), scale)
+    scaled_area(exact_shape_area(shape)?, scale)
 }
 
 /// Rescale one packed polygon's source area before rounding.
@@ -193,15 +202,13 @@ pub(crate) fn polygon_area_columns_scaled(
     rings: std::ops::Range<usize>,
     scale: f64,
 ) -> Result<f64> {
-    exact_scaled_area(
-        |visit| {
-            for ring_index in rings.clone() {
-                let (ring_xs, ring_ys, _) = selected_ring_columns(ring_offsets, xs, ys, ring_index);
-                visit(ring_xs, ring_ys, ring_index != rings.start);
-            }
-        },
-        scale,
-    )
+    let area = exact_source_area(|visit| {
+        for ring_index in rings.clone() {
+            let (ring_xs, ring_ys, _) = selected_ring_columns(ring_offsets, xs, ys, ring_index);
+            visit(ring_xs, ring_ys, ring_index != rings.start);
+        }
+    })?;
+    scaled_area(area, scale)
 }
 
 pub(super) fn selected_ring_columns<'a>(
