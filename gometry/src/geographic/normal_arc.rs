@@ -1468,9 +1468,9 @@ impl NormalArc {
     ) -> Result<Option<Self>> {
         let ConditionedHalfDirections {
             longitude_midpoint,
-            longitude_half,
             sum,
             difference,
+            longitude_half,
         } = ConditionedHalfDirections::new_with_work(frame, records, work)?;
         let Some((tangent, sine_half)) = normalize_with_work(&difference, work)? else {
             return Ok(None);
@@ -3554,12 +3554,12 @@ pub(crate) fn source_circumcenter(
 struct ConditionedHalfDirections {
     /// East-oriented midpoint of the original native longitude quotient.
     longitude_midpoint: ExactDyadic,
-    /// Sine and cosine of eastward half-longitude for the endpoint normals.
-    longitude_half: [ExactDyadic; 2],
     /// Homogeneous angular midpoint, `(n₀ + n₁) / 2`.
     sum: [ExactDyadic; 3],
     /// Homogeneous forward tangent, `(n₁ - n₀) / 2`.
     difference: [ExactDyadic; 3],
+    /// Sine and cosine of eastward half-longitude for the endpoint normals.
+    longitude_half: [ExactDyadic; 2],
 }
 
 impl ConditionedHalfDirections {
