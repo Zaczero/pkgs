@@ -940,10 +940,10 @@ mod demotion_tests {
     /// also verify the fixture against PROJ; Miri exercises the same packed
     /// rows without depending on a foreign CRS lookup to create the fixture.
     fn wgs84_surface(model: GeometryModel, epoch: Option<f64>) -> Space {
-        let frame = match epoch {
-            Some(value) => crate::Frame::CrsEpoch("EPSG:4326".into(), value),
-            None => crate::Frame::Crs("EPSG:4326".into()),
-        };
+        let frame = epoch.map_or_else(
+            || crate::Frame::Crs("EPSG:4326".into()),
+            |value| crate::Frame::CrsEpoch("EPSG:4326".into(), value),
+        );
         let restored = Space::restored(frame, model);
         #[cfg(not(miri))]
         assert_eq!(
