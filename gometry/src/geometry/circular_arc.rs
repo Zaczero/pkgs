@@ -1293,8 +1293,12 @@ fn push_arcs(
             } else {
                 (p1, p2, (fraction - mid) / (1.0 - mid))
             };
-            let lerp = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| t.mul_add(b - a, a));
-            out.push_xyzm(x, y, lerp(from.z(), to.z()), lerp(from.m(), to.m()));
+            out.push_xyzm(
+                x,
+                y,
+                crate::geometry::interpolate_optional_ordinate(from.z(), to.z(), t),
+                crate::geometry::interpolate_optional_ordinate(from.m(), to.m(), t),
+            );
         });
         out.push(p2);
     }

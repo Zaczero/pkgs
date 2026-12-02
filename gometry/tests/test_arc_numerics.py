@@ -67,3 +67,18 @@ def test_major_arc_moments_and_unstored_extrema() -> None:
         (-10 / (3 * math.pi), 10 / (3 * math.pi)), rel=3e-15
     )
     assert _segment(arc).area == pytest.approx(12.5 * (1.5 * math.pi + 1), rel=2e-15)
+
+
+@pytest.mark.parametrize('height', [0.0, 1.0], ids=['collinear', 'semicircle'])
+def test_linearization_interpolates_across_the_full_ordinate_range(
+    height: float,
+) -> None:
+    arc = gm.CircularString(
+        x=[0, 1, 2],
+        y=[0, height, 0],
+        z=[-1e308, 1e308, -1e308],
+        m=[1e308, -1e308, 1e308],
+    )
+    drawing = arc.linearize(quadrant_segments=2)
+    expected = [-1e308, 1e308, -1e308] if height == 0 else [-1e308, 0, 1e308, 0, -1e308]
+    assert [(z, m) for _, _, z, m in drawing.coords] == [(z, -z) for z in expected]
