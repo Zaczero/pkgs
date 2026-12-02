@@ -1029,49 +1029,56 @@ fn normal_continuation_preserves_endpoint_and_published_pole_gauges() {
     }
 }
 
-#[test]
-fn normal_continuation_from_a_nonpolar_site_retains_the_meridian_plane() {
+#[rstest::rstest]
+#[case::meridian(90.0, true)]
+#[case::off_meridian(90.0_f64.next_down(), false)]
+fn normal_continuation_from_a_nonpolar_site_retains_the_meridian_plane(
+    #[case] latitude: f64,
+    #[case] meridian: bool,
+    #[values(false, true)] from_end: bool,
+) {
     let frame = GeographicFrame::crs84();
     let metric =
         crate::crs::GeodesicMetric::from_retained("OGC:CRS84", frame, 1.0, 0.5, None).unwrap();
     // The pole's written longitude is only its EN gauge. From the equator
     // this arc follows 100 degrees, with zero signed geodesic curvature.
     let equator = Point::new_raw_xy(100.0, 0.0);
-    for (latitude, meridian) in [(90.0, true), (90.0_f64.next_down(), false)] {
-        let other = Point::new_raw_xy(40.0, latitude);
-        for (from_end, source) in [(false, [equator, other]), (true, [other, equator])] {
-            let curve = NormalDistanceCurve::new(frame, source).unwrap().unwrap();
-            for phase in [-0.1, 0.1] {
-                let sample = curve
-                    .sample_continuation(&metric, from_end, &ExactDyadic::from_f64(phase))
-                    .unwrap();
-                // The nearby nonpolar endpoint lies west: its forward carrier
-                // pole has negative z from the equator, positive in reverse.
-                // Reversal also negates the station latitude for the same phase.
-                let expected = if meridian {
-                    std::cmp::Ordering::Equal
-                } else {
-                    (-phase).total_cmp(&0.0)
-                };
-                assert_eq!(
-                    sample
-                        .curvature_times_axis
-                        .try_cmp(&ExactRational::zero())
-                        .unwrap(),
-                    expected
-                );
-                if meridian {
-                    let orientation = if from_end { -1.0 } else { 1.0 };
-                    approx::assert_abs_diff_eq!(sample.sample.point.x, 100.0, epsilon = 1e-12);
-                    approx::assert_abs_diff_eq!(
-                        sample.sample.point.y,
-                        orientation * phase.to_degrees(),
-                        epsilon = 1e-12
-                    );
-                    approx::assert_abs_diff_eq!(sample.tangent[0], 0.0, epsilon = 1e-12);
-                    approx::assert_abs_diff_eq!(sample.tangent[1], orientation, epsilon = 1e-12);
-                }
-            }
+    let other = Point::new_raw_xy(40.0, latitude);
+    let source = if from_end {
+        [other, equator]
+    } else {
+        [equator, other]
+    };
+    let curve = NormalDistanceCurve::new(frame, source).unwrap().unwrap();
+    for phase in [-0.1, 0.1] {
+        let sample = curve
+            .sample_continuation(&metric, from_end, &ExactDyadic::from_f64(phase))
+            .unwrap();
+        // The nearby nonpolar endpoint lies west: its forward carrier
+        // pole has negative z from the equator, positive in reverse.
+        // Reversal also negates the station latitude for the same phase.
+        let expected = if meridian {
+            std::cmp::Ordering::Equal
+        } else {
+            (-phase).total_cmp(&0.0)
+        };
+        assert_eq!(
+            sample
+                .curvature_times_axis
+                .try_cmp(&ExactRational::zero())
+                .unwrap(),
+            expected
+        );
+        if meridian {
+            let orientation = if from_end { -1.0 } else { 1.0 };
+            approx::assert_abs_diff_eq!(sample.sample.point.x, 100.0, epsilon = 1e-12);
+            approx::assert_abs_diff_eq!(
+                sample.sample.point.y,
+                orientation * phase.to_degrees(),
+                epsilon = 1e-12
+            );
+            approx::assert_abs_diff_eq!(sample.tangent[0], 0.0, epsilon = 1e-12);
+            approx::assert_abs_diff_eq!(sample.tangent[1], orientation, epsilon = 1e-12);
         }
     }
 }
