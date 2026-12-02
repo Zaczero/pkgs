@@ -271,9 +271,9 @@ range to adapt refinement through the same operation.
 
 ### Cell-set algebra
 
-Use [`gm.cell_union`][gometry.cell_union],
-[`gm.cell_intersection`][gometry.cell_intersection], and
-[`gm.cell_difference`][gometry.cell_difference] for every grid family.
+Use [`CellArray.union`][gometry.CellArray.union] (`|`),
+[`CellArray.intersection`][gometry.CellArray.intersection] (`&`), and
+[`CellArray.difference`][gometry.CellArray.difference] (`-`) for every grid family.
 At least one operand must be a typed cell or `CellArray`; it selects the grid
 for IDs, tokens, and iterables on the other side. Two raw operands do not
 identify a grid, and mixed grids are rejected. Missing rows are skipped.
@@ -285,13 +285,13 @@ import gometry as gm
 
 a = gm.s2_cover(gm.box(0.0, 0.0, 2.0, 2.0, space=gm.Space(crs=4326)), level=8)
 b = gm.s2_cover(gm.box(1.0, 1.0, 3.0, 3.0, space=gm.Space(crs=4326)), level=8)
-shared = gm.cell_intersection(a, b)
+shared = a & b
 rollup = shared.compact()
 print("shared S2 cells:", len(shared), "compacted:", len(rollup))
 
 h3_a = gm.h3_cover(gm.box(0.0, 0.0, 2.0, 2.0, space=gm.Space(crs=4326)), resolution=5)
 h3_b = gm.h3_cover(gm.box(1.0, 1.0, 3.0, 3.0, space=gm.Space(crs=4326)), resolution=5)
-combined = gm.cell_union(h3_a, h3_b)
+combined = h3_a | h3_b
 print("combined H3 cells:", len(combined))
 ```
 

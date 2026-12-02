@@ -293,7 +293,7 @@ pub(crate) fn s2_dissolve(cells: &[CellId]) -> Result<Typed, CellArrayError> {
 ///
 /// Returns
 /// -------
-/// CellArray or Groups of CellArray
+/// CellArray or ListArray of CellArray
 ///     A scalar returns its coverage; an array returns one cell group per row.
 ///
 /// Raises

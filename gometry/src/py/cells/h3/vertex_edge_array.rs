@@ -8,7 +8,6 @@ use pyo3::{
 };
 
 use crate::HeapSize;
-use crate::py::numpy::{ImmutableSliceOwner, frozen_i64_owner};
 use crate::broadcast::py_bool_or_not_implemented;
 use crate::collections::{HashMap, HashMapExt as _};
 use crate::geometry::storage::{
@@ -24,7 +23,7 @@ use crate::py::cells::h3::{
     h3_edge_index, h3_vertex_index, validate_h3_index_ids,
 };
 use crate::py::cells::{GridKind, PyCellArray, sort_value_counts};
-use crate::py::numpy::float64_array;
+use crate::py::numpy::{ImmutableSliceOwner, float64_array, frozen_i64_owner};
 use crate::py::row::{RowContainer, RowGetItemContainer, RowIterState, array_getitem};
 
 fn hex_token(id: u64) -> String {

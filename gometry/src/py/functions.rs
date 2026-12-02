@@ -7,7 +7,9 @@ pub(crate) mod polyline;
 pub(crate) mod validation;
 
 pub(crate) use geometry_io::{
-    _to_feature, _to_feature_collection, from_geojson, from_wkb, from_wkt, reduce_geometry, reduce_geometry_array, _unpickle_geometry_array_v2, _unpickle_geometry_v2, _unpickle_packed_array_v2, apply_wire_convention_to_array, import_context, unpickle_coordinates_v1,
+    _to_feature, _to_feature_collection, _unpickle_geometry_array_v2, _unpickle_geometry_v2,
+    _unpickle_packed_array_v2, apply_wire_convention_to_array, from_geojson, from_wkb, from_wkt,
+    import_context, reduce_geometry, reduce_geometry_array, unpickle_coordinates_v1,
 };
 pub(crate) use location_codes::{
     osm_shortlink_encode, osm_shortlink_location, pluscode_encode, pluscode_polygon,

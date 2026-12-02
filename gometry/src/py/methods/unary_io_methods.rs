@@ -391,7 +391,7 @@ impl PyGeometry {
         text_signature = "($self, *, method='linework')"
     )]
     pub fn make_valid(&self, py: Python<'_>, method: RepairMethod) -> PyResult<crate::Typed> {
-        self.reject_curves("repair")?;
+        self.reject_curves("make_valid")?;
         self.repair_impl(py, method)
     }
 }
@@ -524,7 +524,7 @@ impl PyGeometryArray {
         text_signature = "($self, *, method='linework')"
     )]
     pub fn make_valid(&self, py: Python<'_>, method: RepairMethod) -> PyResult<Self> {
-        self.reject_curves("repair")?;
+        self.reject_curves("make_valid")?;
         self.repair_impl(py, method)
     }
 }

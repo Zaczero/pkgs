@@ -27,12 +27,12 @@ use crate::{F64Param, PyErr};
 ///     Spherical bounds may use ``minx > maxx`` for a seam-crossing interval.
 ///
 /// tolerance : float, optional
-///     Positional tolerance in metres for Spherical refinement. Omission selects
+///     Positional tolerance in meters for Spherical refinement. Omission selects
 ///     a scale-aware default; zero requests the highest practical fidelity under
 ///     the construction budget.
 ///
 /// unit : {'meters'} or None, default None
-///     ``tolerance`` is a physical distance in metres.
+///     ``tolerance`` is a physical distance in meters.
 ///
 /// ccw : bool or None, default None
 ///     Select ring winding for Planar bounds. ``None`` uses the ordinary
@@ -266,7 +266,10 @@ fn points_from_rows(
                     | Shape::Empty(..)) => {
                         return Err(crate::note_array_row(
                             geometry_type_err_with(
-                                format!("points rows must be Points, got {}", shape.geometry_type()),
+                                format!(
+                                    "points rows must be Points, got {}",
+                                    shape.geometry_type()
+                                ),
                                 "Point",
                                 Some(shape.geometry_type()),
                             ),
@@ -452,12 +455,12 @@ fn try_points_from_arc_columns(
 ///     maxx`` for a seam-crossing interval.
 ///
 /// tolerance : float or sequence of float, optional
-///     Positional tolerance in metres for Spherical refinement. Omission selects
+///     Positional tolerance in meters for Spherical refinement. Omission selects
 ///     a per-row scale-aware default; zero requests the highest practical fidelity
 ///     under each row's budget.
 ///
 /// unit : {'meters'} or None, default None
-///     ``tolerance`` is a physical distance in metres.
+///     ``tolerance`` is a physical distance in meters.
 ///
 /// ccw : bool or None, default None
 ///     Select ring winding for Planar bounds. ``None`` uses the ordinary

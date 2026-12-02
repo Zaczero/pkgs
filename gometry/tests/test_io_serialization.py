@@ -140,10 +140,10 @@ def test_crs_free_planar_geojson_preserves_stored_edges() -> None:
     assert json.loads(array.to_geojson()[0]) == expected
     assert crossing.__geo_interface__ == expected
     assert array.__geo_interface__['features'][0]['geometry'] == expected
+    assert gm.Feature(crossing).__geo_interface__['geometry'] == expected
     assert (
-        gm.Feature(crossing).__geo_interface__['geometry'] == expected
+        gm.Features([crossing]).__geo_interface__['features'][0]['geometry'] == expected
     )
-    assert gm.Features([crossing]).__geo_interface__['features'][0]['geometry'] == expected
 
 
 def test_geojson_preserves_planar_routes_across_nullable_gathered_rows() -> None:
@@ -193,7 +193,8 @@ def test_b1_to_feature_preserves_planar_antimeridian_coordinates() -> None:
 def test_b1_to_feature_omits_epoch_without_a_permission_flag() -> None:
     """Feature serialization omits or gates coordinate epoch metadata."""
     point = gm.Point(0, 0, space=gm.Space(crs=4326, epoch=2020.0))
-    feature = json.loads(gm.Feature(point).to_geojson(drop_epoch=True))
+    feature_text = gm.Feature(point).to_geojson()
+    feature = json.loads(feature_text)
     assert 'epoch' not in feature
     assert set(feature) >= {'type', 'geometry', 'properties'}
     decoded = gm.from_geojson(feature_text, as_features=True)

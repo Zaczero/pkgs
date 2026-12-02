@@ -27,7 +27,7 @@ pub(super) struct SourceIndex {
 impl SourceIndex {
     /// Index literal envelopes and, when supplied, their periodic source sheet.
     ///
-    /// `half_period` is in the envelope's coordinate units: projected metres
+    /// `half_period` is in the envelope's coordinate units: projected meters
     /// and original geographic degrees are distinct index products.
     pub(super) fn new(rows: Vec<(usize, [f64; 4])>, half_period: Option<f64>) -> Result<Self> {
         let mut literal = Vec::with_capacity(rows.len());

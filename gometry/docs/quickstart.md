@@ -11,20 +11,22 @@ with [H3](https://h3geo.org/) cells. Requires **CPython 3.11 or newer** — see
 
 ## 1. Create a station
 
-Create a [`Point`][gometry.Point] in WGS 84 (`EPSG:4326`):
+Create a [`Point`][gometry.Point] in WGS 84 (`EPSG:4326`) with a Chart
+[`Space`][gometry.Space]:
 
 ```python exec="on" source="block" result="text" session="catchment"
 import gometry as gm
 
-station = gm.Point(2.2945, 48.8584, crs=4326)
+geographic = gm.Space(crs=4326, model="chart")
+station = gm.Point(2.2945, 48.8584, space=geographic)
 print(station)
 ```
 
 ## 2. Buffer by 500 meters
 
 On a [geographic CRS](guide/crs.md), [`buffer(500)`][gometry.Geometry.buffer]
-uses a local-projection radial distance of 500 meters rather than 500 degrees
-(`unit='planar'` selects native angular coordinates instead):
+uses a physical radial distance of 500 meters rather than 500 degrees (on Planar
+values, `metric='cartesian'` selects coordinate-plane distance instead):
 
 ```python exec="on" source="block" result="text" session="catchment"
 service_area = station.buffer(500)
@@ -35,7 +37,8 @@ print("service area m²:", round(service_area.area))
 
 [`gm.from_geojson(...)`][gometry.from_geojson] parses a GeoJSON
 FeatureCollection into an immutable [`Features`][gometry.Features] snapshot with
-aligned geometries and properties:
+aligned geometries and properties, then [`with_space`][gometry.GeometryArray.with_space]
+assigns the Chart model without moving coordinates:
 
 ```python exec="on" source="block" result="text" session="catchment"
 payload = '''
@@ -48,8 +51,10 @@ payload = '''
    "geometry":{"type":"Polygon","coordinates":[[[2.305,48.865],[2.311,48.865],[2.311,48.870],[2.305,48.870],[2.305,48.865]]]}}
 ]}
 '''
-features = gm.from_geojson(payload, crs=4326)
-blocks, properties = features.geometries, features.properties
+geojson_space = gm.Space(crs=4326, model="planar")
+features = gm.from_geojson(payload, space=geojson_space)
+blocks = features.geometries.with_space(geographic)
+properties = features.properties
 names = [row["name"] for row in properties]
 print(len(blocks), "blocks loaded:", names)
 ```
@@ -110,5 +115,6 @@ print(figure(
 ```
 
 Next: read [The mental model](mental-model.md), browse the
-[User guide](guide/index.md), or look up symbols in the
+[User guide](guide/index.md) (including [Curves & surfaces](guide/curves.md) and
+[PostgreSQL & PostGIS](ecosystem/postgis.md)), or look up symbols in the
 [API reference](api/index.md).

@@ -39,7 +39,7 @@ use crate::py::numpy::int64_array;
 ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
 ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
 ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an explicit
-///     positive finite radius is in metres and does not change the source Space.
+///     positive finite radius is in meters and does not change the source Space.
 ///     With an explicit metric, ``unit=None`` keeps that metric's natural units.
 ///     The selection governs ordering, filtering, ties, and returned distances.
 #[doc = unit_parameter_doc!()]
@@ -52,9 +52,9 @@ use crate::py::numpy::int64_array;
 ///
 /// Returns
 /// -------
-/// int64 numpy.ndarray, Groups, or tuple
+/// int64 numpy.ndarray, ListArray, or tuple
 ///     Indices into `values` of the nearest geometries — an ``int64`` ndarray
-///     for a scalar query, CSR ``Groups`` for an array or iterable query. With
+///     for a scalar query, CSR ``ListArray`` for an array or iterable query. With
 ///     ``return_distance=True``, plain tuple field order is ``(indices,
 ///     distances)`` for a scalar query or ``(matches, distances)`` for an
 ///     array or iterable query (distances parallel to ``matches.values``).
@@ -122,7 +122,7 @@ pub(crate) fn nearest(
 ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
 ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
 ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an explicit
-///     positive finite radius is in metres and does not change the source Space.
+///     positive finite radius is in meters and does not change the source Space.
 ///     With an explicit metric, ``unit=None`` keeps that metric's natural units.
 ///     Topological joins accept only ``None``.
 #[doc = unit_parameter_doc!()]

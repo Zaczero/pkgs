@@ -166,7 +166,7 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
 /// Scalar/array coverage dispatch shared by all four grid families.
 ///
 /// A scalar returns a flat cell array. An array returns one ragged cell row per
-/// input geometry; missing source rows remain missing Groups rows.
+/// input geometry; missing source rows remain missing ListArray rows.
 pub(crate) fn grid_cover_dispatch<'py>(
     py: Python<'py>,
     geom: &Bound<'py, PyAny>,

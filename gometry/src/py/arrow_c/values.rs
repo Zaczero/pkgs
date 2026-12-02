@@ -339,7 +339,8 @@ impl ArrowValue {
         let detached = detached.get();
         let schema = super::state::schema_to_python(py, &detached.schema)?;
         let data = super::state::data_to_python(py, &detached.data)?;
-        let restore = py.import("gometry._lib")?.getattr("_restore_arrow_value")?;
+        let restore = crate::py::support::gometry_lib_module(py)?
+            .getattr(pyo3::intern!(py, "_restore_arrow_value"))?;
         (restore, (schema, data)).into_py_any(py)
     }
 

@@ -11,14 +11,12 @@ every geometry, CRS, grid, and index operation.
 
 - **Properties, methods, and free functions** — facts are properties
   (`geom.area`, `geom.bounds`), unary operations are methods (`geom.buffer(1)`,
-  `geom.to_crs(3857)`), and binary relationships are free functions
+  `geom.to_space(target)`), and binary relationships are free functions
   (`gm.intersects(a, b)`, `gm.distance(a, b)`). Measurement overrides use free
-  functions ([`gm.area`][gometry.area], [`gm.length`][gometry.length]) with
-  `unit=`.
+  functions ([`gm.area`][gometry.area], [`gm.length`][gometry.length]) with `metric=` and `unit=`.
 - **Immutable updates and conversions** — `with_<field>` returns a modified copy
-  without moving coordinates ([`with_crs`][gometry.Geometry.with_crs],
-  [`with_epoch`][gometry.Geometry.with_epoch]); `to_<format>` serializes or
-  transforms ([`to_crs`][gometry.Geometry.to_crs], `to_wkb`); `from_<format>`
+  without moving coordinates ([`with_space`][gometry.Geometry.with_space]); `to_<format>` serializes or
+  transforms ([`to_space`][gometry.Geometry.to_space], `to_wkb`); `from_<format>`
   parses. [`force_2d`][gometry.Geometry.force_2d] and
   [`force_3d`][gometry.Geometry.force_3d] change coordinate dimensions.
 - **Whole-collection `_all` functions** — array methods run row by row
@@ -79,8 +77,8 @@ Choose the comparison that matches your intent:
   order and Z/M).
 - [`equals_exact`][gometry.equals_exact]: same coordinate sequence within a
   tolerance, in compatible frames.
-- [`equals_identical`][gometry.equals_identical]: exact coordinates, Z/M, CRS,
-  and epoch. Scalar `==` and `hash()` use this value equality.
+- [`equals_identical`][gometry.equals_identical]: exact coordinates, Z/M, and complete
+  `Space`. Scalar `==` and `hash()` use this value equality.
 
 `GeometryArray == GeometryArray` compares whole arrays and returns one `bool`;
 use `equals_identical(left, right)` for an elementwise boolean mask. For

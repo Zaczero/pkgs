@@ -49,7 +49,7 @@ impl PyGeometryArray {
             None => kwargs.set_item("name", py.None())?,
         }
         Ok(module
-            .getattr("to_pandas")?
+            .getattr(pyo3::intern!(py, "to_pandas"))?
             .call((self.clone(),), Some(&kwargs))?
             .unbind())
     }
@@ -103,7 +103,7 @@ impl PyGeometryArray {
         kwargs.set_item("name", name)?;
         kwargs.set_item("srids", srids)?;
         Ok(module
-            .getattr("to_polars")?
+            .getattr(pyo3::intern!(py, "to_polars"))?
             .call((self.clone(),), Some(&kwargs))?
             .unbind())
     }
@@ -137,7 +137,7 @@ impl PyGeometryArray {
         self.reject_curves("to_geopandas")?;
         let module = py.import("gometry._geopandas")?;
         Ok(module
-            .getattr("_to_geoseries")?
+            .getattr(pyo3::intern!(py, "_to_geoseries"))?
             .call1((self.clone(),))?
             .unbind())
     }
@@ -195,7 +195,7 @@ impl PyGeometryArray {
         forwarded.set_item("attributes", attributes)?;
         forwarded.set_item("encoding", encoding)?;
         py.import("gometry._geoparquet")?
-            .getattr("to_geoparquet")?
+            .getattr(pyo3::intern!(py, "to_geoparquet"))?
             .call((self.clone(), path), Some(&forwarded))?;
         Ok(())
     }

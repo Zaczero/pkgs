@@ -32,7 +32,7 @@ use crate::{
 /// Parameters
 /// ----------
 /// value : geometry-like or iterable of geometry-like
-///     One geometry, a `GeometryArray`, a geometry-valued `Groups`, or an
+///     One geometry, a `GeometryArray`, a geometry-valued `ListArray`, or an
 ///     iterable. Foreign scalar inputs may be WKT, WKB, GeoJSON mappings/text,
 ///     or ``__geo_interface__`` objects. Geometry-valued groups are flattened
 ///     in group order and return a `GeometryArray`.

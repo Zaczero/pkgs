@@ -150,7 +150,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | EWKB | `gm.from_wkb(b)` / `g.to_wkb(srid='auto')` |
 | [WKT](https://www.ogc.org/standard/sfa/) `from_wkt(s)` / `to_wkt(g)` | [`gm.from_wkt(s)`][gometry.from_wkt] / `g.to_wkt()` |
 | [GeoJSON](https://datatracker.ietf.org/doc/html/rfc7946) | `gm.from_geojson(obj)` / `g.to_geojson()` |
-| GeoJSON features w/ attributes | [`gm.from_geojson(fc)`][gometry.from_geojson] → validated [`Features`][gometry.Features] record; serialize it with [`Features.__geo_interface__`](../ecosystem/text-formats.md#features__geo_interface__), or use [`gm.to_feature_collection(geoms, properties=..., ids=...)`][gometry.to_feature_collection] for separate columns |
+| GeoJSON features w/ attributes | [`gm.from_geojson(fc)`][gometry.from_geojson] → validated [`Features`][gometry.Features] record; serialize it with [`Features.__geo_interface__`](../ecosystem/text-formats.md#features__geo_interface__), or construct [`gm.Features(geoms, properties=..., ids=...)`][gometry.Features] directly |
 | `geom.__geo_interface__` | [`geom.__geo_interface__`](../ecosystem/text-formats.md#__geo_interface__) |
 | [GeoArrow](https://geoarrow.org/) | [`gm.from_arrow(obj)`][gometry.from_arrow] / [`geom.to_arrow()`][gometry.Geometry.to_arrow] |
 | `shapely.to_wkb(Point(...))` / `shapely.to_wkb(box(...))` | [`gm.Point(x, y).to_wkb()`][gometry.Geometry.to_wkb] / `gm.box(...).to_wkb(srid=...)` |
@@ -229,7 +229,7 @@ for coordinate exports without changing the geometry.
 | `Cell(cell_id)` boundary | [`cell.polygon`][gometry.Cell.polygon] / [`cells.polygon`][gometry.CellArray.polygon] | |
 | `RegionCoverer().get_covering(region)` | [`gm.s2_cover(geom, ...)`][gometry.s2_cover] | `target_cells` guides refinement; `max_cells` is the hard output cap. |
 | `RegionCoverer(min_level=L, max_level=L).get_covering(region)` | [`gm.s2_cover(geom, level=L, max_cells=...)`][gometry.s2_cover] | The requested level is never coarsened. |
-| `CellUnion` set ops | [`gm.cell_union(a, b)`][gometry.cell_union] / [`gm.cell_intersection(a, b)`][gometry.cell_intersection] / [`gm.cell_difference(a, b)`][gometry.cell_difference] | One operand must be a typed cell or `CellArray`, which selects the grid. |
+| `CellUnion` set ops | [`a.union(b)`][gometry.CellArray.union] (`a | b`) / [`a.intersection(b)`][gometry.CellArray.intersection] (`a & b`) / [`a.difference(b)`][gometry.CellArray.difference] (`a - b`) | Methods and set operators on `CellArray` for every grid family. |
 | `CellUnion.normalize()` / expand | `cells.compact()` / `cells.uncompact(level)` | |
 | geometry membership | [`gm.covers(geometry, probe)`][gometry.covers] | |
 

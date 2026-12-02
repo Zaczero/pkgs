@@ -241,7 +241,7 @@ Parameters
     scalar: (r"
 tolerance : float
     Distance scale of removable detail in the selected metric's units. The
-    default uses metres for geographic CRSs, native linear units for projected
+    default uses meters for geographic CRSs, native linear units for projected
     CRSs, and raw coordinate units when CRS-free.
 ", r"
 
@@ -254,7 +254,7 @@ Geometry
     array: (r"
 tolerance : float or sequence of float
     Distance scale of removable detail in the selected metric's units. The
-    default uses metres for geographic CRSs, native linear units for projected
+    default uses meters for geographic CRSs, native linear units for projected
     CRSs, and raw coordinate units when CRS-free. A scalar applies to every
     geometry, or pass one value per geometry.
 ", r"
@@ -283,7 +283,7 @@ metric : {'cartesian'} or Sphere or None, default None
 
 unit : {'meters'} or None, default None
     Override the resolved metric's tolerance scale. ``'meters'`` requires
-    a CRS and expresses the tolerance in metres.";
+    a CRS and expresses the tolerance in meters.";
     tail: r"
 Raises
 ------
@@ -442,7 +442,7 @@ Parameters
     scalar: (r"
 tolerance : float, default 0.0
     Finite non-negative distance scale in the selected metric. Geographic CRSs
-    default to metres even for Planar values; projected CRSs use native linear
+    default to meters even for Planar values; projected CRSs use native linear
     units and CRS-free values use raw coordinate units.
 ", r"
 
@@ -455,7 +455,7 @@ Geometry
     array: (r"
 tolerance : float or sequence of float, default 0.0
     Finite non-negative distance scale in the selected metric. Geographic CRSs
-    default to metres even for Planar values; projected CRSs use native linear
+    default to meters even for Planar values; projected CRSs use native linear
     units and CRS-free values use raw coordinate units. A scalar applies to every
     geometry, or pass one value per geometry.
 ", r"
@@ -557,12 +557,12 @@ GeometryArray
 metric : {'cartesian'} or Sphere, optional
     Measuring surface. ``None`` uses the CRS metric; ``'cartesian'`` requires
     Planar Space. ``Sphere()`` selects the CRS authalic sphere and
-    ``Sphere(radius)`` selects a positive finite radius in metres. An explicit
+    ``Sphere(radius)`` selects a positive finite radius in meters. An explicit
     route cannot be combined with ``'cartesian'``.
 ",
         unit_parameter_doc!(),
         r"    The override applies only to ``max_length``; ``fraction`` has no unit
-    and cannot be combined with ``unit``. Physical route distances are metres."
+    and cannot be combined with ``unit``. Physical route distances are meters."
     );
     tail: r"
 Raises
@@ -842,7 +842,7 @@ GeometryArray
 
 Returns
 -------
-Groups of GeometryArray
+ListArray of GeometryArray
     One ragged group of parts per input geometry, in input order (row ``i``
     is ``self[i].subdivide(...)``).
 

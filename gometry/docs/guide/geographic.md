@@ -31,8 +31,8 @@ radian_crs = (
     'AXIS["Longitude",EAST],AXIS["Latitude",NORTH]]'
 )
 for name, crs, period in (("degree", 4326, 360.0), ("grad", 4807, 400.0), ("radian", radian_crs, math.tau)):
-    origin = gm.Point(0.0, 0.0, crs=crs)
-    alias = gm.Point(period, 0.0, crs=crs)
+    origin = gm.Point(0.0, 0.0, space=gm.Space(crs=crs, model="chart"))
+    alias = gm.Point(period, 0.0, space=gm.Space(crs=crs, model="chart"))
     print(f"{name}: one-turn distance = {gm.distance(origin, alias)} m")
 ```
 
@@ -55,11 +55,12 @@ explicitly through a pole or split it into unambiguous rings:
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-ambiguous = gm.Polygon([(0, -10), (360, -10), (300, 10), (0, -10)], crs=4326)
-explicit = gm.Polygon([(0, 60), (360, 60), (360, 90), (0, 90), (0, 60)], crs=4326)
+chart = gm.Space(crs=4326, model="chart")
+ambiguous = gm.Polygon([(0, -10), (120, -10), (240, -10), (360, -10), (300, 10), (0, -10)], space=chart)
+explicit = gm.Polygon([(0, 60), (120, 60), (240, 60), (360, 60), (360, 90), (0, 90), (0, 60)], space=chart)
 
 print("ambiguous ring:", ambiguous.validate().code)
-print("explicit pole closure:", explicit.validate().is_valid)
+print("explicit pole closure:", explicit.validate().valid)
 ```
 
 A closing full-period edge can cancel an earlier traversal, so a full-period
@@ -79,28 +80,29 @@ Stay-planar constructive operations — [`buffer`][gometry.Geometry.buffer],
 [`convex_hull`][gometry.Geometry.convex_hull],
 [`concave_hull`][gometry.Geometry.concave_hull],
 [`simplify`][gometry.Geometry.simplify], and `triangulate(method='earcut')` — do
-**not** auto-split crossing input. Call
-[`split_antimeridian()`][gometry.Geometry.split_antimeridian] first on crossing
-geometries:
+**not** auto-split crossing input. Convert crossing geometries into a planar
+cut first with [`to_space(gm.Space(crs=4326, model="planar"))`][gometry.Geometry.to_space]:
 
 ```python exec="on" html="true"
 from _figures import antimeridian_before_after
 import gometry as gm
 
-line = gm.LineString([(170, -10), (-170, 10)], crs=4326)
-print(antimeridian_before_after(line, line.split_antimeridian()))
+line = gm.LineString([(170, -10), (-170, 10)], space=gm.Space(crs=4326, model="chart"))
+print(antimeridian_before_after(line, line.to_space(gm.Space(crs=4326, model="planar"))))
 ```
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-region = gm.box(170, -10, -170, 10, crs=4326)
-track = gm.LineString([(179, 10), (-179, 10)], crs=4326)
-probes = gm.points([179.5, -179.5, 0.0], [0.0, 0.0, 0.0], crs=4326)
+chart = gm.Space(crs=4326, model="chart")
+planar = gm.Space(crs=4326, model="planar")
+region = gm.box(170, -10, -170, 10, space=chart)
+track = gm.LineString([(179, 10), (-179, 10)], space=chart)
+probes = gm.points([179.5, -179.5, 0.0], [0.0, 0.0, 0.0], space=chart)
 
 matches = gm.SpatialIndex(gm.GeometryArray([region])).query(probes, predicate="within")
 print("region:", region.geometry_type, region.bounds)
-print("track crosses:", track.crosses_antimeridian, "→", track.split_antimeridian().geometry_type)
+print("track crosses:", track.crosses_antimeridian, "→", track.to_space(planar).geometry_type)
 print("point matches:", matches.values.tolist())
 ```
 
@@ -128,7 +130,7 @@ seam remain:
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-crossing = gm.Polygon([(170, 40), (190, 40), (190, 50), (170, 50)], crs=4326)
+crossing = gm.Polygon([(170, 40), (190, 40), (190, 50), (170, 50)], space=gm.Space(crs=4326, model="chart"))
 print(crossing.boundary().to_wkt())
 ```
 

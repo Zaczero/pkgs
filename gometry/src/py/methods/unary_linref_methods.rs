@@ -42,13 +42,13 @@ at : float or sequence of float, optional
     ``basis='m'``, pass one stored M value for a scalar result or a sequence of
     stored M values for one line; an array accepts one M value per row.
 
-    For an array, numeric ``Groups`` supplies a separate sequence of explicit
+    For an array, numeric ``ListArray`` supplies a separate sequence of explicit
     locations per route, for either basis. Group count must match array length.
 
     Empty station groups produce empty point groups; missing routes or station
     groups produce missing groups. Empty routes yield one empty point per station.
     A plain numeric sequence stays flat, including an empty sequence; only
-    ``Groups`` selects per-route groups.
+    ``ListArray`` selects per-route groups.
 
 ";
     scalar: (r"
@@ -77,9 +77,9 @@ count : int or iterable of int, optional
 
 Returns
 -------
-GeometryArray[Point] or Groups[GeometryArray[Point]]
+GeometryArray[Point] or ListArray[GeometryArray[Point]]
     One point per row for scalar or row-aligned ``at``; one point group per
-    row for ``count`` samples or numeric ``Groups`` of explicit stations.
+    row for ``count`` samples or numeric ``ListArray`` of explicit stations.
 
 ");
     post: concat!(r"
@@ -574,7 +574,7 @@ impl PyGeometryArray {
     ///     Route model. Geodesic forms omit ``path``; rhumb forms require
     ///     ``path='rhumb'`` and a geographic CRS.
     #[doc = unit_parameter_doc!()]
-    ///     Rhumb paths accept the default or an explicit metre unit.
+    ///     Rhumb paths accept the default or an explicit meter unit.
     /// metric : None, "cartesian", or Sphere, optional
     ///     Measuring surface. Cartesian requires Planar Space; Sphere requires
     ///     a geographic CRS. The default follows the CRS.

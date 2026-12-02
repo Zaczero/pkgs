@@ -194,6 +194,18 @@ impl StaticStrTree {
         self.levels.last().map_or(&[], Vec::as_slice)
     }
 
+    /// Union bounds `[minx, miny, maxx, maxy]` of the root layer (empty tree → `None`).
+    pub(super) fn root_bounds(&self) -> Option<[f64; 4]> {
+        let mut iter = self.roots().iter();
+        let mut merged = iter.next()?.envelope;
+        for node in iter {
+            merged.merge(&node.envelope);
+        }
+        let [minx, miny] = merged.lower();
+        let [maxx, maxy] = merged.upper();
+        Some([minx, miny, maxx, maxy])
+    }
+
     /// The level index of [`StaticStrTree::roots`].
     pub(super) const fn root_level(&self) -> usize {
         self.levels.len().saturating_sub(1)

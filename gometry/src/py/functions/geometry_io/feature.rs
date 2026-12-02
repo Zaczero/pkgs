@@ -242,7 +242,7 @@ enum FeatureGeometryRows {
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> feature = gm.to_feature(gm.Point(1, 2), properties={"name": "A"})
+/// >>> feature = gm.Feature(gm.Point(1, 2), properties={"name": "A"}).__geo_interface__
 /// >>> feature.get("properties")
 /// {'name': 'A'}
 #[expect(
@@ -340,7 +340,7 @@ pub(crate) fn _to_feature(
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> fc = gm.to_feature_collection(gm.GeometryArray([gm.Point(1, 2)]))
+/// >>> fc = gm.Features(gm.GeometryArray([gm.Point(1, 2)])).__geo_interface__
 /// >>> fc["type"], len(fc["features"])
 /// ('FeatureCollection', 1)
 #[expect(

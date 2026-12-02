@@ -77,7 +77,7 @@ impl PyPoint {
     ///     Route model. Geodesic forms omit ``path``; rhumb forms require
     ///     ``path='rhumb'`` and a geographic CRS.
     #[doc = unit_parameter_doc!()]
-    ///     Rhumb paths accept the default or an explicit metre unit.
+    ///     Rhumb paths accept the default or an explicit meter unit.
     /// metric : None, "cartesian", or Sphere, optional
     ///     Measuring surface. Cartesian requires Planar Space; Sphere requires
     ///     a geographic CRS. The default follows the CRS.

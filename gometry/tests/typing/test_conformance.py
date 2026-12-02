@@ -3185,7 +3185,9 @@ assert_type(
     POINT.voronoi(output='edges'),
     gm.GeometryArray[gm.LineString],
 )
-assert_type(POINTS.voronoi(), gm.ListArray[gm.GeometryArray[gm.Polygon | gm.MultiPolygon]])
+assert_type(
+    POINTS.voronoi(), gm.ListArray[gm.GeometryArray[gm.Polygon | gm.MultiPolygon]]
+)
 assert_type(
     POINTS.voronoi(output='edges'),
     gm.ListArray[gm.GeometryArray[gm.LineString]],

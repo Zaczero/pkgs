@@ -1000,15 +1000,11 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
     def _geojson_property(self) -> dict[str, Any] | None:
         return None if self._properties is None else mutable_value(self._properties)
 
-    def to_geojson(self, *, drop_epoch: bool = False) -> str:
+    def to_geojson(self) -> str:
         """Serialize this feature as an RFC 7946 GeoJSON Feature string.
 
-        Parameters
-        ----------
-        drop_epoch : bool, default False
-            GeoJSON cannot encode coordinate epoch metadata. If ``False``, an
-            epoch-bearing geometry raises ``GeometryError``; pass ``True`` to
-            acknowledge and drop the epoch metadata.
+        Coordinate epoch metadata is not represented in GeoJSON Feature
+        strings; the complete Space remains on the source feature.
 
         Returns
         -------
@@ -1017,8 +1013,6 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
         Raises
         ------
-        GeometryError
-            If coordinate epoch metadata is present without ``drop_epoch=True``.
         InvalidGeometryError
             If the geometry has an M ordinate or coordinates outside WGS 84
             longitude/latitude bounds.
@@ -1030,7 +1024,7 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         from gometry._lib import _to_feature
 
         return json.dumps(
-            _to_feature(self, drop_epoch=drop_epoch),
+            _to_feature(self),
             allow_nan=False,
             separators=(',', ':'),
         )
@@ -1968,15 +1962,12 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
         return to_arrow(self, geometry=geometry, id_column=id_column, encoding=encoding)
 
-    def to_geojson(self, *, drop_epoch: bool = False) -> str:
+    def to_geojson(self) -> str:
         """Serialize these features as an RFC 7946 GeoJSON FeatureCollection string.
 
-        Parameters
-        ----------
-        drop_epoch : bool, default False
-            GeoJSON cannot encode coordinate epoch metadata. If ``False``, an
-            epoch-bearing geometry raises ``GeometryError``; pass ``True`` to
-            acknowledge and drop the epoch metadata.
+        Coordinate epoch metadata is not represented in GeoJSON
+        FeatureCollection strings; the complete Space remains on the source
+        features.
 
         Returns
         -------
@@ -1985,8 +1976,6 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
         Raises
         ------
-        GeometryError
-            If coordinate epoch metadata is present without ``drop_epoch=True``.
         InvalidGeometryError
             If a geometry has an M ordinate or coordinates outside WGS 84
             longitude/latitude bounds.
@@ -1998,7 +1987,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         from gometry._lib import _to_feature_collection
 
         return json.dumps(
-            _to_feature_collection(self, drop_epoch=drop_epoch),
+            _to_feature_collection(self),
             allow_nan=False,
             separators=(',', ':'),
         )
@@ -2087,8 +2076,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         *,
         geometry: str | None = None,
         id_column: str | None = None,
-        drop_crs: bool = False,
-        drop_epoch: bool = False,
+        srids: Mapping[int, CrsInput] | None = None,
     ) -> PolarsDataFrame:
         """Export aligned geometries, properties, and IDs as a Polars DataFrame.
 
@@ -2102,12 +2090,11 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             available, otherwise uses ``'geometry'``.
         id_column : str or None, default None
             ID column name. ``None`` retains the existing name when available.
-        drop_crs : bool, default False
-            Allow encoding without CRS metadata when a CRS cannot be embedded
-            as an EWKB SRID.
-        drop_epoch : bool, default False
-            Allow encoding an epoch-bearing geometry column without epoch
-            metadata.
+        srids : Mapping[int, CRS-like], optional
+            Validate any emitted nonzero SRID in this destination namespace.
+            A supplied mapping is exclusive; a missing identifier or CRS
+            mismatch fails rather than falling back to EPSG or dropping the
+            identifier.
 
         Returns
         -------
@@ -2123,8 +2110,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             If ``geometry`` or ``id_column`` is not a string or ``None``.
         GeometryError
             If ``id_column`` is supplied when features have no ID column, if a
-            column name conflicts, or if CRS or epoch metadata would be lost
-            without acknowledgement.
+            column name conflicts, or if a selected region has no WKB form.
         """
         from gometry._feature_arrow import _property_columns
         from gometry._lib import _ArrowColumn
@@ -2160,8 +2146,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             to_polars(
                 self.geometries,
                 name=geometry_name,
-                drop_crs=drop_crs,
-                drop_epoch=drop_epoch,
+                srids=srids,
             )
         ]
         for name, values in columns.items():
@@ -2170,8 +2155,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
                     to_polars(
                         values,
                         name=name,
-                        drop_crs=drop_crs,
-                        drop_epoch=drop_epoch,
+                        srids=srids,
                     )
                 )
             elif isinstance(values, _ArrowColumn):
@@ -2182,14 +2166,8 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             series.append(pl.Series(role_name, list(self.ids)))
         return pl.DataFrame(series)
 
-    def to_geopandas(self, *, drop_epoch: bool = False) -> GeoPandasDataFrame:
+    def to_geopandas(self) -> GeoPandasDataFrame:
         """Export aligned geometries, properties, and IDs as a GeoDataFrame.
-
-        Parameters
-        ----------
-        drop_epoch : bool, default False
-            Allow encoding an epoch-bearing geometry column even though
-            GeoPandas WKB storage cannot represent coordinate epoch metadata.
 
         Returns
         -------
@@ -2201,12 +2179,12 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         ModuleNotFoundError
             If geopandas is not installed.
         GeometryError
-            If a geometry column carries a coordinate epoch and ``drop_epoch``
-            is false, or if column names conflict.
+            If a geometry column does not have Planar Space or if column names
+            conflict.
         """
         from gometry._geopandas import to_geopandas
 
-        return to_geopandas(self, drop_epoch=drop_epoch)
+        return to_geopandas(self)
 
     def to_geoparquet(
         self,

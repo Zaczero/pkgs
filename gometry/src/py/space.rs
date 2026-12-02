@@ -56,11 +56,6 @@ impl PySpace {
     /// epoch : numeric scalar, 0-D numeric array, or None, default None
     ///     Finite coordinate epoch in decimal years, when the CRS admits one.
     ///
-    /// Returns
-    /// -------
-    /// Space
-    ///     The coordinate reference frame, geometric model, and epoch to assign.
-    ///
     /// Raises
     /// ------
     /// CRSError
@@ -80,38 +75,27 @@ impl PySpace {
         let definition = parse_crs(crs)?;
         let epoch = coordinate_epoch_option("epoch", epoch)?;
         let model = parse_model(model)?;
-        let value = py.detach(|| Space::new(Frame::new(definition, epoch)?, model))?;
+        let value = if definition.is_none() && epoch.is_none() && model == GeometryModel::Planar {
+            Space::new(Frame::None, GeometryModel::Planar)?
+        } else {
+            py.detach(|| Space::new(Frame::new(definition, epoch)?, model))?
+        };
         Ok(Self { value })
     }
 
-    /// The coordinate reference system associated with this Space.
-    ///
-    /// Returns
-    /// -------
-    /// Crs or None
-    ///     The retained CRS, or ``None`` for an unreferenced Space.
+    /// Coordinate reference system associated with this Space, or ``None`` if unreferenced.
     #[getter]
     fn crs(&self) -> Option<PyCrs> {
         self.value.frame().crs_owned().map(PyCrs::from_definition)
     }
 
-    /// The stored edge and point-domain interpretation.
-    ///
-    /// Returns
-    /// -------
-    /// {"planar", "chart", "spherical"}
-    ///     The model used to interpret positions and connect consecutive coordinates.
+    /// Edge and point-domain model: ``'planar'``, ``'chart'``, or ``'spherical'``.
     #[getter]
     const fn model(&self) -> &'static str {
         self.value.model().name()
     }
 
-    /// The coordinate epoch associated with this Space.
-    ///
-    /// Returns
-    /// -------
-    /// float or None
-    ///     The epoch in decimal years, or ``None`` when no epoch was assigned.
+    /// Coordinate epoch in decimal years, or ``None`` when unset.
     #[getter]
     const fn epoch(&self) -> Option<f64> {
         self.value.frame().epoch()
@@ -186,7 +170,9 @@ impl PySpace {
     }
 
     fn __reduce__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let restore = py.get_type::<Self>().getattr("_restore_v1")?;
+        let restore = py
+            .get_type::<Self>()
+            .getattr(pyo3::intern!(py, "_restore_v1"))?;
         let frame = self.value.crs_str().map(|crs| (crs, self.epoch()));
         Ok((restore, (frame, self.model()))
             .into_pyobject(py)?

@@ -534,7 +534,7 @@ impl PyGeometryArray {
     ///
     /// Returns
     /// -------
-    /// Groups
+    /// ListArray
     ///     One group per input row; missing rows yield `None`.
     #[getter]
     pub fn parts(&self, py: Python<'_>) -> PyResult<Groups> {

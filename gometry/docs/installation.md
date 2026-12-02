@@ -76,7 +76,7 @@ Confirm your install and run your first geographic query:
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-station = gm.Point(2.2945, 48.8584, crs=4326)
+station = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
 corridor = station.buffer(500)
 print("area m²:", round(corridor.area))
 ```

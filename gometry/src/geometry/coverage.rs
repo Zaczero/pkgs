@@ -29,8 +29,7 @@ mod validate;
 #[cfg(test)]
 pub(crate) use clean::coverage_clean;
 pub(crate) use clean::{
-    CoverageCleanOutput, CoverageOverlapRule, coverage_clean_output,
-    coverage_union_topo,
+    CoverageCleanOutput, CoverageOverlapRule, coverage_clean_output, coverage_union_topo,
 };
 pub(in crate::geometry) use components::{GapComponents, uncovered_components};
 pub(crate) use rank::{

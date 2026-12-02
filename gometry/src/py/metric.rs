@@ -6,12 +6,12 @@ use pyo3::types::{PyBool, PyString};
 use crate::crs::{MetricSelection, SphereRadius};
 use crate::py::errors::GeometryError;
 
-/// Spherical measuring surface with an optional radius in metres.
+/// Spherical measuring surface with an optional radius in meters.
 ///
 /// Parameters
 /// ----------
 /// radius : float or None, default None
-///     A positive, finite radius in metres. When omitted or ``None``,
+///     A positive, finite radius in meters. When omitted or ``None``,
 ///     the operation uses the geographic CRS's authalic radius.
 ///
 /// Notes
@@ -43,12 +43,7 @@ impl PySphere {
     /// Parameters
     /// ----------
     /// radius : float or None, default None
-    ///     Positive finite radius in metres. Omission uses the CRS authalic radius.
-    ///
-    /// Returns
-    /// -------
-    /// Sphere
-    ///     A spherical metric with the specified radius policy.
+    ///     Positive finite radius in meters. Omission uses the CRS authalic radius.
     ///
     /// Raises
     /// ------
@@ -69,13 +64,7 @@ impl PySphere {
         Ok(Self { radius })
     }
 
-    /// The radius specified on this measuring surface.
-    ///
-    /// Returns
-    /// -------
-    /// float or None
-    ///     The explicit radius in metres, or ``None`` to use the CRS
-    ///     authalic radius at the point of measurement.
+    /// Explicit radius in meters, or ``None`` to use the CRS authalic radius.
     #[getter]
     fn radius(&self) -> Option<f64> {
         self.radius.map(SphereRadius::get)

@@ -31,24 +31,26 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
     ```python title="partial: notebook cell"
     import gometry as gm
 
+    wgs84 = gm.Space(crs=4326)
     arr = gm.GeometryArray([
-        gm.box(0, 0, 2, 2, crs=4326),
-        gm.Point(1, 1, crs=4326).buffer(10_000),
-        gm.LineString([(0, 0), (1, 2), (2, 0)], crs=4326),
-        gm.Polygon([(0, 0), (2, 0), (1, 2)], crs=4326),
-    ], crs=4326)
+        gm.box(0, 0, 2, 2, space=wgs84),
+        gm.Point(1, 1, space=wgs84).buffer(10_000),
+        gm.LineString([(0, 0), (1, 2), (2, 0)], space=wgs84),
+        gm.Polygon([(0, 0), (2, 0), (1, 2)], space=wgs84),
+    ], space=wgs84)
     arr
     ```
 
     ```python exec="on" html="true"
     import gometry as gm
 
+    wgs84 = gm.Space(crs=4326)
     arr = gm.GeometryArray([
-        gm.box(0, 0, 2, 2, crs=4326),
-        gm.Point(1, 1, crs=4326).buffer(10_000),
-        gm.LineString([(0, 0), (1, 2), (2, 0)], crs=4326),
-        gm.Polygon([(0, 0), (2, 0), (1, 2)], crs=4326),
-    ], crs=4326)
+        gm.box(0, 0, 2, 2, space=wgs84),
+        gm.Point(1, 1, space=wgs84).buffer(10_000),
+        gm.LineString([(0, 0), (1, 2), (2, 0)], space=wgs84),
+        gm.Polygon([(0, 0), (2, 0), (1, 2)], space=wgs84),
+    ], space=wgs84)
     print(arr._repr_html_svg())
     ```
 
@@ -87,7 +89,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
     ```python title="partial: notebook cell"
     import gometry as gm
 
-    station = gm.Point(2.2945, 48.8584, crs=4326)
+    station = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
     cells = gm.h3_cover(station.buffer(500), resolution=10)
     cells
     ```
@@ -95,7 +97,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
     ```python exec="on" html="true"
     import gometry as gm
 
-    station = gm.Point(2.2945, 48.8584, crs=4326)
+    station = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
     cells = gm.h3_cover(station.buffer(500), resolution=10)
     print(cells._repr_html_())
     ```
@@ -106,7 +108,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
     import gometry as gm
 
     crs = gm.CRS(4326)
-    idx = gm.SpatialIndex(gm.points([2.29, 2.31, 2.35], [48.85, 48.86, 48.87], crs=crs))
+    idx = gm.SpatialIndex(gm.points([2.29, 2.31, 2.35], [48.85, 48.86, 48.87], space=gm.Space(crs=crs)))
     crs, idx
     ```
 
@@ -114,7 +116,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
     import gometry as gm
 
     crs = gm.CRS(4326)
-    idx = gm.SpatialIndex(gm.points([2.29, 2.31, 2.35], [48.85, 48.86, 48.87], crs=crs))
+    idx = gm.SpatialIndex(gm.points([2.29, 2.31, 2.35], [48.85, 48.86, 48.87], space=gm.Space(crs=crs)))
     print(crs._repr_html_())
     print(idx._repr_html_())
     ```
@@ -147,7 +149,7 @@ bounds; cells and cell arrays convert to their WGS 84 polygons automatically.
 ```python title="partial: requires gometry[viz]"
 import gometry as gm
 
-station = gm.Point(2.2945, 48.8584, crs=4326)
+station = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
 cells = gm.h3_cover(station.buffer(500), resolution=10)
 
 gm.explore(

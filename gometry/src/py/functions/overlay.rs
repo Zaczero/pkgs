@@ -989,13 +989,13 @@ pub(crate) fn symmetric_difference_all(
 ///     proximity checks. Units follow ``metric`` and ``unit``.
 /// metric : {'cartesian'}, Sphere, or None, default None
 ///     Measurement model for proximity checks. The default uses physical
-///     measurement in metres for a geographic CRS, including planar values,
+///     measurement in meters for a geographic CRS, including planar values,
 ///     native linear units for a projected CRS, and raw units without a CRS.
 ///     ``'cartesian'`` requires a planar Space. ``Sphere`` selects spherical
 ///     measurement without changing geometry or its CRS.
 /// unit : {'meters'} or None, default None
-///     Request metres instead of projected native units. Requires a compatible
-///     CRS; angular Cartesian coordinates cannot be converted to metres.
+///     Request meters instead of projected native units. Requires a compatible
+///     CRS; angular Cartesian coordinates cannot be converted to meters.
 ///
 /// Returns
 /// -------
@@ -1076,13 +1076,13 @@ pub(crate) fn coverage_is_valid(
 ///     Finite non-negative unmatched-boundary proximity threshold; zero disables
 ///     proximity checks. Units follow ``metric`` and ``unit``.
 /// metric : {'cartesian'}, Sphere, or None, default None
-///     Measurement model for proximity checks. The default uses physical metres
+///     Measurement model for proximity checks. The default uses physical meters
 ///     for geographic CRSs, native linear units for projected CRSs, and raw
 ///     units without a CRS. ``'cartesian'`` requires a planar Space.
 ///     ``Sphere`` changes measurement without changing geometry or its CRS.
 /// unit : {'meters'} or None, default None
-///     Request metres instead of projected native units. Requires a compatible
-///     CRS; angular Cartesian coordinates cannot be converted to metres.
+///     Request meters instead of projected native units. Requires a compatible
+///     CRS; angular Cartesian coordinates cannot be converted to meters.
 ///
 /// Returns
 /// -------
@@ -1223,7 +1223,7 @@ pub(crate) fn coverage_invalid_edges(
 ///     One coverage row or multiple rows (`Polygon` or `MultiPolygon` each).
 /// tolerance : float
 ///     Finite non-negative distance scale in the selected metric's units.
-///     Defaults are metres for geographic CRSs, native linear units for
+///     Defaults are meters for geographic CRSs, native linear units for
 ///     projected CRSs, and raw coordinate units without a CRS.
 /// method : {'vw', 'dp'}, default 'vw'
 ///     Importance criterion: ``'vw'`` is area-based (Visvalingam-Whyatt),
@@ -1242,7 +1242,7 @@ pub(crate) fn coverage_invalid_edges(
 ///     ``'cartesian'`` is available only in planar Space.
 /// unit : {'meters'} or None, default None
 ///     Use the resolved metric's tolerance scale by default. ``'meters'``
-///     requires a CRS and converts projected linear units to metres.
+///     requires a CRS and converts projected linear units to meters.
 ///
 /// Returns
 /// -------

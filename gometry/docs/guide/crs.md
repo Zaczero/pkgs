@@ -1171,8 +1171,7 @@ without `limit`, the catalogue returns every matching record.
 When you have loose coordinate arrays rather than geometries, transform them
 directly with [`gm.crs_transform`][gometry.crs_transform]. Like the geometry API it
 is always X/Y. Scalar inputs return an `(x, y)` or `(x, y, z)` tuple; bulk inputs
-return one frozen interleaved `float64` NumPy matrix with shape `(N, 2)` or
-`(N, 3)`:
+return an `(xs, ys)` or `(xs, ys, zs)` tuple of frozen 1D `float64` NumPy arrays:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -1180,8 +1179,8 @@ import gometry as gm
 x, y = gm.crs_transform(4326, 3857, 21.0, 52.0)
 print("3857:", round(x), round(y))
 
-xy = gm.crs_transform(4326, 3857, [21.0, 22.0], [52.0, 53.0])
-print("bulk x:", [round(v) for v in xy[:, 0]])
+xs, ys = gm.crs_transform(4326, 3857, [21.0, 22.0], [52.0, 53.0])
+print("bulk x:", [round(v) for v in xs])
 
 print(gm.crs_transform_bounds(4326, 3857, (20.0, 51.0, 22.0, 53.0)))
 

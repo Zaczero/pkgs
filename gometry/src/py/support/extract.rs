@@ -255,7 +255,7 @@ fn coerce_geometry_iter<'py>(
                 });
             },
         };
-        let parsed = py.detach( || parse_owned_geometry_item(&owned, policy, None));
+        let parsed = py.detach(|| parse_owned_geometry_item(&owned, policy, None));
         drop(owned);
         let geometry = match parsed {
             Ok(geometry) => geometry,

@@ -758,7 +758,16 @@ fn materialize_array_pickle_payload(
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let ArrayPicklePayload { rows, space } = payload;
     let pickle_buffer = out_of_band
-        .then(|| py.import("pickle")?.getattr("PickleBuffer"))
+        .then(|| -> PyResult<&Bound<'_, PyAny>> {
+            static PICKLE_BUFFER: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+            Ok(PICKLE_BUFFER
+                .get_or_try_init(py, || {
+                    py.import("pickle")?
+                        .getattr(pyo3::intern!(py, "PickleBuffer"))
+                        .map(Bound::unbind)
+                })?
+                .bind(py))
+        })
         .transpose()?;
     let bytes = |payload: Vec<u8>| -> PyResult<Py<PyAny>> {
         let bytes = PyBytes::new(py, &payload);

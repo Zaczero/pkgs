@@ -68,7 +68,6 @@ macro_rules! unary_spine_shapes_with_metric {
         $metric:expr,
         $kernel:expr
     ) => {
-        
         crate::dispatch::unary_scalar_shape_with_metric($py, $self, $op, $unit, $metric, $kernel)
             .map_err(|err| crate::py::errors::note_scalar_geometry_type_got(err, $self))
     };

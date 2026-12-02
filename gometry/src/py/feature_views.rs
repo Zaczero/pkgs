@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError};
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList, PySlice, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PySlice, PyString, PyTuple, PyType};
 
 use crate::PyGeometryArray;
 use crate::geometry::storage::{RowSelection, row_selection_from_logical_rows};
@@ -74,13 +74,28 @@ fn thaw(value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     Ok(value.clone().unbind())
 }
 
+fn abc_mapping(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    MAPPING.import(py, "collections.abc", "Mapping")
+}
+
+fn abc_sequence(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    static SEQUENCE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    SEQUENCE.import(py, "collections.abc", "Sequence")
+}
+
+fn numpy_ndarray_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    static NDARRAY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    NDARRAY.import(py, "numpy", "ndarray")
+}
+
 fn mapping_view(slf: &Bound<'_, FeaturePropertyMapping>, name: &str) -> PyResult<Py<PyAny>> {
+    static COLLECTIONS_ABC: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
     let py = slf.py();
-    Ok(py
-        .import("collections.abc")?
-        .getattr(name)?
-        .call1((slf,))?
-        .unbind())
+    let abc = COLLECTIONS_ABC
+        .get_or_try_init(py, || py.import("collections.abc").map(Bound::unbind))?
+        .bind(py);
+    Ok(abc.getattr(name)?.call1((slf,))?.unbind())
 }
 
 #[pyclass(
@@ -163,12 +178,10 @@ impl FeaturePropertyMapping {
         op: CompareOp,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        if !matches!(op, CompareOp::Eq | CompareOp::Ne)
-            || !other.is_instance(&py.import("collections.abc")?.getattr("Mapping")?)?
-        {
+        if !matches!(op, CompareOp::Eq | CompareOp::Ne) || !other.is_instance(abc_mapping(py)?)? {
             return Ok(py.NotImplemented());
         }
-        let dict = py.import("builtins")?.getattr("dict")?;
+        let dict = py.get_type::<PyDict>();
         let left = dict.call1((slf,))?;
         let right = dict.call1((other,))?;
         Ok(left.rich_compare(right, op)?.unbind())
@@ -316,10 +329,10 @@ impl FeaturePropertyRows {
         columns: &Bound<'_, PyDict>,
         len: usize,
     ) -> PyResult<Self> {
-        let ndarray = py.import("numpy")?.getattr("ndarray")?;
+        let ndarray = numpy_ndarray_type(py)?;
         for (_, column) in columns.iter() {
-            if column.is_instance(&ndarray)? {
-                column.call_method1("setflags", (false,))?;
+            if column.is_instance(ndarray)? {
+                column.call_method1(pyo3::intern!(py, "setflags"), (false,))?;
             }
         }
         Ok(Self::from_columns(columns, len))
@@ -953,7 +966,10 @@ impl FeaturePropertyRows {
             return Ok(None);
         };
         Ok(Some(match mapping {
-            Some(mapping) => mapping.bind(py).call_method0("__sizeof__")?.extract()?,
+            Some(mapping) => mapping
+                .bind(py)
+                .call_method0(pyo3::intern!(py, "__sizeof__"))?
+                .extract()?,
             None => 0,
         }))
     }
@@ -1364,22 +1380,33 @@ impl FeaturePropertyRows {
                     physical_rows = Some(rows.clone_ref(py));
                     rows
                 };
-                if column.is_instance(&py.import("numpy")?.getattr("ndarray")?)? {
-                    output.set_item(name, column.call_method1("take", (rows,))?)?;
+                if column.is_instance(numpy_ndarray_type(py)?)? {
+                    output.set_item(
+                        name,
+                        column.call_method1(pyo3::intern!(py, "take"), (rows,))?,
+                    )?;
                     continue;
                 }
                 let indices = if let Some(indices) = &arrow_indices {
                     indices.clone_ref(py)
                 } else {
-                    let arrow = py.import("pyarrow")?;
+                    let arrow = crate::py::arrow::pyarrow_module(py)?;
                     let kwargs = PyDict::new(py);
-                    kwargs.set_item("type", arrow.getattr("int64")?.call0()?)?;
-                    let indices = arrow.getattr("array")?.call((rows,), Some(&kwargs))?;
+                    kwargs.set_item(
+                        pyo3::intern!(py, "type"),
+                        arrow.getattr(pyo3::intern!(py, "int64"))?.call0()?,
+                    )?;
+                    let indices = arrow
+                        .getattr(pyo3::intern!(py, "array"))?
+                        .call((rows,), Some(&kwargs))?;
                     let indices = indices.unbind();
                     arrow_indices = Some(indices.clone_ref(py));
                     indices
                 };
-                output.set_item(name, column.call_method1("take", (indices,))?)?;
+                output.set_item(
+                    name,
+                    column.call_method1(pyo3::intern!(py, "take"), (indices,))?,
+                )?;
             }
         }
         Ok(Some(output.unbind()))
@@ -1496,12 +1523,10 @@ impl FeaturePropertyRows {
         op: CompareOp,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        if !matches!(op, CompareOp::Eq | CompareOp::Ne)
-            || !other.is_instance(&py.import("collections.abc")?.getattr("Sequence")?)?
-        {
+        if !matches!(op, CompareOp::Eq | CompareOp::Ne) || !other.is_instance(abc_sequence(py)?)? {
             return Ok(py.NotImplemented());
         }
-        let tuple = py.import("builtins")?.getattr("tuple")?;
+        let tuple = py.get_type::<PyTuple>();
         let left = tuple.call1((slf,))?;
         let right = tuple.call1((other,))?;
         Ok(left.rich_compare(right, op)?.unbind())
@@ -1644,12 +1669,10 @@ impl FeaturePropertyColumn {
         op: CompareOp,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        if !matches!(op, CompareOp::Eq | CompareOp::Ne)
-            || !other.is_instance(&py.import("collections.abc")?.getattr("Sequence")?)?
-        {
+        if !matches!(op, CompareOp::Eq | CompareOp::Ne) || !other.is_instance(abc_sequence(py)?)? {
             return Ok(py.NotImplemented());
         }
-        let tuple = py.import("builtins")?.getattr("tuple")?;
+        let tuple = py.get_type::<PyTuple>();
         let left = tuple.call1((slf,))?;
         let right = tuple.call1((other,))?;
         Ok(left.rich_compare(right, op)?.unbind())

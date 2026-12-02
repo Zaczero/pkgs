@@ -117,7 +117,7 @@ method_doc! {
     doc_centroid;
     body: r"Center of mass on the selected measuring surface. Geographic input uses
 the CRS ellipsoid by default; ``metric=Sphere()`` selects a sphere, with an
-optional radius in metres. Regions contribute area, curves contribute length,
+optional radius in meters. Regions contribute area, curves contribute length,
 and points contribute equal mass; only the highest-dimensional mass contributes.
 The result is projected radially onto that surface and returned as an XY point in
 the source Space. Z and M do not contribute to mass. Empty input returns
@@ -132,7 +132,7 @@ metric : {'cartesian'} or Sphere, optional
     ``None`` uses the CRS metric; ``'cartesian'`` requires Planar Space.
     ``Sphere()`` or ``Sphere(radius)`` selects a sphere for a geographic CRS.
     ``Sphere()`` uses the CRS authalic radius; an explicit positive finite
-    radius is in metres. The selection changes measurement, not the source
+    radius is in meters. The selection changes measurement, not the source
     Space.
 ";
     scalar: r"
@@ -485,7 +485,7 @@ CircleArray
 metric : {"cartesian"} or Sphere, optional
     ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
-    coordinates. The optional radius is in metres.
+    coordinates. The optional radius is in meters.
 "#, unit_parameter_doc!());
     tail: r"
 Raises
@@ -598,7 +598,7 @@ Raises
 ------
 GeometryError
     If the Space is not planar, the measurement metric is not Cartesian,
-    or metres are requested without a compatible CRS.
+    or meters are requested without a compatible CRS.
 CRSError
     If CRS resolution fails.
 OverflowError
@@ -620,7 +620,7 @@ A vertex touching an edge interior has zero clearance. Refinement introduces
 no sites. This feature separation is not a universal safe-edit radius.
 
 The selected metric measures the input Space's original curves. Geographic
-physical distances default to metres on the CRS ellipsoid. Cartesian projected
+physical distances default to meters on the CRS ellipsoid. Cartesian projected
 distances use native linear units; CRS-free distances use raw units. Explicit
 Cartesian measurement of geographic Planar input uses native angular units.
 No eligible pair gives infinity, including Empty, a bare Point, a duplicate-only
@@ -844,7 +844,7 @@ GeometryArray
 
 Returns
 -------
-Groups of GeometryArray
+ListArray of GeometryArray
     One ragged group of polygons per input geometry, in input order; missing
     rows yield ``None`` groups and present empty rows yield empty groups. Each
     input's OWN linework is polygonized independently (row ``i`` is
@@ -919,7 +919,7 @@ GeometryArray[Point]
 metric : {"cartesian"} or Sphere, optional
     ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
-    coordinates. The optional radius is in metres.
+    coordinates. The optional radius is in meters.
 "#, unit_parameter_doc!());
     tail: r"
 Raises
@@ -948,7 +948,7 @@ metric : {"cartesian"} or Sphere, optional
     ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
     coordinates. ``Sphere()`` uses the CRS authalic radius; an explicit
-    positive finite radius is in metres.
+    positive finite radius is in meters.
 "#, r"
 
 Returns
@@ -971,12 +971,12 @@ metric : {"cartesian"} or Sphere, optional
     ``None`` uses the CRS metric. ``"cartesian"`` requires Planar Space;
     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for geographic
     coordinates. ``Sphere()`` uses the CRS authalic radius; an explicit
-    positive finite radius is in metres.
+    positive finite radius is in meters.
 "#, r"
 
 Returns
 -------
-Groups
+ListArray
     One ``GeometryArray`` of ``count`` sampled points per row.
 
 ", doc_sample_points!(@tail))
@@ -1059,7 +1059,7 @@ GeometryArray
 
 Returns
 -------
-Groups
+ListArray
     One ``GeometryArray`` of distinct self-intersection points per
     element; missing rows yield ``None`` groups.
 
@@ -1138,15 +1138,15 @@ output : {'polygons', 'edges'}
     form omits ``output``; edge output requires ``output='edges'`` and excludes
     the clip polygon's exterior boundary.
 tolerance : float or None, optional
-    Finite nonnegative publication target in metres for Spherical sites.
-    None selects the automatic target of 0.1 metres; zero requests the highest
+    Finite nonnegative publication target in meters for Spherical sites.
+    None selects the automatic target of 0.1 meters; zero requests the highest
     useful accuracy. The target guides refinement, not site snapping or
     merging, and is not a guaranteed error bound. Planar diagrams already use
     their fixed construction precision and do not require refinement.
 metric : {'cartesian'} or Sphere, optional
     ``None`` selects the model-defined distance. ``'cartesian'`` requires
     Planar Space; a Sphere requires Spherical Space. The sphere radius affects
-    metre-valued accuracy, not the ideal diagram.
+    meter-valued accuracy, not the ideal diagram.
 clip : Polygon or MultiPolygon, optional
     Restrict the diagram to this region in the same complete Space.
     ``None`` selects the padded coordinate domain for Planar sites or the
@@ -1163,7 +1163,7 @@ GeometryArray[Polygon | MultiPolygon] or GeometryArray[LineString]
 
 Returns
 -------
-Groups[GeometryArray[Polygon | MultiPolygon]] or Groups[GeometryArray[LineString]]
+ListArray[GeometryArray[Polygon | MultiPolygon]] or ListArray[GeometryArray[LineString]]
     One ragged group of the selected output per input geometry, in input order.
 ";
     tail: r"
@@ -1224,10 +1224,10 @@ metric : {"cartesian"} or Sphere, optional
     requires a geographic CRS and selects spherical physical measurements
     without changing source edges or ordinates; point-site Delaunay also
     requires Spherical Space. The default radius is authalic; an explicit radius
-    is in metres. Delaunay adjacency is radius-independent.
+    is in meters. Delaunay adjacency is radius-independent.
 tolerance : float, optional
     Nonnegative point-site accuracy target, in coordinate units for Planar
-    Space or metres for Spherical Space. Valid with ``method='delaunay'``.
+    Space or meters for Spherical Space. Valid with ``method='delaunay'``.
     Direct site triangles retain their original corners and use the source
     predicates' full numerical precision for every target. Zero requests the
     highest useful accuracy; a target never permits site snapping.
@@ -1237,7 +1237,7 @@ min_angle : float, optional
 
 max_area : float, optional
     Positive finite maximum area in the selected metric. Cartesian uses squared
-    coordinate units; physical geographic metrics use square metres. Valid with
+    coordinate units; physical geographic metrics use square meters. Valid with
     ``method='constrained'``.
 
     Setting either option enables
@@ -1302,11 +1302,11 @@ metric : {"cartesian"} or Sphere, optional
     Planar Space. ``Sphere()`` or ``Sphere(radius)`` requires a geographic CRS
     and selects spherical physical measurements without changing source edges
     or ordinates; point-site Delaunay also requires Spherical Space. The default
-    radius is authalic; an explicit radius is in metres. Delaunay adjacency is
+    radius is authalic; an explicit radius is in meters. Delaunay adjacency is
     radius-independent.
 tolerance : float, optional
     One nonnegative point-site accuracy target for every row, in coordinate
-    units for Planar Space or metres for Spherical Space. Valid with
+    units for Planar Space or meters for Spherical Space. Valid with
     ``method='delaunay'``. Original corners and the source predicates' full
     numerical precision are retained for every target. Zero requests the
     highest useful accuracy; distinct sites are never snapped.
@@ -1318,7 +1318,7 @@ min_angle : float or sequence of float, optional
 max_area : float or sequence of float, optional
     Maximum area in the selected metric; each value must be positive and finite.
     Cartesian uses squared coordinate units; physical geographic metrics use
-    square metres. Valid only with ``method='constrained'``.
+    square meters. Valid only with ``method='constrained'``.
 
     Setting
     either option enables refinement;
@@ -1332,7 +1332,7 @@ max_area : float or sequence of float, optional
 
 Returns
 -------
-Groups of GeometryArray[Polygon]
+ListArray of GeometryArray[Polygon]
     One ragged triangle group per input geometry. Delaunay methods return
     counter-clockwise triangles starting at their smallest XY corner,
     sorted by corner coordinates within each group.

@@ -1,4 +1,5 @@
 use crate::dispatch::{MetricOp, kernels};
+use crate::geometry::{DEFAULT_MITER_LIMIT, OffsetMode};
 use crate::py::errors;
 use crate::py::errors::{
     GeometryError, note_array_geometry_type_got, note_scalar_geometry_type_got,
@@ -10,7 +11,6 @@ use crate::py::methods::unary_transform_methods::{
     SimplifyMethod, SmoothMethod, parse_snap_grid, pymethods, validate_buffer_miter_limit,
     validate_densify_fraction, validate_max_segment_length,
 };
-use crate::geometry::{DEFAULT_MITER_LIMIT, OffsetMode};
 use crate::py::metric::parse_metric;
 
 fn parse_constructive_tolerance(

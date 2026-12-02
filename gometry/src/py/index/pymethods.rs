@@ -436,6 +436,34 @@ impl PySpatialIndex {
             )
     }
 
+    /// Compact HTML summary card for Jupyter notebooks.
+    pub(crate) fn _repr_html_(&self) -> String {
+        let mut rows: Vec<(&str, String)> =
+            vec![("Live geometries", self.rows.live_handles.len().to_string())];
+        if let Some(frame) = &self.metadata {
+            if let Some(crs) = frame.crs_str() {
+                rows.push(("CRS", crs.to_owned()));
+            }
+            if let Some(epoch) = frame.epoch() {
+                rows.push(("Epoch", format!("{epoch}")));
+            }
+        }
+        if let Some([minx, miny, maxx, maxy]) = self.bulk.root_bounds()
+            && self.overflow.live_entry_count() == 0
+            && !self.rows.live_handles.is_empty()
+        {
+            rows.push((
+                "Bounds",
+                format!("({minx:.4}, {miny:.4}, {maxx:.4}, {maxy:.4})"),
+            ));
+        }
+        crate::render::render_summary_card_html(
+            "gometry-spatial-index-html",
+            &self.__repr__(),
+            &rows,
+        )
+    }
+
     /// `sys.getsizeof` support: Python's allocation base plus the retained Rust-side
     /// index payload — packed or boxed row geometry coordinates, the immutable
     /// STR tree, overflow STR runs, and frame metadata. Shared buffers are
@@ -458,7 +486,7 @@ impl PySpatialIndex {
     /// Topological predicates use `'intersects'` when `predicate` is omitted;
     /// `'dwithin'` requires an explicit predicate and distance. Use
     /// candidates for a bounding-box-only prefilter. A single geometry
-    /// returns an int64 ndarray; arrays and iterables return Groups, with one
+    /// returns an int64 ndarray; arrays and iterables return ListArray, with one
     /// id row per input row.
     ///
     /// Parameters
@@ -482,7 +510,7 @@ impl PySpatialIndex {
     ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
     ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
     ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
-    ///     explicit positive finite radius is in metres and does not change the
+    ///     explicit positive finite radius is in meters and does not change the
     ///     source Space. With an explicit metric, ``unit=None`` keeps that
     ///     metric's natural units.
     ///     Topological queries accept only ``None``.
@@ -490,9 +518,9 @@ impl PySpatialIndex {
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray or Groups
+    /// int64 numpy.ndarray or ListArray
     ///     Matching index handles (row ids). A scalar query returns a read-only
-    ///     ``int64`` ndarray of handles; an array query returns ``Groups`` of
+    ///     ``int64`` ndarray of handles; an array query returns ``ListArray`` of
     ///     handles, one row per query row. Missing queries yield ``None`` rows,
     ///     while present queries with no matches yield empty groups. Each result
     ///     is in ascending source-row order.
@@ -577,7 +605,7 @@ impl PySpatialIndex {
     ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
     ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
     ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
-    ///     explicit positive finite radius is in metres and does not change the
+    ///     explicit positive finite radius is in meters and does not change the
     ///     source Space. With an explicit metric, ``unit=None`` keeps that
     ///     metric's natural units.
     ///     Topological joins accept only ``None``.
@@ -650,7 +678,7 @@ impl PySpatialIndex {
     ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
     ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
     ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
-    ///     explicit positive finite radius is in metres and does not change the
+    ///     explicit positive finite radius is in meters and does not change the
     ///     source Space. With an explicit metric, ``unit=None`` keeps that
     ///     metric's natural units.
     ///     Topological self-joins accept only ``None``.
@@ -717,7 +745,7 @@ impl PySpatialIndex {
     /// evaluate it as ``predicate(query_geometry, indexed_geometry)``.
     ///
     /// A single geometry returns an `int64` ndarray; arrays and iterables
-    /// return `Groups` — one candidate row per input row.
+    /// return `ListArray` — one candidate row per input row.
     ///
     /// Parameters
     /// ----------
@@ -734,7 +762,7 @@ impl PySpatialIndex {
     ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
     ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
     ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
-    ///     explicit positive finite radius is in metres and does not change the
+    ///     explicit positive finite radius is in meters and does not change the
     ///     source Space. With an explicit metric, ``unit=None`` keeps that
     ///     metric's natural units.
     ///     Without ``distance``, only ``None`` is accepted.
@@ -742,7 +770,7 @@ impl PySpatialIndex {
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray or Groups
+    /// int64 numpy.ndarray or ListArray
     ///     Source-row handles in ascending order.
     ///
     /// Raises
@@ -846,7 +874,7 @@ impl PySpatialIndex {
     ///     ``None`` uses the CRS metric; ``"cartesian"`` requires Planar Space;
     ///     ``Sphere()`` or ``Sphere(radius)`` selects a physical sphere for a
     ///     geographic CRS. ``Sphere()`` uses the CRS authalic radius; an
-    ///     explicit positive finite radius is in metres and does not change the
+    ///     explicit positive finite radius is in meters and does not change the
     ///     source Space. With an explicit metric, ``unit=None`` keeps that
     ///     metric's natural units. The
     ///     selection governs ordering, filtering, ties, and returned distances.
@@ -860,9 +888,9 @@ impl PySpatialIndex {
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray, Groups, or tuple
+    /// int64 numpy.ndarray, ListArray, or tuple
     ///     The nearest handles — an `int64` ndarray for a scalar query,
-    ///     CSR `Groups` for an array query. With ``return_distance=True``,
+    ///     CSR `ListArray` for an array query. With ``return_distance=True``,
     ///     plain tuple field order is ``(indices, distances)`` for a scalar
     ///     query or ``(matches, distances)`` for an array query (distances
     ///     parallel to ``matches.values``).

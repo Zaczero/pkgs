@@ -204,9 +204,10 @@ mod overlay;
 pub(in crate::geometry) use overlay::overlay_all_geographic_chart_with_sources;
 pub(crate) use overlay::{
     occupied_cartesian_area, occupied_cartesian_area_scaled, occupied_support_shape,
-    operation_rows, overlay_all, overlay_all_geographic_chart, overlay_binary_cartesian_with_bounds,
+    operation_rows, overlay_all, overlay_all_geographic_chart,
     overlay_all_geographic_output_with_metric_and_frame,
     overlay_all_geographic_with_metric_and_frame, overlay_all_with_metric,
+    overlay_binary_cartesian_with_bounds,
 };
 pub(crate) mod packed_line_metrics;
 mod point_location;

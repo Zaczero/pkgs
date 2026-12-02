@@ -634,7 +634,7 @@ line = gm.LineString([(0, 0), (2, 1), (4, 0)])
 print("segments:", line.segments().to_wkt())
 print("endpoints:", line.map_coordinate_sequences(lambda c: c[[0, -1]]).to_wkt())
 routes = gm.GeometryArray([line, line])
-stations = gm.Groups(np.array([0, 1, 0.25, 0.75]), [0, 2, 4])
+stations = gm.ListArray(np.array([0, 1, 0.25, 0.75]), [0, 2, 4])
 samples = routes.line_interpolate(stations, normalized=True)
 print("sample counts:", samples.counts.tolist())
 

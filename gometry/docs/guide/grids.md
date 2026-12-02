@@ -504,9 +504,9 @@ zoom 8.
 
 ## Cell-set algebra (all four grids)
 
-Use [`gm.cell_union`][gometry.cell_union],
-[`gm.cell_intersection`][gometry.cell_intersection], and
-[`gm.cell_difference`][gometry.cell_difference] for H3, S2, geohash, and tile
+Use [`CellArray.union`][gometry.CellArray.union] (`|`),
+[`CellArray.intersection`][gometry.CellArray.intersection] (`&`), and
+[`CellArray.difference`][gometry.CellArray.difference] (`-`) for H3, S2, geohash, and tile
 cell IDs. At least one operand must be a typed cell or `CellArray`; it selects
 the grid for raw IDs, tokens, and iterables on the other side. Two raw operands
 cannot identify a grid, and operands from different grids are rejected. Missing
@@ -524,13 +524,13 @@ import gometry as gm
 
 a = gm.h3_cover(gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326, model='chart')), resolution=5)
 b = gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, space=gm.Space(crs=4326, model='chart')), resolution=5)
-print("h3 intersection:", len(gm.cell_intersection(a, b)))
-mixed = gm.cell_union(a, gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, space=gm.Space(crs=4326, model='chart')), resolution=6))
+print("h3 intersection:", len(a & b))
+mixed = a | gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, space=gm.Space(crs=4326, model='chart')), resolution=6)
 print("h3 mixed-res union resolutions:", sorted({c.resolution for c in mixed}))
-print("s2 union sample:", len(gm.cell_union(
-    gm.s2_cover(gm.box(20.0, 51.0, 21.0, 52.0, space=gm.Space(crs=4326, model='chart')), level=8),
-    gm.s2_cover(gm.box(21.0, 52.0, 22.0, 53.0, space=gm.Space(crs=4326, model='chart')), level=8),
-)))
+print("s2 union sample:", len(
+    gm.s2_cover(gm.box(20.0, 51.0, 21.0, 52.0, space=gm.Space(crs=4326, model='chart')), level=8)
+    | gm.s2_cover(gm.box(21.0, 52.0, 22.0, 53.0, space=gm.Space(crs=4326, model='chart')), level=8)
+))
 
 ```
 
@@ -574,19 +574,19 @@ coordinate-keyword form.
 ### Cell-set algebra
 
 S2 cell ids nest as ranges, so whole-set operations stay exact without touching
-geometry. The shared [`gm.cell_union`][gometry.cell_union] absorbs descendants
-and merges complete sibling groups, [`gm.cell_intersection`][gometry.cell_intersection]
+geometry. [`CellArray.union`][gometry.CellArray.union] (`|`) absorbs descendants
+and merges complete sibling groups, [`CellArray.intersection`][gometry.CellArray.intersection] (`&`)
 keeps the finer cell of an ancestor/descendant overlap, and
-[`gm.cell_difference`][gometry.cell_difference] splits partially covered cells
+[`CellArray.difference`][gometry.CellArray.difference] (`-`) splits partially covered cells
 exactly. Pass a typed S2 cell or `CellArray` to select S2; for example:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 cell = gm.S2Cell(13.4, 52.5, level=10)
 children = cell.children()
-print('union:', list(gm.cell_union(gm.CellArray(children[:2]), children[2:])) == [cell])
-print('intersection:', [c.level for c in gm.cell_intersection(cell, children[:2])])
-print('difference:', len(gm.cell_difference(cell, children[:1])), 'cells remain')
+print('union:', list(gm.CellArray(children[:2]) | children[2:]) == [cell])
+print('intersection:', [c.level for c in gm.CellArray([cell]) & children[:2]])
+print('difference:', len(gm.CellArray([cell]) - children[:1]), 'cells remain')
 
 ```
 

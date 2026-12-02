@@ -327,7 +327,9 @@ def test_adjacent_frames_keep_a_shared_line_boundary_anchor() -> None:
         [gm.LineString([(12, 13.6), (20, 11.2)])],
         properties=[{'name': 'road'}],
     )
-    west = gm.mvt_prepare(rows, frame=gm.TileBounds((0, 0, 16, 16)), extent=16, buffer=2)
+    west = gm.mvt_prepare(
+        rows, frame=gm.TileBounds((0, 0, 16, 16)), extent=16, buffer=2
+    )
     east = gm.mvt_prepare(
         rows, frame=gm.TileBounds((16, 0, 32, 16)), extent=16, buffer=2
     )

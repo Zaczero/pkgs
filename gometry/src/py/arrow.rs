@@ -726,20 +726,22 @@ pub(crate) fn arrow_geometry_input(
     }
     if let Some(index) = geometry_name_index {
         return Ok(ArrowGeometryInput {
-            value: value.call_method1("column", (index,))?.unbind(),
+            value: value
+                .call_method1(pyo3::intern!(value.py(), "column"), (index,))?
+                .unbind(),
             field: schema
                 .as_ref()
-                .map(|schema| schema.call_method1("field", (index,)))
+                .map(|schema| schema.call_method1(pyo3::intern!(schema.py(), "field"), (index,)))
                 .transpose()?
                 .map(Bound::unbind),
         });
     }
     let mut geometry_column = None;
     for index in 0..names.len() {
-        let column = value.call_method1("column", (index,))?;
+        let column = value.call_method1(pyo3::intern!(value.py(), "column"), (index,))?;
         let field = schema
             .as_ref()
-            .map(|schema| schema.call_method1("field", (index,)))
+            .map(|schema| schema.call_method1(pyo3::intern!(schema.py(), "field"), (index,)))
             .transpose()?;
         if arrow_geometry_column_supported(&column, field.as_ref())? {
             if geometry_column.is_some() {
@@ -1043,7 +1045,7 @@ fn geometry_from_arrow(
             Some(PyArrowInputKind::Reader) => {
                 // Reader consumption and table construction are attached; the
                 // selected table column still enters the same C-export decoder.
-                let table = data.call_method0("read_all")?;
+                let table = data.call_method0(pyo3::intern!(data.py(), "read_all"))?;
                 return geometries_from_pyarrow(py, &pa, &table, context, namespace);
             },
             None => {},
@@ -1076,7 +1078,8 @@ fn from_arrow_chunks(
         return Err(PyTypeError::new_err("Arrow geometry column has no chunks"));
     }
     let first_chunk = chunks.get_item(0)?;
-    let first_capsules = first_chunk.call_method1("__arrow_c_array__", (py.None(),))?;
+    let first_capsules =
+        first_chunk.call_method1(pyo3::intern!(py, "__arrow_c_array__"), (py.None(),))?;
     let first_capsules = first_capsules.cast::<PyTuple>()?;
     if first_capsules.len() != 2 {
         return Err(PyTypeError::new_err(
@@ -1096,7 +1099,7 @@ fn from_arrow_chunks(
     for index in 1..chunks.len() {
         crate::check_python_signals(py, index)?;
         let chunk = chunks.get_item(index)?;
-        let capsules = chunk.call_method1("__arrow_c_array__", (py.None(),))?;
+        let capsules = chunk.call_method1(pyo3::intern!(py, "__arrow_c_array__"), (py.None(),))?;
         let capsules = capsules.cast::<PyTuple>()?;
         if capsules.len() != 2 {
             return Err(PyTypeError::new_err(

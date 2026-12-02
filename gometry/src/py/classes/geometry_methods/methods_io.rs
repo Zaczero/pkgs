@@ -141,7 +141,7 @@ impl PyGeometry {
     /// >>> import gometry as gm
     /// >>> import tempfile, os
     /// >>> path = tempfile.mktemp(suffix='.parquet')
-    /// >>> gm.Point(1, 2, crs=4326).to_geoparquet(path)
+    /// >>> gm.Point(1, 2, space=gm.Space(crs=4326)).to_geoparquet(path)
     /// >>> os.path.getsize(path) > 0
     /// True
     #[pyo3(signature = (path, *, attributes = None, encoding = "wkb", **kwargs))]

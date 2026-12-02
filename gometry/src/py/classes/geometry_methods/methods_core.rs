@@ -384,7 +384,7 @@ impl PyGeometry {
     /// consecutive repeats remain valid when another position is present.
     /// ``True`` exactly when `validate` finds no issue; call
     /// `validate` for the reason, location, and path of a failure, and
-    /// ``repair`` to fix it.
+    /// ``make_valid`` to fix it.
     ///
     /// Returns
     /// -------

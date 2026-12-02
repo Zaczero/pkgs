@@ -472,9 +472,9 @@ fn cf_standard_parallel_values(value: &Bound<'_, PyAny>, maximum: usize) -> PyRe
 
 /// Projected linear units from admitted CF metadata (`units` / `proj_units`).
 ///
-/// Returns `(+units= token, metres per native unit)` so false easting/northing
-/// can be converted to the metre-valued `+x_0`/`+y_0` PROJ expects even when
-/// the projected CRS is foot-based. Defaults to metres when omitted.
+/// Returns `(+units= token, meters per native unit)` so false easting/northing
+/// can be converted to the meter-valued `+x_0`/`+y_0` PROJ expects even when
+/// the projected CRS is foot-based. Defaults to meters when omitted.
 fn cf_projected_units(dict: &Bound<'_, PyDict>) -> PyResult<(&'static str, f64)> {
     let Some(text) = dict_string(dict, "units")?.or(dict_string(dict, "proj_units")?) else {
         return Ok(("m", crs::CF_LINEAR_METRE));

@@ -20,7 +20,8 @@ use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
 use crate::py::space::PySpace;
 use crate::py::{errors, support};
 use crate::{
-    CRSError, Coordinates, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, Shape, Typed, Wgs84DefaultCrs, coordinate_epoch_option, PyValueError, ShapeRow, is_wgs84_family_crs,
+    CRSError, Coordinates, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, PyValueError,
+    Shape, ShapeRow, Typed, Wgs84DefaultCrs, coordinate_epoch_option, is_wgs84_family_crs,
     note_array_row,
 };
 

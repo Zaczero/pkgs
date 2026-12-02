@@ -1,10 +1,10 @@
 //! Python publication of the four related polygonization result groups.
 
 use crate::geometry::storage::ValidityMask;
+use crate::py::list_array::ListArray;
 use crate::py::support::{
     PolygonizeFull, Py, PyAny, PyAnyMethods as _, PyResult, Python, Space, polygonize_result_type,
 };
-use crate::py::list_array::ListArray;
 
 pub(crate) fn py_polygonize_full(
     py: Python<'_>,

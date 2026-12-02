@@ -330,9 +330,9 @@ changing an existing row.
 record's geometries, properties, and IDs. Missing geometries and properties
 remain `null`, and rows without an ID omit `id`; encoding uses the same WGS 84,
 epoch, and M constraints as
-[`gm.to_feature_collection`][gometry.to_feature_collection].
+[`Features`][gometry.Features].
 
-[`gm.to_feature_collection`][gometry.to_feature_collection] assembles a
+[`Features.to_geojson()`][gometry.Features.to_geojson] assembles a
 `FeatureCollection` from separate geometry and metadata columns, with keyword-only
 `properties` (and optional `ids`). Its geometry members are JSON-ready. The mapping is
 suitable for `json.dumps` **only when every property value is JSON-serializable**

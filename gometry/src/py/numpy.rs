@@ -257,4 +257,3 @@ where
         |_, never| match never {},
     )
 }
-

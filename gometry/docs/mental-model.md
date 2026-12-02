@@ -1,66 +1,67 @@
 ---
-description: "gometry's three spatial models — CRS-driven measurement, coordinate-plane topology, and discrete grid keys — plus declare, transform, and refine."
+description: "How gometry's Space separates curve model (Planar, Chart, Spherical), measurement metric, and spatial candidates — plus declare, transform, and refine."
 ---
 
 # The mental model
 
-A geometry carries its coordinate frame (CRS + optional coordinate epoch), so
-measurement units follow from the data rather than from separate function names.
+Every geometry carries a complete [`Space`][gometry.Space]: its coordinate
+reference system, optional coordinate epoch, and curve model (`planar`, `chart`,
+or `spherical`). The curve model defines the path between stored vertices; the
+measurement metric decides how that path is measured. Changing the metric never
+changes the curve.
 
 ## Declare, transform, refine
 
 Three rules govern every pipeline:
 
-1. **Declare** with [`with_crs`][gometry.Geometry.with_crs] — attaches or
-   relabels CRS metadata without moving numeric coordinates.
-2. **Transform** with [`to_crs`][gometry.Geometry.to_crs] — reprojects
-   coordinates into another CRS through PROJ.
+1. **Declare** with [`with_space`][gometry.Geometry.with_space] — attaches or
+   replaces the complete `Space` without moving numeric coordinates.
+2. **Transform** with [`to_space`][gometry.Geometry.to_space] — converts the
+   represented shape into another target `Space` (reprojecting through PROJ
+   and/or converting curve models).
 3. **Refine** spatial candidates — a [`SpatialIndex.candidates`][gometry.SpatialIndex.candidates]
    bbox lookup or a grid cover narrows the search; it is not an exact geometry
    answer. Keep the source geometry and refine candidates with an exact
    predicate ([`SpatialIndex.query`][gometry.SpatialIndex.query],
    [`gm.covers`][gometry.covers], [`gm.intersects`][gometry.intersects]).
 
-See [`with_crs` vs `to_crs`](guide/crs.md#with_crs-vs-to_crs),
+See [CRS, units & measurement](guide/crs.md),
 [Candidates vs query](guide/indexing.md#candidates-vs-query), and
 [Exact membership with the source geometry](guide/grids.md#exact-membership-with-the-source-geometry).
 
-## Three spatial models
+## Curve models, metrics, and candidates
 
-gometry separates measurement, topology, and spatial partitioning instead of
-forcing one Earth model onto every operation:
+gometry separates curve interpretation, measurement, and discrete grid keys
+instead of conflating them:
 
-- **CRS-driven measurement** — on a geographic CRS, shape area, length, and
-  linear referencing integrate along straight longitude/latitude chart edges on
-  the CRS ellipsoid, while point-to-point distance follows ellipsoidal
-  geodesics. Projected CRSs use native linear units, CRS-free geometries use raw
-  coordinate units, and `unit='planar'` forces Cartesian coordinate math. See
+- **Curve model (`Space.model`)** — chooses what each edge represents:
+  - `'planar'` — straight segments (and ISO SQL/MM [curves & surfaces](guide/curves.md)) in literal X/Y coordinates; matches PostGIS `geometry`.
+  - `'chart'` — straight longitude/latitude segments in a geographic CRS with periodic longitude, antimeridian seam, and polar-ring handling. See [Geographic topology & antimeridian](guide/geographic.md).
+  - `'spherical'` — minor great-circle arcs evaluated on the sphere without a longitude seam (backed by S2); matches PostGIS `geography`.
+- **Measurement metric** — on a geographic CRS, area, length, and distance use
+  the CRS ellipsoid in meters by default (or an explicit
+  [`Sphere`][gometry.Sphere]). Projected CRSs use native linear units (with
+  optional `unit='meters'`), unreferenced geometries use raw coordinate units,
+  and `metric='cartesian'` measures planar coordinates directly. See
   [CRS, units & measurement](guide/crs.md).
-- **Coordinate-plane X/Y topology** — predicates, overlays, validation, and
-  constructive topology operate on X/Y coordinates. In a geographic CRS,
-  topology first resolves CRS-native longitude periods, seams, and poles
-  (splitting seam-crossing inputs into straight chart pieces rather than
-  geodesic arcs). See [Geographic topology & antimeridian](guide/geographic.md).
 - **Discrete grid keys** — [H3](https://h3geo.org/),
   [S2](https://s2geometry.io/), geohash, and XYZ tiles assign typed
   [`CellArray`][gometry.CellArray] keys for grouping, joins, and prefiltering.
-  S2 cell selection and hierarchy are spherical and seam-free, while boolean
-  predicates and overlays stay in gometry's planar-chart model rather than
-  spherical great-circle topology (as in
-  [Spherely](https://spherely.readthedocs.io/)). See
-  [Grids & geocodes](guide/grids.md).
+  Cell covers return candidates that should be refined with exact predicates
+  against the source geometry. See [Grids & geocodes](guide/grids.md).
 
 ```python exec="on" html="true"
 from _figures import panels
 import gometry as gm
 
-region = gm.box(2.20, 48.80, 2.45, 48.92, crs=4326)
-start = gm.Point(2.22, 48.82, crs=4326)
-end = gm.Point(2.43, 48.90, crs=4326)
-geodesic_route = gm.LineString([(start.x, start.y), (end.x, end.y)], crs=4326).segmentize(
+chart = gm.Space(crs=4326, model="chart")
+region = gm.box(2.20, 48.80, 2.45, 48.92, space=chart)
+start = gm.Point(2.22, 48.82, space=chart)
+end = gm.Point(2.43, 48.90, space=chart)
+geodesic_route = gm.LineString([(start.x, start.y), (end.x, end.y)], space=chart).segmentize(
     2_000, path='geodesic'
 )
-window = gm.box(2.30, 48.84, 2.52, 48.96, crs=4326)
+window = gm.box(2.30, 48.84, 2.52, 48.96, space=chart)
 overlap = gm.intersection(region, window)
 cells = gm.h3_cover(region, resolution=8)
 
@@ -72,9 +73,9 @@ print(panels(
             'Ellipsoidal measurement evaluates area on the source chart region and geodesic distance between two anchor points.',
         ),
         (
-            '2. Planar chart topology (intersection)',
+            '2. Chart topology (intersection)',
             {'source': region, 'query': window, 'result': overlap},
-            'Planar chart topology intersects the source region and query window in coordinate space to produce the overlapping polygon.',
+            'Chart topology intersects the source region and query window to produce the overlapping polygon.',
         ),
         (
             f'3. Discrete grid keys ({len(cells)} H3 cells)',
@@ -82,8 +83,8 @@ print(panels(
             'Discrete grid keys cover the source region with candidate H3 cells that extend past its edges and require predicate refinement.',
         ),
     ],
-    caption='One geographic region viewed through gometry’s three spatial models: ellipsoidal measurement, planar chart topology, and discrete grid keys.',
-    alt='Three side-by-side panels compare ellipsoidal measurement of area and geodesic distance, planar chart polygon intersection, and candidate H3 grid cells covering the same geographic region.',
+    caption='One geographic region viewed through gometry’s spatial layers: ellipsoidal measurement, topology, and discrete grid keys.',
+    alt='Three side-by-side panels compare ellipsoidal measurement of area and geodesic distance, chart polygon intersection, and candidate H3 grid cells covering the same geographic region.',
     labels={
         'source': 'source region',
         'query': 'query window',

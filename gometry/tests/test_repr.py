@@ -286,7 +286,8 @@ def test_groups_repr_uses_public_row_reprs_not_rust_debug() -> None:
 def test_jupyter_repr_across_cells_index_list_array_and_features() -> None:
     """Every primary container and cell type provides safe, bounded HTML/SVG previews."""
     xss = '<script>alert(1)</script><img src=x onerror=alert(2)>'
-    pt = gm.Point(21.0, 52.0, crs=4326)
+    wgs84 = gm.Space(crs=4326)
+    pt = gm.Point(21.0, 52.0, space=wgs84)
     for cell in (
         gm.h3_cover(pt, 7)[0],
         gm.s2_cover(pt, 10)[0],
@@ -299,17 +300,20 @@ def test_jupyter_repr_across_cells_index_list_array_and_features() -> None:
         ET.fromstring(svg)  # ruff: ignore[suspicious-xml-element-tree-usage]
         assert 'gometry-geom-html' in html and '<svg' in html
 
-    cells = gm.h3_cover(gm.box(20.9, 52.1, 21.1, 52.3, crs=4326), 6)
+    cells = gm.h3_cover(gm.box(20.9, 52.1, 21.1, 52.3, space=wgs84), 6)
     cells_html = cells._repr_html_()
     assert 'gometry-cell-array' in cells_html
     assert cells_html.count('<svg') <= 12
 
-    idx = gm.SpatialIndex([gm.box(0, 0, 1, 1, crs=4326), gm.box(2, 2, 3, 3, crs=4326)])
+    idx = gm.SpatialIndex([
+        gm.box(0, 0, 1, 1, space=wgs84),
+        gm.box(2, 2, 3, 3, space=wgs84),
+    ])
     idx_html = idx._repr_html_()
     assert 'gometry-spatial-index-html' in idx_html
     assert 'EPSG:4326' in idx_html
 
-    la = idx.candidates(gm.GeometryArray([gm.box(0, 0, 1, 1, crs=4326)]))
+    la = idx.candidates(gm.GeometryArray([gm.box(0, 0, 1, 1, space=wgs84)]))
     la_html = la._repr_html_()
     assert 'gometry-list-array-html' in la_html
     assert 'int64' in la_html

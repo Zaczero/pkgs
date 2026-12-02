@@ -76,7 +76,8 @@ use cache::{
     with_proj_operation_at, with_proj_pipeline_at, with_proj_pipeline_indexed_at,
 };
 pub(crate) use cache::{
-    CrsExportKey, CrsExportKind, cache_info_with_state, lru_insert, lru_promote, lru_resolve, thread_caches_are_current,
+    CrsExportKey, CrsExportKind, cache_info_with_state, lru_insert, lru_promote, lru_resolve,
+    thread_caches_are_current,
 };
 #[cfg(test)]
 pub(crate) use catalog::to_wkt_with_options;

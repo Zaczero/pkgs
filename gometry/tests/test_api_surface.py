@@ -34,9 +34,6 @@ FLAT_FAMILY_EXPORTS = {
     'crs_unit',
     'crs_units',
     'crs_utm_zones',
-    'cell_difference',
-    'cell_intersection',
-    'cell_union',
     'h3_base_cells',
     'h3_bounding_cell',
     'h3_cells',
@@ -649,9 +646,9 @@ def test_public_signatures_keep_pythonic_defaults_after_native_validation() -> N
         'gm.point_between': str(inspect.signature(gm.point_between)),
         'gm.h3_cover': str(inspect.signature(gm.h3_cover)),
         'gm.s2_cover': str(inspect.signature(gm.s2_cover)),
-        'gm.cell_union': str(inspect.signature(gm.cell_union)),
-        'gm.cell_intersection': str(inspect.signature(gm.cell_intersection)),
-        'gm.cell_difference': str(inspect.signature(gm.cell_difference)),
+        'CellArray.union': str(inspect.signature(gm.CellArray.union)),
+        'CellArray.intersection': str(inspect.signature(gm.CellArray.intersection)),
+        'CellArray.difference': str(inspect.signature(gm.CellArray.difference)),
         'gm.hausdorff_distance': str(inspect.signature(gm.hausdorff_distance)),
         'GeometryArray': str(inspect.signature(gm.GeometryArray)),
         'Point': str(inspect.signature(gm.Point)),
@@ -699,9 +696,9 @@ def test_public_signatures_keep_pythonic_defaults_after_native_validation() -> N
         == "(left, right, distance, *, normalized=False, path='geodesic', unit=None, metric=None)"
     )
     assert "cell_rule='overlap'" in signatures['gm.h3_cover']
-    assert signatures['gm.cell_union'] == '(left, right)'
-    assert signatures['gm.cell_intersection'] == '(left, right)'
-    assert signatures['gm.cell_difference'] == '(left, right)'
+    assert signatures['CellArray.union'] == '(self, /, other)'
+    assert signatures['CellArray.intersection'] == '(self, /, other)'
+    assert signatures['CellArray.difference'] == '(self, /, other)'
     assert signatures['gm.s2_cover'] == (
         '(geom, level=None, *, target_cells=8, min_level=None, max_level=None, '
         "level_mod=1, cell_rule='overlap', max_cells=1000000)"
@@ -1021,9 +1018,9 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
     assert callable(gm.h3_cover)
     assert callable(gm.s2_cells)
     assert callable(gm.s2_cover)
-    assert callable(gm.cell_union)
-    assert callable(gm.cell_intersection)
-    assert callable(gm.cell_difference)
+    assert callable(gm.CellArray.union)
+    assert callable(gm.CellArray.intersection)
+    assert callable(gm.CellArray.difference)
     assert not hasattr(gm, 'get_coordinates')
     assert not hasattr(gm, 'geodesic')
     assert not hasattr(gm, 'Planar')
