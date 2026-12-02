@@ -330,9 +330,21 @@ mod tests {
     fn a_near_pole_origin_keeps_its_finite_reference_radius() {
         let latitude = 90.0_f64 - 1.0e-9;
         let setup = spherical_setup(latitude);
-        assert!(setup.rho0 > 0.0);
+        // For this 30° spherical cone, n=1/2 and the independent reference
+        // is R·3^(3/4)·sqrt(tan((π/2−phi0)/2)), with the stored radian phi0.
+        let radius = 42.949_708_654_889_84;
+        let pole_offset = setup.ak * setup.rho0;
+        // One picometre at this 43-metre radius covers ordinary evaluation
+        // of the two independently rounded cone powers, not a polar snap.
+        assert!((pole_offset - radius).abs() <= 1e-12);
         let (x, y) = geographic_to_lcc_unframed(0.0, latitude.to_radians(), &setup).unwrap();
         assert_eq!(x, 0.0);
-        assert_eq!(y, 0.0, "the supplied origin maps to the false origin");
+        assert!(
+            y.abs() <= 1e-12,
+            "the supplied origin maps to the false origin"
+        );
+        let (_, polar_y) =
+            geographic_to_lcc_unframed(0.0, std::f64::consts::FRAC_PI_2, &setup).unwrap();
+        assert_eq!(polar_y, pole_offset);
     }
 }
