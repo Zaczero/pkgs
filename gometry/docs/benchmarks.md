@@ -6,7 +6,7 @@ hide:
 
 # Benchmarks
 
-**gometry is faster on 81 of 86 measured workloads**, comparing against
+**gometry is faster on 85 of 86 measured workloads**, comparing against
 [Shapely](https://shapely.readthedocs.io/),
 [Spherely](https://spherely.readthedocs.io/),
 [GeoPandas](https://geopandas.org/),
@@ -17,10 +17,9 @@ hide:
 [mapbox-vector-tile](https://github.com/tilezen/mapbox-vector-tile) across
 planar geometry, spherical great-circle geometry, coordinate transforms, grids,
 and [`SpatialIndex`][gometry.SpatialIndex] queries. gometry is faster on every
-compared Shapely, pyproj, h3-py, pygeohash, Mercantile, and NumPy reference
-workload, on 3 of 4 GeoPandas workloads (fixed-precision district dissolve is
-inconclusive), and on 12 of 16 Spherely spherical workloads (holed multipart
-spherical polygon containment is slower than Spherely).
+compared Shapely, Spherely, pyproj, h3-py, pygeohash, Mercantile, and NumPy
+reference workload, and on 3 of 4 GeoPandas workloads (fixed-precision district
+dissolve is inconclusive).
 
 ## API comparisons
 
