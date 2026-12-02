@@ -238,6 +238,51 @@ pub(in crate::geometry) fn inscribed_candidate_is_contained(
     }
 }
 
+/// Verify that the published polygon encloses the closed Cartesian disk. A
+/// simple shell containing the center cannot cut into the disk if the line
+/// through each complete edge has clearance at least the supplied radius.
+#[cfg(test)]
+#[track_caller]
+pub(in crate::geometry) fn assert_disk_is_covered(center: Point, radius: f64, candidate: &Shape) {
+    use crate::geometry::ExactDyadic;
+    use crate::geometry::tessellation::exact::try_difference;
+
+    let Shape::Polygon(polygon) = candidate else {
+        panic!("a positive disk must publish a polygon")
+    };
+    assert_eq!(polygon.holes().len(), 0);
+    assert!(candidate.validate().unwrap().is_none());
+    assert!(candidate.covers_point(center));
+    let coords = polygon.shell().unwrap().coords();
+    let radius = ExactDyadic::from_f64(radius);
+    let squared_radius = radius.try_product(&radius).unwrap();
+    for (&[ax, bx], &[ay, by]) in coords.xs().array_windows().zip(coords.ys().array_windows()) {
+        let dx = try_difference(bx, ax).unwrap();
+        let dy = try_difference(by, ay).unwrap();
+        let cx = try_difference(center.x, ax).unwrap();
+        let cy = try_difference(center.y, ay).unwrap();
+        let cross = dx
+            .try_product(&cy)
+            .unwrap()
+            .try_subtract(dy.try_product(&cx).unwrap())
+            .unwrap();
+        let length2 = dx
+            .try_product(&dx)
+            .unwrap()
+            .try_add(dy.try_product(&dy).unwrap())
+            .unwrap();
+        assert!(!length2.is_zero());
+        assert!(
+            cross
+                .try_product(&cross)
+                .unwrap()
+                .cmp(&squared_radius.try_product(&length2).unwrap())
+                .is_ge(),
+            "edge ({ax}, {ay}) -> ({bx}, {by}) enters the inner disk"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -117,7 +117,8 @@ mod winding_outcome_tests {
         output.for_each_point(|_| count = count.wrapping_add(1));
         assert_eq!(count, 14);
         assert_eq!(budget.used().wrapping_sub(before), count);
-        assert_eq!(output.area(), 3.875);
+        // The clipped outside corners and the inner square have dyadic sites.
+        output.assert_exact_ring_area(3.875);
     }
 
     #[test]

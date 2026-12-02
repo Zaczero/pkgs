@@ -496,14 +496,18 @@ pub(super) fn minimum_radius(frame: &AffineDiskFrame, coords: &CoordSeq) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::derived::circle::{
+        assert_disk_is_covered, inscribed_candidate_is_contained,
+    };
 
     #[test]
     fn ordinary_disk_uses_an_affordable_triangle_for_both_policies() {
+        let center = Point::new_raw_xy(0.0, 0.0);
         for policy in [DiskPolicy::Inscribed, DiskPolicy::Enclosing] {
             let mut budget = ExpansionBudget::new("circle.to_geometry", "tolerance");
             budget.add(budget.remaining().wrapping_sub(4)).unwrap();
             let shape = realize(
-                Point::new_raw_xy(0.0, 0.0),
+                center,
                 DiskRadius::from_parts(1.0, 0).unwrap(),
                 DiskAccuracy::Circle,
                 1.0,
@@ -511,7 +515,7 @@ mod tests {
                 &mut budget,
             )
             .expect("three vertices and closure fit the original row account");
-            let Shape::Polygon(polygon) = shape else {
+            let Shape::Polygon(polygon) = &shape else {
                 panic!("a positive finite disk remains polygonal")
             };
             let points: Vec<_> = polygon.shell().unwrap().coords().iter().collect();
@@ -523,17 +527,16 @@ mod tests {
             );
             match policy {
                 DiskPolicy::Inscribed => {
-                    assert!(points.iter().all(|point| point.x.hypot(point.y) <= 1.0));
+                    assert!(
+                        inscribed_candidate_is_contained(
+                            center,
+                            &ExactRational::from_f64(1.0),
+                            &shape
+                        )
+                        .unwrap()
+                    );
                 },
-                DiskPolicy::Enclosing => {
-                    for &[start, end] in points.array_windows() {
-                        let cross = start.x * end.y - start.y * end.x;
-                        let length = (end.x - start.x).hypot(end.y - start.y);
-                        // The independent binary64 supporting-line calculation
-                        // rounds its products, hypot and final quotient.
-                        assert!(cross / length >= 1.0 - 8.0 * f64::EPSILON);
-                    }
-                },
+                DiskPolicy::Enclosing => assert_disk_is_covered(center, 1.0, &shape),
             }
         }
     }
@@ -588,13 +591,18 @@ mod tests {
             &mut budget,
         )
         .unwrap();
-        let Shape::Polygon(polygon) = shape else {
+        let Shape::Polygon(polygon) = &shape else {
             panic!("a positive disk remains Polygon-valued");
         };
         let coordinates = polygon.shell().unwrap().coords();
         assert_eq!(before - budget.remaining(), coordinates.len());
-        for point in coordinates {
-            assert!((point.x - center.x).hypot(point.y - center.y) <= radius);
-        }
+        let squared = ExactRational::from_f64(radius).try_square().unwrap();
+        assert!(inscribed_candidate_is_contained(center, &squared, &shape).unwrap());
+        // The north boundary is included; one eastward ULP is outside, not
+        // an acceptable rounding allowance.
+        let boundary = Shape::Point(Point::new_raw_xy(center.x, radius));
+        assert!(inscribed_candidate_is_contained(center, &squared, &boundary).unwrap());
+        let outside = Shape::Point(Point::new_raw_xy(center.x.next_up(), center.y));
+        assert!(!inscribed_candidate_is_contained(center, &squared, &outside).unwrap());
     }
 }

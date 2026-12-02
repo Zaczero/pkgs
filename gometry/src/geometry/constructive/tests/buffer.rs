@@ -621,33 +621,39 @@ mod winding_buffer_tests {
         );
     }
 
-    /// Puntal and collection routing: a point buffers to the exact
-    /// inscribed metric disk, a zero-length chain has the same
-    /// sampled disk, negative distances annihilate puntal/lineal input to
-    /// the typed empty polygon, and a mixed collection buffers in one
-    /// winding pass covering every part.
-    #[test]
-    fn puntal_and_collection_buffers_route_through_the_engine() {
-        let disc = Shape::Point(Point::new(1.0, 1.0).unwrap())
-            .buffer(2.0)
-            .unwrap();
+    /// Both positive buffers approximate the same disk; separate sampling
+    /// calls need not publish the same last-bit vertex positions.
+    #[rstest::rstest]
+    #[case::point(false)]
+    #[case::zero_length_chain(true)]
+    fn directionless_buffers_stay_inside_disk_and_resolve_boundary(#[case] chain: bool) {
+        use crate::geometry::ExactRational;
+        use crate::geometry::derived::circle::{
+            assert_disk_is_covered, inscribed_candidate_is_contained,
+        };
+
+        let center = Point::new_raw_axes(1.0, 1.0, ZOrdinate(Some(7.0)), MOrdinate(Some(11.0)));
+        let source = if chain {
+            let end = Point::new_raw_axes(1.0, 1.0, ZOrdinate(Some(17.0)), MOrdinate(Some(21.0)));
+            Shape::LineString(
+                LineSeq::try_new(CoordSeq::try_from_points(&[center, end]).unwrap()).unwrap(),
+            )
+        } else {
+            Shape::Point(center)
+        };
         let radius = 2.0;
-        let tolerance = radius * (1.0 - (std::f64::consts::PI / 32.0).cos());
-        let upper = std::f64::consts::PI * radius * radius;
-        let lower = std::f64::consts::PI * (radius - tolerance).powi(2);
-        let floor = 128.0 * f64::EPSILON * upper;
-        assert!((lower - floor..=upper + floor).contains(&disc.area()));
+        let image = source.buffer(radius).unwrap();
+        assert_eq!(image.axes(), CoordinateAxes::XY);
+        let squared = ExactRational::from_f64(radius).try_square().unwrap();
+        assert!(inscribed_candidate_is_contained(center, &squared, &image).unwrap());
+        // The default buffer sagitta is r*(1-cos(pi/32)). Allow roundoff
+        // only on that positional target, never on the outer containment.
+        let inner = radius * ((std::f64::consts::PI / 32.0).cos() - 128.0 * f64::EPSILON);
+        assert_disk_is_covered(center, inner, &image);
+    }
 
-        let zero_chain = CoordSeq::try_from_points(&[
-            Point::new(1.0, 1.0).unwrap(),
-            Point::new(1.0, 1.0).unwrap(),
-        ])
-        .unwrap();
-        let stroked = Shape::LineString(LineSeq::try_new(zero_chain).expect("test line is valid"))
-            .buffer(2.0)
-            .unwrap();
-        assert!(stroked.equals(&disc).unwrap());
-
+    #[test]
+    fn negative_puntal_and_lineal_buffers_are_empty() {
         for shape in [
             Shape::Point(Point::new(0.0, 0.0).unwrap()),
             Shape::LineString(
@@ -662,9 +668,12 @@ mod winding_buffer_tests {
             ),
         ] {
             let annihilated = shape.buffer(-1.0).unwrap();
-            assert!(annihilated.is_empty(), "{annihilated:?}");
+            assert_eq!(annihilated, Shape::empty_polygon());
         }
+    }
 
+    #[test]
+    fn mixed_collection_buffers_cover_all_positive_parts_and_erode_only_area() {
         let collection = Shape::geometry_collection(vec![
             Shape::Point(Point::new(12.0, 3.0).unwrap()),
             Shape::LineString(
