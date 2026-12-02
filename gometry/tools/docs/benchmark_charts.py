@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import sys
 from pathlib import Path
 
@@ -15,11 +14,12 @@ mpl.use('Agg')
 import matplotlib.pyplot as plt
 
 _ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_ROOT / 'tools'))
+sys.path[:0] = [str(_ROOT / 'tools'), str(Path(__file__).resolve().parent)]
 from _gatelib import prepend_tools_import_paths
 
 prepend_tools_import_paths()
 
+from benchmark_inputs import published_manifest
 from benchroom.plot import save
 
 sys.path.insert(0, str(_ROOT / 'benches' / 'support'))
@@ -331,11 +331,7 @@ def _render_curve(
 
 
 def on_pre_build(config, **_kwargs):
-    summary = (_ROOT / 'benches/results/current/summary.md').read_text()
-    match = re.search(r'assets/benchmark-runs/([0-9a-f]+)/run\.json', summary)
-    if match is None:
-        raise ValueError('Published benchmark summary has no run manifest')
-    manifest = _ROOT / 'docs/assets/benchmark-runs' / match[1] / 'run.json'
+    manifest = published_manifest(_ROOT)
     payload = json.loads(manifest.read_text())
     artifacts = load_run_artifacts(payload, manifest)
     validate_exact_paired_matrix(payload, artifacts)

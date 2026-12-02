@@ -8,7 +8,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SUMMARY = Path('benches/results/current/summary.md')
 BUNDLES = Path('docs/assets/benchmark-runs')
-_RUN_LINK = re.compile(r'\]\(\.\./assets/benchmark-runs/([0-9a-f]{64})/run\.json\)')
+_RUN_LINK = re.compile(
+    r'\]\((?:\.\./)?assets/benchmark-runs/([0-9a-f]{64})/run\.json\)'
+)
 RECOVERY = (
     'Stage an approved matching summary and evidence directory, or publish an '
     'existing compatible release run with tools from this checkout. '
