@@ -72,6 +72,22 @@ pub(crate) fn merge_line_chains<E: AsRef<CoordSeq>>(
     merge_chains_impl(edges, directed, false, PointKey::new, &mut |_, _, _| {})
 }
 
+/// Spherical endpoints share original physical sites, not projected XY or a
+/// chart's rounded angular period. No extra cut, station or connector is needed.
+pub(super) fn merge_spherical_chains<E: AsRef<CoordSeq>>(
+    edges: &[E],
+    frame: crate::geographic::GeographicFrame,
+    directed: bool,
+) -> crate::error::Result<Vec<CoordSeq>> {
+    merge_chains_impl(
+        edges,
+        directed,
+        false,
+        |point| frame.original_spherical_site_key(point),
+        &mut |_, _, _| {},
+    )
+}
+
 #[expect(
     clippy::indexing_slicing,
     reason = "dense endpoint IDs, aligned live/node columns, checked CSR totals, and CSR-row traversal bound every lookup"

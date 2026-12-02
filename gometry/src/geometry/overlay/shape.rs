@@ -235,6 +235,37 @@ impl Shape {
                 Lineal::LineString(_) | Lineal::Empty => Ok(self.clone()),
             };
         }
+        if let TopologyDomain::Spherical(frame) = context.domain() {
+            let Lineal::MultiLineString(lines) = lineal else {
+                // A sole stored sequence needs no assembly or field resolution,
+                // just like the packed LineString identity path.
+                return Ok(self.clone());
+            };
+            for line in lines {
+                crate::crs::ensure_geographic_coordseq_in_frame(frame, line)?;
+                for (first, last) in line.iter_coords().zip(line.iter_coords().skip(1)) {
+                    if frame.spherical_antipodes(first, last)? {
+                        return Err(GeometryErrorKind::AntipodalSphericalEdge.into());
+                    }
+                }
+            }
+            let chains = super::assembly::merge_spherical_chains(lines, frame, directed)?;
+            if chains.is_empty() {
+                return Ok(Self::typed_empty(
+                    GeometryKind::MultiLineString,
+                    self.axes(),
+                ));
+            }
+            if !directed && (self.has_z() || self.has_m()) {
+                return crate::geometry::topology::OriginalCells::resolve_merge_chains(
+                    self, chains, frame, context,
+                );
+            }
+            return Ok(Self::narrow_lines(
+                self.axes(),
+                chains.into_iter().map(LineSeq::from_proven).collect(),
+            ));
+        }
         let merged = match lineal {
             Lineal::LineString(_) | Lineal::Empty => self.clone(),
             Lineal::MultiLineString(lines) => {

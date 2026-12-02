@@ -343,3 +343,99 @@ def test_alias_join_does_not_sample_ambiguous_ordinates_on_a_pole_only_edge(
         ],
     )
     assert result.length == pytest.approx(source.length, rel=1e-10)
+
+
+@pytest.mark.parametrize('directed', [False, True])
+@pytest.mark.parametrize(
+    ('crs', 'joint', 'alias'),
+    [
+        (4326, (180, 20), (-180, 20)),
+        (4326, (0, 90), (83, 90)),
+        (4807, (200, 30), (-200, 30)),
+    ],
+)
+def test_spherical_merge_joins_only_physical_endpoints(
+    crs, joint, alias, directed: bool
+) -> None:
+    space = gm.Space(crs=crs, model='spherical')
+    start, end = (150, 42), (-150, 53)
+    right = [alias, end]
+    source = gm.MultiLineString(
+        [[start, joint], right if directed else right[::-1]], space=space
+    )
+    merged = source.line_merge(directed=directed)
+    assert isinstance(merged, gm.LineString)
+    assert merged.space == source.space
+    assert gm.equals(merged, source)
+    assert merged.length == pytest.approx(source.length)
+    assert tuple(merged.coords[0]) == start
+    assert tuple(merged.coords[-1]) == end
+    assert all(tuple(point) in (start, joint, alias, end) for point in merged.coords)
+
+
+def test_spherical_attributed_merge_preserves_authored_or_resolves_shared_fields() -> (
+    None
+):
+    space = gm.Space(crs=4326, model='spherical', epoch=2020.5)
+    source = gm.from_wkt(
+        'MULTILINESTRING ZM ((170 1 1 10,180 2 3 30),(-180 2 5 50,-170 4 7 70))',
+        space=space,
+    )
+    directed = source.line_merge(directed=True)
+    assert directed.coords.to_nested() == [
+        (170, 1, 1, 10),
+        (180, 2, 3, 30),
+        (-180, 2, 5, 50),
+        (-170, 4, 7, 70),
+    ]
+    merged = source.line_merge()
+    assert isinstance(merged, gm.LineString)
+    assert merged.coords.to_nested() == [(170, 1, 1), (180, 2, 4), (-170, 4, 7)]
+    assert merged.space == directed.space == source.space
+    rows = gm.GeometryArray([None, source])[[1, 0, 1]]
+    assert rows.line_merge().to_wkt() == [merged.to_wkt(), None, merged.to_wkt()]
+    assert rows.line_merge(directed=True).to_wkt() == [
+        directed.to_wkt(),
+        None,
+        directed.to_wkt(),
+    ]
+    scalar = source.parts[0]
+    assert scalar.line_merge() == scalar
+    assert gm.GeometryArray([None, scalar]).line_merge().to_wkt() == [
+        None,
+        scalar.to_wkt(),
+    ]
+
+
+def test_spherical_merge_keeps_original_arc_incidence_for_interpolated_z() -> None:
+    s = gm.Space(crs=4326, model='spherical')
+    # The minor arc from longitude 0 to 180 goes over the pole; its ordinary
+    # coordinate chord has latitude 80 throughout. The pole is halfway by
+    # ellipsoidal arclength too, by symmetry. Neither interior site is a join.
+    source = gm.MultiLineString(
+        [
+            [(0, 80, 10), (180, 80, 30)],
+            [(48, 90, 8), (48, 85, 11)],
+            [(90, 80, 6), (90, 79, 8)],
+        ],
+        space=s,
+    )
+    result = source.line_merge()
+    assert isinstance(result, gm.MultiLineString)
+    assert len(result.parts) == 3
+    assert result.parts[1].coords[0][2] == pytest.approx(14.0)
+    assert result.parts[2].coords[0][2] == 6
+    assert gm.equals(result, source)
+
+
+def test_spherical_merge_rejects_out_of_domain_multipart_and_undefined_carrier() -> (
+    None
+):
+    s = gm.Space(crs=4326, model='spherical')
+    for directed in (False, True):
+        for parts in (
+            [[(0, 91), (1, 3)], [(1, 3), (2, 4)]],
+            [[(0, 0), (180, 0)], [(180, 0), (12, 4)]],
+        ):
+            with pytest.raises(gm.GeometryError):
+                gm.MultiLineString(parts, space=s).line_merge(directed=directed)

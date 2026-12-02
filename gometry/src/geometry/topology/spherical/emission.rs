@@ -166,6 +166,88 @@ impl OverlayRequests {
 }
 
 impl OriginalCells {
+    /// Reconcile fields at the retained vertices of an undirected merge. The
+    /// original spherical events own vertex and arc-interior incidence; their
+    /// noding and chart cuts do not enter the chain geometry.
+    pub(in crate::geometry) fn resolve_merge_chains<M: ChartMetric>(
+        input: &Shape,
+        chains: Vec<CoordSeq>,
+        frame: crate::geographic::GeographicFrame,
+        context: &SourceArcContext<'_, '_, M>,
+    ) -> Result<Shape> {
+        let mut sites = crate::collections::try_hash_map()?;
+        for chain in &chains {
+            for point in chain.iter() {
+                sites
+                    .entry(frame.original_spherical_site_key(point))
+                    .or_insert(None);
+            }
+        }
+        let original = Self::build(SourceCatalog::collect(
+            context.domain(),
+            std::iter::once(input),
+            input.axes(),
+        )?)?;
+        let events = original.atlas.events();
+        let mut live = Vec::with_capacity(sites.len());
+        for (index, _) in events.events().iter().enumerate() {
+            let node = u32::try_from(index).expect("settled source events have u32 IDs");
+            if let Some(point) = original.authored_node_point(node)
+                && let Some(slot) = sites.get_mut(&frame.original_spherical_site_key(point))
+            {
+                *slot = Some(live.len());
+                live.push(node);
+            }
+        }
+        let requests = original.support_cells().site_requests::<false>(
+            &live,
+            input.axes(),
+            |_, _| true,
+            |node| {
+                events
+                    .predicates()
+                    .direction_nomination(events.direction(node))
+            },
+        )?;
+        let evaluated = RootEvaluationContext::new(
+            &original.sources,
+            context.metric_access(),
+            &mut RootEvaluationStates::default(),
+        )
+        .resolve_rows(&requests, &mut Unmetered)?;
+        drop(original);
+        let axes = evaluated.iter().fold(input.axes(), |axes, value| {
+            CoordinateAxes::new(
+                crate::geometry::HasZ(axes.has_z() && value.z_value().is_some()),
+                crate::geometry::HasM(axes.has_m() && value.m_value().is_some()),
+            )
+        });
+        let resolved = chains
+            .into_iter()
+            .map(|chain| {
+                chain
+                    .try_map_points(|point| {
+                        let slot = sites
+                            .get(&frame.original_spherical_site_key(point))
+                            .copied()
+                            .flatten()
+                            .expect("a retained vertex belongs to the original event roster");
+                        let fields = evaluated
+                            .get(slot)
+                            .expect("field rows follow requested sites");
+                        Ok::<_, crate::error::Error>(Point::new_raw_axes(
+                            point.x,
+                            point.y,
+                            ZOrdinate(fields.z_value().filter(|_| axes.has_z())),
+                            MOrdinate(fields.m_value().filter(|_| axes.has_m())),
+                        ))
+                    })
+                    .map(LineSeq::from_proven)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Shape::narrow_lines(axes, resolved))
+    }
+
     /// Publish a selected layout using the same original events for geometry and fields.
     pub(super) fn emit_layout<M: ChartMetric>(
         &self,

@@ -219,3 +219,28 @@ fn overlay_output_rings_preserve_selected_support() {
             .unwrap()
     );
 }
+
+#[test]
+fn spherical_chain_uses_physical_degree_but_keeps_directed_end_records() {
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let first = chain_coords(&[(170.0, 10.0), (180.0, 20.0)]);
+    let reversed = chain_coords(&[(-165.0, 35.0), (-180.0, 20.0)]);
+    let edges = [first, reversed];
+    let merged = super::merge_spherical_chains(&edges, frame, false).unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged.first().unwrap().len(), 3);
+    assert_eq!(
+        super::merge_spherical_chains(&edges, frame, true)
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut branch = edges.to_vec();
+    branch.push(chain_coords(&[(540.0, 20.0), (160.0, 45.0)]));
+    assert_eq!(
+        super::merge_spherical_chains(&branch, frame, false)
+            .unwrap()
+            .len(),
+        3
+    );
+}

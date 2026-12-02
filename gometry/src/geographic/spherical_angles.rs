@@ -451,6 +451,22 @@ impl GeographicFrame {
         self.spherical_longitude_relation(left.x, right.x, false)
     }
 
+    /// Whether admitted original endpoints are opposite directions and cannot
+    /// select a unique minor arc without an intermediate waypoint.
+    pub(crate) fn spherical_antipodes(self, first: Point, last: Point) -> Result<bool> {
+        let latitude = Latitude::from_admitted(self, first.y);
+        if !crate::geometry::same_topological_coordinate(
+            -latitude.get(),
+            Latitude::from_admitted(self, last.y).get(),
+        ) {
+            return Ok(false);
+        }
+        if latitude.identity(self) == SeamIdentity::Pole {
+            return Ok(true);
+        }
+        self.spherical_longitude_relation(first.x, last.x, true)
+    }
+
     /// Test exact original longitudes for equality or a half-turn relation.
     pub(crate) fn spherical_longitude_relation(
         self,
