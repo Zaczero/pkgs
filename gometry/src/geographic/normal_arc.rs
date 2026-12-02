@@ -4010,7 +4010,11 @@ fn sincos_with_residual_and_work<const RETAIN_RESIDUAL: bool>(
             ExactRational::from_dyadic(radians.try_clone_with_work(work)?).round_with_work(work)?;
         let residual = radians.try_subtract_with_work(ExactDyadic::from_f64(rounded), work)?;
         work.charge_into_error(1)?;
-        let (sine, cosine) = rounded.sin_cos();
+        // Source-local forward and inverse maps can reconstruct this frame
+        // independently. The same reduced angle must yield the same dyadics:
+        // even one ULP of frame rotation can swamp a tiny local displacement.
+        // Reduction above confines the residual to half a quarter turn.
+        let [sine, cosine] = super::angular_eval::reduced_sin_cos(rounded);
         let sine = ExactDyadic::from_f64(sine);
         let cosine = ExactDyadic::from_f64(cosine);
         [
