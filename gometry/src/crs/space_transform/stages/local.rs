@@ -5,7 +5,6 @@
 //! outer cover for an actual polar family. It does not sample projection domains.
 
 use crate::crs::SpaceCoordinateRequest;
-use crate::crs::in_core::bounds::raw_mercator::regularity;
 use crate::crs::in_core::bounds::{ProjectionImage, SourceCover};
 use crate::geographic::GeographicFrame;
 use crate::geometry::Bounds;
@@ -100,15 +99,8 @@ impl SpaceCoordinateRequest<'_> {
                 hull.maxy().max(next.maxy()),
             )
         });
-        if let Some(image) = self.raw_mercator_box(hull) {
-            // The raw inverse is the same positive separable map. Its complete
-            // image must occupy one ordinary angular bank before issuing a
-            // geometric law; finite scalar success alone is field credit only.
-            return if self.is_raw_web_mercator_forward() {
-                regularity(sources)
-            } else {
-                regularity(std::slice::from_ref(&image))
-            };
+        if let Some(image) = self.raw_mercator_image(hull) {
+            return image.reversed;
         }
         let image = self.local_box_image(hull)?;
         if !image.domain_admitted {
@@ -280,6 +272,13 @@ mod raw_tests {
                 let image = held.local_box_image(bounds).unwrap();
                 assert!(image.domain_admitted);
                 assert_eq!(image.reversed, None);
+                let routed = held
+                    .coordinate_box_image(bounds, Point::new_raw_xy(0.0, 1.5e20))?
+                    .unwrap();
+                assert_eq!(
+                    routed.geometric_reversed, None,
+                    "a pole-saturated image cannot certify bank orientation"
+                );
                 let actual = held.map_sample_xy(Point::new_raw_xy(0.0, 1.5e20))?;
                 assert!(image.xy[1].lower() <= actual.y && actual.y <= image.xy[1].upper());
                 Ok(())

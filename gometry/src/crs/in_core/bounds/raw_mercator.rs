@@ -19,6 +19,12 @@ impl InCoreTransform {
     /// stored reciprocal for inverse latitude. Source covers reverse a different
     /// operation: they enclose inputs to the forward executor.
     pub(in crate::crs) fn raw_mercator_box(&self, source: Bounds) -> Option<Bounds> {
+        if ![source.minx(), source.maxx(), source.miny(), source.maxy()]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return None;
+        }
         let x = Interval::from_bounds(source.minx(), source.maxx());
         let y = Interval::from_bounds(source.miny(), source.maxy());
         let radius = Interval::exact(WEB_MERCATOR_RADIUS);
@@ -73,7 +79,10 @@ pub(in crate::crs) fn regularity(sources: &[Bounds]) -> Option<bool> {
 
 /// Whole ordinary image of the actual raw constructor, independently of its
 /// optional principal angular bank. Endpoint arithmetic stays with that executor.
-pub(super) fn image(operation: &InCoreTransform, source: Bounds) -> Option<ProjectionImage> {
+pub(in crate::crs) fn image(
+    operation: &InCoreTransform,
+    source: Bounds,
+) -> Option<ProjectionImage> {
     let bounds = operation.raw_mercator_box(source)?;
     let reversed = match operation {
         InCoreTransform::RawWebMercatorForward => regularity(std::slice::from_ref(&source)),

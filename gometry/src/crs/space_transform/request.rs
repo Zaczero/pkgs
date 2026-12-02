@@ -553,7 +553,10 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
     ///
     /// Endpoint frames must be the same degree/Greenwich frames used by the raw
     /// family; other in-core compositions retain their own domain/range owners.
-    pub(super) fn raw_mercator_box(&self, source: Bounds) -> Option<Bounds> {
+    pub(super) fn raw_mercator_image(
+        &self,
+        source: Bounds,
+    ) -> Option<crate::crs::in_core::bounds::ProjectionImage> {
         let operation = self.owner.operation.as_ref()?;
         let local = self.in_core_operation()?;
         match local {
@@ -568,7 +571,7 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
             | crate::crs::InCoreTransform::One(_)
             | crate::crs::InCoreTransform::Two { .. } => return None,
         }
-        local.raw_mercator_box(source)
+        crate::crs::in_core::bounds::raw_mercator::image(local, source)
     }
     /// Source-model spelling at the actual raw executor's ingress.
     pub(crate) fn source_coordinate_sheet(&self) -> SourceCoordinateSheet {

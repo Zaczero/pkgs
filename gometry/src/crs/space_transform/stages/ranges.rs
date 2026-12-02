@@ -488,13 +488,10 @@ impl<'request> SpaceCoordinateRequest<'request> {
         input: [Interval; 4],
         observation: &CoordinateObservation<'map, 'request>,
     ) -> Result<Option<CoordinateBoxImage<'map>>> {
-        if let Some(bounds) = self.raw_mercator_box(source) {
+        if let Some(image) = self.raw_mercator_image(source) {
             return Ok(Some(CoordinateBoxImage {
-                image: [
-                    Interval::from_bounds(bounds.minx(), bounds.maxx()),
-                    Interval::from_bounds(bounds.miny(), bounds.maxy()),
-                ],
-                geometric_reversed: Some(false),
+                image: image.xy,
+                geometric_reversed: image.reversed,
                 domain: CoordinateBoxDomain::AdmittedXY,
                 _scope: std::marker::PhantomData,
             }));

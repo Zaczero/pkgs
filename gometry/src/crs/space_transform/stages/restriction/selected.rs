@@ -257,7 +257,7 @@ impl<'request> SpaceCoordinateRequest<'request> {
                             // execute independent finite XY inputs. Original
                             // record/height admission still runs at actual use.
                             true
-                        } else if self.raw_mercator_box(bounds).is_some() {
+                        } else if self.raw_mercator_image(bounds).is_some() {
                             // The raw owner is already the ordinary box-image
                             // authority. Keep the same actual ingress sheet here;
                             // a literal alias is not the sampler's normalized XY.
