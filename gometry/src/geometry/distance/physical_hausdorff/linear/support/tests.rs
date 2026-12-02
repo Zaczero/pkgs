@@ -816,7 +816,7 @@ fn area_physical_preimage_keeps_its_original_longitude_sheet() {
     let [x, _] = support
         .literal_area_preimage(
             [
-                ExactRational::from_f64(360.0 * 2.0_f64.powi(40) + 2.0),
+                ExactRational::from_f64(360.0 * f64::from_bits((1023 + 40) << 52) + 2.0),
                 ExactRational::zero(),
             ],
             frame,

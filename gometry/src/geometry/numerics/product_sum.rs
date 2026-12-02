@@ -1216,7 +1216,7 @@ mod tests {
         assert_eq!(sum.round_scaled_to_binary64(1074).to_bits(), 1);
         assert_eq!(
             sum.round_scaled_to_binary64(2044).to_bits(),
-            (2.0_f64.powi(-104)).to_bits()
+            (1023 - 104) << 52
         );
 
         // Half of the least subnormal rounds to even; a sticky bit rounds up.

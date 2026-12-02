@@ -5009,13 +5009,13 @@ mod tests {
     #[test]
     fn positional_meridian_samples_keep_huge_endpoint_spelling_and_native_interiors() {
         let frame = GeographicFrame::crs84();
-        let longitude = 2_f64.powi(1000);
+        let longitude = f64::from_bits((1023 + 1000) << 52);
         let source = [
             Point::new_raw_xy(longitude, -10.0),
             Point::new_raw_xy(longitude, 10.0),
         ];
         let arc = NormalArc::from_admitted(frame, &source).unwrap().unwrap();
-        // 2^1000 is16 modulo360. Original endpoints keep their records;
+        // 2^1000 is 16 modulo 360. Original endpoints keep their records;
         // the coordinate-defined midpoint uses the canonical native sheet.
         for (parameter, expected) in [
             (0.0, [longitude, -10.0]),
