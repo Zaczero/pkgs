@@ -1429,7 +1429,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             geometries: GeometryArray[_NewFeatureG] | Iterable[_NewFeatureG],
             properties: Mapping[str, _FeatureScalarT]
             | Iterable[Mapping[str, _FeatureScalarT] | None],
-            ids: _FeatureIdArray,
+            ids: _FeatureIdArray | None = None,
         ) -> Features[_NewFeatureG, _FeatureScalarT, str | int | float]: ...
 
         @overload
