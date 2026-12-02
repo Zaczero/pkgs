@@ -65,14 +65,17 @@ impl ExactSourceInventory {
     /// its selected faces. Their extra boundary crosses telescope exactly
     /// across the homogeneous subdivisions, so they do not belong in this
     /// area-only partition.
-    pub(super) fn from_occupied_area_shape(shape: &Shape) -> Result<Option<Self>> {
+    pub(super) fn from_occupied_area_shape(shape: &Shape) -> Result<(Option<Self>, Vec<&Shape>)> {
         let mut staged = StagedExactSources::with_xy_only(1, true);
-        let mut collection_owners = SharedShapeOwners::for_collections();
-        staged.append_occupied_area_shape(shape, 0, &mut collection_owners)?;
-        if staged.polygon_operands.is_empty() {
-            return Ok(None);
-        }
-        Self::from_staged(staged).map(Some)
+        let mut curves = Vec::new();
+        let mut owners = SharedShapeOwners::for_collections();
+        staged.append_occupied_area_shape(shape, &mut owners, &mut curves)?;
+        let straight = if staged.polygon_operands.is_empty() {
+            None
+        } else {
+            Some(Self::from_staged(staged)?)
+        };
+        Ok((straight, curves))
     }
 
     /// Stage polygonal inputs as one operand for their union, or `None` when
@@ -651,50 +654,62 @@ impl StagedExactSources {
         }
     }
 
-    pub(super) fn append_occupied_area_shape(
+    fn append_occupied_area_shape<'a>(
         &mut self,
-        shape: &Shape,
-        operand: u32,
-        collection_owners: &mut SharedShapeOwners,
+        shape: &'a Shape,
+        owners: &mut SharedShapeOwners,
+        curves: &mut Vec<&'a Shape>,
     ) -> Result<()> {
+        use crate::geometry::{ExtendedShape, circular_arc};
         match shape {
             Shape::Point(..)
             | Shape::MultiPoint(..)
             | Shape::LineString(..)
             | Shape::MultiLineString(..)
             | Shape::Empty(..) => {},
-            Shape::Polygon(polygon) => {
-                self.append_polygon(polygon, operand, &ExactDyadic::one())?;
-            },
+            Shape::Polygon(polygon) => self.append_polygon(polygon, 0, &ExactDyadic::one())?,
             Shape::MultiPolygon(polygons) => {
                 for polygon in polygons {
-                    self.append_polygon(polygon, operand, &ExactDyadic::one())?;
+                    self.append_polygon(polygon, 0, &ExactDyadic::one())?;
                 }
             },
             Shape::GeometryCollection(collection) => {
-                let members = collection.as_slice();
-                if !collection_owners.first_collection(members, collection.members_are_shared()) {
-                    return Ok(());
-                }
-                if !members.iter().any(|member| {
-                    matches!(
-                        member,
-                        Shape::Polygon(..)
-                            | Shape::MultiPolygon(..)
-                            | Shape::GeometryCollection(..)
-                    )
-                }) {
-                    return Ok(());
-                }
-                for member in members {
-                    self.append_occupied_area_shape(member, operand, collection_owners)?;
+                if owners.first_collection(collection.as_slice(), collection.members_are_shared()) {
+                    for member in collection {
+                        self.append_occupied_area_shape(member, owners, curves)?;
+                    }
                 }
             },
-            crate::geometry::Shape::Extended(extended) => {
-                return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
-                    "this operation",
-                    extended.kind(),
-                ));
+            Shape::Extended(extended) => match extended.as_ref() {
+                ExtendedShape::CircularString(_)
+                | ExtendedShape::CompoundCurve(_)
+                | ExtendedShape::MultiCurve(_) => {},
+                ExtendedShape::Triangle(coords) => self.append_polygon_rings(
+                    std::iter::once(coords.clone()),
+                    0,
+                    &ExactDyadic::one(),
+                )?,
+                ExtendedShape::CurvePolygon(rings) => {
+                    if shape.circular_arc_kind().is_some() {
+                        if !curves.contains(&shape) {
+                            curves.push(shape);
+                        }
+                    } else {
+                        let rings = rings
+                            .as_slice()
+                            .iter()
+                            .map(circular_arc::straight_ring_columns)
+                            .collect::<Result<Vec<_>>>()?;
+                        self.append_polygon_rings(rings.into_iter(), 0, &ExactDyadic::one())?;
+                    }
+                },
+                ExtendedShape::MultiSurface(members)
+                | ExtendedShape::PolyhedralSurface(members)
+                | ExtendedShape::Tin(members) => {
+                    for member in members.as_slice() {
+                        self.append_occupied_area_shape(member, owners, curves)?;
+                    }
+                },
             },
         }
         Ok(())

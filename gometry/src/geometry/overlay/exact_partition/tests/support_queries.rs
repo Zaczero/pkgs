@@ -71,6 +71,7 @@ fn occupied_area_inventory_folds_repeated_shared_collection_owners() {
 
     let inventory = ExactSourceInventory::from_occupied_area_shape(&shape)
         .expect("area sources stage")
+        .0
         .expect("the repeated DAG contains a polygon");
     assert_eq!(inventory.source_segments.len(), 4);
     assert_eq!(
@@ -123,6 +124,7 @@ fn occupied_area_ingress_declines_collection_without_areal_members() {
     assert!(
         ExactSourceInventory::from_occupied_area_shape(&shape)
             .expect("nonareal collection is admitted")
+            .0
             .is_none()
     );
     assert_eq!(occupied_cartesian_area(&shape).unwrap(), 0.0);

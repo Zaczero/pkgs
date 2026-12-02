@@ -49,6 +49,12 @@ joins them to the middle point, as in PostGIS.
   Measurements and generated vertices use double precision. If adjacent
   segments differ by hundreds of orders of magnitude, the computed sweep
   can lose precision even when all coordinates are finite.
+- **Collection area.** Points and curves contribute no area. Straight-edged
+  patches count once where they overlap. A lone curved parcel, or a curved
+  parcel whose shell can be separated from the other surfaces, keeps its
+  analytic area. If the enclosing bounds cannot establish separation,
+  `area` raises `GeometryTypeError`; use `linearize()` to choose the chords
+  before measuring the union. Intersecting bounds do not prove overlap.
 - **Similarity transforms.** `rotate`, `translate`, reflection and uniform
   `scale` keep arcs circular. A non-uniform scale or a shear would turn them
   into ellipses and raises; straight-edged surfaces such as a `TIN` accept any

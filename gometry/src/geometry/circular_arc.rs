@@ -675,6 +675,85 @@ fn curve_sections(curve: &Shape) -> impl Iterator<Item = CurveSection<'_>> {
     })
 }
 
+/// XY-closed straight sections of an admitted CurvePolygon ring, with no
+/// discretization. The occupied-area partition ignores Z/M station jumps.
+pub(in crate::geometry) fn straight_ring_columns(ring: &Shape) -> Result<CoordSeq> {
+    if let Shape::LineString(line) = ring {
+        return Ok(line.as_coords().clone());
+    }
+    linear_curve(
+        ring,
+        Linearization::DEFAULT,
+        &mut ExpansionBudget::new("area", "ring coordinates"),
+        false,
+    )
+}
+
+/// Conservative support enclosure, not the estimated extrema reported by `bounds`.
+/// A valid parcel is inside its shell; every circular section stays in its disk.
+/// The L1 distance from the enclosed center to a stored site bounds the radius.
+pub(in crate::geometry) fn surface_support_bounds(shape: &Shape) -> Result<Bounds> {
+    use crate::geometry::XY;
+    use crate::geometry::tessellation::exact::{Interval, circumcenter};
+    let Shape::Extended(extended) = shape else {
+        unreachable!("retained curved parcel")
+    };
+    let ExtendedShape::CurvePolygon(rings) = extended.as_ref() else {
+        unreachable!("retained curved parcel")
+    };
+    let shell = rings
+        .as_slice()
+        .first()
+        .expect("nonempty CurvePolygon has a shell");
+    let mut bounds = None::<Bounds>;
+    for section in curve_sections(shell) {
+        let coords = match section {
+            CurveSection::Straight(coords) | CurveSection::Circular(coords) => coords,
+        };
+        let Some(mut section_bounds) = Bounds::from_coords(coords) else {
+            continue;
+        };
+        if matches!(section, CurveSection::Circular(_)) {
+            for [a, b, c] in arcs(coords) {
+                if a == b || b == c {
+                    continue;
+                }
+                let [x, y] = if a == c {
+                    [f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1)].map(|m| Interval {
+                        lo: m.next_down(),
+                        hi: m.next_up(),
+                    })
+                } else {
+                    if stored_orientation_sum(a.0, a.1, b.0, b.1, c.0, c.1)
+                        .ordering()
+                        .is_eq()
+                    {
+                        continue;
+                    }
+                    circumcenter(XY::new(a.0, a.1), XY::new(b.0, b.1), XY::new(c.0, c.1))?.bounds()
+                };
+                let axis_distance = |center: Interval, site| {
+                    let delta = center.sub(Interval::exact(site));
+                    delta.lo.abs().max(delta.hi.abs())
+                };
+                let radius = (axis_distance(x, a.0) + axis_distance(y, a.1)).next_up();
+                let extent = |center: Interval| {
+                    center.add(Interval {
+                        lo: -radius,
+                        hi: radius,
+                    })
+                };
+                let [x, y] = [x, y].map(extent);
+                section_bounds.include_bounds(Bounds::new_raw(x.lo, y.lo, x.hi, y.hi));
+            }
+        }
+        bounds
+            .get_or_insert(section_bounds)
+            .include_bounds(section_bounds);
+    }
+    Ok(bounds.expect("admitted nonempty shell has coordinates"))
+}
+
 /// Compose the stored shell and hole magnitudes before publishing area.
 pub(crate) fn curve_polygon_area(rings: &[Shape]) -> f64 {
     let mut total = RingArea::zero();

@@ -92,12 +92,49 @@ pub(crate) fn occupied_cartesian_area(shape: &Shape) -> Result<f64> {
 }
 
 pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
-    let Some(inventory) = ExactSourceInventory::from_occupied_area_shape(shape)? else {
-        return Ok(0.0);
-    };
-    let mut budget = ExpansionBudget::new("area", "exact partition");
-    let partition = inventory.partition(&mut budget)?;
-    inventory.occupied_cartesian_area(&partition, scale)
+    use crate::geometry::{Bounds, GeometryErrorKind, GeometryKind, circular_arc};
+    let (inventory, curved) = ExactSourceInventory::from_occupied_area_shape(shape)?;
+    // With no competing areal support, no enclosure is needed. The value
+    // uses the same analytic ring measurement as a standalone curved parcel.
+    if let ([only], None) = (curved.as_slice(), &inventory) {
+        return Ok(only.area() * scale * scale);
+    }
+    let mut area = 0.0;
+    if !curved.is_empty() {
+        let mut bounds = Vec::new();
+        if let Some(inventory) = &inventory {
+            bounds.extend(inventory.source_catalog.paths.iter().filter_map(|path| {
+                matches!(path.kind, crate::geometry::sources::SourcePathKind::Ring {
+                    hole: false,
+                    ..
+                })
+                .then(|| Bounds::from_coords(&path.coordinates))
+                .flatten()
+            }));
+        }
+        for parcel in curved {
+            let shell = circular_arc::surface_support_bounds(parcel)?;
+            if bounds.iter().any(|other| {
+                !(shell.maxx() <= other.minx()
+                    || other.maxx() <= shell.minx()
+                    || shell.maxy() <= other.miny()
+                    || other.maxy() <= shell.miny())
+            }) {
+                return Err(GeometryErrorKind::curve_or_surface(
+                    "area of a collection with potentially overlapping surfaces",
+                    GeometryKind::CurvePolygon,
+                ));
+            }
+            bounds.push(shell);
+            area += parcel.area() * scale * scale;
+        }
+    }
+    if let Some(inventory) = inventory {
+        let mut budget = ExpansionBudget::new("area", "exact partition");
+        let partition = inventory.partition(&mut budget)?;
+        area += inventory.occupied_cartesian_area(&partition, scale)?;
+    }
+    Ok(area)
 }
 
 pub(crate) fn occupied_cartesian_support(shape: &Shape) -> Result<Shape> {
