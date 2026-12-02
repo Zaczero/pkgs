@@ -55,6 +55,19 @@ const DEFAULT_X86_64_ARCH_FLAG: &str = "-march=x86-64-v2";
 /// target-suffixed override is set on non-MSVC `x86_64` targets, defaults to
 /// `-march=x86-64-v2` so bundled native libraries match `.cargo/config.toml`.
 pub fn configure_release_native_flags(config: &mut cmake::Config) -> Result<(), Box<dyn Error>> {
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Select Cargo's CRT without replacing CMake's configuration-specific
+        // optimization flags. This also keeps debug archives on Rust's CRT.
+        let features = env::var("CARGO_CFG_TARGET_FEATURE")?;
+        let runtime = if features.split(',').any(|feature| feature == "crt-static") {
+            "MultiThreaded"
+        } else {
+            "MultiThreadedDLL"
+        };
+        config
+            .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
+            .define("CMAKE_MSVC_RUNTIME_LIBRARY", runtime);
+    }
     if let Some(flags) = resolve_env_native_flags("CFLAGS")? {
         config.cflag(&flags);
     }
