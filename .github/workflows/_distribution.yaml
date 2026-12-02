@@ -110,12 +110,22 @@ jobs:
         run: bash "$PACKAGE/tools/ci_before_build.sh"
 
       - uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
+        id: native-wheels
         if: fromJson(inputs.plan).crate != ''
         with:
           package-dir: ${{ inputs.package }}
           output-dir: dist
         env:
           CIBW_SKIP: ${{ env.PGO_BUILD }}
+
+      - name: Diagnose interrupted Linux wheel builds
+        if: failure() && runner.os == 'Linux' && steps.native-wheels.outcome == 'failure'
+        run: |
+          df -h "$GITHUB_WORKSPACE" /var/lib/docker
+          free -h
+          # A compiler wrapper's exit status alone cannot distinguish an OOM
+          # kill in the wheel container from an ordinary compiler failure.
+          sudo journalctl -k -b --no-pager -g 'oom-kill|Out of memory|Killed process' || true
 
       - name: Package profile-training prerequisites
         if: env.PGO_BUILD != '' && hashFiles(format('{0}/tools/ci_before_pgo.sh', inputs.package)) != ''
