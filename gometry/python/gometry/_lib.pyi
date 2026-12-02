@@ -2436,9 +2436,9 @@ class Geometry:
         coordinate order is reversed.
         Directed merging keeps active-distinct endpoint occurrences at a join, so
         different Z/M values at the same X/Y are retained as consecutive vertices.
-        Geographic endpoints use seam and pole identity. Joining source aliases may
-        canonicalize their longitude spelling and insert vertices to retain authored
-        full-period edges; inserted Z/M follow original-source arclength.
+        Chart and Spherical endpoints join by physical site, including seam and pole
+        aliases. Chart publication can insert vertices to preserve authored longitude
+        travel. Spherical merging retains the original minor great-circle arcs.
 
         Parameters
         ----------
@@ -10310,9 +10310,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         coordinate order is reversed.
         Directed merging keeps active-distinct endpoint occurrences at a join, so
         different Z/M values at the same X/Y are retained as consecutive vertices.
-        Geographic endpoints use seam and pole identity. Joining source aliases may
-        canonicalize their longitude spelling and insert vertices to retain authored
-        full-period edges; inserted Z/M follow original-source arclength.
+        Chart and Spherical endpoints join by physical site, including seam and pole
+        aliases. Chart publication can insert vertices to preserve authored longitude
+        travel. Spherical merging retains the original minor great-circle arcs.
 
         Parameters
         ----------
