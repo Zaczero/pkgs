@@ -48,3 +48,26 @@ def test_source_rejects_collection_even_when_outside_tile() -> None:
     geometry = gm.from_wkt('GEOMETRYCOLLECTION (POINT (100 100))')
     with pytest.raises(gm.GeometryTypeError):
         gm.MVTSource(gm.Features([geometry]), target_space=gm.Space())
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_mercator_meridian_keeps_the_segment_inside_the_polar_tile(model: str) -> None:
+    # The minor arc and the authored chart line follow the same meridian. The
+    # pole is outside finite Mercator, but every latitude in the tile is defined.
+    space = gm.Space(crs=4326, model=model)
+    tile = gm.Tile(x=0, y=0, zoom=2)
+    features = gm.Features(
+        [
+            gm.Point(0, 90, space=space),
+            None,
+            gm.LineString([(-135, 40), (-135, 90)], space=space),
+        ],
+        ids=[23, 8, 0],
+    )
+    source = gm.MVTSource(features, extent=256, buffer=0)
+    for layer in (
+        gm.mvt_prepare(features, tile=tile, extent=256, buffer=0),
+        gm.mvt_prepare(source, tile=tile),
+    ):
+        assert layer.features.ids == (0,)
+        assert layer.features.geometries[0].to_wkt() == 'LINESTRING (128 256, 128 0)'
