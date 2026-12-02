@@ -2949,14 +2949,10 @@ mod tests {
                     let OriginalSource::Planar(source) = &group.source else {
                         unreachable!("the fixture uses a Cartesian original");
                     };
+                    let bounds = [crate::geometry::Bounds::new_raw(0.0, 0.0, scale, 2.0 * scale)];
                     let window = super::super::super::window::WindowSource::build_windows(
                         std::sync::Arc::clone(source),
-                        &[crate::geometry::Bounds::new_raw(
-                            0.0,
-                            0.0,
-                            scale,
-                            2.0 * scale,
-                        )],
+                        &bounds,
                         &source.conversion_selection(),
                     )?;
                     let layout = window.selected_layout();
@@ -2964,6 +2960,7 @@ mod tests {
                         super::super::super::select_window_source(
                             window,
                             layout,
+                            &bounds,
                             CoordinateAxes::XY,
                             coordinates,
                             super::super::super::field_interest::FieldDemand::NodeAttributes,
