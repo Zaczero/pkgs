@@ -698,7 +698,7 @@ impl ParameterizedNormalArcPosition<'_> {
                 &original_direction_coordinates(frame, origin, &local)?,
             )?
         };
-        let direction = source_global_direction(frame, origin, &local)?;
+        let direction = source_global_direction(&source_frame_basis(frame, origin)?, &local)?;
         Ok(NormalArcPoint {
             parameter,
             direction,
@@ -786,6 +786,93 @@ impl NormalSamplePosition {
             },
             Self::Nonlocal(position) => arc.publish_nonlocal_sample(frame, source, &position),
         }
+    }
+}
+
+impl NormalArcContinuation {
+    /// Evaluate a caller-admitted local continuation of an admitted nonconstant original arc.
+    ///
+    /// `angle` is signed radians in the original forward direction, with
+    /// magnitude at most a quarter turn. `from_end` selects the original end
+    /// rather than start as origin. No displacement/extent quotient is formed.
+    /// The caller owns its local interval and contact/focal admission. Returned
+    /// geometry has XY only and supplies no outside-source field parameter.
+    pub(crate) fn from_endpoint(
+        frame: GeographicFrame,
+        source: [Point; 2],
+        from_end: bool,
+        angle: &ExactDyadic,
+    ) -> Result<Self> {
+        // A retained phase can exceed the rounded-down binary64 pi/2 while
+        // still lying below the mathematical quarter. Admission stays with
+        // the composing caller; this is only an outward diagnostic bound.
+        let quarter = ExactDyadic::from_f64(std::f64::consts::FRAC_PI_2.next_up());
+        debug_assert!(angle.cmp_magnitude(&quarter).is_le());
+        let origin = directed_origin(source, from_end);
+        // Source-relative EN components retain the small transverse component of a
+        // nearly meridional arc (and its exact zero for a true meridian).
+        let other = directed_origin(source, !from_end);
+        let [east, north, _] = stereographic_source_coordinates(frame, origin, other)?;
+        let en = [east, north, ExactDyadic::zero()];
+        let (_, scale) = normalize(&en)?.expect("a nonconstant minor arc has an endpoint tangent");
+        let [east, north, _] = if from_end {
+            en.map(ExactDyadic::neg)
+        } else {
+            en
+        };
+        let [sine, cosine] =
+            SourceAngles::new()?.sin_cos(&ExactRational::from_dyadic(angle.clone()))?;
+        let local = [
+            east.try_product(&sine)?,
+            north.try_product(&sine)?,
+            scale.try_product(&cosine)?,
+        ];
+        let derivative = [
+            east.try_product(&cosine)?,
+            north.try_product(&cosine)?,
+            scale.try_product(&sine)?.neg(),
+        ];
+        let basis = source_frame_basis(frame, origin)?;
+        let normal_direction = source_global_direction(&basis, &local)?;
+        let tangent_direction = source_global_direction(&basis, &derivative)?;
+        // In the same right-handed EN/outward basis, the oriented carrier
+        // pole is outward × forward, independent of station or longitude gauge.
+        let plane = source_global_direction(&basis, &[north.neg(), east, ExactDyadic::zero()])?;
+        let (normal, normal_scale) =
+            normalize(&normal_direction)?.expect("a carrier continuation has a nonzero normal");
+        let (tangent, _) = normalize(&tangent_direction)?
+            .expect("a nonconstant carrier has a nonzero angular tangent");
+        let (_, plane_scale) =
+            normalize(&plane)?.expect("a nonconstant carrier has an oriented normal plane");
+        let normal_z = ExactRational::new(normal_direction[2].clone(), normal_scale)?;
+        let plane_z = ExactRational::new(plane[2].clone(), plane_scale)?;
+        let sample = if angle.is_zero() {
+            NormalArcSample {
+                point: origin.to_xy(),
+                approximation_angle: ExactRational::zero(),
+                publication_angle: ExactRational::zero(),
+            }
+        } else if let Some(sample) =
+            NormalArc::local_direction_sample(frame, origin, &local, &local)?
+        {
+            sample
+        } else {
+            // A continuation can leave a tiny original polar cap. Its
+            // ordinary allowance must not inherit that cap's small scale.
+            publish_native_sample(
+                frame,
+                &original_direction_coordinates(frame, origin, &local)?,
+                ExactRational::from_f64(128.0 * f64::EPSILON),
+                &ExactRational::one(),
+            )?
+        };
+        Ok(Self {
+            sample,
+            normal,
+            tangent,
+            normal_z,
+            plane_z,
+        })
     }
 }
 
@@ -1618,86 +1705,6 @@ impl NormalArc {
         let [[sl, cl], [sp, cp]] = super::spherical_angles::basis(frame, start)?;
         let [x, y, z] = tangent;
         Ok([-x * sl + y * cl, -x * sp * cl - y * sp * sl + z * cp])
-    }
-
-    /// Evaluate a caller-admitted local continuation from an original endpoint.
-    ///
-    /// `angle` is signed radians in the original forward direction, with
-    /// magnitude at most a quarter turn. `from_end` selects the original end
-    /// rather than start as origin. No displacement/extent quotient is formed.
-    /// The caller owns its local interval and contact/focal admission. Returned
-    /// geometry has XY only and supplies no outside-source field parameter.
-    pub(crate) fn continue_from_endpoint(
-        &self,
-        frame: GeographicFrame,
-        source: [Point; 2],
-        from_end: bool,
-        angle: &ExactDyadic,
-    ) -> Result<NormalArcContinuation> {
-        // A retained phase can exceed the rounded-down binary64 pi/2 while
-        // still lying below the mathematical quarter. Admission stays with
-        // the composing caller; this is only an outward diagnostic bound.
-        let quarter = ExactDyadic::from_f64(std::f64::consts::FRAC_PI_2.next_up());
-        debug_assert!(angle.cmp_magnitude(&quarter).is_le());
-        let origin = directed_origin(source, from_end);
-        let [east, north] = self.endpoint_tangent(frame, source, from_end)?;
-        let orientation = if from_end { -1.0 } else { 1.0 };
-        let east = ExactDyadic::from_f64(east * orientation);
-        let north = ExactDyadic::from_f64(north * orientation);
-        let [sine, cosine] =
-            SourceAngles::new()?.sin_cos(&ExactRational::from_dyadic(angle.clone()))?;
-        let local = [
-            east.try_product(&sine)?,
-            north.try_product(&sine)?,
-            cosine.clone(),
-        ];
-        let derivative = [
-            east.try_product(&cosine)?,
-            north.try_product(&cosine)?,
-            sine.neg(),
-        ];
-        let normal_direction = source_global_direction(frame, origin, &local)?;
-        let tangent_direction = source_global_direction(frame, origin, &derivative)?;
-        let [nx, ny, nz] = &normal_direction;
-        let [tx, ty, tz] = &tangent_direction;
-        let plane = [
-            ny.try_product(tz)?.try_subtract(nz.try_product(ty)?)?,
-            nz.try_product(tx)?.try_subtract(nx.try_product(tz)?)?,
-            nx.try_product(ty)?.try_subtract(ny.try_product(tx)?)?,
-        ];
-        let (normal, normal_scale) =
-            normalize(&normal_direction)?.expect("a carrier continuation has a nonzero normal");
-        let (tangent, _) = normalize(&tangent_direction)?
-            .expect("a nonconstant carrier has a nonzero angular tangent");
-        let (_, plane_scale) =
-            normalize(&plane)?.expect("a nonconstant carrier has an oriented normal plane");
-        let normal_z = ExactRational::new(normal_direction[2].clone(), normal_scale)?;
-        let plane_z = ExactRational::new(plane[2].clone(), plane_scale)?;
-        let sample = if angle.is_zero() {
-            NormalArcSample {
-                point: origin.to_xy(),
-                approximation_angle: ExactRational::zero(),
-                publication_angle: ExactRational::zero(),
-            }
-        } else if let Some(sample) = Self::local_direction_sample(frame, origin, &local, &local)? {
-            sample
-        } else {
-            // A continuation can leave a tiny original polar cap. Its
-            // ordinary allowance must not inherit that cap's small scale.
-            publish_native_sample(
-                frame,
-                &original_direction_coordinates(frame, origin, &local)?,
-                ExactRational::from_f64(128.0 * f64::EPSILON),
-                &ExactRational::one(),
-            )?
-        };
-        Ok(NormalArcContinuation {
-            sample,
-            normal,
-            tangent,
-            normal_z,
-            plane_z,
-        })
     }
 
     /// Use the nearer endpoint phase and clamp without narrowing its complement.
@@ -3281,8 +3288,7 @@ fn original_direction_coordinates(
 
 /// Rotate an original-site local direction for actual contributor-field inverses.
 fn source_global_direction(
-    frame: GeographicFrame,
-    origin: Point,
+    basis: &[[ExactDyadic; 3]; 3],
     local: &[ExactDyadic; 3],
 ) -> Result<[ExactDyadic; 3]> {
     let mut global = [
@@ -3290,9 +3296,9 @@ fn source_global_direction(
         ExactDyadic::zero(),
         ExactDyadic::zero(),
     ];
-    for (component, basis) in local.iter().zip(source_frame_basis(frame, origin)?) {
+    for (component, basis) in local.iter().zip(basis) {
         for (value, basis) in global.iter_mut().zip(basis) {
-            *value = ExactDyadic::try_add_refs(value, &component.try_product(&basis)?)?;
+            *value = ExactDyadic::try_add_refs(value, &component.try_product(basis)?)?;
         }
     }
     Ok(global)
@@ -4272,14 +4278,11 @@ mod tests {
     fn retained_continuation_phase_can_exceed_rounded_pi_over_two_without_reversing() {
         let frame = GeographicFrame::crs84();
         let source = [Point::new_raw_xy(0.0, 0.0), Point::new_raw_xy(90.0, 0.0)];
-        let arc = NormalArc::from_admitted(frame, &source).unwrap().unwrap();
         let correction = 2.0_f64.powi(-55);
         let phase = ExactDyadic::from_f64(std::f64::consts::FRAC_PI_2)
             .try_add(ExactDyadic::from_f64(correction))
             .unwrap();
-        let continued = arc
-            .continue_from_endpoint(frame, source, false, &phase)
-            .unwrap();
+        let continued = NormalArcContinuation::from_endpoint(frame, source, false, &phase).unwrap();
         let expected = 6.123_233_995_736_766e-17 - correction;
         assert!(continued.normal[0] > 0.0);
         assert!((continued.normal[0] - expected).abs() <= expected * 32.0 * f64::EPSILON);
@@ -4358,7 +4361,8 @@ mod tests {
             ExactDyadic::zero(),
             ExactDyadic::one(),
         ];
-        let global = source_global_direction(frame, origin, &local).unwrap();
+        let global =
+            source_global_direction(&source_frame_basis(frame, origin).unwrap(), &local).unwrap();
         let actual = source_frame_coordinates(frame, origin, &global).unwrap();
         assert!(actual[1].is_zero());
         assert_eq!(
@@ -4585,7 +4589,9 @@ mod tests {
                 Point::new_raw_xy(-170.0, 90.0_f64.next_down()),
                 Point::new_raw_xy(40.0, 90.0),
             ] {
-                let global = source_global_direction(frame, origin, &local).unwrap();
+                let global =
+                    source_global_direction(&source_frame_basis(frame, origin).unwrap(), &local)
+                        .unwrap();
                 let [east, north, outward] =
                     source_frame_coordinates(frame, origin, &global).unwrap();
                 for (restored, expected) in [east, north].iter().zip(&local[..2]) {

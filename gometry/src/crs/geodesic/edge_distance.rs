@@ -773,9 +773,12 @@ impl NormalDistanceCurve {
         from_end: bool,
         angle: &crate::geometry::ExactDyadic,
     ) -> Result<crate::crs::NormalContinuationSample> {
-        let continuation =
-            self.arc
-                .continue_from_endpoint(self.frame, self.source, from_end, angle)?;
+        let continuation = crate::geographic::NormalArcContinuation::from_endpoint(
+            self.frame,
+            self.source,
+            from_end,
+            angle,
+        )?;
         let point = self
             .frame
             .to_geodesic_point(continuation.sample.point)
