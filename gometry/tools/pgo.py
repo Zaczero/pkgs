@@ -14,7 +14,7 @@ ATOMIC_COUNTERS = False
 PACKAGE = Path(__file__).resolve().parents[1]
 OPERATIONS = 209
 EXPECTED_FUNCTIONS = [
-    '15geographic_area12polygon_area',
+    '15geographic_area',
     '7overlay',
     '13segment_index',
     '8str_tree',
