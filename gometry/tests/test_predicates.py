@@ -27,6 +27,139 @@ def test_scalar_spherical_predicates_follow_normal_arcs() -> None:
     assert not gm.intersects(arc.with_space(chart), meridian.with_space(chart))
 
 
+def test_original_spherical_shell_and_hole_meridian_locations() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    outer = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    inner = [(-4, -4), (4, -4), (4, 4), (-4, 4)]
+    xs = [math.nextafter(4.0, 0), 4.0, 364.0, math.nextafter(4.0, 5)]
+    probes = gm.points(xs, 0.0, space=space)
+    for region, inside, covered in (
+        (
+            gm.Polygon(inner, space=space),
+            [True, False, False, False],
+            [True, True, True, False],
+        ),
+        (
+            gm.Polygon(outer, holes=[inner[::-1]], space=space),
+            [False, False, False, True],
+            [False, True, True, True],
+        ),
+    ):
+        np.testing.assert_array_equal(gm.contains(region, probes), inside)
+        np.testing.assert_array_equal(gm.covers(region, probes), covered)
+        for x, contains, covers in zip(xs, inside, covered, strict=True):
+            point = gm.Point(x, 0, space=space)
+            assert gm.contains(region, point) == contains
+            assert gm.covers(region, point) == covers
+            assert gm.intersection(region, point).is_empty != covers
+            assert gm.relate(region, point) == (
+                '0F2FF1FF2' if contains else 'FF20F1FF2' if covers else 'FF2FF10F2'
+            )
+
+
+def test_original_spherical_directions_compose_before_point_location() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+
+    def square(lo: int, hi: int) -> list[tuple[int, int]]:
+        return [(lo, lo), (hi, lo), (hi, hi), (lo, hi)]
+
+    shell = square(-10, 10)
+    hole = square(-4, 4)[::-1]
+    small = square(-1, 1)
+    holed = gm.Polygon(shell, holes=[hole], space=space)
+    # The excluded sides of nested holes form a union, not alternating parity.
+    nested = gm.Polygon(shell, holes=[hole, small[::-1]], space=space)
+    island = gm.MultiPolygon([holed, gm.Polygon(small, space=space)])
+    inverted = gm.Polygon(shell, holes=[hole[::-1]], space=space)
+    cancelled = gm.Polygon(shell, holes=[shell[::-1]], space=space)
+    large = gm.Polygon(
+        shell[::-1], holes=[[(28, -2), (28, 2), (32, 2), (32, -2)]], space=space
+    )
+    for region, xs, expected in (
+        (holed, [0, 7, 20], [False, True, False]),
+        (nested, [0, 1, 2, 4, 7], [False, False, False, True, True]),
+        (island, [0, 1, 2, 4, 7], [True, True, False, True, True]),
+        (inverted, [0, 4, 7], [True, True, False]),
+        (cancelled, [0, 4, 10, 20], [False, False, False, False]),
+        (large, [0, 28, 30, 60], [False, True, False, True]),
+    ):
+        np.testing.assert_array_equal(
+            gm.covers(region, gm.points(xs, 0.0, space=space)), expected
+        )
+    assert gm.contains(large, gm.Point(113, 90, space=space))
+    assert not gm.covers(holed, gm.Point(-51, 90, space=space))
+
+
+def test_original_spherical_overlay_preserves_contact_dimension() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    rim = [(-4, -4), (4, -4), (4, 4), (-4, 4)]
+    shell = gm.Polygon(rim, space=space)
+    holed = gm.Polygon(
+        [(-10, -10), (10, -10), (10, 10), (-10, 10)], holes=[rim[::-1]], space=space
+    )
+    for region, other, expected in (
+        (shell, [(4, 0), (6, -1), (6, 1)], gm.Point(4, 0, space=space)),
+        (holed, [(4, 0), (2, 1), (2, -1)], gm.Point(4, 0, space=space)),
+        (
+            shell,
+            [(4, -1), (6, -1), (6, 1), (4, 1)],
+            gm.LineString([(4, -1), (4, 1)], space=space),
+        ),
+    ):
+        clip = gm.Polygon(other, space=space)
+        for a, b in ((region, clip), (clip, region)):
+            result = gm.intersection(a, b)
+            assert result.geometry_type == expected.geometry_type
+            assert gm.equals(result, expected)
+
+
+def test_spherical_convex_intersection_clips_planes_not_infinite_edges() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    left = gm.Polygon([(-4, -3), (2, -3), (2, 3), (-4, 3)], space=space)
+    right = gm.Polygon([(-1, -2), (4, -2), (4, 2), (-1, 2)], space=space)
+    # The first half-space clips a source edge west of its defining finite
+    # arc. Only intersections surviving all four half-spaces may be published.
+    # A third operand uses the independent general arrangement.
+    expected = gm.intersection_all([left, right, right])
+    for a, b in ((left, right), (right, left)):
+        result = gm.intersection(a, b)
+        assert gm.equals(result, expected)
+        probes = gm.points([0, -3, 3], [0, 0, 0], space=space)
+        np.testing.assert_array_equal(gm.contains(result, probes), [True, False, False])
+    inner = gm.Polygon([(-1, -1), (1, -1), (0, 1)], space=space)
+    # Successive cuts between adjacent clip planes recover the *authored*
+    # corner, not a reconstruction from two rounded planes.
+    assert gm.equals(gm.intersection(left, inner), inner)
+    assert gm.equals(gm.intersection(inner, left), inner)
+
+
+def test_spherical_touching_hole_and_binary_selections() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    outer = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    touching = gm.Polygon(outer, holes=[[(10, 10), (8, 4), (4, 8)]], space=space)
+    assert gm.covers(touching, gm.Point(10, 10, space=space))
+    assert not gm.covers(touching, gm.Point(7, 7, space=space))
+    assert gm.contains(touching, gm.Point(0, 0, space=space))
+    a = gm.Polygon(outer, holes=[[(-4, -4), (-4, 4), (4, 4), (4, -4)]], space=space)
+    b = gm.Polygon([(-6, -6), (6, -6), (6, 6), (-6, 6)], space=space)
+    probes = gm.points([0, 5, 8, 12], 0.0, space=space)
+    for result, inside in (
+        (gm.intersection(a, b), [False, True, False, False]),
+        (gm.union(a, b), [True, True, True, False]),
+        (gm.difference(a, b), [False, False, True, False]),
+        (gm.symmetric_difference(a, b), [True, False, True, False]),
+    ):
+        np.testing.assert_array_equal(gm.contains(result, probes), inside)
+
+
+def test_original_spherical_point_set_uses_angle_identity() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    positive = math.nextafter(0.0, 1.0)
+    sites = gm.MultiPoint([(0, 0), (4, 10), (12, 90)], space=space)
+    probes = gm.points([positive, 0, 364, -71], [0, 0, 10, 90], space=space)
+    np.testing.assert_array_equal(gm.contains(sites, probes), [False, True, True, True])
+
+
 def test_spherical_coordinate_batches_distinguish_line_interior_and_endpoint() -> None:
     space = gm.Space(crs=4326, model='spherical')
     line = gm.LineString([(-10, 0), (10, 0)], space=space)

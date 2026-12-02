@@ -9,6 +9,7 @@
 mod atoms;
 mod boundary;
 mod cells;
+mod convex;
 mod coverage;
 mod decomposition;
 mod derived;
@@ -47,6 +48,7 @@ impl crate::HeapSize for SphericalPointOperand {
     fn heap_bytes(&self) -> usize {
         match &self.0 {
             SphericalPointOperandInner::Direct(direct) => direct.heap_bytes(),
+            SphericalPointOperandInner::Convex(shell) => shell.heap_bytes(),
             SphericalPointOperandInner::Original(original) => original
                 .cells
                 .heap_bytes()
@@ -108,33 +110,45 @@ pub(crate) struct SphericalPointOperand(SphericalPointOperandInner);
 
 enum SphericalPointOperandInner {
     Direct(direct::DirectSphericalPointOperand),
+    Convex(Box<convex::ConvexShell>),
     Original(Box<OriginalSphericalPointOperand>),
 }
 
 struct OriginalSphericalPointOperand {
     cells: cells::OriginalCells,
     rows: support::RowSupport,
+    outside: Option<direct::OutsideWedge>,
 }
 
 impl SphericalPointOperand {
     pub(crate) fn build(shape: &Shape, frame: GeographicFrame) -> Result<Self> {
-        if let Some(direct) = direct::DirectSphericalPointOperand::try_build(shape, frame)? {
-            return Ok(Self(SphericalPointOperandInner::Direct(direct)));
+        if let Some(shell) = convex::ConvexShell::prepare(shape, frame)? {
+            return Ok(Self(SphericalPointOperandInner::Convex(Box::new(shell))));
         }
-        let cells = cells::OriginalCells::build(SourceCatalog::collect(
+        let sources = SourceCatalog::collect(
             TopologyDomain::Spherical(frame),
             std::iter::once(shape),
             CoordinateAxes::XY,
-        )?)?;
+        )?;
+        if let Some(direct) = direct::DirectSphericalPointOperand::from_sites(&sources)? {
+            return Ok(Self(SphericalPointOperandInner::Direct(direct)));
+        }
+        let cells = cells::OriginalCells::build(sources)?;
         let rows = cells.support_cells().original_composition(false)?.rows;
+        let outside = direct::OutsideWedge::build(shape, &cells, &rows)?;
         Ok(Self(SphericalPointOperandInner::Original(Box::new(
-            OriginalSphericalPointOperand { cells, rows },
+            OriginalSphericalPointOperand {
+                cells,
+                rows,
+                outside,
+            },
         ))))
     }
 
     pub(crate) fn frame(&self) -> GeographicFrame {
         match &self.0 {
             SphericalPointOperandInner::Direct(direct) => direct.frame(),
+            SphericalPointOperandInner::Convex(_) => GeographicFrame::crs84(),
             SphericalPointOperandInner::Original(original) => {
                 original.cells.sources.spherical_frame()
             },
@@ -174,7 +188,11 @@ impl PreparedSphericalPoints {
     ) -> Result<crate::geometry::Loc> {
         match &self.operand.as_ref().0 {
             SphericalPointOperandInner::Direct(direct) => direct.location(point),
+            SphericalPointOperandInner::Convex(shell) => shell.location(point),
             SphericalPointOperandInner::Original(original) => {
+                if let Some(loc) = original.outside.as_ref().and_then(|w| w.location(point)) {
+                    return Ok(loc);
+                }
                 original
                     .cells
                     .locate_row_point(&original.rows, 0, point, &mut self.spans)
@@ -182,16 +200,26 @@ impl PreparedSphericalPoints {
         }
     }
 
-    /// Resolve an ordered point group using shared atlas sweeps or batched S2
-    /// location queries. A group error does not identify a row; callers with
-    /// indexed errors must replay it.
+    /// Resolve an ordered group on original angular sites. A group error does
+    /// not identify a row; callers with indexed errors must replay it.
     pub(crate) fn locations(
         &mut self,
         points: &[crate::geometry::Point],
     ) -> Result<Vec<crate::geometry::Loc>> {
         match &self.operand.as_ref().0 {
             SphericalPointOperandInner::Direct(direct) => direct.locations(points),
+            SphericalPointOperandInner::Convex(shell) => {
+                points.iter().map(|&p| shell.location(p)).collect()
+            },
             SphericalPointOperandInner::Original(original) => {
+                if let Some(wedge) = &original.outside {
+                    return wedge.locations(
+                        &original.cells,
+                        &original.rows,
+                        points,
+                        &mut self.spans,
+                    );
+                }
                 original
                     .cells
                     .locate_row_points(&original.rows, 0, points, &mut self.spans)
@@ -232,11 +260,13 @@ pub(crate) fn spherical_overlay<S: Borrow<Shape>, M: ChartMetric>(
 ) -> Result<Shape> {
     let refs = inputs.iter().map(Borrow::borrow).collect::<Vec<_>>();
     let axes = overlay::overlay_declared_axes(&refs, operation);
-    if let TopologyDomain::Spherical(frame) = context.domain()
-        && let Some(output) =
-            direct::try_direct_spherical_overlay(&refs, operation, axes, strict, frame)?
+    if let [left, right] = refs.as_slice()
+        && operation == OverlayOp::Intersection
+        && axes == CoordinateAxes::XY
+        && let TopologyDomain::Spherical(frame) = context.domain()
+        && let Some(result) = convex::intersection(left, right, frame)?
     {
-        return Ok(output);
+        return Ok(result);
     }
     let sources = SourceCatalog::collect(context.domain(), refs.iter().copied(), axes)?;
     let output = cells::OriginalCells::build(sources)?.overlay(operation, axes, strict, context)?;

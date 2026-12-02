@@ -526,33 +526,6 @@ impl GeographicFrame {
         self.spherical_direction_general(point)
     }
 
-    /// Batch conversion of native records to spherical unit rays.
-    ///
-    /// Specializes the common CRS84 degree frame outside the loop to eliminate
-    /// repeated per-point frame checks and `proj_sys` period lookups.
-    pub(crate) fn spherical_directions(
-        self,
-        points: &[Point],
-        out: &mut Vec<gometry_spherical_sys::Ray>,
-    ) -> Result<()> {
-        out.clear();
-        out.reserve(points.len());
-        if self == Self::crs84() {
-            for &point in points {
-                out.push(gometry_spherical_sys::Ray {
-                    coordinates: crs84_spherical_direction(point)?,
-                });
-            }
-        } else {
-            for &point in points {
-                out.push(gometry_spherical_sys::Ray {
-                    coordinates: self.spherical_direction_general(point)?,
-                });
-            }
-        }
-        Ok(())
-    }
-
     fn spherical_direction_general(self, point: Point) -> Result<[f64; 3]> {
         if !point.x.is_finite() {
             return Err(GeometryErrorKind::message(

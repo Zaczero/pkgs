@@ -61,7 +61,7 @@ add_subdirectory("${CMAKE_CURRENT_BINARY_DIR}/sources/abseil-cpp-20260817.0"
 add_subdirectory("${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0"
                  s2 EXCLUDE_FROM_ALL)
 
-add_library(gometry_spherical STATIC bridge.cc selected_query.cc direct_ops.cc)
+add_library(gometry_spherical STATIC bridge.cc selected_query.cc)
 target_include_directories(gometry_spherical SYSTEM PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0/src"
   "${CMAKE_CURRENT_BINARY_DIR}/sources/abseil-cpp-20260817.0")

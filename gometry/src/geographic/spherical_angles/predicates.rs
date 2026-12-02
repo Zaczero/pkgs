@@ -1300,14 +1300,17 @@ const fn sign_order(sign: ExactSign) -> std::cmp::Ordering {
     }
 }
 
-fn dot_filter(first: [Interval; 3], last: [Interval; 3]) -> Interval {
+pub(crate) fn dot_filter(first: [Interval; 3], last: [Interval; 3]) -> Interval {
     first
         .into_iter()
         .zip(last)
         .fold(Interval::exact(0.0), |sum, (a, b)| sum.add(a.mul(b)))
 }
 
-fn cross_filter([ax, ay, az]: [Interval; 3], [bx, by, bz]: [Interval; 3]) -> [Interval; 3] {
+pub(crate) fn cross_filter(
+    [ax, ay, az]: [Interval; 3],
+    [bx, by, bz]: [Interval; 3],
+) -> [Interval; 3] {
     [
         ay.mul(bz).sub(az.mul(by)),
         az.mul(bx).sub(ax.mul(bz)),
@@ -1421,7 +1424,9 @@ pub(crate) fn crs84_open_face_enclosure(point: Point) -> Result<[Interval; 3]> {
     bounded_direction_enclosure::<5>(point, &mut Unmetered)
 }
 
-fn bounded_direction_enclosure<const TERMS: usize>(
+/// Outward Cartesian enclosure for a finite CRS84 point on the principal sheet.
+/// The alternating-series length sets only the filter cost and width.
+pub(crate) fn bounded_direction_enclosure<const TERMS: usize>(
     point: Point,
     work: &mut impl Work,
 ) -> Result<[Interval; 3]> {
