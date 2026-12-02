@@ -301,3 +301,16 @@ diff --git a/src/s2/util/math/exactfloat/exactfloat.cc b/src/s2/util/math/exactf
        }
        prev_loop_.store(i, std::memory_order_relaxed);
      }
+
+--- a/src/s2/s2lax_polygon_shape.h
++++ b/src/s2/s2lax_polygon_shape.h
+@@ -285,7 +285,8 @@
+       if (num_loops() <= kMaxLinearSearchLoops) {
+         while (start[1] <= static_cast<uint32_t>(e)) ++start;
+       } else {
+-        start = std::upper_bound(start + 1, start + num_loops(), e) - 1;
++        start = std::upper_bound(start + 1, start + num_loops(),
++                                 static_cast<uint32_t>(e)) - 1;
+       }
+     }
+     prev_loop_.store(start - &loop_starts_[0], std::memory_order_relaxed);

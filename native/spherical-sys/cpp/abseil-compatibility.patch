@@ -34,3 +34,21 @@ Base: Abseil 20260817.0
    }
    const Hash& hash;
    size_t seed;
+
+--- a/absl/container/internal/raw_hash_set.h
++++ b/absl/container/internal/raw_hash_set.h
+@@ -1487,12 +1487,12 @@
+   void RunWithReentrancyGuard(F f) {
+ #ifdef NDEBUG
+     f();
+-    return;
+-#endif
++#else
+     const HashtableCapacity cap = maybe_invalid_capacity();
+     set_capacity(HashtableCapacity::CreateReentrance());
+     f();
+     set_capacity(cap);
++#endif
+   }
+ 
+   // Asserts that the capacity is not a sentinel invalid value.
