@@ -52,3 +52,22 @@ Base: Abseil 20260817.0
    }
  
    // Asserts that the capacity is not a sentinel invalid value.
+@@ -3734,10 +3734,8 @@
+   // Asserts that hash and equal functors provided by the user are consistent,
+   // meaning that `eq(k1, k2)` implies `hash(k1)==hash(k2)`.
+   template <class K>
+-  void AssertHashEqConsistent(const K& key) {
+-#ifdef NDEBUG
+-    return;
+-#endif
++  void AssertHashEqConsistent([[maybe_unused]] const K& key) {
++#ifndef NDEBUG
+     // If the hash/eq functors are known to be consistent, then skip validation.
+     if (std::is_same_v<hasher, absl::container_internal::StringHash> &&
+         std::is_same_v<key_equal, absl::container_internal::StringEq>) {
+@@ -3769,4 +3767,5 @@
+     // We only do validation for small tables so that it's constant time.
+     if (capacity() > 16) return;
+     IterateOverFullSlots(common(), sizeof(slot_type), assert_consistent);
++#endif
+   }
