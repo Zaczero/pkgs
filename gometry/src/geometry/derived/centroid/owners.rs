@@ -154,6 +154,8 @@ pub(super) enum CentroidDimension {
     Areal,
     Lineal,
     Puntal,
+    /// A zero-length SQL/MM value counts its stored stations, including repeats.
+    StoredStations,
 }
 
 pub(super) struct OwnerAdmission<'owner> {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::geometry::Shape;
+use crate::geometry::derived::extended_area_weight;
 use crate::geometry::numerics::product_sum::PRODUCT_MIN_EXP;
 
 /// Polygon area in one common, power-of-two-normalized frame for the shell
@@ -188,8 +189,7 @@ pub(in crate::geometry) fn exact_shape_area(shape: &Shape) -> Result<ExactDyadic
 /// Rescale a stored polygon or multipart polygon before rounding its source area.
 pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
     if shape.extended_kind().is_some() {
-        // Arc segments have no exact rational area; scale the binary64 planar area.
-        return Ok(shape.area() * scale * scale);
+        return scaled_area(&extended_area_weight(shape)?, scale);
     }
     scaled_area(&exact_shape_area(shape)?, scale)
 }

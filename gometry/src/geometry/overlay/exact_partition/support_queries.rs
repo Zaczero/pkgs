@@ -100,10 +100,17 @@ pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Resul
         for_each_overlapping_bounds_cross_pair, for_each_overlapping_bounds_pair,
     };
     let (inventory, curved) = ExactSourceInventory::from_occupied_area_shape(shape)?;
+    let parcel_area = |parcel: &Shape| {
+        if scale.to_bits() == 1.0_f64.to_bits() {
+            Ok(parcel.area())
+        } else {
+            crate::geometry::shape_area_scaled(parcel, scale)
+        }
+    };
     // With no competing areal support, no enclosure is needed. The value
     // uses the same analytic ring measurement as a standalone curved parcel.
     if let ([only], None) = (curved.as_slice(), &inventory) {
-        return Ok(only.area() * scale * scale);
+        return parcel_area(only);
     }
     let mut area = 0.0;
     if !curved.is_empty() {
@@ -161,7 +168,7 @@ pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Resul
             }
         }
         for parcel in curved {
-            area += parcel.area() * scale * scale;
+            area += parcel_area(parcel)?;
         }
     }
     if let Some(inventory) = inventory {

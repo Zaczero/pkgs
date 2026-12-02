@@ -9,13 +9,13 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::error::Result;
-use crate::geometry::numerics::product::exact_power_of_two;
+use crate::geometry::numerics::product::{exact_power_of_two, two_sum};
 use crate::geometry::numerics::product_sum::ExactSum;
 use crate::geometry::segments::stored_orientation_sum;
 use crate::geometry::{
-    Bounds, CoordSeq, CoordSeqBuilder, Coordinates, ExpansionBudget, ExtendedParts, ExtendedShape,
-    GeometryErrorKind, GeometryKind, LineSeq, MultiLineString, MultiMember, MultiPolygon, Point,
-    Polygon, Ring, Shape,
+    Bounds, CoordSeq, CoordSeqBuilder, ExpansionBudget, ExtendedParts, ExtendedShape,
+    GeometryErrorKind, GeometryKind, LineSeq, MultiLineString, MultiMember, MultiPolygon, Polygon,
+    Ring, Shape,
 };
 
 /// One arc section `(p0, p1, p2)`: the circle through the three points, traversed from `p0`
@@ -219,17 +219,10 @@ impl Arc {
         }
     }
 
-    /// Circular segment and arc centroids both lie on the perpendicular chord
-    /// bisector. Use a height from the chord, not center plus nearly one radius.
-    fn centroid_offset(
-        self,
-        p0: (f64, f64),
-        p2: (f64, f64),
-        origin: (f64, f64),
-        segment: bool,
-    ) -> (f64, f64) {
+    /// Displacement of an arc or segment centroid from the chord midpoint
+    /// (the diameter midpoint for a three-station full circle).
+    fn centroid_displacement(self, segment: bool) -> (f64, f64) {
         let Self::Circular {
-            midpoint: center,
             outward,
             radius,
             sweep,
@@ -237,10 +230,10 @@ impl Arc {
             ..
         } = self
         else {
-            unreachable!("circular centroid needs a noncollinear arc");
+            unreachable!("circular centroid");
         };
         let Some(c) = chord else {
-            return difference(center, origin);
+            return (0.0, 0.0);
         };
         let theta = sweep.abs();
         let height = if theta <= 1.0 {
@@ -271,11 +264,7 @@ impl Arc {
             };
             radius * (from_center - c.cos)
         };
-        let local = midpoint(difference(p0, origin), difference(p2, origin));
-        (
-            outward.0.mul_add(height, local.0),
-            outward.1.mul_add(height, local.1),
-        )
+        (outward.0 * height, outward.1 * height)
     }
 
     /// Number of equal-angle chords for this arc: at least one per quarter turn.
@@ -646,12 +635,12 @@ impl RingArea {
 /// leaves; measurement and linearization therefore need neither recursive shape
 /// dispatch nor a temporary vector of sections.
 #[derive(Clone, Copy)]
-enum CurveSection<'a> {
+pub(in crate::geometry) enum CurveSection<'a> {
     Straight(&'a CoordSeq),
     Circular(&'a CoordSeq),
 }
 
-fn curve_sections(curve: &Shape) -> impl Iterator<Item = CurveSection<'_>> {
+pub(in crate::geometry) fn curve_sections(curve: &Shape) -> impl Iterator<Item = CurveSection<'_>> {
     let parts = if let Shape::Extended(ext) = curve
         && let ExtendedShape::CompoundCurve(sections) = ext.as_ref()
     {
@@ -803,328 +792,148 @@ pub(crate) fn closed_curve_is_ccw(curve: &Shape) -> bool {
         }
 }
 
-/// First moments about a fixed origin. The weight is a length for curves, a signed area for
-/// surfaces, or a count for points.
-#[derive(Clone, Copy, Default)]
-struct Moments {
-    weight: f64,
-    x: f64,
-    y: f64,
+/// One curved section measured in a uniform binary frame. Scaling cannot
+/// change a circle into an ellipse. Decline a scale that would round a stored
+/// ordinate; the ordinary arc owner retains the original determinant there.
+pub(in crate::geometry) struct MeasuredArc {
+    arc: Arc,
+    shift: i32,
 }
 
-impl Moments {
-    fn add(&mut self, weight: f64, (x, y): (f64, f64)) {
-        self.weight += weight;
-        self.x = weight.mul_add(x, self.x);
-        self.y = weight.mul_add(y, self.y);
-    }
-
-    const fn add_signed(&mut self, other: Self, sign: f64) {
-        self.weight = sign.mul_add(other.weight, self.weight);
-        self.x = sign.mul_add(other.x, self.x);
-        self.y = sign.mul_add(other.y, self.y);
-    }
-
-    fn centroid(self, (ox, oy): (f64, f64)) -> Option<(f64, f64)> {
-        (self.weight.is_normal()).then_some((ox + self.x / self.weight, oy + self.y / self.weight))
-    }
-}
-
-/// Planar centroid of a curve or surface from closed-form binary64 moments: area-weighted
-/// over surfaces, length-weighted over curves, and the mean of the stored points when both
-/// vanish, the dimension cascade simple features follow. Polyhedral and TIN patches count
-/// their XY projection.
-pub(crate) fn centroid(shape: &Shape) -> Result<Shape> {
-    let Some(bounds) = shape.bounds() else {
-        return Ok(Shape::empty_point());
-    };
-    let origin = (bounds.minx(), bounds.miny());
-    let mut area = Moments::default();
-    surface_moments(shape, origin, &mut area);
-    let centroid = area.centroid(origin).or_else(|| {
-        let mut length = Moments::default();
-        curve_moments(shape, origin, &mut length);
-        length.centroid(origin)
-    });
-    let (x, y) = centroid
-        .or_else(|| {
-            let mut points = Moments::default();
-            point_moments(shape, origin, &mut points);
-            points.centroid(origin)
-        })
-        .unwrap_or(origin);
-    Ok(Shape::Point(Point::new(x, y)?))
-}
-
-/// Signed area moments of every surface in `shape`: each exterior counts positive and each
-/// hole negative, whatever their stored orientation.
-fn surface_moments(shape: &Shape, origin: (f64, f64), total: &mut Moments) {
-    let mut add_rings = |rings: &mut dyn Iterator<Item = Moments>| {
-        for (index, ring) in rings.enumerate() {
-            let exterior = index == 0;
-            let sign = if (ring.weight >= 0.0) == exterior {
-                1.0
-            } else {
-                -1.0
-            };
-            total.add_signed(ring, sign);
-        }
-    };
-    match shape {
-        Shape::Polygon(polygon) => {
-            add_rings(&mut polygon.rings().map(|ring| path_ring_moments(ring, origin)));
-        },
-        Shape::MultiPolygon(polygons) => {
-            for polygon in polygons.iter() {
-                add_rings(&mut polygon.rings().map(|ring| path_ring_moments(ring, origin)));
-            }
-        },
-        Shape::Extended(extended) => match extended.as_ref() {
-            ExtendedShape::CurvePolygon(rings) => add_rings(
-                &mut rings
-                    .as_slice()
-                    .iter()
-                    .map(|ring| curve_ring_moments(ring, origin)),
-            ),
-            ExtendedShape::Triangle(coords) => {
-                add_rings(&mut std::iter::once(path_ring_moments(coords, origin)));
-            },
-            ExtendedShape::MultiSurface(members)
-            | ExtendedShape::PolyhedralSurface(members)
-            | ExtendedShape::Tin(members) => {
-                for member in members.as_slice() {
-                    surface_moments(member, origin, total);
-                }
-            },
-            ExtendedShape::CircularString(_)
-            | ExtendedShape::CompoundCurve(_)
-            | ExtendedShape::MultiCurve(_) => {},
-        },
-        Shape::GeometryCollection(collection) => {
-            for member in collection {
-                surface_moments(member, origin, total);
-            }
-        },
-        Shape::Point(_)
-        | Shape::MultiPoint(_)
-        | Shape::LineString(_)
-        | Shape::MultiLineString(_)
-        | Shape::Empty(..) => {},
-    }
-}
-
-/// Signed area moments of a straight closed ring.
-fn path_ring_moments<C: Coordinates + ?Sized>(ring: &C, origin: (f64, f64)) -> Moments {
-    let mut moments = RingMoments::new(origin);
-    moments.path(ring);
-    moments.finish()
-}
-
-/// Signed area moments of a closed `LineString`, `CircularString` or `CompoundCurve` ring.
-fn curve_ring_moments(ring: &Shape, origin: (f64, f64)) -> Moments {
-    let mut moments = RingMoments::new(origin);
-    for section in curve_sections(ring) {
-        match section {
-            CurveSection::Straight(coords) => moments.path(coords),
-            CurveSection::Circular(coords) => moments.arcs(coords),
-        }
-    }
-    moments.finish()
-}
-
-/// Shoelace moments of a ring's chords plus the circular segment between each arc and its
-/// chord, relative to `origin`.
-struct RingMoments {
-    origin: (f64, f64),
-    twice_area: f64,
-    sixfold_x: f64,
-    sixfold_y: f64,
-    segments: Moments,
-}
-
-impl RingMoments {
-    const fn new(origin: (f64, f64)) -> Self {
-        Self {
-            origin,
-            twice_area: 0.0,
-            sixfold_x: 0.0,
-            sixfold_y: 0.0,
-            segments: Moments {
-                weight: 0.0,
-                x: 0.0,
-                y: 0.0,
-            },
-        }
-    }
-
-    fn edge(&mut self, a: (f64, f64), b: (f64, f64)) {
-        let (ax, ay) = (a.0 - self.origin.0, a.1 - self.origin.1);
-        let (bx, by) = (b.0 - self.origin.0, b.1 - self.origin.1);
-        let cross = ax.mul_add(by, -(bx * ay));
-        self.twice_area += cross;
-        self.sixfold_x = (ax + bx).mul_add(cross, self.sixfold_x);
-        self.sixfold_y = (ay + by).mul_add(cross, self.sixfold_y);
-    }
-
-    fn path<C: Coordinates + ?Sized>(&mut self, points: &C) {
-        let mut previous = None;
-        for point in points.iter_coords() {
-            if let Some(start) = previous {
-                self.edge(start, (point.x, point.y));
-            }
-            previous = Some((point.x, point.y));
-        }
-    }
-
-    fn arcs(&mut self, coords: &CoordSeq) {
-        for [p0, p1, p2] in arcs(coords) {
-            let arc = Arc::new(p0, p1, p2);
-            if matches!(arc, Arc::Circular { .. }) {
-                self.edge(p0, p2);
-                let area = arc.segment_area();
-                if area != 0.0 {
-                    self.segments
-                        .add(area, arc.centroid_offset(p0, p2, self.origin, true));
-                }
-            } else {
-                self.edge(p0, p1);
-                self.edge(p1, p2);
-            }
-        }
-    }
-
-    fn finish(self) -> Moments {
-        let mut moments = Moments {
-            weight: self.twice_area / 2.0,
-            x: self.sixfold_x / 6.0,
-            y: self.sixfold_y / 6.0,
+impl MeasuredArc {
+    pub(in crate::geometry) fn new(points: [(f64, f64); 3]) -> Option<Self> {
+        let maximum = points
+            .iter()
+            .fold(0.0_f64, |m, (x, y)| m.max(x.abs()).max(y.abs()));
+        let shift = normalization_shift(maximum);
+        let scale = exact_power_of_two(shift);
+        let [a, b, c] = points.map(|(x, y)| (x * scale, y * scale));
+        let (shift, [a, b, c]) = if shift == 0
+            || [a, b, c]
+                .iter()
+                .zip(points)
+                .all(|((x, y), original)| (x / scale, y / scale) == original)
+        {
+            (shift, [a, b, c])
+        } else {
+            (0, points)
         };
-        moments.add_signed(self.segments, 1.0);
-        moments
+        let arc = Arc::new(a, b, c);
+        matches!(arc, Arc::Circular { .. }).then_some(Self { arc, shift })
     }
-}
 
-/// Accumulate a straight boundary without an indirect callback per vertex.
-fn path_moments(points: &CoordSeq, origin: (f64, f64), total: &mut Moments) {
-    for (x, y) in points.xs().windows(2).zip(points.ys().windows(2)) {
-        if let (&[x0, x1], &[y0, y1]) = (x, y) {
-            total.add(
-                (x1 - x0).hypot(y1 - y0),
-                (x0.midpoint(x1) - origin.0, y0.midpoint(y1) - origin.1),
-            );
+    /// The arc length or signed segment area as a dyadic approximation.
+    /// Keep the geometric scale outside the dimensionless angular factor:
+    /// an area or first moment need not itself fit binary64.
+    pub(in crate::geometry) fn weight(&self, area: bool) -> Result<crate::geometry::ExactDyadic> {
+        use crate::geometry::ExactDyadic;
+        let Arc::Circular {
+            radius,
+            sweep,
+            chord,
+            ..
+        } = self.arc
+        else {
+            unreachable!("measured circular section")
+        };
+        let theta = sweep.abs();
+        let local = if area {
+            self.arc.segment_area()
+        } else {
+            arc_length(radius, theta, chord)
+        };
+        if local.is_normal() {
+            // Reuse the ordinary analytic estimate, but carry its binary
+            // exponent to the reduction rather than undoing the scale in f64.
+            let mut weight = ExactDyadic::from_f64(local);
+            let shift = i64::from(self.shift);
+            weight.exponent =
+                weight
+                    .exponent
+                    .wrapping_sub(if area { shift.wrapping_mul(2) } else { shift });
+            return Ok(weight);
         }
+        let (base, factor) = if let Some(c) = chord
+            && theta <= 1.0
+        {
+            let length = arc_length(radius, theta, Some(c));
+            (
+                length,
+                if area {
+                    normalized_excess(theta) * 0.5
+                } else {
+                    1.0
+                },
+            )
+        } else {
+            (
+                radius,
+                if area {
+                    (theta - theta.sin()) * 0.5
+                } else {
+                    theta
+                },
+            )
+        };
+        if !(base.is_finite() && factor.is_finite() && theta.is_finite()) {
+            return Err(GeometryErrorKind::unrepresentable_output("arc measurement"));
+        }
+        let mut size = ExactDyadic::from_f64(base);
+        if !size.is_zero() {
+            size.exponent = size.exponent.wrapping_sub(i64::from(self.shift));
+        }
+        let mut weight = size.try_product(&ExactDyadic::from_f64(factor))?;
+        if area {
+            weight = weight.try_product(&size)?;
+            if theta <= 1.0 && chord.is_some() {
+                weight = weight.try_product(&ExactDyadic::from_f64(theta))?;
+            }
+            if sweep < 0.0 {
+                weight = weight.neg();
+            }
+        }
+        Ok(weight)
     }
-}
 
-/// Length moments of every curve and surface boundary in `shape`.
-fn curve_moments(shape: &Shape, origin: (f64, f64), total: &mut Moments) {
-    let polygon_boundary = |polygon: &Polygon, total: &mut Moments| {
-        for ring in polygon.rings() {
-            path_moments(ring.coords(), origin, total);
-        }
-    };
-    match shape {
-        Shape::LineString(line) => path_moments(line.as_coords(), origin, total),
-        Shape::MultiLineString(lines) => {
-            for line in lines.iter() {
-                path_moments(line.as_coords(), origin, total);
+    pub(in crate::geometry) fn center(
+        &self,
+        points: [(f64, f64); 3],
+        area: bool,
+    ) -> Result<[crate::geometry::ExactDyadic; 2]> {
+        use crate::geometry::ExactDyadic;
+        let [start, middle, end] = points;
+        let end = if start == end { middle } else { end };
+        let (dx, dy) = self.arc.centroid_displacement(area);
+        let coordinate = |a, b, d: f64| {
+            if !d.is_finite() {
+                return Err(GeometryErrorKind::unrepresentable_output("centroid"));
             }
-        },
-        Shape::Polygon(polygon) => polygon_boundary(polygon, total),
-        Shape::MultiPolygon(polygons) => {
-            for polygon in polygons.iter() {
-                polygon_boundary(polygon, total);
-            }
-        },
-        Shape::GeometryCollection(collection) => {
-            for member in collection {
-                curve_moments(member, origin, total);
-            }
-        },
-        Shape::Extended(extended) => match extended.as_ref() {
-            ExtendedShape::CircularString(coords) => {
-                for [p0, p1, p2] in arcs(coords) {
-                    match Arc::new(p0, p1, p2) {
-                        Arc::Linear => {
-                            for (a, b) in [(p0, p1), (p1, p2)] {
-                                total.add(
-                                    (b.0 - a.0).hypot(b.1 - a.1),
-                                    (a.0.midpoint(b.0) - origin.0, a.1.midpoint(b.1) - origin.1),
-                                );
-                            }
-                        },
-                        arc @ Arc::Circular { .. } => {
-                            total.add(
-                                arc.length(p0, p1, p2),
-                                arc.centroid_offset(p0, p2, origin, false),
-                            );
-                        },
+            let (sum, residual) = two_sum(a, b);
+            let half = 0.5 * sum;
+            let center =
+                if sum.is_finite() && residual == 0.0 && (half * 2.0).to_bits() == sum.to_bits() {
+                    ExactDyadic::from_f64(half)
+                } else {
+                    let mut sum = ExactDyadic::from_f64(a).try_add(ExactDyadic::from_f64(b))?;
+                    if !sum.is_zero() {
+                        sum.exponent = sum.exponent.wrapping_sub(1);
                     }
-                }
-            },
-            ExtendedShape::Triangle(coords) => path_moments(coords, origin, total),
-            ExtendedShape::CompoundCurve(members)
-            | ExtendedShape::CurvePolygon(members)
-            | ExtendedShape::MultiCurve(members)
-            | ExtendedShape::MultiSurface(members)
-            | ExtendedShape::PolyhedralSurface(members)
-            | ExtendedShape::Tin(members) => {
-                for member in members.as_slice() {
-                    curve_moments(member, origin, total);
-                }
-            },
-        },
-        Shape::Point(_) | Shape::MultiPoint(_) | Shape::Empty(..) => {},
-    }
-}
+                    sum
+                };
+            if d == 0.0 {
+                return Ok(center);
+            }
 
-/// Count moments of every stored point in `shape`.
-fn point_moments(shape: &Shape, origin: (f64, f64), total: &mut Moments) {
-    match shape {
-        Shape::Point(point) => total.add(1.0, (point.x - origin.0, point.y - origin.1)),
-        Shape::MultiPoint(points) => {
-            for point in points {
-                total.add(1.0, (point.x - origin.0, point.y - origin.1));
+            let mut offset = ExactDyadic::from_f64(d);
+            if !offset.is_zero() {
+                offset.exponent = offset.exponent.wrapping_sub(i64::from(self.shift));
             }
-        },
-        Shape::LineString(line) => add_points(line.as_coords(), origin, total),
-        Shape::MultiLineString(lines) => {
-            for line in lines.iter() {
-                add_points(line.as_coords(), origin, total);
-            }
-        },
-        Shape::Polygon(polygon) => {
-            for ring in polygon.rings() {
-                add_points(ring, origin, total);
-            }
-        },
-        Shape::MultiPolygon(polygons) => {
-            for polygon in polygons.iter() {
-                for ring in polygon.rings() {
-                    add_points(ring, origin, total);
-                }
-            }
-        },
-        Shape::GeometryCollection(collection) => {
-            for member in collection {
-                point_moments(member, origin, total);
-            }
-        },
-        Shape::Extended(extended) => match extended.parts() {
-            ExtendedParts::Coords(coords) => add_points(coords, origin, total),
-            ExtendedParts::Members(members) => {
-                for member in members {
-                    point_moments(member, origin, total);
-                }
-            },
-        },
-        Shape::Empty(..) => {},
-    }
-}
-
-fn add_points<C: Coordinates + ?Sized>(points: &C, origin: (f64, f64), total: &mut Moments) {
-    for point in points.iter_coords() {
-        total.add(1.0, (point.x - origin.0, point.y - origin.1));
+            center.try_add(offset)
+        };
+        Ok([
+            coordinate(start.0, end.0, dx)?,
+            coordinate(start.1, end.1, dy)?,
+        ])
     }
 }
 

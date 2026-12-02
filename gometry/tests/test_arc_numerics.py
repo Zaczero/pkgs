@@ -111,3 +111,71 @@ def test_curve_polygon_subtracts_holes_before_overflowing_ring_areas() -> None:
     ring = gm.CompoundCurve([[(0, 0), (2e154, 0)], [(2e154, 0), (0, 2e154), (0, 0)]])
     assert gm.CurvePolygon(ring).area == math.inf
     assert gm.CurvePolygon(ring, holes=[ring]).area == 0.0
+
+
+@pytest.mark.parametrize('scale', [1e-200, 1e-130, 1e130, 1e200])
+def test_centroid_keeps_analytic_weights_outside_coordinate_range(scale: float) -> None:
+    coords = [(0, 0), (3 * scale, 0), (0, 3 * scale)]
+    triangle = gm.Triangle(coords)
+    parcel = gm.CurvePolygon(coords)
+    center = gm.Polygon(coords).centroid()
+    for value in (
+        triangle,
+        parcel,
+        gm.TIN([triangle]),
+        gm.MultiSurface([parcel]),
+        gm.GeometryCollection([gm.Point(42, -7), gm.GeometryCollection([triangle])]),
+    ):
+        actual = value.centroid()
+        assert (actual.x / scale, actual.y / scale) == pytest.approx(
+            (center.x / scale, center.y / scale), rel=2e-15, abs=0
+        )
+
+    arc = gm.CircularString([(0, 0), (scale, scale), (2 * scale, 0)])
+    cap = _segment(arc)
+    for value, height in (
+        (arc, 2 / math.pi),
+        (gm.MultiCurve([arc]), 2 / math.pi),
+        (cap, 4 / (3 * math.pi)),
+        (gm.GeometryCollection([cap, arc]), 4 / (3 * math.pi)),
+    ):
+        p = value.centroid()
+        assert (p.x / scale, p.y / scale) == pytest.approx(
+            (1, height), rel=3e-15, abs=0
+        )
+
+
+@pytest.mark.parametrize(('factor', 'side'), [(1e-200, 1e200), (1e200, 1e-200)])
+def test_sqlmm_areas_scale_to_metres_before_rounding(
+    factor: float, side: float
+) -> None:
+    space = gm.Space(
+        crs=f'+proj=utm +zone=32 +datum=WGS84 +to_meter={factor} +type=crs'
+    )
+    points = [(0, 0), (side, 0), (0, side)]
+    triangle = gm.Triangle(points, space=space)
+    straight = gm.CurvePolygon(points, space=space)
+    circle = gm.CurvePolygon(
+        gm.CircularString([(-side, 0), (side, 0), (-side, 0)], space=space)
+    )
+    assert gm.area(gm.Polygon(points, space=space), unit='meters') == pytest.approx(0.5)
+    for shape, expected in (
+        (triangle, 0.5),
+        (gm.TIN([triangle]), 0.5),
+        (straight, 0.5),
+        (circle, math.pi),
+        (gm.MultiSurface([circle]), math.pi),
+        (gm.GeometryCollection([circle]), math.pi),
+    ):
+        assert gm.area(shape, unit='meters') == pytest.approx(
+            expected, rel=3e-15, abs=0
+        )
+        assert gm.area(gm.GeometryArray([None, shape]), unit='meters')[
+            1
+        ] == pytest.approx(expected, rel=3e-15, abs=0)
+
+
+def test_collapsed_arc_centroid_retains_stored_station_multiplicity() -> None:
+    arc = gm.CircularString([(0, 0), (0, 0), (0, 0)])
+    value = gm.GeometryCollection([arc, gm.Point(4, 0)])
+    assert value.centroid() == gm.Point(1, 0)
