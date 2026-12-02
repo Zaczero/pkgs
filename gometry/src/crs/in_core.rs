@@ -116,38 +116,6 @@ impl InCoreStep {
 }
 
 impl InCoreTransform {
-    /// Whole-box image of the actual raw Mercator family.
-    ///
-    /// These kernels are separable and monotone on the admitted rectangle:
-    /// forward latitude is strictly between the excluded poles; inverse latitude
-    /// is defined throughout the finite plane. Endpoint execution supplies the
-    /// same kernel's rounded range, expanded for publication arithmetic.
-    pub(super) fn raw_mercator_box(
-        &self,
-        source: crate::geometry::Bounds,
-    ) -> Option<crate::geometry::Bounds> {
-        let mut x = [source.minx(), source.maxx()];
-        let mut y = [source.miny(), source.maxy()];
-        if !x.iter().chain(&y).all(|value| value.is_finite()) {
-            return None;
-        }
-        match self {
-            Self::RawWebMercatorForward if y[0] > -90.0 && y[1] < 90.0 => {
-                webmerc::raw_forward_batch_indexed(&mut x, &mut y).ok()?;
-            },
-            Self::RawWebMercatorInverse => {
-                webmerc::raw_inverse_batch_indexed(&mut x, &mut y).ok()?;
-            },
-            Self::RawWebMercatorForward | Self::One(_) | Self::Two { .. } => return None,
-        }
-        Some(crate::geometry::Bounds::new_raw(
-            x[0].next_down(),
-            y[0].next_down(),
-            x[1].next_up(),
-            y[1].next_up(),
-        ))
-    }
-
     /// Actual fixed WGS84 degree/Greenwich-to-Web-Mercator executor.
     pub(super) const fn is_raw_web_mercator_forward(&self) -> bool {
         matches!(self, Self::RawWebMercatorForward)

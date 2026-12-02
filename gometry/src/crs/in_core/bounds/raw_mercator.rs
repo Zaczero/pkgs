@@ -8,9 +8,44 @@
 use super::ProjectionImage;
 use crate::crs::WEB_MERCATOR_RADIUS;
 use crate::crs::in_core::InCoreTransform;
-use crate::crs::in_core::bounds::conformal::latitude;
+use crate::crs::in_core::bounds::conformal::{isometric, latitude};
+use crate::crs::in_core::kernel::{DEG_TO_RAD, RAD_TO_DEG};
 use crate::geometry::Bounds;
 use crate::geometry::interval::Interval;
+
+impl InCoreTransform {
+    /// Outer image of this raw executor, without requiring a single longitude bank.
+    /// Keep the scalar order, including division for inverse longitude but the
+    /// stored reciprocal for inverse latitude. Source covers reverse a different
+    /// operation: they enclose inputs to the forward executor.
+    pub(in crate::crs) fn raw_mercator_box(&self, source: Bounds) -> Option<Bounds> {
+        let x = Interval::from_bounds(source.minx(), source.maxx());
+        let y = Interval::from_bounds(source.miny(), source.maxy());
+        let radius = Interval::exact(WEB_MERCATOR_RADIUS);
+        let (x, y) = match self {
+            Self::RawWebMercatorForward => {
+                let radians = Interval::exact(DEG_TO_RAD);
+                (
+                    x.mul(radians).mul(radius),
+                    isometric(y.mul(radians), Interval::exact(0.0))?.mul(radius),
+                )
+            },
+            Self::RawWebMercatorInverse => {
+                let degrees = Interval::exact(RAD_TO_DEG);
+                let psi = y.mul(Interval::exact(1.0 / WEB_MERCATOR_RADIUS));
+                (
+                    x.div(radius).mul(degrees),
+                    latitude(psi, Interval::exact(0.0)).mul(degrees),
+                )
+            },
+            Self::One(_) | Self::Two { .. } => return None,
+        };
+        [x.lower(), x.upper(), y.lower(), y.upper()]
+            .into_iter()
+            .all(f64::is_finite)
+            .then(|| Bounds::new_raw(x.lower(), y.lower(), x.upper(), y.upper()))
+    }
+}
 
 /// One finite literal bank, including at most one of the two seam spellings.
 ///
