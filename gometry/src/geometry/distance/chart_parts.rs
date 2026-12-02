@@ -1178,13 +1178,13 @@ mod tests {
             target: ChartTarget::Edge {
                 part: &parts.edges[0],
                 minimum: PointEdgeMinimum {
+                    chart_contact: None,
+                    distance: 1.0,
                     parameter: 0.5,
                     origin: crate::geometry::PointEdgeSampleOrigin::Interior,
-                    distance: 1.0,
                     lower_bound: 1.0,
-                    budget_exhausted: false,
                     evaluations: 1,
-                    chart_contact: None,
+                    budget_exhausted: false,
                 },
             },
             ..endpoint
