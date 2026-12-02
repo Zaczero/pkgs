@@ -206,9 +206,13 @@ def test_repr_html_escapes_visible_scalar_header(point) -> None:
 
 def test_array_repr_html_grids_and_caption():
     arr = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(2, 2, 3, 3)])
-    html = arr._repr_html_()
-    assert '<svg' in html
-    assert '2 geometries' in html
+    for html in (arr._repr_html_(), arr._repr_html_svg()):
+        root = ET.fromstring(html)  # ruff: ignore[suspicious-xml-element-tree-usage]
+        assert (
+            root.tag == 'div' and 'gometry-geom-array' in root.attrib['class'].split()
+        )
+        assert '2 geometries' in ''.join(root.itertext())
+        assert len(root.findall('.//{http://www.w3.org/2000/svg}svg')) == 2
 
 
 def test_array_repr_html_is_bounded():

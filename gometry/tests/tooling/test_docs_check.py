@@ -722,7 +722,7 @@ def test_built_schema_audit_detects_nullability_and_requiredness_changes() -> No
     source_fields = [
         ('type', "Literal['Feature']", 'yes', ''),
         ('geometry', 'GeoJSON Geometry annotation shape | None', 'yes', ''),
-        ('properties', 'Mapping[str, Any] | None', 'no', ''),
+        ('properties', 'Mapping[str, object] | None', 'no', ''),
         ('id', 'str | int | float', 'no', ''),
     ]
 
@@ -739,7 +739,7 @@ def test_built_schema_audit_detects_nullability_and_requiredness_changes() -> No
     invalid_fields = [
         ('type', "Literal['Feature']", 'yes', ''),
         ('geometry', 'GeoJSON Geometry annotation shape', 'yes', ''),
-        ('properties', 'Mapping[str, Any] | None', 'yes', ''),
+        ('properties', 'Mapping[str, object] | None', 'yes', ''),
         ('id', 'str | int | float', 'no', ''),
     ]
     errors = contracts._typed_dict_field_errors(
