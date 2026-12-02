@@ -92,6 +92,7 @@ pub(crate) fn occupied_cartesian_area(shape: &Shape) -> Result<f64> {
 }
 
 pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
+    use crate::geometry::sources::SourcePathKind;
     use crate::geometry::{Bounds, GeometryErrorKind, GeometryKind, circular_arc};
     let (inventory, curved) = ExactSourceInventory::from_occupied_area_shape(shape)?;
     // With no competing areal support, no enclosure is needed. The value
@@ -104,12 +105,9 @@ pub(crate) fn occupied_cartesian_area_scaled(shape: &Shape, scale: f64) -> Resul
         let mut bounds = Vec::new();
         if let Some(inventory) = &inventory {
             bounds.extend(inventory.source_catalog.paths.iter().filter_map(|path| {
-                matches!(path.kind, crate::geometry::sources::SourcePathKind::Ring {
-                    hole: false,
-                    ..
-                })
-                .then(|| Bounds::from_coords(&path.coordinates))
-                .flatten()
+                matches!(path.kind, SourcePathKind::Ring { hole: false, .. })
+                    .then(|| Bounds::from_coords(&path.coordinates))
+                    .flatten()
             }));
         }
         for parcel in curved {
