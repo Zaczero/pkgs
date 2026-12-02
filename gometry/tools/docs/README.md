@@ -10,6 +10,21 @@ The benchmark page requires two inputs that Git does not carry: the published
 compatible historical run can render the page; its measured revision stays in
 the run environment and is not a measurement of the checkout being previewed.
 
+A release handoff can supply these two paths together as `site-inputs.tar.zst`,
+with `site-inputs.sha256` beside it. From a clean `gometry/` directory, restore
+an archive from the trusted release owner (set `release_inputs` to that
+directory's absolute path):
+
+```sh
+(cd "$release_inputs" && sha256sum -c site-inputs.sha256) &&
+  tar --zstd -xf "$release_inputs/site-inputs.tar.zst" &&
+  python tools/docs/benchmark_inputs.py
+```
+
+This checks both the transported bytes and the full evidence digest selected
+by `summary.md`. Keep the summary with its named evidence directory; an older
+bundle can pass its own digest check without measuring the new release.
+
 For a clean worktree, link the two inputs by their absolute paths. Use a
 stable read-only copy or immutable snapshot, not a live `current` summary
 that another publish can replace. `DIGEST` is the 64-character directory name
