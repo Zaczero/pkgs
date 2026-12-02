@@ -231,7 +231,7 @@ def _source(fixture: _Fixture) -> Any:
             name = 'POINT' if row.kind == 'place' else 'LINESTRING'
             return f'{name} ({text})'
 
-        geometries = gm.from_wkt((wkt(row) for row in rows), crs=3857)
+        geometries = gm.from_wkt((wkt(row) for row in rows), space=gm.Space(crs=3857))
     features = gm.Features.from_columns(
         geometries,
         columns={

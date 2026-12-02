@@ -1108,7 +1108,7 @@ def index_rectangle_queries(*, packed: bool, geographic: bool):
                         shape = shapely.Polygon(shell, [hole])
                 reference.append(shape)
             reference = np.asarray(reference, dtype=object)
-            values = gm.from_wkb(shapely.to_wkb(reference), crs=crs)
+            values = gm.from_wkb(shapely.to_wkb(reference), space=gm.Space(crs=crs))
         rectangles = []
         for query in range(256):
             if not packed and query % 4 == 0:
@@ -1130,7 +1130,9 @@ def index_rectangle_queries(*, packed: bool, geographic: bool):
         return {
             'gm': values,
             'sh': reference,
-            'queries_gm': gm.from_wkb(shapely.to_wkb(queries_sh), crs=crs),
+            'queries_gm': gm.from_wkb(
+                shapely.to_wkb(queries_sh), space=gm.Space(crs=crs)
+            ),
             'queries_sh': queries_sh,
         }
 

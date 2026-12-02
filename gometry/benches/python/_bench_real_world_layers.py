@@ -52,7 +52,9 @@ def load_country_features() -> list[dict[str, Any]]:
 def load_country_parts() -> gm.GeometryArray:
     # Explicit EPSG:4326: fixtures and competitors tag WGS84 as 4326; the
     # public from_geojson default is OGC:CRS84 (RFC 7946 / GeoParquet).
-    return gm.from_geojson(load_country_geojson_text(), crs=4326).geometries
+    return gm.from_geojson(
+        load_country_geojson_text(), space=gm.Space(crs=4326)
+    ).geometries
 
 
 def _polygon_rings(geometry: gm.Geometry) -> list[gm.Geometry]:

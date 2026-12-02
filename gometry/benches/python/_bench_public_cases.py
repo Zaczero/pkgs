@@ -606,8 +606,6 @@ def _compare_from_geojson(
     geometries = left.geometries
     if right is None:
         raise OracleMismatch('from_geojson requires competitor')
-    if hasattr(left, 'geometries'):
-        left = left.geometries  # type: ignore[union-attr]
     if len(geometries) != 217:
         raise OracleMismatch(
             'from_geojson country count',
@@ -1357,7 +1355,7 @@ def build_intersection_with_box() -> PublicCase:
             0.0,
             1.0,
             1.0,
-            space=gm.Space(crs=data['gm'].crs, epoch=data['gm'].epoch),
+            space=data['gm'].space,
         )
         return gm.intersection(data['gm'], rectangle)
 

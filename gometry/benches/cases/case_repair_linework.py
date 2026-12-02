@@ -53,7 +53,7 @@ def main() -> None:
     elapsed = time.perf_counter() - started
     assert len(result) == 1000
     assert all(result.is_valid)
-    assert str(result.crs) == 'EPSG:32634'
+    assert str(result.space.crs) == 'EPSG:32634'
     emit(
         metric='duration',
         raw_values=[elapsed],
