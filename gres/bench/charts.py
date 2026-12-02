@@ -81,7 +81,7 @@ class Case:
 
 @dataclass(frozen=True, slots=True)
 class Saturated:
-    """A second comparison of the same software with every client CPU occupied.
+    """A second comparison on the same CPUs with overlapping client processes.
 
     Each block ran `processes` concurrent copies of a driver's workload on `cpus`.
     """
@@ -656,7 +656,7 @@ def render(
             f"Time to commit 128 inventory reservations on local {target}. Sixteen tasks share each driver's default pool. Each reservation updates stock and inserts a row in one transaction on logged tables. Lower times are better.",
             '',
             *_matrix('Deployment', service_cases),
-            f'The second deployment uses {proxy} in transaction mode with named-statement tracking; Gres declares that capability with `auto_prepare=True`. See [Workload notes](#workloads).',
+            f'The second deployment uses {proxy} in transaction mode with named-statement tracking; Gres declares that capability with `auto_prepare=True`. {environment["proxy_placement"]} See [Workload notes](#workloads).',
             '',
         ])
         + '\n'

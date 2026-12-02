@@ -70,24 +70,68 @@ def cpu_list(cpus):
     return ','.join(str(a) if a == b else f'{a}-{b}' for a, b in ranges)
 
 
-async def server_cpus():
-    """Return a server backend's CPU set; backends inherit the postmaster's.
+def cpu_limits(participants):
+    """Record visible cgroup v2 bandwidth caps, including shared ancestor quotas.
 
-    The set is read while the session is open: a closed backend's process can exit first.
+    Compare the quota, period and consumers, not ephemeral cgroup names. An empty
+    list means no visible cap; None means the unified hierarchy was not readable.
     """
+    mount = Path('/sys/fs/cgroup')
+    groups = {}
+    for role, pid in participants.items():
+        cgroups = Path(f'/proc/{pid}/cgroup').read_text().splitlines()
+        relative = next((line[3:] for line in cgroups if line.startswith('0::')), None)
+        if relative is None:
+            if (mount / 'cgroup.controllers').exists():
+                raise ValueError(
+                    f'cannot locate {role} in the unified cgroup hierarchy'
+                )
+            return None
+        path = mount / relative.lstrip('/')
+        if '..' in path.parts or not path.is_dir():
+            raise ValueError(f'cannot inspect {role} CPU quota at {path}')
+        while True:
+            groups.setdefault(path, []).append(role)
+            if path == mount:
+                break
+            path = path.parent
+    limits = []
+    for group, roles in groups.items():
+        # Root and descendants without the CPU controller need not have cpu.max.
+        try:
+            quota, period = (group / 'cpu.max').read_text().split()
+        except FileNotFoundError:
+            continue
+        if quota != 'max':
+            limits.append((sorted(roles), int(quota), int(period)))
+    return [
+        {'roles': roles, 'quota_us': quota, 'period_us': period}
+        for roles, quota, period in sorted(limits)
+    ]
+
+
+async def cpu_placement(listener_pid):
+    """Observe the backend while connected: after disconnect its PID may be reused."""
     from gres import Connection, scalar
 
     async with Connection() as db:
         pid = await db.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
-        return os.sched_getaffinity(pid)
+        participants = {'client': 'self', 'server': pid}
+        if listener_pid is not None:
+            participants['proxy'] = listener_pid
+        return {
+            'client_cpus': cpu_list(os.sched_getaffinity(0)),
+            'server_cpus': cpu_list(os.sched_getaffinity(pid)),
+            'cpu_limits': cpu_limits(participants),
+        }
 
 
 def run_block(driver, case, processes):
     """Run one driver's workload in `processes` concurrent fresh interpreters.
 
-    Concurrent copies saturate the client's CPUs the way one worker process per CPU does
-    at full load. The block keeps every copy's timings; per-process memory is not
-    comparable across concurrent copies, so a multi-process block omits it.
+    The client CPU set stays fixed regardless of the number of copies. The block
+    keeps every copy's timings but omits per-process memory, which is not
+    comparable across concurrent copies.
     """
     workers = [
         subprocess.Popen(
@@ -143,6 +187,7 @@ def collect(directory, cases, wheel, geometry_wheel, rounds, processes):
 
         artifacts['gometry'] = wheel_identity(geometry_wheel, geometry)
     route = None
+    proxy_pid = None
     if any(case in DEPLOYMENTS for case in cases):
         if len(cases) != 1 or processes != 1:
             raise ValueError(
@@ -171,6 +216,7 @@ def collect(directory, cases, wheel, geometry_wheel, rounds, processes):
             'cpus': cpu_list(os.sched_getaffinity(pid)),
         }
         if wanted == 'pgbouncer':
+            proxy_pid = pid
             binary = shutil.which('pgbouncer')
             if not binary or not listener.samefile(binary):
                 raise ValueError('put the measured PgBouncer binary on PATH')
@@ -186,8 +232,7 @@ def collect(directory, cases, wheel, geometry_wheel, rounds, processes):
         'processes': processes,
         'cpu': processor(),
         # The server shares this host through a Unix socket, so its CPU set is readable.
-        'client_cpus': cpu_list(os.sched_getaffinity(0)),
-        'server_cpus': cpu_list(asyncio.run(server_cpus())),
+        **asyncio.run(cpu_placement(proxy_pid)),
         'online_cpus': cpu_list(range(os.cpu_count() or 1)),
         'source_sha256': {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -356,6 +401,23 @@ def build_provenance(receipt_path, wheel):
     }
 
 
+def matched_placement(manifest, other):
+    """Compare client and database resources. Only the proxied route adds a listener."""
+
+    def limits(record):
+        if record.get('cpu_limits') is None:
+            return None
+        return sorted(
+            (roles, limit['quota_us'], limit['period_us'])
+            for limit in record['cpu_limits']
+            if (roles := sorted(set(limit['roles']) - {'proxy'}))
+        )
+
+    return all(
+        manifest.get(k) == other.get(k) for k in ('cpu', 'client_cpus', 'server_cpus')
+    ) and limits(manifest) == limits(other)
+
+
 def report(
     directory,
     package,
@@ -390,10 +452,7 @@ def report(
 
         if (
             identities(other_samples) != identities(samples)
-            or any(
-                other.get(k) != manifest.get(k)
-                for k in ('cpu', 'client_cpus', 'server_cpus')
-            )
+            or not matched_placement(manifest, other)
             or other['artifacts']['gres'] != manifest['artifacts']['gres']
         ):
             raise ValueError(
@@ -426,13 +485,18 @@ def report(
         )
     service = []
     deployment_server = None
+    proxy_placement = ''
     if deployments:
         for folder, expected in zip(deployments, DEPLOYMENTS, strict=True):
             spec, measured, _, peer_versions, records = load(folder)
             if (
                 spec['cases'] != [expected]
                 or spec['processes'] != 1
-                or records[0]['server'] != first['server']
+                or not matched_placement(manifest, spec)
+                or any(
+                    records[0][k] != first[k]
+                    for k in ('server', 'machine', 'python', 'gil')
+                )
                 or peer_versions != versions
                 or {(s['driver'], s['native_sha256']) for s in records}
                 != {(s['driver'], s['native_sha256']) for s in samples}
@@ -445,17 +509,16 @@ def report(
                 )
             ):
                 raise ValueError(
-                    'deployment runs need the same measured drivers, sources, and complete durable workload'
+                    'deployment runs need matched drivers, sources, CPU placement and complete durable work'
                 )
-            env = tuple(
-                records[0][key]
-                for key in ('server', 'server_started', 'machine', 'python', 'gil')
-            ) + tuple(spec[key] for key in ('cpu', 'client_cpus', 'server_cpus'))
-            if deployment_server is not None and env != deployment_server:
+            started = records[0]['server_started']
+            if deployment_server is not None and started != deployment_server:
                 raise ValueError(
-                    'deployment endpoints must reach the same server and use the same client and server CPUs'
+                    'deployment endpoints must reach the same server instance'
                 )
-            deployment_server = env
+            deployment_server = started
+            if expected == 'reservation-pgbouncer':
+                proxy_placement = placement(spec)
             service.append((folder, measured[0]))
     if package and (
         set(manifest['cases']) != set(CASES)
@@ -487,6 +550,7 @@ def report(
             'machine': first['machine'],
             'cpu': manifest.get('cpu', 'unrecorded'),
             'placement': placement(manifest),
+            'proxy_placement': proxy_placement,
             'server': server,
             'drivers': ', '.join(
                 f'{NAMES[driver]} {version}' for driver, version in versions.items()
@@ -501,12 +565,23 @@ def report(
 
 
 def placement(manifest):
-    """Describe CPU pinning for the environment line, or nothing for an unpinned run."""
+    """Describe effective CPU affinity and finite quotas, including unpinned runs."""
     online = manifest.get('online_cpus')
     client, server = manifest.get('client_cpus'), manifest.get('server_cpus')
-    if online is None or client == server == online:
-        return ''
-    return f'Client pinned to CPUs {client} and server to CPUs {server}.'
+    parts = []
+    if online is not None and not client == server == online:
+        parts.append(f'Client pinned to CPUs {client} and server to CPUs {server}.')
+    route = manifest.get('route', {})
+    if route.get('listener') == 'pgbouncer':
+        cpus = route['cpus']
+        shared = ' (shared with PostgreSQL)' if cpus == server else ''
+        parts.append(f'PgBouncer runs on CPUs {cpus}{shared}.')
+    parts.extend(
+        f'Cgroup CPU budget ({", ".join(limit["roles"])}): '
+        f'{limit["quota_us"]} µs per {limit["period_us"]} µs period.'
+        for limit in manifest.get('cpu_limits') or ()
+    )
+    return ' '.join(parts)
 
 
 def main():
@@ -541,8 +616,7 @@ def main():
         '--processes',
         type=int,
         default=1,
-        help='Concurrent copies of each driver per block; set it to the client CPU count '
-        'to measure a fully loaded application server (default: 1)',
+        help='Concurrent copies of each driver per block on the same client CPUs (default: 1)',
     )
     render = sub.add_parser(
         'report', help='Generate charts and Markdown tables from complete measurements'
