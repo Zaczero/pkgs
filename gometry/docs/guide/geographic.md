@@ -153,4 +153,4 @@ Operations raise [`CRSError`][gometry.CRSError] if an ellipsoid is unsupported
 or if a threshold test (`dwithin`, geographic `hausdorff_distance`) cannot
 certify its answer within precision limits. For exact tolerances and evaluation
 caps, see
-[Engine and concurrency](../about/internals.md#ellipsoidal-geodesic-domain-and-search-tolerances).
+[Engine and concurrency](../about/internals.md#geographic-quotient-embedding).

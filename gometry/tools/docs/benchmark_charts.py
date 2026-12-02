@@ -379,6 +379,7 @@ def on_pre_build(config, **_kwargs):
             figure = _render_curve(selected, dark=dark)
             theme = 'dark' if dark else 'light'
             save(figure, _ROOT / f'docs/assets/benchmark-{curve}-{theme}.svg')
+            plt.close(figure)
             cards.extend((
                 f'![{label}. Median call times — {measurements}.]'
                 f'(assets/benchmark-{curve}-{theme}.svg#only-{theme})',

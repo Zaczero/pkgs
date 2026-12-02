@@ -70,7 +70,7 @@ merely because they arrived as GeoJSON text.
 ## No legacy aliases
 
 The [migration guide](../migrating/index.md) maps source-library names to
-gometry's [API conventions](design.md). Compatibility aliases are not provided.
+gometry's [API conventions](../api/conventions.md). Compatibility aliases are not provided.
 
 ## See also
 

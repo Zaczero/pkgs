@@ -1,24 +1,26 @@
 ---
-description: Compare gometry with Shapely, pyproj, H3, and other Python libraries across geometry, CRS transforms, grids, and spatial indexes.
+description: Compare gometry with Shapely, Spherely, GeoPandas, pyproj, H3, and other Python libraries across planar, spherical, CRS, grid, and spatial-index workloads.
 hide:
   - navigation
 ---
 
 # Benchmarks
 
-**gometry is faster than every compared library across all 63 measured
-workloads**, comparing against
+**gometry is faster on 81 of 86 measured workloads**, comparing against
 [Shapely](https://shapely.readthedocs.io/),
+[Spherely](https://spherely.readthedocs.io/),
 [GeoPandas](https://geopandas.org/),
 [pyproj](https://pyproj4.github.io/pyproj/),
 [h3-py](https://uber.github.io/h3-py/),
 [pygeohash](https://github.com/wdm0006/pygeohash),
 [Mercantile](https://mercantile.readthedocs.io/), and
 [mapbox-vector-tile](https://github.com/tilezen/mapbox-vector-tile) across
-geometry, coordinate transforms, grids, and
-[`SpatialIndex`][gometry.SpatialIndex] queries. Spherical great-circle engines
-such as [Spherely](https://spherely.readthedocs.io/) solve a different geometry
-model and are not paired against planar-chart or ellipsoidal workloads here.
+planar geometry, spherical great-circle geometry, coordinate transforms, grids,
+and [`SpatialIndex`][gometry.SpatialIndex] queries. gometry is faster on every
+compared Shapely, pyproj, h3-py, pygeohash, Mercantile, and NumPy reference
+workload, on 3 of 4 GeoPandas workloads (fixed-precision district dissolve is
+inconclusive), and on 12 of 16 Spherely spherical workloads (holed multipart
+spherical polygon containment is slower than Spherely).
 
 ## API comparisons
 

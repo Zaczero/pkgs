@@ -235,7 +235,7 @@ PAGES: tuple[Page, ...] = (
             section(*GEOMETRY_LEAVES, title='Simple features'),
             section(*CURVE_LEAVES, title='Curves and surfaces'),
         ),
-        (('Geometry', 'geometry.md'), ('Curves & surfaces', '../../guide/curves.md')),
+        (('Geometry', 'geometry.md'), ('Curves & surfaces', '../guide/curves.md')),
     ),
     Page(
         'geometry-array',
@@ -272,15 +272,7 @@ PAGES: tuple[Page, ...] = (
         'grids',
         'Grids & cells',
         'Grid-generic cells and the shared columnar CellArray container.',
-        (
-            section('Cell', 'CellArray', title='Types'),
-            section(
-                'cell_difference',
-                'cell_intersection',
-                'cell_union',
-                title='Set operations',
-            ),
-        ),
+        (section('Cell', 'CellArray', title='Types'),),
         (('Grids & geocodes', '../guide/grids.md'),),
     ),
     Page(

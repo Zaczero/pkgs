@@ -12,7 +12,7 @@ For signatures and return types, see the [API reference](../api/index.md).
   [`Geometry`][gometry.Geometry] types, inspect [`Coordinates`][gometry.Coordinates],
   use linear referencing, and track XY/XYZ/XYM/XYZM layouts.
 - [CRS, units & measurement](crs.md) — declare or transform a [`CRS`][gometry.CRS]
-  with [`with_crs`][gometry.Geometry.with_crs] and [`to_crs`][gometry.Geometry.to_crs],
+  with [`with_space`][gometry.Geometry.with_space] and [`to_space`][gometry.Geometry.to_space],
   control measurement units, manage coordinate epochs, and configure PROJ grids.
 - [Curves & surfaces](curves.md) — read, measure and linearize PostGIS circular
   arcs, curve polygons, polyhedral surfaces and TINs.

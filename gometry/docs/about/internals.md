@@ -65,7 +65,7 @@ reconstructed when loaded.
 
 ## See also
 
-- [API conventions](design.md) — naming and result conventions.
+- [API conventions](../api/conventions.md) — naming and result conventions.
 - [Compatibility](compatibility.md) — runtime and optional-integration matrix.
 - [Arrow & storage](../ecosystem/arrow.md) — columnar interchange behavior.
 - [Security & untrusted input](security.md) — ingress trust boundaries and limits.
