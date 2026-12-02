@@ -69,7 +69,7 @@ pub(crate) fn area(
     use crate::geometry::space::{GeometryModel, ReinterpretationAdmission};
     let selection = parse_metric(metric)?;
     if unit.is_none()
-        && let crate::crs::MetricSelection::Sphere(requested_radius) = selection
+        && matches!(selection, crate::crs::MetricSelection::Sphere(_))
         && let Some(geometry) = crate::exact_geometry(geom)
         && geometry.frame.model() == GeometryModel::Spherical
         && geometry.crs_str().is_some_and(crate::crs::is_wgs84_lonlat)
@@ -101,7 +101,7 @@ pub(crate) fn area(
             | crate::geometry::Shape::Extended(_) => None,
         };
         if let Some((coords, is_single)) = polygon_fast_path {
-            let radius = resolve_wgs84_sphere_radius(py, geometry.crs_str(), requested_radius)?;
+            let radius = resolve_wgs84_sphere_radius(py, geometry, selection, MetricOp::Area)?;
             #[cfg(test)]
             {
                 use crate::test_support::binary_dispatch_counters::metric_context_acquisition;
@@ -146,31 +146,34 @@ pub(crate) fn area(
     )
 }
 
-/// Resolve the WGS84 authalic (or explicit) sphere radius once, avoiding
-/// repeated PROJ runtime lookups on hot scalar spherical measurements.
+/// Resolve against the operation's PROJ snapshot, including after reconfiguration.
+/// A WGS84 authority code identifies the fast topology frame, not an immutable
+/// ellipsoid or a common radius for all database generations.
 fn resolve_wgs84_sphere_radius(
     py: Python<'_>,
-    crs: Option<&str>,
-    requested_radius: Option<crate::crs::SphereRadius>,
+    geometry: &PyGeometry,
+    selection: crate::crs::MetricSelection,
+    op: MetricOp,
 ) -> PyResult<f64> {
-    static WGS84_AUTHALIC: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    if let Some(radius) = requested_radius {
-        return Ok(radius.get());
-    }
-    if let Some(&cached) = WGS84_AUTHALIC.get() {
-        return Ok(cached);
-    }
-    let resolved = py.detach(|| -> crate::error::Result<f64> {
-        let state = crate::crs::runtime_state_snapshot()?;
-        let model = crate::crs::metric_model_at(crs, &state)?;
-        let crate::crs::MetricModel::Geodesic { crs, .. } = model else {
-            unreachable!("WGS84 lon/lat resolves to a geodesic metric");
+    Ok(py.detach(|| -> crate::error::Result<f64> {
+        let model = crate::broadcast::resolve_selected_metric_at(
+            &geometry.frame,
+            selection,
+            None,
+            op,
+            None,
+        )?;
+        let crate::crs::MetricModel::Geodesic {
+            crs,
+            sphere: Some(sphere),
+            state,
+            ..
+        } = model
+        else {
+            unreachable!("an admitted Sphere has a geographic metric model");
         };
-        Ok(crate::crs::SelectedSphere::Authalic
-            .resolve(&crs, &state)?
-            .get())
-    })?;
-    Ok(*WGS84_AUTHALIC.get_or_init(|| resolved))
+        Ok(sphere.resolve(&crs, &state)?.get())
+    })?)
 }
 
 pub(crate) fn area_natural_scalar(py: Python<'_>, geom: &PyGeometry) -> PyResult<f64> {
@@ -272,14 +275,14 @@ pub(crate) fn length(
     use crate::geometry::space::{GeometryModel, ReinterpretationAdmission};
     let selection = parse_metric(metric)?;
     if unit.is_none()
-        && let crate::crs::MetricSelection::Sphere(requested_radius) = selection
+        && matches!(selection, crate::crs::MetricSelection::Sphere(_))
         && let Some(geometry) = crate::exact_geometry(geom)
         && geometry.frame.model() == GeometryModel::Spherical
         && geometry.crs_str().is_some_and(crate::crs::is_wgs84_lonlat)
     {
         let plan = geometry.prepared_plan();
         if let crate::geometry::Shape::LineString(line) = plan.shape() {
-            let radius = resolve_wgs84_sphere_radius(py, geometry.crs_str(), requested_radius)?;
+            let radius = resolve_wgs84_sphere_radius(py, geometry, selection, MetricOp::Length)?;
             #[cfg(test)]
             {
                 use crate::test_support::binary_dispatch_counters::metric_context_acquisition;
