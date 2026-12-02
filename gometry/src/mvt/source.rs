@@ -28,6 +28,18 @@ pub(super) fn source_row_offset(offset: usize, additional: usize) -> crate::erro
         .ok_or_else(|| crate::error::ResourceError::SizeOverflow.into())
 }
 
+const XYZ_HALF_WORLD: f64 = std::f64::consts::PI * crate::crs::WEB_MERCATOR_RADIUS;
+
+/// The projected index is periodic only for complete XYZ-compatible target spaces.
+fn projected_half_period(target: &Space) -> crate::error::Result<Option<f64>> {
+    let compatible = target.epoch().is_none()
+        && crate::crs::frame::optional_crs_labels_operationally_equal(
+            target.crs_str(),
+            Some("EPSG:3857"),
+        )?;
+    Ok(compatible.then_some(XYZ_HALF_WORLD))
+}
+
 /// Candidate-query coordinates of the actual source-to-target operation.
 enum IndexKind {
     Literal,
@@ -93,12 +105,7 @@ impl SourceSnapshot {
         };
         let half_period = match index_kind {
             IndexKind::RawMercator { .. } => Some(180.0),
-            IndexKind::Literal | IndexKind::Target
-                if source.target().crs_str() == Some("EPSG:3857") =>
-            {
-                Some(std::f64::consts::PI * 6_378_137.0)
-            },
-            IndexKind::Literal | IndexKind::Target => None,
+            IndexKind::Literal | IndexKind::Target => projected_half_period(source.target())?,
         };
         let mut captured = Vec::with_capacity(rows.len());
         let mut entries = Vec::new();
@@ -247,9 +254,9 @@ impl SourceSnapshot {
                     })
                     .collect::<crate::error::Result<Vec<_>>>()?;
                 self.index
-                    .candidates(&source_regions, periodic || geographic)
+                    .candidates(&source_regions, periodic || geographic)?
             },
-            IndexKind::Literal | IndexKind::Target => self.index.candidates(regions, periodic),
+            IndexKind::Literal | IndexKind::Target => self.index.candidates(regions, periodic)?,
         };
         selected.extend_from_slice(&self.unbounded);
         selected.sort_unstable();
@@ -376,7 +383,7 @@ impl SourceSnapshot {
                         {
                             let period = match self.index_kind {
                                 IndexKind::RawMercator { .. } => 360.0,
-                                IndexKind::Literal => 2.0 * std::f64::consts::PI * 6_378_137.0,
+                                IndexKind::Literal => 2.0 * XYZ_HALF_WORLD,
                                 IndexKind::Target => {
                                     unreachable!("no bounded preimage was supplied")
                                 },
@@ -467,8 +474,7 @@ impl CoverageSnapshot {
                         crate::geometry::CoverageBounds::Unknown => unbounded.push(group),
                     }
                 }
-                let half_period = (source.target().crs_str() == Some("EPSG:3857"))
-                    .then_some(std::f64::consts::PI * 6_378_137.0);
+                let half_period = projected_half_period(source.target())?;
                 Ok(Self {
                     source,
                     index: super::index::SourceIndex::new(entries, half_period)
@@ -492,8 +498,12 @@ impl CoverageSnapshot {
     }
 
     /// Nominate original recipients without admitting their geometry or fields.
-    pub(super) fn candidates(&self, regions: &[[f64; 4]], periodic: bool) -> Vec<usize> {
-        let mut selected = self.index.candidates(regions, periodic);
+    pub(super) fn candidates(
+        &self,
+        regions: &[[f64; 4]],
+        periodic: bool,
+    ) -> crate::error::Result<Vec<usize>> {
+        let mut selected = self.index.candidates(regions, periodic)?;
         selected.extend_from_slice(&self.unbounded);
         let mut rows = selected
             .into_iter()
@@ -506,7 +516,7 @@ impl CoverageSnapshot {
             })
             .collect::<Vec<_>>();
         rows.sort_unstable();
-        rows
+        Ok(rows)
     }
 
     /// Complete one held common grid and retain its actual execution diagnostics.
@@ -602,7 +612,7 @@ pub(super) fn projection_regions(
     if !periodic {
         return Ok(vec![bounds]);
     }
-    let half_period = std::f64::consts::PI * 6_378_137.0;
+    let half_period = XYZ_HALF_WORLD;
     Ok(
         super::index::canonical_intervals(bounds.minx(), bounds.maxx(), half_period)?
             .into_iter()
@@ -893,7 +903,9 @@ mod tests {
             .result
             .unwrap();
         assert_eq!(
-            snapshot.candidates(&[[160_000.0, 1_150_000.0, 170_000.0, 1_160_000.0]], false),
+            snapshot
+                .candidates(&[[160_000.0, 1_150_000.0, 170_000.0, 1_160_000.0]], false)
+                .unwrap(),
             vec![0]
         );
         for window in [[155_000.0, 1_250_000.0, 180_000.0, 1_260_000.0], [
@@ -902,14 +914,16 @@ mod tests {
             180_000.0,
             1_080_000.0,
         ]] {
-            assert!(snapshot.candidates(&[window], false).is_empty());
+            assert!(snapshot.candidates(&[window], false).unwrap().is_empty());
         }
         let source_longitude = 1.5_f64.to_radians();
         let source_latitude = (11.0_f64.to_radians().tan() / 0.5_f64.to_radians().cos()).atan();
         let x = 6_378_137.0 * source_longitude;
         let y = 6_378_137.0 * source_latitude.tan().asinh();
         assert_eq!(
-            snapshot.candidates(&[[x - 1.0, y - 1.0, x + 1.0, y + 1.0]], false),
+            snapshot
+                .candidates(&[[x - 1.0, y - 1.0, x + 1.0, y + 1.0]], false)
+                .unwrap(),
             vec![0]
         );
     }

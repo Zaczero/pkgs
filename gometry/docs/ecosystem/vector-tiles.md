@@ -58,9 +58,11 @@ payload = gm.to_mvt({'places': layer})
 For repeated tiles, construct an `MVTSource` once. It retains the original
 interpreted geometry needed for tile-scale curve refinement, spatial preparation
 and tile settings. `target_space` selects its planar preparation Space; omission
-means planar EPSG:3857 without an epoch. Custom requests must match that complete
-Space. `with_options` shares preparation with a different tile policy, preserving
-the target Space, coverage declaration and `drop_zm` admission.
+means planar EPSG:3857 without an epoch. XYZ requests also accept equivalent
+Web Mercator labels, such as ESRI:102100, without an epoch. Custom requests
+must match the model, epoch and coordinate frame of the preparation Space.
+`with_options` shares preparation with a different tile policy, preserving the
+target Space, coverage declaration and `drop_zm` admission.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm

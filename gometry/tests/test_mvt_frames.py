@@ -111,3 +111,52 @@ def test_geographic_batch_source_shares_both_frame_modes() -> None:
     assert custom.features.ids == xyz.features.ids == (0, 7)
     assert isinstance(custom.features.geometries[1], gm.LineString)
     assert xyz.features.geometries[1] == custom.features.geometries[1]
+
+
+@pytest.mark.parametrize('coverage', [False, True], ids=['independent', 'coverage'])
+def test_xyz_index_and_traversal_accept_equivalent_mercator_target(
+    *, coverage: bool
+) -> None:
+    # The feature is four local grid units west of the world seam, halfway
+    # down the northern tile. The western neighbour sees its buffered copy.
+    space = gm.Space(crs='ESRI:102100', model='planar')
+    world = math.pi * 6_378_137
+    x, y = world * (1 - 4 / 256), world / 2
+    step = world / 256 if coverage else 0
+    geometry = (
+        gm.box(x - step, y - step, x + step, y + step, space=space)
+        if coverage
+        else gm.Point(x, y, space=space)
+    )
+    features = gm.Features([geometry, None], ids=[0, 7])[[1, 0]]
+    source = gm.MVTSource(
+        features, target_space=space, coverage=coverage, extent=256, buffer=8
+    )
+    tiles = [gm.Tile(x=col, y=0, zoom=1) for col in (0, 1)]
+    for tile, center in zip(tiles, (-4, 252), strict=True):
+        expected = (
+            (center - 1, 127, center + 1, 129)
+            if coverage
+            else (center, 128, center, 128)
+        )
+        direct = gm.mvt_prepare(features, tile=tile, extent=256, buffer=8)
+        prepared = gm.mvt_prepare(source, tile=tile)
+        for layer in (direct, prepared):
+            assert layer.features.ids == (0,)
+            assert layer.features.geometries[0].bounds == expected
+
+    explicit = list(gm.mvt_tiles({'sites': source}, tiles=tiles))
+    automatic = list(gm.mvt_tiles({'sites': source}, min_zoom=1, max_zoom=1))
+    assert [tile for tile, _ in automatic] == tiles
+    assert explicit == automatic
+    for _, payload in automatic:
+        assert gm.from_mvt(payload, layer='sites').features.ids == (0,)
+
+
+def test_xyz_traversal_rejects_a_mercator_alias_with_an_epoch() -> None:
+    space = gm.Space(crs='ESRI:102100', model='planar', epoch=2020.5)
+    source = gm.MVTSource(
+        gm.Features([gm.Point(10, 12, space=space)]), target_space=space
+    )
+    with pytest.raises(gm.CRSError, match='epoch'):
+        gm.mvt_tiles({'site': source}, min_zoom=1, max_zoom=1)

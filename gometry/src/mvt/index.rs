@@ -52,11 +52,11 @@ impl SourceIndex {
         })
     }
 
-    pub(super) fn candidates(&self, regions: &[[f64; 4]], periodic: bool) -> Vec<usize> {
+    pub(super) fn candidates(&self, regions: &[[f64; 4]], periodic: bool) -> Result<Vec<usize>> {
         let index = if periodic {
-            self.periodic
-                .as_ref()
-                .expect("periodic queries require a periodic source index")
+            self.periodic.as_ref().ok_or_else(|| {
+                crate::geometry::GeometryErrorKind::message("source index has no periodic frame")
+            })?
         } else {
             &self.literal
         };
@@ -71,7 +71,7 @@ impl SourceIndex {
         }
         rows.sort_unstable();
         rows.dedup();
-        rows
+        Ok(rows)
     }
 }
 
