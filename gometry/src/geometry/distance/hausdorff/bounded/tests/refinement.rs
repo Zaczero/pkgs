@@ -46,6 +46,22 @@ fn extreme_exponent_spread_hausdorff_default_error_bounds_refinement_work() {
     assert_extreme_exponent_spread_refinement_work(None);
 }
 
+#[rstest::rstest]
+#[case::fixed_site(&line(&[(-3.0, 1.0), (3.0, 1.0)]), 2.0)]
+#[case::interior_depth(&polygon(&[(-3.0, -1.0), (3.0, -1.0), (3.0, 1.0), (-3.0, 1.0), (-3.0, -1.0)]), 1.0)]
+fn span_patch_keeps_the_tighter_scaled_upper(#[case] target: &Shape, #[case] expected: f64) {
+    // Radius 1.5, fixed-site clearance 1 in both cases. For the line
+    // the midpoint bound adds 1; inside the rectangle it subtracts 1.
+    let source = PreparedSupport::from_line_columns(&[-1.5, 1.5], &[0.0, 0.0]).unwrap();
+    let patch = source.initial_patches().pop().unwrap();
+    let accuracy = Accuracy::new(Some(0.0), 2.0).unwrap();
+    let mut context = SearchContext::new(&accuracy);
+    let target = PreparedSupport::from_shape(target, &mut context.budget).unwrap();
+    let (upper, site_squared) = patch_upper(&patch, &source, &target, &context).unwrap();
+    assert_eq!(site_squared.unwrap().as_exact_f64(), Some(1.0));
+    assert_eq!(upper.unwrap().as_exact_f64(), Some(expected));
+}
+
 #[test]
 fn invalid_polygon_pair_stays_within_a_refinement_budget() {
     let left = crate::io::parse_wkt("POLYGON ((6 5, 4 6, 2 2, 6 6, 7 7, 7 8, 7 0, 6 5))").unwrap();
