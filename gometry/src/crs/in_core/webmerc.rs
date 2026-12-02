@@ -117,26 +117,6 @@ pub(super) fn raw_inverse_batch_indexed(
     Ok(())
 }
 
-/// Numerical source window of the actual fixed raw executor.
-///
-/// This reuses its inverse and expands the rounded degree endpoints outward.
-/// The consumer intersects longitude with its declared source sheets. These
-/// coordinates neither qualify original-field inverses nor select another CRS
-/// operation.
-pub(in crate::crs) fn raw_source_bounds(
-    bounds: crate::geometry::Bounds,
-) -> Result<crate::geometry::Bounds> {
-    let mut x = [bounds.minx(), bounds.maxx()];
-    let mut y = [bounds.miny(), bounds.maxy()];
-    raw_inverse_batch_indexed(&mut x, &mut y).map_err(|failure| failure.error)?;
-    Ok(crate::geometry::Bounds::new_raw(
-        x[0].next_down(),
-        y[0].next_down().max(-90.0),
-        x[1].next_up(),
-        y[1].next_up().min(90.0),
-    ))
-}
-
 fn forward_unframed_setup(setup: Setup, lam_rad: f64, lat_rad: f64) -> Result<(f64, f64)> {
     let y = forward_latitude_radians(setup, lat_rad)?;
     let x = setup.radius * lam_rad;

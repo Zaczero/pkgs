@@ -76,12 +76,41 @@ pub(in crate::crs) fn source_cover(target: [Interval; 2]) -> [Interval; 2] {
     [unround(longitude), unround(unround(latitude).div(degrees))]
 }
 
+/// Enclose source coordinates for a finite target-plane tile work window.
+/// The tile owner selects the relevant longitude sheets from this cover.
+/// Inverting the rounded target endpoints alone can miss their forward inputs.
+pub(in crate::crs) fn source_window(target: Bounds) -> Bounds {
+    let [longitude, latitude] = source_cover([
+        Interval::from_bounds(target.minx(), target.maxx()),
+        Interval::from_bounds(target.miny(), target.maxy()),
+    ]);
+    Bounds::new_raw(
+        longitude.lower().max(-f64::MAX),
+        latitude.lower().max(-90.0),
+        longitude.upper().min(f64::MAX),
+        latitude.upper().min(90.0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::crs::frame::Frame;
     use crate::crs::{SpaceCoordinateTransform, TransformOptions};
     use crate::geometry::space::{GeometryModel, Space};
     use crate::geometry::{Bounds, Point};
+
+    #[test]
+    fn tile_source_window_retains_input_of_rounded_mercator_boundary() {
+        use crate::crs::in_core::webmerc::raw_forward_batch_indexed;
+
+        for latitude in [1.0, -1.0, 15.000_000_000_000_016] {
+            let mut x = [0.0];
+            let mut y = [latitude];
+            raw_forward_batch_indexed(&mut x, &mut y).unwrap();
+            let source = super::source_window(Bounds::new_raw(x[0], y[0], x[0], y[0]));
+            assert!((source.miny()..=source.maxy()).contains(&latitude));
+        }
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot resolve native CRS metadata")]

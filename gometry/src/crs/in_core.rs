@@ -19,6 +19,7 @@ mod webmerc;
 
 pub(crate) use admission::try_in_core_transform_with_state;
 pub(in crate::crs) use admission::{CachedInCoreDescriptor, DatumKey, datum_key};
+pub(in crate::crs) use bounds::raw_mercator::source_window as raw_web_mercator_source_bounds;
 pub(crate) use domains::{FixedPlaneDomain, FixedPlaneMap};
 pub(crate) use ordinates::FixedMercatorOrdinates;
 pub(in crate::crs) use ordinates::{
@@ -27,10 +28,7 @@ pub(in crate::crs) use ordinates::{
 use params::Projected;
 pub(in crate::crs) use params::{ParamUnit, parse_param_value};
 use webmerc::WGS84_WEB_MERCATOR;
-pub(in crate::crs) use webmerc::{
-    raw_forward_longitude_cell as raw_web_mercator_longitude_cell,
-    raw_source_bounds as raw_web_mercator_source_bounds,
-};
+pub(in crate::crs) use webmerc::raw_forward_longitude_cell as raw_web_mercator_longitude_cell;
 
 use crate::crs::in_core::kernel::{DEG_TO_RAD, Ellipsoid, ProjectionKernel, RAD_TO_DEG};
 use crate::crs::local::UtmZone as LocalUtmZone;

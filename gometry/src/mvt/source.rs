@@ -246,11 +246,12 @@ impl SourceSnapshot {
                 let source_regions = regions
                     .iter()
                     .map(|&bounds| {
-                        self.geometry
-                            .mercator_source_bounds(array_rectangle(bounds))
-                            .map(rectangle_array)
+                        rectangle_array(
+                            self.geometry
+                                .mercator_source_bounds(array_rectangle(bounds)),
+                        )
                     })
-                    .collect::<crate::error::Result<Vec<_>>>()?;
+                    .collect::<Vec<_>>();
                 self.index
                     .candidates(&source_regions, periodic || geographic)?
             },
@@ -306,8 +307,8 @@ impl SourceSnapshot {
                         .iter()
                         .copied()
                         .map(|bounds| {
-                            let bounds = self.geometry.mercator_source_bounds(bounds)?;
-                            Ok(if geographic {
+                            let bounds = self.geometry.mercator_source_bounds(bounds);
+                            if geographic {
                                 Bounds::new_raw(
                                     bounds.minx().max(-180.0),
                                     bounds.miny(),
@@ -316,9 +317,9 @@ impl SourceSnapshot {
                                 )
                             } else {
                                 bounds
-                            })
+                            }
                         })
-                        .collect::<crate::error::Result<Vec<_>>>()?;
+                        .collect();
                     Some(Cow::Owned(merge_windows(windows)))
                 },
                 IndexKind::Target => None,

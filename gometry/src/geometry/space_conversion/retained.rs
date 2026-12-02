@@ -188,7 +188,7 @@ impl SpaceShapeTransform {
     }
 
     /// Numerical source bounds of the actual fixed raw Mercator executor.
-    pub(crate) fn mercator_source_bounds(&self, bounds: Bounds) -> Result<Bounds> {
+    pub(crate) fn mercator_source_bounds(&self, bounds: Bounds) -> Bounds {
         self.coordinates.mercator_source_bounds(bounds)
     }
     /// Construct original support once for a reusable, unchanged source row.
