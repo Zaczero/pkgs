@@ -62,6 +62,22 @@ class _Anchors(HTMLParser):
         super().close()
 
 
+class _BenchmarkImages(HTMLParser):
+    def __init__(self, directory: str) -> None:
+        super().__init__()
+        self.directory = directory
+        self.paths: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        field = {'img': 'src', 'source': 'srcset'}.get(tag)
+        if field is None:
+            return
+        value = dict(attrs).get(field) or ''
+        for entry in value.split(','):
+            if entry.strip().startswith(self.directory):
+                self.paths.add(urlparse(entry.split()[0]).path)
+
+
 class _BenchmarkContent(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -339,6 +355,30 @@ def check_benchmark_results() -> None:
         raise AssertionError('a benchmark figure has no adjacent data table')
 
 
+def check_readme_benchmark_figures() -> None:
+    """The GitHub and PyPI README figures must match the published charts."""
+    readme = _BenchmarkImages('bench/results/plots/')
+    readme.feed((ROOT / 'README.md').read_text(encoding='utf-8'))
+    if not readme.paths:
+        raise AssertionError('README benchmark figures are missing')
+    home = _BenchmarkImages('assets/benchmarks/')
+    home.feed((SITE / 'index.html').read_text(encoding='utf-8'))
+    # The browser build inserts a content fingerprint before the file extension.
+    published = {Path(path).stem.rsplit('.', 1)[0]: SITE / path for path in home.paths}
+    for path in sorted(readme.paths):
+        original = ROOT / path
+        rendered = published.get(original.stem)
+        if (
+            not original.is_file()
+            or rendered is None
+            or not rendered.is_file()
+            or original.read_bytes() != rendered.read_bytes()
+        ):
+            raise AssertionError(
+                f'README benchmark figure does not match the site: {path}'
+            )
+
+
 def check_examples() -> None:
     """Compile examples and exercise the deterministic embedded lifecycle."""
     import h2corn
@@ -494,6 +534,7 @@ def main() -> int:
     check_configuration(rendered)
     check_api(rendered)
     check_benchmark_results()
+    check_readme_benchmark_figures()
     check_python_fences()
     discovery_errors = collect_discovery_errors(SITE, 'https://h2corn.monicz.dev/')
     if discovery_errors:

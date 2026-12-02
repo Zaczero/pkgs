@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import subprocess
 import sys
 from html import escape
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -309,10 +313,36 @@ def _render_benchmark_family(directory: Path, title: str = '') -> str:
 
 
 def render_benchmark_results() -> str:
-    results = ROOT / 'bench' / 'results'
-    rendered = _render_benchmark_family(results)
-    if (results / 'grpc/raw').is_dir():
-        rendered += _render_benchmark_family(results / 'grpc', 'gRPC ')
+    manifest = ROOT / 'bench' / 'site-inputs.sha256'
+    expected, filename = manifest.read_text(encoding='ascii').split()
+    archive_path = Path(
+        os.environ.get('PKGS_H2CORN_SITE_INPUTS', ROOT / 'bench' / 'results' / filename)
+    )
+    try:
+        archive = archive_path.read_bytes()
+    except FileNotFoundError as error:
+        raise RuntimeError(
+            f'benchmark site archive not found: {archive_path}; see tools/docs/README.md'
+        ) from error
+    actual = hashlib.sha256(archive).hexdigest()
+    if actual != expected:
+        raise RuntimeError(
+            f'benchmark site archive SHA-256 mismatch: expected {expected}, got {actual}; '
+            'see tools/docs/README.md'
+        )
+
+    # Build and republish the same pinned bytes. Do not mix the staged release
+    # with a mutable results directory from the benchmark runner.
+    with TemporaryDirectory(prefix='h2corn-benchmark-site-') as results:
+        subprocess.run(
+            ['tar', '--zstd', '-xf', '-', '-C', results], input=archive, check=True
+        )
+        rendered = _render_benchmark_family(Path(results))
+        rendered += _render_benchmark_family(Path(results) / 'grpc', 'gRPC ')
+    with mkdocs_gen_files.open(f'assets/benchmarks/{filename}', 'wb') as handle:
+        handle.write(archive)
+    with mkdocs_gen_files.open('assets/benchmarks/site-inputs.sha256', 'w') as handle:
+        handle.write(f'{expected}  {filename}\n')
     return rendered
 
 
