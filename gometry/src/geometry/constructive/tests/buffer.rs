@@ -672,42 +672,58 @@ mod winding_buffer_tests {
         }
     }
 
-    #[test]
-    fn mixed_collection_buffers_cover_all_positive_parts_and_erode_only_area() {
-        let collection = Shape::geometry_collection(vec![
-            Shape::Point(Point::new(12.0, 3.0).unwrap()),
-            Shape::LineString(
-                LineSeq::try_new(
-                    CoordSeq::try_from_points(&[
-                        Point::new(0.0, 0.0).unwrap(),
-                        Point::new(4.0, 0.0).unwrap(),
-                    ])
-                    .unwrap(),
-                )
-                .expect("test line is valid"),
-            ),
-            Shape::Polygon(Polygon::new(
-                ring(&[(6.0, 0.0), (10.0, 0.0), (10.0, 4.0), (6.0, 4.0), (6.0, 0.0)]),
-                Vec::new(),
-            )),
-        ])
-        .expect("test collection is valid");
-        let buffered = collection.buffer(0.5).unwrap();
-        assert!(
-            buffered.validate().unwrap().is_none(),
-            "{:?}",
-            buffered.validate()
-        );
-        let Shape::GeometryCollection(parts) = &collection else {
-            unreachable!("collection fixture produces a geometry collection");
-        };
-        for part in parts {
-            assert!(buffered.covers(part).unwrap(), "missing {part:?}");
+    #[rstest::rstest]
+    #[case::expansion(0.5)]
+    #[case::erosion(-0.5)]
+    fn mixed_collection_buffer_selects_support_by_distance(#[case] distance: f64) {
+        let collection = crate::io::parse_wkt(
+            "GEOMETRYCOLLECTION(POINT(12 3), LINESTRING(0 0,4 0), \
+             POLYGON((6 0,10 0,10 4,6 4,6 0)))",
+        )
+        .unwrap();
+        // These separated sources exercise mixed support selection. Native keeps
+        // default round tessellation; the coarser interpreted arcs still use the
+        // same round cap, corner and disk constructions and final arrangement.
+        let buffered = if cfg!(miri) {
+            collection.buffer_with_style(
+                distance,
+                BufferCapStyle::Round,
+                BufferJoinStyle::Round,
+                Some(0.125),
+                Positive::try_new("miter_limit", crate::geometry::DEFAULT_MITER_LIMIT).unwrap(),
+            )
+        } else {
+            collection.buffer(distance)
         }
-        // Negative distance keeps only the eroded polygon: the exact
-        // inner square.
-        let eroded = collection.buffer(-0.5).unwrap();
-        assert!((eroded.area() - 9.0).abs() < 1e-12, "{}", eroded.area());
+        .unwrap();
+        if distance < 0.0 {
+            let expected =
+                crate::io::parse_wkt("POLYGON((6.5 0.5,9.5 0.5,9.5 3.5,6.5 3.5,6.5 0.5))").unwrap();
+            assert!(matches!(buffered, Shape::Polygon(_)));
+            assert!(buffered.equals(&expected).unwrap());
+            return;
+        }
+
+        let issue = buffered.validate().unwrap();
+        assert!(issue.is_none(), "{issue:?}");
+        let (Shape::MultiPolygon(footprints), Shape::GeometryCollection(parts)) =
+            (buffered, collection)
+        else {
+            panic!("the three separated sources expand into separate polygons");
+        };
+        let mut sources: Vec<_> = parts.iter().collect();
+        assert_eq!(footprints.len(), sources.len());
+        for polygon in footprints {
+            let footprint = Shape::Polygon(polygon);
+            assert!(footprint.is_convex().unwrap());
+            // A convex region containing every original vertex contains the
+            // whole segment or filled square, not merely sampled interior sites.
+            let owner = sources
+                .iter()
+                .position(|part| !part.any_point(|p| !footprint.contains_point(p)))
+                .expect("each footprint strictly contains one complete original member");
+            sources.swap_remove(owner);
+        }
     }
 
     #[test]
