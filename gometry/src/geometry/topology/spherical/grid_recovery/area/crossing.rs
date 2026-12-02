@@ -2248,16 +2248,29 @@ fn closed_contact_word(
         if carrier.wraps() {
             return Ok(None);
         }
-        // Both closed endpoints were certified at this exact literal during
-        // event admission, before any cluster or field representative exists.
+        // `run` is a slice of this whole source's directed word, never an
+        // order reconstructed from field clocks or from the cluster's IDs.
+        // Ordinary stored/crossing images already own their exact cell,
+        // including its wall ties. If both coordinates are monotone, every
+        // interval between those images stays in that same affine cell.
+        work.charge_product_into_error(run.len(), 1)?;
+        let owned_run = edge.into_iter().all(|p| grid.ordinary_area_pin(p))
+            && run.iter().all(|&id| {
+                let image = images.by_event(id as usize);
+                same_point(image.site, site)
+                    && matches!(image.station, Station::Stored | Station::Crossing { .. })
+            })
+            && carrier.monotone_cell_walls(grid, site, work)?.is_some();
         for &[a, b] in run.array_windows() {
-            if !confined_original_interval(
-                grid,
-                &carrier,
-                site,
-                [a, b].map(|id| VisitLimit::Direction(original.direction(id))),
-                work,
-            )? {
+            if !owned_run
+                && !confined_original_interval(
+                    grid,
+                    &carrier,
+                    site,
+                    [a, b].map(|id| VisitLimit::Direction(original.direction(id))),
+                    work,
+                )?
+            {
                 return Ok(None);
             }
             let mut key = [a, b];
