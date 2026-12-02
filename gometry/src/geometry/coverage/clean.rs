@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::geometry::constructive::PlanarGrid;
-use crate::geometry::coverage::validate::validate_gap_width;
+use crate::geometry::coverage::validate::{EdgeIncidence, validate_gap_width};
 use crate::geometry::coverage::{
     CoverageMetricAccess, HashMap, coverage_rows, valid_coverage_rows, validate_polygonal_rows,
     visit_invalid_segments,
@@ -410,7 +410,11 @@ fn coverage_union_inner<S: std::borrow::Borrow<Shape>>(
     // for legal point touches. Their input polygon parts already are the
     // union, so skip sorting and rebuilding an arrangement for this common
     // sparse-coverage case.
-    if prepared.edge_incidences.values().all(|inc| inc.count == 1) {
+    if prepared
+        .edge_incidences
+        .values()
+        .all(|inc| matches!(inc, EdgeIncidence::Exterior { .. }))
+    {
         let mut parts = Vec::with_capacity(prepared.rows.len());
         for row in &prepared.rows {
             match row.shape {
@@ -678,8 +682,8 @@ fn dissolve_edge_incidences(
 ) -> Result<Shape> {
     let mut survivors = Vec::with_capacity(incidences.len());
     for inc in incidences.into_values() {
-        if inc.count == 1 {
-            survivors.push(inc.segment);
+        if let EdgeIncidence::Exterior { segment, .. } = inc {
+            survivors.push(segment);
         }
     }
     if survivors.is_empty() {

@@ -1949,3 +1949,23 @@ def test_coverage_clean_deterministic_jitter_corpus() -> None:
         union_in = gm.union_all(list(arr)).area
         union_out = gm.union_all([g for g in out if not g.is_empty]).area
         assert union_out == pytest.approx(union_in, rel=1e-06)
+
+
+def test_fully_matched_edges_still_require_opposite_interiors() -> None:
+    # Every edge appears exactly twice, yet the large polygon overlaps both
+    # halves. No two entire rows have identical bounds or boundary segments.
+    parent = gm.from_wkt('POLYGON ((0 0,1 0,2 0,2 1,1 1,0 1,0 0))')
+    left, right = gm.box(0, 0, 1, 1), gm.box(1, 0, 2, 1)
+    rows = gm.GeometryArray([right, None, parent, left])[[2, 1, 3, 0]]
+    assert not gm.coverage_is_valid(rows)
+    edges = gm.coverage_invalid_edges(rows)
+    assert edges[1] is None
+    assert all(not edges[row].is_empty for row in (0, 2, 3))
+    with pytest.raises(gm.InvalidGeometryError):
+        gm.coverage_union_all(rows)
+    with pytest.raises(gm.InvalidGeometryError):
+        gm.coverage_simplify(rows, 0)
+    cleaned = gm.coverage_clean(rows, overlap_rule='min_index')
+    assert gm.equals(cleaned[0], parent)
+    assert cleaned[1] is None and cleaned[2].is_empty and cleaned[3].is_empty
+
