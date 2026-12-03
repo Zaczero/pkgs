@@ -10,6 +10,7 @@ mod transverse_meridian;
 
 use super::*;
 use crate::geometry::overlay::nary::{overlay_all, overlay_all_with_metric};
+use crate::geometry::relate::Loc;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::types::{CoordIter, SurfaceRing, SurfaceSide};
 
@@ -58,7 +59,7 @@ impl ChartGridFixture {
 fn exact_area_locator(
     frame: crate::geographic::GeographicFrame,
     shape: &Shape,
-) -> impl Fn(crate::geometry::Point) -> crate::geometry::relate::Loc + use<> {
+) -> impl Fn(crate::geometry::Point) -> Loc + use<> {
     let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
     let topology =
         topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
@@ -15665,12 +15666,11 @@ fn chart_grid_binds_measured_returns_only_at_original_incidence(
             panic!("two occupied strips and a detached point must survive");
         };
         let mut strips = Vec::new();
-        let mut detached = 0;
+        let mut detached = None;
         for member in &union {
             match member {
                 Shape::Point(p) => {
-                    detached += 1;
-                    assert_eq!((p.x, p.y, p.z(), p.m()), (4.0, 0.0, Some(z), want_m));
+                    assert!(detached.replace((p.x, p.y, p.z(), p.m())).is_none());
                 },
                 Shape::Polygon(polygon) => {
                     assert_eq!(polygon.rings().len(), 1);
@@ -15715,7 +15715,7 @@ fn chart_grid_binds_measured_returns_only_at_original_incidence(
         }
         strips.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(strips, [(0.0, 3.0), (5.0, 8.0)]);
-        assert_eq!(detached, 1);
+        assert_eq!(detached, Some((4.0, 0.0, Some(z), want_m)));
     }
     let line = parse(if reverse {
         "LINESTRING Z(9 4 300,-1 4 300)"
