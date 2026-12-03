@@ -1,5 +1,6 @@
 //! Chart grid reconstruction on periodic lines, rings and occupied regions.
 
+mod moved_periodic_crossing;
 mod signed_seam;
 mod transverse_meridian;
 
@@ -2783,195 +2784,6 @@ fn chart_grid_selects_a_forced_periodic_plateau_with_unequal_breakpoints() {
     assert!(matches!(
         run(vec![parse(lower), unforced], OverlayOp::Union),
         GridOutcome::Unresolved(_)
-    ));
-}
-
-#[test]
-fn chart_grid_certifies_moved_periodic_crossing_words() {
-    use crate::geometry::relate::Loc;
-    use crate::geometry::{Point, Strictness, TopologyDomain};
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
-    let a = parse("POLYGON((0 70.25,90 78,180 78,-90 70.25,0 70.25))");
-    let a_rev = parse("POLYGON((0 70.25,-90 70.25,180 78,90 78,0 70.25))");
-    let b = parse("POLYGON((0 74,90 74,180 74,-90 74,0 74))");
-    let b_rev = parse("POLYGON((0 74,-90 74,180 74,90 74,0 74))");
-    let c = parse("POLYGON((0 82,90 82,180 82,-90 82,0 82))");
-    let plateau = parse("POLYGON((0 78.25,90 78.25,170 78.25,-90 78.25,0 78.25))");
-    let run = |shapes, op, budget| {
-        let input = rows(shapes, &[]);
-        let mut work = GridWork::new("Chart moved periodic crossing", budget);
-        GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&input, op)
-    };
-    let ordinary = |shapes: &[Shape], op| {
-        overlay::overlay_all(shapes, TopologyDomain::Chart(frame), op, Strictness::Strict).unwrap()
-    };
-    let location = |shape: &Shape, xy: &[(f64, f64)]| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        let topology =
-            topology::ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view))
-                .unwrap();
-        xy.iter()
-            .map(|&(x, y)| topology.locate_point(Point::new_raw_xy(x, y)).unwrap().area)
-            .collect::<Vec<_>>()
-    };
-    let [inside, outside, boundary] = [Loc::Interior, Loc::Exterior, Loc::Boundary];
-    let probes = [(0., 72.), (90., 76.), (0., 80.), (90., 70.), (0., 84.)];
-    let marks = [(44., 74.), (-134., 74.)];
-    for (op, expected) in [
-        (OverlayOp::Union, [inside, inside, inside, outside, inside]),
-        (OverlayOp::Intersection, [
-            outside, outside, inside, outside, inside,
-        ]),
-    ] {
-        let oracle = ordinary(&[a.clone(), b.clone()], op);
-        assert_eq!(location(&oracle, &probes), expected);
-        assert_eq!(
-            location(&oracle, &marks),
-            if op == OverlayOp::Union {
-                [boundary; 2]
-            } else {
-                [outside; 2]
-            }
-        );
-        for pair in [[a.clone(), b.clone()], [b_rev.clone(), a_rev.clone()]] {
-            let shape = ready(run(pair.into(), op, 750_000).unwrap());
-            assert_eq!(location(&shape, &probes), expected);
-            assert_eq!(location(&shape, &marks), [boundary; 2]);
-            let Shape::Polygon(poly) = &shape else {
-                panic!("expected a switched cap");
-            };
-            let sites = poly
-                .shell()
-                .unwrap()
-                .coords()
-                .points()
-                .skip(1)
-                .map(|p| (p.x, p.y))
-                .collect::<Vec<_>>();
-            assert_eq!(sites.len(), 6);
-            assert!(marks.iter().all(|p| sites.contains(p)));
-            assert!(
-                sites
-                    .iter()
-                    .all(|&(x, y)| x.fract() == 0. && y.fract() == 0.)
-            );
-            let reuse = ready(
-                run(
-                    vec![shape, parse("MULTIPOINT((44 74),(-134 74),(0 80),(90 70))")],
-                    OverlayOp::Intersection,
-                    750_000,
-                )
-                .unwrap(),
-            );
-            let Shape::MultiPoint(points) = reuse else {
-                panic!("expected all three supported probes");
-            };
-            let actual = points.points().map(|p| (p.x, p.y)).collect::<Vec<_>>();
-            assert_eq!(actual.len(), 3);
-            assert!(
-                marks
-                    .into_iter()
-                    .chain([(0., 80.)])
-                    .all(|p| actual.contains(&p))
-            );
-        }
-    }
-    let triple = [a.clone(), b.clone(), c];
-    let op = OverlayOp::SymmetricDifference;
-    let expected = [inside, inside, outside, outside, inside];
-    assert_eq!(location(&ordinary(&triple, op), &probes), expected);
-    assert_eq!(
-        location(&ready(run(triple.into(), op, 750_000).unwrap()), &probes),
-        expected
-    );
-    let probes = [(0., 72.), (90., 76.), (0., 76.), (0., 79.), (135., 78.)];
-    for (op, expected) in [
-        (OverlayOp::Union, [inside, inside, inside, inside, inside]),
-        (OverlayOp::Intersection, [
-            outside, outside, outside, inside, boundary,
-        ]),
-        (OverlayOp::Difference, [
-            inside, outside, outside, outside, outside,
-        ]),
-        (OverlayOp::SymmetricDifference, [
-            inside, inside, outside, inside, inside,
-        ]),
-    ] {
-        assert_eq!(
-            location(
-                &ready(run(vec![a.clone(), b.clone(), plateau.clone()], op, 750_000).unwrap()),
-                &probes
-            ),
-            expected
-        );
-    }
-    let measured_a =
-        "POLYGON ZM((0 70.25 0 100,90 78 90 100,180 78 180 100,-90 70.25 270 100,0 70.25 0 100))";
-    let measured_a_rev =
-        "POLYGON ZM((0 70.25 0 100,-90 70.25 270 100,-180 78 180 100,90 78 90 100,0 70.25 0 100))";
-    let measured_b =
-        "POLYGON ZM((0 74 800 900,90 74 800 900,180 74 800 900,-90 74 800 900,0 74 800 900))";
-    let measured_b_rev =
-        "POLYGON ZM((0 74 800 900,-90 74 800 900,-180 74 800 900,90 74 800 900,0 74 800 900))";
-    let measured_p = "POLYGON ZM((0 78.25 100 100,90 78.25 190 100,170 78.25 270 100,-90 78.25 370 100,0 78.25 100 100))";
-    let measured_p_rev = "POLYGON ZM((0 78.25 100 100,-90 78.25 370 100,170 78.25 270 100,90 78.25 190 100,0 78.25 100 100))";
-    for inputs in [[measured_a, measured_b, measured_p], [
-        measured_p_rev,
-        measured_b_rev,
-        measured_a_rev,
-    ]] {
-        let cap = ready(run(inputs.map(parse).into(), OverlayOp::Intersection, 750_000).unwrap());
-        assert_eq!(location(&cap, &probes), [
-            outside, outside, outside, inside, boundary
-        ]);
-        for (probe, z) in [("POINT(170 78)", 220.), ("POINT(180 78)", 230.)] {
-            let Shape::Point(p) = ready(
-                run(
-                    vec![cap.clone(), parse(probe)],
-                    OverlayOp::Intersection,
-                    750_000,
-                )
-                .unwrap(),
-            ) else {
-                panic!("retained physical plateau station")
-            };
-            assert_eq!(p.m(), Some(100.));
-            assert!((p.z().unwrap() - z).abs() < 1e-10);
-        }
-    }
-    // Distinct open lobes can have identical row membership. They
-    // remain separate even when the larger gap runs through the seam.
-    let twice = parse("POLYGON((0 70.25,90 78,180 78,-135 70.25,-90 77,-45 70.25,0 70.25))");
-    let lobes = ready(
-        run(
-            vec![twice, b.clone(), plateau],
-            OverlayOp::Difference,
-            750_000,
-        )
-        .unwrap(),
-    );
-    let Shape::MultiPolygon(parts) = &lobes else {
-        panic!("the two A-only gaps must not be identified by equal row labels")
-    };
-    assert_eq!(parts.iter().count(), 2);
-    assert_eq!(
-        location(&lobes, &[(0., 72.), (-135., 72.), (-90., 72.), (90., 76.)]),
-        [inside, inside, outside, outside]
-    );
-    assert!(matches!(
-        run(vec![a, b], OverlayOp::Union, 40).unwrap_err().kind(),
-        crate::error::ErrorKind::Geometry(
-            crate::geometry::GeometryErrorKind::GeographicGridWorkLimit { .. }
-        )
     ));
 }
 
@@ -8694,8 +8506,12 @@ fn chart_grid_contracts_a_confined_station_block_of_a_surviving_mixed_ring() {
     }
 }
 
-#[test]
-fn chart_grid_contracts_a_path_with_a_genuinely_attached_point() {
+#[rstest::rstest]
+#[case::authored(false)]
+#[case::reversed_swapped(true)]
+fn chart_grid_contracts_a_path_with_a_genuinely_attached_point(#[case] reverse: bool) {
+    use crate::geometry::{Loc, Point};
+
     let frame = crate::geographic::GeographicFrame::crs84();
     let metric = crs84_metric();
     let access = || Ok(&metric);
@@ -8715,119 +8531,113 @@ fn chart_grid_contracts_a_path_with_a_genuinely_attached_point() {
         .aggregate(&rows(parts, &[]), op)
         .unwrap()
     };
-    for reverse in [false, true] {
-        use crate::geometry::{Loc, Point};
+    let cap = parse(if reverse {
+        "POLYGON ZM((0 74 10 100,-90 74 10 100,-180 74 10 100,90 74 10 100,0 74 10 100))"
+    } else {
+        "POLYGON ZM((0 74 10 100,90 74 10 100,180 74 10 100,-90 74 10 100,0 74 10 100))"
+    });
+    let bounded = parse(if reverse {
+        "POLYGON ZM((31 72 40 100,31.9375 75.75 100 100,31.96875 75.875 60 100,32 76 20 100,37 76 40 100,37 72 40 100,31 72 40 100))"
+    } else {
+        "POLYGON ZM((31 72 40 100,37 72 40 100,37 76 40 100,32 76 20 100,31.96875 75.875 60 100,31.9375 75.75 100 100,31 72 40 100))"
+    });
+    let rows = if reverse {
+        vec![bounded.clone(), cap.clone()]
+    } else {
+        vec![cap.clone(), bounded.clone()]
+    };
+    let mut attached = rows.clone();
+    attached.push(parse("POINT ZM(31.96875 75.875 200 100)"));
+    let at = parse("POINT ZM(32 76 95 100)");
+    // Two confined links vanish, but the three stored ring records
+    // and the independent incident point all remain eligible.
+    let selected = ready(run(attached.clone(), OverlayOp::Intersection));
+    assert_eq!(selected, at);
+    let probe = parse("POINT(32 76)");
+    assert_eq!(
+        ready(run(vec![selected, probe.clone()], OverlayOp::Intersection)),
+        at,
+    );
+    let union = ready(run(attached.clone(), OverlayOp::Union));
+    // The cap covers this site, so Union has no boundary record here.
+    assert_eq!(
+        ready(run(vec![union, probe.clone()], OverlayOp::Intersection)),
+        probe,
+    );
 
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 74 10 100,-90 74 10 100,-180 74 10 100,90 74 10 100,0 74 10 100))"
-        } else {
-            "POLYGON ZM((0 74 10 100,90 74 10 100,180 74 10 100,-90 74 10 100,0 74 10 100))"
-        });
-        let bounded = parse(if reverse {
-            "POLYGON ZM((31 72 40 100,31.9375 75.75 100 100,31.96875 75.875 60 100,32 76 20 100,37 76 40 100,37 72 40 100,31 72 40 100))"
-        } else {
-            "POLYGON ZM((31 72 40 100,37 72 40 100,37 76 40 100,32 76 20 100,31.96875 75.875 60 100,31.9375 75.75 100 100,31 72 40 100))"
-        });
-        let rows = if reverse {
-            vec![bounded.clone(), cap.clone()]
-        } else {
-            vec![cap.clone(), bounded.clone()]
-        };
-        let mut attached = rows.clone();
-        attached.push(parse("POINT ZM(31.96875 75.875 200 100)"));
-        let at = parse("POINT ZM(32 76 95 100)");
-        // Two confined links vanish, but the three stored ring records
-        // and the independent incident point all remain eligible.
-        let selected = ready(run(attached.clone(), OverlayOp::Intersection));
-        assert_eq!(selected, at);
-        let probe = parse("POINT(32 76)");
-        assert_eq!(
-            ready(run(vec![selected, probe.clone()], OverlayOp::Intersection)),
-            at,
-        );
-        let union = ready(run(attached.clone(), OverlayOp::Union));
-        // The cap covers this site, so Union has no boundary record here.
-        assert_eq!(
-            ready(run(vec![union, probe.clone()], OverlayOp::Intersection)),
-            probe,
-        );
+    let mut coincident = attached.clone();
+    coincident.push(parse("POINT ZM(31.96875 75.875 300 100)"));
+    assert_eq!(
+        ready(run(coincident, OverlayOp::Intersection)),
+        parse("POINT ZM(32 76 136 100)")
+    );
+    // The two distinct original point roots both have this
+    // mandatory image. Intersection happens after reconstruction;
+    // each root still supplies its own row and original ordinates.
+    let mut distinct = attached.clone();
+    distinct.push(parse("POINT ZM(31.9375 75.75 300 100)"));
+    let fused = ready(run(distinct, OverlayOp::Intersection));
+    assert_eq!(fused, parse("POINT ZM(32 76 136 100)"));
+    assert_eq!(
+        ready(run(
+            vec![fused, parse("POINT(32 76)")],
+            OverlayOp::Intersection
+        )),
+        parse("POINT ZM(32 76 136 100)"),
+    );
+    attached.push(parse("POINT ZM(31.9375 75.75 300 300)"));
+    assert_eq!(
+        ready(run(attached, OverlayOp::Intersection)),
+        parse("POINT Z(32 76 136)"),
+    );
 
-        let mut coincident = attached.clone();
-        coincident.push(parse("POINT ZM(31.96875 75.875 300 100)"));
-        assert_eq!(
-            ready(run(coincident, OverlayOp::Intersection)),
-            parse("POINT ZM(32 76 136 100)")
-        );
-        // The two distinct original point roots both have this
-        // mandatory image. Intersection happens after reconstruction;
-        // each root still supplies its own row and original ordinates.
-        let mut distinct = attached.clone();
-        distinct.push(parse("POINT ZM(31.9375 75.75 300 100)"));
-        let fused = ready(run(distinct, OverlayOp::Intersection));
-        assert_eq!(fused, parse("POINT ZM(32 76 136 100)"));
-        assert_eq!(
-            ready(run(
-                vec![fused, parse("POINT(32 76)")],
-                OverlayOp::Intersection
-            )),
-            parse("POINT ZM(32 76 136 100)"),
-        );
-        attached.push(parse("POINT ZM(31.9375 75.75 300 300)"));
-        assert_eq!(
-            ready(run(attached, OverlayOp::Intersection)),
-            parse("POINT Z(32 76 136)"),
-        );
-
-        let host = |shape: &Shape, x, y| {
-            let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-            topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-                .unwrap()
-                .locate_point(Point::new_raw_xy(x, y))
-                .unwrap()
-                .area
-        };
-        for region in [&cap, &bounded] {
-            assert_eq!(host(region, 31.98, 75.875), Loc::Interior);
-            assert_eq!(host(region, 32.75, 75.125), Loc::Interior);
+    for (region, check_boundary) in [(&cap, false), (&bounded, true)] {
+        let host = exact_area_locator(frame, region);
+        assert_eq!(host(Point::new_raw_xy(31.98, 75.875)), Loc::Interior);
+        assert_eq!(host(Point::new_raw_xy(32.75, 75.125)), Loc::Interior);
+        if check_boundary {
+            assert_eq!(host(Point::new_raw_xy(31.96875, 75.875)), Loc::Boundary);
         }
-        assert_eq!(host(&bounded, 31.96875, 75.875), Loc::Boundary);
-        let ordinary = |parts: &[Shape], op| {
-            overlay_all_with_metric(
-                parts,
-                crate::geometry::TopologyDomain::Chart(frame),
-                op,
-                crate::geometry::Strictness::Strict,
-                &access,
-            )
-            .unwrap()
-        };
-        let fixed = parse("POLYGON((31 72,37 72,37 76,32 76,31 72))");
-        assert_eq!(host(&fixed, 32., 76.), Loc::Boundary);
-        assert_eq!(host(&fixed, 33., 75.), Loc::Interior);
-        assert!(!ordinary(&[fixed, probe.clone()], OverlayOp::Intersection).is_empty());
-        let root = parse("POINT ZM(31.98 75.875 200 100)");
-        let mut detached = rows.clone();
-        detached.push(root.clone());
-        let selected = ready(run(detached.clone(), OverlayOp::Intersection));
-        assert_eq!(selected, at);
-        assert_eq!(
-            ordinary(&[selected, probe.clone()], OverlayOp::Intersection),
-            at
-        );
-        let union = ready(run(detached, OverlayOp::Union));
-        assert_eq!(
-            ordinary(&[union, probe.clone()], OverlayOp::Intersection),
-            probe
-        );
-        assert!(ready(run(vec![root, bounded, cap], OverlayOp::Difference)).is_empty());
-        let neighbor = parse("POINT ZM(32.75 75.125 210 120)");
-        let mut input = rows;
-        input.push(neighbor);
-        assert_eq!(
-            ready(run(input, OverlayOp::Intersection)),
-            parse("POINT ZM(33 75 210 120)")
-        );
     }
+    let ordinary = |parts: &[Shape], op| {
+        overlay_all_with_metric(
+            parts,
+            crate::geometry::TopologyDomain::Chart(frame),
+            op,
+            crate::geometry::Strictness::Strict,
+            &access,
+        )
+        .unwrap()
+    };
+    let fixed = parse("POLYGON((31 72,37 72,37 76,32 76,31 72))");
+    {
+        let host = exact_area_locator(frame, &fixed);
+        assert_eq!(host(Point::new_raw_xy(32., 76.)), Loc::Boundary);
+        assert_eq!(host(Point::new_raw_xy(33., 75.)), Loc::Interior);
+    }
+    assert!(!ordinary(&[fixed, probe.clone()], OverlayOp::Intersection).is_empty());
+    let root = parse("POINT ZM(31.98 75.875 200 100)");
+    let mut detached = rows.clone();
+    detached.push(root.clone());
+    let selected = ready(run(detached.clone(), OverlayOp::Intersection));
+    assert_eq!(selected, at);
+    assert_eq!(
+        ordinary(&[selected, probe.clone()], OverlayOp::Intersection),
+        at
+    );
+    let union = ready(run(detached, OverlayOp::Union));
+    assert_eq!(
+        ordinary(&[union, probe.clone()], OverlayOp::Intersection),
+        probe
+    );
+    assert!(ready(run(vec![root, bounded, cap], OverlayOp::Difference)).is_empty());
+    let neighbor = parse("POINT ZM(32.75 75.125 210 120)");
+    let mut input = rows;
+    input.push(neighbor);
+    assert_eq!(
+        ready(run(input, OverlayOp::Intersection)),
+        parse("POINT ZM(33 75 210 120)")
+    );
 }
 
 #[test]
