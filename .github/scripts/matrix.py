@@ -28,6 +28,7 @@ import sys
 import tomllib
 import urllib.request
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -308,6 +309,12 @@ def build_test_matrix(
     return matrix
 
 
+def optimized_abi(package: str, runtime: str) -> str:
+    # Seven consecutive Gometry release-dist builds exceed the hosted job limit.
+    # Keep both Linux libcs on the same runner, but never combine interpreters.
+    return 'cp' + runtime.replace('.', '') if package == 'gometry' else 'optimized'
+
+
 def resolve_matrix(
     package: str,
     *,
@@ -404,11 +411,28 @@ def resolve_matrix(
         fail(
             f'{package}: typecheck-python must select a supported standard Linux runtime'
         )
-    build_matrix: list[dict[str, Any]] = [
-        {'runner': runner, 'abi': abi, 'pgo-build': ''}
-        for runner in (NATIVE_BUILD_RUNNERS if has_rust else PURE_BUILD_RUNNERS)
-        for abi in (('optimized', 'abi3t') if has_rust else ('optimized',))
-    ]
+    optimized = list(
+        dict.fromkeys(
+            optimized_abi(package, version)
+            for version in (
+                *(str(minor) for minor in stable_minors),
+                *(minor.freethreaded_selector for minor in freethreaded_linux),
+            )
+        )
+    )
+    builds: dict[str, dict[str, Any]] = {}
+    for runner in NATIVE_BUILD_RUNNERS if has_rust else PURE_BUILD_RUNNERS:
+        for abi in [*optimized, 'abi3t'] if has_rust else optimized:
+            selector = {'optimized': '*', 'abi3t': 'cp315t-*'}.get(abi, f'{abi}-*')
+            builds[f'{NATIVE_BUILD_RUNNERS[runner]}, {abi}'] = {
+                'runner': runner,
+                'abi': abi,
+                'cibw-build': selector,
+                'sdist': has_rust
+                and runner == LINUX_TEST_RUNNER
+                and abi == optimized[0],
+                'pgo-build': '',
+            }
     if pgo := info.get('pgo'):
         pgo_builds = pgo['builds'] if 'builds' in pgo else [pgo['build']]
         for pgo_build in pgo_builds:
@@ -419,15 +443,22 @@ def resolve_matrix(
             }.get(platform)
             if pgo_runner is None:
                 fail(f'{package}: PGO wheel platform is not qualified: {platform}')
-            for cell in build_matrix:
-                if cell['runner'] == pgo_runner and cell['abi'] == 'optimized':
-                    cell['pgo-build'] = pgo_build
+            (owner,) = (
+                cell
+                for cell in builds.values()
+                if cell['runner'] == pgo_runner
+                and cell['abi'] != 'abi3t'
+                and fnmatchcase(pgo_build, cell['cibw-build'])
+            )
+            if owner['pgo-build']:
+                fail(f'{package}: two PGO wheels assigned to the same build')
+            owner['pgo-build'] = pgo_build
 
-    for cell in build_matrix:
+    for cell in builds.values():
         tests = [
             test
             for test in test_matrix
-            if cell['abi'] == 'optimized'
+            if cell['abi'] == optimized_abi(package, str(test['python-version']))
             and (not has_rust or test['os'] == cell['runner'])
         ]
         batches = {}
@@ -447,10 +478,6 @@ def resolve_matrix(
                 }
         cell['tests'] = batches
         cell['test-batches'] = list(batches)
-    builds = {
-        f'{NATIVE_BUILD_RUNNERS[cell["runner"]]}, {cell["abi"]}': cell
-        for cell in build_matrix
-    }
 
     plan = {
         'type': info['type'],
@@ -500,23 +527,33 @@ def main() -> None:
     plans = {
         p: resolve_matrix(p, catalog=catalog) for p in sorted(selected | providers)
     }
+    required: dict[str, set[str]] = {provider: set() for provider in providers}
     for consumer, provider in siblings.items():
         plans[consumer]['wheel-provider'] = provider
+        for build in plans[consumer]['builds'].values():
+            for batch in build['tests'].values():
+                abis = list(
+                    dict.fromkeys(
+                        optimized_abi(provider, test['python-version'])
+                        for test in batch['runtimes']
+                    )
+                )
+                for abi in abis:
+                    target = f'{NATIVE_BUILD_RUNNERS[batch["os"]]}, {abi}'
+                    if target not in plans[provider]['builds']:
+                        fail(f'{consumer}: no {provider} wheel producer for {target}')
+                    required[provider].add(target)
+                # download-artifact accepts minimatch brace patterns. Do not mix in
+                # stable-ABI wheels: they are also compatible on the newest CPythons.
+                batch['provider-abis'] = (
+                    abis[0] if len(abis) == 1 else '{' + ','.join(abis) + '}'
+                )
     for provider in providers - selected:
-        # A dependency-only build supplies just the optimized artifacts used
-        # by a consumer's Python test runners, not a second release matrix.
-        runners = {
-            batch['os']
-            for package, dep in siblings.items()
-            if dep == provider
-            for build in plans[package]['builds'].values()
-            for batch in build['tests'].values()
-        }
         plan = plans[provider]
         plan['builds'] = {
             name: cell
             for name, cell in plan['builds'].items()
-            if cell['abi'] == 'optimized' and cell['runner'] in runners
+            if name in required[provider]
         }
         plan['build-targets'] = list(plan['builds'])
     checks = [
