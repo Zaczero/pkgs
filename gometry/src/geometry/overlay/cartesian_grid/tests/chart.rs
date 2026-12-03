@@ -1,11 +1,23 @@
 //! Chart grid reconstruction on periodic lines, rings and occupied regions.
 
+mod signed_seam;
 mod transverse_meridian;
 
 use super::*;
 use crate::geometry::overlay::nary::{overlay_all, overlay_all_with_metric};
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::types::{CoordIter, SurfaceRing, SurfaceSide};
+
+/// Prepare a single immutable Chart row once for exact area-location queries.
+fn exact_area_locator(
+    frame: crate::geographic::GeographicFrame,
+    shape: &Shape,
+) -> impl Fn(crate::geometry::Point) -> crate::geometry::relate::Loc + use<> {
+    let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
+    let topology =
+        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
+    move |point| topology.locate_point(point).unwrap().area
+}
 
 #[test]
 fn chart_grid_terminal_set_matrix() {
@@ -8911,19 +8923,20 @@ fn chart_grid_contracts_a_path_through_a_true_polygon_crossing() {
         let probe = parse("POINT(33 73)");
         assert!(!ready(run(vec![union, probe], OverlayOp::Intersection)).is_empty());
         let scalar = parse("POINT ZM(31.98 75.875 200 100)");
-        let locate = |shape: &Shape, x, y| {
-            let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-            topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-                .unwrap()
-                .locate_point(Point::new_raw_xy(x, y))
-                .unwrap()
-                .area
-        };
         for region in &rows {
-            assert_eq!(locate(region, 31.98, 75.875), Loc::Interior);
+            let region_at = exact_area_locator(frame, region);
+            assert_eq!(region_at(Point::new_raw_xy(31.98, 75.875)), Loc::Interior);
+            if region != &cap {
+                assert_eq!(region_at(Point::new_raw_xy(31.96, 75.875)), Loc::Exterior);
+                assert_eq!(
+                    region_at(Point::new_raw_xy(31.96875, 75.875)),
+                    Loc::Boundary
+                );
+            }
         }
-        assert_eq!(locate(&result, 32., 76.), Loc::Boundary);
-        assert_eq!(locate(&result, 33., 75.5), Loc::Interior);
+        let result_at = exact_area_locator(frame, &result);
+        assert_eq!(result_at(Point::new_raw_xy(32., 76.)), Loc::Boundary);
+        assert_eq!(result_at(Point::new_raw_xy(33., 75.5)), Loc::Interior);
         let ordinary = |parts: &[Shape]| {
             overlay_all_with_metric(
                 parts,
@@ -8935,10 +8948,6 @@ fn chart_grid_contracts_a_path_through_a_true_polygon_crossing() {
             .unwrap()
         };
         let exterior_point = parse("POINT ZM(31.96 75.875 201 100)");
-        for region in rows.iter().filter(|region| *region != &cap) {
-            assert_eq!(locate(region, 31.96, 75.875), Loc::Exterior);
-            assert_eq!(locate(region, 31.96875, 75.875), Loc::Boundary);
-        }
         let mut exterior = rows.clone();
         exterior.push(exterior_point.clone());
         assert!(ordinary(&exterior).is_empty());
@@ -8954,7 +8963,10 @@ fn chart_grid_contracts_a_path_through_a_true_polygon_crossing() {
         );
         assert_eq!(ordinary(&[hit.clone(), parse("POINT(32 76)")]), hit);
         let union = ready(run(exterior, OverlayOp::Union));
-        assert_eq!(locate(&union, 32., 76.), Loc::Interior);
+        assert_eq!(
+            exact_area_locator(frame, &union)(Point::new_raw_xy(32., 76.)),
+            Loc::Interior
+        );
         let mut difference = vec![exterior_point];
         difference.extend(rows.clone());
         assert!(ready(run(difference, OverlayOp::Difference)).is_empty());
@@ -10974,14 +10986,6 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
         .aggregate(&input, op)
     };
     let select = |shapes, op| ready(run(shapes, op, 500_000).unwrap());
-    let locate = |shape: &Shape, point| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-            .unwrap()
-            .locate_point(point)
-            .unwrap()
-            .area
-    };
     for (lower, upper) in [(lower, upper), (reversed_lower, reversed_upper)] {
         let operands = vec![parse(lower), parse(upper)];
         let source =
@@ -11005,6 +11009,8 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             .collect::<Vec<_>>();
         stations.sort_unstable();
         assert_eq!(stations, [4, 5]);
+        let source_at = exact_area_locator(frame, &source);
+        let result_at = exact_area_locator(frame, &result);
         for (x, y, expected) in [
             (0.0, 71.0, Loc::Interior),
             (90.0, 78.0, Loc::Interior),
@@ -11017,8 +11023,8 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             (90.0, 71.0, Loc::Exterior),
         ] {
             let p = crate::geometry::Point::new_raw_xy(x, y);
-            assert_eq!(locate(&source, p), expected);
-            assert_eq!(locate(&result, p), expected);
+            assert_eq!(source_at(p), expected);
+            assert_eq!(result_at(p), expected);
             let output = select(
                 vec![Shape::Point(p), result.clone()],
                 OverlayOp::Intersection,
@@ -11053,10 +11059,11 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
         };
         assert_eq!(lobes.iter().count(), 4);
         let p = crate::geometry::Point::new_raw_xy;
+        let result_at = exact_area_locator(frame, &result);
         for (x, y) in [(45., 73.), (135., 78.), (-135., 77.), (-45., 72.)] {
-            assert_eq!(locate(&result, p(x, y + 0.5)), Loc::Interior);
-            assert_eq!(locate(&result, p(x, y - 0.5)), Loc::Exterior);
-            assert_eq!(locate(&result, p(x, y + 1.5)), Loc::Exterior);
+            assert_eq!(result_at(p(x, y + 0.5)), Loc::Interior);
+            assert_eq!(result_at(p(x, y - 0.5)), Loc::Exterior);
+            assert_eq!(result_at(p(x, y + 1.5)), Loc::Exterior);
         }
         for (x, y) in [
             (0., 70.),
@@ -11065,7 +11072,7 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             (-180., 80.),
             (180., 80.),
         ] {
-            assert_eq!(locate(&result, p(x, y)), Loc::Boundary);
+            assert_eq!(result_at(p(x, y)), Loc::Boundary);
         }
         let written = lobes
             .iter()
@@ -11110,9 +11117,10 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
         };
         assert_eq!(lobes.iter().count(), 3);
         let p = crate::geometry::Point::new_raw_xy;
-        assert_eq!(locate(&difference, p(45., 70.)), Loc::Exterior);
-        assert_eq!(locate(&difference, p(135., 71.5)), Loc::Interior);
-        assert_eq!(locate(&difference, p(-45., 72.5)), Loc::Interior);
+        let difference_at = exact_area_locator(frame, &difference);
+        assert_eq!(difference_at(p(45., 70.)), Loc::Exterior);
+        assert_eq!(difference_at(p(135., 71.5)), Loc::Interior);
+        assert_eq!(difference_at(p(-45., 72.5)), Loc::Interior);
         for lobe in lobes.iter() {
             let interior = lobe
                 .shell()
@@ -11131,15 +11139,12 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             assert_eq!(interior.m(), Some(100.));
             assert_eq!(upper.m(), Some(100.));
             assert_eq!(
-                locate(
-                    &difference,
-                    p(interior.x, f64::midpoint(interior.y, upper.y))
-                ),
+                difference_at(p(interior.x, f64::midpoint(interior.y, upper.y))),
                 Loc::Interior
             );
         }
         for x in [-180., 180.] {
-            assert_eq!(locate(&difference, p(x, 73.)), Loc::Boundary);
+            assert_eq!(difference_at(p(x, 73.)), Loc::Boundary);
         }
         // Independent point row: its literal is mandatory, and both
         // confined original carriers must visit it. Only their own
@@ -11181,7 +11186,10 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             cells
         };
         let marked_difference = select(marked, OverlayOp::Difference);
-        assert_eq!(locate(&marked_difference, p(45., 70.)), Loc::Exterior);
+        assert_eq!(
+            exact_area_locator(frame, &marked_difference)(p(45., 70.)),
+            Loc::Exterior
+        );
         assert_eq!(cells(marked_difference), cells(difference));
         // The sloped edge has an alternative inverse station at
         // longitude 134, so coincidence with the midpoint candidate
@@ -11197,9 +11205,12 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             .iter()
             .find(|p| matches!(p, Shape::Polygon(_)))
             .unwrap();
-        assert_eq!(locate(cap, p(135., 71.)), Loc::Exterior);
+        assert_eq!(exact_area_locator(frame, cap)(p(135., 71.)), Loc::Exterior);
         let routed = select(avoidable, OverlayOp::Difference);
-        assert_eq!(locate(&routed, p(135., 71.)), Loc::Exterior);
+        assert_eq!(
+            exact_area_locator(frame, &routed)(p(135., 71.)),
+            Loc::Exterior
+        );
         let Shape::MultiPolygon(bands) = &routed else {
             panic!("expected all three open bands")
         };
@@ -11210,7 +11221,7 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
     let pair = vec![bend_lower, bend_upper];
     let original = overlay_all(&pair, domain, OverlayOp::Difference, Strictness::Strict).unwrap();
     let p = crate::geometry::Point::new_raw_xy(22.5, 71.6875);
-    assert_eq!(locate(&original, p), Loc::Boundary);
+    assert_eq!(exact_area_locator(frame, &original)(p), Loc::Boundary);
     assert!(matches!(
         select(pair, OverlayOp::Difference),
         Shape::Polygon(_)
@@ -11219,8 +11230,10 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
         parse("POLYGON((0 70.375,90 75.625,180 80,-90 75,0 70.375))"),
         parse("POLYGON((0 72,23 72.125,90 78,180 82,-90 77,0 72))"),
     ];
-    assert_eq!(locate(&operands[0], p), Loc::Boundary);
-    assert_eq!(locate(&operands[1], p), Loc::Exterior);
+    let lower_at = exact_area_locator(frame, &operands[0]);
+    let upper_at = exact_area_locator(frame, &operands[1]);
+    assert_eq!(lower_at(p), Loc::Boundary);
+    assert_eq!(upper_at(p), Loc::Exterior);
     let ordinary =
         |terms: &[Shape], op| overlay_all(terms, domain, op, Strictness::Strict).unwrap();
     let u = OverlayOp::Union;
@@ -11232,6 +11245,7 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
     ];
     let point = crate::geometry::Point::new_raw_xy;
     let drawn_belt = ordinary(&fixed, d);
+    let drawn_belt_at = exact_area_locator(frame, &drawn_belt);
     for (x, y, host) in [
         (22., 71.96, Loc::Interior),
         (23., 72., Loc::Boundary),
@@ -11239,7 +11253,7 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
         (-180., 81., Loc::Interior),
         (180., 81., Loc::Interior),
     ] {
-        assert_eq!(locate(&drawn_belt, point(x, y)), host);
+        assert_eq!(drawn_belt_at(point(x, y)), host);
     }
     let row = Shape::Point(p);
     let slot = Shape::Point(point(23., 72.));
@@ -11262,6 +11276,7 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             );
         }
         let expected = ordinary(&[drawn_belt.clone(), slot.clone()], op);
+        let expected_at = (op != i).then(|| exact_area_locator(frame, &expected));
         for terms in [vec![original.clone(), row.clone()], vec![
             original.reverse().unwrap(),
             row.clone(),
@@ -11270,9 +11285,8 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
             // The explicit ordinary belt already has an authored cut
             // sample; snapping it can move the remote rim. Read back
             // the relevant original and signed witnesses instead.
-            if op == i {
-                assert_eq!(selected, expected.clone());
-            } else {
+            if let Some(expected_at) = &expected_at {
+                let selected_at = exact_area_locator(frame, &selected);
                 for (lon, lat) in [
                     (22., 71.96),
                     (24., 72.075),
@@ -11281,17 +11295,16 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
                     (0., 69.),
                     (0., 85.),
                 ] {
-                    assert_eq!(
-                        locate(&selected, point(lon, lat)),
-                        locate(&expected, point(lon, lat))
-                    );
+                    assert_eq!(selected_at(point(lon, lat)), expected_at(point(lon, lat)));
                 }
+            } else {
+                assert_eq!(selected, expected);
             }
         }
     }
     let neighbor = point(16.875, 71.359_375);
-    assert_eq!(locate(&operands[0], neighbor), Loc::Boundary);
-    assert_eq!(locate(&operands[1], neighbor), Loc::Exterior);
+    assert_eq!(lower_at(neighbor), Loc::Boundary);
+    assert_eq!(upper_at(neighbor), Loc::Exterior);
     assert!(
         select(
             vec![
@@ -11346,14 +11359,7 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
         Strictness::Strict,
     )
     .unwrap();
-    let locate = |shape: &Shape, point| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-            .unwrap()
-            .locate_point(point)
-            .unwrap()
-            .area
-    };
+    let ordinary_at = exact_area_locator(frame, &ordinary);
     for (a, b) in [
         (outer, inner),
         (reverse_outer, reverse_inner),
@@ -11384,6 +11390,7 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
         assert_eq!(station_latitudes, [vec![70.0, 75.0, 75.0, 80.0], vec![
             81.0, 82.0, 82.0, 84.0
         ]]);
+        let belt_at = exact_area_locator(frame, &belt);
         for (x, y) in [
             (0.0, 68.0),
             (0.0, 78.0),
@@ -11401,8 +11408,8 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
             (0.0, -90.0),
         ] {
             let p = crate::geometry::Point::new_raw_xy(x, y);
-            let expected = locate(&ordinary, p);
-            assert_eq!(locate(&belt, p), expected, "({x},{y})");
+            let expected = ordinary_at(p);
+            assert_eq!(belt_at(p), expected, "({x},{y})");
             let probe = Shape::Point(p);
             let selected = choose(vec![probe, belt.clone()], OverlayOp::Intersection);
             if expected == Loc::Exterior {
@@ -11441,13 +11448,16 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
     let i = OverlayOp::Intersection;
     let old = ordinary_op(&[a.clone(), b.clone()], d).unwrap();
     let at = crate::geometry::Point::new_raw_xy;
+    let a_at = exact_area_locator(frame, &a);
+    let b_at = exact_area_locator(frame, &b);
+    let old_at = exact_area_locator(frame, &old);
     for x in [-180., 180.] {
-        assert_eq!(locate(&a, at(x, 80.3125)), Loc::Interior);
-        assert_eq!(locate(&b, at(x, 80.3125)), Loc::Exterior);
-        assert_eq!(locate(&old, at(x, 80.3125)), Loc::Interior);
+        assert_eq!(a_at(at(x, 80.3125)), Loc::Interior);
+        assert_eq!(b_at(at(x, 80.3125)), Loc::Exterior);
+        assert_eq!(old_at(at(x, 80.3125)), Loc::Interior);
     }
     for x in [-170., 170.] {
-        assert_eq!(locate(&old, at(x, 79.875)), Loc::Interior);
+        assert_eq!(old_at(at(x, 79.875)), Loc::Interior);
     }
     let fixed_a = parse(outer);
     let fixed_b = parse("POLYGON((0 84,90 82,180 80,-90 82,0 84))");
@@ -11462,6 +11472,7 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
         SurfaceRing::new(walk.shell().unwrap().clone(), SurfaceSide::Left),
         Vec::new(),
     ));
+    let sewn_at = exact_area_locator(frame, &sewn);
     for (x, y, host) in [
         (0., 77., Loc::Interior),
         (-170., 79.875, Loc::Interior),
@@ -11470,7 +11481,7 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
         (0., 85., Loc::Exterior),
         (0., 69., Loc::Exterior),
     ] {
-        assert_eq!(locate(&sewn, at(x, y)), host);
+        assert_eq!(sewn_at(at(x, y)), host);
         let hit = ordinary_op(&[sewn.clone(), Shape::Point(at(x, y))], i).unwrap();
         assert_eq!(hit.is_empty(), host == Loc::Exterior);
     }
@@ -11511,7 +11522,10 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
     for (height, seam_host) in [(80.125, Loc::Exterior), (80.625, Loc::Interior)] {
         let neighbor = parse(&format!("POLYGON((0 84,90 82,180 {height},-90 82,0 84))"));
         let belt = ordinary_op(&[a.clone(), neighbor.clone()], d).unwrap();
-        assert_eq!(locate(&belt, at(180., 80.3125)), seam_host);
+        assert_eq!(
+            exact_area_locator(frame, &belt)(at(180., 80.3125)),
+            seam_host
+        );
         let selected = run(vec![a.clone(), neighbor], d, 500_000).unwrap();
         if seam_host == Loc::Exterior {
             assert!(
@@ -11519,306 +11533,16 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
                 "cannot replace the original crossings by a tangent"
             );
         } else {
-            assert_eq!(locate(&ready(selected), at(180., 80.5)), Loc::Interior);
+            assert_eq!(
+                exact_area_locator(frame, &ready(selected))(at(180., 80.5)),
+                Loc::Interior
+            );
         }
     }
     assert!(matches!(
         run(vec![parse(outer), parse(inner)], OverlayOp::Difference, 40)
             .unwrap_err()
             .kind(),
-        crate::error::ErrorKind::Geometry(
-            crate::geometry::GeometryErrorKind::GeographicGridWorkLimit { .. }
-        )
-    ));
-}
-
-#[test]
-fn chart_grid_reuses_a_belt_with_two_unmarked_signed_seam_joins() {
-    use crate::geometry::relate::Loc;
-    use crate::geometry::{Strictness, TopologyDomain};
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let domain = TopologyDomain::Chart(frame);
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context = SourceArcContext::new(domain, Some(&access));
-    let lower = "POLYGON((0 70,90 75,170 80,-90 75,0 70))";
-    let upper = "POLYGON((0 72,90 77,170 82,-90 77,0 72))";
-    let reverse_lower = "POLYGON((0 70,-90 75,170 80,90 75,0 70))";
-    let reverse_upper = "POLYGON((0 72,-90 77,170 82,90 77,0 72))";
-    let run = |shapes, op, step, budget| {
-        let input = rows(shapes, &[]);
-        let mut work = GridWork::new("Chart two signed seam boundaries", budget);
-        GeographicGrid {
-            size: (1.0, step),
-            origin: (0.0, 0.0),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&input, op)
-    };
-    let select = |shapes, op, step| ready(run(shapes, op, step, 500_000).unwrap());
-    let locate = |shape: &Shape, p| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-            .unwrap()
-            .locate_point(p)
-            .unwrap()
-            .area
-    };
-    let sites = |shape: &Shape| {
-        let Shape::Polygon(poly) = shape else {
-            panic!("expected one seam-spanning belt: {shape:?}");
-        };
-        assert_eq!(poly.holes().len(), 1);
-        std::iter::once(poly.shell().unwrap())
-            .chain(poly.holes())
-            .flat_map(|r| r.coords().points().skip(1))
-            .collect::<Vec<_>>()
-    };
-    for (a, b) in [(lower, upper), (reverse_lower, reverse_upper)] {
-        let pair = vec![parse(a), parse(b)];
-        let ordinary =
-            overlay_all(&pair, domain, OverlayOp::Difference, Strictness::Strict).unwrap();
-        let belt = select(pair, OverlayOp::Difference, 1.0);
-        let vertices = sites(&belt);
-        assert_eq!(vertices.len(), 8);
-        assert!(vertices.iter().all(|p| p.x.abs() != 180.0));
-        for x in [-180.0, 180.0] {
-            for (y, expected) in [
-                (79.0, Loc::Exterior),
-                (79.5, Loc::Boundary),
-                (80.0, Loc::Interior),
-                (81.5, Loc::Boundary),
-                (82.0, Loc::Exterior),
-            ] {
-                let p = crate::geometry::Point::new_raw_xy(x, y);
-                assert_eq!(locate(&ordinary, p), expected);
-                assert_eq!(locate(&belt, p), expected);
-            }
-        }
-        // A meridian after the signed split must bind to the original
-        // ring roots, not to their new piece ordinals.
-        let middle = select(
-            vec![belt.clone(), parse("LINESTRING(-150 76,-150 82)")],
-            OverlayOp::Intersection,
-            1.0,
-        );
-        let Shape::LineString(line) = middle else {
-            panic!("expected the selected seam-sheet meridian: {middle:?}");
-        };
-        let mut ys = line
-            .points()
-            .map(|p| {
-                assert_eq!(p.x, -150.0);
-                p.y
-            })
-            .collect::<Vec<_>>();
-        ys.sort_unstable_by(f64::total_cmp);
-        assert_eq!(ys, [78.0, 80.0]);
-        let marks = parse("MULTIPOINT((175 79.75),(-150 80))");
-        let routed = select(vec![belt.clone(), marks], OverlayOp::Union, 1.0);
-        let coords = sites(&routed);
-        assert_eq!(coords.len(), 10);
-        assert!(coords.iter().all(|p| p.x.abs() != 180.0));
-        for (x, y) in [(175.0, 80.0), (-150.0, 80.0)] {
-            let p = Shape::Point(crate::geometry::Point::new_raw_xy(x, y));
-            assert_eq!(
-                select(
-                    vec![p.clone(), routed.clone()],
-                    OverlayOp::Intersection,
-                    1.0
-                ),
-                p
-            );
-        }
-        for (x, y, expected) in [
-            (-180.0, 79.5, Loc::Exterior),
-            (180.0, 80.0, Loc::Interior),
-            (-180.0, 81.5, Loc::Boundary),
-        ] {
-            assert_eq!(
-                locate(&routed, crate::geometry::Point::new_raw_xy(x, y)),
-                expected
-            );
-        }
-        // Preserve a real station on one boundary while the other
-        // signed seam join still exists only for topology.
-        let retained = select(
-            vec![belt.clone(), parse("POINT(180 81.5)")],
-            OverlayOp::Union,
-            0.5,
-        );
-        let seam = sites(&retained)
-            .into_iter()
-            .filter(|p| p.x.abs() == 180.0)
-            .map(|p| p.y)
-            .collect::<Vec<_>>();
-        assert_eq!(seam, [81.5]);
-        let near = parse("POINT(180 79.625)");
-        assert_eq!(
-            locate(&belt, crate::geometry::Point::new_raw_xy(180., 79.625)),
-            Loc::Interior
-        );
-        let backed = parse(
-            "POLYGON((0 70,90 75,170 80,-175 79,-90 75,0 70),(0 72,-90 77,170 82,90 77,0 72))",
-        );
-        assert_eq!(
-            locate(&backed, crate::geometry::Point::new_raw_xy(180., 79.5)),
-            Loc::Interior
-        );
-        assert_eq!(
-            locate(&backed, crate::geometry::Point::new_raw_xy(180., 82.)),
-            Loc::Exterior
-        );
-        let repaired = select(vec![belt, near], OverlayOp::Union, 0.5);
-        assert!(sites(&repaired).iter().all(|p| p.x.abs() != 180.));
-        assert_eq!(
-            locate(&repaired, crate::geometry::Point::new_raw_xy(180., 79.5)),
-            Loc::Interior
-        );
-        assert_eq!(
-            locate(&repaired, crate::geometry::Point::new_raw_xy(180., 82.)),
-            Loc::Exterior
-        );
-    }
-    let touching = "POLYGON((0 70.25,90 75.25,170 80.25,-90 75.25,0 70.25))";
-    // In each pin-separated span both knots have a source preimage
-    // at their exact longitude. The paired chords are strictly ordered
-    // on both sides of every knot, including across the signed seam.
-    let drawn_lower = parse("POLYGON((0 70,5 70,90 75,95 75,170 80,-179 79,-90 75,-80 74,0 70))");
-    let drawn_upper = parse("POLYGON((0 70,5 71,90 75,95 76,170 80,-179 80,-90 75,-80 75,0 70))");
-    let difference = |shapes: &[Shape]| {
-        overlay_all(shapes, domain, OverlayOp::Difference, Strictness::Strict).unwrap()
-    };
-    let original = difference(&[parse(lower), parse(touching)]);
-    let Shape::Polygon(_) = original else {
-        panic!("expected one original band: {original:?}")
-    };
-    let drawn = difference(&[drawn_lower, drawn_upper]);
-    let Shape::MultiPolygon(pieces) = &drawn else {
-        panic!("expected four surviving lobes: {drawn:?}")
-    };
-    assert_eq!(pieces.len(), 4);
-    for (x, y) in [(5., 70.5), (95., 75.5), (-179., 79.5), (-80., 74.5)] {
-        assert_eq!(
-            locate(&drawn, crate::geometry::Point::new_raw_xy(x, y)),
-            Loc::Interior
-        );
-    }
-    for (x, y) in [(0., 70.), (90., 75.), (170., 80.), (-90., 75.)] {
-        assert_eq!(
-            locate(&drawn, crate::geometry::Point::new_raw_xy(x, y)),
-            Loc::Boundary
-        );
-    }
-    let selected = select(
-        vec![parse(lower), parse(touching)],
-        OverlayOp::Difference,
-        1.,
-    );
-    let Shape::MultiPolygon(selected_pieces) = &selected else {
-        panic!("expected four grid lobes: {selected:?}")
-    };
-    assert_eq!(selected_pieces.len(), 4);
-    for piece in selected_pieces {
-        let points = piece.shell().unwrap().coords().points().collect::<Vec<_>>();
-        let mut inside = false;
-        for a in &points {
-            for b in &points {
-                if a.x == b.x && a.y < b.y {
-                    inside |= locate(
-                        &selected,
-                        crate::geometry::Point::new_raw_xy(a.x, f64::midpoint(a.y, b.y)),
-                    ) == Loc::Interior;
-                }
-            }
-        }
-        assert!(inside, "missing interior at source-backed knot: {piece:?}");
-    }
-    for (x, y) in [(0., 70.), (90., 75.), (170., 80.), (-90., 75.)] {
-        assert_eq!(
-            locate(&selected, crate::geometry::Point::new_raw_xy(x, y)),
-            Loc::Boundary
-        );
-    }
-    let measured = select(
-        vec![
-            parse("POLYGON ZM((0 70 10 100,90 75 10 100,170 80 10 100,-90 75 10 100,0 70 10 100))"),
-            parse(
-                "POLYGON ZM((0 70.25 30 100,90 75.25 30 100,170 80.25 30 100,-90 75.25 30 100,0 70.25 30 100))",
-            ),
-        ],
-        OverlayOp::Difference,
-        1.,
-    );
-    let Shape::MultiPolygon(measured_pieces) = &measured else {
-        panic!("expected measured lobes: {measured:?}")
-    };
-    assert_eq!(measured_pieces.len(), 4);
-    for piece in measured_pieces {
-        let points = piece.shell().unwrap().coords().points().collect::<Vec<_>>();
-        let (lo, hi) = points
-            .iter()
-            .find_map(|a| {
-                points
-                    .iter()
-                    .find(|b| a.x == b.x && a.y < b.y)
-                    .map(|b| (a, b))
-            })
-            .expect("paired rim knots");
-        for (p, z) in [(lo, 10.), (hi, 30.)] {
-            let hit = overlay_all_with_metric(
-                &[
-                    measured.clone(),
-                    Shape::Point(crate::geometry::Point::new_raw_xy(p.x, p.y)),
-                ],
-                domain,
-                OverlayOp::Intersection,
-                Strictness::Strict,
-                &access,
-            )
-            .unwrap();
-            assert!(
-                matches!(hit,Shape::Point(p) if p.z()==Some(z) && p.m()==Some(100.)),
-                "{hit:?}"
-            );
-        }
-    }
-    let reverse = select(
-        vec![
-            parse(lower).reverse().unwrap(),
-            parse(touching).reverse().unwrap(),
-        ],
-        OverlayOp::Difference,
-        1.,
-    );
-    assert!(
-        overlay_all(
-            &[selected, reverse],
-            domain,
-            OverlayOp::SymmetricDifference,
-            Strictness::Strict
-        )
-        .unwrap()
-        .is_empty()
-    );
-    assert!(
-        select(
-            vec![parse(touching), parse(lower)],
-            OverlayOp::Difference,
-            1.
-        )
-        .is_empty()
-    );
-    assert!(matches!(
-        run(
-            vec![parse(lower), parse(upper)],
-            OverlayOp::Difference,
-            1.0,
-            40
-        )
-        .unwrap_err()
-        .kind(),
         crate::error::ErrorKind::Geometry(
             crate::geometry::GeometryErrorKind::GeographicGridWorkLimit { .. }
         )
@@ -16947,14 +16671,21 @@ fn chart_grid_spanning_hole_preserves_two_components_of_one_operand() {
     ));
 }
 
-#[test]
-fn chart_grid_binds_measured_returns_only_at_original_incidence() {
+#[rstest::rstest]
+#[case::authored_agreeing_m(false, 100)]
+#[case::reversed_agreeing_m(true, 100)]
+#[case::authored_conflicting_m(false, 200)]
+#[case::reversed_conflicting_m(true, 200)]
+fn chart_grid_binds_measured_returns_only_at_original_incidence(
+    #[case] reverse: bool,
+    #[case] m: i32,
+) {
     let frame = crate::geographic::GeographicFrame::crs84();
     let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
-    let run = |mut shapes: Vec<Shape>, op, reverse| {
+    let run = |mut shapes: Vec<Shape>, op| {
         if reverse {
             shapes.reverse();
         }
@@ -16971,117 +16702,102 @@ fn chart_grid_binds_measured_returns_only_at_original_incidence() {
         )
     };
     let joined = parse("POINT ZM(3 0 110 100)");
-    for (reverse, m) in [(false, 100), (true, 100), (false, 200), (true, 200)] {
-        let shell = if reverse {
-            "(0 0 0 100,0 8 0 100,8 8 80 100,8 0 80 100,0 0 0 100)"
-        } else {
-            "(0 0 0 100,8 0 80 100,8 8 80 100,0 8 0 100,0 0 0 100)"
-        };
-        let hole = if reverse {
-            format!("(3 0 100 {m},3 8 100 {m},5 8 200 {m},5 0 200 {m},3 0 100 {m})")
-        } else {
-            format!("(3 0 100 {m},5 0 200 {m},5 8 200 {m},3 8 100 {m},3 0 100 {m})")
-        };
-        let area = parse(&format!("POLYGON ZM({shell},{hole})"));
-        let boundary_m = (m == 100).then_some(100.0);
-        for (point, z, want_m) in [
-            ("POINT Z(4 0 350)", 180.0, boundary_m),
-            ("POINT ZM(4 0.25 350 77)", 350.0, Some(77.0)),
-        ] {
-            let probe = parse(point);
-            assert!(
-                run(
-                    vec![area.clone(), probe.clone()],
-                    OverlayOp::Intersection,
-                    reverse
-                )
-                .is_empty()
-            );
-            let Shape::GeometryCollection(union) = run(
-                vec![area.clone(), probe, joined.clone()],
-                OverlayOp::Union,
-                reverse,
-            ) else {
-                panic!("two occupied strips and a detached point must survive");
-            };
-            let mut strips = Vec::new();
-            let mut detached = 0;
-            for member in &union {
-                match member {
-                    Shape::Point(p) => {
-                        detached += 1;
-                        assert_eq!((p.x, p.y, p.z(), p.m()), (4.0, 0.0, Some(z), want_m));
-                    },
-                    Shape::Polygon(polygon) => {
-                        assert_eq!(polygon.rings().len(), 1);
-                        let shell = polygon.shell().unwrap();
-                        let points = shell.coords().points().skip(1).collect::<Vec<_>>();
-                        assert_eq!(points.len(), 4);
-                        let min = points.iter().map(|p| p.x).min_by(f64::total_cmp).unwrap();
-                        let max = points.iter().map(|p| p.x).max_by(f64::total_cmp).unwrap();
-                        strips.push((min, max));
-                        if min == 0.0 {
-                            let corner = points.iter().find(|p| (p.x, p.y) == (3.0, 0.0)).unwrap();
-                            // One clipped shell clock (30), one authored hole
-                            // vertex (100), and one independent point (110).
-                            assert_eq!((corner.z(), corner.m()), (Some(80.0), boundary_m));
-                            let reused = run(
-                                vec![member.clone(), parse("POINT(3 0)")],
-                                OverlayOp::Intersection,
-                                reverse,
-                            );
-                            let Shape::Point(p) = reused else {
-                                panic!("reused strip must own its joined boundary");
-                            };
-                            assert_eq!(p, *corner);
-                            assert!(
-                                run(
-                                    vec![member.clone(), parse("POINT(4 0)")],
-                                    OverlayOp::Intersection,
-                                    reverse
-                                )
-                                .is_empty()
-                            );
-                        }
-                    },
-                    Shape::MultiPoint(_)
-                    | Shape::LineString(_)
-                    | Shape::MultiLineString(_)
-                    | Shape::MultiPolygon(_)
-                    | Shape::GeometryCollection(_)
-                    | Shape::Empty(..) => {
-                        panic!("unexpected selected return member {member:?}")
-                    },
-                    Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
-                }
-            }
-            strips.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            assert_eq!(strips, [(0.0, 3.0), (5.0, 8.0)]);
-            assert_eq!(detached, 1);
-        }
-        let line = parse(if reverse {
-            "LINESTRING Z(9 4 300,-1 4 300)"
-        } else {
-            "LINESTRING Z(-1 4 300,9 4 300)"
-        });
-        let Shape::MultiLineString(selected) =
-            run(vec![area, line], OverlayOp::Intersection, reverse)
+    let shell = if reverse {
+        "(0 0 0 100,0 8 0 100,8 8 80 100,8 0 80 100,0 0 0 100)"
+    } else {
+        "(0 0 0 100,8 0 80 100,8 8 80 100,0 8 0 100,0 0 0 100)"
+    };
+    let hole = if reverse {
+        format!("(3 0 100 {m},3 8 100 {m},5 8 200 {m},5 0 200 {m},3 0 100 {m})")
+    } else {
+        format!("(3 0 100 {m},5 0 200 {m},5 8 200 {m},3 8 100 {m},3 0 100 {m})")
+    };
+    let area = parse(&format!("POLYGON ZM({shell},{hole})"));
+    let boundary_m = (m == 100).then_some(100.0);
+    for (point, z, want_m) in [
+        ("POINT Z(4 0 350)", 180.0, boundary_m),
+        ("POINT ZM(4 0.25 350 77)", 350.0, Some(77.0)),
+    ] {
+        let probe = parse(point);
+        assert!(run(vec![area.clone(), probe.clone()], OverlayOp::Intersection).is_empty());
+        let Shape::GeometryCollection(union) =
+            run(vec![area.clone(), probe, joined.clone()], OverlayOp::Union)
         else {
-            panic!("the crossing line must retain only both originally occupied strips");
+            panic!("two occupied strips and a detached point must survive");
         };
-        let mut ports = selected
-            .iter()
-            .flat_map(|line| line.points())
-            .map(|p| (p.x, p.y, p.z(), p.m()))
-            .collect::<Vec<_>>();
-        ports.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        assert_eq!(ports, [
-            (0.0, 4.0, Some(150.0), Some(100.0)),
-            (3.0, 4.0, Some(200.0), Some(f64::from(m))),
-            (5.0, 4.0, Some(250.0), Some(f64::from(m))),
-            (8.0, 4.0, Some(190.0), Some(100.0))
-        ]);
+        let mut strips = Vec::new();
+        let mut detached = 0;
+        for member in &union {
+            match member {
+                Shape::Point(p) => {
+                    detached += 1;
+                    assert_eq!((p.x, p.y, p.z(), p.m()), (4.0, 0.0, Some(z), want_m));
+                },
+                Shape::Polygon(polygon) => {
+                    assert_eq!(polygon.rings().len(), 1);
+                    let shell = polygon.shell().unwrap();
+                    let points = shell.coords().points().skip(1).collect::<Vec<_>>();
+                    assert_eq!(points.len(), 4);
+                    let min = points.iter().map(|p| p.x).min_by(f64::total_cmp).unwrap();
+                    let max = points.iter().map(|p| p.x).max_by(f64::total_cmp).unwrap();
+                    strips.push((min, max));
+                    if min == 0.0 {
+                        let corner = points.iter().find(|p| (p.x, p.y) == (3.0, 0.0)).unwrap();
+                        // One clipped shell clock (30), one authored hole
+                        // vertex (100), and one independent point (110).
+                        assert_eq!((corner.z(), corner.m()), (Some(80.0), boundary_m));
+                        let reused = run(
+                            vec![member.clone(), parse("POINT(3 0)")],
+                            OverlayOp::Intersection,
+                        );
+                        let Shape::Point(p) = reused else {
+                            panic!("reused strip must own its joined boundary");
+                        };
+                        assert_eq!(p, *corner);
+                        assert!(
+                            run(
+                                vec![member.clone(), parse("POINT(4 0)")],
+                                OverlayOp::Intersection,
+                            )
+                            .is_empty()
+                        );
+                    }
+                },
+                Shape::MultiPoint(_)
+                | Shape::LineString(_)
+                | Shape::MultiLineString(_)
+                | Shape::MultiPolygon(_)
+                | Shape::GeometryCollection(_)
+                | Shape::Empty(..) => {
+                    panic!("unexpected selected return member {member:?}")
+                },
+                Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
+            }
+        }
+        strips.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(strips, [(0.0, 3.0), (5.0, 8.0)]);
+        assert_eq!(detached, 1);
     }
+    let line = parse(if reverse {
+        "LINESTRING Z(9 4 300,-1 4 300)"
+    } else {
+        "LINESTRING Z(-1 4 300,9 4 300)"
+    });
+    let Shape::MultiLineString(selected) = run(vec![area, line], OverlayOp::Intersection) else {
+        panic!("the crossing line must retain only both originally occupied strips");
+    };
+    let mut ports = selected
+        .iter()
+        .flat_map(|line| line.points())
+        .map(|p| (p.x, p.y, p.z(), p.m()))
+        .collect::<Vec<_>>();
+    ports.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(ports, [
+        (0.0, 4.0, Some(150.0), Some(100.0)),
+        (3.0, 4.0, Some(200.0), Some(f64::from(m))),
+        (5.0, 4.0, Some(250.0), Some(f64::from(m))),
+        (8.0, 4.0, Some(190.0), Some(100.0))
+    ]);
 }
 
 #[test]
