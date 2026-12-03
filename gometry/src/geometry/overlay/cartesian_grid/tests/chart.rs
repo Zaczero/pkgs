@@ -10,7 +10,6 @@ mod transverse_meridian;
 
 use super::*;
 use crate::geometry::overlay::nary::{overlay_all, overlay_all_with_metric};
-use crate::geometry::relate;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::types::{CoordIter, SurfaceRing, SurfaceSide};
 
