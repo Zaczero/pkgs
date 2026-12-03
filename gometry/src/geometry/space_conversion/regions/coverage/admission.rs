@@ -2108,6 +2108,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native CRS construction")]
     fn original_meridians_connected_shell_and_hole_do_not_nominate_slabs() {
+        use crate::geometry::graph::ArealLayout;
+
         let frame = Frame::Crs(crs_arc_static("OGC:CRS84"));
         let chart = Space::new(frame.clone(), GeometryModel::Chart).unwrap();
         let captured = CapturedCoverage::capture(
@@ -2119,7 +2121,7 @@ mod tests {
         )
         .unwrap();
         let geometry = &captured.groups[0].geometry;
-        let crate::geometry::graph::ArealLayout::Boundaries(walks) = &geometry.rows[0].areal else {
+        let ArealLayout::Boundaries(walks) = &geometry.rows[0].areal else {
             panic!("a bounded shell with one hole must retain its two boundary walks");
         };
         assert_eq!(walks.len(), 2);

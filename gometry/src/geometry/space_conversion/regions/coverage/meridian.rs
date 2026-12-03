@@ -124,6 +124,7 @@ pub(super) fn retain(
     retain_separate_slabs(groups, [a, b], frame)
 }
 
+#[derive(Clone, Copy)]
 enum Banks {
     Meridian {
         axis: f64,
