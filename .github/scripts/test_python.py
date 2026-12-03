@@ -96,9 +96,8 @@ def run_tests() -> int:
         '--timeout=0',
         '-o',
         'faulthandler_exit_on_timeout=false',
-        # Packaged tests import checkout helpers such as tests._support; append
-        # their root after site-packages, rather than putting it ahead of the wheel.
-        '--import-mode=append',
+        # Load the selected suite by file, even if a dependency also ships tests/.
+        '--import-mode=importlib',
         '-o',
         'pythonpath=',
         'tests',
@@ -110,13 +109,22 @@ def run_tests() -> int:
     # Import validation may load pytest plugins (e.g. anyio through Starlette).
     # Start pytest fresh so it can still install assertion rewriting for them.
     return subprocess.run(
-        [sys.executable, '-m', 'pytest', *arguments], check=False
+        [sys.executable, str(Path(__file__).resolve()), '--run-pytest', *arguments],
+        check=False,
     ).returncode
 
 
 def main() -> int:
     if sys.argv[1:] == ['--run-installed']:
         return run_tests()
+    if sys.argv[1:2] == ['--run-pytest']:
+        import pytest
+
+        # Unpackaged tests can also import checkout-only helpers. Give pytest
+        # and its workers that lookup path without overriding installed wheels
+        # or making the checkout a startup path for ordinary subprocesses.
+        sys.path.append(str(Path.cwd()))
+        return pytest.main(sys.argv[2:])
     # Keep the fixture cwd without adding it to Python's startup search path.
     # Environment settings apply to xdist workers and test subprocesses too.
     environment = {**os.environ, 'PYTHONSAFEPATH': '1', 'PYTHONNOUSERSITE': '1'}

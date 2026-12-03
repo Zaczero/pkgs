@@ -15,7 +15,7 @@ import sysconfig
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+sys.path.append(str(Path(__file__).resolve().parents[2] / 'tools'))
 
 from wheels import build_wheel, file_identity, installed_wheel, source_identity
 
