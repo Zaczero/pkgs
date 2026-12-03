@@ -16895,8 +16895,8 @@ class H3VertexArray(Sequence[H3Vertex]):
         --------
         >>> import gometry as gm
         >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-        >>> edges = cell.edges
-        >>> type(edges.to_numpy()).__name__
+        >>> items = cell.vertices
+        >>> type(items.to_numpy()).__name__
         'ndarray'
         """
     @overload
@@ -16949,8 +16949,8 @@ class H3VertexArray(Sequence[H3Vertex]):
         --------
         >>> import gometry as gm
         >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-        >>> edges = cell.edges
-        >>> unique, counts = edges.value_counts()
+        >>> items = cell.vertices
+        >>> unique, counts = items.value_counts()
         >>> counts.tolist()
         [1, 1, 1, 1, 1, 1]
         """
@@ -16968,9 +16968,9 @@ class H3VertexArray(Sequence[H3Vertex]):
         --------
         >>> import gometry as gm
         >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-        >>> edges = cell.edges
-        >>> codes, unique = edges.factorize()
-        >>> len(codes) == len(edges)
+        >>> items = cell.vertices
+        >>> codes, unique = items.factorize()
+        >>> len(codes) == len(items)
         True
         """
     def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
@@ -17251,8 +17251,8 @@ class H3EdgeArray(Sequence[H3Edge]):
         --------
         >>> import gometry as gm
         >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-        >>> edges = cell.edges
-        >>> type(edges.to_numpy()).__name__
+        >>> items = cell.edges
+        >>> type(items.to_numpy()).__name__
         'ndarray'
         """
     @overload
@@ -17305,8 +17305,8 @@ class H3EdgeArray(Sequence[H3Edge]):
         --------
         >>> import gometry as gm
         >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-        >>> edges = cell.edges
-        >>> unique, counts = edges.value_counts()
+        >>> items = cell.edges
+        >>> unique, counts = items.value_counts()
         >>> counts.tolist()
         [1, 1, 1, 1, 1, 1]
         """
@@ -17324,9 +17324,9 @@ class H3EdgeArray(Sequence[H3Edge]):
         --------
         >>> import gometry as gm
         >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-        >>> edges = cell.edges
-        >>> codes, unique = edges.factorize()
-        >>> len(codes) == len(edges)
+        >>> items = cell.edges
+        >>> codes, unique = items.factorize()
+        >>> len(codes) == len(items)
         True
         """
     def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
