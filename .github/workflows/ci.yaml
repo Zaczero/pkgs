@@ -1,516 +1,62 @@
-name: CI
+name: CI — Gometry ARM64 memory diagnostic
 
+# Branch-only diagnostic. Do not merge this routing into the ordinary CI workflow.
 on:
-  push:
-    branches: [main]
-    tags: ["*/*"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  detect:
-    name: Packages
+  plan:
+    name: Select Gometry ARM64 CP311
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/gometry-arm64-swap-289'
     runs-on: ubuntu-26.04
-
-    permissions:
-      actions: read
-      contents: read
-
     outputs:
-      release-package: ${{ steps.release.outputs.package }}
-      plans: ${{ steps.matrix.outputs.plans }}
-      packages: ${{ steps.matrix.outputs.packages }}
-      providers: ${{ steps.matrix.outputs.providers }}
-      consumers: ${{ steps.matrix.outputs.consumers }}
-      rust-checks: ${{ steps.matrix.outputs.rust-checks }}
-      kani-checks: ${{ steps.matrix.outputs.kani-checks }}
-      rust-submodules: ${{ steps.matrix.outputs.rust-submodules }}
-      kani-submodules: ${{ steps.matrix.outputs.kani-submodules }}
-      primary-python: ${{ steps.matrix.outputs.primary-python }}
-      rust-toolchain: ${{ steps.matrix.outputs.rust-toolchain }}
-      lint-python: ${{ steps.detect.outputs.lint-python }}
-      lint-rust: ${{ steps.detect.outputs.lint-rust }}
-      check-tooling: ${{ steps.detect.outputs.check-tooling }}
-
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      EVENT_NAME: ${{ github.event_name }}
-
+      plan: ${{ steps.matrix.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - id: detect
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -u
-
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            tag="${GITHUB_REF#refs/tags/}"
-            changed="${tag%/*}"
-            test_all=true
-            lint_rust=false
-            if [[ -f "$changed/Cargo.toml" ]]; then
-              lint_rust=true
-            fi
-          else
-            lint_rust=true
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              test_all=true
-              changed=""
-            elif [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              test_all=false
-            else
-              base="$(gh api --method GET \
-                "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs" \
-                -f branch="$GITHUB_REF_NAME" -f event=push -f status=success \
-                -f per_page=1 --jq '.workflow_runs[0].head_sha // empty')"
-              test_all=false
-              if [[ -z "$base" ]]; then
-                test_all=true
-                changed=""
-              fi
-            fi
-
-            test_packages="$(PYTHONPATH=.github/scripts python3 -c '
-          from package_version import ci_package_sort_key, list_packages
-          from route_packages import rust_packages
-          print(*sorted(set(list_packages("test")) | rust_packages().keys(),
-                        key=ci_package_sort_key), sep="\n")
-          ')"
-
-            if ! $test_all && [[ -n "$base" && ! "$base" =~ ^0+$ ]] \
-                && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "$base" || test_all=true
-            fi
-
-            if ! $test_all && {
-              [[ "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null
-            }; then
-              test_all=true
-              changed=""
-            elif ! $test_all; then
-              selection="$(
-                git diff --name-only --no-renames "$base" HEAD |
-                  python3 .github/scripts/route_packages.py
-              )"
-            fi
-
-            if $test_all; then
-              changed="$test_packages"
-            fi
-          fi
-
-          if $test_all; then
-            selection="$(jq -R -s -c '
-              split("\n") | map(select(length > 0) | {package: .})
-            ' <<< "$changed")"
-            {
-              echo "lint-python=true"
-              echo "lint-rust=$lint_rust"
-              echo "check-tooling=true"
-            } >> "$GITHUB_OUTPUT"
-          fi
-          echo "selection=$selection" >> "$GITHUB_OUTPUT"
-
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        if: steps.detect.outputs.selection != '[]' || steps.detect.outputs.lint-rust == 'true'
         with:
           enable-cache: false
 
       - id: matrix
-        if: steps.detect.outputs.selection != '[]' || steps.detect.outputs.lint-rust == 'true'
-        env:
-          SELECTION: ${{ steps.detect.outputs.selection }}
-        run: |
-          set -u
-          python3 .github/scripts/matrix.py <<< "$SELECTION"
-
-      - id: release
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -u
-
-          tag="${GITHUB_REF#refs/tags/}"
-          package="${tag%/*}"
-          version="${tag#*/}"
-          python3 .github/scripts/package_version.py check "$package" "$version"
-          echo "package=$package" >> "$GITHUB_OUTPUT"
-
-  lint-python:
-    name: Ruff
-    needs: detect
-    if: needs.detect.outputs.lint-python == 'true'
-
-    runs-on: ubuntu-26.04
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
-
-      - run: ruff format --check .
-
-  check-tooling:
-    name: Tooling / workflows / docs
-    needs: detect
-    if: needs.detect.outputs.check-tooling == 'true'
-
-    runs-on: ubuntu-26.04
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: zizmor
-
-      - name: Install actionlint
-        env:
-          ACTIONLINT_VERSION: "1.7.12"
-          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
         run: |
           set -euo pipefail
-          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}" -o "$RUNNER_TEMP/$archive"
-          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          matrix_output=$(mktemp -- "$RUNNER_TEMP/gometry-wheel-plan.XXXXXXXX")
+          trap 'rm -- "$matrix_output"' EXIT
+          GITHUB_OUTPUT="$matrix_output" python3 .github/scripts/matrix.py <<<'[{"package":"gometry"}]'
+          plan=$(sed -n 's/^plans=//p' "$matrix_output" | jq -ce '
+            .gometry as $plan |
+            "linux-arm64, optimized" as $target |
+            $plan.builds[$target] as $build |
+            if $plan.crate != "gometry" or $plan.type != "python-rust" or
+               $build.runner != "ubuntu-26.04-arm" or $build.abi != "optimized" or
+               ($plan["wheel-test-command"] | length) == 0 then
+              error("expected the production Gometry ARM64 optimized build and wheel smoke")
+            else
+              $plan | .["rust-toolchain"] = "nightly-2026-12-03" |
+              .["build-targets"] = [$target] |
+              .builds = {($target): ($build | .tests = {} | .["test-batches"] = [])}
+            end
+          ')
+          printf 'plan=%s\n' "$plan" >> "$GITHUB_OUTPUT"
 
-      - name: Lint GitHub Actions workflows
-        run: |
-          actionlint
-          zizmor .github/workflows .github/actions
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          no-cache: true
-
-      - name: Type-check shared browser TypeScript
-        run: |
-          bun install --frozen-lockfile
-          bun run typecheck
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-
-      - name: Type-check shared Python tooling
-        run: uv tool run pyright==1.1.414
-
-      - name: Validate docs frontmatter and navigation
-        run: |
-          for config in */properdocs.yml; do
-            docs="${config%/*}/docs"
-            uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py "$docs"
-            uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config "$config" --docs-dir "$docs"
-          done
-
-  codeql:
-    name: CodeQL (${{ matrix.language }})
-    needs: detect
-    runs-on: ubuntu-26.04
-
-    permissions:
-      contents: read
-      security-events: write
-
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [actions, javascript-typescript, python, rust]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: ${{ matrix.language == 'rust' }}
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.language == 'rust'
-        with:
-          python-version: ${{ needs.detect.outputs.primary-python }}
-          check-latest: true
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        if: matrix.language == 'rust'
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          components: rust-src, rust-analyzer
-          cache: false
-
-      - name: Configure Rust analysis
-        if: matrix.language == 'rust'
-        run: |
-          {
-            echo "PYO3_PYTHON=$(command -v python)"
-            echo 'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_FEATURES=["default"]'
-            echo 'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES=["-test"]'
-          } >> "$GITHUB_ENV"
-
-      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
-        id: codeql
-        with:
-          languages: ${{ matrix.language }}
-          config-file: ./.github/codeql.yaml
-
-      - name: Test Python queries
-        if: matrix.language == 'python'
-        env:
-          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
-        run: '"$CODEQL" test run .github/codeql/python/test'
-
-      - name: Test Rust queries
-        if: matrix.language == 'rust'
-        env:
-          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
-        run: '"$CODEQL" test run .github/codeql/rust/test'
-
-      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
-        id: analyze
-        with:
-          category: /language:${{ matrix.language }}
-
-      - name: Check CodeQL results
-        env:
-          SARIF_RESULTS: ${{ steps.analyze.outputs.sarif-output }}
-        run: |
-          if ! jq --slurp --exit-status \
-            'all(.[].runs[].results[]?; .ruleId | startswith("pkgs/") | not)' \
-            "$SARIF_RESULTS"/*.sarif; then
-            echo "::error::CodeQL found a correctness issue."
-            exit 1
-          fi
-
-  check-workspace:
-    name: Rust fmt / audit
-    needs: detect
-    if: needs.detect.outputs.lint-rust == 'true'
-
-    runs-on: ubuntu-26.04
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          components: rustfmt
-          cache: false
-
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-audit
-
-      - name: Audit Rust dependencies
-        run: cargo audit --deny unsound --deny yanked
-
-      - name: Check Rust formatting
-        run: cargo fmt --check
-
-  check-rust:
-    name: Clippy / doctests
-    needs: detect
-    if: needs.detect.outputs.rust-checks != '' && needs.detect.outputs.rust-checks != '[]'
-
-    runs-on: ubuntu-26.04
-
-    env:
-      RUST_CHECKS: ${{ needs.detect.outputs.rust-checks }}
-      RUSTUP_TOOLCHAIN: ${{ needs.detect.outputs.rust-toolchain }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: ${{ needs.detect.outputs.rust-submodules == 'true' }}
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ needs.detect.outputs.primary-python }}
-          check-latest: true
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        # zizmor: ignore[cache-poisoning] -- Checks produce no distribution artifacts.
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          components: clippy
-          cache: false
-
-      - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
-
-      - name: Check crate targets and doctests
-        run: |
-          set -u
-          PYO3_PYTHON="$(command -v python)"
-          export PYO3_PYTHON
-          python .github/scripts/check_rust.py clippy
-
-  test-kani:
-    name: Kani
-    needs: detect
-    if: needs.detect.outputs.kani-checks != '' && needs.detect.outputs.kani-checks != '[]'
-
-    runs-on: ubuntu-26.04
-
-    env:
-      KANI_VERSION: "0.68.0"
-      RUST_CHECKS: ${{ needs.detect.outputs.kani-checks }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: ${{ needs.detect.outputs.kani-submodules == 'true' }}
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ needs.detect.outputs.primary-python }}
-          check-latest: true
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        # zizmor: ignore[cache-poisoning] -- Verification produces no distribution artifacts.
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          cache-key: kani-${{ env.KANI_VERSION }}
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install Kani
-        run: |
-          set -u
-          cargo install --locked kani-verifier --version "$KANI_VERSION"
-          cargo kani setup
-          # Keep Kani's exact rustc, but use current Cargo for workspace manifest features.
-          cp --remove-destination "$(rustup which cargo)" "$HOME/.kani/kani-$KANI_VERSION/toolchain/bin/cargo"
-
-      - name: Verify first-party Rust harnesses
-        # Kani owns its compiler wrapper and caches its verification artifacts.
-        env:
-          RUSTC_WRAPPER: ""
-        run: |
-          set -u
-          PYO3_PYTHON="$(command -v python)"
-          export PYO3_PYTHON
-          python .github/scripts/check_rust.py kani
-
-  test:
-    needs: detect
-    if: needs.detect.outputs.packages != '' && needs.detect.outputs.packages != '[]'
-
-    strategy:
-      fail-fast: false
-      matrix:
-        package: ${{ fromJson(needs.detect.outputs.packages) }}
-
-    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- actionlint does not yet accept GitHub's $/ workflow syntax
+  wheel:
+    needs: plan
+    if: needs.plan.result == 'success' && needs.plan.outputs.plan != ''
+    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same-revision workflow
     with:
-      package: ${{ matrix.package }}
-      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
-
-  test-providers:
-    needs: detect
-    if: needs.detect.outputs.providers != '' && needs.detect.outputs.providers != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        package: ${{ fromJson(needs.detect.outputs.providers) }}
-    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same revision
-    with:
-      package: ${{ matrix.package }}
-      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
-
-  test-consumers:
-    needs: [detect, test-providers]
-    if: needs.detect.outputs.consumers != '' && needs.detect.outputs.consumers != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        package: ${{ fromJson(needs.detect.outputs.consumers) }}
-    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same revision
-    with:
-      package: ${{ matrix.package }}
-      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
-
-  release:
-    name: Publish
-    needs: [detect, test, test-providers, test-consumers, lint-python, check-tooling, codeql, check-workspace, check-rust, test-kani]
-    if: >-
-      !cancelled()
-      && startsWith(github.ref, 'refs/tags/')
-      && needs.detect.result == 'success'
-      && (needs.test.result == 'success' || (needs.detect.outputs.packages == '[]' && needs.test.result == 'skipped'))
-      && (needs.test-providers.result == 'success' || (needs.detect.outputs.providers == '[]' && needs.test-providers.result == 'skipped'))
-      && (needs.test-consumers.result == 'success' || (needs.detect.outputs.consumers == '[]' && needs.test-consumers.result == 'skipped'))
-      && needs.lint-python.result == 'success'
-      && needs.check-tooling.result == 'success'
-      && needs.codeql.result == 'success'
-      && (
-        (needs.detect.outputs.lint-rust == 'true'
-          && needs.check-workspace.result == 'success'
-          && needs.check-rust.result == 'success'
-          && (
-            needs.test-kani.result == 'success'
-            || (needs.detect.outputs.kani-checks == '[]' && needs.test-kani.result == 'skipped')))
-        || (needs.detect.outputs.lint-rust == 'false'
-          && needs.check-workspace.result == 'skipped'
-          && needs.check-rust.result == 'skipped'
-          && needs.test-kani.result == 'skipped')
-      )
-
-    runs-on: ubuntu-26.04
-
-    environment:
-      name: pypi
-      url: https://pypi.org/p/${{ needs.detect.outputs.release-package }}
-
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: dist-${{ needs.detect.outputs.release-package }}-*
-          path: dist
-          merge-multiple: true
-
-      - name: Require non-empty dist
-        env:
-          PACKAGE: ${{ needs.detect.outputs.release-package }}
-        run: |
-          set -u
-          shopt -s nullglob
-          files=(dist/*)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "no artifacts under dist/ for $PACKAGE" >&2
-            exit 1
-          fi
-          ls -la dist/
-
-      - name: Publish distributions
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          skip-existing: true
+      package: gometry
+      plan: ${{ needs.plan.outputs.plan }}

@@ -35,7 +35,7 @@ jobs:
     env:
       PGO_BUILD: ${{ startsWith(github.ref, format('refs/tags/{0}/', inputs.package)) && fromJson(inputs.build).pgo-build || '' }}
       CIBW_ARCHS: native
-      CIBW_BUILD: ${{ fromJson(inputs.build).abi == 'abi3t' && 'cp315t-*' || '*' }}
+      CIBW_BUILD: cp311-manylinux_aarch64
       CIBW_BUILD_FRONTEND: build[uv]
       CIBW_AUDIT_REQUIRES: '"${{ github.workspace }}/vendor/abi3audit"'
       CIBW_INHERIT: "environment-linux; environment-macos"
@@ -108,6 +108,64 @@ jobs:
       - name: Host build prerequisites
         if: runner.os != 'Linux' && hashFiles(format('{0}/tools/ci_before_build.sh', inputs.package)) != ''
         run: bash "$PACKAGE/tools/ci_before_build.sh"
+
+      - name: Provision swap for the Gometry ARM64 wheel build
+        if: inputs.package == 'gometry' && fromJson(inputs.build).runner == 'ubuntu-26.04-arm'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH" != github-hosted/Linux/ARM64 ]]; then
+            echo '::error::Expected a disposable GitHub-hosted Linux ARM64 runner'
+            exit 1
+          fi
+
+          # The host OOM killer interrupted fat LTO. Keep existing swap and reserve
+          # disk for container images and the build; use a partial top-up if necessary.
+          target_mib=$((16 * 1024))
+          reserve_mib=$((12 * 1024))
+          read -r free_kib total_kib <<< "$(awk '
+            $1 == "SwapFree:" { free = $2 }
+            $1 == "SwapTotal:" { total = $2 }
+            END { print free, total }
+          ' /proc/meminfo)"
+          [[ "$free_kib" =~ ^[0-9]+$ && "$total_kib" =~ ^[0-9]+$ ]]
+          requested_mib=$((target_mib - free_kib / 1024))
+          if ((requested_mib <= 0)); then
+            printf 'Existing free swap: %s KiB; no extra swap needed\n' "$free_kib"
+            exit 0
+          fi
+          disk_kib=$(df -Pk -- "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          [[ "$disk_kib" =~ ^[0-9]+$ ]]
+          available_mib=$((disk_kib / 1024 - reserve_mib))
+          printf 'Wheel swap requested: %s MiB; disk available above reserve: %s MiB\n' \
+            "$requested_mib" "$available_mib"
+          if ((available_mib <= 0)); then
+            echo '::error::No disk for additional Gometry wheel swap above the 12 GiB build reserve'
+            exit 1
+          fi
+          add_mib=$((requested_mib < available_mib ? requested_mib : available_mib))
+
+          # This private file belongs to the disposable job VM, whose teardown releases it.
+          swap_file=$(mktemp -- "$RUNNER_TEMP/gometry-wheel-swap.XXXXXXXX")
+          # Write actual blocks; a sparse file is not suitable for swapon.
+          dd if=/dev/zero of="$swap_file" bs=1M count="$add_mib" conv=fsync status=none
+          mkswap -- "$swap_file"
+          if ! sudo -n swapon -- "$swap_file"; then
+            echo '::error::Cannot activate the job-owned Gometry wheel swap file'
+            exit 1
+          fi
+          active_total_kib=$(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)
+          [[ "$active_total_kib" =~ ^[0-9]+$ ]]
+          added_kib=$((active_total_kib - total_kib))
+          # A small part of the allocated file is the swap header rather than usable swap.
+          if ((added_kib <= 0 || added_kib < (add_mib - 1) * 1024)); then
+            echo '::error::The kernel did not register the requested wheel swap capacity'
+            exit 1
+          fi
+          printf 'Activated %s KiB extra wheel swap from a %s MiB file\n' "$added_kib" "$add_mib"
+          swapon --show
+          free -h
 
       - uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         id: native-wheels
