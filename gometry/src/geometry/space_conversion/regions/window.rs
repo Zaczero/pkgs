@@ -111,6 +111,78 @@ impl WindowCarriers {
         self.edges.push(ends);
         self.inputs.push(input);
     }
+
+    /// Close each rectangle with directed sides through its exact contacts. Append
+    /// a host query for each new carrier, in carrier order; a coincident carrier
+    /// only contributes its direction to the union winding.
+    fn close_window_sides(
+        &mut self,
+        contacts: Vec<WindowContacts<'_>>,
+        exact: &[ExactChartPoint],
+        queries: &mut GuardQueries,
+        separated: bool,
+    ) -> Result<Option<Vec<i64>>> {
+        // Rectangle winding is construction scratch, not retained source state.
+        let mut window_deltas = (!separated).then(|| vec![0_i64; self.inputs.len()]);
+        let mut source_edges = self
+            .edges
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(input, mut ends)| {
+                ends.sort_unstable();
+                (ends, input)
+            })
+            .collect::<BTreeMap<_, _>>();
+        for mut window in contacts {
+            window.sites.sort_unstable();
+            window.sites.dedup();
+            let [west, south, east, north] = rectangle_sides(&window.domain.limits);
+            for (side, increasing) in [(south, true), (east, true), (north, false), (west, false)] {
+                let mut boundary = window
+                    .sites
+                    .iter()
+                    .copied()
+                    .filter_map(|node| side.contact(node, exact_site(exact, node)))
+                    .collect::<Vec<_>>();
+                try_sort_by(&mut boundary, |a, b| {
+                    let order = a.along.try_cmp(b.along)?;
+                    Ok(if increasing { order } else { order.reverse() })
+                })?;
+                for &[a, b] in boundary.array_windows::<2>() {
+                    let ends = [a.node, b.node];
+                    let mut key = ends;
+                    key.sort_unstable();
+                    if let Some(&input) = source_edges.get(&key) {
+                        if let Some(deltas) = &mut window_deltas {
+                            #[expect(
+                                clippy::indexing_slicing,
+                                reason = "source-edge lookup names the actual carrier and its aligned window delta slot"
+                            )]
+                            let (edge, delta) = (self.edges[input], &mut deltas[input]);
+                            let step = if edge == ends { 1 } else { -1 };
+                            *delta = delta.wrapping_add(step);
+                        }
+                        continue;
+                    }
+                    let pair = ends.map(|node| exact_site(exact, node));
+                    let midpoint = interpolate(pair, &ExactRational::from_f64(0.5))?;
+                    queries.push(|| midpoint)?;
+                    let input = self.inputs.len();
+                    source_edges.insert(key, input);
+                    self.push(ends, Input {
+                        source: None,
+                        faces: [None; 2],
+                        selected: false,
+                    });
+                    if let Some(deltas) = &mut window_deltas {
+                        deltas.push(1);
+                    }
+                }
+            }
+        }
+        Ok(window_deltas)
+    }
 }
 
 /// Root-free guards append one contiguous run of query sites after the source bank.
@@ -626,68 +698,10 @@ impl<C: RegionSource> WindowSource<C> {
             },
             WindowBoundary::Plain | WindowBoundary::Aligned { .. } => {},
         }
-        // Rectangle winding is construction scratch, not retained source state.
-        let mut window_deltas = (!separated).then(|| vec![0_i64; carriers.inputs.len()]);
-        let mut source_edges = carriers
-            .edges
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(input, mut ends)| {
-                ends.sort_unstable();
-                (ends, input)
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut guard_queries = GuardQueries::new(original);
         let original_inputs = carriers.inputs.len();
-        for mut window in contacts {
-            window.sites.sort_unstable();
-            window.sites.dedup();
-            let [west, south, east, north] = rectangle_sides(&window.domain.limits);
-            for (side, increasing) in [(south, true), (east, true), (north, false), (west, false)] {
-                let mut boundary = window
-                    .sites
-                    .iter()
-                    .copied()
-                    .filter_map(|node| side.contact(node, exact_site(&sites.exact, node)))
-                    .collect::<Vec<_>>();
-                try_sort_by(&mut boundary, |a, b| {
-                    let order = a.along.try_cmp(b.along)?;
-                    Ok(if increasing { order } else { order.reverse() })
-                })?;
-                for &[a, b] in boundary.array_windows::<2>() {
-                    let ends = [a.node, b.node];
-                    let mut key = ends;
-                    key.sort_unstable();
-                    if let Some(&input) = source_edges.get(&key) {
-                        if let Some(deltas) = &mut window_deltas {
-                            #[expect(
-                                clippy::indexing_slicing,
-                                reason = "source-edge lookup names the actual carrier and its aligned window delta slot"
-                            )]
-                            let (edge, delta) = (carriers.edges[input], &mut deltas[input]);
-                            let step = if edge == ends { 1 } else { -1 };
-                            *delta = delta.wrapping_add(step);
-                        }
-                        continue;
-                    }
-                    let pair = ends.map(|node| exact_site(&sites.exact, node));
-                    let midpoint = interpolate(pair, &ExactRational::from_f64(0.5))?;
-                    guard_queries.push(|| midpoint)?;
-                    let input = carriers.inputs.len();
-                    source_edges.insert(key, input);
-                    carriers.push(ends, Input {
-                        source: None,
-                        faces: [None; 2],
-                        selected: false,
-                    });
-                    if let Some(deltas) = &mut window_deltas {
-                        deltas.push(1);
-                    }
-                }
-            }
-        }
-        drop(source_edges);
+        let mut guard_queries = GuardQueries::new(original);
+        let window_deltas =
+            carriers.close_window_sides(contacts, &sites.exact, &mut guard_queries, separated)?;
         let mut guard_nodes = Vec::new();
         for (node, (state, point)) in sites.state.iter().zip(&sites.exact).enumerate() {
             if matches!(state.origin, Origin::Guard) {
@@ -725,7 +739,7 @@ impl<C: RegionSource> WindowSource<C> {
             input.faces = [Some(face); 2];
             input.selected = selection.face_selected(face as usize);
         }
-        let mut guard_faces = BTreeMap::new();
+        let mut guard_hosts = Vec::with_capacity(guard_nodes.len());
         for node in guard_nodes {
             let face = face_of_hit(hits.next().expect("each guard site has a face query"))?;
             #[expect(
@@ -734,7 +748,7 @@ impl<C: RegionSource> WindowSource<C> {
             )]
             let state = &mut sites.state[node];
             state.selected |= selection.face_selected(face as usize);
-            guard_faces.insert(node as u32, vec![face]);
+            guard_hosts.push((node as u32, face));
         }
         drop(points);
         // Exact source identities have finished interning. They need no literal
@@ -831,12 +845,10 @@ impl<C: RegionSource> WindowSource<C> {
             origins.push(origin);
             nodes.push(selected);
         }
-        let guard_faces = cells
-            .input_node_ordinals()
-            .iter()
-            .enumerate()
-            .filter_map(|(node, &site)| guard_faces.remove(&site).map(|faces| (node as u32, faces)))
-            .collect();
+        let mut guard_faces = BTreeMap::new();
+        for (site, face) in guard_hosts {
+            guard_faces.insert(cells.input_node_image(site), vec![face]);
+        }
         let half_period = match source.source_catalog().domain {
             crate::geometry::TopologyDomain::Chart(frame) => Some(frame.longitude().half_period()),
             crate::geometry::TopologyDomain::Cartesian
@@ -2415,6 +2427,37 @@ mod tests {
             ExactRational::from_f64(third.round().unwrap()),
             "the cut has no binary64 spelling to substitute for source incidence",
         );
+    }
+
+    #[test]
+    fn isolated_point_windows_retain_their_own_source_face_after_import() {
+        let shapes = ["POLYGON((-2 0,0 0,0 2,-2 2,-2 0))", "POINT(3 1)"]
+            .map(|wkt| crate::io::parse_wkt(wkt).unwrap());
+        let mut budget = crate::geometry::ExpansionBudget::new("to_space", "point window hosts");
+        let original = crate::geometry::OriginalSource::build_rows(
+            crate::geometry::TopologyDomain::Cartesian,
+            &shapes,
+            &mut budget,
+        )
+        .unwrap();
+        let crate::geometry::OriginalSource::Planar(source) = original else {
+            unreachable!()
+        };
+        let selection = source.conversion_selection();
+        // The stored point enters the restriction before either generated guard,
+        // but the importer places it last. Only the middle site is in the polygon.
+        let windows = [-3.0, -1.0, 3.0].map(|x| Bounds::new_raw(x, 1.0, x, 1.0));
+        let view = WindowSource::build_windows(source, &windows, &selection).unwrap();
+        for (row, x) in [(0, -1.0), (1, 3.0)] {
+            let layout = selected_layout(&view, &view.row_selection(row).unwrap());
+            let [node] = layout.points.as_slice() else {
+                panic!("each row retains exactly its own isolated point");
+            };
+            assert_eq!(
+                view.source_exact_site(*node).unwrap(),
+                [x, 1.0].map(ExactRational::from_f64)
+            );
+        }
     }
 
     #[test]
