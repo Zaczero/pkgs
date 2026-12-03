@@ -106,17 +106,158 @@ pub(super) fn retain(
     ) else {
         return Ok(None);
     };
-    let (axis, carrier_lower, separated, equator) = if a.abscissa[1] <= b.abscissa[0] {
-        (a.abscissa[1], true, a.abscissa[1] < b.abscissa[0], false)
-    } else if b.abscissa[1] <= a.abscissa[0] {
-        (b.abscissa[1], false, b.abscissa[1] < a.abscissa[0], false)
-    } else if carrier.geometry.has_area()
-        && foreign.geometry.has_area()
-        && let Some(lower) = opposite_equatorial_sides(&a, &b)
+    if a.abscissa[0].min(b.abscissa[0]) + frame.longitude().half_period()
+        <= a.abscissa[1].max(b.abscissa[1])
     {
-        (0.0, lower, false, true)
-    } else {
         return Ok(None);
+    }
+    let groups = [carrier, foreign];
+    if let Some(banks) = longitude_banks(&a, &b) {
+        return retain_banks(groups, [a, b], frame, banks);
+    }
+    if carrier.geometry.has_area()
+        && foreign.geometry.has_area()
+        && let Some(carrier_lower) = opposite_equatorial_sides(&a, &b)
+    {
+        return retain_banks(groups, [a, b], frame, Banks::Equator { carrier_lower });
+    }
+    retain_separate_slabs(groups, [a, b], frame)
+}
+
+enum Banks {
+    Meridian {
+        axis: f64,
+        carrier_lower: bool,
+        separated: bool,
+    },
+    Equator {
+        carrier_lower: bool,
+    },
+}
+
+fn longitude_banks(a: &Boundary, b: &Boundary) -> Option<Banks> {
+    let (axis, next, carrier_lower) = if a.abscissa[1] <= b.abscissa[0] {
+        (a.abscissa[1], b.abscissa[0], true)
+    } else if b.abscissa[1] <= a.abscissa[0] {
+        (b.abscissa[1], a.abscissa[0], false)
+    } else {
+        return None;
+    };
+    Some(Banks::Meridian {
+        axis,
+        carrier_lower,
+        separated: axis < next,
+    })
+}
+
+/// Split only at a positive gap in complete native span longitude enclosures.
+/// No connected boundary or incident fan can straddle such a gap.
+fn longitude_slabs(mut boundary: Boundary) -> Vec<Boundary> {
+    let range = |span: &Span| {
+        let [lo, hi] = ordered(span.points[0].x, span.points[1].x);
+        span.unstationed
+            .map_or([lo, hi], |[a, b]| [lo.min(a), hi.max(b)])
+    };
+    boundary.spans.sort_unstable_by(|a, b| {
+        range(a)[0]
+            .total_cmp(&range(b)[0])
+            .then(a.native.cmp(&b.native))
+    });
+    let mut slabs: Vec<Boundary> = Vec::new();
+    for span in boundary.spans {
+        let [lo, hi] = range(&span);
+        if let Some(last) = slabs.last_mut()
+            && lo <= last.abscissa[1]
+        {
+            last.abscissa[1] = last.abscissa[1].max(hi);
+            last.spans.push(span);
+        } else {
+            slabs.push(Boundary {
+                spans: vec![span],
+                abscissa: [lo, hi],
+                native_reversed: boundary.native_reversed,
+            });
+        }
+    }
+    slabs
+}
+
+/// Each pair must touch on one meridian and have a strict gap to every other
+/// pair. The opposite open side *within this slab* connects to the exterior:
+/// follow a longitude in it to the pole, outside all ordinary source arcs.
+/// With this tighter width bound both native opposite-face probes are also
+/// outside every slab. A selected complement therefore cannot receive an
+/// invented exterior. All source record, host and rotation tests remain local
+/// to the unchanged complete groups, not reconstructed polygon pieces.
+fn retain_separate_slabs(
+    groups: [&CoverageGroup; 2],
+    [a, b]: [Boundary; 2],
+    frame: GeographicFrame,
+) -> Result<Option<OriginalPairRelations>> {
+    if a.abscissa[1].max(b.abscissa[1]) - a.abscissa[0].min(b.abscissa[0])
+        >= frame.longitude().half_period() / 2.0
+    {
+        return Ok(None);
+    }
+    let a = longitude_slabs(a);
+    let b = longitude_slabs(b);
+    if a.len() < 2 || a.len() != b.len() {
+        return Ok(None);
+    }
+    let mut previous = f64::NEG_INFINITY;
+    // Establish the decomposition before asking a local stored-node check to
+    // report a geometry error. Failed nominations keep the ordinary fallback.
+    for (a, b) in a.iter().zip(&b) {
+        if previous >= a.abscissa[0].min(b.abscissa[0])
+            || !matches!(
+                longitude_banks(a, b),
+                Some(Banks::Meridian {
+                    separated: false,
+                    ..
+                })
+            )
+        {
+            return Ok(None);
+        }
+        previous = a.abscissa[1].max(b.abscissa[1]);
+    }
+    let mut all = OriginalPairRelations {
+        contacts: Vec::new(),
+        shared: Vec::new(),
+        hosts: Vec::new(),
+        rotations: Vec::new(),
+    };
+    for (a, b) in a.into_iter().zip(b) {
+        let banks = longitude_banks(&a, &b).expect("every local bank is certified above");
+        let Some(local) = retain_banks(groups, [a, b], frame, banks)? else {
+            return Ok(None);
+        };
+        let offset = all.contacts.len();
+        all.rotations
+            .extend(local.rotations.into_iter().map(|mut rotation| {
+                rotation.contact += offset;
+                rotation
+            }));
+        all.contacts.extend(local.contacts);
+        all.shared.extend(local.shared);
+        all.hosts.extend(local.hosts);
+    }
+    Ok(Some(all))
+}
+
+fn retain_banks(
+    [carrier, foreign]: [&CoverageGroup; 2],
+    [a, b]: [Boundary; 2],
+    frame: GeographicFrame,
+    banks: Banks,
+) -> Result<Option<OriginalPairRelations>> {
+    let (axis, carrier_lower, separated, equator) = match banks {
+        Banks::Meridian {
+            axis,
+            carrier_lower,
+            separated,
+        } => (axis, carrier_lower, separated, false),
+        Banks::Equator { carrier_lower } => (0.0, carrier_lower, false, true),
     };
     // Unstationed conditioning fragments can establish a longitude halfspace,
     // but must not lend any point or root clock on the common axis.
@@ -127,11 +268,6 @@ pub(super) fn retain(
         return Ok(None);
     }
     if equator && (!equatorial_axis_laws(carrier, &a) || !equatorial_axis_laws(foreign, &b)) {
-        return Ok(None);
-    }
-    if a.abscissa[0].min(b.abscissa[0]) + frame.longitude().half_period()
-        <= a.abscissa[1].max(b.abscissa[1])
-    {
         return Ok(None);
     }
     let step = frame.longitude().half_period() / 2.0;

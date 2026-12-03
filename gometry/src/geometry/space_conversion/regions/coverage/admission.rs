@@ -2030,6 +2030,72 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::two_local_meridians("POLYGON((5 0,6 0,6 30,5 30,5 0))", true)]
+    #[case::overlapping_second_slab("POLYGON((4.75 5,6 5,6 25,4.75 25,4.75 5))", false)]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri cannot execute native original/CRS source queries"
+    )]
+    fn original_meridians_in_disconnected_banks(#[case] east: &str, #[case] qualifies: bool) {
+        use crate::crs::{SpaceCoordinateTransform, TransformOptions};
+
+        let frame = Frame::Crs(crs_arc_static("OGC:CRS84"));
+        let sphere = Space::new(frame.clone(), GeometryModel::Spherical).unwrap();
+        let chart = Space::new(frame.clone(), GeometryModel::Chart).unwrap();
+        let captured = CapturedCoverage::capture(
+            vec![
+                batch(sphere.clone(), "POLYGON((0 0,1 0,1 30,0 30,0 0))"),
+                batch(sphere, "POLYGON((4 0,5 0,5 30,4 30,4 0))"),
+                batch(chart.clone(), "POLYGON((1 0,2 0,2 30,1 30,1 0))"),
+                batch(chart, east),
+            ],
+            Space::planar(frame),
+        )
+        .unwrap();
+        for [carrier, foreign] in [[0, 1], [1, 0]].map(|ids| captured.pair_groups(ids)) {
+            let operation = SpaceCoordinateTransform::new(
+                &foreign.space,
+                carrier.space.clone(),
+                TransformOptions::default(),
+            )
+            .unwrap();
+            let result = operation
+                .with_request(|request| super::super::meridian::retain(carrier, foreign, request))
+                .unwrap();
+            if qualifies {
+                let result = result.expect("both isolated banks have exact shared meridians");
+                assert_eq!(result.shared.len(), 2);
+                assert_eq!(result.contacts.len(), 4);
+                assert_eq!(result.hosts.len(), foreign.geometry.interfaces.len());
+                let mut contacts = result
+                    .rotations
+                    .iter()
+                    .map(|rotation| rotation.contact)
+                    .collect::<Vec<_>>();
+                contacts.sort_unstable();
+                assert_eq!(contacts, [0, 1, 2, 3]);
+            } else {
+                assert!(
+                    result.is_none(),
+                    "one local longitude overlap defeats the certificate"
+                );
+            }
+        }
+        if !qualifies {
+            let mut work = ExpansionBudget::for_input("coverage", "original comparison");
+            let error = OriginalCoverageComparisons::new(&captured)
+                .unwrap()
+                .exact_relations(&mut work)
+                .err()
+                .expect("second slab overlaps");
+            assert!(matches!(
+                error.kind(),
+                crate::error::ErrorKind::Geometry(GeometryErrorKind::InvalidCoverage { .. })
+            ));
+        }
+    }
+
+    #[rstest::rstest]
     #[case::plane_first(false)]
     #[case::chart_first(true)]
     #[cfg_attr(miri, ignore = "Miri cannot execute native original comparisons")]
