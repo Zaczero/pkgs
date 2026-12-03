@@ -196,12 +196,18 @@ fn retain_separate_slabs(
 ) -> Result<Option<OriginalPairRelations>> {
     if a.abscissa[1].max(b.abscissa[1]) - a.abscissa[0].min(b.abscissa[0])
         >= frame.longitude().half_period() / 2.0
+        || !groups
+            .iter()
+            .all(|group| group.geometry.has_multiple_areal_components())
     {
         return Ok(None);
     }
     let a = longitude_slabs(a);
+    if a.len() < 2 {
+        return Ok(None);
+    }
     let b = longitude_slabs(b);
-    if a.len() < 2 || a.len() != b.len() {
+    if a.len() != b.len() {
         return Ok(None);
     }
     let mut previous = f64::NEG_INFINITY;
@@ -233,12 +239,13 @@ fn retain_separate_slabs(
             return Ok(None);
         };
         let offset = all.contacts.len();
+        all.contacts.extend(local.contacts);
         all.rotations
             .extend(local.rotations.into_iter().map(|mut rotation| {
-                rotation.contact += offset;
+                // Each local index addresses a contact in the just-appended suffix.
+                rotation.contact = offset.wrapping_add(rotation.contact);
                 rotation
             }));
-        all.contacts.extend(local.contacts);
         all.shared.extend(local.shared);
         all.hosts.extend(local.hosts);
     }

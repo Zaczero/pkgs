@@ -2030,28 +2030,38 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::two_local_meridians("POLYGON((5 0,6 0,6 30,5 30,5 0))", true)]
-    #[case::overlapping_second_slab("POLYGON((4.75 5,6 5,6 25,4.75 25,4.75 5))", false)]
+    #[case::two_local_meridians("((5 0,6 0,6 30,5 30,5 0))", false, true)]
+    #[case::one_multipolygon_per_group("((5 0,6 0,6 30,5 30,5 0))", true, true)]
+    #[case::overlapping_second_slab("((4.75 5,6 5,6 25,4.75 25,4.75 5))", false, false)]
     #[cfg_attr(
         miri,
         ignore = "Miri cannot execute native original/CRS source queries"
     )]
-    fn original_meridians_in_disconnected_banks(#[case] east: &str, #[case] qualifies: bool) {
+    fn original_meridians_in_disconnected_banks(
+        #[case] east: &str,
+        #[case] aggregate: bool,
+        #[case] qualifies: bool,
+    ) {
         use crate::crs::{SpaceCoordinateTransform, TransformOptions};
 
         let frame = Frame::Crs(crs_arc_static("OGC:CRS84"));
         let sphere = Space::new(frame.clone(), GeometryModel::Spherical).unwrap();
         let chart = Space::new(frame.clone(), GeometryModel::Chart).unwrap();
-        let captured = CapturedCoverage::capture(
-            vec![
-                batch(sphere.clone(), "POLYGON((0 0,1 0,1 30,0 30,0 0))"),
-                batch(sphere, "POLYGON((4 0,5 0,5 30,4 30,4 0))"),
-                batch(chart.clone(), "POLYGON((1 0,2 0,2 30,1 30,1 0))"),
-                batch(chart, east),
-            ],
-            Space::planar(frame),
-        )
-        .unwrap();
+        let mut inputs = Vec::new();
+        for (space, parts) in [
+            (sphere, [
+                "((0 0,1 0,1 30,0 30,0 0))",
+                "((4 0,5 0,5 30,4 30,4 0))",
+            ]),
+            (chart, ["((1 0,2 0,2 30,1 30,1 0))", east]),
+        ] {
+            if aggregate {
+                inputs.push(batch(space, &format!("MULTIPOLYGON({})", parts.join(","))));
+            } else {
+                inputs.extend(parts.map(|part| batch(space.clone(), &format!("POLYGON{part}"))));
+            }
+        }
+        let captured = CapturedCoverage::capture(inputs, Space::planar(frame)).unwrap();
         for [carrier, foreign] in [[0, 1], [1, 0]].map(|ids| captured.pair_groups(ids)) {
             let operation = SpaceCoordinateTransform::new(
                 &foreign.space,
@@ -2093,6 +2103,27 @@ mod tests {
                 crate::error::ErrorKind::Geometry(GeometryErrorKind::InvalidCoverage { .. })
             ));
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native CRS construction")]
+    fn original_meridians_connected_shell_and_hole_do_not_nominate_slabs() {
+        let frame = Frame::Crs(crs_arc_static("OGC:CRS84"));
+        let chart = Space::new(frame.clone(), GeometryModel::Chart).unwrap();
+        let captured = CapturedCoverage::capture(
+            vec![batch(
+                chart,
+                "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,1 2,2 2,2 1,1 1))",
+            )],
+            Space::planar(frame),
+        )
+        .unwrap();
+        let geometry = &captured.groups[0].geometry;
+        let crate::geometry::graph::ArealLayout::Boundaries(walks) = &geometry.rows[0].areal else {
+            panic!("a bounded shell with one hole must retain its two boundary walks");
+        };
+        assert_eq!(walks.len(), 2);
+        assert!(!geometry.has_multiple_areal_components());
     }
 
     #[rstest::rstest]

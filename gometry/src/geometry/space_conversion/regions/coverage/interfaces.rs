@@ -135,6 +135,18 @@ impl OriginalGroupGeometry {
             .any(|layout| !matches!(layout.areal, ArealLayout::Empty))
     }
 
+    /// Shells and holes of one selected component share their native face root.
+    /// Roots are issued across the entire labelled partition, not per recipient.
+    pub(super) fn has_multiple_areal_components(&self) -> bool {
+        let mut walks = self.rows.iter().flat_map(|row| match &row.areal {
+            ArealLayout::Boundaries(walks) => walks.as_slice(),
+            ArealLayout::Empty | ArealLayout::Full => &[],
+        });
+        walks
+            .next()
+            .is_some_and(|(first, _)| walks.any(|(other, _)| other != first))
+    }
+
     /// An original row owns the complete native background without a boundary.
     ///
     /// This is sufficient for Full union support; a union of bounded row pieces
