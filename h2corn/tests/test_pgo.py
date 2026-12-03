@@ -8,10 +8,6 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 from pgo import check_profile, pipeline_flags
 from pgo_process import collect as collect_process
 from pgo_profile import integer_weights, merge
