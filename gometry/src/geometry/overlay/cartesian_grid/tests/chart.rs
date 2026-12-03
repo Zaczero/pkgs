@@ -6158,6 +6158,8 @@ fn chart_grid_host_retry_ignores_an_unrelated_shared_schedule() {
 
 #[test]
 fn chart_grid_recovers_measured_periodic_transverse_seam_contacts() {
+    use crate::geometry::Point;
+    use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
     let metric = crs84_metric();
     let access = || Ok(&metric);
@@ -6174,14 +6176,6 @@ fn chart_grid_recovers_measured_periodic_transverse_seam_contacts() {
         .aggregate(&rows(shapes, &[]), op)
     };
     let aggregate = |shapes, budget| run(shapes, OverlayOp::Intersection, budget);
-    let host = |shape: &Shape, x, y| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-            .unwrap()
-            .locate_point(crate::geometry::Point::new_raw_xy(x, y))
-            .unwrap()
-            .area
-    };
     for (reverse, m) in [(false, 10), (true, 10), (false, 20), (true, 20)] {
         // The full-turn boundaries cross in the original seam and at
         // Greenwich. Strict-order cap certification cannot own them.
@@ -6255,12 +6249,12 @@ fn chart_grid_recovers_measured_periodic_transverse_seam_contacts() {
             (p.x, p.y, p.z(), p.m()),
             (-180.0, 80.0, Some(50.0), retained_m)
         );
-        for x in [-180., 180.] {
-            for cap in [&left, &right] {
-                use crate::geometry::relate::Loc;
-                assert_eq!(host(cap, x, 79.5), Loc::Boundary);
-                assert_eq!(host(cap, x, 80.), Loc::Interior);
-                assert_eq!(host(cap, x, 79.), Loc::Exterior);
+        for cap in [&left, &right] {
+            let locate = exact_area_locator(frame, cap);
+            for x in [-180., 180.] {
+                assert_eq!(locate(Point::new_raw_xy(x, 79.5)), Loc::Boundary);
+                assert_eq!(locate(Point::new_raw_xy(x, 80.)), Loc::Interior);
+                assert_eq!(locate(Point::new_raw_xy(x, 79.)), Loc::Exterior);
             }
         }
         for x in [-180, 180] {
@@ -6279,7 +6273,10 @@ fn chart_grid_recovers_measured_periodic_transverse_seam_contacts() {
             );
             let union = ready(run(rows, OverlayOp::Union, 750_000).unwrap());
             assert!(matches!(union, Shape::Polygon(_)));
-            assert_eq!(host(&union, f64::from(x), 80.), relate::Loc::Boundary);
+            assert_eq!(
+                exact_area_locator(frame, &union)(Point::new_raw_xy(f64::from(x), 80.)),
+                Loc::Boundary
+            );
             let read =
                 ready(aggregate(vec![union, parse(&format!("POINT({x} 80)"))], 750_000).unwrap());
             assert_eq!(read, Shape::Point(hit));
