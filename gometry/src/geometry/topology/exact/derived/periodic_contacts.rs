@@ -20,6 +20,7 @@ mod forced_fields;
 mod hosts;
 mod original_facts;
 mod seam_join;
+mod strict_seam_host;
 pub(in crate::geometry::topology) use hosts::{
     DeferredPeriodicHosts, PeriodicHostReview, PeriodicRetryStart,
 };
@@ -3808,6 +3809,11 @@ impl ExactGeographicChartInventory {
             work.charge_product_into_error(ordinary.len(), 1)?;
             cursors.append(&mut ordinary);
         }
+        let seam_host = if joint && !shared && !principal && !strict_gaps.is_empty() {
+            strict_seam_host::SeamHost::prepare(self, prepared, work)?
+        } else {
+            None
+        };
         let mut roster = PeriodicVisitRoster::default();
         let mut optional = Vec::new();
         // Rank only independently certified contact drawings. Coordinate order
@@ -3902,6 +3908,11 @@ impl ExactGeographicChartInventory {
                     Ok(link)
                 }
             })?;
+            if let Some(host) = &seam_host
+                && !host.permits(&optional, work)?
+            {
+                return Ok(SharedWord::Rejected);
+            }
             if !self.periodic_private_words_read_back(prepared, &optional, work)? {
                 return Ok(SharedWord::Rejected);
             }
