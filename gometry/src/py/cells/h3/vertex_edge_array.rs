@@ -574,7 +574,7 @@ macro_rules! h3_index_array_common {
             /// --------
             /// >>> import gometry as gm
             /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-            #[doc = concat!(" >>> items = cell.", $property)]
+            #[doc = concat!(">>> items = cell.", $property)]
             /// >>> unique, counts = items.value_counts()
             /// >>> counts.tolist()
             /// [1, 1, 1, 1, 1, 1]
@@ -611,7 +611,7 @@ macro_rules! h3_index_array_common {
             /// --------
             /// >>> import gometry as gm
             /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-            #[doc = concat!(" >>> items = cell.", $property)]
+            #[doc = concat!(">>> items = cell.", $property)]
             /// >>> codes, unique = items.factorize()
             /// >>> len(codes) == len(items)
             /// True
@@ -679,7 +679,7 @@ macro_rules! h3_index_array_common {
             /// --------
             /// >>> import gometry as gm
             /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-            #[doc = concat!(" >>> items = cell.", $property)]
+            #[doc = concat!(">>> items = cell.", $property)]
             /// >>> type(items.to_numpy()).__name__
             /// 'ndarray'
             fn to_numpy(slf: Bound<'_, Self>) -> PyResult<Py<PyAny>> {
