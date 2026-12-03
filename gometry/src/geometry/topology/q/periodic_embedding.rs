@@ -979,6 +979,7 @@ fn certify_joint_words<W: Work>(
         prepared,
         grid,
         true,
+        None,
         |chart, synthetic, stations, visits, coincident, work| {
             // The finite producer excludes generated backed contacts and
             // the independent wire role when mandatory point receipts exist.
@@ -1533,6 +1534,7 @@ pub(super) fn certify_moved_signed_grid<W: Work>(
     {
         return Ok(None);
     }
+    let mut missed_hosts = None;
     let (ordinal, targets) = if let Some((chart, synthetic, stations, forced)) = initial {
         let drawn = signed_grid_faces(sources, &chart, work)?;
         match review_station_hosts(
@@ -1547,7 +1549,32 @@ pub(super) fn certify_moved_signed_grid<W: Work>(
             work,
         )? {
             PeriodicHostReview::Accepted(()) => return Ok(Some((chart, synthetic, drawn))),
-            PeriodicHostReview::Changed { ordinal, targets } => (Some(ordinal), targets),
+            PeriodicHostReview::Changed { ordinal, targets } => {
+                let south = |f: &GlobalFaceTopology| {
+                    let &pole = f.cut_interval_faces.first()?;
+                    (f.count == 2 && Some(&pole) != f.cut_interval_faces.last()).then_some(pole)
+                };
+                missed_hosts = if !forced
+                    && chart.grid_forced_wires.is_empty()
+                    && let (Some(a), Some(b)) = (south(&original.faces), south(&drawn.faces))
+                {
+                    // Each native cut pins the same two pole faces, not the same
+                    // numeric IDs. Incidence or another face needs full review.
+                    prepared.unrepairable_host_extremes(
+                        sources,
+                        |i| {
+                            Some(
+                                (original.faces.source_point_host(i)? == a)
+                                    != (drawn.faces.source_point_host(i)? == b),
+                            )
+                        },
+                        work,
+                    )?
+                } else {
+                    None
+                };
+                (Some(ordinal), targets)
+            },
             PeriodicHostReview::Declined => return Ok(None),
         }
     } else {
@@ -1583,6 +1610,7 @@ pub(super) fn certify_moved_signed_grid<W: Work>(
             &prepared,
             grid,
             false,
+            missed_hosts,
             |chart, synthetic, stations, seed, _, work| {
                 match review(&chart, &stations, true, work)? {
                     PeriodicHostReview::Accepted(drawn) => {
@@ -2172,6 +2200,14 @@ mod tests {
             else {
                 panic!("a signed source word");
             };
+            // The singleton rim carrier 2..90 reaches the failed point's
+            // meridian. Even a known wrong host cannot rule out a continuation.
+            assert!(
+                prepared
+                    .unrepairable_host_extremes(&sources, |_| Some(true), work)
+                    .unwrap()
+                    .is_none()
+            );
             let original = signed_grid_faces(&sources, &prepared.original, work).unwrap();
             let mut visited = 0;
             let outcome = sources
@@ -2179,6 +2215,7 @@ mod tests {
                     &prepared,
                     grid,
                     false,
+                    None,
                     |chart, synthetic, stations, _, _, work| {
                         visited += 1;
                         review_shared_word_native(
@@ -2203,6 +2240,7 @@ mod tests {
                         &prepared,
                         grid,
                         false,
+                        None,
                         |_, _, _, _, _, _| Ok(SharedWord::<()>::Rejected),
                         &mut GridWork::new("Chart bounded schedule refused debit", 0),
                     )

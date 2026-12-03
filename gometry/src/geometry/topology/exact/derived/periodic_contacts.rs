@@ -264,6 +264,10 @@ struct RealizedPeriodicMove {
 /// One original quotient node and its proposed physical grid image.
 type StationImage = (ExactQuotientKey, QuotientNodeId);
 
+/// Extrema of changed point longitudes, in the unforced shared reviewer only.
+/// No private continuation can reach any positioned point in this scope.
+pub(in crate::geometry::topology) struct UnrepairableHostExtremes([f64; 2]);
+
 impl PeriodicMovedSource {
     /// Required visits retain the complete directed clock column, in source order.
     #[expect(
@@ -290,6 +294,79 @@ impl PeriodicMovedSource {
     )]
     fn base_piece(&self, source: usize) -> &ExactChartPiece {
         &self.pieces[source]
+    }
+
+    /// For an unforced two-pole shared-seed review, collect the extremes of
+    /// the already-wrong open hosts, only if no private source can reach any
+    /// point. Native bundle correspondence must precede host continuations:
+    /// a drawn singleton then implies a singleton on that same original source.
+    pub(in crate::geometry::topology) fn unrepairable_host_extremes(
+        &self,
+        sources: &ExactGeographicChartInventory,
+        mut changed: impl FnMut(usize) -> Option<bool>,
+        work: &mut impl Work,
+    ) -> Result<Option<UnrepairableHostExtremes>> {
+        let [ring] = sources.rings.as_slice() else {
+            return Ok(None);
+        };
+        if self.geometry.points.is_empty()
+            || sources.lines.is_empty()
+            || self.clustered
+            || !self.contracted.is_empty()
+            || !self.mandatory_point_stations.is_empty()
+            || !self.forced_wire_joins.is_empty()
+            || !self.principal_word_sources.is_empty()
+            || !sources.periodic_contact_rim_is_meridian_monotone(
+                self,
+                ring.source_edges.start,
+                work,
+            )?
+        {
+            return Ok(None);
+        }
+        let half = sources.frame.longitude().half_period();
+        let mut all = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut wrong = all;
+        for (i, p) in self.geometry.points.iter().enumerate() {
+            work.charge_into_error(1)?;
+            let Some(changed) = changed(i) else {
+                return Ok(None);
+            };
+            // Every positioned point is a binary64 grid literal.
+            let x = p.x.round_with_work(work)?;
+            if x.abs() >= half {
+                return Ok(None);
+            }
+            all = [all[0].min(x), all[1].max(x)];
+            if changed {
+                wrong = [wrong[0].min(x), wrong[1].max(x)];
+            }
+        }
+        if wrong[0] > wrong[1] {
+            return Ok(None);
+        }
+        // Stay in a single sheet. Staging enforces that all successful visits
+        // stay between the fixed gap pins (also on bounded or vertical sublinks).
+        for (p, [_, end]) in self.pieces.iter().zip(&self.geometry.endpoints) {
+            work.charge_into_error(1)?;
+            if !p.end.x.try_eq_with_work(&end.x, work)? {
+                return Ok(None);
+            }
+        }
+        for atom in &self.original.atoms {
+            work.charge_into_error(1)?;
+            if let [owner] = atom.owners.as_ref() {
+                let p = self.base_piece(owner.source_edge.0 as usize);
+                let a = p.start.x.round_with_work(work)?;
+                let b = p.end.x.round_with_work(work)?;
+                // The *whole* carrier is a conservative longitude bound even
+                // if another original atom on that source is edited.
+                if a.min(b) <= all[1] && a.max(b) >= all[0] {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(UnrepairableHostExtremes(wrong)))
     }
 
     /// Locate an original station by the first equal floor-midpoint probe.
@@ -3586,12 +3663,15 @@ impl ExactGeographicChartInventory {
     /// A drained roster is not a verdict on unrepresented aliases or clocks.
     /// In joint mode the reviewer must defer or decline words with a backed
     /// contact. Two groups backed by the same original atom cannot qualify,
-    /// so the search may skip the reviewer for those words.
+    /// so the search may skip the reviewer for those words. A shared reviewer
+    /// may supply `unrepairable_host_extremes` only if it treats an unchanged
+    /// wrong pole host without a private target as unsupported (not rejected).
     pub(in crate::geometry::topology) fn search_finite_periodic_words<T, W: Work>(
         &self,
         prepared: &PeriodicMovedSource,
         grid: PlanarGrid,
         joint: bool,
+        mut unrepairable_host_extremes: Option<UnrepairableHostExtremes>,
         mut review: impl FnMut(
             NodedExactChart,
             Vec<bool>,
@@ -3659,6 +3739,7 @@ impl ExactGeographicChartInventory {
         // A complete blocked cursor proves that some encounter on its own
         // original atom is unavoidable. It does not force a particular site.
         let mut blocked_atoms = std::collections::BTreeSet::new();
+        let mut needed_atoms = [None; 2];
         let mut cursors = std::collections::VecDeque::new();
         let mut ordinary = std::collections::VecDeque::new();
         let mut unsupported = false;
@@ -3787,6 +3868,22 @@ impl ExactGeographicChartInventory {
                         work.charge_into_error(1)?;
                         ordinary.push_back((original_atom, cursor, role));
                         continue;
+                    }
+                    // Before stepping, these are the fixed snapped pins of every
+                    // owner slot. Only a unique atom may stand for the edit at
+                    // a failed meridian. A sewn slice has different outer pins.
+                    if let Some(UnrepairableHostExtremes(xs)) = &unrepairable_host_extremes {
+                        work.charge_into_error(2)?;
+                        let (a, b) = (cursor.site.x, cursor.end.x);
+                        let ambiguous = cursor.sewn
+                            || needed_atoms.iter_mut().zip(xs).any(|(slot, &x)| {
+                                a.min(b) <= x
+                                    && x <= a.max(b)
+                                    && slot.replace(original_atom).is_some()
+                            });
+                        if ambiguous {
+                            unrepairable_host_extremes = None;
+                        }
                     }
                     cursor.allows_contact =
                         strict_gaps.is_empty() && contact_scope && backings.is_enabled();
@@ -3964,6 +4061,17 @@ impl ExactGeographicChartInventory {
             // Shared-seed reviewers have their own continuations; do not prune them.
             if joint && !distinct_backed_atoms(&mut obligations, work)? {
                 return Ok(SharedWord::Unsupported);
+            }
+            if unrepairable_host_extremes.is_some() {
+                for atom in needed_atoms.iter().flatten() {
+                    work.charge_product_into_error(word.len(), 1)?;
+                    if !roster
+                        .select(word)
+                        .any(|group| group.original_atom == *atom)
+                    {
+                        return Ok(SharedWord::Unsupported);
+                    }
+                }
             }
             if let Some(RealizedPeriodicMove {
                 chart,
