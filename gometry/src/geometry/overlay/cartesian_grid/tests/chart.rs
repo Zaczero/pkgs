@@ -8009,15 +8009,15 @@ fn assert_contracted_shared_sample(grid: &ChartGridFixture, shape: Shape, x: f64
     assert!((p.z().unwrap() - z).abs() < 1e-8, "{p:?}, expected {z}");
 }
 
-#[test]
-fn chart_grid_shared_route_and_contraction_keep_closed_intersection_empty() {
+#[rstest::rstest]
+#[case::authored(false)]
+#[case::reversed(true)]
+fn chart_grid_shared_route_and_contraction_keep_closed_intersection_empty(#[case] reverse: bool) {
     let grid = ChartGridFixture::new("Chart contraction and live shared routing");
-    for reverse in [false, true] {
-        assert!(
-            grid.select(contracted_shared_rows(reverse), OverlayOp::Intersection)
-                .is_empty()
-        );
-    }
+    assert!(
+        grid.select(contracted_shared_rows(reverse), OverlayOp::Intersection)
+            .is_empty()
+    );
 }
 
 #[test]
