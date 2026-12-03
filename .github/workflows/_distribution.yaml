@@ -176,13 +176,39 @@ jobs:
           tool: cargo-about@0.9.2
 
       - name: Build source distribution
+        id: sdist
         if: fromJson(inputs.plan).crate != '' && fromJson(inputs.build).runner == 'ubuntu-26.04' && fromJson(inputs.build).abi == 'optimized'
         run: |
-          if [ -f "$PACKAGE/tools/wheel_smoke.py" ]; then
+          if [ "$PACKAGE" = gometry ]; then
             staging="$RUNNER_TEMP/sdist"
+            # Wheels used the rendered README. The source stager binds the
+            # tracked inputs first, then renders its own README for this ref.
+            git restore --source=HEAD --worktree -- "$PACKAGE/README.md"
             uv run --project "$PACKAGE" --no-sync --with maturin==1.15.0 \
               python "$PACKAGE/tools/wheel_smoke.py" --stage-sdist "$staging"
+            python3 - "$staging" "$(git rev-parse --verify HEAD)" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          staging, commit = Path(sys.argv[1]), sys.argv[2]
+          manifest = json.loads((staging / 'gometry-source-manifest.json').read_text())
+          if manifest['commit'] != commit:
+              raise SystemExit(f"expected producer {commit}, got {manifest['commit']}")
+          (archive,) = staging.glob('*.tar.gz')
+          with archive.open('rb') as source:
+              digest = hashlib.file_digest(source, 'sha256').hexdigest()
+          sdist = manifest['sdist']
+          if (archive.name, digest) != (sdist['filename'], sdist['sha256']):
+              raise SystemExit(
+                  f'{archive.name} sha256={digest} does not match the source manifest'
+              )
+          print(f"{os.environ['GITHUB_REF_NAME']} {commit}: {archive.name} sha256={digest}")
+          PY
             cp "$staging"/*.tar.gz "$GITHUB_WORKSPACE/dist/"
+            echo "manifest=$staging/gometry-source-manifest.json" >> "$GITHUB_OUTPUT"
           else
             uv build --project "$PACKAGE" --sdist --out-dir "$GITHUB_WORKSPACE/dist"
             python .github/scripts/stage_native_sdist.py "$GITHUB_WORKSPACE/dist"/*.tar.gz
@@ -201,6 +227,13 @@ jobs:
             args+=(--no-licenses)
           fi
           python3 .github/scripts/check_distributions.py "${args[@]}" dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.sdist.outputs.manifest != ''
+        with:
+          name: source-manifest-${{ inputs.package }}-${{ github.run_attempt }}
+          path: ${{ steps.sdist.outputs.manifest }}
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
