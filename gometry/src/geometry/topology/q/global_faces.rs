@@ -235,13 +235,14 @@ pub(in crate::geometry::topology) fn global_face_structure(
     frame: GeographicFrame,
     topology: &QuotientFaces,
 ) -> Result<GlobalFaceStructure> {
-    global_face_structure_with_work(frame, topology, &mut crate::work::Unmetered)
+    global_face_structure_with_work(frame, topology, true, &mut crate::work::Unmetered)
 }
 
 /// Sew general native cut and detached component faces on the caller's account.
 fn global_face_structure_with_work(
     frame: GeographicFrame,
     topology: &QuotientFaces,
+    trace_winding_seed: bool,
     work: &mut impl crate::work::Work,
 ) -> Result<GlobalFaceStructure> {
     let component_count = topology.cut_index.component_count();
@@ -345,7 +346,11 @@ fn global_face_structure_with_work(
     let mut host_faces = vec![None; component_count];
     let mut queries = Vec::new();
     let mut isolated_node_host_by_node = vec![None; topology.nodes.len()];
-    let seed = select_seed_face_germ(topology)?;
+    let seed = if trace_winding_seed {
+        select_seed_face_germ(topology)?
+    } else {
+        None
+    };
     let mut seed_ray_spans = Vec::new();
     for (root, host_slot) in roots.iter().zip(&mut host_faces) {
         let Some(root) = root else {
@@ -592,7 +597,8 @@ pub(super) fn signed_grid_faces(
     topology: &QuotientFaces,
     work: &mut impl crate::work::Work,
 ) -> Result<GlobalFaceTopology> {
-    let structure = global_face_structure_with_work(frame, topology, work)?;
+    // Grid occupancy uses the original rings, not a ray from a drawn face.
+    let structure = global_face_structure_with_work(frame, topology, false, work)?;
     work.charge_product_into_error(topology.source_point_ports.len(), 1)?;
     let source_point_faces = topology
         .source_point_ports
