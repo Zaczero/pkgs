@@ -5,6 +5,7 @@ mod moved_periodic_crossing;
 mod periodic_belt;
 mod periodic_order;
 mod polygon_crossing;
+mod private_shared_run;
 mod signed_seam;
 mod transverse_meridian;
 
@@ -8654,8 +8655,10 @@ fn chart_grid_contracts_one_confined_sewn_face_of_surviving_members() {
     }
 }
 
-#[test]
-fn chart_grid_contracts_confined_clock_subranges_at_a_true_polygon_crossing() {
+#[rstest::rstest]
+#[case::authored(false)]
+#[case::reversed(true)]
+fn chart_grid_contracts_confined_clock_subranges_at_a_true_polygon_crossing(#[case] reverse: bool) {
     use crate::geometry::{ChartMetric as _, Point};
 
     let frame = crate::geographic::GeographicFrame::crs84();
@@ -8677,131 +8680,127 @@ fn chart_grid_contracts_confined_clock_subranges_at_a_true_polygon_crossing() {
         .aggregate(&rows(parts, &[]), op)
         .unwrap()
     };
-    for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 74 10 100,-90 74 10 100,-180 74 10 100,90 74 10 100,0 74 10 100))"
-        } else {
-            "POLYGON ZM((0 74 10 100,90 74 10 100,180 74 10 100,-90 74 10 100,0 74 10 100))"
-        });
-        let bounded = parse(if reverse {
-            "POLYGON ZM((31 72 40 100,31.9375 75.75 100 100,31.96875 75.875 60 100,32 76 20 100,37 76 40 100,37 72 40 100,31 72 40 100))"
-        } else {
-            "POLYGON ZM((31 72 40 100,37 72 40 100,37 76 40 100,32 76 20 100,31.96875 75.875 60 100,31.9375 75.75 100 100,31 72 40 100))"
-        });
-        let rows = if reverse {
-            vec![bounded, cap]
-        } else {
-            vec![cap, bounded]
+    let cap = parse(if reverse {
+        "POLYGON ZM((0 74 10 100,-90 74 10 100,-180 74 10 100,90 74 10 100,0 74 10 100))"
+    } else {
+        "POLYGON ZM((0 74 10 100,90 74 10 100,180 74 10 100,-90 74 10 100,0 74 10 100))"
+    });
+    let bounded = parse(if reverse {
+        "POLYGON ZM((31 72 40 100,31.9375 75.75 100 100,31.96875 75.875 60 100,32 76 20 100,37 76 40 100,37 72 40 100,31 72 40 100))"
+    } else {
+        "POLYGON ZM((31 72 40 100,37 72 40 100,37 76 40 100,32 76 20 100,31.96875 75.875 60 100,31.9375 75.75 100 100,31 72 40 100))"
+    });
+    let rows = if reverse {
+        vec![bounded, cap]
+    } else {
+        vec![cap, bounded]
+    };
+    let crossing = parse(if reverse {
+        "POLYGON ZM((30 77.765625 50 100,35 78 80 100,33 74.765625 130 100,30 77.765625 50 100))"
+    } else {
+        "POLYGON ZM((30 77.765625 50 100,33 74.765625 130 100,35 78 80 100,30 77.765625 50 100))"
+    });
+    let mut rows = rows;
+    rows.push(crossing);
+    let result = ready(run(rows.clone(), OverlayOp::Intersection));
+    let Shape::Polygon(polygon) = &result else {
+        panic!("expected the occupied triangle");
+    };
+    let mut points = polygon
+        .shell()
+        .unwrap()
+        .coords()
+        .points()
+        .skip(1)
+        .map(|p| (p.x, p.y))
+        .collect::<Vec<_>>();
+    points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    // A base of 2 and height of 1 give area 1.
+    assert_eq!(points, [(32., 76.), (33., 75.), (34., 76.)]);
+    let fraction = |[a, b]: [(f64, f64); 2], t| {
+        let edge = crate::crs::ChartEdge::new(
+            Point::new_raw_xy(a.0, a.1),
+            Point::new_raw_xy(b.0, b.1),
+            frame,
+        )
+        .unwrap();
+        metric.chart_edge_interval_length(&edge, 0., t).unwrap()
+            / metric.chart_edge_interval_length(&edge, 0., 1.).unwrap()
+    };
+    let l = fraction([(30., 77.765_625), (33., 74.765_625)], 125. / 192.);
+    let r = fraction([(33., 74.765_625), (35., 78.)], 79. / 207.);
+    let top = fraction([(32., 76.), (37., 76.)], 73. / 207.);
+    // Authored endpoints at the same site take precedence over
+    // interpolation on their own edge. The other carrier's exact
+    // interior clock still contributes independently.
+    for (x, z) in [
+        (32., (100. + 60. + 20. + 50. + 80. * l) / 4.),
+        (34., (20. + 20. * top + 130. - 50. * r) / 2.),
+    ] {
+        let probe = parse(&format!("POINT({x} 76)"));
+        let Shape::Point(out) = ready(run(vec![result.clone(), probe], OverlayOp::Intersection))
+        else {
+            panic!("expected an original crossing")
         };
-        let crossing = parse(if reverse {
-            "POLYGON ZM((30 77.765625 50 100,35 78 80 100,33 74.765625 130 100,30 77.765625 50 100))"
-        } else {
-            "POLYGON ZM((30 77.765625 50 100,33 74.765625 130 100,35 78 80 100,30 77.765625 50 100))"
-        });
-        let mut rows = rows;
-        rows.push(crossing);
-        let result = ready(run(rows.clone(), OverlayOp::Intersection));
-        let Shape::Polygon(polygon) = &result else {
-            panic!("expected the occupied triangle");
-        };
-        let mut points = polygon
-            .shell()
-            .unwrap()
-            .coords()
-            .points()
-            .skip(1)
-            .map(|p| (p.x, p.y))
-            .collect::<Vec<_>>();
-        points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        // A base of 2 and height of 1 give area 1.
-        assert_eq!(points, [(32., 76.), (33., 75.), (34., 76.)]);
-        let fraction = |[a, b]: [(f64, f64); 2], t| {
-            let edge = crate::crs::ChartEdge::new(
-                Point::new_raw_xy(a.0, a.1),
-                Point::new_raw_xy(b.0, b.1),
-                frame,
-            )
-            .unwrap();
-            metric.chart_edge_interval_length(&edge, 0., t).unwrap()
-                / metric.chart_edge_interval_length(&edge, 0., 1.).unwrap()
-        };
-        let l = fraction([(30., 77.765_625), (33., 74.765_625)], 125. / 192.);
-        let r = fraction([(33., 74.765_625), (35., 78.)], 79. / 207.);
-        let top = fraction([(32., 76.), (37., 76.)], 73. / 207.);
-        // Authored endpoints at the same site take precedence over
-        // interpolation on their own edge. The other carrier's exact
-        // interior clock still contributes independently.
-        for (x, z) in [
-            (32., (100. + 60. + 20. + 50. + 80. * l) / 4.),
-            (34., (20. + 20. * top + 130. - 50. * r) / 2.),
-        ] {
-            let probe = parse(&format!("POINT({x} 76)"));
-            let Shape::Point(out) =
-                ready(run(vec![result.clone(), probe], OverlayOp::Intersection))
-            else {
-                panic!("expected an original crossing")
-            };
-            assert_eq!((out.x, out.y, out.m()), (x, 76., Some(100.)));
-            assert!(
-                (out.z().unwrap() - z).abs() < 1e-9,
-                "x={x}, reverse={reverse}: {out:?}, expected Z {z}"
-            );
-        }
-        let union = ready(run(rows.clone(), OverlayOp::Union));
-        let probe = parse("POINT(33 73)");
-        assert!(!ready(run(vec![union, probe], OverlayOp::Intersection)).is_empty());
-        let ordinary = |parts: &[Shape]| {
-            overlay_all_with_metric(
-                parts,
-                crate::geometry::TopologyDomain::Chart(frame),
-                OverlayOp::Intersection,
-                crate::geometry::Strictness::Strict,
-                &access,
-            )
-            .unwrap()
-        };
-        // The transverse event is inside both original edges at
-        // (31.953125, 75.8125), not at an authored vertex. It shares
-        // the mandatory (32,76) site with the retained rim endpoint.
-        let scalar = parse("POINT ZM(31.98 75.875 200 100)");
-        for region in &rows {
-            let view = crate::geographic::ScalarGeographicView::try_new(frame, region).unwrap();
-            let topology =
-                topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-                    .unwrap();
-            assert_eq!(
-                topology
-                    .locate_point(Point::new_raw_xy(31.98, 75.875))
-                    .unwrap()
-                    .area,
-                relate::Loc::Interior
-            );
-        }
-        rows.push(scalar.clone());
-        assert_eq!(ordinary(&rows), scalar);
-        let probe = parse("POINT(32 76)");
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, &result).unwrap();
+        assert_eq!((out.x, out.y, out.m()), (x, 76., Some(100.)));
+        assert!(
+            (out.z().unwrap() - z).abs() < 1e-9,
+            "x={x}, reverse={reverse}: {out:?}, expected Z {z}"
+        );
+    }
+    let union = ready(run(rows.clone(), OverlayOp::Union));
+    let probe = parse("POINT(33 73)");
+    assert!(!ready(run(vec![union, probe], OverlayOp::Intersection)).is_empty());
+    let ordinary = |parts: &[Shape]| {
+        overlay_all_with_metric(
+            parts,
+            crate::geometry::TopologyDomain::Chart(frame),
+            OverlayOp::Intersection,
+            crate::geometry::Strictness::Strict,
+            &access,
+        )
+        .unwrap()
+    };
+    // The transverse event is inside both original edges at
+    // (31.953125, 75.8125), not at an authored vertex. It shares
+    // the mandatory (32,76) site with the retained rim endpoint.
+    let scalar = parse("POINT ZM(31.98 75.875 200 100)");
+    for region in &rows {
+        let view = crate::geographic::ScalarGeographicView::try_new(frame, region).unwrap();
         let topology =
             topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
         assert_eq!(
             topology
-                .locate_point(Point::new_raw_xy(32., 76.))
+                .locate_point(Point::new_raw_xy(31.98, 75.875))
                 .unwrap()
                 .area,
-            relate::Loc::Boundary
+            relate::Loc::Interior
         );
-        let selected = ready(run(rows, OverlayOp::Intersection));
-        let Shape::Point(point) = selected else {
-            panic!("expected the retained station: {selected:?}")
-        };
-        assert_eq!((point.x, point.y, point.m()), (32., 76., Some(100.)));
-        let z = (100. + 60. + 20. + 50. + 80. * l + 200.) / 5.;
-        assert!(
-            (point.z().unwrap() - z).abs() < 1e-9,
-            "reverse={reverse}: {point:?}, expected Z {z}"
-        );
-        assert_eq!(ordinary(&[selected.clone(), probe]), selected);
     }
+    rows.push(scalar.clone());
+    assert_eq!(ordinary(&rows), scalar);
+    let probe = parse("POINT(32 76)");
+    let view = crate::geographic::ScalarGeographicView::try_new(frame, &result).unwrap();
+    let topology =
+        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
+    assert_eq!(
+        topology
+            .locate_point(Point::new_raw_xy(32., 76.))
+            .unwrap()
+            .area,
+        relate::Loc::Boundary
+    );
+    let selected = ready(run(rows, OverlayOp::Intersection));
+    let Shape::Point(point) = selected else {
+        panic!("expected the retained station: {selected:?}")
+    };
+    assert_eq!((point.x, point.y, point.m()), (32., 76., Some(100.)));
+    let z = (100. + 60. + 20. + 50. + 80. * l + 200.) / 5.;
+    assert!(
+        (point.z().unwrap() - z).abs() < 1e-9,
+        "reverse={reverse}: {point:?}, expected Z {z}"
+    );
+    assert_eq!(ordinary(&[selected.clone(), probe]), selected);
 }
 
 #[test]
@@ -8915,203 +8914,6 @@ fn chart_grid_composes_contracted_atoms_with_a_shared_schedule() {
             76.,
             (20. + 20. * top + 130. - 50. * upper) / 2.,
         );
-    }
-}
-
-#[test]
-fn chart_grid_contracts_a_private_path_with_an_independently_shared_run() {
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context =
-        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
-    let run = |parts, op| {
-        let mut work = GridWork::new("Chart contraction with original sharing", 500_000);
-        GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(parts, &[]), op)
-        .unwrap()
-    };
-    for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 74 10 100,-90 74 10 100,-180 74 10 100,90 74 10 100,0 74 10 100))"
-        } else {
-            "POLYGON ZM((0 74 10 100,90 74 10 100,180 74 10 100,-90 74 10 100,0 74 10 100))"
-        });
-        let bounded = parse(if reverse {
-            "POLYGON ZM((31.03125 72.125 100 100,31.0625 72.25 60 100,32 76 40 100,37 76 40 100,37 72 40 100,31 72 20 100,31.03125 72.125 100 100))"
-        } else {
-            "POLYGON ZM((31.03125 72.125 100 100,31 72 20 100,37 72 40 100,37 76 40 100,32 76 40 100,31.0625 72.25 60 100,31.03125 72.125 100 100))"
-        });
-        let rows = if reverse {
-            vec![bounded.clone(), cap.clone()]
-        } else {
-            vec![cap.clone(), bounded.clone()]
-        };
-        let line = parse(if reverse {
-            "LINESTRING ZM(37 76 100 100,37 75 80 100)"
-        } else {
-            "LINESTRING ZM(37 75 80 100,37 76 100 100)"
-        });
-        let mut rows = rows;
-        rows.push(line);
-        let clip = ready(run(rows.clone(), OverlayOp::Intersection));
-        let Shape::LineString(line) = &clip else {
-            panic!("expected the original east-side run")
-        };
-        let mut endpoints = line
-            .points()
-            .map(|p| (p.x, p.y, p.z(), p.m()))
-            .collect::<Vec<_>>();
-        endpoints.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        // The boundary contributes its constant original Z40 alongside
-        // the independent line endpoint Z80/100. The cap is interior.
-        assert_eq!(endpoints, [
-            (37., 75., Some(60.), Some(100.)),
-            (37., 76., Some(70.), Some(100.))
-        ]);
-        assert_eq!(
-            ready(run(
-                vec![clip, parse("POINT(37 75)")],
-                OverlayOp::Intersection
-            )),
-            parse("POINT ZM(37 75 60 100)")
-        );
-        let union = ready(run(rows.clone(), OverlayOp::Union));
-        assert_eq!(
-            ready(run(
-                vec![union, parse("POINT(31 72)")],
-                OverlayOp::Intersection
-            )),
-            parse("POINT ZM(31 72 60 100)")
-        );
-
-        let extra = parse(if reverse {
-            "LINESTRING ZM(37.25 73 220 300,37.25 72 200 300)"
-        } else {
-            "LINESTRING ZM(37.25 72 200 300,37.25 73 220 300)"
-        });
-        let upper = rows.last().unwrap().clone();
-        let wire_row = Shape::geometry_collection(vec![upper.clone(), extra.clone()]).unwrap();
-        let rebuilt_box = parse(
-            "POLYGON ZM((31 72 60 100,37 72 40 100,37 74 40 100,37 76 40 100,32 76 40 100,32 74 50 100,31 72 60 100))",
-        );
-        let extra_image = parse("LINESTRING ZM(37 72 200 300,37 73 220 300)");
-        let image_row = Shape::geometry_collection(vec![upper, extra_image]).unwrap();
-        let area_row = Shape::geometry_collection(vec![cap.clone(), bounded.clone()]).unwrap();
-        let image_area = Shape::geometry_collection(vec![cap, rebuilt_box]).unwrap();
-        let ordinary = |operands: &[Shape], op| {
-            overlay_all_with_metric(
-                operands,
-                crate::geometry::TopologyDomain::Chart(frame),
-                op,
-                crate::geometry::Strictness::Lenient,
-                &access,
-            )
-            .unwrap()
-        };
-        let i = OverlayOp::Intersection;
-        let u = OverlayOp::Union;
-        let xor = OverlayOp::SymmetricDifference;
-        assert!(ordinary(&[bounded.clone(), extra.clone()], i).is_empty());
-        let expect_i = ordinary(&[image_area.clone(), image_row.clone()], i);
-        let expect_u = ordinary(&[image_area, image_row], u);
-        for (y, z) in [(72, 120.), (73, 130.)] {
-            let mark = parse(&format!("POINT(37 {y})"));
-            let Shape::Point(hit) = ordinary(&[expect_i.clone(), mark], i) else {
-                panic!("missing ordinary hit at {y}");
-            };
-            assert_eq!((hit.z(), hit.m()), (Some(z), None));
-        }
-        if !reverse {
-            // The next longitude cell pins the wire at x38, so the
-            // very same box has no authority to absorb it.
-            let off = parse("LINESTRING ZM(37.75 72 200 300,37.75 73 220 300)");
-            let off_image = parse("LINESTRING ZM(38 72 200 300,38 73 220 300)");
-            let mut detached = rows.clone();
-            detached.push(off.clone());
-            let result = ready(run(detached, u));
-            assert_eq!(ordinary(&[result, off_image.clone()], i), off_image);
-            let off_wires =
-                Shape::geometry_collection(vec![rows.last().unwrap().clone(), off]).unwrap();
-            let clip = ready(run(vec![area_row.clone(), off_wires], i));
-            assert!(ordinary(&[clip, parse("POINT(37 73)")], i).is_empty());
-        }
-        // The bottom rim and the independent southern wire are also
-        // pinned to one ordinate. Their interval is separate from the
-        // east meridian, the old upper bundle and the west contraction.
-        let parallel = parse(if reverse {
-            "LINESTRING ZM(35.25 71.75 320 400,33.25 71.75 300 400)"
-        } else {
-            "LINESTRING ZM(33.25 71.75 300 400,35.25 71.75 320 400)"
-        });
-        let parallel_image = parse("LINESTRING ZM(33 72 300 400,35 72 320 400)");
-        assert!(ordinary(&[bounded, parallel.clone()], i).is_empty());
-        let expected_parallel_u = ordinary(&[expect_u.clone(), parallel_image.clone()], u);
-        let expected_parallel_i = ordinary(&[expect_i.clone(), parallel_image], u);
-        let mixed_row =
-            Shape::geometry_collection(vec![wire_row.clone(), parallel.clone()]).unwrap();
-        let mut mixed = rows.clone();
-        mixed.extend([extra.clone(), parallel]);
-        if reverse {
-            mixed.reverse();
-        }
-        let actual_u = ready(run(mixed, u));
-        let actual_i = ready(run(
-            if reverse {
-                vec![mixed_row, area_row.clone()]
-            } else {
-                vec![area_row.clone(), mixed_row]
-            },
-            i,
-        ));
-        for (actual, expected) in [
-            (actual_u, expected_parallel_u),
-            (actual_i, expected_parallel_i),
-        ] {
-            let difference = ordinary(&[actual.clone(), expected], xor);
-            assert!(
-                difference.is_empty(),
-                "mixed-axis support differs: {difference:?}"
-            );
-            for (mark, z) in [
-                ("POINT(33 72)", 490. / 3.),
-                ("POINT(35 72)", 530. / 3.),
-                ("POINT(37 73)", 130.),
-            ] {
-                let Shape::Point(hit) = ordinary(&[actual.clone(), parse(mark)], i) else {
-                    panic!("missing mixed-axis station {mark}");
-                };
-                assert!((hit.z().unwrap() - z).abs() < 1e-8, "{mark}: {hit:?}");
-                assert_eq!(hit.m(), None);
-            }
-        }
-
-        rows.push(extra);
-        if reverse {
-            rows.rotate_right(2);
-        }
-        let got_u = ready(run(rows, u));
-        let pair = if reverse {
-            vec![wire_row, area_row]
-        } else {
-            vec![area_row, wire_row]
-        };
-        let got_i = ready(run(pair, i));
-        for (got, expected) in [(got_u, expect_u), (got_i, expect_i)] {
-            assert!(ordinary(&[got.clone(), expected], xor).is_empty());
-            for (y, z) in [(72, 120.), (73, 130.)] {
-                let hit = ordinary(&[got.clone(), parse(&format!("POINT(37 {y})"))], i);
-                let Shape::Point(hit) = hit else {
-                    panic!("missing published contact at {y}");
-                };
-                assert_eq!((hit.z(), hit.m()), (Some(z), None));
-            }
-        }
     }
 }
 
@@ -9700,227 +9502,217 @@ fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
     }
 }
 
-#[test]
-fn chart_grid_hosts_a_detached_sloped_line_across_the_signed_seam() {
+#[rstest::rstest]
+#[case::authored(false)]
+#[case::reversed(true)]
+fn chart_grid_hosts_a_detached_sloped_line_across_the_signed_seam(#[case] reversed: bool) {
     use crate::geometry::relate::Loc;
-
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context =
-        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
-    let run = |parts, op| {
-        let mut work = GridWork::new("Chart sloped detached winding-cap line", 500_000);
-        GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(parts, &[]), op)
-        .unwrap()
-    };
-    let locate = |shape: &Shape, x, y| {
+    let grid = ChartGridFixture::new("Chart sloped detached winding-cap line");
+    let frame = grid.frame();
+    let access = || Ok(&grid.metric);
+    // The detached union is mixed: preserve whole-set admission when reading its area.
+    let area_locator = |shape: &Shape| {
         let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
         let chart =
             topology::ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view))
                 .unwrap();
-        chart
-            .locate_point(crate::geometry::Point::new_raw_xy(x, y))
-            .unwrap()
-            .area
+        move |x, y| {
+            chart
+                .locate_point(crate::geometry::Point::new_raw_xy(x, y))
+                .unwrap()
+                .area
+        }
     };
-    for reversed in [false, true] {
-        let cap = parse(if reversed {
-            "POLYGON ZM((0 70 500 700,-90 75 500 700,-180 80 500 700,90 75 500 700,0 70 500 700))"
-        } else {
-            "POLYGON ZM((0 70 500 700,90 75 500 700,180 80 500 700,-90 75 500 700,0 70 500 700))"
-        });
-        let line = parse(if reversed {
-            "LINESTRING ZM(-175.25 62.25 40 100,175.25 60.25 10 100)"
-        } else {
-            "LINESTRING ZM(175.25 60.25 10 100,-175.25 62.25 40 100)"
-        });
-        let operands = |a, b| if reversed { vec![b, a] } else { vec![a, b] };
-        assert!(
-            ready(run(
-                operands(cap.clone(), line.clone()),
-                OverlayOp::Intersection
-            ))
+    let cap = parse(if reversed {
+        "POLYGON ZM((0 70 500 700,-90 75 500 700,-180 80 500 700,90 75 500 700,0 70 500 700))"
+    } else {
+        "POLYGON ZM((0 70 500 700,90 75 500 700,180 80 500 700,-90 75 500 700,0 70 500 700))"
+    });
+    let line = parse(if reversed {
+        "LINESTRING ZM(-175.25 62.25 40 100,175.25 60.25 10 100)"
+    } else {
+        "LINESTRING ZM(175.25 60.25 10 100,-175.25 62.25 40 100)"
+    });
+    let operands = |a, b| if reversed { vec![b, a] } else { vec![a, b] };
+    assert!(
+        grid.select(operands(cap.clone(), line.clone()), OverlayOp::Intersection)
             .is_empty()
-        );
-        let union = ready(run(operands(cap.clone(), line), OverlayOp::Union));
-        let Shape::GeometryCollection(parts) = &union else {
-            panic!("cap and independent line")
-        };
-        let line = parts
-            .iter()
-            .find_map(|part| {
-                if let Shape::LineString(line) = part {
-                    Some(line)
-                } else {
-                    None
+    );
+    let union = grid.select(operands(cap.clone(), line), OverlayOp::Union);
+    let Shape::GeometryCollection(parts) = &union else {
+        panic!("cap and independent line")
+    };
+    let line = parts
+        .iter()
+        .find_map(|part| {
+            if let Shape::LineString(line) = part {
+                Some(line)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let mut records = line
+        .points()
+        .map(|p| (p.x, p.y, p.z(), p.m()))
+        .collect::<Vec<_>>();
+    records.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(records, [
+        (-175., 62., Some(40.), Some(100.)),
+        (175., 60., Some(10.), Some(100.))
+    ]);
+    assert_eq!(area_locator(&union)(180., 61.), Loc::Exterior);
+    assert_eq!(
+        grid.select(
+            operands(union, parse("POINT(-175 62)")),
+            OverlayOp::Intersection
+        ),
+        parse("POINT ZM(-175 62 40 100)")
+    );
+    // The original and staged contacts are (144,78), (-144,78),
+    // with original directed parameters 1/10 and 9/10 eastbound.
+    let cap_at = area_locator(&cap);
+    assert_eq!(cap_at(135., 78.), Loc::Interior);
+    assert_eq!(cap_at(-135., 78.), Loc::Interior);
+    assert_eq!(cap_at(180., 78.), Loc::Exterior);
+    let line = parse(if reversed {
+        "LINESTRING ZM(-135 78 50 700,135 78 10 700)"
+    } else {
+        "LINESTRING ZM(135 78 10 700,-135 78 50 700)"
+    });
+    let runs = |shape: &Shape| {
+        let mut out = Vec::new();
+        shape
+            .try_for_each_component(&mut |part| -> crate::error::Result<()> {
+                if let crate::geometry::Component::LineString(line) = part {
+                    let mut records = line
+                        .points()
+                        .map(|p| (p.x, p.y, p.z(), p.m()))
+                        .collect::<Vec<_>>();
+                    records.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    out.push(records);
                 }
+                Ok(())
             })
             .unwrap();
-        let mut records = line
-            .points()
-            .map(|p| (p.x, p.y, p.z(), p.m()))
-            .collect::<Vec<_>>();
-        records.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        assert_eq!(records, [
-            (-175., 62., Some(40.), Some(100.)),
-            (175., 60., Some(10.), Some(100.))
-        ]);
-        assert_eq!(locate(&union, 180., 61.), Loc::Exterior);
-        assert_eq!(
-            ready(run(
-                operands(union, parse("POINT(-175 62)")),
-                OverlayOp::Intersection
-            )),
-            parse("POINT ZM(-175 62 40 100)")
-        );
-        // The original and staged contacts are (144,78), (-144,78),
-        // with original directed parameters 1/10 and 9/10 eastbound.
-        assert_eq!(locate(&cap, 135., 78.), Loc::Interior);
-        assert_eq!(locate(&cap, -135., 78.), Loc::Interior);
-        assert_eq!(locate(&cap, 180., 78.), Loc::Exterior);
-        let line = parse(if reversed {
-            "LINESTRING ZM(-135 78 50 700,135 78 10 700)"
-        } else {
-            "LINESTRING ZM(135 78 10 700,-135 78 50 700)"
-        });
-        let runs = |shape: &Shape| {
-            let mut out = Vec::new();
-            shape
-                .try_for_each_component(&mut |part| -> crate::error::Result<()> {
-                    if let crate::geometry::Component::LineString(line) = part {
-                        let mut records = line
-                            .points()
-                            .map(|p| (p.x, p.y, p.z(), p.m()))
-                            .collect::<Vec<_>>();
-                        records.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                        out.push(records);
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            out.sort_unstable_by(|a, b| a[0].0.total_cmp(&b[0].0));
-            out
-        };
-        let hit = ready(run(
-            operands(cap.clone(), line.clone()),
-            OverlayOp::Intersection,
-        ));
-        assert_eq!(runs(&hit), [
-            vec![
-                (-144., 78., Some(273.), Some(700.)),
-                (-135., 78., Some(50.), Some(700.))
-            ],
-            vec![
-                (135., 78., Some(10.), Some(700.)),
-                (144., 78., Some(257.), Some(700.))
-            ],
-        ]);
-        let crossed = ready(run(operands(cap.clone(), line), OverlayOp::Union));
-        assert_eq!(runs(&crossed), [vec![
+        out.sort_unstable_by(|a, b| a[0].0.total_cmp(&b[0].0));
+        out
+    };
+    let hit = grid.select(operands(cap.clone(), line.clone()), OverlayOp::Intersection);
+    assert_eq!(runs(&hit), [
+        vec![
             (-144., 78., Some(273.), Some(700.)),
+            (-135., 78., Some(50.), Some(700.))
+        ],
+        vec![
+            (135., 78., Some(10.), Some(700.)),
             (144., 78., Some(257.), Some(700.))
-        ]]);
-        assert_eq!(
-            ready(run(
-                operands(crossed, parse("POINT(144 78)")),
-                OverlayOp::Intersection
-            )),
-            parse("POINT ZM(144 78 257 700)")
-        );
-        let ordinary = |parts: &[Shape], op| {
-            overlay_all_with_metric(
-                parts,
-                crate::geometry::TopologyDomain::Chart(frame),
-                op,
-                crate::geometry::Strictness::Strict,
-                &access,
-            )
-            .unwrap()
-        };
-        let original_line = parse("LINESTRING(135 80.25,-135 80.25)");
-        let fixed_line = parse("LINESTRING(135 80,-135 80)");
-        let intersection = ordinary(
-            &[original_line.clone(), cap.clone()],
-            OverlayOp::Intersection,
-        );
+        ],
+    ]);
+    let crossed = grid.select(operands(cap.clone(), line), OverlayOp::Union);
+    assert_eq!(runs(&crossed), [vec![
+        (-144., 78., Some(273.), Some(700.)),
+        (144., 78., Some(257.), Some(700.))
+    ]]);
+    assert_eq!(
+        grid.select(
+            operands(crossed, parse("POINT(144 78)")),
+            OverlayOp::Intersection
+        ),
+        parse("POINT ZM(144 78 257 700)")
+    );
+    let ordinary = |parts: &[Shape], op| {
+        overlay_all_with_metric(
+            parts,
+            crate::geometry::TopologyDomain::Chart(frame),
+            op,
+            crate::geometry::Strictness::Strict,
+            &access,
+        )
+        .unwrap()
+    };
+    let original_line = parse("LINESTRING(135 80.25,-135 80.25)");
+    let fixed_line = parse("LINESTRING(135 80,-135 80)");
+    let intersection = ordinary(
+        &[original_line.clone(), cap.clone()],
+        OverlayOp::Intersection,
+    );
+    assert!(
+        ordinary(
+            &[intersection, original_line],
+            OverlayOp::SymmetricDifference
+        )
+        .is_empty()
+    );
+    assert!(ordinary(&[fixed_line.clone(), cap.clone()], OverlayOp::Difference).is_empty());
+    let fixed = ordinary(&[fixed_line, cap.clone()], OverlayOp::Intersection);
+    for x in [-180, 180] {
+        assert_eq!(cap_at(f64::from(x), 80.25), Loc::Interior);
+        assert_eq!(cap_at(f64::from(x), 80.), Loc::Boundary);
         assert!(
-            ordinary(
-                &[intersection, original_line],
-                OverlayOp::SymmetricDifference
+            !ordinary(
+                &[fixed.clone(), parse(&format!("POINT({x} 80)"))],
+                OverlayOp::Intersection
             )
             .is_empty()
         );
-        assert!(ordinary(&[fixed_line.clone(), cap.clone()], OverlayOp::Difference).is_empty());
-        let fixed = ordinary(&[fixed_line, cap.clone()], OverlayOp::Intersection);
-        for x in [-180, 180] {
-            assert_eq!(locate(&cap, f64::from(x), 80.25), Loc::Interior);
-            assert_eq!(locate(&cap, f64::from(x), 80.), Loc::Boundary);
-            assert!(
-                !ordinary(
-                    &[fixed.clone(), parse(&format!("POINT({x} 80)"))],
-                    OverlayOp::Intersection
-                )
+    }
+    for y in [80.25_f64, 80., 81.] {
+        let line = parse(&if reversed {
+            format!("LINESTRING ZM(-135 {y} 50 700,135 {y} 10 700)")
+        } else {
+            format!("LINESTRING ZM(135 {y} 10 700,-135 {y} 50 700)")
+        });
+        let hit = grid.select(operands(cap.clone(), line.clone()), OverlayOp::Intersection);
+        let endpoints = runs(&hit);
+        assert!(
+            endpoints
+                .iter()
+                .flatten()
+                .any(|p| *p == (135., y.round(), Some(10.), Some(700.)))
+        );
+        assert!(
+            endpoints
+                .iter()
+                .flatten()
+                .any(|p| *p == (-135., y.round(), Some(50.), Some(700.)))
+        );
+        let union = grid.select(operands(cap.clone(), line.clone()), OverlayOp::Union);
+        assert!(matches!(union, Shape::Polygon(_)));
+        assert!(
+            grid.select(vec![line, cap.clone()], OverlayOp::Difference)
                 .is_empty()
-            );
-        }
-        for y in [80.25_f64, 80., 81.] {
-            let line = parse(&if reversed {
-                format!("LINESTRING ZM(-135 {y} 50 700,135 {y} 10 700)")
-            } else {
-                format!("LINESTRING ZM(135 {y} 10 700,-135 {y} 50 700)")
-            });
-            let hit = ready(run(
-                operands(cap.clone(), line.clone()),
-                OverlayOp::Intersection,
-            ));
+        );
+        for x in [-180, 180] {
+            let point = parse(&format!("POINT({x} {})", y.round()));
+            let Shape::Point(read) =
+                ordinary(&[hit.clone(), point.clone()], OverlayOp::Intersection)
+            else {
+                panic!("line must re-enter through both aliases")
+            };
             assert!(
-                runs(&hit)
-                    .iter()
-                    .flatten()
-                    .any(|p| *p == (135., y.round(), Some(10.), Some(700.)))
+                (read.z().unwrap() - if y == 81. { 30. } else { 265. }).abs() < 1e-10,
+                "{y}: {read:?}"
             );
-            assert!(
-                runs(&hit)
-                    .iter()
-                    .flatten()
-                    .any(|p| *p == (-135., y.round(), Some(50.), Some(700.)))
-            );
-            let union = ready(run(operands(cap.clone(), line.clone()), OverlayOp::Union));
-            assert!(matches!(union, Shape::Polygon(_)));
-            assert!(ready(run(vec![line, cap.clone()], OverlayOp::Difference)).is_empty());
-            for x in [-180, 180] {
-                let point = parse(&format!("POINT({x} {})", y.round()));
-                let Shape::Point(read) =
-                    ordinary(&[hit.clone(), point.clone()], OverlayOp::Intersection)
-                else {
-                    panic!("line must re-enter through both aliases")
-                };
-                assert!(
-                    (read.z().unwrap() - if y == 81. { 30. } else { 265. }).abs() < 1e-10,
-                    "{y}: {read:?}"
+            assert_eq!(read.m(), Some(700.));
+            if y != 81. {
+                assert_eq!(
+                    ordinary(&[union.clone(), point], OverlayOp::Intersection),
+                    Shape::Point(read)
                 );
-                assert_eq!(read.m(), Some(700.));
-                if y != 81. {
-                    assert_eq!(
-                        ordinary(&[union.clone(), point], OverlayOp::Intersection),
-                        Shape::Point(read)
-                    );
-                }
             }
         }
     }
+}
+
+#[test]
+fn chart_grid_keeps_detached_and_clipped_lines_across_the_native_cut() {
+    let grid = ChartGridFixture::new("Chart sloped detached winding-cap line");
     // The unique largest port gap is (5,85). The native cut at 45
     // crosses the detached line, while the signed seam does not.
     let cap = parse("POLYGON((0 70,90 75,135 77.5,180 80,-135 77.5,-90 75,-45 72.5,0 70))");
     let line = parse("LINESTRING ZM(5.25 60.25 10 100,84.75 63.25 40 100)");
-    let union = ready(run(vec![cap, line], OverlayOp::Union));
+    let union = grid.select(vec![cap, line], OverlayOp::Union);
     let Shape::GeometryCollection(parts) = &union else {
         panic!("detached line crossing the computational cut")
     };
@@ -9936,10 +9728,7 @@ fn chart_grid_hosts_a_detached_sloped_line_across_the_signed_seam() {
         .unwrap();
     assert_eq!(line.points().count(), 2);
     assert_eq!(
-        ready(run(
-            vec![union, parse("POINT(85 63)")],
-            OverlayOp::Intersection
-        )),
+        grid.select(vec![union, parse("POINT(85 63)")], OverlayOp::Intersection),
         parse("POINT ZM(85 63 40 100)")
     );
     // Dense authored ports outside the tested interval force the native
@@ -9947,10 +9736,10 @@ fn chart_grid_hosts_a_detached_sloped_line_across_the_signed_seam() {
     let cap = parse(
         "POLYGON((0 75,90 75,105 75,120 75,135 75,150 75,165 75,180 75,-165 75,-150 75,-135 75,-120 75,-105 75,-90 75,-75 75,-60 75,-45 75,-30 75,-15 75,0 75))",
     );
-    let clip = ready(run(
+    let clip = grid.select(
         vec![cap, parse("LINESTRING(5 70,85 80)")],
         OverlayOp::Intersection,
-    ));
+    );
     let Shape::LineString(line) = clip else {
         panic!("one connected clipped interval")
     };
