@@ -1,7 +1,7 @@
 //! Published intervals, exposed tails and original clocks for two meridians crossing one belt.
 
 use super::*;
-use crate::geometry::{ChartMetric as _, Point};
+use crate::geometry::Point;
 
 fn fixture() -> ChartGridFixture {
     ChartGridFixture::new("Chart periodic dual occupancy")

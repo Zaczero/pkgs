@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::geometry::relate::Loc;
-use crate::geometry::{ChartMetric as _, Point};
+use crate::geometry::Point;
 
 fn hosts(frame: crate::geographic::GeographicFrame, shape: &Shape) -> [Loc; 5] {
     let sites = [(34., 73.), (34., 75.), (28., 75.), (28., 73.), (34., 80.)];
