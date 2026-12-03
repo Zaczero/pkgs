@@ -28,7 +28,7 @@ impl<'a> SeamHost<'a> {
     ) -> Result<Option<Self>> {
         let ([gap], [port], [point]) = (
             prepared.strict_pin_gaps.as_slice(),
-            prepared.original.source_point_ports.as_slice(),
+            prepared.original.source_point_ports.as_ref(),
             prepared.geometry.points.as_slice(),
         ) else {
             return Ok(None);
