@@ -252,7 +252,7 @@ fn original_point_aliases(
             let state = source.visit_node_originals(
                 original,
                 source.span_endpoint(span, end),
-                |location| {
+                &mut |location| {
                     locations.push(location);
                     Ok(())
                 },
@@ -294,7 +294,7 @@ mod tests {
                 let aliases = nodes.map(|node| {
                     let mut carriers = BTreeSet::new();
                     let state = source
-                        .visit_node_originals(original, node, |address| {
+                        .visit_node_originals(original, node, &mut |address| {
                             if let OriginalGeometryLocation::NativeSpan { span, .. } = address {
                                 carriers.insert(span);
                             }
@@ -366,7 +366,7 @@ mod tests {
                     span,
                     SpanSampling::Native,
                     &events[usize::from(end)],
-                    |address| {
+                    &mut |address| {
                         if let OriginalGeometryLocation::NativeSpan { span, .. } = address {
                             aliases.insert(span);
                         }

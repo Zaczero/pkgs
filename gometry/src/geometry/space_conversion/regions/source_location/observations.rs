@@ -309,12 +309,12 @@ impl<'source, 'image, C: OriginalGeometryProjection, P>
         } else {
             None
         };
-        let state = source.visit_original_geometry_prepared_with_hint(
+        let state = source.visit_original_geometry_prepared(
             &self.preparation,
             address,
-            |span| self.image.span(span).map(|span| span.sampling),
+            &mut |span| self.image.span(span).map(|span| span.sampling),
             hint,
-            |destination| {
+            &mut |destination| {
                 if let Some(node) = destination.current_node(source) {
                     match self.image.live.binary_search(&node) {
                         Ok(port) => ports.push(port),

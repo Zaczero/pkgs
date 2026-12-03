@@ -42,7 +42,7 @@ pub(in crate::geometry::space_conversion::regions) fn original_samples(
                     span,
                     image.sampling,
                     parameter,
-                    |location| {
+                    &mut |location| {
                         samples.locations.push(location);
                         Ok(())
                     },

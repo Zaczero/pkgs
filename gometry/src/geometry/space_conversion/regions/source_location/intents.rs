@@ -223,7 +223,7 @@ impl OriginalGeometryIntents {
         if let Some(bindings) = &self.bindings {
             for (&node, addresses) in &bindings.nodes {
                 if matches!(
-                    source.visit_node_originals(original, node, |address| {
+                    source.visit_node_originals(original, node, &mut |address| {
                         samples.locations.push(address);
                         Ok(())
                     })?,
@@ -279,8 +279,9 @@ where
         let mut status = view.visit_original_geometry_prepared(
             &preparation,
             address,
-            |_| None,
-            |destination| {
+            &mut |_| None,
+            None,
+            &mut |destination| {
                 destinations.push(destination);
                 Ok(())
             },
@@ -296,7 +297,7 @@ where
                         progress.primitive_steps = progress.primitive_steps.wrapping_add(1);
                     }
                     if matches!(
-                        view.visit_node_originals(original, node, |_| Ok(()))?,
+                        view.visit_node_originals(original, node, &mut |_| Ok(()))?,
                         OriginalSampleProjection::Unresolved
                     ) {
                         status = OriginalSampleProjection::Unresolved;

@@ -147,15 +147,12 @@ impl<C: RegionSource> SourceView<C> {
 }
 
 impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
-    fn visit_node_originals<V>(
+    fn visit_node_originals(
         &self,
         original: &OriginalSource,
         node: u32,
-        mut visit: V,
-    ) -> Result<OriginalSampleProjection>
-    where
-        V: FnMut(OriginalGeometryLocation) -> Result<()>,
-    {
+        visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
+    ) -> Result<OriginalSampleProjection> {
         same_authority(self, original)?;
         match self {
             Self::Native(source) => native_node_originals(source, original, node, visit),
@@ -182,7 +179,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                                         || source
                                             .source
                                             .sample_native_fraction(sample.dart, &sample.parameter),
-                                        &mut visit,
+                                        visit,
                                     )?,
                                     OriginalSampleProjection::Complete
                                 );
@@ -199,7 +196,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                                     window.source_view(),
                                     original,
                                     old,
-                                    &mut visit,
+                                    visit,
                                 )?,
                                 Some(SourceCell::Span(span))
                                     if matches!(original, OriginalSource::Chart(_)) =>
@@ -224,7 +221,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                                             window.source_view(),
                                             even_dart(span)?,
                                             &window.source_exact_site(local)?,
-                                            &mut visit,
+                                            visit,
                                         )?
                                     }
                                 },
@@ -233,12 +230,12 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                                     original,
                                     even_dart(span)?,
                                     &window.source_exact_site(local)?,
-                                    &mut visit,
+                                    visit,
                                 )?,
                                 None => OriginalSampleProjection::Complete,
                             },
                             SourceView::Banked(window) => {
-                                native_node_originals(window, original, local, &mut visit)?
+                                native_node_originals(window, original, local, visit)?
                             },
                         },
                     };
@@ -253,17 +250,14 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
         }
     }
 
-    fn visit_sample_originals<V>(
+    fn visit_sample_originals(
         &self,
         original: &OriginalSource,
         span: usize,
         sampling: SpanSampling,
         parameter: &SourceSampleParameter,
-        mut visit: V,
-    ) -> Result<OriginalSampleProjection>
-    where
-        V: FnMut(OriginalGeometryLocation) -> Result<()>,
-    {
+        visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
+    ) -> Result<OriginalSampleProjection> {
         same_authority(self, original)?;
         if let Some(end) = parameter.event() {
             return self.visit_node_originals(original, self.span_endpoint(span, end), visit);
@@ -316,7 +310,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                                 NativeAlignment::Identity | NativeAlignment::Position(_) =>
                                     input.sample_exact_xy(),
                             },
-                            &mut visit,
+                            visit,
                         )?,
                         OriginalSampleProjection::Complete,
                     );
@@ -436,18 +430,14 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
         Ok(state)
     }
 
-    fn visit_original_geometry_prepared_with_hint<S, V>(
+    fn visit_original_geometry_prepared(
         &self,
         preparation: &super::super::source_location::OriginalGeometryPreparation<'_, Self>,
         address: &OriginalGeometryLocation,
-        mut sampling: S,
+        sampling: &mut dyn FnMut(usize) -> Option<SpanSampling>,
         hint: Option<super::super::source_location::ExistingAxisContact<'_, Self>>,
-        mut visit: V,
-    ) -> Result<OriginalSampleProjection>
-    where
-        S: FnMut(usize) -> Option<SpanSampling>,
-        V: FnMut(ProjectedSourceLocation) -> Result<()>,
-    {
+        visit: &mut dyn FnMut(ProjectedSourceLocation) -> Result<()>,
+    ) -> Result<OriginalSampleProjection> {
         if !std::ptr::eq(self, preparation.source()) {
             return Err(crate::geometry::GeometryErrorKind::message(
                 "original projection requires the same current source preparation",
@@ -716,7 +706,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                             sampling(span).unwrap_or(SpanSampling::Native),
                             None,
                             root_location.as_ref(),
-                            &mut visit,
+                            visit,
                         )?,
                         OriginalSampleProjection::Complete
                     );
@@ -799,7 +789,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                         } else {
                             for (node, uses) in endpoints.into_iter().zip(&mut originals) {
                                 complete &= matches!(
-                                    self.visit_node_originals(original, node, |address| {
+                                    self.visit_node_originals(original, node, &mut |address| {
                                         uses.push(address);
                                         Ok(())
                                     })?,
@@ -831,7 +821,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                                 family,
                                 Some(&bank),
                                 root_location.as_ref(),
-                                &mut visit,
+                                visit,
                             )?,
                             OriginalSampleProjection::Complete
                         );
@@ -899,7 +889,7 @@ impl<C: RegionSource> OriginalGeometryProjection for SourceView<C> {
                 match_spherical_native_node(self, node as u32, native, *span, parameter)?
             } else {
                 let mut matched = false;
-                let state = self.visit_node_originals(original, node as u32, |location| {
+                let state = self.visit_node_originals(original, node as u32, &mut |location| {
                     matched |= same_location(self, address, &location)?;
                     Ok(())
                 })?;
@@ -1053,7 +1043,7 @@ fn reverse_use(
     sampling: SpanSampling,
     parameter: &SourceSampleParameter,
     point: impl FnOnce() -> Result<Position>,
-    mut visit: impl FnMut(OriginalGeometryLocation) -> Result<()>,
+    visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
 ) -> Result<OriginalSampleProjection> {
     if matches!(sampling, SpanSampling::Guard) {
         return Ok(OriginalSampleProjection::Complete);
@@ -1199,7 +1189,7 @@ fn forward_use(
     sampling: SpanSampling,
     actual_ends: Option<&BankUse<'_>>,
     root_location: Option<&super::super::source_placement::RootLocation<'_>>,
-    mut visit: impl FnMut(ProjectedSourceLocation) -> Result<()>,
+    visit: &mut dyn FnMut(ProjectedSourceLocation) -> Result<()>,
 ) -> Result<OriginalSampleProjection> {
     if !carrier_candidate(source, original, dart, address)?
         || matches!(sampling, SpanSampling::Guard)
@@ -1234,7 +1224,7 @@ fn forward_use(
             sampling,
             actual_ends,
             root_location,
-            &mut visit,
+            visit,
         );
     }
     let point = original_point_near_span(source, dart, source.original_geometry(address)?)?;
@@ -1303,7 +1293,7 @@ fn forward_angular(
     sampling: SpanSampling,
     actual_ends: Option<&BankUse<'_>>,
     root_location: Option<&super::super::source_placement::RootLocation<'_>>,
-    mut visit: impl FnMut(ProjectedSourceLocation) -> Result<()>,
+    visit: &mut dyn FnMut(ProjectedSourceLocation) -> Result<()>,
 ) -> Result<OriginalSampleProjection> {
     use super::super::source_placement::PlacementProjection;
 
@@ -1552,7 +1542,7 @@ fn native_node_originals(
     source: &impl RegionSource,
     original: &OriginalSource,
     node: u32,
-    mut visit: impl FnMut(OriginalGeometryLocation) -> Result<()>,
+    visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
 ) -> Result<OriginalSampleProjection> {
     let native = same_native_drawing(source, original);
     let mut complete = true;
@@ -1693,7 +1683,7 @@ fn chart_window_node_roots(
     source: &impl RegionSource,
     dart: u32,
     point: &Position,
-    mut visit: impl FnMut(OriginalGeometryLocation) -> Result<()>,
+    visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
 ) -> Result<OriginalSampleProjection> {
     let mut complete = true;
     for (root, _) in source.source_ranges(dart)? {
@@ -1746,7 +1736,7 @@ fn carrier_node_originals(
     original: &OriginalSource,
     dart: u32,
     point: &Position,
-    mut visit: impl FnMut(OriginalGeometryLocation) -> Result<()>,
+    visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
 ) -> Result<OriginalSampleProjection> {
     if !matches!(source.source_catalog().domain, TopologyDomain::Cartesian) {
         return Ok(OriginalSampleProjection::Unresolved);
@@ -2030,7 +2020,7 @@ mod tests {
                     parameter: ExactRational::from_f64(parameter),
                 };
                 let mut destinations = Vec::new();
-                let visit = |destination| {
+                let mut visit = |destination| {
                     destinations.push(destination);
                     Ok(())
                 };
@@ -2038,8 +2028,9 @@ mod tests {
                     Some(preparation) => view.visit_original_geometry_prepared(
                         preparation,
                         &address,
-                        |_| Some(SpanSampling::Native),
-                        visit,
+                        &mut |_| Some(SpanSampling::Native),
+                        None,
+                        &mut visit,
                     ),
                     None => view.visit_original_geometry(
                         &original,
@@ -2120,7 +2111,7 @@ mod tests {
                 for phase in [None, Some(&preparation)] {
                     let before = PROJECTION_WORK.get().candidates;
                     let mut destinations = Vec::new();
-                    let visit = |destination| {
+                    let mut visit = |destination| {
                         destinations.push(destination);
                         Ok(())
                     };
@@ -2128,8 +2119,9 @@ mod tests {
                         Some(preparation) => view.visit_original_geometry_prepared(
                             preparation,
                             &address,
-                            |_| Some(SpanSampling::Native),
-                            visit,
+                            &mut |_| Some(SpanSampling::Native),
+                            None,
+                            &mut visit,
                         ),
                         None => view.visit_original_geometry(
                             &original,
@@ -2225,7 +2217,7 @@ mod tests {
                     parameter: ExactRational::from_f64(parameter),
                 };
                 let mut destinations = Vec::new();
-                let visit = |destination| {
+                let mut visit = |destination| {
                     destinations.push(destination);
                     Ok(())
                 };
@@ -2233,8 +2225,9 @@ mod tests {
                     Some(preparation) => view.visit_original_geometry_prepared(
                         preparation,
                         &address,
-                        |_| Some(SpanSampling::Native),
-                        visit,
+                        &mut |_| Some(SpanSampling::Native),
+                        None,
+                        &mut visit,
                     ),
                     None => view.visit_original_geometry(
                         original,
@@ -2388,13 +2381,19 @@ mod tests {
                            address: &OriginalGeometryLocation,
                            expected: [ExactRational; 2]| {
                 let mut destinations = Vec::new();
-                let sampling = |_| Some(SpanSampling::Native);
-                let visit = |destination| {
+                let mut sampling = |_| Some(SpanSampling::Native);
+                let mut visit = |destination| {
                     destinations.push(destination);
                     Ok(())
                 };
                 let state = if let Some(preparation) = preparation {
-                    view.visit_original_geometry_prepared(preparation, address, sampling, visit)
+                    view.visit_original_geometry_prepared(
+                        preparation,
+                        address,
+                        &mut sampling,
+                        None,
+                        &mut visit,
+                    )
                 } else {
                     view.visit_original_geometry(&original, address, sampling, visit)
                 }
@@ -2620,15 +2619,19 @@ mod tests {
                            address: &OriginalGeometryLocation,
                            expected: Option<&[ExactRational; 2]>| {
                 let mut destinations = Vec::new();
-                let sampling = |_| Some(SpanSampling::Native);
-                let visit = |destination| {
+                let mut sampling = |_| Some(SpanSampling::Native);
+                let mut visit = |destination| {
                     destinations.push(destination);
                     Ok(())
                 };
                 let state = match phase {
-                    Some(phase) => {
-                        view.visit_original_geometry_prepared(phase, address, sampling, visit)
-                    },
+                    Some(phase) => view.visit_original_geometry_prepared(
+                        phase,
+                        address,
+                        &mut sampling,
+                        None,
+                        &mut visit,
+                    ),
                     None => view.visit_original_geometry(&original, address, sampling, visit),
                 }
                 .unwrap();
@@ -2740,7 +2743,7 @@ mod tests {
                 .find(|&node| view.source_exact_site(node).unwrap() == witness_xy)
                 .unwrap();
             assert!(matches!(
-                view.visit_node_originals(&original, node, |_| Ok(()))
+                view.visit_node_originals(&original, node, &mut |_| Ok(()))
                     .unwrap(),
                 OriginalSampleProjection::Unresolved
             ));
@@ -2757,15 +2760,19 @@ mod tests {
                     parameter: ExactRational::from_f64(parameter),
                 };
                 let mut destinations = Vec::new();
-                let sampling = |_| Some(SpanSampling::Native);
-                let visit = |destination| {
+                let mut sampling = |_| Some(SpanSampling::Native);
+                let mut visit = |destination| {
                     destinations.push(destination);
                     Ok(())
                 };
                 let state = match phase {
-                    Some(phase) => {
-                        view.visit_original_geometry_prepared(phase, &address, sampling, visit)
-                    },
+                    Some(phase) => view.visit_original_geometry_prepared(
+                        phase,
+                        &address,
+                        &mut sampling,
+                        None,
+                        &mut visit,
+                    ),
                     None => view.visit_original_geometry(&original, &address, sampling, visit),
                 }
                 .unwrap();
@@ -2927,7 +2934,7 @@ mod tests {
                            address: &OriginalGeometryLocation,
                            x: f64| {
                 let mut destinations = Vec::new();
-                let visit = |destination| {
+                let mut visit = |destination| {
                     destinations.push(destination);
                     Ok(())
                 };
@@ -2935,8 +2942,9 @@ mod tests {
                     Some(phase) => view.visit_original_geometry_prepared(
                         phase,
                         address,
-                        |_| Some(SpanSampling::Native),
-                        visit,
+                        &mut |_| Some(SpanSampling::Native),
+                        None,
+                        &mut visit,
                     ),
                     None => view.visit_original_geometry(
                         &original,
@@ -3099,13 +3107,19 @@ mod tests {
                 };
                 let expected = view.original_geometry(&address).unwrap();
                 let mut destinations = Vec::new();
-                let sampling = |_| Some(SpanSampling::Original(root));
-                let visit = |destination| {
+                let mut sampling = |_| Some(SpanSampling::Original(root));
+                let mut visit = |destination| {
                     destinations.push(destination);
                     Ok(())
                 };
                 let state = if let Some(preparation) = preparation {
-                    view.visit_original_geometry_prepared(preparation, &address, sampling, visit)
+                    view.visit_original_geometry_prepared(
+                        preparation,
+                        &address,
+                        &mut sampling,
+                        None,
+                        &mut visit,
+                    )
                 } else {
                     view.visit_original_geometry(&original, &address, sampling, visit)
                 }
@@ -3253,8 +3267,9 @@ mod tests {
                     view.visit_original_geometry_prepared(
                         &preparation,
                         &address,
-                        |_| Some(SpanSampling::Native),
-                        |destination| {
+                        &mut |_| Some(SpanSampling::Native),
+                        None,
+                        &mut |destination| {
                             destinations.push(destination);
                             Ok(())
                         },
@@ -4102,7 +4117,7 @@ mod tests {
                     0,
                     SpanSampling::Native,
                     &recipe,
-                    |address| {
+                    &mut |address| {
                         returned.push(address);
                         Ok(())
                     },
@@ -4240,6 +4255,24 @@ mod tests {
         assert!(
             matches!(&projected[1], ProjectedSourceLocation::Span { span: second, .. } if second == span)
         );
+        let mut calls = 0;
+        let stopped = view.visit_sample_originals(
+            &original,
+            *span,
+            SpanSampling::Native,
+            parameter,
+            &mut |_| {
+                calls += 1;
+                Err(ResourceError::SizeOverflow.into())
+            },
+        );
+        assert!(
+            matches!(stopped, Err(error) if matches!(error.kind(), crate::error::ErrorKind::Resource(ResourceError::SizeOverflow)))
+        );
+        assert_eq!(
+            calls, 1,
+            "a consumer error must stop before the next sewn use"
+        );
         let mut returned = Vec::new();
         assert!(matches!(
             view.visit_sample_originals(
@@ -4247,7 +4280,7 @@ mod tests {
                 *span,
                 SpanSampling::Native,
                 parameter,
-                |location| {
+                &mut |location| {
                     if matches!(&location, OriginalGeometryLocation::NativeSpan { .. }) {
                         returned.push(location);
                     }
@@ -4291,7 +4324,7 @@ mod tests {
         };
         let mut returned = Vec::new();
         assert!(matches!(
-            view.visit_node_originals(&original, *node, |location| {
+            view.visit_node_originals(&original, *node, &mut |location| {
                 returned.push(location);
                 Ok(())
             })
@@ -4336,8 +4369,9 @@ mod tests {
                 view.visit_original_geometry_prepared(
                     &preparation,
                     &address,
-                    |_| None,
-                    |location| {
+                    &mut |_| None,
+                    None,
+                    &mut |location| {
                         projected.push(location);
                         Ok(())
                     },
@@ -4422,7 +4456,7 @@ mod tests {
         ]);
         let mut returned = Vec::new();
         assert!(matches!(
-            view.visit_node_originals(&original, *node, |location| {
+            view.visit_node_originals(&original, *node, &mut |location| {
                 returned.push(location);
                 Ok(())
             })
@@ -4502,7 +4536,7 @@ mod tests {
         ]);
         let mut returned = Vec::new();
         assert!(matches!(
-            view.visit_node_originals(&original, *node, |location| {
+            view.visit_node_originals(&original, *node, &mut |location| {
                 returned.push(location);
                 Ok(())
             })
@@ -4740,8 +4774,9 @@ mod tests {
                 .visit_original_geometry_prepared(
                     &preparation,
                     address,
-                    |_| None,
-                    |destination| {
+                    &mut |_| None,
+                    None,
+                    &mut |destination| {
                         destinations.push(destination);
                         Ok(())
                     },

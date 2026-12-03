@@ -438,14 +438,12 @@ pub(super) trait OriginalGeometryProjection: RegionSource {
     /// Zero-span sources cannot use a fabricated span event for reverse
     /// correspondence. Derived owners retain their original node/edge ancestry;
     /// field requests and XY equality cannot supply this geometry identity.
-    fn visit_node_originals<V>(
+    fn visit_node_originals(
         &self,
         original: &OriginalSource,
         node: u32,
-        visit: V,
-    ) -> Result<OriginalSampleProjection>
-    where
-        V: FnMut(OriginalGeometryLocation) -> Result<()>;
+        visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
+    ) -> Result<OriginalSampleProjection>;
 
     /// Recover every actual original use of this current evaluation recipe.
     ///
@@ -454,16 +452,14 @@ pub(super) trait OriginalGeometryProjection: RegionSource {
     /// available, never be relabelled as Root fractions. Restriction/sewing
     /// composition remains with this same owner. Explicit original intent can
     /// always be retained; an unprovided alias/parameter correspondence stays open.
-    fn visit_sample_originals<V>(
+    fn visit_sample_originals(
         &self,
         original: &OriginalSource,
         span: usize,
         sampling: SpanSampling,
         parameter: &SourceSampleParameter,
-        visit: V,
-    ) -> Result<OriginalSampleProjection>
-    where
-        V: FnMut(OriginalGeometryLocation) -> Result<()>;
+        visit: &mut dyn FnMut(OriginalGeometryLocation) -> Result<()>,
+    ) -> Result<OriginalSampleProjection>;
 
     /// Export complete original ancestry of one directed current interval.
     ///
@@ -482,6 +478,30 @@ pub(super) trait OriginalGeometryProjection: RegionSource {
     where
         V: FnMut([OriginalGeometryLocation; 2]) -> Result<()>;
 
+    /// One-off projection without the reusable phase's lookup preparation.
+    #[cfg(test)]
+    fn visit_original_geometry<S, V>(
+        &self,
+        original: &OriginalSource,
+        address: &OriginalGeometryLocation,
+        mut sampling: S,
+        mut visit: V,
+    ) -> Result<OriginalSampleProjection>
+    where
+        Self: Sized,
+        S: FnMut(usize) -> Option<SpanSampling>,
+        V: FnMut(ProjectedSourceLocation) -> Result<()>,
+    {
+        let preparation = OriginalGeometryPreparation::single_query(self, original);
+        self.visit_original_geometry_prepared(
+            &preparation,
+            address,
+            &mut sampling,
+            None,
+            &mut visit,
+        )
+    }
+
     /// Project geometry into the existing image's sampler, without executing it.
     ///
     /// `sampling(span)` returns the mapper's current sampler. None means the span
@@ -491,59 +511,20 @@ pub(super) trait OriginalGeometryProjection: RegionSource {
     /// cannot replace it or enter the exactly ordered source sequence.
     /// Complete with no destinations establishes exclusion from this view;
     /// Unresolved preserves missing uses even when some destinations were found.
-    #[cfg(test)]
-    fn visit_original_geometry<S, V>(
-        &self,
-        original: &OriginalSource,
-        address: &OriginalGeometryLocation,
-        sampling: S,
-        visit: V,
-    ) -> Result<OriginalSampleProjection>
-    where
-        Self: Sized,
-        S: FnMut(usize) -> Option<SpanSampling>,
-        V: FnMut(ProjectedSourceLocation) -> Result<()>,
-    {
-        let preparation = OriginalGeometryPreparation::single_query(self, original);
-        self.visit_original_geometry_prepared(&preparation, address, sampling, visit)
-    }
-
-    /// Project with same-current preparation borrowed from the owning projection phase.
     ///
-    /// Closed masks and native ancestry are requested independently. The scalar
-    /// unchanged-native path requests neither. Sampler, bank, endpoint and
-    /// geometry-clock admission remain with correspondence.
-    fn visit_original_geometry_prepared<S, V>(
+    /// A reusable phase prepares closed selection and native ancestry separately;
+    /// unchanged-native queries require neither. An existing same-image recipe
+    /// is a hint, not proof of membership in this sampler or address.
+    fn visit_original_geometry_prepared(
         &self,
         preparation: &OriginalGeometryPreparation<'_, Self>,
         address: &OriginalGeometryLocation,
-        sampling: S,
-        visit: V,
-    ) -> Result<OriginalSampleProjection>
-    where
-        Self: Sized,
-        S: FnMut(usize) -> Option<SpanSampling>,
-        V: FnMut(ProjectedSourceLocation) -> Result<()>,
-    {
-        self.visit_original_geometry_prepared_with_hint(preparation, address, sampling, None, visit)
-    }
-
-    /// Project with an existing same-image sampler recipe, when available.
-    ///
-    /// The source must independently establish whether the recipe belongs to
-    /// this unchanged sampler and address; it never substitutes for membership.
-    fn visit_original_geometry_prepared_with_hint<S, V>(
-        &self,
-        preparation: &OriginalGeometryPreparation<'_, Self>,
-        address: &OriginalGeometryLocation,
-        sampling: S,
+        sampling: &mut dyn FnMut(usize) -> Option<SpanSampling>,
         hint: Option<ExistingAxisContact<'_, Self>>,
-        visit: V,
+        visit: &mut dyn FnMut(ProjectedSourceLocation) -> Result<()>,
     ) -> Result<OriginalSampleProjection>
     where
-        Self: Sized,
-        S: FnMut(usize) -> Option<SpanSampling>,
-        V: FnMut(ProjectedSourceLocation) -> Result<()>;
+        Self: Sized;
 }
 
 /// Source-bound preparation shared by one immutable geometry-projection phase.
