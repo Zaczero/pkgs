@@ -1,7 +1,7 @@
 //! Consecutive shared boundary atoms must repair both hosts without losing the pinned donor clocks.
 
 use super::*;
-use crate::geometry::{ChartMetric as _, Point};
+use crate::geometry::Point;
 
 const BUDGET: u64 = 4_000_000;
 
