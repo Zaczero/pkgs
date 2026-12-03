@@ -3,7 +3,7 @@
 use super::*;
 use crate::geographic::GeographicFrame;
 use crate::geometry::relate::Loc;
-use crate::geometry::{Point, Strictness, TopologyDomain};
+use crate::geometry::{Strictness, TopologyDomain};
 
 const RISING: &str = "POLYGON((0 70.25,90 78,180 78,-90 70.25,0 70.25))";
 const REVERSED_RISING: &str = "POLYGON((0 70.25,-90 70.25,180 78,90 78,0 70.25))";
@@ -43,18 +43,6 @@ fn ordinary(shapes: &[Shape], op: OverlayOp) -> Shape {
     .unwrap()
 }
 
-fn locations(shape: &Shape) -> impl Fn(&[(f64, f64)]) -> Vec<Loc> + use<> {
-    let frame = GeographicFrame::crs84();
-    let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-    let topology =
-        topology::ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view)).unwrap();
-    move |xy| {
-        xy.iter()
-            .map(|&(x, y)| topology.locate_point(Point::new_raw_xy(x, y)).unwrap().area)
-            .collect::<Vec<_>>()
-    }
-}
-
 const PROBES: [(f64, f64); 5] = [(0., 72.), (90., 76.), (0., 80.), (90., 70.), (0., 84.)];
 const PLATEAU_PROBES: [(f64, f64); 5] = [(0., 72.), (90., 76.), (0., 76.), (0., 79.), (135., 78.)];
 
@@ -69,7 +57,7 @@ fn switched_cap(#[case] op: OverlayOp, #[case] expected: [Loc; 5]) {
     let outside = Loc::Exterior;
     let marks = [(44., 74.), (-134., 74.)];
     {
-        let locate = locations(&ordinary(&[a.clone(), b.clone()], op));
+        let locate = set_area_locations(&ordinary(&[a.clone(), b.clone()], op));
         assert_eq!(locate(&PROBES), expected);
         assert_eq!(
             locate(&marks),
@@ -83,7 +71,7 @@ fn switched_cap(#[case] op: OverlayOp, #[case] expected: [Loc; 5]) {
     for pair in [[a, b], [parse(REVERSED_FLAT), parse(REVERSED_RISING)]] {
         let shape = ready(grid.run(pair.into(), op, 750_000).unwrap());
         {
-            let locate = locations(&shape);
+            let locate = set_area_locations(&shape);
             assert_eq!(locate(&PROBES), expected);
             assert_eq!(locate(&marks), [boundary; 2]);
         }
@@ -135,9 +123,12 @@ fn disjoint_cap_xor() {
     let triple = [parse(RISING), parse(FLAT), parse(DISJOINT)];
     let op = OverlayOp::SymmetricDifference;
     let expected = [inside, inside, outside, outside, inside];
-    assert_eq!(locations(&ordinary(&triple, op))(&PROBES), expected);
     assert_eq!(
-        locations(&ready(grid.run(triple.into(), op, 750_000).unwrap()))(&PROBES),
+        set_area_locations(&ordinary(&triple, op))(&PROBES),
+        expected
+    );
+    assert_eq!(
+        set_area_locations(&ready(grid.run(triple.into(), op, 750_000).unwrap()))(&PROBES),
         expected
     );
 }
@@ -162,7 +153,7 @@ fn third_cap_plateau() {
         ]),
     ] {
         assert_eq!(
-            locations(&ready(
+            set_area_locations(&ready(
                 grid.run(vec![a.clone(), b.clone(), plateau.clone()], op, 750_000)
                     .unwrap()
             ))(&PLATEAU_PROBES),
@@ -194,7 +185,7 @@ fn retained_plateau_stations() {
             grid.run(inputs.map(parse).into(), OverlayOp::Intersection, 750_000)
                 .unwrap(),
         );
-        assert_eq!(locations(&cap)(&PLATEAU_PROBES), [
+        assert_eq!(set_area_locations(&cap)(&PLATEAU_PROBES), [
             outside, outside, outside, inside, boundary
         ]);
         for (probe, z) in [("POINT(170 78)", 220.), ("POINT(180 78)", 230.)] {
@@ -235,7 +226,7 @@ fn distinct_lobes_with_equal_membership() {
     };
     assert_eq!(parts.iter().count(), 2);
     assert_eq!(
-        locations(&lobes)(&[(0., 72.), (-135., 72.), (-90., 72.), (90., 76.)]),
+        set_area_locations(&lobes)(&[(0., 72.), (-135., 72.), (-90., 72.), (90., 76.)]),
         [inside, inside, outside, outside]
     );
 }

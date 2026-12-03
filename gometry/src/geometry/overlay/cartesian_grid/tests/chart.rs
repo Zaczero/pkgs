@@ -1,9 +1,12 @@
 //! Chart grid reconstruction on periodic lines, rings and occupied regions.
 
+mod closed_rim_contact;
 mod complementary_rim;
 mod moved_periodic_crossing;
+mod moved_seam_crossing;
 mod periodic_belt;
 mod periodic_order;
+mod point_backed_splits;
 mod polygon_crossing;
 mod private_shared_run;
 mod signed_seam;
@@ -52,6 +55,24 @@ impl ChartGridFixture {
 
     fn select(&self, shapes: Vec<Shape>, op: OverlayOp) -> Shape {
         ready(self.run(shapes, op, 500_000).unwrap())
+    }
+}
+
+/// Prepare an immutable Chart set once for repeated batches of area probes.
+fn set_area_locations(shape: &Shape) -> impl Fn(&[(f64, f64)]) -> Vec<relate::Loc> + use<> {
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
+    let topology =
+        topology::ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view)).unwrap();
+    move |xy| {
+        xy.iter()
+            .map(|&(x, y)| {
+                topology
+                    .locate_point(crate::geometry::Point::new_raw_xy(x, y))
+                    .unwrap()
+                    .area
+            })
+            .collect::<Vec<_>>()
     }
 }
 
@@ -4675,154 +4696,6 @@ fn chart_grid_routes_fully_sourced_shared_wide_area_rim() {
 }
 
 #[test]
-fn chart_grid_defers_closed_preserving_rim_contact() {
-    use crate::geometry::types::{SurfaceRing, SurfaceSide};
-    use crate::geometry::{ChartMetric as _, Point, Polygon, Strictness, TopologyDomain};
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
-    let run = |parts, op, budget| {
-        let mut work = GridWork::new("Chart fixed-interval point contact", budget);
-        GeographicGrid {
-            size: (72., 1.),
-            origin: (-180., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(parts, &[]), op)
-    };
-    let read = |area, mark| {
-        overlay_all_with_metric(
-            &[area, parse(mark)],
-            TopologyDomain::Chart(frame),
-            OverlayOp::Intersection,
-            Strictness::Lenient,
-            &access,
-        )
-        .unwrap()
-    };
-    let west = parse("POINT ZM(-36 74 777 200)");
-    let east = parse("POINT ZM(36 75 999 300)");
-    let marks = parse("MULTIPOINT ZM((-36 73.875 777 200),(36 75 999 300))");
-    let rim = crate::crs::ChartEdge::new(
-        Point::new_raw_xy(-80., 74.),
-        Point::new_raw_xy(80., 75.),
-        frame,
-    )
-    .unwrap();
-    let length = metric.chart_edge_interval_length(&rim, 0., 1.).unwrap();
-    for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((-80 74 0 100,-180 74 100 100,80 75 160 100,-80 74 0 100))"
-        } else {
-            "POLYGON ZM((-80 74 0 100,80 75 160 100,180 74 100 100,-80 74 0 100))"
-        });
-        let Shape::Polygon(poly) = &cap else {
-            unreachable!()
-        };
-        let complement = Shape::Polygon(Polygon::surface(
-            SurfaceRing::new(
-                poly.shell().unwrap().clone(),
-                if reverse {
-                    SurfaceSide::Left
-                } else {
-                    SurfaceSide::Right
-                },
-            ),
-            vec![],
-        ));
-        for (shape, authored_z, outside, occupied, empty, xy, clock, probe) in [
-            (
-                cap.clone(),
-                999.,
-                west.clone(),
-                "POINT(0 80)",
-                "POINT(0 70)",
-                (36., 75.),
-                29. / 40.,
-                "POINT(36 75)",
-            ),
-            (
-                complement,
-                777.,
-                east.clone(),
-                "POINT(0 70)",
-                "POINT(0 80)",
-                (-36., 74.),
-                11. / 40.,
-                "POINT(-36 74)",
-            ),
-        ] {
-            // The original point and original arclength sample are distinct
-            // donors. Neither replaces the other or records a crossing.
-            let expected_z = f64::midpoint(
-                authored_z,
-                160. * metric.chart_edge_interval_length(&rim, 0., clock).unwrap() / length,
-            );
-            let check_contact = |shape| {
-                let Shape::Point(point) = shape else {
-                    panic!("expected selected contact {xy:?}")
-                };
-                assert_eq!((point.x, point.y, point.m()), (xy.0, xy.1, None));
-                assert!(
-                    (point.z().unwrap() - expected_z).abs() < 1e-8,
-                    "{point:?}, expected {expected_z}"
-                );
-            };
-            for swap in [false, true] {
-                let mut inputs = vec![shape.clone(), marks.clone()];
-                if swap {
-                    inputs.reverse();
-                }
-                check_contact(ready(
-                    run(inputs.clone(), OverlayOp::Intersection, 500_000).unwrap(),
-                ));
-                let union = ready(run(inputs.clone(), OverlayOp::Union, 500_000).unwrap());
-                let Shape::GeometryCollection(parts) = union else {
-                    panic!("area and one detached point")
-                };
-                assert_eq!(parts.len(), 2);
-                assert!(parts.contains(&outside));
-                let area = parts
-                    .iter()
-                    .find_map(|part| {
-                        if let Shape::Polygon(p) = part {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap();
-                assert!(area.shell().unwrap().points().any(|p| (p.x, p.y) == xy));
-                check_contact(read(Shape::Polygon(area.clone()), probe));
-                assert!(!read(Shape::Polygon(area.clone()), occupied).is_empty());
-                assert!(read(Shape::Polygon(area.clone()), empty).is_empty());
-                assert!(matches!(
-                    run(inputs, OverlayOp::Union, 40).unwrap_err().kind(),
-                    crate::error::ErrorKind::Geometry(
-                        GeometryErrorKind::GeographicGridWorkLimit { .. }
-                    )
-                ));
-            }
-        }
-        // The west visit is unmarked here. The authored east point
-        // can keep its strict inside host and must not be attached.
-        let strict = ready(run(vec![cap, east.clone()], OverlayOp::Union, 500_000).unwrap());
-        let Shape::Polygon(strict) = strict else {
-            panic!("an occupied cap")
-        };
-        assert!(
-            !strict
-                .shell()
-                .unwrap()
-                .points()
-                .any(|p| (p.x, p.y) == (36., 75.))
-        );
-    }
-}
-
-#[test]
 fn chart_membership_of_backed_interior_point_on_rim() {
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     use crate::geometry::{Polygon, Strictness, TopologyDomain};
@@ -6674,115 +6547,6 @@ fn chart_grid_preserves_moved_periodic_point_incidence_and_hosts() {
             crate::geometry::GeometryErrorKind::GeographicGridWorkLimit { .. }
         )
     ));
-}
-
-#[test]
-fn chart_grid_preserves_moved_periodic_seam_crossings_and_alias_roots() {
-    use crate::geometry::relate::Loc;
-    use crate::geometry::{Point, Strictness, TopologyDomain};
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
-    let a = parse("POLYGON((-150 77,-60 77,60 82,150 82,-150 77))");
-    let b = parse("POLYGON((-135 79.5,-45 79.5,45 79.5,135 79.5,-135 79.5))");
-    let rev_a = parse("POLYGON((-150 77,150 82,60 82,-60 77,-150 77))");
-    let rev_b = parse("POLYGON((-135 79.5,135 79.5,45 79.5,-45 79.5,-135 79.5))");
-    let run = |shapes, op, size, origin| {
-        let input = rows(shapes, &[]);
-        let mut work = GridWork::new("Chart moved periodic seam incidence", 750_000);
-        GeographicGrid {
-            size,
-            origin,
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&input, op)
-        .unwrap()
-    };
-    let unit = |shapes, op| run(shapes, op, (1., 1.), (0., 0.));
-    let locate = |shape: &Shape, probes: &[(f64, f64)]| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        let topology =
-            topology::ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view))
-                .unwrap();
-        probes
-            .iter()
-            .map(|&(x, y)| topology.locate_point(Point::new_raw_xy(x, y)).unwrap().area)
-            .collect::<Vec<_>>()
-    };
-    let [inside, outside, boundary] = [Loc::Interior, Loc::Exterior, Loc::Boundary];
-    let probes = [(-150., 78.), (150., 81.), (0., 85.), (0., 76.)];
-    let intersection = OverlayOp::Intersection;
-    let union = OverlayOp::Union;
-    for (op, expected) in [
-        (union, [inside, inside, inside, outside]),
-        (intersection, [outside, outside, inside, outside]),
-    ] {
-        let oracle = overlay::overlay_all(
-            &[a.clone(), b.clone()],
-            TopologyDomain::Chart(frame),
-            op,
-            Strictness::Strict,
-        )
-        .unwrap();
-        assert_eq!(locate(&oracle, &probes), expected);
-        assert_eq!(
-            locate(&oracle, &[(180., 79.5), (-180., 79.5), (0., 79.5)]),
-            [boundary; 3]
-        );
-        assert_eq!(locate(&oracle, &[(180., 80.)]), [inside]);
-        for (left, right, root) in [
-            (a.clone(), b.clone(), parse("POINT(180 79.5)")),
-            (rev_b.clone(), rev_a.clone(), parse("POINT(-180 79.5)")),
-        ] {
-            let shape = ready(unit(vec![left.clone(), right.clone()], op));
-            assert_eq!(locate(&shape, &probes), expected);
-            assert_eq!(
-                locate(&shape, &[(180., 80.), (-180., 80.), (0., 80.)]),
-                [boundary; 3]
-            );
-            let Shape::Polygon(poly) = &shape else {
-                panic!("expected a cap across the signed seam");
-            };
-            let coords = poly.shell().unwrap().coords();
-            assert_eq!(
-                coords
-                    .points()
-                    .skip(1)
-                    .filter(|p| p.x.abs() == 180. && p.y == 80.)
-                    .count(),
-                1
-            );
-            assert!(
-                coords
-                    .points()
-                    .all(|p| p.x.fract() == 0. && p.y.fract() == 0.)
-            );
-            // Use an independent original point row on either seam alias.
-            let selected = ready(unit(vec![root, left, right], intersection));
-            let Shape::Point(p) = &selected else {
-                panic!("expected the original seam root");
-            };
-            assert_eq!((p.x, p.y), (-180., 80.));
-            let reused = ready(unit(vec![shape, selected], intersection));
-            let Shape::Point(p) = reused else {
-                panic!("expected seam point after re-ingress");
-            };
-            assert_eq!((p.x, p.y), (-180., 80.));
-        }
-    }
-    // -180 is a literal on this longitude lattice, but +180 is not.
-    assert!(matches!(
-        run(vec![a.clone(), b.clone()], union, (7., 1.), (-180., 0.)),
-        GridOutcome::Unresolved(_)
-    ));
-    // The scalar is originally interior to both caps. Its mandatory
-    // image coincides with the separately retained transverse crossing.
-    assert_eq!(
-        ready(unit(vec![a, b, parse("POINT(-180 80)")], intersection)),
-        parse("POINT(-180 80)")
-    );
 }
 
 #[test]
@@ -10084,201 +9848,6 @@ fn chart_grid_routes_a_periodic_boundary_through_its_original_point() {
     }
     assert!(matches!(
         run(vec![parse(outer), p], OverlayOp::Intersection, 40)
-            .unwrap_err()
-            .kind(),
-        crate::error::ErrorKind::Geometry(
-            crate::geometry::GeometryErrorKind::GeographicGridWorkLimit { .. }
-        )
-    ));
-}
-
-#[test]
-fn chart_grid_retains_only_point_backed_periodic_edge_splits() {
-    use crate::geometry::relate::Loc;
-    use crate::geometry::{Point, Strictness, TopologyDomain};
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let domain = TopologyDomain::Chart(frame);
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context = SourceArcContext::new(domain, Some(&access));
-    let outer = "POLYGON((0 70,90 75,180 80,-90 75,0 70))";
-    let reverse = "POLYGON((0 70,-90 75,180 80,90 75,0 70))";
-    let inner = "POLYGON((0 81,90 82,180 84,-90 82,0 81))";
-    let run = |shapes, op, budget| {
-        let input = rows(shapes, &[]);
-        let mut work = GridWork::new("Chart periodic point splits", budget);
-        GeographicGrid {
-            size: (1.0, 1.0),
-            origin: (0.0, 0.0),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&input, op)
-    };
-    let choose = |shapes, op| ready(run(shapes, op, 500_000).unwrap());
-    let p = Point::new_raw_xy(36.0, 72.0);
-    let point = Shape::Point(p);
-    let other = parse("POINT(126 77)");
-    let coincides_only_after_snap = parse("POINT(36 72.25)");
-    let unrelated_no_proof = parse("POINT(126 77.25)");
-    let ordinary = overlay_all(
-        &[parse(outer), parse(inner)],
-        domain,
-        OverlayOp::Difference,
-        Strictness::Strict,
-    )
-    .unwrap();
-    let view = crate::geographic::ScalarGeographicView::try_new(frame, &ordinary).unwrap();
-    let oracle =
-        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
-    assert_eq!(oracle.locate_point(p).unwrap().area, Loc::Boundary);
-    assert_eq!(
-        oracle
-            .locate_point(crate::geometry::Point::new_raw_xy(36.0, 72.25))
-            .unwrap()
-            .area,
-        Loc::Interior
-    );
-    // This is a distinct strict point-host repair, not authority to
-    // identify the independently authored point with the rim. The
-    // original lower carrier visits (8,70); its backed word places the
-    // snapped point strictly inside with no new boundary incidence.
-    let backed =
-        parse("POLYGON((0 70,8 70,90 75,180 80,-90 75,0 70),(0 81,-90 82,-180 84,90 82,0 81))");
-    let view = crate::geographic::ScalarGeographicView::try_new(frame, &backed).unwrap();
-    let backed_topology =
-        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
-    assert_eq!(backed_topology.locate_point(p).unwrap().area, Loc::Interior);
-    assert_eq!(
-        overlay_all(
-            &[backed, point.clone()],
-            domain,
-            OverlayOp::Intersection,
-            Strictness::Strict
-        )
-        .unwrap(),
-        point
-    );
-    let has_station = |shape: &Shape| {
-        let Shape::Polygon(region) = shape else {
-            panic!("expected one belt: {shape:?}");
-        };
-        assert_eq!(region.holes().len(), 1);
-        std::iter::once(region.shell().unwrap())
-            .chain(region.holes())
-            .flat_map(|r| r.coords().points())
-            .any(|q| q == p)
-    };
-    for source in [outer, reverse] {
-        assert_eq!(
-            choose(vec![parse(source), point.clone()], OverlayOp::Intersection),
-            point
-        );
-        let belt = choose(vec![parse(source), parse(inner)], OverlayOp::Difference);
-        assert!(!has_station(&belt));
-        assert_eq!(
-            choose(vec![point.clone(), belt.clone()], OverlayOp::Intersection),
-            point
-        );
-        let marked = choose(vec![belt.clone(), point.clone()], OverlayOp::Union);
-        assert!(has_station(&marked));
-        assert_eq!(
-            choose(vec![marked, point.clone()], OverlayOp::Intersection),
-            point
-        );
-        assert!(has_station(&choose(
-            vec![belt.clone(), point.clone(), other.clone()],
-            OverlayOp::Union
-        )));
-        assert_eq!(
-            choose(
-                vec![belt.clone(), coincides_only_after_snap.clone()],
-                OverlayOp::Intersection
-            ),
-            point
-        );
-        let strict = choose(
-            vec![belt.clone(), coincides_only_after_snap.clone()],
-            OverlayOp::Union,
-        );
-        assert!(!has_station(&strict));
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, &strict).unwrap();
-        let read =
-            topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
-        assert_eq!(read.locate_point(p).unwrap().area, Loc::Interior);
-        // The east root is originally interior, whereas the west root
-        // really is on the carrier. A backed east-only bend can retain
-        // both memberships without treating the east root as a station.
-        let east = Point::new_raw_xy(126., 77.);
-        assert_eq!(
-            oracle
-                .locate_point(Point::new_raw_xy(126., 77.25))
-                .unwrap()
-                .area,
-            Loc::Interior
-        );
-        assert_eq!(oracle.locate_point(east).unwrap().area, Loc::Boundary);
-        let backed = parse(
-            "POLYGON((0 70,36 72,90 75,91 75,180 80,-90 75,0 70),(0 81,-90 82,-180 84,90 82,0 81))",
-        );
-        let check = |shape| {
-            assert!(has_station(shape));
-            let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-            let reader =
-                topology::ExactGeographicTopology::from_views(frame, std::iter::once(view))
-                    .unwrap();
-            assert_eq!(reader.locate_point(p).unwrap().area, Loc::Boundary);
-            assert_eq!(reader.locate_point(east).unwrap().area, Loc::Interior);
-        };
-        check(&backed);
-        let selected = run(
-            vec![belt.clone(), point.clone(), unrelated_no_proof.clone()],
-            OverlayOp::Union,
-            500_000,
-        )
-        .unwrap();
-        assert!(matches!(selected, GridOutcome::Ready(_)), "{selected:?}");
-        check(&ready(selected));
-        assert_eq!(
-            choose(
-                vec![belt, unrelated_no_proof.clone()],
-                OverlayOp::Intersection
-            ),
-            parse("POINT(126 77)")
-        );
-    }
-    let measured = parse(
-        "POLYGON ZM((0 70 11 100,90 75 11 100,180 80 11 100,-90 75 11 100,0 70 11 100),(0 81 22 200,-90 82 22 200,-180 84 22 200,90 82 22 200,0 81 22 200))",
-    );
-    let mark = parse("POINT ZM(36 72.25 777 600)");
-    let retained = parse("POINT ZM(36 72 777 600)");
-    assert_eq!(
-        choose(
-            vec![measured.clone(), mark.clone()],
-            OverlayOp::Intersection
-        ),
-        retained
-    );
-    let drawn = choose(vec![measured, mark], OverlayOp::Union);
-    assert!(!has_station(&drawn));
-    let read = |probe| {
-        overlay_all_with_metric(
-            &[drawn.clone(), parse(probe)],
-            domain,
-            OverlayOp::Intersection,
-            Strictness::Lenient,
-            &access,
-        )
-        .unwrap()
-    };
-    assert_eq!(read("POINT(1 70)"), parse("POINT ZM(1 70 11 100)"));
-    let view = crate::geographic::ScalarGeographicView::try_new(frame, &drawn).unwrap();
-    let topology =
-        topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
-    assert_eq!(topology.locate_point(p).unwrap().area, Loc::Interior);
-
-    assert!(matches!(
-        run(vec![parse(outer), point], OverlayOp::Intersection, 40)
             .unwrap_err()
             .kind(),
         crate::error::ErrorKind::Geometry(
