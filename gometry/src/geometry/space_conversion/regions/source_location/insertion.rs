@@ -54,8 +54,9 @@ where
                 let status = self.complex.visit_original_geometry_prepared(
                     &preparation,
                     address,
-                    |span| self.image.span(span).map(|image| image.sampling),
-                    |location| {
+                    &mut |span| self.image.span(span).map(|image| image.sampling),
+                    None,
+                    &mut |location| {
                         destinations.push(location);
                         Ok(())
                     },

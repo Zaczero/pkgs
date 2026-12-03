@@ -179,7 +179,7 @@ pub(super) fn collect(
                 continue;
             }
             let current = u32::try_from(node).map_err(|_| ResourceError::SizeOverflow)?;
-            let state = source.visit_node_originals(original, current, |location| {
+            let state = source.visit_node_originals(original, current, &mut |location| {
                 if let OriginalGeometryLocation::Root { root, .. } = location
                     && supports_root(original.catalog().source_root(root))?
                 {

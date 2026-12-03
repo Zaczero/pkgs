@@ -1179,6 +1179,17 @@ pub(super) fn original_chart_sample_locations<Position>(
         },
     };
     let mut locations = Vec::new();
+    let mut collect = |location| {
+        if let OriginalGeometryLocation::NativeSpan { span, .. } = &location {
+            let dart = u32::try_from(*span)
+                .expect("admitted original span")
+                .wrapping_mul(2);
+            if !source.source_ranges(dart)?.is_empty() {
+                locations.push(location);
+            }
+        }
+        Ok(())
+    };
     macro_rules! visit {
         ($plan:ident) => {
             $plan.assignment.complex.visit_sample_originals(
@@ -1186,17 +1197,7 @@ pub(super) fn original_chart_sample_locations<Position>(
                 chord.span,
                 chord.sampling,
                 parameter,
-                |location| {
-                    if let OriginalGeometryLocation::NativeSpan { span, .. } = &location {
-                        let dart = u32::try_from(*span)
-                            .expect("admitted original span")
-                            .wrapping_mul(2);
-                        if !source.source_ranges(dart)?.is_empty() {
-                            locations.push(location);
-                        }
-                    }
-                    Ok(())
-                },
+                &mut collect,
             )?
         };
     }
@@ -1244,57 +1245,51 @@ pub(super) fn original_chart_endpoint_node<Position>(
     let Some(end) = chord.parameters[side].event() else {
         return Ok(None);
     };
+    let mut node = None;
+    let mut complete = true;
+    let mut observe_endpoint = |address| {
+        match address {
+            OriginalGeometryLocation::CoordinateCircleWall { .. } => complete = false,
+            OriginalGeometryLocation::NativeSpan { span, parameter } => {
+                let endpoint = if parameter.is_zero() {
+                    Some(0)
+                } else if parameter.is_one() {
+                    Some(1)
+                } else {
+                    None
+                };
+                if let Some(endpoint) = endpoint {
+                    let actual = chart.span_nodes(span)[endpoint];
+                    if node.is_some_and(|previous| previous != actual) {
+                        complete = false;
+                    }
+                    node = Some(actual);
+                } else {
+                    complete = false;
+                }
+            },
+            OriginalGeometryLocation::Root { root, .. } => {
+                if matches!(
+                    chart.source_catalog().source_root(root),
+                    Some(RootSourceData::Point(_)) | None
+                ) {
+                    complete = false;
+                }
+            },
+        }
+        Ok(())
+    };
     macro_rules! visit {
         ($plan:ident) => {{
             let current = $plan.assignment.complex.span_endpoint(chord.span, end);
-            let mut node = None;
-            let mut complete = true;
-            let state =
-                $plan
-                    .assignment
-                    .complex
-                    .visit_node_originals(original, current, |address| {
-                        match address {
-                            OriginalGeometryLocation::CoordinateCircleWall { .. } => {
-                                complete = false
-                            },
-                            OriginalGeometryLocation::NativeSpan { span, parameter } => {
-                                let endpoint = if parameter.is_zero() {
-                                    Some(0)
-                                } else if parameter.is_one() {
-                                    Some(1)
-                                } else {
-                                    None
-                                };
-                                if let Some(endpoint) = endpoint {
-                                    let actual = chart.span_nodes(span)[endpoint];
-                                    if node.is_some_and(|previous| previous != actual) {
-                                        complete = false;
-                                    }
-                                    node = Some(actual);
-                                } else {
-                                    complete = false;
-                                }
-                            },
-                            OriginalGeometryLocation::Root { root, .. } => {
-                                if matches!(
-                                    chart.source_catalog().source_root(root),
-                                    Some(RootSourceData::Point(_)) | None
-                                ) {
-                                    complete = false;
-                                }
-                            },
-                        }
-                        Ok(())
-                    })?;
-            if complete && matches!(state, OriginalSampleProjection::Complete) {
-                node
-            } else {
-                None
-            }
+            $plan.assignment.complex.visit_node_originals(
+                original,
+                current,
+                &mut observe_endpoint,
+            )?
         }};
     }
-    Ok(match prepared {
+    let state = match prepared {
         PreparedRegion::Chart(plan) => visit!(plan),
         PreparedRegion::ChartCut(plan) => visit!(plan),
         PreparedRegion::ChartWindow(plan) => visit!(plan),
@@ -1305,8 +1300,15 @@ pub(super) fn original_chart_endpoint_node<Position>(
         | PreparedRegion::SphericalWindow(_)
         | PreparedRegion::PlanarQuotient(_)
         | PreparedRegion::Spherical(_)
-        | PreparedRegion::SphericalAtlas(_) => None,
-    })
+        | PreparedRegion::SphericalAtlas(_) => return Ok(None),
+    };
+    Ok(
+        if complete && matches!(state, OriginalSampleProjection::Complete) {
+            node
+        } else {
+            None
+        },
+    )
 }
 
 /// Translate an admitted affine native fragment to directed ORIGINAL intervals.

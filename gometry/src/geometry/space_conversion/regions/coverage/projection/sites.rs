@@ -140,7 +140,7 @@ fn site<C: OriginalGeometryProjection, P: ProjectionPosition>(
 ) -> Result<ComparisonSite> {
     use crate::geometry::space_conversion::regions::sampling::SourceSiteSampler as _;
     let mut originals = Vec::new();
-    let correspondence = source.visit_node_originals(original, node, |original| {
+    let correspondence = source.visit_node_originals(original, node, &mut |original| {
         originals.push(original);
         Ok(())
     })?;
