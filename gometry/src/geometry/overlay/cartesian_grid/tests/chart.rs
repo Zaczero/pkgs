@@ -12345,15 +12345,24 @@ fn check_measured_wrapped_shell_and_hole(m: u32) {
             panic!("the common cut must publish the detached Greenwich point and measured region");
         };
         let mut polygon = None;
-        let mut residual = 0;
-        let mut detached = 0;
+        assert_eq!(
+            union.len(),
+            5,
+            "one polygon, three residual lines and one detached point"
+        );
+        assert_eq!(
+            union
+                .iter()
+                .filter(|member| matches!(member, Shape::LineString(_)))
+                .count(),
+            3
+        );
         for member in &union {
             match member {
                 Shape::Polygon(p) => assert!(polygon.replace(p.clone()).is_none()),
-                Shape::LineString(_) => residual += 1,
+                Shape::LineString(_) => {},
                 Shape::Point(p) => {
                     assert_eq!(Shape::Point(*p), greenwich);
-                    detached += 1;
                 },
                 other @ (Shape::MultiPoint(_)
                 | Shape::MultiLineString(_)
@@ -12365,7 +12374,6 @@ fn check_measured_wrapped_shell_and_hole(m: u32) {
                 Shape::Extended(_) => unreachable!("test fixtures hold simple features only"),
             }
         }
-        assert_eq!((residual, detached), (3, 1));
         let polygon = polygon.unwrap();
         let shell = polygon.shell().unwrap();
         let mut signed = shell
