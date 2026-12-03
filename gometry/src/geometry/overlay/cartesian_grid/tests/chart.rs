@@ -9794,6 +9794,27 @@ fn chart_grid_selects_an_aligned_bounded_region_crossing_a_cap() {
     }
 }
 
+/// Compare only the independently integrated field, not grid sites or stored ordinates.
+/// These positive, non-cancelling donor means use the arclength ratio's practical
+/// 64-epsilon floating budget (speed samples, quadrature, division and interpolation).
+fn assert_periodic_contact_z(point: crate::geometry::Point, expected: f64) {
+    let z = point.z().unwrap();
+    assert!(
+        (z - expected).abs() <= 64. * f64::EPSILON * expected,
+        "{z} vs {expected}"
+    );
+}
+
+/// The original cap (0,70.25)–(90,78) and line (32,71)–(35,82) meet at
+/// affine parameters 1399/3867 and 722/3867, before their image moves to (33,73).
+/// Integrating WGS84 Chart speed through each parameter and dividing by its whole
+/// edge length gives weights 0.41162699998166061 and 0.18689978910221358.
+/// The mean of `80*w_cap` and `20 + 70*w_line` is independent of the selected side.
+fn assert_moved_band_contact(point: crate::geometry::Point) {
+    assert_eq!((point.x, point.y, point.m()), (33., 73., Some(100.)));
+    assert_periodic_contact_z(point, 33.006_572_617_843_9);
+}
+
 #[test]
 fn chart_grid_keeps_detached_lines_in_their_moved_periodic_band() {
     use crate::geometry::Point;
@@ -9859,12 +9880,15 @@ fn chart_grid_keeps_detached_lines_in_their_moved_periodic_band() {
             (33., 73., Some(100.)),
             (35., 82., Some(100.))
         ]);
-        let contact = hit[0];
+        assert_moved_band_contact(hit[0]);
+        assert_eq!(hit[1].z(), Some(90.));
         let union = ready(run(rows, OverlayOp::Union));
         let at = locate(&union, 21.5, 72.);
         assert_eq!((at.area, at.geometry), (Loc::Exterior, Loc::Interior));
         let mut detached_count = 0;
         let mut attached_count = 0;
+        let mut cap_contact = None;
+        let mut tail_contact = None;
         union
             .try_for_each_component(&mut |part| -> crate::error::Result<()> {
                 if let crate::geometry::Component::LineString(line) = part {
@@ -9889,13 +9913,24 @@ fn chart_grid_keeps_detached_lines_in_their_moved_periodic_band() {
                             (32., 71.),
                             (33., 73.)
                         ]);
-                        assert_eq!(points[2], contact);
+                        assert_eq!((points[0].z(), points[0].m()), (Some(10.), Some(100.)));
+                        assert_eq!((points[1].z(), points[1].m()), (Some(20.), Some(100.)));
+                        assert_moved_band_contact(points[2]);
+                        tail_contact = Some(points[2]);
                     }
+                } else if let crate::geometry::Component::Polygon(cap) = part {
+                    cap_contact = cap
+                        .shell()
+                        .unwrap()
+                        .coords()
+                        .points()
+                        .find(|p| (p.x, p.y) == (33., 73.));
                 }
                 Ok(())
             })
             .unwrap();
         assert_eq!((attached_count, detached_count), (1, 1));
+        assert_eq!(cap_contact.unwrap(), tail_contact.unwrap());
         let reused = ready(run(
             vec![union, parse("POINT(21 72)")],
             OverlayOp::Intersection,
@@ -9906,8 +9941,8 @@ fn chart_grid_keeps_detached_lines_in_their_moved_periodic_band() {
 
 #[test]
 fn chart_grid_moves_a_connected_periodic_line_host_without_moving_its_contact() {
+    use crate::geometry::Point;
     use crate::geometry::relate::Loc;
-    use crate::geometry::{ChartMetric as _, Point};
 
     let frame = crate::geographic::GeographicFrame::crs84();
     let metric = crs84_metric();
@@ -9925,21 +9960,6 @@ fn chart_grid_moves_a_connected_periodic_line_host_without_moving_its_contact() 
         .aggregate(&rows(parts, &[]), op)
         .unwrap()
     };
-    let value = |a: [f64; 3], b: [f64; 3], t: f64| {
-        let edge = crate::crs::ChartEdge::new(
-            Point::new_raw_xy(a[0], a[1]),
-            Point::new_raw_xy(b[0], b[1]),
-            frame,
-        )
-        .unwrap();
-        let part = metric.chart_edge_interval_length(&edge, 0., t).unwrap();
-        let whole = metric.chart_edge_interval_length(&edge, 0., 1.).unwrap();
-        a[2] + (b[2] - a[2]) * part / whole
-    };
-    let expected = f64::midpoint(
-        value([0., 70.25, 0.], [90., 78., 80.], 1399. / 3867.),
-        value([32., 71., 20.], [35., 82., 90.], 722. / 3867.),
-    );
     let location = |shape: &Shape, x, y| {
         let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
         let topo =
@@ -9955,9 +9975,9 @@ fn chart_grid_moves_a_connected_periodic_line_host_without_moving_its_contact() 
         p.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
         assert_eq!(p.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), ys);
         assert!(p.iter().all(|p| p.m() == Some(100.)));
-        let z = p.iter().find(|p| p.x == 33.).unwrap().z().unwrap();
-        assert!((z - expected).abs() < 1e-9, "{z} vs {expected}");
-        z
+        let contact = *p.iter().find(|p| p.x == 33.).unwrap();
+        assert_moved_band_contact(contact);
+        contact
     };
     for reverse in [false, true] {
         let cap = parse(if reverse {
@@ -9977,7 +9997,7 @@ fn chart_grid_moves_a_connected_periodic_line_host_without_moving_its_contact() 
             vec![cap, line]
         };
         let hit = ready(run(pair.clone(), OverlayOp::Intersection));
-        let z = examine(&hit, &[(33., 73.), (35., 82.)]);
+        examine(&hit, &[(33., 73.), (35., 82.)]);
         let union = ready(run(pair, OverlayOp::Union));
         let Shape::GeometryCollection(parts) = &union else {
             panic!("cap and repaired exterior line")
@@ -9986,7 +10006,7 @@ fn chart_grid_moves_a_connected_periodic_line_host_without_moving_its_contact() 
             .iter()
             .find(|p| matches!(p, Shape::LineString(_)))
             .unwrap();
-        assert_eq!(examine(tail, &[(20., 72.), (32., 71.), (33., 73.)]), z);
+        let contact = examine(tail, &[(20., 72.), (32., 71.), (33., 73.)]);
         let at = location(&union, 20., 72.);
         assert_eq!((at.area, at.geometry), (Loc::Exterior, Loc::Boundary));
         assert_eq!(
@@ -9994,15 +10014,13 @@ fn chart_grid_moves_a_connected_periodic_line_host_without_moving_its_contact() 
                 vec![union, parse("POINT(33 73)")],
                 OverlayOp::Intersection
             )),
-            parse(&format!("POINT ZM(33 73 {z} 100)"))
+            Shape::Point(contact)
         );
     }
 }
 
 #[test]
 fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
-    use crate::geometry::ChartMetric as _;
-
     let frame = crate::geographic::GeographicFrame::crs84();
     let metric = crs84_metric();
     let access = || Ok(&metric);
@@ -10019,15 +10037,9 @@ fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
         .aggregate(&rows(parts, &[]), op)
         .unwrap()
     };
-    let edge = crate::crs::ChartEdge::new(
-        crate::geometry::Point::new_raw_xy(170., 78.),
-        crate::geometry::Point::new_raw_xy(-170., 82.),
-        frame,
-    )
-    .unwrap();
-    let f = metric.chart_edge_interval_length(&edge, 0., 0.5).unwrap()
-        / metric.chart_edge_interval_length(&edge, 0., 1.).unwrap();
-    let line_z = 10. + 40. * f;
+    // WGS84 arclength through the original 1/2 parameter on (170,78)–(190,82)
+    // is 0.52116684732223662 of the whole length, not one half.
+    let line_z = 30.846_673_892_889_466;
     let sites = |line: &Shape| {
         let Shape::LineString(line) = line else {
             panic!("expected a clipped line: {line:?}")
@@ -10078,10 +10090,7 @@ fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
             (last.x, last.y, last.z(), last.m()),
             (-170., 82., Some(50.), Some(100.))
         );
-        assert!(
-            (seam.z().unwrap() - expected_z).abs() < 1e-9,
-            "{seam:?} vs {expected_z}"
-        );
+        assert_periodic_contact_z(seam, expected_z);
         let union = ready(run(pair(cap.clone(), line), OverlayOp::Union));
         let Shape::GeometryCollection(parts) = &union else {
             panic!("cap and one exterior tail")
@@ -10095,7 +10104,7 @@ fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
             (first.x, first.y, first.z(), first.m()),
             (170., 78., Some(10.), Some(100.))
         );
-        assert_eq!(from.z(), seam.z());
+        assert_periodic_contact_z(from, expected_z);
         let Shape::Polygon(result_cap) = parts
             .iter()
             .find(|p| matches!(p, Shape::Polygon(_)))
@@ -10111,8 +10120,9 @@ fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
                 .points()
                 .skip(1)
                 .filter(|p| p.x.abs() == 180.)
-                .count(),
-            1
+                .map(|p| (p.y, p.z(), p.m()))
+                .collect::<Vec<_>>(),
+            [(80., from.z(), Some(100.))]
         );
         for x in [180, -180] {
             let hit = ready(run(
@@ -10124,7 +10134,7 @@ fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
             };
             assert_eq!(
                 (hit.x.abs(), hit.y, hit.z(), hit.m()),
-                (180., 80., seam.z(), Some(100.))
+                (180., 80., from.z(), Some(100.))
             );
         }
         if authored {
