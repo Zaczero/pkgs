@@ -55,6 +55,45 @@ def test_geographic_coverage_conversion_keeps_one_nonlinear_shared_border() -> N
     assert gm.union_all(layer.features.geometries).area == 256 * 256
 
 
+def test_disconnected_mixed_coverage_keeps_each_shared_meridian() -> None:
+    sphere = gm.Space(crs='OGC:CRS84', model='spherical')
+    chart = gm.Space(crs='OGC:CRS84', model='chart')
+    plane = gm.Space(crs='OGC:CRS84', model='planar')
+
+    def parcel(x: float, space: gm.Space) -> gm.Geometry:
+        return gm.Polygon([(x, 0), (x + 1, 0), (x + 1, 30), (x, 30)], space=space)
+
+    # The spherical owner is west of the first shared border and east of the second.
+    spheres = gm.Features([parcel(0, sphere), parcel(5, sphere)], ids=[1, 4])
+    charts = gm.Features([parcel(1, chart), parcel(4, chart)], ids=[2, 3])
+    frame = gm.TileBounds((-1, 10, 7, 20), space=plane)
+    for batches, ids in [
+        ((spheres, charts), (1, 4, 2, 3)),
+        ((charts, spheres), (2, 3, 1, 4)),
+    ]:
+        source = gm.MVTSource(
+            batches, target_space=plane, coverage=True, extent=256, buffer=0
+        )
+        decoded = gm.from_mvt(
+            gm.to_mvt(source, layer='parcels', frame=frame), layer='parcels'
+        ).features
+        assert decoded.ids == ids
+        assert gm.coverage_is_valid(decoded.geometries)
+        left = {1: 32, 2: 64, 3: 160, 4: 192}
+        for ident, shape in zip(ids, decoded.geometries, strict=True):
+            assert shape.bounds == (left[ident], 0, left[ident] + 32, 256)
+            assert shape.area == 32 * 256
+
+    # One genuine shared edge does not legitimize an overlap in the other pair.
+    bad = gm.Features([
+        parcel(1, chart),
+        gm.Polygon([(4.75, 5), (5.25, 5), (5.25, 25), (4.75, 25)], space=chart),
+    ])
+    for batches in [(spheres, bad), (bad, spheres)]:
+        with pytest.raises(gm.InvalidGeometryError):
+            gm.MVTSource(batches, target_space=plane, coverage=True)
+
+
 def test_cross_space_coverage_keeps_row_alignment_through_policy_changes() -> None:
     source_space = gm.Space(crs=4326, model='chart')
     target = gm.Space(crs=3857)
