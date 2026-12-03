@@ -98,11 +98,11 @@ fn authored_knot_retains_both_rim_votes(
     let complement = south(parse(&format!(
         "POLYGON ZM((-108 74 200 100,{x} {y} {other} 100,108 75 360 100,180 74 300 100,-108 74 200 100))"
     )));
-    for parts in [[cap.clone(), complement.clone(), marks.clone()], [
-        marks.clone(),
-        complement,
-        cap,
-    ]] {
+    let mut parts = [cap, complement, marks];
+    for reverse in [false, true] {
+        if reverse {
+            parts.reverse();
+        }
         let selected = measured(&parts, OverlayOp::Intersection, &metric);
         let full = measured(&parts, OverlayOp::Union, &metric);
         let Shape::Point(point) = selected else {
@@ -205,7 +205,10 @@ fn snapped_shared_contact_reenters_in_row_order(
             };
             assert_eq!((hit.x, hit.y, hit.m()), (36., 75., None));
             assert!((hit.z().unwrap() - expected_z).abs() < 1e-8);
-            let (limited, _) = run(inputs, OverlayOp::Intersection, spent - 1);
+            let short = spent
+                .checked_sub(1)
+                .expect("the intersection consumed work");
+            let (limited, _) = run(inputs, OverlayOp::Intersection, short);
             assert!(matches!(
                 limited.unwrap_err().kind(),
                 crate::error::ErrorKind::Geometry(

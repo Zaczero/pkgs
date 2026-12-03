@@ -10,7 +10,7 @@ mod transverse_meridian;
 
 use super::*;
 use crate::geometry::overlay::nary::{overlay_all, overlay_all_with_metric};
-use crate::geometry::relate::Loc;
+use crate::geometry::relate;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::types::{CoordIter, SurfaceRing, SurfaceSide};
 
@@ -59,7 +59,7 @@ impl ChartGridFixture {
 fn exact_area_locator(
     frame: crate::geographic::GeographicFrame,
     shape: &Shape,
-) -> impl Fn(crate::geometry::Point) -> Loc + use<> {
+) -> impl Fn(crate::geometry::Point) -> relate::Loc + use<> {
     let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
     let topology =
         topology::ExactGeographicTopology::from_views(frame, std::iter::once(view)).unwrap();
