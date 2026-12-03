@@ -164,6 +164,7 @@ macro_rules! h3_index_array_common {
             scalar: $scalar:ident,
             label: $label:literal,
             class_name: $class_name:literal,
+            cell_property: $property:literal,
             collect: $collect:path,
             parse: $parse:path,
             unpickle: $unpickle:literal,
@@ -568,15 +569,15 @@ macro_rules! h3_index_array_common {
             /// -------
             /// tuple
             ///     ``(unique_values, counts)`` with read-only ``int64`` counts.
-                ///
-    /// Examples
-    /// --------
-    /// >>> import gometry as gm
-    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-    /// >>> edges = cell.edges
-    /// >>> unique, counts = edges.value_counts()
-    /// >>> counts.tolist()
-    /// [1, 1, 1, 1, 1, 1]
+            ///
+            /// Examples
+            /// --------
+            /// >>> import gometry as gm
+            /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+            #[doc = concat!(" >>> items = cell.", $property)]
+            /// >>> unique, counts = items.value_counts()
+            /// >>> counts.tolist()
+            /// [1, 1, 1, 1, 1, 1]
             fn value_counts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
                 let (values, sorted_counts) = py.detach(|| {
                     let (values, counts) = self.value_count_entries();
@@ -605,15 +606,15 @@ macro_rules! h3_index_array_common {
             /// -------
             /// tuple
             ///     ``(codes, unique_values)``.
-                ///
-    /// Examples
-    /// --------
-    /// >>> import gometry as gm
-    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-    /// >>> edges = cell.edges
-    /// >>> codes, unique = edges.factorize()
-    /// >>> len(codes) == len(edges)
-    /// True
+            ///
+            /// Examples
+            /// --------
+            /// >>> import gometry as gm
+            /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+            #[doc = concat!(" >>> items = cell.", $property)]
+            /// >>> codes, unique = items.factorize()
+            /// >>> len(codes) == len(items)
+            /// True
             fn factorize(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
                 let (uniques, codes) = py.detach(|| {
                     let (uniques, codes) = self.factorize_entries();
@@ -673,14 +674,14 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// numpy.ndarray
-                ///
-    /// Examples
-    /// --------
-    /// >>> import gometry as gm
-    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
-    /// >>> edges = cell.edges
-    /// >>> type(edges.to_numpy()).__name__
-    /// 'ndarray'
+            ///
+            /// Examples
+            /// --------
+            /// >>> import gometry as gm
+            /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
+            #[doc = concat!(" >>> items = cell.", $property)]
+            /// >>> type(items.to_numpy()).__name__
+            /// 'ndarray'
             fn to_numpy(slf: Bound<'_, Self>) -> PyResult<Py<PyAny>> {
                 let py = slf.py();
                 crate::py::numpy::frozen_slice_view_or(
@@ -835,6 +836,7 @@ h3_index_array_common! {
         scalar: PyH3Vertex,
         label: "H3 vertex",
         class_name: "H3VertexArray",
+        cell_property: "vertices",
         collect: collect_h3_vertex_ids,
         parse: h3_vertex_index,
         unpickle: "_unpickle_h3_vertex_array_v1",
@@ -877,6 +879,7 @@ h3_index_array_common! {
         scalar: PyH3Edge,
         label: "H3 edge",
         class_name: "H3EdgeArray",
+        cell_property: "edges",
         collect: collect_h3_edge_ids,
         parse: h3_edge_index,
         unpickle: "_unpickle_h3_edge_array_v1",
