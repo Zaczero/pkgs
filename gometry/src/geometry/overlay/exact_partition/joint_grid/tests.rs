@@ -4135,17 +4135,21 @@ fn assert_straight_piece_sides(
     );
 }
 
-#[test]
-fn steep_attachment_is_reconsidered_at_original_occurrence_clocks() {
+#[rstest::rstest]
+#[case::authored_polygon_first(false, false)]
+#[case::authored_point_first(false, true)]
+#[case::reversed_polygon_first(true, false)]
+#[case::reversed_point_first(true, true)]
+fn steep_attachment_is_reconsidered_at_original_occurrence_clocks(
+    #[case] reverse_winding: bool,
+    #[case] point_first: bool,
+) {
     let parse = |s| crate::io::parse_wkt(s).unwrap();
-    let forms = [
-        parse(
-            "POLYGON Z((0 0 7,4 16 7,4 20 7,0 4 7,0 0 7),(0.75 3 99,1.25 5 99,1.25 9 99,0.75 7 99,0.75 3 99))",
-        ),
-        parse(
-            "POLYGON Z((0 0 7,0 4 7,4 20 7,4 16 7,0 0 7),(0.75 3 99,0.75 7 99,1.25 9 99,1.25 5 99,0.75 3 99))",
-        ),
-    ];
+    let shape = parse(if reverse_winding {
+        "POLYGON Z((0 0 7,0 4 7,4 20 7,4 16 7,0 0 7),(0.75 3 99,0.75 7 99,1.25 9 99,1.25 5 99,0.75 3 99))"
+    } else {
+        "POLYGON Z((0 0 7,4 16 7,4 20 7,0 4 7,0 0 7),(0.75 3 99,1.25 5 99,1.25 9 99,0.75 7 99,0.75 3 99))"
+    });
     let apart = parse("POINT Z(8 22 42)");
     let straight = parse(
         "GEOMETRYCOLLECTION Z(POLYGON Z((0 0 7,4 16 7,4 20 7,0 4 7,0 0 7)),POINT Z(8 22 42))",
@@ -4153,69 +4157,74 @@ fn steep_attachment_is_reconsidered_at_original_occurrence_clocks() {
     .normalize()
     .unwrap();
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    let expected=parse("GEOMETRYCOLLECTION Z(POLYGON Z((0 0 7,1 3 7,1 5 7,4 16 7,4 20 7,1 9 7,1 7 7,0 4 7,0 0 7)),POINT Z(8 22 42))").normalize().unwrap();
-    for shape in &forms {
-        shape.assert_exact_ring_area(14.0);
-        for operands in [[shape, &apart], [&apart, shape]] {
-            let source = ExactSourceInventory::from_shapes(&operands).unwrap();
-            let mut plan = Plan::build(&source, grid, OverlayOp::Union)
-                .unwrap()
-                .unwrap();
-            assert_eq!(plan.pieces().len(), 2);
-            // x=1 lies on the long lower chord at y=4, outside both
-            // applicable source cells. The initial candidate cannot claim
-            // the separator or any incident field by such projection.
-            let Err(DrawingConflict::Unfinished(evidence)) = plan
-                .draw(&source, OverlayOp::Union, CoordinateAxes::XYZ)
-                .unwrap()
-            else {
-                panic!("blind attachment");
-            };
-            assert!(evidence.iter().all(|reason| reason.clock.is_some()));
-            assert_eq!(
-                evidence
-                    .iter()
-                    .map(|reason| reason.occurrence.link)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len(),
-                2
-            );
-            assert_straight_piece_sides(&mut plan, &source, 0.0, [4.0, 8.0]);
-            assert_eq!(
-                overlay(&operands, grid, OverlayOp::Union, CoordinateAxes::XYZ)
-                    .unwrap()
-                    .unwrap()
-                    .normalize()
-                    .unwrap(),
-                straight
-            );
-            assert!(
-                overlay(
-                    &operands,
-                    grid,
-                    OverlayOp::Intersection,
-                    CoordinateAxes::XYZ
-                )
-                .unwrap()
-                .unwrap()
-                .is_empty()
-            );
-            let out = plan
-                .reconsider(
-                    &source,
-                    OverlayOp::Union,
-                    CoordinateAxes::XYZ,
-                    DrawingConflict::Unfinished(evidence),
-                    &mut |_| Ok(None),
-                )
-                .unwrap()
-                .unwrap()
-                .normalize()
-                .unwrap();
+    let expected = parse(
+        "GEOMETRYCOLLECTION Z(POLYGON Z((0 0 7,1 3 7,1 5 7,4 16 7,4 20 7,1 9 7,1 7 7,0 4 7,0 0 7)),POINT Z(8 22 42))",
+    )
+    .normalize()
+    .unwrap();
+    shape.assert_exact_ring_area(14.0);
+    let operands = if point_first {
+        [&apart, &shape]
+    } else {
+        [&shape, &apart]
+    };
+    let source = ExactSourceInventory::from_shapes(&operands).unwrap();
+    let mut plan = Plan::build(&source, grid, OverlayOp::Union)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.pieces().len(), 2);
+    // x=1 lies on the long lower chord at y=4, outside both
+    // applicable source cells. The initial candidate cannot claim
+    // the separator or any incident field by such projection.
+    let Err(DrawingConflict::Unfinished(evidence)) = plan
+        .draw(&source, OverlayOp::Union, CoordinateAxes::XYZ)
+        .unwrap()
+    else {
+        panic!("blind attachment");
+    };
+    assert!(evidence.iter().all(|reason| reason.clock.is_some()));
+    assert_eq!(
+        evidence
+            .iter()
+            .map(|reason| reason.occurrence.link)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        2
+    );
+    assert_straight_piece_sides(&mut plan, &source, 0.0, [4.0, 8.0]);
+    assert_eq!(
+        overlay(&operands, grid, OverlayOp::Union, CoordinateAxes::XYZ)
+            .unwrap()
+            .unwrap()
+            .normalize()
+            .unwrap(),
+        straight
+    );
+    assert!(
+        overlay(
+            &operands,
+            grid,
+            OverlayOp::Intersection,
+            CoordinateAxes::XYZ
+        )
+        .unwrap()
+        .unwrap()
+        .is_empty()
+    );
+    let out = plan
+        .reconsider(
+            &source,
+            OverlayOp::Union,
+            CoordinateAxes::XYZ,
+            DrawingConflict::Unfinished(evidence),
+            &mut |_| Ok(None),
+        )
+        .unwrap()
+        .unwrap()
+        .normalize()
+        .unwrap();
 
-            assert_eq!(out, expected);
-        }
-    }
+    assert_eq!(out, expected);
 }
 
 #[test]
