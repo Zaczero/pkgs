@@ -329,67 +329,70 @@ fn bent_boundaries_admit_the_original_point_but_not_its_neighbor() {
     assert!(grid.select(operands, i).is_empty());
 }
 
-#[test]
-fn explicit_bent_belt_preserves_the_original_point_slot() {
+#[rstest::rstest]
+#[case::union(OverlayOp::Union)]
+#[case::intersection(OverlayOp::Intersection)]
+#[case::difference(OverlayOp::Difference)]
+fn explicit_bent_belt_preserves_the_original_point_slot(#[case] op: OverlayOp) {
     let grid = fixture();
     let frame = grid.frame();
     let domain = grid.domain();
-    let pair = bent_operands();
-    let original = overlay_all(&pair, domain, OverlayOp::Difference, Strictness::Strict).unwrap();
-    assert_eq!(
-        exact_area_locator(frame, &original)(BENT_MARK),
-        Loc::Boundary
-    );
-    assert!(matches!(
-        grid.select(pair, OverlayOp::Difference),
-        Shape::Polygon(_)
-    ));
     let ordinary =
         |terms: &[Shape], op| overlay_all(terms, domain, op, Strictness::Strict).unwrap();
-    let u = OverlayOp::Union;
-    let i = OverlayOp::Intersection;
-    let d = OverlayOp::Difference;
-    let fixed = drawn_boundaries();
-    let point = crate::geometry::Point::new_raw_xy;
-    let drawn_belt = ordinary(&fixed, d);
-    let drawn_belt_at = exact_area_locator(frame, &drawn_belt);
-    for (x, y, host) in [
-        (22., 71.96, Loc::Interior),
-        (23., 72., Loc::Boundary),
-        (24., 72.075, Loc::Interior),
-        (-180., 81., Loc::Interior),
-        (180., 81., Loc::Interior),
-    ] {
-        assert_eq!(drawn_belt_at(point(x, y)), host);
+    let pair = bent_operands();
+    let original = ordinary(&pair, OverlayOp::Difference);
+    let drawn_belt = ordinary(&drawn_boundaries(), OverlayOp::Difference);
+
+    if op == OverlayOp::Intersection {
+        // Establish where the original mark touches before testing the selected point.
+        assert_eq!(
+            exact_area_locator(frame, &original)(BENT_MARK),
+            Loc::Boundary
+        );
+        assert!(matches!(
+            grid.select(pair, OverlayOp::Difference),
+            Shape::Polygon(_)
+        ));
+        let drawn_at = exact_area_locator(frame, &drawn_belt);
+        for (x, y, host) in [
+            (22., 71.96, Loc::Interior),
+            (23., 72., Loc::Boundary),
+            (24., 72.075, Loc::Interior),
+            (-180., 81., Loc::Interior),
+            (180., 81., Loc::Interior),
+        ] {
+            assert_eq!(drawn_at(Point::new_raw_xy(x, y)), host);
+        }
     }
-    let row = Shape::Point(BENT_MARK);
-    let slot = Shape::Point(DRAWN_MARK);
-    for op in [u, i, d] {
-        let expected = ordinary(&[drawn_belt.clone(), slot.clone()], op);
-        let expected_at = (op != i).then(|| exact_area_locator(frame, &expected));
-        for terms in [vec![original.clone(), row.clone()], vec![
-            original.reverse().unwrap(),
-            row.clone(),
-        ]] {
-            let selected = grid.select(terms, op);
-            // The explicit ordinary belt already has an authored cut
-            // sample; snapping it can move the remote rim. Read back
-            // the relevant original and signed witnesses instead.
-            if let Some(expected_at) = &expected_at {
-                let selected_at = exact_area_locator(frame, &selected);
-                for (lon, lat) in [
-                    (22., 71.96),
-                    (24., 72.075),
-                    (-180., 81.),
-                    (180., 81.),
-                    (0., 69.),
-                    (0., 85.),
-                ] {
-                    assert_eq!(selected_at(point(lon, lat)), expected_at(point(lon, lat)));
-                }
-            } else {
-                assert_eq!(selected, expected);
+
+    let expected = ordinary(&[drawn_belt, Shape::Point(DRAWN_MARK)], op);
+    // The explicit ordinary belt has an authored cut sample; snapping it can
+    // move the remote rim. Both windings must match the same ordinary hosts.
+    let expected_hosts = (op != OverlayOp::Intersection).then(|| {
+        let expected_at = exact_area_locator(frame, &expected);
+        [
+            (22., 71.96),
+            (24., 72.075),
+            (-180., 81.),
+            (180., 81.),
+            (0., 69.),
+            (0., 85.),
+        ]
+        .map(|(x, y)| {
+            let p = Point::new_raw_xy(x, y);
+            (p, expected_at(p))
+        })
+    });
+    let reversed = original.reverse().unwrap();
+    for belt in [original, reversed] {
+        let selected = grid.select(vec![belt, Shape::Point(BENT_MARK)], op);
+        if let Some(hosts) = &expected_hosts {
+            let selected_at = exact_area_locator(frame, &selected);
+            for &(p, host) in hosts {
+                assert_eq!(selected_at(p), host, "{op:?} at {p:?}");
             }
+        } else {
+            assert_eq!(selected, expected);
         }
     }
 }
