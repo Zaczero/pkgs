@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::geometry::relate::Loc;
-use crate::geometry::{ChartMetric as _, Point, Strictness};
+use crate::geometry::{Point, Strictness};
 
 fn fixture() -> ChartGridFixture {
     ChartGridFixture::new("Chart contraction with a transverse polygon incidence")
