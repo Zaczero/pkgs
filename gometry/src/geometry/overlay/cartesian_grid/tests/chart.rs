@@ -7541,122 +7541,91 @@ fn chart_grid_reuses_a_measured_full_turn_cap_and_crossing_meridian() {
     assert!(choose(vec![alias, parse("POINT(40 90)")], OverlayOp::Intersection).is_empty());
 }
 
-#[test]
-fn chart_grid_preserves_strictly_detached_periodic_meridians() {
-    use crate::geometry::relate::Loc;
+fn detached_meridian_cap(reverse: bool) -> Shape {
+    parse(if reverse {
+        "POLYGON ZM((0 70 500 700,-90 75 500 700,-180 80 500 700,90 75 500 700,0 70 500 700))"
+    } else {
+        "POLYGON ZM((0 70 500 700,90 75 500 700,180 80 500 700,-90 75 500 700,0 70 500 700))"
+    })
+}
 
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context =
-        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
-    let run = |parts, op| {
-        let mut work = GridWork::new("detached periodic meridian", 500_000);
-        GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(parts, &[]), op)
+fn meridian_pair(reverse: bool, area: Shape, member: Shape) -> Vec<Shape> {
+    if reverse {
+        vec![member, area]
+    } else {
+        vec![area, member]
+    }
+}
+
+fn assert_detached_meridian_fields(shape: &Shape, lo: f64, hi: f64) {
+    let Shape::LineString(line) = shape else {
+        panic!("one wholly retained meridian: {shape:?}")
+    };
+    let mut records = line
+        .points()
+        .map(|p| (p.x, p.y, p.z(), p.m()))
+        .collect::<Vec<_>>();
+    records.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(records, [
+        (36., lo, Some(10.), Some(100.)),
+        (36., hi, Some(40.), Some(100.))
+    ]);
+}
+
+#[test]
+fn chart_grid_keeps_far_and_near_meridians_outside_the_cap() {
+    use crate::geometry::Strictness;
+    use crate::geometry::relate::Loc;
+    let grid = ChartGridFixture::new("detached periodic meridian");
+    let ordinary = |a, b, op| {
+        overlay_all_with_metric(&[a, b], grid.domain(), op, Strictness::Lenient, &|| {
+            Ok(&grid.metric)
+        })
         .unwrap()
     };
-    let locate = |shape: &Shape, x, y| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        let chart =
-            topology::ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view))
-                .unwrap();
-        chart
-            .locate_point(crate::geometry::Point::new_raw_xy(x, y))
-            .unwrap()
-            .area
-    };
-    let measure = |shape: &Shape, lo, hi| {
-        let Shape::LineString(line) = shape else {
-            panic!("one wholly retained meridian: {shape:?}")
-        };
-        let mut records = line
-            .points()
-            .map(|p| (p.x, p.y, p.z(), p.m()))
-            .collect::<Vec<_>>();
-        records.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        assert_eq!(records, [
-            (36., lo, Some(10.), Some(100.)),
-            (36., hi, Some(40.), Some(100.))
-        ]);
-    };
+    let intersection = OverlayOp::Intersection;
+    let union = OverlayOp::Union;
+    let image = parse("LINESTRING ZM(36 65 10 100,36 72 40 100)");
+    let backed = parse(
+        "POLYGON ZM((0 70 500 700,9 71 500 700,90 75 500 700,180 80 500 700,-90 75 500 700,0 70 500 700))",
+    );
+    assert!(ordinary(backed.clone(), image.clone(), intersection).is_empty());
+    let expected_union = ordinary(backed, image, union);
     for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 70 500 700,-90 75 500 700,-180 80 500 700,90 75 500 700,0 70 500 700))"
-        } else {
-            "POLYGON ZM((0 70 500 700,90 75 500 700,180 80 500 700,-90 75 500 700,0 70 500 700))"
-        });
+        let cap = detached_meridian_cap(reverse);
+        let cap_locations = set_area_locations(&cap);
+        let operand_rows = |area, member| meridian_pair(reverse, area, member);
         let outside = parse(if reverse {
             "LINESTRING ZM(36.25 68.25 40 100,36.25 65.25 10 100)"
         } else {
             "LINESTRING ZM(36.25 65.25 10 100,36.25 68.25 40 100)"
         });
-        let operand_rows = |a: Shape, b: Shape| if reverse { vec![b, a] } else { vec![a, b] };
-        assert_eq!(locate(&cap, 36.25, 68.25), Loc::Exterior);
+        assert_eq!(cap_locations(&[(36.25, 68.25)]), [Loc::Exterior]);
         let pair = operand_rows(cap.clone(), outside);
-        assert!(ready(run(pair.clone(), OverlayOp::Intersection)).is_empty());
-        let union = ready(run(pair, OverlayOp::Union));
-        let Shape::GeometryCollection(parts) = &union else {
+        assert!(grid.select(pair.clone(), intersection).is_empty());
+        let outside_union = grid.select(pair, union);
+        let Shape::GeometryCollection(parts) = &outside_union else {
             panic!("cap and detached line must both survive")
         };
         let line = parts
             .iter()
             .find(|s| matches!(s, Shape::LineString(_)))
             .unwrap();
-        measure(line, 65., 68.);
-        assert_eq!(locate(&union, 36., 68.), Loc::Exterior);
-        let reused = ready(run(
-            operand_rows(union, parse("POINT(36 65)")),
+        assert_detached_meridian_fields(line, 65., 68.);
+        assert_eq!(set_area_locations(&outside_union)(&[(36., 68.)]), [
+            Loc::Exterior
+        ]);
+        let reused = grid.select(
+            operand_rows(outside_union, parse("POINT(36 65)")),
             OverlayOp::Intersection,
-        ));
+        );
         assert_eq!(reused, parse("POINT ZM(36 65 10 100)"));
-
-        let upper = parse(
-            "POLYGON ZM((0 81 500 700,90 86 500 700,180 84 500 700,-90 82 500 700,0 81 500 700))",
-        );
-        let belt = ready(run(vec![cap.clone(), upper], OverlayOp::Difference));
-        let inside = parse(if reverse {
-            "LINESTRING ZM(36.25 79.25 40 100,36.25 76.25 10 100)"
-        } else {
-            "LINESTRING ZM(36.25 76.25 10 100,36.25 79.25 40 100)"
-        });
-        assert_eq!(locate(&belt, 36.25, 76.25), Loc::Interior);
-        let pair = operand_rows(belt, inside);
-        let selected = ready(run(pair.clone(), OverlayOp::Intersection));
-        measure(&selected, 76., 79.);
-        let union = ready(run(pair, OverlayOp::Union));
-        assert!(matches!(union, Shape::Polygon(_)));
-        let reused = ready(run(operand_rows(union, selected), OverlayOp::Intersection));
-        measure(&reused, 76., 79.);
-
         let near = parse("LINESTRING ZM(36.25 65.25 10 100,36.25 71.75 40 100)");
-        assert_eq!(locate(&cap, 36.25, 71.75), Loc::Exterior);
-        let image = parse("LINESTRING ZM(36 65 10 100,36 72 40 100)");
-        let backed = parse(
-            "POLYGON ZM((0 70 500 700,9 71 500 700,90 75 500 700,180 80 500 700,-90 75 500 700,0 70 500 700))",
-        );
-        let ordinary = |a, b, op| {
-            overlay_all_with_metric(
-                &[a, b],
-                crate::geometry::TopologyDomain::Chart(frame),
-                op,
-                crate::geometry::Strictness::Lenient,
-                &access,
-            )
-            .unwrap()
-        };
-        let intersection = OverlayOp::Intersection;
-        let union = OverlayOp::Union;
+        assert_eq!(cap_locations(&[(36.25, 71.75)]), [Loc::Exterior]);
         assert!(ordinary(cap.clone(), near.clone(), intersection).is_empty());
-        assert!(ordinary(backed.clone(), image.clone(), intersection).is_empty());
         let operands = operand_rows(cap, near);
-        assert!(ready(run(operands.clone(), intersection)).is_empty());
-        let result = ready(run(operands, union));
+        assert!(grid.select(operands.clone(), intersection).is_empty());
+        let result = grid.select(operands, union);
         let Shape::GeometryCollection(parts) = &result else {
             panic!("cap and detached meridian");
         };
@@ -7673,12 +7642,41 @@ fn chart_grid_preserves_strictly_detached_periodic_meridians() {
         assert!(
             ordinary(
                 result.clone(),
-                ordinary(backed, image, union),
+                expected_union.clone(),
                 OverlayOp::SymmetricDifference
             )
             .is_empty()
         );
-        measure(line, 65., 72.);
+        assert_detached_meridian_fields(line, 65., 72.);
+    }
+}
+
+#[test]
+fn chart_grid_keeps_interior_meridian_fields_on_belt_reentry() {
+    use crate::geometry::relate::Loc;
+    let grid = ChartGridFixture::new("detached periodic meridian");
+    let upper = parse(
+        "POLYGON ZM((0 81 500 700,90 86 500 700,180 84 500 700,-90 82 500 700,0 81 500 700))",
+    );
+    for reverse in [false, true] {
+        let cap = detached_meridian_cap(reverse);
+        let operand_rows = |area, member| meridian_pair(reverse, area, member);
+        let belt = grid.select(vec![cap, upper.clone()], OverlayOp::Difference);
+        let inside = parse(if reverse {
+            "LINESTRING ZM(36.25 79.25 40 100,36.25 76.25 10 100)"
+        } else {
+            "LINESTRING ZM(36.25 76.25 10 100,36.25 79.25 40 100)"
+        });
+        assert_eq!(set_area_locations(&belt)(&[(36.25, 76.25)]), [
+            Loc::Interior
+        ]);
+        let pair = operand_rows(belt, inside);
+        let selected = grid.select(pair.clone(), OverlayOp::Intersection);
+        assert_detached_meridian_fields(&selected, 76., 79.);
+        let union = grid.select(pair, OverlayOp::Union);
+        assert!(matches!(union, Shape::Polygon(_)));
+        let reused = grid.select(operand_rows(union, selected), OverlayOp::Intersection);
+        assert_detached_meridian_fields(&reused, 76., 79.);
     }
 }
 
@@ -8365,56 +8363,80 @@ fn chart_grid_contracts_confined_clock_subranges_at_a_true_polygon_crossing(#[ca
     assert_eq!(ordinary(&[selected.clone(), probe]), selected);
 }
 
-#[test]
-fn chart_grid_composes_contracted_atoms_with_a_shared_schedule() {
-    use crate::geometry::{ChartMetric as _, Point};
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context =
-        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
-    let run = |parts, op| {
-        let mut work = GridWork::new("Chart contraction and live shared routing", 500_000);
-        GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(parts, &[]), op)
-        .unwrap()
+fn contracted_shared_rows(reverse: bool) -> Vec<Shape> {
+    let cap = parse(if reverse {
+        "POLYGON ZM((0 70.25 0 100,-90 70.25 30 100,-180 78 20 100,90 74 10 100,50 74 10 100,45 74.125 10 100,0 70.25 0 100))"
+    } else {
+        "POLYGON ZM((0 70.25 0 100,45 74.125 10 100,50 74 10 100,90 74 10 100,180 78 20 100,-90 70.25 30 100,0 70.25 0 100))"
+    });
+    let bounded = parse(if reverse {
+        "POLYGON ZM((61 72 40 100,61.9375 75.75 100 100,61.96875 75.875 60 100,62 76 20 100,67 76 40 100,67 72 40 100,61 72 40 100))"
+    } else {
+        "POLYGON ZM((61 72 40 100,67 72 40 100,67 76 40 100,62 76 20 100,61.96875 75.875 60 100,61.9375 75.75 100 100,61 72 40 100))"
+    });
+    let rows = if reverse {
+        vec![bounded, cap]
+    } else {
+        vec![cap, bounded]
     };
+    let crossing = parse(if reverse {
+        "POLYGON ZM((60 77.765625 50 100,65 78 80 100,63 74.765625 130 100,60 77.765625 50 100))"
+    } else {
+        "POLYGON ZM((60 77.765625 50 100,63 74.765625 130 100,65 78 80 100,60 77.765625 50 100))"
+    });
+    let mut rows = rows;
+    rows.push(crossing);
+    rows.push(parse(if reverse {
+        "LINESTRING ZM(45 74.125 220 100,0 70.25 200 100)"
+    } else {
+        "LINESTRING ZM(0 70.25 200 100,45 74.125 220 100)"
+    }));
+    rows.push(parse("POINT ZM(20.4 71.99 100 900)"));
+    rows
+}
+
+fn contracted_shared_fraction(grid: &ChartGridFixture, [a, b]: [(f64, f64); 2], t: f64) -> f64 {
+    use crate::geometry::{ChartMetric as _, Point};
+    let edge = crate::crs::ChartEdge::new(
+        Point::new_raw_xy(a.0, a.1),
+        Point::new_raw_xy(b.0, b.1),
+        grid.frame(),
+    )
+    .unwrap();
+    grid.metric
+        .chart_edge_interval_length(&edge, 0., t)
+        .unwrap()
+        / grid
+            .metric
+            .chart_edge_interval_length(&edge, 0., 1.)
+            .unwrap()
+}
+
+fn assert_contracted_shared_sample(grid: &ChartGridFixture, shape: Shape, x: f64, y: f64, z: f64) {
+    let point = parse(&format!("POINT({x} {y})"));
+    let Shape::Point(p) = grid.select(vec![shape, point], OverlayOp::Intersection) else {
+        panic!("expected original donor at {x} {y}")
+    };
+    assert_eq!(p.m(), Some(100.));
+    assert!((p.z().unwrap() - z).abs() < 1e-8, "{p:?}, expected {z}");
+}
+
+#[test]
+fn chart_grid_shared_route_and_contraction_keep_closed_intersection_empty() {
+    let grid = ChartGridFixture::new("Chart contraction and live shared routing");
     for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 70.25 0 100,-90 70.25 30 100,-180 78 20 100,90 74 10 100,50 74 10 100,45 74.125 10 100,0 70.25 0 100))"
-        } else {
-            "POLYGON ZM((0 70.25 0 100,45 74.125 10 100,50 74 10 100,90 74 10 100,180 78 20 100,-90 70.25 30 100,0 70.25 0 100))"
-        });
-        let bounded = parse(if reverse {
-            "POLYGON ZM((61 72 40 100,61.9375 75.75 100 100,61.96875 75.875 60 100,62 76 20 100,67 76 40 100,67 72 40 100,61 72 40 100))"
-        } else {
-            "POLYGON ZM((61 72 40 100,67 72 40 100,67 76 40 100,62 76 20 100,61.96875 75.875 60 100,61.9375 75.75 100 100,61 72 40 100))"
-        });
-        let rows = if reverse {
-            vec![bounded, cap]
-        } else {
-            vec![cap, bounded]
-        };
-        let crossing = parse(if reverse {
-            "POLYGON ZM((60 77.765625 50 100,65 78 80 100,63 74.765625 130 100,60 77.765625 50 100))"
-        } else {
-            "POLYGON ZM((60 77.765625 50 100,63 74.765625 130 100,65 78 80 100,60 77.765625 50 100))"
-        });
-        let mut rows = rows;
-        rows.push(crossing);
-        rows.push(parse(if reverse {
-            "LINESTRING ZM(45 74.125 220 100,0 70.25 200 100)"
-        } else {
-            "LINESTRING ZM(0 70.25 200 100,45 74.125 220 100)"
-        }));
-        rows.push(parse("POINT ZM(20.4 71.99 100 900)"));
-        assert!(ready(run(rows.clone(), OverlayOp::Intersection)).is_empty());
-        let union = ready(run(rows.clone(), OverlayOp::Union));
+        assert!(
+            grid.select(contracted_shared_rows(reverse), OverlayOp::Intersection)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn chart_grid_shared_route_keeps_detached_root_and_published_bend_fields() {
+    let grid = ChartGridFixture::new("Chart contraction and live shared routing");
+    for reverse in [false, true] {
+        let union = grid.select(contracted_shared_rows(reverse), OverlayOp::Union);
         let Shape::GeometryCollection(parts) = &union else {
             panic!("union must keep the detached point")
         };
@@ -8422,10 +8444,10 @@ fn chart_grid_composes_contracted_atoms_with_a_shared_schedule() {
         assert!(parts.iter().any(|part| part == &isolated));
         let cap = parts.iter().find_map(as_polygon).unwrap();
         assert!(
-            ready(run(
+            grid.select(
                 vec![Shape::Polygon(cap.clone()), isolated],
                 OverlayOp::Intersection
-            ))
+            )
             .is_empty()
         );
         let bend = cap
@@ -8435,42 +8457,44 @@ fn chart_grid_composes_contracted_atoms_with_a_shared_schedule() {
             .points()
             .find(|p| 0. < p.x && p.x < 45.)
             .expect("a surviving shared bend");
-        let fraction = |[a, b]: [(f64, f64); 2], t: f64| {
-            let edge = crate::crs::ChartEdge::new(
-                Point::new_raw_xy(a.0, a.1),
-                Point::new_raw_xy(b.0, b.1),
-                frame,
-            )
-            .unwrap();
-            metric.chart_edge_interval_length(&edge, 0., t).unwrap()
-                / metric.chart_edge_interval_length(&edge, 0., 1.).unwrap()
-        };
         let lo = (bend.x - 0.5).max((bend.y - 0.5 - 70.25) * 360. / 31.);
         let hi = (bend.x + 0.5).min((bend.y + 0.5 - 70.25) * 360. / 31.);
         assert!(lo < hi);
-        let clock = fraction([(0., 70.25), (45., 74.125)], (lo + hi) / 90.);
-        let probe = |shape: Shape, x: f64, y: f64, z: f64| {
-            let point = parse(&format!("POINT({x} {y})"));
-            let Shape::Point(p) = ready(run(vec![shape, point], OverlayOp::Intersection)) else {
-                panic!("expected original donor at {x} {y}")
-            };
-            assert_eq!(p.m(), Some(100.));
-            assert!((p.z().unwrap() - z).abs() < 1e-8, "{p:?}, expected {z}");
-        };
-        probe(union, bend.x, bend.y, f64::midpoint(200., 30. * clock));
+        let clock =
+            contracted_shared_fraction(&grid, [(0., 70.25), (45., 74.125)], (lo + hi) / 90.);
+        assert_contracted_shared_sample(
+            &grid,
+            union,
+            bend.x,
+            bend.y,
+            f64::midpoint(200., 30. * clock),
+        );
+    }
+}
+
+#[test]
+fn chart_grid_contracted_crossing_keeps_its_parity_contact_fields() {
+    let grid = ChartGridFixture::new("Chart contraction and live shared routing");
+    let lower =
+        contracted_shared_fraction(&grid, [(60., 77.765_625), (63., 74.765_625)], 125. / 192.);
+    let upper = contracted_shared_fraction(&grid, [(63., 74.765_625), (65., 78.)], 79. / 207.);
+    let top = contracted_shared_fraction(&grid, [(62., 76.), (67., 76.)], 73. / 207.);
+    for reverse in [false, true] {
         // Cap ∩ box ∩ triangle is selected by odd parity, unlike
         // either two-way overlap. The contracted crossing is visible.
-        let parity = ready(run(rows, OverlayOp::SymmetricDifference));
-        let lower = fraction([(60., 77.765_625), (63., 74.765_625)], 125. / 192.);
-        let upper = fraction([(63., 74.765_625), (65., 78.)], 79. / 207.);
-        let top = fraction([(62., 76.), (67., 76.)], 73. / 207.);
-        probe(
+        let parity = grid.select(
+            contracted_shared_rows(reverse),
+            OverlayOp::SymmetricDifference,
+        );
+        assert_contracted_shared_sample(
+            &grid,
             parity.clone(),
             62.,
             76.,
             (100. + 60. + 20. + 50. + 80. * lower) / 4.,
         );
-        probe(
+        assert_contracted_shared_sample(
+            &grid,
             parity,
             64.,
             76.,
