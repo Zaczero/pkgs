@@ -1,4 +1,4 @@
-name: CI — Gometry ARM64 CP315 diagnostic
+name: CI — Gometry ARM64 CP315 PGO retry
 
 # Diagnostic snapshot only. Do not merge this routing into production.
 on:
@@ -18,7 +18,7 @@ defaults:
 jobs:
   plan:
     name: Select Gometry ARM64 CP315
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'Zaczero/pkgs' && github.ref == 'refs/heads/ci/gometry-arm64-cp315-316'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Zaczero/pkgs' && github.ref == 'refs/heads/ci/gometry-arm64-pgo-332'
     runs-on: ubuntu-26.04
     outputs:
       plan: ${{ steps.matrix.outputs.plan }}

@@ -8,7 +8,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-from pgo import check_profile, pipeline_flags
+from pgo import check_profile, phase_timeout_seconds, pipeline_flags
 from pgo_process import collect as collect_process
 from pgo_profile import integer_weights, merge
 from wheels import compilation_identity
@@ -17,6 +17,18 @@ from bench.pgo.adapter import known_profile_diagnostic
 
 PACKAGE = Path(__file__).resolve().parents[1]
 CONFIG = {'target': 'x86_64-unknown-linux-gnu'}
+
+
+@pytest.mark.parametrize(
+    ('package', 'build_id', 'minutes'),
+    [
+        ('gometry', 'cp315-manylinux_aarch64', 120),
+        ('gometry', 'cp315-manylinux_x86_64', 45),
+        ('h2corn', 'cp315-manylinux_aarch64', 45),
+    ],
+)
+def test_release_phase_budget(package, build_id, minutes):
+    assert phase_timeout_seconds(package, build_id) == minutes * 60
 
 
 @pytest.fixture

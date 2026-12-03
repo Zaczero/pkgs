@@ -33,7 +33,7 @@ jobs:
     name: Build
     runs-on: ${{ fromJson(inputs.build).runner }}
     env:
-      PGO_BUILD: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Zaczero/pkgs' && github.ref == 'refs/heads/ci/gometry-arm64-cp315-316' && fromJson(inputs.build).pgo-build || '' }}
+      PGO_BUILD: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Zaczero/pkgs' && github.ref == 'refs/heads/ci/gometry-arm64-pgo-332' && fromJson(inputs.build).pgo-build || '' }}
       CIBW_ARCHS: native
       CIBW_BUILD: ${{ fromJson(inputs.build).cibw-build }}
       CIBW_BUILD_FRONTEND: build[uv]
@@ -167,31 +167,24 @@ jobs:
           swapon --show
           free -h
 
-      - uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
-        id: native-wheels
-        if: fromJson(inputs.plan).crate != ''
-        with:
-          package-dir: ${{ inputs.package }}
-          output-dir: dist
-        env:
-          CIBW_SKIP: ${{ env.PGO_BUILD }}
+      - name: Package profile-training prerequisites
+        if: env.PGO_BUILD != '' && hashFiles(format('{0}/tools/ci_before_pgo.sh', inputs.package)) != ''
+        run: bash "$PACKAGE/tools/ci_before_pgo.sh"
 
-      - name: Diagnose interrupted Linux wheel builds
-        if: failure() && runner.os == 'Linux' && steps.native-wheels.outcome == 'failure'
+      # This isolated retry starts at PGO; the previous run smoked the ordinary musl wheel.
+      - name: Build and qualify the PGO wheel
+        id: pgo-wheel
+        if: env.PGO_BUILD != ''
+        run: python tools/pgo.py "$PACKAGE" release --build "$PGO_BUILD" --output dist --work "$RUNNER_TEMP/pgo"
+
+      - name: Diagnose interrupted PGO build
+        if: failure() && runner.os == 'Linux' && steps.pgo-wheel.outcome == 'failure'
         run: |
           df -h "$GITHUB_WORKSPACE" /var/lib/docker
           free -h
           # A compiler wrapper's exit status alone cannot distinguish an OOM
           # kill in the wheel container from an ordinary compiler failure.
           sudo journalctl -k -b --no-pager -g 'oom-kill|Out of memory|Killed process' || true
-
-      - name: Package profile-training prerequisites
-        if: env.PGO_BUILD != '' && hashFiles(format('{0}/tools/ci_before_pgo.sh', inputs.package)) != ''
-        run: bash "$PACKAGE/tools/ci_before_pgo.sh"
-
-      - name: Build and qualify the PGO wheel
-        if: env.PGO_BUILD != ''
-        run: python tools/pgo.py "$PACKAGE" release --build "$PGO_BUILD" --output dist --work "$RUNNER_TEMP/pgo"
 
       - name: Retain PGO inputs and evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
