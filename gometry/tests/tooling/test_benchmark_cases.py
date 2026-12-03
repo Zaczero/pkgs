@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -13,19 +14,18 @@ _ROOT = Path(__file__).resolve().parents[2]
 _CASES = sorted((_ROOT / 'benches' / 'cases').glob('case_*.py'))
 sys.path.insert(0, str(_ROOT / 'benches' / 'support'))
 sys.path.insert(0, str(_ROOT / 'tools'))
+
 import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
-from quality_runtime import (  # ruff: ignore[module-import-not-at-top-of-file]
-    quality_receipt_path,
-)
+
+if TYPE_CHECKING:
+    from tests.tooling._wheel_support import RuntimeFixture
 
 
 @pytest.mark.parametrize('case_path', _CASES, ids=lambda path: path.stem)
 def test_focused_case_validation_is_not_measurement(
-    case_path: Path, quality_artifact_root: Path
+    case_path: Path, installed_runtime_fixture: RuntimeFixture
 ) -> None:
-    subject = benchmark_runtime.load_subject(
-        quality_receipt_path(quality_artifact_root)
-    )
+    subject = benchmark_runtime.load_subject(installed_runtime_fixture.subject_path)
     environment = benchmark_runtime.environment_for_subject(
         subject,
         benchmark_runtime.package_root_for_subject(subject),

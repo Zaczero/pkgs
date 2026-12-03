@@ -12,7 +12,7 @@ import tempfile
 from copy import deepcopy
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -24,6 +24,9 @@ from benchmark_observation import (  # ruff: ignore[module-import-not-at-top-of-
     make_observation,
     validate_observation,
 )
+
+if TYPE_CHECKING:
+    from tests.tooling._wheel_support import RuntimeFixture
 
 
 def _module():
@@ -204,12 +207,10 @@ def test_run_blocks_records_real_typed_pairs_and_excludes_warmups() -> None:
 
 def test_wrapper_selected_case_process_supplies_identity_without_a_probe(
     tmp_path: Path,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
     bench_ab = _module()
-    subject = benchmark_runtime.load_subject(
-        benchmark_runtime.default_subject_path(quality_artifact_root)
-    )
+    subject = benchmark_runtime.load_subject(installed_runtime_fixture.subject_path)
     package_root = benchmark_runtime.package_root_for_subject(subject)
     case = tmp_path / 'case_protocol.py'
     marker = tmp_path / 'timing-started'
@@ -253,12 +254,10 @@ def test_wrapper_selected_case_process_supplies_identity_without_a_probe(
 
 def test_counter_callbacks_bracket_permission_and_completion_ack(
     tmp_path: Path,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
     bench_ab = _module()
-    subject = benchmark_runtime.load_subject(
-        benchmark_runtime.default_subject_path(quality_artifact_root)
-    )
+    subject = benchmark_runtime.load_subject(installed_runtime_fixture.subject_path)
     package_root = benchmark_runtime.package_root_for_subject(subject)
     case = tmp_path / 'case_counter_window.py'
     marker = tmp_path / 'timing-started'
@@ -298,12 +297,10 @@ def test_missing_default_quality_receipt_fails_without_preparation(
 
 def test_missing_path_entry_does_not_fall_back_to_a_valid_installed_package(
     tmp_path: Path,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
     bench_ab = _module()
-    subject = benchmark_runtime.load_subject(
-        benchmark_runtime.default_subject_path(quality_artifact_root)
-    )
+    subject = benchmark_runtime.load_subject(installed_runtime_fixture.subject_path)
     package_root = benchmark_runtime.package_root_for_subject(subject)
     case = tmp_path / 'case_stale_fallback.py'
     marker = tmp_path / 'timing-started'
@@ -344,30 +341,10 @@ def test_missing_path_entry_does_not_fall_back_to_a_valid_installed_package(
 
 def test_driver_withholds_permission_for_an_identity_from_another_subject(
     tmp_path: Path,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    subject = benchmark_runtime.load_subject(
-        benchmark_runtime.default_subject_path(quality_artifact_root)
-    )
-    root = quality_artifact_root
-    quality_receipt = subject['runtime_receipt']
-    wheel_path = (root.parent / quality_receipt['wheel']['path']).resolve()
-    admission = benchmark_runtime.runtime_artifact.inspect_runtime_inputs(
-        root,
-        expected_wheel=wheel_path,
-        build_receipt=quality_receipt,
-    )
-    runtime = benchmark_runtime.runtime_artifact.verify_admitted_runtime(admission)
-    session = benchmark_runtime.BenchmarkRuntime(
-        subject=subject,
-        admission=admission,
-        runtime=runtime,
-        receipt_path=Path(subject['path']),
-        receipt_sha256=subject['receipt_sha256'],
-        wheel_path=wheel_path,
-        wheel_item=subject['wheel'],
-        package_root=Path(subject['package_root']),
-    )
+    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    subject = session.subject
     case = tmp_path / 'forged-ready.py'
     marker = tmp_path / 'permission-granted'
     common = session.collect_identity()
@@ -453,7 +430,7 @@ print(json.dumps({{'observation': observation}}, sort_keys=True), flush=True)
             case=case,
             side='A',
             subject=subject,
-            package_root=Path(subject['package_root']),
+            package_root=session.package_root,
             timeout=30,
             environment=environment,
         )

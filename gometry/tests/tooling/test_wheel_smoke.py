@@ -15,6 +15,7 @@ import sys
 import sysconfig
 import tarfile
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,10 @@ import sanitizers  # ruff: ignore[module-import-not-at-top-of-file]
 import source_artifact  # ruff: ignore[module-import-not-at-top-of-file]
 
 from tests.tooling._wheel_support import (  # ruff: ignore[module-import-not-at-top-of-file]
+    RuntimeFixture,
     record_bytes,
     record_digest,
+    write_wheel_source_manifest,
 )
 
 
@@ -939,70 +942,30 @@ def test_source_identity_accepts_null_commit_but_requires_bound_source_fields() 
 
 def test_source_manifest_wheel_subject_records_the_running_interpreter(
     tmp_path: Path,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    quality_receipt = quality_runtime.read_quality_receipt(quality_artifact_root)
-    source = quality_receipt['source']
-    version = source['version']
-    wheel_record = quality_receipt['wheel']
-    wheel = tmp_path / wheel_record['filename']
-    shutil.copyfile(quality_artifact_root.parent / wheel_record['path'], wheel)
-    sdist_name = f'gometry-{version}.tar.gz'
-    sdist = tmp_path / sdist_name
-    metadata = f'Metadata-Version: 2.4\nName: gometry\nVersion: {version}\n'.encode()
-    with tarfile.open(sdist, 'w:gz') as archive:
-        member = tarfile.TarInfo(f'gometry-{version}/PKG-INFO')
-        member.size = len(metadata)
-        archive.addfile(member, io.BytesIO(metadata))
-    prepared = quality_receipt['prepared_inputs']
-    target = quality_receipt['build']['target']
-    manifest = {
-        'schema': source_artifact.SOURCE_MANIFEST_SCHEMA,
-        'kind': 'gometry-source-manifest',
-        'package': 'gometry',
-        'commit': None,
-        'source_inputs_format': artifact_common.SOURCE_INPUTS_FORMAT,
-        'source_inputs_sha256': source['source_inputs_sha256'],
-        'python_members': source['python_members'],
-        'native_source_inputs_format': artifact_common.SOURCE_INPUTS_FORMAT,
-        'native_source_inputs_sha256': source['native_source_inputs_sha256'],
-        'prepared_inputs': prepared,
-        'generated_output_hashes': prepared['files'],
-        'sdist': {
-            'filename': sdist_name,
-            'sha256': artifact_common.sha256_file(sdist),
-            'version': version,
-        },
-        'cargo': {
-            'lock_preimage_sha256': 'a' * 64,
-            'lock_normalized_sha256': 'b' * 64,
-            'required_sources': [{'name': 'test fixture'}],
-        },
-        'toolchain': {
-            'channel': 'nightly',
-            'maturin': artifact_common.MATURIN_VERSION,
-            'cargo': 'cargo fixture',
-            'rustc': f'rustc fixture\nhost: {target}',
-            'maturin_pep517_args': artifact_common.RELEASE_MATURIN_ARGS,
-        },
-    }
-    source_artifact.validate_source_identity(source_artifact.source_identity(manifest))
-    source_manifest = tmp_path / source_artifact.SOURCE_MANIFEST_NAME
-    source_manifest.write_text(json.dumps(manifest), encoding='utf-8')
+    fixture = installed_runtime_fixture
+    wheel = tmp_path / fixture.wheel_path.name
+    shutil.copyfile(fixture.wheel_path, wheel)
+    write_wheel_source_manifest(
+        wheel, fixture.source, fixture.prepared_inputs, fixture.target
+    )
 
     subject = benchmark_runtime.load_subject(wheel)
 
     assert subject['kind'] == 'wheel'
-    assert subject['source']['source_inputs_sha256'] == source['source_inputs_sha256']
+    assert (
+        subject['source']['source_inputs_sha256']
+        == fixture.source['source_inputs_sha256']
+    )
     assert subject['runtime_receipt']['kind'] == 'gometry-benchmark-wheel'
     assert (
         subject['runtime_receipt']['build']['profile']
         == release_artifact.RELEASE_PROFILE
     )
-    assert (
-        subject['runtime_receipt']['wheel']['extension_sha256']
-        == wheel_record['extension_sha256']
-    )
+    assert subject['runtime_receipt']['wheel'][
+        'extension_sha256'
+    ] == artifact_common.sha256_file(Path(sys.modules['gometry._lib'].__file__))
     interpreter = subject['runtime_receipt']['build']['interpreter']
     assert interpreter['resolved_executable'] == str(Path(sys.executable).resolve())
     assert interpreter['cache_tag'] == sys.implementation.cache_tag
@@ -1152,29 +1115,47 @@ def test_runtime_preimport_resolution_rejects_an_installed_fallback(
 
 def test_runtime_completion_rechecks_admitted_package_bytes(
     monkeypatch: pytest.MonkeyPatch,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    admission = runtime_artifact.inspect_runtime_inputs(quality_artifact_root)
-    runtime = runtime_artifact.verify_admitted_runtime(admission)
-    runtime_artifact.verify_runtime_completion(admission, runtime)
+    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    runtime_artifact.verify_runtime_completion(session.admission, session.runtime)
 
     monkeypatch.setattr(runtime_artifact, 'python_member_hashes', lambda _path: {})
     with pytest.raises(AssertionError, match='Python files changed'):
-        runtime_artifact.verify_runtime_completion(admission, runtime)
+        runtime_artifact.verify_runtime_completion(session.admission, session.runtime)
 
 
 def test_runtime_admission_uses_receipt_without_build_tools(
     monkeypatch: pytest.MonkeyPatch,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
     def unexpected_build_tool(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail('runtime admission invoked producer build tooling')
 
     monkeypatch.setattr(quality_runtime, '_tool_output', unexpected_build_tool)
     monkeypatch.setattr(quality_runtime, 'cargo_metadata', unexpected_build_tool)
-    admission = runtime_artifact.inspect_runtime_inputs(quality_artifact_root)
-    runtime = runtime_artifact.verify_admitted_runtime(admission)
-    runtime_artifact.verify_runtime_completion(admission, runtime)
+    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    runtime_artifact.verify_runtime_completion(session.admission, session.runtime)
+
+
+def test_runtime_verification_rejects_a_mismatched_build_profile(
+    installed_runtime_fixture: RuntimeFixture,
+) -> None:
+    admission = benchmark_runtime.admit_runtime(
+        installed_runtime_fixture.subject_path
+    ).admission
+    build = admission.receipt['build']
+    wrong_profile = (
+        release_artifact.RELEASE_PROFILE if build['profile'] == 'dev' else 'dev'
+    )
+    wrong_receipt = {**admission.receipt, 'build': {**build, 'profile': wrong_profile}}
+
+    with pytest.raises(
+        AssertionError, match='native build-info profile_family mismatch'
+    ):
+        runtime_artifact.verify_admitted_runtime(
+            replace(admission, receipt=wrong_receipt)
+        )
 
 
 @pytest.mark.parametrize(
@@ -1191,11 +1172,13 @@ def test_runtime_admission_rejects_package_or_extension_from_another_tree(
     member: str,
     message: str,
     monkeypatch: pytest.MonkeyPatch,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
+    fixture = installed_runtime_fixture
+    session = benchmark_runtime.admit_runtime(fixture.subject_path)
+    receipt = session.admission.receipt
+    original_root = session.package_root
     monkeypatch.setattr(runtime_artifact, '_resident_gometry_modules', dict)
-    quality_receipt = quality_runtime.read_quality_receipt(quality_artifact_root)
-    original_root = Path(quality_receipt['package_root'])
     alternate_root = tmp_path / 'alternate-site-packages'
 
     def link_or_copy(source: str, destination: str) -> str:
@@ -1213,7 +1196,7 @@ def test_runtime_admission_rejects_package_or_extension_from_another_tree(
             copy_function=link_or_copy,
         )
     elif member == 'extension':
-        member = quality_receipt['wheel']['extension_member']
+        member = receipt['wheel']['extension_member']
     if member != 'metadata-owner':
         changed_file = alternate_root / member
         payload = (
@@ -1227,15 +1210,16 @@ def test_runtime_admission_rejects_package_or_extension_from_another_tree(
             payload[-1] ^= 1
             changed_file.write_bytes(payload)
 
-    quality_receipt['package_root'] = str(alternate_root)
-    wheel_path = (
-        quality_artifact_root.parent / quality_receipt['wheel']['path']
-    ).resolve()
-    with pytest.raises(runtime_artifact.QualityPreparationRequired, match=message):
+    error = (
+        runtime_artifact.QualityPreparationRequired
+        if session.subject['kind'] == 'quality'
+        else AssertionError
+    )
+    with pytest.raises(error, match=message):
         runtime_artifact.inspect_runtime_inputs(
-            quality_artifact_root,
-            expected_wheel=wheel_path,
-            build_receipt=quality_receipt,
+            fixture.root,
+            expected_wheel=session.wheel_path,
+            build_receipt={**receipt, 'package_root': str(alternate_root)},
         )
 
 
@@ -1664,29 +1648,10 @@ def test_elf_rejects_an_out_of_bounds_dynamic_version_need_table() -> None:
 
 def test_null_commit_still_binds_actual_python_and_wheel_bytes(
     tmp_path: Path,
-    quality_artifact_root: Path,
+    installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    receipt_path = quality_runtime.quality_receipt_path(quality_artifact_root)
-    subject = benchmark_runtime.load_subject(receipt_path)
-    receipt = subject['runtime_receipt']
-    root = receipt_path.parents[2]
-    wheel_path = (root.parent / receipt['wheel']['path']).resolve()
-    admission = runtime_artifact.inspect_runtime_inputs(
-        root,
-        expected_wheel=wheel_path,
-        build_receipt=receipt,
-    )
-    runtime = runtime_artifact.verify_admitted_runtime(admission)
-    session = benchmark_runtime.BenchmarkRuntime(
-        subject=subject,
-        admission=admission,
-        runtime=runtime,
-        receipt_path=receipt_path.resolve(),
-        receipt_sha256=subject['receipt_sha256'],
-        wheel_path=wheel_path,
-        wheel_item=subject['wheel'],
-        package_root=Path(subject['package_root']).resolve(),
-    )
+    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    subject = session.subject
     identity = session.collect_identity()
     binding = identity['runtime_binding']
     package = identity['packages']['gometry']
@@ -1743,11 +1708,27 @@ def test_null_commit_still_binds_actual_python_and_wheel_bytes(
             runtime_binding=wrong_archive,
         )
 
-    altered_root = tmp_path / 'gometry'
-    altered_receipt_path = altered_root / 'target' / 'quality-runtime' / 'receipt.json'
-    altered_receipt_path.parent.mkdir(parents=True)
     altered_wheel_path = tmp_path / binding['wheel']['filename']
-    with zipfile.ZipFile(wheel_path) as original:
+    altered_subject = dict(subject)
+    if subject['kind'] == 'quality':
+        altered_root = tmp_path / 'gometry'
+        altered_receipt_path = quality_runtime.quality_receipt_path(altered_root)
+        altered_receipt_path.parent.mkdir(parents=True)
+        altered_receipt = session.admission.receipt
+        altered_receipt = {
+            **altered_receipt,
+            'wheel': {**altered_receipt['wheel'], 'path': altered_wheel_path.name},
+        }
+        altered_receipt_path.write_text(json.dumps(altered_receipt), encoding='utf-8')
+        altered_subject = release_artifact._quality_benchmark_subject(
+            altered_root,
+            altered_receipt,
+            hashlib.sha256(altered_receipt_path.read_bytes()).hexdigest(),
+        )
+    else:
+        # Relocate the expected subject without refreshing its archive identity.
+        altered_subject['path'] = str(altered_wheel_path)
+    with zipfile.ZipFile(session.wheel_path) as original:
         members = [
             (member.filename, original.read(member.filename))
             for member in reversed(original.infolist())
@@ -1757,19 +1738,8 @@ def test_null_commit_still_binds_actual_python_and_wheel_bytes(
     ) as changed:
         for name, payload in members:
             changed.writestr(name, payload)
-    altered_receipt = json.loads(json.dumps(receipt))
-    altered_receipt['wheel']['path'] = altered_wheel_path.name
-    altered_receipt_path.write_text(
-        json.dumps(altered_receipt),
-        encoding='utf-8',
-    )
-    altered_subject = release_artifact._quality_benchmark_subject(
-        altered_root,
-        altered_receipt,
-        hashlib.sha256(altered_receipt_path.read_bytes()).hexdigest(),
-    )
     altered_binding = json.loads(json.dumps(binding))
-    altered_binding['path'] = str(altered_receipt_path)
+    altered_binding['path'] = altered_subject['path']
     altered_binding['sha256'] = altered_subject['receipt_sha256']
     altered_binding['wheel']['path'] = str(altered_wheel_path)
     with pytest.raises(AssertionError, match='archive bytes differ'):
