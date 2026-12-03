@@ -3,6 +3,8 @@
 //! Ordinary siblings and shared schedules run before same-host continuations.
 //! Each candidate retains its certified prefix and original source clocks.
 
+mod cap;
+
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -28,6 +30,7 @@ struct PeriodicHostChoice {
     parent: Rc<PeriodicVisits>,
     conflict: Option<usize>,
     shared: Option<Rc<CompoundSharedConflict>>,
+    cap: Option<cap::CapHost>,
     cursor: JointGridCursor,
 }
 
@@ -38,6 +41,8 @@ pub(in crate::geometry::topology) struct DeferredPeriodicHosts(VecDeque<Deferred
 
 /// Same-host continuation preserved behind the strict retry frontier.
 struct DeferredHost {
+    /// A cap-side mismatch cannot advance, but only native review may authorize a second bend.
+    needs_review: bool,
     seed: Rc<PeriodicVisits>,
     visits: Rc<PeriodicVisits>,
     ordinal: usize,
@@ -181,6 +186,7 @@ impl ExactGeographicChartInventory {
             allow_shared,
         };
         while let Some(DeferredHost {
+            needs_review,
             seed,
             visits,
             ordinal,
@@ -188,6 +194,31 @@ impl ExactGeographicChartInventory {
         }) = deferred.0.pop_front()
         {
             work.charge_into_error(1)?;
+            if needs_review {
+                let Some(drawing) = self.realize_periodic_move(
+                    prepared,
+                    &visits,
+                    grid,
+                    None,
+                    allow_shared,
+                    false,
+                    work,
+                )?
+                else {
+                    continue;
+                };
+                let PeriodicHostReview::Changed {
+                    ordinal: changed,
+                    targets,
+                } = certify(&drawing.chart, &drawing.stations, !seed.is_empty(), work)?
+                else {
+                    continue;
+                };
+                work.charge_product_into_error(targets.len(), 1)?;
+                if changed != ordinal || !targets.contains(&source) {
+                    continue;
+                }
+            }
             let mut frontier = RetryFrontier::new();
             retry.queue(&visits, Some(ordinal), None, &[source], &mut frontier, work)?;
             let result = retry.run(
@@ -249,9 +280,10 @@ impl HostRetry<'_> {
                     Rc::clone(&choice.parent),
                     choice.conflict,
                     choice.shared.clone(),
+                    choice.cap,
                 )
             },
-            |((source, at, wrapped, parent, conflict, shared), knot), frontier, work| {
+            |((source, at, wrapped, parent, conflict, shared, cap), knot), frontier, work| {
                 let source_index = source.0 as usize;
                 let gap = PeriodicGap {
                     source: source_index,
@@ -323,6 +355,19 @@ impl HostRetry<'_> {
                         Ok(by_link)
                     }
                 })?;
+                if let (Some(cap), Some(ordinal)) = (cap, conflict)
+                    && cap.misses(prepared, source_index, ordinal, &visits, work)?
+                {
+                    work.charge_into_error(1)?;
+                    deferred.0.push_back(DeferredHost {
+                        needs_review: true,
+                        seed: Rc::clone(seed),
+                        visits: Rc::new(visits),
+                        ordinal,
+                        source,
+                    });
+                    return Ok(Review::Decline);
+                }
                 let mut intermediate = InitialShared::None;
                 let ledger = shared.as_ref().map(|_| &mut intermediate);
                 let Some(super::RealizedPeriodicMove {
@@ -382,6 +427,7 @@ impl HostRetry<'_> {
                         if targets.contains(&source) {
                             work.charge_into_error(1)?;
                             deferred.0.push_back(DeferredHost {
+                                needs_review: false,
                                 seed: Rc::clone(seed),
                                 visits: Rc::new(visits),
                                 ordinal,
@@ -422,6 +468,14 @@ impl HostRetry<'_> {
             let piece = prepared.base_piece(i);
             let [signed_a, signed_b] = prepared.geometry.edge_endpoints(i);
             let wrapped = !signed_b.x.try_eq_with_work(&piece.end.x, work)?;
+            let cap = if !wrapped
+                && targets.len() == 1
+                && let Some(ordinal) = conflict
+            {
+                cap::CapHost::for_source(self, edge, ordinal, work)?
+            } else {
+                None
+            };
             let mut p = start.try_clone_with_work(work)?;
             let mut q = end.try_clone_with_work(work)?;
             if wrapped {
@@ -528,6 +582,7 @@ impl HostRetry<'_> {
                             parent: Rc::clone(parent),
                             conflict,
                             shared: shared.cloned(),
+                            cap,
                             cursor,
                         },
                         work,
