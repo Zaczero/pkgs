@@ -216,39 +216,9 @@ pub(crate) fn shortest_line(
             operation,
             None,
         )?;
-        match (admission.left, admission.right) {
-            (GeometryInput::One(_), GeometryInput::Many(_)) => {
-                let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
-                crate::dispatch::dispatch_binary_geometry_admitted_with_resolver(
-                    py,
-                    &admission,
-                    crate::dispatch::MetricResolver::GeographicCarry,
-                    false,
-                    false,
-                    move |left, right, ctx| {
-                        ctx.with_source_arc_context(|source_context| {
-                            shortest_line_array_output(&resolved, left, right, ctx, source_context)
-                        })
-                    },
-                )
-            },
-            (GeometryInput::Many(_), GeometryInput::One(_)) => {
-                let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
-                crate::dispatch::dispatch_binary_geometry_admitted_with_resolver(
-                    py,
-                    &admission,
-                    crate::dispatch::MetricResolver::GeographicCarry,
-                    false,
-                    false,
-                    move |left, right, ctx| {
-                        ctx.with_source_arc_context(|source_context| {
-                            shortest_line_array_output(&resolved, left, right, ctx, source_context)
-                        })
-                    },
-                )
-            },
+        let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
+        let paired_arrays = match (admission.left, admission.right) {
             (GeometryInput::One(left), GeometryInput::One(right)) => {
-                let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
                 let left_plan = left.prepared_plan();
                 let right_plan = right.prepared_plan();
                 let frame_cache_arcs = matches!(&resolved, crate::crs::ResolvedMetric::Geodesic(_))
@@ -283,24 +253,25 @@ pub(crate) fn shortest_line(
                 } else {
                     shape
                 };
-                crate::Typed(PyGeometry::with_frame(shape, admission.frame)).into_py_any(py)
+                return crate::Typed(PyGeometry::with_frame(shape, admission.frame))
+                    .into_py_any(py);
             },
-            (GeometryInput::Many(_), GeometryInput::Many(_)) => {
-                let resolved = crate::crs::ResolvedMetric::from_model(&model)?;
-                crate::dispatch::dispatch_binary_geometry_admitted_with_resolver(
-                    py,
-                    &admission,
-                    crate::dispatch::MetricResolver::GeographicCarry,
-                    false,
-                    matches!(&resolved, crate::crs::ResolvedMetric::Geodesic(_)),
-                    move |left, right, ctx| {
-                        ctx.with_source_arc_context(|source_context| {
-                            shortest_line_array_output(&resolved, left, right, ctx, source_context)
-                        })
-                    },
-                )
+            (GeometryInput::One(_), GeometryInput::Many(_))
+            | (GeometryInput::Many(_), GeometryInput::One(_)) => false,
+            (GeometryInput::Many(_), GeometryInput::Many(_)) => true,
+        };
+        crate::dispatch::dispatch_binary_geometry_admitted_with_resolver(
+            py,
+            &admission,
+            crate::dispatch::MetricResolver::GeographicCarry,
+            false,
+            paired_arrays && matches!(&resolved, crate::crs::ResolvedMetric::Geodesic(_)),
+            move |left, right, ctx| {
+                ctx.with_source_arc_context(|source_context| {
+                    shortest_line_array_output(&resolved, left, right, ctx, source_context)
+                })
             },
-        }
+        )
     })
 }
 
