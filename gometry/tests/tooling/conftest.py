@@ -154,7 +154,7 @@ def installed_runtime_fixture(
     # optimized, stripped bytes through the real wheel-subject path instead.
     if release:
         write_wheel_source_manifest(wheel, source, prepared, target)
-        return RuntimeFixture(root, wheel, wheel, source, prepared, target)
+        return RuntimeFixture(wheel, wheel, source, prepared, target)
 
     interpreter = runtime_artifact._runtime_interpreter()
     environment = os.environ.copy()
@@ -207,4 +207,4 @@ def installed_runtime_fixture(
     path.write_text(json.dumps(receipt), encoding='utf-8')
     quality_runtime.read_quality_receipt(root)
     quality_runtime.validate_quality_producer_inputs(root, receipt)
-    return RuntimeFixture(root, path, wheel.resolve(), source, prepared, target)
+    return RuntimeFixture(path, wheel.resolve(), source, prepared, target)

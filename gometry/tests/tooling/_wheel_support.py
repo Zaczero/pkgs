@@ -12,22 +12,48 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import _artifact_common as artifact_common
+import runtime_artifact
 import source_artifact
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from benchmark_runtime import BenchmarkRuntime
 
 
 @dataclass(frozen=True)
 class RuntimeFixture:
     """An installed runtime represented by a private, unattributed benchmark subject."""
 
-    root: Path
     subject_path: Path
     wheel_path: Path
     source: dict[str, Any]
     prepared_inputs: dict[str, Any]
     target: str
+
+    def verify_loaded(self) -> BenchmarkRuntime:
+        """Bind the already-imported test runtime to this subject's verified bytes."""
+        # Consumers of this fixture install the benchmark support import path.
+        import benchmark_runtime
+
+        subject = benchmark_runtime.load_subject(self.subject_path)
+        package_root = benchmark_runtime.package_root_for_subject(subject)
+        admission, wheel_path, wheel_item = benchmark_runtime._inspect_subject(
+            subject, package_root
+        )
+        # Unlike a benchmark child, pytest has already imported Gometry. The
+        # post-import verifier checks those resident module paths and hashes.
+        runtime = runtime_artifact.verify_admitted_runtime(admission)
+        return benchmark_runtime.BenchmarkRuntime(
+            subject=subject,
+            admission=admission,
+            runtime=runtime,
+            receipt_path=self.subject_path.resolve(),
+            receipt_sha256=subject['receipt_sha256'],
+            wheel_path=wheel_path,
+            wheel_item=wheel_item,
+            package_root=package_root,
+        )
 
 
 def write_wheel_source_manifest(

@@ -343,7 +343,7 @@ def test_driver_withholds_permission_for_an_identity_from_another_subject(
     tmp_path: Path,
     installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    session = installed_runtime_fixture.verify_loaded()
     subject = session.subject
     case = tmp_path / 'forged-ready.py'
     marker = tmp_path / 'permission-granted'

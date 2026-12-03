@@ -1113,11 +1113,18 @@ def test_runtime_preimport_resolution_rejects_an_installed_fallback(
         runtime_artifact.check_runtime_resolution(admission)
 
 
+def test_runtime_preimport_resolution_rejects_an_already_loaded_facade() -> None:
+    facade = Path(sys.modules['gometry'].__file__)
+
+    with pytest.raises(AssertionError, match='imported before benchmark'):
+        runtime_artifact.check_import_resolution(facade)
+
+
 def test_runtime_completion_rechecks_admitted_package_bytes(
     monkeypatch: pytest.MonkeyPatch,
     installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    session = installed_runtime_fixture.verify_loaded()
     runtime_artifact.verify_runtime_completion(session.admission, session.runtime)
 
     monkeypatch.setattr(runtime_artifact, 'python_member_hashes', lambda _path: {})
@@ -1134,16 +1141,14 @@ def test_runtime_admission_uses_receipt_without_build_tools(
 
     monkeypatch.setattr(quality_runtime, '_tool_output', unexpected_build_tool)
     monkeypatch.setattr(quality_runtime, 'cargo_metadata', unexpected_build_tool)
-    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    session = installed_runtime_fixture.verify_loaded()
     runtime_artifact.verify_runtime_completion(session.admission, session.runtime)
 
 
 def test_runtime_verification_rejects_a_mismatched_build_profile(
     installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    admission = benchmark_runtime.admit_runtime(
-        installed_runtime_fixture.subject_path
-    ).admission
+    admission = installed_runtime_fixture.verify_loaded().admission
     build = admission.receipt['build']
     wrong_profile = (
         release_artifact.RELEASE_PROFILE if build['profile'] == 'dev' else 'dev'
@@ -1171,14 +1176,11 @@ def test_runtime_admission_rejects_package_or_extension_from_another_tree(
     tmp_path: Path,
     member: str,
     message: str,
-    monkeypatch: pytest.MonkeyPatch,
     installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    fixture = installed_runtime_fixture
-    session = benchmark_runtime.admit_runtime(fixture.subject_path)
+    session = installed_runtime_fixture.verify_loaded()
     receipt = session.admission.receipt
     original_root = session.package_root
-    monkeypatch.setattr(runtime_artifact, '_resident_gometry_modules', dict)
     alternate_root = tmp_path / 'alternate-site-packages'
 
     def link_or_copy(source: str, destination: str) -> str:
@@ -1217,7 +1219,7 @@ def test_runtime_admission_rejects_package_or_extension_from_another_tree(
     )
     with pytest.raises(error, match=message):
         runtime_artifact.inspect_runtime_inputs(
-            fixture.root,
+            session.admission.root,
             expected_wheel=session.wheel_path,
             build_receipt={**receipt, 'package_root': str(alternate_root)},
         )
@@ -1650,7 +1652,7 @@ def test_null_commit_still_binds_actual_python_and_wheel_bytes(
     tmp_path: Path,
     installed_runtime_fixture: RuntimeFixture,
 ) -> None:
-    session = benchmark_runtime.admit_runtime(installed_runtime_fixture.subject_path)
+    session = installed_runtime_fixture.verify_loaded()
     subject = session.subject
     identity = session.collect_identity()
     binding = identity['runtime_binding']
