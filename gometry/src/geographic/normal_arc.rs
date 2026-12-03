@@ -4204,7 +4204,9 @@ mod tests {
         // numeric extents are not exact source identities.
         let expected = 2.449_293_598_294_706_4e-16;
         let extent = |arc: &NormalArc| {
-            ExactRational::from_dyadic(arc.angle().clone()).round().unwrap()
+            ExactRational::from_dyadic(arc.angle().clone())
+                .round()
+                .unwrap()
         };
         let angle = extent(&arc);
         for measured in [angle, extent(&wide)] {
@@ -4288,7 +4290,7 @@ mod tests {
             .unwrap();
         // The metric extent is numerical; compare at its retained scale,
         // not after rounding this half-subnormal radian to zero.
-        let ratio = ExactRational::new(arc.angle().clone(), tiny.clone()).unwrap();
+        let ratio = ExactRational::new(arc.angle().clone(), tiny).unwrap();
         assert!((ratio.round().unwrap() - 1.0).abs() <= 8.0 * f64::EPSILON);
         let (normal, _) = arc.differential(0.0);
         assert!(normal.into_iter().all(f64::is_finite));
