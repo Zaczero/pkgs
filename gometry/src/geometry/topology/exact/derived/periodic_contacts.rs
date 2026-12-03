@@ -513,6 +513,25 @@ impl PeriodicVisitGroup {
     fn representative(&self) -> &PeriodicVisit {
         Self::first_visit(&self.visits)
     }
+
+    fn record_backed_atom(&self, atoms: &mut Vec<usize>, work: &mut impl Work) -> Result<()> {
+        if self.representative().contact.is_some() {
+            work.charge_into_error(1)?;
+            atoms.push(self.original_atom);
+        }
+        Ok(())
+    }
+}
+
+/// A blocked interval proves one encounter, not two stations on that atom.
+/// The sorted IDs also form the lookup key for the fully proved blocked set.
+fn distinct_backed_atoms(atoms: &mut [usize], work: &mut impl Work) -> Result<bool> {
+    if atoms.len() < 2 {
+        return Ok(true);
+    }
+    ordering::try_sort_with_work(atoms, work)?;
+    work.charge_product_into_error(atoms.len(), 1)?;
+    Ok(!atoms.array_windows().any(|[a, b]| a == b))
 }
 
 /// An append-only discovery roster; only arrived ordinals may resolve a group.
@@ -3565,6 +3584,9 @@ impl ExactGeographicChartInventory {
     /// shared-seed review leaves private edits to its continuation. A shared
     /// visit transports one physical parameter through each directed owner range.
     /// A drained roster is not a verdict on unrepresented aliases or clocks.
+    /// In joint mode the reviewer must defer or decline words with a backed
+    /// contact. Two groups backed by the same original atom cannot qualify,
+    /// so the search may skip the reviewer for those words.
     pub(in crate::geometry::topology) fn search_finite_periodic_words<T, W: Work>(
         &self,
         prepared: &PeriodicMovedSource,
@@ -3867,9 +3889,13 @@ impl ExactGeographicChartInventory {
             work.charge_product_into_error(optional.len(), 1)?;
             optional.clear();
             let mut physical = Vec::new();
+            let mut obligations = Vec::new();
             for group in roster.select(word) {
                 work.charge_product_into_error(group.visits.len().wrapping_add(1), 1)?;
                 optional.extend(group.visits.iter().cloned());
+                if joint {
+                    group.record_backed_atom(&mut obligations, work)?;
+                }
                 physical.push(group);
             }
             ordering::try_sort_by_with_work(&mut physical, work, |a, b, work| {
@@ -3933,6 +3959,12 @@ impl ExactGeographicChartInventory {
             if !self.periodic_private_words_read_back(prepared, &optional, work)? {
                 return Ok(SharedWord::Rejected);
             }
+            // A joint backed drawing can only be deferred, never accepted outright.
+            // Its original-atom key must be admissible before realizing the chart.
+            // Shared-seed reviewers have their own continuations; do not prune them.
+            if joint && !distinct_backed_atoms(&mut obligations, work)? {
+                return Ok(SharedWord::Unsupported);
+            }
             if let Some(RealizedPeriodicMove {
                 chart,
                 synthetic,
@@ -3952,13 +3984,11 @@ impl ExactGeographicChartInventory {
                         gains_membership,
                     } => {
                         let mut keys = Vec::new();
-                        let mut obligations = Vec::new();
                         for group in roster.select(word) {
                             work.charge_into_error(1)?;
                             let visit = group.representative();
-                            if visit.contact.is_some() {
-                                work.charge_into_error(1)?;
-                                obligations.push(group.original_atom);
+                            if !joint {
+                                group.record_backed_atom(&mut obligations, work)?;
                             }
                             let ExactQuotientKey::Coordinate(p) = &visit.key else {
                                 return Ok(SharedWord::Unsupported);
@@ -3969,12 +3999,8 @@ impl ExactGeographicChartInventory {
                             );
                             keys.push(crate::geometry::PointKey::new(xy));
                         }
-                        ordering::try_sort_with_work(&mut obligations, work)?;
-                        work.charge_product_into_error(obligations.len(), 1)?;
-                        // A blocked interval proves one encounter, not two
-                        // sites on that same atom. Distinct atoms owe distinct proofs.
                         if obligations.is_empty()
-                            || obligations.array_windows().any(|[a, b]| a == b)
+                            || (!joint && !distinct_backed_atoms(&mut obligations, work)?)
                         {
                             return Ok(SharedWord::Unsupported);
                         }
