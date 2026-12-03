@@ -2547,12 +2547,29 @@ impl ExactGeographicChartInventory {
         let Some(pieces) = prepared.contracted.remove_zero_pieces(pieces, work)? else {
             return Ok(None);
         };
-        let mut chart = ChartNoder {
+        let noder = ChartNoder {
             frame: self.frame,
             pieces: &pieces,
             source: geometry,
-        }
-        .node_with_work(&mut ProofNodingGrowth, work)?;
+        };
+        let mut chart = if !prepared.strict_pin_gaps.is_empty()
+            && shared.is_none()
+            && !allow_shared
+            && !independent_sites
+            && !prepared.clustered
+            && prepared.contracted.is_empty()
+            && prepared.forced_wire_joins.is_empty()
+        {
+            // Every required/optional station and signed seam split is now a
+            // piece endpoint. This strict word allows no extra partition port;
+            // refining an interior clock would only make its verifier decline.
+            let Some(chart) = noder.node_prescribed_partitions(work)? else {
+                return Ok(None);
+            };
+            chart
+        } else {
+            noder.node_with_work(&mut ProofNodingGrowth, work)?
+        };
         // Contraction never authorizes a *new* bundle. The native signed
         // verifier checks that any surviving bundle already existed at
         // exactly these directed original clocks.
