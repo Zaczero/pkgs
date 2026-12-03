@@ -204,7 +204,16 @@ fn joint_union_keeps_both_roots_exterior_on_reentry() {
     let mut caps = parts.iter().filter(|p| matches!(p, Shape::Polygon(_)));
     let cap = caps.next().expect("one recovered cap");
     assert!(caps.next().is_none());
-    assert_eq!(set_area_locations(cap)(&PROBES), [Loc::Exterior; 2]);
+    let locate = set_area_locations(cap);
+    assert_eq!(locate(&PROBES), [Loc::Exterior; 2]);
+    // These are the first certified bends, not just bends on a compatible side.
+    // A flat edit from the A/B crossing to (-129,74) also leaves the west
+    // probe outside A, but would create a new shared interval on B's rim.
+    assert_eq!(locate(&[(3., 71.), (-119., 73.), (-129., 74.)]), [
+        Loc::Boundary,
+        Loc::Boundary,
+        Loc::Interior,
+    ]);
     let points = parts
         .iter()
         .filter(|p| !matches!(p, Shape::Polygon(_)))
