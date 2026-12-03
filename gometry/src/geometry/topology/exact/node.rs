@@ -49,43 +49,16 @@ fn compare_keys_with_work(
 impl<S: ChartNodingSource> ChartNoder<'_, S> {
     #[expect(
         clippy::indexing_slicing,
-        reason = "piece, port, quotient-node, and atom IDs index dense columns emitted by this noder"
+        reason = "the ordered cut indices are issued by this same immutable tree"
     )]
     pub(in crate::geometry::topology) fn node_with_work<W: Work>(
         &self,
         budget: &mut impl NodingGrowth,
         work: &mut W,
     ) -> Result<NodedExactChart> {
-        let cut_capacity = self
-            .pieces
-            .len()
-            .checked_mul(2)
-            .ok_or(ResourceError::SizeOverflow)?;
-        work.charge_into_error(
-            u64::try_from(cut_capacity).map_err(|_| ResourceError::SizeOverflow)?,
-        )?;
-        let mut cuts = FallibleAvl::with_capacity(cut_capacity);
-        for piece in self.pieces {
-            work.charge_into_error(1)?;
-            cuts.insert_with_work(
-                CutEvent {
-                    piece: piece.id,
-                    parameter: ExactRational::zero(),
-                    point: piece.start.clone(),
-                },
-                work,
-                &mut compare_cuts_with_work,
-            )?;
-            cuts.insert_with_work(
-                CutEvent {
-                    piece: piece.id,
-                    parameter: ExactRational::one(),
-                    point: piece.end.clone(),
-                },
-                work,
-                &mut compare_cuts_with_work,
-            )?;
-        }
+        // A piece owns both fixed ends. Refinement checks endpoint contacts but
+        // only stores new interior partition clocks in this tree.
+        let mut cuts = FallibleAvl::with_capacity(0);
         let source_keys = self.source_quotient_keys_with_work(work)?;
         let node_capacity = source_keys
             .len()
@@ -116,42 +89,13 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
         let complete =
             self.refine_contacts::<false, W>(&mut cuts, &mut constructed_nodes, budget, work)?;
         debug_assert!(complete, "full noding retains all discovered interior cuts");
-        let cut_order = cuts.in_order_indices_with_work(work)?;
-        work.charge_into_error(
-            u64::try_from(self.pieces.len()).map_err(|_| ResourceError::SizeOverflow)?,
+        drop(constructed_nodes);
+        let order = cuts.in_order_indices_with_work(work)?;
+        let occurrences = self.partition_occurrences(
+            order.into_iter().map(|index| &cuts.nodes[index].value),
+            work,
         )?;
-        let mut occurrences = Vec::with_capacity(self.pieces.len());
-        let mut previous_piece = None;
-        let mut previous_cut: Option<usize> = None;
-        for cut_index in cut_order {
-            work.charge_into_error(1)?;
-            let cut = &cuts.nodes[cut_index].value;
-            if previous_piece != Some(cut.piece) {
-                previous_piece = Some(cut.piece);
-                previous_cut = None;
-            }
-            if let Some(start_index) = previous_cut {
-                let start = &cuts.nodes[start_index].value;
-                work.charge_into_error(1)?;
-                if !start.point.same_position(&cut.point)? {
-                    let piece = &self.pieces[cut.piece.0 as usize];
-                    work.charge_into_error(1)?;
-                    occurrences.push(AtomOccurrence {
-                        start: start.point.clone(),
-                        end: cut.point.clone(),
-                        source_edge: piece.source_edge,
-                        source_range: piece.source_range.compose_with_work(
-                            &start.parameter,
-                            &cut.parameter,
-                            work,
-                        )?,
-                        lift: piece.lift,
-                    });
-                }
-            }
-            previous_cut = Some(cut_index);
-        }
-
+        drop(cuts);
         self.materialize_occurrences_with_work(occurrences, budget, work)
     }
 
@@ -191,11 +135,9 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
         budget: &mut impl NodingGrowth,
         work: &mut W,
     ) -> Result<bool> {
-        if PRESCRIBED {
-            // No source/cut staging precedes proof-only refinement. Admit
-            // its three parallel broadphase columns before reserving them.
-            work.charge_product_into_error(self.pieces.len(), 3)?;
-        }
+        // Charge all three columns before reserving them, including when
+        // discovery begins without any preallocated endpoint events.
+        work.charge_product_into_error(self.pieces.len(), 3)?;
         let mut proxy_piece_ids = Vec::with_capacity(self.pieces.len());
         let mut proxies = Vec::with_capacity(self.pieces.len());
         let mut proxyable = Vec::with_capacity(self.pieces.len());
@@ -300,26 +242,71 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
         &self,
         work: &mut impl Work,
     ) -> Result<NodedExactChart> {
-        work.charge_product_into_error(self.pieces.len(), 1)?;
-        let mut occurrences = Vec::with_capacity(self.pieces.len());
-        for piece in self.pieces {
-            work.charge_into_error(1)?;
-            if !piece.start.try_eq_with_work(&piece.end, work)? {
-                occurrences.push(AtomOccurrence {
-                    start: piece.start.try_clone_with_work(work)?,
-                    end: piece.end.try_clone_with_work(work)?,
-                    source_edge: piece.source_edge,
-                    source_range: super::ExactSourceRange {
-                        start: piece.source_range.start.try_clone_with_work(work)?,
-                        end: piece.source_range.end.try_clone_with_work(work)?,
-                    },
-                    lift: piece.lift,
-                });
-            }
-        }
+        let occurrences = self.partition_occurrences(std::iter::empty(), work)?;
         // These are proof-view representation cuts of an already-sized
         // candidate, not generated output controlled by approximation tolerance.
         self.materialize_occurrences_with_work(occurrences, &mut ProofNodingGrowth, work)
+    }
+
+    /// Join the dense piece sequence with its sparse, piece/clock-ordered cuts.
+    /// A piece without interior contacts retains its original directed range;
+    /// split pieces compose each local clock with their source interval.
+    fn partition_occurrences<'cut>(
+        &self,
+        interior: impl ExactSizeIterator<Item = &'cut CutEvent>,
+        work: &mut impl Work,
+    ) -> Result<Vec<AtomOccurrence>> {
+        let capacity = self
+            .pieces
+            .len()
+            .checked_add(interior.len())
+            .ok_or(ResourceError::SizeOverflow)?;
+        work.charge_product_into_error(capacity, 1)?;
+        let mut occurrences = Vec::with_capacity(capacity);
+        let mut cuts = interior.peekable();
+        let zero = ExactRational::zero();
+        let one = ExactRational::one();
+        for piece in self.pieces {
+            work.charge_into_error(1)?;
+            if cuts.peek().is_none_or(|cut| cut.piece != piece.id) {
+                if !piece.start.try_eq_with_work(&piece.end, work)? {
+                    occurrences.push(AtomOccurrence {
+                        start: piece.start.try_clone_with_work(work)?,
+                        end: piece.end.try_clone_with_work(work)?,
+                        source_edge: piece.source_edge,
+                        source_range: super::ExactSourceRange {
+                            start: piece.source_range.start.try_clone_with_work(work)?,
+                            end: piece.source_range.end.try_clone_with_work(work)?,
+                        },
+                        lift: piece.lift,
+                    });
+                }
+                continue;
+            }
+            let ends = std::iter::from_fn(|| cuts.next_if(|cut| cut.piece == piece.id))
+                .map(|cut| (&cut.point, &cut.parameter));
+            let mut previous = (&piece.start, &zero);
+            for (end, clock) in ends.chain([(&piece.end, &one)]) {
+                work.charge_into_error(1)?;
+                if !previous.0.try_eq_with_work(end, work)? {
+                    occurrences.push(AtomOccurrence {
+                        start: previous.0.try_clone_with_work(work)?,
+                        end: end.try_clone_with_work(work)?,
+                        source_edge: piece.source_edge,
+                        source_range: piece
+                            .source_range
+                            .compose_with_work(previous.1, clock, work)?,
+                        lift: piece.lift,
+                    });
+                }
+                previous = (end, clock);
+            }
+        }
+        debug_assert!(
+            cuts.peek().is_none(),
+            "refinement issues cuts only for admitted pieces"
+        );
+        Ok(occurrences)
     }
 
     /// Intern admitted occurrence ports and retain their original directed uses.
