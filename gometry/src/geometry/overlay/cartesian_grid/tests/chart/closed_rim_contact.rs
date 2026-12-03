@@ -145,7 +145,7 @@ fn closed_contact_retains_the_original_positive_point(
             crate::error::ErrorKind::Geometry(GeometryErrorKind::GeographicGridWorkLimit { .. })
         ));
     }
-    if let OccupiedSide::Cap = side {
+    if matches!(side, OccupiedSide::Cap) {
         // The west visit is unmarked here. The authored east point
         // can keep its strict inside host and must not be attached.
         let strict = ready(run(vec![cap, east], OverlayOp::Union, 500_000).unwrap());

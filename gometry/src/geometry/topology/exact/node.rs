@@ -302,8 +302,9 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
                 previous = (end, clock);
             }
         }
-        debug_assert!(
-            cuts.peek().is_none(),
+        debug_assert_eq!(
+            cuts.len(),
+            0,
             "refinement issues cuts only for admitted pieces"
         );
         Ok(occurrences)
