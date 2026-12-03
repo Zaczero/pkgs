@@ -1,8 +1,8 @@
 //! A bounded region crossing a cap keeps its faces, crossing fields and independent point roots.
 
 use super::*;
-use crate::geometry::relate::Loc;
 use crate::geometry::Point;
+use crate::geometry::relate::Loc;
 
 fn hosts(frame: crate::geographic::GeographicFrame, shape: &Shape) -> [Loc; 5] {
     let sites = [(34., 73.), (34., 75.), (28., 75.), (28., 73.), (34., 80.)];
