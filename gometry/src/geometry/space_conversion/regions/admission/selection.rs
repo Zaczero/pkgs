@@ -18,7 +18,6 @@ use super::{
 };
 use crate::crs::{CoordinateMapUse, SourceNominationCell};
 use crate::geometry::graph::selected_layout;
-use crate::geometry::interval::Interval;
 use crate::geometry::{Bounds, ExactRational, Point, TopologyDomain};
 
 /// One demanded product's native first-success evidence and complete geometry.
@@ -37,8 +36,6 @@ struct GeometryUse {
     probe: usize,
     /// Complete current native geometry inputs, including one-sided approaches.
     bounds: Bounds,
-    /// Optional transport for separation of genuinely different areal banks.
-    image: Option<[Interval; 2]>,
 }
 
 impl SourceObligations {
@@ -212,7 +209,6 @@ impl SourceObligations {
                     ordinal: *ordinal,
                     probe: *probe,
                     bounds,
-                    image: None,
                 }
             });
             uses.push(QualifiedUse {
@@ -224,83 +220,71 @@ impl SourceObligations {
         if pieces.is_empty() || probes.has_failed_observations() {
             return Ok(None);
         }
-        // Each group needs a genuine complete common programme/bank law. The
-        // ordinal merely groups authentic observations on this held request.
-        let mut groups = std::collections::BTreeMap::<i32, Vec<&GeometryUse>>::new();
-        for geometry in uses.iter().filter_map(|use_| use_.geometry.as_ref()) {
-            groups.entry(geometry.ordinal).or_default().push(geometry);
-        }
-        let all_inputs = uses
-            .iter()
-            .filter_map(|use_| use_.geometry.as_ref())
-            .map(|geometry| {
-                (
-                    geometry.bounds,
-                    probes
-                        .successful(geometry.probe)
-                        .expect("qualified native observation"),
-                )
-            })
-            .collect::<Vec<_>>();
-        let common = if all_inputs.is_empty() {
-            None
-        } else {
-            coordinates.coordinate_boxes_regularity_observed(&all_inputs)?
+        let geometry = uses.iter().filter_map(|use_| use_.geometry.as_ref());
+        let input = |g: &GeometryUse| {
+            (
+                g.bounds,
+                probes
+                    .successful(g.probe)
+                    .expect("qualified native observation"),
+            )
+        };
+        let common = {
+            let inputs = geometry.clone().map(input).collect::<Vec<_>>();
+            if inputs.is_empty() {
+                None
+            } else {
+                coordinates.coordinate_boxes_regularity_observed(&inputs)?
+            }
         };
         let joint_bank = common.is_some();
         let areal = selection.faces.iter().any(|selected| *selected);
         let mut reversed = common.map(|common| common.reversed()).transpose()?;
-        for group in groups.values().filter(|_| !joint_bank) {
-            let inputs = group
-                .iter()
-                .map(|geometry| {
-                    (
-                        geometry.bounds,
-                        probes
-                            .successful(geometry.probe)
-                            .expect("qualified native observation"),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let Some(common) = coordinates.coordinate_boxes_regularity_observed(&inputs)? else {
-                return Ok(None);
-            };
-            let group_reversed = common.reversed()?;
-            if areal && reversed.is_some_and(|previous| previous != group_reversed) {
-                return Ok(None);
+        if !joint_bank {
+            // Only independent programmes need per-ordinal proof. An ordinal
+            // groups authentic observations; it does not certify a bank.
+            let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for g in geometry.clone() {
+                groups.entry(g.ordinal).or_default().push(input(g));
             }
-            reversed = Some(group_reversed);
-        }
-        let group_count = groups.len();
-        drop(groups);
-        if areal && !joint_bank {
-            if group_count > 1 {
-                for use_ in &mut uses {
-                    if let Some(geometry) = &mut use_.geometry {
-                        geometry.image = coordinates
-                            .coordinate_box_image_observed(
-                                geometry.bounds,
-                                probes
-                                    .successful(geometry.probe)
-                                    .expect("qualified native observation"),
-                            )?
-                            .map(|image| image.image);
-                    }
+            let separate_images = areal && groups.len() > 1;
+            for inputs in groups.into_values() {
+                let Some(common) = coordinates.coordinate_boxes_regularity_observed(&inputs)?
+                else {
+                    return Ok(None);
+                };
+                let group_reversed = common.reversed()?;
+                if areal && reversed.is_some_and(|previous| previous != group_reversed) {
+                    return Ok(None);
                 }
+                reversed = Some(group_reversed);
             }
-            let mut remaining = uses.iter().filter_map(|use_| use_.geometry.as_ref());
-            while let Some(a) = remaining.next() {
-                for b in remaining.clone() {
-                    if a.ordinal == b.ordinal {
-                        continue;
-                    }
-                    let (Some(left), Some(right)) = (&a.image, &b.image) else {
-                        return Ok(None);
-                    };
-                    if !left.iter().zip(right).any(|(left, right)| {
-                        left.upper() < right.lower() || right.upper() < left.lower()
-                    }) {
-                        return Ok(None);
+            if separate_images {
+                let images = geometry
+                    .map(|g| {
+                        let (bounds, observation) = input(g);
+                        Ok((
+                            g.ordinal,
+                            coordinates
+                                .coordinate_box_image_observed(bounds, observation)?
+                                .map(|image| image.image),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut remaining = images.iter();
+                while let Some((ordinal, a)) = remaining.next() {
+                    for (other, b) in remaining.clone() {
+                        if ordinal == other {
+                            continue;
+                        }
+                        let (Some(left), Some(right)) = (a, b) else {
+                            return Ok(None);
+                        };
+                        if !left.iter().zip(right).any(|(left, right)| {
+                            left.upper() < right.lower() || right.upper() < left.lower()
+                        }) {
+                            return Ok(None);
+                        }
                     }
                 }
             }
