@@ -32,6 +32,7 @@ from summarize_bench import (
     _load_all_blocks,
     _parse_public_operations,
     load_run_artifacts,
+    scaling_unit_label,
     validate_exact_paired_matrix,
 )
 
@@ -382,7 +383,7 @@ def on_pre_build(config, **_kwargs):
         by_curve.items(), key=lambda item: DOMAIN_ORDER.index(item[1][0].meta.domain)
     ):
         selected.sort(key=lambda row: row.meta.scaling['point'])
-        scaling = selected[0].meta.scaling
+        unit = selected[0].meta.scaling['unit']
         label = selected[0].meta.label
         cards.extend((
             '<div class="benchmark-scaling-card" markdown="1">',
@@ -397,19 +398,22 @@ def on_pre_build(config, **_kwargs):
                 'Bounding-box candidates, without exact predicate refinement.',
                 '',
             ))
-        measurements = '; '.join(
-            f'{row.meta.scaling["point"]:g} {scaling["unit"]}: '
-            f'gometry {_humanize_seconds(row.gometry.median)}, '
-            f'{row.meta.competitor_label} {_humanize_seconds(row.competitor.median)}'
-            for row in selected
-        )
+        measurements = []
+        for row in selected:
+            point = row.meta.scaling['point']
+            measurements.append(
+                f'{point:g} {scaling_unit_label(unit, point)}: '
+                f'gometry {_humanize_seconds(row.gometry.median)}, '
+                f'{row.meta.competitor_label} {_humanize_seconds(row.competitor.median)}'
+            )
+        measurement_text = '; '.join(measurements)
         for dark in (False, True):
             figure = _render_curve(selected, dark=dark)
             theme = 'dark' if dark else 'light'
             save(figure, _ROOT / f'docs/assets/benchmark-{curve}-{theme}.svg')
             plt.close(figure)
             cards.extend((
-                f'![{label}. Median call times — {measurements}.]'
+                f'![{label}. Median call times — {measurement_text}.]'
                 f'(assets/benchmark-{curve}-{theme}.svg#only-{theme})',
                 '',
             ))
@@ -417,8 +421,11 @@ def on_pre_build(config, **_kwargs):
         if curve == 'spatial-index-cardinality':
             _update_readme_takeaway(_index_takeaway(last))
         point = last.meta.scaling['point']
-        unit = scaling['unit']
-        size = f'{point:.0%}' if unit == 'fraction' else f'{point:,} {unit}'
+        size = (
+            f'{point:.0%}'
+            if unit == 'fraction'
+            else f'{point:,} {scaling_unit_label(unit, point)}'
+        )
         verdict = (
             f'gometry {last.status}'
             if last.status in {'faster', 'slower'}
