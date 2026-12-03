@@ -7497,32 +7497,25 @@ fn chart_grid_keeps_both_bands_beyond_mandatory_partial_parallels() {
     ));
 }
 
-#[test]
-fn chart_grid_reuses_a_measured_periodic_row_with_four_exterior_tails() {
-    use crate::geometry::Component;
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context =
-        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
-    let run = |shapes, op, budget| {
-        let mut work = GridWork::new("Chart periodic mixed row", budget);
-        GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(shapes, &[]), op)
-    };
+fn measured_periodic_belt(grid: &ChartGridFixture) -> Shape {
     let outer =
         parse("POLYGON ZM((0 70 10 100,90 75 10 100,180 80 10 100,-90 75 10 100,0 70 10 100))");
     let inner =
         parse("POLYGON ZM((0 81 50 100,90 86 50 100,180 84 50 100,-90 86 50 100,0 81 50 100))");
-    let belt = ready(run(vec![outer, inner], OverlayOp::Difference, 500_000).unwrap());
+    grid.select(vec![outer, inner], OverlayOp::Difference)
+}
+
+#[test]
+fn chart_grid_measured_periodic_row_preserves_tail_ownership_on_reentry() {
+    use crate::geometry::Component;
+
+    let grid = ChartGridFixture::new("Chart periodic mixed row");
+    let belt = measured_periodic_belt(&grid);
+    let access = || Ok(&grid.metric);
+    let context = SourceArcContext::new(grid.domain(), Some(&access));
     let meridians =
         parse("MULTILINESTRING ZM((36 68 30 100,36 88 30 100),(-36 88 70 100,-36 68 70 100))");
-    let selected = ready(run(vec![belt.clone(), meridians], OverlayOp::Union, 500_000).unwrap());
+    let selected = grid.select(vec![belt, meridians], OverlayOp::Union);
     let Shape::GeometryCollection(parts) = &selected else {
         panic!("expect the belt and separately exposed line tails");
     };
@@ -7555,7 +7548,7 @@ fn chart_grid_reuses_a_measured_periodic_row_with_four_exterior_tails() {
         };
         assert_eq!(
             hits(&ready(
-                run(
+                grid.run(
                     vec![left.clone(), right.clone()],
                     OverlayOp::Intersection,
                     500_000
@@ -7583,13 +7576,26 @@ fn chart_grid_reuses_a_measured_periodic_row_with_four_exterior_tails() {
     }
     let mut separated = parts.iter().cloned().collect::<Vec<_>>();
     separated.push(probes.clone());
-    assert!(ready(run(separated, OverlayOp::Intersection, 500_000).unwrap()).is_empty());
+    assert!(
+        ready(
+            grid.run(separated, OverlayOp::Intersection, 500_000)
+                .unwrap()
+        )
+        .is_empty()
+    );
     assert!(matches!(
-        run(vec![selected, probes], OverlayOp::Intersection, 100)
+        grid.run(vec![selected, probes], OverlayOp::Intersection, 100)
             .unwrap_err()
             .kind(),
         crate::error::ErrorKind::Geometry(GeometryErrorKind::GeographicGridWorkLimit { .. })
     ));
+}
+
+#[test]
+fn chart_grid_measured_periodic_belt_keeps_a_repaired_tail_detached() {
+    let grid = ChartGridFixture::new("Chart periodic mixed row");
+    let belt = measured_periodic_belt(&grid);
+    let access = || Ok(&grid.metric);
     // The independent tail must remain detached even when its image
     // reaches the fixed lower chord. The original interval visits
     // (9,71); the backed chord through that site passes above (36,72).
@@ -7601,7 +7607,7 @@ fn chart_grid_reuses_a_measured_periodic_row_with_four_exterior_tails() {
     let ordinary = |a, b, op| {
         overlay_all_with_metric(
             &[a, b],
-            crate::geometry::TopologyDomain::Chart(frame),
+            grid.domain(),
             op,
             crate::geometry::Strictness::Lenient,
             &access,
@@ -7613,9 +7619,13 @@ fn chart_grid_reuses_a_measured_periodic_row_with_four_exterior_tails() {
     assert!(ordinary(belt.clone(), near.clone(), intersection).is_empty());
     assert!(ordinary(backed.clone(), image.clone(), intersection).is_empty());
     assert!(
-        ready(run(vec![belt.clone(), near.clone()], intersection, 500_000).unwrap()).is_empty()
+        ready(
+            grid.run(vec![belt.clone(), near.clone()], intersection, 500_000)
+                .unwrap()
+        )
+        .is_empty()
     );
-    let result = ready(run(vec![belt, near], union, 500_000).unwrap());
+    let result = ready(grid.run(vec![belt, near], union, 500_000).unwrap());
     let Shape::GeometryCollection(parts) = &result else {
         panic!("belt and independent tail");
     };
