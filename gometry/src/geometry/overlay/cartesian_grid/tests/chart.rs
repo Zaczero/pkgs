@@ -1,5 +1,6 @@
 //! Chart grid reconstruction on periodic lines, rings and occupied regions.
 
+mod aligned_cap;
 mod complementary_rim;
 mod disjoint_voids;
 mod dual_meridians;
@@ -3920,15 +3921,12 @@ fn chart_grid_requires_both_original_atom_obligations() {
     assert!(ordinary(&[result, parse("POINT(36 75)")], x).is_empty());
 }
 
-#[test]
-fn chart_grid_combines_independent_native_station_groups() {
+#[rstest::rstest]
+#[case::intersection(OverlayOp::Intersection)]
+#[case::union(OverlayOp::Union)]
+fn chart_grid_combines_independent_native_station_groups(#[case] op: OverlayOp) {
     use crate::geometry::{ChartMetric as _, Point, Strictness, TopologyDomain};
     let domain = TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let areas =
-        parse("MULTIPOLYGON(((-80 70,80 75,180 74,-80 70)),((-80 -70,180 -74,80 -75,-80 -70)))");
-    let members = parse(
-        "GEOMETRYCOLLECTION(MULTILINESTRING((-12 73.25,118 76.25),(-12 -73.25,118 -76.25)),MULTIPOINT((-10 70),(-10 71),(-10 72),(69 73),(69 74),(-10 -70),(-10 -71),(-10 -72),(69 -73),(69 -74)))",
-    );
     let drawn = parse(
         "MULTIPOLYGON(((-108 70,36 75,108 75,180 74,-108 70)),((-108 -70,180 -74,108 -75,36 -75,-108 -70)))",
     );
@@ -3937,24 +3935,29 @@ fn chart_grid_combines_independent_native_station_groups() {
     );
     let ordinary =
         |parts: &[Shape], op| overlay_all(parts, domain, op, Strictness::Lenient).unwrap();
-    let i = OverlayOp::Intersection;
-    let u = OverlayOp::Union;
     let x = OverlayOp::SymmetricDifference;
-    let before = ordinary(&[areas, members], i);
-    let expected = ordinary(&[drawn.clone(), images.clone()], i);
-    for (actual, expected) in [
-        (
-            before,
-            "MULTILINESTRING((-12 73.25,118 76.25),(-12 -73.25,118 -76.25))",
-        ),
-        (
-            expected.clone(),
-            "MULTILINESTRING((-36 73,36 75,108 76),(-36 -73,36 -75,108 -76))",
-        ),
-    ] {
-        assert!(ordinary(&[actual, parse(expected)], x).is_empty());
+    let oracle = ordinary(&[drawn, images], op);
+    if op == OverlayOp::Intersection {
+        let areas = parse(
+            "MULTIPOLYGON(((-80 70,80 75,180 74,-80 70)),((-80 -70,180 -74,80 -75,-80 -70)))",
+        );
+        let members = parse(
+            "GEOMETRYCOLLECTION(MULTILINESTRING((-12 73.25,118 76.25),(-12 -73.25,118 -76.25)),MULTIPOINT((-10 70),(-10 71),(-10 72),(69 73),(69 74),(-10 -70),(-10 -71),(-10 -72),(69 -73),(69 -74)))",
+        );
+        let before = ordinary(&[areas, members], op);
+        for (actual, expected) in [
+            (
+                before,
+                "MULTILINESTRING((-12 73.25,118 76.25),(-12 -73.25,118 -76.25))",
+            ),
+            (
+                oracle.clone(),
+                "MULTILINESTRING((-36 73,36 75,108 76),(-36 -73,36 -75,108 -76))",
+            ),
+        ] {
+            assert!(ordinary(&[actual, parse(expected)], x).is_empty());
+        }
     }
-    let expected_union = ordinary(&[drawn, images], u);
     let frame = crate::geographic::GeographicFrame::crs84();
     let metric = crs84_metric();
     let access = || Ok(&metric);
@@ -3973,7 +3976,7 @@ fn chart_grid_combines_independent_native_station_groups() {
         overlay_all_with_metric(
             &[value, parse(mark)],
             domain,
-            i,
+            OverlayOp::Intersection,
             Strictness::Lenient,
             &access,
         )
@@ -3986,6 +3989,19 @@ fn chart_grid_combines_independent_native_station_groups() {
         metric.chart_edge_interval_length(&arc, 0., t).unwrap()
             / metric.chart_edge_interval_length(&arc, 0., 1.).unwrap()
     };
+    // Both row orders read the same physical station on each original carrier.
+    let stations = [
+        (1., 0., 200., 100., "POINT(36 75)"),
+        (-1., 10., 220., 101., "POINT(36 -75)"),
+    ]
+    .map(|(sign, rim_z, wire_z, m, mark)| {
+        let z = (rim_z
+            + 160. * fraction((-80., sign * 70.), (80., sign * 75.), 37. / 40.)
+            + wire_z
+            + 200. * fraction((-12., sign * 73.25), (118., sign * 76.25), 829. / 1560.))
+            / 2.;
+        (mark, m, z)
+    });
     for reversed in [false, true] {
         let caps = parse(if reversed {
             "MULTIPOLYGON ZM(((-80 -70 10 101,80 -75 170 101,-180 -74 110 101,-80 -70 10 101)),((-80 70 0 100,-180 74 100 100,80 75 160 100,-80 70 0 100)))"
@@ -4002,32 +4018,22 @@ fn chart_grid_combines_independent_native_station_groups() {
         } else {
             vec![caps, contributors]
         };
-        for (op, oracle) in [(i, &expected), (u, &expected_union)] {
-            let result = ready(run(inputs.clone(), op, 500_000).unwrap());
-            // Measure native selected fields independently of geometric equality.
-            assert!(ordinary(&[result.clone(), oracle.clone()], x).is_empty());
-            for (sign, rim_z, wire_z, m, mark) in [
-                (1., 0., 200., 100., "POINT(36 75)"),
-                (-1., 10., 220., 101., "POINT(36 -75)"),
-            ] {
-                let z = (rim_z
-                    + 160. * fraction((-80., sign * 70.), (80., sign * 75.), 37. / 40.)
-                    + wire_z
-                    + 200. * fraction((-12., sign * 73.25), (118., sign * 76.25), 829. / 1560.))
-                    / 2.;
-                let Shape::Point(hit) = read(result.clone(), mark) else {
-                    panic!("missing {mark}");
-                };
-                assert_eq!(hit.m(), Some(m));
-                assert!(
-                    (hit.z().unwrap() - z).abs() < 1e-8,
-                    "{mark}: {hit:?} != {z}"
-                );
-            }
+        let result = ready(run(inputs.clone(), op, 500_000).unwrap());
+        // Measure native selected fields independently of geometric equality.
+        assert!(ordinary(&[result.clone(), oracle.clone()], x).is_empty());
+        for (mark, m, z) in stations {
+            let Shape::Point(hit) = read(result.clone(), mark) else {
+                panic!("missing {mark}");
+            };
+            assert_eq!(hit.m(), Some(m));
+            assert!(
+                (hit.z().unwrap() - z).abs() < 1e-8,
+                "{mark}: {hit:?} != {z}"
+            );
         }
-        if !reversed {
+        if !reversed && op == OverlayOp::Intersection {
             assert!(matches!(
-                run(inputs, i, 40).unwrap_err().kind(),
+                run(inputs, op, 40).unwrap_err().kind(),
                 crate::error::ErrorKind::Geometry(
                     GeometryErrorKind::GeographicGridWorkLimit { .. }
                 )
@@ -8304,8 +8310,10 @@ fn chart_grid_contracts_a_path_with_a_genuinely_attached_point(#[case] reverse: 
     );
 }
 
-#[test]
-fn chart_grid_contracts_one_confined_sewn_face_of_surviving_members() {
+#[rstest::rstest]
+#[case::authored(false)]
+#[case::reversed(true)]
+fn chart_grid_contracts_one_confined_sewn_face_of_surviving_members(#[case] reverse: bool) {
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     use crate::geometry::{Polygon, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
@@ -8323,127 +8331,125 @@ fn chart_grid_contracts_one_confined_sewn_face_of_surviving_members() {
         .aggregate(&rows(parts, &[]), op)
         .unwrap()
     };
-    for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 74 0 200,-90 74 0 200,-180 74 0 200,90 74 90 200,0 74 0 200))"
+    let cap = parse(if reverse {
+        "POLYGON ZM((0 74 0 200,-90 74 0 200,-180 74 0 200,90 74 90 200,0 74 0 200))"
+    } else {
+        "POLYGON ZM((0 74 0 200,90 74 90 200,180 74 0 200,-90 74 0 200,0 74 0 200))"
+    });
+    let tip = parse(if reverse {
+        "POLYGON ZM((31 72 40 100,31 73 40 100,31.875 74.125 60 100,32.125 74.125 100 100,33 73 40 100,33 72 40 100,31 72 40 100))"
+    } else {
+        "POLYGON ZM((31 72 40 100,33 72 40 100,33 73 40 100,32.125 74.125 100 100,31.875 74.125 60 100,31 73 40 100,31 72 40 100))"
+    });
+    let pair = |cap: Shape| {
+        if reverse {
+            vec![tip.clone(), cap]
         } else {
-            "POLYGON ZM((0 74 0 200,90 74 90 200,180 74 0 200,-90 74 0 200,0 74 0 200))"
-        });
-        let tip = parse(if reverse {
-            "POLYGON ZM((31 72 40 100,31 73 40 100,31.875 74.125 60 100,32.125 74.125 100 100,33 73 40 100,33 72 40 100,31 72 40 100))"
-        } else {
-            "POLYGON ZM((31 72 40 100,33 72 40 100,33 73 40 100,32.125 74.125 100 100,31.875 74.125 60 100,31 73 40 100,31 72 40 100))"
-        });
-        let pair = |cap: Shape| {
-            if reverse {
-                vec![tip.clone(), cap]
-            } else {
-                vec![cap, tip.clone()]
-            }
-        };
-        let inputs = pair(cap.clone());
-        let check_station = |shape| {
-            let Shape::Point(p) = shape else {
-                panic!("expected the forced closed point, got {shape:?}")
-            };
-            assert_eq!((p.x, p.y, p.m()), (32., 74., None));
-            // The two stored tip vertices suppress their legs' generated samples.
-            // The unsplit cap votes once: the distance tie selects the west crossing.
-            let z = (60. + 100. + 286. / 9.) / 3.;
-            assert!((p.z().unwrap() - z).abs() < 1e-9, "{p:?}, expected Z {z}");
-        };
-        let selected = ready(run(inputs.clone(), OverlayOp::Intersection));
-        check_station(selected.clone());
-        check_station(ready(run(
-            vec![selected, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-        let probes = parse("MULTIPOINT((32 75),(32 73),(30 73))");
-        let coverage = |shape| ready(run(vec![shape, probes.clone()], OverlayOp::Intersection));
-        let union = ready(run(inputs.clone(), OverlayOp::Union));
-        let Shape::MultiPoint(covered) = coverage(union.clone()) else {
-            panic!("union must cover both member interiors");
-        };
-        let mut sites = covered.points().map(|p| (p.x, p.y)).collect::<Vec<_>>();
-        sites.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        assert_eq!(sites, [(32., 73.), (32., 75.)]);
-        check_station(ready(run(
-            vec![union, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-
-        let Shape::Polygon(cap) = cap else {
-            unreachable!()
-        };
-        let opposite = if reverse {
-            SurfaceSide::Left
-        } else {
-            SurfaceSide::Right
-        };
-        let complement = Shape::Polygon(Polygon::surface(
-            SurfaceRing::new(cap.shell().unwrap().clone(), opposite),
-            vec![],
-        ));
-        let clipped = ready(run(pair(complement.clone()), OverlayOp::Intersection));
-        let Shape::Polygon(p) = &clipped else {
-            panic!("expected the surviving box, got {clipped:?}")
-        };
-        let mut sites = p
-            .shell()
-            .unwrap()
-            .coords()
-            .points()
-            .skip(1)
-            .map(|p| (p.x, p.y))
-            .collect::<Vec<_>>();
-        sites.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        assert_eq!(sites, [
-            (31., 72.),
-            (31., 73.),
-            (32., 74.),
-            (33., 72.),
-            (33., 73.)
-        ]);
-        check_station(ready(run(
-            vec![clipped, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-
-        let hosted = parse("POINT ZM(32 74.0625 999 300)");
-        let mut with_host = inputs.clone();
-        with_host.push(hosted.clone());
-        let check_host = |shape| {
-            let Shape::Point(p) = shape else {
-                panic!("expected transfer of the authored point")
-            };
-            assert_eq!((p.x, p.y, p.m()), (32., 74., None));
-            let z = (60. + 100. + 286. / 9. + 999.) / 4.;
-            assert!((p.z().unwrap() - z).abs() < 1e-9, "{p:?}, expected Z {z}");
-        };
-        let selected = ready(run(with_host.clone(), OverlayOp::Intersection));
-        check_host(selected.clone());
-        check_host(ready(run(
-            vec![selected, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-        let union = ready(run(with_host, OverlayOp::Union));
-        check_host(ready(run(
-            vec![union, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-
-        // The same literal cannot transfer a root from a surviving
-        // face, or change the closed support under the opposite cap.
-        let mut foreign = inputs;
-        foreign.push(parse("POINT(32 73.875)"));
-        let mut opposite = pair(complement);
-        opposite.push(hosted);
-        for rows in [foreign, opposite] {
-            assert!(matches!(
-                run(rows, OverlayOp::Union),
-                GridOutcome::Unresolved(_)
-            ));
+            vec![cap, tip.clone()]
         }
+    };
+    let inputs = pair(cap.clone());
+    let check_station = |shape| {
+        let Shape::Point(p) = shape else {
+            panic!("expected the forced closed point, got {shape:?}")
+        };
+        assert_eq!((p.x, p.y, p.m()), (32., 74., None));
+        // The two stored tip vertices suppress their legs' generated samples.
+        // The unsplit cap votes once: the distance tie selects the west crossing.
+        let z = (60. + 100. + 286. / 9.) / 3.;
+        assert!((p.z().unwrap() - z).abs() < 1e-9, "{p:?}, expected Z {z}");
+    };
+    let selected = ready(run(inputs.clone(), OverlayOp::Intersection));
+    check_station(selected.clone());
+    check_station(ready(run(
+        vec![selected, parse("POINT(32 74)")],
+        OverlayOp::Intersection,
+    )));
+    let probes = parse("MULTIPOINT((32 75),(32 73),(30 73))");
+    let coverage = |shape| ready(run(vec![shape, probes.clone()], OverlayOp::Intersection));
+    let union = ready(run(inputs.clone(), OverlayOp::Union));
+    let Shape::MultiPoint(covered) = coverage(union.clone()) else {
+        panic!("union must cover both member interiors");
+    };
+    let mut sites = covered.points().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+    sites.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(sites, [(32., 73.), (32., 75.)]);
+    check_station(ready(run(
+        vec![union, parse("POINT(32 74)")],
+        OverlayOp::Intersection,
+    )));
+
+    let Shape::Polygon(cap) = cap else {
+        unreachable!()
+    };
+    let opposite = if reverse {
+        SurfaceSide::Left
+    } else {
+        SurfaceSide::Right
+    };
+    let complement = Shape::Polygon(Polygon::surface(
+        SurfaceRing::new(cap.shell().unwrap().clone(), opposite),
+        vec![],
+    ));
+    let clipped = ready(run(pair(complement.clone()), OverlayOp::Intersection));
+    let Shape::Polygon(p) = &clipped else {
+        panic!("expected the surviving box, got {clipped:?}")
+    };
+    let mut sites = p
+        .shell()
+        .unwrap()
+        .coords()
+        .points()
+        .skip(1)
+        .map(|p| (p.x, p.y))
+        .collect::<Vec<_>>();
+    sites.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    assert_eq!(sites, [
+        (31., 72.),
+        (31., 73.),
+        (32., 74.),
+        (33., 72.),
+        (33., 73.)
+    ]);
+    check_station(ready(run(
+        vec![clipped, parse("POINT(32 74)")],
+        OverlayOp::Intersection,
+    )));
+
+    let hosted = parse("POINT ZM(32 74.0625 999 300)");
+    let mut with_host = inputs.clone();
+    with_host.push(hosted.clone());
+    let check_host = |shape| {
+        let Shape::Point(p) = shape else {
+            panic!("expected transfer of the authored point")
+        };
+        assert_eq!((p.x, p.y, p.m()), (32., 74., None));
+        let z = (60. + 100. + 286. / 9. + 999.) / 4.;
+        assert!((p.z().unwrap() - z).abs() < 1e-9, "{p:?}, expected Z {z}");
+    };
+    let selected = ready(run(with_host.clone(), OverlayOp::Intersection));
+    check_host(selected.clone());
+    check_host(ready(run(
+        vec![selected, parse("POINT(32 74)")],
+        OverlayOp::Intersection,
+    )));
+    let union = ready(run(with_host, OverlayOp::Union));
+    check_host(ready(run(
+        vec![union, parse("POINT(32 74)")],
+        OverlayOp::Intersection,
+    )));
+
+    // The same literal cannot transfer a root from a surviving
+    // face, or change the closed support under the opposite cap.
+    let mut foreign = inputs;
+    foreign.push(parse("POINT(32 73.875)"));
+    let mut opposite = pair(complement);
+    opposite.push(hosted);
+    for rows in [foreign, opposite] {
+        assert!(matches!(
+            run(rows, OverlayOp::Union),
+            GridOutcome::Unresolved(_)
+        ));
     }
 }
 
@@ -8706,202 +8712,6 @@ fn chart_grid_composes_contracted_atoms_with_a_shared_schedule() {
             76.,
             (20. + 20. * top + 130. - 50. * upper) / 2.,
         );
-    }
-}
-
-#[test]
-fn chart_grid_selects_an_aligned_bounded_region_crossing_a_cap() {
-    use crate::geometry::relate::Loc;
-    use crate::geometry::{ChartMetric as _, Point};
-
-    let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crs84_metric();
-    let access = || Ok(&metric);
-    let context =
-        SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
-    let run = |parts, op| {
-        let mut work = GridWork::new("Chart aligned mixed winding", 500_000);
-        GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(parts, &[]), op)
-        .unwrap()
-    };
-    let sites = [(34., 73.), (34., 75.), (28., 75.), (28., 73.), (34., 80.)];
-    let locate = |shape: &Shape| {
-        let view = crate::geographic::ScalarGeographicView::try_new(frame, shape).unwrap();
-        let chart =
-            topology::ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view))
-                .unwrap();
-        sites.map(|(x, y)| chart.locate_point(Point::new_raw_xy(x, y)).unwrap().area)
-    };
-    let [inside, outside] = [Loc::Interior, Loc::Exterior];
-    for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 74 10 100,-90 74 10 100,-180 74 10 100,90 74 10 100,0 74 10 100))"
-        } else {
-            "POLYGON ZM((0 74 10 100,90 74 10 100,180 74 10 100,-90 74 10 100,0 74 10 100))"
-        });
-        let region = parse(if reverse {
-            "POLYGON ZM((31 72 40 100,31 76 40 100,37 76 40 100,37 72 40 100,31 72 40 100))"
-        } else {
-            "POLYGON ZM((31 72 40 100,37 72 40 100,37 76 40 100,31 76 40 100,31 72 40 100))"
-        });
-        for (op, expected) in [
-            (OverlayOp::Union, [inside, inside, inside, outside, inside]),
-            (OverlayOp::Intersection, [
-                outside, inside, outside, outside, outside,
-            ]),
-            (OverlayOp::Difference, [
-                outside, outside, inside, outside, inside,
-            ]),
-        ] {
-            let mut parts = vec![cap.clone(), region.clone()];
-            if reverse && op != OverlayOp::Difference {
-                parts.reverse();
-            }
-            let result = ready(run(parts, op));
-            assert_eq!(locate(&result), expected);
-            for x in [31, 37] {
-                let mark = parse(&format!("POINT({x} 74)"));
-                let preserved = ready(run(vec![result.clone(), mark], OverlayOp::Intersection));
-                assert_eq!(preserved, parse(&format!("POINT ZM({x} 74 25 100)")));
-            }
-        }
-    }
-    // The next case cannot use the unchanged certificate: the slant
-    // meets the cap at x=31.5, with original clocks 1/2 and 7/20.
-    let left = crate::crs::ChartEdge::new(
-        Point::new_raw_xy(31., 72.),
-        Point::new_raw_xy(32., 76.),
-        frame,
-    )
-    .unwrap();
-    let f = metric.chart_edge_interval_length(&left, 0., 0.5).unwrap()
-        / metric.chart_edge_interval_length(&left, 0., 1.).unwrap();
-    let expected_left = (31.5 + 20. + 20. * f) / 2.;
-    for reverse in [false, true] {
-        let cap = parse(if reverse {
-            "POLYGON ZM((0 74 0 100,-90 74 50 100,-180 74 60 100,90 74 90 100,0 74 0 100))"
-        } else {
-            "POLYGON ZM((0 74 0 100,90 74 90 100,180 74 60 100,-90 74 50 100,0 74 0 100))"
-        });
-        let slant = parse(if reverse {
-            "POLYGON ZM((31 72 20 100,32 76 40 100,37 76 40 100,37 72 40 100,31 72 20 100))"
-        } else {
-            "POLYGON ZM((31 72 20 100,37 72 40 100,37 76 40 100,32 76 40 100,31 72 20 100))"
-        });
-        for (op, expected) in [
-            (OverlayOp::Union, [inside, inside, inside, outside, inside]),
-            (OverlayOp::Intersection, [
-                outside, inside, outside, outside, outside,
-            ]),
-            (OverlayOp::Difference, [
-                outside, outside, inside, outside, inside,
-            ]),
-        ] {
-            let mut inputs = vec![cap.clone(), slant.clone()];
-            if reverse && op != OverlayOp::Difference {
-                inputs.reverse();
-            }
-            let selected = ready(run(inputs, op));
-            assert_eq!(locate(&selected), expected);
-            if op == OverlayOp::Intersection {
-                let Shape::Polygon(clip) = &selected else {
-                    panic!("one occupied rectangle")
-                };
-                let shell = clip.shell().unwrap();
-                let mut corners = shell
-                    .coords()
-                    .points()
-                    .skip(1)
-                    .map(|p| (p.x, p.y))
-                    .collect::<Vec<_>>();
-                corners.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-                assert_eq!(corners, [(32., 74.), (32., 76.), (37., 74.), (37., 76.)]);
-            }
-            for (x, z) in [(32., expected_left), (37., 38.5)] {
-                let mark = parse(&format!("POINT({x} 74)"));
-                let Shape::Point(point) =
-                    ready(run(vec![selected.clone(), mark], OverlayOp::Intersection))
-                else {
-                    panic!("retained mixed-winding contact")
-                };
-                assert_eq!((point.x, point.y, point.m()), (x, 74., Some(100.)));
-                assert!((point.z().unwrap() - z).abs() < 1e-9);
-            }
-        }
-        // Independent original point and actual crossing both have
-        // mandatory image (32,74). Do not sample either carrier at
-        // the point's authored coordinates.
-        let point = parse("POINT ZM(31.75 74.25 999 300)");
-        let order = |point: Shape| {
-            if reverse {
-                vec![point, slant.clone(), cap.clone()]
-            } else {
-                vec![cap.clone(), slant.clone(), point]
-            }
-        };
-        let intersection = ready(run(order(point.clone()), OverlayOp::Intersection));
-        let expected = (999. + 2. * expected_left) / 3.;
-        let check = |shape| {
-            let Shape::Point(p) = shape else {
-                panic!("the independent point row must select its mandatory site")
-            };
-            assert_eq!((p.x, p.y, p.m()), (32., 74., None));
-            assert!(
-                (p.z().unwrap() - expected).abs() < 1e-9,
-                "{p:?} expected Z{expected}"
-            );
-        };
-        check(intersection.clone());
-        check(ready(run(
-            vec![intersection, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-        let union = ready(run(order(point), OverlayOp::Union));
-        check(ready(run(
-            vec![union.clone(), parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-        assert_eq!(locate(&union), [inside, inside, inside, outside, inside]);
-        // The originally cap-exterior root shares a *mandatory* visit
-        // of both original carriers. This gains closed cap membership
-        // without merging any open sectors or manufacturing clocks.
-        let exterior = parse("POINT ZM(31.625 73.875 999 300)");
-        let selected = ready(run(order(exterior.clone()), OverlayOp::Intersection));
-        check(selected.clone());
-        check(ready(run(
-            vec![selected, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-        let union = ready(run(order(exterior.clone()), OverlayOp::Union));
-        assert_eq!(locate(&union), [inside, inside, inside, outside, inside]);
-        check(ready(run(
-            vec![union, parse("POINT(32 74)")],
-            OverlayOp::Intersection,
-        )));
-        let mut work = GridWork::new("Chart forced boundary point", 40);
-        let error = GeographicGrid {
-            size: (1., 1.),
-            origin: (0., 0.),
-            context: &context,
-            work: &mut work,
-        }
-        .aggregate(&rows(order(exterior), &[]), OverlayOp::Intersection)
-        .unwrap_err();
-        assert!(matches!(
-            error.kind(),
-            crate::error::ErrorKind::Geometry(
-                crate::geometry::GeometryErrorKind::GeographicGridWorkLimit {
-                    operation: "Chart forced boundary point",
-                    limit: 40
-                }
-            )
-        ));
     }
 }
 
