@@ -64,8 +64,41 @@ fn published_belt(grid: &ChartGridFixture, belt: Shape, lines: Shape) -> Shape {
     area.expect("one reusable belt")
 }
 
+fn nearby_meridian_pair() -> Shape {
+    parse("MULTILINESTRING((36 68,36 88),(36.25 88,36.25 68))")
+}
+
+/// The wire-first difference and actual union readback for one input presentation.
+fn assert_coincident_meridian_tails(
+    grid: &ChartGridFixture,
+    area: Shape,
+    wires: Shape,
+    reversed: bool,
+) {
+    let expected_tails = [(36., 68., 72.), (36., 83., 88.)];
+    let difference = grid.select(vec![wires.clone(), area.clone()], OverlayOp::Difference);
+    let Shape::MultiLineString(tails) = &difference else {
+        panic!("expected exterior tails: {difference:?}")
+    };
+    let mut ends = tails.iter().map(span).collect::<Vec<_>>();
+    ends.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(ends, expected_tails);
+    let union = grid.select(
+        if reversed {
+            vec![wires, area]
+        } else {
+            vec![area, wires]
+        },
+        OverlayOp::Union,
+    );
+    assert_eq!(
+        grid.strict_overlay(&[&union, &parse("POINT(36 68)")], OverlayOp::Intersection),
+        parse("POINT(36 68)")
+    );
+}
+
 #[test]
-fn dual_occupancy_preserves_belt_sectors_and_exterior_tails() {
+fn authored_meridians_preserve_belt_sectors_and_exterior_tails() {
     let grid = fixture();
     let belt = capped_belt(&grid);
     let lines = opposite_meridians();
@@ -94,34 +127,7 @@ fn dual_occupancy_preserves_belt_sectors_and_exterior_tails() {
     for (x, y) in [(0.0, 77.0), (180.0, 82.0)] {
         assert_eq!(locate(Point::new_raw_xy(x, y)), relate::Loc::Interior);
     }
-    let pair = parse("MULTILINESTRING((36 68,36 88),(36.25 88,36.25 68))");
-    let expected_tails = [(36., 68., 72.), (36., 83., 88.)];
-    for reversed in [false, true] {
-        let (area, wires) = if reversed {
-            (belt.reverse().unwrap(), pair.reverse().unwrap())
-        } else {
-            (belt.clone(), pair.clone())
-        };
-        let difference = grid.select(vec![wires.clone(), area.clone()], OverlayOp::Difference);
-        let Shape::MultiLineString(tails) = &difference else {
-            panic!("expected exterior tails: {difference:?}")
-        };
-        let mut ends = tails.iter().map(span).collect::<Vec<_>>();
-        ends.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        assert_eq!(ends, expected_tails);
-        let union = grid.select(
-            if reversed {
-                vec![wires, area]
-            } else {
-                vec![area, wires]
-            },
-            OverlayOp::Union,
-        );
-        assert_eq!(
-            grid.strict_overlay(&[&union, &parse("POINT(36 68)")], OverlayOp::Intersection),
-            parse("POINT(36 68)")
-        );
-    }
+    assert_coincident_meridian_tails(&grid, belt.clone(), nearby_meridian_pair(), false);
     assert!(matches!(
         grid.run(vec![belt, lines], OverlayOp::Intersection, 40)
             .unwrap_err()
@@ -130,6 +136,18 @@ fn dual_occupancy_preserves_belt_sectors_and_exterior_tails() {
             crate::geometry::GeometryErrorKind::GeographicGridWorkLimit { .. }
         )
     ));
+}
+
+#[test]
+fn reversed_meridians_preserve_exterior_tails_on_reentry() {
+    let grid = fixture();
+    let belt = published_belt(&grid, capped_belt(&grid), opposite_meridians());
+    assert_coincident_meridian_tails(
+        &grid,
+        belt.reverse().unwrap(),
+        nearby_meridian_pair().reverse().unwrap(),
+        true,
+    );
 }
 
 #[test]
