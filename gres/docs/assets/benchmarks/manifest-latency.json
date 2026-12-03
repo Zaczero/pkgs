@@ -186,23 +186,33 @@
   ],
   "processes": 1,
   "cpu": "AMD Ryzen 9 5950X 16-Core Processor",
-  "client_cpus": "8-11,24-27",
-  "server_cpus": "12-15,28-31",
+  "client_cpus": "14",
+  "server_cpus": "15",
+  "cpu_limits": [
+    {
+      "roles": [
+        "client",
+        "server"
+      ],
+      "quota_us": 200000,
+      "period_us": 100000
+    }
+  ],
   "online_cpus": "0-31",
   "source_sha256": {
-    "latency.py": "141f9d26b18621e143253bbee335b27e0a67d79b7386092be6d46f88da996684",
-    "reservations.py": "9791c6fd1fbafa9241ea7ad33526e979a84f3a032aeff7f843bd1846ffbdf734",
-    "benchmark.py": "f016d5fa6fffeeefe3532fbf3c3d61238defe1fddd78712a586b333520666e25",
-    "geoarrow.py": "3c6cd00f17ba69edecac97d7d2516e65f43da354218ffb392eb50e70c1557328",
-    "workloads.py": "c79713b0b1e71722328f7b110a2d41117e8f8ca5986f9277556a4753bdc2eee9",
     "pooled.py": "7438da7723d3e190734db508b9ebdad0c41269740d2993debf044305e0266644",
-    "charts.py": "cabea17f55a553eddfed77be76ca15c79307016a3981a4c52bae6db374b1a1f7"
+    "reservations.py": "9791c6fd1fbafa9241ea7ad33526e979a84f3a032aeff7f843bd1846ffbdf734",
+    "charts.py": "5a19a0f6b9f02e6ca8724af1074a4f66258090d84f71db6498cfd685e8382415",
+    "workloads.py": "c79713b0b1e71722328f7b110a2d41117e8f8ca5986f9277556a4753bdc2eee9",
+    "benchmark.py": "f350190e193edc615a498427d17635c0a3472d3ad76a0b858caf4384e235e59d",
+    "latency.py": "141f9d26b18621e143253bbee335b27e0a67d79b7386092be6d46f88da996684",
+    "geoarrow.py": "3c6cd00f17ba69edecac97d7d2516e65f43da354218ffb392eb50e70c1557328"
   },
   "artifacts": {
     "gres": {
       "filename": "gres-1.0.0-cp315-cp315-linux_x86_64.whl",
-      "sha256": "59055da1916d478dc141f2b367164f4467966554dde67b5120fad9a20de5d4a4",
-      "native_sha256": "1bdc49922328cea6c41d32e98bfdd7455a04e62251945979e9877d7d15d35d2d"
+      "sha256": "df8d62ad052de5e9beea2dc904d9b9c51af677d699b077c7e204215ad09e3582",
+      "native_sha256": "15ff157f65afa9e8e27a42b3a0b98ea1cd069c14dd91e0f6fc8638f2931b424e"
     }
   }
 }

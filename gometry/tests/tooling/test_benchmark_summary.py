@@ -611,6 +611,69 @@ def test_scaling_normalization_control_is_flat_or_rising() -> None:
     assert quadratic[-1] > quadratic[0]
 
 
+@pytest.mark.parametrize(
+    ('size', 'work', 'labels'),
+    [
+        (
+            (1, '1', 'pairs'),
+            (1, 'point-pairs'),
+            ('1 pair', '1 point pair', 'point pair'),
+        ),
+        (
+            (100, '100', 'pairs'),
+            (100, 'point-pairs'),
+            ('100 pairs', '100 point-pairs', 'point pair'),
+        ),
+        (
+            (1, '1', 'pairs/query'),
+            (1, 'candidate-pairs'),
+            ('1 pair/query', '1 candidate pair', 'candidate pair'),
+        ),
+        (
+            (10, '10', 'pairs/query'),
+            (10, 'candidate-pairs'),
+            ('10 pairs/query', '10 candidate-pairs', 'candidate pair'),
+        ),
+        (
+            (0.01, '1pct', 'fraction'),
+            (10, 'candidate-pairs'),
+            ('1pct fraction', '10 candidate-pairs', 'candidate pair'),
+        ),
+        (
+            (1_000, '1k', 'polygons'),
+            (1_000, 'candidate-pairs'),
+            ('1k polygons', '1000 candidate-pairs', 'candidate pair'),
+        ),
+    ],
+)
+def test_scaling_table_preserves_counts_and_formats_unit_grammar(
+    size: tuple[float, str, str],
+    work: tuple[int, str],
+    labels: tuple[str, str, str],
+) -> None:
+    point, point_label, unit = size
+    count, work_unit = work
+    label, workload, rate_unit = labels
+    stats, sampling = _adaptive_fixture([1.5] * 6)
+    (row,) = sb._build_rows(
+        [_meta()], stats, equivalence_margin=0.03, sampling=sampling
+    )
+    row.meta = dataclasses.replace(
+        row.meta, scaling={'point': point, 'point_label': point_label, 'unit': unit}
+    )
+    row.blocks = (
+        dataclasses.replace(
+            row.blocks[0], useful_work={'count': count, 'unit': work_unit}
+        ),
+        *row.blocks[1:],
+    )
+    table = '\n'.join(sb._section_table([row], [(1.2e-6, 1.8e-6)]))
+    assert f'<span class="benchmark-api">{label}</span>' in table
+    assert f'<small class="benchmark-detail">{workload} </small>' in table
+    assert f'<small class="benchmark-detail">1.20 us / {rate_unit}</small>' in table
+    assert f'<small class="benchmark-detail">1.80 us / {rate_unit}</small>' in table
+
+
 def test_first_use_observation_rejects_a_pre_call() -> None:
     with pytest.raises(ValueError, match='first-use phase cannot contain prewarm'):
         bo.make_observation(

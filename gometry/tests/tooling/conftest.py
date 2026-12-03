@@ -16,14 +16,20 @@ import quality_runtime
 import runtime_artifact
 from gometry import _lib
 
-from tests.tooling._wheel_support import record_bytes
+from tests.tooling._wheel_support import (
+    RuntimeFixture,
+    record_bytes,
+    write_wheel_source_manifest,
+)
 
 GOMETRY_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(scope='session')
-def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    workspace = tmp_path_factory.mktemp('quality-artifact')
+def installed_runtime_fixture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> RuntimeFixture:
+    workspace = tmp_path_factory.mktemp('installed-runtime')
     root = workspace / 'gometry'
     root.mkdir()
     for name in ('build.rs', 'src', 'native'):
@@ -50,6 +56,16 @@ def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     prepared = artifact_common._prepared_input_record(
         artifact_common._prepared_output_hashes(root)
     )
+    info = _lib.__build_info__
+    target = info['target']
+    profile_family = info['profile_family']
+    assert profile_family in {'debug', 'release'}, info
+    release = profile_family == 'release'
+    source = {
+        **artifact_content.source_input_digests(root),
+        'version': distribution.version,
+        'python_members': python_members,
+    }
     wheel_metadata = distribution.read_text('WHEEL')
     assert wheel_metadata is not None
     tag = next(
@@ -70,7 +86,7 @@ def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     source_receipt_path = quality_runtime.quality_receipt_path(GOMETRY_ROOT)
     source_receipt = (
         quality_runtime.read_quality_receipt(GOMETRY_ROOT)
-        if source_receipt_path.is_file()
+        if not release and source_receipt_path.is_file()
         else None
     )
     source_wheel = None
@@ -87,6 +103,13 @@ def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
             )
     if source_wheel is None:
         wheel = archive_directory / f'gometry-{distribution.version}-{tag}.whl'
+        if release:
+            # The installed RECORD covers installer metadata too. It has already
+            # been checked above, but these files are not distribution payloads.
+            dist_info = Path(record_name).parent
+            for name in ('INSTALLER', 'REQUESTED', 'direct_url.json', 'uv_cache.json'):
+                members.pop((dist_info / name).as_posix(), None)
+            record = record_bytes(members)
         members[record_name] = record
         with zipfile.ZipFile(wheel, 'w', compression=zipfile.ZIP_STORED) as archive:
             for name, payload in members.items():
@@ -107,7 +130,7 @@ def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
         wheel = local_wheel
     inspection = artifact_content.inspect_wheel(
         wheel,
-        release=False,
+        release=release,
         expected_prepared_inputs=prepared['files'],
     )
     extension_member, extension = inspection['extension_members'].popitem()
@@ -127,11 +150,13 @@ def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
         Path(_lib.__file__)
     ) != artifact_common._sha256_bytes(extension):
         raise AssertionError('quality fixture wheel differs from the loaded extension')
+    # Quality receipts describe a dev build, not a release distribution. Admit
+    # optimized, stripped bytes through the real wheel-subject path instead.
+    if release:
+        write_wheel_source_manifest(wheel, source, prepared, target)
+        return RuntimeFixture(wheel, wheel, source, prepared, target)
+
     interpreter = runtime_artifact._runtime_interpreter()
-    info = _lib.__build_info__
-    if callable(info):
-        info = info()
-    target = info['target']
     environment = os.environ.copy()
     for name in artifact_common.RELEASE_ENV_VARS:
         environment.pop(name, None)
@@ -152,9 +177,7 @@ def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
         'package_root': str(package_root),
         'profile': 'dev',
         'source': {
-            **artifact_content.source_input_digests(root),
-            'version': distribution.version,
-            'python_members': python_members,
+            **source,
             'cargo': dependencies,
         },
         'prepared_inputs': prepared,
@@ -184,4 +207,4 @@ def quality_artifact_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     path.write_text(json.dumps(receipt), encoding='utf-8')
     quality_runtime.read_quality_receipt(root)
     quality_runtime.validate_quality_producer_inputs(root, receipt)
-    return root
+    return RuntimeFixture(path, wheel.resolve(), source, prepared, target)

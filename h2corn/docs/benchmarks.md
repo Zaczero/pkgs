@@ -12,7 +12,7 @@ workers, **271,624 req/s**), and **8.5–33×** over Unix sockets
 (**115,820 req/s**; **6.2–21×** at 4 workers, **282,154 req/s**). Over HTTP/2,
 h2corn reached **108,974 req/s** (**44×** Hypercorn on one worker; **26×** at
 4 workers). All stacks serve the same [Starlette](https://www.starlette.io/)
-application on standard asyncio; h2corn uses its profile-guided release wheel.
+application on standard asyncio.
 
 **Connect on h2corn delivered 1.1–2.1× the throughput of
 [grpc.aio](https://grpc.io/docs/languages/python/)** across seven
@@ -42,7 +42,8 @@ HTTP tests use standard asyncio, direct connections without TLS or a proxy,
 Uvicorn's h11 parser, and Gunicorn's Python HTTP parser. HTTP/2 uses cleartext
 prior knowledge.
 
-The [benchmark source](https://github.com/Zaczero/pkgs/tree/main/h2corn/bench)
+The HTTP and gRPC runs used the same profile-guided h2corn build (wheel version `3.0.0`).
+The [benchmark source for that build](https://github.com/Zaczero/pkgs/tree/03bedb7f9a333a8a3b047cd98200b6f9740d7da5/h2corn/bench)
 and [raw results and trial evidence](assets/benchmarks/http-evidence.zip)
 provide exact commands, calibration rules, configurations, and observations.
 

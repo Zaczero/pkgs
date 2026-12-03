@@ -1063,6 +1063,18 @@ def format_speedup(row: OpRow) -> str:
     return f'<span class="benchmark-status">{label}</span>'
 
 
+def scaling_unit_label(unit: str, count: float) -> str:
+    """Inflect the public pair labels without changing recorded unit IDs."""
+    if count != 1:
+        return unit
+    return {
+        'pairs': 'pair',
+        'pairs/query': 'pair/query',
+        'point-pairs': 'point pair',
+        'candidate-pairs': 'candidate pair',
+    }.get(unit, unit)
+
+
 def _section_table(
     rows: list[OpRow],
     normalized: list[tuple[float, float]] | None = None,
@@ -1081,15 +1093,16 @@ def _section_table(
             scaling = row.meta.scaling
             assert scaling is not None
             useful = row.blocks[0].useful_work
-            label = escape(f'{scaling["point_label"]} {scaling["unit"]}')
-            workload = escape(f'{useful["count"]} {useful["unit"]}')
+            dimension_unit = scaling_unit_label(scaling['unit'], scaling['point'])
+            work_unit = scaling_unit_label(useful['unit'], useful['count'])
+            label = escape(f'{scaling["point_label"]} {dimension_unit}')
+            workload = escape(f'{useful["count"]} {work_unit}')
             unit = {
                 'predicate-results': 'query',
-                'candidate-pairs': 'candidate pair',
                 'output-tiles': 'tile',
                 'input-geometries': 'input geometry',
                 'holes': 'hole',
-            }.get(useful['unit'], useful['unit'])
+            }.get(useful['unit'], scaling_unit_label(useful['unit'], 1))
             gometry_work, competitor_work = (
                 f'<small class="benchmark-detail">{_humanize_seconds(value)} / {escape(unit)}</small> '
                 for value in normalized[index]

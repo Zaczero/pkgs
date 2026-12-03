@@ -289,3 +289,230 @@ fn grid_contacts_reuse_seeded_endpoints_without_constructed_key_search() {
     );
     assert_eq!(whole_budget.used(), 0);
 }
+
+#[test]
+fn prescribed_partition_requires_no_new_interior_clock() {
+    use crate::geometry::Point;
+    let meridian = line(&[(36., 68.), (36., 72.)]);
+    for (parts, admissible) in [
+        // Four-tail chord ending at the fixed pin, with a genuine unlisted
+        // crossing, an unlisted endpoint touch, or its backed clearance.
+        (
+            vec![meridian.clone(), line(&[(1., 70.), (90., 75.)])],
+            false,
+        ),
+        (
+            vec![meridian.clone(), line(&[(0., 70.), (90., 75.)])],
+            false,
+        ),
+        (
+            vec![meridian, line(&[(0., 70.), (9., 71.), (90., 75.)])],
+            true,
+        ),
+        // Already prescribed endpoint contacts/bundles are reviewed later;
+        // an overlap with an interior cut must be declined here.
+        (
+            vec![line(&[(0., 0.), (1., 1.)]), line(&[(1., 1.), (2., 0.)])],
+            true,
+        ),
+        (
+            vec![line(&[(0., 0.), (1., 1.)]), line(&[(1., 1.), (0., 0.)])],
+            true,
+        ),
+        (
+            vec![line(&[(0., 0.), (2., 0.)]), line(&[(1., 0.), (3., 0.)])],
+            false,
+        ),
+        // A seam cut already present in the prescribed pieces is not a new
+        // interior clock, including when a point occupies its opposite alias.
+        (
+            vec![
+                line(&[(170., 0.), (-170., 2.)]),
+                Shape::Point(Point::new_raw_xy(-180., 1.)),
+            ],
+            true,
+        ),
+        // Only the opposite seam spelling locates the extra cut. Check both
+        // piece/piece refinement and the independent source-point path.
+        (
+            vec![
+                line(&[(180., 0.), (180., 3.)]),
+                line(&[(-180., 2.), (-179., 2.)]),
+            ],
+            false,
+        ),
+        (
+            vec![
+                line(&[(180., 0.), (180., 3.)]),
+                Shape::Point(Point::new_raw_xy(-180., 2.)),
+            ],
+            false,
+        ),
+    ] {
+        let sources = inventory(degrees(), &parts);
+        let noder = ChartNoder {
+            frame: sources.frame,
+            pieces: &sources.pieces,
+            source: &sources,
+        };
+        let actual = noder.node_prescribed_partitions(&mut Unmetered).unwrap();
+        assert_eq!(actual.is_some(), admissible, "{parts:?}");
+        if let Some(actual) = actual {
+            let full = sources
+                .node(&mut ExpansionBudget::new("contact_test", "exact chart"))
+                .unwrap();
+            assert_eq!(actual.source_edge_ports, full.source_edge_ports);
+            assert_eq!(actual.source_point_ports, full.source_point_ports);
+            assert_eq!(actual.ports.len(), full.ports.len());
+            for (p, q) in actual.ports.iter().zip(full.ports.iter()) {
+                assert_eq!((p.id, p.node), (q.id, q.node));
+                assert!(p.point.same_position(&q.point).unwrap());
+            }
+            assert_eq!(actual.nodes.len(), full.nodes.len());
+            for (a, b) in actual.nodes.iter().zip(full.nodes.iter()) {
+                assert_eq!(a.id, b.id);
+                assert_eq!(actual.ports_at(a.id), full.ports_at(b.id));
+                assert!(compare_quotient_keys(&a.key, &b.key).unwrap().is_eq());
+            }
+            let owners = |chart: &super::super::NodedExactChart| {
+                chart
+                    .atoms
+                    .iter()
+                    .flat_map(|atom| {
+                        atom.owners.iter().map(move |owner| {
+                            (
+                                atom.ports,
+                                owner.source_edge,
+                                owner.reversed,
+                                owner.lift,
+                                owner.source_range.clone(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(owners(&actual), owners(&full));
+        }
+    }
+}
+
+#[test]
+fn prescribed_partition_admits_capacity_and_exact_clock_copies() {
+    use super::super::ChartPieceId;
+    use crate::geometry::topology::grid_recovery::GridWork;
+
+    let sources = inventory(degrees(), &[line(&[(2., 0.), (0., 0.)])]);
+    let small = ExactRational::one()
+        .try_quotient_with_work(&ExactRational::from_f64(3.), &mut Unmetered)
+        .unwrap();
+    let wide = ExactRational::one()
+        .try_add_with_work(&ExactRational::from_f64(f64::from_bits(1)), &mut Unmetered)
+        .unwrap()
+        .try_product_with_work(&small, &mut Unmetered)
+        .unwrap();
+    // Identical reversed geometry; only the directed interior clock varies.
+    let split = |clock: &ExactRational| {
+        let [base] = sources.pieces.as_slice() else {
+            panic!("one canonical source piece")
+        };
+        let mut pair = [base.clone(), base.clone()];
+        let site = ExactChartPoint::from_rationals(ExactRational::one(), ExactRational::zero());
+        pair[0].end = site.clone();
+        pair[1].start = site;
+        pair[1].id = ChartPieceId(1);
+        pair[0].source_range.end = clock.clone();
+        pair[1].source_range.start = clock.clone();
+        pair
+    };
+    let small_pieces = split(&small);
+    let wide_pieces = split(&wide);
+    assert!(wide_pieces[0].source_range.heap_bytes() > small_pieces[0].source_range.heap_bytes());
+    let run = |pieces: &[_], work: &mut GridWork| {
+        ChartNoder {
+            frame: sources.frame,
+            pieces,
+            source: &sources,
+        }
+        .node_prescribed_partitions(work)
+    };
+    let limited = |err: &crate::error::Error| {
+        matches!(
+            err.kind(),
+            ErrorKind::Geometry(GeometryErrorKind::GeographicGridWorkLimit { .. })
+        )
+    };
+    let mut before_proxy = GridWork::new("strict proxy reservation", 5);
+    assert!(limited(&run(&wide_pieces, &mut before_proxy).unwrap_err()));
+    assert_eq!(
+        before_proxy.spent(),
+        0,
+        "reserve all three two-piece columns before any visit"
+    );
+    let mut before_occurrence = GridWork::new("known piece reservation", 1);
+    assert!(limited(
+        &ChartNoder {
+            frame: sources.frame,
+            pieces: &wide_pieces,
+            source: &sources
+        }
+        .known_pieces_with_work(&mut before_occurrence)
+        .unwrap_err()
+    ));
+    assert_eq!(before_occurrence.spent(), 0);
+    let mut small_work = GridWork::new("known clock", 100_000);
+    assert!(run(&small_pieces, &mut small_work).unwrap().is_some());
+    let mut wide_work = GridWork::new("known clock", 100_000);
+    let known = run(&wide_pieces, &mut wide_work)
+        .unwrap()
+        .expect("no unscheduled split");
+    assert!(
+        wide_work.spent() > small_work.spent(),
+        "larger exact clock storage costs actual work"
+    );
+    assert!(limited(
+        &run(
+            &wide_pieces,
+            &mut GridWork::new("known clock", small_work.spent())
+        )
+        .unwrap_err()
+    ));
+    assert!(limited(
+        &run(
+            &wide_pieces,
+            &mut GridWork::new("known clock", wide_work.spent().checked_sub(1).unwrap())
+        )
+        .unwrap_err()
+    ));
+    let full = ChartNoder {
+        frame: sources.frame,
+        pieces: &wide_pieces,
+        source: &sources,
+    }
+    .node_with_work(&mut super::super::ProofNodingGrowth, &mut Unmetered)
+    .unwrap();
+    assert_eq!(known.atoms.len(), 2);
+    assert_eq!(known.atoms.len(), full.atoms.len());
+    for (a, b) in known.atoms.iter().zip(full.atoms.iter()) {
+        let ([x], [y]) = (a.owners.as_ref(), b.owners.as_ref()) else {
+            panic!("two singly owned staged intervals")
+        };
+        assert_eq!(
+            (a.ports, x.reversed, x.lift, x.source_edge),
+            (b.ports, y.reversed, y.lift, y.source_edge)
+        );
+        assert!(
+            x.source_range
+                .start
+                .try_cmp(&y.source_range.start)
+                .unwrap()
+                .is_eq()
+        );
+        assert!(
+            x.source_range
+                .end
+                .try_cmp(&y.source_range.end)
+                .unwrap()
+                .is_eq()
+        );
+    }
+}

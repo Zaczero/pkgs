@@ -4,14 +4,21 @@ use super::{ChartPort, ChartPortId, ExactChartPiece, ExactChartPoint};
 use crate::error::Result;
 use crate::geometry::tessellation::exact::ExactRational;
 use crate::geometry::{Bounds, GeometryErrorKind, Segment, XY};
-#[cfg(test)]
-use crate::work::Unmetered;
-use crate::work::Work;
+use crate::work::{Unmetered, Work};
 
 impl ExactChartPiece {
     pub(in crate::geometry::topology::exact) fn outward_proxy(&self) -> Result<Option<Segment>> {
-        let [start_min_x, start_min_y, start_max_x, start_max_y] = self.start.outward_bounds()?;
-        let [end_min_x, end_min_y, end_max_x, end_max_y] = self.end.outward_bounds()?;
+        self.outward_proxy_with_work(&mut Unmetered)
+    }
+
+    pub(in crate::geometry::topology::exact) fn outward_proxy_with_work(
+        &self,
+        work: &mut impl Work,
+    ) -> Result<Option<Segment>> {
+        let [start_min_x, start_min_y, start_max_x, start_max_y] =
+            self.start.outward_bounds_with_work(work)?;
+        let [end_min_x, end_min_y, end_max_x, end_max_y] =
+            self.end.outward_bounds_with_work(work)?;
         let bounds = [
             start_min_x.min(end_min_x),
             start_min_y.min(end_min_y),

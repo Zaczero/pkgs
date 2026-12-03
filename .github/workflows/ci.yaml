@@ -1,6 +1,6 @@
-name: CI — Gometry ARM64 memory diagnostic
+name: CI — Gometry ARM64 CP315 diagnostic
 
-# Branch-only diagnostic. Do not merge this routing into the ordinary CI workflow.
+# Diagnostic snapshot only. Do not merge this routing into production.
 on:
   workflow_dispatch:
 
@@ -17,8 +17,8 @@ defaults:
 
 jobs:
   plan:
-    name: Select Gometry ARM64 CP311
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/gometry-arm64-swap-289'
+    name: Select Gometry ARM64 CP315
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Zaczero/pkgs' && github.ref == 'refs/heads/ci/gometry-arm64-cp315-316'
     runs-on: ubuntu-26.04
     outputs:
       plan: ${{ steps.matrix.outputs.plan }}
@@ -39,23 +39,25 @@ jobs:
           GITHUB_OUTPUT="$matrix_output" python3 .github/scripts/matrix.py <<<'[{"package":"gometry"}]'
           plan=$(sed -n 's/^plans=//p' "$matrix_output" | jq -ce '
             .gometry as $plan |
-            "linux-arm64, optimized" as $target |
+            "linux-arm64, cp315" as $target |
             $plan.builds[$target] as $build |
             if $plan.crate != "gometry" or $plan.type != "python-rust" or
-               $build.runner != "ubuntu-26.04-arm" or $build.abi != "optimized" or
+               $plan.publishable != true or $plan.submodules != true or
+               $build.runner != "ubuntu-26.04-arm" or $build.abi != "cp315" or
+               $build["cibw-build"] != "cp315-*" or $build.sdist != false or
+               $build["pgo-build"] != "cp315-manylinux_aarch64" or
+               ($build["test-batches"] | length) != 1 or
                ($plan["wheel-test-command"] | length) == 0 then
-              error("expected the production Gometry ARM64 optimized build and wheel smoke")
+              error("expected the production Gometry ARM64 CP315 shard with PGO and installed tests")
             else
-              $plan | .["rust-toolchain"] = "nightly-2026-12-03" |
-              .["build-targets"] = [$target] |
-              .builds = {($target): ($build | .tests = {} | .["test-batches"] = [])}
+              $plan | .["build-targets"] = [$target] | .builds = {($target): $build}
             end
           ')
           printf 'plan=%s\n' "$plan" >> "$GITHUB_OUTPUT"
 
   wheel:
     needs: plan
-    if: needs.plan.result == 'success' && needs.plan.outputs.plan != ''
+    if: needs.plan.outputs.plan != ''
     uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same-revision workflow
     with:
       package: gometry

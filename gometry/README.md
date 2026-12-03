@@ -102,7 +102,7 @@ print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 ## Benchmarks
 
 <!-- benchmark-takeaway:start -->
-With 10,000 indexed polygons, **gometry answered candidate queries faster than Shapely**. For a batch of 1,000 bounding-box queries, the median paired Shapely/gometry time ratio was 2.03×.
+With 10,000 indexed polygons, **gometry answered candidate queries faster than Shapely**. For a batch of 1,000 bounding-box queries, the median paired Shapely/gometry time ratio was 1.83×.
 <!-- benchmark-takeaway:end -->
 
 <picture>

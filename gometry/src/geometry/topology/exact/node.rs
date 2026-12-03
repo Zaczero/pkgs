@@ -28,10 +28,27 @@ impl ExactGeographicChartInventory {
     }
 }
 
+fn compare_cuts_with_work(
+    left: &CutEvent,
+    right: &CutEvent,
+    work: &mut impl Work,
+) -> Result<std::cmp::Ordering> {
+    work.charge_into_error(1)?;
+    compare_cut_events(left, right)
+}
+
+fn compare_keys_with_work(
+    left: &ExactQuotientKey,
+    right: &ExactQuotientKey,
+    work: &mut impl Work,
+) -> Result<std::cmp::Ordering> {
+    work.charge_into_error(1)?;
+    compare_quotient_keys(left, right)
+}
+
 impl<S: ChartNodingSource> ChartNoder<'_, S> {
     #[expect(
         clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
         reason = "piece, port, quotient-node, and atom IDs index dense columns emitted by this noder"
     )]
     pub(in crate::geometry::topology) fn node_with_work<W: Work>(
@@ -48,10 +65,6 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
             u64::try_from(cut_capacity).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut cuts = FallibleAvl::with_capacity(cut_capacity);
-        let mut compare_cuts = |left: &CutEvent, right: &CutEvent, work: &mut W| {
-            work.charge_into_error(1)?;
-            compare_cut_events(left, right)
-        };
         for piece in self.pieces {
             work.charge_into_error(1)?;
             cuts.insert_with_work(
@@ -61,7 +74,7 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
                     point: piece.start.clone(),
                 },
                 work,
-                &mut compare_cuts,
+                &mut compare_cuts_with_work,
             )?;
             cuts.insert_with_work(
                 CutEvent {
@@ -70,7 +83,7 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
                     point: piece.end.clone(),
                 },
                 work,
-                &mut compare_cuts,
+                &mut compare_cuts_with_work,
             )?;
         }
         let source_keys = self.source_quotient_keys_with_work(work)?;
@@ -82,118 +95,27 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
             u64::try_from(node_capacity).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut constructed_nodes = FallibleAvl::with_capacity(node_capacity);
-        let mut compare_keys = |left: &ExactQuotientKey, right: &ExactQuotientKey, work: &mut W| {
-            work.charge_into_error(1)?;
-            compare_quotient_keys(left, right)
-        };
         for key in source_keys {
-            constructed_nodes.insert_with_work(key, work, &mut compare_keys)?;
+            constructed_nodes.insert_with_work(key, work, &mut compare_keys_with_work)?;
         }
         for piece in self.pieces {
             work.charge_into_error(1)?;
             if !piece.source_range.start.is_zero() {
                 let key = quotient_key(self.frame, &piece.start)?;
-                if constructed_nodes.insert_with_work(key, work, &mut compare_keys)? {
+                if constructed_nodes.insert_with_work(key, work, &mut compare_keys_with_work)? {
                     budget.charge_generated(1)?;
                 }
             }
             if !piece.source_range.end.is_one() {
                 let key = quotient_key(self.frame, &piece.end)?;
-                if constructed_nodes.insert_with_work(key, work, &mut compare_keys)? {
+                if constructed_nodes.insert_with_work(key, work, &mut compare_keys_with_work)? {
                     budget.charge_generated(1)?;
                 }
             }
         }
-        let mut proxy_piece_ids = Vec::with_capacity(self.pieces.len());
-        let mut proxies = Vec::with_capacity(self.pieces.len());
-        let mut proxyable = Vec::with_capacity(self.pieces.len());
-        for piece in self.pieces {
-            work.charge_into_error(1)?;
-            if let Some(proxy) = piece.outward_proxy()? {
-                proxy_piece_ids.push(piece.id.0 as usize);
-                proxies.push(proxy);
-                proxyable.push(true);
-            } else {
-                proxyable.push(false);
-            }
-        }
-        u32::try_from(proxies.len()).map_err(|_| ResourceError::SizeOverflow)?;
-
-        let std::ops::ControlFlow::Continue(()) = for_each_candidate_pair_with_work(
-            &proxies,
-            |index| index as u32,
-            work,
-            |left, right, work| {
-                work.charge_into_error(1)?;
-                self.refine_piece_pair(
-                    [proxy_piece_ids[left], proxy_piece_ids[right]],
-                    None,
-                    &mut cuts,
-                    &mut constructed_nodes,
-                    &mut compare_cuts,
-                    &mut compare_keys,
-                    budget,
-                    work,
-                )?;
-                Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
-                    (),
-                ))
-            },
-        )?;
-
-        // Proxy-declined pieces have no conservative broadphase interval.
-        // Enumerate every pair involving one, without imposing a candidate cap.
-        for left in 0..self.pieces.len() {
-            work.charge_into_error(1)?;
-            if proxyable[left] {
-                continue;
-            }
-            for (right, &is_proxyable) in proxyable.iter().enumerate().take(left) {
-                work.charge_into_error(1)?;
-                if is_proxyable {
-                    self.refine_piece_pair(
-                        [right, left],
-                        None,
-                        &mut cuts,
-                        &mut constructed_nodes,
-                        &mut compare_cuts,
-                        &mut compare_keys,
-                        budget,
-                        work,
-                    )?;
-                }
-            }
-            for right in left + 1..self.pieces.len() {
-                work.charge_into_error(1)?;
-                self.refine_piece_pair(
-                    [left, right],
-                    None,
-                    &mut cuts,
-                    &mut constructed_nodes,
-                    &mut compare_cuts,
-                    &mut compare_keys,
-                    budget,
-                    work,
-                )?;
-            }
-        }
-        self.refine_seam_aliases(
-            &mut cuts,
-            &mut constructed_nodes,
-            &mut compare_cuts,
-            &mut compare_keys,
-            budget,
-            work,
-        )?;
-        self.refine_source_points(
-            &mut cuts,
-            &mut compare_cuts,
-            &proxy_piece_ids,
-            &proxies,
-            &proxyable,
-            work,
-        )?;
-
+        let complete =
+            self.refine_contacts::<false, W>(&mut cuts, &mut constructed_nodes, budget, work)?;
+        debug_assert!(complete, "full noding retains all discovered interior cuts");
         let cut_order = cuts.in_order_indices_with_work(work)?;
         work.charge_into_error(
             u64::try_from(self.pieces.len()).map_err(|_| ResourceError::SizeOverflow)?,
@@ -233,6 +155,141 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
         self.materialize_occurrences_with_work(occurrences, budget, work)
     }
 
+    /// Return the exact prescribed pieces only if ordinary, seam-alias and
+    /// explicit-point refinement introduce no interior cut on any piece.
+    /// Existing endpoint joins (including bundles) still need the caller's
+    /// own partition/host proof. Only proof geometry is built or charged.
+    pub(in crate::geometry::topology::exact) fn node_prescribed_partitions(
+        &self,
+        work: &mut impl Work,
+    ) -> Result<Option<NodedExactChart>> {
+        // Endpoint events are checked but never inserted by refinement.
+        // Empty banks therefore detect an additional cut without staging
+        // known ends or reconstructing their source clocks on success.
+        if !self.refine_contacts::<true, _>(
+            &mut FallibleAvl::with_capacity(0),
+            &mut FallibleAvl::with_capacity(0),
+            &mut ProofNodingGrowth,
+            work,
+        )? {
+            return Ok(None);
+        }
+        self.known_pieces_with_work(work).map(Some)
+    }
+
+    /// Discover contacts in the established broadphase; prescribed mode uses
+    /// an initially empty cut bank and can decline at the first interior cut.
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "proxy and exact piece ordinals are aligned and bounded by the admitted census"
+    )]
+    fn refine_contacts<const PRESCRIBED: bool, W: Work>(
+        &self,
+        cuts: &mut FallibleAvl<CutEvent>,
+        constructed_nodes: &mut FallibleAvl<ExactQuotientKey>,
+        budget: &mut impl NodingGrowth,
+        work: &mut W,
+    ) -> Result<bool> {
+        if PRESCRIBED {
+            // No source/cut staging precedes proof-only refinement. Admit
+            // its three parallel broadphase columns before reserving them.
+            work.charge_product_into_error(self.pieces.len(), 3)?;
+        }
+        let mut proxy_piece_ids = Vec::with_capacity(self.pieces.len());
+        let mut proxies = Vec::with_capacity(self.pieces.len());
+        let mut proxyable = Vec::with_capacity(self.pieces.len());
+        for piece in self.pieces {
+            work.charge_into_error(1)?;
+            let proxy = if PRESCRIBED {
+                piece.outward_proxy_with_work(work)?
+            } else {
+                piece.outward_proxy()?
+            };
+            if let Some(proxy) = proxy {
+                proxy_piece_ids.push(piece.id.0 as usize);
+                proxies.push(proxy);
+                proxyable.push(true);
+            } else {
+                proxyable.push(false);
+            }
+        }
+        u32::try_from(proxies.len()).map_err(|_| ResourceError::SizeOverflow)?;
+
+        let mut visit = |pair, work: &mut W| -> Result<std::ops::ControlFlow<()>> {
+            self.refine_piece_pair(
+                pair,
+                None,
+                cuts,
+                constructed_nodes,
+                &mut compare_cuts_with_work,
+                &mut compare_keys_with_work,
+                budget,
+                work,
+            )?;
+            Ok(if PRESCRIBED && !cuts.nodes.is_empty() {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            })
+        };
+        if for_each_candidate_pair_with_work(
+            &proxies,
+            |index| index as u32,
+            work,
+            |left, right, work| {
+                work.charge_into_error(1)?;
+                visit([proxy_piece_ids[left], proxy_piece_ids[right]], work)
+            },
+        )?
+        .is_break()
+        {
+            return Ok(false);
+        }
+
+        // Proxy-declined pieces have no conservative broadphase interval.
+        // Enumerate every pair involving one, without imposing a candidate cap.
+        for left in 0..self.pieces.len() {
+            work.charge_into_error(1)?;
+            if proxyable[left] {
+                continue;
+            }
+            for (right, &is_proxyable) in proxyable.iter().enumerate().take(left) {
+                work.charge_into_error(1)?;
+                if is_proxyable && visit([right, left], work)?.is_break() {
+                    return Ok(false);
+                }
+            }
+            for right in left + 1..self.pieces.len() {
+                work.charge_into_error(1)?;
+                if visit([left, right], work)?.is_break() {
+                    return Ok(false);
+                }
+            }
+        }
+        self.refine_seam_aliases(
+            cuts,
+            constructed_nodes,
+            &mut compare_cuts_with_work,
+            &mut compare_keys_with_work,
+            budget,
+            work,
+        )?;
+        if PRESCRIBED && !cuts.nodes.is_empty() {
+            return Ok(false);
+        }
+        self.refine_source_points(
+            cuts,
+            &mut compare_cuts_with_work,
+            &proxy_piece_ids,
+            &proxies,
+            &proxyable,
+            work,
+        )?;
+
+        Ok(!PRESCRIBED || cuts.nodes.is_empty())
+    }
+
     /// Assemble the caller's existing chart pieces without discovering contacts.
     ///
     /// Representation seam splits were already established by collection. This
@@ -243,15 +300,19 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
         &self,
         work: &mut impl Work,
     ) -> Result<NodedExactChart> {
+        work.charge_product_into_error(self.pieces.len(), 1)?;
         let mut occurrences = Vec::with_capacity(self.pieces.len());
         for piece in self.pieces {
             work.charge_into_error(1)?;
-            if !piece.start.same_position(&piece.end)? {
+            if !piece.start.try_eq_with_work(&piece.end, work)? {
                 occurrences.push(AtomOccurrence {
-                    start: piece.start.clone(),
-                    end: piece.end.clone(),
+                    start: piece.start.try_clone_with_work(work)?,
+                    end: piece.end.try_clone_with_work(work)?,
                     source_edge: piece.source_edge,
-                    source_range: piece.source_range.clone(),
+                    source_range: super::ExactSourceRange {
+                        start: piece.source_range.start.try_clone_with_work(work)?,
+                        end: piece.source_range.end.try_clone_with_work(work)?,
+                    },
                     lift: piece.lift,
                 });
             }

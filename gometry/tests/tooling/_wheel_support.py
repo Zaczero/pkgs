@@ -6,6 +6,105 @@ import base64
 import csv
 import hashlib
 import io
+import json
+import tarfile
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import _artifact_common as artifact_common
+import runtime_artifact
+import source_artifact
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from benchmark_runtime import BenchmarkRuntime
+
+
+@dataclass(frozen=True)
+class RuntimeFixture:
+    """An installed runtime represented by a private, unattributed benchmark subject."""
+
+    subject_path: Path
+    wheel_path: Path
+    source: dict[str, Any]
+    prepared_inputs: dict[str, Any]
+    target: str
+
+    def verify_loaded(self) -> BenchmarkRuntime:
+        """Bind the already-imported test runtime to this subject's verified bytes."""
+        # Consumers of this fixture install the benchmark support import path.
+        import benchmark_runtime
+
+        subject = benchmark_runtime.load_subject(self.subject_path)
+        package_root = benchmark_runtime.package_root_for_subject(subject)
+        admission, wheel_path, wheel_item = benchmark_runtime._inspect_subject(
+            subject, package_root
+        )
+        # Unlike a benchmark child, pytest has already imported Gometry. The
+        # post-import verifier checks those resident module paths and hashes.
+        runtime = runtime_artifact.verify_admitted_runtime(admission)
+        return benchmark_runtime.BenchmarkRuntime(
+            subject=subject,
+            admission=admission,
+            runtime=runtime,
+            receipt_path=self.subject_path.resolve(),
+            receipt_sha256=subject['receipt_sha256'],
+            wheel_path=wheel_path,
+            wheel_item=wheel_item,
+            package_root=package_root,
+        )
+
+
+def write_wheel_source_manifest(
+    wheel: Path,
+    source: dict[str, Any],
+    prepared: dict[str, Any],
+    target: str,
+) -> None:
+    """Create the null-commit source sidecar for a test-only wheel subject."""
+    version = source['version']
+    sdist_name = f'gometry-{version}.tar.gz'
+    sdist = wheel.with_name(sdist_name)
+    metadata = f'Metadata-Version: 2.4\nName: gometry\nVersion: {version}\n'.encode()
+    with tarfile.open(sdist, 'w:gz') as archive:
+        member = tarfile.TarInfo(f'gometry-{version}/PKG-INFO')
+        member.size = len(metadata)
+        archive.addfile(member, io.BytesIO(metadata))
+    manifest = {
+        'schema': source_artifact.SOURCE_MANIFEST_SCHEMA,
+        'kind': 'gometry-source-manifest',
+        'package': 'gometry',
+        'commit': None,
+        'source_inputs_format': artifact_common.SOURCE_INPUTS_FORMAT,
+        'source_inputs_sha256': source['source_inputs_sha256'],
+        'python_members': source['python_members'],
+        'native_source_inputs_format': artifact_common.SOURCE_INPUTS_FORMAT,
+        'native_source_inputs_sha256': source['native_source_inputs_sha256'],
+        'prepared_inputs': prepared,
+        'generated_output_hashes': prepared['files'],
+        'sdist': {
+            'filename': sdist_name,
+            'sha256': artifact_common.sha256_file(sdist),
+            'version': version,
+        },
+        'cargo': {
+            'lock_preimage_sha256': 'a' * 64,
+            'lock_normalized_sha256': 'b' * 64,
+            'required_sources': [{'name': 'test fixture'}],
+        },
+        'toolchain': {
+            'channel': 'nightly',
+            'maturin': artifact_common.MATURIN_VERSION,
+            'cargo': 'cargo fixture',
+            'rustc': f'rustc fixture\nhost: {target}',
+            'maturin_pep517_args': artifact_common.RELEASE_MATURIN_ARGS,
+        },
+    }
+    source_artifact.validate_source_identity(source_artifact.source_identity(manifest))
+    wheel.with_name(source_artifact.SOURCE_MANIFEST_NAME).write_text(
+        json.dumps(manifest), encoding='utf-8'
+    )
 
 
 def record_digest(payload: bytes) -> str:

@@ -1,6 +1,8 @@
 #[test]
 fn dense_area_matches_exact_products_for_ordinary_and_degenerate_rings() {
     use crate::geometry::numerics::product::exact_power_of_two;
+
+    type RingVisitor<'a> = dyn FnMut(&[f64], &[f64], bool) + 'a;
     let radial = |count: usize, radius: f64, phase: f64| {
         let mut xs = Vec::with_capacity(count + 1);
         let mut ys = Vec::with_capacity(count + 1);
@@ -23,7 +25,7 @@ fn dense_area_matches_exact_products_for_ordinary_and_degenerate_rings() {
     let (shell_xs, shell_ys) = radial(shell_size, 100.0, 0.0);
     let (hole_xs, hole_ys) = radial(257, 15.0, 0.17);
     let passes = std::cell::Cell::new(0_u8);
-    let rings = |visit: &mut dyn FnMut(&[f64], &[f64], bool)| {
+    let rings = |visit: &mut RingVisitor<'_>| {
         passes.set(passes.get().wrapping_add(1));
         visit(&shell_xs, &shell_ys, false);
         visit(&hole_xs, &hole_ys, true);

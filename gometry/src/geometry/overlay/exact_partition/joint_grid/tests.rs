@@ -3,6 +3,7 @@
 use super::drawing::{ContactRejection, CutCause, authorize_drawn_contacts, link_key};
 use super::rim_admission::ring_links_are_fixed;
 use super::*;
+use crate::geometry::numerics::product::exact_power_of_two;
 use crate::geometry::types::CoordIter;
 use crate::geometry::{HashMap, same_topological_coordinate};
 
@@ -836,13 +837,7 @@ fn overlap_routes_one_atom_and_retains_reverse_participant() {
 #[test]
 fn sparse_source_spans_do_not_walk_the_lattice() {
     let a = crate::io::parse_wkt("LINESTRING(0 0,1 0)").unwrap();
-    let grid = PlanarGrid::new(
-        (
-            crate::geometry::numerics::product::exact_power_of_two(-40),
-            1.0,
-        ),
-        (0.0, 0.0),
-    );
+    let grid = PlanarGrid::new((exact_power_of_two(-40), 1.0), (0.0, 0.0));
     let source = ExactSourceInventory::from_shapes(&[&a]).unwrap();
     let plan = Plan::build(&source, grid, OverlayOp::Union)
         .unwrap()
@@ -4344,13 +4339,8 @@ fn rescues_an_avoidable_loss_beside_a_surviving_piece_of_the_same_member() {
 fn unchanged_sparse_areal_candidate_needs_no_route_search() {
     let shape = crate::io::parse_wkt("POLYGON((0 0,1 0,1 1,0 1,0 0))").unwrap();
     let source = ExactSourceInventory::from_shapes(&[&shape]).unwrap();
-    let grid = PlanarGrid::new(
-        (
-            crate::geometry::numerics::product::exact_power_of_two(-40),
-            crate::geometry::numerics::product::exact_power_of_two(-40),
-        ),
-        (0.0, 0.0),
-    );
+    let step = exact_power_of_two(-40);
+    let grid = PlanarGrid::new((step, step), (0.0, 0.0));
     let plan = Plan::build(&source, grid, OverlayOp::Union)
         .unwrap()
         .unwrap();

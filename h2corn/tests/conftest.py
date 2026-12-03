@@ -25,6 +25,13 @@ import pytest
 
 from tests._support import gil_is_disabled
 
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+# Benchmark and PGO tests use checkout tools, but runtime tests must keep the
+# installed wheel ahead of the checkout even after collecting those tests.
+for _tool_root in (_PACKAGE_ROOT, _PACKAGE_ROOT.parent / 'tools'):
+    if str(_tool_root) not in sys.path:
+        sys.path.append(str(_tool_root))
+
 _FREE_THREADED_BUILD = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
 
 if _FREE_THREADED_BUILD and not gil_is_disabled():
@@ -48,7 +55,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     ):
         subprocess.run(
             ['buf', 'generate'],
-            cwd=Path(__file__).resolve().parents[1] / 'examples/grpc',
+            cwd=_PACKAGE_ROOT / 'examples/grpc',
             env={
                 key: value for key, value in os.environ.items() if key != 'LD_PRELOAD'
             },
