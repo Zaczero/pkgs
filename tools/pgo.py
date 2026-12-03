@@ -65,6 +65,13 @@ def target_for_build(config: dict, build_id: str | None = None) -> str:
     return target_for_build(config, configured_builds(config)[0])
 
 
+def phase_timeout_seconds(package: str, build_id: str) -> int:
+    # The Gometry ARM64 cold build alone can use 45 minutes, before training or tests.
+    if (package, build_id) == ('gometry', 'cp315-manylinux_aarch64'):
+        return 2 * 60 * 60
+    return 45 * 60
+
+
 def check_profile(
     profile: Path, package: Path, config: dict, *, target: str | None = None
 ) -> dict:
@@ -337,7 +344,7 @@ def release(
                     env=env,
                     cwd=ROOT,
                     check=True,
-                    timeout=2700,
+                    timeout=phase_timeout_seconds(package.name, selected_build),
                     stdout=log,
                     stderr=subprocess.STDOUT,
                 )
