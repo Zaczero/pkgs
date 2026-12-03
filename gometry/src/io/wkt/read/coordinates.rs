@@ -3,72 +3,17 @@ use super::{
     ZOrdinate,
 };
 
-macro_rules! parse_wkt_ordinate {
-    ($parser:ident, $name:literal, $comma_delimiter:expr) => {{
-        skip_wkt_whitespace!($parser);
-        let value = if let Some(value) = $parser.take_ascii_ordinate($comma_delimiter) {
-            value
-        } else {
-            let remaining = $parser.cursor.remaining;
-            while let Some(byte) = $parser.cursor.peek() {
-                if byte == b')' || ($comma_delimiter && byte == b',') || byte.is_ascii_whitespace()
-                {
-                    break;
-                }
-                if byte == b'(' {
-                    $parser.open_parenthesis()?;
-                } else if byte.is_ascii() {
-                    $parser.advance_cursor()?;
-                } else {
-                    let character = $parser
-                        .input
-                        .get($parser.position()..)
-                        .and_then(|tail| tail.chars().next())
-                        .ok_or_else(|| {
-                            $parser.error_at($parser.position(), "invalid WKT coordinate")
-                        })?;
-                    if character.is_whitespace() {
-                        break;
-                    }
-                    $parser.advance_cursor_by(character.len_utf8())?;
-                }
-            }
-            let token_length = remaining
-                .len()
-                .checked_sub($parser.cursor.remaining.len())
-                .ok_or_else(|| $parser.error_at($parser.position(), "invalid WKT coordinate"))?;
-            let token = remaining
-                .get(..token_length)
-                .ok_or_else(|| $parser.error_at($parser.position(), "invalid WKT coordinate"))?;
-            if token.is_empty() {
-                return $parser.fail(format!("coordinate is missing {}", $name));
-            }
-            match lexical_core::parse_partial::<f64>(token) {
-                Ok((value, parsed_length)) if parsed_length == token_length => value,
-                _ => {
-                    let end = $parser.position();
-                    let start = end
-                        .checked_sub(token_length)
-                        .ok_or_else(|| $parser.error_at(end, "invalid WKT coordinate"))?;
-                    return $parser.fail_at(start, format!("{} coordinate must be numeric", $name));
-                },
-            }
-        };
-        value
-    }};
-}
-
 macro_rules! read_wkt_coordinate_axes {
     ($parser:ident, $has_z:ident, $has_m:ident, $comma_delimiter:expr) => {{
-        let x = parse_wkt_ordinate!($parser, "x", $comma_delimiter);
-        let y = parse_wkt_ordinate!($parser, "y", $comma_delimiter);
+        let x = $parser.read_ordinate("x", $comma_delimiter)?;
+        let y = $parser.read_ordinate("y", $comma_delimiter)?;
         let z = if $has_z {
-            Some(parse_wkt_ordinate!($parser, "z", $comma_delimiter))
+            Some($parser.read_ordinate("z", $comma_delimiter)?)
         } else {
             None
         };
         let m = if $has_m {
-            Some(parse_wkt_ordinate!($parser, "m", $comma_delimiter))
+            Some($parser.read_ordinate("m", $comma_delimiter)?)
         } else {
             None
         };
@@ -148,7 +93,61 @@ impl WktParser<'_> {
         Ok(Point::new_raw_axes(x, y, ZOrdinate(z), MOrdinate(m)))
     }
 
-    pub(super) fn take_ascii_ordinate(&mut self, comma_delimiter: bool) -> Option<f64> {
+    fn read_ordinate(&mut self, name: &'static str, comma_delimiter: bool) -> Result<f64> {
+        self.skip_whitespace()?;
+        if let Some(value) = self.take_ascii_ordinate(comma_delimiter) {
+            return Ok(value);
+        }
+        self.read_bounded_ordinate(name, comma_delimiter)
+    }
+
+    // Keep recovery on the original cursor: a malformed nested token still
+    // updates parenthesis depth before collection recovery reaches its close.
+    fn read_bounded_ordinate(&mut self, name: &'static str, comma_delimiter: bool) -> Result<f64> {
+        let remaining = self.cursor.remaining;
+        while let Some(byte) = self.cursor.peek() {
+            if byte == b')' || (comma_delimiter && byte == b',') || byte.is_ascii_whitespace() {
+                break;
+            }
+            if byte == b'(' {
+                self.open_parenthesis()?;
+            } else if byte.is_ascii() {
+                self.advance_cursor()?;
+            } else {
+                let character = self
+                    .input
+                    .get(self.position()..)
+                    .and_then(|tail| tail.chars().next())
+                    .ok_or_else(|| self.error_at(self.position(), "invalid WKT coordinate"))?;
+                if character.is_whitespace() {
+                    break;
+                }
+                self.advance_cursor_by(character.len_utf8())?;
+            }
+        }
+        let token_length = remaining
+            .len()
+            .checked_sub(self.cursor.remaining.len())
+            .ok_or_else(|| self.error_at(self.position(), "invalid WKT coordinate"))?;
+        let token = remaining
+            .get(..token_length)
+            .ok_or_else(|| self.error_at(self.position(), "invalid WKT coordinate"))?;
+        if token.is_empty() {
+            return self.fail(format!("coordinate is missing {name}"));
+        }
+        match lexical_core::parse_partial::<f64>(token) {
+            Ok((value, parsed_length)) if parsed_length == token_length => Ok(value),
+            _ => {
+                let end = self.position();
+                let start = end
+                    .checked_sub(token_length)
+                    .ok_or_else(|| self.error_at(end, "invalid WKT coordinate"))?;
+                self.fail_at(start, format!("{name} coordinate must be numeric"))
+            },
+        }
+    }
+
+    fn take_ascii_ordinate(&mut self, comma_delimiter: bool) -> Option<f64> {
         let remaining = self.cursor.remaining;
         let (value, length) = lexical_core::parse_partial::<f64>(remaining).ok()?;
         if length == 0 {
