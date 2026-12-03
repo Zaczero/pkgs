@@ -33,6 +33,9 @@ pub(in crate::crs) fn isometric(latitude: Interval, eccentricity: Interval) -> O
         return None;
     }
     let spherical = monotone(monotone(latitude, f64::tan), f64::asinh);
+    if eccentricity == Interval::exact(0.0) {
+        return Some(spherical);
+    }
     let correction = eccentricity.mul(monotone(
         eccentricity.mul(latitude_sine(latitude)),
         f64::atanh,
@@ -49,6 +52,10 @@ pub(in crate::crs) fn isometric(latitude: Interval, eccentricity: Interval) -> O
 /// numerical plateau detection rather than a sampled-domain admission rule.
 pub(in crate::crs) fn latitude(psi: Interval, eccentricity: Interval) -> Interval {
     let pole = std::f64::consts::FRAC_PI_2;
+    if eccentricity == Interval::exact(0.0) {
+        let phi = monotone(psi, |value| value.sinh().atan());
+        return Interval::from_bounds(phi.lower().max(-pole), phi.upper().min(pole));
+    }
     let mut current = Interval::from_bounds(-pole, pole);
     if eccentricity.upper() * eccentricity.upper() >= 0.5 {
         return current;

@@ -256,7 +256,7 @@ def to_geopandas(
         from gometry._feature_arrow import _property_columns
 
         features = values
-        geometry_name = features._geometry_column or 'geometry'
+        geometry_name = features._geometry_name
         columns = _property_columns(features)
         if geometry_name in columns:
             raise GeometryError(

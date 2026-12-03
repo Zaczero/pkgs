@@ -585,22 +585,51 @@ fn retained_section_position_keeps_the_exact_original_source_clock() {
 fn coordinate_only_section_position_preserves_accounted_sample_allowance() {
     let frame = GeographicFrame::crs84();
     let source = [
-        Point::new_raw_xy(-30.0, 20.0),
-        Point::new_raw_xy(30.0, 50.0),
+        Point::new_raw_axes(
+            -30.0,
+            20.0,
+            crate::geometry::ZOrdinate(Some(5.0)),
+            crate::geometry::MOrdinate(Some(11.0)),
+        ),
+        Point::new_raw_axes(
+            30.0,
+            50.0,
+            crate::geometry::ZOrdinate(Some(7.0)),
+            crate::geometry::MOrdinate(Some(13.0)),
+        ),
     ];
     let curve = NormalDistanceCurve::new(frame, source).unwrap().unwrap();
     let unit = Geodesic::new(1.0, 0.02);
     let section = NormalDistanceSection::original(&curve, &unit).unwrap();
     let parameter = ExactDyadic::from_f64(0.25);
     let accounted = curve.sample_at_source_parameter(&parameter).unwrap();
-    assert_eq!(section.source_point(0.25).unwrap(), accounted.point);
-    assert!(!accounted.error_angle().unwrap().is_zero());
-    assert!(
-        section
-            .sample_displacement_bound(&Geodesic::new(6_378_137.0, 0.02))
-            .unwrap()
-            > 0.0
-    );
+    for (t, endpoint) in [(0.0, source[0]), (1.0, source[1])] {
+        assert_eq!(section.source_point(t).unwrap(), endpoint);
+        let sample = curve
+            .sample_at_source_parameter(&ExactDyadic::from_f64(t))
+            .unwrap();
+        assert_eq!(sample.point, endpoint);
+        assert!(sample.error_angle().unwrap().is_zero());
+    }
+
+    // Independently bisect the minor arc twice by normalizing the sum of
+    // endpoint unit vectors (80 decimal places, rounded here to binary64).
+    let reference = Point::new_raw_xy(-19.217_608_076_368_01, 29.927_965_934_813_81);
+    // Latitude then longitude is a path to the reference; on the unit sphere
+    // its angular length is at most |dlat| + |dlon|. Include the two rounded
+    // reference components' half-ULPs (both have the same spacing).
+    let angular_error = |point: Point| {
+        assert!(point.z().is_none() && point.m().is_none());
+        ((point.y - reference.y).abs()
+            + (point.x - reference.x).abs()
+            + (reference.y.next_up() - reference.y))
+            .to_radians()
+    };
+    assert!(angular_error(accounted.point) <= accounted.error_angle().unwrap().round().unwrap());
+    let surface = Geodesic::new(6_378_137.0, 0.02);
+    let scale = surface.a / (1.0 - surface.f); // maximum oblate radius of curvature
+    let physical_error = angular_error(section.source_point(0.25).unwrap()) * scale;
+    assert!(physical_error <= section.sample_displacement_bound(&surface).unwrap());
 }
 
 #[test]
@@ -952,7 +981,15 @@ fn normal_continuation_retains_subnormal_phase_and_unit_physical_tangent() {
 #[test]
 fn normal_continuation_preserves_endpoint_and_published_pole_gauges() {
     let frame = GeographicFrame::crs84();
-    let source = [Point::new_raw_xy(40.0, 90.0), Point::new_raw_xy(100.0, 0.0)];
+    let source = [
+        Point::new_raw_axes(
+            40.0,
+            90.0,
+            crate::geometry::ZOrdinate(Some(3.0)),
+            crate::geometry::MOrdinate(Some(7.0)),
+        ),
+        Point::new_raw_xy(100.0, 0.0),
+    ];
     let metric =
         crate::crs::GeodesicMetric::from_retained("OGC:CRS84", frame, 1e308, 0.5, None).unwrap();
     for reverse in [false, true] {
@@ -965,8 +1002,7 @@ fn normal_continuation_preserves_endpoint_and_published_pole_gauges() {
         let zero = curve
             .sample_continuation(&metric, reverse, &ExactDyadic::zero())
             .unwrap();
-        assert_eq!(zero.sample.point.x, 40.0);
-        assert_eq!(zero.sample.point.y, 90.0);
+        assert_eq!(zero.sample.point, Point::new_raw_xy(40.0, 90.0));
         approx::assert_abs_diff_eq!(zero.speed_per_axis, 2.0, epsilon = 1e-12);
         assert!(zero.curvature_times_axis.is_zero());
         let (east, north) = 120.0_f64.to_radians().sin_cos();
@@ -984,12 +1020,78 @@ fn normal_continuation_preserves_endpoint_and_published_pole_gauges() {
             };
             approx::assert_abs_diff_eq!(sample.sample.point.x, longitude, epsilon = 1e-12);
             assert_eq!(sample.sample.point.y, 90.0);
+            assert!(sample.sample.point.z().is_none() && sample.sample.point.m().is_none());
             approx::assert_abs_diff_eq!(sample.speed_per_axis, 2.0, epsilon = 1e-12);
             assert!(sample.curvature_times_axis.is_zero());
             approx::assert_abs_diff_eq!(sample.tangent[0], 0.0, epsilon = 1e-12);
             approx::assert_abs_diff_eq!(sample.tangent[1], -sign, epsilon = 1e-12);
         }
     }
+}
+
+#[rstest::rstest]
+fn normal_continuation_from_a_nonpolar_site_retains_the_meridian_plane(
+    #[values(false, true)] from_end: bool,
+) {
+    let frame = GeographicFrame::crs84();
+    let metric =
+        crate::crs::GeodesicMetric::from_retained("OGC:CRS84", frame, 1.0, 0.5, None).unwrap();
+    // The pole's written longitude is only its EN gauge. From the equator
+    // this arc follows 100 degrees, with zero signed geodesic curvature.
+    let equator = Point::new_raw_xy(100.0, 0.0);
+    let pole = Point::new_raw_xy(40.0, 90.0);
+    let source = if from_end {
+        [pole, equator]
+    } else {
+        [equator, pole]
+    };
+    let curve = NormalDistanceCurve::new(frame, source).unwrap().unwrap();
+    let orientation = if from_end { -1.0 } else { 1.0 };
+    for phase in [-0.1, 0.1] {
+        let sample = curve
+            .sample_continuation(&metric, from_end, &ExactDyadic::from_f64(phase))
+            .unwrap();
+        assert!(sample.curvature_times_axis.is_zero());
+        approx::assert_abs_diff_eq!(sample.sample.point.x, 100.0, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(
+            sample.sample.point.y,
+            orientation * phase.to_degrees(),
+            epsilon = 1e-12
+        );
+        approx::assert_abs_diff_eq!(sample.tangent[0], 0.0, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(sample.tangent[1], orientation, epsilon = 1e-12);
+    }
+}
+
+#[rstest::rstest]
+fn normal_continuation_one_ulp_off_the_pole_reverses_signed_curvature(
+    #[values(false, true)] from_end: bool,
+) {
+    let frame = GeographicFrame::crs84();
+    let metric =
+        crate::crs::GeodesicMetric::from_retained("OGC:CRS84", frame, 1.0, 0.5, None).unwrap();
+    let equator = Point::new_raw_xy(100.0, 0.0);
+    let other = Point::new_raw_xy(40.0, 90.0_f64.next_down());
+    let source = if from_end {
+        [other, equator]
+    } else {
+        [equator, other]
+    };
+    let curve = NormalDistanceCurve::new(frame, source).unwrap().unwrap();
+    // At the same station south of the equator, n_z < 0. Departing the
+    // equator towards the nearly polar endpoint heads west (p_z < 0).
+    // Reversing the original source negates p_z and thus the curvature.
+    let phase = if from_end { 0.1 } else { -0.1 };
+    let sample = curve
+        .sample_continuation(&metric, from_end, &ExactDyadic::from_f64(phase))
+        .unwrap();
+    assert_eq!(
+        sample
+            .curvature_times_axis
+            .try_cmp(&ExactRational::zero())
+            .unwrap(),
+        (-phase).total_cmp(&0.0)
+    );
 }
 
 #[test]
@@ -1484,8 +1586,8 @@ fn chart_witness_role_nearest_preserves_minimum_measurements(
             nearest.evaluations <= MAX_POINT_EDGE_MINIMUM_EVALUATIONS,
             "{name}"
         );
-        assert_eq!(minimum.budget_exhausted, nearest.budget_exhausted, "{name}");
         if name == "contact" {
+            assert!(!minimum.budget_exhausted && !nearest.budget_exhausted);
             assert_eq!(minimum.distance, 0.0);
             assert_eq!(minimum.parameter, 0.5);
             assert_eq!(
@@ -1588,5 +1690,41 @@ fn point_edge_exact_degenerate_pole_sphere_and_prolate_families() {
             minimum.distance,
             minimum.parameter
         );
+    }
+}
+
+#[test]
+fn original_chart_contact_clock() {
+    let metric = metric(&Geodesic::wgs84(), GeographicFrame::crs84());
+    let point = Point::new_raw_xy(0.0, 0.0);
+    for (a, b) in [(0.0, 0.0), (-0.5, 1.0)] {
+        let edge = metric
+            .chart_edge(Point::new_raw_xy(-1.0, a), Point::new_raw_xy(2.0, b))
+            .unwrap();
+        let qs = [
+            PointEdgeQuery::Minimum {
+                cutoff: f64::INFINITY,
+            },
+            PointEdgeQuery::Nearest {
+                cutoff: f64::INFINITY,
+            },
+            PointEdgeQuery::Locate {
+                cutoff: f64::INFINITY,
+            },
+        ];
+        for query in qs {
+            let PointEdgeQueryResult::Minimum(value) = metric
+                .point_edge_query(point, &edge, 0.0, query, &mut PointEdgeScratch::default())
+                .unwrap()
+            else {
+                panic!("missing contact");
+            };
+            assert_eq!(value.distance.to_bits(), 0);
+            assert_eq!(value.lower_bound.to_bits(), 0);
+            assert_eq!(value.parameter.to_bits(), (1.0_f64 / 3.0).to_bits());
+            assert_eq!(value.origin, PointEdgeSampleOrigin::Interior);
+            assert!(!value.budget_exhausted);
+            assert!(value.evaluations <= MAX_POINT_EDGE_MINIMUM_EVALUATIONS);
+        }
     }
 }

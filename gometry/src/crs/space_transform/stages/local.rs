@@ -5,7 +5,6 @@
 //! outer cover for an actual polar family. It does not sample projection domains.
 
 use crate::crs::SpaceCoordinateRequest;
-use crate::crs::in_core::bounds::raw_mercator::regularity;
 use crate::crs::in_core::bounds::{ProjectionImage, SourceCover};
 use crate::geographic::GeographicFrame;
 use crate::geometry::Bounds;
@@ -25,35 +24,27 @@ pub(super) fn geodesic(
     let Some(frame) = frame else {
         return Some(bounds);
     };
-    if periodic {
-        let low = frame.geodesic_longitude_unwrapped(bounds.minx());
-        let high = frame.geodesic_longitude_unwrapped(bounds.maxx());
-        let south = frame.to_geodesic_latitude(bounds.miny()).ok()?;
-        let north = frame.to_geodesic_latitude(bounds.maxy()).ok()?;
-        return Some(Bounds::new_raw(
-            low.min(high).next_down(),
-            south.min(north).next_down().max(-90.0),
-            low.max(high).next_up(),
-            south.max(north).next_up().min(90.0),
-        ));
-    }
-    for longitude in [bounds.minx(), bounds.maxx()] {
-        let canonical = frame.longitude().canonicalize(longitude).ok()?.get();
-        if !crate::geometry::same_topological_coordinate(canonical, longitude) {
-            return None;
+    let longitude = |value| {
+        if !periodic {
+            let canonical = frame.longitude().canonicalize(value).ok()?.get();
+            if !crate::geometry::same_topological_coordinate(canonical, value) {
+                return None;
+            }
         }
-        let unwrapped = frame.geodesic_longitude_unwrapped(longitude);
-        if !(-180.0..180.0).contains(&unwrapped) {
-            return None;
-        }
-    }
-    let low = frame.to_geodesic_xy(bounds.minx(), bounds.miny()).ok()?;
-    let high = frame.to_geodesic_xy(bounds.maxx(), bounds.maxy()).ok()?;
+        let degrees = frame.geodesic_longitude_unwrapped(value);
+        // At +180 the point map wraps to -180. A single ordinary window
+        // cannot enclose both banks by taking its two mapped endpoints.
+        (degrees.is_finite() && (periodic || (-180.0..180.0).contains(&degrees))).then_some(degrees)
+    };
+    let x0 = longitude(bounds.minx())?;
+    let x1 = longitude(bounds.maxx())?;
+    let y0 = frame.to_geodesic_latitude(bounds.miny()).ok()?;
+    let y1 = frame.to_geodesic_latitude(bounds.maxy()).ok()?;
     Some(Bounds::new_raw(
-        low.0.min(high.0).next_down(),
-        low.1.min(high.1).next_down(),
-        low.0.max(high.0).next_up(),
-        low.1.max(high.1).next_up(),
+        x0.min(x1).next_down(),
+        y0.min(y1).next_down().max(-90.0),
+        x0.max(x1).next_up(),
+        y0.max(y1).next_up().min(90.0),
     ))
 }
 
@@ -108,15 +99,8 @@ impl SpaceCoordinateRequest<'_> {
                 hull.maxy().max(next.maxy()),
             )
         });
-        if let Some(image) = self.raw_mercator_box(hull) {
-            // The raw inverse is the same positive separable map. Its complete
-            // image must occupy one ordinary angular bank before issuing a
-            // geometric law; finite scalar success alone is field credit only.
-            return if self.is_raw_web_mercator_forward() {
-                regularity(sources)
-            } else {
-                regularity(std::slice::from_ref(&image))
-            };
+        if let Some(image) = self.raw_mercator_image(hull) {
+            return image.reversed;
         }
         let image = self.local_box_image(hull)?;
         if !image.domain_admitted {
@@ -288,6 +272,13 @@ mod raw_tests {
                 let image = held.local_box_image(bounds).unwrap();
                 assert!(image.domain_admitted);
                 assert_eq!(image.reversed, None);
+                let routed = held
+                    .coordinate_box_image(bounds, Point::new_raw_xy(0.0, 1.5e20))?
+                    .unwrap();
+                assert_eq!(
+                    routed.geometric_reversed, None,
+                    "a pole-saturated image cannot certify bank orientation"
+                );
                 let actual = held.map_sample_xy(Point::new_raw_xy(0.0, 1.5e20))?;
                 assert!(image.xy[1].lower() <= actual.y && actual.y <= image.xy[1].upper());
                 Ok(())

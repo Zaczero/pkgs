@@ -1941,8 +1941,6 @@ mod tests {
     #[test]
     fn prolate_source_measure_allowance_covers_independent_reference() {
         let frame = crate::geographic::GeographicFrame::crs84();
-        let geodesic = geographiclib_rs::Geodesic::new(1.0, -999.0);
-        let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
         let source = [
             Point::new_axes(0.0, 0.0, ZOrdinate(None), MOrdinate(Some(0.0))).unwrap(),
             Point::new_axes(0.9, 0.9, ZOrdinate(None), MOrdinate(Some(100.0))).unwrap(),
@@ -1953,20 +1951,24 @@ mod tests {
                 Ok(retained_source_longitude(frame, &source))
             })
             .unwrap();
-        let estimate = source_arc_measure_estimate(
-            &request,
-            || Ok(&metric),
-            &mut RootMetricState::default(),
-            &mut None,
-            0.0,
-            &mut Unmetered,
-        )
-        .unwrap()
-        .unwrap();
-        let reference = 98.788_940_030_381_11;
-        assert!((estimate.value - reference).abs() <= estimate.absolute_allowance + 1e-11);
-        assert!(estimate.absolute_allowance > 0.0);
-        assert!(estimate.absolute_allowance < 1e-6);
+        for &(axis_ratio, fraction) in crate::test_support::PROLATE_ARC_FRACTIONS {
+            let geodesic = geographiclib_rs::Geodesic::new(1.0, 1.0 - axis_ratio);
+            let metric = crate::crs::EllipsoidMetric::for_geodesic_at_frame(&geodesic, 0, frame);
+            let estimate = source_arc_measure_estimate(
+                &request,
+                || Ok(&metric),
+                &mut RootMetricState::default(),
+                &mut None,
+                0.0,
+                &mut Unmetered,
+            )
+            .unwrap()
+            .unwrap();
+            let reference = 100.0 * fraction;
+            assert!((estimate.value - reference).abs() <= estimate.absolute_allowance + 1e-11);
+            assert!(estimate.absolute_allowance > 0.0);
+            assert!(estimate.absolute_allowance < 1e-6);
+        }
     }
 
     #[test]

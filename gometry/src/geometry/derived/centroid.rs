@@ -7,7 +7,6 @@ use std::simd::{Select as _, StdFloat as _};
 use crate::collections::{HashMap, HashMapExt as _};
 use crate::error::{ErrorKind, ResourceError, Result as CoreResult};
 use crate::geographic::retained_exact::sites::retained_site_longitude;
-use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::numerics::product_sum::ExactCentroidSums as FixedExactCentroidSums;
 use crate::geometry::tessellation::exact::{ExactDyadic, round_ratio, round_sqrt_ratio};
 use crate::geometry::{
@@ -37,6 +36,7 @@ use self::exact::{
     CentroidAttempt, ExactAtRoot, GrowableCentroidSums, exact_owner_centroid,
     exact_summary_centroid,
 };
+pub(in crate::geometry) use self::exact::{extended_area_weight, extended_centroid};
 pub(super) use self::line::centroid_line_columns;
 #[cfg(test)]
 use self::line::exact_lineal_centroid_runs;

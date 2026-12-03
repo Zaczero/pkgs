@@ -65,6 +65,14 @@ class Contrast:
     speedup: float
     interval: tuple[float, float]
 
+    @property
+    def faster(self) -> bool:
+        return self.interval[0] > 1
+
+    @property
+    def slower(self) -> bool:
+        return self.interval[1] < 1
+
 
 @dataclass(frozen=True, slots=True)
 class Case:
@@ -81,7 +89,7 @@ class Case:
 
 @dataclass(frozen=True, slots=True)
 class Saturated:
-    """A second comparison of the same software with every client CPU occupied.
+    """A second comparison on the same CPUs with overlapping client processes.
 
     Each block ran `processes` concurrent copies of a driver's workload on `cpus`.
     """
@@ -123,8 +131,8 @@ def _format_num(value: float) -> str:
 
 
 def _row_badge(contrasts: Sequence[Contrast]) -> tuple[str, str]:
-    faster = [c for c in contrasts if c.interval[0] > 1]
-    slower = [c for c in contrasts if c.interval[1] < 1]
+    faster = [c for c in contrasts if c.faster]
+    slower = [c for c in contrasts if c.slower]
     if len(faster) == len(contrasts) and faster:
         lo = min(c.speedup for c in faster)
         hi = max(c.speedup for c in faster)
@@ -150,9 +158,7 @@ def _matrix(label_header: str, cases: Sequence[Case]) -> list[str]:
     for case in cases:
         typical = _typical(case)
         ceiling = max(typical.values())
-        uncertain = {
-            r.peer for r in case.contrasts if r.interval[0] <= 1 <= r.interval[1]
-        }
+        uncertain = {r.peer for r in case.contrasts if not (r.faster or r.slower)}
         tone, badge = _row_badge(case.contrasts)
         detail = DETAILS.get(case.key, '')
         detail_html = (
@@ -212,11 +218,9 @@ def _comparison(
     def names(peers: list[str]) -> str:
         return ' and '.join(peers)
 
-    faster = [NAMES[c.peer] for c in contrasts if c.interval[0] > 1]
-    slower = [NAMES[c.peer] for c in contrasts if c.interval[1] < 1]
-    uncertain = [
-        NAMES[c.peer] for c in contrasts if c.interval[0] <= 1 <= c.interval[1]
-    ]
+    faster = [NAMES[c.peer] for c in contrasts if c.faster]
+    slower = [NAMES[c.peer] for c in contrasts if c.slower]
+    uncertain = [NAMES[c.peer] for c in contrasts if not (c.faster or c.slower)]
     parts = []
     if faster:
         parts.append(f'Gres {better} {names(faster)}')
@@ -560,30 +564,62 @@ def _statistics(
                 ))
 
 
-def _public_summary(
+def _public_gain(case: Case) -> tuple[str, str] | None:
+    """Return a display multiplier and only the peers it is drawn from."""
+    wins = [c for c in case.contrasts if c.faster]
+    if not wins:
+        return None
+    factor = f'{max(c.speedup for c in wins):.1f}'
+    # Keep absolute results when the displayed multiplier would round to parity.
+    if factor == '1.0':
+        return None
+    prefix = 'up to ' if len(wins) > 1 else ''
+    return (
+        f'{prefix}{factor}\u00d7',
+        ' and '.join(NAMES[c.peer] for c in wins),
+    )
+
+
+def _public_copy(
     cases: Sequence[Case],
     memory: Mapping[str, Sequence[float]],
     latency: ReadLatency | None = None,
-) -> str:
+) -> tuple[str, str]:
+    """Write the homepage headline and linked benchmark-page summary."""
     by_key = {c.key: c for c in cases}
-    pool = by_key['pool']
+    pool, copy = by_key['pool'], by_key['row-copy']
     rate = statistics.median(256_000 / t for t in pool.times['gres'])
-    pool_top = max(c.speedup for c in pool.contrasts)
+    pool_rate = f'{round(rate / 100) * 100:,}' if rate >= 100 else _value(rate)
+    copy_time = f'{statistics.median(copy.times["gres"]):.2f} ms'
+    pool_gain, copy_gain = _public_gain(pool), _public_gain(copy)
+    pool_head = f'<strong>{pool_rate} pooled queries per second</strong>'
+    copy_head = f'<strong>8,192-row binary COPY in {copy_time}</strong>'
+    pool_note = copy_note = ''
+    if pool_gain:
+        factor, peers = pool_gain
+        pool_head = f'<strong>{factor} the pooled throughput</strong>'
+        if not copy_gain or copy_gain[1] != peers:
+            pool_head += f' of {peers}'
+        pool_note = f' ({factor} the throughput of {peers})'
+    if copy_gain:
+        factor, peers = copy_gain
+        copy_head = f'<strong>{factor} the binary COPY speed</strong> of {peers}'
+        copy_note = f' ({factor} the speed of {peers})'
+    headline = f'Gres delivered {pool_head} and {copy_head}.'
+
     fetch = _typical(by_key['large-fetch'])['gres']
     growth = statistics.median(memory['gres'])
-    copy_ms = _typical(by_key['row-copy'])['gres']
-    copy_top = max(c.speedup for c in by_key['row-copy'].contrasts)
     parts = [
-        f'Gres reached **{round(rate / 100) * 100:,} [pooled queries per second](#results)** (up to {pool_top:.1f}\u00d7 peers)',
+        f'Gres reached **{pool_rate} [pooled queries per second](#results)**{pool_note}',
     ]
     if latency is not None:
         p50 = statistics.median(latency.p50['gres'])
         parts.append(f'**{p50:.1f} µs** median [single-read latency](#result-latency)')
     parts.extend((
-        f'**{copy_ms:.2f} ms** for [8,192-row binary COPY](#result-bulk) (up to {copy_top:.1f}\u00d7 faster)',
+        f'**{copy_time}** for [8,192-row binary COPY](#result-bulk){copy_note}',
         f'**{fetch:.0f} ms / {growth:.0f} MiB** peak client memory growth for [524,288 rows](#result-memory)',
     ))
-    return ', '.join(parts[:-1]) + ', and ' + parts[-1] + '.'
+    return headline, ', '.join(parts[:-1]) + ', and ' + parts[-1] + '.'
 
 
 def render(
@@ -613,7 +649,7 @@ def render(
         return
     if not service:
         raise ValueError('deployment evidence required for publication')
-    intro = _public_summary(cases, memory, latency)
+    headline, intro = _public_copy(cases, memory, latency)
     readme = package / 'README.md'
     text = readme.read_text(encoding='utf-8')
     before, start, rest = text.partition('  <!-- --8<-- [start:pooled-summary] -->')
@@ -656,17 +692,10 @@ def render(
             f"Time to commit 128 inventory reservations on local {target}. Sixteen tasks share each driver's default pool. Each reservation updates stock and inserts a row in one transaction on logged tables. Lower times are better.",
             '',
             *_matrix('Deployment', service_cases),
-            f'The second deployment uses {proxy} in transaction mode with named-statement tracking; Gres declares that capability with `auto_prepare=True`. See [Workload notes](#workloads).',
+            f'The second deployment uses {proxy} in transaction mode with named-statement tracking; Gres declares that capability with `auto_prepare=True`. {environment["proxy_placement"]} See [Workload notes](#workloads).',
             '',
         ])
         + '\n'
-    )
-    by_key = {c.key: c for c in cases}
-    pool_top = max(c.speedup for c in by_key['pool'].contrasts)
-    copy_top = max(c.speedup for c in by_key['row-copy'].contrasts)
-    headline = (
-        f'Up to <strong>{pool_top:.1f}\u00d7 pooled throughput</strong> and '
-        f'<strong>{copy_top:.1f}\u00d7 faster COPY</strong> than asyncpg and Psycopg.'
     )
     note = ''
     build = assets / 'build.json'

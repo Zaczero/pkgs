@@ -8,13 +8,8 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-mod direct_ops;
 mod owners;
 mod selected_query;
-pub use direct_ops::{
-    DirectBooleanOp, DirectBooleanResult, DirectOutcome, DirectPointIndex, DirectShapeInput,
-    DirectVertex,
-};
 pub use owners::{ConstructionGraph, PublicationError};
 pub use selected_query::{
     QueryRelation, RectangleCandidateClass, SelectedContact, SelectedContactFeature, SelectedQuery,

@@ -265,12 +265,12 @@ impl SpaceCoordinateTransform {
     /// Source-degree rectangle of this actual fixed raw Mercator executor.
     ///
     /// The input is an outward target-plane work window. Periodic consumers
-    /// select the appropriate original source sheets after this fixed inverse;
+    /// select the appropriate original source sheets within this conservative preimage;
     /// no adaptive operation or geographic middle is selected here.
     pub(crate) fn mercator_source_bounds(
         &self,
         bounds: crate::geometry::Bounds,
-    ) -> Result<crate::geometry::Bounds> {
+    ) -> crate::geometry::Bounds {
         debug_assert!(self.is_raw_web_mercator_forward());
         super::in_core::raw_web_mercator_source_bounds(bounds)
     }

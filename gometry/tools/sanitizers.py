@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TARGET = ROOT / 'target-sanitizer-address'
 TESTS = (
     'tests/test_unsafe_boundaries.py',
     'tests/test_free_threading_soundness.py',
@@ -72,7 +73,7 @@ def _asan_runtime() -> Path:
     return runtime
 
 
-def _build_environment(python: Path, target_dir: Path) -> dict[str, str]:
+def _build_environment(python: Path, target_dir: Path | None) -> dict[str, str]:
     environment = os.environ.copy()
     for name, value in environment.items():
         if (
@@ -101,11 +102,24 @@ def _build_environment(python: Path, target_dir: Path) -> dict[str, str]:
                     )
     environment.pop('GOMETRY_RUNTIME_RECEIPT', None)
     environment.pop('LD_PRELOAD', None)
+    if target_dir is None:
+        # A caller may supply a dedicated ASan build cache without moving the
+        # wheel, staged package, or receipt out of the diagnostic's directory.
+        cargo_target = (
+            ROOT / environment.get('CARGO_TARGET_DIR', DEFAULT_TARGET)
+        ).resolve()
+        build_dir = (
+            ROOT / environment.get('CARGO_BUILD_BUILD_DIR', cargo_target / 'build')
+        ).resolve()
+    else:
+        # The explicit CLI lane continues to own both Cargo directories.
+        cargo_target = target_dir
+        build_dir = cargo_target / 'build'
     environment.update({
         'CC': 'clang',
         'CXX': 'clang++',
-        'CARGO_TARGET_DIR': str(target_dir),
-        'CARGO_BUILD_BUILD_DIR': str(target_dir / 'build'),
+        'CARGO_TARGET_DIR': str(cargo_target),
+        'CARGO_BUILD_BUILD_DIR': str(build_dir),
         'PYO3_PYTHON': str(python.resolve()),
         'NIX_DONT_SET_RPATH': '1',
     })
@@ -122,8 +136,7 @@ def _build_environment(python: Path, target_dir: Path) -> dict[str, str]:
     return environment
 
 
-def _verify_bundled_archives(target_dir: Path) -> list[dict[str, str]]:
-    build_root = target_dir / 'build'
+def _verify_bundled_archives(build_root: Path) -> list[dict[str, str]]:
     archives: list[tuple[str, Path]] = []
     for name, package, filename in ARCHIVES:
         candidates = sorted(
@@ -267,11 +280,12 @@ def verify_asan_runtime(receipt: Mapping[str, Any]) -> None:
 
 
 def prepare_sanitizer_runtime(
-    python: Path, target_dir: Path, runtime: Path
+    python: Path, target_dir: Path | None, runtime: Path
 ) -> dict[str, Any]:
     """Build an explicit wheel without changing an installed or checkout extension."""
-    target_dir.mkdir(parents=True, exist_ok=True)
     environment = _build_environment(python, target_dir)
+    artifact_root = target_dir or DEFAULT_TARGET
+    artifact_root.mkdir(parents=True, exist_ok=True)
     maturin = python.parent / 'maturin'
     if not maturin.is_file():
         found = shutil.which('maturin')
@@ -319,13 +333,13 @@ def prepare_sanitizer_runtime(
         '--interpreter',
         str(python),
         '--target-dir',
-        str(target_dir),
+        environment['CARGO_TARGET_DIR'],
         '--compatibility',
         'linux',
         '--compression-method',
         'stored',
     ]
-    with tempfile.TemporaryDirectory(prefix='wheel-', dir=target_dir) as temporary:
+    with tempfile.TemporaryDirectory(prefix='wheel-', dir=artifact_root) as temporary:
         command.extend(['--out', temporary, '--', *RUST_INSTRUMENTATION])
         _run(command, environment)
         wheels = list(Path(temporary).glob('gometry-*.whl'))
@@ -340,14 +354,14 @@ def prepare_sanitizer_runtime(
         )
         member, payload = next(iter(inspection['extension_members'].items()))
         digest = sha256_file(wheel)
-        artifact_dir = target_dir / 'artifacts' / digest
+        artifact_dir = artifact_root / 'artifacts' / digest
         artifact_dir.mkdir(parents=True, exist_ok=True)
         archive_path = artifact_dir / wheel.name
         shutil.copyfile(wheel, archive_path)
-    package_root = target_dir / 'packages' / digest
+    package_root = artifact_root / 'packages' / digest
     if not package_root.exists():
         with tempfile.TemporaryDirectory(
-            prefix='package-', dir=target_dir
+            prefix='package-', dir=artifact_root
         ) as temporary:
             with zipfile.ZipFile(archive_path) as archive:
                 archive.extractall(temporary)
@@ -357,7 +371,7 @@ def prepare_sanitizer_runtime(
     if sha256_file(extension) != _sha256_bytes(payload):
         raise AssertionError('staged ASan extension differs from its wheel')
     verify_asan_image(extension)
-    archives = _verify_bundled_archives(target_dir)
+    archives = _verify_bundled_archives(Path(environment['CARGO_BUILD_BUILD_DIR']))
     receipt = {
         'schema': 1,
         'kind': 'gometry-sanitizer-runtime',
@@ -399,8 +413,8 @@ def prepare_sanitizer_runtime(
     if sha256_file(ROOT.parent / 'Cargo.lock') != lock_before:
         raise AssertionError('ASan production changed Cargo.lock')
     validate_sanitizer_producer_inputs(ROOT, receipt)
-    _atomic_json(target_dir / 'receipt.json', receipt)
-    print(f'ASan producer receipt: {target_dir / "receipt.json"}', file=sys.stderr)
+    _atomic_json(artifact_root / 'receipt.json', receipt)
+    print(f'ASan producer receipt: {artifact_root / "receipt.json"}', file=sys.stderr)
     print(
         f'ASan extension: {extension} (sha256={_sha256_bytes(payload)})',
         file=sys.stderr,
@@ -423,8 +437,7 @@ def main() -> int:
     parser.add_argument(
         '--target-dir',
         type=Path,
-        default=ROOT / 'target-sanitizer-address',
-        help='Reuse isolated ASan build state (default: target-sanitizer-address)',
+        help='Override the ASan build and artifact directories (default: target-sanitizer-address)',
     )
     args = parser.parse_args()
     python = args.python_path.absolute()
@@ -438,12 +451,14 @@ def main() -> int:
         ],
         os.environ.copy(),
     )
-    target_dir = args.target_dir.resolve()
+    target_dir = args.target_dir.resolve() if args.target_dir is not None else None
     runtime = _asan_runtime()
     receipt = prepare_sanitizer_runtime(python, target_dir, runtime)
     validate_sanitizer_producer_inputs(ROOT, receipt)
     environment = os.environ.copy()
-    environment['GOMETRY_RUNTIME_RECEIPT'] = str(target_dir / 'receipt.json')
+    environment['GOMETRY_RUNTIME_RECEIPT'] = str(
+        (target_dir or DEFAULT_TARGET) / 'receipt.json'
+    )
     environment['PYTHONPATH'] = os.pathsep.join(
         filter(
             None,

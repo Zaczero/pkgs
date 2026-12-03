@@ -112,13 +112,13 @@ impl MVTCoverageSource {
         periodic: bool,
     ) -> PyResult<Vec<usize>> {
         validate_source_query(self.source.target(), &regions, periodic)?;
-        Ok(py.detach(|| self.source.candidates(&regions, periodic)))
+        Ok(py.detach(|| self.source.candidates(&regions, periodic))?)
     }
 }
 
 /// Admit the query interpretation shared by independent and joint source indexes.
 fn validate_source_query(target: &Space, regions: &[[f64; 4]], periodic: bool) -> PyResult<()> {
-    if periodic && (target.crs_str() != Some("EPSG:3857") || target.epoch().is_some()) {
+    if periodic && target.epoch().is_some() {
         return Err(PyValueError::new_err("source index has no periodic frame"));
     }
     if regions.iter().any(|[minx, miny, maxx, maxy]| {

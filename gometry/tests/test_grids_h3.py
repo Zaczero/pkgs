@@ -1308,6 +1308,92 @@ def test_h3_overlap_keeps_both_closed_owners_at_native_arc_midpoint() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ('token', 'midpoint'),
+    [
+        ('83754efffffffff', (0.5172308918727361, 0.8269979500342317)),
+        ('820807fffffffff', (11.273252371614177, 65.6511436123123)),
+        ('827eb7fffffffff', (-179.47923852161605, -0.8280394647539239)),
+    ],
+    ids=['class-III', 'pentagon', 'seam'],
+)
+def test_h3_within_rejects_an_independent_arc_witness_outside_literal_chords(
+    token, midpoint
+) -> None:
+    # Normalized sums of adjacent native H3 boundary vectors, converted to
+    # (longitude, latitude). Each lies strictly outside its literal chord loop.
+    owner = gm.H3Cell(token)
+    planar = gm.Space(crs=4326, model='planar')
+    source = gm.Polygon(list(owner.polygon.exterior.coords), space=planar)
+    assert not gm.covers(source, gm.Point(*midpoint, space=planar))
+    assert owner not in gm.h3_cover(source, owner.resolution, cell_rule='within')
+
+
+@pytest.mark.parametrize(
+    ('token', 'pole'), [('820327fffffffff', 90), ('82f297fffffffff', -90)]
+)
+def test_chart_polar_caps_resolve_strict_separation_at_turning_arcs(
+    token: str, pole: int
+) -> None:
+    owner = gm.H3Cell(token)
+    frame = gm.Space(crs=4326, model='chart')
+    # Widen or shrink the cap by a visible 1e-5 degrees at every longitude.
+    # The native sides bow poleward from the straight chart edges. Shifting
+    # the rim away from the pole encloses every side; shifting toward it
+    # excludes the native corners while still covering the pole itself.
+    for shift, expected in [(-1e-5, True), (1e-5, False)]:
+        rim = [(x, y + shift * (pole / 90)) for x, y in owner.polygon.exterior.coords]
+        cap = gm.Polygon(rim, space=frame)
+        assert gm.covers(cap, gm.Point(180, pole, space=frame))
+        assert (owner in gm.h3_cover(cap, 2, cell_rule='within')) == expected
+
+
+def test_polar_chart_rim_is_not_an_h3_vertex_identity() -> None:
+    owner = gm.H3Cell('820327fffffffff')
+    spherical = owner.polygon
+    frame = gm.Space(crs=4326, model='chart')
+    chart = gm.Polygon(list(spherical.exterior.coords), space=frame)
+    for shape in (chart, spherical):
+        assert gm.covers(shape, gm.Point(0, 90, space=shape.space))
+        assert not gm.covers(shape, gm.Point(0, 0, space=shape.space))
+    # The east seam side crosses 180 at 88.83889 degrees on its affine lift;
+    # its great-circle plane crosses at 89.18305. Both cap interiors face
+    # north. A point between them distinguishes the models on either bank.
+    for longitude in (-180, 180):
+        assert gm.covers(chart, gm.Point(longitude, 89.0, space=frame))
+        assert not gm.covers(
+            spherical, gm.Point(longitude, 89.0, space=spherical.space)
+        )
+    # Raw face-1 lattice vertex (x2=30, y_sqrt3=-8) lies 6.14e-15 degrees
+    # south of this stored chart rim at its own longitude. Whole-cell
+    # containment must not be inferred from its rounded corner or midpoints.
+    try:
+        cover = gm.h3_cover(chart, 2, cell_rule='within')
+    except gm.InvalidGeometryError as exc:
+        if f'could not resolve H3 cell {owner.token}' not in str(exc):
+            raise
+    else:
+        assert owner not in cover
+
+
+def test_h3_polar_arc_extremum_depends_on_source_model() -> None:
+    def cover(model):
+        line = gm.LineString(
+            [(-90, 85), (90, 85)], space=gm.Space(crs=4326, model=model)
+        )
+        return {cell.token for cell in gm.h3_cover(line, 2, cell_rule='overlap')}
+
+    chart = cover('chart')
+    assert chart == cover('planar')
+    assert len(chart) == 9
+    assert '820377fffffffff' in chart
+    # The minor arc from one meridian to its opposite crosses the north pole
+    # instead of following the 85-degree parallel.
+    spherical = cover('spherical')
+    assert '820327fffffffff' in spherical - chart
+    assert '820377fffffffff' not in spherical
+
+
 def test_h3_cell_polygon_retains_its_spherical_boundary() -> None:
     """Cell polygon edges follow the H3 great-circle boundary."""
     h3 = h3_oracle()

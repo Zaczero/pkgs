@@ -74,3 +74,25 @@ def test_projected_grid_coverage_reports_the_first_failing_row() -> None:
         gm.ResourceLimitError, match='covering would exceed max_cells=1'
     ):
         gm.h3_cover(rows, 5, max_cells=1)
+
+
+def test_collection_area_preserves_curved_surfaces_without_chording() -> None:
+    arc = gm.CircularString([(0, 0), (2, 0), (0, 0)])
+    circle = gm.CurvePolygon(arc)
+    box = gm.box(10, 10, 12, 12)
+    nested = gm.GeometryCollection([circle, arc, gm.Point(1, 0)])
+    assert nested.area == circle.area
+    group = gm.GeometryCollection([circle, nested, box, box])
+    assert group.area == circle.area + box.area
+    assert gm.GeometryArray([group, None]).area[0] == group.area
+    with pytest.raises(gm.GeometryTypeError, match=r'area.*linearize\(\)'):
+        _ = gm.GeometryCollection([circle, gm.box(0, 0, 1, 1)]).area
+
+
+def test_collection_area_unions_straight_sqlmm_patches() -> None:
+    triangle = gm.Triangle([(0, 0), (2, 0), (0, 2)])
+    tin = gm.TIN([triangle])
+    box = gm.box(0, 0, 1, 1)
+    patch = gm.CurvePolygon(list(box.exterior.coords))
+    group = gm.GeometryCollection([tin, triangle, gm.GeometryCollection([patch]), box])
+    assert group.area == triangle.area == 2

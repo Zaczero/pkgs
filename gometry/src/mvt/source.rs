@@ -11,6 +11,7 @@ use pyo3::PyResult;
 
 use crate::Space;
 use crate::crs::TransformOptions;
+use crate::crs::frame::optional_crs_labels_operationally_equal;
 use crate::error::BatchError;
 use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::{ArrayRows, LogicalRow};
@@ -26,6 +27,15 @@ pub(super) fn source_row_offset(offset: usize, additional: usize) -> crate::erro
     offset
         .checked_add(additional)
         .ok_or_else(|| crate::error::ResourceError::SizeOverflow.into())
+}
+
+const XYZ_HALF_WORLD: f64 = std::f64::consts::PI * crate::crs::WEB_MERCATOR_RADIUS;
+
+/// The projected index is periodic only for complete XYZ-compatible target spaces.
+fn projected_half_period(target: &Space) -> crate::error::Result<Option<f64>> {
+    let compatible = target.epoch().is_none()
+        && optional_crs_labels_operationally_equal(target.crs_str(), Some("EPSG:3857"))?;
+    Ok(compatible.then_some(XYZ_HALF_WORLD))
 }
 
 /// Candidate-query coordinates of the actual source-to-target operation.
@@ -93,12 +103,7 @@ impl SourceSnapshot {
         };
         let half_period = match index_kind {
             IndexKind::RawMercator { .. } => Some(180.0),
-            IndexKind::Literal | IndexKind::Target
-                if source.target().crs_str() == Some("EPSG:3857") =>
-            {
-                Some(std::f64::consts::PI * 6_378_137.0)
-            },
-            IndexKind::Literal | IndexKind::Target => None,
+            IndexKind::Literal | IndexKind::Target => projected_half_period(source.target())?,
         };
         let mut captured = Vec::with_capacity(rows.len());
         let mut entries = Vec::new();
@@ -236,24 +241,22 @@ impl SourceSnapshot {
 
     /// Conservative source nominations for target-plane work regions.
     pub(super) fn candidates(&self, regions: &[[f64; 4]], periodic: bool) -> PyResult<Vec<usize>> {
-        let mut selected = match self.index_kind {
-            IndexKind::RawMercator { geographic } => {
-                let source_regions = regions
-                    .iter()
-                    .map(|&bounds| {
+        let regions = regions.iter().copied();
+        let selected = match self.index_kind {
+            IndexKind::RawMercator { geographic } => self.index.candidates(
+                regions.map(|bounds| {
+                    rectangle_array(
                         self.geometry
-                            .mercator_source_bounds(array_rectangle(bounds))
-                            .map(rectangle_array)
-                    })
-                    .collect::<crate::error::Result<Vec<_>>>()?;
-                self.index
-                    .candidates(&source_regions, periodic || geographic)
+                            .mercator_source_bounds(array_rectangle(bounds)),
+                    )
+                }),
+                periodic || geographic,
+                &self.unbounded,
+            ),
+            IndexKind::Literal | IndexKind::Target => {
+                self.index.candidates(regions, periodic, &self.unbounded)
             },
-            IndexKind::Literal | IndexKind::Target => self.index.candidates(regions, periodic),
-        };
-        selected.extend_from_slice(&self.unbounded);
-        selected.sort_unstable();
-        selected.dedup();
+        }?;
         Ok(selected)
     }
 
@@ -283,43 +286,45 @@ impl SourceSnapshot {
         } else {
             Vec::new()
         };
-        let selected = clip
-            .then(|| {
-                let regions = target_windows
-                    .iter()
-                    .copied()
-                    .map(rectangle_array)
-                    .collect::<Vec<_>>();
-                self.candidates(&regions, periodic)
-            })
-            .transpose()?;
-        let base_windows: Option<Cow<'_, [Bounds]>> = if clip {
+        let (selected, base_windows): (_, Option<Cow<'_, [Bounds]>>) = if clip {
             match self.index_kind {
-                IndexKind::Literal => Some(Cow::Borrowed(&target_windows)),
                 IndexKind::RawMercator { geographic } => {
-                    let windows = target_windows
+                    let mut windows: Vec<_> = target_windows
                         .iter()
-                        .copied()
-                        .map(|bounds| {
-                            let bounds = self.geometry.mercator_source_bounds(bounds)?;
-                            Ok(if geographic {
-                                Bounds::new_raw(
-                                    bounds.minx().max(-180.0),
-                                    bounds.miny(),
-                                    bounds.maxx().min(180.0),
-                                    bounds.maxy(),
-                                )
-                            } else {
-                                bounds
-                            })
-                        })
-                        .collect::<crate::error::Result<Vec<_>>>()?;
-                    Some(Cow::Owned(merge_windows(windows)))
+                        .map(|&bounds| self.geometry.mercator_source_bounds(bounds))
+                        .collect();
+                    // Nominate on the original sheet first; the physical clip
+                    // then restricts this same cover to its canonical bank.
+                    let rows = self.index.candidates(
+                        windows.iter().copied().map(rectangle_array),
+                        periodic || geographic,
+                        &self.unbounded,
+                    )?;
+                    if geographic {
+                        for bounds in &mut windows {
+                            *bounds = Bounds::new_raw(
+                                bounds.minx().max(-180.0),
+                                bounds.miny(),
+                                bounds.maxx().min(180.0),
+                                bounds.maxy(),
+                            );
+                        }
+                    }
+                    (Some(rows), Some(Cow::Owned(merge_windows(windows))))
                 },
-                IndexKind::Target => None,
+                IndexKind::Literal | IndexKind::Target => {
+                    let rows = self.index.candidates(
+                        target_windows.iter().copied().map(rectangle_array),
+                        periodic,
+                        &self.unbounded,
+                    )?;
+                    let windows = matches!(self.index_kind, IndexKind::Literal)
+                        .then(|| Cow::Borrowed(target_windows.as_slice()));
+                    (Some(rows), windows)
+                },
             }
         } else {
-            None
+            (None, None)
         };
         // As in the CRS facade, completed execution warnings precede output
         // assembly failures. Coordinate-execution errors still return directly.
@@ -376,7 +381,7 @@ impl SourceSnapshot {
                         {
                             let period = match self.index_kind {
                                 IndexKind::RawMercator { .. } => 360.0,
-                                IndexKind::Literal => 2.0 * std::f64::consts::PI * 6_378_137.0,
+                                IndexKind::Literal => 2.0 * XYZ_HALF_WORLD,
                                 IndexKind::Target => {
                                     unreachable!("no bounded preimage was supplied")
                                 },
@@ -467,8 +472,7 @@ impl CoverageSnapshot {
                         crate::geometry::CoverageBounds::Unknown => unbounded.push(group),
                     }
                 }
-                let half_period = (source.target().crs_str() == Some("EPSG:3857"))
-                    .then_some(std::f64::consts::PI * 6_378_137.0);
+                let half_period = projected_half_period(source.target())?;
                 Ok(Self {
                     source,
                     index: super::index::SourceIndex::new(entries, half_period)
@@ -492,9 +496,14 @@ impl CoverageSnapshot {
     }
 
     /// Nominate original recipients without admitting their geometry or fields.
-    pub(super) fn candidates(&self, regions: &[[f64; 4]], periodic: bool) -> Vec<usize> {
-        let mut selected = self.index.candidates(regions, periodic);
-        selected.extend_from_slice(&self.unbounded);
+    pub(super) fn candidates(
+        &self,
+        regions: &[[f64; 4]],
+        periodic: bool,
+    ) -> crate::error::Result<Vec<usize>> {
+        let selected = self
+            .index
+            .candidates(regions.iter().copied(), periodic, &self.unbounded)?;
         let mut rows = selected
             .into_iter()
             .flat_map(|group| {
@@ -506,7 +515,7 @@ impl CoverageSnapshot {
             })
             .collect::<Vec<_>>();
         rows.sort_unstable();
-        rows
+        Ok(rows)
     }
 
     /// Complete one held common grid and retain its actual execution diagnostics.
@@ -602,7 +611,7 @@ pub(super) fn projection_regions(
     if !periodic {
         return Ok(vec![bounds]);
     }
-    let half_period = std::f64::consts::PI * 6_378_137.0;
+    let half_period = XYZ_HALF_WORLD;
     Ok(
         super::index::canonical_intervals(bounds.minx(), bounds.maxx(), half_period)?
             .into_iter()
@@ -893,7 +902,9 @@ mod tests {
             .result
             .unwrap();
         assert_eq!(
-            snapshot.candidates(&[[160_000.0, 1_150_000.0, 170_000.0, 1_160_000.0]], false),
+            snapshot
+                .candidates(&[[160_000.0, 1_150_000.0, 170_000.0, 1_160_000.0]], false)
+                .unwrap(),
             vec![0]
         );
         for window in [[155_000.0, 1_250_000.0, 180_000.0, 1_260_000.0], [
@@ -902,14 +913,16 @@ mod tests {
             180_000.0,
             1_080_000.0,
         ]] {
-            assert!(snapshot.candidates(&[window], false).is_empty());
+            assert!(snapshot.candidates(&[window], false).unwrap().is_empty());
         }
         let source_longitude = 1.5_f64.to_radians();
         let source_latitude = (11.0_f64.to_radians().tan() / 0.5_f64.to_radians().cos()).atan();
         let x = 6_378_137.0 * source_longitude;
         let y = 6_378_137.0 * source_latitude.tan().asinh();
         assert_eq!(
-            snapshot.candidates(&[[x - 1.0, y - 1.0, x + 1.0, y + 1.0]], false),
+            snapshot
+                .candidates(&[[x - 1.0, y - 1.0, x + 1.0, y + 1.0]], false)
+                .unwrap(),
             vec![0]
         );
     }

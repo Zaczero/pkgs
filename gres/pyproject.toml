@@ -37,8 +37,13 @@ python-source = "python"
 
 [dependency-groups]
 pgo = []  # Training and installed-wheel checks use only the driver's runtime dependencies.
-docs = ["mkdocs-material>=9.7.7", "mkdocstrings[python]>=0.27", "properdocs>=1.6"]
+docs = [
+  "markdownify>=1; python_full_version >= '3.11.5'",
+  "mkdocs-material>=9.7.7", "mkdocstrings[python]>=0.27", "properdocs>=1.6",
+  "ruff>=0.11",
+]
 dev = [
+  { include-group = "docs" },
   "gres[postgis,sqlalchemy]", "gres[kerberos]; sys_platform == 'win32'",
   "opentelemetry-sdk>=1.30,<2", "alembic>=1.17,<2", "tzdata",
   "pytest>=9.1", "pytest-timeout>=2.4", "pytest-xdist[psutil]>=3.8",

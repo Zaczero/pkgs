@@ -127,6 +127,14 @@ typecheck-python = "3.14"
 builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "tools.pgo"
 test-groups = ["freethreaded"]
+# The PGO profile must follow changes to code built outside this package
+# (the common wheel builder already records vendor/, Cargo.lock and src/).
+native-inputs = [
+  "native/*/Cargo.toml", "native/*/*.rs", "native/*/src/**/*.rs",
+  "native/spherical-sys/cpp/*", "patches/proj/**/*",
+  "pyo3-extra/Cargo.toml", "pyo3-extra/build.rs", "pyo3-extra/src/**/*.rs",
+  "wkb/Cargo.toml", "wkb/src/**/*.rs",
+]
 
 [tool.cibuildwheel]
 test-command = """python -c "import gometry as gm; \

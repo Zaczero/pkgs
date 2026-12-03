@@ -10,7 +10,7 @@ use crate::geometry::derived::{
 };
 use crate::geometry::{
     DirectedOptimizationResult, GeometryErrorKind, LineSeq, Point, Polygon, Ring, Shape,
-    bounds_to_shape, carry_ordinates, circular_arc, directed_inradius_scaled,
+    bounds_to_shape, carry_ordinates, directed_inradius_scaled,
 };
 
 impl Shape {
@@ -75,7 +75,7 @@ impl Shape {
         // Curves and surfaces, alone or in a collection, take closed-form moments over the
         // same dimension cascade.
         if self.extended_kind().is_some() {
-            return circular_arc::centroid(self);
+            return super::extended_centroid(self);
         }
         if let Some((x, y)) = areal_centroid(self)? {
             return Ok(Self::Point(Point::new(x, y)?));

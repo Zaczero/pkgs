@@ -59,9 +59,30 @@ fn shared_polygon_pole_search_is_bounded_on_thin_nonrectangular_support(#[case] 
         reset_exact_span_evaluations();
         let label = shape.polylabel_scaled(Some(0.001), 1.0).unwrap();
         let (circle, context) = planar_inscribed_test_value(&shape, Some(0.001));
-        let circle = circle.geometry(&context, DiskAccuracy::Circle).unwrap();
-        assert!(matches!(label, Shape::Point(_)));
-        assert!(matches!(circle, Shape::Polygon(_)));
+        let Shape::Point(label) = label else {
+            panic!("pole search did not return a point");
+        };
+        assert!(shape.covers_point(label));
+        let center = circle
+            .center()
+            .expect("positive inscribed disk has a center");
+        assert!(shape.covers_point(center));
+        let radius = circle.radius(&context.metric);
+        assert!(
+            radius > 0.0 && radius <= 0.5,
+            "disk radius in a unit-high strip"
+        );
+        // Both runs realize the solved disk. Drawing tolerance changes the
+        // number of vertices, not the pole search or its work account.
+        let accuracy = if cfg!(miri) {
+            DiskAccuracy::Absolute(0.125)
+        } else {
+            DiskAccuracy::Circle
+        };
+        assert!(matches!(
+            circle.geometry(&context, accuracy).unwrap(),
+            Shape::Polygon(_)
+        ));
         assert!(exact_span_evaluations() <= 512, "extent {extent}");
     }
 }

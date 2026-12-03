@@ -51,7 +51,7 @@ positive because its diagonal triangle's bounding box overlaps the query while t
 shape does not.
 
 Array queries return one `ListArray` row per query row. A missing query appears as
-`None` and is marked in `Groups.is_missing`; a present query with no matches
+`None` and is marked in `ListArray.is_missing`; a present query with no matches
 appears as an empty row. Scalar queries keep their flat `int64` result.
 
 ```python exec="on" html="true" session="index-candidates"

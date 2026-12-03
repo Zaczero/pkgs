@@ -18,6 +18,7 @@ use super::{
     open_native_sites, point,
 };
 use crate::geographic::spherical_angles::predicates::{OriginalDirection, WallDirection};
+use crate::geometry::constructive::CellWall;
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::segments::ordering::try_sort_by_with_work;
 use crate::geometry::topology::spherical::charge_lookup;
@@ -536,42 +537,44 @@ impl Carrier {
             }))
     }
 
-    /// Certify a bounded interval without isolating wall crossings or sampling
-    /// its field clock. False leaves the full sweep authoritative.
-    pub(in crate::geometry::topology::spherical) fn monotone_interval_owned(
+    /// On this short lift, both native coordinates vary monotonically and the
+    /// literal's affine walls are interior to the ordinary chart. This proves
+    /// neither that a given ray owns the cell nor that two rays are ordered.
+    pub(in crate::geometry::topology::spherical) fn monotone_cell_walls(
         &self,
         grid: &Lattice,
         site: Point,
-        bounds: [VisitLimit<'_>; 2],
         work: &mut impl Work,
-    ) -> Result<bool> {
+    ) -> Result<Option<[[CellWall; 2]; 2]>> {
         if self.frame != GeographicFrame::crs84()
             || self.frame != grid.frame
             || self.wraps()
             || self.frame.is_literal_seam(site.x)
-            || self.open_equator()
             || !self.exact_short_lift()
         {
-            return Ok(false);
+            return Ok(None);
         }
         work.charge_into_error(1)?;
-        // On r(t) = (1-t)a + tb, latitude is atan(z / |xy|).
-        // The derivative numerator z'|xy|² - z(xy·xy') is affine in t.
-        // Strict matching signs in the outward endpoint boxes exclude a turn
-        // on the entire carrier, including the smaller requested interval.
-        let [a, b] = self.direction;
-        let dot = |a: [Interval; 3], b: [Interval; 3]| a[0].mul(b[0]).add(a[1].mul(b[1]));
-        let xy = dot(a, b);
-        let lo = b[2].mul(dot(a, a)).sub(a[2].mul(xy));
-        let hi = b[2].mul(xy).sub(a[2].mul(dot(b, b)));
-        if !(lo.lower() > 0. && hi.lower() > 0. || lo.upper() < 0. && hi.upper() < 0.) {
-            return Ok(false);
+        // On the open equator latitude is constant, so a zero derivative
+        // is known, not inconclusive.
+        if !self.open_equator() {
+            // On r(t) = (1-t)a + tb, latitude is atan(z / |xy|).
+            // The derivative numerator z'|xy|² - z(xy·xy') is affine in t.
+            // Strict matching signs in the outward endpoint boxes exclude a turn.
+            let [a, b] = self.direction;
+            let dot = |a: [Interval; 3], b: [Interval; 3]| a[0].mul(b[0]).add(a[1].mul(b[1]));
+            let xy = dot(a, b);
+            let lo = b[2].mul(dot(a, a)).sub(a[2].mul(xy));
+            let hi = b[2].mul(xy).sub(a[2].mul(dot(b, b)));
+            if !(lo.lower() > 0. && hi.lower() > 0. || lo.upper() < 0. && hi.upper() < 0.) {
+                return Ok(None);
+            }
         }
         let (Some(x), Some(y)) = (
             grid.x.grid.literal_axis_walls_with_work(0, site.x, work)?,
             grid.y.grid.literal_axis_walls_with_work(1, site.y, work)?,
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         for (pair, axis) in [(&x, &grid.x), (&y, &grid.y)] {
             let [lower, upper] = pair;
@@ -584,7 +587,7 @@ impl Carrier {
                     .value
                     .try_cmp_with_work(&ExactRational::from_f64(limit), work)?;
                 if order != inward {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
@@ -594,8 +597,23 @@ impl Carrier {
             .try_cmp_with_work(&ExactRational::from_f64(180.), work)?
             .is_lt()
         {
-            return Ok(false);
+            return Ok(None);
         }
+        Ok(Some([x, y]))
+    }
+
+    /// Certify a bounded interval without isolating wall crossings or sampling
+    /// its field clock. False leaves the full sweep authoritative.
+    pub(in crate::geometry::topology::spherical) fn monotone_interval_owned(
+        &self,
+        grid: &Lattice,
+        site: Point,
+        bounds: [VisitLimit<'_>; 2],
+        work: &mut impl Work,
+    ) -> Result<bool> {
+        let Some([x, y]) = self.monotone_cell_walls(grid, site, work)? else {
+            return Ok(false);
+        };
         let p = Predicates::new()?;
         let zero = ExactRational::zero();
         let [a, b] = self.endpoints;

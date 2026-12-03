@@ -45,61 +45,111 @@ pub(super) fn candidates_for(
     edges: &[[&OriginalDirection; 2]],
     work: &mut impl Work,
 ) -> Result<BulkRTree<Candidate>> {
-    let entries = {
-        let angular = angular_boxes(predicates, edges, work)?;
-        work.charge_product_into_error(angular.len(), 3)?;
-        let mut ranks = vec![[[0.0; 2]; 2]; angular.len()];
-        let mut endpoints = (0..angular.len())
-            .flat_map(|index| [(index, false), (index, true)])
-            .collect::<Vec<_>>();
-        for axis in 0..2 {
-            let bound = |&(index, upper): &(usize, bool)| {
-                let envelope = angular
-                    .get(index)
-                    .expect("endpoint names an enrolled envelope");
-                let corner = if upper {
-                    &envelope.upper
-                } else {
-                    &envelope.lower
-                };
-                corner.get(axis).expect("both angular axes are ranked")
-            };
-            try_sort_by_with_work(&mut endpoints, work, |first, last, work| {
-                predicates.compare_angles_with_work(bound(first), bound(last), work)
-            })?;
-            let mut previous: Option<&Angle> = None;
-            let mut rank = 0.0;
-            for &(index, upper) in &endpoints {
-                work.charge_into_error(1)?;
-                let value = bound(&(index, upper));
-                if let Some(previous) = previous
-                    && predicates
-                        .compare_angles_with_work(previous, value, work)?
-                        .is_ne()
-                {
-                    rank += 1.0;
-                }
-                // At most three copies and two endpoints per admitted int32
-                // source fragment: every ordinal is exactly representable in
-                // binary64. These are order coordinates, never metric values.
-                let [lower, higher] = ranks
-                    .get_mut(index)
-                    .expect("ranks follow the envelope roster");
-                let corner = if upper { higher } else { lower };
-                *corner.get_mut(axis).expect("both angular axes are ranked") = rank;
-                previous = Some(value);
-            }
+    load_ranked(ranked_envelopes(predicates, edges, work)?, work)
+}
+
+/// Query distinct retained source sites against original edges, never edges
+/// against each other. Sites and arcs share angular endpoint ranks so tiny
+/// separations and multiple seam banks retain their meaning.
+pub(in crate::geometry::topology::spherical) fn visit_site_edges(
+    predicates: &Predicates,
+    arcs: &[[&OriginalDirection; 2]],
+    sites: &[OriginalDirection],
+    mut visit: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    let mut work = crate::work::Unmetered;
+    let mut supports = arcs.to_vec();
+    supports.extend(sites.iter().map(|site| [site; 2]));
+    let mut envelopes = ranked_envelopes(predicates, &supports, &mut work)?;
+    // Angular boxes are emitted per support in the supplied roster's order.
+    let split = envelopes.partition_point(|entry| entry.edge < arcs.len());
+    let queries = envelopes.split_off(split);
+    let edges = load_ranked(envelopes, &mut work)?;
+    let mut hits = Vec::new();
+    for copies in queries.chunk_by(|a, b| a.edge == b.edge) {
+        let site = copies
+            .first()
+            .expect("a group contains one site")
+            .edge
+            .wrapping_sub(arcs.len());
+        hits.clear();
+        for query in copies {
+            hits.extend(
+                edges
+                    .locate_in_envelope_intersecting(query.envelope)
+                    .map(|entry| entry.edge),
+            );
         }
-        work.charge_product_into_error(angular.len(), 1)?;
-        angular
-            .into_iter()
-            .zip(ranks)
-            .map(|(bounds, [lower, upper])| Candidate {
-                edge: bounds.edge,
-                envelope: AABB::from_corners(lower, upper),
-            })
-            .collect::<Vec<_>>()
-    };
+        hits.sort_unstable();
+        hits.dedup();
+        for &edge in &hits {
+            visit(site, edge)?;
+        }
+    }
+    Ok(())
+}
+
+fn ranked_envelopes(
+    predicates: &Predicates,
+    edges: &[[&OriginalDirection; 2]],
+    work: &mut impl Work,
+) -> Result<Vec<Candidate>> {
+    let angular = angular_boxes(predicates, edges, work)?;
+    work.charge_product_into_error(angular.len(), 3)?;
+    let mut ranks = vec![[[0.0; 2]; 2]; angular.len()];
+    let mut endpoints = (0..angular.len())
+        .flat_map(|index| [(index, false), (index, true)])
+        .collect::<Vec<_>>();
+    for axis in 0..2 {
+        let bound = |&(index, upper): &(usize, bool)| {
+            let envelope = angular
+                .get(index)
+                .expect("endpoint names an enrolled envelope");
+            let corner = if upper {
+                &envelope.upper
+            } else {
+                &envelope.lower
+            };
+            corner.get(axis).expect("both angular axes are ranked")
+        };
+        try_sort_by_with_work(&mut endpoints, work, |first, last, work| {
+            predicates.compare_angles_with_work(bound(first), bound(last), work)
+        })?;
+        let mut previous: Option<&Angle> = None;
+        let mut rank = 0.0;
+        for &(index, upper) in &endpoints {
+            work.charge_into_error(1)?;
+            let value = bound(&(index, upper));
+            if let Some(previous) = previous
+                && predicates
+                    .compare_angles_with_work(previous, value, work)?
+                    .is_ne()
+            {
+                rank += 1.0;
+            }
+            // At most three copies and two endpoints per admitted int32
+            // source fragment: every ordinal is exactly representable in
+            // binary64. These are order coordinates, never metric values.
+            let [lower, higher] = ranks
+                .get_mut(index)
+                .expect("ranks follow the envelope roster");
+            let corner = if upper { higher } else { lower };
+            *corner.get_mut(axis).expect("both angular axes are ranked") = rank;
+            previous = Some(value);
+        }
+    }
+    work.charge_product_into_error(angular.len(), 1)?;
+    Ok(angular
+        .into_iter()
+        .zip(ranks)
+        .map(|(bounds, [lower, upper])| Candidate {
+            edge: bounds.edge,
+            envelope: AABB::from_corners(lower, upper),
+        })
+        .collect())
+}
+
+fn load_ranked(entries: Vec<Candidate>, work: &mut impl Work) -> Result<BulkRTree<Candidate>> {
     // The 2-D OMT loader (maximum fanout 16) runs a small bounded
     // number of linear selection passes per axis at each level; its slabs
     // shrink by at least half. Debit a conservative full-bank allowance per

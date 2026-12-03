@@ -144,7 +144,7 @@ mod pymethods;
 pub(crate) use build::{build_spatial_index, index_metadata, restore_spatial_index, spatial_index};
 pub(crate) use free_functions::{join, join_indexed, nearest};
 pub(crate) use nearest_helpers::{
-    Frontier, FrontierNode, NearestCandidate, RowMatches, aabb_box_distance_2, csr_rows,
+    Frontier, FrontierNode, NearestCandidate, RowMatches, aabb_distance_lower, csr_rows,
     format_nearest, index_ids, nearest_candidates_from_heap, nearest_columns, parse_max_distance,
     push_nearest_candidate, retain_row,
 };
@@ -831,14 +831,22 @@ impl BoxedRows {
     }
 
     #[cfg(test)]
-    const fn len(&self) -> usize {
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "Kani's older rustc does not stabilize const BTreeMap::len"
+    )]
+    fn len(&self) -> usize {
         match self {
             Self::Dense { rows, .. } => rows.len(),
             Self::Sparse(rows) => rows.len(),
         }
     }
 
-    const fn is_empty(&self) -> bool {
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "Kani's older rustc does not stabilize const BTreeMap::is_empty"
+    )]
+    fn is_empty(&self) -> bool {
         match self {
             Self::Dense { rows, .. } => rows.is_empty(),
             Self::Sparse(rows) => rows.is_empty(),

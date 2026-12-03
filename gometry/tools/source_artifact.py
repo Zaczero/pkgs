@@ -63,6 +63,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 SOURCE_MANIFEST_NAME = 'gometry-source-manifest.json'
 SOURCE_MANIFEST_SCHEMA = 1
+# Preserve the producer graph for artifact verification without making Cargo use it.
+_WORKSPACE_LOCK = 'tools/workspace.Cargo.lock'
 _LIBTIFF_GITLINK = 'vendor/libtiff/source'
 _PRODUCER_FIXED_INPUTS = frozenset({
     '.gitignore',
@@ -361,10 +363,10 @@ def _rewrite_sdist(
     sdist: Path,
     extras: Mapping[str, Path],
     *,
-    manifest: bytes | None = None,
+    replacements: Mapping[str, bytes] | None = None,
 ) -> None:
-    """Atomically add root-owned files or replace the standalone Cargo manifest."""
-    if not extras and manifest is None:
+    """Atomically add root-owned files and replace existing standalone Cargo inputs."""
+    if not extras and not replacements:
         return
     archive_root = (
         f'gometry-{sdist.name.removeprefix("gometry-").removesuffix(".tar.gz")}'
@@ -379,12 +381,16 @@ def _rewrite_sdist(
     with tarfile.open(sdist, 'r:gz') as source:
         members = source.getmembers()
         names = {member.name for member in members}
-        manifest_name = f'{archive_root}/Cargo.toml'
-        if manifest is not None and (
-            sum(member.name == manifest_name for member in members) != 1
-            or not source.getmember(manifest_name).isfile()
-        ):
-            raise AssertionError('sdist has no unique workspace manifest')
+        updates = {
+            f'{archive_root}/{name}': payload
+            for name, payload in (replacements or {}).items()
+        }
+        for name in updates:
+            if (
+                sum(member.name == name for member in members) != 1
+                or not source.getmember(name).isfile()
+            ):
+                raise AssertionError(f'sdist has no unique regular file: {name}')
         duplicates = names & additions.keys()
         if duplicates:
             raise AssertionError(
@@ -402,9 +408,10 @@ def _rewrite_sdist(
                 temporary_path, 'w:gz', format=tarfile.PAX_FORMAT
             ) as output:
                 for member in members:
-                    if manifest is not None and member.name == manifest_name:
-                        member.size = len(manifest)
-                        output.addfile(member, io.BytesIO(manifest))
+                    if member.name in updates:
+                        payload = updates[member.name]
+                        member.size = len(payload)
+                        output.addfile(member, io.BytesIO(payload))
                         continue
                     stream = source.extractfile(member) if member.isfile() else None
                     if member.isfile() and stream is None:
@@ -629,7 +636,11 @@ def stage_sdist(out_dir: Path) -> Path:
                 raise AssertionError(
                     'sdist source-tool identity differs from staging input'
                 )
-            evidence = _verify_extracted_sdist(source_root)
+            workspace_lock = ROOT.parent / 'Cargo.lock'
+            preimage = (source_root / 'Cargo.lock').read_bytes()
+            if preimage != workspace_lock.read_bytes():
+                raise AssertionError('Maturin did not include the producer Cargo.lock')
+            evidence = _sdist_cargo_evidence(source_root, preimage, locked=False)
             cargo_manifest = source_root / 'Cargo.toml'
             standalone = _without_unused_workspace_patch(
                 cargo_manifest.read_bytes(), evidence['normalized_lock_bytes']
@@ -638,10 +649,8 @@ def stage_sdist(out_dir: Path) -> Path:
                 cargo_manifest.write_bytes(standalone)
                 # Preserve the archived dependency preimage. Only Cargo's
                 # standalone normalization may drop unrelated lock entries.
-                (source_root / 'Cargo.lock').write_bytes(
-                    evidence['preimage_lock_bytes']
-                )
-                updated = _verify_extracted_sdist(source_root)
+                (source_root / 'Cargo.lock').write_bytes(preimage)
+                updated = _sdist_cargo_evidence(source_root, preimage, locked=False)
                 previous_lock = tomllib.loads(
                     evidence['normalized_lock_bytes'].decode()
                 )
@@ -655,10 +664,12 @@ def stage_sdist(out_dir: Path) -> Path:
                     raise AssertionError(
                         'removing an unused patch changed the standalone graph'
                     )
-                _rewrite_sdist(sdist, {}, manifest=standalone)
                 evidence = updated
-            _verify_locked_sdist(
-                source_root, expected_lock=evidence['normalized_lock_bytes']
+            replacements = {'Cargo.lock': evidence['normalized_lock_bytes']}
+            if standalone is not None:
+                replacements['Cargo.toml'] = standalone
+            _rewrite_sdist(
+                sdist, {_WORKSPACE_LOCK: workspace_lock}, replacements=replacements
             )
             if {key: evidence[key] for key in source_digests} != source_digests:
                 raise AssertionError(
@@ -691,7 +702,7 @@ def stage_sdist(out_dir: Path) -> Path:
             shutil.copyfile(sdist, destination)
             manifest_path = out_dir / SOURCE_MANIFEST_NAME
             _write_json(manifest_path, manifest)
-            validate_source_manifest(destination, manifest_path)
+            verify_source_artifact(destination, manifest_path)
             return destination
     except Exception:
         if destination is not None:
@@ -1067,10 +1078,10 @@ def required_source_records(
         raise TypeError('cargo metadata has no packages array')
     build_features = cargo_build_features(root)
     expected = (
-        ('geographiclib-rs', '0.2.7', REGISTRY_SOURCE, ('accurate',), None),
         # These path packages and their selected features attest the bundled
         # Rust sources; source_roots.txt owns the remaining native inputs.
         ('cmake', '0.1.58', None, (), 'vendor/cmake-rs/cmake'),
+        ('geographiclib-rs', '0.2.7', None, ('accurate',), 'vendor/geographiclib-rs'),
         ('h3o', '0.11.0', None, ('std',), 'vendor/h3o'),
         ('numpy', '0.30.0', None, (), 'vendor/rust-numpy'),
         (
@@ -1177,18 +1188,13 @@ def required_source_records(
     return records
 
 
-def _verify_extracted_sdist(root: Path) -> dict[str, Any]:
-    lock_path = root / 'Cargo.lock'
-    try:
-        preimage_bytes = lock_path.read_bytes()
-    except OSError as error:
-        raise AssertionError(f'cannot read extracted Cargo.lock: {error}') from error
+def _sdist_cargo_evidence(
+    root: Path, preimage_bytes: bytes, *, locked: bool
+) -> dict[str, Any]:
+    """Prune the workspace graph at staging only; consumers must open it locked."""
     preimage = _lock_tuples(preimage_bytes)
-    # This is deliberately the first Cargo call. The bytes and records above
-    # are the authority against which Cargo's standalone-workspace pruning is
-    # checked.
-    metadata = cargo_metadata(root, locked=False)
-    normalized_bytes = lock_path.read_bytes()
+    metadata = cargo_metadata(root, locked=locked)
+    normalized_bytes = (root / 'Cargo.lock').read_bytes()
     normalized = _lock_tuples(normalized_bytes)
     external_preimage = {record for record in preimage if record[2] is not None}
     external_normalized = {record for record in normalized if record[2] is not None}
@@ -1206,7 +1212,6 @@ def _verify_extracted_sdist(root: Path) -> dict[str, Any]:
     required_sources = required_source_records(metadata, root=root)
     source_digests = source_input_digests(root / 'gometry')
     return {
-        'preimage_lock_bytes': preimage_bytes,
         'preimage_lock_sha256': _sha256_bytes(preimage_bytes),
         'normalized_lock_bytes': normalized_bytes,
         'normalized_lock_sha256': _sha256_bytes(normalized_bytes),
@@ -1216,25 +1221,10 @@ def _verify_extracted_sdist(root: Path) -> dict[str, Any]:
     }
 
 
-def _verify_locked_sdist(root: Path, *, expected_lock: bytes) -> dict[str, Any]:
-    lock_path = root / 'Cargo.lock'
-    before = lock_path.read_bytes()
-    if before != expected_lock:
-        raise AssertionError(
-            'final sdist Cargo.lock differs before locked metadata check'
-        )
-    metadata = cargo_metadata(root, locked=True)
-    after = lock_path.read_bytes()
-    if after != before:
-        raise AssertionError('cargo metadata --locked mutated Cargo.lock')
-    source_digests = source_input_digests(root / 'gometry')
-    return {
-        'normalized_lock_bytes': after,
-        'normalized_lock_sha256': _sha256_bytes(after),
-        'metadata': metadata,
-        'required_sources': required_source_records(metadata, root=root),
-        **source_digests,
-    }
+def _verify_locked_sdist(root: Path) -> dict[str, Any]:
+    return _sdist_cargo_evidence(
+        root, (root / _WORKSPACE_LOCK).read_bytes(), locked=True
+    )
 
 
 def verify_sdist_dependency_sources(path: Path) -> dict[str, Any]:
@@ -1246,17 +1236,7 @@ def verify_sdist_dependency_sources(path: Path) -> dict[str, Any]:
         roots = [item for item in extracted.iterdir() if item.is_dir()]
         if len(roots) != 1:
             raise AssertionError(f'expected one extracted sdist root, found {roots!r}')
-        root = roots[0]
-        evidence = _verify_extracted_sdist(root)
-        normalized = evidence['normalized_lock_bytes']
-        if not isinstance(normalized, bytes):
-            raise TypeError('Cargo lock normalization did not return bytes')
-        (root / 'Cargo.lock').write_bytes(normalized)
-        locked = _verify_locked_sdist(root, expected_lock=normalized)
-        return {
-            **evidence,
-            'locked_metadata': locked['metadata'],
-        }
+        return _verify_locked_sdist(roots[0])
 
 
 def validate_source_identity(value: Any, *, field: str = 'source') -> dict[str, Any]:

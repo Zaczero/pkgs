@@ -66,7 +66,7 @@ impl SiteRequests {
                 let y = position(edge.start.y, edge.end.y, work)?;
                 GridCrossingKey::new([&x, &y], [&literal_x, &literal_y], work)
             };
-            let mut generated = None;
+            let mut generated: Option<(RootRequest, bool)> = None;
             let mut stored = false;
             for (request, retained) in std::iter::once((first, original)).chain(group) {
                 if request.parameter().is_zero() || request.parameter().is_one() {

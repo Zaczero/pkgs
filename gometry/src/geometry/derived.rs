@@ -19,6 +19,7 @@ pub(crate) use centroid::{
     centroid_polygon_row_columns, centroid_polygon_row_columns_with_bounds,
     exact_point_chart_centroid, lineal_centroid, point_centroid, point_set_center_summary,
 };
+pub(in crate::geometry) use centroid::{extended_area_weight, extended_centroid};
 pub(crate) use circle::{CircleSolution, PointStateV1};
 pub(crate) use concave::{planar_concave_hull_scaled, source_concave_hull};
 #[cfg(test)]

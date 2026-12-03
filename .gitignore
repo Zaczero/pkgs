@@ -477,6 +477,15 @@ jinja2-htmlmin/tests/templates/.*
 **/benchmarks/results/
 **/docs/assets/benchmark-runs/
 **/docs/assets/benchmark-*.svg
+# GitHub and PyPI render the README without running the site generators.
+# Track only the figures those readers fetch from the release ref.
+!gometry/docs/assets/benchmark-spatial-index-cardinality-light.svg
+!gometry/docs/assets/benchmark-spatial-index-cardinality-dark.svg
+!h2corn/bench/results/
+h2corn/bench/results/*
+!h2corn/bench/results/plots/
+h2corn/bench/results/plots/*
+!h2corn/bench/results/plots/benchmark_http_1_get_1_worker-loopback*.svg
 h2corn/bench/*.bin
 h2corn/examples/grpc/gen/
 

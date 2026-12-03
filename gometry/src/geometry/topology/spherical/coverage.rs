@@ -298,9 +298,11 @@ fn area_ranking(
         .enumerate()
         .map(|(row, boundary)| scores.area(boundary, |face| rows.face(row, face), metric))
         .collect::<Result<Vec<_>>>()?;
-    Ok(rows
-        .sets
-        .ranking(&areas, matches!(overlap, CoverageOverlapRule::MaxArea)))
+    Ok(rows.sets.ranking_by(
+        &areas,
+        matches!(overlap, CoverageOverlapRule::MaxArea),
+        f64::total_cmp,
+    ))
 }
 
 fn require_valid_clean_members(valid: bool) -> Result<()> {

@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::geometry::constructive::PlanarGrid;
-use crate::geometry::coverage::validate::validate_gap_width;
+use crate::geometry::coverage::validate::{EdgeIncidence, validate_gap_width};
 use crate::geometry::coverage::{
     CoverageMetricAccess, HashMap, coverage_rows, valid_coverage_rows, validate_polygonal_rows,
     visit_invalid_segments,
@@ -12,6 +12,7 @@ use crate::geometry::publication::{
     StorageTarget, finish_geographic,
 };
 use crate::geometry::space::Space;
+use crate::geometry::storage::packed_columns::PolygonColumns;
 use crate::geometry::{
     CoordSeq, GeometryErrorKind, OverlayOp, Shape, SourceArcContext, carry_overlay_ordinates,
     polygon_parts_to_shape, topology,
@@ -213,7 +214,7 @@ pub(crate) fn coverage_clean_output<S: std::borrow::Borrow<Shape>>(
         },
         crate::geometry::TopologyDomain::Cartesian => {
             let prepared = coverage_rows(&snapped, gap_width)?;
-            if gap_width == 0.0 && !visit_invalid_segments(&prepared, 0.0, |_, _| true)? {
+            if gap_width == 0.0 && !visit_invalid_segments(&prepared, 0.0, |_, _| false)? {
                 return Ok(CoverageCleanOutput::Shapes(snapped));
             }
             drop(prepared);
@@ -244,25 +245,10 @@ pub(crate) fn coverage_clean_output<S: std::borrow::Borrow<Shape>>(
             drop(source_staging_phase);
             Ok(CoverageCleanOutput::Shapes(inventory.coverage_clean_rows(
                 &mut partition,
-                &|metric| {
-                    snapped
-                        .iter()
-                        .map(|shape| match metric {
-                            crate::crs::ResolvedMetric::Planar { .. } => Ok(shape.area()),
-                            crate::crs::ResolvedMetric::Geodesic(metric) => {
-                                crate::crs::planar_geographic_shape_area(
-                                    metric,
-                                    shape,
-                                    metric.frame,
-                                )
-                            },
-                        })
-                        .collect()
-                },
+                &snapped,
                 gap_width,
                 overlaps,
                 &measure,
-                &snapped.iter().map(Shape::axes).collect::<Vec<_>>(),
                 context,
                 &mut budget,
             )?))
@@ -316,6 +302,37 @@ pub(crate) fn coverage_clean<S: std::borrow::Borrow<Shape>>(
                 .collect()
         },
     }
+}
+
+/// Union Cartesian XY packed polygons using the same checked incidences as
+/// scalar rows. Materialize polygon parts only when they are the final output.
+pub(crate) fn coverage_union_packed_xy(columns: &PolygonColumns<'_>) -> Result<Shape> {
+    use crate::geometry::storage::ShapeRow;
+    let rows = (0..columns.rows())
+        .filter(|&row| !columns.is_missing(row))
+        .map(|row| ShapeRow::Packed(columns.packed_row(row)));
+    let checked = super::validate::admit_coverage(
+        rows,
+        columns.rows(),
+        "coverage_union_all",
+        crate::geometry::TopologyDomain::Cartesian,
+    )?;
+    if checked
+        .edge_incidences
+        .values()
+        .all(|edge| matches!(edge, EdgeIncidence::Exterior { .. }))
+    {
+        let mut parts = Vec::with_capacity(checked.rows.len());
+        for row in checked.rows {
+            let ShapeRow::Packed(row) = row.shape else {
+                unreachable!("packed source rows")
+            };
+            parts.extend(row.to_polygon()?);
+        }
+        return Ok(polygon_parts_to_shape(parts));
+    }
+    drop(checked.rows);
+    dissolve_edge_incidences(checked.edge_incidences)
 }
 
 /// Dissolve a valid geographic coverage from its original Q source roots when
@@ -410,7 +427,11 @@ fn coverage_union_inner<S: std::borrow::Borrow<Shape>>(
     // for legal point touches. Their input polygon parts already are the
     // union, so skip sorting and rebuilding an arrangement for this common
     // sparse-coverage case.
-    if prepared.edge_incidences.values().all(|inc| inc.count == 1) {
+    if prepared
+        .edge_incidences
+        .values()
+        .all(|inc| matches!(inc, EdgeIncidence::Exterior { .. }))
+    {
         let mut parts = Vec::with_capacity(prepared.rows.len());
         for row in &prepared.rows {
             match row.shape {
@@ -678,8 +699,8 @@ fn dissolve_edge_incidences(
 ) -> Result<Shape> {
     let mut survivors = Vec::with_capacity(incidences.len());
     for inc in incidences.into_values() {
-        if inc.count == 1 {
-            survivors.push(inc.segment);
+        if let EdgeIncidence::Exterior { segment, .. } = inc {
+            survivors.push(segment);
         }
     }
     if survivors.is_empty() {

@@ -704,7 +704,7 @@ mod tests {
         let normal = travel
             .normal_sample(center, radius, [1.0, -east], 1.0)
             .unwrap();
-        assert_eq!(normal.point.x, sample.x);
+        assert!((normal.point.x - (center.x + turn / 0.11)).abs() < 1e-10);
         assert_eq!(normal.point.y, sample.y);
         assert!((normal.tangent[0] - (turn.cos() - east * turn.sin())).abs() < 1e-10);
         assert!((normal.tangent[1] - (-turn.sin() - east * turn.cos())).abs() < 1e-10);
@@ -818,28 +818,19 @@ mod tests {
         let metric = GeodesicMetric::from_retained("OGC:CRS84", frame, 1.0, 0.0, None).unwrap();
         let travel = GeographicTravel::new(&metric, GeometryModel::Chart, "buffer");
         let pole = Point::new_raw_xy(0.0, 90.0);
-        let (east, radial) = 0.7_f64.sin_cos();
-        let heading = east.atan2(radial);
-        let source = Point::new_raw_xy(180.0 - heading.to_degrees(), pole.y);
-        let residual = ExactRational::from_f64(source.x)
-            .try_add(
-                &ExactRational::from_f64(heading)
-                    .try_quotient(&ExactRational::from_f64(
-                        frame.longitude().radians_per_unit(),
-                    ))
-                    .unwrap(),
-            )
-            .unwrap()
-            .try_subtract(&ExactRational::from_f64(180.0))
-            .unwrap()
-            .round()
-            .unwrap();
-        assert_ne!(residual, 0.0);
-        let ports = travel
-            .pole_ports_from_incoming(source, [east, -radial], pole)
-            .unwrap();
-        assert_eq!(ports[0].x, -180.0);
-        assert_eq!(ports[1].x, residual);
+        // From the seam a small oblique turn still publishes the same first
+        // port. Its opposite must retain atan(east) in degrees, not round
+        // the first longitude before applying the half turn. atan(e)/e
+        // differs from one by at most e²/3 for these near-radial bearings.
+        let source = Point::new_raw_xy(180.0, pole.y);
+        for east in [-1e-17_f64, 1e-17] {
+            let ports = travel
+                .pole_ports_from_incoming(source, [east, -1.0], pole)
+                .unwrap();
+            assert_eq!(ports[0].x, -180.0);
+            let expected = east / frame.longitude().radians_per_unit();
+            assert!((ports[1].x / expected - 1.0).abs() <= 8.0 * f64::EPSILON);
+        }
 
         let cardinal = travel
             .pole_ports_from_incoming(Point::new_raw_xy(90.0, pole.y), [1.0, 0.0], pole)

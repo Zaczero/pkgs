@@ -280,11 +280,3 @@ def test_lonboard_unexpected_errors_are_not_masked(
         pytest.raises(RuntimeError, match='lonboard bug'),
     ):
         gm.explore(geographic_points)
-
-
-def test_repr_html_svg_renders_compact_grid() -> None:
-    arr = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(2, 2, 3, 3)])
-    html = arr._repr_html_svg()
-    assert '<svg' in html
-    assert '2 geometries' in html
-    assert r'<div class="gometry-geom-array">' in html

@@ -41,14 +41,14 @@ Constructors and parsers can admit structurally valid but topologically invalid
 geometry. Foreign data can arrive through [`gm.from_wkt`][gometry.from_wkt],
 [`gm.from_wkb`][gometry.from_wkb], or [`gm.from_geojson`][gometry.from_geojson].
 Either way, you **detect** invalidity with
-[`validate()`][gometry.Geometry.validate] and **fix** it with [`repair()`][gometry.Geometry.make_valid].
+[`validate()`][gometry.Geometry.validate] and **fix** it with [`make_valid()`][gometry.Geometry.make_valid].
 
 Cosmetic noise that does *not* change the shape is, by contrast, **valid**: a
 repeated consecutive vertex does not itself invalidate a line with at least two
 distinct XY positions or a ring with at least three; a clockwise shell is also
 valid because ring orientation does not affect validity. A nonempty line whose
 coordinates all share one XY position is invalid;
-[`repair()`][gometry.Geometry.make_valid] converts it to a Point.
+[`make_valid()`][gometry.Geometry.make_valid] converts it to a Point.
 [`remove_repeated_points`][gometry.Geometry.remove_repeated_points] and
 [`orient_polygons`][gometry.Geometry.orient_polygons] can canonicalize valid
 redundancy when required.
@@ -101,7 +101,7 @@ interiors do not depend on choosing a pole from the latitude range. Planar
 validity treats the same coordinates literally.
 
 Physical operations on geographic coordinates still raise
-`InvalidGeometryError` for unsupported coordinates. `repair` raises the same
+`InvalidGeometryError` for unsupported coordinates. `make_valid` raises the same
 exception when it cannot reconstruct an out-of-domain coordinate.
 
 For quotient-topology issues, the witness is a canonical coordinate of the
@@ -114,17 +114,20 @@ poles without a longitude seam.
 
 `is_valid`, [`is_simple`][gometry.Geometry.is_simple], [`is_ring`][gometry.Geometry.is_ring], `validate`, [`require`][gometry.require], and
 [`self_intersections`][gometry.Geometry.self_intersections] all use the same
-geographic frame. `repair` validates the quotient result before returning it,
+geographic frame. `make_valid` validates the quotient result before returning it,
 and [`snap_to_grid(..., repair=True)`][gometry.Geometry.snap_to_grid] checks
 each snapped result in that same frame.
 
-The latitude domain issue retains its source ring path and coordinate witness:
+In Chart Space, the report identifies both the ring and the vertex whose
+latitude is outside the CRS domain:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-polygon = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], space=gm.Space(crs=4326))
+chart = gm.Space(crs=4326, model="chart")
+polygon = gm.Polygon([(0, 0), (10, 0), (10, 100), (0, 0)], space=chart)
 report = polygon.validate()
+assert report.code == "latitude_out_of_range"
 print(report.code, report.path, report.location)
 print("valid:", polygon.is_valid)
 
@@ -136,7 +139,7 @@ print("valid:", polygon.is_valid)
     `is_simple` and `is_ring` answer narrower topological questions; neither is
     a general structural check or a replacement for polygon validity.
 
-## Fixing: `repair`
+## Repair with `make_valid` { #fixing-repair }
 
 When repair succeeds, it returns a valid geometry; it can refuse input it
 cannot reconstruct. It offers two strategies via `method`:
@@ -212,7 +215,7 @@ rebuild. A valid input therefore keeps its original coordinates exactly; an
 invalid crossing is repaired from the seam-split topology. The same
 rule powers `snap_to_grid(..., repair=True)`.
 
-`repair` can split, merge, or drop parts to reach validity. Choose the method
+`make_valid` can split, merge, or drop parts to reach validity. Choose the method
 whose boundary or area interpretation matches your data.
 
 ## Enforcing contracts at the boundary
@@ -346,7 +349,7 @@ order / ring orientation).
     Overlay operations are sensitive to near-coincident vertices. An explicit
     `quantize` / `snap_to_grid` pass can help sources align — but it can also
     *create* invalidity on tight geometries (see [choosing](index.md)). Prefer
-    a precision workflow followed by `validate` / `repair` rather than
+    a precision workflow followed by `validate` / `make_valid` rather than
     treating quantize as a universal sliver cure — see
     [constructive operations](constructive.md#dissolving-many-geometries-union_all).
 

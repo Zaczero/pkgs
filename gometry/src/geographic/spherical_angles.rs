@@ -451,6 +451,22 @@ impl GeographicFrame {
         self.spherical_longitude_relation(left.x, right.x, false)
     }
 
+    /// Whether admitted original endpoints are opposite directions and cannot
+    /// select a unique minor arc without an intermediate waypoint.
+    pub(crate) fn spherical_antipodes(self, first: Point, last: Point) -> Result<bool> {
+        let latitude = Latitude::from_admitted(self, first.y);
+        if !crate::geometry::same_topological_coordinate(
+            -latitude.get(),
+            Latitude::from_admitted(self, last.y).get(),
+        ) {
+            return Ok(false);
+        }
+        if latitude.identity(self) == SeamIdentity::Pole {
+            return Ok(true);
+        }
+        self.spherical_longitude_relation(first.x, last.x, true)
+    }
+
     /// Test exact original longitudes for equality or a half-turn relation.
     pub(crate) fn spherical_longitude_relation(
         self,
@@ -524,33 +540,6 @@ impl GeographicFrame {
             return crs84_spherical_direction(point);
         }
         self.spherical_direction_general(point)
-    }
-
-    /// Batch conversion of native records to spherical unit rays.
-    ///
-    /// Specializes the common CRS84 degree frame outside the loop to eliminate
-    /// repeated per-point frame checks and `proj_sys` period lookups.
-    pub(crate) fn spherical_directions(
-        self,
-        points: &[Point],
-        out: &mut Vec<gometry_spherical_sys::Ray>,
-    ) -> Result<()> {
-        out.clear();
-        out.reserve(points.len());
-        if self == Self::crs84() {
-            for &point in points {
-                out.push(gometry_spherical_sys::Ray {
-                    coordinates: crs84_spherical_direction(point)?,
-                });
-            }
-        } else {
-            for &point in points {
-                out.push(gometry_spherical_sys::Ray {
-                    coordinates: self.spherical_direction_general(point)?,
-                });
-            }
-        }
-        Ok(())
     }
 
     fn spherical_direction_general(self, point: Point) -> Result<[f64; 3]> {

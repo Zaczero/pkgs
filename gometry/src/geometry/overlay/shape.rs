@@ -16,6 +16,7 @@ use crate::geometry::overlay::{
 };
 use crate::geometry::space::Space;
 use crate::geometry::topology::overlay::{QProducer, exact_geographic_linework_from_shapes};
+use crate::geometry::topology::resolve_merge_fields;
 use crate::geometry::{
     Bounds, CoordSeq, CoordinateAxes, Coordinates as _, GeometryErrorKind, GeometryKind, HashMap,
     HashSet, LineSeq, Lineal, Point, PointKey, Segment, Shape, TopologyDomain, carry_ordinates,
@@ -234,6 +235,35 @@ impl Shape {
                 },
                 Lineal::LineString(_) | Lineal::Empty => Ok(self.clone()),
             };
+        }
+        if let TopologyDomain::Spherical(frame) = context.domain() {
+            let Lineal::MultiLineString(lines) = lineal else {
+                // A sole stored sequence needs no assembly or field resolution,
+                // just like the packed LineString identity path.
+                return Ok(self.clone());
+            };
+            for line in lines {
+                crate::crs::ensure_geographic_coordseq_in_frame(frame, line)?;
+                for (first, last) in line.iter_coords().zip(line.iter_coords().skip(1)) {
+                    if frame.spherical_antipodes(first, last)? {
+                        return Err(GeometryErrorKind::AntipodalSphericalEdge.into());
+                    }
+                }
+            }
+            let chains = super::assembly::merge_spherical_chains(lines, frame, directed)?;
+            if chains.is_empty() {
+                return Ok(Self::typed_empty(
+                    GeometryKind::MultiLineString,
+                    self.axes(),
+                ));
+            }
+            if !directed && (self.has_z() || self.has_m()) {
+                return resolve_merge_fields(self, chains, frame, context);
+            }
+            return Ok(Self::narrow_lines(
+                self.axes(),
+                chains.into_iter().map(LineSeq::from_proven).collect(),
+            ));
         }
         let merged = match lineal {
             Lineal::LineString(_) | Lineal::Empty => self.clone(),
@@ -624,7 +654,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
             if key == frame.quotient_vertex(start.x, start.y)
                 || key == frame.quotient_vertex(end.x, end.y)
             {
-                return Ok(std::ops::ControlFlow::<!>::Continue(()));
+                return Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ));
             }
             let &longitude = connections
                 .get(source_index)
@@ -632,7 +664,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
             let Some(parameter) =
                 retained_source_parameter(frame, longitude, [start.y, end.y], node.point)?
             else {
-                return Ok(std::ops::ControlFlow::<!>::Continue(()));
+                return Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ));
             };
 
             let axes = CoordinateAxes::new(
@@ -644,7 +678,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
                 ),
             );
             if !axes.has_z() && !axes.has_m() {
-                return Ok(std::ops::ControlFlow::<!>::Continue(()));
+                return Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ));
             }
 
             let source_points = [start, end];
@@ -700,7 +736,9 @@ fn resolve_line_merge_source_incidence<M: crate::geometry::ChartMetric>(
                 z: ordinates.z_value(),
                 m: measure,
             });
-            Ok(std::ops::ControlFlow::<!>::Continue(()))
+            Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                (),
+            ))
         },
     )?;
     Ok(())

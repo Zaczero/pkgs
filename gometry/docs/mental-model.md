@@ -38,10 +38,10 @@ instead of conflating them:
   - `'planar'` — straight segments (and ISO SQL/MM [curves & surfaces](guide/curves.md)) in literal X/Y coordinates; matches PostGIS `geometry`.
   - `'chart'` — straight longitude/latitude segments in a geographic CRS with periodic longitude, antimeridian seam, and polar-ring handling. See [Geographic topology & antimeridian](guide/geographic.md).
   - `'spherical'` — minor great-circle arcs evaluated on the sphere without a longitude seam (backed by S2); matches PostGIS `geography`.
-- **Measurement metric** — on a geographic CRS, area, length, and distance use
-  the CRS ellipsoid in meters by default (or an explicit
-  [`Sphere`][gometry.Sphere]). Projected CRSs use native linear units (with
-  optional `unit='meters'`), unreferenced geometries use raw coordinate units,
+- **Measurement metric** — on a geographic CRS, the default measuring surface is
+  the CRS ellipsoid: length and distance are in meters, area in square meters.
+  An explicit [`Sphere`][gometry.Sphere] selects a sphere instead.
+  Projected CRSs use native linear units (with optional `unit='meters'`), unreferenced geometries use raw coordinate units,
   and `metric='cartesian'` measures planar coordinates directly. See
   [CRS, units & measurement](guide/crs.md).
 - **Discrete grid keys** — [H3](https://h3geo.org/),

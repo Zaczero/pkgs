@@ -25,6 +25,8 @@ uv add "gres[postgis]"
 Neither layer moves coordinates on the way through: Gres refuses a value whose
 CRS or edge model does not match its destination rather than transforming it.
 Transform with [`to_space`](../guide/crs.md) or with PostGIS `ST_Transform`.
+EWKB carries no coordinate epoch. If you need it on readback, store the
+decimal year alongside the geometry.
 
 ## Edge models
 

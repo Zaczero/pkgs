@@ -252,32 +252,32 @@ impl StaticStrTree {
         );
     }
 
-    /// Append the live handles whose envelope lies within squared distance
-    /// `max_distance_2` of `point` (rstar `locate_within_distance` semantics:
+    /// Append the live handles whose envelope lies within coordinate distance
+    /// `radius` of `point` (rstar `locate_within_distance` semantics:
     /// the entry's envelope distance decides).
-    pub(super) fn append_within_distance_2(
+    pub(super) fn append_within_distance(
         &self,
         live: &LiveHandles,
         point: [f64; 2],
-        max_distance_2: f64,
+        radius: f64,
         out: &mut Vec<usize>,
     ) {
         if live.is_all_live_in(self.initial_len) {
             self.descend(
-                |envelope| distance_2(envelope, point) <= max_distance_2,
+                |envelope| within_distance(envelope, point, radius),
                 |entries| {
                     append_all_live(entries, out, |entry| {
-                        distance_2(&entry.envelope, point) <= max_distance_2
+                        within_distance(&entry.envelope, point, radius)
                     });
                 },
             );
             return;
         }
         self.descend(
-            |envelope| distance_2(envelope, point) <= max_distance_2,
+            |envelope| within_distance(envelope, point, radius),
             |entries| {
                 append_live(entries, live, out, |entry| {
-                    distance_2(&entry.envelope, point) <= max_distance_2
+                    within_distance(&entry.envelope, point, radius)
                 });
             },
         );
@@ -371,24 +371,20 @@ fn intersects(left: &AABB<[f64; 2]>, right: &AABB<[f64; 2]>) -> bool {
         && left_upper[1] >= right_lower[1]
 }
 
-fn distance_2(envelope: &AABB<[f64; 2]>, point: [f64; 2]) -> f64 {
+/// Compare against the unsquared radius: separately rounding the two squared
+/// gaps can exclude even an interior point when the squares are subnormal.
+fn within_distance(envelope: &AABB<[f64; 2]>, point: [f64; 2], radius: f64) -> bool {
     let lower = envelope.lower();
     let upper = envelope.upper();
-    let dx = if point[0] < lower[0] {
-        lower[0] - point[0]
-    } else if point[0] > upper[0] {
-        point[0] - upper[0]
-    } else {
-        0.0
-    };
-    let dy = if point[1] < lower[1] {
-        lower[1] - point[1]
-    } else if point[1] > upper[1] {
-        point[1] - upper[1]
-    } else {
-        0.0
-    };
-    dx * dx + dy * dy
+    let nearest = crate::geometry::XY::new(
+        point[0].clamp(lower[0], upper[0]),
+        point[1].clamp(lower[1], upper[1]),
+    );
+    crate::geometry::points_dwithin(
+        crate::geometry::XY::new(point[0], point[1]),
+        nearest,
+        radius,
+    )
 }
 
 crate::heapless!(IndexEntry, StrNode);
@@ -512,15 +508,15 @@ impl StaticStrForest {
         }
     }
 
-    pub(super) fn append_within_distance_2(
+    pub(super) fn append_within_distance(
         &self,
         live: &LiveHandles,
         point: [f64; 2],
-        max_distance_2: f64,
+        radius: f64,
         out: &mut Vec<usize>,
     ) {
         for run in self.runs.iter().filter_map(Option::as_ref) {
-            run.append_within_distance_2(live, point, max_distance_2, out);
+            run.append_within_distance(live, point, radius, out);
         }
     }
 
@@ -881,15 +877,15 @@ mod tests {
             );
         }
         let point = [120.0, 90.0];
-        for radius_2 in [0.0, 100.0, 10_000.0] {
+        for radius in [0.0, 10.0, 100.0] {
             let mut near = Vec::new();
-            tree.append_within_distance_2(&live, point, radius_2, &mut near);
+            tree.append_within_distance(&live, point, radius, &mut near);
             assert_eq!(
                 sorted(near),
                 brute(&entries, &removed, |entry| entry
                     .envelope
                     .distance_2(&point)
-                    <= radius_2)
+                    <= radius * radius)
             );
         }
     }
@@ -1027,14 +1023,14 @@ mod tests {
             assert_eq!(actual, expected);
         }
 
-        for (point, radius_2) in [([2.0, 0.0], 4.0), ([29.0, 0.0], 1.0), ([100.0, 0.0], 1.0)] {
+        for (point, radius) in [([2.0, 0.0], 2.0), ([29.0, 0.0], 1.0), ([100.0, 0.0], 1.0)] {
             let mut actual = Vec::new();
-            forest.append_within_distance_2(&live, point, radius_2, &mut actual);
+            forest.append_within_distance(&live, point, radius, &mut actual);
             actual.sort_unstable();
             let mut expected: Vec<_> = entries
                 .iter()
                 .filter(|entry| {
-                    live.contains(entry.idx) && distance_2(&entry.envelope, point) <= radius_2
+                    live.contains(entry.idx) && entry.envelope.distance_2(&point) <= radius * radius
                 })
                 .map(|entry| entry.idx)
                 .collect();

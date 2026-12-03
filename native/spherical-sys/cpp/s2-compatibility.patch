@@ -3,10 +3,14 @@ Subject: Adapt pinned S2 0.14.0 for Gometry and supported toolchains
 Gometry maintains the following compatibility changes against the bundled
 google/s2geometry 0.14.0 archive. Reassess each hunk when updating S2.
 
-The bignum.cc pointer-range hunk is backported from upstream commit
-6763160dbd71828b5afeffbef3e1c2ac3cafc88d by h-vetinari
-(google/s2geometry PR #637, Fix MSVC build). std::from_chars requires
-pointers; remove this hunk when the bundled release includes that fix.
+The MSVC compatibility hunks cover:
+- s2point_array.h: replace GNU-extension alignof(*p) with standard alignof(S2Point).
+- bignum.cc: mark kMaxChunkDigits static constexpr for MSVC lambda access, and
+  use pointer ranges for std::from_chars (backported from upstream commit
+  6763160dbd71828b5afeffbef3e1c2ac3cafc88d / PR #637).
+- exactfloat.cc: qualify std:: math functions so MSVC does not resolve them to
+  exactfloat:: overloads via implicit ExactFloat(double)/ExactFloat(int).
+Remove these hunks when the bundled S2 release includes the fixes.
 
 --- a/src/s2/s2builder.cc
 +++ b/src/s2/s2builder.cc
@@ -133,6 +137,26 @@ pointers; remove this hunk when the bundled release includes that fix.
    begins_.push_back(values_.size());
    uint32_t id = begins_.size() - 2;
    auto result = id_set_.insert(id);
+--- a/src/s2/s2point_array.h
++++ b/src/s2/s2point_array.h
+@@ -32,7 +32,7 @@
+ 
+ struct S2PointArrayDeleter {
+   void operator()(S2Point* p) const {
+-    ::operator delete(p, std::align_val_t(alignof(*p)));
++    ::operator delete(p, std::align_val_t(alignof(S2Point)));
+   }
+ };
+ 
+@@ -46,7 +46,7 @@
+   // zero-initializes the memory, so we use `::operator new` directly.
+   ABSL_DCHECK_GE(size, 0);
+   S2Point* p = static_cast<S2Point*>(
+-      ::operator new(size * sizeof(*p), std::align_val_t(alignof(*p))));
++      ::operator new(size * sizeof(*p), std::align_val_t(alignof(S2Point))));
+   return UniqueS2PointArray(p);
+ }
+ 
 --- a/src/s2/util/gtl/compact_array.h
 +++ b/src/s2/util/gtl/compact_array.h
 @@ -49,7 +49,7 @@
@@ -201,6 +225,14 @@ pointers; remove this hunk when the bundled release includes that fix.
 diff --git a/src/s2/util/math/exactfloat/bignum.cc b/src/s2/util/math/exactfloat/bignum.cc
 --- a/src/s2/util/math/exactfloat/bignum.cc
 +++ b/src/s2/util/math/exactfloat/bignum.cc
+@@ -83,6 +83,6 @@
+ 
+ std::optional<Bignum> Bignum::FromString(absl::string_view s) {
+   // A chunk is up to 19 decimal digits, which can always fit into a Bigit.
+-  constexpr size_t kMaxChunkDigits = std::numeric_limits<Bigit>::digits10;
++  static constexpr size_t kMaxChunkDigits = std::numeric_limits<Bigit>::digits10;
+ 
+   // NOTE: We use a simple multiply-and-add (aka Horner's) method here for the
 @@ -112,3 +112,3 @@
    // Consume optional +/- at the front.
 -  auto begin = s.cbegin();
@@ -216,3 +248,69 @@ diff --git a/src/s2/util/math/exactfloat/bignum.cc b/src/s2/util/math/exactfloat
 +        std::min(static_cast<size_t>(end - begin), kMaxChunkDigits);
      Bigit chunk = 0;
      auto result = std::from_chars(begin, begin + chunk_len, chunk);
+diff --git a/src/s2/util/math/exactfloat/exactfloat.cc b/src/s2/util/math/exactfloat/exactfloat.cc
+--- a/src/s2/util/math/exactfloat/exactfloat.cc
++++ b/src/s2/util/math/exactfloat/exactfloat.cc
+@@ -56,8 +56,8 @@
+     // by the number of mantissa bits in a double (53, including the leading
+     // "1") then the result is always an integer.
+     int exp;
+-    double f = frexp(fabs(v), &exp);
+-    uint64_t m = static_cast<uint64_t>(ldexp(f, kDoubleMantissaBits));
++    double f = std::frexp(std::fabs(v), &exp);
++    uint64_t m = static_cast<uint64_t>(std::ldexp(f, kDoubleMantissaBits));
+     bn_ = Bignum(m);
+     bn_exp_ = exp - kDoubleMantissaBits;
+     Canonicalize();
+@@ -146,7 +146,7 @@
+ double ExactFloat::ToDoubleHelper() const {
+   ABSL_DCHECK_LE(bit_width(bn_), kDoubleMantissaBits);
+   if (!isnormal(*this)) {
+-    if (is_zero()) return copysign(0, sign_);
++    if (is_zero()) return std::copysign(0.0, sign_);
+     if (isinf(*this)) {
+       return std::copysign(std::numeric_limits<double>::infinity(), sign_);
+     }
+@@ -157,7 +157,7 @@
+ 
+   // We rely on ldexp() to handle overflow and underflow.  (It will return a
+   // signed zero or infinity if the result is too small or too large.)
+-  return sign_ * ldexp(d_mantissa, bn_exp_);
++  return sign_ * std::ldexp(d_mantissa, bn_exp_);
+ }
+ 
+ ExactFloat ExactFloat::RoundToMaxPrec(int max_prec, RoundingMode mode) const {
+@@ -244,5 +244,5 @@
+   //
+   // Since either of these bounds can be too large by 0, 1, or 2 digits, we
+   // stick with the simpler first bound.
+-  return static_cast<int>(1 + ceil(prec * (M_LN2 / M_LN10)));
++  return static_cast<int>(1 + std::ceil(prec * (M_LN2 / M_LN10)));
+ }
+
+--- a/src/s2/s2polygon.h
++++ b/src/s2/s2polygon.h
+@@ -940,8 +940,8 @@
+         ++i;
+       } else {
+         // "upper_bound" finds the loop just beyond the one we want.
+-        i = std::upper_bound(&start[1], &start[polygon_->num_loops()], e) -
+-            &start[1];
++        i = std::upper_bound(&start[1], &start[polygon_->num_loops()],
++                             static_cast<uint32_t>(e)) - &start[1];
+       }
+       prev_loop_.store(i, std::memory_order_relaxed);
+     }
+
+--- a/src/s2/s2lax_polygon_shape.h
++++ b/src/s2/s2lax_polygon_shape.h
+@@ -285,7 +285,8 @@
+       if (num_loops() <= kMaxLinearSearchLoops) {
+         while (start[1] <= static_cast<uint32_t>(e)) ++start;
+       } else {
+-        start = std::upper_bound(start + 1, start + num_loops(), e) - 1;
++        start = std::upper_bound(start + 1, start + num_loops(),
++                                 static_cast<uint32_t>(e)) - 1;
+       }
+     }
+     prev_loop_.store(start - &loop_starts_[0], std::memory_order_relaxed);

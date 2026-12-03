@@ -203,25 +203,14 @@ impl Bounds {
         self.maxy
     }
 
-    /// Both literal axes have the same lower and upper coordinate.
-    pub(crate) const fn is_singleton(self) -> bool {
-        let [x, y] = self.collapsed_axes();
-        x && y
-    }
-
     /// At least one literal axis has identical bounds. This does not admit
     /// reversed longitude limits or otherwise validate the rectangle.
-    pub(crate) const fn has_collapsed_axis(self) -> bool {
-        let [x, y] = self.collapsed_axes();
-        x || y
-    }
-
     #[expect(
         clippy::float_cmp,
-        reason = "a literal singleton agrees at both bounds exactly, including signed zeros but excluding NaN"
+        reason = "collapsed axes require equal coordinates, not nearby ones"
     )]
-    const fn collapsed_axes(self) -> [bool; 2] {
-        [self.minx == self.maxx, self.miny == self.maxy]
+    pub(crate) const fn has_collapsed_axis(self) -> bool {
+        self.minx == self.maxx || self.miny == self.maxy
     }
 
     pub const fn include_xy(&mut self, point: XY) {
@@ -366,10 +355,9 @@ mod tests {
 
     #[test]
     fn literal_bound_collapse_is_not_approximate_or_periodic() {
-        let point = Bounds::new_raw(-0.0, 2.0, 0.0, 2.0);
-        assert!(point.is_singleton());
+        let signed_zero_axis = Bounds::new_raw(-0.0, 1.0, 0.0, 2.0);
+        assert!(signed_zero_axis.has_collapsed_axis());
         let line = Bounds::new_raw(1.0, 2.0, 1.0_f64.next_up(), 2.0);
-        assert!(!line.is_singleton());
         assert!(line.has_collapsed_axis());
         assert!(!Bounds::new_raw(180.0, -1.0, -180.0, 1.0).has_collapsed_axis());
         assert!(!Bounds::new_raw(f64::NAN, -1.0, f64::NAN, 1.0).has_collapsed_axis());

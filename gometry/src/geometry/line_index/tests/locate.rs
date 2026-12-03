@@ -341,7 +341,7 @@ fn chart_locate_ordinals_preserve_zero_edges_and_shared_multipart_occurrences() 
     .unwrap()
     .unwrap();
     assert_eq!(ordinal, 2);
-    assert!((parameter - 0.5).abs() < 1e-14);
+    assert!((parameter.parameter - 0.5).abs() < 1e-14);
     let station = index.locate_chart_point(probe, false, &metric).unwrap();
     assert!((station - 166_979.236_189_910_36).abs() < 4e-9);
     assert!((index.locate_chart_point(probe, true, &metric).unwrap() - 0.375).abs() < 2e-15);

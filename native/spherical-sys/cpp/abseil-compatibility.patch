@@ -1,0 +1,73 @@
+Subject: Discard unreachable Swiss table branches at compile time
+
+The alternate hash and generation paths are mutually exclusive. Keeping
+the unreachable return outside the selected branch produces MSVC C4702
+in users of these headers. Neither selected expression changes.
+
+Base: Abseil 20260817.0
+
+--- a/absl/container/internal/raw_hash_set.h
++++ b/absl/container/internal/raw_hash_set.h
+@@ -279,8 +279,9 @@
+ constexpr bool SwisstableGenerationsOrDebugEnabled() {
+ #ifndef NDEBUG
+   return true;
++#else
++  return SwisstableGenerationsEnabled();
+ #endif
+-  return SwisstableGenerationsEnabled();
+ }
+ 
+ template <typename AllocType>
+--- a/absl/container/internal/container_memory.h
++++ b/absl/container/internal/container_memory.h
+@@ -497,9 +497,10 @@
+       // "absl::hash_internal::SupportsHashWithSeed" is directly included`.
+       // Maybe we should make "internal/hash.h" be a separate library.
+       return absl::hash_internal::HashWithSeed().hash(hash, key, seed);
++    } else {
++      // NOLINTNEXTLINE(clang-diagnostic-sign-conversion)
++      return hash(key) ^ seed;
+     }
+-    // NOLINTNEXTLINE(clang-diagnostic-sign-conversion)
+-    return hash(key) ^ seed;
+   }
+   const Hash& hash;
+   size_t seed;
+
+--- a/absl/container/internal/raw_hash_set.h
++++ b/absl/container/internal/raw_hash_set.h
+@@ -1487,12 +1487,12 @@
+   void RunWithReentrancyGuard(F f) {
+ #ifdef NDEBUG
+     f();
+-    return;
+-#endif
++#else
+     const HashtableCapacity cap = maybe_invalid_capacity();
+     set_capacity(HashtableCapacity::CreateReentrance());
+     f();
+     set_capacity(cap);
++#endif
+   }
+ 
+   // Asserts that the capacity is not a sentinel invalid value.
+@@ -3734,10 +3734,8 @@
+   // Asserts that hash and equal functors provided by the user are consistent,
+   // meaning that `eq(k1, k2)` implies `hash(k1)==hash(k2)`.
+   template <class K>
+-  void AssertHashEqConsistent(const K& key) {
+-#ifdef NDEBUG
+-    return;
+-#endif
++  void AssertHashEqConsistent([[maybe_unused]] const K& key) {
++#ifndef NDEBUG
+     // If the hash/eq functors are known to be consistent, then skip validation.
+     if (std::is_same_v<hasher, absl::container_internal::StringHash> &&
+         std::is_same_v<key_equal, absl::container_internal::StringEq>) {
+@@ -3769,4 +3767,5 @@
+     // We only do validation for small tables so that it's constant time.
+     if (capacity() > 16) return;
+     IterateOverFullSlots(common(), sizeof(slot_type), assert_consistent);
++#endif
+   }

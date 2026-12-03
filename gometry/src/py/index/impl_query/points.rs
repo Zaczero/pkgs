@@ -132,9 +132,9 @@ impl PySpatialIndex {
                     if radius == f64::INFINITY {
                         self.append_live_handles(builder.values_mut());
                     } else {
-                        self.collect_within_distance_2(
+                        self.collect_within_distance(
                             [point.x, point.y],
-                            radius * radius,
+                            radius,
                             builder.values_mut(),
                         );
                     }

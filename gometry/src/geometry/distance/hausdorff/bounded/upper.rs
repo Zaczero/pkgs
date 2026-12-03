@@ -258,11 +258,30 @@ pub(super) fn patch_upper(
 ) -> Result<(Option<Rational>, Option<Rational>)> {
     let (center, radius_squared) = patch.center_and_radius_squared(source)?;
     let radius_squared = context.scaled_squared(&radius_squared)?;
+    let tightness = context.tightness();
+    let nominated = target.index.nominate(target, &center)?;
+    let site_squared = fixed_site_squared(patch, source, target, &nominated, tightness)?;
+    let mut best = parallel_strip_upper(patch, source, target, &nominated, context)?;
+    if let Some(site_squared) = &site_squared {
+        let squared = context.scaled_squared(site_squared)?;
+        if let Some(fixed) = sqrt_upper(&squared, context)?.upper_rational() {
+            min_rational(&mut best, fixed)?;
+        }
+    }
+
+    let inside = target.contains_area(&center)?;
+    // Outside the fill, the midpoint bound adds a nonnegative clearance to
+    // the patch radius. Compare the actual certified upper in output units,
+    // not the squared site estimate before its root was rounded upward.
+    if !inside
+        && let Some(upper) = &best
+        && upper.try_square()?.try_cmp(&radius_squared)? != Ordering::Greater
+    {
+        return Ok((best, site_squared));
+    }
     let radius_interval = sqrt_upper(&radius_squared, context)?;
-    let boundary = target
-        .index
-        .nearest(target, &center, Some(context.tightness()))?;
-    let mut best = if target.contains_area(&center)? {
+    let boundary = target.index.nearest(target, &center, Some(tightness))?;
+    let midpoint_upper = if inside {
         // The segment from the center to any patch point crosses the target
         // boundary no nearer than the center's depth, so the point is within
         // the radius less that depth of the target.
@@ -282,28 +301,8 @@ pub(super) fn patch_upper(
         sum_upper(&boundary, &radius_interval)?
     };
 
-    let nominated = target.index.nominate(target, &center)?;
-    let site_squared = fixed_site_squared(patch, source, target, &nominated, context.tightness())?;
-    if let Some(site_squared) = &site_squared {
-        let squared = context.scaled_squared(site_squared)?;
-        let fixed = sqrt_upper(&squared, context)?.upper_rational();
-        let replaces = match (&best, &fixed) {
-            (_, None) => false,
-            (None, Some(_)) => true,
-            (Some(current), Some(fixed)) => fixed.try_cmp(current)? == Ordering::Less,
-        };
-        if replaces {
-            best = fixed;
-        }
-    }
-    if let Some(strip) = parallel_strip_upper(patch, source, target, &nominated, context)? {
-        let replaces = match &best {
-            None => true,
-            Some(current) => strip.try_cmp(current)? == Ordering::Less,
-        };
-        if replaces {
-            best = Some(strip);
-        }
+    if let Some(upper) = midpoint_upper {
+        min_rational(&mut best, upper)?;
     }
     Ok((best, site_squared))
 }

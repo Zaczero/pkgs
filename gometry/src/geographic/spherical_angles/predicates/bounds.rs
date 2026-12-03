@@ -4,6 +4,8 @@
 //! The existing source-angle owner supplies pi; range reduction retains the
 //! correlated pi coefficient instead of reducing a rounded scalar phase.
 
+mod quarter;
+
 use super::scalar::Phase;
 use super::{Direction, ExactSign, OriginalDirection, SourceAngles};
 use crate::error::{ResourceError, Result};
@@ -579,6 +581,11 @@ impl Fixed {
                 return Ok([sine?, cosine?]);
             }
             let (quarters, radians) = angle.components();
+            if radians.is_zero()
+                && let Some(pair) = self.quarter_pair(quarters, work)?
+            {
+                return Ok(pair);
+            }
             let turns = quarters.try_product(&ExactRational::from_f64(0.25))?;
             Ok([
                 self.cosine_with_work(
@@ -758,6 +765,51 @@ fn integer_quotient(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_grid_quarter_pair_matches_directed_phase_endpoints() {
+        let fine = Fixed::new(80, &SourceAngles::new().unwrap()).unwrap();
+        let quarter = ExactRational::from_f64(0.25);
+        for degrees in [
+            -171.25, -93.0, -89.5, -12.0, -1.0e-21, 3.75, 43.5, 91.25, 167.0,
+        ] {
+            let q = ExactRational::from_f64(degrees)
+                .try_quotient(&ExactRational::from_f64(90.0))
+                .unwrap();
+            let turns = q.try_product(&quarter).unwrap();
+            let pair = fine
+                .quarter_pair(&q, &mut crate::work::Unmetered)
+                .unwrap()
+                .unwrap();
+            for (fast, phase) in pair
+                .into_iter()
+                .zip([turns.try_subtract(&quarter).unwrap(), turns])
+            {
+                let expected = fine
+                    .cosine(&Phase {
+                        radians: ExactRational::zero(),
+                        turns: phase,
+                    })
+                    .unwrap();
+                assert_eq!(fast.lower, expected.lower, "{degrees}");
+                assert_eq!(fast.upper, expected.upper, "{degrees}");
+            }
+        }
+        for q in [0.5, -1.5, 3.0] {
+            assert!(
+                fine.quarter_pair(&ExactRational::from_f64(q), &mut crate::work::Unmetered)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let refined = Fixed::new(160, &SourceAngles::new().unwrap()).unwrap();
+        assert!(
+            refined
+                .quarter_pair(&quarter, &mut crate::work::Unmetered)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn signed_products_match_all_four_endpoint_reference() {

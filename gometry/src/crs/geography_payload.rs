@@ -189,6 +189,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bound_payload_only_rewrites_source_horizontal_axes() {
+        use serde_json::json;
+
+        let mut definition = json!({
+            "type": "BoundCRS", "name": "bound", "id": {"code": 10},
+            "source_crs": {
+                "type": "GeographicCRS", "name": "source", "id": {"code": 20},
+                "datum": {"name": "retained"},
+                "coordinate_system": {"id": {"code": 30}, "axis": [
+                    {"direction": "west", "unit": "grad", "id": {"code": 40}},
+                    {"direction": "north", "unit": "degree"},
+                    {"direction": "up", "unit": "metre"}
+                ]}
+            },
+            "target_crs": {"type": "GeographicCRS", "id": {"code": 50}}
+        });
+        let target = definition["target_crs"].clone();
+        assert!(!is_degree_definition(&definition));
+        let mut changed = false;
+        assert!(set_geographic_payload_axes(&mut definition, &mut changed));
+        assert!(changed && is_degree_definition(&definition));
+        let source = &definition["source_crs"];
+        let cs = &source["coordinate_system"];
+        assert!(definition.get("id").is_none() && source.get("id").is_none());
+        assert!(cs.get("id").is_none());
+        assert_eq!(
+            cs["axis"][0],
+            json!({"direction": "west", "unit": "degree"})
+        );
+        assert_eq!(cs["axis"][2], json!({"direction": "up", "unit": "metre"}));
+        assert_eq!(source["datum"], json!({"name": "retained"}));
+        assert_eq!(definition["target_crs"], target);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "resolves real catalog CRS metadata through native PROJ"
+    )]
     fn postgis_geography_derives_degree_axes_without_changing_catalog_crs() {
         let original = info("EPSG:4807").unwrap();
         let effective = postgis_geography_payload_crs("EPSG:4807").unwrap();
@@ -227,6 +266,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "resolves real catalog CRS metadata through native PROJ"
+    )]
     fn postgis_geography_keeps_an_existing_degree_crs_identity() {
         assert_eq!(
             postgis_geography_payload_crs("EPSG:4326").unwrap(),
@@ -235,6 +278,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "resolves real catalog CRS metadata through native PROJ"
+    )]
     fn postgis_geography_rejects_non_geographic_payload_frames() {
         assert!(
             postgis_geography_payload_crs("EPSG:3857")

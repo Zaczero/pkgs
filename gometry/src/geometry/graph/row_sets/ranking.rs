@@ -4,6 +4,8 @@
 //! branches follow their children in arena order, so each winner is ready
 //! when its parents are considered. Neither index alters the membership arena.
 
+use std::cmp::Ordering;
+
 use super::{INLINE_MAX_ROWS, RowSet, RowSets, inline_full_mask, inline_to_mask};
 
 /// Transient area preference over the arena's shared roots.
@@ -53,43 +55,26 @@ impl RowRanking {
 
 impl RowSets {
     /// Rank shared subtrees once, rather than enumerate candidates per face.
-    /// Equal scores retain the lowest original row. A consumer can include its
-    /// explicit tie key in each score.
-    pub(in crate::geometry) fn ranking<T: PartialOrd>(
+    /// The caller orders scores before report rounding. Both arenas use the
+    /// same total preference, including the lowest row as the final tie key.
+    pub(in crate::geometry) fn ranking_by<T>(
         &self,
         scores: &[T],
         maximize: bool,
+        compare: impl Fn(&T, &T) -> Ordering,
     ) -> RowRanking {
         debug_assert_eq!(scores.len(), self.rows);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the arena issues only admitted row ordinals"
+        )]
+        let preference = |a: usize, b: usize| {
+            let order = compare(&scores[a], &scores[b]);
+            (if maximize { order.reverse() } else { order }).then_with(|| a.cmp(&b))
+        };
         if self.is_inline() {
             let mut order: Vec<usize> = (0..self.rows).collect();
-            order.sort_unstable_by(|&a, &b| {
-                if a == b {
-                    return std::cmp::Ordering::Equal;
-                }
-                #[expect(
-                    clippy::indexing_slicing,
-                    reason = "a and b are row ordinals strictly below self.rows == scores.len()"
-                )]
-                let ordering = scores[a].partial_cmp(&scores[b]);
-                match ordering {
-                    Some(std::cmp::Ordering::Less) => {
-                        if maximize {
-                            std::cmp::Ordering::Greater
-                        } else {
-                            std::cmp::Ordering::Less
-                        }
-                    },
-                    Some(std::cmp::Ordering::Greater) => {
-                        if maximize {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Greater
-                        }
-                    },
-                    Some(std::cmp::Ordering::Equal) | None => a.cmp(&b),
-                }
-            });
+            order.sort_unstable_by(|&a, &b| preference(a, b));
             let mut rank = [u8::MAX; INLINE_MAX_ROWS];
             for (pos, row) in order.into_iter().enumerate() {
                 #[expect(
@@ -105,7 +90,10 @@ impl RowSets {
                 rank,
             };
         }
-        let choose = |a, b| preferred_row(scores, maximize, a, b);
+        let choose = |a, b| match (a, b) {
+            (None, other) | (other, None) => other,
+            (Some(a), Some(b)) => Some(if preference(a, b).is_le() { a } else { b }),
+        };
         let ranges = RangeRanking::new(self.rows, choose);
         let mut best = Vec::with_capacity(RowSet::explicit(self.branches.len()).0);
         best.extend([None, ranges.winner(0, self.rows, choose)]);
@@ -130,31 +118,6 @@ impl RowSets {
             best.push(winner);
         }
         RowRanking::Tree { best }
-    }
-}
-
-/// Prefer the requested score; equal scores retain the earliest operand.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "the range tree emits only enrolled row ordinals"
-)]
-fn preferred_row<T: PartialOrd>(
-    scores: &[T],
-    maximize: bool,
-    left: Option<usize>,
-    right: Option<usize>,
-) -> Option<usize> {
-    match (left, right) {
-        (None, other) | (other, None) => other,
-        (Some(a), Some(b)) => {
-            let [left, right] = [a, b].map(|row| &scores[row]);
-            let better = if maximize { right > left } else { right < left };
-            Some(if better || (left == right && b < a) {
-                b
-            } else {
-                a
-            })
-        },
     }
 }
 

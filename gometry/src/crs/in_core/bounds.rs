@@ -83,12 +83,6 @@ fn transverse_to_mercator(
     target: &Projected<webmerc::WebMerc>,
     bounds: Bounds,
 ) -> Option<Vec<Bounds>> {
-    if bounds.is_singleton() {
-        let (longitude, latitude) = source.inverse_xy(bounds.minx(), bounds.miny()).ok()?;
-        let (x, y) = target.forward_xy(longitude, latitude).ok()?;
-        return Some(vec![Bounds::new_raw(x, y, x, y)]);
-    }
-
     let neighborhood = source.inverse_neighborhood(bounds)?;
     let longitude = neighborhood.longitude;
     let latitude = neighborhood.latitude;
@@ -134,14 +128,30 @@ fn append_rectangle(
     north: f64,
     output: &mut Vec<Bounds>,
 ) -> Option<()> {
-    let (minimum_x, minimum_y) = target.forward_xy(west, south).ok()?;
-    let (maximum_x, maximum_y) = target.forward_xy(east, north).ok()?;
-    output.push(Bounds::new_raw(
-        minimum_x.next_down(),
-        minimum_y.next_down(),
-        maximum_x.next_up(),
-        maximum_y.next_up(),
-    ));
+    let frame = target.frame;
+    let radius = Interval::exact(target.setup.radius());
+    let scale = Interval::exact(frame.axis_scale.inverse());
+    // Web Mercator retains literal longitude. Its relative-longitude owner
+    // also handles a finite input whose difference from the origin overflows.
+    let x = Interval::from_bounds(
+        frame.relative_longitude_radians(west, false),
+        frame.relative_longitude_radians(east, false),
+    )
+    .mul(radius)
+    .add(Interval::exact(frame.x_0))
+    .mul(scale);
+    let phi = Interval::from_bounds(south, north).mul(Interval::exact(DEG_TO_RAD));
+    let y = conformal::isometric(phi, Interval::exact(0.0))?
+        .mul(radius)
+        .add(Interval::exact(frame.y_0))
+        .mul(scale);
+    if ![x.lower(), x.upper(), y.lower(), y.upper()]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        return None;
+    }
+    output.push(Bounds::new_raw(x.lower(), y.lower(), x.upper(), y.upper()));
     Some(())
 }
 
@@ -296,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_point_candidate_is_the_actual_executor_image() {
+    fn fixed_point_candidate_encloses_the_executor_on_the_correct_bank() {
         let operation = InCoreTransform::utm_to_web_mercator(UtmZone {
             pole: GeodeticPole::North,
             central_meridian: 177.0,
@@ -308,10 +318,16 @@ mod tests {
             .unwrap();
         transform_in_core_xy_batch(&operation, &mut x, &mut y).unwrap();
         assert_eq!(images.len(), 1);
-        assert_eq!(images[0].minx(), x[0]);
-        assert_eq!(images[0].maxx(), x[0]);
-        assert_eq!(images[0].miny(), y[0]);
-        assert_eq!(images[0].maxy(), y[0]);
+        let bounds = images[0];
+        assert!((bounds.minx()..=bounds.maxx()).contains(&x[0]));
+        assert!((bounds.miny()..=bounds.maxy()).contains(&y[0]));
+        assert!(
+            bounds.maxx() < -19_000_000.0,
+            "point is on the western bank"
+        );
+        // A date-line-adjacent point still admits centimetre-scale pruning.
+        assert!(bounds.maxx() - bounds.minx() < 0.01);
+        assert!(bounds.maxy() - bounds.miny() < 0.01);
     }
 
     #[test]

@@ -84,7 +84,7 @@ impl AffineSourceArc {
         self.map.lambda0.add(self.map.dlambda.mul(t)?)
     }
 
-    fn phi_at(self, t: Bound) -> Option<Bound> {
+    pub(super) fn phi_at(self, t: Bound) -> Option<Bound> {
         self.map.phi0.add(self.map.dphi.mul(t)?)
     }
 

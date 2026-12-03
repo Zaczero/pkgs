@@ -424,6 +424,13 @@ def test_spatial_read_bind_and_catalog_visibility(postgres: Postgres) -> None:
                 and missing is None
             )
             assert planar.crs == gm.CRS(4326)
+            observed = gm.Point(1, 2, z=3, m=4, space=gm.Space(crs=4326, epoch=2020.5))
+            stored = await db.fetch_one(
+                'SELECT $1::geometry', (observed,), row=scalar(gm.Geometry)
+            )
+            assert stored.crs == observed.crs and stored.epoch is None
+            assert stored.to_wkt() == 'POINT ZM (1 2 3 4)'
+            assert observed.epoch == 2020.5
             with pytest.raises(errors.EncodingError, match='model'):
                 await db.fetch_one('SELECT $1::geography', (planar,))
             # Only the requested row is materialized: a later unrepresentable

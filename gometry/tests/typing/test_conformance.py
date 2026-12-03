@@ -2445,7 +2445,7 @@ assert_type(
         distance=1.0,
         metric=gm.Sphere(radius=1_000_000),
     ),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.candidates(POINTS),
@@ -2457,7 +2457,7 @@ assert_type(
 )
 assert_type(
     INDEX.candidates(POINTS, distance=1.0, metric='cartesian'),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.nearest(POINTS),
@@ -2469,7 +2469,7 @@ assert_type(
 )
 assert_type(
     INDEX.nearest(POINTS, metric=gm.Sphere()),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.nearest(POINTS, return_distance=True),
@@ -2908,7 +2908,7 @@ assert_type(
 )
 assert_type(
     POINTS.sample_points([2, 3], seed=[11, 12], metric='cartesian'),
-    gm.Groups[gm.GeometryArray[gm.Point]],
+    gm.ListArray[gm.GeometryArray[gm.Point]],
 )
 assert_type(GEOGRAPHIC_LINES.line_locate(GEOGRAPHIC_POINT), npt.NDArray[np.float64])
 assert_type(LINES.line_locate(POINT), npt.NDArray[np.float64])
@@ -3415,7 +3415,7 @@ if TYPE_CHECKING:
     reveal_type(gm.coverage_union_all(iter([POLY])))
 
     # CE06: a Literal output chooses a return kind; a union-typed value keeps
-    # both choices visible, and array inputs retain Groups.
+    # both choices visible, and array inputs retain ListArray.
     reveal_type(POINT.voronoi())
     reveal_type(POINT.voronoi(output='edges'))
     reveal_type(POINTS.voronoi())

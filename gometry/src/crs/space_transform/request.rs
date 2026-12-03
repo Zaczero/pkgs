@@ -8,7 +8,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 
 use super::{SourceCoordinateSheet, SpaceCoordinateTransform, missing_physical_z};
-use crate::crs::in_core::bounds::PreparedFixed;
+use crate::crs::in_core::bounds::{PreparedFixed, ProjectionImage, raw_mercator};
 use crate::crs::in_core::raw_web_mercator_longitude_cell;
 use crate::crs::transform::TransformOutputPlan;
 #[cfg(test)]
@@ -553,7 +553,7 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
     ///
     /// Endpoint frames must be the same degree/Greenwich frames used by the raw
     /// family; other in-core compositions retain their own domain/range owners.
-    pub(super) fn raw_mercator_box(&self, source: Bounds) -> Option<Bounds> {
+    pub(super) fn raw_mercator_image(&self, source: Bounds) -> Option<ProjectionImage> {
         let operation = self.owner.operation.as_ref()?;
         let local = self.in_core_operation()?;
         match local {
@@ -568,7 +568,7 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
             | crate::crs::InCoreTransform::One(_)
             | crate::crs::InCoreTransform::Two { .. } => return None,
         }
-        local.raw_mercator_box(source)
+        raw_mercator::image(local, source)
     }
     /// Source-model spelling at the actual raw executor's ingress.
     pub(crate) fn source_coordinate_sheet(&self) -> SourceCoordinateSheet {

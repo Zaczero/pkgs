@@ -266,31 +266,16 @@ fn prepare_inputs(sources: &SourceCatalog) -> Result<PreparedInputs> {
         .ok_or(ResourceError::SizeOverflow)?;
     let mut arcs = Vec::with_capacity(original_count);
     let mut fragments = Vec::with_capacity(original_count);
-    let mut conditioning = None;
+    let conditioning = std::cell::OnceCell::new();
     for (source, records) in sources.edges().enumerate() {
         let [start, end] = records;
         let endpoints = [
             publication::site(frame, start)?,
             publication::site(frame, end)?,
         ];
-        let [ax, ay, az] = endpoints[0].ray;
-        let [bx, by, bz] = endpoints[1].ray;
-        let needs_conditioning = if ax * bx + ay * by + az * bz < -0.5 {
-            if conditioning.is_none() {
-                conditioning = Some(Predicates::new()?);
-            }
-            requires_source_conditioning(
-                frame,
-                records,
-                [endpoints[0].ray, endpoints[1].ray],
-                conditioning
-                    .as_ref()
-                    .expect("prepared long-source predicates"),
-            )?
-        } else {
-            false
-        };
-        if needs_conditioning {
+        if requires_source_conditioning(frame, records, endpoints.map(|site| site.ray), || {
+            conditioning.get_or_try_init(Predicates::new)
+        })? {
             let arc = NormalArc::from_admitted(frame, &records)?
                 .expect("opposing endpoint rays describe a nonconstant arc");
             let (direction, _) = arc.differential(0.0);
@@ -344,16 +329,20 @@ pub(super) fn encoded_antipodal(a: [f64; 3], b: [f64; 3]) -> Result<bool> {
 }
 
 /// Qualify the long first-encoding carrier rather than imposing a length limit.
-fn requires_source_conditioning(
+pub(super) fn requires_source_conditioning<'a>(
     frame: crate::geographic::GeographicFrame,
     records: [crate::geometry::Point; 2],
     endpoints: [[f64; 3]; 2],
-    predicates: &Predicates,
+    predicates: impl FnOnce() -> Result<&'a Predicates>,
 ) -> Result<bool> {
+    let [[ax, ay, az], [bx, by, bz]] = endpoints;
+    if ax * bx + ay * by + az * bz >= -0.5 {
+        return Ok(false);
+    }
+    let predicates = predicates()?;
     if encoded_antipodal(endpoints[0], endpoints[1])? {
         return Ok(true);
     }
-    let [[ax, ay, az], [bx, by, bz]] = endpoints;
     let center = Direction::Native([ax + bx, ay + by, az + bz]);
     let originals = records
         .map(|point| predicates.original(frame, point))

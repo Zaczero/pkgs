@@ -9,7 +9,3 @@ include!("tests/shoelace.rs");
 include!("tests/polygon.rs");
 include!("tests/exact.rs");
 include!("tests/reference.rs");
-
-#[cfg(test)]
-#[path = "tests/reference/simd.rs"]
-mod reference;

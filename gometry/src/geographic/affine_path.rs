@@ -529,7 +529,7 @@ mod tests {
     fn narrow_many_turn_window_keeps_phase_before_parameter_rounding(#[case] reverse: bool) {
         let mut records = [
             Point::new_raw_xy(0.0, 0.0),
-            Point::new_raw_xy(360.0 * 2.0_f64.powi(900), 2.0),
+            Point::new_raw_xy(360.0 * f64::from_bits((1023 + 900) << 52), 2.0),
         ];
         if reverse {
             records.reverse();

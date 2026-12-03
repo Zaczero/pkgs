@@ -2255,3 +2255,62 @@ def test_cartesian_locate_uses_literal_geographic_planar_route() -> None:
         [170.0, np.nan, 170.0],
         equal_nan=True,
     )
+
+
+@pytest.mark.parametrize(
+    ('start', 'end', 'probe', 'alias'),
+    [
+        ((-1, 0), (2, 0), (0, 0), 0),
+        ((-1, -0.5), (2, 1), (0, 0), 0),
+        ((2, 1), (-1, -0.5), (0, 0), 0),
+        ((179, -0.5), (-178, 1), (-180, 0), 180),
+    ],
+    ids=['equator', 'oblique', 'reversed', 'seam-alias'],
+)
+def test_original_chart_contact_beats_competing_endpoint(
+    start, end, probe, alias
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    point = gm.Point(*probe, space=space)
+    route = gm.from_wkt(
+        f'MULTILINESTRING M (({alias} 0 0,{alias} 1 1),'
+        f'({start[0]} {start[1]} 100,{end[0]} {end[1]} 130))',
+        space=space,
+    )
+    # The second branch's exact interior contact beats the first branch's
+    # literal endpoint. Its M follows physical arclength, not affine XY time.
+    prefix = gm.LineString([(alias, 0), (alias, 1)], space=space).length
+    partial = gm.LineString([start, probe], space=space).length
+    whole = gm.LineString([start, end], space=space).length
+    assert route.line_locate(point) == pytest.approx(prefix + partial, rel=2e-15)
+    assert route.line_locate(point, basis='m') == pytest.approx(
+        100 + 30 * partial / whole, rel=2e-15
+    )
+
+
+def test_original_chart_contact_rounding_preserves_station_and_measure() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    # The second branch's true clock rounds to 1. Its endpoint measure is zero;
+    # neither that clock nor an arbitrarily nudged interior float gives -1.
+    route = gm.from_wkt(
+        'MULTILINESTRING M ((0 0 -3e16,0 1 -2e16),(-1 0 -18014398509481984,5.551115123125783e-17 0 0))',
+        space=space,
+    )
+    assert route.line_locate(gm.Point(0, 0, space=space), basis='m') == -1.0
+    # Half of the least subnormal degree is not a binary64 clock, but the
+    # equatorial distance to the probe is representable in metres.
+    unit = math.ulp(0.0)
+    line = gm.LineString([(0, 0), (2, 0)], space=space)
+    assert line.line_locate(gm.Point(unit, 0, space=space)) == unit * (line.length / 2)
+
+
+def test_original_chart_contact_precedes_an_underflowed_noncontact() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    point = gm.Point(0, 0, space=space)
+    route = gm.from_wkt(
+        'MULTILINESTRING M ((-1 5e-324 0,1 5e-324 100),(0 0 200,0 1 300))', space=space
+    )
+    sphere = gm.Sphere(1)
+    assert not gm.dwithin(route.parts[0], point, 0, metric=sphere)
+    assert gm.dwithin(route.parts[1], point, 0, metric=sphere)
+    assert route.line_locate(point, basis='m', metric=sphere) == 200

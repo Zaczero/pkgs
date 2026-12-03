@@ -200,6 +200,51 @@ pub(crate) fn validate_ring<C: Coordinates + ?Sized>(
     })
 }
 
+/// Certify a finite, closed triangle or strictly convex quadrilateral and
+/// return whether its occupied interior lies left of its directed boundary.
+/// Equal strict turns suffice only at these cardinalities. Other rings (also
+/// valid concave, subdivided and stuttering rings) need general validation.
+pub(in crate::geometry) fn validate_short_shell(xs: &[f64], ys: &[f64]) -> Option<bool> {
+    use crate::geometry::numerics::product::ExactSign;
+    use crate::geometry::tessellation::exact::orient2d;
+
+    if !(matches!(xs.len(), 4 | 5)
+        && xs.first() == xs.last()
+        && ys.first() == ys.last()
+        && xs.iter().chain(ys).all(|value| value.is_finite()))
+    {
+        return None;
+    }
+    let turn = match (xs, ys) {
+        (&[x0, x1, x2, _], &[y0, y1, y2, _]) => {
+            orient2d(XY::new(x0, y0), XY::new(x1, y1), XY::new(x2, y2))
+        },
+        (&[x0, x1, x2, x3, _], &[y0, y1, y2, y3, _]) => {
+            let [a, b, c, d] = [
+                XY::new(x0, y0),
+                XY::new(x1, y1),
+                XY::new(x2, y2),
+                XY::new(x3, y3),
+            ];
+            let turn = orient2d(a, b, c);
+            if turn == ExactSign::Zero
+                || turn != orient2d(b, c, d)
+                || turn != orient2d(c, d, a)
+                || turn != orient2d(d, a, b)
+            {
+                return None;
+            }
+            turn
+        },
+        _ => return None,
+    };
+    match turn {
+        ExactSign::Zero => None,
+        ExactSign::Positive => Some(true),
+        ExactSign::Negative => Some(false),
+    }
+}
+
 /// Convexity fold over a shell ring (closing duplicate skipped): robust
 /// `orient2d` per turn (collinear allowed, any opposing pair means
 /// concave) PLUS a turning-number check — a star polygon's turns all share

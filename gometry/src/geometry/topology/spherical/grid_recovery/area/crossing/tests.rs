@@ -394,6 +394,21 @@ fn transverse_apex_fringe_has_one_closed_grid_site() {
     };
     assert_eq!((tip, west_contact, east_contact), (west_tip, west, east));
     let site = Point::new_raw_xy(4., 0.);
+    // Both legs start at the same tip and end at latitude 4. Their longitude
+    // offsets are 2 degrees west and 3 east, so the west crossing is nearer,
+    // not a distance tie between two images of the same drawn site.
+    let p = original.predicates();
+    let literal = p.original_with_work(frame, site, &mut work).unwrap();
+    assert_eq!(
+        p.compare_central_angles_with_work(
+            Direction::Original(&literal),
+            original.direction(west),
+            original.direction(east),
+            &mut work
+        )
+        .unwrap(),
+        std::cmp::Ordering::Less
+    );
     assert_eq!(grid.snap(edges[1][0], &mut work).unwrap(), site);
     for (source, crossing) in [(1, east), (2, west)] {
         let image = transverse_image(
@@ -408,23 +423,91 @@ fn transverse_apex_fringe_has_one_closed_grid_site() {
         .unwrap();
         assert_eq!(image.0, site);
     }
-    for (source, (edge, bounds)) in edges
+    for (edge, bounds) in edges
         .into_iter()
         .zip([[west, east], [tip, east], [tip, west]])
-        .enumerate()
     {
         let carrier = super::super::Carrier::in_frame(frame, edge, &mut work)
             .unwrap()
             .unwrap();
         let bounds = bounds.map(|id| VisitLimit::Direction(original.direction(id)));
-        assert_eq!(
+        assert!(
             carrier
                 .monotone_interval_owned(&grid, site, bounds, &mut work)
-                .unwrap(),
-            source != 0
+                .unwrap()
         );
         assert!(confined_original_interval(&grid, &carrier, site, bounds, &mut work).unwrap());
     }
+}
+
+#[test]
+fn equatorial_confinement_respects_owned_walls_and_both_endpoints() {
+    use super::super::super::VisitLimit;
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let p = crate::geometry::Point::new_raw_xy;
+    // At latitude zero the shifted grid gives only one of the two rows
+    // the tie. A constant latitude alone is not proof of cell ownership.
+    let grid = Lattice::new((1., 1.), (0., 0.5)).unwrap();
+    let mut work = super::super::super::GridWork::new("equatorial confinement", 1_000_000);
+    let site = grid.snap(p(4., 0.), &mut work).unwrap();
+    for (end, cell, range, expected) in [
+        (4.25, site, [0., 1.], true),
+        (4.25, site, [1., 0.], false),
+        (4.25, p(site.x, -site.y), [0., 1.], false),
+        (4.75, site, [0., 1.], false),
+    ] {
+        let carrier = super::super::Carrier::in_frame(frame, [p(3.75, 0.), p(end, 0.)], &mut work)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            carrier
+                .monotone_interval_owned(&grid, cell, range.map(VisitLimit::Probe), &mut work)
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn owned_ends_of_a_bowed_arc_do_not_confine_its_middle() {
+    let frame = crate::geographic::GeographicFrame::crs84();
+    let p = Point::new_raw_xy;
+    let grid = Lattice::new((16., 0.0625), (0., 0.)).unwrap();
+    let mut work = super::super::super::GridWork::new("turn outside owned row", 1_000_000);
+    let ends = [p(-5., 10.), p(5., 10.)];
+    let site = p(0., 10.);
+    for end in ends {
+        assert_eq!(grid.snap(end, &mut work).unwrap(), site);
+    }
+    let carrier = super::super::Carrier::in_frame(frame, ends, &mut work)
+        .unwrap()
+        .unwrap();
+    assert!(
+        carrier
+            .monotone_cell_walls(&grid, site, &mut work)
+            .unwrap()
+            .is_none()
+    );
+
+    // Both ends are on the same row, but their great-circle midpoint is
+    // north of the row's upper wall (10.03125 degrees).
+    let predicates = Predicates::new().unwrap();
+    let records = ends.map(|end| {
+        predicates
+            .original_with_work(frame, end, &mut work)
+            .unwrap()
+    });
+    assert_eq!(
+        grid.event_cell(
+            &predicates,
+            Direction::Half(records.each_ref()),
+            [-5., 5.],
+            p(0., 10.0625),
+            &mut work
+        )
+        .unwrap(),
+        EventCell::Certified
+    );
 }
 
 #[test]

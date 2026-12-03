@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Install a matched server and extensions for the disposable test database.
 set -euo pipefail
+# Development and ASan sync the local gometry source for the PostGIS extra.
+# Ordinary Gres builds and profile training do not build that extra.
+if [[ ${1:-} == --from-source ]]; then
+  bash "$(dirname "$0")/../../gometry/tools/ci_before_build.sh"
+fi
 case "${RUNNER_OS:?}" in
   Linux)
     # Use the packaged server's binaries, not a separately selected libpq client.

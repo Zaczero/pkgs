@@ -35,8 +35,13 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-from package_version import list_packages, package_info, write_outputs
-from route_packages import rust_packages, submodule_consumers
+from package_version import (
+    ci_package_sort_key,
+    list_packages,
+    package_info,
+    write_outputs,
+)
+from route_packages import reverse_uv_consumers, rust_packages, submodule_consumers
 
 VERSION_RE = re.compile(
     r"""
@@ -474,11 +479,46 @@ def main() -> None:
     catalog = load_uv_catalog()
     test_packages = set(list_packages('test'))
     crates = rust_packages()
-    plans = {
-        item['package']: resolve_matrix(item['package'], catalog=catalog)
-        for item in selection
-        if item['package'] in test_packages
+    selected = {
+        item['package'] for item in selection if item['package'] in test_packages
     }
+    # Local Python tooling can still be installed from source. Native sibling
+    # wheels must come from the same run as the consumer, including on tags.
+    siblings: dict[str, str] = {}
+    for dependency, consumers in reverse_uv_consumers(sorted(selected)).items():
+        if dependency not in crates:
+            continue
+        for consumer in consumers:
+            if consumer in siblings:
+                fail(
+                    f'{consumer}: wheel test workflow needs multiple sibling artifacts'
+                )
+            siblings[consumer] = dependency
+    providers = set(siblings.values())
+    if providers & siblings.keys():
+        fail('nested native wheel providers require another artifact dependency stage')
+    plans = {
+        p: resolve_matrix(p, catalog=catalog) for p in sorted(selected | providers)
+    }
+    for consumer, provider in siblings.items():
+        plans[consumer]['wheel-provider'] = provider
+    for provider in providers - selected:
+        # A dependency-only build supplies just the optimized artifacts used
+        # by a consumer's Python test runners, not a second release matrix.
+        runners = {
+            batch['os']
+            for package, dep in siblings.items()
+            if dep == provider
+            for build in plans[package]['builds'].values()
+            for batch in build['tests'].values()
+        }
+        plan = plans[provider]
+        plan['builds'] = {
+            name: cell
+            for name, cell in plan['builds'].items()
+            if cell['abi'] == 'optimized' and cell['runner'] in runners
+        }
+        plan['build-targets'] = list(plan['builds'])
     checks = [
         {'package': item['package'], 'crate': crates[item['package']]}
         for item in selection
@@ -495,7 +535,11 @@ def main() -> None:
     primary = max(available_stable_cpython_minors(catalog, freethreaded=False))
     write_outputs({
         'plans': json.dumps(plans, separators=(',', ':')),
-        'packages': json.dumps(list(plans), separators=(',', ':')),
+        'packages': json.dumps(
+            sorted(selected - providers - siblings.keys(), key=ci_package_sort_key)
+        ),
+        'providers': json.dumps(sorted(providers)),
+        'consumers': json.dumps(sorted(siblings)),
         'rust-checks': json.dumps(checks, separators=(',', ':')),
         'kani-checks': json.dumps(kani_checks, separators=(',', ':')),
         'rust-submodules': json.dumps(

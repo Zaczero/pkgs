@@ -8,7 +8,7 @@ use crate::geometry::storage::ShapeRow;
 use crate::py::index::{
     AABB, BinaryHeap, DistanceUnit, Frontier, FrontierNode, MetricSelection, NearestCandidate,
     NearestOptions, NonNegative, PyGeometry, PySpatialIndex, QueryDomain, Shape,
-    aabb_box_distance_2, crs, index_bounds, index_envelopes, nearest_candidates_from_heap,
+    aabb_distance_lower, crs, index_bounds, index_envelopes, nearest_candidates_from_heap,
     pair_distance_planar, push_nearest_candidate,
 };
 use crate::py::list_array::ListArray;
@@ -342,12 +342,13 @@ impl PySpatialIndex {
         let query_envelopes = cover.entries();
         let mut rows = self.rows.operation();
         let bound = |envelope: &AABB<[f64; 2]>| {
-            query_envelopes
+            (query_envelopes
                 .iter()
-                .map(|query| aabb_box_distance_2(query, envelope))
+                .map(|query| aabb_distance_lower(query, envelope))
                 .fold(f64::INFINITY, f64::min)
-                .sqrt()
-                * to_metre
+                * to_metre)
+                .next_down()
+                .max(0.0)
         };
         let exact = |idx| {
             let mut source = rows.resolve_exact(idx, "spatial index nearest")?;

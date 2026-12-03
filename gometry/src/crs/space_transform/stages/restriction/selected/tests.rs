@@ -215,7 +215,7 @@ fn mercator_loans_share_the_actual_forward_and_inverse_image_owner(#[case] inver
                 "the actual held local owner is retained"
             );
             assert_eq!(
-                held.raw_mercator_box(bounds).is_some(),
+                held.raw_mercator_image(bounds).is_some(),
                 !inverse,
                 "the ordinary inverse uses its captured single-step profile, not raw reversal"
             );
@@ -323,7 +323,7 @@ fn independent_fields_need_no_common_geographic_image_bank() {
             let bounds = Bounds::new_raw(-40_000_000.0, -100_000.0, 40_000_000.0, 100_000.0);
             assert!(held.in_core_operation().is_some());
             assert!(
-                held.raw_mercator_box(bounds).is_none(),
+                held.raw_mercator_image(bounds).is_none(),
                 "ordinary inverse Mercator does not use the raw reversed executor"
             );
             assert_eq!(

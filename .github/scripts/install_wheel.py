@@ -51,15 +51,32 @@ def main() -> None:
         if installed.name == '__init__.py'
         else installed.name
     )
+    # A matching native library does not establish that the Python adapters
+    # or stubs alongside it came from the same wheel.
+    root = installed.parents[len(Path(member).parts) - 1]
+    top_level = module_name.partition('.')[0]
     with zipfile.ZipFile(wheel) as archive:
-        expected = hashlib.sha256(archive.read(member)).hexdigest()
-    actual = hashlib.sha256(installed.read_bytes()).hexdigest()
-    if actual != expected:
-        raise SystemExit(f'imported {installed} does not match {wheel.name}:{member}')
-    print(
-        f'Wheel: {wheel.name} sha256={hashlib.sha256(wheel.read_bytes()).hexdigest()}'
-    )
-    print(f'Imported payload: {installed} sha256={actual}')
+        members = {member}
+        members.update(
+            name
+            for name in archive.namelist()
+            if name.startswith(f'{top_level}/')
+            and name.endswith(('.py', '.pyi', '/py.typed'))
+        )
+        for name in sorted(members):
+            with archive.open(name) as packed, (root / name).open('rb') as local:
+                if (
+                    hashlib.file_digest(local, 'sha256').digest()
+                    != hashlib.file_digest(packed, 'sha256').digest()
+                ):
+                    raise SystemExit(
+                        f'{root / name} does not match {wheel.name}:{name}'
+                    )
+    with wheel.open('rb') as source:
+        print(
+            f'Wheel: {wheel.name} sha256={hashlib.file_digest(source, "sha256").hexdigest()}'
+        )
+    print(f'Verified {len(members)} package files alongside {installed}')
 
 
 if __name__ == '__main__':

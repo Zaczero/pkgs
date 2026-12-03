@@ -1,5 +1,5 @@
 #[test]
-fn fused_long_area_keeps_reference_bits_for_random_and_degenerate_rings() {
+fn dense_area_matches_exact_products_for_ordinary_and_degenerate_rings() {
     use crate::geometry::numerics::product::exact_power_of_two;
     let radial = |count: usize, radius: f64, phase: f64| {
         let mut xs = Vec::with_capacity(count + 1);
@@ -8,8 +8,8 @@ fn fused_long_area_keeps_reference_bits_for_random_and_degenerate_rings() {
         for index in 0..count {
             let index_f64 = f64::from(u32::try_from(index).expect("index fits u32"));
             let angle = phase + 2.0 * std::f64::consts::PI * index_f64 / count_f64;
-            let radius = radius
-                * (1.0 + 0.07 * (5.0 * angle + 0.2).sin() + 0.025 * (13.0 * angle).cos());
+            let radius =
+                radius * (1.0 + 0.07 * (5.0 * angle + 0.2).sin() + 0.025 * (13.0 * angle).cos());
             xs.push(radius * angle.cos());
             ys.push(radius * angle.sin());
         }
@@ -17,12 +17,25 @@ fn fused_long_area_keeps_reference_bits_for_random_and_degenerate_rings() {
         ys.push(*ys.first().expect("radial ring has vertices"));
         (xs, ys)
     };
-    let (shell_xs, shell_ys) = radial(4096, 100.0, 0.0);
+    // Both sizes exercise a block merge and tail. Native retains the 4096-edge
+    // accuracy workload; Miri need not interpret that entire exact oracle.
+    let shell_size = if cfg!(miri) { 274 } else { 4096 };
+    let (shell_xs, shell_ys) = radial(shell_size, 100.0, 0.0);
     let (hole_xs, hole_ys) = radial(257, 15.0, 0.17);
-    assert_area_bits_match_reference(&[
-        (&shell_xs, &shell_ys, false),
-        (&hole_xs, &hole_ys, true),
-    ]);
+    let passes = std::cell::Cell::new(0_u8);
+    let rings = |visit: &mut dyn FnMut(&[f64], &[f64], bool)| {
+        passes.set(passes.get().wrapping_add(1));
+        visit(&shell_xs, &shell_ys, false);
+        visit(&hole_xs, &hole_ys, true);
+    };
+    let area = polygon_area_measure_with(rings);
+    // Dense sampling alone must not trigger the original-coordinate exact replay.
+    assert_eq!(passes.get(), 2);
+    approx::assert_relative_eq!(
+        area,
+        exact_polygon_area_measure_with(rings),
+        max_relative = 64.0 * f64::EPSILON
+    );
 
     let mut seed = 0x1B74_6C2D_950F_A813_u64;
     let mut coordinate = || {
@@ -50,7 +63,7 @@ fn fused_long_area_keeps_reference_bits_for_random_and_degenerate_rings() {
         }
         xs.push(*xs.first().expect("64 generated vertices"));
         ys.push(*ys.first().expect("64 generated vertices"));
-        assert_area_bits_match_reference(&[(&xs, &ys, false)]);
+        assert_area_matches_exact_sum(&[(&xs, &ys, false)]);
     }
 
     let sliver_xs = [
@@ -71,7 +84,7 @@ fn fused_long_area_keeps_reference_bits_for_random_and_degenerate_rings() {
         92.078_125,
         59.031_25,
     ];
-    assert_area_bits_match_reference(&[(&sliver_xs, &sliver_ys, false)]);
+    assert_area_matches_exact_sum(&[(&sliver_xs, &sliver_ys, false)]);
 
     let (lo, hi) = (exact_power_of_two(-60), 1.0 - exact_power_of_two(-53));
     let shell_xs = [0.0, 1.0, 1.0, 0.5, 0.0, 0.0];
@@ -80,11 +93,8 @@ fn fused_long_area_keeps_reference_bits_for_random_and_degenerate_rings() {
     let hole_ys = [0.0, 1.0, 1.0, 0.0, 0.0];
     let thin_hole_xs = [lo, lo, hi, hi, lo];
     let thin_hole_ys = [lo, hi, hi, lo, lo];
-    assert_area_bits_match_reference(&[
-        (&shell_xs, &shell_ys, false),
-        (&hole_xs, &hole_ys, true),
-    ]);
-    assert_area_bits_match_reference(&[
+    assert_area_matches_exact_sum(&[(&shell_xs, &shell_ys, false), (&hole_xs, &hole_ys, true)]);
+    assert_area_matches_exact_sum(&[
         (
             &[0.0, 1.0, 1.0, 0.0, 0.0],
             &[0.0, 0.0, 1.0, 1.0, 0.0],

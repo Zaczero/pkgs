@@ -11,7 +11,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=gometry-spherical-source")
 endif()
 
-set(CMAKE_CXX_STANDARD 17)
+# MSVC diagnoses lambdas in the pinned S2/Abseil headers as unevaluated
+# operands (C3477) in C++17 mode. S2 reads this setting from the cache;
+# its headers, Abseil, and the bridge must all use the same dialect.
+if(MSVC)
+  set(CMAKE_CXX_STANDARD 20 CACHE STRING "Spherical backend C++ dialect" FORCE)
+  # C++ exceptions are translated at the C ABI. Unwind C++ objects in the
+  # dependencies as well as in the bridge that catches those exceptions.
+  add_compile_options(/EHsc)
+else()
+  set(CMAKE_CXX_STANDARD 17)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -34,17 +44,21 @@ file(ARCHIVE_EXTRACT INPUT "${GOMETRY_S2_ARCHIVE}"
 # Archives are freshly extracted above on each configure, so applying the patch
 # never depends on an earlier configure's modified source tree.
 find_package(Git REQUIRED)
-execute_process(
+function(patch_bundled_source directory patch)
+  execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env
             "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}/sources"
             "${GIT_EXECUTABLE}" apply --whitespace=nowarn
-            "${CMAKE_CURRENT_SOURCE_DIR}/s2-compatibility.patch"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${patch}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sources/${directory}"
     RESULT_VARIABLE patch_result
     ERROR_VARIABLE patch_error)
-if(NOT patch_result EQUAL 0)
-  message(FATAL_ERROR "Cannot apply the pinned S2 compatibility patch: ${patch_error}")
-endif()
+  if(NOT patch_result EQUAL 0)
+    message(FATAL_ERROR "Cannot apply ${patch} to ${directory}: ${patch_error}")
+  endif()
+endfunction()
+patch_bundled_source(s2geometry-0.14.0 s2-compatibility.patch)
+patch_bundled_source(abseil-cpp-20260817.0 abseil-compatibility.patch)
 configure_file(index_limits.h
     "${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0/src/s2/gometry_index_limits.h"
     COPYONLY)
@@ -54,7 +68,7 @@ add_subdirectory("${CMAKE_CURRENT_BINARY_DIR}/sources/abseil-cpp-20260817.0"
 add_subdirectory("${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0"
                  s2 EXCLUDE_FROM_ALL)
 
-add_library(gometry_spherical STATIC bridge.cc selected_query.cc direct_ops.cc)
+add_library(gometry_spherical STATIC bridge.cc selected_query.cc)
 target_include_directories(gometry_spherical SYSTEM PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}/sources/s2geometry-0.14.0/src"
   "${CMAKE_CURRENT_BINARY_DIR}/sources/abseil-cpp-20260817.0")

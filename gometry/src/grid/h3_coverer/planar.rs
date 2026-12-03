@@ -128,6 +128,7 @@ fn classify_cell(
     if !matches!(fan, H3FanPlan::Certified(_)) {
         return unresolved(cell, rule);
     }
+    let mut midpoint_windows = arcs.midpoint_windows();
     let mut uncertain = false;
     let bounds = plan.bbox();
     for curve in query.curves() {
@@ -196,7 +197,25 @@ fn classify_cell(
             uncertain |= active && location == H3FanPointClass::Uncertain;
         }
         for arc in arcs.iter() {
-            match curve_contact(query, &curve, &domain, arc, &fan, rule == Rule::Within)? {
+            let active_only = rule == Rule::Within;
+            let contact = if let Some(contact) =
+                bounded_curve_contact(query, &curve, &domain, arc, &fan, active_only)?
+            {
+                contact
+            } else {
+                if active_only {
+                    // A side running very close to a source chord can require
+                    // expensive contact subdivision. First try to disprove
+                    // containment on *any* side, once per candidate cell.
+                    for window in midpoint_windows.by_ref() {
+                        if !query.may_intersect_bounds(window)? {
+                            return Ok(H3LeafClass::Outside);
+                        }
+                    }
+                }
+                classify_planar_image_contact(query, &curve, arc, &fan, active_only)?
+            };
+            match contact {
                 ArcContact::Open => {
                     return Ok(if rule == Rule::Within {
                         H3LeafClass::Outside
@@ -268,14 +287,16 @@ fn window_may_intersect(
     }
 }
 
-fn curve_contact(
+/// Return a conclusive relation on a single longitude turn when available;
+/// otherwise the caller may reject `within` before refining native parameters.
+fn bounded_curve_contact(
     query: &PlanarImageQuery<'_>,
     curve: &PlanarImageCurve<'_>,
     domain: &[ExactRational; 2],
     arc: &OrderedMinorArc,
     fan: &H3FanPlan,
     active_only: bool,
-) -> crate::error::Result<ArcContact> {
+) -> crate::error::Result<Option<ArcContact>> {
     let [a, b] = [curve.at(&domain[0])?, curve.at(&domain[1])?];
     let dx = b[0].try_subtract(&a[0])?;
     let period = ExactRational::from_f64(360.0);
@@ -295,7 +316,7 @@ fn curve_contact(
             || contact == ArcContact::ClosedOnly
             || !active_only && contact == ArcContact::Open
         {
-            return Ok(contact);
+            return Ok(Some(contact));
         }
         if active_only {
             let scale = domain[1].try_subtract(&domain[0])?;
@@ -304,15 +325,15 @@ fn curve_contact(
                 domain[0].try_add(&scale.try_product(&ExactRational::from_f64(bracket.hi))?)?,
             ];
             match query.activity(curve, &parameter)? {
-                PlanarImageActivity::AllAbsorbed => return Ok(ArcContact::None),
+                PlanarImageActivity::AllAbsorbed => return Ok(Some(ArcContact::None)),
                 PlanarImageActivity::AllActive if contact == ArcContact::Open => {
-                    return Ok(contact);
+                    return Ok(Some(contact));
                 },
                 PlanarImageActivity::AllActive | PlanarImageActivity::Mixed => {},
             }
         }
     }
-    classify_planar_image_contact(query, curve, arc, fan, active_only)
+    Ok(None)
 }
 
 fn affine_arc(

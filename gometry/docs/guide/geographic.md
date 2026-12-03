@@ -4,21 +4,18 @@ description: Geographic topology in gometry — native angular units, periodic l
 
 # Geographic topology & antimeridian
 
-On a geographic CRS, gometry's topology operations — predicates,
-[`relate`][gometry.relate], overlays, [`centroid`][gometry.Geometry.centroid],
-[`point_on_surface`][gometry.Geometry.point_on_surface],
-[`bounds`][gometry.Geometry.bounds], shape distance/[`dwithin`][gometry.dwithin],
-[`SpatialIndex`][gometry.SpatialIndex], and validation/repair — resolve
-coordinates in the CRS-native periodic longitude and pole frame while keeping
-edges straight in the longitude/latitude chart.
+Choose Chart [`Space`][gometry.Space] for straight longitude/latitude edges that
+cross the antimeridian on a continuous longitude branch. A geographic CRS
+alone does not select Chart: `gm.Space(crs=4326)` is Planar and keeps the
+literal X/Y path. Spherical edges follow minor great-circle arcs instead.
+The examples below use Chart unless stated otherwise.
 
 ## Native angular units and periodic aliases
 
 Geographic frames are read from the CRS rather than assuming WGS 84 degrees:
 `EPSG:4326` uses degrees (seam at ±180°, poles at ±90°), `EPSG:4807` uses grads
 (seam at ±200, poles at ±100, Paris prime meridian), and radian CRSs use ±π /
-±π/2. Periodic longitude aliases denote the same physical location across
-topology, metrics, indexes, and transforms:
+±π/2. In Chart Space, adding a period to a longitude gives the same location:
 
 ```python exec="on" source="block" result="text"
 import math
@@ -41,47 +38,42 @@ unit and prime-meridian conversion automatically.
 
 ## Polar rings and full-turn edges
 
-Geographic topology distinguishes a full-period edge between ordinary longitudes
-(`0 → 360` degrees is a full circle) from the two spellings of the seam
-(`-180 → 180` is the same seam point).
+In Chart Space, `(0, 20)` and `(360, 20)` in EPSG:4326 denote the same
+point, just as `(-180, 20)` and `(180, 20)` do. An edge between either
+pair has zero length. To draw a full parallel, supply intermediate vertices
+that trace the intended route.
 
-An unmarked ring whose signed longitude turn winds once around a pole is
-admissible only when its latitude span stays in one closed hemisphere and
-extends beyond the equator (touching the equator is allowed). A once-winding
-ring that crosses the equator or lies entirely on it does not identify a unique
-pole and fails admission with `ambiguous_full_turn_ring`. Close the boundary
-explicitly through a pole or split it into unambiguous rings:
+A Chart ring can cross the equator and still enclose a pole. Its traversal
+selects the interior; neither the latitude range nor a closing longitude
+spelling selects it. Reversing the input coordinates when constructing a
+polygon selects the other side. Calling `polygon.reverse()` instead retains
+the represented region.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
 chart = gm.Space(crs=4326, model="chart")
-ambiguous = gm.Polygon([(0, -10), (120, -10), (240, -10), (360, -10), (300, 10), (0, -10)], space=chart)
-explicit = gm.Polygon([(0, 60), (120, 60), (240, 60), (360, 60), (360, 90), (0, 90), (0, 60)], space=chart)
-
-print("ambiguous ring:", ambiguous.validate().code)
-print("explicit pole closure:", explicit.validate().is_valid)
+ring = [(0, -10), (120, 0), (240, 10)]
+north = gm.Point(0, 89, space=chart)
+south = gm.Point(0, -89, space=chart)
+for boundary in (ring, ring[::-1]):
+    region = gm.Polygon(boundary, space=chart)
+    print("north, south:", gm.contains(region, north), gm.contains(region, south))
 ```
-
-A closing full-period edge can cancel an earlier traversal, so a full-period
-edge alone does not declare pole enclosure.
 
 ## Crossing the antimeridian
 
-Topology, indexing, validation, and overlays handle antimeridian crossings
-directly. A crossing geometry's [`bounds`][gometry.Geometry.bounds] reports
-`west > east` (`minx > maxx`). Passing `west > east` back to
-[`gm.box`][gometry.box] or [`gm.boxes`][gometry.boxes] in the same geographic
-CRS automatically splits the rectangle into valid seam pieces along parallels
-and meridians (keeping each longitude step below half a period).
+When a Chart geometry's longitude interval crosses the seam, its
+[`bounds`][gometry.Geometry.bounds] report `west > east`. Pass those bounds
+and the same Space to [`gm.box`][gometry.box] or [`gm.boxes`][gometry.boxes] to
+build a seam-crossing Chart rectangle. A Planar box with that ordering is
+invalid even in EPSG:4326.
 
-Stay-planar constructive operations — [`buffer`][gometry.Geometry.buffer],
-[`offset_curve`][gometry.Geometry.offset_curve],
-[`convex_hull`][gometry.Geometry.convex_hull],
-[`concave_hull`][gometry.Geometry.concave_hull],
-[`simplify`][gometry.Geometry.simplify], and `triangulate(method='earcut')` — do
-**not** auto-split crossing input. Convert crossing geometries into a planar
-cut first with [`to_space(gm.Space(crs=4326, model="planar"))`][gometry.Geometry.to_space]:
+For an operation that needs coordinate-plane input, convert the represented
+line to Planar Space with [`to_space`][gometry.Geometry.to_space]. Declaring
+a new Space with `with_space` would keep the raw coordinates and change the
+path instead. [Geographic buffers and offsets](constructive.md#geographic-buffers-and-offsets)
+can operate directly in the source Space.
 
 ```python exec="on" html="true"
 from _figures import antimeridian_before_after
@@ -108,7 +100,7 @@ print("point matches:", matches.values.tolist())
 
 [`SpatialIndex`][gometry.SpatialIndex] widens periodic crossing envelopes during
 candidate search and removes middle-of-map false positives during exact
-predicate refinement. Geographic `simplify` rejects any vertex removal that
+predicate refinement. Chart `simplify` rejects any vertex removal that
 would turn a non-crossing edge into a seam-crossing edge. Geographic
 [`triangulate`][gometry.Geometry.triangulate] (`delaunay`, `constrained`) and
 [`voronoi`][gometry.Geometry.voronoi] handle seam crossings directly; see
@@ -134,7 +126,7 @@ crossing = gm.Polygon([(170, 40), (190, 40), (190, 50), (170, 50)], space=gm.Spa
 print(crossing.boundary().to_wkt())
 ```
 
-Geographic overlays insert seam splits along straight edges in the unwrapped
+Chart overlays insert seam splits along straight edges in the unwrapped
 chart (interpolating eligible Z/M by ellipsoidal arclength along the original
 source edge), preserve polar closures only over the pole selected by the region,
 and verify binary64 coordinate rounding for constructed nodes without moving
@@ -147,10 +139,8 @@ topology.
 
 ## Numerical domain summary
 
-Geographic geodesic and linework-search metrics validate the ellipsoid domain
-(flattening `|f| <= 0.02`) and use bounded convergence targets in binary64.
-Operations raise [`CRSError`][gometry.CRSError] if an ellipsoid is unsupported
-or if a threshold test (`dwithin`, geographic `hausdorff_distance`) cannot
-certify its answer within precision limits. For exact tolerances and evaluation
-caps, see
-[Engine and concurrency](../about/internals.md#geographic-quotient-embedding).
+Geodesic measurements require a supported ellipsoid (`|f| <= 0.02`).
+Geographic `dwithin` raises [`CRSError`][gometry.CRSError] if its search cannot
+resolve the requested radius; it does not widen the radius to break a tie.
+See [geographic numerical accuracy](crs.md#geographic-numerical-accuracy) for
+the ellipsoid limits, point-to-edge search budget, and Hausdorff error target.

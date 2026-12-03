@@ -83,6 +83,25 @@ impl H3ArcSet {
         push_fixed_prefix(&mut self.values, &mut self.len, *arc)
     }
 
+    /// Enclosures of actual minor-arc midpoints. A source rectangle exclusion
+    /// at any one of them refutes whole-cell containment; an unavailable
+    /// enclosure or the absence of an exclusion establishes nothing.
+    pub(in crate::grid) fn midpoint_windows(
+        &self,
+    ) -> impl Iterator<Item = crate::geometry::Bounds> {
+        self.iter().filter_map(|arc| {
+            let midpoint = arc.start.add(arc.end)?.normalized()?;
+            let longitude = super::radians_to_degrees(certified_vector_longitude(midpoint)?)?;
+            let latitude = super::radians_to_degrees(certified_vector_latitude(midpoint)?)?;
+            Some(crate::geometry::Bounds::new_raw(
+                longitude.lo,
+                latitude.lo,
+                longitude.hi,
+                latitude.hi,
+            ))
+        })
+    }
+
     pub(in crate::grid) fn iter(&self) -> impl ExactSizeIterator<Item = &OrderedMinorArc> {
         self.values
             .get(..self.len())

@@ -558,19 +558,30 @@ mod tests {
         let mut y = [-0.0, 31.0, -76.0];
         let latitudes = y;
         transform_in_core_xy_batch(&forward, &mut x, &mut y).unwrap();
-        for (latitude, expected) in latitudes.into_iter().zip(y) {
-            assert_eq!(
-                forward_law.latitude_to_y(latitude).unwrap().to_bits(),
-                expected.to_bits()
-            );
+        // R·ln(tan(π/4 + phi/2)) with false northing -271 m, then km.
+        // Compare both executors to the same analytic values, not the bits
+        // of two independent transcendental evaluations. Use the family's
+        // evaluation envelope in the corresponding units.
+        let reference = [-0.271, 3_632.478_143_384_427, -13_377.290_784_465_118];
+        for ((latitude, batch), expected) in latitudes.into_iter().zip(y).zip(reference) {
+            let scalar = forward_law.latitude_to_y(latitude).unwrap();
+            if latitude == 0.0 {
+                assert_eq!(scalar.to_bits(), batch.to_bits());
+            }
+            let radius_km = 6378.137;
+            let margin =
+                super::super::bounds::conformal::evaluation_margin((expected + 0.271) / radius_km)
+                    * radius_km;
+            assert!((scalar - expected).abs() <= margin && (batch - expected).abs() <= margin);
         }
         let projected_y = y;
         transform_in_core_xy_batch(&inverse, &mut x, &mut y).unwrap();
-        for (projected_y, expected) in projected_y.into_iter().zip(y) {
-            assert_eq!(
-                inverse_law.y_to_latitude(projected_y).unwrap().to_bits(),
-                expected.to_bits()
-            );
+        let margin =
+            super::super::bounds::conformal::evaluation_margin(std::f64::consts::FRAC_PI_2)
+                .to_degrees();
+        for ((projected_y, batch), latitude) in projected_y.into_iter().zip(y).zip(latitudes) {
+            let scalar = inverse_law.y_to_latitude(projected_y).unwrap();
+            assert!((scalar - latitude).abs() <= margin && (batch - latitude).abs() <= margin);
         }
         assert_eq!(forward_law.latitude_to_y(0.0).unwrap(), -0.271);
     }

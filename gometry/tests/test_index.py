@@ -3386,3 +3386,49 @@ def test_index_skips_empty_geometries() -> None:
         0,
         2,
     ]
+
+
+def test_point_index_thresholds_survive_subnormal_squared_gaps() -> None:
+    unit = 2.0**-537
+    offset = 0.75 * unit
+    radius = 1.1 * unit
+    origin, inside = gm.Point(0, 0), gm.Point(offset, offset)
+    outside = gm.Point(unit, unit)
+    # Each squared gap rounds upward to the smallest subnormal, but the
+    # unsquared distance is strictly below the threshold (3*sqrt(2)/4 < 1.1).
+    assert gm.dwithin(origin, inside, radius) and not gm.dwithin(
+        origin, outside, radius
+    )
+    index = gm.SpatialIndex([None, inside, outside])
+    assert ids(index.candidates(origin, distance=radius)) == [1]
+    assert ids(index.query(origin, predicate='dwithin', distance=radius)) == [1]
+    assert ids(index.nearest(origin, max_distance=radius)) == [1]
+    points = gm.points([0, 0], [0, 0])
+    assert match_rows(index.query(points, predicate='dwithin', distance=radius)) == [
+        [1],
+        [1],
+    ]
+    assert match_rows(index.candidates(points, distance=radius)) == [[1], [1]]
+
+
+def test_nearest_keeps_finite_separation_when_squared_gap_overflows() -> None:
+    index = gm.SpatialIndex([gm.Point(3e200, 4e200), gm.Point(7e200, 0)])
+    assert ids(index.nearest(gm.Point(0, 0), max_distance=6e200)) == [0]
+
+
+def test_packed_index_radius_misses_and_nearest_ties_without_scalar_rows() -> None:
+    unit = 2.0**-537
+    a, r = 0.75 * unit, 1.1 * unit
+    # Distances from the origin are sqrt(2)*a, sqrt(2)*a and sqrt(2)*unit.
+    # The first two are tied below r, the last lies above it. Gather swaps the
+    # two tied handles. No scalar predicate or distance supplies the oracle.
+    values = gm.points([a, -a, unit], [a, a, unit])[[1, 2, 0]]
+    queries = gm.points([0.0, 3 * unit], [0.0, 3 * unit])
+    index = gm.SpatialIndex(values)
+    assert match_rows(index.candidates(queries, distance=r)) == [[0, 2], []]
+    assert match_rows(index.query(queries, predicate='dwithin', distance=r)) == [
+        [0, 2],
+        [],
+    ]
+    assert match_rows(index.nearest(queries, max_distance=r, ties=True)) == [[0, 2], []]
+    assert match_rows(index.nearest(queries, max_distance=r, ties=False)) == [[0], []]

@@ -4,6 +4,10 @@ import { join, resolve } from "node:path";
 const root = resolve(import.meta.dir, "..");
 const repository = resolve(root, "..");
 const output = join(root, "dist/wasm");
+const cargoTarget = resolve(
+    root,
+    process.env.CARGO_TARGET_DIR ?? join(repository, "target-pyodide"),
+);
 const { version } = await Bun.file(
     join(repository, "node_modules/pyodide/package.json"),
 ).json();
@@ -86,7 +90,10 @@ try {
                 ...process.env,
                 PYTHONPATH: undefined,
                 CARGO_UNSTABLE_BUILD_STD: "std,panic_abort",
-                CARGO_TARGET_DIR: join(repository, "target-pyodide"),
+                CARGO_TARGET_DIR: cargoTarget,
+                CARGO_BUILD_BUILD_DIR: process.env.CARGO_BUILD_BUILD_DIR
+                    ? resolve(root, process.env.CARGO_BUILD_BUILD_DIR)
+                    : undefined,
                 EM_FROZEN_CACHE: "1",
             },
             stdout: Bun.stderr,

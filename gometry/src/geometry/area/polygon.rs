@@ -1,6 +1,21 @@
 use super::*;
 use crate::geometry::Shape;
+use crate::geometry::derived::extended_area_weight;
+use crate::geometry::numerics::product::exact_power_of_two;
 use crate::geometry::numerics::product_sum::PRODUCT_MIN_EXP;
+
+// Reserve about half the significand for a fast-path area magnitude.
+const RELATIVE_ROUNDOFF_TARGET: f64 = exact_power_of_two(-26);
+// Near the overflow boundary, rounding error could change finiteness. Even
+// after unscaling, a result below this margin cannot cross that boundary.
+const OVERFLOW_MARGIN: f64 = f64::MAX * (1.0 - 2.0 * RELATIVE_ROUNDOFF_TARGET);
+
+/// This is a magnitude-refinement criterion, not a correctly-rounded area
+/// promise. A subnormal comparison scale cannot resolve relative roundoff.
+fn resolved_area(area: f64, error: f64) -> bool {
+    let allowance = area.abs() * RELATIVE_ROUNDOFF_TARGET;
+    allowance.is_normal() && error < allowance
+}
 
 /// Polygon area in one common, power-of-two-normalized frame for the shell
 /// and every hole. Per-ring rescues are insufficient at extreme magnitudes:
@@ -57,10 +72,15 @@ pub(crate) fn polygon_area_measure_with(
     // area is unrepresentable, and it makes the bound nonfinite, so the exact
     // sum can still cancel it to a finite answer.
     error += magnitude * EPSILON * rings.saturating_add(1) as f64;
-    if !(area.is_finite() && error.is_finite() && area.abs() > error) {
-        return exact_polygon_area_measure_with(visit);
+    if resolved_area(area, error) {
+        let measured = unscale_area(area, sx, sy);
+        // Relative accuracy in the normalized frame does not decide on which
+        // side of binary64 overflow or zero the final exact magnitude lies.
+        if measured.is_normal() && measured.abs() < OVERFLOW_MARGIN {
+            return measured;
+        }
     }
-    unscale_area(area, sx, sy)
+    exact_polygon_area_measure_with(visit)
 }
 
 /// Exact shell-minus-holes area, rounded once. The product-sum owner works in
@@ -109,18 +129,22 @@ fn exact_polygon_area_sum_with(visit: impl Fn(&mut dyn FnMut(&[f64], &[f64], boo
     total
 }
 
-fn exact_scaled_area(
-    visit: impl Fn(&mut dyn FnMut(&[f64], &[f64], bool)),
-    scale: f64,
-) -> Result<f64> {
+fn exact_source_area(visit: impl Fn(&mut dyn FnMut(&[f64], &[f64], bool))) -> Result<ExactDyadic> {
     let total = exact_polygon_area_sum_with(visit);
     let (sign, magnitude) = total.signed_magnitude();
     if sign == std::cmp::Ordering::Equal {
-        return Ok(0.0);
+        return Ok(ExactDyadic::zero());
     }
     let mut area = ExactDyadic::try_from_unsigned_limbs(magnitude.to_vec())?;
     area.exponent = area.exponent.wrapping_add(i64::from(PRODUCT_MIN_EXP - 1));
     area.negative = sign == std::cmp::Ordering::Less;
+    Ok(area)
+}
+
+fn scaled_area(area: &ExactDyadic, scale: f64) -> Result<f64> {
+    if area.is_zero() {
+        return Ok(0.0);
+    }
     let scale = ExactDyadic::from_f64(scale);
     let area = area.try_product(&scale)?.try_product(&scale)?;
     match round_ratio(&area, &ExactDyadic::from_f64(1.0)) {
@@ -143,8 +167,8 @@ fn exact_scaled_area(
     }
 }
 
-/// Rescale a stored polygon or multipart polygon before rounding its source area.
-pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
+/// Exact Cartesian shell-minus-holes area of linear polygonal parts.
+pub(in crate::geometry) fn exact_shape_area(shape: &Shape) -> Result<ExactDyadic> {
     #[expect(
         clippy::type_complexity,
         reason = "the visitor lends shell and hole columns without staging coordinates"
@@ -178,11 +202,15 @@ pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
             | Shape::Extended(_) => {},
         }
     }
+    exact_source_area(|visit| visit_shape(shape, visit))
+}
+
+/// Rescale a stored polygon or multipart polygon before rounding its source area.
+pub(crate) fn shape_area_scaled(shape: &Shape, scale: f64) -> Result<f64> {
     if shape.extended_kind().is_some() {
-        // Arc segments have no exact rational area; scale the binary64 planar area.
-        return Ok(shape.area() * scale * scale);
+        return scaled_area(&extended_area_weight(shape)?, scale);
     }
-    exact_scaled_area(|visit| visit_shape(shape, visit), scale)
+    scaled_area(&exact_shape_area(shape)?, scale)
 }
 
 /// Rescale one packed polygon's source area before rounding.
@@ -193,15 +221,13 @@ pub(crate) fn polygon_area_columns_scaled(
     rings: std::ops::Range<usize>,
     scale: f64,
 ) -> Result<f64> {
-    exact_scaled_area(
-        |visit| {
-            for ring_index in rings.clone() {
-                let (ring_xs, ring_ys, _) = selected_ring_columns(ring_offsets, xs, ys, ring_index);
-                visit(ring_xs, ring_ys, ring_index != rings.start);
-            }
-        },
-        scale,
-    )
+    let area = exact_source_area(|visit| {
+        for ring_index in rings.clone() {
+            let (ring_xs, ring_ys, _) = selected_ring_columns(ring_offsets, xs, ys, ring_index);
+            visit(ring_xs, ring_ys, ring_index != rings.start);
+        }
+    })?;
+    scaled_area(&area, scale)
 }
 
 pub(super) fn selected_ring_columns<'a>(
@@ -260,11 +286,11 @@ pub(crate) fn polygon_area_measure_columns(
     }
 
     // Include the final shell-minus-holes fold in the bound.  If that bound
-    // cannot distinguish the result from zero, use the shared-frame exact
+    // cannot resolve the result's magnitude, use the shared-frame exact
     // owner rather than letting independent ring frames cancel poorly.
     let fold_error = magnitude * EPSILON * rings.len().saturating_add(1) as f64;
     error += fold_error;
-    if fast && area.is_finite() && error.is_finite() && area.abs() > error {
+    if fast && resolved_area(area, error) && area.abs() < OVERFLOW_MARGIN {
         return area;
     }
 
@@ -325,9 +351,6 @@ pub(super) fn fast_ring_area_columns(xs: &[f64], ys: &[f64], pairs: usize) -> Op
     }
     let operations = pairs.saturating_mul(4).saturating_add(1) as f64;
     let error = product_scale * EPSILON * operations;
-    if !error.is_finite() || measured.abs() <= error {
-        return None;
-    }
     Some((measured, error))
 }
 

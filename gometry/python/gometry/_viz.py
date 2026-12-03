@@ -303,7 +303,7 @@ def explore(
         from gometry._feature_arrow import _property_columns
 
         arr = values.geometries
-        geometry_name = values._geometry_column or 'geometry'
+        geometry_name = values._geometry_name
         columns = _property_columns(values)
         if values._id_column is not None:
             if values._id_column in columns or values._id_column == geometry_name:

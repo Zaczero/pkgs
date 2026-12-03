@@ -311,7 +311,7 @@ impl ExactPoint {
     }
 
     /// The certified outward bounds on `x` and `y`.
-    pub(in crate::geometry::tessellation) const fn bounds(&self) -> [Interval; 2] {
+    pub(in crate::geometry) const fn bounds(&self) -> [Interval; 2] {
         self.bounds
     }
 

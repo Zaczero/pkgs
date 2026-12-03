@@ -2099,7 +2099,7 @@ fn select_window_sources<'map, 'request>(
             let selection = source.conversion_selection();
             let source = WindowSource::build_windows(source, windows, &selection)?;
             let layout = source.selected_layout();
-            select_window_source(source, layout, axes, coordinates, field_demand)
+            select_window_source(source, layout, windows, axes, coordinates, field_demand)
                 .map(SelectedRegionSource::PlanarWindow)
         },
         CanonicalRegion::Chart(source) => {
@@ -2116,14 +2116,14 @@ fn select_window_sources<'map, 'request>(
             };
             let source = WindowSource::build_windows(source, windows, &selection)?;
             let layout = source.selected_layout();
-            select_window_source(source, layout, axes, coordinates, field_demand)
+            select_window_source(source, layout, windows, axes, coordinates, field_demand)
                 .map(SelectedRegionSource::ChartWindow)
         },
         CanonicalRegion::Spherical(source) => {
             let source =
                 SphericalWindowSource::build(source, windows, axes, context, precision, budget)?;
             let layout = source.selected_layout();
-            select_window_source(source, layout, axes, coordinates, field_demand)
+            select_window_source(source, layout, windows, axes, coordinates, field_demand)
                 .map(SelectedRegionSource::SphericalWindow)
         },
     }
@@ -2133,6 +2133,7 @@ fn select_window_sources<'map, 'request>(
 fn select_window_source<'map, 'request, C: RegionSource>(
     source: C,
     layout: SelectedLayout,
+    windows: &[Bounds],
     axes: CoordinateAxes,
     coordinates: &'map SpaceCoordinateRequest<'request>,
     field_demand: FieldDemand,
@@ -2143,17 +2144,33 @@ fn select_window_source<'map, 'request, C: RegionSource>(
             && matches!(coordinates.target_domain(), TopologyDomain::Cartesian)
     {
         let reference = RegionReference::open(&source, &layout, 0, false)?;
-        return RegionSourceSeed::new(
+        let admission = TargetAdmission::Plane {
+            reverse_native: false,
+        };
+        let mut seed = RegionSourceSeed::new(
             source,
             layout,
             reference,
-            TargetAdmission::Plane {
-                reverse_native: false,
-            },
+            admission,
             axes,
             coordinates,
             field_demand,
-        );
+        )?;
+        // The window owner has already restricted every geometric use, including
+        // guard banks. Raw Mercator is finite and monotone on this opened sheet.
+        // With no independent field support there is no further preimage to find.
+        if coordinates.is_raw_web_mercator_forward()
+            && windows.iter().all(|window| {
+                window.minx() >= -180.0
+                    && window.maxx() <= 180.0
+                    && window.miny() > -90.0
+                    && window.maxy() < 90.0
+            })
+            && seed.recipients.fields.is_empty()
+        {
+            seed.admission = RequestedAdmission::Complete(admission);
+        }
+        return Ok(seed);
     }
     let selection = source.geometry_selection()?;
     let reference =
@@ -6248,7 +6265,7 @@ fn select_spherical_source_to_web_mercator<'map, 'request>(
     let windows = [Bounds::new_raw(-seam, -pole, seam, pole)];
     let source = SphericalWindowSource::build(complex, &windows, axes, context, precision, budget)?;
     let layout = source.selected_layout();
-    select_window_source(source, layout, axes, coordinates, field_demand)
+    select_window_source(source, layout, &windows, axes, coordinates, field_demand)
 }
 
 /// Map an unmapped seed through the ordinary native-coordinate consumer.

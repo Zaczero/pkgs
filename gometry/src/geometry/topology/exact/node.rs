@@ -135,7 +135,9 @@ impl<S: ChartNodingSource> ChartNoder<'_, S> {
                     budget,
                     work,
                 )?;
-                Ok(std::ops::ControlFlow::<!>::Continue(()))
+                Ok(std::ops::ControlFlow::<std::convert::Infallible>::Continue(
+                    (),
+                ))
             },
         )?;
 

@@ -50,12 +50,9 @@ impl ExactFloatSum {
             return Ok(());
         }
         if !value.is_finite() {
-            self.wide = ExactDyadic::try_add_refs_with_work(
-                &self.wide,
-                &ExactDyadic::from_f64(value),
-                work,
-            )?;
-            return Ok(());
+            return Err(GeometryErrorKind::unrepresentable_output(
+                "spherical ring area",
+            ));
         }
         let mut q = value;
         let mut next = [0.0_f64; 16];
@@ -319,8 +316,8 @@ fn normal_ring_turning(
             continue;
         };
         let angle = ExactRational::from_dyadic(arc.angle().clone()).round_with_work(work)?;
-        let (_, start_tangent) = arc.differential(-0.5 * angle);
-        let (end_normal, end_tangent) = arc.differential(0.5 * angle);
+        let (_, start_tangent) = arc.endpoint_differential(false, angle);
+        let (end_normal, end_tangent) = arc.endpoint_differential(true, angle);
         if let Some((normal, incoming)) = previous {
             work.charge_into_error(1)?;
             turn(normal, incoming, start_tangent);
@@ -764,9 +761,8 @@ fn integrate_ring_with_density(
         }
         observe(None);
         if let Some(arc) = NormalArc::from_admitted(frame, &source)? {
-            let angle = ExactRational::from_dyadic(arc.angle().clone()).round_with_work(work)?;
-            let start = arc.differential(-0.5 * angle).0;
-            let end = arc.differential(0.5 * angle).0;
+            let start = arc.endpoint_normal(false);
+            let end = arc.endpoint_normal(true);
             let polar_meridian = if lat0.abs() < 90.0
                 && lat1.abs() < 90.0
                 && frame.spherical_longitude_relation(source[0].x, source[1].x, true)?
@@ -1057,17 +1053,41 @@ mod tests {
     #[test]
     fn ordinary_spherical_sections_match_reference_excess_and_forward_headings() {
         let sphere = Geodesic::new(1.0, 0.0);
-        let samples = [
-            [[-47.0, -28.0], [-46.0, -27.5]],
-            [[-10.0, -20.0], [18.0, 20.000_001]],
-            [[-123.0, 86.0], [-93.0, 87.0]],
-            [[1.0, 42.0], [1.000_000_001, 42.000_1]],
-            [[0.0, 25.0], [0.0, 20.0]],
-            [[-12.0, 0.0], [22.0, 0.0]],
+        // References use the stored binary64 degrees, not their printed decimals.
+        // In the equatorial gauge, close each minor arc with the two footpoints
+        // on the equator. Triangulate (foot0, foot1, end, start), using the
+        // oriented solid angle 2 atan2(det(a,b,c), 1 + a·b + b·c + c·a).
+        // Forward azimuths (degrees clockwise from north) project (start × end) × p
+        // onto local east/north at each endpoint p. Values rounded from 76 digits.
+        let samples: [(_, f64, [f64; 2]); 6] = [
+            (
+                [[-47.0, -28.0], [-46.0, -27.5]],
+                -0.008_126_745_354_667_777,
+                [60.767_950_711_916_97, 60.302_322_501_916_954],
+            ),
+            (
+                [[-10.0, -20.0], [18.0, 20.000_001]],
+                4.630_870_232_534_978e-9,
+                [36.091_536_057_787_636, 36.091_536_323_116_955],
+            ),
+            ([[-123.0, 86.0], [-93.0, 87.0]], 0.522_685_066_716_855, [
+                46.947_366_792_486_26,
+                76.895_015_129_875_92,
+            ]),
+            (
+                [[1.0, 42.0], [1.000_000_001, 42.000_1]],
+                1.167_854_449_185_817e-11,
+                [0.000_425_789_986_745_415, 0.000_425_790_655_876_725_2],
+            ),
+            ([[0.0, 25.0], [0.0, 20.0]], 0.0, [180.0, 180.0]),
+            ([[-12.0, 0.0], [22.0, 0.0]], 0.0, [90.0, 90.0]),
         ];
-        for pair in samples {
-            for [[x0, y0], [x1, y1]] in [pair, [pair[1], pair[0]]] {
-                let (_, start, end, _, _, _, expected, _): (
+        for ([a, b], excess, [initial, terminal]) in samples {
+            for ([[x0, y0], [x1, y1]], sign, azimuths) in [
+                ([a, b], 1.0, [initial, terminal]),
+                ([b, a], -1.0, [terminal, initial]),
+            ] {
+                let (_, start, end, _, _, _, geodesic_area, _): (
                     f64,
                     f64,
                     f64,
@@ -1078,12 +1098,33 @@ mod tests {
                     f64,
                 ) = sphere.inverse(y0, x0, y1, x1);
                 let (area, headings) = ordinary_spherical_section([x0, y0], [x1, y1]).unwrap();
-                approx::assert_abs_diff_eq!(area, expected, epsilon = 3e-16);
-                for ([east, north], reference) in headings.unwrap().into_iter().zip([start, end]) {
-                    let (sin, cos) = reference.to_radians().sin_cos();
+                // The local formula resolves the latitude midpoint before evaluating
+                // the excess. GeographicLib combines endpoint latitudes instead:
+                // its roundoff near the equator scales with the opposing terms,
+                // not just their small residual. Both zero-area controls stay exact.
+                let roundoff = 32.0 * f64::EPSILON;
+                let edge_scale = (x1 - x0).to_radians().abs() * y0.abs().max(y1.abs()).to_radians();
+                approx::assert_abs_diff_eq!(area, sign * excess, epsilon = roundoff * excess.abs());
+                approx::assert_abs_diff_eq!(
+                    geodesic_area,
+                    sign * excess,
+                    epsilon = roundoff * edge_scale
+                );
+                for (([east, north], azimuth), reference) in headings
+                    .unwrap()
+                    .into_iter()
+                    .zip([start, end])
+                    .zip(azimuths)
+                {
                     let norm = east.hypot(north);
-                    approx::assert_abs_diff_eq!(east / norm, sin, epsilon = 3e-13);
-                    approx::assert_abs_diff_eq!(north / norm, cos, epsilon = 3e-13);
+                    let (ref_e, ref_n) = reference.to_radians().sin_cos();
+                    let (geod_e, geod_n) = azimuth.to_radians().sin_cos();
+                    // Unit-vector components, not degrees or unnormalized tangents.
+                    // Reversal negates and exchanges both forward tangents.
+                    for (e, n) in [(east / norm, north / norm), (geod_e, geod_n)] {
+                        approx::assert_abs_diff_eq!(e, sign * ref_e, epsilon = 3e-13);
+                        approx::assert_abs_diff_eq!(n, sign * ref_n, epsilon = 3e-13);
+                    }
                 }
             }
         }
@@ -1564,6 +1605,24 @@ mod tests {
     }
 
     #[test]
+    fn exact_float_sum_recovers_overflowing_virtual_addend_and_spills() {
+        let small = -1.5 * (f64::MAX - f64::MAX.next_down());
+        let mut sum = ExactFloatSum::zero();
+        for term in [f64::MAX, small, f64::MAX, -f64::MAX, -f64::MAX] {
+            sum.add_f64(term, &mut Unmetered).unwrap();
+        }
+        assert_eq!(
+            sum.into_exact_dyadic(&mut Unmetered).unwrap(),
+            ExactDyadic::from_f64(small)
+        );
+        assert!(
+            ExactFloatSum::zero()
+                .add_f64(f64::INFINITY, &mut Unmetered)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn sphere_density_matches_ellipsoid_metric_sphere() {
         let frame = GeographicFrame::crs84();
         let radius = 6_371_007.180_918_475;
@@ -1586,6 +1645,16 @@ mod tests {
         )
         .unwrap();
         let via_direct = normal_sphere_polygon_area(radius, &poly, frame).unwrap();
-        assert_eq!(via_direct.to_bits(), via_metric.to_bits());
+        // The CCW shell selects the small left-hand interior. With the AC
+        // diagonal, the two oriented triangle solid angles sum to
+        // 0.05147294748459997475 sr. Multiply by the stored radius squared.
+        // The four equatorial-gauge edge terms partly cancel: their absolute
+        // areas sum to 8.932e12 m². Budget their evaluation error at that
+        // scale, not at a full sphere or by requiring identical libm results.
+        let expected = 2_089_273_169_351.19;
+        let edge_roundoff = 32.0 * f64::EPSILON * 8.932e12;
+        for measured in [via_metric, via_direct] {
+            approx::assert_abs_diff_eq!(measured, expected, epsilon = edge_roundoff);
+        }
     }
 }

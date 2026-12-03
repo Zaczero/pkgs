@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
+
 import gometry as gm
 import numpy as np
 import pytest
+
+from tests._support import WEST_RADIAN_SOUTH_GRAD_CRS
 
 
 @pytest.mark.parametrize(('crs', 'seam'), [(4326, 180.0), (4807, 200.0)])
@@ -343,3 +347,150 @@ def test_alias_join_does_not_sample_ambiguous_ordinates_on_a_pole_only_edge(
         ],
     )
     assert result.length == pytest.approx(source.length, rel=1e-10)
+
+
+@pytest.mark.parametrize('directed', [False, True])
+@pytest.mark.parametrize(
+    ('crs', 'joint', 'alias'),
+    [
+        (4326, (180, 20), (-180, 20)),
+        (4326, (0, 90), (83, 90)),
+        (4807, (200, 30), (-200, 30)),
+    ],
+)
+def test_spherical_merge_joins_only_physical_endpoints(
+    crs, joint, alias, directed: bool
+) -> None:
+    space = gm.Space(crs=crs, model='spherical')
+    start, end = (150, 42), (-150, 53)
+    right = [alias, end]
+    source = gm.MultiLineString(
+        [[start, joint], right if directed else right[::-1]], space=space
+    )
+    merged = source.line_merge(directed=directed)
+    assert isinstance(merged, gm.LineString)
+    assert merged.space == source.space
+    assert gm.equals(merged, source)
+    assert merged.length == pytest.approx(source.length)
+    assert tuple(merged.coords[0]) == start
+    assert tuple(merged.coords[-1]) == end
+    assert all(tuple(point) in (start, joint, alias, end) for point in merged.coords)
+
+
+def test_spherical_attributed_merge_preserves_authored_or_resolves_shared_fields() -> (
+    None
+):
+    space = gm.Space(crs=4326, model='spherical', epoch=2020.5)
+    source = gm.from_wkt(
+        'MULTILINESTRING ZM ((170 1 1 10,180 2 3 30),(-180 2 5 50,-170 4 7 70))',
+        space=space,
+    )
+    directed = source.line_merge(directed=True)
+    assert directed.coords.to_nested() == [
+        (170, 1, 1, 10),
+        (180, 2, 3, 30),
+        (-180, 2, 5, 50),
+        (-170, 4, 7, 70),
+    ]
+    merged = source.line_merge()
+    assert isinstance(merged, gm.LineString)
+    assert merged.coords.to_nested() == [(170, 1, 1), (180, 2, 4), (-170, 4, 7)]
+    assert merged.space == directed.space == source.space
+    rows = gm.GeometryArray([None, source])[[1, 0, 1]]
+    assert rows.line_merge().to_wkt() == [merged.to_wkt(), None, merged.to_wkt()]
+    assert rows.line_merge(directed=True).to_wkt() == [
+        directed.to_wkt(),
+        None,
+        directed.to_wkt(),
+    ]
+    scalar = source.parts[0]
+    assert scalar.line_merge() == scalar
+    assert gm.GeometryArray([None, scalar]).line_merge().to_wkt() == [
+        None,
+        scalar.to_wkt(),
+    ]
+
+
+def test_spherical_merge_keeps_original_arc_incidence_for_interpolated_z() -> None:
+    s = gm.Space(crs=4326, model='spherical')
+    # The minor arc from longitude 0 to 180 goes over the pole; its ordinary
+    # coordinate chord has latitude 80 throughout. The pole is halfway by
+    # ellipsoidal arclength too, by symmetry. Neither interior site is a join.
+    source = gm.MultiLineString(
+        [
+            [(0, 80, 10), (180, 80, 30)],
+            [(48, 90, 8), (48, 85, 11)],
+            [(90, 80, 6), (90, 79, 8)],
+        ],
+        space=s,
+    )
+    result = source.line_merge()
+    assert isinstance(result, gm.MultiLineString)
+    assert len(result.parts) == 3
+    assert result.parts[1].coords[0][2] == pytest.approx(14.0)
+    assert result.parts[2].coords[0][2] == 6
+    assert gm.equals(result, source)
+
+
+def test_spherical_merge_rejects_out_of_domain_multipart_and_undefined_carrier() -> (
+    None
+):
+    s = gm.Space(crs=4326, model='spherical')
+    for directed in (False, True):
+        for parts in (
+            [[(0, 91), (1, 3)], [(1, 3), (2, 4)]],
+            [[(0, 0), (180, 0)], [(180, 0), (12, 4)]],
+        ):
+            with pytest.raises(gm.GeometryError):
+                gm.MultiLineString(parts, space=s).line_merge(directed=directed)
+
+
+@pytest.mark.parametrize('directed', [False, True])
+def test_rounded_native_radian_turn_is_not_a_spherical_join(directed: bool) -> None:
+    parts = [[(-0.1, 0), (0, 0)], [(math.tau, 0), (math.tau + 0.1, 0)]]
+    spherical = gm.MultiLineString(
+        parts, space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS, model='spherical')
+    )
+    assert spherical.line_merge(directed=directed) == spherical
+    # The chart explicitly identifies the two ends of its binary64 period.
+    chart = gm.MultiLineString(
+        parts, space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS, model='chart')
+    )
+    assert isinstance(chart.line_merge(directed=directed), gm.LineString)
+
+
+def test_spherical_merge_keeps_donor_records_and_interior_clock_distinct() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    # The collapsed, separately stored pair at the join still donates two Zs.
+    source = gm.from_wkt(
+        'MULTILINESTRING Z ((0 0 1,1 0 3),(1 0 5,2 0 7),(361 0 12,361 0 12))',
+        space=space,
+    )
+    assert source.line_merge().coords.to_nested() == [(0, 0, 1), (1, 0, 8), (2, 0, 7)]
+    # Original endpoints keep their literal M. A projected interior station
+    # cannot certify agreement with the other line's separately authored M.
+    cross = gm.from_wkt(
+        'MULTILINESTRING M ((0 0 0,10 0 10),(5 0 5,5 5 7))', space=space
+    )
+    assert cross.line_merge().coordinate_axes == 'XY'
+
+
+@pytest.mark.parametrize(
+    ('fraction', 'axes', 'z'), [(0.5, 'XYZM', 6.0), (0.25, 'XYZ', 5.5)]
+)
+def test_conditioned_spherical_merge_uses_only_the_retained_half_clock(
+    fraction: float, axes: str, z: float
+) -> None:
+    # The binary64 radian pi is short of a true half turn, but its first ray
+    # encoding requires two sections. Only their common station certifies M.
+    space = gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS, model='spherical')
+    x, clock = fraction * math.pi, fraction * 4
+    source = gm.from_wkt(
+        f'MULTILINESTRING ZM ((0 0 0 0,{math.pi} 0 4 4),({x} 0 10 {clock},{x} 5 9 2))',
+        space=space,
+    )
+    merged = source.line_merge()
+    assert merged.coordinate_axes == axes
+    assert tuple(merged.parts[1].coords[0]) == (
+        (x, 0, z, clock) if axes == 'XYZM' else (x, 0, z)
+    )

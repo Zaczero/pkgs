@@ -6,9 +6,9 @@ description: Curves and surfaces in gometry — CircularString, CompoundCurve, C
 
 Gometry represents the curve and surface types of PostGIS and ISO SQL/MM beside
 the seven [simple-feature types](geometry.md). A circular arc from a cadastral
-survey or a TIN from a terrain model keeps its exact form through WKB, EWKB,
-WKT, Arrow, pickle and [PostGIS](../ecosystem/postgis.md), and its length and
-area come from the arcs themselves.
+survey retains its control points; a TIN from a terrain model retains its
+triangle patches. Both can round-trip without linearization through WKB,
+EWKB, WKT, Arrow, pickle and [PostGIS `geometry`](../ecosystem/postgis.md).
 
 | Type | Made of | `linearize()` returns |
 | --- | --- | --- |
@@ -49,6 +49,12 @@ joins them to the middle point, as in PostGIS.
   Measurements and generated vertices use double precision. If adjacent
   segments differ by hundreds of orders of magnitude, the computed sweep
   can lose precision even when all coordinates are finite.
+- **Collection area.** Points and curves contribute no area. Straight-edged
+  patches count once where they overlap. A lone curved parcel, or a curved
+  parcel whose shell can be separated from the other surfaces, keeps its
+  analytic area. If the enclosing bounds cannot establish separation,
+  `area` raises `GeometryTypeError`; use `linearize()` to choose the chords
+  before measuring the union. Intersecting bounds do not prove overlap.
 - **Similarity transforms.** `rotate`, `translate`, reflection and uniform
   `scale` keep arcs circular. A non-uniform scale or a shear would turn them
   into ellipses and raises; straight-edged surfaces such as a `TIN` accept any

@@ -70,7 +70,7 @@ if TYPE_CHECKING:
     POINT.triangulate(method='delaunay', min_angle=10.0)  # type: ignore[call-overload]
     POINT.triangulate(method='earcut', max_area=1.0)  # type: ignore[call-overload]
     POINT.triangulate(method='not_a_method')  # type: ignore[call-overload]
-    gm.Features(POINTS).to_geojson(drop_epoch='yes')  # type: ignore[arg-type]
+    gm.Features(POINTS).to_geojson(drop_epoch=True)  # type: ignore[call-arg]
     POINTS.spatial_key(curve='zorder')  # type: ignore[arg-type]
     POINTS.sort_by_spatial_key(curve='zorder')  # type: ignore[arg-type]
 
@@ -273,7 +273,7 @@ if TYPE_CHECKING:
     POINTS.to_polars(srids={'4326': 4326})  # type: ignore[dict-item]
     gm.from_polars(POINTS.to_polars(), srids={'4326': 4326})  # type: ignore[dict-item]
     gm.from_geopandas(POINTS)  # type: ignore[call-overload]
-    POINTS.to_geopandas(drop_epoch='yes')  # type: ignore[call-arg]
+    POINTS.to_geopandas(drop_epoch=True)  # type: ignore[call-arg]
 
     # Geometry-like collection lanes accept native geometries, binary buffers,
     # mappings, and __geo_interface__ objects — not ambiguous text or numbers.
@@ -288,8 +288,8 @@ if TYPE_CHECKING:
     h3_id_cell = H3_CELLS[0]
     assert h3_id_cell is not None
     gm.CellArray([h3_id_cell.id])  # type: ignore[list-item]
-    gm.cell_union(h3_id_cell.id, h3_id_cell.id)  # type: ignore[call-overload]
-    gm.cell_union([h3_id_cell], [h3_id_cell])  # type: ignore[call-overload]
+    H3_CELLS.union(h3_id_cell.id)  # type: ignore[arg-type]
+    H3_CELLS.union([h3_id_cell])  # type: ignore[arg-type]
 
     # Cell factories have two disjoint grammars: an existing identity, or a
     # point/longitude plus its required depth. A bare point is neither.

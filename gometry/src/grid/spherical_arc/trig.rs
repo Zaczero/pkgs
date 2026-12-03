@@ -2,9 +2,7 @@
 use super::h3_boundary::degrees_to_radians_bound;
 #[cfg(test)]
 use super::vectors::strict_minor_longitude_delta;
-use super::{
-    Ball, Bound, HALF_PI_HI, HALF_PI_LO, Midpoint as _, PI_HI, PI_LO, QUARTER_PI_HI, QUARTER_PI_LO,
-};
+use super::{Ball, Bound, HALF_PI_HI, HALF_PI_LO, Midpoint as _, QUARTER_PI_HI, QUARTER_PI_LO};
 use crate::geographic::angular_eval::{REDUCED_TRIG_ERROR, reduced_sin_cos, small_radian_sin_cos};
 
 fn apply_quadrant(sin: Ball, cos: Ball, quadrant: i64) -> Option<(Ball, Ball)> {
@@ -18,7 +16,7 @@ fn apply_quadrant(sin: Ball, cos: Ball, quadrant: i64) -> Option<(Ball, Ball)> {
 }
 
 /// Certified sine/cosine of a bounded radian argument.  The returned balls
-/// enclose mathematical values; inability to prove a unique reduction is an
+/// enclose mathematical values; failure to bound the complete reduced interval is an
 /// ordinary fail-open result (`None`).
 pub(super) fn sin_cos(input: Bound) -> Option<(Ball, Ball)> {
     let (reduced, quadrant) = reduce_quadrant(input)?;
@@ -27,7 +25,7 @@ pub(super) fn sin_cos(input: Bound) -> Option<(Ball, Ball)> {
 }
 /// The inverse-bracket verifier needs a tight enclosure (within ~1-2 ulps for
 /// point arguments) without libm.  It keeps the same certified reduction and
-/// quadrant proof, then evaluates endpoints in 106-bit double-double Taylor
+/// residual-domain check, then evaluates endpoints in 106-bit double-double Taylor
 /// arithmetic on `[-pi/2, pi/2]` and combines them via exact monotonicity.
 pub(super) fn sin_cos_for_inverse(input: Bound) -> Option<(Ball, Ball)> {
     let (reduced, quadrant) = reduce_quadrant(input)?;
@@ -369,48 +367,19 @@ fn widen_symmetric(value: Bound, radius: Bound) -> Option<Bound> {
     }
     Bound::new(down(value.lo - radius.hi)?, up(value.hi + radius.hi)?)
 }
-/// Reduces a bounded value to a single quadrant.  `round()` is only a proposed
-/// integer; the enclosing subtraction proves that it is the unique period.
+/// Enclose the original interval relative to one integer quarter-turn.
 fn reduce_quadrant(input: Bound) -> Option<(Bound, i64)> {
-    let tau = Bound::new(2.0 * PI_LO, 2.0 * PI_HI)?;
+    // Any integer quarter-turn gives the same sine/cosine after rotation.
+    // The midpoint only nominates one; the *whole* residual interval must
+    // fit the small evaluator, including when it straddles the chosen axis.
     let midpoint = input.lo.certified_midpoint(input.hi)?;
-    let period = (midpoint / (2.0 * PI_LO)).round();
-    if !period.is_finite() || period.abs() > i64::MAX as f64 {
+    let turns = (midpoint / HALF_PI_LO).round();
+    if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&turns) {
         return None;
     }
-    let period = period as i64;
-    let reduced = input.sub(tau.mul(Bound::exact(period as f64)?)?)?;
-    if reduced.lo < -PI_LO || reduced.hi > PI_LO {
-        return None;
-    }
-    // An enclosure which meets a non-zero multiple of 2*pi has no unique
-    // periodic branch.  Exact zero is structural and remains a valid direct
-    // sine/cosine input; `Bound` preserves it rather than widening 0*anything.
-    if period != 0 && reduced.contains_zero() {
-        return None;
-    }
-
-    // The second reduction is independent proof that the input lies in one
-    // (and only one) quadrant.  A boundary-spanning enclosure is deliberately
-    // undecidable rather than split at a rounded multiple of pi/2.
-    let midpoint = reduced.lo.certified_midpoint(reduced.hi)?;
-    let quadrant = (midpoint / HALF_PI_LO).round();
-    if !quadrant.is_finite() || quadrant.abs() > i64::MAX as f64 {
-        return None;
-    }
-    let quadrant = quadrant as i64;
-    let quadrant_turn = Bound::new(HALF_PI_LO, HALF_PI_HI)?.mul(Bound::exact(quadrant as f64)?)?;
-    // A value meeting a multiple of pi/2 has no unique quadrant.  In
-    // particular, do not quietly choose a side merely because `round()` made
-    // one plausible for the interval midpoint.
-    if quadrant != 0 && reduced.intersection(quadrant_turn).is_some() {
-        return None;
-    }
-    let small = reduced.sub(quadrant_turn)?;
-    if quadrant == 0 && small.contains_zero() && !small.is_exact_zero() {
-        return None;
-    }
-    (small.lo >= -HALF_PI_LO && small.hi <= HALF_PI_HI).then_some((small, quadrant))
+    let rotation = Bound::new(HALF_PI_LO, HALF_PI_HI)?.mul(Bound::exact(turns)?)?;
+    let small = input.sub(rotation)?;
+    (small.lo >= -HALF_PI_LO && small.hi <= HALF_PI_LO).then_some((small, turns as i64))
 }
 fn signed_ball(value: Ball, sign: i8) -> Option<Ball> {
     match sign {

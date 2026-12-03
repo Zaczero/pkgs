@@ -62,6 +62,34 @@ def test_sanitizer_environment_preserves_target_and_offloader_flags(
     assert os.environ == before
 
 
+def test_sanitizer_cargo_routing_keeps_explicit_and_default_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv('CARGO_BUILD_TARGET', 'x86_64-unknown-linux-gnu')
+    monkeypatch.delenv('CARGO_TARGET_DIR', raising=False)
+    monkeypatch.delenv('CARGO_BUILD_BUILD_DIR', raising=False)
+    python = Path(sys.executable)
+    default_env = sanitizers._build_environment(python, None)
+    assert Path(default_env['CARGO_TARGET_DIR']) == sanitizers.DEFAULT_TARGET
+    assert (
+        Path(default_env['CARGO_BUILD_BUILD_DIR'])
+        == sanitizers.DEFAULT_TARGET / 'build'
+    )
+
+    target = tmp_path / 'asan' / 'target'
+    build = tmp_path / 'asan' / 'build'
+    monkeypatch.setenv('CARGO_TARGET_DIR', str(target))
+    monkeypatch.setenv('CARGO_BUILD_BUILD_DIR', str(build))
+    routed = sanitizers._build_environment(python, None)
+    assert Path(routed['CARGO_TARGET_DIR']) == target
+    assert Path(routed['CARGO_BUILD_BUILD_DIR']) == build
+
+    explicit = tmp_path / 'explicit'
+    cli = sanitizers._build_environment(python, explicit)
+    assert Path(cli['CARGO_TARGET_DIR']) == explicit
+    assert Path(cli['CARGO_BUILD_BUILD_DIR']) == explicit / 'build'
+
+
 @pytest.mark.parametrize('flags', ['-Zsanitizer=thread', '-Z sanitizer=address'])
 def test_sanitizer_environment_rejects_global_instrumentation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: str
@@ -472,7 +500,7 @@ def test_standalone_manifest_drops_only_the_resolved_unused_patch(
         member = tarfile.TarInfo(name)
         member.size = len(payload)
         archive.addfile(member, io.BytesIO(payload))
-    source_artifact._rewrite_sdist(sdist, {}, manifest=standalone)
+    source_artifact._rewrite_sdist(sdist, {}, replacements={'Cargo.toml': standalone})
     with tarfile.open(sdist) as archive:
         assert archive.getnames() == [name]
         stream = archive.extractfile(name)
@@ -1886,6 +1914,10 @@ def test_quality_runtime_receipt_round_trips_and_refreshes_prepared_inputs(
             (source_root / name).write_bytes(payload)
 
     monkeypatch.setenv('CARGO_HOME', str(tmp_path / 'cargo-home'))
+    cargo_target = tmp_path / 'cargo-lane' / 'target'
+    cargo_build = tmp_path / 'cargo-lane' / 'build'
+    monkeypatch.setenv('CARGO_TARGET_DIR', str(cargo_target))
+    monkeypatch.setenv('CARGO_BUILD_BUILD_DIR', str(cargo_build))
     for name in (*artifact_common.RELEASE_ENV_VARS, 'MATURIN_PEP517_ARGS'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(
@@ -1950,6 +1982,8 @@ def test_quality_runtime_receipt_round_trips_and_refreshes_prepared_inputs(
         nonlocal builds
         assert cwd == root
         assert env['PYO3_PYTHON'] == str(Path(sys.executable).resolve())
+        assert Path(env['CARGO_TARGET_DIR']) == cargo_target
+        assert Path(env['CARGO_BUILD_BUILD_DIR']) == cargo_build
         assert not capture_output, 'quality builds must stream their output'
         output = Path(command[command.index('--out') + 1])
         package_members = {

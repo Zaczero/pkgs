@@ -140,6 +140,11 @@ test-tools = ["rust"]
 builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "bench.pgo.adapter"
 test-groups = ["freethreaded", "grpc-interop"]
+native-inputs = [
+  "pyo3-extra/Cargo.toml",
+  "pyo3-extra/build.rs",
+  "pyo3-extra/src/**/*.rs",
+]
 
 [tool.pyright]
 extraPaths = ["python", "../tools", "../tools/docs"]

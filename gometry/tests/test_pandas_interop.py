@@ -443,6 +443,22 @@ def test_factorize_and_unique_preserve_geographic_space(model: str) -> None:
     assert pd.unique(series).geometry_array.space == space
 
 
+@pytest.mark.parametrize('size', [0, 3])
+def test_pandas_preserves_space_without_any_present_geometry(size: int) -> None:
+    space = gm.Space(crs=4326, model='spherical', epoch=2020.5)
+    geometries = gm.GeometryArray([None] * size, space=space)
+    series = pd.Series(geometries, dtype='gometry.geometry')
+    assert gm.from_pandas(series).space == space
+
+    distinct = series.unique().geometry_array
+    assert distinct.space == space
+    assert list(distinct) == ([None] if size else [])
+    for dropna in (False, True):
+        counts = series.value_counts(dropna=dropna)
+        assert counts.index.array.geometry_array.space == space
+        assert counts.tolist() == ([size] if size and not dropna else [])
+
+
 def test_factorize_unique_and_sort_keep_full_and_selected_right_values() -> None:
     space = gm.Space(crs=4326, model='spherical')
     full = gm.Polygon.full(space=space)
@@ -701,6 +717,21 @@ def test_geodataframe_features_preserve_explicit_ids_and_attributes(
     as_property = gm.from_geopandas(exported, id_column=None)
     assert as_property.ids == (None, None)
     assert as_property.column('fid')[:] == (42, 0)
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_empty_geometry_column_name_is_not_an_absent_name() -> None:
+    import geopandas as gpd
+
+    frame = gpd.GeoDataFrame(
+        {'': gpd.points_from_xy([1], [2], crs=4326), 'geometry': ['label']},
+        geometry='',
+    )
+    features = gm.from_geopandas(frame)
+    result = gm.to_geopandas(features)
+    assert result.active_geometry_name == ''
+    assert result[''].crs == frame[''].crs
+    assert result['geometry'].tolist() == ['label']
 
 
 @pytest.mark.usefixtures('geopandas_available')

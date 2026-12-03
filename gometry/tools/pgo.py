@@ -12,7 +12,7 @@ import pgo_process
 GENERATE_FLAGS = ()
 ATOMIC_COUNTERS = False
 PACKAGE = Path(__file__).resolve().parents[1]
-OPERATIONS = 209
+OPERATIONS = 216
 EXPECTED_FUNCTIONS = [
     '15geographic_area',
     '7overlay',
@@ -227,8 +227,8 @@ def train() -> None:
         _ = polys_a[:40].triangulate(method='constrained')
         units += 3
 
-    # 4. Geographic (EPSG:4326) operations: geodesic distance, ellipsoidal chart-edge
-    #    area, geographic spatial index & joins, and CRS reprojection.
+    # 4. Planar longitude/latitude records, as read from ordinary WKB and
+    #    GeoJSON: spatial joins, measurements and reprojection.
     lons_a = np.array([rng.uniform(-165.0, 165.0) for _ in range(4_000)])
     lats_a = np.array([rng.uniform(-65.0, 65.0) for _ in range(4_000)])
     lons_b = np.array([rng.uniform(-165.0, 165.0) for _ in range(4_000)])
@@ -272,6 +272,32 @@ def train() -> None:
         _ = gpts_a[:2_000].to_space(proj_space)
         _ = pts_proj[:2_000].to_space(geo_space)
         units += 6
+
+    # A geographic CRS does not choose the edge model. Exercise both kinds
+    # of geographic boundary on a region with nearby and distant probes.
+    for model in ('chart', 'spherical'):
+        space = gm.Space(crs=4326, model=model)
+        region = gm.Polygon(_regular_ngon(7.5, 48.0, 0.6, 24, 0.0), space=space)
+        stops = gm.points(
+            7.5 + lons_a[:256] / 180, 48.0 + lats_a[:256] / 90, space=space
+        )
+        _ = gm.contains(region, stops)
+        _ = gm.area(region, metric=gm.Sphere())
+        units += 2
+
+    # A nullable SQL/MM road column: retain arcs in EWKB, and explicitly
+    # linearize when the destination wants ordinary line strings.
+    routes = gm.from_wkt(
+        [
+            f'CIRCULARSTRING ({x} 0,{x + 25} 25,{x + 50} 0)' if x % 9 else None
+            for x in range(64)
+        ],
+        space=proj_space,
+    )
+    encoded_routes = routes.to_wkb_column(srid='auto')
+    restored_routes = gm.from_wkb(encoded_routes)
+    _ = restored_routes.linearize(max_deviation=0.25)
+    units += 3
 
     # 5. Discrete global grids: H3, S2, Geohash, and XYZ tiles.
     cover_region = gm.Polygon(_regular_ngon(10.0, 48.0, 1.8, 16, 0.1), space=geo_space)

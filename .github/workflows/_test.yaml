@@ -108,7 +108,7 @@ jobs:
         run: |
           for hook in before_build before_test; do
             if [ -f "$PACKAGE/tools/ci_$hook.sh" ]; then
-              bash "$PACKAGE/tools/ci_$hook.sh"
+              bash "$PACKAGE/tools/ci_$hook.sh" --from-source
             fi
           done
 
@@ -187,7 +187,7 @@ jobs:
         run: |
           for hook in before_build before_test; do
             if [ -f "$PACKAGE/tools/ci_$hook.sh" ]; then
-              bash "$PACKAGE/tools/ci_$hook.sh"
+              bash "$PACKAGE/tools/ci_$hook.sh" --from-source
             fi
           done
 

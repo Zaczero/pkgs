@@ -990,8 +990,8 @@ mod tests {
         let subset = sets.set(all, 0, false);
         let subset = sets.set(subset, 3, false);
         let scores = [1.0, 8.0, 8.0, 0.5, 4.0, 3.0, 2.0];
-        let minimum = sets.ranking(&scores, false);
-        let maximum = sets.ranking(&scores, true);
+        let minimum = sets.ranking_by(&scores, false, f64::total_cmp);
+        let maximum = sets.ranking_by(&scores, true, f64::total_cmp);
         assert_eq!(minimum.winner(all), Some(3));
         assert_eq!(minimum.winner(subset), Some(6));
         assert_eq!(maximum.winner(all), Some(1));

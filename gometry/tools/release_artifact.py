@@ -52,7 +52,6 @@ from runtime_artifact import (
     SMOKE_GRID_ENV,
 )
 from source_artifact import (
-    _verify_extracted_sdist,
     _verify_locked_sdist,
     extract_sdist,
     inspect_sdist,
@@ -76,9 +75,7 @@ def build_wheel_from_sdist(sdist: Path, out_dir: Path, *, env: dict[str, str]) -
         if len(roots) != 1:
             raise AssertionError('sdist has no unique source root')
         source = roots[0]
-        # Cargo prunes monorepo-only lock entries before a standalone locked build.
-        evidence = _verify_extracted_sdist(source)
-        _verify_locked_sdist(source, expected_lock=evidence['normalized_lock_bytes'])
+        _verify_locked_sdist(source)
         run(
             [
                 'uv',

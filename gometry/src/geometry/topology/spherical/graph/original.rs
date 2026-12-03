@@ -19,6 +19,7 @@ use crate::geometry::{CoordSeq, GeometryErrorKind};
 
 pub(in crate::geometry::topology::spherical) mod events;
 mod index;
+pub(in crate::geometry::topology::spherical) use index::visit_site_edges;
 mod rings;
 
 /// Source angles prepared for a single closed path, without altering its records.

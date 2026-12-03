@@ -561,6 +561,17 @@ pub(super) fn tangent_at(
         .map(|(_, components, length)| components.map(|value| value / length)))
 }
 
+/// Preserve an axis-aligned EN velocity's exact norm (including its unit direction).
+fn en_length(east: f64, north: f64) -> f64 {
+    if east == 0.0 {
+        north.abs()
+    } else if north == 0.0 {
+        east.abs()
+    } else {
+        east.hypot(north)
+    }
+}
+
 /// Conditioned physical velocity with its common positive axis/radius removed.
 ///
 /// This operation-local owner serves both tangent-only and curvature callers;
@@ -655,7 +666,7 @@ impl LiteralPathVelocity {
         }
         let east = east.try_quotient(&scale)?.round()?;
         let north = north.try_quotient(&scale)?.round()?;
-        Ok(Some((scale, [east, north], east.hypot(north))))
+        Ok(Some((scale, [east, north], en_length(east, north))))
     }
 
     /// Project the intended physical tangent into the actual published EN gauge.
@@ -686,7 +697,7 @@ impl LiteralPathVelocity {
         let projected_east = east * cosine_delta - north * sine * sine_delta;
         let projected_north = east * published_sine * sine_delta
             + north * (sine * published_sine * cosine_delta + cosine * published_cosine);
-        let length = projected_east.hypot(projected_north);
+        let length = en_length(projected_east, projected_north);
         Ok([projected_east / length, projected_north / length])
     }
 

@@ -11,7 +11,7 @@ fn member_restoration_keeps_its_mandatory_turn_out_of_survivor_marks() {
     let polygon = parse(
         "POLYGON ZM((0 0 99 999,0.25 0.125 99 999,0.625 0.375 99 999,1 0.625 99 999,2 -1 99 999,0 0 99 999),(0 0 99 999,0.375 0 99 999,1 0.625 99 999,2 -1 99 999,0 0 99 999))",
     );
-    assert_eq!(polygon.area(), 13. / 128.);
+    polygon.assert_exact_ring_area(13. / 128.);
     let grid = PlanarGrid::new((1., 1.), (0., 0.));
     let remote = parse("POLYGON ZM((8 8 60 6,10 8 60 6,10 10 60 6,8 10 60 6,8 8 60 6))");
     for (survivor, with_remote) in [
@@ -93,7 +93,7 @@ fn restoration_with_a_witnessed_neighbor_rebuilds_the_shared_marks() {
         )
         .unwrap(),
     );
-    assert_eq!(union.area(), 0.5);
+    union.assert_exact_ring_area(0.5);
 }
 
 #[test]
@@ -124,10 +124,7 @@ fn restoration_preserves_the_witnessed_lobe_without_waiving_its_missing_neighbor
     );
     let point = parse("POINT(8 8)");
     let inputs = [(&area).into(), (&restorable).into(), (&point).into()];
-    assert_eq!(
-        ready(select(&inputs, grid, OverlayOp::Union).unwrap()).area(),
-        1.5
-    );
+    ready(select(&inputs, grid, OverlayOp::Union).unwrap()).assert_exact_ring_area(1.5);
 }
 
 #[test]
@@ -443,18 +440,15 @@ fn independent_withdrawal_releases_another_members_restoring_turn() {
     // restoring word. The fixed-zero proof cannot borrow A's marks.
     let restoring_b =
         parse("POLYGON((-1 1,-0.75 1.125,0 1.625,1 0,-1 1),(-1 1,-0.625 1,0 1.625,1 0,-1 1))");
-    assert_eq!(
-        ready(
-            select(
-                &[(&restoring_b).into(), (&point).into()],
-                grid,
-                OverlayOp::Union
-            )
-            .unwrap()
+    ready(
+        select(
+            &[(&restoring_b).into(), (&point).into()],
+            grid,
+            OverlayOp::Union,
         )
-        .area(),
-        0.5
-    );
+        .unwrap(),
+    )
+    .assert_exact_ring_area(0.5);
 }
 
 #[test]

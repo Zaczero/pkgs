@@ -8,9 +8,50 @@
 use super::ProjectionImage;
 use crate::crs::WEB_MERCATOR_RADIUS;
 use crate::crs::in_core::InCoreTransform;
-use crate::crs::in_core::bounds::conformal::latitude;
+use crate::crs::in_core::bounds::conformal::{isometric, latitude};
+use crate::crs::in_core::kernel::{DEG_TO_RAD, RAD_TO_DEG};
 use crate::geometry::Bounds;
 use crate::geometry::interval::Interval;
+
+impl InCoreTransform {
+    /// Outer image of this raw executor, without requiring a single longitude bank.
+    /// Keep the scalar order, including division for inverse longitude but the
+    /// stored reciprocal for inverse latitude. Source covers reverse a different
+    /// operation: they enclose inputs to the forward executor.
+    pub(in crate::crs) fn raw_mercator_box(&self, source: Bounds) -> Option<Bounds> {
+        if ![source.minx(), source.maxx(), source.miny(), source.maxy()]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return None;
+        }
+        let x = Interval::from_bounds(source.minx(), source.maxx());
+        let y = Interval::from_bounds(source.miny(), source.maxy());
+        let radius = Interval::exact(WEB_MERCATOR_RADIUS);
+        let (x, y) = match self {
+            Self::RawWebMercatorForward => {
+                let radians = Interval::exact(DEG_TO_RAD);
+                (
+                    x.mul(radians).mul(radius),
+                    isometric(y.mul(radians), Interval::exact(0.0))?.mul(radius),
+                )
+            },
+            Self::RawWebMercatorInverse => {
+                let degrees = Interval::exact(RAD_TO_DEG);
+                let psi = y.mul(Interval::exact(1.0 / WEB_MERCATOR_RADIUS));
+                (
+                    x.div(radius).mul(degrees),
+                    latitude(psi, Interval::exact(0.0)).mul(degrees),
+                )
+            },
+            Self::One(_) | Self::Two { .. } => return None,
+        };
+        [x.lower(), x.upper(), y.lower(), y.upper()]
+            .into_iter()
+            .all(f64::is_finite)
+            .then(|| Bounds::new_raw(x.lower(), y.lower(), x.upper(), y.upper()))
+    }
+}
 
 /// One finite literal bank, including at most one of the two seam spellings.
 ///
@@ -38,7 +79,10 @@ pub(in crate::crs) fn regularity(sources: &[Bounds]) -> Option<bool> {
 
 /// Whole ordinary image of the actual raw constructor, independently of its
 /// optional principal angular bank. Endpoint arithmetic stays with that executor.
-pub(super) fn image(operation: &InCoreTransform, source: Bounds) -> Option<ProjectionImage> {
+pub(in crate::crs) fn image(
+    operation: &InCoreTransform,
+    source: Bounds,
+) -> Option<ProjectionImage> {
     let bounds = operation.raw_mercator_box(source)?;
     let reversed = match operation {
         InCoreTransform::RawWebMercatorForward => regularity(std::slice::from_ref(&source)),
@@ -76,12 +120,41 @@ pub(in crate::crs) fn source_cover(target: [Interval; 2]) -> [Interval; 2] {
     [unround(longitude), unround(unround(latitude).div(degrees))]
 }
 
+/// Enclose source coordinates for a finite target-plane tile work window.
+/// The tile owner selects the relevant longitude sheets from this cover.
+/// Inverting the rounded target endpoints alone can miss their forward inputs.
+pub(in crate::crs) fn source_window(target: Bounds) -> Bounds {
+    let [longitude, latitude] = source_cover([
+        Interval::from_bounds(target.minx(), target.maxx()),
+        Interval::from_bounds(target.miny(), target.maxy()),
+    ]);
+    Bounds::new_raw(
+        longitude.lower().max(-f64::MAX),
+        latitude.lower().max(-90.0),
+        longitude.upper().min(f64::MAX),
+        latitude.upper().min(90.0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::crs::frame::Frame;
     use crate::crs::{SpaceCoordinateTransform, TransformOptions};
     use crate::geometry::space::{GeometryModel, Space};
     use crate::geometry::{Bounds, Point};
+
+    #[test]
+    fn tile_source_window_retains_input_of_rounded_mercator_boundary() {
+        use crate::crs::in_core::webmerc::raw_forward_batch_indexed;
+
+        for latitude in [1.0, -1.0, 15.000_000_000_000_016] {
+            let mut x = [0.0];
+            let mut y = [latitude];
+            raw_forward_batch_indexed(&mut x, &mut y).unwrap();
+            let source = super::source_window(Bounds::new_raw(x[0], y[0], x[0], y[0]));
+            assert!((source.miny()..=source.maxy()).contains(&latitude));
+        }
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot resolve native CRS metadata")]

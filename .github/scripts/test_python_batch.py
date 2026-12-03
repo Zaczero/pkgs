@@ -76,6 +76,10 @@ def main() -> int:
         version = runtime['python-version']
         print(f'::group::CPython {version}', flush=True)
         environment = runtime_environment(runtime)
+        provider = os.environ.get('WHEEL_PROVIDER')
+        run_python = ['uv', 'run', '--project', package, '--no-sync', 'python']
+        wheels = [(provider, 'provider-dist')] if provider else []
+        wheels.append((package, 'dist'))
         commands = [
             [
                 'uv',
@@ -86,27 +90,13 @@ def main() -> int:
                 '--group',
                 runtime['dependency-group'],
                 '--no-install-project',
+                *(['--no-install-package', provider] if provider else []),
             ],
-            [
-                'uv',
-                'run',
-                '--project',
-                package,
-                '--no-sync',
-                'python',
-                '.github/scripts/install_wheel.py',
-                package,
-                'dist',
-            ],
-            [
-                'uv',
-                'run',
-                '--project',
-                package,
-                '--no-sync',
-                'python',
-                '.github/scripts/test_python.py',
-            ],
+            *(
+                [*run_python, '.github/scripts/install_wheel.py', name, directory]
+                for name, directory in wheels
+            ),
+            [*run_python, '.github/scripts/test_python.py'],
         ]
         try:
             for command in commands:

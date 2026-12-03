@@ -31,16 +31,15 @@ impl ExactSourceInventory {
     pub(in crate::geometry) fn coverage_clean_rows<M: crate::geometry::ChartMetric>(
         &self,
         partition: &mut ExactPartition<'_>,
-        row_areas: &impl Fn(&crate::crs::ResolvedMetric) -> Result<Vec<f64>>,
+        shapes: &[Shape],
         gap_width: f64,
         overlaps: CoverageOverlapRule,
         measurement: &crate::geometry::CoverageMetricAccess<'_>,
-        row_axes: &[CoordinateAxes],
         context: &SourceArcContext<'_, '_, M>,
         budget: &mut crate::geometry::ExpansionBudget,
     ) -> Result<Vec<Shape>> {
         let row_count = self.operand_count();
-        if row_axes.len() != row_count {
+        if shapes.len() != row_count {
             return Err(GeometryErrorKind::Invalid(
                 "coverage row metadata is out of sync with source operands".into(),
             )
@@ -49,8 +48,7 @@ impl ExactSourceInventory {
         partition.kept_nodes = KeptNodes::All;
         let drawing = super::retained::RetainedDrawing::build(partition, "coverage_clean", budget)?;
         let support = drawing.row_support(self, partition, false, &mut crate::work::Unmetered)?;
-        let owners =
-            drawing.coverage_owners(&support, row_areas, gap_width, overlaps, measurement)?;
+        let owners = drawing.coverage_owners(&support, shapes, gap_width, overlaps, measurement)?;
         let node_parts = drawing.coverage_parts(&owners, row_count)?;
         drop((support, owners));
         #[cfg(test)]
@@ -66,9 +64,9 @@ impl ExactSourceInventory {
             metrics.publication_nodes = nodes.len();
         });
         let embedding = super::embedding::Embedding::from_retained(partition, drawing);
-        let all_axes = row_axes
+        let all_axes = shapes
             .iter()
-            .fold(CoordinateAxes::XY, |axes, &row| axes.union(row));
+            .fold(CoordinateAxes::XY, |axes, shape| axes.union(shape.axes()));
         let attributed = all_axes.has_z() || all_axes.has_m();
         let mut ordinates = if attributed {
             vec![None; partition.node_count()]
@@ -78,8 +76,12 @@ impl ExactSourceInventory {
         let mut scratch = super::ordinates::SourceRecordScratch::new(self, partition, all_axes);
         let mut live = Vec::new();
         let mut outputs = Vec::with_capacity(row_count);
-        debug_assert_eq!(node_parts.len(), row_axes.len());
-        for (row, (parts, &axes)) in node_parts.into_iter().zip(row_axes).enumerate() {
+        debug_assert_eq!(node_parts.len(), shapes.len());
+        for (row, (parts, axes)) in node_parts
+            .into_iter()
+            .zip(shapes.iter().map(Shape::axes))
+            .enumerate()
+        {
             live.clear();
             let has_ordinates = axes.has_z() || axes.has_m();
             if has_ordinates {

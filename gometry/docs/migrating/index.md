@@ -27,12 +27,11 @@ line/polygon coordinates and Z/M pass through. See [Overlay (set
 operations)](../guide/constructive.md#overlay-set-operations) for the exact
 cases and when to call `normalize()`.
 
-### `make_valid` → `repair`
+### Validate and repair a geometry { #make_valid-repair }
 
-Use [`repair`][gometry.Geometry.make_valid] in place of `make_valid`.
-`validate()`
-returns a structured report with the reason and location, where Shapely splits the
-job across `is_valid`, `explain_validity`, and `make_valid`.
+Call [`geom.make_valid()`][gometry.Geometry.make_valid] instead of Shapely’s
+`make_valid(geom)`. To see why the input is invalid, call
+[`geom.validate()`][gometry.Geometry.validate] for the reason and location.
 
 === "Shapely"
 

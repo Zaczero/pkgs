@@ -1145,6 +1145,38 @@ def _copy_proj_db_with_4326_name(dest_dir, name: str):
     return dest_dir
 
 
+def test_spherical_measurements_follow_the_configured_ellipsoid(tmp_path) -> None:
+    import sqlite3
+
+    path = _copy_proj_db_with_4326_name(tmp_path, 'HALF_SIZE_EARTH')
+    connection = sqlite3.connect(path / 'proj.db')
+    try:
+        connection.execute(
+            'UPDATE ellipsoid SET semi_major_axis = 0.5 * semi_major_axis '
+            "WHERE auth_name='EPSG' AND code=7030"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    space = gm.Space(crs=4326, model='spherical')
+    line = gm.LineString([(0, 0), (90, 0)], space=space)
+    patch = gm.Polygon([(0, 0), (90, 0), (0, 90)], space=space)
+    sphere = gm.Sphere()
+    length = gm.length(line, metric=sphere)
+    area = gm.area(patch, metric=sphere)
+    try:
+        gm.crs_configure(search_paths=str(path))
+        assert gm.length(line, metric=sphere) == length / 2
+        assert gm.length([line], metric=sphere)[0] == length / 2
+        assert gm.area(patch, metric=sphere) == area / 4
+        assert gm.area([patch], metric=sphere)[0] == area / 4
+    finally:
+        gm.crs_reset()
+    assert gm.length(line, metric=sphere) == length
+    assert gm.area(patch, metric=sphere) == area
+
+
 def test_crs_receiver_info_invalidates_on_configure_only() -> None:
     """``crs_configure`` alone (no ``crs_clear_cache``) must re-resolve receivers."""
     import shutil

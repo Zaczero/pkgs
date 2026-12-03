@@ -92,14 +92,17 @@ pub(super) fn encode_shape(shape: &Shape) -> Result<Option<wire::Geometry>, Stri
 }
 
 fn coordinates(points: &[[i64; 2]], closed: bool) -> Result<CoordSeq, String> {
-    let mut positions = points
+    let closing = if closed {
+        Some(points.first().ok_or("empty polygon ring")?)
+    } else {
+        None
+    };
+    let (xs, ys) = points
         .iter()
-        .map(|&[x, y]| Point::new_raw_xy(x as f64, y as f64))
-        .collect::<Vec<_>>();
-    if closed {
-        positions.push(*positions.first().ok_or("empty polygon ring")?);
-    }
-    CoordSeq::try_from_points(&positions).map_err(|error| error.to_string())
+        .chain(closing)
+        .map(|&[x, y]| (x as f64, y as f64))
+        .unzip();
+    CoordSeq::try_from_vecs(xs, ys, None, None).map_err(|error| error.to_string())
 }
 
 fn ring_from_positions(points: &[[i64; 2]]) -> Result<Ring, String> {
@@ -109,12 +112,12 @@ fn ring_from_positions(points: &[[i64; 2]]) -> Result<Ring, String> {
 pub(super) fn decode_shape(geometry: &wire::Geometry) -> Result<Shape, String> {
     let shape = match geometry {
         wire::Geometry::Points(points) => {
-            let coords = coordinates(points, false)?;
-            if points.len() == 1 {
-                Shape::Point(coords.iter().next().ok_or("missing point")?)
+            if let &[[x, y]] = points.as_slice() {
+                Shape::Point(Point::new_raw_xy(x as f64, y as f64))
             } else {
                 Shape::MultiPoint(
-                    MultiPoint::from_coordseq(coords).map_err(|error| error.to_string())?,
+                    MultiPoint::from_coordseq(coordinates(points, false)?)
+                        .map_err(|error| error.to_string())?,
                 )
             }
         },

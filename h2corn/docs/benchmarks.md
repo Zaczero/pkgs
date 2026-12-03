@@ -84,3 +84,8 @@ Throughput results do not imply that these error paths conform.
 
 The [gRPC records and evidence](assets/benchmarks/grpc-evidence.zip)
 retain exact configurations, verified counts, and failure details.
+
+The [site input archive](assets/benchmarks/h2corn-benchmark-site-inputs.tar.zst)
+contains both sets of records, along with the chart images and accessible
+result tables. The [SHA-256 manifest](assets/benchmarks/site-inputs.sha256)
+identifies this exact set of benchmark inputs.

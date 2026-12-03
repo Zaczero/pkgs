@@ -253,7 +253,7 @@ impl ChartLineIndex {
             .prefix
             .get(ordinal)
             .expect("nearest ordinal has a station prefix");
-        let station = prefix + metric.chart_edge_length_to(&part.edge, parameter)?;
+        let station = prefix + parameter.chart_length_to(&part.edge, metric)?;
         Ok(if normalized {
             station / self.total
         } else {

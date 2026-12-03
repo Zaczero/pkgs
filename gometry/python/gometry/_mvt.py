@@ -24,7 +24,6 @@ from typing import (
 import numpy as np
 
 from gometry._lib import (
-    CRSError,
     Geometry,
     GeometryArray,
     GeometryError,
@@ -1329,12 +1328,9 @@ def mvt_tiles(
         for name, source in layers
     ):
         raise TypeError('sources must map layer names to MVTSource objects')
+    xyz_space = Space(crs=3857, model='planar')
     for _, source in layers:
-        target = source._data.target_space
-        if target != Space(crs=3857, model='planar'):
-            raise CRSError(
-                'XYZ tile generation requires a planar EPSG:3857 target Space without an epoch'
-            )
+        source._data.target_space._validate_compatible(xyz_space, 'mvt_tiles')
     if tiles is not None:
         if min_zoom is not None or max_zoom is not None:
             raise TypeError('tiles cannot be combined with a zoom range')

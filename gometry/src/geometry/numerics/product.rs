@@ -14,6 +14,12 @@ pub(crate) enum ExactSign {
 pub(crate) fn two_sum(left: f64, right: f64) -> (f64, f64) {
     let sum = left + right;
     let right_virtual = sum - left;
+    if !right_virtual.is_finite() && sum.is_finite() {
+        // Undoing a small opposite-signed left addend can overflow next to
+        // MAX even though the sum rounded inward. The right operand then has
+        // greater magnitude: FastTwoSum in that order gives the finite tail.
+        return (sum, left - (sum - right));
+    }
     (
         sum,
         (left - (sum - right_virtual)) + (right - right_virtual),

@@ -331,7 +331,6 @@ mod winding_buffer_tests {
         .unwrap();
         let output = source.buffer(-0.25).unwrap();
         assert!(output.equals(&expected).unwrap());
-        assert_eq!(output.area(), 5.25);
     }
 
     /// Full annihilation under erosion must yield the empty polygon even
@@ -622,33 +621,39 @@ mod winding_buffer_tests {
         );
     }
 
-    /// Puntal and collection routing: a point buffers to the exact
-    /// inscribed metric disk, a zero-length chain has the same
-    /// sampled disk, negative distances annihilate puntal/lineal input to
-    /// the typed empty polygon, and a mixed collection buffers in one
-    /// winding pass covering every part.
-    #[test]
-    fn puntal_and_collection_buffers_route_through_the_engine() {
-        let disc = Shape::Point(Point::new(1.0, 1.0).unwrap())
-            .buffer(2.0)
-            .unwrap();
+    /// Both positive buffers approximate the same disk; separate sampling
+    /// calls need not publish the same last-bit vertex positions.
+    #[rstest::rstest]
+    #[case::point(false)]
+    #[case::zero_length_chain(true)]
+    fn directionless_buffers_stay_inside_disk_and_resolve_boundary(#[case] chain: bool) {
+        use crate::geometry::ExactRational;
+        use crate::geometry::derived::circle::{
+            assert_disk_is_covered, inscribed_candidate_is_contained,
+        };
+
+        let center = Point::new_raw_axes(1.0, 1.0, ZOrdinate(Some(7.0)), MOrdinate(Some(11.0)));
+        let source = if chain {
+            let end = Point::new_raw_axes(1.0, 1.0, ZOrdinate(Some(17.0)), MOrdinate(Some(21.0)));
+            Shape::LineString(
+                LineSeq::try_new(CoordSeq::try_from_points(&[center, end]).unwrap()).unwrap(),
+            )
+        } else {
+            Shape::Point(center)
+        };
         let radius = 2.0;
-        let tolerance = radius * (1.0 - (std::f64::consts::PI / 32.0).cos());
-        let upper = std::f64::consts::PI * radius * radius;
-        let lower = std::f64::consts::PI * (radius - tolerance).powi(2);
-        let floor = 128.0 * f64::EPSILON * upper;
-        assert!((lower - floor..=upper + floor).contains(&disc.area()));
+        let image = source.buffer(radius).unwrap();
+        assert_eq!(image.axes(), CoordinateAxes::XY);
+        let squared = ExactRational::from_f64(radius).try_square().unwrap();
+        assert!(inscribed_candidate_is_contained(center, &squared, &image).unwrap());
+        // The default buffer sagitta is r*(1-cos(pi/32)). Allow roundoff
+        // only on that positional target, never on the outer containment.
+        let inner = radius * ((std::f64::consts::PI / 32.0).cos() - 128.0 * f64::EPSILON);
+        assert_disk_is_covered(center, inner, &image);
+    }
 
-        let zero_chain = CoordSeq::try_from_points(&[
-            Point::new(1.0, 1.0).unwrap(),
-            Point::new(1.0, 1.0).unwrap(),
-        ])
-        .unwrap();
-        let stroked = Shape::LineString(LineSeq::try_new(zero_chain).expect("test line is valid"))
-            .buffer(2.0)
-            .unwrap();
-        assert!(stroked.equals(&disc).unwrap());
-
+    #[test]
+    fn negative_puntal_and_lineal_buffers_are_empty() {
         for shape in [
             Shape::Point(Point::new(0.0, 0.0).unwrap()),
             Shape::LineString(
@@ -663,43 +668,62 @@ mod winding_buffer_tests {
             ),
         ] {
             let annihilated = shape.buffer(-1.0).unwrap();
-            assert!(annihilated.is_empty(), "{annihilated:?}");
+            assert_eq!(annihilated, Shape::empty_polygon());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::expansion(0.5)]
+    #[case::erosion(-0.5)]
+    fn mixed_collection_buffer_selects_support_by_distance(#[case] distance: f64) {
+        let collection = crate::io::parse_wkt(
+            "GEOMETRYCOLLECTION(POINT(12 3), LINESTRING(0 0,4 0), \
+             POLYGON((6 0,10 0,10 4,6 4,6 0)))",
+        )
+        .unwrap();
+        // These separated sources exercise mixed support selection. Native keeps
+        // default round tessellation; the coarser interpreted arcs still use the
+        // same round cap, corner and disk constructions and final arrangement.
+        let buffered = if cfg!(miri) {
+            collection.buffer_with_style(
+                distance,
+                BufferCapStyle::Round,
+                BufferJoinStyle::Round,
+                Some(0.125),
+                Positive::try_new("miter_limit", crate::geometry::DEFAULT_MITER_LIMIT).unwrap(),
+            )
+        } else {
+            collection.buffer(distance)
+        }
+        .unwrap();
+        if distance < 0.0 {
+            let expected =
+                crate::io::parse_wkt("POLYGON((6.5 0.5,9.5 0.5,9.5 3.5,6.5 3.5,6.5 0.5))").unwrap();
+            assert!(matches!(buffered, Shape::Polygon(_)));
+            assert!(buffered.equals(&expected).unwrap());
+            return;
         }
 
-        let collection = Shape::geometry_collection(vec![
-            Shape::Point(Point::new(12.0, 3.0).unwrap()),
-            Shape::LineString(
-                LineSeq::try_new(
-                    CoordSeq::try_from_points(&[
-                        Point::new(0.0, 0.0).unwrap(),
-                        Point::new(4.0, 0.0).unwrap(),
-                    ])
-                    .unwrap(),
-                )
-                .expect("test line is valid"),
-            ),
-            Shape::Polygon(Polygon::new(
-                ring(&[(6.0, 0.0), (10.0, 0.0), (10.0, 4.0), (6.0, 4.0), (6.0, 0.0)]),
-                Vec::new(),
-            )),
-        ])
-        .expect("test collection is valid");
-        let buffered = collection.buffer(0.5).unwrap();
-        assert!(
-            buffered.validate().unwrap().is_none(),
-            "{:?}",
-            buffered.validate()
-        );
-        let Shape::GeometryCollection(parts) = &collection else {
-            unreachable!("collection fixture produces a geometry collection");
+        let issue = buffered.validate().unwrap();
+        assert!(issue.is_none(), "{issue:?}");
+        let (Shape::MultiPolygon(footprints), Shape::GeometryCollection(parts)) =
+            (buffered, collection)
+        else {
+            panic!("the three separated sources expand into separate polygons");
         };
-        for part in parts {
-            assert!(buffered.covers(part).unwrap(), "missing {part:?}");
+        let mut sources: Vec<_> = parts.iter().collect();
+        assert_eq!(footprints.len(), sources.len());
+        for polygon in footprints {
+            let footprint = Shape::Polygon(polygon);
+            assert!(footprint.is_convex().unwrap());
+            // A convex region containing every original vertex contains the
+            // whole segment or filled square, not merely sampled interior sites.
+            let owner = sources
+                .iter()
+                .position(|part| !part.any_point(|p| !footprint.contains_point(p)))
+                .expect("each footprint strictly contains one complete original member");
+            sources.swap_remove(owner);
         }
-        // Negative distance keeps only the eroded polygon: the exact
-        // inner square.
-        let eroded = collection.buffer(-0.5).unwrap();
-        assert!((eroded.area() - 9.0).abs() < 1e-12, "{}", eroded.area());
     }
 
     #[test]

@@ -332,7 +332,7 @@ fn exhausted_inventory_preserves_an_independent_reciprocal_choice() {
             .unwrap()
     };
     let expected = run(&[&a, &b, &mark, &left]);
-    assert_eq!(expected.area(), 0.5);
+    expected.assert_exact_ring_area(0.5);
     assert!(
         expected
             .any_point(|p| p.xy() == XY::new(6., 1.) && p.z() == Some(40.) && p.m() == Some(17.))
@@ -836,7 +836,13 @@ fn overlap_routes_one_atom_and_retains_reverse_participant() {
 #[test]
 fn sparse_source_spans_do_not_walk_the_lattice() {
     let a = crate::io::parse_wkt("LINESTRING(0 0,1 0)").unwrap();
-    let grid = PlanarGrid::new((2.0_f64.powi(-40), 1.0), (0.0, 0.0));
+    let grid = PlanarGrid::new(
+        (
+            crate::geometry::numerics::product::exact_power_of_two(-40),
+            1.0,
+        ),
+        (0.0, 0.0),
+    );
     let source = ExactSourceInventory::from_shapes(&[&a]).unwrap();
     let plan = Plan::build(&source, grid, OverlayOp::Union)
         .unwrap()
@@ -1325,12 +1331,9 @@ fn coincident_fixed_holes_withdraw_one_selected_boundary_without_marks() {
     let interior = parse("POINT(0.25 0.125)");
     // Raw ring measurement is not the selected lenient region. Both
     // holes exclude the same original face despite opposite traversal.
-    assert_eq!(
-        area.union(&far, crate::geometry::Strictness::Lenient)
-            .unwrap()
-            .area(),
-        16.0 - 1.0 / 16.0
-    );
+    area.union(&far, crate::geometry::Strictness::Lenient)
+        .unwrap()
+        .assert_exact_ring_area(16.0 - 1.0 / 16.0);
     assert!(
         area.intersection(&interior, crate::geometry::Strictness::Lenient)
             .unwrap()
@@ -1389,13 +1392,10 @@ fn fixed_inner_rim_sharing_an_occupied_shell_interval_stays_live() {
                 .unwrap(),
             edge
         );
-        assert_eq!(
-            overlay(&inputs, grid, OverlayOp::Union, CoordinateAxes::XY)
-                .unwrap()
-                .unwrap()
-                .area(),
-            2.0
-        );
+        overlay(&inputs, grid, OverlayOp::Union, CoordinateAxes::XY)
+            .unwrap()
+            .unwrap()
+            .assert_exact_ring_area(2.0);
     }
 }
 
@@ -1461,12 +1461,9 @@ fn collinear_shell_with_multiple_sites_withdraws_before_binding_marks() {
             if !same_topological_coordinate(end, 1.5) {
                 continue;
             } // Long case qualifies bounded preflight, not routing.
-            assert_eq!(
-                area.union(&far, crate::geometry::Strictness::Lenient)
-                    .unwrap()
-                    .area(),
-                1.0 / 16.0
-            );
+            area.union(&far, crate::geometry::Strictness::Lenient)
+                .unwrap()
+                .assert_exact_ring_area(1.0 / 16.0);
             let reflected = parse("LINESTRING ZM(-1 1 10 14,3 -3 40 17)");
             let line = if sign > 0.0 { &diagonal } else { &reflected };
             for probe in [&far, &point, line, &horizontal] {
@@ -1516,10 +1513,9 @@ fn fixed_noncollinear_inner_rim_restores_fill_without_donating_marks() {
     let point = parse("POINT ZM(1 0 7 13)");
     let line = parse("LINESTRING ZM(-1 1 10 14,2 1 40 17)");
     let strictness = crate::geometry::Strictness::Lenient;
-    assert_eq!(
-        area.union(&line, strictness).unwrap().area(),
-        36.0 - 5.0 / 16.0
-    );
+    area.union(&line, strictness)
+        .unwrap()
+        .assert_exact_ring_area(36.0 - 5.0 / 16.0);
     assert!(area.intersection(&interior, strictness).unwrap().is_empty());
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     for (probe, expected) in [(&interior, &point), (&point, &point), (&line, &line)] {
@@ -1549,10 +1545,9 @@ fn separating_retrace_retains_both_pieces_without_native_marks() {
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     let strictness = crate::geometry::Strictness::Lenient;
     assert_eq!(area.intersection(&line, strictness).unwrap(), line);
-    assert_eq!(
-        area.union(&line, strictness).unwrap().area(),
-        6.0 - 5.0 / 16.0
-    );
+    area.union(&line, strictness)
+        .unwrap()
+        .assert_exact_ring_area(6.0 - 5.0 / 16.0);
     for inputs in [[&area, &line], [&line, &area]] {
         let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
         let plan = Plan::build(&source, grid, OverlayOp::Union)
@@ -2423,13 +2418,10 @@ fn forced_late_member_withdrawal_readmits_surviving_marks_and_fields() {
     let point = parse("POINT ZM(0 1 50 15)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     let far = parse("POINT ZM(4 4 7 13)");
-    assert_eq!(
-        overlay(&[&area, &far], grid, OverlayOp::Union, CoordinateAxes::XYZM)
-            .unwrap()
-            .unwrap()
-            .area(),
-        0.5
-    );
+    overlay(&[&area, &far], grid, OverlayOp::Union, CoordinateAxes::XYZM)
+        .unwrap()
+        .unwrap()
+        .assert_exact_ring_area(0.5);
     let expected = parse("LINESTRING ZM(-1 1 10 14,0 1 35 15,2 1 40 17)");
     for inputs in [[&area, &line, &point], [&point, &line, &area]] {
         let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
@@ -2456,7 +2448,9 @@ fn fixed_nonadjacent_return_shell_withdraws_without_marks() {
     );
     let line = parse("LINESTRING ZM(-3 1 10 14,3 1 40 17)");
     let strictness = crate::geometry::Strictness::Lenient;
-    assert_eq!(area.union(&line, strictness).unwrap().area(), 5.0 / 16.0);
+    area.union(&line, strictness)
+        .unwrap()
+        .assert_exact_ring_area(5.0 / 16.0);
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     for inputs in [[&area, &line], [&line, &area]] {
         let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
@@ -2479,12 +2473,9 @@ fn nonadjacent_fixed_inner_rim_restores_fill_without_marks() {
     );
     let line = parse("LINESTRING ZM(-3 1 10 14,3 1 40 17)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    assert_eq!(
-        area.union(&line, crate::geometry::Strictness::Lenient)
-            .unwrap()
-            .area(),
-        64.0 - 5.0 / 16.0
-    );
+    area.union(&line, crate::geometry::Strictness::Lenient)
+        .unwrap()
+        .assert_exact_ring_area(64.0 - 5.0 / 16.0);
     let filled = parse("POLYGON ZM((-4 -4 10 14,4 -4 10 14,4 4 10 14,-4 4 10 14,-4 -4 10 14))")
         .normalize()
         .unwrap();
@@ -2518,10 +2509,9 @@ fn fixed_shell_withdrawal_accounts_for_all_dependent_holes() {
     );
     let line = parse("LINESTRING ZM(-3 1 10 14,3 1 40 17)");
     let strictness = crate::geometry::Strictness::Lenient;
-    assert_eq!(
-        area.union(&line, strictness).unwrap().area(),
-        5.0 / 16.0 - 1.0 / 1024.0
-    );
+    area.union(&line, strictness)
+        .unwrap()
+        .assert_exact_ring_area(5.0 / 16.0 - 1.0 / 1024.0);
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     for inputs in [[&area, &line], [&line, &area]] {
         let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
@@ -2541,7 +2531,7 @@ fn fixed_shell_withdrawal_accounts_for_all_dependent_holes() {
     let live = parse("POLYGON((0 0,4 0,4 4,0 4,0 0,0 -4,-4 -4,-4 0,0 0),(1 1,2 1,2 2,1 2,1 1))");
     let far = parse("POINT(5 5)");
     let expected = live.union(&far, strictness).unwrap().normalize().unwrap();
-    assert_eq!(expected.area(), 31.0);
+    expected.assert_exact_ring_area(31.0);
     for inputs in [[&live, &far], [&far, &live]] {
         assert_eq!(
             overlay(&inputs, grid, OverlayOp::Union, CoordinateAxes::XY)
@@ -2569,7 +2559,7 @@ fn opposite_current_signs_do_not_cancel_distinct_occupied_cells() {
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     let strictness = crate::geometry::Strictness::Lenient;
     let expected = area.union(&far, strictness).unwrap().normalize().unwrap();
-    assert_eq!(expected.area(), 8.0);
+    expected.assert_exact_ring_area(8.0);
     for inputs in [[&area, &far], [&far, &area]] {
         let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
         assert_eq!(
@@ -2675,7 +2665,7 @@ fn fixed_noncollinear_shell_withdraws_without_donating_line_marks() {
     let line = parse("LINESTRING ZM(-1 1 10 14,2 1 40 17)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     for area in &shells {
-        assert_eq!(area.area(), 5.0 / 16.0);
+        area.assert_exact_ring_area(5.0 / 16.0);
         for probe in [&point, &line] {
             for inputs in [[area, probe], [probe, area]] {
                 assert_eq!(
@@ -2718,13 +2708,10 @@ fn noncollinear_retrace_with_same_stored_sites_can_have_a_live_lobe() {
     let source = ExactSourceInventory::from_shapes(&[&raised]).unwrap();
     assert_eq!(InitialRings::inspect(&source, grid).unwrap().active, [true]);
     for inputs in [[&raised, &far], [&far, &raised]] {
-        assert_eq!(
-            overlay(&inputs, grid, OverlayOp::Union, CoordinateAxes::XY)
-                .unwrap()
-                .unwrap()
-                .area(),
-            0.5
-        );
+        overlay(&inputs, grid, OverlayOp::Union, CoordinateAxes::XY)
+            .unwrap()
+            .unwrap()
+            .assert_exact_ring_area(0.5);
     }
 }
 
@@ -2736,7 +2723,7 @@ fn nonaxial_withdrawn_shell_leaves_no_grid_marks() {
     let diagonal = parse("LINESTRING ZM(-1 -1 10 14,2 2 40 17)");
     let horizontal = parse("LINESTRING ZM(0 1 10 14,2 1 40 17)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    assert_eq!(triangle.area(), 1.0 / 16.0);
+    triangle.assert_exact_ring_area(1.0 / 16.0);
     assert!(!triangle.intersects(&horizontal).unwrap());
     let reverse = parse("POLYGON ZM((0 0 99 999,0.5 0.5 99 999,0.25 0 99 999,0 0 99 999))");
     for shell in [&triangle, &reverse] {
@@ -3191,7 +3178,7 @@ fn restoring_member_cannot_borrow_a_neighbor_owned_turn() {
     let restored = overlay(&[&area, &point], grid, OverlayOp::Union, CoordinateAxes::XY)
         .unwrap()
         .unwrap();
-    assert_eq!(restored.area(), 0.5);
+    restored.assert_exact_ring_area(0.5);
 }
 
 #[test]
@@ -3210,7 +3197,7 @@ fn finite_areal_words_prefer_preserved_piece_even_for_empty_boolean_output() {
         .unwrap();
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     for (area, has_cleanup) in [(&area, false), (&cleaned, true)] {
-        assert_eq!(area.area(), 13.0 / 128.0);
+        area.assert_exact_ring_area(13.0 / 128.0);
         for pair in [[area, &point], [&point, area]] {
             let source = ExactSourceInventory::from_shapes(&pair).unwrap();
             for op in [OverlayOp::Union, OverlayOp::Intersection] {
@@ -3283,7 +3270,7 @@ fn two_site_diagonal_lobe_does_not_open_unrelated_route_search() {
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     for ring in rings {
         let area = parse(ring);
-        assert_eq!(area.area(), 2.0625);
+        area.assert_exact_ring_area(2.0625);
         for end in [12, 15] {
             let line =
                 crate::io::parse_wkt(&format!("LINESTRING ZM(10 11 3 -9,{end} 11 5 -7)")).unwrap();
@@ -3441,7 +3428,7 @@ fn diagonal_separator_attachments_are_exact_proof_only() {
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     let source_gap = parse("LINESTRING(1 0.75,1 4.25)");
     for area in &shapes {
-        assert_eq!(area.area(), 14.0);
+        area.assert_exact_ring_area(14.0);
         assert!(!area.intersects(&source_gap).unwrap());
         for inputs in [[area, &line, &point], [&point, &line, area]] {
             let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
@@ -3455,7 +3442,7 @@ fn diagonal_separator_attachments_are_exact_proof_only() {
                 .unwrap()
                 .normalize()
                 .unwrap();
-            assert_eq!(out.area(), 16.0);
+
             assert!(out.intersects(&source_gap).unwrap());
             assert_eq!(out, want);
         }
@@ -3477,7 +3464,7 @@ fn dormant_separator_vertex_can_slide_without_becoming_a_drawn_station() {
     let expected = parse("GEOMETRYCOLLECTION ZM(POINT ZM(1 0 41 -19),POLYGON ZM((0 0 7 31,4 5 11 -4,4 9 13 37,0 4 17 71,0 0 7 31)))").normalize().unwrap();
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     for area in &shapes {
-        assert_eq!(area.area(), 15.0);
+        area.assert_exact_ring_area(15.0);
         for inputs in [[area, &apart], [&apart, area]] {
             let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
             let plan = Plan::build(&source, grid, OverlayOp::Union)
@@ -3580,7 +3567,7 @@ fn conserved_dead_boundaries_do_not_invent_a_joint_optional_contact() {
     let intersection = parse("POINT ZM(0 0 7 13)");
     for (area, pieces, original_area) in [(&areas[0], 2, 3.75), (&areas[1], 1, 4.0 - 1.0 / 1024.0)]
     {
-        assert_eq!(area.area(), original_area);
+        area.assert_exact_ring_area(original_area);
         for inputs in [[area, &blocker], [&blocker, area]] {
             let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
             let plan = Plan::build(&source, grid, OverlayOp::Union)
@@ -3622,12 +3609,9 @@ fn valid_members_keep_both_labels_when_their_only_native_face_is_shared() {
         .normalize()
         .unwrap();
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    assert_eq!(
-        a.intersection(&b, crate::geometry::Strictness::Lenient)
-            .unwrap()
-            .area(),
-        9.0 / 16.0
-    );
+    a.intersection(&b, crate::geometry::Strictness::Lenient)
+        .unwrap()
+        .assert_exact_ring_area(9.0 / 16.0);
     for inputs in [[&a, &b], [&b, &a]] {
         let run = |op| {
             overlay(&inputs, grid, op, CoordinateAxes::XYZM)
@@ -3653,7 +3637,7 @@ fn inactive_tangent_cannot_impose_an_off_cell_split_on_a_live_root() {
     );
     let line = parse("LINESTRING ZM(-1 0 30 13,3 0 30 13)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    assert_eq!(area.area(), 3.25 - 21.0 / 2048.0);
+    area.assert_exact_ring_area(3.25 - 21.0 / 2048.0);
     let union = parse("GEOMETRYCOLLECTION ZM(POLYGON ZM((0 0 20 13,2 3 10 13,2 5 10 13,0 2 10 13,0 0 20 13)),LINESTRING ZM(-1 0 30 13,0 0 20 13,3 0 30 13))").normalize().unwrap();
     let intersection = parse("POINT ZM(0 0 20 13)");
     for inputs in [[&area, &line], [&line, &area]] {
@@ -3707,7 +3691,7 @@ fn balanced_dead_axis_between_two_live_rims_has_no_attachment_obligation() {
     let left_interior = parse("POINT(0.25 1.625)");
     let intersection = parse("POINT ZM(0 0 20 13)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    assert_eq!(area.area(), 2.976_074_218_75);
+    area.assert_exact_ring_area(2.976_074_218_75);
     let mut unions = Vec::new();
     for inputs in [[&area, &line], [&line, &area]] {
         let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
@@ -3746,7 +3730,7 @@ fn relative_separator_uses_its_live_brackets_without_creating_a_site() {
     );
     let line = parse("LINESTRING ZM(-1 0 30 13,3 0 30 13)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    assert_eq!(area.area(), 2.84375);
+    area.assert_exact_ring_area(2.84375);
     let union = parse("GEOMETRYCOLLECTION ZM(POLYGON ZM((0 0 20 13,2 3 10 13,2 5 10 13,0 2 10 13,0 0 20 13)),LINESTRING ZM(-1 0 30 13,0 0 20 13,3 0 30 13))").normalize().unwrap();
     let intersection = parse("POINT ZM(0 0 20 13)");
     for inputs in [[&area, &line], [&line, &area]] {
@@ -3900,7 +3884,7 @@ fn cross_axis_proof_ports_preserve_two_live_pieces_without_new_contacts() {
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     let union = parse("GEOMETRYCOLLECTION ZM(POLYGON ZM((0 0 20 13,2 3 10 13,2 5 10 13,0 2 10 13,0 0 20 13)),LINESTRING ZM(-1 0 30 13,0 0 20 13,3 0 30 13))").normalize().unwrap();
     let intersection = parse("POINT ZM(0 0 20 13)");
-    assert_eq!(area.area(), 2.805_664_062_5);
+    area.assert_exact_ring_area(2.805_664_062_5);
     for inputs in [[&area, &line], [&line, &area]] {
         let source = ExactSourceInventory::from_shapes(&inputs).unwrap();
         let mut plan = Plan::build(&source, grid, OverlayOp::Union)
@@ -3948,7 +3932,7 @@ fn two_separators_on_one_shell_link_preserve_order() {
         "POLYGON((0 0,4 2,4 6,0 4,0 0),(0.75 0.375,1.25 0.625,1.25 4.625,0.75 4.375,0.75 0.375),(2.75 1.375,3.25 1.625,3.25 5.625,2.75 5.375,2.75 1.375))",
     );
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    assert_eq!(shape.area(), 12.0);
+    shape.assert_exact_ring_area(12.0);
     let source = ExactSourceInventory::from_shapes(&[&shape]).unwrap();
     let plan = Plan::build(&source, grid, OverlayOp::Union)
         .unwrap()
@@ -3976,7 +3960,7 @@ fn finite_cleaned_words_can_reach_the_bound_despite_unfinished_attachments() {
     let apart = parse("POINT Z(4 8 42)");
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
     let source = ExactSourceInventory::from_shapes(&[&area, &apart]).unwrap();
-    assert_eq!(area.area(), 4.0);
+    area.assert_exact_ring_area(4.0);
     for op in [OverlayOp::Union, OverlayOp::Intersection] {
         let mut plan = Plan::build(&source, grid, op).unwrap().unwrap();
         assert_eq!(plan.pieces().len(), 3);
@@ -3997,7 +3981,7 @@ fn finite_cleaned_words_can_reach_the_bound_despite_unfinished_attachments() {
         if op == OverlayOp::Intersection {
             assert!(out.is_empty());
         } else {
-            assert_eq!(out.area(), 6.0);
+            out.assert_exact_ring_area(6.0);
             // At the authored clock the proof binds directly to (1,1).
             // Move that station later, still in its inverse cell. The
             // authored event now lies on the incoming open link; its
@@ -4151,17 +4135,21 @@ fn assert_straight_piece_sides(
     );
 }
 
-#[test]
-fn steep_attachment_is_reconsidered_at_original_occurrence_clocks() {
+#[rstest::rstest]
+#[case::authored_polygon_first(false, false)]
+#[case::authored_point_first(false, true)]
+#[case::reversed_polygon_first(true, false)]
+#[case::reversed_point_first(true, true)]
+fn steep_attachment_is_reconsidered_at_original_occurrence_clocks(
+    #[case] reverse_winding: bool,
+    #[case] point_first: bool,
+) {
     let parse = |s| crate::io::parse_wkt(s).unwrap();
-    let forms = [
-        parse(
-            "POLYGON Z((0 0 7,4 16 7,4 20 7,0 4 7,0 0 7),(0.75 3 99,1.25 5 99,1.25 9 99,0.75 7 99,0.75 3 99))",
-        ),
-        parse(
-            "POLYGON Z((0 0 7,0 4 7,4 20 7,4 16 7,0 0 7),(0.75 3 99,0.75 7 99,1.25 9 99,1.25 5 99,0.75 3 99))",
-        ),
-    ];
+    let shape = parse(if reverse_winding {
+        "POLYGON Z((0 0 7,0 4 7,4 20 7,4 16 7,0 0 7),(0.75 3 99,0.75 7 99,1.25 9 99,1.25 5 99,0.75 3 99))"
+    } else {
+        "POLYGON Z((0 0 7,4 16 7,4 20 7,0 4 7,0 0 7),(0.75 3 99,1.25 5 99,1.25 9 99,0.75 7 99,0.75 3 99))"
+    });
     let apart = parse("POINT Z(8 22 42)");
     let straight = parse(
         "GEOMETRYCOLLECTION Z(POLYGON Z((0 0 7,4 16 7,4 20 7,0 4 7,0 0 7)),POINT Z(8 22 42))",
@@ -4169,69 +4157,74 @@ fn steep_attachment_is_reconsidered_at_original_occurrence_clocks() {
     .normalize()
     .unwrap();
     let grid = PlanarGrid::new((1.0, 1.0), (0.0, 0.0));
-    let expected=parse("GEOMETRYCOLLECTION Z(POLYGON Z((0 0 7,1 3 7,1 5 7,4 16 7,4 20 7,1 9 7,1 7 7,0 4 7,0 0 7)),POINT Z(8 22 42))").normalize().unwrap();
-    for shape in &forms {
-        assert_eq!(shape.area(), 14.0);
-        for operands in [[shape, &apart], [&apart, shape]] {
-            let source = ExactSourceInventory::from_shapes(&operands).unwrap();
-            let mut plan = Plan::build(&source, grid, OverlayOp::Union)
-                .unwrap()
-                .unwrap();
-            assert_eq!(plan.pieces().len(), 2);
-            // x=1 lies on the long lower chord at y=4, outside both
-            // applicable source cells. The initial candidate cannot claim
-            // the separator or any incident field by such projection.
-            let Err(DrawingConflict::Unfinished(evidence)) = plan
-                .draw(&source, OverlayOp::Union, CoordinateAxes::XYZ)
-                .unwrap()
-            else {
-                panic!("blind attachment");
-            };
-            assert!(evidence.iter().all(|reason| reason.clock.is_some()));
-            assert_eq!(
-                evidence
-                    .iter()
-                    .map(|reason| reason.occurrence.link)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len(),
-                2
-            );
-            assert_straight_piece_sides(&mut plan, &source, 0.0, [4.0, 8.0]);
-            assert_eq!(
-                overlay(&operands, grid, OverlayOp::Union, CoordinateAxes::XYZ)
-                    .unwrap()
-                    .unwrap()
-                    .normalize()
-                    .unwrap(),
-                straight
-            );
-            assert!(
-                overlay(
-                    &operands,
-                    grid,
-                    OverlayOp::Intersection,
-                    CoordinateAxes::XYZ
-                )
-                .unwrap()
-                .unwrap()
-                .is_empty()
-            );
-            let out = plan
-                .reconsider(
-                    &source,
-                    OverlayOp::Union,
-                    CoordinateAxes::XYZ,
-                    DrawingConflict::Unfinished(evidence),
-                    &mut |_| Ok(None),
-                )
-                .unwrap()
-                .unwrap()
-                .normalize()
-                .unwrap();
-            assert_eq!(out.area(), 16.0);
-            assert_eq!(out, expected);
-        }
-    }
+    let expected = parse(
+        "GEOMETRYCOLLECTION Z(POLYGON Z((0 0 7,1 3 7,1 5 7,4 16 7,4 20 7,1 9 7,1 7 7,0 4 7,0 0 7)),POINT Z(8 22 42))",
+    )
+    .normalize()
+    .unwrap();
+    shape.assert_exact_ring_area(14.0);
+    let operands = if point_first {
+        [&apart, &shape]
+    } else {
+        [&shape, &apart]
+    };
+    let source = ExactSourceInventory::from_shapes(&operands).unwrap();
+    let mut plan = Plan::build(&source, grid, OverlayOp::Union)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.pieces().len(), 2);
+    // x=1 lies on the long lower chord at y=4, outside both
+    // applicable source cells. The initial candidate cannot claim
+    // the separator or any incident field by such projection.
+    let Err(DrawingConflict::Unfinished(evidence)) = plan
+        .draw(&source, OverlayOp::Union, CoordinateAxes::XYZ)
+        .unwrap()
+    else {
+        panic!("blind attachment");
+    };
+    assert!(evidence.iter().all(|reason| reason.clock.is_some()));
+    assert_eq!(
+        evidence
+            .iter()
+            .map(|reason| reason.occurrence.link)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        2
+    );
+    assert_straight_piece_sides(&mut plan, &source, 0.0, [4.0, 8.0]);
+    assert_eq!(
+        overlay(&operands, grid, OverlayOp::Union, CoordinateAxes::XYZ)
+            .unwrap()
+            .unwrap()
+            .normalize()
+            .unwrap(),
+        straight
+    );
+    assert!(
+        overlay(
+            &operands,
+            grid,
+            OverlayOp::Intersection,
+            CoordinateAxes::XYZ
+        )
+        .unwrap()
+        .unwrap()
+        .is_empty()
+    );
+    let out = plan
+        .reconsider(
+            &source,
+            OverlayOp::Union,
+            CoordinateAxes::XYZ,
+            DrawingConflict::Unfinished(evidence),
+            &mut |_| Ok(None),
+        )
+        .unwrap()
+        .unwrap()
+        .normalize()
+        .unwrap();
+
+    assert_eq!(out, expected);
 }
 
 #[test]
@@ -4285,7 +4278,7 @@ fn collapsed_spanning_hole_retains_two_source_pieces_without_marks_or_fields() {
     for shape in [&shape, &reverse] {
         assert!(shape.intersects(&left).unwrap() && shape.intersects(&right).unwrap());
         assert!(!shape.intersects(&gap).unwrap());
-        assert_eq!(shape.area(), 10.5);
+        shape.assert_exact_ring_area(10.5);
         let source = ExactSourceInventory::from_shapes(&[shape]).unwrap();
         let plan = Plan::build(&source, grid, OverlayOp::Union)
             .unwrap()
@@ -4301,7 +4294,7 @@ fn collapsed_spanning_hole_retains_two_source_pieces_without_marks_or_fields() {
             .normalize()
             .unwrap();
         assert!(out.intersects(&gap).unwrap());
-        assert_eq!(out.area(), 12.0);
+
         assert_eq!(out, expected);
     }
 }
@@ -4351,7 +4344,13 @@ fn rescues_an_avoidable_loss_beside_a_surviving_piece_of_the_same_member() {
 fn unchanged_sparse_areal_candidate_needs_no_route_search() {
     let shape = crate::io::parse_wkt("POLYGON((0 0,1 0,1 1,0 1,0 0))").unwrap();
     let source = ExactSourceInventory::from_shapes(&[&shape]).unwrap();
-    let grid = PlanarGrid::new((2.0_f64.powi(-40), 2.0_f64.powi(-40)), (0.0, 0.0));
+    let grid = PlanarGrid::new(
+        (
+            crate::geometry::numerics::product::exact_power_of_two(-40),
+            crate::geometry::numerics::product::exact_power_of_two(-40),
+        ),
+        (0.0, 0.0),
+    );
     let plan = Plan::build(&source, grid, OverlayOp::Union)
         .unwrap()
         .unwrap();

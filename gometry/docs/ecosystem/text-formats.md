@@ -19,10 +19,10 @@ opt in.
 | [EWKB](#wkb-and-ewkb) / [EWKT](#wkt-and-ewkt) | Integer SRID | Not stored; Planar unless declared on import | Not stored | Both preserved |
 | [GeoJSON](#geojson) / [`__geo_interface__`](#__geo_interface__) | WGS 84 lon/lat; no source CRS label | Planar | Not stored | Z preserved; M rejected |
 | [GeoArrow](arrow.md) | PROJJSON | Declared Planar or Spherical edges | gometry extension metadata | Both preserved |
-| [GeoParquet](arrow.md#geoparquet-durable-columnar-storage) | PROJJSON | Declared Planar or Spherical edges | Decimal year metadata | Both preserved |
+| [GeoParquet](arrow.md#geoparquet-durable-columnar-storage) | PROJJSON | Declared Planar or Spherical edges | Decimal year metadata | Z preserved; M requires `encoding='geometry'` |
 | [pandas](dataframes.md#pandas-geometry-storage) | Preserved | Preserved | Preserved | Both preserved |
 | [GeoPandas](dataframes.md#geopandas-interchange) | Preserved | Planar only; non-Planar export is rejected | Not stored | Preserved where the peer supports them |
-| [Polars](dataframes.md#polars-binary-storage) | EWKB SRID, unless dropped | Not stored; Planar unless declared on import | Not stored | Both preserved |
+| [Polars](dataframes.md#polars-binary-storage) | EWKB SRID when encodable; otherwise not stored | Not stored; Planar unless declared on import | Not stored | Both preserved |
 | [Pickle](#pickle-multiprocessing-and-copies) | Preserved | Preserved, including selected polygon interiors | Preserved | Both preserved |
 
 Coordinate formats omit an epoch when they have no epoch field; serialization
@@ -71,8 +71,11 @@ print('from EWKB crs:', gm.from_wkb(ewkb).crs)
     [`CRS(4326) == CRS("OGC:CRS84")`][gometry.CRS] stays `False`, and a bare EWKB round-trip
     therefore loses the OGC spelling:
 
-    ```python title="partial: requires the preceding WKB setup"
-    from_wkb(Point(10, 50, crs="OGC:CRS84").to_wkb(srid='auto')).crs
+    ```python exec="on" source="block" result="text"
+    import gometry as gm
+
+    point = gm.Point(10, 50, space=gm.Space(crs="OGC:CRS84"))
+    print(gm.from_wkb(point.to_wkb(srid="auto")).crs)
     ```
 
     Pass `crs="OGC:CRS84"` at decode to restore the alias when the embedded SRID

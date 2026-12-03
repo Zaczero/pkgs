@@ -345,17 +345,23 @@ mod multipart_storage_tests {
 
     #[test]
     fn public_materialize_detaches_parent_validity_windows() {
+        // A three-row slice straddles a byte boundary in both parent sizes.
+        let middle = if cfg!(miri) { 16 } else { 2048 };
+        let parent_len = middle * 2 + 1;
         for wkt in [
             "POINT(3 4)",
             "LINESTRING(3 4,5 6)",
             "POLYGON((0 0,2 0,2 2,0 0))",
         ] {
             let shape = parse_wkt(wkt).unwrap();
-            let source = PyGeometryArray::from_shapes(vec![shape.clone(); 4097], Space::default())
-                .unwrap()
-                .with_missing_mask(ValidityMask::from_sparse(4097, &[2048]))
+            let source =
+                PyGeometryArray::from_shapes(vec![shape.clone(); parent_len], Space::default())
+                    .unwrap()
+                    .with_missing_mask(ValidityMask::from_sparse(parent_len, &[middle]))
+                    .unwrap();
+            let selected = source
+                .gather_logical_row_range(middle - 1..middle + 2)
                 .unwrap();
-            let selected = source.gather_logical_row_range(2047..2050).unwrap();
             let source_mask = selected.missing().unwrap();
             let (source_bytes, source_offset) = source_mask.arrow_bitmap();
             assert_ne!(

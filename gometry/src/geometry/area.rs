@@ -5,7 +5,7 @@ use std::simd::num::SimdFloat as _;
 
 use crate::error::Result;
 use crate::geographic::{ChartPole, FullTurnPole, GeographicFrame, Latitude};
-use crate::geometry::access::{REDUCE_LANES, ReduceSimd, crossover, simd_reduce_f64};
+use crate::geometry::access::{REDUCE_LANES, ReduceSimd, crossover};
 use crate::geometry::numerics::product::ExactSign;
 use crate::geometry::numerics::product_sum::ExactSum;
 use crate::geometry::tessellation::exact::{ExactDyadic, round_ratio};
@@ -20,6 +20,7 @@ mod sign;
 
 pub(crate) use self::exact::{ExactFactorialArea, ExactRationalArea};
 pub(in crate::geometry) use self::lifted::lifted_ring_area_sign;
+pub(in crate::geometry) use self::polygon::exact_shape_area;
 #[cfg(test)]
 pub(crate) use self::polygon::open_point_cycle_magnitude;
 pub(crate) use self::polygon::{
@@ -45,6 +46,19 @@ pub(crate) struct AreaMeasure(f64);
 impl AreaMeasure {
     pub(crate) const fn get(self) -> f64 {
         self.0
+    }
+}
+
+#[cfg(test)]
+impl crate::geometry::Shape {
+    /// Check exact shell-minus-holes area for linear fixture rings. The caller
+    /// owns collection overlap semantics; this is not a floating measurement.
+    #[track_caller]
+    pub(in crate::geometry) fn assert_exact_ring_area(&self, expected: f64) {
+        assert_eq!(
+            exact_shape_area(self).unwrap(),
+            ExactDyadic::from_f64(expected)
+        );
     }
 }
 

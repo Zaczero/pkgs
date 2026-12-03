@@ -126,7 +126,7 @@ fn exact_owner_work_reuses_shared_collection_slices(#[case] depth: usize) {
         let leaf_members = match tier {
             CentroidDimension::Areal => 2,
             CentroidDimension::Lineal => 0,
-            CentroidDimension::Puntal => 4,
+            CentroidDimension::Puntal | CentroidDimension::StoredStations => 4,
         };
         let expected_member_slots = depth
             .checked_mul(2)

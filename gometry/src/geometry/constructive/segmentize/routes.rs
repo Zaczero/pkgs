@@ -282,7 +282,7 @@ impl RouteSource<'_> {
                     };
                     let parameter = |answer| match answer {
                         crate::geometry::PointEdgeQueryResult::Minimum(minimum) => {
-                            Ok(minimum.parameter)
+                            Ok(minimum.field_clock())
                         },
                         crate::geometry::PointEdgeQueryResult::Excluded
                         | crate::geometry::PointEdgeQueryResult::Within { .. }
@@ -293,7 +293,7 @@ impl RouteSource<'_> {
                             Err(GeometryErrorKind::message("source edge projection failed"))
                         },
                     };
-                    let (source_parameter, source_curve) = match &curve {
+                    let (parameter, source_curve) = match &curve {
                         RouteSourceCurve::Chart(_, edge) => {
                             let answer =
                                 metric.point_edge_query(point, edge, 0.0, query, &mut scratch)?;
@@ -311,7 +311,7 @@ impl RouteSource<'_> {
                                     &mut scratch,
                                 )?)?
                             } else {
-                                0.0
+                                ExactRational::zero()
                             };
                             (source_parameter, ordinates::SourceArcCurve::Spherical {
                                 frame,
@@ -319,7 +319,6 @@ impl RouteSource<'_> {
                         },
                         RouteSourceCurve::Cartesian(_) => unreachable!(),
                     };
-                    let parameter = ExactRational::from_f64(source_parameter);
                     let request = crate::geometry::ordinates::SourceArcRequest::evaluated(
                         &records,
                         axes,

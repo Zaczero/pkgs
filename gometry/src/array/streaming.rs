@@ -933,7 +933,29 @@ impl StreamingPolygons {
 #[cfg(test)]
 mod demotion_tests {
     use super::*;
+    use crate::geometry::space::GeometryModel;
     use crate::geometry::{MColumn, Point, Ring, SharedSlice};
+
+    /// Both packing tests begin with admitted WGS 84 metadata. Native runs
+    /// also verify the fixture against PROJ; Miri exercises the same packed
+    /// rows without depending on a foreign CRS lookup to create the fixture.
+    fn wgs84_surface(model: GeometryModel, epoch: Option<f64>) -> Space {
+        let frame = epoch.map_or_else(
+            || crate::Frame::Crs("EPSG:4326".into()),
+            |value| crate::Frame::CrsEpoch("EPSG:4326".into(), value),
+        );
+        let restored = Space::restored(frame, model);
+        #[cfg(not(miri))]
+        assert_eq!(
+            restored,
+            Space::new(
+                crate::Frame::new(restored.crs_owned(), epoch).unwrap(),
+                model
+            )
+            .unwrap()
+        );
+        restored
+    }
 
     fn xy_line(points: &[(f64, f64)]) -> Shape {
         let coords = CoordSeq::try_from_points(
@@ -1176,7 +1198,6 @@ mod demotion_tests {
 
     #[test]
     fn packed_surface_rows_keep_full_selection_through_missing_and_gathers() {
-        use crate::geometry::space::GeometryModel;
         use crate::geometry::types::{PolygonRegion, SurfaceRing, SurfaceSide};
 
         let Shape::Polygon(square) = xy_square() else {
@@ -1186,11 +1207,7 @@ mod demotion_tests {
             SurfaceRing::new(square.shell().unwrap().clone(), SurfaceSide::Right),
             Vec::new(),
         );
-        let space = Space::new(
-            crate::Frame::new(Some("EPSG:4326".into()), Some(2020.25)).unwrap(),
-            GeometryModel::Chart,
-        )
-        .unwrap();
+        let space = wgs84_surface(GeometryModel::Chart, Some(2020.25));
         let mut stream = StreamingShapes::new();
         stream.try_push_missing().unwrap();
         stream.try_push(Shape::Polygon(Polygon::full())).unwrap();
@@ -1306,12 +1323,7 @@ mod demotion_tests {
 
     #[test]
     fn uniform_surface_packing_and_bulk_append_keep_boundary_free_full_rows() {
-        use crate::geometry::space::GeometryModel;
-        let space = Space::new(
-            crate::Frame::new(Some("EPSG:4326".into()), None).unwrap(),
-            GeometryModel::Spherical,
-        )
-        .unwrap();
+        let space = wgs84_surface(GeometryModel::Spherical, None);
         let source = PyGeometryArray::from_shapes(
             vec![
                 Shape::Polygon(Polygon::full()),

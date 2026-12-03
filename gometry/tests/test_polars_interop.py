@@ -150,6 +150,15 @@ def test_missing_rows_round_trip_as_polars_nulls() -> None:
     assert restored.is_missing.tolist() == [False, True, False]
 
 
+def test_feature_frame_preserves_empty_geometry_name() -> None:
+    point = gm.Point(1, 2, space=gm.Space(crs=4326))
+    features = gm.Features.from_columns([point], columns={'column_0': ['label']})
+    frame = features.to_polars(geometry='')
+    assert frame.columns == ['', 'column_0']
+    assert gm.from_polars(frame[''])[0] == point
+    assert frame['column_0'].to_list() == ['label']
+
+
 def test_from_polars_rejects_non_binary_series() -> None:
     with pytest.raises((TypeError, ValueError), match=r'WKB|bytes|binary'):
         gm.from_polars(pl.Series('geometry', [1, 2, 3]))

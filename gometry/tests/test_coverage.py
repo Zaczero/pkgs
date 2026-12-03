@@ -1949,3 +1949,77 @@ def test_coverage_clean_deterministic_jitter_corpus() -> None:
         union_in = gm.union_all(list(arr)).area
         union_out = gm.union_all([g for g in out if not g.is_empty]).area
         assert union_out == pytest.approx(union_in, rel=1e-06)
+
+
+def test_fully_matched_edges_still_require_opposite_interiors() -> None:
+    # Every edge appears exactly twice, yet the large polygon overlaps both
+    # halves. No two entire rows have identical bounds or boundary segments.
+    parent = gm.from_wkt('POLYGON ((0 0,1 0,2 0,2 1,1 1,0 1,0 0))')
+    left, right = gm.box(0, 0, 1, 1), gm.box(1, 0, 2, 1)
+    rows = gm.GeometryArray([right, None, parent, left])[[2, 1, 3, 0]]
+    assert not gm.coverage_is_valid(rows)
+    edges = gm.coverage_invalid_edges(rows)
+    assert edges[1] is None
+    assert all(not edges[row].is_empty for row in (0, 2, 3))
+    with pytest.raises(gm.InvalidGeometryError):
+        gm.coverage_union_all(rows)
+    with pytest.raises(gm.InvalidGeometryError):
+        gm.coverage_simplify(rows, 0)
+    cleaned = gm.coverage_clean(rows, overlap_rule='min_index')
+    assert gm.equals(cleaned[0], parent)
+    assert cleaned[1] is None and cleaned[2].is_empty and cleaned[3].is_empty
+
+
+@pytest.mark.parametrize('padding', [0, 64])
+def test_rank_cartesian_coverage_before_rounding_area(padding: int) -> None:
+    # The triangular notch is smaller than one ULP of the reported area. It
+    # must nevertheless decide ownership in both inline and tree row sets.
+    eps = 2.0**-30
+    smaller = gm.Polygon([(0, eps), (eps, 0), (1, 0), (1, 1), (0, 1)])
+    larger = gm.box(0, 0, 1, 1)
+    assert smaller.area == larger.area
+    empties = [gm.from_wkt('POLYGON EMPTY')] * padding
+    point = gm.Point(0.5, 0.5)
+    for first, last, rule in (
+        (smaller, larger, 'max_area'),
+        (larger, smaller, 'min_area'),
+    ):
+        cleaned = gm.coverage_clean(
+            [first, *empties, last], grid_size=0, overlap_rule=rule
+        )
+        assert not gm.covers(cleaned[0], point)
+        assert gm.covers(cleaned[-1], point)
+
+
+@pytest.mark.parametrize('rule', ['min_area', 'max_area'])
+def test_equal_area_parcels_choose_lowest_gathered_row(
+    rule: Literal['min_area', 'max_area'],
+) -> None:
+    # Each box has area two and they overlap by one. Reversing the packed
+    # rows swaps the winning source but the first logical row always owns two.
+    parcels = gm.boxes([0, 1], [0, 0], [2, 3], [1, 1])
+    for selection in ([0, 1], [1, 0]):
+        cleaned = gm.coverage_clean(parcels[selection], overlap_rule=rule)
+        assert cleaned.area.tolist() == [2.0, 1.0]
+
+
+def test_packed_union_admits_only_selected_polygon_boundaries() -> None:
+    import shapely
+
+    # The first face is deliberately concave, the second has a hole. Reverse
+    # their row order, keep the null slot and leave the invalid bow-tie out.
+    rows = gm.from_wkt([
+        'POLYGON ((0 0, 3 0, 3 2, 1 1, 0 2, 0 0))',
+        None,
+        'POLYGON ((3 0, 6 0, 6 2, 3 2, 3 0), (4 0.5, 5 0.5, 5 1.5, 4 1.5, 4 0.5))',
+        'POLYGON ((10 0, 12 2, 10 2, 12 0, 10 0))',
+    ])
+    result = gm.coverage_union_all(rows[[2, 1, 0]])
+    expected = shapely.from_wkt(
+        'POLYGON ((0 0, 6 0, 6 2, 3 2, 1 1, 0 2, 0 0), (4 0.5, 5 0.5, 5 1.5, 4 1.5, 4 0.5))'
+    )
+    assert shapely.equals(shapely.from_wkb(result.to_wkb()), expected)
+    with pytest.raises(gm.InvalidGeometryError, match='valid polygonal coverage'):
+        gm.coverage_union_all(rows[[2, 1, 0, 3]])
+    with pytest.raises(gm.InvalidGeometryError, match='valid polygonal coverage'):
+        gm.coverage_union_all(rows[[2, 0, 2]])

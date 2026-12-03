@@ -732,7 +732,8 @@ fn threshold_search_certifies_near_endpoint_minima_from_derivative_sign(#[case] 
 }
 #[test]
 fn exhausted_threshold_and_cutoff_straddles_preserve_unresolved_bounds() {
-    let exhausted = PointEdgeMinimum {
+    let exhausted = || PointEdgeMinimum {
+        chart_contact: None,
         distance: 2.0,
         parameter: 0.5,
         origin: PointEdgeSampleOrigin::Interior,
@@ -740,7 +741,7 @@ fn exhausted_threshold_and_cutoff_straddles_preserve_unresolved_bounds() {
         evaluations: MAX_POINT_EDGE_MINIMUM_EVALUATIONS,
         budget_exhausted: true,
     };
-    let threshold = finalize_query(exhausted, f64::INFINITY, Some(1.0));
+    let threshold = finalize_query(exhausted(), f64::INFINITY, Some(1.0));
     assert!(
         matches!(threshold, PointEdgeQueryResult::Unresolved {
             lower_bound: 0.0,
@@ -749,7 +750,7 @@ fn exhausted_threshold_and_cutoff_straddles_preserve_unresolved_bounds() {
         "lower=0, limit=1, best=2 must remain unresolved: {threshold:?}"
     );
 
-    let minimum = finalize_query(exhausted, 1.0, None);
+    let minimum = finalize_query(exhausted(), 1.0, None);
     assert!(
         matches!(
             minimum,
@@ -766,7 +767,7 @@ fn exhausted_threshold_and_cutoff_straddles_preserve_unresolved_bounds() {
     let outside = finalize_query(
         PointEdgeMinimum {
             lower_bound: 1.25,
-            ..exhausted
+            ..exhausted()
         },
         f64::INFINITY,
         Some(1.0),
@@ -779,7 +780,7 @@ fn exhausted_threshold_and_cutoff_straddles_preserve_unresolved_bounds() {
         PointEdgeMinimum {
             distance: 0.5,
             lower_bound: 0.0,
-            ..exhausted
+            ..exhausted()
         },
         f64::INFINITY,
         Some(1.0),
@@ -790,7 +791,7 @@ fn exhausted_threshold_and_cutoff_straddles_preserve_unresolved_bounds() {
         PointEdgeMinimum {
             distance: 0.0,
             lower_bound: 0.0,
-            ..exhausted
+            ..exhausted()
         },
         f64::INFINITY,
         Some(0.0),

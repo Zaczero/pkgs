@@ -761,7 +761,10 @@ impl Config {
                 //
                 // Note that for other generators, though, this *overrides*
                 // things like the optimization flags, which is bad.
-                if generator.is_none() && msvc {
+                // A project using CMP0091 already selects the runtime on its
+                // targets. Replacing the configuration flags as well would
+                // discard CMake's optimization and NDEBUG settings.
+                if generator.is_none() && msvc && !self.defined("CMAKE_MSVC_RUNTIME_LIBRARY") {
                     let flag_var_alt = format!("CMAKE_{}_FLAGS_{}", kind, build_type_upcase);
                     if !self.defined(&flag_var_alt) {
                         let mut flagsflag = OsString::from("-D");
