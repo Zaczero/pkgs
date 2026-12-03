@@ -483,13 +483,38 @@ fn prescribed_partition_admits_capacity_and_exact_clock_copies() {
         )
         .unwrap_err()
     ));
-    let full = ChartNoder {
+    // No new interior cut does not mean zero generated nodes: the staged
+    // station is not an original endpoint and still consumes one record.
+    let noder = ChartNoder {
         frame: sources.frame,
         pieces: &wide_pieces,
         source: &sources,
-    }
-    .node_with_work(&mut super::super::ProofNodingGrowth, &mut Unmetered)
-    .unwrap();
+    };
+    let mut budget = ExpansionBudget::new("contact_test", "exact chart");
+    budget.add(GENERATED_ITEM_LIMIT - 1).unwrap();
+    let full = noder.node_with_work(&mut budget, &mut Unmetered).unwrap();
+    assert_eq!(budget.used(), GENERATED_ITEM_LIMIT);
+    let error = noder
+        .node_with_work(&mut budget, &mut Unmetered)
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Geometry(GeometryErrorKind::GeneratedOutputTooLarge {
+            operation: "contact_test",
+            ..
+        })
+    ));
+    let owns = |start: &ExactRational, end: &ExactRational| {
+        full.atoms
+            .iter()
+            .flat_map(|atom| atom.owners.iter())
+            .any(|owner| {
+                owner.source_range.start.try_cmp(start).unwrap().is_eq()
+                    && owner.source_range.end.try_cmp(end).unwrap().is_eq()
+            })
+    };
+    assert!(owns(&ExactRational::zero(), &wide));
+    assert!(owns(&wide, &ExactRational::one()));
     assert_eq!(known.atoms.len(), 2);
     assert_eq!(known.atoms.len(), full.atoms.len());
     for (a, b) in known.atoms.iter().zip(full.atoms.iter()) {
@@ -515,4 +540,59 @@ fn prescribed_partition_admits_capacity_and_exact_clock_copies() {
                 .is_eq()
         );
     }
+}
+
+#[test]
+fn full_noding_preserves_source_clocks_across_distinct_interior_cuts() {
+    use crate::geometry::Point;
+    // The reversed carrier receives two constructed intersections and one
+    // isolated original point. The intervening owner clocks are not dyadic.
+    let sources = inventory(degrees(), &[
+        line(&[(6., 0.), (0., 0.)]),
+        line(&[(2., -1.), (2., 1.)]),
+        line(&[(4., -1.), (4., 1.)]),
+        Shape::Point(Point::new_raw_xy(3., 0.)),
+        line(&[(8., 1.), (9., 1.)]),
+    ]);
+    let chart = sources
+        .node(&mut ExpansionBudget::new("contact_test", "exact chart"))
+        .unwrap();
+    let clock = |x| {
+        ExactRational::from_f64(6. - x)
+            .try_quotient(&ExactRational::from_f64(6.))
+            .unwrap()
+    };
+    let mut intervals = Vec::new();
+    for atom in &chart.atoms {
+        for owner in &atom.owners {
+            if owner.source_edge.0 == 0 {
+                assert!(owner.reversed);
+                let [left, right] = atom.ports.map(|id| chart.port(id).point.x.round().unwrap());
+                assert!(
+                    owner
+                        .source_range
+                        .start
+                        .try_cmp(&clock(right))
+                        .unwrap()
+                        .is_eq()
+                );
+                assert!(
+                    owner
+                        .source_range
+                        .end
+                        .try_cmp(&clock(left))
+                        .unwrap()
+                        .is_eq()
+                );
+                intervals.push((left, right));
+            }
+        }
+    }
+    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(intervals, [(0., 2.), (2., 3.), (3., 4.), (4., 6.)]);
+    let [root] = chart.source_point_ports.as_ref() else {
+        panic!("one original point")
+    };
+    assert_eq!(chart.port(*root).point.x.round().unwrap(), 3.);
+    assert_eq!(chart.atoms.len(), 9);
 }
