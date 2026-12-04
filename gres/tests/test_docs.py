@@ -3,7 +3,8 @@
 A complete example runs unchanged in a fresh database, with connection settings in the libpq
 environment as the pages describe. Where every ``print`` carries a trailing ``# value`` comment,
 standard output must reproduce those values in order. A block opening with ``# Partial:``
-depends on context stated in that comment, so it is only compiled.
+depends on context stated in that comment, so it is only compiled, on the interpreters its
+``CPython X.Y or later`` clause admits.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PAGES = [ROOT / 'README.md', *sorted((ROOT / 'docs').rglob('*.md'))]
 FENCE = re.compile(r'^```python[^\n]*\n(.*?)^```', re.MULTILINE | re.DOTALL)
 PRINTED = re.compile(r'^\s*print\(.*\)\s+# (.+)$')
+MINIMUM = re.compile(r'^# Partial: CPython (\d+)\.(\d+) or later')
 
 
 def _examples() -> list[tuple[str, str]]:
@@ -47,6 +49,11 @@ COMPLETE = [
 
 @pytest.mark.parametrize(('name', 'body'), PARTIAL, ids=[name for name, _ in PARTIAL])
 def test_partial_example_compiles(name: str, body: str) -> None:
+    if (minimum := MINIMUM.match(body)) and sys.version_info < (
+        int(minimum[1]),
+        int(minimum[2]),
+    ):
+        pytest.skip(f'example requires CPython {minimum[1]}.{minimum[2]} or later')
     compile(body, name, 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 
 
