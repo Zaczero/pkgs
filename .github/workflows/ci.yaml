@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      full-wheel-matrix:
+        description: Build all wheel ABIs on non-tag runs (tags already build all release wheels)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -137,6 +142,7 @@ jobs:
         if: steps.detect.outputs.selection != '[]' || steps.detect.outputs.lint-rust == 'true'
         env:
           SELECTION: ${{ steps.detect.outputs.selection }}
+          FULL_WHEEL_MATRIX: ${{ inputs.full-wheel-matrix == true }}
         run: |
           set -u
           python3 .github/scripts/matrix.py <<< "$SELECTION"

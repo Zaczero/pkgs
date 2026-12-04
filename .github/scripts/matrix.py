@@ -10,6 +10,10 @@ Policy (internal monorepo defaults — keep cost proportional to risk):
   supported minor on macOS and Windows.
 * Build runners: pure Python → ubuntu only; native → multi-arch including
   Windows ARM.
+* Gometry and h2corn validation build all Linux x64 ABIs. Other runners build
+  the ABIs used by installed tests or needed by sibling consumers, with a
+  newest-runtime smoke wheel on otherwise untested hosts. A package tag or
+  ``FULL_WHEEL_MATRIX=true`` restores every ABI for the selected package.
 * Development dependencies are installed for every cell. Packages whose native
   tooling lacks free-threaded builds supply a compatible ``freethreaded`` group.
 
@@ -22,6 +26,7 @@ Usage (from repo root):
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -74,6 +79,8 @@ NATIVE_BUILD_RUNNERS = {
     MACOS_TEST_RUNNER: 'macos-arm64',
 }
 PURE_BUILD_RUNNERS = [LINUX_TEST_RUNNER]
+VALIDATION_WHEEL_PACKAGES = {'gometry', 'h2corn'}
+SMOKE_ONLY_RUNNERS = {'macos-26-intel': '', 'windows-11-vs2026-arm': 't'}
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -312,7 +319,11 @@ def build_test_matrix(
 def optimized_abi(package: str, runtime: str) -> str:
     # Seven consecutive Gometry release-dist builds exceed the hosted job limit.
     # Keep both Linux libcs on the same runner, but never combine interpreters.
-    return 'cp' + runtime.replace('.', '') if package == 'gometry' else 'optimized'
+    return cpython_abi(runtime) if package == 'gometry' else 'optimized'
+
+
+def cpython_abi(runtime: str) -> str:
+    return 'cp' + runtime.replace('.', '')
 
 
 def resolve_matrix(
@@ -501,6 +512,35 @@ def resolve_matrix(
     return plan
 
 
+def validation_builds(
+    package: str, plan: dict[str, Any], required: set[str]
+) -> dict[str, dict[str, Any]]:
+    """Keep every assigned test batch and consumer wheel, plus a native smoke path."""
+    builds = {}
+    for name, cell in plan['builds'].items():
+        runner, abi = cell['runner'], cell['abi']
+        if runner == LINUX_TEST_RUNNER or name in required:
+            builds[name] = cell
+            continue
+        if abi == 'abi3t':
+            continue
+        runtimes = dict.fromkeys(
+            test['python-version']
+            for batch in cell['tests'].values()
+            for test in batch['runtimes']
+        )
+        if runner in SMOKE_ONLY_RUNNERS:
+            runtime = plan['primary-python'] + SMOKE_ONLY_RUNNERS[runner]
+            if abi == optimized_abi(package, runtime):
+                runtimes[runtime] = None
+        if runtimes:
+            builds[name] = {
+                **cell,
+                'cibw-build': ' '.join(f'{cpython_abi(v)}-*' for v in runtimes),
+            }
+    return builds
+
+
 def main() -> None:
     selection = json.load(sys.stdin)
     catalog = load_uv_catalog()
@@ -548,13 +588,25 @@ def main() -> None:
                 batch['provider-abis'] = (
                     abis[0] if len(abis) == 1 else '{' + ','.join(abis) + '}'
                 )
-    for provider in providers - selected:
-        plan = plans[provider]
-        plan['builds'] = {
-            name: cell
-            for name, cell in plan['builds'].items()
-            if name in required[provider]
-        }
+    ref = os.environ.get('GITHUB_REF', '')
+    full_wheel_matrix = os.environ.get('FULL_WHEEL_MATRIX') == 'true'
+    for package, plan in plans.items():
+        if package not in selected:
+            plan['builds'] = {
+                name: cell
+                for name, cell in plan['builds'].items()
+                if name in required[package]
+            }
+        elif (
+            package in VALIDATION_WHEEL_PACKAGES
+            and not full_wheel_matrix
+            and not ref.startswith(f'refs/tags/{package}/')
+        ):
+            plan['builds'] = validation_builds(
+                package, plan, required.get(package, set())
+            )
+        else:
+            continue
         plan['build-targets'] = list(plan['builds'])
     checks = [
         {'package': item['package'], 'crate': crates[item['package']]}

@@ -56,7 +56,9 @@ jobs:
         IMPORT_NAME ACTIONS_CACHE_SERVICE_V2 ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN
         MATURIN_PEP517_ARGS RUSTUP_TOOLCHAIN SCCACHE_GHA_ENABLED SCCACHE_GHA_RW_MODE SCCACHE_MULTILEVEL_CHAIN SOURCE_DATE_EPOCH
       CIBW_BEFORE_TEST_LINUX: $RUSTC_WRAPPER --show-stats
-      MATURIN_PEP517_ARGS: ${{ fromJson(inputs.build).abi == 'abi3t' && '--profile release-dist --locked --features pyo3/abi3t-py315' || '--profile release-dist --locked' }}
+      MATURIN_PEP517_ARGS: >-
+        --profile ${{ startsWith(github.ref, format('refs/tags/{0}/', inputs.package)) && 'release-dist' || 'release' }} --locked
+        ${{ fromJson(inputs.build).abi == 'abi3t' && '--features pyo3/abi3t-py315' || '' }}
       CIBW_TEST_COMMAND: ${{ fromJson(inputs.plan).wheel-test-command }}
 
     steps:
@@ -110,7 +112,9 @@ jobs:
         run: bash "$PACKAGE/tools/ci_before_build.sh"
 
       - name: Provision swap for the Gometry ARM64 wheel build
-        if: inputs.package == 'gometry' && fromJson(inputs.build).runner == 'ubuntu-26.04-arm'
+        if: >-
+          inputs.package == 'gometry' && fromJson(inputs.build).runner == 'ubuntu-26.04-arm' &&
+          startsWith(github.ref, format('refs/tags/{0}/', inputs.package))
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
