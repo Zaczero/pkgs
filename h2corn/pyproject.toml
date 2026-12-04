@@ -167,6 +167,10 @@ convention = "google"
 
 [tool.uv]
 sources = { pyo3stubs = { path = "../pyo3stubs", editable = true }, benchroom = { path = "../benchroom", editable = true } }
+# FastAPI 0.165.1 calls opentelemetry._logs.get_logger() with four arguments; the
+# deprecated alias in opentelemetry-api 1.46.0 accepts one, so every FastAPI
+# request in the test suite fails. Remove once FastAPI supports 1.46.
+constraint-dependencies = ["opentelemetry-api<1.46"]
 cache-keys = [
   { file = "pyproject.toml" },
   { file = "Cargo.toml" },
