@@ -191,8 +191,58 @@ jobs:
             fi
           done
 
-      - name: Test instrumented Rust and Python
-        run: bash .github/scripts/test_asan.sh
+      - name: Provision swap for the Gometry ASan job
+        if: inputs.package == 'gometry'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH" != github-hosted/Linux/X64 ]]; then
+            echo '::error::Expected a disposable GitHub-hosted Linux X64 runner'
+            exit 1
+          fi
+
+          # Keep existing swap and reserve disk for instrumented build artifacts.
+          target_mib=$((12 * 1024))
+          reserve_mib=$((12 * 1024))
+          total_kib=$(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)
+          [[ "$total_kib" =~ ^[0-9]+$ ]]
+          requested_mib=$((target_mib - total_kib / 1024))
+          if ((requested_mib <= 0)); then
+            printf 'Existing swap: %s KiB; no extra swap needed\n' "$total_kib"
+            exit 0
+          fi
+          disk_kib=$(df -Pk -- "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          [[ "$disk_kib" =~ ^[0-9]+$ ]]
+          available_mib=$((disk_kib / 1024 - reserve_mib))
+          printf 'ASan swap requested: %s MiB; disk available above reserve: %s MiB\n' \
+            "$requested_mib" "$available_mib"
+          if ((available_mib <= 0)); then
+            echo '::notice::Skipping additional ASan swap to preserve the 12 GiB disk reserve'
+            exit 0
+          fi
+          add_mib=$((requested_mib < available_mib ? requested_mib : available_mib))
+
+          # The disposable runner owns the active file until teardown.
+          swap_file=$(mktemp -- "$RUNNER_TEMP/gometry-asan-swap.XXXXXXXX")
+          trap 'rm -f -- "$swap_file"' EXIT
+          dd if=/dev/zero of="$swap_file" bs=1M count="$add_mib" conv=fsync status=none
+          mkswap -- "$swap_file"
+          sudo -n swapon -- "$swap_file"
+          trap - EXIT
+          swapon --show
+          free -h
+
+      - name: Build and install ASan wheel
+        if: fromJson(inputs.plan).type != 'rust'
+        run: bash .github/scripts/test_asan.sh --phase wheel
+
+      - name: Test instrumented Rust
+        run: bash .github/scripts/test_asan.sh --phase rust
+
+      - name: Test instrumented Python
+        if: fromJson(inputs.plan).type != 'rust'
+        run: bash .github/scripts/test_asan.sh --phase python
 
       - uses: ./.github/actions/test-diagnostics # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
         if: failure() || cancelled()
