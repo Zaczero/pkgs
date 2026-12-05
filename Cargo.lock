@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "osm_shortlink"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "pyo3",
  "thiserror",
