@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "blurhash_rs"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "pyo3",
  "thiserror",
