@@ -53,9 +53,23 @@ case "${RUNNER_OS:?}" in
     echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
     ;;
   Windows)
-    msys=/c/msys64
-    "$msys/usr/bin/bash.exe" -lc 'pacman --noconfirm --needed -S mingw-w64-ucrt-x86_64-postgis mingw-w64-ucrt-x86_64-openssl'
-    bindir="$msys/ucrt64/bin"
+    # Use the EDB server and its matching Windows PostGIS distribution.
+    root="$(cygpath -u "$RUNNER_TEMP")/gres-pg18"
+    mkdir -p "$root"
+    (
+      cd "$root"
+      curl -fsSLo postgres.zip https://get.enterprisedb.com/postgresql/postgresql-18.7-1-windows-x64-binaries.zip
+      curl -fsSLo postgis.zip https://download.osgeo.org/postgis/windows/pg18/postgis-bundle-pg18-3.7.0x64.zip
+      sha256sum -c <<'HASHES'
+ead0bbc27fb678fa24dcf86b738981323042abd073c744103bf7f3aed23f9a33  postgres.zip
+c24d2407b4a5b8a7511d8e6f400de0bac8c214d93323b409516eab89bb474077  postgis.zip
+HASHES
+      # Extract the server last so its own TLS and compression DLLs win.
+      /c/Windows/System32/tar.exe -xf postgis.zip --strip-components 1 '*/bin/*' '*/lib/*' '*/share/*'
+      /c/Windows/System32/tar.exe -xf postgres.zip --strip-components 1 'pgsql/bin/*' 'pgsql/lib/*' 'pgsql/share/*'
+      rm postgres.zip postgis.zip
+    )
+    bindir="$root/bin"
     ;;
   *) echo "Unsupported runner: $RUNNER_OS" >&2; exit 1 ;;
 esac

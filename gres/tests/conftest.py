@@ -63,6 +63,7 @@ class Postgres:
     port: int
     cert: Path
     password: str
+    log: Path
 
     @property
     def host(self) -> str:
@@ -230,15 +231,18 @@ class Postgres:
 
 
 @pytest.fixture(scope='session')
-def postgres() -> Iterator[Postgres]:
-    yield from _postgres_server()
+def postgres(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Postgres]:
+    yield from _postgres_server(tmp_path_factory.getbasetemp() / 'postgres.log')
 
 
 @pytest.fixture(scope='session', params=['digest', '32'])
-def postgres_pss(request: pytest.FixtureRequest) -> Iterator[tuple[Postgres, bool]]:
+def postgres_pss(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[Postgres, bool]]:
     """The server leaf uses RSA-PSS with SHA-384; its issuer uses ordinary RSA."""
     salt = request.param
     for server in _postgres_server(
+        tmp_path_factory.getbasetemp() / f'postgres-pss-{salt}.log',
         '-sha384',
         '-sigopt',
         'rsa_padding_mode:pss',
@@ -248,7 +252,7 @@ def postgres_pss(request: pytest.FixtureRequest) -> Iterator[tuple[Postgres, boo
         yield server, salt == 'digest'
 
 
-def _postgres_server(*leaf_signature: str) -> Iterator[Postgres]:
+def _postgres_server(log: Path, *leaf_signature: str) -> Iterator[Postgres]:
     initdb = shutil.which('initdb')
     if initdb is None:
         pytest.fail(
@@ -358,6 +362,7 @@ def _postgres_server(*leaf_signature: str) -> Iterator[Postgres]:
         hba = data / 'pg_hba.conf'
         validator = os.environ.get('GRES_TEST_OAUTH_VALIDATOR')
         auth_rules = 'hostnossl gres_tls_only all 127.0.0.1/32 reject\n'
+        auth_rules += 'hostssl postgres gres_trust_reader 127.0.0.1/32 trust\n'
         auth_rules += 'host postgres gres_md5_reader 127.0.0.1/32 md5\n'
         if os.name == 'nt':
             auth_rules += 'hostssl postgres gres_sspi_reader 127.0.0.1/32 sspi\n'
@@ -380,12 +385,12 @@ def _postgres_server(*leaf_signature: str) -> Iterator[Postgres]:
             if os.name != 'nt':
                 config.write(f'unix_socket_directories={quote(Path(directory))}\n')
         subprocess.run(
-            [pg_ctl, '-D', data, '-l', str(data / 'log'), '-w', '-t', '15', 'start'],
+            [pg_ctl, '-D', data, '-l', str(log), '-w', '-t', '15', 'start'],
             env=env,
             check=True,
         )
         try:
-            yield Postgres(directory, port, root, password)
+            yield Postgres(directory, port, root, password, log)
         finally:
             subprocess.run(
                 [pg_ctl, '-D', data, '-w', '-t', '15', '-m', 'immediate', 'stop'],

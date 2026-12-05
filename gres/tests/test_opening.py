@@ -165,7 +165,7 @@ def test_tls_policy_and_revocation(
     crl = tmp_path / 'revocation.pem'
     config = tmp_path / 'ca.cnf'
     config.write_text(
-        f'[ca]\ndefault_ca=issuer\n[issuer]\ndatabase={tmp_path}/index\ncertificate={postgres.cert}\nprivate_key={ca_dir}/ca.key\ndefault_md=sha256\ndefault_crl_days=1\ncrlnumber={tmp_path}/number\n'
+        f'[ca]\ndefault_ca=issuer\n[issuer]\ndatabase={tmp_path.as_posix()}/index\ncertificate={postgres.cert.as_posix()}\nprivate_key={ca_dir.as_posix()}/ca.key\ndefault_md=sha256\ndefault_crl_days=1\ncrlnumber={tmp_path.as_posix()}/number\n'
     )
     (tmp_path / 'index').touch()
     (tmp_path / 'number').write_text('01\n')
@@ -429,7 +429,7 @@ def test_oauth_discovery_on_verified_endpoint(
 
         db = remote(late)
         opening = asyncio.create_task(db.open())
-        log = postgres.cert.parent / 'data' / 'log'
+        log = postgres.log
         try:
             await asyncio.wait_for(entered.wait(), 3)
             receipts = log.read_bytes().count(b'connection received:')
@@ -1237,40 +1237,38 @@ def test_protocol_version_settings(
 
 
 def test_require_auth(postgres: Postgres, monkeypatch: pytest.MonkeyPatch) -> None:
-    def connect(host: str, **settings: Any) -> Connection:
-        return Connection(
-            host=host,
-            hostaddr='127.0.0.1' if host == 'localhost' else None,
+    async def opens(user: str, **settings: Any) -> None:
+        async with Connection(
+            host='localhost',
+            hostaddr='127.0.0.1',
             port=postgres.port,
             dbname='postgres',
-            user='gres_test',
+            user=user,
             password=postgres.password,
             sslrootcert=postgres.cert,
             **settings,
-        )
-
-    async def opens(host: str, **settings: Any) -> None:
-        async with connect(host, **settings) as db:
+        ) as db:
             assert await db.fetch_one('SELECT 1', row=scalar(int)) == 1
 
     async def run() -> None:
-        # TCP uses SCRAM; the Unix socket trusts the local user without a challenge.
-        tcp, local = 'localhost', postgres.host
-        await opens(tcp, require_auth='scram-sha-256')
-        await opens(tcp, require_auth='!password,!md5')
-        await opens(local, require_auth='none')
-        for host, refused, method in (
-            (tcp, 'password,md5', 'SCRAM'),
-            (tcp, '!scram-sha-256', 'SCRAM'),
-            (local, 'scram-sha-256', 'did not request authentication'),
+        async with postgres.connect() as admin:
+            await admin.execute('CREATE ROLE gres_trust_reader LOGIN')
+        scram, trusted = 'gres_test', 'gres_trust_reader'
+        await opens(scram, require_auth='scram-sha-256')
+        await opens(scram, require_auth='!password,!md5')
+        await opens(trusted, require_auth='none')
+        for user, refused, method in (
+            (scram, 'password,md5', 'SCRAM'),
+            (scram, '!scram-sha-256', 'SCRAM'),
+            (trusted, 'scram-sha-256', 'did not request authentication'),
         ):
             with pytest.raises(errors.ConfigurationError, match=method):
-                await opens(host, require_auth=refused)
+                await opens(user, require_auth=refused)
         for invalid in ('scram-sha-256,!md5', 'kerberos', 'md5,md5'):
             with pytest.raises(errors.ConfigurationError, match='require_auth'):
-                await opens(local, require_auth=invalid)
+                await opens(trusted, require_auth=invalid)
         monkeypatch.setenv('PGREQUIREAUTH', 'md5')
         with pytest.raises(errors.ConfigurationError, match='refuses SCRAM'):
-            await opens(tcp)
+            await opens(scram)
 
     asyncio.run(run())
