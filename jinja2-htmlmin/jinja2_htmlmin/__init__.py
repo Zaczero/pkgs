@@ -30,7 +30,7 @@ if TYPE_CHECKING:
         cls: type[HTMLMinParser]
 
 
-__version__ = '2.0.1'
+__version__ = '2.0.2'
 
 
 def _make_placeholder_prefix(source: str) -> str:
