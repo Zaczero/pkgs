@@ -21,11 +21,13 @@ use super::{
 use crate::config::{ConfiguredResponseHeader, ResponseHeaderConfig};
 use crate::error::{AsgiContainer, AsgiError, ErrorKind, HttpResponseError, WebSocketError};
 use crate::h2::frame::StreamId;
+use crate::http::app::HttpSendState;
 use crate::http::header::{
     ResponseConnectionDirective, inspect_response_headers,
     prepare_fixed_length_response_headers_with_scan,
 };
 use crate::http::types::status_code;
+use crate::pyloop::ShardHandle;
 use crate::runtime::H2InputCreditQueue;
 
 #[derive(Debug)]
@@ -67,6 +69,37 @@ impl EventSource for CountingEventSource {
 
 fn init_python() {
     Python::initialize();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn finished_http_receive_does_not_need_a_live_pump() {
+    init_python();
+    Python::attach(|py| -> PyResult<()> {
+        // A transient shard owner can outlive the reader detached at shutdown.
+        let shard = ShardHandle::test_stub(py);
+        let (send, buffer) = HttpSendState::new();
+        let receive = super::PyHttpReceive::new_no_body(&shard, send);
+        drop(buffer);
+        let globals = PyDict::new(py);
+        globals.set_item("receive", Py::new(py, receive)?)?;
+        py.run(
+            c_str!(
+                r#"
+import asyncio
+
+async def check():
+    assert (await receive())['type'] == 'http.request'
+    assert (await receive())['type'] == 'http.disconnect'
+
+asyncio.run(check())
+"#
+            ),
+            Some(&globals),
+            None,
+        )
+    })
+    .unwrap();
 }
 
 #[test]

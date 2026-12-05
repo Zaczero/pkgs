@@ -325,15 +325,13 @@ impl HttpSendState {
     ///
     /// Keep the returned registration alive while the observer is needed;
     /// dropping it unregisters the callback. If the request has already
-    /// finished, the callback runs immediately and there is no registration.
-    pub(crate) fn on_request_finished(
+    /// finished, return `None` without invoking the callback.
+    pub(crate) fn register_finish_waiter(
         &self,
         waiter: impl FnOnce() + Send + pyo3::marker::Ungil + 'static,
     ) -> Option<FinishedRegistration> {
         let mut inner = self.shared.events.lock();
         if matches!(inner.state.mode, HttpSendMode::Closed) {
-            drop(inner);
-            waiter();
             return None;
         }
         let mut slot = inner.state.next_finished_waiter;
@@ -1464,7 +1462,7 @@ mod tests {
     #[tokio::test]
     async fn logical_close_does_not_resolve_the_request_finished_waiters() {
         // `http.disconnect` means the exchange reached the peer, not that the
-        // application ran out of legal sends. Keeping `on_request_finished` on
+        // application ran out of legal sends. Keeping `register_finish_waiter` on
         // physical closure is what separates the two; collapsing the phase into
         // the mode would fire it as soon as a terminal body was accepted.
         let (send_state, mut send_buffer) = HttpSendState::new();
@@ -1476,7 +1474,7 @@ mod tests {
         let fired = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&fired);
         let _registration =
-            send_state.on_request_finished(move || flag.store(true, Ordering::SeqCst));
+            send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
         assert!(
             !fired.load(Ordering::SeqCst),
             "a closed send gate is not a finished request"
@@ -1495,10 +1493,10 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
-        let first = send_state.on_request_finished(move || flag.store(true, Ordering::SeqCst));
+        let first = send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
         drop(first);
         let flag = Arc::clone(&active);
-        let second = send_state.on_request_finished(move || flag.store(true, Ordering::SeqCst));
+        let second = send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
 
         send_buffer.close_outbound();
         drop(second);
@@ -1513,8 +1511,8 @@ mod tests {
             let active = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&active);
             let retained =
-                send_state.on_request_finished(move || flag.store(true, Ordering::SeqCst));
-            let discarded = send_state.on_request_finished(|| {});
+                send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
+            let discarded = send_state.register_finish_waiter(|| {});
             let barrier = Arc::new(Barrier::new(2));
             std::thread::scope(|scope| {
                 let other_barrier = Arc::clone(&barrier);
@@ -1541,13 +1539,12 @@ mod tests {
                 let other_barrier = Arc::clone(&barrier);
                 let registration = scope.spawn(move || {
                     other_barrier.wait();
-                    send_state.on_request_finished(move || flag.store(true, Ordering::SeqCst))
+                    send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst))
                 });
                 barrier.wait();
                 send_buffer.close_outbound();
                 let registration = registration.join().unwrap();
-                assert!(fired.load(Ordering::SeqCst));
-                drop(registration);
+                assert_eq!(fired.load(Ordering::SeqCst), registration.is_some());
             });
         }
     }

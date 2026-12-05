@@ -752,16 +752,19 @@ fn disconnect_when_finished<'py>(
     shard: &WeakShard,
     finished: &HttpSendState,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let Some(shard) = shard.upgrade() else {
-        return ready_awaitable(
+    let ready_disconnect = || {
+        ready_awaitable(
             py,
             build_http_inbound_event(py, HttpInboundEvent::HttpDisconnect)?,
-        );
+        )
+    };
+    let Some(shard) = shard.upgrade() else {
+        return ready_disconnect();
     };
     let fut = new_rust_future(py, &shard)?;
     let waiter_fut = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
     let waiter_shard = Arc::downgrade(&shard);
-    let registration = finished.on_request_finished(move || {
+    let Some(registration) = finished.register_finish_waiter(move || {
         if let Some(shard) = waiter_shard.upgrade() {
             shard.push(PumpEvent::Resolve {
                 fut: waiter_fut,
@@ -770,9 +773,11 @@ fn disconnect_when_finished<'py>(
                 })),
             });
         }
-    });
-    if let Some(registration) = registration {
-        fut.get().set_finished_registration(registration);
-    }
+    }) else {
+        // A shard may still have owners after its pump has detached. Once
+        // the exchange is finished no pump turn is needed or guaranteed.
+        return ready_disconnect();
+    };
+    fut.get().set_finished_registration(registration);
     Ok(fut.into_bound(py).into_any())
 }
