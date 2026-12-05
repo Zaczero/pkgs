@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from zipfile import ZipFile
 
 import pytest
 from benchroom.sampling import SamplingPolicy, assess_ratios
@@ -497,11 +496,6 @@ def prevalidated_receipt_boundary(
         'python_member_hashes',
         lambda _root: subject['source']['python_members'],
     )
-    monkeypatch.setattr(
-        bench_driver,
-        '_EVIDENCE_ROOT',
-        tmp_path / 'docs' / 'assets' / 'benchmark-runs',
-    )
     return subject
 
 
@@ -592,7 +586,7 @@ def _harness_git_fixture(tmp_path: Path) -> tuple[Path, str]:
     package_root = repository / 'gometry'
     for relative, contents in {
         'benches/drivers/bench.py': 'measurement = 1\n',
-        'benches/results/current/summary.md': 'old result\n',
+        'benches/results/docs.json': 'old result\n',
         'docs/about/benchmarks.md': 'benchmark documentation\n',
     }.items():
         path = package_root / relative
@@ -869,12 +863,11 @@ def test_adaptive_publication_uses_recorded_inference_and_required_probes(
     adaptive = _adaptive_result(publication_baseline, tmp_path)
     run_manifest = _run_manifest(tmp_path, publication_baseline, adaptive)
 
-    summary = _publish(run_manifest, tmp_path).read_text(encoding='utf-8')
-
-    assert 'exact median order intervals' in summary
-    assert (
-        'a narrow interval crossing 1 is not by itself evidence of equality' in summary
+    results = json.loads(_publish(run_manifest, tmp_path).read_bytes())
+    assert sum(results['classifications'].values()) == len(
+        adaptive['public_operations']
     )
+    assert 'independent paired process blocks' in results['sections']['environment']
 
 
 @pytest.mark.parametrize('mutation', ['duplicate', 'mismatch'])
@@ -1086,7 +1079,7 @@ def test_publication_rejects_stale_gometry_product_bytes(
     with pytest.raises(SystemExit, match='source inputs differ'):
         _publish(_run_manifest(tmp_path, publication_baseline), tmp_path)
 
-    assert not (tmp_path / 'current' / 'summary.md').exists()
+    assert not (tmp_path / 'current' / 'docs.json').exists()
 
 
 def test_publication_rejects_stale_gometry_python_members(
@@ -1110,7 +1103,7 @@ def test_publication_rejects_stale_gometry_python_members(
     with pytest.raises(SystemExit, match='Python package members differ'):
         _publish(_run_manifest(tmp_path, publication_baseline), tmp_path)
 
-    assert not (tmp_path / 'current' / 'summary.md').exists()
+    assert not (tmp_path / 'current' / 'docs.json').exists()
 
 
 def test_publication_accepts_docs_and_summary_commit_with_unchanged_harness(
@@ -1123,7 +1116,7 @@ def test_publication_accepts_docs_and_summary_commit_with_unchanged_harness(
         'updated benchmark explanation\n',
         encoding='utf-8',
     )
-    (package_root / 'benches' / 'results' / 'current' / 'summary.md').write_text(
+    (package_root / 'benches' / 'results' / 'docs.json').write_text(
         'updated benchmark result\n',
         encoding='utf-8',
     )
@@ -1179,15 +1172,12 @@ def test_publication_accepts_docs_and_summary_commit_with_unchanged_harness(
 
     published = _publish(run_manifest, tmp_path)
 
-    summary = published.read_text(encoding='utf-8')
-    assert f'Benchmark harness commit: `{harness_commit[:8]}`.' in summary
-    assert 'assets/benchmark-runs/' in summary
-    assert '/receipts/index.json' in summary
-    evidence = next((tmp_path / 'docs' / 'assets' / 'benchmark-runs').glob('*'))
-    retained = json.loads((evidence / 'raw' / 'block-00-00.json').read_text())
+    results = json.loads(published.read_bytes())
     assert (
-        retained['arms']['A']['provenance_before']['harness_commit'] == measured_commit
+        f'Benchmark harness commit: `{harness_commit[:8]}`.'
+        in results['sections']['environment']
     )
+    assert not (tmp_path / 'docs').exists()
 
 
 @pytest.mark.parametrize(
@@ -1263,7 +1253,7 @@ def test_publication_rejects_changed_recorded_benchmark_harness_bytes(
     with pytest.raises(SystemExit, match='harness inputs differ'):
         _publish(run_manifest, tmp_path)
 
-    assert not (tmp_path / 'current' / 'summary.md').exists()
+    assert not (tmp_path / 'current' / 'docs.json').exists()
     result = json.loads(run_manifest.read_text())
     artifacts = summarize_bench.load_run_artifacts(result, run_manifest)
     stats = summarize_bench._load_all_blocks(artifacts)
@@ -1296,7 +1286,7 @@ def test_publication_rejects_unavailable_recorded_harness_commit(
     )
     with pytest.raises(SystemExit, match='cannot compare benchmark harness content'):
         _publish(run_manifest, tmp_path)
-    assert not (tmp_path / 'current' / 'summary.md').exists()
+    assert not (tmp_path / 'current' / 'docs.json').exists()
 
 
 @pytest.mark.parametrize(
@@ -1340,7 +1330,7 @@ def test_publication_rejects_unattributed_or_receipt_mismatched_producer(
     ):
         _publish(run_manifest, tmp_path)
 
-    assert not (tmp_path / 'current' / 'summary.md').exists()
+    assert not (tmp_path / 'current' / 'docs.json').exists()
 
 
 def test_publication_accepts_an_unlocked_environment(
@@ -1374,127 +1364,39 @@ def test_publication_ignores_packages_no_block_loaded(
     _publish(_run_manifest(tmp_path, publication_baseline, result), tmp_path)
 
 
-def test_publication_retains_portable_evidence_and_reuses_its_summary(
+def test_publication_writes_only_compact_documentation_results(
     tmp_path: Path, publication_baseline: str
 ) -> None:
     run_manifest = _run_manifest(tmp_path, publication_baseline)
     current = tmp_path / 'current'
     current.mkdir()
-    (current / 'summary.md').write_text('previous table', encoding='utf-8')
+    (current / 'docs.json').write_text('previous results', encoding='utf-8')
 
     published = _publish(run_manifest, tmp_path)
     first = published.read_bytes()
-    assert published == current / 'summary.md'
-    assert sorted(path.name for path in current.iterdir()) == ['summary.md']
-    summary_md = first.decode('utf-8')
-    assert '## Run environment' in summary_md
-    assert 'Measured on test with Linux' in summary_md
+    assert published == current / 'docs.json'
+    assert sorted(path.name for path in current.iterdir()) == ['docs.json']
+    rendered = json.loads(first)
+    environment = rendered['sections']['environment']
+    assert '## Run environment' in environment
+    assert 'Measured on test with Linux' in environment
     assert (
         f'CPython 3.14. Benchmark harness commit: `{_CURRENT_COMMIT[:8]}`.'
-        in summary_md
+        in environment
     )
-    assert 'Versions:' in summary_md and 'GEOS 3.13.0, PROJ 9.5.0.' in summary_md
-    assert 'core' not in summary_md.split('###')[0]
-    assert '#### Union of edge-matched areas' in summary_md
-    assert '/run.json)' in summary_md
-    assert '/receipts/index.json)' in summary_md
-
-    bundle = next(
-        path for path in bench_driver._EVIDENCE_ROOT.iterdir() if path.is_dir()
-    )
-    bundled_manifest = json.loads((bundle / 'run.json').read_text(encoding='utf-8'))
-    assert all(
-        (bundle / artifact).is_file() for artifact in bundled_manifest['artifacts']
-    )
-    assert (bundle / bundled_manifest['oracle_artifact']).is_file()
-    receipt_index = json.loads(
-        (bundle / 'receipts' / 'index.json').read_text(encoding='utf-8')
-    )
-    assert receipt_index['receipts']
-    assert all(
-        (bundle / item['bundle_path']).is_file() for item in receipt_index['receipts']
-    )
+    assert 'Versions:' in environment and 'GEOS 3.13.0, PROJ 9.5.0.' in environment
+    point = rendered['curves']['overlay-input-count']['points'][0]
+    for arm in ('gometry', 'competitor'):
+        median, low, high = point[arm]
+        assert 0 < low <= median <= high
+    assert 'provenance' not in first.decode()
+    assert 'receipts/' not in first.decode()
+    assert 'run.json' not in first.decode()
 
     assert _publish(run_manifest, tmp_path).read_bytes() == first
     portable_run = tmp_path / 'portable-run'
     shutil.copytree(run_manifest.parent, portable_run)
     assert _publish(portable_run / 'run.json', tmp_path).read_bytes() == first
-
-
-def test_published_wheel_provenance_can_be_loaded_without_producer_checkout(
-    tmp_path: Path,
-) -> None:
-    producer_dir = tmp_path / 'producer'
-    producer_dir.mkdir()
-    wheel = producer_dir / 'gometry-1.0.0-cp314-cp314-linux_x86_64.whl'
-    with ZipFile(wheel, 'w') as archive:
-        archive.writestr('gometry/_lib.cpython-314-x86_64-linux-gnu.so', b'native')
-    manifest = producer_dir / bench_driver.source_artifact.SOURCE_MANIFEST_NAME
-    manifest.write_text(
-        json.dumps({
-            'commit': _CURRENT_COMMIT,
-            'sdist': {
-                'filename': 'gometry-1.0.0.tar.gz',
-                'sha256': HASH,
-                'version': '1.0.0',
-            },
-            'source_inputs_format': 'sha256-path-nul-content-nul-v1',
-            'source_inputs_sha256': HASH,
-            'native_source_inputs_format': 'sha256-path-nul-content-nul-v1',
-            'native_source_inputs_sha256': HASH,
-            'python_members': {},
-            'prepared_inputs': {'files': {}},
-            'cargo': {},
-            'toolchain': {'rustc': 'host: x86_64-unknown-linux-gnu'},
-        }),
-        encoding='utf-8',
-    )
-    subject = benchmark_runtime.load_subject(wheel)
-    stage = tmp_path / 'bundle'
-    stage.mkdir()
-    bench_driver._retain_producer_receipts(
-        stage,
-        {(str(wheel), subject['receipt_sha256']): subject},
-    )
-    shutil.rmtree(producer_dir)
-
-    index = json.loads((stage / 'receipts/index.json').read_text(encoding='utf-8'))
-    (record,) = index['receipts']
-    bundled_wheel = stage / record['bundle_path']
-    assert bundled_wheel.name == wheel.name
-    assert stage / record['source_manifest'] == bundled_wheel.with_name(manifest.name)
-    bundled = benchmark_runtime.load_subject(
-        bundled_wheel,
-        expected_receipt_sha256=record['sha256'],
-    )
-    assert bundled['source'] == subject['source']
-    assert bundled['wheels'] == subject['wheels']
-
-
-@pytest.mark.parametrize('damage', ['missing', 'mutated'])
-def test_publication_rejects_damaged_existing_portable_evidence(
-    tmp_path: Path,
-    publication_baseline: str,
-    damage: str,
-) -> None:
-    run_manifest = _run_manifest(tmp_path, publication_baseline)
-    published = _publish(run_manifest, tmp_path)
-    previous_summary = published.read_bytes()
-    bundle = next(
-        path for path in bench_driver._EVIDENCE_ROOT.iterdir() if path.is_dir()
-    )
-    oracle = bundle / 'raw' / 'oracle.json'
-    if damage == 'missing':
-        oracle.unlink()
-    else:
-        oracle.write_bytes(oracle.read_bytes() + b'\n')
-    portable_run = tmp_path / 'portable-run'
-    shutil.copytree(run_manifest.parent, portable_run)
-
-    with pytest.raises(SystemExit, match='does not match its content address'):
-        _publish(portable_run / 'run.json', tmp_path)
-
-    assert published.read_bytes() == previous_summary
 
 
 @pytest.mark.parametrize(
@@ -1541,4 +1443,4 @@ def test_cli_publishes_one_run_manifest(
         ['bench.py', '--publish', str(run_manifest), '--current-dir', str(current)],
     )
     bench_driver.main()
-    assert (current / 'summary.md').is_file()
+    assert (current / 'docs.json').is_file()

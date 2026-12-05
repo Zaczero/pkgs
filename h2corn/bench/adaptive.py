@@ -26,6 +26,7 @@ from bench._core import (
     write_json,
 )
 from bench.evidence import run_identity
+from bench.report import plot_results, render_accessible_results
 from bench.sampling import (
     CLEANUP_RESERVE_SECONDS,
     HARD_TOTAL_SECONDS,
@@ -789,8 +790,10 @@ def run_adaptive_suite(
             raw_directory = profile.directory / 'raw'
             for path in sorted(raw_directory.glob('*.json')):
                 record = json.loads(path.read_text(encoding='utf-8'))
-                http.plot_results(
-                    record, profile.directory / 'plots' / f'{path.stem}.svg'
+                plot = profile.directory / 'plots' / f'{path.stem}.svg'
+                plot_results(record, plot)
+                plot.with_suffix('.md').write_text(
+                    render_accessible_results(record), encoding='utf-8'
                 )
             records = [
                 json.loads(path.read_text()) for path in raw_directory.glob('*.json')
@@ -815,19 +818,13 @@ def run_adaptive_suite(
         if args.publish:
             from bench.bench import assert_publishable, publish
 
-            http_directories = [
-                profile.directory for profile in profiles if profile.family == 'http'
-            ]
-            rpc_directories = [
-                profile.directory for profile in profiles if profile.family == 'grpc'
-            ]
-            if len(rpc_directories) != 1:
+            if sum(profile.family == 'grpc' for profile in profiles) != 1:
                 raise BenchmarkError(
                     'combined publication requires one complete gRPC profile'
                 )
-            assert_publishable([*http_directories, *rpc_directories])
-            publish(http_directories)
-            publish(rpc_directories)
+            run_directories = [profile.directory for profile in profiles]
+            assert_publishable(run_directories)
+            publish(run_directories)
 
     except (BudgetError, DeadlineError) as error:
         _write_suite_status(

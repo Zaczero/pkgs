@@ -1,0 +1,3093 @@
+{
+  "http": {
+    "environment": {
+      "system_summary": "Python 3.15.1 | Linux 7.3.6 | x86_64\nCPU: AMD Ryzen 9 5950X 16-Core Processor",
+      "package_versions": {
+        "gunicorn": "26.2.0",
+        "h11": "0.16.0",
+        "h2": "4.4.1",
+        "h2corn": "3.0.0",
+        "hypercorn": "0.18.0",
+        "starlette": "1.10.0",
+        "uvicorn": "0.54.0",
+        "websockets": "17.4"
+      }
+    },
+    "scenarios": {
+      "benchmark_http_1_get_1_worker-loopback": {
+        "scenario": "HTTP/1 GET (1 Worker)",
+        "type": "h1",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "13-byte text response; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 11373.418595969284,
+            "rps_samples": [
+              11708.617459600631,
+              11354.202039430578,
+              11473.827418055394,
+              11392.63515250799,
+              11230.612399888792,
+              11297.411874946101
+            ],
+            "rps_range": [
+              11230.612399888792,
+              11708.617459600631
+            ],
+            "latency_percentiles": {
+              "p50": 0.008579169000000001,
+              "p75": 0.008766040999999999,
+              "p90": 0.0090884005,
+              "p95": 0.009633543000000001,
+              "p99": 0.0107361135,
+              "p99.9": 0.017451246
+            },
+            "peak_memory_bytes": 38053888
+          },
+          "h2corn": {
+            "rps": 116912.86595122973,
+            "rps_samples": [
+              121084.59780924236,
+              110560.4951051701,
+              120184.58174508526,
+              113641.15015737421,
+              112187.12029137409,
+              127865.11560101295
+            ],
+            "rps_range": [
+              110560.4951051701,
+              127865.11560101295
+            ],
+            "latency_percentiles": {
+              "p50": 0.000807121,
+              "p75": 0.0008870815,
+              "p90": 0.0009838185,
+              "p95": 0.00108584,
+              "p99": 0.001309938,
+              "p99.9": 0.001648713
+            },
+            "peak_memory_bytes": 58370048
+          },
+          "hypercorn": {
+            "rps": 3232.114543692157,
+            "rps_samples": [
+              3279.2613438505887,
+              3217.287489474644,
+              3189.799544184822,
+              3172.7690391182923,
+              3246.94159790967,
+              3284.998916065009
+            ],
+            "rps_range": [
+              3172.7690391182923,
+              3284.998916065009
+            ],
+            "latency_percentiles": {
+              "p50": 0.029527242500000002,
+              "p75": 0.029714226,
+              "p90": 0.0306081835,
+              "p95": 0.0315662715,
+              "p99": 0.0472184275,
+              "p99.9": 0.053195466
+            },
+            "peak_memory_bytes": 48988160
+          },
+          "uvicorn": {
+            "rps": 7914.541313871057,
+            "rps_samples": [
+              7799.273072497567,
+              7873.761886814651,
+              8085.290929974736,
+              7732.464020166601,
+              7965.966593957152,
+              7955.320740927463
+            ],
+            "rps_range": [
+              7732.464020166601,
+              8085.290929974736
+            ],
+            "latency_percentiles": {
+              "p50": 0.0123007155,
+              "p75": 0.012672861,
+              "p90": 0.012921407999999999,
+              "p95": 0.013019985000000001,
+              "p99": 0.0141674105,
+              "p99.9": 0.030043615500000002
+            },
+            "peak_memory_bytes": 24751104
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_get_4_workers-loopback": {
+        "scenario": "HTTP/1 GET (4 Workers)",
+        "type": "h1",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "2s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "13-byte text response; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 40657.49854199518,
+            "rps_samples": [
+              41719.46028930364,
+              41007.15054040507,
+              40307.846543585285,
+              40036.248855269376,
+              38954.270775054414,
+              42404.35194898069
+            ],
+            "rps_range": [
+              38954.270775054414,
+              42404.35194898069
+            ],
+            "latency_percentiles": {
+              "p50": 0.0020318685,
+              "p75": 0.002939845,
+              "p90": 0.0040121255,
+              "p95": 0.0041909535,
+              "p99": 0.0046385595,
+              "p99.9": 0.0052606879999999995
+            },
+            "peak_memory_bytes": 84026368
+          },
+          "h2corn": {
+            "rps": 271623.67391867546,
+            "rps_samples": [
+              271731.9005990272,
+              268454.4315342503,
+              274541.37569923495,
+              275028.4928671771,
+              271515.4472383237,
+              266159.9246515385
+            ],
+            "rps_range": [
+              266159.9246515385,
+              275028.4928671771
+            ],
+            "latency_percentiles": {
+              "p50": 0.00034119,
+              "p75": 0.000437816,
+              "p90": 0.0005304719999999999,
+              "p95": 0.000581838,
+              "p99": 0.0007382305,
+              "p99.9": 0.001337308
+            },
+            "peak_memory_bytes": 118476800
+          },
+          "hypercorn": {
+            "rps": 12284.196199001028,
+            "rps_samples": [
+              12367.286997310624,
+              12321.277179097358,
+              12247.115218904697,
+              11927.564425565013,
+              11787.79671229438,
+              12562.068202092129
+            ],
+            "rps_range": [
+              11787.79671229438,
+              12562.068202092129
+            ],
+            "latency_percentiles": {
+              "p50": 0.007992131,
+              "p75": 0.0115791495,
+              "p90": 0.012787257,
+              "p95": 0.013188667500000001,
+              "p99": 0.0143226235,
+              "p99.9": 0.018161956
+            },
+            "peak_memory_bytes": 122246144
+          },
+          "uvicorn": {
+            "rps": 27405.544328873562,
+            "rps_samples": [
+              27541.539905125388,
+              27269.548752621733,
+              28438.961745589822,
+              27161.941014447533,
+              26831.037317260994,
+              29319.603366799416
+            ],
+            "rps_range": [
+              26831.037317260994,
+              29319.603366799416
+            ],
+            "latency_percentiles": {
+              "p50": 0.0032058545,
+              "p75": 0.004691205,
+              "p90": 0.0060634585000000005,
+              "p95": 0.0062688515,
+              "p99": 0.0066441469999999996,
+              "p99.9": 0.007970000500000001
+            },
+            "peak_memory_bytes": 110239744
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_get_over_uds_1_worker-loopback": {
+        "scenario": "HTTP/1 GET over UDS (1 Worker)",
+        "type": "h1_uds",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "13-byte text response over a Unix socket; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 13477.029674102845,
+            "rps_samples": [
+              13662.790409316303,
+              11989.200970331183,
+              13389.376585150356,
+              13615.85748544592,
+              13190.865638929119,
+              13564.682763055334
+            ],
+            "rps_range": [
+              11989.200970331183,
+              13662.790409316303
+            ],
+            "latency_percentiles": {
+              "p50": 0.007262791,
+              "p75": 0.007355637,
+              "p90": 0.007571935,
+              "p95": 0.0077669425,
+              "p99": 0.009350995,
+              "p99.9": 0.0141804065
+            },
+            "peak_memory_bytes": 38167552
+          },
+          "h2corn": {
+            "rps": 115819.82863580379,
+            "rps_samples": [
+              117318.09866664307,
+              116773.47181540172,
+              111919.64374756797,
+              113880.02040718003,
+              119178.94512603534,
+              114866.18545620586
+            ],
+            "rps_range": [
+              111919.64374756797,
+              119178.94512603534
+            ],
+            "latency_percentiles": {
+              "p50": 0.0008000559999999999,
+              "p75": 0.000899972,
+              "p90": 0.001003964,
+              "p95": 0.0010853899999999999,
+              "p99": 0.001401564,
+              "p99.9": 0.001631853
+            },
+            "peak_memory_bytes": 58374144
+          },
+          "hypercorn": {
+            "rps": 3492.1063236020545,
+            "rps_samples": [
+              3580.996751122031,
+              3652.6040943817748,
+              3433.1758778811986,
+              3494.6016727245624,
+              3402.8721249435926,
+              3489.610974479547
+            ],
+            "rps_range": [
+              3402.8721249435926,
+              3652.6040943817748
+            ],
+            "latency_percentiles": {
+              "p50": 0.0272539085,
+              "p75": 0.027519592,
+              "p90": 0.0286300725,
+              "p95": 0.030795177,
+              "p99": 0.042880150000000006,
+              "p99.9": 0.046714078000000006
+            },
+            "peak_memory_bytes": 49217536
+          },
+          "uvicorn": {
+            "rps": 9356.103872520087,
+            "rps_samples": [
+              9295.323442103268,
+              9417.353204064942,
+              9330.36845454623,
+              8987.773001949841,
+              9569.116855880562,
+              9381.839290493945
+            ],
+            "rps_range": [
+              8987.773001949841,
+              9569.116855880562
+            ],
+            "latency_percentiles": {
+              "p50": 0.010495461000000001,
+              "p75": 0.010728518999999999,
+              "p90": 0.0109173115,
+              "p95": 0.01117789,
+              "p99": 0.011454769,
+              "p99.9": 0.01980831
+            },
+            "peak_memory_bytes": 24809472
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_get_over_uds_4_workers-loopback": {
+        "scenario": "HTTP/1 GET over UDS (4 Workers)",
+        "type": "h1_uds",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "13-byte text response over a Unix socket; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 45904.56150843503,
+            "rps_samples": [
+              46960.783800365876,
+              46624.07399162059,
+              45368.8883960081,
+              45124.90590104699,
+              46182.28348805988,
+              45626.83952881018
+            ],
+            "rps_range": [
+              45124.90590104699,
+              46960.783800365876
+            ],
+            "latency_percentiles": {
+              "p50": 0.0020435085,
+              "p75": 0.0026695575,
+              "p90": 0.003108138,
+              "p95": 0.0032084995,
+              "p99": 0.003550254,
+              "p99.9": 0.004616979
+            },
+            "peak_memory_bytes": 84054016
+          },
+          "h2corn": {
+            "rps": 282153.8184595674,
+            "rps_samples": [
+              296092.9460477471,
+              284126.88862293004,
+              274110.1194303226,
+              280180.74829620466,
+              268466.73582260654,
+              294168.88616548065
+            ],
+            "rps_range": [
+              268466.73582260654,
+              296092.9460477471
+            ],
+            "latency_percentiles": {
+              "p50": 0.0003375795,
+              "p75": 0.000433461,
+              "p90": 0.000534552,
+              "p95": 0.000587163,
+              "p99": 0.0007051155,
+              "p99.9": 0.0012290865
+            },
+            "peak_memory_bytes": 118275072
+          },
+          "hypercorn": {
+            "rps": 13284.700218789163,
+            "rps_samples": [
+              13144.151321832052,
+              13470.970296358912,
+              13205.364186058554,
+              13348.061941372838,
+              13245.38566045079,
+              13324.014777127539
+            ],
+            "rps_range": [
+              13144.151321832052,
+              13470.970296358912
+            ],
+            "latency_percentiles": {
+              "p50": 0.0059637579999999996,
+              "p75": 0.0095296075,
+              "p90": 0.014042625,
+              "p95": 0.0143591445,
+              "p99": 0.0159853615,
+              "p99.9": 0.018340734499999997
+            },
+            "peak_memory_bytes": 122310656
+          },
+          "uvicorn": {
+            "rps": 32426.33162414277,
+            "rps_samples": [
+              32413.790550083326,
+              31531.260739237314,
+              32499.869222988025,
+              32438.872698202216,
+              32175.279400993404,
+              32639.543857028024
+            ],
+            "rps_range": [
+              31531.260739237314,
+              32639.543857028024
+            ],
+            "latency_percentiles": {
+              "p50": 0.0026918275,
+              "p75": 0.004297134500000001,
+              "p90": 0.004775201,
+              "p95": 0.004900788,
+              "p99": 0.005221678,
+              "p99.9": 0.006380344
+            },
+            "peak_memory_bytes": 110174208
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_portable_streaming_download_1_worker-loopback": {
+        "scenario": "HTTP/1 Portable streaming download (1 Worker)",
+        "type": "h1_download",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB download in eight 16 KiB ASGI chunks; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 4408.025100350957,
+            "rps_samples": [
+              4480.656177493721,
+              4298.598932723366,
+              4230.555388389236,
+              4396.743590168301,
+              4419.306610533611,
+              4483.430445005558
+            ],
+            "rps_range": [
+              4230.555388389236,
+              4483.430445005558
+            ],
+            "latency_percentiles": {
+              "p50": 0.021943167,
+              "p75": 0.022359092,
+              "p90": 0.0236263155,
+              "p95": 0.025291782999999998,
+              "p99": 0.0291409365,
+              "p99.9": 0.039399940499999994
+            },
+            "peak_memory_bytes": 43058176
+          },
+          "h2corn": {
+            "rps": 19288.573682040587,
+            "rps_samples": [
+              19496.555908768758,
+              19285.351666767987,
+              18841.79887201714,
+              19291.795697313188,
+              18698.386124450983,
+              20348.371048617515
+            ],
+            "rps_range": [
+              18698.386124450983,
+              20348.371048617515
+            ],
+            "latency_percentiles": {
+              "p50": 0.0049100885,
+              "p75": 0.0054859015,
+              "p90": 0.006087105000000001,
+              "p95": 0.0065506565,
+              "p99": 0.012585461,
+              "p99.9": 0.04867354
+            },
+            "peak_memory_bytes": 62301184
+          },
+          "hypercorn": {
+            "rps": 1755.259943297181,
+            "rps_samples": [
+              1804.4405137271685,
+              1791.7396448445331,
+              1659.6524590605204,
+              1752.894192739468,
+              1757.6256938548943,
+              1655.7016703485072
+            ],
+            "rps_range": [
+              1655.7016703485072,
+              1804.4405137271685
+            ],
+            "latency_percentiles": {
+              "p50": 0.0530951065,
+              "p75": 0.055578435999999995,
+              "p90": 0.058567548,
+              "p95": 0.0618063825,
+              "p99": 0.068242148,
+              "p99.9": 0.07352439250000001
+            },
+            "peak_memory_bytes": 56254464
+          },
+          "uvicorn": {
+            "rps": 2797.331753378706,
+            "rps_samples": [
+              2677.694880303116,
+              2972.271075309996,
+              2732.9391098236047,
+              2899.889146352442,
+              2815.41623284747,
+              2779.247273909941
+            ],
+            "rps_range": [
+              2677.694880303116,
+              2972.271075309996
+            ],
+            "latency_percentiles": {
+              "p50": 0.033688985000000005,
+              "p75": 0.0356899135,
+              "p90": 0.037066943,
+              "p95": 0.039334719500000004,
+              "p99": 0.043105096999999995,
+              "p99.9": 0.0537496405
+            },
+            "peak_memory_bytes": 30401536
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_portable_streaming_download_4_workers-loopback": {
+        "scenario": "HTTP/1 Portable streaming download (4 Workers)",
+        "type": "h1_download",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "2s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB download in eight 16 KiB ASGI chunks; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 15318.957389358919,
+            "rps_samples": [
+              15619.06408584355,
+              15467.838361015223,
+              15170.076417702616,
+              14763.295261721334,
+              13813.273326154724,
+              15783.645269008279
+            ],
+            "rps_range": [
+              13813.273326154724,
+              15783.645269008279
+            ],
+            "latency_percentiles": {
+              "p50": 0.0060162489999999996,
+              "p75": 0.0092027735,
+              "p90": 0.010638778500000001,
+              "p95": 0.0111824965,
+              "p99": 0.0122739615,
+              "p99.9": 0.019200088
+            },
+            "peak_memory_bytes": 89094144
+          },
+          "h2corn": {
+            "rps": 49329.29077824464,
+            "rps_samples": [
+              47341.741660980224,
+              50087.60385551571,
+              49789.4028564427,
+              50057.41173370122,
+              44604.62908783695,
+              48869.17870004659
+            ],
+            "rps_range": [
+              44604.62908783695,
+              50087.60385551571
+            ],
+            "latency_percentiles": {
+              "p50": 0.001977113,
+              "p75": 0.002454114,
+              "p90": 0.0029002855,
+              "p95": 0.003154774,
+              "p99": 0.0039196349999999994,
+              "p99.9": 0.007125349999999999
+            },
+            "peak_memory_bytes": 134463488
+          },
+          "hypercorn": {
+            "rps": 6478.205548089641,
+            "rps_samples": [
+              6594.291026339065,
+              6561.862938800397,
+              6938.586440526454,
+              6394.548157378884,
+              5808.70785176974,
+              6167.714592029704
+            ],
+            "rps_range": [
+              5808.70785176974,
+              6938.586440526454
+            ],
+            "latency_percentiles": {
+              "p50": 0.0138887995,
+              "p75": 0.018536999,
+              "p90": 0.0233468965,
+              "p95": 0.024392471,
+              "p99": 0.0267277535,
+              "p99.9": 0.031171135
+            },
+            "peak_memory_bytes": 133559296
+          },
+          "uvicorn": {
+            "rps": 9885.539078194859,
+            "rps_samples": [
+              9997.298687764945,
+              9986.850919277194,
+              10238.845475197228,
+              9573.894844492295,
+              9470.656663972266,
+              9784.227237112525
+            ],
+            "rps_range": [
+              9470.656663972266,
+              10238.845475197228
+            ],
+            "latency_percentiles": {
+              "p50": 0.008754032,
+              "p75": 0.015478671,
+              "p90": 0.017862669499999997,
+              "p95": 0.018910109,
+              "p99": 0.0203184735,
+              "p99.9": 0.026944026500000003
+            },
+            "peak_memory_bytes": 122221568
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_static_file_1_worker-loopback": {
+        "scenario": "HTTP/1 Static file (1 Worker)",
+        "type": "h1_file",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB file response; native file-send extension where supported; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "failures": {
+          "gunicorn": true
+        },
+        "aggregate": {
+          "h2corn": {
+            "rps": 8857.356981511115,
+            "rps_samples": [
+              8920.813081468332,
+              9060.180465643645,
+              8603.040804088065,
+              8547.05323708195,
+              8793.900881553896,
+              8954.318692842393
+            ],
+            "rps_range": [
+              8547.05323708195,
+              9060.180465643645
+            ],
+            "latency_percentiles": {
+              "p50": 0.0108118405,
+              "p75": 0.0125245845,
+              "p90": 0.0141928775,
+              "p95": 0.015391924500000001,
+              "p99": 0.019900377,
+              "p99.9": 0.0241995575
+            },
+            "peak_memory_bytes": 268852224
+          },
+          "hypercorn": {
+            "rps": 891.6108779109283,
+            "rps_samples": [
+              953.9741323783452,
+              879.5609982958362,
+              795.2665170848745,
+              794.5481372742073,
+              903.6607575260203,
+              930.1489900988092
+            ],
+            "rps_range": [
+              794.5481372742073,
+              953.9741323783452
+            ],
+            "latency_percentiles": {
+              "p50": 0.103989733,
+              "p75": 0.10832404849999999,
+              "p90": 0.11287621149999999,
+              "p95": 0.1177296195,
+              "p99": 0.12736092799999998,
+              "p99.9": 0.1369836325
+            },
+            "peak_memory_bytes": 82772992
+          },
+          "uvicorn": {
+            "rps": 1130.3573602349732,
+            "rps_samples": [
+              1105.0311922580063,
+              1128.092344238909,
+              1104.9994590538975,
+              1132.6223762310374,
+              1153.3648592376005,
+              1249.100580292254
+            ],
+            "rps_range": [
+              1104.9994590538975,
+              1249.100580292254
+            ],
+            "latency_percentiles": {
+              "p50": 0.084320579,
+              "p75": 0.0869727515,
+              "p90": 0.08946377050000001,
+              "p95": 0.090897891,
+              "p99": 0.0933502095,
+              "p99.9": 0.09582757950000001
+            },
+            "peak_memory_bytes": 72354816
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_static_file_4_workers-loopback": {
+        "scenario": "HTTP/1 Static file (4 Workers)",
+        "type": "h1_file",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "2s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB file response; native file-send extension where supported; 100 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "failures": {
+          "gunicorn": true
+        },
+        "aggregate": {
+          "h2corn": {
+            "rps": 29528.16557079541,
+            "rps_samples": [
+              26288.599679155108,
+              25402.4300219302,
+              29720.754966561748,
+              30036.829913919377,
+              29433.68868209548,
+              29622.64245949534
+            ],
+            "rps_range": [
+              25402.4300219302,
+              30036.829913919377
+            ],
+            "latency_percentiles": {
+              "p50": 0.003152944,
+              "p75": 0.004043232,
+              "p90": 0.005127367,
+              "p95": 0.0059297575000000005,
+              "p99": 0.008054402,
+              "p99.9": 0.0160315635
+            },
+            "peak_memory_bytes": 372415488
+          },
+          "hypercorn": {
+            "rps": 3519.1357233090157,
+            "rps_samples": [
+              2587.212062248388,
+              3537.2155578351812,
+              3522.806013332749,
+              3462.7953597591745,
+              3515.465433285283,
+              3630.866061654031
+            ],
+            "rps_range": [
+              2587.212062248388,
+              3630.866061654031
+            ],
+            "latency_percentiles": {
+              "p50": 0.027917069,
+              "p75": 0.03159313,
+              "p90": 0.0401660695,
+              "p95": 0.041981355,
+              "p99": 0.04819512149999999,
+              "p99.9": 0.057679809
+            },
+            "peak_memory_bytes": 220028928
+          },
+          "uvicorn": {
+            "rps": 4450.105794178442,
+            "rps_samples": [
+              4088.1444403591336,
+              4181.274162614792,
+              4424.940654251612,
+              4475.270934105273,
+              4571.653385077178,
+              4618.886645768383
+            ],
+            "rps_range": [
+              4088.1444403591336,
+              4618.886645768383
+            ],
+            "latency_percentiles": {
+              "p50": 0.0208216695,
+              "p75": 0.0266750915,
+              "p90": 0.0346630335,
+              "p95": 0.03626391599999999,
+              "p99": 0.0393182825,
+              "p99.9": 0.0436804635
+            },
+            "peak_memory_bytes": 207646720
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_streaming_post_1_worker-loopback": {
+        "scenario": "HTTP/1 Streaming POST (1 Worker)",
+        "type": "h1_stream",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "4s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "1 KiB upload, then three response chunks with 20 ms application delay; 1000 client connections",
+        "calibration_limited": true,
+        "look_history": true,
+        "stopped": "calibration-limited",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 5067.358974695691,
+            "rps_samples": [
+              5213.486353444961,
+              4982.225381286676,
+              5057.080876042765,
+              5237.515717330713,
+              4972.745840916299,
+              5077.637073348617
+            ],
+            "rps_range": [
+              4972.745840916299,
+              5237.515717330713
+            ],
+            "latency_percentiles": {
+              "p50": 0.152665956,
+              "p75": 0.1849440665,
+              "p90": 0.2151623355,
+              "p95": 0.22306696250000002,
+              "p99": 2.286981825,
+              "p99.9": 2.706721622
+            },
+            "peak_memory_bytes": 68274176
+          },
+          "h2corn": {
+            "rps": 17564.3913110325,
+            "rps_samples": [
+              16934.147978838533,
+              16177.12015498527,
+              18194.634643226465,
+              18930.921911976093,
+              16566.546805047103,
+              19678.231604309247
+            ],
+            "rps_range": [
+              16177.12015498527,
+              19678.231604309247
+            ],
+            "latency_percentiles": {
+              "p50": 0.054966229,
+              "p75": 0.0597458615,
+              "p90": 0.0651177755,
+              "p95": 0.0686368305,
+              "p99": 0.07506773950000001,
+              "p99.9": 0.0907846055
+            },
+            "peak_memory_bytes": 118338560
+          },
+          "hypercorn": {
+            "rps": 1688.1169325283638,
+            "rps_samples": [
+              1711.0755555407166,
+              1633.1910921973338,
+              1746.3493823533458,
+              1728.5584569863058,
+              1638.6582762452188,
+              1665.158309516011
+            ],
+            "rps_range": [
+              1633.1910921973338,
+              1746.3493823533458
+            ],
+            "latency_percentiles": {
+              "p50": 0.527835819,
+              "p75": 0.5775950685,
+              "p90": 0.6440246599999999,
+              "p95": 0.747487924,
+              "p99": 0.801376376,
+              "p99.9": 0.8106534825
+            },
+            "peak_memory_bytes": 112416768
+          },
+          "uvicorn": {
+            "rps": 2905.7416714460223,
+            "rps_samples": [
+              2891.13452557546,
+              2924.777028810701,
+              2975.0054250561234,
+              2918.6421746955252,
+              2892.8411681965194,
+              2683.1177205145586
+            ],
+            "rps_range": [
+              2683.1177205145586,
+              2975.0054250561234
+            ],
+            "latency_percentiles": {
+              "p50": 0.3180233335,
+              "p75": 0.34767601,
+              "p90": 0.3707419495,
+              "p95": 0.38571214200000004,
+              "p99": 0.424471475,
+              "p99.9": 0.4488103925
+            },
+            "peak_memory_bytes": 55225344
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          },
+          "hypercorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          },
+          "uvicorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          }
+        }
+      },
+      "benchmark_http_1_streaming_post_4_workers-loopback": {
+        "scenario": "HTTP/1 Streaming POST (4 Workers)",
+        "type": "h1_stream",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "4s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "1 KiB upload, then three response chunks with 20 ms application delay; 1000 client connections",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 20254.179421139495,
+            "rps_samples": [
+              17732.81342277651,
+              20223.36686122208,
+              20284.99198105691,
+              19764.634550650386,
+              20528.63585115329,
+              20714.033773601288
+            ],
+            "rps_range": [
+              17732.81342277651,
+              20714.033773601288
+            ],
+            "latency_percentiles": {
+              "p50": 0.046883959,
+              "p75": 0.053940708500000004,
+              "p90": 0.062048513,
+              "p95": 0.0657214415,
+              "p99": 0.074583851,
+              "p99.9": 0.0910977085
+            },
+            "peak_memory_bytes": 121217024
+          },
+          "h2corn": {
+            "rps": 42627.141353928804,
+            "rps_samples": [
+              42517.002103026374,
+              42878.29476814378,
+              42617.63405175667,
+              41923.50396631174,
+              42636.648656100944,
+              43041.6645444208
+            ],
+            "rps_range": [
+              41923.50396631174,
+              43041.6645444208
+            ],
+            "latency_percentiles": {
+              "p50": 0.0225937445,
+              "p75": 0.0235746795,
+              "p90": 0.024772312499999997,
+              "p95": 0.025714987,
+              "p99": 0.0320507515,
+              "p99.9": 0.0541745495
+            },
+            "peak_memory_bytes": 190094336
+          },
+          "hypercorn": {
+            "rps": 5547.121240180561,
+            "rps_samples": [
+              5394.059920364421,
+              5700.1825599967015,
+              5760.149858031248,
+              5149.793050640067,
+              5299.956432272767,
+              7138.235926340109
+            ],
+            "rps_range": [
+              5149.793050640067,
+              7138.235926340109
+            ],
+            "latency_percentiles": {
+              "p50": 0.1559938965,
+              "p75": 0.26851521450000004,
+              "p90": 0.2851562785,
+              "p95": 0.294002278,
+              "p99": 0.310820745,
+              "p99.9": 0.32345185249999997
+            },
+            "peak_memory_bytes": 190886912
+          },
+          "uvicorn": {
+            "rps": 12249.170981267867,
+            "rps_samples": [
+              10897.151572331237,
+              11982.595025137542,
+              12521.179477912277,
+              12399.988799147446,
+              12537.65022576694,
+              12098.353163388289
+            ],
+            "rps_range": [
+              10897.151572331237,
+              12537.65022576694
+            ],
+            "latency_percentiles": {
+              "p50": 0.075973435,
+              "p75": 0.0910774915,
+              "p90": 0.100255659,
+              "p95": 0.10522646399999999,
+              "p99": 0.12009888599999999,
+              "p99.9": 0.1425504285
+            },
+            "peak_memory_bytes": 151285760
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          },
+          "uvicorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_1_websocket_1_worker-loopback": {
+        "scenario": "HTTP/1 WebSocket (1 Worker)",
+        "type": "ws",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "4s",
+        "warmup_duration": "1s",
+        "planned_trials": 6,
+        "workload": "Connect, echo one text message, disconnect; fresh sessions; 100 client connections",
+        "calibration_limited": true,
+        "look_history": true,
+        "stopped": "calibration-limited",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 3311.368989399452,
+            "rps_samples": [
+              3200.1242532376505,
+              3254.3921269546454,
+              3041.594183650506,
+              3368.3458518442585,
+              3512.8452088736103,
+              3486.7600572767087
+            ],
+            "rps_range": [
+              3041.594183650506,
+              3512.8452088736103
+            ],
+            "latency_percentiles": {
+              "p50": 0.0175290475,
+              "p90": 0.021521484500000007,
+              "p95": 0.0249903785,
+              "p99": 0.4200122758
+            },
+            "peak_memory_bytes": 365327360
+          },
+          "h2corn": {
+            "rps": 26272.51552623012,
+            "rps_samples": [
+              26714.23776564193,
+              25103.31634057616,
+              22839.908724518573,
+              26047.21058555061,
+              26925.138805124152,
+              26497.820466909634
+            ],
+            "rps_range": [
+              22839.908724518573,
+              26925.138805124152
+            ],
+            "latency_percentiles": {
+              "p50": 0.0036688835,
+              "p90": 0.0044747965,
+              "p95": 0.0048029388999999995,
+              "p99": 0.00602985872
+            },
+            "peak_memory_bytes": 71232512
+          },
+          "hypercorn": {
+            "rps": 1971.3960213049722,
+            "rps_samples": [
+              1936.2435775413135,
+              1874.761080669884,
+              1948.3166310346205,
+              2055.506240359385,
+              1994.475411575324,
+              2105.6548996964843
+            ],
+            "rps_range": [
+              1874.761080669884,
+              2105.6548996964843
+            ],
+            "latency_percentiles": {
+              "p50": 0.049065366750000006,
+              "p90": 0.05523445149999999,
+              "p95": 0.058814289175,
+              "p99": 0.0808489866
+            },
+            "peak_memory_bytes": 58635264
+          },
+          "uvicorn": {
+            "rps": 2161.860646604506,
+            "rps_samples": [
+              2095.90230796443,
+              2127.0879428053154,
+              2122.29868795619,
+              2214.4455819902114,
+              2237.6282869000197,
+              2196.633350403697
+            ],
+            "rps_range": [
+              2095.90230796443,
+              2237.6282869000197
+            ],
+            "latency_percentiles": {
+              "p50": 0.042965191750000006,
+              "p90": 0.0484573705,
+              "p95": 0.06350688455,
+              "p99": 0.12245474941000001
+            },
+            "peak_memory_bytes": 57083904
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          },
+          "hypercorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          },
+          "uvicorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          }
+        }
+      },
+      "benchmark_http_1_websocket_4_workers-loopback": {
+        "scenario": "HTTP/1 WebSocket (4 Workers)",
+        "type": "ws",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "4s",
+        "warmup_duration": "1s",
+        "planned_trials": 6,
+        "workload": "Connect, echo one text message, disconnect; fresh sessions; 100 client connections",
+        "calibration_limited": true,
+        "look_history": true,
+        "stopped": "calibration-limited",
+        "aggregate": {
+          "gunicorn": {
+            "rps": 10086.313026048427,
+            "rps_samples": [
+              10760.877896640292,
+              10031.87813680849,
+              10286.472376244934,
+              10140.747915288364,
+              9831.906035918135,
+              9949.85159925986
+            ],
+            "rps_range": [
+              9831.906035918135,
+              10760.877896640292
+            ],
+            "latency_percentiles": {
+              "p50": 0.005827612750000001,
+              "p90": 0.010107169999999999,
+              "p95": 0.01245696602499998,
+              "p99": 0.14463976938
+            },
+            "peak_memory_bytes": 1186910208
+          },
+          "h2corn": {
+            "rps": 43168.60144242361,
+            "rps_samples": [
+              46772.303361114384,
+              41207.06105339281,
+              40891.76400957698,
+              45743.353887906334,
+              42981.293077565366,
+              43355.90980728186
+            ],
+            "rps_range": [
+              40891.76400957698,
+              46772.303361114384
+            ],
+            "latency_percentiles": {
+              "p50": 0.00199010475,
+              "p90": 0.0035089755000000003,
+              "p95": 0.004095605475,
+              "p99": 0.005645764400000007
+            },
+            "peak_memory_bytes": 144679936
+          },
+          "hypercorn": {
+            "rps": 6785.250844916645,
+            "rps_samples": [
+              6987.510550451997,
+              6970.6145834540785,
+              6921.80304585918,
+              6648.6986439741095,
+              6370.950808120056,
+              6620.563283092683
+            ],
+            "rps_range": [
+              6370.950808120056,
+              6987.510550451997
+            ],
+            "latency_percentiles": {
+              "p50": 0.014031961499999999,
+              "p90": 0.0227314705,
+              "p95": 0.025400398074999997,
+              "p99": 0.031051019534999995
+            },
+            "peak_memory_bytes": 139837440
+          },
+          "uvicorn": {
+            "rps": 6735.677877897654,
+            "rps_samples": [
+              7227.632378560188,
+              7162.551662790183,
+              6496.960046739378,
+              6706.368808533362,
+              6611.7935475438,
+              6764.986947261946
+            ],
+            "rps_range": [
+              6496.960046739378,
+              7227.632378560188
+            ],
+            "latency_percentiles": {
+              "p50": 0.013767263,
+              "p90": 0.02272225135,
+              "p95": 0.02593905475,
+              "p99": 0.034881037049999945
+            },
+            "peak_memory_bytes": 161953792
+          }
+        },
+        "paired_contrasts": {
+          "gunicorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          },
+          "hypercorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          },
+          "uvicorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          }
+        }
+      },
+      "benchmark_http_2_get_1_worker-loopback": {
+        "scenario": "HTTP/2 GET (1 Worker)",
+        "type": "h2",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "2s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "13-byte text response; 100 client connections with 1 stream per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 108973.52352507584,
+            "rps_samples": [
+              103576.07839807236,
+              124099.66143350238,
+              119669.72537633654,
+              106536.3715085986,
+              104818.89504148702,
+              111410.6755415531
+            ],
+            "rps_range": [
+              103576.07839807236,
+              124099.66143350238
+            ],
+            "latency_percentiles": {
+              "p50": 0.0009009125,
+              "p75": 0.000998929,
+              "p90": 0.001104425,
+              "p95": 0.001181886,
+              "p99": 0.0014836305,
+              "p99.9": 0.0017572045
+            },
+            "peak_memory_bytes": 60621824
+          },
+          "hypercorn": {
+            "rps": 2494.398955223838,
+            "rps_samples": [
+              2496.006403482463,
+              2596.844763497542,
+              2444.6179255082743,
+              2541.7702327123793,
+              2394.7011477848996,
+              2492.7915069652136
+            ],
+            "rps_range": [
+              2394.7011477848996,
+              2596.844763497542
+            ],
+            "latency_percentiles": {
+              "p50": 0.0382304115,
+              "p75": 0.039131759,
+              "p90": 0.04243539,
+              "p95": 0.048001917500000005,
+              "p99": 0.0574958145,
+              "p99.9": 0.06672531849999999
+            },
+            "peak_memory_bytes": 55085056
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_2_get_4_workers-loopback": {
+        "scenario": "HTTP/2 GET (4 Workers)",
+        "type": "h2",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "13-byte text response; 100 client connections with 1 stream per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 241598.86269645055,
+            "rps_samples": [
+              240560.32832935514,
+              242303.93345713,
+              247335.89868107042,
+              249346.33304759572,
+              240893.79193577106,
+              216548.15217835567
+            ],
+            "rps_range": [
+              216548.15217835567,
+              249346.33304759572
+            ],
+            "latency_percentiles": {
+              "p50": 0.0003904855,
+              "p75": 0.00047913649999999997,
+              "p90": 0.000569653,
+              "p95": 0.0006289290000000001,
+              "p99": 0.0007956365,
+              "p99.9": 0.0012338325
+            },
+            "peak_memory_bytes": 124744704
+          },
+          "hypercorn": {
+            "rps": 9259.988403291467,
+            "rps_samples": [
+              9142.198665489414,
+              8959.563352197303,
+              9451.359717534307,
+              9368.181878624762,
+              9315.375852810123,
+              9204.60095377281
+            ],
+            "rps_range": [
+              8959.563352197303,
+              9451.359717534307
+            ],
+            "latency_percentiles": {
+              "p50": 0.008356756,
+              "p75": 0.0140827405,
+              "p90": 0.016986881000000002,
+              "p95": 0.0177192365,
+              "p99": 0.021565470500000003,
+              "p99.9": 0.0272405385
+            },
+            "peak_memory_bytes": 128684032
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_2_get_multiplexed_1_worker-loopback": {
+        "scenario": "HTTP/2 GET multiplexed (1 Worker)",
+        "type": "h2",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "13-byte text response; 1 client connection with 10 streams per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 74172.26351344271,
+            "rps_samples": [
+              65086.762749677735,
+              72952.84686082751,
+              78973.92099274538,
+              75391.6801660579,
+              80084.73600538884,
+              72695.17066600015
+            ],
+            "rps_range": [
+              65086.762749677735,
+              80084.73600538884
+            ],
+            "latency_percentiles": {
+              "p50": 0.000122597,
+              "p75": 0.000149472,
+              "p90": 0.0001873725,
+              "p95": 0.000208353,
+              "p99": 0.000275079,
+              "p99.9": 0.000804261
+            },
+            "peak_memory_bytes": 56354816
+          },
+          "hypercorn": {
+            "rps": 3002.858519582198,
+            "rps_samples": [
+              2996.842588163773,
+              2987.934123821997,
+              3137.631021372445,
+              3097.3814149015952,
+              3008.8744510006227,
+              2795.710398953655
+            ],
+            "rps_range": [
+              2795.710398953655,
+              3137.631021372445
+            ],
+            "latency_percentiles": {
+              "p50": 0.00321866,
+              "p75": 0.003291286,
+              "p90": 0.003475508,
+              "p95": 0.003922259,
+              "p99": 0.0044470975,
+              "p99.9": 0.004923358
+            },
+            "peak_memory_bytes": 46437376
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_2_portable_streaming_download_1_worker-loopback": {
+        "scenario": "HTTP/2 Portable streaming download (1 Worker)",
+        "type": "h2_download",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB download in eight 16 KiB ASGI chunks; 100 client connections with 1 stream per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 22470.11173680785,
+            "rps_samples": [
+              22508.851512340505,
+              21383.429290333723,
+              22892.396857555716,
+              21203.966077277968,
+              22544.490406094836,
+              22431.371961275196
+            ],
+            "rps_range": [
+              21203.966077277968,
+              22892.396857555716
+            ],
+            "latency_percentiles": {
+              "p50": 0.004183544,
+              "p75": 0.0045277435,
+              "p90": 0.004878802999999999,
+              "p95": 0.005299829000000001,
+              "p99": 0.01033616,
+              "p99.9": 0.0332386045
+            },
+            "peak_memory_bytes": 66835456
+          },
+          "hypercorn": {
+            "rps": 1168.3202210130244,
+            "rps_samples": [
+              1195.2898206129655,
+              1197.1657627320255,
+              1096.6566491933638,
+              1178.137123997836,
+              1158.503318028213,
+              1070.624377440639
+            ],
+            "rps_range": [
+              1070.624377440639,
+              1197.1657627320255
+            ],
+            "latency_percentiles": {
+              "p50": 0.07937738,
+              "p75": 0.08086920550000001,
+              "p90": 0.08748756799999999,
+              "p95": 0.098461957,
+              "p99": 0.11226207,
+              "p99.9": 0.1126275
+            },
+            "peak_memory_bytes": 63355904
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_2_portable_streaming_download_4_workers-loopback": {
+        "scenario": "HTTP/2 Portable streaming download (4 Workers)",
+        "type": "h2_download",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB download in eight 16 KiB ASGI chunks; 100 client connections with 1 stream per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 49321.569327740915,
+            "rps_samples": [
+              49469.894853568214,
+              50337.10007902749,
+              50100.45218925652,
+              45449.38124975894,
+              47013.71346143799,
+              49173.24380191362
+            ],
+            "rps_range": [
+              45449.38124975894,
+              50337.10007902749
+            ],
+            "latency_percentiles": {
+              "p50": 0.0019230570000000002,
+              "p75": 0.002352413,
+              "p90": 0.002765433,
+              "p95": 0.0030301325000000002,
+              "p99": 0.0035024339999999996,
+              "p99.9": 0.004064312
+            },
+            "peak_memory_bytes": 137961472
+          },
+          "hypercorn": {
+            "rps": 4302.020392766109,
+            "rps_samples": [
+              4417.042503469479,
+              4331.350736303751,
+              4198.837890836163,
+              4356.883302563969,
+              4272.690049228467,
+              4037.7344927880363
+            ],
+            "rps_range": [
+              4037.7344927880363,
+              4417.042503469479
+            ],
+            "latency_percentiles": {
+              "p50": 0.021102875,
+              "p75": 0.024730130500000003,
+              "p90": 0.037232416000000004,
+              "p95": 0.0392102535,
+              "p99": 0.0421258995,
+              "p99.9": 0.048635424999999996
+            },
+            "peak_memory_bytes": 143751168
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_2_static_file_1_worker-loopback": {
+        "scenario": "HTTP/2 Static file (1 Worker)",
+        "type": "h2_file",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "2s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB file response; native file-send extension where supported; 100 client connections with 1 stream per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 9452.20549342026,
+            "rps_samples": [
+              9509.217300052844,
+              9395.19368678768,
+              9736.606485729833,
+              9666.508724272015,
+              9271.403830194904,
+              9383.78523835176
+            ],
+            "rps_range": [
+              9271.403830194904,
+              9736.606485729833
+            ],
+            "latency_percentiles": {
+              "p50": 0.0101630015,
+              "p75": 0.0117872645,
+              "p90": 0.0133160755,
+              "p95": 0.0144565865,
+              "p99": 0.018706576500000002,
+              "p99.9": 0.0236484845
+            },
+            "peak_memory_bytes": 153016320
+          },
+          "hypercorn": {
+            "rps": 748.6054563851651,
+            "rps_samples": [
+              748.4716948977167,
+              751.3995343954282,
+              750.6329581408118,
+              748.1164503802576,
+              690.2976964219322,
+              748.7392178726136
+            ],
+            "rps_range": [
+              690.2976964219322,
+              751.3995343954282
+            ],
+            "latency_percentiles": {
+              "p50": 0.125982947,
+              "p75": 0.1323906765,
+              "p90": 0.1406955915,
+              "p95": 0.153593517,
+              "p99": 0.174452688,
+              "p99.9": 0.1818221665
+            },
+            "peak_memory_bytes": 109173760
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_2_static_file_4_workers-loopback": {
+        "scenario": "HTTP/2 Static file (4 Workers)",
+        "type": "h2_file",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "2s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "128 KiB file response; native file-send extension where supported; 100 client connections with 1 stream per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 31706.348978503338,
+            "rps_samples": [
+              31112.515286303846,
+              31302.197907445472,
+              32016.583099788066,
+              31826.188578116256,
+              32617.954989254995,
+              31586.509378890416
+            ],
+            "rps_range": [
+              31112.515286303846,
+              32617.954989254995
+            ],
+            "latency_percentiles": {
+              "p50": 0.0029634865,
+              "p75": 0.003738117,
+              "p90": 0.0046135095,
+              "p95": 0.005279519,
+              "p99": 0.007024763,
+              "p99.9": 0.0092814445
+            },
+            "peak_memory_bytes": 350045184
+          },
+          "hypercorn": {
+            "rps": 2763.3729642155413,
+            "rps_samples": [
+              2781.2408866658284,
+              2827.005410806501,
+              2751.4725272827204,
+              2732.838763624051,
+              2749.5345166331695,
+              2775.273401148362
+            ],
+            "rps_range": [
+              2732.838763624051,
+              2827.005410806501
+            ],
+            "latency_percentiles": {
+              "p50": 0.031774848,
+              "p75": 0.044415749500000004,
+              "p90": 0.051818748,
+              "p95": 0.053918342,
+              "p99": 0.057615914,
+              "p99.9": 0.06450401
+            },
+            "peak_memory_bytes": 222851072
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_http_2_streaming_post_1_worker-loopback": {
+        "scenario": "HTTP/2 Streaming POST (1 Worker)",
+        "type": "h2_stream",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "4s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "1 KiB upload, then three response chunks with 20 ms application delay; 1000 client connections with 1 stream per connection",
+        "calibration_limited": true,
+        "look_history": true,
+        "stopped": "calibration-limited",
+        "aggregate": {
+          "h2corn": {
+            "rps": 15269.131288452249,
+            "rps_samples": [
+              16572.8804888474,
+              16142.09273735911,
+              14330.53668190189,
+              15640.380245996459,
+              14897.882330908038,
+              14220.506141345368
+            ],
+            "rps_range": [
+              14220.506141345368,
+              16572.8804888474
+            ],
+            "latency_percentiles": {
+              "p50": 0.0538202765,
+              "p75": 0.0586824005,
+              "p90": 0.06488503949999999,
+              "p95": 0.0688234145,
+              "p99": 0.5986699705,
+              "p99.9": 0.6174278715
+            },
+            "peak_memory_bytes": 168051712
+          },
+          "hypercorn": {
+            "rps": 1073.6662542320792,
+            "rps_samples": [
+              1127.1788338791682,
+              1206.7403445037883,
+              1066.1412751744888,
+              1081.1912332896693,
+              998.1760625765917,
+              998.2645674618284
+            ],
+            "rps_range": [
+              998.1760625765917,
+              1206.7403445037883
+            ],
+            "latency_percentiles": {
+              "p50": 0.7054651705,
+              "p75": 0.787653892,
+              "p90": 1.2744760830000001,
+              "p95": 1.2855068105,
+              "p99": 1.3992527505,
+              "p99.9": 1.400745692
+            },
+            "peak_memory_bytes": 139256832
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "inconclusive",
+            "decision_reason": "calibration-limited"
+          }
+        }
+      },
+      "benchmark_http_2_streaming_post_4_workers-loopback": {
+        "scenario": "HTTP/2 Streaming POST (4 Workers)",
+        "type": "h2_stream",
+        "requested_servers": [
+          "h2corn",
+          "uvicorn",
+          "hypercorn",
+          "gunicorn"
+        ],
+        "duration": "2s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "1 KiB upload, then three response chunks with 20 ms application delay; 1000 client connections with 1 stream per connection",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "h2corn": {
+            "rps": 40983.33040164389,
+            "rps_samples": [
+              41492.20962245031,
+              41328.9807875152,
+              41352.12776253156,
+              40637.68001577259,
+              40097.4753699898,
+              38702.97374904855
+            ],
+            "rps_range": [
+              38702.97374904855,
+              41492.20962245031
+            ],
+            "latency_percentiles": {
+              "p50": 0.02268809,
+              "p75": 0.024099091,
+              "p90": 0.0259191465,
+              "p95": 0.027059148999999998,
+              "p99": 0.032995331,
+              "p99.9": 0.041382985
+            },
+            "peak_memory_bytes": 226199552
+          },
+          "hypercorn": {
+            "rps": 4764.304961475049,
+            "rps_samples": [
+              5108.7690608214725,
+              5193.644681056003,
+              3524.0664949528873,
+              4724.705328413695,
+              3612.1311958363895,
+              4803.904594536402
+            ],
+            "rps_range": [
+              3524.0664949528873,
+              5193.644681056003
+            ],
+            "latency_percentiles": {
+              "p50": 0.1770499405,
+              "p75": 0.264444718,
+              "p90": 0.365164298,
+              "p95": 0.396052482,
+              "p99": 0.470833807,
+              "p99.9": 0.5042472525
+            },
+            "peak_memory_bytes": 231548928
+          }
+        },
+        "paired_contrasts": {
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      }
+    }
+  },
+  "grpc": {
+    "environment": {
+      "system_summary": "Python 3.15.1 | Linux 7.3.6 | x86_64\nCPU: AMD Ryzen 9 5950X 16-Core Processor",
+      "package_versions": {
+        "connectrpc": "0.13.0",
+        "grpcio": "1.86.0",
+        "grpclib": "0.4.9",
+        "hypercorn": "0.18.0",
+        "protobuf-py": "0.7.0",
+        "protobuf-py-ext": "0.7.0"
+      }
+    },
+    "scenarios": {
+      "benchmark_grpc_download-grpc": {
+        "scenario": "gRPC Download",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "messages/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "download; 16 message(s), 65536 payload bytes; 1 H2 connection, 8 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "not_selected": {
+          "grpclib": true
+        },
+        "aggregate": {
+          "grpcio": {
+            "rps": 16926.046887303455,
+            "rps_samples": [
+              16943.10884194943,
+              17418.464798017685,
+              17342.97781164644,
+              16908.984932657477,
+              16846.186229333296,
+              15806.194744285205
+            ],
+            "rps_range": [
+              15806.194744285205,
+              17418.464798017685
+            ],
+            "latency_percentiles": {
+              "p50": 0.0074670726395568154,
+              "p90": 0.008625909972157389,
+              "p95": 0.009021037289460592,
+              "p99": 0.010317860438696506
+            },
+            "peak_memory_bytes": 52108288,
+            "completed": 1062.5,
+            "rpc_rate": 1057.877930456466
+          },
+          "h2corn": {
+            "rps": 18823.176159002105,
+            "rps_samples": [
+              18781.07091176956,
+              18865.281406234648,
+              19398.862969399794,
+              18437.018324243967,
+              19043.640722948792,
+              18697.065041951173
+            ],
+            "rps_range": [
+              18437.018324243967,
+              19398.862969399794
+            ],
+            "latency_percentiles": {
+              "p50": 0.006759843450335682,
+              "p90": 0.007966277488580607,
+              "p95": 0.008372637702383607,
+              "p99": 0.009481200853549945
+            },
+            "peak_memory_bytes": 58386432,
+            "completed": 1181.0,
+            "rpc_rate": 1176.4485099376316
+          },
+          "hypercorn": {
+            "rps": 5464.996926603005,
+            "rps_samples": [
+              5557.428161498326,
+              5409.508676902534,
+              5435.887793233776,
+              5494.106059972233,
+              5361.331424030509,
+              5623.769295206151
+            ],
+            "rps_range": [
+              5361.331424030509,
+              5623.769295206151
+            ],
+            "latency_percentiles": {
+              "p50": 0.02310047582577857,
+              "p90": 0.025773745536563735,
+              "p95": 0.02629049631213028,
+              "p99": 0.027494785866729432
+            },
+            "peak_memory_bytes": 51911680,
+            "completed": 344.0,
+            "rpc_rate": 341.5623079126878
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_grpc_duplex-grpc": {
+        "scenario": "gRPC Duplex",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "messages/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "duplex; 64 message(s), 256 payload bytes; 1 H2 connection, 8 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "grpcio": {
+            "rps": 35847.96722879879,
+            "rps_samples": [
+              35602.789434207065,
+              34882.34521558407,
+              35721.98359205113,
+              35973.95086554645,
+              36356.732008166335,
+              37790.0183321185
+            ],
+            "rps_range": [
+              34882.34521558407,
+              37790.0183321185
+            ],
+            "latency_percentiles": {
+              "p50": 0.014116216101716206,
+              "p90": 0.016634723665154692,
+              "p95": 0.017310160151201917,
+              "p99": 0.01846695922968443
+            },
+            "peak_memory_bytes": 53134336,
+            "completed": 565.0,
+            "rpc_rate": 560.1244879499811
+          },
+          "grpclib": {
+            "rps": 20683.40184010823,
+            "rps_samples": [
+              21172.947895938156,
+              20584.306444359372,
+              19673.849682654985,
+              20782.49723585708,
+              21145.287598463758,
+              20067.713029951665
+            ],
+            "rps_range": [
+              19673.849682654985,
+              21172.947895938156
+            ],
+            "latency_percentiles": {
+              "p50": 0.02452283451914799,
+              "p90": 0.0265534012752516,
+              "p95": 0.02790927318341984,
+              "p99": 0.029817140659488962
+            },
+            "peak_memory_bytes": 27194368,
+            "completed": 328.0,
+            "rpc_rate": 323.17815375169107
+          },
+          "h2corn": {
+            "rps": 73218.1725296771,
+            "rps_samples": [
+              75483.56171514955,
+              73324.23400842691,
+              73112.11105092731,
+              72627.42191590852,
+              73796.09367085075,
+              70924.17475488051
+            ],
+            "rps_range": [
+              70924.17475488051,
+              75483.56171514955
+            ],
+            "latency_percentiles": {
+              "p50": 0.0068957163036874325,
+              "p90": 0.008248293649707101,
+              "p95": 0.008669039522018172,
+              "p99": 0.009295303976382438
+            },
+            "peak_memory_bytes": 58296320,
+            "completed": 1147.5,
+            "rpc_rate": 1144.0339457762047
+          },
+          "hypercorn": {
+            "rps": 17834.92775330197,
+            "rps_samples": [
+              18477.2471777345,
+              17489.939800290886,
+              17893.43563227852,
+              18828.995580681436,
+              17528.780580153532,
+              17776.41987432542
+            ],
+            "rps_range": [
+              17489.939800290886,
+              18828.995580681436
+            ],
+            "latency_percentiles": {
+              "p50": 0.030070642378052057,
+              "p90": 0.03543737117633079,
+              "p95": 0.0365111589603448,
+              "p99": 0.03953635331046214
+            },
+            "peak_memory_bytes": 34333696,
+            "completed": 283.0,
+            "rpc_rate": 278.6707461453433
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "slower"
+          },
+          "grpclib": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_grpc_tls_duplex-grpc": {
+        "scenario": "gRPC TLS-Duplex TLS",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "messages/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "duplex; 64 message(s), 256 payload bytes; 1 H2 connection, 8 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "not_selected": {
+          "grpclib": true
+        },
+        "aggregate": {
+          "grpcio": {
+            "rps": 36188.02917508315,
+            "rps_samples": [
+              35105.33468152684,
+              36436.26702135313,
+              37516.30913739972,
+              35939.791328813175,
+              34367.03791607857,
+              37142.5716093379
+            ],
+            "rps_range": [
+              34367.03791607857,
+              37516.30913739972
+            ],
+            "latency_percentiles": {
+              "p50": 0.013839440983114201,
+              "p90": 0.016969081610824326,
+              "p95": 0.017746384842092247,
+              "p99": 0.019216791826916144
+            },
+            "peak_memory_bytes": 54644736,
+            "completed": 570.5,
+            "rpc_rate": 565.4379558606743
+          },
+          "h2corn": {
+            "rps": 73413.04882568578,
+            "rps_samples": [
+              73097.41900129044,
+              79375.5851638904,
+              76500.25036948152,
+              73728.67865008111,
+              72174.78140368697,
+              72361.27708847559
+            ],
+            "rps_range": [
+              72174.78140368697,
+              79375.5851638904
+            ],
+            "latency_percentiles": {
+              "p50": 0.006861409257400434,
+              "p90": 0.00812599738900261,
+              "p95": 0.008540504922928101,
+              "p99": 0.00929438374036854
+            },
+            "peak_memory_bytes": 65505280,
+            "completed": 1151.5,
+            "rpc_rate": 1147.0788879013403
+          },
+          "hypercorn": {
+            "rps": 16220.329647693508,
+            "rps_samples": [
+              16169.727281597065,
+              16688.769063544376,
+              16270.932013789952,
+              15675.374166603542,
+              16593.759586914224,
+              16036.573512661163
+            ],
+            "rps_range": [
+              15675.374166603542,
+              16688.769063544376
+            ],
+            "latency_percentiles": {
+              "p50": 0.032239798754076864,
+              "p90": 0.03799365842388226,
+              "p95": 0.03953635331046214,
+              "p99": 0.042598154868379215
+            },
+            "peak_memory_bytes": 37012480,
+            "completed": 259.0,
+            "rpc_rate": 253.44265074521107
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_grpc_tls_u32-grpc": {
+        "scenario": "gRPC TLS-U32 TLS",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "RPC/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "unary; 1 message(s), 32 payload bytes; 1 H2 connection, 64 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "not_selected": {
+          "grpclib": true
+        },
+        "aggregate": {
+          "grpcio": {
+            "rps": 6138.225825249921,
+            "rps_samples": [
+              6374.481331670356,
+              6225.125924190633,
+              6142.207519502347,
+              5996.117497586164,
+              6132.066303069251,
+              6134.244130997495
+            ],
+            "rps_range": [
+              5996.117497586164,
+              6374.481331670356
+            ],
+            "latency_percentiles": {
+              "p50": 0.01031837122386672,
+              "p90": 0.012158995325777144,
+              "p95": 0.012652699293574987,
+              "p99": 0.01323195434670694
+            },
+            "peak_memory_bytes": 55329792,
+            "completed": 6207.5
+          },
+          "h2corn": {
+            "rps": 13063.33057731874,
+            "rps_samples": [
+              13342.440884744465,
+              13199.113948409775,
+              13090.867186198277,
+              12354.024306418694,
+              12980.920670555483,
+              13035.793968439204
+            ],
+            "rps_range": [
+              12354.024306418694,
+              13342.440884744465
+            ],
+            "latency_percentiles": {
+              "p50": 0.004701117654740321,
+              "p90": 0.005568656984237608,
+              "p95": 0.005969467476611898,
+              "p99": 0.011802569527449267
+            },
+            "peak_memory_bytes": 66247680,
+            "completed": 13091.0
+          },
+          "hypercorn": {
+            "rps": 2901.034911866222,
+            "rps_samples": [
+              2959.1109740642237,
+              2855.0789922330146,
+              2881.761253542966,
+              2698.8107580559304,
+              2990.964908872127,
+              2920.308570189478
+            ],
+            "rps_range": [
+              2698.8107580559304,
+              2990.964908872127
+            ],
+            "latency_percentiles": {
+              "p50": 0.021653962029404523,
+              "p90": 0.02310047582577857,
+              "p95": 0.024172992867590053,
+              "p99": 0.031291631041876884
+            },
+            "peak_memory_bytes": 37404672,
+            "completed": 2951.0
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_grpc_u0-grpc": {
+        "scenario": "gRPC U0",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "RPC/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "unary; 1 message(s), 0 payload bytes; 1 H2 connection, 1 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "not_selected": {
+          "grpclib": true
+        },
+        "aggregate": {
+          "grpcio": {
+            "rps": 3487.6643724838887,
+            "rps_samples": [
+              3441.785480394578,
+              3552.915127963423,
+              3417.620107601699,
+              3511.559278241225,
+              3505.212042353727,
+              3470.11670261405
+            ],
+            "rps_range": [
+              3417.620107601699,
+              3552.915127963423
+            ],
+            "latency_percentiles": {
+              "p50": 0.00027856783321448777,
+              "p90": 0.0003299091193138744,
+              "p95": 0.0003554757659478887,
+              "p99": 0.0004538075831495653
+            },
+            "peak_memory_bytes": 50335744,
+            "completed": 3488.5
+          },
+          "h2corn": {
+            "rps": 4988.786515602855,
+            "rps_samples": [
+              5065.957162266236,
+              4909.503717907172,
+              5165.917352870772,
+              4992.518556458045,
+              4985.054474747665,
+              4949.621957774109
+            ],
+            "rps_range": [
+              4909.503717907172,
+              5165.917352870772
+            ],
+            "latency_percentiles": {
+              "p50": 0.0001937341572685113,
+              "p90": 0.0002317346231710131,
+              "p95": 0.0002484508818088395,
+              "p99": 0.0003251221948166416
+            },
+            "peak_memory_bytes": 58023936,
+            "completed": 4989.5
+          },
+          "hypercorn": {
+            "rps": 2030.8166557747277,
+            "rps_samples": [
+              1951.2621945927674,
+              2058.6013888958655,
+              2003.0319226535898,
+              2058.8278840477215,
+              2058.976519833568,
+              1996.9231863527139
+            ],
+            "rps_range": [
+              1951.2621945927674,
+              2058.976519833568
+            ],
+            "latency_percentiles": {
+              "p50": 0.00047912762555999604,
+              "p90": 0.0005535944782406393,
+              "p95": 0.0006024011696985594,
+              "p99": 0.0007133557454565152
+            },
+            "peak_memory_bytes": 34118656,
+            "completed": 2031.5
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_grpc_u32-grpc": {
+        "scenario": "gRPC U32",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "RPC/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "unary; 1 message(s), 32 payload bytes; 1 H2 connection, 64 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "grpcio": {
+            "rps": 6175.377752246195,
+            "rps_samples": [
+              6141.234400761181,
+              6168.173269302989,
+              6182.5822351894,
+              6113.770008926976,
+              6388.496645924863,
+              6776.0134840051505
+            ],
+            "rps_range": [
+              6113.770008926976,
+              6776.0134840051505
+            ],
+            "latency_percentiles": {
+              "p50": 0.010115058547070606,
+              "p90": 0.012098502811718545,
+              "p95": 0.012465099545416455,
+              "p99": 0.013702416814964546
+            },
+            "peak_memory_bytes": 54125568,
+            "completed": 6246.0
+          },
+          "grpclib": {
+            "rps": 5382.316630407293,
+            "rps_samples": [
+              5331.62207255591,
+              5276.228994705925,
+              5391.439512132588,
+              5461.63929514999,
+              5431.112679219544,
+              5373.193748681997
+            ],
+            "rps_range": [
+              5276.228994705925,
+              5461.63929514999
+            ],
+            "latency_percentiles": {
+              "p50": 0.011684555516730283,
+              "p90": 0.013364273890174019,
+              "p95": 0.013701060274343323,
+              "p99": 0.014836284992287199
+            },
+            "peak_memory_bytes": 27851776,
+            "completed": 5432.5
+          },
+          "h2corn": {
+            "rps": 12697.71741826411,
+            "rps_samples": [
+              13168.4079035987,
+              11678.976793834221,
+              12735.344477243298,
+              12660.090359284923,
+              12877.643002697183,
+              12373.304625565805
+            ],
+            "rps_range": [
+              11678.976793834221,
+              13168.4079035987
+            ],
+            "latency_percentiles": {
+              "p50": 0.004843566220796609,
+              "p90": 0.005679743477280666,
+              "p95": 0.006089152329707162,
+              "p99": 0.012221907600291685
+            },
+            "peak_memory_bytes": 65245184,
+            "completed": 12745.0
+          },
+          "hypercorn": {
+            "rps": 3056.258185411763,
+            "rps_samples": [
+              3014.0203742591893,
+              2913.1307377512976,
+              2987.139374871945,
+              3138.3977094875077,
+              3098.4959965643366,
+              3146.613600516136
+            ],
+            "rps_range": [
+              2913.1307377512976,
+              3146.613600516136
+            ],
+            "latency_percentiles": {
+              "p50": 0.020399011754176067,
+              "p90": 0.022872890508604714,
+              "p95": 0.02344813798695656,
+              "p99": 0.03114211697296994
+            },
+            "peak_memory_bytes": 35526656,
+            "completed": 3102.5
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "slower"
+          },
+          "grpclib": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_grpc_u64k-grpc": {
+        "scenario": "gRPC U64K",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "RPC/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 6,
+        "workload": "unary; 1 message(s), 65536 payload bytes; 1 H2 connection, 16 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "direction-resolved",
+        "aggregate": {
+          "grpcio": {
+            "rps": 4124.224822770557,
+            "rps_samples": [
+              4124.402713061415,
+              4099.811605441173,
+              3858.849389478396,
+              4124.046932479699,
+              4250.584248389941,
+              4139.976490093564
+            ],
+            "rps_range": [
+              3858.849389478396,
+              4250.584248389941
+            ],
+            "latency_percentiles": {
+              "p50": 0.0038913027281309385,
+              "p90": 0.004701117654740321,
+              "p95": 0.004990331120852969,
+              "p99": 0.005794766788112161
+            },
+            "peak_memory_bytes": 64836608,
+            "completed": 4136.5
+          },
+          "grpclib": {
+            "rps": 2144.471813065842,
+            "rps_samples": [
+              2144.76345670442,
+              2132.7020864388796,
+              2144.180169427264,
+              2257.2410997385987,
+              2193.9944463031875,
+              2139.1549813392144
+            ],
+            "rps_range": [
+              2132.7020864388796,
+              2257.2410997385987
+            ],
+            "latency_percentiles": {
+              "p50": 0.007582641600141754,
+              "p90": 0.009463936238264477,
+              "p95": 0.010233914866859962,
+              "p99": 0.012099101747501326
+            },
+            "peak_memory_bytes": 30034944,
+            "completed": 2157.0
+          },
+          "h2corn": {
+            "rps": 5587.743025209287,
+            "rps_samples": [
+              5526.393078537669,
+              5815.802353462885,
+              5649.092971880906,
+              5428.200411358407,
+              5669.65238758886,
+              5334.559962084283
+            ],
+            "rps_range": [
+              5334.559962084283,
+              5815.802353462885
+            ],
+            "latency_percentiles": {
+              "p50": 0.0028586035615352267,
+              "p90": 0.003318585704231506,
+              "p95": 0.0035053062619018276,
+              "p99": 0.004009411567991684
+            },
+            "peak_memory_bytes": 62713856,
+            "completed": 5595.0
+          },
+          "hypercorn": {
+            "rps": 1238.18555164572,
+            "rps_samples": [
+              1259.3131479236233,
+              1153.4905405953718,
+              1251.8897794534964,
+              1224.4813238379431,
+              1284.777341484117,
+              1176.2802592225194
+            ],
+            "rps_range": [
+              1153.4905405953718,
+              1284.777341484117
+            ],
+            "latency_percentiles": {
+              "p50": 0.012907018549375815,
+              "p90": 0.01433469481499743,
+              "p95": 0.015362648704915475,
+              "p99": 0.01722446628906725
+            },
+            "peak_memory_bytes": 36980736,
+            "completed": 1247.5
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "slower"
+          },
+          "grpclib": {
+            "decision": "slower"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      },
+      "benchmark_grpc_upload-grpc": {
+        "scenario": "gRPC Upload",
+        "type": "grpc",
+        "requested_servers": [
+          "h2corn",
+          "hypercorn",
+          "grpcio",
+          "grpclib"
+        ],
+        "stack_labels": {
+          "grpcio": "grpc.aio",
+          "grpclib": "grpclib",
+          "h2corn": "Connect / h2corn",
+          "hypercorn": "Connect / Hypercorn"
+        },
+        "rate_unit": "RPC/s",
+        "benchmark_family": "grpc",
+        "duration": "1s",
+        "warmup_duration": "0.25s",
+        "planned_trials": 12,
+        "workload": "upload; 16 message(s), 65536 payload bytes; 1 H2 connection, 8 concurrent RPC(s); identity compression",
+        "calibration_limited": false,
+        "look_history": true,
+        "stopped": "maximum-look",
+        "not_selected": {
+          "grpclib": true
+        },
+        "aggregate": {
+          "grpcio": {
+            "rps": 1071.9918306753157,
+            "rps_samples": [
+              970.354015382359,
+              1114.7360509997222,
+              1021.6451791899276,
+              983.3545549922958,
+              1075.6532704994445,
+              1096.3291186159113,
+              1110.7004021051234,
+              1140.2227067043564,
+              1065.1961780569814,
+              1059.4119168803772,
+              1080.789222720031,
+              1068.330390851187
+            ],
+            "rps_range": [
+              970.354015382359,
+              1140.2227067043564
+            ],
+            "latency_percentiles": {
+              "p50": 0.007429923024434647,
+              "p90": 0.008931720088574837,
+              "p95": 0.009434030700049691,
+              "p99": 0.010577875680681859
+            },
+            "peak_memory_bytes": 164850688,
+            "completed": 1075.0
+          },
+          "h2corn": {
+            "rps": 1066.5052271132467,
+            "rps_samples": [
+              1000.0542035366666,
+              1045.1566038145286,
+              951.7807691751772,
+              1062.182715012595,
+              1055.155682247019,
+              1000.0799466299966,
+              1101.12015885584,
+              1095.5206494362944,
+              1120.372592945205,
+              1106.3345195888728,
+              1070.8277392138987,
+              1091.8642251346344
+            ],
+            "rps_range": [
+              951.7807691751772,
+              1120.372592945205
+            ],
+            "latency_percentiles": {
+              "p50": 0.007504593750830213,
+              "p90": 0.008887723634761853,
+              "p95": 0.009481200853549945,
+              "p99": 0.010525249433514282
+            },
+            "peak_memory_bytes": 68811776,
+            "completed": 1070.0
+          },
+          "hypercorn": {
+            "rps": 231.33413530365897,
+            "rps_samples": [
+              229.27558199773276,
+              214.61179140082,
+              220.01354055655696,
+              220.90776622455363,
+              199.71733590195927,
+              242.5270328723223,
+              243.92258662702642,
+              233.39268860958515,
+              240.47831841371467,
+              238.91123278221784,
+              242.6512753067106,
+              228.5520986932412
+            ],
+            "rps_range": [
+              199.71733590195927,
+              243.92258662702642
+            ],
+            "latency_percentiles": {
+              "p50": 0.03456542798906132,
+              "p90": 0.03706248649761419,
+              "p95": 0.03799365842388226,
+              "p99": 0.040129388824377485
+            },
+            "peak_memory_bytes": 36791296,
+            "completed": 235.5
+          }
+        },
+        "paired_contrasts": {
+          "grpcio": {
+            "decision": "inconclusive"
+          },
+          "hypercorn": {
+            "decision": "slower"
+          }
+        }
+      }
+    }
+  }
+}

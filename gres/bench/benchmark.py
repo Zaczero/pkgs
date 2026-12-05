@@ -351,7 +351,7 @@ def load(directory):
     return manifest, cases, memory, versions, samples
 
 
-def latency_summary(directory, manifest, samples):
+def latency_summary(manifest, samples):
     """Compare process-level percentiles, retaining every individual duration for replay."""
     from charts import ReadLatency
 
@@ -375,12 +375,11 @@ def latency_summary(directory, manifest, samples):
         tails,
         reads,
         len(manifest['orders']),
-        directory,
     )
 
 
-def build_provenance(receipt_path, wheel):
-    """Publish only portable identifiers, never local paths or the build environment."""
+def verify_pgo_receipt(receipt_path, wheel):
+    """Require the receipt to identify the profile-use wheel measured in this run."""
     receipt = json.loads(receipt_path.read_text())
     if receipt.get('optimization') != 'pgo':
         raise ValueError('receipt does not identify a profile-use build')
@@ -392,13 +391,6 @@ def build_provenance(receipt_path, wheel):
         or any(c not in '0123456789abcdef' for c in profile)
     ):
         raise ValueError('PGO receipt does not match the measured wheel and profile')
-    return {
-        'optimization': 'pgo',
-        'target': receipt['target'],
-        'profile_sha256': profile,
-        'wheel_sha256': measured,
-        'native_sha256': wheel['native_sha256'],
-    }
 
 
 def matched_placement(manifest, other):
@@ -463,9 +455,9 @@ def report(
     latency = None
     if latency_directory is not None:
         latency_manifest, _, latency_samples = companion(latency_directory)
-        latency = latency_summary(latency_directory, latency_manifest, latency_samples)
+        latency = latency_summary(latency_manifest, latency_samples)
     elif manifest['cases'] == ['lookup-latency']:
-        latency = latency_summary(directory, manifest, samples)
+        latency = latency_summary(manifest, samples)
     saturated = None
     if saturated_directory is not None:
         other, saturated_cases, _ = companion(saturated_directory)
@@ -481,11 +473,11 @@ def report(
             saturated_cases,
             other['processes'],
             other['client_cpus'],
-            saturated_directory,
         )
     service = []
     deployment_server = None
     proxy_placement = ''
+    proxy_version = ''
     if deployments:
         for folder, expected in zip(deployments, DEPLOYMENTS, strict=True):
             spec, measured, _, peer_versions, records = load(folder)
@@ -519,7 +511,8 @@ def report(
             deployment_server = started
             if expected == 'reservation-pgbouncer':
                 proxy_placement = placement(spec)
-            service.append((folder, measured[0]))
+                proxy_version = spec['route']['version']
+            service.append(measured[0])
     if package and (
         set(manifest['cases']) != set(CASES)
         or not service
@@ -531,11 +524,8 @@ def report(
         raise ValueError(
             'publishing requires the direct and PgBouncer deployments, full comparison, memory, latency and eight-process runs'
         )
-    provenance = (
-        build_provenance(pgo_receipt, manifest['artifacts']['gres'])
-        if pgo_receipt
-        else None
-    )
+    if pgo_receipt is not None:
+        verify_pgo_receipt(pgo_receipt, manifest['artifacts']['gres'])
     server = ' '.join(first['server'].split()[:2])
     # postgis_full_version() opens with POSTGIS="<version> <revision>".
     postgis = next((s['postgis'] for s in samples if s.get('postgis')), '')
@@ -551,6 +541,7 @@ def report(
             'cpu': manifest.get('cpu', 'unrecorded'),
             'placement': placement(manifest),
             'proxy_placement': proxy_placement,
+            'proxy_version': proxy_version,
             'server': server,
             'drivers': ', '.join(
                 f'{NAMES[driver]} {version}' for driver, version in versions.items()
@@ -559,7 +550,7 @@ def report(
         package,
         saturated,
         latency,
-        provenance,
+        pgo_receipt is not None,
         service,
     )
 
@@ -638,7 +629,7 @@ def main():
         '--publish',
         type=Path,
         metavar='PACKAGE',
-        help='Also replace the published charts, samples and results fragment in this package directory',
+        help='Also update the published charts, tables and README summary in this package directory',
     )
     render.add_argument(
         '--deployments',

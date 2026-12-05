@@ -10,7 +10,16 @@ hide:
 
 ## Measurement method {#measurement-method}
 
-Each block runs the drivers in fresh processes. Every round uses all six driver orders. Each process warms up once, then times three batches. Batch results show the median of the block medians; individual-read latency is measured separately. In the eight-process comparison, all eight clients share one logical CPU. Each block includes 24 batch timings per driver; the results are per-batch times under contention, not aggregate throughput. Setup and correctness checks are outside the timer. The [comparison data (CSV)](assets/benchmarks/comparisons.csv) includes every workload, observed range and paired 95% interval. Ratios divide peer time by Gres time within a block; intervals apply to individual comparisons.
+Each block runs the drivers in fresh processes. Every round uses all six driver
+orders. Each process warms up once, then times three batches. Batch results show
+the median of the block medians; individual-read latency is measured separately.
+Setup and correctness checks are outside the timer. Ratios divide peer time by
+Gres time within a block; intervals apply to individual comparisons.
+
+The eight clients share the same CPU allocation as the one-process run. See
+[Test environment](#environment) for the recorded placement. Each eight-process
+block includes 24 batch timings per driver. The results are per-batch times
+under contention, not aggregate throughput.
 
 ### Workload notes {#workloads}
 
@@ -22,12 +31,8 @@ Each block runs the drivers in fresh processes. Every round uses all six driver 
 
 ### Data and reproduction
 
-The [benchmark source](https://github.com/Zaczero/pkgs/tree/main/gres/bench) defines the workloads, checks their results, and includes collection and reporting commands.
-
-| Client processes | Measurements | Software and CPU placement |
-| --- | --- | --- |
-| One (direct service) | [Reservation samples](assets/benchmarks/samples-reservation-direct.jsonl) | [Direct deployment](assets/benchmarks/manifest-reservation-direct.json) |
-| One (transaction pooler) | [Reservation samples through PgBouncer](assets/benchmarks/samples-reservation-pgbouncer.jsonl) | [PgBouncer deployment](assets/benchmarks/manifest-reservation-pgbouncer.json) |
-| One (individual read latency) | [Per-read samples](assets/benchmarks/samples-latency.jsonl) | [Latency manifest](assets/benchmarks/manifest-latency.json) |
-| One (batch time and memory) | [Single-process samples](assets/benchmarks/samples.jsonl) | [Single-process manifest](assets/benchmarks/manifest.json) |
-| Eight | [Concurrent samples](assets/benchmarks/samples-saturated.jsonl) | [Concurrent manifest](assets/benchmarks/manifest-saturated.json) |
+Run the [Gres benchmark harness](https://github.com/Zaczero/pkgs/tree/main/gres/bench)
+against a disposable local PostgreSQL database. Follow its setup to install the
+measurement wheels and configure the database socket, then run `benchmark.py
+collect` and `benchmark.py report` from the repository root as shown there.
+The harness also gives the commands for the PgBouncer and eight-process runs.

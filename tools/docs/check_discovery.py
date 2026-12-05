@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate static caching, SEO, rendering, and agentic discovery outputs in a built site."""
+"""Validate discovery and rendering outputs in a built site."""
 
 from __future__ import annotations
 
@@ -210,7 +210,7 @@ def _page_urls(rel: str, base: str) -> tuple[str, str]:
 
 
 def collect_discovery_errors(site: Path, site_url: str) -> list[str]:
-    """Return caching, discovery, metadata, and rendering errors for *site*."""
+    """Return discovery, metadata, and rendering errors for *site*."""
     errors: list[str] = []
     base = site_url.rstrip('/') + '/'
     parsed_base = urlparse(base)
@@ -224,25 +224,7 @@ def collect_discovery_errors(site: Path, site_url: str) -> list[str]:
         rel = parsed.path.removeprefix(parsed_base.path)
         return site / rel
 
-    # 1. _headers
-    headers_path = site / '_headers'
-    if not headers_path.is_file():
-        errors.append('missing _headers for static caching and discovery headers')
-    else:
-        headers = headers_path.read_text(encoding='utf-8')
-        errors.extend(
-            f'_headers missing expected directive: {token!r}'
-            for token in (
-                'max-age=31536000, immutable',
-                'max-age=0, must-revalidate',
-                'Content-Signal:',
-                'text/markdown; charset=utf-8',
-                'X-Robots-Tag: noindex',
-            )
-            if token not in headers
-        )
-
-    # 2. robots.txt
+    # robots.txt
     robots_path = site / 'robots.txt'
     if not robots_path.is_file():
         errors.append('missing robots.txt')
@@ -253,7 +235,7 @@ def collect_discovery_errors(site: Path, site_url: str) -> list[str]:
         if 'Content-Signal:' not in robots:
             errors.append('robots.txt missing Content-Signal directive')
 
-    # 3. sitemap.xml
+    # sitemap.xml
     sitemap_path = site / 'sitemap.xml'
     sitemap_urls: set[str] = set()
     if not sitemap_path.is_file():
@@ -276,7 +258,7 @@ def collect_discovery_errors(site: Path, site_url: str) -> list[str]:
         if not sitemap_urls:
             errors.append('sitemap.xml contains no URLs')
 
-    # 4. llms.txt
+    # llms.txt
     llms_path = site / 'llms.txt'
     llms_md_urls: set[str] = set()
     if not llms_path.is_file():
@@ -294,7 +276,7 @@ def collect_discovery_errors(site: Path, site_url: str) -> list[str]:
             if target is None or not target.is_file():
                 errors.append(f'llms.txt links to missing Markdown export: {link}')
 
-    # 5. Inspect every HTML page in site/
+    # Inspect every HTML page in site/
     html_pages = sorted(site.rglob('*.html'))
     rendered_urls: set[str] = set()
     descriptions: dict[str, list[str]] = defaultdict(list)

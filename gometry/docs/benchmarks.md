@@ -18,14 +18,14 @@ The tables name the comparator and the inputs for each operation.
 
 ## API comparisons
 
---8<-- "benches/results/current/summary.md:comparisons"
+<!-- benchmark-comparisons -->
 
 ## Reference implementations
 
 Ellipsoidal area and length along straight longitude/latitude edges are
 compared with a Python/[NumPy](https://numpy.org/) quadrature reference.
 
---8<-- "benches/results/current/summary.md:references"
+<!-- benchmark-references -->
 
 ## Scaling
 
@@ -38,9 +38,8 @@ point. A ratio above 1 favors gometry; the verdict accounts for uncertainty.
 
 ## Methodology
 
-Each workload uses six to twelve paired measurements after warm-up, alternating
-which library runs first. Outputs are checked for equivalent rows, types,
-coordinates, and topology before timing. Where gometry performs stricter work
+Paired measurements alternate which library runs first. Outputs are checked for
+equivalent rows, types, coordinates, and topology before timing. Where gometry performs stricter work
 than a comparator—such as exact arithmetic predicates and overlay, occupied-support
 semantics, automatic coverage validation in
 [`coverage_union_all`][gometry.coverage_union_all], geographic
@@ -69,6 +68,6 @@ least 95% coverage and a 3% practical-equivalence margin:
 Timings use one pinned CPU. Paired blocks reduce shared host drift; they do
 not remove the effects of CPU frequency changes or contention.
 
---8<-- "benches/results/current/summary.md:environment"
+<!-- benchmark-environment -->
 
---8<-- "benches/results/current/summary.md:evidence"
+Run the comparisons yourself with the [gometry benchmark harness](https://github.com/Zaczero/pkgs/blob/main/gometry/benches/drivers/bench.py).

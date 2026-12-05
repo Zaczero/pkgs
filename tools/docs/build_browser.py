@@ -15,6 +15,8 @@ from bs4 import BeautifulSoup
 
 _ROOT = Path(__file__).resolve().parents[2]
 _MERMAID_PATH = 'assets/javascripts/mermaid-12.2.0.min.js'
+# https://developers.cloudflare.com/workers/platform/limits/#static-assets
+_MAX_STATIC_ASSET_BYTES = 25 * 1024**2
 
 _PYTHON_FENCE = re.compile(
     r'^(?P<indent>[ \t]*)(?P<fence>`{3,})python(?P<options>[^\n]*)\n'
@@ -152,3 +154,10 @@ def on_post_build(config, **_kwargs):
         ['bun', 'run', 'docs:browser', json.dumps(settings)],
     ):
         subprocess.run(command, cwd=_ROOT, check=True)
+    site = Path(config.site_dir)
+    for path in site.rglob('*'):
+        if path.is_file() and (size := path.stat().st_size) > _MAX_STATIC_ASSET_BYTES:
+            raise ValueError(
+                f'{path.relative_to(site)}: {size:,} bytes exceeds the '
+                'Cloudflare Workers static asset limit of 25 MiB'
+            )

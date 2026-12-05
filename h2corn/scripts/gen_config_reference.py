@@ -1,17 +1,11 @@
-"""Generate configuration reference and publish local benchmark artifacts."""
+"""Generate configuration reference."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import subprocess
 import sys
 from html import escape
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import mkdocs_gen_files
 
@@ -27,10 +21,6 @@ from h2corn._config import (  # ruff: ignore[module-import-not-at-top-of-file]
     config_options,
 )
 
-from bench.report import (  # ruff: ignore[module-import-not-at-top-of-file]
-    alt_text,
-    render_accessible_results,
-)
 from tools.docs.config_reference import (  # ruff: ignore[module-import-not-at-top-of-file]
     format_type,
     python_constructor_description,
@@ -216,140 +206,5 @@ def render() -> str:
     return ''.join(parts)
 
 
-def _render_benchmark_family(directory: Path, title: str = '') -> str:
-    raw_directory = directory / 'raw'
-    plot_directory = directory / 'plots'
-    records = {
-        path: json.loads(path.read_text(encoding='utf-8'))
-        for path in sorted(raw_directory.glob('*.json'))
-    }
-    if not records:
-        raise RuntimeError('benchmark results are missing; populate bench/results/raw')
-
-    family = 'grpc' if title else 'http'
-    with (
-        mkdocs_gen_files.open(
-            f'assets/benchmarks/{family}-evidence.zip', 'wb'
-        ) as handle,
-        ZipFile(handle, 'w', compression=ZIP_DEFLATED) as archive,
-    ):
-        for source in ('raw', 'evidence'):
-            for artifact in sorted((directory / source).rglob('*')):
-                if artifact.is_file():
-                    entry = ZipInfo(artifact.relative_to(directory).as_posix())
-                    entry.compress_type = ZIP_DEFLATED
-                    archive.writestr(entry, artifact.read_bytes())
-
-    for plot_path in sorted(plot_directory.glob('*.svg')):
-        with mkdocs_gen_files.open(
-            f'assets/benchmarks/{plot_path.name}', 'wb'
-        ) as handle:
-            handle.write(plot_path.read_bytes())
-
-    environment = next(iter(records.values()))
-    sections: list[str] = [
-        f'## {title}Environment\n\n',
-        environment['system_summary'].replace('\n', ' · ') + '\n\n',
-        ', '.join(
-            f'{name} {version}'
-            for name, version in environment['package_versions'].items()
-            if version is not None
-        )
-        + '.\n\n',
-    ]
-    sections.append(f'## {title}Results\n\n')
-    for raw_path, record in records.items():
-        scenario = record.get('scenario', raw_path.stem)
-        sections.append(f'<a id="result-{raw_path.stem}"></a>\n\n')
-        if not record.get('aggregate') and not record.get('failures'):
-            raise RuntimeError(f'{raw_path.name} contains no benchmark measurements')
-
-        plot_path = plot_directory / f'{raw_path.stem}.svg'
-        table_path = plot_directory / f'{raw_path.stem}.md'
-        if not plot_path.is_file() or not table_path.is_file():
-            raise RuntimeError(
-                f'{raw_path.name} has no matching plot and accessible table'
-            )
-        table = render_accessible_results(record)
-        if table_path.read_text(encoding='utf-8') != table:
-            raise RuntimeError(f'{table_path.name} does not match its aggregate record')
-
-        relative_plot = f'../assets/benchmarks/{plot_path.name}'
-        dark_plot = plot_path.with_stem(plot_path.stem + '-dark')
-        narrow_plot = plot_path.with_stem(plot_path.stem + '-narrow')
-        narrow_dark_plot = plot_path.with_stem(plot_path.stem + '-narrow-dark')
-        for variant in (dark_plot, narrow_plot, narrow_dark_plot):
-            if not variant.is_file():
-                raise RuntimeError(f'{raw_path.name} has no {variant.name}')
-        results = record['aggregate']
-        unit = record.get(
-            'rate_unit', 'sessions/s' if record['type'] == 'ws' else 'requests/s'
-        )
-        description = escape(
-            alt_text(
-                scenario,
-                results,
-                unit,
-                record.get('failures'),
-                record.get('stack_labels'),
-            ),
-            quote=True,
-        )
-        sections.extend((
-            f'### {scenario}\n\n',
-            '<picture>\n'
-            f'  <source media="(max-width: 600px)" srcset="../assets/benchmarks/{narrow_plot.name}">\n'
-            f'  <img src="{relative_plot}#only-light" alt="{description}">\n'
-            '</picture>\n'
-            '<picture>\n'
-            f'  <source media="(max-width: 600px)" srcset="../assets/benchmarks/{narrow_dark_plot.name}">\n'
-            f'  <img src="../assets/benchmarks/{dark_plot.name}#only-dark" alt="{description}">\n'
-            '</picture>\n\n',
-            '<details markdown="1">\n<summary>Detailed results</summary>\n\n',
-            table,
-            '\n</details>\n\n',
-        ))
-    return ''.join(sections)
-
-
-def render_benchmark_results() -> str:
-    manifest = ROOT / 'bench' / 'site-inputs.sha256'
-    expected, filename = manifest.read_text(encoding='ascii').split()
-    archive_path = Path(
-        os.environ.get('PKGS_H2CORN_SITE_INPUTS', ROOT / 'bench' / 'results' / filename)
-    )
-    try:
-        archive = archive_path.read_bytes()
-    except FileNotFoundError as error:
-        raise RuntimeError(
-            f'benchmark site archive not found: {archive_path}; see tools/docs/README.md'
-        ) from error
-    actual = hashlib.sha256(archive).hexdigest()
-    if actual != expected:
-        raise RuntimeError(
-            f'benchmark site archive SHA-256 mismatch: expected {expected}, got {actual}; '
-            'see tools/docs/README.md'
-        )
-
-    # Build and republish the same pinned bytes. Do not mix the staged release
-    # with a mutable results directory from the benchmark runner.
-    with TemporaryDirectory(prefix='h2corn-benchmark-site-') as results:
-        subprocess.run(
-            ['tar', '--zstd', '-xf', '-', '-C', results], input=archive, check=True
-        )
-        rendered = _render_benchmark_family(Path(results))
-        rendered += _render_benchmark_family(Path(results) / 'grpc', 'gRPC ')
-    with mkdocs_gen_files.open(f'assets/benchmarks/{filename}', 'wb') as handle:
-        handle.write(archive)
-    with mkdocs_gen_files.open('assets/benchmarks/site-inputs.sha256', 'w') as handle:
-        handle.write(f'{expected}  {filename}\n')
-    return rendered
-
-
 with mkdocs_gen_files.open('configuration.md', 'w') as fh:
     fh.write(render())
-
-
-generated_results = ROOT / 'bench' / 'results' / '_generated' / 'benchmark-results.md'
-generated_results.parent.mkdir(parents=True, exist_ok=True)
-generated_results.write_text(render_benchmark_results(), encoding='utf-8')

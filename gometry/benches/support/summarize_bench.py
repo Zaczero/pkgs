@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import operator
 import statistics
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from glob import glob
 from html import escape
@@ -1189,7 +1191,7 @@ def _run_environment(payload: dict[str, Any]) -> dict[str, Any]:
     versions = {
         info.get('display_name') or name: info['version']
         for name, info in (packages.items() if isinstance(packages, dict) else ())
-        if isinstance(info, dict) and info.get('version') and name != 'gometry'
+        if isinstance(info, dict) and info.get('version')
     }
     python = metadata.get('python_version', metadata.get('python'))
     return {
@@ -1209,6 +1211,7 @@ def render(
     publishable: bool,
     environment: dict[str, Any] | None = None,
     sampling: dict[str, Any] | None = None,
+    include_producer: bool = True,
 ) -> list[str]:
     lines: list[str] = []
     if not publishable:
@@ -1224,43 +1227,45 @@ def render(
             f'{environment.get("python") or "unknown"}. Benchmark harness commit: '
             f'`{commit[:8]}`.',
         ))
-        producer_commits: set[str] = set()
-        producer_unknown = False
-        for row in rows:
-            for block in row.blocks:
-                for identity in block.arm_identities.values():
-                    implementation = identity.get('implementation')
-                    if (
-                        not isinstance(implementation, dict)
-                        or implementation.get('runtime') != 'gometry'
-                    ):
-                        continue
-                    source_commit = implementation.get('source_commit')
-                    if isinstance(source_commit, str):
-                        producer_commits.add(source_commit)
-                    else:
-                        producer_unknown = True
-        if len(producer_commits) == 1 and not producer_unknown:
-            source_commit = next(iter(producer_commits))
-            lines.append(
-                f'Gometry producer source commit: `{source_commit[:8]}` '
-                '(bound to the loaded wheel by its receipt).'
-            )
-        elif producer_commits:
-            sources = ', '.join(
-                f'`{source_commit[:8]}`' for source_commit in sorted(producer_commits)
-            )
-            suffix = (
-                ' and unknown (producer source is not commit-bound)'
-                if producer_unknown
-                else ''
-            )
-            lines.append(f'Gometry producer source commits: {sources}{suffix}.')
-        else:
-            lines.append(
-                'Gometry producer source commit: unknown '
-                '(producer source is not commit-bound).'
-            )
+        if include_producer:
+            producer_commits: set[str] = set()
+            producer_unknown = False
+            for row in rows:
+                for block in row.blocks:
+                    for identity in block.arm_identities.values():
+                        implementation = identity.get('implementation')
+                        if (
+                            not isinstance(implementation, dict)
+                            or implementation.get('runtime') != 'gometry'
+                        ):
+                            continue
+                        source_commit = implementation.get('source_commit')
+                        if isinstance(source_commit, str):
+                            producer_commits.add(source_commit)
+                        else:
+                            producer_unknown = True
+            if len(producer_commits) == 1 and not producer_unknown:
+                source_commit = next(iter(producer_commits))
+                lines.append(
+                    f'Gometry producer source commit: `{source_commit[:8]}` '
+                    '(bound to the loaded wheel by its receipt).'
+                )
+            elif producer_commits:
+                sources = ', '.join(
+                    f'`{source_commit[:8]}`'
+                    for source_commit in sorted(producer_commits)
+                )
+                suffix = (
+                    ' and unknown (producer source is not commit-bound)'
+                    if producer_unknown
+                    else ''
+                )
+                lines.append(f'Gometry producer source commits: {sources}{suffix}.')
+            else:
+                lines.append(
+                    'Gometry producer source commit: unknown '
+                    '(producer source is not commit-bound).'
+                )
         lines.append('')
         versions = [
             f'{name} {version}'
@@ -1345,6 +1350,72 @@ def render(
     while lines and not lines[-1]:
         lines.pop()
     return lines
+
+
+def documentation_results(
+    rows: list[OpRow], environment: dict[str, Any], sampling: dict[str, Any]
+) -> dict[str, Any]:
+    """Project validated rows onto the tables and scaling envelopes used by docs."""
+    markdown = '\n'.join(
+        render(
+            rows,
+            publishable=True,
+            environment=environment,
+            sampling=sampling,
+            include_producer=False,
+        )
+    )
+    sections = {}
+    for name in ('comparisons', 'references', 'environment'):
+        start = f'<!-- --8<-- [start:{name}] -->'
+        end = f'<!-- --8<-- [end:{name}] -->'
+        sections[name] = markdown.split(start, 1)[1].split(end, 1)[0].strip()
+    block_counts = [len(row.blocks) for row in rows]
+    lo, hi = min(block_counts), max(block_counts)
+    blocks = f'{lo}–{hi}' if lo != hi else str(lo)  # ruff: ignore[ambiguous-unicode-character-string]
+    sections['environment'] += (
+        f'\n\nEach workload used {blocks} independent paired process blocks, with '
+        f'{sampling["warmup_iterations"]} warm-up calls and {sampling["repetitions"]} '
+        'measured calls per implementation in each block.'
+    )
+    curves = {}
+    for row in rows:
+        if (scaling := row.meta.scaling) is None:
+            continue
+        curve = curves.setdefault(
+            scaling['curve_id'],
+            {
+                'domain': row.meta.domain,
+                'competitor': row.meta.competitor_label,
+                'label': row.meta.label,
+                'workload': row.meta.workload,
+                'dimension': scaling['dimension'],
+                'unit': scaling['unit'],
+                'points': [],
+            },
+        )
+        curve['points'].append({
+            'size': scaling['point'],
+            'gometry': [
+                row.gometry.median,
+                min(block.gometry_median for block in row.blocks),
+                max(block.gometry_median for block in row.blocks),
+            ],
+            'competitor': [
+                row.competitor.median,
+                min(block.competitor_median for block in row.blocks),
+                max(block.competitor_median for block in row.blocks),
+            ],
+            'ratio': row.ratio,
+            'status': row.status,
+        })
+    for curve in curves.values():
+        curve['points'].sort(key=operator.itemgetter('size'))
+    return {
+        'sections': sections,
+        'classifications': dict(sorted(Counter(row.status for row in rows).items())),
+        'curves': dict(sorted(curves.items())),
+    }
 
 
 def summarize_payload(

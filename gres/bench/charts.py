@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import csv
-import json
 import math
-import shutil
 import statistics
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -54,7 +52,6 @@ class ReadLatency:
     p95: Mapping[str, Sequence[float]]
     reads: int
     blocks: int
-    directory: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +94,6 @@ class Saturated:
     cases: Sequence[Case]
     processes: int
     cpus: str
-    directory: Path
 
 
 def _value(value: float) -> str:
@@ -630,20 +626,18 @@ def render(
     package: Path | None,
     saturated: Saturated | None = None,
     latency: ReadLatency | None = None,
-    provenance: dict[str, str] | None = None,
-    service: Sequence[tuple[Path, Case]] = (),
+    profile_guided: bool = False,
+    service: Sequence[Case] = (),
 ) -> None:
-    """Generate the comparison and optionally install its report and evidence in the docs."""
-    fragment = directory / 'benchmark-results.md'
-    fragment.write_text(
-        _fragment(cases, memory, environment, saturated, latency), encoding='utf-8'
-    )
+    """Write local statistics and optionally update the published charts and tables."""
+    fragment = _fragment(cases, memory, environment, saturated, latency)
+    (directory / 'benchmark-results.md').write_text(fragment, encoding='utf-8')
     stats = directory / 'comparisons.csv'
     groups = [(1, cases)]
     if saturated:
         groups.append((saturated.processes, saturated.cases))
     if service:
-        groups.append((1, [case for _, case in service]))
+        groups.append((1, service))
     _statistics(stats, groups, memory, latency)
     if package is None:
         return
@@ -656,63 +650,31 @@ def render(
     _, end, after = rest.partition('  <!-- --8<-- [end:pooled-summary] -->')
     if not start or not end:
         raise ValueError('missing benchmark summary section in README')
-    assets = package / 'docs' / 'assets' / 'benchmarks'
-    assets.mkdir(parents=True, exist_ok=True)
-    for label, source in (('latency', latency), ('saturated', saturated)):
-        if source is None or source.directory == directory:
-            for name, suffix in (('samples', 'jsonl'), ('manifest', 'json')):
-                (assets / f'{name}-{label}.{suffix}').unlink(missing_ok=True)
-    shutil.copyfile(stats, assets / stats.name)
-    for name in ('samples.jsonl', 'manifest.json'):
-        shutil.copyfile(directory / name, assets / name)
-        if latency and latency.directory != directory:
-            stem, suffix = name.split('.')
-            shutil.copyfile(
-                latency.directory / name, assets / f'{stem}-latency.{suffix}'
-            )
-        if saturated:
-            stem, suffix = name.split('.')
-            shutil.copyfile(
-                saturated.directory / name, assets / f'{stem}-saturated.{suffix}'
-            )
     target = ' '.join(environment['server'].split()[:2]).split('.')[0]
-    proxy = json.loads((service[1][0] / 'manifest.json').read_text())['route'][
-        'version'
-    ]
-    service_cases = []
-    for folder, case in service:
-        for filename in ('manifest.json', 'samples.jsonl'):
-            stem, suffix = filename.split('.')
-            shutil.copyfile(folder / filename, assets / f'{stem}-{case.key}.{suffix}')
-        service_cases.append(case)
+    proxy = environment['proxy_version']
     service_text = (
         '\n'.join([
             '## Inventory reservations {#deployments}',
             '',
             f"Time to commit 128 inventory reservations on local {target}. Sixteen tasks share each driver's default pool. Each reservation updates stock and inserts a row in one transaction on logged tables. Lower times are better.",
             '',
-            *_matrix('Deployment', service_cases),
+            *_matrix('Deployment', service),
             f'The second deployment uses {proxy} in transaction mode with named-statement tracking; Gres declares that capability with `auto_prepare=True`. {environment["proxy_placement"]} See [Workload notes](#workloads).',
             '',
         ])
         + '\n'
     )
-    note = ''
-    build = assets / 'build.json'
-    if provenance:
-        build.write_text(json.dumps(provenance, indent=2) + '\n', encoding='utf-8')
-        note = '\nGres used the release profile with profile-guided optimization ([wheel and profile identities](assets/benchmarks/build.json)).\n'
-    else:
-        build.unlink(missing_ok=True)
+    note = (
+        '\nGres used the release profile with profile-guided optimization.\n'
+        if profile_guided
+        else ''
+    )
     key = (
         '**Reading the charts.** Values are medians. Capped whiskers show 95% confidence intervals across process blocks; '
         'the latency chart instead shows the median and p95 of individual reads. A dagger (†) or a note of no clear difference means the paired runs did not resolve a difference.'
     )
     (package / 'bench' / 'published.md').write_text(
-        f'{intro}\n\n{key}\n\n'
-        + service_text
-        + fragment.read_text(encoding='utf-8')
-        + note,
+        f'{intro}\n\n{key}\n\n' + service_text + fragment + note,
         encoding='utf-8',
     )
     readme.write_text(f'{before}{start}\n  {headline}\n{end}{after}', encoding='utf-8')

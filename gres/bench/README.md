@@ -47,7 +47,7 @@ To publish the complete page, set `MAIN`, `LATENCY` and `SATURATED` to those thr
 python gres/bench/benchmark.py report "$MAIN" --latency "$LATENCY" --saturated "$SATURATED" --deployments "$DIRECT" "$PGBOUNCER" --pgo-receipt "$PGO_RECEIPT" --publish gres
 ```
 
-Omit `--pgo-receipt` for an ordinary build. The report updates the chart data, `bench/published.md` and the throughput summary in `README.md`; the docs home page includes that same summary. A partial suite or a receipt for another wheel is rejected before publication.
+Omit `--pgo-receipt` for an ordinary build. The report updates `bench/published.md`, which contains the charts and tables, and the throughput summary in `README.md`, which the docs home page includes. Raw measurements and local statistics stay in the collection directories. A partial suite or a receipt for another wheel is rejected before publication.
 
 ## Interpret the results
 

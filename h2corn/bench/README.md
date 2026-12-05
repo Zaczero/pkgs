@@ -20,6 +20,10 @@ uv run --no-sync python bench/bench.py --wheel "$WHEELS"/*.whl
 
 The default run measures HTTP and gRPC together and saves results, plots, and
 build provenance under `bench/results/runs/`. Each trial verifies its responses.
+Add `--publish` to update `bench/published.json` and the README figure from a
+complete run using an identified release wheel. The JSON contains only the
+points, summaries, labels, and environment shown on the benchmark page; trial
+evidence stays in the run directory.
 
 Wheel builds use the same `release-dist` builder and source receipts as
 [PGO](pgo/README.md). To evaluate a PGO wheel, install it and pass its path with

@@ -1,7 +1,0 @@
-{
-  "optimization": "pgo",
-  "target": "x86_64-unknown-linux-gnu",
-  "profile_sha256": "796a728a66b26b882dd59fadd3e8abbb42cb42bf3dc2883ff8e86114b0883eb8",
-  "wheel_sha256": "df8d62ad052de5e9beea2dc904d9b9c51af677d699b077c7e204215ad09e3582",
-  "native_sha256": "15ff157f65afa9e8e27a42b3a0b98ea1cd069c14dd91e0f6fc8638f2931b424e"
-}

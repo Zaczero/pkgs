@@ -1,11 +1,10 @@
-"""Render scaling figures from the benchmark page's published measurements."""
+"""Render benchmark tables and curves from compact results in Git."""
 
 from __future__ import annotations
 
 import json
 import math
 import sys
-from collections import Counter
 from pathlib import Path
 
 import matplotlib as mpl
@@ -20,21 +19,12 @@ from _gatelib import prepend_tools_import_paths
 
 prepend_tools_import_paths()
 
-from benchmark_inputs import published_manifest
 from benchroom.plot import save
 
 sys.path.insert(0, str(_ROOT / 'benches' / 'support'))
-from summarize_bench import (
-    DOMAIN_ORDER,
-    PRACTICAL_EQUIVALENCE_MARGIN,
-    _build_rows,
-    _humanize_seconds,
-    _load_all_blocks,
-    _parse_public_operations,
-    load_run_artifacts,
-    scaling_unit_label,
-    validate_exact_paired_matrix,
-)
+from summarize_bench import DOMAIN_ORDER, _humanize_seconds, scaling_unit_label
+
+_RESULTS = _ROOT / 'benches/results/docs.json'
 
 _LIGHT_THEME = {
     'fg': '#1e293b',
@@ -120,23 +110,18 @@ def _linear_unit(max_seconds: float) -> tuple[float, str]:
 
 
 def _render_curve(
-    selected: list,
+    curve: dict,
     *,
     dark: bool,
 ) -> mpl.figure.Figure:
     palette = _DARK_THEME if dark else _LIGHT_THEME
-    scaling = selected[0].meta.scaling
-    competitor_label = selected[0].meta.competitor_label
-    unit = scaling['unit']
-    xlabel = scaling['dimension'].replace('-', ' ').capitalize()
-
-    xs = [float(row.meta.scaling['point']) for row in selected]
-    gm_med = [row.gometry.median for row in selected]
-    gm_lo = [min(block.gometry_median for block in row.blocks) for row in selected]
-    gm_hi = [max(block.gometry_median for block in row.blocks) for row in selected]
-    cp_med = [row.competitor.median for row in selected]
-    cp_lo = [min(block.competitor_median for block in row.blocks) for row in selected]
-    cp_hi = [max(block.competitor_median for block in row.blocks) for row in selected]
+    competitor_label = curve['competitor']
+    unit = curve['unit']
+    dimension = curve['dimension'].replace('-', ' ').capitalize()
+    points = curve['points']
+    xs = [float(point['size']) for point in points]
+    gm_med, gm_lo, gm_hi = zip(*(point['gometry'] for point in points), strict=True)
+    cp_med, cp_lo, cp_hi = zip(*(point['competitor'] for point in points), strict=True)
 
     all_y = [*gm_lo, *gm_hi, *cp_lo, *cp_hi]
     y_min = min(all_y)
@@ -225,7 +210,7 @@ def _render_curve(
         )
         ax.set_ylim(0, y_max * 1.18)
 
-    ax.set_xlabel(xlabel, color=palette['muted'], fontsize=9.5, labelpad=6)
+    ax.set_xlabel(dimension, color=palette['muted'], fontsize=9.5, labelpad=6)
 
     # Grid & spines: horizontal gridlines only, clean bottom baseline.
     ax.grid(axis='y', color=palette['grid'], linewidth=0.75, alpha=0.85, zorder=1)
@@ -321,19 +306,18 @@ def _render_curve(
     return figure
 
 
-def _index_takeaway(row):
-    peer = row.meta.competitor_label
-    count = row.meta.scaling['point']
+def _index_takeaway(peer, point):
+    count = point['size']
     verdict = {
         'faster': f'gometry answered candidate queries faster than {peer}',
         'slower': f'{peer} answered candidate queries faster than gometry',
         'similar': f'gometry and {peer} had similar candidate-query times',
         'inconclusive': 'the candidate-query comparison was inconclusive',
-    }[row.status]
+    }[point['status']]
     return (
         f'With {count:,} indexed polygons, **{verdict}**. '
         f'For a batch of 1,000 bounding-box queries, the median paired '
-        f'{peer}/gometry time ratio was {row.ratio:.2f}\u00d7.'
+        f'{peer}/gometry time ratio was {point["ratio"]:.2f}\u00d7.'
     )
 
 
@@ -352,88 +336,74 @@ def _update_readme_takeaway(text):
 
 
 def on_pre_build(config, **_kwargs):
-    manifest = published_manifest(_ROOT)
-    payload = json.loads(manifest.read_text())
-    artifacts = load_run_artifacts(payload, manifest)
-    validate_exact_paired_matrix(payload, artifacts)
-    rows = _build_rows(
-        _parse_public_operations(payload['public_operations']),
-        _load_all_blocks(artifacts),
-        equivalence_margin=PRACTICAL_EQUIVALENCE_MARGIN,
-        sampling=payload['sampling'],
-    )
-    classifications = Counter(row.status for row in rows)
+    results = json.loads(_RESULTS.read_text(encoding='utf-8'))
+    config.extra['_benchmark_sections'] = results['sections']
+    classifications = results['classifications']
+    count = sum(classifications.values())
+    faster = classifications.get('faster', 0)
     config.extra['_benchmark_home'] = (
-        f'**gometry ran faster on {classifications["faster"]} of '
-        f'{len(rows)} measured workloads** on one Linux host.'
+        f'**gometry ran faster on {faster} of {count} measured workloads** on one Linux host.'
     )
     config.extra['_benchmark_verdict'] = (
-        f'**On this run ({len(rows)} workloads):** '
-        f'gometry faster: {classifications["faster"]}; '
-        f'slower: {classifications["slower"]}; '
-        f'similar: {classifications["similar"]}; '
-        f'inconclusive: {classifications["inconclusive"]}.'
+        f'**On this run ({count} workloads):** gometry faster: {faster}; '
+        f'slower: {classifications.get("slower", 0)}; '
+        f'similar: {classifications.get("similar", 0)}; '
+        f'inconclusive: {classifications.get("inconclusive", 0)}.'
     )
-    by_curve = {}
-    for row in rows:
-        if row.meta.scaling is not None:
-            by_curve.setdefault(row.meta.scaling['curve_id'], []).append(row)
     cards = ['<div class="benchmark-scaling-grid" markdown="1">', '']
-    for curve, selected in sorted(
-        by_curve.items(), key=lambda item: DOMAIN_ORDER.index(item[1][0].meta.domain)
+    for name, curve in sorted(
+        results['curves'].items(),
+        key=lambda item: DOMAIN_ORDER.index(item[1]['domain']),
     ):
-        selected.sort(key=lambda row: row.meta.scaling['point'])
-        unit = selected[0].meta.scaling['unit']
-        label = selected[0].meta.label
+        unit = curve['unit']
+        label = curve['label']
+        competitor = curve['competitor']
         cards.extend((
             '<div class="benchmark-scaling-card" markdown="1">',
             '',
             f'### {label}',
             '',
-            selected[0].meta.workload + '.',
+            curve['workload'] + '.',
             '',
         ))
-        if selected[0].meta.domain == 'Spatial index':
+        if curve['domain'] == 'Spatial index':
             cards.extend((
                 'Bounding-box candidates, without exact predicate refinement.',
                 '',
             ))
         measurements = []
-        for row in selected:
-            point = row.meta.scaling['point']
+        for point in curve['points']:
+            size = point['size']
             measurements.append(
-                f'{point:g} {scaling_unit_label(unit, point)}: '
-                f'gometry {_humanize_seconds(row.gometry.median)}, '
-                f'{row.meta.competitor_label} {_humanize_seconds(row.competitor.median)}'
+                f'{size:g} {scaling_unit_label(unit, size)}: '
+                f'gometry {_humanize_seconds(point["gometry"][0])}, '
+                f'{competitor} {_humanize_seconds(point["competitor"][0])}'
             )
         measurement_text = '; '.join(measurements)
         for dark in (False, True):
-            figure = _render_curve(selected, dark=dark)
+            figure = _render_curve(curve, dark=dark)
             theme = 'dark' if dark else 'light'
-            save(figure, _ROOT / f'docs/assets/benchmark-{curve}-{theme}.svg')
+            save(figure, _ROOT / f'docs/assets/benchmark-{name}-{theme}.svg')
             plt.close(figure)
             cards.extend((
                 f'![{label}. Median call times — {measurement_text}.]'
-                f'(assets/benchmark-{curve}-{theme}.svg#only-{theme})',
+                f'(assets/benchmark-{name}-{theme}.svg#only-{theme})',
                 '',
             ))
-        last = selected[-1]
-        if curve == 'spatial-index-cardinality':
-            _update_readme_takeaway(_index_takeaway(last))
-        point = last.meta.scaling['point']
+        last = curve['points'][-1]
+        if name == 'spatial-index-cardinality':
+            _update_readme_takeaway(_index_takeaway(competitor, last))
+        point = last['size']
         size = (
             f'{point:.0%}'
             if unit == 'fraction'
             else f'{point:,} {scaling_unit_label(unit, point)}'
         )
-        verdict = (
-            f'gometry {last.status}'
-            if last.status in {'faster', 'slower'}
-            else last.status
-        )
+        status = last['status']
+        verdict = f'gometry {status}' if status in {'faster', 'slower'} else status
         cards.extend((
-            f'At {size}, the paired {last.meta.competitor_label}/gometry '
-            f'time ratio is **{last.ratio:.2f}\u00d7** ({verdict}).',
+            f'At {size}, the paired {competitor}/gometry '
+            f'time ratio is **{last["ratio"]:.2f}\u00d7** ({verdict}).',
             '',
             '</div>',
             '',
@@ -448,9 +418,12 @@ def on_page_markdown(markdown, page, config, **_kwargs):
             '<!-- benchmark-home -->', config.extra['_benchmark_home']
         )
     if page.file.src_uri == 'benchmarks.md':
-        return markdown.replace(
-            '<!-- benchmark-verdict -->', config.extra['_benchmark_verdict']
-        ).replace('<!-- benchmark-scaling -->', config.extra['_benchmark_scaling'])
+        sections = config.extra['_benchmark_sections'] | {
+            'verdict': config.extra['_benchmark_verdict'],
+            'scaling': config.extra['_benchmark_scaling'],
+        }
+        for name, section in sections.items():
+            markdown = markdown.replace(f'<!-- benchmark-{name} -->', section)
     return markdown
 
 

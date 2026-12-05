@@ -101,4 +101,4 @@ Gres 1.0.0, asyncpg 0.32.0, Psycopg 3.3.9. PostgreSQL 19.0 with PostGIS 3.6.4 ov
 
 AMD Ryzen 9 5950X 16-Core Processor. Client pinned to CPUs 14 and server to CPUs 15. Cgroup CPU budget (client, server): 200000 µs per 100000 µs period.
 
-Gres used the release profile with profile-guided optimization ([wheel and profile identities](assets/benchmarks/build.json)).
+Gres used the release profile with profile-guided optimization.

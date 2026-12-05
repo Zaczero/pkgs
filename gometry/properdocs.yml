@@ -5,6 +5,8 @@ repo_url: https://github.com/Zaczero/pkgs/tree/main/gometry
 repo_name: Zaczero/pkgs
 
 docs_dir: docs
+exclude_docs: |
+  /assets/benchmark-runs/
 site_dir: site
 hooks:
   - tools/docs/benchmark_charts.py

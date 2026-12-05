@@ -43,9 +43,12 @@ Uvicorn's h11 parser, and Gunicorn's Python HTTP parser. HTTP/2 uses cleartext
 prior knowledge.
 
 The HTTP and gRPC runs used the same profile-guided h2corn build (wheel version `3.0.0`).
-The [benchmark source for that build](https://github.com/Zaczero/pkgs/tree/03bedb7f9a333a8a3b047cd98200b6f9740d7da5/h2corn/bench)
-and [raw results and trial evidence](assets/benchmarks/http-evidence.zip)
-provide exact commands, calibration rules, configurations, and observations.
+To measure your own host, follow the wheel and load-generator setup in the
+[h2corn benchmark harness](https://github.com/Zaczero/pkgs/tree/main/h2corn/bench),
+then run `uv run --no-sync python bench/bench.py --wheel "$WHEELS"/*.whl` from
+`h2corn/`, where `WHEELS` is the directory containing the wheel you built and
+installed. The [harness used for these results](https://github.com/Zaczero/pkgs/tree/03bedb7f9a333a8a3b047cd98200b6f9740d7da5/h2corn/bench)
+defines the exact workloads and sampling rules.
 
 ### HTTP workload notes {#workloads-and-limits}
 
@@ -82,11 +85,3 @@ U64K, and Duplex.
 Valid-request and cancellation checks passed for all measured workloads.
 Released Connect failed the reserved-flag and truncated-suffix checks.
 Throughput results do not imply that these error paths conform.
-
-The [gRPC records and evidence](assets/benchmarks/grpc-evidence.zip)
-retain exact configurations, verified counts, and failure details.
-
-The [site input archive](assets/benchmarks/h2corn-benchmark-site-inputs.tar.zst)
-contains both sets of records, along with the chart images and accessible
-result tables. The [SHA-256 manifest](assets/benchmarks/site-inputs.sha256)
-identifies this exact set of benchmark inputs.

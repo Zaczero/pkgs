@@ -471,9 +471,10 @@ uv.lock
 githead/tests/git/HEAD
 jinja2-htmlmin/tests/templates/.*
 
-# Benchmark measurements, provenance, tables, and plots are external artifacts.
+# Benchmark runs and generated plots are external artifacts.
 **/bench/results/
-**/benches/results/
+**/benches/results/*
+!gometry/benches/results/docs.json
 **/benchmarks/results/
 **/docs/assets/benchmark-runs/
 **/docs/assets/benchmark-*.svg

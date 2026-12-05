@@ -6,7 +6,7 @@ and twelve-block looks bound fresh-process paired collection and uncertainty.
 One monotonic deadline bounds the run.
 
     uv run python bench/bench.py            # stage a run under bench/results/runs/
-    uv run python bench/bench.py --publish  # also replace the checked-in plots
+    Add --publish with an identified release wheel to update the docs results.
 """
 
 from __future__ import annotations
@@ -15,26 +15,19 @@ import argparse
 import contextlib
 import importlib.metadata
 import json
-import math
 import platform
 import shutil
 import signal
 import statistics
 import subprocess
 import sys
-import textwrap
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import matplotlib as mpl
-from benchroom.plot import save, theme
 from benchroom.sampling import assess_ratios, fits_budget
-
-mpl.use('Agg')
-import matplotlib.pyplot as plt
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -61,14 +54,7 @@ from bench._core import (
 )
 from bench.evidence import build_wheel, verify_workers
 from bench.grpc import RpcScenario
-from bench.report import (
-    SERVER_COLORS,
-    SERVER_LINESTYLES,
-    SERVER_MARKERS,
-    alt_text,
-    format_rate,
-    render_accessible_results,
-)
+from bench.report import format_rate, plot_variants
 from bench.sampling import (
     CLEANUP_RESERVE_SECONDS,
     HARD_TOTAL_SECONDS,
@@ -1084,262 +1070,31 @@ def validate_sampling_record(
         raise ValueError('reported contrasts differ from the final look')
 
 
-def plot_results(
-    record: dict[str, Any],
-    path: Path,
-) -> None:
-    for narrow in (False, True):
-        for dark in (False, True):
-            suffix = ('-narrow' if narrow else '') + ('-dark' if dark else '')
-            destination = path.with_stem(path.stem + suffix)
-            with theme(dark=dark):
-                _plot_results(record, destination, dark=dark, narrow=narrow)
-    path.with_suffix('.md').write_text(
-        render_accessible_results(record), encoding='utf-8'
-    )
-    print(f'Saved plot to {path}')
-    print(
-        alt_text(
-            record['scenario'],
-            record['aggregate'],
-            record.get(
-                'rate_unit', 'sessions/s' if record['type'] == 'ws' else 'requests/s'
-            ),
-            record.get('failures'),
-            record.get('stack_labels'),
-        )
-    )
-
-
-def _plot_results(
-    record: dict[str, Any], path: Path, *, dark: bool, narrow: bool
-) -> None:
-    results = record['aggregate']
-    title = record['scenario']
-    websocket = record['type'] == 'ws'
-    failures = record.get('failures', {})
-    figure, axes = plt.subplots(
-        2 if narrow else 1,
-        1 if narrow else 2,
-        figsize=(5.2, 8.4) if narrow else (10.5, 5.6),
-        layout='constrained',
-    )
-    figure.suptitle(
-        textwrap.fill(title, width=44) if narrow else title,
-        fontsize=15 if narrow else 17,
-        fontweight='bold',
-    )
-
-    names = sorted(
-        record.get('requested_servers', [*results, *failures]),
-        key=lambda name: list(SERVER_COLORS).index(name),
-    )
-    labels = [record.get('stack_labels', {}).get(name, name) for name in names]
-    rates = [results[name]['rps'] if name in results else math.nan for name in names]
-    colors = [SERVER_COLORS[name][dark] for name in names]
-    foreground = mpl.rcParams['text.color']
-
-    throughput = axes[0]
-    bars = throughput.bar(
-        [label.replace(' / ', ' /\n') for label in labels], rates, color=colors
-    )
-    throughput.set_xlim(-0.6, len(names) - 0.4)
-    for bar, name in zip(bars, names, strict=True):
-        if name not in results:
-            throughput.text(
-                bar.get_x() + bar.get_width() / 2,
-                0.05,
-                'failed'
-                if name in failures
-                else 'not selected'
-                if name in record.get('not_selected', {})
-                else 'unsupported',
-                ha='center',
-                va='bottom',
-                transform=throughput.get_xaxis_transform(),
-                fontsize=9,
-            )
-            continue
-        low, high = results[name]['rps_range']
-        median = results[name]['rps']
-        if high > low:
-            throughput.errorbar(
-                bar.get_x() + bar.get_width() / 2,
-                median,
-                yerr=[[median - low], [high - median]],
-                fmt='none',
-                color=foreground,
-                capsize=4,
-            )
-        samples = results[name]['rps_samples']
-        throughput.scatter(
-            [
-                bar.get_x()
-                + bar.get_width() / 2
-                + (index - (len(samples) - 1) / 2) * 0.045
-                for index in range(len(samples))
-            ],
-            samples,
-            s=20,
-            facecolors='#111923' if dark else '#ffffff',
-            edgecolors=foreground,
-            linewidths=0.8,
-            zorder=3,
-        )
-    unit = record.get('rate_unit', 'sessions/s' if websocket else 'requests/s')
-    throughput.set_title('Throughput · higher is better')
-    throughput.set_ylabel(unit)
-    throughput.margins(y=0.24)
-    for bar, name in zip(bars, names, strict=True):
-        if name not in results:
-            continue
-        _, high = results[name]['rps_range']
-        result = results[name]
-        value = result['rps']
-        center = bar.get_x() + bar.get_width() / 2
-        top = max(value, high)
-        throughput.annotate(
-            format_rate(value),
-            (center, top),
-            xytext=(0, 17),
-            textcoords='offset points',
-            ha='center',
-            va='bottom',
-            fontsize=10,
-        )
-        throughput.annotate(
-            f'{result["peak_memory_bytes"] / 1e6:.1f} MB PSS',
-            (center, top),
-            xytext=(0, 4),
-            textcoords='offset points',
-            ha='center',
-            va='bottom',
-            fontsize=8,
-            alpha=0.85,
-        )
-
-    latency = axes[1]
-    plotted = False
-    for name, label in zip(names, labels, strict=True):
-        if name not in results:
-            continue
-        percentiles = results[name]['latency_percentiles']
-        if not percentiles:
-            continue
-        points = sorted(
-            percentiles.items(), key=lambda item: float(item[0].removeprefix('p'))
-        )
-        latency.plot(
-            [float(key.removeprefix('p')) for key, _ in points],
-            [value * 1000 for _, value in points],
-            color=SERVER_COLORS[name][dark],
-            linestyle=SERVER_LINESTYLES.get(name, '-'),
-            marker=SERVER_MARKERS.get(name, 'o'),
-            label=label,
-            linewidth=2,
-            markersize=6,
-            markeredgewidth=0,
-        )
-        plotted = True
-    if plotted:
-        latency.set_title(
-            ('Session duration' if websocket else 'Latency')
-            + ' percentiles · lower is better'
-        )
-        latency.set_xlabel('Percentile')
-        latency.set_ylabel('Latency (ms)')
-        latency.legend()
-        latency.grid(True)
-    else:
-        latency.set_title('Latency data unavailable')
-
-    sampling = (
-        f'\nSampling: {record["duration"]} load · {record["warmup_duration"]} warmup · '
-        f'{record["planned_trials"]} production blocks · calibration excluded'
-    )
-    if record.get('look_history'):
-        sampling += f' · {record["stopped"]}'
-    calibration_note = (
-        ' · calibration-limited; comparisons inconclusive'
-        if record.get('calibration_limited')
-        else ''
-    )
-    footer = (
-        'Bars: median rate · Dots: fresh-start production blocks · Whiskers: observed range'
-        + sampling
-        + calibration_note
-        + (
-            '\nLatency: median trial histogram bounds (1% buckets)'
-            if record.get('benchmark_family') == 'grpc'
-            else '\nLatency: median trial percentiles'
-        )
-        + ' · PSS: maximum of initial, 1s periodic, and final samples; decimal MB\n'
-        + textwrap.fill(record.get('workload', ''), width=55 if narrow else 110)
-    )
-    if narrow:
-        footer = '\n'.join(
-            textwrap.fill(line, width=55) for line in footer.splitlines()
-        )
-    figure.supxlabel(footer, fontsize=9)
-    save(figure, path)
-    plt.close(figure)
-
-
 def publish(run_directories: Sequence[Path]) -> None:
-    profiles = [json.loads((d / 'profile.json').read_text()) for d in run_directories]
-    if len({p.get('benchmark_family', 'http') for p in profiles}) != 1:
-        raise BenchmarkError('publish one benchmark family at a time')
-    rpc = all(p.get('benchmark_family') == 'grpc' for p in profiles)
-    root = RESULTS_DIRECTORY / 'grpc' if rpc else RESULTS_DIRECTORY
-    evidence = root / 'evidence'
-    if evidence.exists():
-        shutil.rmtree(evidence)
-    evidence.mkdir(parents=True)
+    """Update the site and README inputs after the combined publication gate."""
+    from bench.publication import README_PLOT, write_publication
+
+    families: dict[str, dict[str, dict[str, Any]]] = {'http': {}, 'grpc': {}}
+    readme_plot: Path | None = None
     for directory in run_directories:
-        profile = json.loads((directory / 'profile.json').read_text())['profile']
-        destination = evidence / profile
-        destination.mkdir()
-        for name in (
-            'identity.json',
-            'profile.json',
-            'suite-plan.json',
-            'hypercorn.toml',
-            'build.log',
-            'qualification.json',
-            'notebook.pb',
-        ):
-            if (directory / name).exists():
-                shutil.copy2(directory / name, destination / name)
-        if (directory / 'evidence').exists():
-            shutil.copytree(directory / 'evidence', destination / 'trials')
-    for kind, suffix, destination in (
-        ('raw', '.json', root / 'raw'),
-        ('plots', '.svg', root / 'plots'),
-        ('plots', '.md', root / 'plots'),
+        profile = json.loads((directory / 'profile.json').read_text(encoding='utf-8'))
+        family = families[profile['benchmark_family']]
+        for path in sorted((directory / 'raw').glob('*.json')):
+            name = f'{path.stem}-{profile["profile"]}'
+            if name in family:
+                raise BenchmarkError(f'duplicate publication scenario: {name}')
+            family[name] = json.loads(path.read_text(encoding='utf-8'))
+            if name == README_PLOT:
+                readme_plot = directory / 'plots' / f'{path.stem}.svg'
+    if readme_plot is None:
+        raise BenchmarkError(f'missing README scenario: {README_PLOT}')
+    root = Path(__file__).resolve().parents[1]
+    destination = root / 'bench/results/plots' / f'{README_PLOT}.svg'
+    for source, target in zip(
+        plot_variants(readme_plot), plot_variants(destination), strict=True
     ):
-        destination.mkdir(parents=True, exist_ok=True)
-        for stale in destination.glob(f'*{suffix}'):
-            stale.unlink()
-        for run_directory in run_directories:
-            profile = json.loads(
-                (run_directory / 'profile.json').read_text(encoding='utf-8')
-            )['profile']
-            for artifact in sorted((run_directory / kind).glob(f'*{suffix}')):
-                variant = next(
-                    (
-                        suffix
-                        for suffix in ('-narrow-dark', '-narrow', '-dark')
-                        if kind == 'plots' and artifact.stem.endswith(suffix)
-                    ),
-                    '',
-                )
-                stem = artifact.stem.removesuffix(variant)
-                published_name = f'{stem}-{profile}{variant}{suffix}'
-                shutil.copy2(artifact, destination / published_name)
-    print(
-        f'Published {len(run_directories)} profile(s) with matched raw records, '
-        f'tables, and plots to {root / "raw"} and {root / "plots"}'
-    )
+        shutil.copyfile(source, target)
+    write_publication(families, root / 'bench' / 'published.json')
 
 
 def assert_publishable(run_directories: Sequence[Path]) -> None:

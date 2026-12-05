@@ -69,7 +69,6 @@ from bench_doctor import (
     selected_cpu_governor,
 )
 import benchmark_runtime
-from benchmark_evidence import evidence_bundle_digest
 from benchmark_identity import (
     harness_commits_match as _benchmark_harness_matches_commit,
     validate_producer_identity,
@@ -77,7 +76,6 @@ from benchmark_identity import (
 import artifact_content
 import release_artifact as artifact_release
 import source_artifact
-import operator
 
 
 def _serialize_public_operations(
@@ -114,7 +112,6 @@ _REQUIRED_ENGINE_LIBRARY_TOKENS = {
     'shapely': ('geos',),
     'pyproj': ('proj',),
 }
-_EVIDENCE_ROOT = GOMETRY_ROOT / 'docs' / 'assets' / 'benchmark-runs'
 _SAMPLING_PLAN_ARTIFACT = 'sampling-plan.json'
 _SAMPLING_PLAN_TYPE = 'gometry-benchmark-sampling-plan'
 _FINISH_RESERVE_SECONDS = 30
@@ -1039,125 +1036,6 @@ def _stage_run_evidence(
     return stage
 
 
-def _retain_producer_receipts(
-    stage: Path,
-    receipt_cache: dict[tuple[str, str], dict[str, Any]],
-) -> None:
-    """Retain each validated subject in the form its provenance loader accepts."""
-    receipt_directory = stage / 'receipts'
-    receipt_directory.mkdir()
-    records = []
-    for (receipt_path, expected_digest), receipt in sorted(receipt_cache.items()):
-        source = Path(receipt_path)
-        wheel = receipt.get('kind') == 'wheel'
-        relative = (
-            Path('receipts', expected_digest, source.name)
-            if wheel
-            else Path('receipts', f'{expected_digest}.json')
-        )
-        destination = stage / relative
-        destination.parent.mkdir(exist_ok=True)
-        try:
-            shutil.copyfile(source, destination)
-            with destination.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        except OSError as error:
-            raise SystemExit(
-                f'publication rejected: selected producer receipt is unavailable: '
-                f'{receipt_path}: {error}'
-            ) from error
-        if digest != expected_digest:
-            raise SystemExit(
-                f'publication rejected: selected producer receipt changed: '
-                f'{receipt_path}'
-            )
-        record = {
-            'path': receipt_path,
-            'sha256': digest,
-            'bundle_path': relative.as_posix(),
-        }
-        if wheel:
-            manifest_name = source_artifact.SOURCE_MANIFEST_NAME
-            manifest_path = source.with_name(manifest_name)
-            bundled_manifest = destination.with_name(manifest_name)
-            try:
-                payload = manifest_path.read_bytes()
-                manifest = json.loads(payload)
-                if (
-                    source_artifact.source_identity(manifest) != receipt['source']
-                    or manifest['prepared_inputs']['files']
-                    != receipt['runtime_receipt']['prepared_inputs']
-                ):
-                    raise ValueError('source manifest changed after admission')
-                if (
-                    bundled_manifest.exists()
-                    and bundled_manifest.read_bytes() != payload
-                ):
-                    raise ValueError('conflicting source manifest for the same wheel')
-                bundled_manifest.write_bytes(payload)
-            except (OSError, ValueError, TypeError, KeyError) as error:
-                raise SystemExit(
-                    f'publication rejected: selected wheel source manifest is invalid: '
-                    f'{manifest_path}: {error}'
-                ) from error
-            record['source_manifest'] = bundled_manifest.relative_to(stage).as_posix()
-        records.append(record)
-    index = {
-        'schema_version': 1,
-        'receipts': sorted(records, key=operator.itemgetter('path', 'sha256')),
-    }
-    (receipt_directory / 'index.json').write_text(
-        json.dumps(index, indent=2, sort_keys=True) + '\n',
-        encoding='utf-8',
-    )
-
-
-def _evidence_bundle_matches(stage: Path, existing: Path) -> bool:
-    if existing.is_symlink() or not existing.is_dir():
-        return False
-    staged_paths = list(stage.rglob('*'))
-    existing_paths = list(existing.rglob('*'))
-    if any(path.is_symlink() for path in existing_paths):
-        return False
-    staged_files = {
-        path.relative_to(stage).as_posix(): path
-        for path in staged_paths
-        if path.is_file()
-    }
-    existing_files = {
-        path.relative_to(existing).as_posix(): path
-        for path in existing_paths
-        if path.is_file()
-    }
-    return staged_files.keys() == existing_files.keys() and all(
-        _file_sha256(staged_files[relative]) == _file_sha256(existing_files[relative])
-        for relative in staged_files
-    )
-
-
-def _publish_evidence_bundle(stage: Path) -> str:
-    digest = evidence_bundle_digest(stage)
-    target = stage.parent / digest
-    if target.exists() or target.is_symlink():
-        if not _evidence_bundle_matches(stage, target):
-            raise SystemExit(
-                'publication rejected: existing benchmark evidence bundle '
-                f'{digest} does not match its content address'
-            )
-        shutil.rmtree(stage)
-    else:
-        try:
-            stage.rename(target)
-        except OSError as error:
-            if not _evidence_bundle_matches(stage, target):
-                raise SystemExit(
-                    f'publication rejected: cannot publish benchmark evidence '
-                    f'bundle {digest}: {error}'
-                ) from error
-            shutil.rmtree(stage)
-    return digest
-
-
 def _write_json_once(path: Path, payload: dict[str, Any], *, label: str) -> None:
     """Write a manifest once; an existing path is never replaced."""
     try:
@@ -1794,8 +1672,8 @@ def _render_publication(
     run_directory: Path,
     *,
     current_python_members: dict[str, str],
-) -> tuple[str, dict[tuple[str, str], dict[str, Any]]]:
-    """Validate every measured block of one release run and render its table."""
+) -> dict[str, Any]:
+    """Validate every measured block and return compact documentation results."""
     support = _SUPPORT
     if str(support) not in sys.path:
         sys.path.insert(0, str(support))
@@ -1806,7 +1684,7 @@ def _render_publication(
         _parse_public_operations,
         load_run_artifacts,
         _run_environment,
-        render,
+        documentation_results,
         validate_exact_paired_matrix,
     )
 
@@ -1835,17 +1713,11 @@ def _render_publication(
         equivalence_margin=PRACTICAL_EQUIVALENCE_MARGIN,
         sampling=sampling,
     )
-    lines = render(
-        rows,
-        publishable=True,
-        environment=_run_environment(result),
-        sampling=sampling,
-    )
-    return '\n'.join(lines) + '\n', receipt_cache
+    return documentation_results(rows, _run_environment(result), sampling)
 
 
 def publish_run(run_manifest: Path, *, current_dir: Path | None = None) -> Path:
-    """Validate one complete release run and publish its table and evidence."""
+    """Validate one complete release run and write its compact documentation results."""
     try:
         manifest_bytes = run_manifest.read_bytes()
         result = json.loads(manifest_bytes)
@@ -1898,40 +1770,21 @@ def publish_run(run_manifest: Path, *, current_dir: Path | None = None) -> Path:
         raise SystemExit(
             'publication rejected: benchmark harness commit identity is malformed'
         )
-    stage = _stage_run_evidence(
-        run_manifest,
-        manifest_bytes,
-        result,
-        _EVIDENCE_ROOT,
-    )
-    summary_stage: Path | None = None
-    try:
-        summary, receipt_cache = _render_publication(
+    with tempfile.TemporaryDirectory(prefix='gometry-benchmark-publish-') as scratch:
+        stage = _stage_run_evidence(run_manifest, manifest_bytes, result, Path(scratch))
+        summary = _render_publication(
             result,
             metadata,
             stage,
             current_python_members=current_python_members,
         )
-        _retain_producer_receipts(stage, receipt_cache)
-        bundle_digest = _publish_evidence_bundle(stage)
-        stage = None  # The complete bundle now owns this directory.
-        summary += (
-            '\n<!-- --8<-- [start:evidence] -->\n\n'
-            f'[Raw measurements](assets/benchmark-runs/{bundle_digest}/run.json)'
-            ' · [Build provenance]'
-            f'(assets/benchmark-runs/{bundle_digest}/receipts/index.json).\n\n'
-            '<!-- --8<-- [end:evidence] -->\n'
-        )
-    finally:
-        if stage is not None:
-            shutil.rmtree(stage, ignore_errors=True)
     if current_dir is None:
-        current_dir = GOMETRY_ROOT / 'benches' / 'results' / 'current'
+        current_dir = GOMETRY_ROOT / 'benches' / 'results'
     current_dir.mkdir(parents=True, exist_ok=True)
-    target = current_dir / 'summary.md'
+    target = current_dir / 'docs.json'
     summary_stage = current_dir / f'.{target.name}.{uuid.uuid4().hex}.tmp'
     try:
-        summary_stage.write_text(summary, encoding='utf-8')
+        summary_stage.write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
         summary_stage.replace(target)
     except OSError as error:
         raise SystemExit(
@@ -1995,14 +1848,12 @@ def main() -> None:
         '--publish',
         type=Path,
         metavar='RUN_MANIFEST',
-        help='validate one complete release run, retain its evidence, and write '
-        'benches/results/current/summary.md',
+        help='validate one complete release run and write benches/results/docs.json',
     )
     parser.add_argument(
         '--current-dir',
         type=Path,
-        help='directory receiving summary.md for --publish (default: '
-        'benches/results/current)',
+        help='directory receiving docs.json for --publish (default: benches/results)',
     )
     parser.add_argument(
         '--gometry-receipt',

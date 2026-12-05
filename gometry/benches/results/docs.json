@@ -1,0 +1,729 @@
+{
+  "sections": {
+    "comparisons": "### Array construction & I/O\n\n<table class=\"benchmark-table\">\n<thead><tr><th scope=\"col\">API / input</th><th scope=\"col\">gometry</th><th scope=\"col\">Comparator</th></tr></thead>\n<tbody>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">from_wkb mixed EWKB</span> <small class=\"benchmark-detail\">10k mixed EWKB </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.52 ms</span> <span class=\"benchmark-status\">1.61\u00d7 faster</span></td><td><span class=\"benchmark-time\">2.45 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">from_arrow mixed GeoArrow WKB</span> <small class=\"benchmark-detail\">100k mixed GeoArrow WKB / 10% missing </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">12.60 ms</span> <span class=\"benchmark-status\">1.96\u00d7 faster</span></td><td><span class=\"benchmark-time\">24.38 ms</span> <span class=\"benchmark-runner\">GeoPandas</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">to_wkb mixed EWKB</span> <small class=\"benchmark-detail\">10k mixed EWKB </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">712.03 us</span> <span class=\"benchmark-status\">4.22\u00d7 faster</span></td><td><span class=\"benchmark-time\">3.01 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">coords matrix and row_index</span> <small class=\"benchmark-detail\">100k vertices / float64 matrix + int64 row index </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">117.63 us</span> <span class=\"benchmark-status\">3.54\u00d7 faster</span></td><td><span class=\"benchmark-time\">415.16 us</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">points from NumPy XY</span> <small class=\"benchmark-detail\">10k NumPy XY </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">5.14 us</span> <span class=\"benchmark-status\">211.49\u00d7 faster</span></td><td><span class=\"benchmark-time\">1.08 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">from WKT mixed geometries</span> <small class=\"benchmark-detail\">10k realistic mixed WKT </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">4.14 ms</span> <span class=\"benchmark-status\">3.19\u00d7 faster</span></td><td><span class=\"benchmark-time\">13.14 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">from GeoJSON countries</span> <small class=\"benchmark-detail\">217 countries / 2.26 MB / ordered geometry, properties and ID rows </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">14.12 ms</span> <span class=\"benchmark-status\">2.04\u00d7 faster</span></td><td><span class=\"benchmark-time\">28.80 ms</span> <span class=\"benchmark-runner\">Shapely + Python json</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">Read exact viewport from GeoParquet</span> <small class=\"benchmark-detail\">16k projected parcel records / covering filter, exact hits and IDs </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">3.93 ms</span> <span class=\"benchmark-status\">7.09\u00d7 faster</span></td><td><span class=\"benchmark-time\">27.93 ms</span> <span class=\"benchmark-runner\">GeoPandas</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">Columnar import, gather, transform and export</span> <small class=\"benchmark-detail\">100k mixed nullable WKB rows / reversed duplicate gather / projected areas </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">12.70 ms</span> <span class=\"benchmark-status\">1.79\u00d7 faster</span></td><td><span class=\"benchmark-time\">22.63 ms</span> <span class=\"benchmark-runner\">GeoPandas + Shapely</span> </td></tr>\n</tbody>\n</table>\n\n### Geometry\n\n<table class=\"benchmark-table\">\n<thead><tr><th scope=\"col\">API / input</th><th scope=\"col\">gometry</th><th scope=\"col\">Comparator</th></tr></thead>\n<tbody>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">intersects irregular polygon points</span> <small class=\"benchmark-detail\">12k interior, boundary, and exterior probes </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.40 ms</span> <span class=\"benchmark-status\">1.99\u00d7 faster</span></td><td><span class=\"benchmark-time\">2.78 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">prepared polygon contains coordinate probes</span> <small class=\"benchmark-detail\">100k probes / 1,316-coordinate holed polygon </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">3.96 ms</span> <span class=\"benchmark-status\">2.01\u00d7 faster</span></td><td><span class=\"benchmark-time\">7.98 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">dwithin pairwise</span> <small class=\"benchmark-detail\">10k pairs / 50% matches </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">4.55 us</span> <span class=\"benchmark-status\">44.85\u00d7 faster</span></td><td><span class=\"benchmark-time\">203.53 us</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">area projected buildings</span> <small class=\"benchmark-detail\">10k projected buildings </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">153.32 us</span> <span class=\"benchmark-status\">1.13\u00d7 faster</span></td><td><span class=\"benchmark-time\">173.42 us</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">length roads</span> <small class=\"benchmark-detail\">10k roads / 100k vertices </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">135.45 us</span> <span class=\"benchmark-status\">1.45\u00d7 faster</span></td><td><span class=\"benchmark-time\">195.48 us</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">simplify Douglas-Peucker</span> <small class=\"benchmark-detail\">10k roads / 100k vertices </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">779.04 us</span> <span class=\"benchmark-status\">5.20\u00d7 faster</span></td><td><span class=\"benchmark-time\">4.05 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">buffer projected points</span> <small class=\"benchmark-detail\">10k projected points </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">2.12 ms</span> <span class=\"benchmark-status\">22.01\u00d7 faster</span></td><td><span class=\"benchmark-time\">46.85 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">intersection pairwise</span> <small class=\"benchmark-detail\">1k irregular polygon pairs </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">4.56 ms</span> <span class=\"benchmark-status\">1.48\u00d7 faster</span></td><td><span class=\"benchmark-time\">6.77 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">intersects pairwise polygons</span> <small class=\"benchmark-detail\">1k irregular polygon pairs </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">391.02 us</span> <span class=\"benchmark-status\">1.43\u00d7 faster</span></td><td><span class=\"benchmark-time\">559.20 us</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">coverage_union_all parcels</span> <small class=\"benchmark-detail\">10k edge-matched parcels </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.94 ms</span> <span class=\"benchmark-status\">2.68\u00d7 faster</span></td><td><span class=\"benchmark-time\">5.20 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-inconclusive\"><th scope=\"row\"><span class=\"benchmark-api\">Fixed-precision district dissolve</span> <small class=\"benchmark-detail\">512 overlapping parcel footprints in 32 districts / 1 m grid </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">10.33 ms</span> <span class=\"benchmark-status\">Inconclusive</span></td><td><span class=\"benchmark-time\">10.28 ms</span> <span class=\"benchmark-runner\">GeoPandas</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">is_valid mixed polygons</span> <small class=\"benchmark-detail\">10k mixed polygons / 20% invalid </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">4.88 ms</span> <span class=\"benchmark-status\">1.88\u00d7 faster</span></td><td><span class=\"benchmark-time\">9.11 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">repair linework</span> <small class=\"benchmark-detail\">1k invalid polygons </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">10.14 ms</span> <span class=\"benchmark-status\">8.77\u00d7 faster</span></td><td><span class=\"benchmark-time\">90.88 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">bounds projected buildings</span> <small class=\"benchmark-detail\">10k projected buildings </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">63.40 us</span> <span class=\"benchmark-status\">2.57\u00d7 faster</span></td><td><span class=\"benchmark-time\">163.34 us</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">Intersect short lines with a rectangle</span> <small class=\"benchmark-detail\">10,000 three-vertex lines; 40% crossing, 40% inside, 20% outside </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">27.61 ms</span> <span class=\"benchmark-status\">1.61\u00d7 faster</span></td><td><span class=\"benchmark-time\">44.36 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">point_on_surface buildings</span> <small class=\"benchmark-detail\">10k concave and holed buildings </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.03 ms</span> <span class=\"benchmark-status\">2.07\u00d7 faster</span></td><td><span class=\"benchmark-time\">2.13 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-slower\"><th scope=\"row\"><span class=\"benchmark-api\">Spherical real-boundary load and query</span> <small class=\"benchmark-detail\">WKB admission, preparation and 10k country-derived POIs </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">4.00 ms</span> <span class=\"benchmark-status\">1.50\u00d7 slower</span></td><td><span class=\"benchmark-time\">2.67 ms</span> <span class=\"benchmark-runner\">Spherely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">Spherical load and query</span> <small class=\"benchmark-detail\">WKB polygon admission, preparation and 12k point queries </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.23 ms</span> <span class=\"benchmark-status\">5.84\u00d7 faster</span></td><td><span class=\"benchmark-time\">7.27 ms</span> <span class=\"benchmark-runner\">Spherely</span> </td></tr>\n<tr class=\"benchmark-slower\"><th scope=\"row\"><span class=\"benchmark-api\">Spherical intersection and serialization</span> <small class=\"benchmark-detail\">4 distinct aligned and oblique great-circle polygon pairs / WKB output </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">166.19 us</span> <span class=\"benchmark-status\">3.02\u00d7 slower</span></td><td><span class=\"benchmark-time\">55.33 us</span> <span class=\"benchmark-runner\">Spherely</span> </td></tr>\n</tbody>\n</table>\n\n### CRS & geodesy\n\n<table class=\"benchmark-table\">\n<thead><tr><th scope=\"col\">API / input</th><th scope=\"col\">gometry</th><th scope=\"col\">Comparator</th></tr></thead>\n<tbody>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">to_space masked points</span> <small class=\"benchmark-detail\">200k points / 10% missing \u2021</small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">10.82 ms</span> <span class=\"benchmark-status\">6.80\u00d7 faster</span></td><td><span class=\"benchmark-time\">74.48 ms</span> <span class=\"benchmark-runner\">GeoPandas</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">Transform stored road vertices</span> <small class=\"benchmark-detail\">10k UTM roads / 100k vertices / vertex-only EPSG:4326 conversion \u2021</small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">10.65 ms</span> <span class=\"benchmark-status\">1.69\u00d7 faster</span></td><td><span class=\"benchmark-time\">18.03 ms</span> <span class=\"benchmark-runner\">GeoPandas</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">crs_transform WGS84 to Web Mercator</span> <small class=\"benchmark-detail\">10k EPSG:4326 to 3857 </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">315.92 us</span> <span class=\"benchmark-status\">2.43\u00d7 faster</span></td><td><span class=\"benchmark-time\">767.57 us</span> <span class=\"benchmark-runner\">pyproj</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">geodesic distance</span> <small class=\"benchmark-detail\">10k WGS84 pairs \u2020</small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">7.50 ms</span> <span class=\"benchmark-status\">1.06\u00d7 faster</span></td><td><span class=\"benchmark-time\">7.96 ms</span> <span class=\"benchmark-runner\">pyproj</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">geodesic destination</span> <small class=\"benchmark-detail\">10k WGS84 destinations \u2020</small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">3.28 ms</span> <span class=\"benchmark-status\">1.28\u00d7 faster</span></td><td><span class=\"benchmark-time\">4.20 ms</span> <span class=\"benchmark-runner\">pyproj + Shapely + GeoPandas</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">Spherical area of Brazil</span> <small class=\"benchmark-detail\">OSM Brazil / explicit 6371000 metre sphere / great-circle edges </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">20.37 us</span> <span class=\"benchmark-status\">1.44\u00d7 faster</span></td><td><span class=\"benchmark-time\">29.21 us</span> <span class=\"benchmark-runner\">Spherely</span> </td></tr>\n</tbody>\n</table>\n\n### Discrete global grids\n\n<table class=\"benchmark-table\">\n<thead><tr><th scope=\"col\">API / input</th><th scope=\"col\">gometry</th><th scope=\"col\">Comparator</th></tr></thead>\n<tbody>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">geohash encode tokens</span> <small class=\"benchmark-detail\">10k WGS84 points / precision 6 </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">600.94 us</span> <span class=\"benchmark-status\">7.43\u00d7 faster</span></td><td><span class=\"benchmark-time\">4.48 ms</span> <span class=\"benchmark-runner\">pygeohash</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">h3 cover center Brazil</span> <small class=\"benchmark-detail\">Brazil res5 / 32,260 cells </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">24.31 ms</span> <span class=\"benchmark-status\">1.25\u00d7 faster</span></td><td><span class=\"benchmark-time\">30.42 ms</span> <span class=\"benchmark-runner\">h3-py</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">h3_compact</span> <small class=\"benchmark-detail\">32,260 to 1,732 cells </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">136.20 us</span> <span class=\"benchmark-status\">3.97\u00d7 faster</span></td><td><span class=\"benchmark-time\">544.71 us</span> <span class=\"benchmark-runner\">h3-py</span> </td></tr>\n</tbody>\n</table>\n\n### Spatial index\n\n<table class=\"benchmark-table\">\n<thead><tr><th scope=\"col\">API / input</th><th scope=\"col\">gometry</th><th scope=\"col\">Comparator</th></tr></thead>\n<tbody>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">one-shot join within</span> <small class=\"benchmark-detail\">10k POIs x 217 countries </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">4.35 ms</span> <span class=\"benchmark-status\">6.69\u00d7 faster</span></td><td><span class=\"benchmark-time\">29.31 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">index join within</span> <small class=\"benchmark-detail\">10k POIs x 217 countries </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">3.53 ms</span> <span class=\"benchmark-status\">8.40\u00d7 faster</span></td><td><span class=\"benchmark-time\">29.68 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">index candidates</span> <small class=\"benchmark-detail\">1k queries x 10k polygons </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">988.44 us</span> <span class=\"benchmark-status\">4.66\u00d7 faster</span></td><td><span class=\"benchmark-time\">4.64 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">index nearest k=1</span> <small class=\"benchmark-detail\">1k non-intersecting queries x 10k polygons </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">2.43 ms</span> <span class=\"benchmark-status\">2.09\u00d7 faster</span></td><td><span class=\"benchmark-time\">5.07 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">exact rectangle query: packed points</span> <small class=\"benchmark-detail\">256 viewports / 10k projected points / varied hit counts </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">225.80 us</span> <span class=\"benchmark-status\">7.02\u00d7 faster</span></td><td><span class=\"benchmark-time\">1.58 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">exact rectangle query: mixed geometries</span> <small class=\"benchmark-detail\">256 viewports / 10k projected points, lines, polygons, and holes </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.50 ms</span> <span class=\"benchmark-status\">1.18\u00d7 faster</span></td><td><span class=\"benchmark-time\">1.77 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">exact rectangle query: geographic geometries</span> <small class=\"benchmark-detail\">256 viewports / 10k mixed EPSG:4326 geometries away from seams and poles </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.47 ms</span> <span class=\"benchmark-status\">1.19\u00d7 faster</span></td><td><span class=\"benchmark-time\">1.74 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">index build</span> <small class=\"benchmark-detail\">10k polygons </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">892.02 us</span> <span class=\"benchmark-status\">1.40\u00d7 faster</span></td><td><span class=\"benchmark-time\">1.24 ms</span> <span class=\"benchmark-runner\">Shapely</span> </td></tr>\n</tbody>\n</table>\n\n\u2020 geodesic/ellipsoidal metric.\n\u2021 gometry uses its admitted in-core projection path; this is not a claim about arbitrary CRS transforms.",
+    "references": "<table class=\"benchmark-table\">\n<thead><tr><th scope=\"col\">API / input</th><th scope=\"col\">gometry</th><th scope=\"col\">Comparator</th></tr></thead>\n<tbody>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">ellipsoidal chart-edge country area</span> <small class=\"benchmark-detail\">217 countries </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">1.49 ms</span> <span class=\"benchmark-status\">86.52\u00d7 faster</span></td><td><span class=\"benchmark-time\">128.80 ms</span> <span class=\"benchmark-runner\">Python/NumPy quadrature reference</span> </td></tr>\n<tr class=\"benchmark-faster\"><th scope=\"row\"><span class=\"benchmark-api\">ellipsoidal chart-edge exterior length</span> <small class=\"benchmark-detail\">1,034 exteriors / 16,135 vertices </small></th><td><span class=\"benchmark-mobile-label\">gometry</span> <span class=\"benchmark-time\">10.23 ms</span> <span class=\"benchmark-status\">16.18\u00d7 faster</span></td><td><span class=\"benchmark-time\">165.79 ms</span> <span class=\"benchmark-runner\">Python/NumPy quadrature reference</span> </td></tr>\n</tbody>\n</table>",
+    "environment": "## Run environment\n\nMeasured on AMD Ryzen 9 5950X 16-Core Processor with Linux 7.3.6 and CPython 3.14.8. Benchmark harness commit: `a8077817`.\n\nVersions: GeoPandas 1.2.0, gometry 2.0.0, h3-py 4.5.0, mapbox-vector-tile 2.2.0, Mercantile 1.2.1, NumPy 2.5.4, pyarrow 26.0.0, pygeohash 3.5.1, pyproj 3.8.0, Shapely 2.2.0, Spherely 0.1.1, GEOS 3.14.1, PROJ 9.8.1.\n\nEach workload used 6\u201312 independent paired process blocks, with 2 warm-up calls and 5 measured calls per implementation in each block."
+  },
+  "classifications": {
+    "faster": 82,
+    "inconclusive": 2,
+    "slower": 2
+  },
+  "curves": {
+    "grid-cover-output-count": {
+      "domain": "Discrete global grids",
+      "competitor": "Mercantile",
+      "label": "tile_cover bbox",
+      "workload": "Brazil z10 / 15,340 tiles",
+      "dimension": "grid-output-count",
+      "unit": "tiles",
+      "points": [
+        {
+          "size": 990,
+          "gometry": [
+            1.94408203125e-05,
+            1.9323875e-05,
+            2.0486078125e-05
+          ],
+          "competitor": [
+            0.000248615625,
+            0.00024650925,
+            0.000249710625
+          ],
+          "ratio": 12.768182368447011,
+          "status": "faster"
+        },
+        {
+          "size": 3960,
+          "gometry": [
+            5.946725e-05,
+            5.93956875e-05,
+            6.083728125e-05
+          ],
+          "competitor": [
+            0.0010884245,
+            0.001081434,
+            0.001146536
+          ],
+          "ratio": 18.30535221000509,
+          "status": "faster"
+        },
+        {
+          "size": 15340,
+          "gometry": [
+            0.0001976796875,
+            0.0001955915,
+            0.000220527125
+          ],
+          "competitor": [
+            0.00446595,
+            0.004427319,
+            0.004774828
+          ],
+          "ratio": 22.543528516930813,
+          "status": "faster"
+        }
+      ]
+    },
+    "overlay-disjoint-input-count": {
+      "domain": "Geometry",
+      "competitor": "Shapely",
+      "label": "Union of disjoint polygons",
+      "workload": "Disjoint unit squares on a grid",
+      "dimension": "input-geometries",
+      "unit": "geometries",
+      "points": [
+        {
+          "size": 1000,
+          "gometry": [
+            0.0029583645,
+            0.002945339,
+            0.003027561
+          ],
+          "competitor": [
+            0.026858927499999997,
+            0.026739968,
+            0.026914183
+          ],
+          "ratio": 9.049200787663397,
+          "status": "faster"
+        },
+        {
+          "size": 4000,
+          "gometry": [
+            0.01281159,
+            0.012634494,
+            0.013213709
+          ],
+          "competitor": [
+            0.1360934445,
+            0.135710616,
+            0.139737366
+          ],
+          "ratio": 10.664453219383002,
+          "status": "faster"
+        },
+        {
+          "size": 16000,
+          "gometry": [
+            0.056322803500000004,
+            0.05602033,
+            0.056906661
+          ],
+          "competitor": [
+            0.694618743,
+            0.688662722,
+            0.703786212
+          ],
+          "ratio": 12.353968534501554,
+          "status": "faster"
+        }
+      ]
+    },
+    "overlay-hole-count": {
+      "domain": "Geometry",
+      "competitor": "Shapely",
+      "label": "Intersection with many holes",
+      "workload": "Square shell with square holes, cut by a box",
+      "dimension": "holes",
+      "unit": "holes",
+      "points": [
+        {
+          "size": 250,
+          "gometry": [
+            0.0003269885,
+            0.00032548975,
+            0.00032929225
+          ],
+          "competitor": [
+            0.0007403665000000001,
+            0.000737407,
+            0.0007779875
+          ],
+          "ratio": 2.2648554747192393,
+          "status": "faster"
+        },
+        {
+          "size": 1000,
+          "gometry": [
+            0.001283629,
+            0.001281408,
+            0.001292009
+          ],
+          "competitor": [
+            0.0029593320000000003,
+            0.002952827,
+            0.002970656
+          ],
+          "ratio": 2.308491574489146,
+          "status": "faster"
+        },
+        {
+          "size": 4000,
+          "gometry": [
+            0.0051663905,
+            0.005126295,
+            0.005199327
+          ],
+          "competitor": [
+            0.012489835,
+            0.012409429,
+            0.012635754
+          ],
+          "ratio": 2.422194957805904,
+          "status": "faster"
+        }
+      ]
+    },
+    "overlay-input-count": {
+      "domain": "Geometry",
+      "competitor": "Shapely",
+      "label": "union_all service areas",
+      "workload": "1024 service areas",
+      "dimension": "input-geometries",
+      "unit": "geometries",
+      "points": [
+        {
+          "size": 64,
+          "gometry": [
+            0.0009868835,
+            0.000980084,
+            0.000989984
+          ],
+          "competitor": [
+            0.0016712444999999999,
+            0.00166435,
+            0.00168304
+          ],
+          "ratio": 1.6947917531861054,
+          "status": "faster"
+        },
+        {
+          "size": 256,
+          "gometry": [
+            0.004586982999999999,
+            0.004568178,
+            0.004608539
+          ],
+          "competitor": [
+            0.0067498845,
+            0.006714168,
+            0.00677229
+          ],
+          "ratio": 1.4732018432089449,
+          "status": "faster"
+        },
+        {
+          "size": 1024,
+          "gometry": [
+            0.019696191000000002,
+            0.019536108,
+            0.020371372
+          ],
+          "competitor": [
+            0.026690092999999998,
+            0.026527376,
+            0.027600386
+          ],
+          "ratio": 1.3581063550967816,
+          "status": "faster"
+        }
+      ]
+    },
+    "prepared-point-in-polygon": {
+      "domain": "Geometry",
+      "competitor": "Shapely",
+      "label": "Point-in-polygon queries",
+      "workload": "Repeated coordinate queries against a prepared polygon with three holes",
+      "dimension": "probe-count",
+      "unit": "probes",
+      "points": [
+        {
+          "size": 1000,
+          "gometry": [
+            2.936753125e-05,
+            2.927034375e-05,
+            2.955878125e-05
+          ],
+          "competitor": [
+            6.385015625e-05,
+            6.36045625e-05,
+            6.63539375e-05
+          ],
+          "ratio": 2.1758943036166656,
+          "status": "faster"
+        },
+        {
+          "size": 10000,
+          "gometry": [
+            0.0003837135,
+            0.000382021,
+            0.00038521625
+          ],
+          "competitor": [
+            0.000791405,
+            0.000788542,
+            0.000802793
+          ],
+          "ratio": 2.0642092363472626,
+          "status": "faster"
+        },
+        {
+          "size": 100000,
+          "gometry": [
+            0.003937747,
+            0.003929267,
+            0.0040531
+          ],
+          "competitor": [
+            0.00794449,
+            0.007907755,
+            0.008243643
+          ],
+          "ratio": 2.01752170321382,
+          "status": "faster"
+        }
+      ]
+    },
+    "spatial-index-cardinality": {
+      "domain": "Spatial index",
+      "competitor": "Shapely",
+      "label": "Index queries as the index grows",
+      "workload": "1,000 queries against a growing polygon index",
+      "dimension": "indexed-polygons",
+      "unit": "polygons",
+      "points": [
+        {
+          "size": 1000,
+          "gometry": [
+            4.596503125e-05,
+            4.54789375e-05,
+            4.62101875e-05
+          ],
+          "competitor": [
+            6.45809375e-05,
+            6.42884375e-05,
+            6.466725e-05
+          ],
+          "ratio": 1.4064506575770572,
+          "status": "faster"
+        },
+        {
+          "size": 5000,
+          "gometry": [
+            5.7312484375e-05,
+            5.56395e-05,
+            5.776953125e-05
+          ],
+          "competitor": [
+            9.234353125e-05,
+            8.94665e-05,
+            9.41516875e-05
+          ],
+          "ratio": 1.6186952171699402,
+          "status": "faster"
+        },
+        {
+          "size": 10000,
+          "gometry": [
+            5.7854999999999994e-05,
+            5.356753125e-05,
+            5.83133125e-05
+          ],
+          "competitor": [
+            0.00010578818750000001,
+            0.0001049769375,
+            0.0001063088125
+          ],
+          "ratio": 1.8277371938375662,
+          "status": "faster"
+        }
+      ]
+    },
+    "spatial-index-result-amplification": {
+      "domain": "Spatial index",
+      "competitor": "Shapely",
+      "label": "Index queries returning more candidates",
+      "workload": "One query returning a growing number of candidates",
+      "dimension": "candidate-pairs-per-query",
+      "unit": "pairs/query",
+      "points": [
+        {
+          "size": 1,
+          "gometry": [
+            4.46646484375e-07,
+            4.42051513671875e-07,
+            4.4930517578125e-07
+          ],
+          "competitor": [
+            6.253588867187499e-07,
+            6.2215380859375e-07,
+            6.2890185546875e-07
+          ],
+          "ratio": 1.4046916565597494,
+          "status": "faster"
+        },
+        {
+          "size": 10,
+          "gometry": [
+            4.7058618164062504e-07,
+            4.64534912109375e-07,
+            4.8538720703125e-07
+          ],
+          "competitor": [
+            9.768837890624999e-07,
+            9.6068212890625e-07,
+            1.0161279296875e-06
+          ],
+          "ratio": 2.060970901006665,
+          "status": "faster"
+        },
+        {
+          "size": 100,
+          "gometry": [
+            9.2142578125e-07,
+            9.1294189453125e-07,
+            9.656484375e-07
+          ],
+          "competitor": [
+            1.73256103515625e-06,
+            1.7223359375e-06,
+            1.9162275390625e-06
+          ],
+          "ratio": 1.8890591065699778,
+          "status": "faster"
+        }
+      ]
+    },
+    "spatial-index-selectivity": {
+      "domain": "Spatial index",
+      "competitor": "Shapely",
+      "label": "Index queries by hit rate",
+      "workload": "1,000 queries against 10,000 indexed polygons",
+      "dimension": "queries-with-a-match",
+      "unit": "fraction",
+      "points": [
+        {
+          "size": 0.01,
+          "gometry": [
+            9.280304687500001e-06,
+            9.2232734375e-06,
+            9.906484375e-06
+          ],
+          "competitor": [
+            1.27653046875e-05,
+            1.26209296875e-05,
+            1.37326015625e-05
+          ],
+          "ratio": 1.376643557911129,
+          "status": "faster"
+        },
+        {
+          "size": 0.1,
+          "gometry": [
+            1.24117421875e-05,
+            1.22894375e-05,
+            1.35596953125e-05
+          ],
+          "competitor": [
+            2.164215625e-05,
+            2.1349421875e-05,
+            2.1841140625e-05
+          ],
+          "ratio": 1.7395581976057444,
+          "status": "faster"
+        },
+        {
+          "size": 0.5,
+          "gometry": [
+            3.09542578125e-05,
+            3.0450890625e-05,
+            3.202234375e-05
+          ],
+          "competitor": [
+            5.7682953125e-05,
+            5.72410625e-05,
+            5.900859375e-05
+          ],
+          "ratio": 1.8655844125838703,
+          "status": "faster"
+        }
+      ]
+    },
+    "spherical-country-query-rows": {
+      "domain": "Geometry",
+      "competitor": "Spherely",
+      "label": "Spherical real-boundary prepared queries",
+      "workload": "10k country-derived POIs / South Africa mainland, island and hole",
+      "dimension": "rows",
+      "unit": "points",
+      "points": [
+        {
+          "size": 1000,
+          "gometry": [
+            8.563409374999999e-05,
+            8.42634375e-05,
+            8.7549125e-05
+          ],
+          "competitor": [
+            0.00025543025,
+            0.000253409,
+            0.0002592365
+          ],
+          "ratio": 2.993180269033792,
+          "status": "faster"
+        },
+        {
+          "size": 4000,
+          "gometry": [
+            0.000307557875,
+            0.00030333275,
+            0.0003123455
+          ],
+          "competitor": [
+            0.0010001455,
+            0.000990915,
+            0.001014396
+          ],
+          "ratio": 3.2629379439356647,
+          "status": "faster"
+        },
+        {
+          "size": 10000,
+          "gometry": [
+            0.0007444225,
+            0.0007376225,
+            0.000760528
+          ],
+          "competitor": [
+            0.0025482975000000003,
+            0.002520807,
+            0.002658031
+          ],
+          "ratio": 3.4171750385808397,
+          "status": "faster"
+        }
+      ]
+    },
+    "spherical-distance-rows": {
+      "domain": "CRS & geodesy",
+      "competitor": "Spherely",
+      "label": "Spherical point-pair distance",
+      "workload": "10k point pairs / explicit 6371000 metre sphere",
+      "dimension": "rows",
+      "unit": "pairs",
+      "points": [
+        {
+          "size": 1,
+          "gometry": [
+            1.18342724609375e-06,
+            1.17322265625e-06,
+            1.664494140625e-06
+          ],
+          "competitor": [
+            1.707625e-06,
+            1.6960869140625e-06,
+            1.7944970703125e-06
+          ],
+          "ratio": 1.4460318856715735,
+          "status": "inconclusive"
+        },
+        {
+          "size": 100,
+          "gometry": [
+            2.89034453125e-05,
+            2.8752734375e-05,
+            2.9485890625e-05
+          ],
+          "competitor": [
+            4.09725625e-05,
+            3.955878125e-05,
+            5.035028125e-05
+          ],
+          "ratio": 1.4070391634219335,
+          "status": "faster"
+        },
+        {
+          "size": 10000,
+          "gometry": [
+            0.0027734275,
+            0.002751868,
+            0.00282033
+          ],
+          "competitor": [
+            0.0039389815,
+            0.003931601,
+            0.004004613
+          ],
+          "ratio": 1.419113034982837,
+          "status": "faster"
+        }
+      ]
+    },
+    "spherical-line-vertices": {
+      "domain": "CRS & geodesy",
+      "competitor": "Spherely",
+      "label": "Spherical line length by vertex count",
+      "workload": "Brazil boundary sampled at increasing vertex counts on a 6371000 metre sphere",
+      "dimension": "vertices",
+      "unit": "vertices",
+      "points": [
+        {
+          "size": 16,
+          "gometry": [
+            9.5969677734375e-07,
+            9.5346142578125e-07,
+            9.7154296875e-07
+          ],
+          "competitor": [
+            1.2848178710937501e-06,
+            1.2699931640625e-06,
+            1.28910546875e-06
+          ],
+          "ratio": 1.3346012536286285,
+          "status": "faster"
+        },
+        {
+          "size": 128,
+          "gometry": [
+            1.110736328125e-06,
+            1.102537109375e-06,
+            1.632658203125e-06
+          ],
+          "competitor": [
+            2.3172246093750004e-06,
+            2.298318359375e-06,
+            2.792453125e-06
+          ],
+          "ratio": 2.0772763951973934,
+          "status": "faster"
+        },
+        {
+          "size": 1024,
+          "gometry": [
+            5.934130859375e-06,
+            5.89628125e-06,
+            6.15167578125e-06
+          ],
+          "competitor": [
+            1.1243796875000001e-05,
+            1.0837609375e-05,
+            1.45726328125e-05
+          ],
+          "ratio": 1.8667270430181346,
+          "status": "faster"
+        }
+      ]
+    },
+    "spherical-prepared-query-rows": {
+      "domain": "Geometry",
+      "competitor": "Spherely",
+      "label": "Spherical prepared point-in-region",
+      "workload": "12k interior and exterior points / spherical great-circle polygon",
+      "dimension": "rows",
+      "unit": "points",
+      "points": [
+        {
+          "size": 1000,
+          "gometry": [
+            9.970434375e-05,
+            9.85643125e-05,
+            0.000104262625
+          ],
+          "competitor": [
+            0.00059418225,
+            0.000589875,
+            0.000617055
+          ],
+          "ratio": 5.980813215340192,
+          "status": "faster"
+        },
+        {
+          "size": 4000,
+          "gometry": [
+            0.00039755362500000003,
+            0.00039206975,
+            0.0004046275
+          ],
+          "competitor": [
+            0.0023630435,
+            0.002335018,
+            0.00242177
+          ],
+          "ratio": 5.973342737164071,
+          "status": "faster"
+        },
+        {
+          "size": 12000,
+          "gometry": [
+            0.001181536,
+            0.001166466,
+            0.001265889
+          ],
+          "competitor": [
+            0.0072508655,
+            0.006987043,
+            0.007312343
+          ],
+          "ratio": 6.020561794890205,
+          "status": "faster"
+        }
+      ]
+    },
+    "viewport-refinement-tolerance": {
+      "domain": "CRS & geodesy",
+      "competitor": "GeoPandas + Shapely + pyproj",
+      "label": "Viewport selection, refinement and export",
+      "workload": "256 chart roads / source selection / 10m whole-shape target / clipped WKB",
+      "dimension": "target-tolerance",
+      "unit": "metres",
+      "points": [
+        {
+          "size": 2,
+          "gometry": [
+            0.00076109175,
+            0.0007563345,
+            0.0007652945
+          ],
+          "competitor": [
+            0.00177647,
+            0.001751105,
+            0.001803176
+          ],
+          "ratio": 2.3311929087644803,
+          "status": "faster"
+        },
+        {
+          "size": 10,
+          "gometry": [
+            0.0005907945,
+            0.000586957,
+            0.000593637
+          ],
+          "competitor": [
+            0.001512564,
+            0.001499413,
+            0.001550095
+          ],
+          "ratio": 2.5705498312527766,
+          "status": "faster"
+        },
+        {
+          "size": 50,
+          "gometry": [
+            0.0006954725,
+            0.000683547,
+            0.000701583
+          ],
+          "competitor": [
+            0.0013909999999999999,
+            0.001376285,
+            0.001429546
+          ],
+          "ratio": 1.997547509956263,
+          "status": "faster"
+        }
+      ]
+    }
+  }
+}

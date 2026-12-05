@@ -563,31 +563,6 @@ def test_grpc_benchmark_wheel_verification_rejects_changed_runtime_bytes(
         verify_wheel(wheel, 'benchmark-fixture')
 
 
-def test_grpc_publication_preserves_http_artifacts(tmp_path, monkeypatch):
-    from bench import bench
-
-    results = tmp_path / 'results'
-    http = results / 'raw/http.json'
-    http.parent.mkdir(parents=True)
-    http.write_text('existing HTTP evidence')
-    run = tmp_path / 'run'
-    (run / 'raw').mkdir(parents=True)
-    (run / 'plots').mkdir()
-    (run / 'profile.json').write_text(
-        json.dumps({
-            'profile': 'grpc',
-            'benchmark_family': 'grpc',
-        })
-    )
-    (run / 'raw/rpc.json').write_text('new RPC evidence')
-    (run / 'identity.json').write_text('{}')
-    monkeypatch.setattr(bench, 'RESULTS_DIRECTORY', results)
-    bench.publish([run])
-    assert http.read_text() == 'existing HTTP evidence'
-    assert (results / 'grpc/raw/rpc-grpc.json').read_text() == 'new RPC evidence'
-    assert (results / 'grpc/evidence/grpc/identity.json').is_file()
-
-
 def test_grpc_publication_requires_qualification_receipts(tmp_path):
     from bench.grpc import assert_rpc_publishable
 
