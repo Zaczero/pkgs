@@ -1090,14 +1090,19 @@ class _SessionExecutor(Executor):
         Decoding,
         tuple[str, RowBatch] | None,
     ]:
-        scalar = isinstance(row, _Scalar)
-        check = None if scalar else row_check(row)
-        row = row_factory(row, scalar)
-        selected = self._connection._adapters.select(adapters)
+        if row is dict or row is tuple:
+            scalar = False
+            check = None
+        else:
+            scalar = isinstance(row, _Scalar)
+            check = None if scalar else row_check(row)
+            row = row_factory(row, scalar)
+        db = self._connection
+        selected = db._adapters.select(adapters)
         text, bound, checks, origins = await compile_query(
             backend, sql, params, selected
         )
-        policy = self._connection._decoding._with(decoding)
+        policy = db._decoding._with(decoding)
         named = not scalar and row is not tuple
         completed = None
         if (
@@ -1115,7 +1120,7 @@ class _SessionExecutor(Executor):
                 fetch_singular,
                 origins,
                 prepare,
-                reset_after=self._reset_after,
+                self._reset_after,
             )
         else:
             desc = await backend.describe(
@@ -1145,7 +1150,7 @@ class _SessionExecutor(Executor):
                 policy.geometry == 'exact',
                 policy.unknown == 'error',
                 selected,
-                max_value_bytes=self._connection._max_value_bytes,
+                max_value_bytes=db._max_value_bytes,
                 overrides=column_adapters,
             )
         else:

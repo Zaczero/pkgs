@@ -25,6 +25,24 @@ async fn wire(bytes: &[u8], limit: Option<u32>) -> Wire {
 }
 
 #[tokio::test]
+async fn header_consumes_only_its_bytes_when_read_buffer_splits_it() {
+    // The 32-byte read buffer ends three bytes into the second header.
+    let bytes = [
+        packet(Some(b'D'), &[&[b'x'; 24]]).unwrap(),
+        packet(Some(b'C'), &[b"SELECT 1\0"]).unwrap(),
+        packet(Some(b'Z'), &[b"I"]).unwrap(),
+    ]
+    .concat();
+    let mut wire = wire(&bytes, None).await;
+    assert_eq!(wire.header().await.unwrap(), (b'D', 24));
+    wire.skip(24).await.unwrap();
+    assert_eq!(wire.header().await.unwrap(), (b'C', 9));
+    assert_eq!(wire.read_command_tag(9).await.unwrap(), "SELECT 1");
+    assert_eq!(wire.header().await.unwrap(), (b'Z', 1));
+    assert_eq!(wire.read_status(1).await.unwrap(), b'I');
+}
+
+#[tokio::test]
 async fn fragmented_row_staging_reuses_and_releases_capacity() {
     let row = data_row(&[None, Some(&[b'x'; 200])]);
     let huge = data_row(&[Some(&vec![b'y'; 70 * 1024])]);

@@ -753,6 +753,7 @@ class SessionHandle:
         template: type | None,
         captured: bool,
         adapt_literals: bool,
+        /,
     ) -> tuple[str | Deferred, list[object], Origins | None]: ...
     def batch_text(
         self,
@@ -789,8 +790,9 @@ class SessionHandle:
         scalar: bool,
         singular: bool,
         origins: Origins | None,
-        auto: bool | None = None,
-        reset_after: bool = False,
+        auto: bool | None,
+        reset_after: bool,
+        /,
     ) -> tuple[Description, tuple[str, RowBatch] | None]: ...
     async def describe(
         self,

@@ -484,7 +484,16 @@ class Pool(_ListenSource):
         queued = session is not None and session.take_reset_queued()
         if not reusable and session is not None:
             session.retire()
-        elif queued and session is not None and not session.retiring:
+        elif (
+            session is not None
+            and not session.retiring
+            and (
+                queued
+                or (lease._pool_mode == 'transaction' and not session.in_transaction)
+            )
+        ):
+            # An idle transaction proxy has released the backend. Its reset would
+            # only wake the worker to rediscover that there is no session to scrub.
             report_observations(session, self._signals)
             self._publish(lease)
             slot.release()

@@ -52,10 +52,10 @@ class _SessionSrids:
     """spatial_ref_sys rows one session has read, for one table and metadata generation.
 
     Later operations on the session reuse them while its metadata generation is
-    unchanged: explicit invalidate_types(), SET (including SET ROLE), reported role or
-    search_path changes, DDL, GRANT/REVOKE and server errors change the generation. A
-    role switched by set_config() inside a query is not reported, as for prepared
-    statements. Gometry CRS objects are built once per SRID for the session.
+    unchanged: explicit invalidate_types(), SET (including SET ROLE), reported
+    privilege or search_path changes, DDL, GRANT/REVOKE and server errors change
+    the generation. Gres does not detect role switches made through set_config();
+    use SET ROLE or explicitly invalidate the cache after the switch.
     """
 
     __slots__ = ('complete', 'definitions', 'fallbacks', 'generation', 'table')

@@ -172,7 +172,10 @@ async def compile_query(
     params: Bindings | None,
     adapters: BindingsByType,
 ) -> tuple[str, list[object], LiteralChecks | None, Origins | None]:
-    source, bindings, captured = _parts(sql, params)
+    # Plain SQL does not need to be unpacked as a fragment or native template.
+    source, bindings, captured = (
+        (sql, params, False) if type(sql) is str else _parts(sql, params)
+    )
     text, values, origins = backend.bind_text(
         source,
         bindings,
@@ -183,6 +186,8 @@ async def compile_query(
         captured,
         bool(adapters.by_name),
     )
+    if isinstance(text, str):
+        return text, values, None, origins
     rendered, checks = await _render(backend, text, adapters)
     return rendered, values, checks, origins
 

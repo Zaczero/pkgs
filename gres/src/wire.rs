@@ -8,7 +8,10 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufStream};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufStream,
+    ReadHalf,
+};
 
 use crate::failure::Failure;
 use crate::metrics::{Counters, Event};
@@ -39,6 +42,10 @@ pub(crate) struct Observation {
     statement_generation: AtomicU64,
     // A statement admitted after SET LOCAL or a metadata refresh must not outlive that scope.
     scoped_signatures: AtomicBool,
+    // Authorization-sensitive catalog data also expires after the next transaction if a
+    // session change was observed while idle. That rule must not deallocate statements.
+    scoped_metadata: AtomicBool,
+    metadata_epoch: AtomicU64,
     pub(crate) standard_strings: AtomicBool,
     finish: AtomicU8,
     // The waiter can prevent a target write while Parse/Describe or catalog reads are in flight.
@@ -78,11 +85,20 @@ impl Observation {
     pub(crate) fn statement_generation(&self) -> u64 {
         self.statement_generation.load(Ordering::Acquire)
     }
+    /// Higher-level conversion plans may contain data read under the old transaction's
+    /// privileges. A protocol statement can be retained; PostgreSQL admits each execution,
+    /// but it cannot recheck the privileges used to read catalog data now cached by Python.
+    pub(crate) fn metadata_generation(&self) -> u64 {
+        self.metadata_epoch
+            .load(Ordering::Acquire)
+            .wrapping_add(self.statement_generation())
+    }
     pub(crate) fn begin_batch(&self) {
         self.dispatch.fetch_or(Self::REPEATED, Ordering::AcqRel);
     }
     pub(crate) fn invalidate_statements(&self) {
         self.scoped_signatures.store(true, Ordering::Release);
+        self.scoped_metadata.store(true, Ordering::Release);
         self.statement_generation.fetch_add(1, Ordering::Release);
     }
     /// Cached type facts may be stale: explicit invalidation or same-session DDL. Inside a
@@ -171,6 +187,8 @@ impl Observation {
             wrote_in_transaction: AtomicBool::new(false),
             statement_generation: AtomicU64::new(0),
             scoped_signatures: AtomicBool::new(false),
+            scoped_metadata: AtomicBool::new(false),
+            metadata_epoch: AtomicU64::new(0),
             standard_strings: AtomicBool::new(true),
             finish: AtomicU8::new(0),
             dispatch: AtomicU8::new(Self::OPEN),
@@ -431,7 +449,7 @@ impl Wire {
     pub(crate) fn duplex(
         &mut self,
     ) -> (
-        Wire<impl tokio::io::AsyncRead + Unpin + '_>,
+        Wire<impl ReadHeader + '_>,
         impl tokio::io::AsyncWrite + Unpin + '_,
     ) {
         let (socket, writer) = tokio::io::split(&mut self.socket);
@@ -547,29 +565,18 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
                 if previous != b'I' {
                     // Facts this transaction learned without changing types now outlive it.
                     obs.transaction_epoch.fetch_add(1, Ordering::AcqRel);
-                    obs.scoped_signatures.store(false, Ordering::Release);
+                    obs.scoped_metadata.store(false, Ordering::Release);
                 }
+                // Idle startup, session changes and pool reset can report a parameter
+                // change without starting a transaction. The invalidation still holds,
+                // but there is no transaction-local description to invalidate again.
+                obs.scoped_signatures.store(false, Ordering::Release);
                 obs.types_changed_in_transaction
                     .store(false, Ordering::Release);
                 obs.wrote_in_transaction.store(false, Ordering::Release);
             }
         }
         Ok(())
-    }
-    /// Read one operation message, processing interleaved session settings before returning it.
-    pub(crate) async fn header(&mut self) -> Result<(u8, u64), Failure> {
-        loop {
-            let (tag, len) = self.raw_header().await?;
-            if tag == b'E'
-                && let Some(obs) = &self.observation
-            {
-                obs.invalidate_statements();
-            }
-            if tag != b'S' {
-                return Ok((tag, len));
-            }
-            self.parameter_status(len).await?;
-        }
     }
     /// An idle COPY input must resume its writer after one unsolicited message, not wait for another header.
     pub(crate) async fn parameter_status(&mut self, len: u64) -> Result<(), Failure> {
@@ -598,8 +605,13 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
                 }
                 Ok(())
             },
-            (Some(b"role" | b"session_authorization" | b"search_path"), Some(_), None) => {
+            (
+                Some(b"role" | b"session_authorization" | b"search_path" | b"is_superuser"),
+                Some(_),
+                None,
+            ) => {
                 // Name resolution and privileges change; what a type OID means does not.
+                // Stock PostgreSQL may report only is_superuser when the effective role changes.
                 if let Some(obs) = &self.observation {
                     obs.invalidate_statements();
                 }
@@ -609,18 +621,6 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
             _ => Err(Failure::Protocol("invalid ParameterStatus")),
         }
     }
-    /// Read a header and leave exactly `length` bytes for its consumer.
-    pub(crate) async fn raw_header(&mut self) -> Result<(u8, u64), Failure> {
-        let mut header = [0; 5];
-        self.socket.read_exact(&mut header).await?;
-        let [tag, a, b, c, d] = header;
-        let length = u32::try_from(i32::from_be_bytes([a, b, c, d]))
-            .ok()
-            .and_then(|n| n.checked_sub(4))
-            .ok_or(Failure::Protocol("invalid backend message length"))?;
-        Ok((tag, u64::from(length)))
-    }
-
     pub(crate) async fn payload(&mut self, length: u64) -> Result<Vec<u8>, Failure> {
         let mut data = Vec::new();
         self.append(length, &mut data).await?;
@@ -665,6 +665,7 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
             if matches!(command, "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY") {
                 obs.wrote_in_transaction.store(true, Ordering::Release);
             }
+            let ends_scope = matches!(text, "ROLLBACK" | "COMMIT" | "PREPARE TRANSACTION");
             if matches!(
                 command,
                 "ALTER"
@@ -678,10 +679,11 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
                     | "RESET"
                     | "DEALLOCATE"
                     | "DISCARD"
-            ) || (matches!(text, "ROLLBACK" | "COMMIT" | "PREPARE TRANSACTION")
-                && obs.scoped_signatures.load(Ordering::Acquire))
+            ) || (ends_scope && obs.scoped_signatures.load(Ordering::Acquire))
             {
                 obs.invalidate_statements();
+            } else if ends_scope && obs.scoped_metadata.load(Ordering::Acquire) {
+                obs.metadata_epoch.fetch_add(1, Ordering::Release);
             }
             if text == "PREPARE" {
                 obs.sql_prepared.store(true, Ordering::Release);
@@ -722,5 +724,58 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
             }
         }
         Ok(())
+    }
+}
+
+/// Consume the five-byte backend frame header. The ordinary socket can read
+/// it straight from its existing buffer; the duplex batch read half cannot
+/// lend buffered bytes while its writer may hold the shared socket.
+pub(crate) trait ReadHeader: AsyncRead + Unpin {
+    fn read_header(&mut self) -> impl Future<Output = io::Result<[u8; 5]>> + Send;
+}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> ReadHeader for BufStream<S> {
+    async fn read_header(&mut self) -> io::Result<[u8; 5]> {
+        if let Some(&header) = self.fill_buf().await?.first_chunk::<5>() {
+            self.consume(5);
+            return Ok(header);
+        }
+        read_header_exact(self).await
+    }
+}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> ReadHeader for ReadHalf<S> {
+    async fn read_header(&mut self) -> io::Result<[u8; 5]> {
+        read_header_exact(self).await
+    }
+}
+async fn read_header_exact(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<[u8; 5]> {
+    let mut header = [0; 5];
+    reader.read_exact(&mut header).await?;
+    Ok(header)
+}
+impl<S: ReadHeader> Wire<S> {
+    /// Read a header and leave exactly `length` bytes for its consumer.
+    pub(crate) async fn raw_header(&mut self) -> Result<(u8, u64), Failure> {
+        let [tag, a, b, c, d] = self.socket.read_header().await?;
+        let length = u32::try_from(i32::from_be_bytes([a, b, c, d]))
+            .ok()
+            .and_then(|n| n.checked_sub(4))
+            .ok_or(Failure::Protocol("invalid backend message length"))?;
+        Ok((tag, u64::from(length)))
+    }
+
+    /// Read one operation message, processing interleaved session settings before returning it.
+    pub(crate) async fn header(&mut self) -> Result<(u8, u64), Failure> {
+        loop {
+            let (tag, len) = self.raw_header().await?;
+            if tag == b'E'
+                && let Some(obs) = &self.observation
+            {
+                obs.invalidate_statements();
+            }
+            if tag != b'S' {
+                return Ok((tag, len));
+            }
+            self.parameter_status(len).await?;
+        }
     }
 }

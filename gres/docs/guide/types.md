@@ -225,7 +225,7 @@ Gres caches custom type catalog metadata per session and refreshes automatically
 
 After an external migration **commits** (or after DDL hidden inside a function like `SELECT migrate()`), call `pool.invalidate_types()` on each worker's event loop (or `db.invalidate_types()` on a `Connection`). The call is synchronous, sends no SQL, does not interrupt active queries, and marks idle and checked-out connections in that pool to refresh on their next dependent operation (also dropping stale automatic statement signatures on session-affine connections; see [PgBouncer transaction pooling](pools.md#pgbouncer-transaction-pooling) for tracked proxies).
 
-- Gres detects `SET`, role changes, and (on PostgreSQL 18+) `search_path` changes; on PostgreSQL 17, call `invalidate_types()` after a function alters `search_path` via `set_config`.
+- Gres detects `SET` commands, including `SET ROLE`, and parameter changes PostgreSQL reports, such as `search_path` on PostgreSQL 18 and later. Use `SET ROLE` to switch roles, or call `invalidate_types()` after switching roles with `set_config()`: Gres does not detect that role switch. On PostgreSQL 17, also invalidate after a function changes `search_path`.
 - Invalidation does not alter an active transaction snapshot, explicit `PreparedStatement` handles, or already-returned values. If invalidation races with encoding a modified composite, Gres raises `QueryShapeError` (`dispatch_state == 'not_sent'`).
 
 ## Arrow column types

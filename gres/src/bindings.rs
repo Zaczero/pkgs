@@ -7,7 +7,8 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{
-    PyByteArray, PyBytes, PyDict, PyList, PyMapping, PySequence, PyString, PyTuple, PyType,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString,
+    PyTuple, PyType,
 };
 
 use crate::failure::Failure;
@@ -583,8 +584,17 @@ pub(crate) fn bind_text<'py>(
     adapt_literals: bool,
     mut batch: Option<&mut BatchSlots>,
 ) -> PyResult<(Rendered, Vec<Py<PyAny>>, Option<Origins>)> {
-    let named = params.is_some_and(is_mapping);
+    // Built-in sequences are already admitted. Keep their borrowed container for
+    // the root fragment instead of rechecking ABCs and rediscovering it per slot.
+    let root_sequence = params.and_then(|p| {
+        p.cast_exact::<PyTuple>()
+            .map(Bundle::Tuple)
+            .or_else(|_| p.cast_exact::<PyList>().map(Bundle::List))
+            .ok()
+    });
+    let named = root_sequence.is_none() && params.is_some_and(is_mapping);
     if let Some(p) = params
+        && root_sequence.is_none()
         && (p.is_instance_of::<PyString>()
             || p.is_instance_of::<PyBytes>()
             || p.is_instance_of::<PyByteArray>()
@@ -657,9 +667,10 @@ pub(crate) fn bind_text<'py>(
         if !live && bundle.is_none() {
             return Err(token.key.missing(query.py())?);
         }
+        let sequence = (frame.owner == 0).then_some(root_sequence).flatten();
         if frame.style.is_none()
             && let Some(b) = bundle
-            && (token.style == Style::Named) != is_mapping(b)
+            && (token.style == Style::Named) != (sequence.is_none() && is_mapping(b))
             && !(live && b.is_empty()?)
         {
             return Err(encoding(
@@ -685,7 +696,9 @@ pub(crate) fn bind_text<'py>(
             continue;
         }
         let py = query.py();
-        let value = if let Some(b) =
+        let value = if let (Some(sequence), Key::Index(i)) = (sequence, token.key) {
+            sequence.by_index(i)?
+        } else if let Some(b) =
             bundle.filter(|b| !live || (token.style == Style::Named) == is_mapping(b))
         {
             let bundle = Bundle::new(b);
@@ -744,8 +757,16 @@ pub(crate) fn bind_text<'py>(
         } else {
             value
         };
+        // Exact built-in data cannot be a fragment or dispatch a user __class__
+        // hook. Subclasses and other objects keep the checked structural path.
+        let plain = value.is_none()
+            || value.is_exact_instance_of::<PyInt>()
+            || value.is_exact_instance_of::<PyBool>()
+            || value.is_exact_instance_of::<PyFloat>()
+            || value.is_exact_instance_of::<PyString>()
+            || value.is_exact_instance_of::<PyBytes>();
         let is_template = template.is_some_and(|ty| value.is_exact_instance(ty));
-        if value.is_instance(query)? || is_template {
+        if !plain && (value.is_instance(query)? || is_template) {
             let owner = value.as_ptr().addr();
             if !active.insert(owner) {
                 return Err(encoding("cyclic SQL fragment"));
@@ -773,7 +794,7 @@ pub(crate) fn bind_text<'py>(
             rendered.push(' ');
             child.literal = pending.map(|(at, value)| (at, rendered.len(), value));
             parents.push(std::mem::replace(&mut frame, child));
-        } else if value.is_instance(identifier)? {
+        } else if !plain && value.is_instance(identifier)? {
             let quoted = identifier
                 .call_method1(intern!(py, "_sql"), (value,))?
                 .extract::<PyBackedStr>()?;

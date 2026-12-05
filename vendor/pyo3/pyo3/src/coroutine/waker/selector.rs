@@ -1,5 +1,7 @@
 //! One nonblocking socket pair per selector loop. Moving a notification into the
 //! queue transfers responsibility for delivering it, including on reader removal.
+//! An eventfd changes the bell, not the queue transition: the Gres comparison
+//! found no reduction in notification writes and no clear latency improvement (#370).
 use super::*;
 use crate::exceptions::{PyAttributeError, PyNotImplementedError, PyOSError};
 use alloc::vec::Vec;

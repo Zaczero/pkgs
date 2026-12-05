@@ -36,9 +36,8 @@ _PlanKey: TypeAlias = tuple[
     int, int, bool, bool, bool, bool, frozenset[int] | None, bool, int | None
 ]
 # Plans and field declarations that follow from the statement and session metadata alone.
-# A statement-cache hit returns the same signature. DDL, SET, role and search_path
-# changes, errors and invalidate_types() all advance the
-# session's metadata generation, so a matching key means the same catalog facts.
+# A statement-cache hit returns the same signature. The metadata generation tracks
+# invalidation of the catalog data used by the conversion plan independently.
 _plans: WeakKeyDictionary[SessionHandle, dict[_PlanKey, TypePlan | _Fields]] = (
     WeakKeyDictionary()
 )

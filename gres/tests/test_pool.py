@@ -631,6 +631,36 @@ def test_reset_keeps_only_automatic_statements(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_reset_preserves_automatic_statements_across_transactions(
+    postgres: Postgres,
+) -> None:
+    async def run() -> None:
+        statement = 'SELECT $1::integer AS value'
+        integer = scalar(int)
+        prepared = 'SELECT count(*) FROM pg_prepared_statements WHERE statement = $1'
+        async with postgres.pool(max_size=1) as pool:
+            for value in range(3):
+                async with pool.transaction() as tx:
+                    assert await tx.fetch_one(statement, (value,), row=integer) == value
+
+            # Inspect after the final transaction has returned its session. The repeated
+            # statement must not require another Parse/Describe on the next checkout.
+            async def retained() -> int:
+                return await pool.fetch_one(
+                    prepared, (statement,), row=integer, prepare=False
+                )
+
+            assert await retained() == 1
+
+            async with pool.transaction() as tx:
+                await tx.execute('SET LOCAL search_path TO pg_catalog')
+                assert await tx.fetch_one(statement, (7,), row=integer) == 7
+            # A transaction-local setting really invalidates the kept signatures.
+            assert await retained() == 0
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     'eager',
     [

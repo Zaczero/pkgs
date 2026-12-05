@@ -46,15 +46,20 @@ impl Params {
                 if v.is_none() {
                     return Some(None);
                 }
-                if !(v.is_exact_instance_of::<PyInt>()
-                    || v.is_exact_instance_of::<PyBool>()
-                    || v.is_exact_instance_of::<PyFloat>()
-                    || v.is_exact_instance_of::<PyString>()
-                    || v.is_exact_instance_of::<PyBytes>())
-                {
+                let primitive = if v.is_exact_instance_of::<PyInt>() {
+                    Value::Int(v.extract().ok()?)
+                } else if let Ok(value) = v.cast_exact::<PyBool>() {
+                    Value::Bool(value.is_true())
+                } else if let Ok(value) = v.cast_exact::<PyFloat>() {
+                    Value::Float(value.value())
+                } else if let Ok(value) = v.cast_exact::<PyString>() {
+                    Value::Text(value.to_str().ok()?.to_owned())
+                } else if let Ok(value) = v.cast_into_exact::<PyBytes>() {
+                    Value::Bytes(value.into())
+                } else {
                     return None;
-                }
-                Some(Some(Value::extract(&v, None).ok()?))
+                };
+                Some(Some(primitive))
             })
             .collect::<Option<_>>()
             .map(Self::Primitive)

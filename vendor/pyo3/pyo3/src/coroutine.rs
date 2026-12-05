@@ -122,8 +122,9 @@ impl Coroutine {
                 return Ok(SendOutput::Next(future.unwrap().into()));
             }
         }
-        // if waker has been waken during future polling, this is roughly equivalent to
-        // `await asyncio.sleep(0)`, so just yield `None`.
+        // A wake before waiter publication needs another poll, not a notification.
+        // Yield like `asyncio.sleep(0)`: one immediate repoll did not materially
+        // reduce Gres's scheduler work (#370).
         Ok(SendOutput::Next(py.None()))
     }
 

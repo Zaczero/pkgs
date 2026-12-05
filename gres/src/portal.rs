@@ -60,14 +60,17 @@ enum State {
     Complete,
 }
 impl<S: Sink> Body<S> {
-    /// Sync only after the last Execute, or after an explicit Close of the portal.
+    /// Synchronize a row-limited portal only after its last Execute, or after
+    /// an explicit Close. An unrestricted Execute already sent its Sync.
     async fn finish(&mut self, wire: &mut Wire, close: bool) -> Result<(), Failure> {
-        let mut buf = BytesMut::new();
-        if close {
-            fe::close(b'P', "", &mut buf)?;
+        if self.count != 0 {
+            let mut buf = BytesMut::new();
+            if close {
+                fe::close(b'P', "", &mut buf)?;
+            }
+            fe::sync(&mut buf);
+            wire.send(&buf).await?;
         }
-        fe::sync(&mut buf);
-        wire.send(&buf).await?;
         let mut error = None;
         loop {
             let (tag, n) = wire.header().await?;
@@ -224,7 +227,13 @@ pub(crate) async fn run<S: Sink, H>(
         let sink = plan(codecs);
         let description = query.into_description();
         fe::execute("", count, &mut buf).map_err(|e| (Failure::from(e), false))?;
-        fe::flush(&mut buf);
+        if count == 0 {
+            // No PortalSuspended needs to preserve an implicit transaction. End
+            // the exchange in this write while reading the result in bounded batches.
+            fe::sync(&mut buf);
+        } else {
+            fe::flush(&mut buf);
+        }
         wire.send_target(&buf).await.map_err(|e| (e, true))?;
         drop(buf);
         let mut cursor = Body {

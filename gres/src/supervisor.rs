@@ -566,6 +566,9 @@ impl SessionHandle {
         metered: bool,
         auto_prepare: Option<bool>,
     ) -> PyResult<Self> {
+        // Keep independent sessions runnable on separate workers. A single native
+        // reactor reduced CPU use but increased small-read tail latency while an
+        // unrelated session fetched a large result or streamed COPY (#370).
         static RT: OnceLock<(u32, Runtime)> = OnceLock::new();
         let sequential = mode == "sequential";
         let mode = match mode {
@@ -838,10 +841,10 @@ impl SessionHandle {
             Python::attach(|py| Err(err.into_bound(py).into()))
         })
     }
-    #[pyo3(signature=(sql, values, named, scalar, singular, origins, auto=None, reset_after=false))]
+    #[pyo3(signature=(sql, values, named, scalar, singular, origins, auto, reset_after, /))]
     #[expect(
         clippy::fn_params_excessive_bools,
-        reason = "independent keyword flags of a Python binding"
+        reason = "independent flags of a private Python binding"
     )]
     async fn fetch_described(
         &self,
@@ -939,7 +942,7 @@ impl SessionHandle {
         self.submit(|reply| Request::Arrow(q, count, layout, reply), true)
             .await
     }
-    #[pyo3(signature=(sql, params, query, identifier, literal_atom, template, captured,adapt_literals))]
+    #[pyo3(signature=(sql, params, query, identifier, literal_atom, template, captured, adapt_literals, /))]
     fn bind_text<'py>(
         &self,
         sql: pyo3::pybacked::PyBackedStr,
@@ -1010,11 +1013,12 @@ impl SessionHandle {
         self.observation.wrote_in_transaction()
     }
     /// Changes when session-visible catalog or authorization metadata may have changed:
-    /// explicit invalidation, a reported role or `search_path` change, DDL, `GRANT` or
-    /// `REVOKE`, or a server error. Transaction boundaries alone do not change it.
+    /// explicit invalidation, a reported privilege or `search_path` change, DDL, `GRANT` or
+    /// `REVOKE`, or a server error. After an observed session change, transaction end
+    /// also expires authorization-sensitive plans without discarding prepared statements.
     #[getter]
     fn metadata_generation(&self) -> u64 {
-        self.observation.statement_generation()
+        self.observation.metadata_generation()
     }
     fn watch_transaction(&self) {
         self.observation.begin_observation();

@@ -49,6 +49,49 @@ def test_native_arrow_columns(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_unrestricted_arrow_drains_multiple_batches_without_another_request(
+    postgres: Postgres,
+) -> None:
+    from gres import Connection
+
+    async def run() -> None:
+        sent = 0
+
+        def count(bytes_: int) -> None:
+            nonlocal sent
+            sent += bytes_
+
+        async def forward(_tag: bytes, _body: bytes) -> tuple[bool, bool]:
+            return True, True
+
+        async with (
+            postgres.intercept_port(forward, count_request_bytes=count) as port,
+            Connection(
+                host='127.0.0.1',
+                port=port,
+                sslmode='disable',
+                user='gres_test',
+                dbname='postgres',
+                password=postgres.password,
+            ) as db,
+        ):
+            async with db.stream_arrow(
+                'SELECT i FROM generate_series(1,5000) i'
+            ) as stream:
+                # The server acknowledged Bind: all frontend bytes in that
+                # request have reached it. Further pull reads must only drain.
+                admitted = sent
+                batches = [b async for b in stream]
+            assert sent == admitted
+            assert len(batches) > 1
+            assert [v for b in batches for v in b.column(0).to_pylist()] == list(
+                range(1, 5001)
+            )
+            assert await db.fetch_one('SELECT 1', row=tuple) == (1,)
+
+    asyncio.run(run())
+
+
 def test_copy_from_arrow_accepts_batch_iterables(postgres: Postgres) -> None:
     async def run() -> None:
         async with postgres.connect() as db:

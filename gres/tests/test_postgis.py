@@ -806,6 +806,51 @@ def test_spatial_catalog_reuse_follows_role_and_transaction(postgres: Postgres) 
     asyncio.run(run())
 
 
+def test_spatial_catalog_reuse_after_explicit_role_invalidation(
+    postgres: Postgres,
+) -> None:
+    gm = pytest.importorskip('gometry')
+    row = scalar(gm.Geometry)
+    sql = 'SELECT ST_Buffer(ST_Point(1,2,4326), 1)'
+
+    async def run() -> None:
+        async with postgres.connect() as admin, postgres.connect() as db:
+            await admin.execute(
+                'CREATE SCHEMA IF NOT EXISTS spatial; '
+                'CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; '
+                'CREATE ROLE spatial_reader; CREATE ROLE spatial_restricted; '
+                'GRANT USAGE ON SCHEMA spatial TO spatial_reader, spatial_restricted; '
+                'REVOKE SELECT ON spatial.spatial_ref_sys FROM PUBLIC; '
+                'GRANT SELECT ON spatial.spatial_ref_sys TO spatial_reader'
+            )
+            try:
+                await db.execute(
+                    'SET search_path=pg_catalog,spatial; SET ROLE spatial_reader'
+                )
+                async with db.transaction() as tx:
+                    for _ in range(3):
+                        assert (await tx.fetch_one(sql, row=row)).crs == gm.CRS(4326)
+                    # The cache is warm within this transaction. Both roles are
+                    # non-superusers, so is_superuser stays unchanged.
+                    await tx.execute(
+                        "SELECT set_config('role','spatial_restricted',true)"
+                    )
+                    tx.invalidate_types()
+                    with pytest.raises(errors.ServerError) as denied:
+                        await tx.fetch_one(sql, row=row)
+                    assert denied.value.sqlstate == '42501'
+                    await tx.rollback()
+            finally:
+                await db.execute('RESET ROLE')
+                await admin.execute(
+                    'GRANT SELECT ON spatial.spatial_ref_sys TO PUBLIC; '
+                    'DROP OWNED BY spatial_reader, spatial_restricted; '
+                    'DROP ROLE spatial_reader, spatial_restricted'
+                )
+
+    asyncio.run(run())
+
+
 def test_exact_carriers_need_no_crs_access(
     postgres: Postgres, monkeypatch: pytest.MonkeyPatch
 ) -> None:

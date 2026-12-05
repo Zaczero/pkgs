@@ -16,7 +16,7 @@
 
 <p align="center">
   <!-- --8<-- [start:pooled-summary] -->
-  Gres delivered <strong>up to 1.8× the pooled throughput</strong> and <strong>up to 2.5× the binary COPY speed</strong> of asyncpg and Psycopg.
+  Gres delivered <strong>up to 2.5× the pooled throughput</strong> and <strong>up to 2.4× the binary COPY speed</strong> of asyncpg and Psycopg.
   <!-- --8<-- [end:pooled-summary] -->
   <a href="https://gres.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
